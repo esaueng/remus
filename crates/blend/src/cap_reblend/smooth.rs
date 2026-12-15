@@ -23,8 +23,8 @@
 //! knots bit for bit; every pole within 64 units in the last place of the
 //! stored net's largest coordinate, as a 3D distance; weights within what
 //! moves the surface by 64 more; each widened for earlier placements'
-//! rounding to 1e-6 of the corner's size, capped at 1e-8, a tenth of the
-//! linear tolerance; the stored surface so bounded
+//! rounding to 1e-6 of the corner's size, that widening capped at 1e-8, a
+//! tenth of the linear tolerance; the stored surface so bounded
 //! within 1e-5 of the corner's own size, or the corner is refused; never to
 //! anything the record states), and when its rolling-ball surface passes
 //! the builder's fold guard. A placement checks the record at the source
@@ -67,11 +67,16 @@ const VERIFIABLE: f64 = 1e-5;
 /// the origin, 1e-9 for one scaled in from 2e6.
 const HISTORY: f64 = 1e-6;
 /// The most [`HISTORY`] widens the reader's allowance by, in model units: a
-/// tenth of the kernel's 1e-7 linear tolerance. A record whose origin is
-/// shifted by more than this, with no move at all, is refused. Placements
-/// can add their rounding over a chain without bound in moves, but every
-/// kept record still bounds the stored surface within [`VERIFIABLE`] of
-/// its own: the extra widening never exceeds this cap.
+/// tenth of the kernel's 1e-7 linear tolerance. It caps only that extra
+/// widening: the ordinary allowance of [`POLE_ULPS`] and [`WEIGHT_ULPS`]
+/// units at the stored coordinates still applies on top, and far from the
+/// origin it is the larger (9.5e-7 near x = 2^27, so a corner there whose
+/// every pole is moved 34 units, 5.07e-7, still reads). Near the origin,
+/// where those units are tiny, a record whose origin alone is shifted 5e-7
+/// with no move is refused. The whole allowance, the ordinary one plus
+/// this widening (at most `min(1e-6 * size, 1e-8)`), stays within
+/// [`VERIFIABLE`] of the corner's size, so every kept record bounds the
+/// stored surface within that of its own.
 const HISTORY_CAP: f64 = 1e-8;
 
 /// The spacing of `f64` values at `x`.
@@ -292,8 +297,9 @@ fn check(
 /// (`UnrecordedCorner`), which is the safe outcome: after a long chain of
 /// placements, a record whose net has drifted is dropped. Rounding can add
 /// up over such a chain; a kept record still bounds the stored surface
-/// within 1e-5 of the corner's size, and the reader's widening for earlier
-/// placements is capped at 1e-8.
+/// within 1e-5 of the corner's size: 64 units at its coordinates (poles
+/// and weights each) plus a widening for earlier placements of at most
+/// `min(1e-6 * size, 1e-8)`.
 #[must_use]
 pub fn placed_carrier(
     source: &NurbsSurface,

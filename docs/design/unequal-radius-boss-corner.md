@@ -155,14 +155,20 @@ origin keeps the rounding of the coordinates it came from, so the reader
 widens each allowance for earlier placements' rounding to 1e-6 of the
 corner's size, capped at 1e-8, a tenth of the 1e-7 linear tolerance
 (measured: 9.3e-12 for a corner moved from (2e5, 2e5, 2e5) to the origin,
-1e-9 for one scaled in from 2e6). A record whose origin alone stands 5e-7
-off its net, with no move to account for it, is refused on load. Rounding
-can still add up over a chain of placements, each step within its own
-coordinates' allowance (60 translations of 3 * 2^-28 by a corner whose
-record's origin sits at x = 2^27 carry its poles 8.94e-7 from the
-record's); the guarantee is that a kept record bounds the stored surface
-within 1e-5 of the corner's size, and that the reader's widening for
-earlier placements never passes 1e-8.
+1e-9 for one scaled in from 2e6). The cap bounds only that extra
+widening; the 64 units at the stored coordinates still apply on top, and
+far from the origin they are the larger. Near the origin, an R12 / R1
+corner whose record's origin alone stands 5e-7 off its net, with no move
+to account for it, is refused on load; near x = 2^27, where 64 units are
+9.5e-7, an R3 / R0.25 corner with every pole moved 34 units (5.07e-7)
+still reads. Rounding can also add up over a chain of placements, each
+step within its own coordinates' allowance (60 translations of 3 * 2^-28
+by that corner, its record's origin at x = 2^27, carry its poles 8.94e-7
+from the record's). The guarantee is the whole allowance: 64 units at the
+stored coordinates (poles and weights each) plus the widening for
+earlier placements, at most `min(1e-6 * size, 1e-8)`, all within the
+1e-5-of-size floor, so a kept record bounds the stored surface within
+1e-5 of the corner's size.
 
 A placement (`placed_carrier`) fails closed. It always keeps the
 transformed net, so the face moves exactly as its edges do and stays
