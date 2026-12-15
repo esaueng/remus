@@ -817,6 +817,49 @@ fn a_short_drill_opens_a_blind_slot() {
     }
 }
 
+/// A drill shaved flat at `z = 5e-4` along its whole length, so it stands
+/// clear of the floor it would otherwise break 1e-3 through: its wall's
+/// deepest line is trimmed away, and a flat face spans the chord in its
+/// place. The cut keeps the floor, a closed tunnel (Euler characteristic
+/// 0), through the fallback (allowed or alone) as through the exact route
+/// (review of #2392: the flat trim's chord crossed the ruling and was
+/// lifted onto the cut-away line, opening a slot the tool does not cut).
+#[test]
+fn a_drill_shaved_clear_of_the_floor_keeps_it() {
+    for spin in [0.3, 1.0, 2.5] {
+        let mut routes = vec![("exact", exact_only())];
+        routes.extend(fallback_routes(0.1));
+        for (route, context) in routes {
+            let label = format!("spin {spin} {route}");
+            let mut topo = Topology::new();
+            let blank = slab(&mut topo, -10.0, 0.0, 5.0);
+            let drill = x_drill(&mut topo, -20.0, 40.0, 1.999, spin);
+            let shaver = make_box(&mut topo, 42.0, 6.0, 2.0005).unwrap();
+            place(&mut topo, shaver, &[Mat4::translation(-21.0, -3.0, -2.0)]);
+            let tool =
+                boolean_with_context(&mut topo, BooleanOp::Cut, drill, shaver, &exact_only())
+                    .unwrap_or_else(|e| panic!("{label}: shave: {e}"))
+                    .solid;
+            assert!(validate_solid(&topo, tool).unwrap().is_valid(), "{label}");
+            let options = ClassifyOptions::default();
+            for (point, want) in [
+                (Point3::new(0.0, 0.0, 2.5e-4), Outside),
+                (Point3::new(0.0, 0.0, 1.999), Inside),
+            ] {
+                let got = classify_point(&topo, tool, point, &options).unwrap();
+                assert_eq!(got, want, "{label}: tool at {point:?}");
+            }
+            let probes = [
+                (Point3::new(0.0, 0.0, 2.5e-4), Inside),
+                (Point3::new(5.0, 0.0, 2.5e-4), Inside),
+                (Point3::new(0.0, 0.0, 1.999), Outside),
+                (Point3::new(0.0, 5.0, 1.0), Inside),
+            ];
+            assert_fallback_cut(&mut topo, blank, tool, &context, 0.1, 0, &probes, &label);
+        }
+    }
+}
+
 /// Re-anchor every cylinder face of `solid` on its own axis `along` from
 /// where it was (the frame and the wall unchanged; parameters on it shift,
 /// so its stored pcurves are dropped).
