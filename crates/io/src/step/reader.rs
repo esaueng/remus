@@ -8149,6 +8149,7 @@ impl<'a> StepBuilder<'a> {
                 coedge.is_forward(),
                 &curve,
                 range,
+                (expected_start, expected_end),
                 self.model_tolerance_cap,
                 pcurve_ref,
                 reserve,

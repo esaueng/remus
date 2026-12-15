@@ -47,6 +47,8 @@ struct RingFixture {
     rotation: f64,
     edge_radius: f64,
     uncertainty: f64,
+    circle_offset_y: f64,
+    circle_tilt: f64,
 }
 
 impl Default for RingFixture {
@@ -56,6 +58,8 @@ impl Default for RingFixture {
             rotation: 0.0,
             edge_radius: RADIUS,
             uncertainty: 1e-7,
+            circle_offset_y: 0.0,
+            circle_tilt: 0.0,
         }
     }
 }
@@ -132,7 +136,8 @@ impl Step {
         reversed: bool,
         spline: Option<Spline<'_>>,
     ) -> u64 {
-        let placement = self.placement([0.0, 0.0, z], [0.0, 0.0, 1.0]);
+        let (sin, cos) = self.fixture.circle_tilt.sin_cos();
+        let placement = self.placement([0.0, self.fixture.circle_offset_y, z], [0.0, -sin, cos]);
         let radius = self.fixture.edge_radius;
         let circle = self.add(&format!("CIRCLE('',#{placement},{radius:?})"));
         let mut standard = [0.0, PI / 3.0, 2.0 * PI / 3.0, PI].map(|u| [u, z]);
@@ -519,6 +524,140 @@ fn far_cubic_rings_import_at_the_declared_uncertainty() {
 }
 
 #[test]
+fn distant_cubic_rings_import_at_the_default_uncertainty() {
+    for rotation in [0.0, 0.37, 1.3] {
+        for reversed in [false, true] {
+            assert_ring_fixture(
+                reversed,
+                RingFixture {
+                    translation: [5e7, -5e7, 5e7],
+                    rotation,
+                    ..RingFixture::default()
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn distant_ring_refuses_when_placement_rounding_spends_the_uncertainty() {
+    let step = half_cylinder_fixture(
+        false,
+        None,
+        RingFixture {
+            translation: [2e8, -2e8, 2e8],
+            ..RingFixture::default()
+        },
+    );
+    assert_uncertified_bottom_ring(&step, &mut Topology::new());
+}
+
+#[test]
+fn sideways_circle_offset_within_default_uncertainty_imports() {
+    assert_ring_fixture(
+        false,
+        RingFixture {
+            circle_offset_y: 9e-8,
+            ..RingFixture::default()
+        },
+    );
+}
+
+#[test]
+fn sideways_circle_offsets_within_declared_uncertainty_import() {
+    for circle_offset_y in [2e-6, 1e-4] {
+        assert_ring_fixture(
+            false,
+            RingFixture {
+                circle_offset_y,
+                uncertainty: 1e-3,
+                ..RingFixture::default()
+            },
+        );
+    }
+}
+
+#[test]
+fn sideways_ring_can_recover_the_straight_pcurve_branch() {
+    let poles = [[0.0, 0.0], [PI / 2.0, 1.0], [PI, 0.0], [0.0, 0.0]];
+    let step = half_cylinder_fixture(
+        false,
+        Some(Spline {
+            poles: &poles,
+            degree: 1,
+            multiplicities: "2,1,1,2",
+            knots: "0.,1.,2.,3.",
+        }),
+        RingFixture {
+            circle_offset_y: 1e-4,
+            uncertainty: 1e-3,
+            ..RingFixture::default()
+        },
+    );
+    let (from, to) = assert_bottom_ring(&step);
+    assert!((from - 3.0).abs() < 1e-9 && (to - 2.0).abs() < 1e-9);
+}
+
+#[test]
+fn tilted_offset_rings_within_default_uncertainty_import() {
+    for (translation, rotation) in [([0.0; 3], 0.0), ([1e6, -1e6, 1e6], 0.37)] {
+        for reversed in [false, true] {
+            assert_ring_fixture(
+                reversed,
+                RingFixture {
+                    edge_radius: 2.000_000_05,
+                    circle_offset_y: 3e-8,
+                    circle_tilt: 1.5e-8,
+                    translation,
+                    rotation,
+                    ..RingFixture::default()
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn tilted_offset_ring_within_declared_uncertainty_imports() {
+    assert_ring_fixture(
+        false,
+        RingFixture {
+            edge_radius: 2.0004,
+            circle_offset_y: 3e-4,
+            circle_tilt: 1e-4,
+            uncertainty: 1e-3,
+            ..RingFixture::default()
+        },
+    );
+}
+
+#[test]
+fn displaced_rings_past_uncertainty_are_refused() {
+    for fixture in [
+        RingFixture {
+            circle_offset_y: 1.1e-7,
+            ..RingFixture::default()
+        },
+        RingFixture {
+            edge_radius: 2.000_000_07,
+            circle_offset_y: 3e-8,
+            circle_tilt: 1.5e-8,
+            ..RingFixture::default()
+        },
+        RingFixture {
+            edge_radius: 2.0004,
+            circle_offset_y: 8e-4,
+            circle_tilt: 1e-4,
+            uncertainty: 1e-3,
+            ..RingFixture::default()
+        },
+    ] {
+        let step = half_cylinder_fixture(false, None, fixture);
+        assert_uncertified_bottom_ring(&step, &mut Topology::new());
+    }
+}
+
+#[test]
 fn radius_offset_fits_within_the_default_uncertainty() {
     assert_ring_fixture(
         false,
@@ -623,8 +762,8 @@ fn assert_ring_fixture(reversed: bool, fixture: RingFixture) {
         let (a, b) = edge.strict_domain().unwrap();
         let (a, b) = if forward { (a, b) } else { (b, a) };
         let (p, q) = (pcurve.t_start(), pcurve.t_end());
-        for i in 0..=32 {
-            let fraction = f64::from(i) / 32.0;
+        for i in 0..=256 {
+            let fraction = f64::from(i) / 256.0;
             let uv = pcurve.evaluate((q - p).mul_add(fraction, p));
             let point = surface.evaluate(uv.x(), uv.y()).unwrap();
             let expected = circle.evaluate((b - a).mul_add(fraction, a));

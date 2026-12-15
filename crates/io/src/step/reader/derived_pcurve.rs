@@ -3,7 +3,8 @@
 //! On a cylinder the ring is a constant-height segment in the lifted chart.
 //! A pcurve can change speed along it: the proof uses its directed angular
 //! coverage and a bound on its height, without pairing equal fractions of
-//! the two native parameter ranges.
+//! the two native parameter ranges. An affine map of the actual angular
+//! ends to the 3D edge trim lets the carrier proof bound their joint residual.
 
 use std::f64::consts::{PI, TAU};
 use std::ops::RangeInclusive;
@@ -28,6 +29,7 @@ type Range = (f64, f64);
 // must still follow the right angular interval at the ring's height.
 const MAX_RING_TRACE_TOLERANCE_MM: f64 = 1e-6;
 const MAX_ENDPOINT_HITS: usize = 16;
+const MAX_CARRIER_PROOF_DEPTH: u8 = 8;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn qualify(
@@ -36,6 +38,7 @@ pub(super) fn qualify(
     forward: bool,
     curve: &Curve2D,
     range: Range,
+    expected: (Point2, Point2),
     tolerance: f64,
     entity: u64,
     reserve: impl Fn(usize, usize) -> Result<(), IoError>,
@@ -73,7 +76,8 @@ pub(super) fn qualify(
     if edge.start() != edge.end()
         && let Curve2D::Nurbs(nurbs) = curve
         && nurbs.degree() == 1
-        && let Some(alternate) = ring.linear_alternative(curve, nurbs, &reserve, &bindable)?
+        && let Some(alternate) =
+            ring.linear_alternative(curve, nurbs, expected, &reserve, &bindable)?
     {
         return Ok(alternate);
     }
@@ -87,6 +91,25 @@ struct Ring {
     angular_gain: f64,
     height_gain: f64,
     budget: f64,
+    carrier_roundoff: f64,
+    center_gap: Vec3,
+    radial_gap: f64,
+    edge_arc: Arc,
+    cylinder_axes: (Vec3, Vec3),
+}
+
+#[derive(Clone, Copy)]
+struct Arc {
+    radial: Vec3,
+    tangent: Vec3,
+    sweep: f64,
+}
+
+impl Arc {
+    fn at(self, fraction: f64) -> Vec3 {
+        let (sin, cos) = (fraction * self.sweep).sin_cos();
+        self.radial * cos + self.tangent * sin
+    }
 }
 
 impl Ring {
@@ -99,7 +122,7 @@ impl Ring {
         let sign = cylinder.axis().dot(circle.normal()).signum();
         let (sin, cos) = start.sin_cos();
         let edge_radial = circle.u_axis() * cos + circle.v_axis() * sin;
-        let edge_tangent = circle.tangent(start) * sign;
+        let edge_tangent = circle.tangent(start);
         let phase = edge_radial
             .dot(cylinder.y_axis())
             .atan2(edge_radial.dot(cylinder.x_axis()));
@@ -112,11 +135,15 @@ impl Ring {
         let edge_radius = circle.radius();
         // The two harmonic coefficients act on one unit vector. Bounding
         // them jointly charges an exact coaxial radius difference once.
-        let carrier_error = (relative_center - cylinder.axis() * height).length()
-            + harmonic_gain(
-                edge_radial * edge_radius - radial * radius,
-                edge_tangent * edge_radius - tangent * radius,
-            );
+        let edge_arc = Arc {
+            radial: edge_radial * edge_radius,
+            tangent: edge_tangent * edge_radius,
+            sweep: end - start,
+        };
+        let radial_gap = harmonic_gain(
+            edge_arc.radial - radial * radius,
+            edge_arc.tangent * sign - tangent * radius,
+        );
         // The subtraction of stored centers rounds at their separation.
         // Carrier construction and trigonometry also use this local scale.
         let local_scale = radius
@@ -125,24 +152,27 @@ impl Ring {
             .max(height.abs())
             .max(1.0);
         let carrier_roundoff = 128.0 * f64::EPSILON * local_scale;
-        // A model-space evaluation adds to the world coordinates twice on
-        // the circle and three times on the cylinder. Charge those additions
-        // once, separately from the arithmetic on the UV spline.
-        let world_scale = cylinder
-            .origin()
-            .0
-            .into_iter()
-            .chain(circle.center().0)
-            .fold(local_scale, |scale, value| scale.max(value.abs()));
-        let evaluation_roundoff = 16.0 * f64::EPSILON * world_scale;
-        let budget = tolerance - carrier_error - carrier_roundoff - evaluation_roundoff;
+        // Charge each world-coordinate addition once, at the spacing of
+        // the binade containing that component's largest intermediate.
+        // Four local scales cover both radial terms, the axial term and
+        // the permitted chart excursion, before padding for rounding.
+        let reach = 4.0 * local_scale;
+        let evaluation_roundoff = (placement_roundoff(circle.center(), reach, 2.0)
+            + placement_roundoff(cylinder.origin(), reach, 3.0))
+        .length();
+        let budget = tolerance - carrier_roundoff - evaluation_roundoff;
         (budget.is_finite() && budget > 0.0).then_some(Self {
             start: phase,
             sweep: sign * (end - start),
             height,
             angular_gain: radius * harmonic_gain(cylinder.x_axis(), cylinder.y_axis()),
             height_gain: cylinder.axis().length(),
-            budget: budget.min(MAX_RING_TRACE_TOLERANCE_MM),
+            budget,
+            carrier_roundoff,
+            center_gap: relative_center - cylinder.axis() * height,
+            radial_gap,
+            edge_arc,
+            cylinder_axes: (cylinder.x_axis() * radius, cylinder.y_axis() * radius),
         })
     }
 
@@ -161,9 +191,20 @@ impl Ring {
         let angle_gap = (start.x() - phase)
             .abs()
             .max((end.x() - (phase + self.sweep)).abs());
-        if angle_gap * self.angular_gain > self.budget || angle_gap >= PI / 2.0 {
+        let sweep = end.x() - start.x();
+        let follows_use = (sweep > 0.0 && self.sweep > 0.0) || (sweep < 0.0 && self.sweep < 0.0);
+        // Keep the nominal phase as a guard against a different branch.
+        // The residual proof compares arcs joining the actual ends.
+        if !angle_gap.is_finite() || angle_gap >= PI / 2.0 || !follows_use {
             return Ok(false);
         }
+        let (sin, cos) = start.x().sin_cos();
+        let (x, y) = self.cylinder_axes;
+        let wall_arc = Arc {
+            radial: x * cos + y * sin,
+            tangent: y * cos - x * sin,
+            sweep,
+        };
         let low = from.min(to);
         let high = from.max(to);
         let direction = self.sweep.signum() * (to - from).signum();
@@ -223,19 +264,30 @@ impl Ring {
                 1
             }
         };
-        if self.bounds_fit(&bounds, angle_gap, degree + 1) {
+        if self.bounds_fit(&bounds, (wall_arc, angle_gap), degree + 1, reserve)? {
             return Ok(true);
         }
         if let Curve2D::Nurbs(nurbs) = curve
             && degree > 1
             && let Some((refined, operations)) = refine_bounds(nurbs, low, high, bounds, reserve)?
         {
-            return Ok(self.bounds_fit(&refined, angle_gap, degree + 1 + operations));
+            return self.bounds_fit(
+                &refined,
+                (wall_arc, angle_gap),
+                degree + 1 + operations,
+                reserve,
+            );
         }
         Ok(false)
     }
 
-    fn bounds_fit(&self, bounds: &ChartBounds, angle_gap: f64, arithmetic_steps: usize) -> bool {
+    fn bounds_fit(
+        &self,
+        bounds: &ChartBounds,
+        (wall_arc, angle_gap): (Arc, f64),
+        arithmetic_steps: usize,
+        reserve: &impl Fn(usize, usize) -> Result<(), IoError>,
+    ) -> Result<bool, IoError> {
         let roundoff = 128.0 * f64::EPSILON * arithmetic_steps as f64;
         let angle_roundoff = roundoff
             * bounds
@@ -244,18 +296,73 @@ impl Ring {
                 .max(self.sweep.abs())
                 .max(1.0);
         let height_roundoff = roundoff * bounds.scale_v.max(self.height.abs()).max(1.0);
-        // At an angle in the edge's interval, only the height can miss the
-        // corresponding point. Any overshoot is bounded by the ends plus
-        // the maximum backtrack allowed by the rounded chart controls.
+        // The wall arc joins the actual UV endpoints at the ring height.
+        // Monotone coverage gives a correspondence in angle regardless of
+        // pcurve speed. The backtrack bound also bounds any overshoot past
+        // its endpoints. Carrier alignment is charged separately below.
         let gap = self.height_gain * (bounds.height_gap + height_roundoff)
-            + self.angular_gain * (angle_gap + bounds.backtrack + angle_roundoff);
-        gap.is_finite() && gap <= self.budget && bounds.backtrack <= angle_roundoff
+            + self.angular_gain * (bounds.backtrack + angle_roundoff);
+        if !(gap.is_finite()
+            && gap <= MAX_RING_TRACE_TOLERANCE_MM
+            && bounds.backtrack <= angle_roundoff)
+        {
+            return Ok(false);
+        }
+        self.carriers_fit(
+            wall_arc,
+            angle_gap + angle_roundoff,
+            self.budget - gap,
+            reserve,
+        )
+    }
+
+    fn carriers_fit(
+        &self,
+        wall: Arc,
+        angle_gap: f64,
+        budget: f64,
+        reserve: &impl Fn(usize, usize) -> Result<(), IoError>,
+    ) -> Result<bool, IoError> {
+        let radial_bound = self.radial_gap + self.angular_gain * angle_gap + self.carrier_roundoff;
+        if self.center_gap.length() + radial_bound <= budget {
+            return Ok(true);
+        }
+        if budget <= 0.0 {
+            return Ok(false);
+        }
+        // Compare the two arcs with an affine map of their angular ranges.
+        // For their radial vectors E and W, the residual's second derivative
+        // is -edge_speed² (E - W) + (wall_speed² - edge_speed²) W.
+        // Phase drift from the matched-speed pair is affine and bounded by
+        // the ends, so radial_bound bounds E - W throughout the span.
+        let speed_gap = (wall.sweep - self.sweep).abs();
+        let speed_sum = wall.sweep.abs() + self.sweep.abs();
+        let curvature = (self.sweep.powi(2) * radial_bound
+            + speed_gap * speed_sum * self.angular_gain)
+            * (1.0 + 16.0 * f64::EPSILON);
+        if !curvature.is_finite() {
+            return Ok(false);
+        }
+        let gap_at = |fraction| {
+            ((self.edge_arc.at(fraction) - wall.at(fraction)) + self.center_gap).length()
+        };
+        reserve(2, 0)?;
+        carrier_span_fits(
+            &gap_at,
+            (0.0, 1.0),
+            (gap_at(0.0), gap_at(1.0)),
+            curvature,
+            budget,
+            MAX_CARRIER_PROOF_DEPTH,
+            reserve,
+        )
     }
 
     fn linear_alternative(
         &self,
         curve: &Curve2D,
         nurbs: &NurbsCurve2D,
+        (start, end): (Point2, Point2),
         reserve: &impl Fn(usize, usize) -> Result<(), IoError>,
         bindable: &impl Fn((Point2, Point2)) -> bool,
     ) -> Result<Option<Range>, IoError> {
@@ -266,16 +373,13 @@ impl Ring {
             MAX_UNTRIMMED_NURBS_RECOVERY_CONTROL_POINTS,
         )?;
         reserve(point_count, 0)?;
-        let angle_tolerance = (self.budget / self.angular_gain).min(PI / 4.0);
-        for lift in vertex_lifts_in_bounds(
-            nurbs,
-            Point2::new(self.start, self.height),
-            (true, false),
-            angle_tolerance,
-        )? {
+        let tolerance = self.budget.min(MAX_RING_TRACE_TOLERANCE_MM);
+        let angle_tolerance = (tolerance / self.angular_gain).min(PI / 4.0);
+        for lift in vertex_lifts_in_bounds(nurbs, start, (true, false), angle_tolerance)? {
             reserve(point_count, 0)?;
             let starts = linear_endpoint_hits(nurbs, lift.x(), angle_tolerance, self)?;
-            let ends = linear_endpoint_hits(nurbs, lift.x() + self.sweep, angle_tolerance, self)?;
+            let end_u = lift.x() + (end.x() - start.x());
+            let ends = linear_endpoint_hits(nurbs, end_u, angle_tolerance, self)?;
             for &from in &starts {
                 for &to in &ends {
                     let range = (from, to);
@@ -290,6 +394,57 @@ impl Ring {
         }
         Ok(None)
     }
+}
+
+fn placement_roundoff(origin: Point3, reach: f64, additions: f64) -> Vec3 {
+    let [x, y, z] = origin.0.map(|coordinate| {
+        let extent = (coordinate.abs() + reach) * (1.0 + 16.0 * f64::EPSILON);
+        (extent.next_up() - extent) * (0.5 * additions)
+    });
+    Vec3::new(x, y, z)
+}
+
+fn carrier_span_fits(
+    gap_at: &impl Fn(f64) -> f64,
+    (low, high): Range,
+    (left, right): Range,
+    curvature: f64,
+    budget: f64,
+    depth: u8,
+    reserve: &impl Fn(usize, usize) -> Result<(), IoError>,
+) -> Result<bool, IoError> {
+    if !(left <= budget && right <= budget) {
+        return Ok(false);
+    }
+    // The norm of the interpolating chord is bounded by its endpoint
+    // norms. The vector interpolation remainder is at most M h² / 8.
+    let remainder = curvature * (high - low).powi(2) * 0.125;
+    if remainder <= budget - left.max(right) {
+        return Ok(true);
+    }
+    if depth == 0 {
+        return Ok(false);
+    }
+    reserve(1, 0)?;
+    let mid = f64::midpoint(low, high);
+    let gap = gap_at(mid);
+    Ok(carrier_span_fits(
+        gap_at,
+        (low, mid),
+        (left, gap),
+        curvature,
+        budget,
+        depth - 1,
+        reserve,
+    )? && carrier_span_fits(
+        gap_at,
+        (mid, high),
+        (gap, right),
+        curvature,
+        budget,
+        depth - 1,
+        reserve,
+    )?)
 }
 
 /// The operator norm of the cosine/sine coefficient pair, from the larger
@@ -511,7 +666,8 @@ fn linear_endpoint_hits(
     let mut push = |parameter: f64| -> Result<(), IoError> {
         let [u, v] = nurbs.evaluate(parameter).0;
         if (u - angle).abs() <= angular_tolerance
-            && (v - ring.height).abs() * ring.height_gain <= ring.budget
+            && (v - ring.height).abs() * ring.height_gain
+                <= ring.budget.min(MAX_RING_TRACE_TOLERANCE_MM)
             && hits.last().is_none_or(|&last| last < parameter)
         {
             ensure_limit(
