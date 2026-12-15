@@ -305,7 +305,7 @@ fn a_rim_round_into_the_cross_hole_is_refused() {
         "the rim is in the wall's outer wire"
     );
     let before = image(&topo);
-    let clearance = (0.999, HOLE_R);
+    let clearance = (HOLE_R - 1e-6, HOLE_R + 1e-6);
 
     for radius in [1.0, 1.1, 1.5, 2.0] {
         let context = format!("fillet_cascade {radius}");
@@ -424,7 +424,7 @@ fn a_turned_boss_reads_the_hole_alike() {
         &before,
         &rim,
         1.5,
-        (0.999, HOLE_R),
+        (HOLE_R - 1e-6, HOLE_R + 1e-6),
         &error,
         "turned 1.5",
     );
@@ -465,7 +465,7 @@ fn an_unsplit_rim_reads_the_hole_alike() {
         &before,
         &rim,
         1.5,
-        (0.999, HOLE_R),
+        (HOLE_R - 1e-6, HOLE_R + 1e-6),
         &error,
         "lone 1.5",
     );
@@ -534,4 +534,238 @@ fn an_inner_wire_rim_keeps_its_band_check() {
         &error,
         "low corner",
     );
+}
+
+/// Rounds a hair short of the hole's clearance (1): the band check reads the
+/// hole's edges on their trimmed curves to well within the tolerance, so
+/// they build, keep the hole and close, while R1 itself (the band touching
+/// the hole) is refused above.
+#[test]
+fn a_round_just_short_of_the_hole_builds() {
+    for radius in [0.9999, 0.99999] {
+        let context = format!("fillet {radius}");
+        let mut topo = Topology::new();
+        let sharp = ISSUE.build(&mut topo);
+        let rim = rim_at(&topo, sharp, H);
+        let holed = solid_volume(&topo, sharp, 0.01).unwrap();
+        let result = fillet_cascade(&mut topo, sharp, &rim, radius)
+            .unwrap_or_else(|error| panic!("{context} refused: {error}"));
+        assert!(!result.is_partial, "{context}: {:?}", result.failed);
+        assert_sound(&topo, result.solid, holed - round_removes(radius), &context);
+        assert_hole_kept(&topo, result.solid, ISSUE, &context);
+        assert_round_probes(&topo, result.solid, ISSUE, &context);
+    }
+}
+
+/// The issue's part turned upside down: the boss hangs under the block, its
+/// rim at the bottom and its wall running up from it, so the band lies on
+/// the other side of the rim along the axis. The rounds that reach the hole
+/// are refused at the same clearance, the arena as it was. (Rounds of this
+/// turned rim that clear the hole, and of the turned hole-free part, build
+/// with open meshes on `main` as well: a separate defect, so the turned
+/// side's builds are held on the lone boss below.)
+#[test]
+fn a_hanging_boss_reads_the_hole_from_below() {
+    let mut topo = Topology::new();
+    let sharp = ISSUE.build(&mut topo);
+    transform_solid(&mut topo, sharp, &Mat4::rotation_x(PI)).unwrap();
+    let rim = rim_at(&topo, sharp, -H);
+    assert_eq!(rim.len(), 4, "the turned part's rim arcs");
+    let before = image(&topo);
+    for radius in [1.0, 1.5] {
+        let error = fillet_cascade(&mut topo, sharp, &rim, radius)
+            .err()
+            .expect("refused");
+        let context = format!("hanging {radius}");
+        assert_cliff(
+            &topo,
+            &before,
+            &rim,
+            radius,
+            (HOLE_R - 1e-6, HOLE_R + 1e-6),
+            &error,
+            &context,
+        );
+    }
+}
+
+/// A lone boss drilled 1 above its bottom rim: the wall runs up from the
+/// rim, the other way along the axis from the top rim's. The rounds that
+/// reach the hole are refused at its clearance; those that clear it, a hair
+/// short included, build, keep the hole and close.
+#[test]
+fn a_bottom_rim_reads_the_hole_above_it() {
+    let axis = (WIDTH / 2.0, DEPTH);
+    let z = 2.0 * HOLE_R;
+    let lone = |topo: &mut Topology| {
+        let boss = make_cylinder(topo, R, H).unwrap();
+        transform_solid(topo, boss, &Mat4::translation(axis.0, axis.1, 0.0)).unwrap();
+        let hole = make_cylinder(topo, HOLE_R, 4.0 * R).unwrap();
+        transform_solid(topo, hole, &Mat4::rotation_y(FRAC_PI_2)).unwrap();
+        transform_solid(topo, hole, &Mat4::translation(axis.0 - 2.0 * R, axis.1, z)).unwrap();
+        boolean(topo, BooleanOp::Cut, boss, hole).unwrap()
+    };
+    let mut topo = Topology::new();
+    let sharp = lone(&mut topo);
+    let rim = rim_at(&topo, sharp, 0.0);
+    assert_eq!(rim.len(), 1, "one closed rim");
+    let before = image(&topo);
+    for radius in [1.0, 1.5] {
+        let error = fillet_cascade(&mut topo, sharp, &rim, radius)
+            .err()
+            .expect("refused");
+        let context = format!("bottom {radius}");
+        assert_cliff(
+            &topo,
+            &before,
+            &rim,
+            radius,
+            (HOLE_R - 1e-6, HOLE_R + 1e-6),
+            &error,
+            &context,
+        );
+    }
+    for radius in [0.5, 0.99999] {
+        let context = format!("bottom {radius}");
+        let mut topo = Topology::new();
+        let sharp = lone(&mut topo);
+        let rim = rim_at(&topo, sharp, 0.0);
+        let holed = solid_volume(&topo, sharp, 0.01).unwrap();
+        let result = fillet_cascade(&mut topo, sharp, &rim, radius)
+            .unwrap_or_else(|error| panic!("{context} refused: {error}"));
+        assert!(!result.is_partial, "{context}");
+        assert_sound(&topo, result.solid, holed - round_removes(radius), &context);
+        for x in [-7.5, 0.0, 7.5] {
+            let void = Point3::new(axis.0 + x, axis.1, z);
+            assert_eq!(classify(&topo, result.solid, void), Outside, "{context}");
+            let wall = Point3::new(axis.0 + x, axis.1, z + 1.2);
+            assert_eq!(classify(&topo, result.solid, wall), Inside, "{context}");
+        }
+        for step in 0..24 {
+            let theta = f64::from(step) * TAU / 24.0 + 0.01;
+            let part = ISSUE;
+            let gone = at(part, R - 0.05, theta, 0.05);
+            let stays = at(part, R - 1.5, theta, 0.3);
+            assert_eq!(classify(&topo, result.solid, gone), Outside, "{context}");
+            assert_eq!(classify(&topo, result.solid, stays), Inside, "{context}");
+            // 1.5 in from the wall at the hole's axis height plus 0.3: in the
+            // hole where it crosses, material elsewhere round the boss.
+            let level = at(part, R - 1.5, theta, z + 0.3);
+            let from_hole = ((R - 1.5) * theta.sin()).hypot(0.3);
+            if from_hole < HOLE_R - 0.05 {
+                assert_eq!(classify(&topo, result.solid, level), Outside, "{context}");
+            } else if from_hole > HOLE_R + 0.05 {
+                assert_eq!(classify(&topo, result.solid, level), Inside, "{context}");
+            }
+        }
+    }
+}
+
+/// Every NURBS edge of the boss wall (the hole's two rims) moved onto a
+/// carrier that runs on past the edge's end, up over the boss's rim, with
+/// the edge's trim, and so the edge itself, as it was. The band check reads
+/// the edge, not its carrier: the R0.5 round still builds round the hole,
+/// and the R1.5 round is refused at the hole's clearance.
+#[test]
+fn a_hole_rim_on_a_longer_carrier_is_read_on_its_trim() {
+    let mut topo = Topology::new();
+    let sharp = ISSUE.build(&mut topo);
+    let extended = extend_wall_carriers(&mut topo, sharp, 3.0);
+    assert!(extended >= 2, "the hole's rims on the wall: {extended}");
+    let rim = rim_at(&topo, sharp, H);
+    let before = image(&topo);
+    let error = fillet_cascade(&mut topo, sharp, &rim, 1.5)
+        .err()
+        .expect("refused");
+    assert_cliff(
+        &topo,
+        &before,
+        &rim,
+        1.5,
+        (HOLE_R - 1e-6, HOLE_R + 1e-6),
+        &error,
+        "longer carrier 1.5",
+    );
+
+    let holed = solid_volume(&topo, sharp, 0.01).unwrap();
+    let result = fillet_cascade(&mut topo, sharp, &rim, 0.5)
+        .unwrap_or_else(|error| panic!("longer carrier 0.5 refused: {error}"));
+    assert!(!result.is_partial);
+    assert_sound(
+        &topo,
+        result.solid,
+        holed - round_removes(0.5),
+        "longer carrier 0.5",
+    );
+    assert_hole_kept(&topo, result.solid, ISSUE, "longer carrier 0.5");
+    assert_round_probes(&topo, result.solid, ISSUE, "longer carrier 0.5");
+}
+
+/// Moves every NURBS edge of the boss wall onto a carrier with one more
+/// Bézier span past its end, climbing `rise` above the end: the curve over
+/// the edge's trim, and the trim, are unchanged. Returns how many edges.
+fn extend_wall_carriers(topo: &mut Topology, solid: SolidId, rise: f64) -> usize {
+    use remus_math::nurbs::curve::NurbsCurve;
+    use remus_math::vec::Vec3;
+
+    let wall = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&f| {
+            matches!(topo.face(f).unwrap().surface(), FaceSurface::Cylinder(c)
+                if (c.radius() - R).abs() < 1e-9)
+        })
+        .unwrap();
+    let face = topo.face(wall).unwrap();
+    let mut edges: Vec<EdgeId> = Vec::new();
+    for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+        for use_ in topo.wire(wire).unwrap().edges() {
+            if !edges.contains(&use_.edge())
+                && matches!(
+                    topo.edge(use_.edge()).unwrap().curve(),
+                    EdgeCurve::NurbsCurve(_)
+                )
+            {
+                edges.push(use_.edge());
+            }
+        }
+    }
+    for &id in &edges {
+        let edge = topo.edge(id).unwrap();
+        let trim = edge.strict_domain().unwrap();
+        let EdgeCurve::NurbsCurve(curve) = edge.curve() else {
+            unreachable!()
+        };
+        let p = curve.degree();
+        let knots = curve.knots();
+        let end = knots[knots.len() - 1];
+        assert!(
+            knots[knots.len() - p - 1..]
+                .iter()
+                .all(|&k| (k - end).abs() == 0.0),
+            "a clamped carrier"
+        );
+        let mut new_knots = knots[..knots.len() - 1].to_vec();
+        new_knots.extend(std::iter::repeat_n(end + 1.0, p + 1));
+        let mut points = curve.control_points().to_vec();
+        let last = points[points.len() - 1];
+        points.extend((1..=p).map(|j| last + Vec3::new(0.0, 0.0, rise * j as f64 / p as f64)));
+        let mut weights = curve.weights().to_vec();
+        weights.extend(std::iter::repeat_n(1.0, p));
+        let longer = NurbsCurve::new(p, new_knots, points, weights).unwrap();
+        for t in [trim.0, 0.5 * (trim.0 + trim.1), trim.1] {
+            assert!(
+                (longer.evaluate(t) - curve.evaluate(t)).length() < 1e-12,
+                "the edge's curve is unchanged at {t}"
+            );
+        }
+        assert!(
+            longer.domain().1 > trim.0.max(trim.1),
+            "the carrier runs on"
+        );
+        let edge = topo.edge_mut(id).unwrap();
+        edge.set_curve(EdgeCurve::NurbsCurve(longer));
+        edge.set_trim(Some(trim));
+    }
+    edges.len()
 }

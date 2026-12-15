@@ -139,11 +139,19 @@ fn map_query_error(error: crate::BlendError) -> crate::BlendError {
 /// A cross-hole under a boss's top rim is such a boundary: a band through it
 /// has no wall to lie on.
 ///
-/// Returns the wall and how far from the rim, along the axis, the nearest
-/// other boundary of the wall reaches into the band (the largest setback
-/// that clears it). `None` when the edge is not such a rim, when the wall's
-/// extent does not say which way along the axis it runs from the rim, or
-/// when the band is clear.
+/// A boundary within the rounding allowance past the contact (the band
+/// touching it, as a round whose radius is the hole's clearance does) counts
+/// as reaching it.
+///
+/// Returns `None` when the edge is not such a rim, or the wall's extent does
+/// not say which way along the axis it runs from the rim; otherwise the
+/// [`RimBand`]: the wall, the rim's edges (sorted by handle, so a caller
+/// checking several of them reads the band once), and how far from the rim,
+/// along the axis, the nearest other boundary of the wall reaches into the
+/// band (`None` when it is clear; else the largest setback that clears it).
+/// The band depends on the rim, wall and setback alone, so every edge of the
+/// rim reads the same answer. The work grows as `n log n` in the wall's
+/// edges.
 ///
 /// Not a supported API: the setback guard of `remus-operations`' fillet
 /// entry points reads the closed-rim rebuild's band check through it.
@@ -157,8 +165,9 @@ pub fn rim_wall_band_obstruction(
     edge: EdgeId,
     faces: &[FaceId],
     setback: f64,
-) -> Result<Option<(FaceId, f64)>, crate::BlendError> {
+) -> Result<Option<RimBand>, crate::BlendError> {
     use crate::builder_utils::{RimRun, face_axial_range, wall_band_obstruction};
+    use remus_math::compact_sort::CompactSort;
 
     let &[first, second] = faces else {
         return Ok(None);
@@ -228,12 +237,18 @@ pub fn rim_wall_band_obstruction(
     let mut rim: Vec<EdgeId> = Vec::new();
     for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
         for use_ in topo.wire(wire)?.edges() {
-            if !rim.contains(&use_.edge()) && on_circle(use_.edge())? {
+            if on_circle(use_.edge())? {
                 rim.push(use_.edge());
             }
         }
     }
-    if !rim.contains(&edge) {
+    // Ties only between equal handles.
+    rim.compact_sort_unstable_by_key(|edge| edge.index());
+    rim.dedup();
+    if rim
+        .binary_search_by_key(&edge.index(), |e| e.index())
+        .is_err()
+    {
         return Ok(None);
     }
     let Some(run) = RimRun::of(topo, &rim)? else {
@@ -249,11 +264,18 @@ pub fn rim_wall_band_obstruction(
         (false, true) => 1.0,
         _ => return Ok(None),
     };
-    Ok(
-        wall_band_obstruction(topo, wall, &run.edges, origin, axis, sign * setback)?
-            .map(|reach| (wall, reach)),
-    )
+    // The band reaches a rounding allowance past the contact, so a boundary
+    // the contact touches is read as reached.
+    let band = setback + tol.linear * (1.0 + setback);
+    let reach = wall_band_obstruction(topo, wall, &run.edges, origin, axis, sign * band)?;
+    Ok(Some((wall, run.edges, reach)))
 }
+
+/// A rim's band as [`rim_wall_band_obstruction`] reads it: the wall, the
+/// rim's edges sorted by handle, and the nearest reach of another wall
+/// boundary into the band, if any.
+#[doc(hidden)]
+pub type RimBand = (FaceId, Vec<EdgeId>, Option<f64>);
 
 fn invalid_input(reason: impl Into<String>) -> crate::BlendError {
     crate::BlendError::InvalidInput {
