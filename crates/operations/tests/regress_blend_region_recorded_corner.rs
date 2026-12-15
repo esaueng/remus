@@ -21,6 +21,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use remus_io::arena_io::{deserialize_solid, serialize_solid};
 use remus_math::nurbs::generator::SurfaceGenerator;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::vec::Point3;
@@ -288,6 +289,56 @@ fn a_corner_without_its_record_or_of_another_ball_still_refuses() {
             "{variant}"
         );
     }
+}
+
+/// A record of the band's own radius is trusted only when it regenerates
+/// the corner's net, as the cap reader requires. One corner's record moved
+/// 5e-7 along the boss axis (five times the linear tolerance; the net, the
+/// radius and the G1 contacts untouched) no longer describes its carrier:
+/// the band refuses as touching freeform, held in memory and after an
+/// arena round trip, which keeps the stale record.
+#[test]
+fn a_stale_record_of_the_same_ball_still_refuses() {
+    let mut topo = Topology::new();
+    let solid = part_a(&mut topo);
+    let torus = shoulder(&topo, solid);
+    let corner = corners(&topo, solid)[0];
+    let FaceSurface::Nurbs(nurbs) = topo.face(corner).unwrap().surface().clone() else {
+        panic!("a recorded corner is a NURBS face")
+    };
+    let Some(SurfaceGenerator::BossCornerBall(ball)) = nurbs.generator().cloned() else {
+        panic!("a boss corner record")
+    };
+    let mut stale = ball;
+    stale.origin = stale.origin + stale.z * 5e-7;
+    let stale = SurfaceGenerator::BossCornerBall(stale);
+    topo.face_mut(corner)
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(nurbs.with_generator(stale.clone())));
+    let refuses = |topo: &Topology, solid: SolidId, torus: FaceId, path: &str| {
+        assert!(
+            matches!(
+                blend_region(topo, solid, torus),
+                Err(OperationsError::ResizeBlend(
+                    ResizeBlendError::BandTouchesFreeform
+                ))
+            ),
+            "{path}"
+        );
+    };
+    refuses(&topo, solid, torus, "in memory");
+
+    let bytes = serialize_solid(&topo, solid).unwrap();
+    let mut loaded = Topology::new();
+    let restored = deserialize_solid(&bytes, &mut loaded).unwrap();
+    assert!(
+        corners(&loaded, restored).iter().any(|&face| matches!(
+            loaded.face(face).unwrap().surface(),
+            FaceSurface::Nurbs(nurbs) if nurbs.generator() == Some(&stale)
+        )),
+        "the arena keeps the stale record"
+    );
+    refuses(&loaded, restored, shoulder(&loaded, restored), "arena");
 }
 
 /// OpenZCAD's blended union: a 30 x 18 x 26 block and an r6 boss 35 tall,
