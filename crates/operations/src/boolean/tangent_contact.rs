@@ -1205,39 +1205,84 @@ pub(super) fn result_touches_itself_at_a_point(
     Ok(false)
 }
 
-/// The vertices of `face`'s wires.
-fn face_vertices(topo: &Topology, face: FaceId) -> Result<Vec<Point3>, crate::OperationsError> {
-    let face = topo.face(face)?;
-    let mut points = Vec::new();
-    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
-        for oriented in topo.wire(wire)?.edges() {
-            let edge = topo.edge(oriented.edge())?;
-            points.push(topo.vertex(edge.start())?.point());
-            points.push(topo.vertex(edge.end())?.point());
-        }
-    }
-    Ok(points)
+/// A face of the mesh fallback's result, as read about a contact: the
+/// vertices of its wires, the segments they run along and its plane.
+struct MeshFace {
+    vertices: Vec<Point3>,
+    segments: Vec<(Point3, Point3)>,
+    plane: Option<(Vec3, f64)>,
 }
 
-/// Distance from `point` to a mesh face with vertices `points`: the
-/// triangle's own distance where it is one (every face the mesh fallback
-/// builds is), else the nearest vertex's, which is never less.
-fn distance_to_face(points: &[Point3], point: Point3) -> f64 {
-    let mut corners: Vec<Point3> = Vec::with_capacity(3);
-    for &vertex in points {
-        if !corners.contains(&vertex) {
-            corners.push(vertex);
+impl MeshFace {
+    fn of(topo: &Topology, face: FaceId) -> Result<Self, crate::OperationsError> {
+        let data = topo.face(face)?;
+        let mut vertices = Vec::new();
+        let mut segments = Vec::new();
+        for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
+            for oriented in topo.wire(wire)?.edges() {
+                let edge = topo.edge(oriented.edge())?;
+                vertices.push(topo.vertex(edge.start())?.point());
+                vertices.push(topo.vertex(edge.end())?.point());
+                let polyline = edge_polyline(topo, oriented.edge())?;
+                segments.extend(polyline.windows(2).map(|pair| (pair[0], pair[1])));
+            }
+        }
+        let plane = as_plane(data.surface()).filter(|&(normal, _)| is_unit(normal));
+        Ok(Self {
+            vertices,
+            segments,
+            plane,
+        })
+    }
+
+    /// Distance from `point` to the face: to its plane where the point's
+    /// foot there lies inside its wires (even-odd), else to its wires.
+    fn distance(&self, point: Point3) -> f64 {
+        let to_wires = self
+            .segments
+            .iter()
+            .map(|&(a, b)| point_segment_distance(point, a, b))
+            .reduce(f64::min)
+            .unwrap_or(f64::INFINITY);
+        let Some((normal, d)) = self.plane else {
+            return to_wires;
+        };
+        let height = normal.dot(point - Point3::new(0.0, 0.0, 0.0)) - d;
+        let foot = point - normal * height;
+        if self.encloses(normal, foot) {
+            height.abs().min(to_wires)
+        } else {
+            to_wires
         }
     }
-    if let [a, b, c] = corners[..] {
-        let foot = crate::mesh_boolean::closest_point_on_triangle(point, a, b, c);
-        return (point - foot).length();
+
+    /// Whether `foot`, a point of the face's plane with unit `normal`, lies
+    /// inside its wires: an odd number of them crossed by a ray in the
+    /// plane, read in the coordinate plane the face projects onto best.
+    fn encloses(&self, normal: Vec3, foot: Point3) -> bool {
+        let n = [normal.x().abs(), normal.y().abs(), normal.z().abs()];
+        let drop = if n[0] >= n[1] && n[0] >= n[2] {
+            0
+        } else if n[1] >= n[2] {
+            1
+        } else {
+            2
+        };
+        let flat = |p: Point3| match drop {
+            0 => (p.y(), p.z()),
+            1 => (p.z(), p.x()),
+            _ => (p.x(), p.y()),
+        };
+        let (x, y) = flat(foot);
+        let mut inside = false;
+        for &(a, b) in &self.segments {
+            let ((ax, ay), (bx, by)) = (flat(a), flat(b));
+            if (ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax {
+                inside = !inside;
+            }
+        }
+        inside
     }
-    corners
-        .iter()
-        .map(|&vertex| (point - vertex).length())
-        .reduce(f64::min)
-        .unwrap_or(f64::INFINITY)
 }
 
 /// Whether one of `contacts` makes any result touch itself, however its
@@ -1275,31 +1320,33 @@ fn centroid(points: &[Point3]) -> Option<Point3> {
 /// where they touch from outside (walls tangent from outside, fused), each
 /// sector is bounded by one, and a piece takes part when it holds a face on
 /// either wall clear of the other.
-/// A face lies on a wall when every vertex of it is within the deflection
-/// (and the linear tolerance) of it (the mesh samples the walls, and the
-/// vertices where the two meshes were cut lie on their chords), and is clear
-/// of the other when the mean of its vertices is farther than that from it
-/// (a face cut out of one wall by the other has every vertex on both). The
-/// walls
-/// meet only about the contact and part away from it, so a piece of the
-/// contact runs along each clear of the other, while a lump beside the
-/// contact, within the deflection of both walls there (a cube a deflection
-/// off the K10 point), or bounded by other faces, does not. The drill less
-/// the bar is two such pieces and is kept; the bar less the drill is one and
-/// is refused, as are a cut grazing a floor, the bar and drill fused where a
-/// block joins them elsewhere, and any result where the material is one
-/// sector.
+/// A face lies on a wall when it holds one of the wall's own samples (a
+/// vertex on its carrier within the linear tolerance: the tessellator puts
+/// every sample of a wall there, and a body clear of the wall by more than
+/// the tolerance has none) and every vertex of it is within the deflection
+/// (and the linear tolerance) of it (the vertices where the two meshes were
+/// cut lie on their chords). It is clear of the other wall when the mean of
+/// its vertices is farther than that from it (a face cut out of one wall by
+/// the other has every vertex on both). The walls meet only about the
+/// contact and part away from it, so a piece of the contact runs along each
+/// clear of the other, while a lump beside the contact, or hovering within
+/// the deflection of a wall (a slab in the gap between the walls touching
+/// from outside), holds no face on either. The drill less the bar is two
+/// such pieces and is kept; the bar less the drill is one and is refused,
+/// as are a cut grazing a floor, the bar and drill fused where a block
+/// joins them elsewhere, and any result where the material is one sector.
 ///
 /// Only wall faces about the point take part: within a chord of the larger
 /// cylinder at this deflection (`2 √(2 r δ)`, the length of a mesh facet
-/// there) of the farther wall's nearest face, so another body on a wall's
-/// carrier elsewhere (a coaxial cylinder past the bar's end) is no piece of
-/// the contact. Where the walls touch from outside, each sector is bounded
-/// by one wall, so a piece holding faces on both holds two sectors, and is
-/// refused however many other pieces take part (a lump hovering beside
-/// either wall). Where the operands overlap, a lump about the point running
-/// along both walls, each clear of the other, is read as a piece of the
-/// contact.
+/// there) of the farther wall's nearest face, each face's distance read to
+/// its polygon (the faces are merged coplanar facets, a strip along a wall
+/// as long as the wall), so another body on a wall's carrier elsewhere (a
+/// coaxial cylinder past the bar's end) is no piece of the contact. Where
+/// the walls touch from outside, each sector is bounded by one wall, so a
+/// piece holding faces on both holds two sectors, and is refused however
+/// many other pieces take part. Where the operands overlap, another body
+/// about the point holding samples of both walls' carriers, each clear of
+/// the other, is read as a piece of the contact.
 ///
 /// # Errors
 ///
@@ -1317,24 +1364,28 @@ pub(super) fn mesh_result_touches_itself(
     let slack = deflection.max(0.0) + tolerance.linear;
     let faces = remus_topology::explorer::solid_faces(topo, result)?;
     let pieces = face_pieces(topo, &faces);
-    let mut vertices = Vec::with_capacity(faces.len());
+    let mut read_faces = Vec::with_capacity(faces.len());
     for &face in &faces {
-        vertices.push(face_vertices(topo, face)?);
+        read_faces.push(MeshFace::of(topo, face)?);
     }
     for contact in contacts {
         // Each face: its piece, the walls it lies on clear of the other, and
         // its distance from the point.
         let mut read = Vec::with_capacity(faces.len());
-        for (index, points) in vertices.iter().enumerate() {
-            let on_wall = contact
-                .walls
-                .map(|wall| points.iter().all(|&vertex| wall.distance(vertex) <= slack));
+        for (index, face) in read_faces.iter().enumerate() {
+            let points = &face.vertices;
+            let on_wall = contact.walls.map(|wall| {
+                points
+                    .iter()
+                    .any(|&vertex| wall.distance(vertex) <= tolerance.linear)
+                    && points.iter().all(|&vertex| wall.distance(vertex) <= slack)
+            });
             let clear = contact
                 .walls
                 .map(|wall| centroid(points).is_some_and(|middle| wall.distance(middle) > slack));
             let on = [on_wall[0] && clear[1], on_wall[1] && clear[0]];
             if on[0] || on[1] {
-                read.push((pieces[index], on, distance_to_face(points, contact.point)));
+                read.push((pieces[index], on, face.distance(contact.point)));
             }
         }
         // Only the wall faces about the point: within a chord of the

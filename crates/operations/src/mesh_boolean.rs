@@ -1054,7 +1054,7 @@ fn closest_surface_normal(
 /// Closest point on a triangle to a point (Ericson, Real-Time Collision
 /// Detection, 5.1.5).
 #[allow(clippy::many_single_char_names)]
-pub(crate) fn closest_point_on_triangle(p: Point3, a: Point3, b: Point3, c: Point3) -> Point3 {
+fn closest_point_on_triangle(p: Point3, a: Point3, b: Point3, c: Point3) -> Point3 {
     let ab = b - a;
     let ac = c - a;
     let ap = p - a;
