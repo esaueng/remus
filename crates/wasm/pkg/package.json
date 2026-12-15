@@ -38,6 +38,6 @@
   ],
   "type": "module",
   "types": "remus_wasm.d.ts",
-  "version": "2026.3.1",
+  "version": "2026.3.2",
   "homepage": "https://github.com/esaueng/remus"
 }
