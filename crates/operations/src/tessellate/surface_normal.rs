@@ -108,6 +108,29 @@ pub fn cone_point_below_apex(cone: &ConicalSurface, point: Point3) -> bool {
         && dp.dot(cone.axis()) < -0.5 * sin_a * dp.length()
 }
 
+/// [`face_chart_normal_with_grid`] for a caller deciding which side a
+/// triangle faces rather than shading it: `None` where a NURBS projection
+/// fails, instead of the patch's middle normal.
+pub(super) fn face_chart_normal_checked(
+    surface: &FaceSurface,
+    point: Point3,
+    grid: &mut Option<SurfaceSeedGrid>,
+) -> Option<Vec3> {
+    match surface {
+        FaceSurface::Nurbs(srf) => {
+            let grid = grid.get_or_insert_with(|| SurfaceSeedGrid::for_surface(srf));
+            let proj_tol = Tolerance::new().linear * 1e3;
+            let proj = project_point_to_surface_with_grid(srf, point, proj_tol, grid).ok()?;
+            srf.normal(proj.u, proj.v).ok()
+        }
+        FaceSurface::Plane { .. }
+        | FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => face_chart_normal_at(surface, point),
+    }
+}
+
 /// The outward normal of `surface`'s own chart at `point` (see
 /// `face_chart_normal_at`) for a face whose coarse NURBS projection grid
 /// the caller keeps, built once per surface: bit for bit the per-call

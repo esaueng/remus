@@ -96,7 +96,7 @@ struct CacheEntry {
 
 enum CacheLookup {
     Retained(usize),
-    Uncached(CacheEntry),
+    Uncached(Box<CacheEntry>),
 }
 
 /// Deterministic cache statistics.
@@ -369,7 +369,7 @@ impl ClassificationCache {
         // Check admission before stale cleanup or FIFO eviction, so a single
         // oversized preparation cannot disturb useful cached entries.
         if retained_bytes > self.byte_budget {
-            return Ok(CacheLookup::Uncached(entry));
+            return Ok(CacheLookup::Uncached(Box::new(entry)));
         }
         self.drop_stale_for_lineage(identity.lineage, identity.generation);
         // FIFO: evict the oldest insertion until both bounds are satisfied.
@@ -555,7 +555,13 @@ impl ClassifySource for CachedSource<'_> {
                 .ok()
                 .map(|pos| &self.entry.planes[pos].1);
             crossings += super::boundary::count_face_ray_crossings_cached(
-                self.topo, fid, trim, cache, point, direction,
+                self.topo,
+                fid,
+                trim,
+                cache,
+                point,
+                direction,
+                self.entry.skeleton.elliptic_trim(fid),
             )?;
         }
         Ok(crossings)

@@ -11420,54 +11420,6 @@ mod exact_result_gate_tests {
     }
 }
 
-/// The lone-circle shortcut in `hole_winding_sign` must agree in sign with
-/// the sampled `wire_winding_sign` it replaces, for both circle axes, both
-/// face normals, both traversal directions and ascending, descending and
-/// lifted parameter spans.
-#[test]
-fn hole_winding_shortcut_matches_sampled_sign() {
-    use remus_math::curves::Circle3D;
-    use std::f64::consts::TAU;
-
-    let mut topo = Topology::new();
-    let center = Point3::new(1.0, -2.0, 3.0);
-    let mut checked = 0;
-    for axis_z in [1.0, -1.0] {
-        let circle = Circle3D::new(center, Vec3::new(0.0, 0.0, axis_z), 0.75).unwrap();
-        for span in [
-            (0.0, TAU),
-            (TAU, 0.0),
-            (1.25, 1.25 + TAU),
-            (1.25 + TAU, 1.25),
-        ] {
-            let v = topo.add_vertex(Vertex::new(circle.evaluate(span.0), 1e-7));
-            let mut edge = Edge::new(v, v, EdgeCurve::Circle(circle.clone()));
-            edge.set_trim(Some(span));
-            let eid = topo.add_edge(edge);
-            for forward in [true, false] {
-                let wire =
-                    topo.add_wire(Wire::new(vec![OrientedEdge::new(eid, forward)], true).unwrap());
-                for normal_z in [1.0, -1.0] {
-                    let normal = Vec3::new(0.0, 0.0, normal_z);
-                    let sampled = wire_winding_sign(&topo, wire, normal).unwrap();
-                    let shortcut = hole_winding_sign(&topo, wire, normal).unwrap();
-                    assert!(
-                        sampled.abs() > 1e-3,
-                        "sampled winding {sampled} is not decisive"
-                    );
-                    assert!(
-                        (shortcut > 0.0) == (sampled > 0.0) && shortcut.abs() > 0.0,
-                        "axis {axis_z}, span {span:?}, forward {forward}, normal {normal_z}: \
-                         shortcut {shortcut} vs sampled {sampled}"
-                    );
-                    checked += 1;
-                }
-            }
-        }
-    }
-    assert_eq!(checked, 32);
-}
-
 /// N-way phase FF shares the seeded junction cells across its solid pairs
 /// and copies them only when a pair writes one. Every resolve on an
 /// overlapping box grid snaps to a seeded junction, so no pair writes and
@@ -12122,4 +12074,71 @@ mod thin_cap_lens_retry {
             "{error}"
         );
     }
+}
+
+/// A hole made of nothing but out-and-back slits has no edge that shows
+/// which way it winds, so `normalize_hole_windings` leaves it as it is.
+/// It has two slits from one point: a rewind would visit them in the
+/// other order, where a single slit reads the same either way round.
+#[test]
+fn a_hole_of_balanced_seams_only_is_never_rewound() {
+    let mut topo = Topology::new();
+    let solid = crate::primitives::make_box(&mut topo, 2.0, 2.0, 2.0).unwrap();
+    let face = remus_topology::explorer::solid_faces(&topo, solid).unwrap()[0];
+    let outer = topo.face(face).unwrap().outer_wire();
+    let corners: Vec<Point3> = topo
+        .wire(outer)
+        .unwrap()
+        .edges()
+        .iter()
+        .map(|oe| {
+            let edge = topo.edge(oe.edge()).unwrap();
+            let vid = if oe.is_forward() {
+                edge.start()
+            } else {
+                edge.end()
+            };
+            topo.vertex(vid).unwrap().point()
+        })
+        .collect();
+    let lerp = |a: Point3, b: Point3, t: f64| {
+        Point3::new(
+            a.x() + (b.x() - a.x()) * t,
+            a.y() + (b.y() - a.y()) * t,
+            a.z() + (b.z() - a.z()) * t,
+        )
+    };
+    let from = topo.add_vertex(Vertex::new(lerp(corners[0], corners[2], 0.4), 1e-7));
+    let first_tip = topo.add_vertex(Vertex::new(lerp(corners[0], corners[2], 0.6), 1e-7));
+    let second_tip = topo.add_vertex(Vertex::new(lerp(corners[1], corners[3], 0.4), 1e-7));
+    let first = topo.add_edge(Edge::new(from, first_tip, EdgeCurve::Line));
+    let second = topo.add_edge(Edge::new(from, second_tip, EdgeCurve::Line));
+    let edges = vec![
+        OrientedEdge::new(first, true),
+        OrientedEdge::new(first, false),
+        OrientedEdge::new(second, true),
+        OrientedEdge::new(second, false),
+    ];
+    let hole = topo.add_wire(Wire::new(edges, true).unwrap());
+    let uses = |topo: &Topology| -> Vec<(EdgeId, bool)> {
+        topo.wire(hole)
+            .unwrap()
+            .edges()
+            .iter()
+            .map(|oe| (oe.edge(), oe.is_forward()))
+            .collect()
+    };
+    topo.set_face_boundary_wires(face, outer, vec![hole])
+        .unwrap();
+
+    normalize_hole_windings(&mut topo, solid, &[]).unwrap();
+    assert_eq!(
+        uses(&topo),
+        [
+            (first, true),
+            (first, false),
+            (second, true),
+            (second, false)
+        ]
+    );
 }

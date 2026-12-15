@@ -1984,8 +1984,9 @@ fn offset_cut(topo: &mut Topology, dy: f64) -> Result<SolidId, OperationsError> 
 /// at 2e-7 (outside), the B-rep is no pinch: valid, of its closed-form
 /// volume, with material where it should be. Its section edges pass
 /// 3.7e-4 to 1e-3 from the point and no two of them come within 8.9e-4 of
-/// each other there. At 2e-7 the display mesh is watertight too; at 3e-8
-/// the welded mesh carries non-manifold edges (see the ignored repro).
+/// each other there. At 2e-7 the display mesh is watertight too, and at
+/// 3e-8 it is since the tessellator splits the chords two faces shared
+/// across the sliver (see below).
 #[test]
 fn offsets_about_the_tangency_band() {
     for dy in [-1e-8, 1e-8] {
@@ -2030,15 +2031,189 @@ fn offsets_about_the_tangency_band() {
     }
 }
 
-/// The 3e-8 cut's B-rep is valid and of its closed-form volume, but its
-/// display mesh at 0.05 welds into four non-manifold edges: the section
-/// edges run 3.7e-4 to 1e-3 from the point, under the mesh's chords.
+/// The 3e-8 cut's B-rep is valid and of its closed-form volume. Its
+/// display mesh at 0.05 welded into four non-manifold edges: near the point
+/// the bar wall and the drill wall bound a tongue at most 1.3e-4 thick
+/// between the same two stretches of the section loop, and both faces
+/// triangulated it with no interior vertex, drawing the same four chords
+/// between the loop's samples. The tessellator now splits such a chord on
+/// all but one face, at that face's own surface point.
 #[test]
-#[ignore = "ready repro: display mesh of the cut 3e-8 past the tangency welds non-manifold edges"]
 fn display_mesh_just_past_the_tangency_band_is_watertight() {
     let mut topo = Topology::new();
     let solid = offset_cut(&mut topo, 3e-8).unwrap();
     let mesh = tessellate_solid(&topo, solid, 0.05).unwrap();
     let quality = welded_mesh_quality(&mesh);
     assert!(quality.is_watertight(), "{quality:?}");
+}
+
+/// Signed volume enclosed by a triangle mesh (divergence theorem).
+fn mesh_volume(mesh: &remus_operations::tessellate::TriangleMesh) -> f64 {
+    mesh.indices
+        .chunks_exact(3)
+        .map(|t| {
+            let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[t[k] as usize]);
+            let (a, b, c) = (
+                [a.x(), a.y(), a.z()],
+                [b.x(), b.y(), b.z()],
+                [c.x(), c.y(), c.z()],
+            );
+            (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                + a[2] * (b[0] * c[1] - b[1] * c[0]))
+                / 6.0
+        })
+        .sum()
+}
+
+/// Every half-edge of the mesh, its vertices welded on the 1 µm grid
+/// `welded_mesh_quality` uses, runs once and has its reverse: the mesh is a
+/// closed, consistently wound 2-manifold.
+fn assert_consistently_wound(mesh: &remus_operations::tessellate::TriangleMesh, label: &str) {
+    use std::collections::BTreeMap;
+    #[allow(clippy::cast_possible_truncation)]
+    let key = |i: u32| {
+        let p = mesh.positions[i as usize];
+        [p.x(), p.y(), p.z()].map(|c| (c * 1e6).round() as i64)
+    };
+    let mut half_edges: BTreeMap<([i64; 3], [i64; 3]), u32> = BTreeMap::new();
+    for t in mesh.indices.chunks_exact(3) {
+        let k = [key(t[0]), key(t[1]), key(t[2])];
+        if k[0] == k[1] || k[1] == k[2] || k[2] == k[0] {
+            continue;
+        }
+        for (a, b) in [(k[0], k[1]), (k[1], k[2]), (k[2], k[0])] {
+            *half_edges.entry((a, b)).or_default() += 1;
+        }
+    }
+    for (&(a, b), &n) in &half_edges {
+        assert_eq!(n, 1, "{label}: half-edge {a:?} -> {b:?} runs {n} times");
+        assert!(
+            half_edges.contains_key(&(b, a)),
+            "{label}: half-edge {a:?} -> {b:?} has no reverse"
+        );
+    }
+}
+
+/// The K10 cut either side of the tangency band, the drill's axis at
+/// `y = 3 + dy`, both seams turned, at three deflections: each display mesh
+/// is closed and consistently wound with or without welding, of the B-rep's
+/// topology (one body, a slot when the drill breaks through the wall and a
+/// tunnel under a bridge when it does not), enclosing the closed-form volume
+/// within the chord slab, and not much larger than the mesh of the cut 2e-7
+/// past the band on the same side. Before the shared chords were split, the
+/// coincident-triangle pass cancelled the two faces' triangles across the
+/// sliver, so most of these meshes, those at ±2e-7 included, closed with
+/// extra handles (Euler characteristic up to 14). The B-rep stays exact:
+/// valid, of its closed-form volume, with material where it should be.
+#[test]
+fn display_meshes_about_the_tangency_band() {
+    let options = ClassifyOptions::default();
+    for spin in [[0.0, 0.0], [0.7, 0.0], [0.0, 1.3], [2.0, 2.5]] {
+        let mut sizes: Vec<(f64, f64, usize)> = Vec::new();
+        for dy in [-2e-7, -5e-8, -3e-8, 3e-8, 5e-8, 2e-7] {
+            let label = format!("spin {spin:?}, dy {dy}");
+            let mut topo = Topology::new();
+            let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0 + dy, 1.0, spin);
+            let solid = boolean(&mut topo, BooleanOp::Cut, bar, drill)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            let report = validate_solid(&topo, solid).unwrap();
+            assert!(report.is_valid(), "{label}: validation {report:?}");
+            let expected = bar_volume() - shared_volume(7.0, 3.0 + dy);
+            let volume = solid_volume(&topo, solid, 1e-3).unwrap();
+            assert!(
+                (volume - expected).abs() <= 1e-6 * expected,
+                "{label}: volume {volume:.9}, closed form {expected:.9}"
+            );
+            for (point, want) in [
+                (Point3::new(0.0, 3.0, 0.0), Outside),
+                (Point3::new(0.0, -9.0, 0.0), Inside),
+                (Point3::new(20.0, 9.0, 0.0), Inside),
+                (Point3::new(-20.0, 9.0, 0.0), Inside),
+            ] {
+                let got = classify_point(&topo, solid, point, &options).unwrap();
+                assert_eq!(got, want, "{label}: classify {point:?}");
+            }
+            let area = solid_surface_area(&topo, solid, 1e-3).unwrap();
+            for d in [0.5, 0.05, 0.01] {
+                let label = format!("{label}, deflection {d}");
+                let mesh = tessellate_solid(&topo, solid, d).unwrap();
+                let quality = welded_mesh_quality(&mesh);
+                assert!(quality.is_watertight(), "{label}: {quality:?}");
+                // A slot through the wall (sphere-like) or a tunnel under the
+                // wall's bridge (torus-like).
+                let euler = if dy > 0.0 { 2 } else { 0 };
+                assert_eq!(quality.euler_characteristic, euler, "{label}: {quality:?}");
+                let census = remus_operations::tessellate::edge_census(&mesh);
+                assert_eq!(census.boundary_edges, 0, "{label}: unwelded {census:?}");
+                assert_eq!(census.non_manifold_edges, 0, "{label}: unwelded {census:?}");
+                assert_consistently_wound(&mesh, &label);
+                let enclosed = mesh_volume(&mesh);
+                assert!(
+                    (enclosed - expected).abs() <= d * area,
+                    "{label}: mesh volume {enclosed:.6}, closed form {expected:.6}"
+                );
+                sizes.push((dy, d, quality.triangle_count));
+            }
+        }
+        // A split adds one vertex and two triangles per shared chord (the
+        // tessellator's unit tests bound the work exactly): the mesh near the
+        // band stays within a quarter of the mesh past it.
+        for &(dy, d, n) in &sizes {
+            let far = 2e-7_f64.copysign(dy);
+            let (_, _, reference) = sizes
+                .iter()
+                .copied()
+                .find(|&(y, e, _)| y.to_bits() == far.to_bits() && e.to_bits() == d.to_bits())
+                .unwrap();
+            assert!(
+                n * 4 <= reference * 5,
+                "spin {spin:?}, dy {dy}, deflection {d}: {n} triangles, {reference} at {far}"
+            );
+        }
+    }
+}
+
+/// The same cuts at a hundredth of the scale mesh closed and consistently
+/// wound, enclosing the closed-form volume within the chord slab.
+///
+/// The offsets are applied before scaling, so the drill's axis lies
+/// `dy / 100` off tangency here (3e-10 to 2e-9). Two things keep the
+/// topology out of these checks, both as on `main` and neither the
+/// tessellator's doing:
+///
+/// - the exact cut builds every one of these as a slot through the wall,
+///   the bridges (`dy < 0`, where the drill stops short of the wall)
+///   included: the B-rep has the breakthrough's entities (4 faces, 5 loops,
+///   4 edges, 3 vertices, `V − E + 2F − L = 2`) where at full scale a
+///   bridge has 12 edges, 10 vertices and 0;
+/// - and any sliver this thin lies far inside the 1 µm grid
+///   `welded_mesh_quality` welds on, so the welded mesh could not show a
+///   bridge if the B-rep had one (every one reads Euler characteristic 2,
+///   with the chord split and without it).
+#[test]
+fn display_meshes_about_the_tangency_band_at_small_scale() {
+    let scale = 0.01;
+    for dy in [-2e-7, -3e-8, 3e-8, 2e-7] {
+        let label = format!("scale {scale}, dy {dy}");
+        let mut topo = Topology::new();
+        let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0 + dy, scale, [0.0, 0.0]);
+        let solid = boolean(&mut topo, BooleanOp::Cut, bar, drill)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let report = validate_solid(&topo, solid).unwrap();
+        assert!(report.is_valid(), "{label}: validation {report:?}");
+        let expected = (bar_volume() - shared_volume(7.0, 3.0 + dy)) * scale.powi(3);
+        let area = solid_surface_area(&topo, solid, 1e-3 * scale).unwrap();
+        for d in [0.5 * scale, 0.05 * scale] {
+            let label = format!("{label}, deflection {d}");
+            let mesh = tessellate_solid(&topo, solid, d).unwrap();
+            let quality = welded_mesh_quality(&mesh);
+            assert!(quality.is_watertight(), "{label}: {quality:?}");
+            assert_consistently_wound(&mesh, &label);
+            let enclosed = mesh_volume(&mesh);
+            assert!(
+                (enclosed - expected).abs() <= d * area,
+                "{label}: mesh volume {enclosed:.9}, closed form {expected:.9}"
+            );
+        }
+    }
 }

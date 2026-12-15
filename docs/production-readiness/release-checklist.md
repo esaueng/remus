@@ -122,7 +122,7 @@ ownership or permission to redistribute a model.
 
 The sole maintainer runs **Release Remus packages** on protected `main`.
 Merging code and refreshing Git packages never publish to either registry.
-The workflow defaults to validation. A candidate tag such as `v2026.2.2`
+The workflow defaults to validation. A candidate tag such as `v2026.2.15`
 can be supplied for rehearsal before the tag exists.
 
 1. Run the checks above. Confirm the main push CI run succeeded for the
@@ -132,7 +132,7 @@ can be supplied for rehearsal before the tag exists.
    builds modify the Git packages.
 
    ```sh
-   export TAG_NAME=v2026.2.2
+   export TAG_NAME=v2026.2.15
    python3 scripts/registry_release.py "$TAG_NAME"
    cargo publish --workspace --locked --registry crates-io --dry-run
    cargo xtask wasm-publish --dry-run

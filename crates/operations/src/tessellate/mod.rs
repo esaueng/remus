@@ -39,6 +39,7 @@ mod planar_crossings;
 mod pool_index;
 mod reuse;
 pub(crate) mod rim_chain;
+mod shared_chord;
 mod solid;
 mod sphere_pole_patch;
 pub(crate) mod surface_normal;
@@ -83,7 +84,7 @@ pub use face_cache::{
     clear_face_mesh_cache, disable_face_mesh_cache, enable_face_mesh_cache,
     enable_face_mesh_cache_with_limits, face_mesh_cache_stats,
 };
-pub(crate) use mesh_ops::COINCIDENT_DEDUPE_GRID;
+pub(crate) use mesh_ops::{COINCIDENT_DEDUPE_GRID, is_wireframe_edge};
 pub use mesh_ops::{
     EdgeLines, MeshEdgeCensus, WeldedMeshQuality, boundary_edge_count, edge_census, is_watertight,
     non_manifold_edge_count, sample_solid_edges, sample_solid_edges_filtered, welded_mesh_quality,
