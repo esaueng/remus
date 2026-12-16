@@ -227,3 +227,58 @@ fn robust_reads_curved_walls_inside_the_ray_origin_cutoff() {
         }
     }
 }
+
+/// A point on the extension of the box top is still beside the boss wall.
+#[test]
+fn robust_ignores_a_plane_outside_its_trim_at_the_boss_rim() {
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 30.0, 18.0, TOP).unwrap();
+    let boss = make_cylinder(&mut topo, BOSS, 40.0).unwrap();
+    let solid = boolean(&mut topo, BooleanOp::Fuse, block, boss).unwrap();
+    for z in [TOP, TOP - 3e-12, TOP + 3e-12] {
+        for dr in [-1.5e-12, 1.5e-12, -4e-13, 4e-13] {
+            let p = polar(BOSS + dr, (-0.08_f64).to_degrees(), z);
+            let expected = if dr < 0.0 {
+                PointClassification::Inside
+            } else {
+                PointClassification::Outside
+            };
+            assert_eq!(
+                classify_point_robust(&topo, solid, p, DEFLECTION, 1e-13).unwrap(),
+                expected,
+                "{p:?}"
+            );
+        }
+    }
+}
+
+/// The two sides of a chord can disagree with the wall in either direction.
+/// Near a rim the cap may also be within reach of the ray-origin cutoff.
+#[test]
+fn robust_reads_both_sides_of_the_outer_rim_and_the_bore() {
+    let mut topo = Topology::new();
+    let cylinder = make_cylinder(&mut topo, 10.0, 10.0).unwrap();
+    let tool = make_cylinder(&mut topo, 5.0, 10.0).unwrap();
+    let tube = boolean(&mut topo, BooleanOp::Cut, cylinder, tool).unwrap();
+    for (solid, radius, outward) in [(cylinder, 10.0, 1.0), (tube, 5.0, -1.0)] {
+        for cap in [1.5e-12, 4e-13, 3e-12, -1.5e-12, -4e-13] {
+            for z in [cap, 10.0 - cap] {
+                for dr in [
+                    -1.5e-12, 1.5e-12, -4e-13, 4e-13, -3e-12, 3e-12, -0.001, 0.001,
+                ] {
+                    let p = polar(radius + dr, 0.02_f64.to_degrees(), z);
+                    let expected = if cap > 0.0 && dr * outward < 0.0 {
+                        PointClassification::Inside
+                    } else {
+                        PointClassification::Outside
+                    };
+                    assert_eq!(
+                        classify_point_robust(&topo, solid, p, DEFLECTION, 1e-13).unwrap(),
+                        expected,
+                        "{solid:?} {p:?}"
+                    );
+                }
+            }
+        }
+    }
+}

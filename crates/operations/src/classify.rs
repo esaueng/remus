@@ -207,9 +207,9 @@ pub fn classify_point_winding(
 /// Even a winding number of zero or one can then give the wrong answer for
 /// the solid. Use analytic ray casting within twice the mesh deflection and
 /// whenever the winding number falls in the ambiguous band around 0.5.
-/// Within reach of the ray-origin cutoff use the side of an isolated
-/// analytic wall when available, otherwise keep the original winding
-/// decision. Only the caller's tolerance sets the boundary.
+/// Within reach of the ray-origin cutoff use the side of nearby trimmed
+/// analytic faces when they agree. For uncertain projections keep the
+/// winding decision. Only the caller's tolerance sets the boundary.
 ///
 /// # Errors
 /// Returns an error if the solid is invalid or cannot be tessellated.
@@ -232,52 +232,66 @@ const MESH_BAND_FACTOR: f64 = 2.0;
 // mesh as a reason to override winding outside this reach of the solid.
 const RAY_ORIGIN_REACH: f64 = 2.0 * 1e-12;
 
-// At sub-cutoff distances a ray can lose the first crossing and the
-// winding sum can see the opposite side of a curved wall's chord.
-// Use only a unique, trimmed analytic projection. Leave the original
-// winding path intact near a plane, multiple faces or uncertain projections.
-fn wall_side(
-    topo: &Topology,
-    solid: SolidId,
-    point: Point3,
-    tolerance: f64,
-) -> Option<PointClassification> {
+// A projection outside the face does not put a crossing at the ray
+// origin. A cap and its wall can both have valid projections at a rim.
+enum RayOrigin {
+    Clear,
+    Side(PointClassification),
+}
+
+// None means a trim, orientation or choice of side was inconclusive.
+fn ray_origin(topo: &Topology, solid: SolidId, point: Point3, tolerance: f64) -> Option<RayOrigin> {
     use remus_topology::face::FaceSurface;
 
-    let mut side = None;
+    let mut result = RayOrigin::Clear;
     for id in remus_topology::explorer::solid_faces(topo, solid).ok()? {
         let face = topo.face(id).ok()?;
         let surface = face.surface();
-        if let FaceSurface::Plane { normal, d } = surface {
+        let foot = if let FaceSurface::Plane { normal, d } = surface {
             let p = remus_math::vec::Vec3::new(point.x(), point.y(), point.z());
-            if (normal.dot(p) - d).abs() <= RAY_ORIGIN_REACH {
+            let offset = normal.dot(p) - d;
+            if offset.abs() > RAY_ORIGIN_REACH {
+                continue;
+            }
+            // The polygon through rim samples can exclude the very strip
+            // between a circle and its chord that we need to classify.
+            let foot = point - *normal * offset;
+            if !remus_check::distance::PlanarTrim::build(topo, id, *normal)
+                .ok()?
+                .contains(foot)
+                .ok()?
+            {
+                continue;
+            }
+            foot
+        } else {
+            let (u, v) = surface.project_point(point)?;
+            let foot = surface.evaluate(u, v)?;
+            if (point - foot).length() > RAY_ORIGIN_REACH
+                || !remus_check::classify::surface_point_in_face(topo, id, foot).ok()?
+            {
+                continue;
+            }
+            if matches!(surface, FaceSurface::Nurbs(_)) {
                 return None;
             }
-            continue;
-        }
-        let (u, v) = surface.project_point(point)?;
-        let foot = surface.evaluate(u, v)?;
-        let delta = point - foot;
-        if delta.length() > RAY_ORIGIN_REACH {
-            continue;
-        }
-        if !remus_check::classify::surface_point_in_face(topo, id, foot).ok()? {
-            continue;
-        }
-        if side.is_some() || matches!(surface, FaceSurface::Nurbs(_)) {
-            return None;
-        }
-        let signed = delta.dot(crate::query::effective_face_normal(topo, id, foot)?);
+            foot
+        };
+        let signed = (point - foot).dot(crate::query::effective_face_normal(topo, id, foot)?);
         if !signed.is_finite() || signed.abs() < tolerance || signed == 0.0 {
             return None;
         }
-        side = Some(if signed < 0.0 {
+        let side = if signed < 0.0 {
             PointClassification::Inside
         } else {
             PointClassification::Outside
-        });
+        };
+        if matches!(result, RayOrigin::Side(previous) if previous != side) {
+            return None;
+        }
+        result = RayOrigin::Side(side);
     }
-    side
+    Some(result)
 }
 
 /// Whether triangle `index` of `mesh` comes within `sqrt(band_squared)` of
@@ -373,18 +387,13 @@ impl<'a> RobustClassifier<'a> {
                     .any(|i| triangle_within(&mesh.mesh, i, point, band * band)),
             };
             if near {
-                if self.tolerance >= RAY_ORIGIN_REACH
-                    || !remus_check::classify::is_point_on_boundary(
-                        self.topo,
-                        self.solid,
-                        point,
-                        RAY_ORIGIN_REACH,
-                    )?
-                {
+                if self.tolerance >= RAY_ORIGIN_REACH {
                     return self.fallback_ray_cast(point);
                 }
-                if let Some(side) = wall_side(self.topo, self.solid, point, self.tolerance) {
-                    return Ok(side);
+                match ray_origin(self.topo, self.solid, point, self.tolerance) {
+                    Some(RayOrigin::Clear) => return self.fallback_ray_cast(point),
+                    Some(RayOrigin::Side(side)) => return Ok(side),
+                    None => {}
                 }
             }
         }

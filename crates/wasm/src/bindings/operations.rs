@@ -2808,8 +2808,8 @@ impl RemusKernel {
     ///
     /// Uses analytic ray casting within 0.2 of the mesh (twice its deflection)
     /// and whenever the mesh winding number is ambiguous. Within 2e-12 of
-    /// the solid a ray can skip its first crossing. There, use the side of
-    /// an isolated analytic wall when available or retain the winding
+    /// the solid a ray can skip its first crossing. Use nearby trimmed
+    /// analytic faces when their sides agree. Otherwise keep the winding
     /// decision. The boundary test uses the caller's tolerance.
     ///
     /// Returns "inside", "outside", or "boundary".
