@@ -344,8 +344,18 @@ fn a_touching_return_cannot_take_only_one_end_of_a_rim() {
 
 #[test]
 fn clustered_knots_do_not_rescan_the_same_bend() {
+    for n in [256, 512, 1024] {
+        check_cluster(n, false);
+    }
+}
+
+#[test]
+fn rational_rims_reuse_repeated_projections() {
+    check_cluster(1024, true);
+}
+
+fn check_cluster(n: i32, rational: bool) {
     use crate::tessellate::nonplanar::{BENDS, REFINED_SPANS};
-    let n = 1024;
     let mut path = vec![(0.0, 0.0)];
     let cluster = |start: f64, length: f64| {
         (0..n).map(move |i| (start + length * f64::from(i) / f64::from(n), 0.0))
@@ -363,24 +373,30 @@ fn clustered_knots_do_not_rescan_the_same_bend() {
         .iter()
         .map(|&(x, z)| vec![Point3::new(x, 0.0, z), Point3::new(x, width, z)])
         .collect();
+    let weights: Vec<_> = path
+        .iter()
+        .map(|&(x, _)| if rational { 1.0 + x } else { 1.0 })
+        .collect();
     let surface = NurbsSurface::new(
         1,
         1,
         knots.clone(),
         vec![0.0, 0.0, 1.0, 1.0],
         poles,
-        vec![vec![1.0; 2]; path.len()],
+        weights.iter().map(|&w| vec![w; 2]).collect(),
     )
     .unwrap();
     let rim = |y, reversed| {
         let mut points: Vec<_> = path.iter().map(|&(x, z)| Point3::new(x, y, z)).collect();
+        let mut rim_weights = weights.clone();
         let parameters = if reversed {
+            rim_weights.reverse();
             points.reverse();
             knots.iter().rev().map(|x| 1.0 - x).collect()
         } else {
             knots.clone()
         };
-        Some(NurbsCurve::new(1, parameters, points, vec![1.0; path.len()]).unwrap())
+        Some(NurbsCurve::new(1, parameters, points, rim_weights).unwrap())
     };
     let corners = [
         Point3::new(0.0, 0.0, 0.0),
@@ -395,7 +411,7 @@ fn clustered_knots_do_not_rescan_the_same_bend() {
     let bends = BENDS.with(std::cell::Cell::get);
     let spans = REFINED_SPANS.with(std::cell::Cell::get);
     println!(
-        "{ladders} ladders, {} triangles, {spans} spans, {bends} bends",
+        "cluster {n}, rational {rational}, {ladders} ladders, {} triangles, {spans} spans, {bends} bends",
         mesh.indices.len() / 3
     );
     assert_eq!(ladders, 1);

@@ -42,7 +42,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 
 use remus_math::aabb::Aabb3;
-use remus_math::det_hash::DetHashMap;
+use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::nurbs::{DerivativeScratch, NurbsSurface};
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -327,6 +327,7 @@ impl Band {
         let mut best = None;
         let mut error = f64::INFINITY;
         let mut previous = None;
+        let mut scanned = DetHashSet::default();
         for (k, span) in knots.windows(2).enumerate().skip(degree) {
             let (k0, k1) = (span[0], span[1]);
             if !(k0 < k1 && k0 >= self.along_domain.0 && k1 <= self.along_domain.1) {
@@ -383,6 +384,13 @@ impl Band {
                     let lo = a.along.min(b.along);
                     let hi = a.along.max(b.along);
                     let first = knots.partition_point(|&knot| knot <= lo);
+                    // Separate spans can walk to the same first foot in
+                    // any order. Its bits determine the second foot and
+                    // bend samples. Even a scan cut short by the current
+                    // best cannot win later, as the bound only decreases.
+                    if knots.get(first).is_some_and(|&knot| knot < hi) && !scanned.insert(key) {
+                        continue;
+                    }
                     let chord = y - x;
                     for &knot in &knots[first..] {
                         if knot >= hi || miss >= error {
