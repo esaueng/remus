@@ -403,7 +403,7 @@ fn outer_components_materially_overlap(
                     if probes.is_empty() {
                         return Ok(true);
                     }
-                    match component_encloses_any_point(
+                    match component_encloses_any_point_in_mesh_box(
                         topo,
                         &components[surface_ci],
                         &probes,
@@ -855,7 +855,9 @@ const SURFACE_PROBES_PER_FACE: usize = 4;
 /// so a point of a face the two share, or touching or standing near the
 /// other's surface, never does (a post beside a notch's concave wall, whose
 /// chords stand into the air). Then it lies on the same side of the mesh as of
-/// the surface, which ray parity reads. `None` when a face has no mesh.
+/// the surface, which ray parity reads, every crossing decided exactly
+/// ([`exact_ray_parity`]), at most [`PARITY_DIRECTIONS`] rays a point. `None`
+/// when a face has no mesh, or no two of a point's rays agree.
 fn component_surface_reaches_into(
     topo: &Topology,
     faces: &[FaceId],
@@ -935,22 +937,145 @@ fn component_surface_reaches_into(
     if clear.is_empty() {
         return Ok(Some(false));
     }
-    // A sqrt-prime direction, as in `component_encloses_any_point`.
-    let Ok(dir) = Vec3::new(2.0_f64.sqrt(), 3.0_f64.sqrt(), 5.0_f64.sqrt()).normalize() else {
+    let triangles: Vec<[Point3; 3]> = surface.iter().map(|&(t, _)| t).collect();
+    let Some(extent) = triangles
+        .iter()
+        .map(|t| Aabb3::from_points(*t))
+        .reduce(Aabb3::union)
+    else {
         return Ok(None);
     };
-    let mut crossings = vec![0usize; clear.len()];
-    for (t, _) in &surface {
-        for (&p, count) in clear.iter().zip(&mut crossings) {
-            if let Some(hit) = remus_math::ray_triangle::watertight_ray_triangle_intersect(
-                p, dir, t[0], t[1], t[2],
-            ) && hit.t > 0.0
-            {
-                *count += 1;
+    for p in clear {
+        match exact_ray_parity(p, &triangles, &extent) {
+            Some(false) => {}
+            Some(true) => return Ok(Some(true)),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(false))
+}
+
+/// Directions [`exact_ray_parity`] casts along, in turn: irrational in every
+/// component, no two parallel.
+fn parity_directions() -> [Vec3; PARITY_DIRECTIONS] {
+    let [r2, r3, r5, r7] = [2.0_f64, 3.0, 5.0, 7.0].map(f64::sqrt);
+    [
+        Vec3::new(r2, r3, r5),
+        Vec3::new(r7, -r2, r3),
+        Vec3::new(-r5, r7, -r2),
+        Vec3::new(r3, r5, -r7),
+    ]
+}
+
+/// Rays [`exact_ray_parity`] may cast from one point.
+const PARITY_DIRECTIONS: usize = 4;
+
+/// Is `p` inside the closed triangle mesh `triangles` (whose box is
+/// `extent`), by the parity of rays' crossings, each decided exactly?
+///
+/// A point outside the mesh's box is outside it, and no ray is cast. Inside
+/// it, a ray is the segment from `p` to a point `q` along a direction of
+/// [`parity_directions`], farther from `p` than any point of `extent`, so it
+/// crosses every triangle the ray does; [`segment_parity`] decides each
+/// crossing by exact orientations. The sign for an edge is the same
+/// computation, reversed exactly, in the two triangles sharing it, so a line
+/// passing near a shared edge (the diagonal of a planar face's two triangles)
+/// crosses exactly one of them; the watertight floating-point test reads its
+/// edge functions with fused multiply-adds, which do not reverse exactly, and
+/// a ray through a U block's inner face counted that diagonal twice, so a cube
+/// standing clear in the block's slot read as inside it. A line through an
+/// edge or vertex, or in a triangle's plane, is not read, and the next
+/// direction is tried. Nothing is merged by distance, so no crossing of thin
+/// material is lost.
+///
+/// Faces are meshed one by one, and two faces sharing a curved edge may
+/// sample it apart (a sphere cap's band and the disc closing it), leaving a
+/// sliver where a ray crosses one face's mesh and not the other's. So the
+/// answer is the first parity two rays agree on: a ray through such a sliver
+/// is outvoted, and when the rays split, or too few can be read, the point is
+/// undecided (`None`).
+///
+/// `p` must be clear of every triangle (the caller keeps only such points), so
+/// a triangle whose plane holds `p` or `q` is not crossed.
+fn exact_ray_parity(
+    p: Point3,
+    triangles: &[[Point3; 3]],
+    extent: &remus_math::aabb::Aabb3,
+) -> Option<bool> {
+    if !extent.contains_point(p) {
+        return Some(false);
+    }
+    let reach = 2.0 * ((extent.max - extent.min).length() + (p - extent.min).length());
+    let mut seen = [0_u8; 2];
+    for dir in parity_directions() {
+        let Ok(dir) = dir.normalize() else {
+            continue;
+        };
+        let q = p + dir * reach;
+        if !(q.x().is_finite() && q.y().is_finite() && q.z().is_finite()) || q == p {
+            return None;
+        }
+        if let Some(odd) = segment_parity(p, q, triangles) {
+            let count = &mut seen[usize::from(odd)];
+            *count += 1;
+            if *count == 2 {
+                return Some(odd);
             }
         }
     }
-    Ok(Some(crossings.iter().any(|count| count % 2 == 1)))
+    None
+}
+
+/// Does the segment `pq` cross `triangles` an odd number of times, decided
+/// exactly? `None` when the line `pq` passes through an edge or vertex of a
+/// triangle it meets, or lies in a triangle's plane. Neither end may lie on a
+/// triangle.
+fn segment_parity(p: Point3, q: Point3, triangles: &[[Point3; 3]]) -> Option<bool> {
+    use remus_math::predicates::orient3d;
+    let mut odd = false;
+    for &[a, b, c] in triangles {
+        let side_p = orient3d(a, b, c, p);
+        let side_q = orient3d(a, b, c, q);
+        if side_p == 0.0 && side_q == 0.0 {
+            if collinear(a, b, c) {
+                continue;
+            }
+            return None; // the line lies in the triangle's plane
+        }
+        if side_p == 0.0 || side_q == 0.0 || (side_p > 0.0) == (side_q > 0.0) {
+            continue;
+        }
+        let edges = [
+            orient3d(p, q, a, b),
+            orient3d(p, q, b, c),
+            orient3d(p, q, c, a),
+        ];
+        let positive = edges.iter().any(|&e| e > 0.0);
+        let negative = edges.iter().any(|&e| e < 0.0);
+        if positive && negative {
+            continue;
+        }
+        if edges.contains(&0.0) {
+            return None; // through an edge or a vertex
+        }
+        odd = !odd;
+    }
+    Some(odd)
+}
+
+/// Are `a`, `b` and `c` exactly collinear (every coordinate projection of
+/// their triangle exactly degenerate)?
+fn collinear(a: Point3, b: Point3, c: Point3) -> bool {
+    use remus_math::predicates::orient2d;
+    use remus_math::vec::Point2;
+    let projections: [fn(Point3) -> Point2; 3] = [
+        |p| Point2::new(p.x(), p.y()),
+        |p| Point2::new(p.y(), p.z()),
+        |p| Point2::new(p.z(), p.x()),
+    ];
+    projections
+        .iter()
+        .all(|f| orient2d(f(a), f(b), f(c)) == 0.0)
 }
 
 /// A planar face of two different OUTER-shell components that lie on one plane
@@ -2462,6 +2587,65 @@ pub(crate) fn component_encloses_any_point(
         }
     }
     any_triangle.then_some(crossings.into_iter().any(|count| count % 2 == 1))
+}
+
+/// [`component_encloses_any_point`] for the overlap veto's partial branch,
+/// reading only the points inside the component's mesh box.
+///
+/// A point outside the box of a closed mesh has even ray parity, so leaving it
+/// out cannot hide material the mesh encloses: it only drops the odd counts a
+/// ray picks up through a crack between two faces' independently sampled
+/// meshes of a shared curved edge, which made a lidded box's cap (its rim
+/// 0.03 clear of the wall's cap) read as inside the wall's component. The box
+/// is the triangles' own, grown by the chord error `deflection` and
+/// [`COMPONENT_OVERLAP_MARGIN_MM`], so a point on the surface past a chord is
+/// still read. The points inside it are read exactly as
+/// [`component_encloses_any_point`] reads them; `None` when a face cannot be
+/// meshed or the component has no triangle, `Some(false)` when no point lies
+/// in the box.
+fn component_encloses_any_point_in_mesh_box(
+    topo: &Topology,
+    faces: &[FaceId],
+    points: &[Point3],
+    deflection: f64,
+) -> Option<bool> {
+    let dir = Vec3::new(2.0_f64.sqrt(), 3.0_f64.sqrt(), 5.0_f64.sqrt())
+        .normalize()
+        .ok()?;
+    let mut triangles = Vec::new();
+    for &fid in faces {
+        let mesh = crate::tessellate::tessellate_with_uvs(topo, fid, deflection).ok()?;
+        let pos = &mesh.mesh.positions;
+        for tri in mesh.mesh.indices.chunks_exact(3) {
+            triangles.push([
+                pos[tri[0] as usize],
+                pos[tri[1] as usize],
+                pos[tri[2] as usize],
+            ]);
+        }
+    }
+    let extent = triangles
+        .iter()
+        .map(|t| remus_math::aabb::Aabb3::from_points(*t))
+        .reduce(remus_math::aabb::Aabb3::union)?
+        .expanded(deflection + COMPONENT_OVERLAP_MARGIN_MM);
+    let inside: Vec<Point3> = points
+        .iter()
+        .copied()
+        .filter(|&p| extent.contains_point(p))
+        .collect();
+    let mut crossings = vec![0usize; inside.len()];
+    for [a, b, c] in &triangles {
+        for (&point, count) in inside.iter().zip(&mut crossings) {
+            if let Some(hit) =
+                remus_math::ray_triangle::watertight_ray_triangle_intersect(point, dir, *a, *b, *c)
+                && hit.t > 1e-9
+            {
+                *count += 1;
+            }
+        }
+    }
+    Some(crossings.into_iter().any(|count| count % 2 == 1))
 }
 
 /// Any vertex position on `faces`, for use as a probe point.

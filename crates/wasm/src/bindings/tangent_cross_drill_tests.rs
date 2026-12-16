@@ -765,7 +765,7 @@ fn merged_errors(kernel: &mut RemusKernel, lumps: &[u32]) -> u32 {
 
 /// #2375 review (round 7): `validateSolid` through the binding, at full scale
 /// and at `3e-4`, at the origin and moved off it, unturned and turned (`0.5`
-/// about x after a quarter turn about y). The trimmed bar and the drill from
+/// about x after an eighth of a turn about y). The trimmed bar and the drill from
 /// `z ≥ 9.905` share a sliver (an inscribed ball `1.6e-3` across in radius,
 /// times the scale) that validated turned; it is reported, while the drill
 /// from `z ≥ 9.92` validates. A `2` cube buried in a `10` cube with one face
@@ -880,4 +880,81 @@ fn turned_sliver_and_flush_buried_cube_are_reported() {
         }
     }
     assert_eq!(read, 32);
+}
+
+/// #2375 review (round 8): `validateSolid` through the binding on the two
+/// readings 57988ac5 got wrong. A `0.5` cube standing clear in the slot of a
+/// U block (`makePolygon`, then `extrude` by `10`) at `(4.5917, 2.3589,
+/// 0.1276)`: a face probe's ray passed a shared diagonal of the slot wall's
+/// mesh and counted it twice, so the pair read disconnected; it validates,
+/// while the cube buried in the block's arm (also flush with its outside) is
+/// reported. The sphere less a lidded box (radius `1`, walls `±0.9`, lid at
+/// `0.5769`, the CI failure in `regress_sphere_lidded_box_collar`): a probe on
+/// a wall cap's disc cast a ray through a sliver between the lid cap's meshed
+/// faces; the five caps validate.
+#[test]
+fn clear_cube_in_a_slot_and_lidded_box_caps_validate() {
+    let translation = |x: f64, y: f64, z: f64| {
+        vec![
+            1.0, 0.0, 0.0, x, //
+            0.0, 1.0, 0.0, y, //
+            0.0, 0.0, 1.0, z, //
+            0.0, 0.0, 0.0, 1.0,
+        ]
+    };
+    for (at, errors) in [
+        (
+            [
+                4.591_666_666_666_667,
+                2.358_909_520_470_864_3,
+                0.127_581_430_824_450_36,
+            ],
+            false,
+        ),
+        ([8.75, 5.0, 4.0], true),
+        ([9.5, 5.0, 4.0], true),
+    ] {
+        let mut kernel = RemusKernel::new();
+        let outline: Vec<f64> = [
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (8.0, 10.0),
+            (8.0, 2.0),
+            (2.0, 2.0),
+            (2.0, 10.0),
+            (0.0, 10.0),
+        ]
+        .iter()
+        .flat_map(|&(x, y)| [x, y, 0.0])
+        .collect();
+        let face = kernel.make_polygon(outline).unwrap();
+        let block = kernel.extrude_face(face, 0.0, 0.0, 1.0, 10.0).unwrap();
+        let cube = kernel.make_box_solid(0.5, 0.5, 0.5).unwrap();
+        kernel
+            .transform_solid_binding(cube, translation(at[0], at[1], at[2]))
+            .unwrap();
+        for lumps in [[block, cube], [cube, block]] {
+            let count = merged_errors(&mut kernel, &lumps);
+            assert_eq!(
+                count > 0,
+                errors,
+                "cube at {at:?}, {lumps:?}: {count} errors"
+            );
+        }
+    }
+
+    let (r, a) = (1.0_f64, 0.9_f64);
+    let rho = a.mul_add(-a, r * r).sqrt();
+    let c = 0.25_f64.mul_add(r - rho, rho);
+    let mut kernel = RemusKernel::new();
+    let sphere = kernel.make_sphere_solid(r, 64).unwrap();
+    let walls = kernel
+        .make_box_solid(2.0 * a, 2.0 * a, r + 5.0 + c)
+        .unwrap();
+    kernel
+        .transform_solid_binding(walls, translation(-a, -a, -r - 5.0))
+        .unwrap();
+    let caps = kernel.cut(sphere, walls).unwrap();
+    assert_eq!(kernel.validate_solid(caps).unwrap(), 0);
 }

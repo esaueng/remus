@@ -2325,8 +2325,8 @@ fn surface_crossing_work_is_counted_and_bounded() {
         );
     }
 
-    // The drill from `z ≥ 9.905`, turned (`0.5` about x after a quarter turn
-    // about y), shares a sliver the established levels miss and the first
+    // The drill from `z ≥ 9.905`, turned (`0.5` about x after an eighth
+    // of a turn about y), shares a sliver the established levels miss and the first
     // closer level finds: held to the established levels' budget, or one pair
     // or one triangle short of what the closer level takes, it keeps the
     // established reading (contact); one pair short of the established
@@ -2461,7 +2461,7 @@ fn read_union(
 /// flush outside (`x ∈ [10, 12]`) is an internal wall, and `0.01` outside or
 /// turned `45°` to touch the face along one edge validates. Each at full
 /// scale and at `3e-4`, at the origin and placed off it, unturned and turned
-/// (`0.5` about x after a quarter turn about y), in both face orders.
+/// (`0.5` about x after an eighth of a turn about y), in both face orders.
 #[test]
 fn overlap_veto_probes_face_middles() {
     use remus_math::mat::Mat4;
@@ -2595,8 +2595,8 @@ fn overlap_veto_probes_face_middles() {
 /// #2375 review (round 7): the K10 bar trimmed to `x ≥ 6.8` and the drill to
 /// `z ≥ 9.905` share a sliver by the corner their caps make (`(6.8002, 1.345,
 /// 9.906)` is inside both by `0.062` and `0.018` of squared radius), its
-/// inscribed ball `1.6e-3` across in radius; turned (`0.5` about x after a
-/// quarter turn about y) it validated at full scale and at `3e-4`, where it
+/// inscribed ball `1.6e-3` across in radius; turned (`0.5` about x after an
+/// eighth of a turn about y) it validated at full scale and at `3e-4`, where it
 /// was found unturned. Turned, the boxes' diagonals (and so the meshes'
 /// deflections) change, and the triangles' common span was read along the
 /// dominant axis of their line, shortened by its cosine. It is now read as a
@@ -2693,4 +2693,427 @@ fn overlap_veto_reads_turned_slivers() {
         "{} rows read wrong: {wrong:#?}",
         wrong.len()
     );
+}
+
+/// The unit cube `[0, 1]³` as 12 triangles, each face split along a
+/// diagonal.
+fn unit_cube_triangles() -> Vec<[Point3; 3]> {
+    let v = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+    let quads = [
+        [v(0., 0., 0.), v(0., 1., 0.), v(1., 1., 0.), v(1., 0., 0.)],
+        [v(0., 0., 1.), v(1., 0., 1.), v(1., 1., 1.), v(0., 1., 1.)],
+        [v(0., 0., 0.), v(1., 0., 0.), v(1., 0., 1.), v(0., 0., 1.)],
+        [v(0., 1., 0.), v(0., 1., 1.), v(1., 1., 1.), v(1., 1., 0.)],
+        [v(0., 0., 0.), v(0., 0., 1.), v(0., 1., 1.), v(0., 1., 0.)],
+        [v(1., 0., 0.), v(1., 1., 0.), v(1., 1., 1.), v(1., 0., 1.)],
+    ];
+    quads
+        .iter()
+        .flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]])
+        .collect()
+}
+
+fn aabb(min: f64, max: f64) -> remus_math::aabb::Aabb3 {
+    remus_math::aabb::Aabb3::from_points([Point3::new(min, min, min), Point3::new(max, max, max)])
+}
+
+/// #2375 review (round 8): the overlap veto's face probes read ray parity
+/// with crossings decided exactly. Rays aimed at the diagonals of the unit
+/// cube's faces, from inside and outside, passing them within rounding, read
+/// each crossing once; lines through an edge, a vertex or a face's plane are
+/// not read by `segment_parity`, and `exact_ray_parity` then casts along the
+/// next direction (a tetrahedron whose apex lies exactly on the first ray
+/// still holds its point), and is undecided when no two rays agree. A mesh
+/// with a crack (the cube's top with a square missing where the first ray
+/// leaves) is outvoted by the other rays, and a point outside the mesh's box
+/// is outside however open the mesh.
+#[test]
+fn exact_ray_parity_reads_each_crossing_once() {
+    let cube = unit_cube_triangles();
+    let extent = aabb(-1.0, 2.0);
+    let dirs = super::parity_directions().map(|d| d.normalize().unwrap());
+    // Points along the first ray's line through a point of each face's
+    // diagonal, before and after it: inside the cube on one side, outside on
+    // the other.
+    let mut read = 0;
+    for diagonal in unit_cube_triangles().chunks(2) {
+        let [a, _, c] = diagonal[0];
+        for k in 1..64 {
+            let t = f64::from(k) / 64.0 + 1e-3 / f64::from(k);
+            let h = a + (c - a) * t;
+            for s in [-0.75, -0.3, -1e-3, 1e-3, 0.3, 0.75] {
+                let p = h + dirs[0] * s;
+                let inside = (0.0..=1.0).contains(&p.x())
+                    && (0.0..=1.0).contains(&p.y())
+                    && (0.0..=1.0).contains(&p.z());
+                let margin = [p.x(), p.y(), p.z()]
+                    .iter()
+                    .map(|&x| x.abs().min((x - 1.0).abs()))
+                    .fold(f64::INFINITY, f64::min);
+                if margin < 1e-6 {
+                    continue;
+                }
+                read += 1;
+                assert_eq!(
+                    super::exact_ray_parity(p, &cube, &extent),
+                    Some(inside),
+                    "{p:?}"
+                );
+            }
+        }
+    }
+    assert!(read > 1000, "{read}");
+
+    // Lines through an edge, a vertex and in a face's plane are not read;
+    // a clean one is.
+    let pt = Point3::new;
+    assert_eq!(
+        super::segment_parity(pt(0.5, -1.0, -1.0), pt(0.5, 2.0, 2.0), &cube),
+        None,
+        "through two edges"
+    );
+    assert_eq!(
+        super::segment_parity(pt(0.25, 0.25, -1.0), pt(0.25, 0.25, 2.0), &cube),
+        None,
+        "through the bottom's and the top's diagonals"
+    );
+    assert_eq!(
+        super::segment_parity(pt(-1.0, -1.0, -1.0), pt(2.0, 2.0, 2.0), &cube),
+        None,
+        "through two vertices"
+    );
+    assert_eq!(
+        super::segment_parity(pt(-1.0, 0.3, 1.0), pt(2.0, 0.4, 1.0), &cube),
+        None,
+        "in the top's plane"
+    );
+    assert_eq!(
+        super::segment_parity(pt(0.3, 0.4, 0.5), pt(0.35, 0.45, 3.0), &cube),
+        Some(true)
+    );
+    assert_eq!(
+        super::segment_parity(pt(0.3, 0.4, -0.5), pt(0.35, 0.45, 3.0), &cube),
+        Some(false)
+    );
+    // An exactly degenerate triangle bounds nothing.
+    let mut with_sliver = cube.clone();
+    with_sliver.push([pt(0.0, 0.0, 0.5), pt(0.5, 0.5, 0.5), pt(1.0, 1.0, 0.5)]);
+    assert_eq!(
+        super::segment_parity(
+            pt(0.3, 0.4, 0.5 - 0.1),
+            pt(0.3, 0.4, 0.5 + 0.1),
+            &with_sliver
+        ),
+        Some(false)
+    );
+
+    // A tetrahedron round the origin whose apex lies exactly on the first
+    // ray: that ray is not read, the next two are.
+    let fixed = aabb(-1.0, 1.0);
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let reach = 2.0 * ((fixed.max - fixed.min).length() + (origin - fixed.min).length());
+    let on_ray = |i: usize, scale: f64| origin + ((origin + dirs[i] * reach) - origin) * scale;
+    let apex = on_ray(0, 1.0 / 16.0);
+    let base = [
+        pt(-0.8, -0.8, -0.5),
+        pt(0.8, -0.8, -0.5),
+        pt(0.0, 0.8, -0.5),
+    ];
+    let tetra = vec![
+        [base[0], base[2], base[1]],
+        [base[0], base[1], apex],
+        [base[1], base[2], apex],
+        [base[2], base[0], apex],
+    ];
+    assert_eq!(
+        super::segment_parity(origin, origin + dirs[0] * reach, &tetra),
+        None
+    );
+    assert_eq!(super::exact_ray_parity(origin, &tetra, &fixed), Some(true));
+    // Every ray through a vertex of some triangle: undecided.
+    let mut blocked = tetra;
+    for i in 1..super::PARITY_DIRECTIONS {
+        let v = on_ray(i, 1.0 / 16.0);
+        blocked.push([
+            v,
+            v + Vec3::new(0.01, 0.0, 0.0),
+            v + Vec3::new(0.0, 0.01, 0.003),
+        ]);
+    }
+    assert_eq!(super::exact_ray_parity(origin, &blocked, &fixed), None);
+
+    // A crack where the first ray leaves the cube's top: outvoted.
+    let centre = pt(0.5, 0.5, 0.5);
+    let exit = centre + dirs[0] * (0.5 / dirs[0].z());
+    let (lo, hi) = (
+        pt(exit.x() - 0.01, exit.y() - 0.01, 1.0),
+        pt(exit.x() + 0.01, exit.y() + 0.01, 1.0),
+    );
+    let outer = [
+        pt(0., 0., 1.),
+        pt(1., 0., 1.),
+        pt(1., 1., 1.),
+        pt(0., 1., 1.),
+    ];
+    let inner = [lo, pt(hi.x(), lo.y(), 1.0), hi, pt(lo.x(), hi.y(), 1.0)];
+    let mut cracked: Vec<[Point3; 3]> = cube
+        .iter()
+        .filter(|t| t.iter().any(|v| v.z() < 1.0))
+        .copied()
+        .collect();
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        cracked.push([outer[i], outer[j], inner[j]]);
+        cracked.push([outer[i], inner[j], inner[i]]);
+    }
+    let crack_extent = aabb(0.0, 1.0);
+    assert_eq!(
+        super::segment_parity(centre, centre + dirs[0] * 8.0, &cracked),
+        Some(false),
+        "the first ray leaves through the crack"
+    );
+    assert_eq!(
+        super::exact_ray_parity(centre, &cracked, &crack_extent),
+        Some(true)
+    );
+    // Outside the mesh's box: outside, though one open triangle would read
+    // odd.
+    let open = vec![[pt(0., 0., 0.), pt(1., 0., 0.), pt(0., 1., 0.)]];
+    assert_eq!(
+        super::exact_ray_parity(pt(0.2, 0.2, -0.5), &open, &aabb(0.0, 1.0)),
+        Some(false)
+    );
+}
+
+/// The U block of the #2375 round-8 review: the polygon `(0, 0)`, `(10, 0)`,
+/// `(10, 10)`, `(8, 10)`, `(8, 2)`, `(2, 2)`, `(2, 10)`, `(0, 10)` extruded
+/// `10` along z (a slot `x ∈ [2, 8]`, `y ≥ 2`).
+fn u_block(topo: &mut Topology) -> remus_topology::solid::SolidId {
+    let pts: Vec<Point3> = [
+        (0.0, 0.0),
+        (10.0, 0.0),
+        (10.0, 10.0),
+        (8.0, 10.0),
+        (8.0, 2.0),
+        (2.0, 2.0),
+        (2.0, 10.0),
+        (0.0, 10.0),
+    ]
+    .iter()
+    .map(|&(x, y)| Point3::new(x, y, 0.0))
+    .collect();
+    let face = remus_topology::builder::make_planar_face(topo, &pts, 1e-7).unwrap();
+    crate::extrude::extrude(topo, face, Vec3::new(0.0, 0.0, 1.0), 10.0).unwrap()
+}
+
+/// #2375 review (round 8): a `0.5` cube standing clear in the U block's slot
+/// (at `(4.591666666666667, 2.3589095204708643, 0.12758143082445036)`,
+/// `0.3589` above the slot's floor) validated alone and with the block on
+/// ab12f49b, and 57988ac5 reported the pair disconnected in both orders: the
+/// face probe's ray from `(4.925, 2.3589, 0.2942)` passed the diagonal of
+/// the slot wall `x = 8`, between its two triangles, at `(8, 6.125, 5.15625)`,
+/// and the watertight test counted it in both, so with the exit through
+/// `x = 10` the parity was odd. Crossings are now decided exactly, once each.
+/// The cube validates there, moved a few ulps and by small steps about it,
+/// and anywhere clear in the slot, while it is disconnected where it reaches
+/// `0.1` into the slot's wall or floor or is buried in an arm (also flush
+/// with the arm's outside), an internal wall where a face lies flush on the
+/// slot's floor, and valid where it touches the wall along an edge. Each at
+/// the origin and placed off it, unturned and turned (`0.5` about x after an
+/// eighth of a turn about y), in both face orders.
+#[test]
+fn overlap_veto_reads_a_cube_clear_in_a_slot() {
+    use remus_math::mat::Mat4;
+    use std::f64::consts::{FRAC_PI_4, SQRT_2};
+    let (x0, y0, z0) = (
+        4.591_666_666_666_667,
+        2.358_909_520_470_864_3,
+        0.127_581_430_824_450_36,
+    );
+    let ulp = |v: f64, k: i64| {
+        let bits = v.to_bits().cast_signed() + k;
+        f64::from_bits(bits.cast_unsigned())
+    };
+    // (case, expected, size, turn about z, corner).
+    let mut cases: Vec<(String, Reading, f64, f64, [f64; 3])> = vec![(
+        "review placement".into(),
+        Reading::Valid,
+        0.5,
+        0.0,
+        [x0, y0, z0],
+    )];
+    for k in [-3, -1, 1, 3] {
+        cases.push((
+            format!("y {k} ulps"),
+            Reading::Valid,
+            0.5,
+            0.0,
+            [x0, ulp(y0, k), z0],
+        ));
+        cases.push((
+            format!("x {k} ulps"),
+            Reading::Valid,
+            0.5,
+            0.0,
+            [ulp(x0, k), y0, ulp(z0, -k)],
+        ));
+    }
+    for (i, step) in [1e-9, 1e-6, 1e-3, 0.0625, 0.37].iter().enumerate() {
+        cases.push((
+            format!("stepped {i}"),
+            Reading::Valid,
+            0.5,
+            0.0,
+            [x0 + step, y0 - step / 2.0, z0 + step / 3.0],
+        ));
+    }
+    cases.extend([
+        (
+            "clear by the wall".into(),
+            Reading::Valid,
+            0.5,
+            0.0,
+            [7.49, 5.0, 4.0],
+        ),
+        (
+            "clear high in the slot".into(),
+            Reading::Valid,
+            0.5,
+            0.0,
+            [2.01, 9.0, 9.0],
+        ),
+        (
+            "into the slot wall".into(),
+            Reading::Disconnected,
+            0.5,
+            0.0,
+            [7.6, 5.0, 4.0],
+        ),
+        (
+            "into the slot floor".into(),
+            Reading::Disconnected,
+            0.5,
+            0.0,
+            [4.0, 1.9, 4.0],
+        ),
+        (
+            "buried in an arm".into(),
+            Reading::Disconnected,
+            0.5,
+            0.0,
+            [8.75, 5.0, 4.0],
+        ),
+        (
+            "buried flush in an arm".into(),
+            Reading::Disconnected,
+            0.5,
+            0.0,
+            [9.5, 5.0, 4.0],
+        ),
+        (
+            "flush on the slot floor".into(),
+            Reading::InternalWall,
+            0.5,
+            0.0,
+            [4.0, 2.0, 4.0],
+        ),
+        (
+            "on an edge by the wall".into(),
+            Reading::Valid,
+            0.5,
+            FRAC_PI_4,
+            [8.0 - 0.25 - 0.25 * SQRT_2, 5.0, 4.0],
+        ),
+    ]);
+    let mut wrong = Vec::new();
+    let mut read = 0;
+    for (name, place) in [
+        ("origin", Mat4::identity()),
+        ("off", Mat4::translation(3.0, -7.0, 2.0)),
+    ] {
+        for turned in [false, true] {
+            let frame: Vec<Mat4> = if turned {
+                vec![Mat4::rotation_y(FRAC_PI_4), Mat4::rotation_x(0.5), place]
+            } else {
+                vec![place]
+            };
+            for (case, expected, size, turn, at) in &cases {
+                for reversed in [false, true] {
+                    let mut topo = Topology::new();
+                    let block = u_block(&mut topo);
+                    let cube = crate::primitives::make_box(&mut topo, *size, *size, *size).unwrap();
+                    let mut steps = Vec::new();
+                    if *turn != 0.0 {
+                        // Turn about the cube's own vertical axis, so the
+                        // corner `at` stays where the unturned cube's is.
+                        steps.push(Mat4::translation(-size / 2.0, -size / 2.0, 0.0));
+                        steps.push(Mat4::rotation_z(*turn));
+                        steps.push(Mat4::translation(size / 2.0, size / 2.0, 0.0));
+                    }
+                    steps.push(Mat4::translation(at[0], at[1], at[2]));
+                    for step in &steps {
+                        crate::transform::transform_solid(&mut topo, cube, step).unwrap();
+                    }
+                    for step in &frame {
+                        crate::transform::transform_solid(&mut topo, block, step).unwrap();
+                        crate::transform::transform_solid(&mut topo, cube, step).unwrap();
+                    }
+                    let mut lumps = vec![block, cube];
+                    if reversed {
+                        lumps.reverse();
+                    }
+                    read += 1;
+                    match read_union(&mut topo, &lumps) {
+                        Ok(reading) if reading == *expected => {}
+                        other => wrong.push(format!(
+                            "{name}, turned {turned}, reversed {reversed}, {case}: \
+                             {other:?}, expected {expected:?}"
+                        )),
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(read, 8 * cases.len());
+    assert!(
+        wrong.is_empty(),
+        "{} rows read wrong: {wrong:#?}",
+        wrong.len()
+    );
+}
+
+/// #2375 review (round 8): the sphere less a lidded box
+/// (`regress_sphere_lidded_box_collar`: radius `1`, walls at `±0.9`, the lid
+/// `t` of the way from the walls' arc apex to the pole) leaves the lid's cap
+/// and four wall caps, clear of one another; at `t = 0.25` 57988ac5 reported
+/// it disconnected. The face probe at the middle of a wall cap's disc,
+/// `(−0.9, 0.1382, 0.3213)`, cast a ray passing `0.0055` inside the lid
+/// cap's rim, where its sphere band and disc are meshed apart, and read an
+/// odd count. The probe lies outside the lid cap's mesh box and is no longer
+/// cast; inside a mesh's box the answer is the parity two rays agree on.
+/// Each cut validates, for lids at `t` from `0.1` to `0.9` and walls at
+/// `0.75` and `0.9` of the radius.
+#[test]
+fn overlap_veto_reads_lidded_box_cut_caps() {
+    use remus_math::mat::Mat4;
+    let mut wrong = Vec::new();
+    for frac in [0.75_f64, 0.9] {
+        for t in [0.1_f64, 0.25, 0.5, 0.75, 0.9] {
+            let (r, a) = (1.0_f64, frac);
+            let rho = a.mul_add(-a, r * r).sqrt();
+            let c = t.mul_add(r - rho, rho);
+            let mut topo = Topology::new();
+            let sphere = crate::primitives::make_sphere(&mut topo, r, 64).unwrap();
+            let b = crate::primitives::make_box(&mut topo, 2.0 * a, 2.0 * a, r + 5.0 + c).unwrap();
+            crate::transform::transform_solid(&mut topo, b, &Mat4::translation(-a, -a, -r - 5.0))
+                .unwrap();
+            let cut = crate::boolean::boolean(&mut topo, crate::boolean::BooleanOp::Cut, sphere, b)
+                .unwrap();
+            let issues = validate_solid(&topo, cut).unwrap().issues;
+            if issues.iter().any(|i| i.severity == Severity::Error) {
+                wrong.push(format!("a {a}, t {t}: {issues:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
