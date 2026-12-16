@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Performance benchmarks for core CAD operations.
 //!
 //! These benchmarks mirror the operations and parameters in

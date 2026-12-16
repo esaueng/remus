@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Hierarchical shape validation.
 
 pub mod checks;

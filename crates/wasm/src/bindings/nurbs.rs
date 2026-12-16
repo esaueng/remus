@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! NURBS curve and surface manipulation bindings.
 
 #![allow(clippy::missing_errors_doc, clippy::too_many_arguments)]

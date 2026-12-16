@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: fillets and chamfers on a closed hole rim.
 //!
 //! The convex standalone-cylinder rim (a primitive cylinder's end cap, bounded

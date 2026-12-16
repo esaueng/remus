@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Chamfer builder: orchestrates the full chamfer pipeline.
 //!
 //! Supports symmetric, asymmetric, and distance-angle chamfer modes on

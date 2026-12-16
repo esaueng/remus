@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful regression guard: the bin × socket-assembly fuse at the z=5 base
 //! interface. Operands captured from the live gridfinity tool via the
 //! boolean-capture probe kernel (arena-serialized at the boolean entry).

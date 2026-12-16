@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shared harness for the boolean/blend robustness parity corpus.
 //!
 //! Each case (`Case`) is pure data: two input solids built from primitives plus

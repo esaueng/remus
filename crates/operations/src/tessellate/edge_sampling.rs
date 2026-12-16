@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Edge curve sampling and parametrization.
 
 use remus_math::vec::{Point3, Vec3};

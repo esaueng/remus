@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! The wgpu pipeline: adapter/device setup, render passes, readback.
 //!
 //! The pieces here are shared by two render targets: the offscreen path

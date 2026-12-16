@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! A fillet on a CONCAVE (reflex-notch) edge must fill the corner with a
 //! small sliver, not carve material. Two roots closed here: the analytic
 //! plane-plane fillet placed its whole cross-section down the inward-normal

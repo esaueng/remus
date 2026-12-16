@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! STEP regression for the complete OpenZCAD mounting-bracket bore resize.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

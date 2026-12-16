@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Topology validation utilities.
 //!
 //! These functions check structural invariants of topological entities

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Vertex — a point in 3D space with an associated tolerance.
 
 use remus_math::vec::Point3;

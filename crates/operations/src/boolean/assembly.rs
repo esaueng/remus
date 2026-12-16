@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Solid assembly functions for boolean operations.
 //!
 //! These functions build a solid from a set of face specifications (planar,

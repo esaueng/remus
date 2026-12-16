@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Bridge remus's `log` crate calls to JS `console.{log, warn, error}`.
 //!
 //! Without this, all `log::warn!` / `log::info!` etc. throughout the Rust

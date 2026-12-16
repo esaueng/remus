@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Measurement, validation, and distance query bindings.
 
 #![allow(clippy::missing_errors_doc)]

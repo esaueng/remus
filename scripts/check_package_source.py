@@ -16,7 +16,8 @@ check with that App as its source makes it unforgeable by PR code.
 - Merge queue (the boundary): `Package source request` runs on `merge_group`
   without credentials; its completion triggers the trusted run, which reads the
   queue commit's own diff against its single parent. That diff is exactly what
-  the queued PR adds to `main` and cannot change after the fact.
+  the queued PR adds to `main` and cannot change after the fact. On refreshes
+  the squash message records the publisher's head, which must still match the PR.
 - Pull request (early feedback): checks the PR's file list for the event's head
   SHA, and publishes nothing when the PR head moved during the check.
 """
@@ -46,23 +47,24 @@ class Stale(Exception):
     """The PR moved while it was being checked; a newer run owns the verdict."""
 
 
-def package_paths(files: list[dict]) -> list[str]:
-    """Package paths a change touches, including the old path of a rename."""
-    touched = []
+def changed_paths(files: list[dict]) -> list[str]:
+    """Count both sides of renames when deciding whether a refresh is generated only."""
+    paths = []
     for entry in files:
-        for key in ("filename", "previous_filename"):
-            path = entry.get(key)
-            if path and path.startswith(PACKAGE_ROOTS) and path not in touched:
-                touched.append(path)
-    return touched
+        paths.append(entry["filename"])
+        if "previous_filename" in entry:
+            paths.append(entry["previous_filename"])
+    return paths
 
 
 def is_package_bot_pr(pr: dict, repository: str) -> bool:
     head = pr.get("head") or {}
+    ref = head.get("ref") or ""
     return (
         (pr.get("user") or {}).get("login") == PACKAGE_BOT
         and ((head.get("repo") or {}).get("full_name")) == repository
-        and str(head.get("ref", "")).startswith(REFRESH_BRANCH_PREFIX)
+        and ref.startswith(REFRESH_BRANCH_PREFIX)
+        and SHA.fullmatch(ref.removeprefix(REFRESH_BRANCH_PREFIX)) is not None
     )
 
 
@@ -70,13 +72,64 @@ def verdict(pr: dict, files: list[dict], repository: str, expected: int | None) 
     """(passes, summary) for one change. `expected` is the file count, if known."""
     if len(files) >= MAX_LISTED_FILES or (expected is not None and (expected > MAX_LISTED_FILES or len(files) != expected)):
         return False, "Could not list every changed file; refusing to vouch for the packages."
-    touched = package_paths(files)
+    paths = changed_paths(files)
+    touched = [path for path in paths if path.startswith(PACKAGE_ROOTS)]
+    if (pr.get("user") or {}).get("login") == PACKAGE_BOT:
+        if not is_package_bot_pr(pr, repository):
+            return False, "The package bot must use this repository's refresh branch with a full source SHA."
+        if not touched or len(touched) != len(paths):
+            return False, "A package bot refresh must change generated package files only."
+        return True, "Package-only refresh from the package bot. Check build integrity separately."
     if not touched:
         return True, "No committed package files change."
-    if is_package_bot_pr(pr, repository):
-        return True, "Package refresh from the package bot."
     shown = ", ".join(touched[:3]) + (" ..." if len(touched) > 3 else "")
     return False, f"Only the package bot may change committed packages: {shown}"
+
+
+def package_tree_ids(repository: str, tree: str, token: str) -> dict[str, str] | None:
+    """Read both package directory IDs, including unchanged files and modes."""
+    if not SHA.fullmatch(tree):
+        return None
+    data, _ = request("GET", f"{API}/repos/{repository}/git/trees/{tree}?recursive=1", token)
+    if data.get("truncated") is not False:
+        return None
+    roots = {root.rstrip("/") for root in PACKAGE_ROOTS}
+    ids = {entry["path"]: entry["sha"] for entry in data["tree"]
+           if entry["type"] == "tree" and entry["path"] in roots}
+    return ids if ids.keys() == roots and all(SHA.fullmatch(oid) for oid in ids.values()) else None
+
+
+def check_change(
+    pr: dict, files: list[dict], repository: str, token: str, expected: int | None,
+    *, refresh_record: str, queue_tree: str | None = None,
+) -> tuple[bool, str]:
+    """Check the refresh commit itself, never the synthetic merge or queue commit."""
+    passed, summary = verdict(pr, files, repository, expected)
+    if not passed or not is_package_bot_pr(pr, repository):
+        return passed, summary
+    head = pr["head"]
+    if pr.get("commits") != 1 or not SHA.fullmatch(head["sha"]):
+        return False, "Expected one package refresh commit."
+    # The queue ref ends in a base SHA. Use the marker copied into the
+    # immutable squash message, never the live PR body, for a queue verdict.
+    markers = [line for line in refresh_record.splitlines() if line.startswith("WASM-Refresh-Head:")]
+    if markers != [f"WASM-Refresh-Head: {head['sha']}"]:
+        return False, "Expected exactly one WASM-Refresh-Head matching the refresh commit."
+    source = head["ref"].removeprefix(REFRESH_BRANCH_PREFIX)
+    commit, _ = request("GET", f"{API}/repos/{repository}/git/commits/{head['sha']}", token)
+    if [parent["sha"] for parent in commit["parents"]] != [source]:
+        return False, "Refresh parent differs from the source SHA in the branch name."
+    if queue_tree is not None:
+        # A marker alone is just text. Compare the complete generated output
+        # while allowing unrelated changes on main since the source build.
+        head_tree = commit["tree"]["sha"]
+        if not SHA.fullmatch(head_tree) or not SHA.fullmatch(queue_tree):
+            return False, "Missing refresh or queue tree identity."
+        if head_tree != queue_tree:
+            packages = package_tree_ids(repository, head_tree, token)
+            if not packages or packages != package_tree_ids(repository, queue_tree, token):
+                return False, "Could not match both queued package trees to the refresh head."
+    return True, summary
 
 
 def queued_pr_number(branch: str) -> int:
@@ -131,7 +184,9 @@ def check_pull_request(event: dict, repository: str, token: str) -> tuple[str, b
     # The file list belongs to this head and base only if neither moved meanwhile.
     if after["head"]["sha"] != sha or after["base"]["sha"] != before["base"]["sha"]:
         raise Stale(sha)
-    passed, summary = verdict(after, files, repository, after.get("changed_files"))
+    passed, summary = check_change(
+        after, files, repository, token, after.get("changed_files"), refresh_record=after.get("body") or "",
+    )
     return sha, passed, summary
 
 
@@ -150,7 +205,10 @@ def check_merge_group(event: dict, repository: str, token: str) -> tuple[str, bo
         return sha, False, "Queue commit is not a single squash commit; refusing to vouch for the packages."
     files = paged_files(commit_url, token, key="files")
     pr, _ = request("GET", f"{API}/repos/{repository}/pulls/{number}", token)
-    passed, summary = verdict(pr, files, repository, None)
+    passed, summary = check_change(
+        pr, files, repository, token, None, refresh_record=commit.get("commit", {}).get("message", ""),
+        queue_tree=commit.get("commit", {}).get("tree", {}).get("sha") or "",
+    )
     return sha, passed, summary
 
 

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Standalone NURBS basis function evaluation.
 //!
 //! Free functions extracted from curve/surface types so both can share them.

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! PCurve computation: project 3D edge curves into a face's (u,v) parameter space.
 //!
 //! For plane faces, uses [`PlaneFrame`] to project 3D lines to 2D lines.

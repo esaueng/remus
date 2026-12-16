@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! End-to-end integration tests for the validated fillet and chamfer APIs.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

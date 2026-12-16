@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 #![allow(clippy::print_stdout, clippy::expect_used, missing_docs)]
 //! Discriminating experiment: does `shell_is_outward_oriented` read a
 //! KNOWN-GOOD primitive as outward?

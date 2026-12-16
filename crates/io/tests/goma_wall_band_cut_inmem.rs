@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: cutting a gridfinity bin wall by one kumiko lattice band used
 //! to leave 30 free edges, so the analytic result was rejected and the whole
 //! kumiko family fell back to the mesh boolean.

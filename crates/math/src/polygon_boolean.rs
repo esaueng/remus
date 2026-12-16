@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Robust 2D boolean operations on simple polygons (union, intersection,
 //! difference).
 //!

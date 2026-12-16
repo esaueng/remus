@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Ray-cast point-in-solid classification (canonical implementation).
 //!
 //! Shoots rays from a sample point and counts boundary crossings

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! # remus-sketch
 //!
 //! 2D parametric geometric constraint solver for sketch-mode design.

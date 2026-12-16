@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Vertex geometric validation checks.
 
 use remus_topology::Topology;

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 #![allow(clippy::print_stdout, clippy::expect_used, missing_docs)]
 //! Replay the captured kumiko `goma` compound_cut operands natively.
 //!

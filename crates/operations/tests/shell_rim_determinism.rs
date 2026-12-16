@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression gate for shell-rim determinism.
 //!
 //! `shell` collected its open-boundary edges by iterating the std `HashMap`

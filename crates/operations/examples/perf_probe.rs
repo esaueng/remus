@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Native timing probe for the two thinnest head-to-head leads:
 //! cut(box, corner cylinder) and fine sphere tessellation.
 #![allow(

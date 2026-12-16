@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Path sweep: sweep a profile along a NURBS curve.
 //!
 //! Creates a solid by moving a planar profile along an arbitrary NURBS curve

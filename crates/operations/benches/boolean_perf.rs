@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Boolean scaling benchmarks.
 //!
 //! Measures how boolean performance scales with:

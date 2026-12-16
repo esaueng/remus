@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! `AXIS2_PLACEMENT_3D.ref_direction` is data, not a hint.
 //!
 //! ISO 10303-42 defines the placement's x axis as

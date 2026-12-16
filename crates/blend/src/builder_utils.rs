@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shared utilities for fillet and chamfer builders.
 //!
 //! Functions used by both [`FilletBuilder`](crate::fillet_builder::FilletBuilder)

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Vector and point types for geometric computation.
 //!
 //! [`Vector`] represents directions and displacements; [`Position`] represents

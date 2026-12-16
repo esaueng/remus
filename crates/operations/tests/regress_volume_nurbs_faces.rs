@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: `solid_volume` must not depend on which face happens to be
 //! reversed when the solid carries a curved face.
 //!

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: fusing two coaxial revolved annuli that share a cylindrical
 //! wall must produce an analytic result, not a mesh fallback.
 //!

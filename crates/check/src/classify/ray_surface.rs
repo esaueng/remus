@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Ray-surface intersection for all analytic surface types and NURBS.
 //!
 //! Each function takes a ray (origin + direction) and a surface, returning

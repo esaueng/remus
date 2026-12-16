@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Topology sewing: merge loose faces into connected shells.
 //!
 //! Takes a set of independent faces and merges coincident edges/vertices

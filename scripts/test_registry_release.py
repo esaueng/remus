@@ -16,8 +16,8 @@ from urllib.error import HTTPError
 
 sys.dont_write_bytecode = True
 import publish_registry as publisher
-from registry_release import CRATES, collect, scan_contents, validate_versions, verify_archive
-from wasm_notices import attribution_text, license_files
+from registry_release import CRATES, HOME_PATH, collect, scan_contents, validate_versions, verify_archive
+from wasm_notices import attribution_text, license_files, notices
 
 
 class ReleaseTest(unittest.TestCase):
@@ -38,6 +38,43 @@ class ReleaseTest(unittest.TestCase):
         self.packages[0]["dependencies"].append(dict(name="remus-math", kind=None, req="^2026.2.0"))
         with self.assertRaises(ValueError):
             validate_versions("v2026.2.0", self.packages)
+
+    @patch("wasm_notices.subprocess.check_output")
+    def test_notice_tree_matches_wasm_build_features(self, output):
+        for module, combined, split in (("remus-wasm", False, True),
+                                        ("remus-wasm", True, False),
+                                        ("remus-wasm-io", False, False)):
+            output.reset_mock()
+            output.side_effect = ["", '{"packages": []}']
+            notices(module, kernel_io=combined)
+            tree = output.call_args_list[0].args[0]
+            self.assertEqual(tree[tree.index("-p") + 1], module)
+            self.assertEqual("--no-default-features" in tree, split)
+
+    @patch("wasm_notices.subprocess.check_output")
+    def test_notice_preserves_upstream_spaces(self, output):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            text = "Copyright Example " + "\nTerms\n"
+            (folder / "LICENSE").write_text(text)
+            dep = dict(name="example", version="1.0.0", source="registry", license="Zlib",
+                       manifest_path=str(folder / "Cargo.toml"))
+            output.side_effect = ["example v1.0.0", json.dumps({"packages": [dep]})]
+            self.assertTrue(notices("remus-wasm-io").endswith(text))
+
+    def test_fixture_exports_do_not_disclose_home_directories(self):
+        for path in Path("crates").glob("*/tests/data/**/*.step"):
+            with self.subTest(path=path):
+                self.assertFalse(bool(HOME_PATH.search(path.read_bytes())), "local path in STEP fixture")
+
+    def test_exported_hammer_identity_matches_active_benchmarks(self):
+        fixture = Path("crates/io/tests/data/shapr3d_hammer_holder.step")
+        recipe = json.loads(Path("scripts/perf/parameter-rebuild/fixtures/recipe.json").read_text())
+        workloads = json.loads(Path("scripts/performance/workloads.json").read_text())
+        hammer = next(f for f in workloads["fixtures"] if f["id"] == "hammer-holder")
+        for record in (recipe["source"], hammer):
+            self.assertEqual(record["path"], str(fixture))
+            self.assertEqual(record["sha256"], hashlib.sha256(fixture.read_bytes()).hexdigest())
 
     def test_rust_archives_need_both_notices_and_no_wasm(self):
         with tempfile.TemporaryDirectory() as tmp:

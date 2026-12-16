@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! GFA arena — owns all transient state for a boolean operation.
 
 use std::collections::BTreeMap;

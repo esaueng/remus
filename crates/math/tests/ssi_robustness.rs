@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! SSI (Surface-Surface Intersection) and CSI (Curve-Surface Intersection)
 //! robustness tests for the remus math layer.
 //!

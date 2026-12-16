@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Loft operation: create a solid by interpolating between profile faces.
 //!
 //! The loft connects two or more planar profiles by creating ruled (linear)

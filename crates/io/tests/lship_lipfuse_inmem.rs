@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Captured-operand regression for the gridfinity custom-shape (3×3 L)
 //! body + lip fuse — the last link of the L-family export chain.
 //!

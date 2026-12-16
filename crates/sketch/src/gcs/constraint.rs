@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Constraint types with analytic residuals and Jacobians.
 
 use std::collections::HashMap;

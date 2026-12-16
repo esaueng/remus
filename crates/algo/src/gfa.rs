@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Top-level GFA orchestrator.
 //!
 //! Runs the complete General Fuse Algorithm pipeline:

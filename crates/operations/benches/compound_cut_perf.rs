@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Compound-cut scaling benchmarks.
 //!
 //! Measures `compound_cut` vs sequential `boolean(Cut)` for:

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Cutting a kumiko corner wedge by one strut must stay analytic AND
 //! watertight. Both operands are small coaxial revolve wedges about the same
 //! corner axis: six faces each, two cylinders each, watertight and (since the

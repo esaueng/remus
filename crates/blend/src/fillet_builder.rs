@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Fillet builder: orchestrates the full fillet pipeline.
 //!
 //! Spine construction, analytic/walking stripe computation, face trimming,

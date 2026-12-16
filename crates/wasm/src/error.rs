@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! WASM-boundary error types.
 //!
 //! [`WasmError`] aggregates errors from all lower layers. Because

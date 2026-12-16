@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shape fixing — targeted repairs for detected issues.
 //!
 //! The fix hierarchy mirrors the B-Rep entity tree:

@@ -1,13 +1,12 @@
 [profile.default]
 fail-fast = false
 
-# Coverage instrumentation can consume the sphere/box replay's declared
-# two-minute oracle budget when other CPU-heavy tests compete with it. Give
-# this case the whole test pool, without changing its budget or assertions.
+# Under instrumentation, competing CPU-heavy tests can exhaust these
+# replays' two-minute oracle budgets. Reserve the pool for each replay.
 [profile.coverage]
 
 [[profile.coverage.overrides]]
-filter = 'binary(=op_seq_81) & test(=finding_sphere_minus_box_open_mesh)'
+filter = 'binary(=op_seq_81) & (test(=finding_sphere_minus_box_open_mesh) | test(=finding_trimmed_curved_edge_offsets_refuse_typed))'
 priority = 100
 threads-required = "num-test-threads"
 

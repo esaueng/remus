@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Point-in-solid classification (ray casting + winding numbers).
 //!
 //! The primary entry point is [`classify_point`], which uses analytic ray

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! 2D interior point sampling and polygon classification.
 //!
 //! Given a closed wire loop in (u,v) parameter space, find a point

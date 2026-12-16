@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! # remus-geometry
 //!
 //! Geometry algorithms for remus B-Rep models.

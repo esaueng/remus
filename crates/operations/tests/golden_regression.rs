@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Golden file regression tests for remus.
 //!
 //! These tests compare operation output against known-good reference data

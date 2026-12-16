@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Probe: chamfer the REAL flange rim, not a bare cylinder.
 //!
 //! The bare-cylinder repro has a disc cap. The flange's caps are ANNULI with

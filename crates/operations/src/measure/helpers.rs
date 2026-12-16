@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shared helpers for measurement operations.
 
 use remus_math::vec::Point3;

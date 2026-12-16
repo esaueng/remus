@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! DogLeg trust-region solver.
 //!
 //! Blends Gauss-Newton and steepest-descent steps inside a trust region

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Closed-form and semi-analytic intersections of analytic surfaces with planes.
 //!
 //! Provides specialized intersection algorithms for cylinder, cone, sphere,

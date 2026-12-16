@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Sectioning (slicing) solids with planes.
 //!
 //! Computes the cross-section of a solid at a given cutting plane,

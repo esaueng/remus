@@ -650,30 +650,20 @@ fn a_cone_with_a_negative_reference_radius_is_not_closed() {
     assert_refused(&below, "radius parsed as -0", "negative reference radius");
 }
 
-/// The writer's cone with its axis reversed, so the rim lies on the
-/// carrier's lower nappe, closes at its apex. A rim pcurve there is refused:
-/// cone pcurves are read in the kernel's chart, which would bind it half a
-/// turn from the rim's vertex (#2244).
-#[test]
-fn a_lower_nappe_rim_closes_but_its_pcurve_is_refused() {
-    let (step, map) = cone_with_apex_loop();
-    let (surface, body) = find(&map, "CONICAL_SURFACE(");
-    let placement = refs(&body)[0];
-    let axis = refs(&map[&placement])[1];
-    let lower = replace_entity(&step, axis, "DIRECTION('', (0., 0., 1.))");
-    let (topo, solid) = import_one(&lower);
-    assert_sound(&topo, solid, PI * 16.0);
-
+/// The topology is from the writer, but the cone-rim pcurve is prescribed
+/// independently by ISO 10303-42: angular U and axial V at the rim plane.
+fn with_iso_rim_pcurve(step: &str, surface: u64, height: &str) -> String {
+    let map = entities(step);
     let (circle, _) = find(&map, "CIRCLE(");
     let (&rim_edge, rim_body) = map
         .iter()
         .find(|(_, body)| body.starts_with("EDGE_CURVE(") && refs(body)[2] == circle)
         .unwrap();
-    let with_pcurve = replace_entity(
+    replace_entity(
         &append_entities(
-            &lower,
+            step,
             &format!(
-                "#9010 = CARTESIAN_POINT('', (0., -5.));\n\
+                "#9010 = CARTESIAN_POINT('', (0., {height}));\n\
                  #9011 = DIRECTION('', (1., 0.));\n\
                  #9012 = VECTOR('', #9011, 1.);\n\
                  #9013 = LINE('', #9010, #9012);\n\
@@ -686,8 +676,48 @@ fn a_lower_nappe_rim_closes_but_its_pcurve_is_refused() {
         ),
         rim_edge,
         &rim_body.replacen(&format!("#{circle},"), "#9017,", 1),
+    )
+}
+
+fn iso_cone_rim_fixture(at_rim: bool, lower: bool) -> String {
+    let (step, map) = cone_with_apex_loop();
+    let (surface, body) = find(&map, "CONICAL_SURFACE(");
+    let placement = refs(&body)[0];
+    let placement_parts = refs(&map[&placement]);
+    let (origin, axis) = (placement_parts[0], placement_parts[1]);
+    let upper = step.replace("'remus', 'remus'", "'independent fixture', ''");
+    if lower {
+        let step = replace_entity(&upper, axis, "DIRECTION('', (0., 0., 2.))");
+        return with_iso_rim_pcurve(&step, surface, "-3.");
+    }
+    if !at_rim {
+        return with_iso_rim_pcurve(&upper, surface, "3.");
+    }
+    let semi_angle = body.rsplit_once(", ").unwrap().1.trim_end_matches(')');
+    let at_rim = replace_entity(
+        &replace_entity(&upper, origin, "CARTESIAN_POINT('', (0., 0., 0.))"),
+        surface,
+        &format!("CONICAL_SURFACE('', #{placement}, 4., {semi_angle})"),
     );
-    assert_refused(&with_pcurve, "lower-nappe rim pcurve", "lower nappe");
+    with_iso_rim_pcurve(&at_rim, surface, "0.")
+}
+
+#[test]
+fn iso_cone_rim_pcurve_at_an_apex_placement() {
+    let (topo, solid) = import_one(&iso_cone_rim_fixture(false, false));
+    assert_sound(&topo, solid, PI * 16.0);
+}
+
+#[test]
+fn iso_cone_rim_pcurve_at_a_rim_placement() {
+    let (topo, solid) = import_one(&iso_cone_rim_fixture(true, false));
+    assert_sound(&topo, solid, PI * 16.0);
+}
+
+#[test]
+fn iso_cone_rim_pcurve_on_the_lower_nappe() {
+    let (topo, solid) = import_one(&iso_cone_rim_fixture(false, true));
+    assert_sound(&topo, solid, PI * 16.0);
 }
 
 /// One shell holding many solid cones side by side, each closed at its own

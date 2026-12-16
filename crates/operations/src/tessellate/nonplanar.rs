@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Non-planar CDT and fallback paths for face tessellation.
 
 use remus_math::compact_sort::CompactSort;

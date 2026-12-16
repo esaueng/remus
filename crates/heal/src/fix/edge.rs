@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Edge fixing — vertex-curve alignment, degenerate removal, same-parameter.
 
 use remus_math::curves2d::{Curve2D, NurbsCurve2D};

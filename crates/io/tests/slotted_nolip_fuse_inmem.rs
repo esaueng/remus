@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Fusing the four-socket assembly onto a 2x2 slotted no-lip bin body must
 //! stay analytic. FIXED by the within-rank cross-shell gate in
 //! detect_same_domain: the fuse is watertight, keeps the full analytic mix,

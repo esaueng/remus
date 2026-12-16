@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! # remus-check
 //!
 //! Topology algorithms for remus B-Rep models.

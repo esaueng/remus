@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: a bore rim named alongside a plate's top perimeter.
 //!
 //! On an 80 x 60 x 6 plate with one R2.25 bore at (10, 10), an R2 fillet of the

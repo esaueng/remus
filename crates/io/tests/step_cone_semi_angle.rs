@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! `CONICAL_SURFACE` uses ISO 10303-42's angle convention, not remus's.
 //!
 //! ISO 10303-42 states `semi_angle` as the half-angle at the apex measured

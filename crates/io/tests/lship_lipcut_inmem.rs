@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Captured-operand regression for the gridfinity custom-shape (3×3 L) lip
 //! frustum cut — the shared root of the 22-scenario custom-shape export
 //! family.

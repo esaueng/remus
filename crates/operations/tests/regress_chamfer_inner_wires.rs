@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: `chamfer` must not fill the holes in the faces it trims, must
 //! not lose a face's orientation, and must not return an invalid solid.
 //!

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Headless tests for screen-space adaptive LOD (M2.1).
 //!
 //! The compute mesher's tessellation is derived per-frame from the cylinder's

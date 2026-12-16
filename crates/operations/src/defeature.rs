@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Defeaturing: remove small features from a solid for simulation simplification.
 //!
 //! Removing a face leaves a gap in the shell. [`defeature`] closes that gap

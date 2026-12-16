@@ -1,4 +1,5 @@
 """Generate attribution for the locked dependencies of each public WASM bundle."""
+import argparse
 import json
 from collections import defaultdict
 from pathlib import Path
@@ -42,12 +43,12 @@ def attribution_text(folder, license_id, candidates):
             yield notice.read_text(encoding="utf-8")
 
 
-def notices(package):
+def notices(package, *, kernel_io=False):
     if package not in ("remus-wasm", "remus-wasm-io"):
         raise ValueError("unknown WASM module")
     tree = ["cargo", "tree", "--locked", "--target", TARGET, "-p", package, "--prefix", "none",
             "--edges", "normal,no-proc-macro", "--format", "{p}"]
-    if package == "remus-wasm":
+    if package == "remus-wasm" and not kernel_io:
         tree.append("--no-default-features")
     lines = subprocess.check_output(tree, text=True).splitlines()
     packages = json.loads(subprocess.check_output([
@@ -68,8 +69,14 @@ def notices(package):
             texts[text].append(label)
     for text, labels in texts.items():
         parts.extend([", ".join(labels), text])
-    return "\n\n".join(parts) + "\n"
+    # Keep all upstream characters, including trailing spaces.
+    result = "\n\n".join(parts)
+    return result if result.endswith("\n") else result + "\n"
 
 
 if __name__ == "__main__":
-    sys.stdout.write(notices(sys.argv[1]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("package")
+    parser.add_argument("--kernel-io", action="store_true")
+    args = parser.parse_args()
+    sys.stdout.buffer.write(notices(args.package, kernel_io=args.kernel_io).encode())

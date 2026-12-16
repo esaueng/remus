@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! # remus-wasm
 //!
 //! WebAssembly bindings for remus via `wasm-bindgen`.

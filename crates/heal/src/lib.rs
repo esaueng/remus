@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shape healing for remus B-Rep models.
 //!
 //! This crate provides comprehensive shape healing with three layers:

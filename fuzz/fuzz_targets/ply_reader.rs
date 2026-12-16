@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! PLY parsing, then the `import_mesh` step every PLY import ends in.
 
 #![no_main]

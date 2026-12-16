@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Thicken a face into a solid by offsetting it along its own normal field.
 //!
 //! A planar face extrudes along its outward normal. A curved analytic face

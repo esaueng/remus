@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: `shell` must not fill in the holes of the body it hollows, and
 //! must not hand back a shell that is still open.
 //!

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Builder — splits faces and classifies sub-faces for boolean assembly.
 //!
 //! Takes the PaveFiller's output ([`GfaArena`] with pave blocks, face info,

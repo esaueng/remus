@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! An inside-out solid must be detectable.
 //!
 //! `measure::solid_volume` returns the MAGNITUDE of its integral. That is a

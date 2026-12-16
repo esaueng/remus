@@ -18,7 +18,7 @@ name = "remus-check"
 readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-version = "2026.3.1"
+version = "2026.3.3"
 
 [features]
 # Deterministic work counters for the PERF-Q01 classification-reuse guard.

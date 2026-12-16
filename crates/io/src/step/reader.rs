@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! STEP Part 21 file reader.
 //!
 //! Parses ISO 10303-21 files and reconstructs B-Rep topology from
@@ -31,6 +32,9 @@
 
 #[path = "reader/derived_pcurve.rs"]
 mod derived_pcurve;
+use super::pcurve_chart::{
+    PcurveTransform, cone_line_follows_edge, cone_uv, cone_vertex_uvs, transform_curve2d,
+};
 mod outer_bound;
 #[path = "reader/structure.rs"]
 pub mod structure;
@@ -48,8 +52,8 @@ pub mod assembly {
         AttrSlot, HashMap, ImportLimits, IoError, OccurrencePlacementOrder, SolidId, StepBuilder,
         StepEntity, StepImportDiagnostic, Tolerance, Topology, diagnostic_entity_type,
         ensure_input_size, ensure_limit, exact_reference_list, find_exact_composite_component,
-        is_solid_brep, merge_split_rim_arcs, occurrence_placement_order, parse_step_entities,
-        resolve_unit_scale, run_append_only, split_attr_slots,
+        is_solid_brep, legacy_cone_pcurve_header, merge_split_rim_arcs, occurrence_placement_order,
+        parse_step_entities, resolve_unit_scale, run_append_only, split_attr_slots,
     };
 
     /// An opt-in product structure; geometry remains in the caller's topology.
@@ -102,6 +106,7 @@ pub mod assembly {
         // The guard retains mutation-local rollback and retires failed handles.
         run_append_only(topo, |topo| {
             let mut builder = StepBuilder::new(topo, &entities, units, limits)?;
+            builder.legacy_cone_pcurves = legacy_cone_pcurve_header(input, limits)?;
             let graph = Graph::read(&builder)?;
             let definitions = builder.build_all_solids()?;
             let solid_map = definitions.iter().copied().collect();
@@ -760,6 +765,14 @@ pub enum StepImportDiagnostic {
         /// Distance from the file's vertex to the new one, in millimetres.
         moved_mm: f64,
     },
+    /// An earlier Remus STEP export used signed generator distance. Its
+    /// cone pcurve was recovered after certifying the lift along its edge.
+    LegacyConePcurve {
+        /// STEP `EDGE_CURVE` entity number.
+        edge_curve_entity: u64,
+        /// STEP `PCURVE` entity number.
+        pcurve_entity: u64,
+    },
     /// The file carries no exact body root the import reads
     /// (`MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, or for a body-aware import
     /// `SHELL_BASED_SURFACE_MODEL`), only tessellated bodies
@@ -793,6 +806,9 @@ impl StepImportDiagnostic {
                 edge_curve_entity, ..
             }
             | Self::ClosedCircleVertexReseated {
+                edge_curve_entity, ..
+            }
+            | Self::LegacyConePcurve {
                 edge_curve_entity, ..
             } => *edge_curve_entity,
         }
@@ -900,6 +916,13 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
                 .with_detail("vertexPointEntity", entity(vertex_point_entity))
                 .with_detail("movedMm", *moved_mm)
             }
+            Self::LegacyConePcurve { edge_curve_entity, pcurve_entity } => Diagnostic::new(
+                FailureCategory::InvalidInput,
+                "step_legacy_cone_pcurve",
+                format!("PCURVE #{pcurve_entity} on EDGE_CURVE #{edge_curve_entity} uses the legacy Remus cone chart"),
+            )
+            .with_detail("edgeCurveEntity", usize::try_from(*edge_curve_entity).unwrap_or(usize::MAX))
+            .with_detail("pcurveEntity", usize::try_from(*pcurve_entity).unwrap_or(usize::MAX)),
             Self::TessellatedBodiesOnly {
                 tessellated_entity,
                 tessellated_body_count,
@@ -1156,6 +1179,7 @@ fn read_step_impl_with_path(
             } else {
                 StepBuilder::new(topo, &entities, units, limits)?
             };
+            builder.legacy_cone_pcurves = legacy_cone_pcurve_header(input, limits)?;
             let solids = builder.build_all_solids()?;
             let sheets = if include_sheets {
                 builder.build_all_sheet_models()?
@@ -1621,6 +1645,31 @@ fn diagnostic_entity_type(entity: &StepEntity<'_>) -> String {
     } else {
         entity.kind.as_str().to_string()
     }
+}
+
+/// Old Remus exports used its apex-centred generator coordinate for cones.
+/// The header is only an eligibility check. The binding must still prove
+/// the legacy trim against the authoritative 3D edge.
+fn legacy_cone_pcurve_header(input: &str, limits: ImportLimits) -> Result<bool, IoError> {
+    let mut in_header = false;
+    let mut old_writer = false;
+    visit_step_statements(input, limits, |statement, _| {
+        let stmt = statement.trim();
+        if stmt.eq_ignore_ascii_case("HEADER") {
+            in_header = true;
+        } else if stmt.eq_ignore_ascii_case("ENDSEC") || stmt.eq_ignore_ascii_case("DATA") {
+            return Ok(false);
+        } else if in_header
+            && let Some((kind, attrs)) = stmt.split_once('(')
+            && kind.trim().eq_ignore_ascii_case("FILE_NAME")
+        {
+            let slots = split_attr_slots(attrs);
+            old_writer =
+                slots.get(4..6) == Some(&[AttrSlot::Text("remus"), AttrSlot::Text("remus")]);
+        }
+        Ok(true)
+    })?;
+    Ok(old_writer)
 }
 
 /// Parse all entity instances from the DATA section.
@@ -3584,35 +3633,10 @@ struct ApexClosure {
     apex: VertexId,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PcurveTransform {
-    origin: Point2,
-    x_axis: Vec2,
-    y_axis: Vec2,
-}
-
 struct BuiltCurve2d {
     curve: Curve2D,
     range: Option<(f64, f64)>,
     anchors: Option<(Point2, Point2)>,
-}
-
-impl PcurveTransform {
-    const fn diagonal(x_scale: f64, y_scale: f64) -> Self {
-        Self {
-            origin: Point2::new(0.0, 0.0),
-            x_axis: Vec2::new(x_scale, 0.0),
-            y_axis: Vec2::new(0.0, y_scale),
-        }
-    }
-
-    fn point(self, point: Point2) -> Point2 {
-        self.origin + self.x_axis * point.x() + self.y_axis * point.y()
-    }
-
-    fn vector(self, vector: Vec2) -> Vec2 {
-        self.x_axis * vector.x() + self.y_axis * vector.y()
-    }
 }
 
 /// How a face's planar bounds are being sampled: whether long edges may
@@ -3838,6 +3862,7 @@ struct StepBuilder<'a> {
     /// Conversion from the file's declared units into millimetres/radians,
     /// applied to every length- and angle-valued quantity as it is read.
     units: UnitScale,
+    legacy_cone_pcurves: bool,
     /// Hostile-input budgets: every allocation-driving attribute count
     /// (bound lists, point aggregates, knot expansions) is measured against
     /// these before the buffer is sized.
@@ -3986,6 +4011,7 @@ impl<'a> StepBuilder<'a> {
             topo,
             entities,
             units,
+            legacy_cone_pcurves: false,
             limits,
             generated_entities: Cell::new(0),
             periodic_layout_unread: Cell::new(false),
@@ -5060,9 +5086,7 @@ impl<'a> StepBuilder<'a> {
     /// forbids it; elsewhere the reader reads it as zero). Every other
     /// vertex-loop bound is refused, typed and naming the loop, and what the
     /// closed face adds to its solid is checked before the solid is returned
-    /// ([`Self::check_apex_closures`]). A rim with a pcurve on the cone's
-    /// lower nappe is refused: cone pcurves are read in the kernel's chart,
-    /// which binds them half a turn away there (#2244).
+    /// ([`Self::check_apex_closures`]).
     fn close_cone_at_apex_vertex(
         &mut self,
         face_ref: u64,
@@ -5200,13 +5224,6 @@ impl<'a> StepBuilder<'a> {
             });
         };
         let circle_pending = *circle_pending;
-        if height < 0.0 && circle_pending.pcurve_ref.is_some() {
-            return Err(refuse(
-                "the circle lies on the cone's lower nappe and carries a pcurve, which the \
-                 reader cannot yet place there",
-            ));
-        }
-
         // One seam edge and one wire.
         self.reserve_entities(2)?;
         let seam = self
@@ -7934,8 +7951,15 @@ impl<'a> StepBuilder<'a> {
                 let Some(pcurve_ref) = pending_use.pcurve_ref else {
                     continue;
                 };
-                let (pcurve, winding) =
+                let (pcurve, winding, legacy) =
                     self.build_pcurve_for_use(pcurve_ref, surface_ref, face_id, coedge_id)?;
+                if legacy {
+                    self.diagnostics
+                        .push(StepImportDiagnostic::LegacyConePcurve {
+                            edge_curve_entity: edge_curve_ref,
+                            pcurve_entity: pcurve_ref,
+                        });
+                }
                 self.topo.set_coedge_pcurve(coedge_id, pcurve)?;
                 self.topo.set_coedge_periodic_winding(coedge_id, winding)?;
             }
@@ -7949,7 +7973,7 @@ impl<'a> StepBuilder<'a> {
         surface_ref: u64,
         face_id: remus_topology::face::FaceId,
         coedge_id: CoedgeId,
-    ) -> Result<(PCurve, PeriodicWinding), IoError> {
+    ) -> Result<(PCurve, PeriodicWinding, bool), IoError> {
         let entity = self.get_entity(pcurve_ref)?;
         let slots = split_attr_slots(&entity.attrs);
         let declared_surface =
@@ -7999,13 +8023,10 @@ impl<'a> StepBuilder<'a> {
             });
         }
 
-        let BuiltCurve2d {
-            curve: raw_curve,
-            range: raw_range,
-            anchors: raw_anchors,
-        } = self.build_curve2d_at(item_refs[0], 0)?;
+        let raw = self.build_curve2d_at(item_refs[0], 0)?;
         let transform = self.pcurve_transform(surface_ref, face_id)?;
-        if let Curve2D::Nurbs(nurbs) = &raw_curve {
+        let is_step_cone = self.get_entity(surface_ref)?.kind.as_str() == "CONICAL_SURFACE";
+        if let Curve2D::Nurbs(nurbs) = &raw.curve {
             self.reserve_geometry(
                 nurbs.control_points().len(),
                 std::mem::size_of::<Point2>(),
@@ -8013,8 +8034,77 @@ impl<'a> StepBuilder<'a> {
                 0,
             )?;
         }
+        // The earlier Remus writer used millimetres, radians, an apex
+        // placement and a parameter-trimmed basis. Recover only its lines
+        // on generators and parallels, where the entire alternate lift is
+        // certified. A spent budget or any other non-parse error is final.
+        let legacy_line = (is_step_cone
+            && self.legacy_cone_pcurves
+            && self.units
+                == (UnitScale {
+                    length: 1.0,
+                    angle: 1.0,
+                })
+            && transform.origin.y() == 0.0
+            && raw.range.is_some()
+            && raw.anchors.is_none())
+        .then(|| match &raw.curve {
+            Curve2D::Line(line) => Some(BuiltCurve2d {
+                curve: Curve2D::Line(line.clone()),
+                range: raw.range,
+                anchors: None,
+            }),
+            _ => None,
+        })
+        .flatten();
+        let result = self.bind_pcurve_candidate(
+            pcurve_ref,
+            face_id,
+            coedge_id,
+            raw,
+            transform,
+            is_step_cone,
+            false,
+        );
+        match (result, legacy_line) {
+            (Ok((curve, winding)), _) => Ok((curve, winding, false)),
+            (Err(standard @ IoError::ParseError { .. }), Some(raw)) => {
+                match self.bind_pcurve_candidate(
+                    pcurve_ref,
+                    face_id,
+                    coedge_id,
+                    raw,
+                    PcurveTransform::diagonal(1.0, 1.0),
+                    true,
+                    true,
+                ) {
+                    Ok((curve, winding)) => Ok((curve, winding, true)),
+                    Err(IoError::ParseError { .. }) => Err(standard),
+                    Err(error) => Err(error),
+                }
+            }
+            (Err(error), _) => Err(error),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_pcurve_candidate(
+        &self,
+        pcurve_ref: u64,
+        face_id: remus_topology::face::FaceId,
+        coedge_id: CoedgeId,
+        raw: BuiltCurve2d,
+        transform: PcurveTransform,
+        is_step_cone: bool,
+        legacy: bool,
+    ) -> Result<(PCurve, PeriodicWinding), IoError> {
+        let BuiltCurve2d {
+            curve: raw_curve,
+            range: raw_range,
+            anchors: raw_anchors,
+        } = raw;
         let (mut curve, parameter_scale, parameter_shift) =
-            transform_curve2d(raw_curve, transform, pcurve_ref)?;
+            transform_curve2d(transform, raw_curve, pcurve_ref, is_step_cone)?;
         let declared_range = raw_range.map(|(start, end)| {
             (
                 start.mul_add(parameter_scale, parameter_shift),
@@ -8023,6 +8113,16 @@ impl<'a> StepBuilder<'a> {
         });
         let declared_anchors =
             raw_anchors.map(|(start, end)| (transform.point(start), transform.point(end)));
+        if is_step_cone
+            && (declared_range
+                .is_some_and(|(a, b)| !(b - a).abs().is_finite() || (b - a).abs() == 0.0)
+                || declared_anchors
+                    .is_some_and(|(a, b)| !a.0.into_iter().chain(b.0).all(f64::is_finite)))
+        {
+            return Err(IoError::ParseError {
+                reason: format!("PCURVE #{pcurve_ref} has a non-finite or empty transformed trim"),
+            });
+        }
 
         let coedge = self.topo.coedge(coedge_id)?;
         let edge = self.topo.edge(coedge.edge())?;
@@ -8034,8 +8134,14 @@ impl<'a> StepBuilder<'a> {
         let start_point = self.topo.vertex(start_vertex)?.point();
         let end_point = self.topo.vertex(end_vertex)?.point();
         let surface = self.topo.face(face_id)?.surface();
-        let principal_start = Self::surface_uv(surface, start_point)?;
-        let principal_end = Self::surface_uv(surface, end_point)?;
+        let (principal_start, principal_end) = if let FaceSurface::Cone(cone) = surface {
+            cone_vertex_uvs(cone, (start_point, end_point))
+        } else {
+            (
+                Self::surface_uv(surface, start_point)?,
+                Self::surface_uv(surface, end_point)?,
+            )
+        };
         let principal_trace = open_edge_use_trace(
             edge,
             (
@@ -8102,14 +8208,51 @@ impl<'a> StepBuilder<'a> {
                 },
             )
         };
+        let cone = if let FaceSurface::Cone(cone) = surface {
+            Some(cone)
+        } else {
+            None
+        };
+        let linear = Tolerance::new().linear;
+        let trace_tolerance = if legacy {
+            linear
+        } else {
+            self.model_tolerance_cap.min(1e-6)
+        };
+        let certify_line = |line: &Line2D, range| {
+            cone.and_then(|cone| {
+                cone_line_follows_edge(
+                    cone,
+                    edge,
+                    coedge.is_forward(),
+                    (start_point, end_point),
+                    line,
+                    range,
+                    trace_tolerance,
+                )
+            })
+        };
         let range = if let Some(range) = declared_range {
-            match select_full_turn_cylinder_pcurve_range(
-                surface,
-                &curve,
-                edge,
-                coedge.is_forward(),
-                range,
-            ) {
+            let cone_ring = if is_step_cone
+                && let Curve2D::Line(line) = &curve
+                && matches!(edge.curve(), EdgeCurve::Circle(_))
+                && edge.start() == edge.end()
+            {
+                [range, (range.1, range.0)]
+                    .into_iter()
+                    .find(|&range| certify_line(line, range) == Some(true))
+            } else {
+                None
+            };
+            match cone_ring.or_else(|| {
+                select_full_turn_cylinder_pcurve_range(
+                    surface,
+                    &curve,
+                    edge,
+                    coedge.is_forward(),
+                    range,
+                )
+            }) {
                 Some(qualified) => qualified,
                 // The declared range is the pcurve's own trace: it may sit on
                 // any periodic branch, so its ends only have to hit the
@@ -8178,15 +8321,36 @@ impl<'a> StepBuilder<'a> {
                 });
             }
         }
-        let winding = pcurve_winding(
-            surface,
-            (
-                pcurve.evaluate(pcurve.t_start()),
-                pcurve.evaluate(pcurve.t_end()),
-            ),
-            (principal_start, principal_end),
-            pcurve_ref,
-        )?;
+        let ends = (
+            pcurve.evaluate(pcurve.t_start()),
+            pcurve.evaluate(pcurve.t_end()),
+        );
+        if let Some(cone) = cone {
+            let tolerance = edge.effective_tolerance(
+                self.topo
+                    .vertex(start_vertex)?
+                    .tolerance()
+                    .max(self.topo.vertex(end_vertex)?.tolerance()),
+            );
+            let endpoints_match = [(ends.0, start_point), (ends.1, end_point)]
+                .into_iter()
+                .all(|(uv, vertex)| {
+                    let gap = (cone.evaluate(uv.x(), uv.y()) - vertex).length();
+                    gap.is_finite() && gap <= tolerance
+                });
+            let line_proof = if is_step_cone && let Curve2D::Line(line) = pcurve.curve() {
+                certify_line(line, range)
+            } else {
+                None
+            };
+            if !endpoints_match || line_proof == Some(false) || (legacy && line_proof != Some(true))
+            {
+                return Err(IoError::ParseError {
+                    reason: format!("PCURVE #{pcurve_ref} does not lift to its oriented cone edge"),
+                });
+            }
+        }
+        let winding = pcurve_winding(surface, ends, (principal_start, principal_end), pcurve_ref)?;
         Ok((pcurve, winding))
     }
 
@@ -8205,9 +8369,18 @@ impl<'a> StepBuilder<'a> {
                 let offset = point - frame.origin;
                 Ok(Point2::new(offset.dot(frame.x), offset.dot(frame.y)))
             }
+            FaceSurface::Cone(cone) => {
+                let uv = cone_uv(cone, point);
+                if uv.0.into_iter().all(f64::is_finite) {
+                    Ok(uv)
+                } else {
+                    Err(IoError::ParseError {
+                        reason: "non-finite cone PCURVE projection".into(),
+                    })
+                }
+            }
             FaceSurface::Nurbs(_)
             | FaceSurface::Cylinder(_)
-            | FaceSurface::Cone(_)
             | FaceSurface::Sphere(_)
             | FaceSurface::Torus(_) => surface
                 .project_point(point)
@@ -8300,6 +8473,32 @@ impl<'a> StepBuilder<'a> {
                         source.y.dot(target.y) * self.units.length,
                     ),
                 })
+            }
+            FaceSurface::Cone(cone)
+                if self.get_entity(surface_ref)?.kind.as_str() == "CONICAL_SURFACE" =>
+            {
+                let slots = split_attr_slots(&self.get_entity(surface_ref)?.attrs);
+                let (radius, _) = self.conical_radius_slots(surface_ref, &slots)?;
+                let half_angle = cone.half_angle();
+                // ISO 10303-42 §4.5.61: r = R + V tan(semi_angle).
+                // Remus uses signed generator distance from the apex.
+                let offset = radius * half_angle.tan();
+                let scale = self.units.length / half_angle.sin();
+                let slant_origin = offset / half_angle.sin();
+                if self.conical_radius_is_negative(surface_ref)?
+                    || !slant_origin.is_finite()
+                    || !scale.is_finite()
+                    || scale <= 0.0
+                {
+                    return Err(IoError::ParseError {
+                        reason: format!(
+                            "CONICAL_SURFACE #{surface_ref} has an invalid PCURVE chart"
+                        ),
+                    });
+                }
+                let mut transform = PcurveTransform::diagonal(self.units.angle, scale);
+                transform.origin = Point2::new(0.0, slant_origin);
+                Ok(transform)
             }
             FaceSurface::Cylinder(_) | FaceSurface::Cone(_) => Ok(PcurveTransform::diagonal(
                 self.units.angle,
@@ -11924,113 +12123,6 @@ const DEFAULT_PLACEMENT_AXIS: Vec3 = Vec3::new(0.0, 0.0, 1.0);
 /// turn about the axis. Substituting it would rotate the frame of every
 /// placement that omits its ref_direction, moving circle and ellipse phase,
 /// toroid seams and conic axes by 90 degrees.
-fn transform_curve2d(
-    curve: Curve2D,
-    transform: PcurveTransform,
-    pcurve_ref: u64,
-) -> Result<(Curve2D, f64, f64), IoError> {
-    let invalid = |reason: &str| IoError::ParseError {
-        reason: format!("PCURVE #{pcurve_ref} cannot be transformed exactly: {reason}"),
-    };
-    match curve {
-        Curve2D::Line(line) => {
-            let direction = transform.vector(line.direction());
-            let scale = direction.length();
-            if !scale.is_finite() || scale <= f64::EPSILON {
-                return Err(invalid("its line direction collapses"));
-            }
-            let line = Line2D::new(transform.point(line.origin()), direction)
-                .map_err(|_| invalid("its line direction is invalid"))?;
-            Ok((Curve2D::Line(line), scale, 0.0))
-        }
-        Curve2D::Circle(circle) => {
-            let center = transform.point(circle.center());
-            let axis_a = transform.vector(Vec2::new(circle.radius(), 0.0));
-            let axis_b = transform.vector(Vec2::new(0.0, circle.radius()));
-            transformed_ellipse(center, axis_a, axis_b, true, pcurve_ref)
-        }
-        Curve2D::Ellipse(ellipse) => {
-            let (sin_rotation, cos_rotation) = ellipse.rotation().sin_cos();
-            let axis_a = transform.vector(Vec2::new(
-                ellipse.semi_major() * cos_rotation,
-                ellipse.semi_major() * sin_rotation,
-            ));
-            let axis_b = transform.vector(Vec2::new(
-                -ellipse.semi_minor() * sin_rotation,
-                ellipse.semi_minor() * cos_rotation,
-            ));
-            transformed_ellipse(
-                transform.point(ellipse.center()),
-                axis_a,
-                axis_b,
-                false,
-                pcurve_ref,
-            )
-        }
-        Curve2D::Nurbs(nurbs) => {
-            let control_points = nurbs
-                .control_points()
-                .iter()
-                .map(|point| transform.point(*point))
-                .collect();
-            let transformed = NurbsCurve2D::new(
-                nurbs.degree(),
-                nurbs.knots().to_vec(),
-                control_points,
-                nurbs.weights().to_vec(),
-            )
-            .map_err(|error| invalid(&format!("NURBS reconstruction failed: {error}")))?;
-            Ok((Curve2D::Nurbs(transformed), 1.0, 0.0))
-        }
-    }
-}
-
-fn transformed_ellipse(
-    center: Point2,
-    axis_a: Vec2,
-    axis_b: Vec2,
-    prefer_circle: bool,
-    pcurve_ref: u64,
-) -> Result<(Curve2D, f64, f64), IoError> {
-    let length_a = axis_a.length();
-    let length_b = axis_b.length();
-    let scale = length_a.max(length_b).max(1.0);
-    let orthogonal = axis_a.dot(axis_b).abs() <= 128.0 * f64::EPSILON * scale * scale;
-    let determinant = axis_a.x().mul_add(axis_b.y(), -(axis_a.y() * axis_b.x()));
-    if !length_a.is_finite()
-        || !length_b.is_finite()
-        || length_a <= f64::EPSILON
-        || length_b <= f64::EPSILON
-        || !orthogonal
-        || determinant <= 0.0
-    {
-        return Err(IoError::ParseError {
-            reason: format!(
-                "PCURVE #{pcurve_ref} has a conic whose parameter-space unit transform is not an orientation-preserving orthogonal ellipse"
-            ),
-        });
-    }
-    let equal = (length_a - length_b).abs() <= 128.0 * f64::EPSILON * scale;
-    if prefer_circle && equal {
-        let circle = Circle2D::new(center, 0.5 * (length_a + length_b)).map_err(|error| {
-            IoError::ParseError {
-                reason: format!("PCURVE #{pcurve_ref} circle transform failed: {error}"),
-            }
-        })?;
-        return Ok((Curve2D::Circle(circle), 1.0, axis_a.y().atan2(axis_a.x())));
-    }
-    let (major, minor, shift) = if length_a >= length_b {
-        (axis_a, length_b, 0.0)
-    } else {
-        (axis_b, length_a, -std::f64::consts::FRAC_PI_2)
-    };
-    let ellipse = Ellipse2D::new(center, major.length(), minor, major.y().atan2(major.x()))
-        .map_err(|error| IoError::ParseError {
-            reason: format!("PCURVE #{pcurve_ref} ellipse transform failed: {error}"),
-        })?;
-    Ok((Curve2D::Ellipse(ellipse), 1.0, shift))
-}
-
 fn pcurve_uv_tolerance(points: &[Point2]) -> f64 {
     let scale = points
         .iter()
@@ -12442,7 +12534,7 @@ fn select_pcurve_range(
 /// modulo a period of `periodic`, as a loop round a cylinder does) is the
 /// whole loop, but both its ends project onto one parameter. Its range is
 /// the whole domain, run the way the use leaves its start (`leaving`); when
-/// the curve's seam is not at the vertex (OCCT writes periodic B-splines
+/// the curve's seam is not at the vertex (the reference kernel writes periodic B-splines
 /// whose domain starts half a turn from it), `curve` is first replaced by
 /// the same curve re-seated at the vertex (see [`reseat_closed_nurbs2d`]).
 /// The loop must wind round the surface as the edge's use does
@@ -16520,10 +16612,10 @@ mod tests {
         );
     }
 
-    /// OCCT's periodic rational quadratic circle of radius 1.64 (knot
+    /// The reference kernel's periodic rational quadratic circle of radius 1.64 (knot
     /// multiplicities `(1,2,2,2,2,1)`), starting at (−1.64, 0) and passing
     /// (1.64, 0) at parameter π, as written for the #1832 sweep caps.
-    fn occt_periodic_circle() -> NurbsCurve2D {
+    fn reference_periodic_circle() -> NurbsCurve2D {
         let third = std::f64::consts::TAU / 3.0;
         NurbsCurve2D::new(
             2,
@@ -16575,8 +16667,8 @@ mod tests {
         )
         .unwrap();
         for (curve, seam) in [
-            (occt_periodic_circle(), std::f64::consts::PI),
-            (occt_periodic_circle(), 1.0),
+            (reference_periodic_circle(), std::f64::consts::PI),
+            (reference_periodic_circle(), 1.0),
             (cubic.clone(), 0.37),
             (cubic, 0.5),
         ] {
@@ -16658,7 +16750,7 @@ mod tests {
             (true, None, (PI, 3.0 * PI)),
             (false, None, (3.0 * PI, PI)),
         ] {
-            let mut curve = Curve2D::Nurbs(occt_periodic_circle());
+            let mut curve = Curve2D::Nurbs(reference_periodic_circle());
             let range = derive_pcurve_range(
                 &mut curve,
                 &edge,
@@ -16691,7 +16783,7 @@ mod tests {
     }
 
     /// A closed pcurve already seated at its vertex is also run the way the
-    /// use leaves the vertex, not by coedge sense: the OCCT circle leaves
+    /// use leaves the vertex, not by coedge sense: the reference circle leaves
     /// (−1.64, 0) towards +y, so a use leaving −y runs it backwards.
     #[test]
     fn closed_nurbs_pcurve_seated_at_its_vertex_follows_the_use_direction() {
@@ -16702,13 +16794,13 @@ mod tests {
         let vertex = topo.add_vertex(Vertex::new(circle.evaluate(0.0), Tolerance::new().linear));
         let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(circle));
         edge.set_trim(Some((0.0, TAU)));
-        let at = occt_periodic_circle().evaluate(0.0);
+        let at = reference_periodic_circle().evaluate(0.0);
         for (leaving, expected) in [
             (Some(Vec2::new(0.0, -1.0)), (TAU, 0.0)),
             (Some(Vec2::new(0.0, 1.0)), (0.0, TAU)),
             (None, (0.0, TAU)),
         ] {
-            let mut curve = Curve2D::Nurbs(occt_periodic_circle());
+            let mut curve = Curve2D::Nurbs(reference_periodic_circle());
             let range = derive_pcurve_range(
                 &mut curve,
                 &edge,
@@ -20639,9 +20731,10 @@ mod tests {
     fn cylindrical_pcurve_transform_composes_angle_and_length_units() {
         let raw = Curve2D::Line(Line2D::new(Point2::new(180.0, 2.0), Vec2::new(0.0, 1.0)).unwrap());
         let (transformed, parameter_scale, parameter_shift) = transform_curve2d(
-            raw,
             PcurveTransform::diagonal(std::f64::consts::PI / 180.0, 25.4),
+            raw,
             77,
+            false,
         )
         .unwrap();
         let Curve2D::Line(line) = transformed else {

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shape query utilities.
 
 use remus_math::compact_sort::CompactSort;

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Guard for the deepened wall-opening union (the plane-face stranded-rim
 //! case, the snapClip join-edges export root).
 //!

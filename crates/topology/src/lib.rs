@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! # remus-topology
 //!
 //! Boundary representation (B-Rep) topological data structures.

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Point containment tests for UV-space hole detection.
 
 use remus_math::curves2d::Curve2D;

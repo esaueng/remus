@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Link section PaveBlocks with existing boundary PaveBlocks.
 //!
 //! After ForceInterfEE has grouped boundary PBs into CommonBlocks,

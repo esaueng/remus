@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Rolling-ball (arc) joint offsets, checked against the Minkowski closed form.
 //!
 //! Every figure here is derived, not recorded. Offsetting a convex polyhedron

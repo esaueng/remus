@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Geometry-aware snap tolerance for vertex/edge deduplication during fillet assembly.
 //!
 //! Replaces hardcoded tolerance multipliers with values that scale relative to

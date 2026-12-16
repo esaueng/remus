@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Replay one captured boolean operand pair natively.
 //!
 //! The tool-side capture writes `<op>-<n>.bin` per operand; this loads two of

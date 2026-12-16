@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Final shell and solid assembly from offset faces and wire loops.
 
 use remus_math::compact_sort::CompactSort;

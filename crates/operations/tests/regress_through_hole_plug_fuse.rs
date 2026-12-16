@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Filling a through-hole is `body ∪ cylinder(bore)`, and it must stay exact.
 //!
 //! The plug's wall is coincident with the bore wall over its whole area, so the

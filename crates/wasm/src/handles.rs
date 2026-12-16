@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Entity handle resolution and ID conversion helpers.
 //!
 //! The `resolve_*` methods convert raw `u32` handles from JavaScript

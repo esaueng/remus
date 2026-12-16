@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Coordinate/type conversions between 3D, UV, and topology types.
 
 use remus_math::det_hash::DetHashMap;

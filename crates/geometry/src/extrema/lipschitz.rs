@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Lipschitz global optimizer for 2D parameter-space minimization.
 //!
 //! Uses interval subdivision with Lipschitz pruning: cells whose lower

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Face classification -- determines if a sub-face is inside/outside
 //! the opposing solid.
 //!

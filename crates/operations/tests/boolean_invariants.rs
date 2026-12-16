@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Boolean operation mathematical invariant tests.
 //!
 //! Verifies conservation laws, commutativity, and algebraic identities

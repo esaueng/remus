@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Approximation-path census.
 //!
 //! Reports, per operation, whether it produced an exact analytic B-Rep or

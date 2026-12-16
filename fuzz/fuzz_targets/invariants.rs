@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Property oracles for the structured targets.
 //!
 //! A crash fuzzer would have found none of the fourteen kernel defects that

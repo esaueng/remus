@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 use crate::MathError;
 use crate::predicates::orient2d;
 use crate::vec::Point2;

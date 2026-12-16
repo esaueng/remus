@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Face tessellation dispatcher with UV computation.
 
 use remus_topology::Topology;
