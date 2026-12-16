@@ -61,17 +61,19 @@ Baseline, 2026-12-16, `ci-test` profile, kernel main at `0cf328e4`.
 
 | Verdict | Block-boss | Pipe tee |
 | --- | ---: | ---: |
-| `pass` | 2,537 | 759 |
+| `pass` | 2,534 | 747 |
 | `limit` | 113 | 125 |
 | `gap` | 3,279 | 737 |
-| `wrong` | 48 | 0 |
-| `inconclusive` | 23 | 119 |
+| `wrong` | 33 | 0 |
+| `inconclusive` | 41 | 131 |
 | `skipped` | 0 | 60 |
 
-The gap rate is 54.9 % on block-boss and 45.5 % on the tee (gaps over pass,
+The gap rate is 55.0 % on block-boss and 45.8 % on the tee (gaps over pass,
 limit, gap and wrong). 735 block-boss passes are held to the box-edge closed
-form and 117 tee passes to the circular-rim form. The blend takes 106 ms at
-the median and 1.4 s at p95 on block-boss, and 678 ms and 2.8 s on the tee.
+form and 117 tee passes to the circular-rim form. The blend takes 105 ms at
+the median and 1.5 s at p95 on block-boss, and 667 ms and 2.8 s on the tee.
+A second run of each family, gated against its baseline, reproduced it
+case for case.
 
 Timing, measured on one machine at `--jobs 4`:
 
@@ -94,10 +96,11 @@ Top gap classes:
 | 268 | block-boss | `fillet` | `unproven` | `postcondition-failed`: free boundary edges |
 | 148 | pipe-tee | `fillet` | `unproven` | `trimming-failure` |
 
-**P0: 48 `wrong` cases on block-boss, none on the tee.** They were not
-fixed in phase 1.
+**P0: 33 `wrong` cases on block-boss, none on the tee.** They were not
+fixed in phase 1. Every one is proven: by validation, by the material
+probes, by a closed form, or by exact surface readings.
 
-- **An invalid body returned (21 cases).** The result fails
+- **An invalid body returned (21 cases, #2442).** The result fails
   `validate_solid` with an Euler characteristic off by one:
   - chamfers of the boss-foot seams: seeds 35, 153, 259, 364 and 686, in 13 cases;
   - fillets of the boss-foot seams: seeds 468, 658, 689, 713 and 844, in 8 cases.
@@ -105,23 +108,32 @@ fixed in phase 1.
   The smallest is seed 35, rung 3: a 78.5 × 77 × 24.5 block at (33, −6)
   with an r17.5 boss of height 48.5 at (30.25, −9), its foot seams chamfered
   at d = 5.25. The result has V − E + F = 3 where 2 + L = 4.
-- **A chamfer that spreads along a tangent run (20 cases).** Seeds 89, 232,
-  534 and 882 chamfer one block edge, and the result also chamfers the
-  edges that continue it tangentially: a collinear segment, or a boss rim it
-  is tangent to. The result is exactly the chamfer of the G1 chain, which
-  passes when judged over the chain. The planar and analytic chamfer routes
-  do this silently. `chamfer_v2` instead refuses
-  (`chamfer-tangent-chain-required`, "chamfer the chain"), and the wasm
-  route tries the planar engine first.
-- **A chamfer that cuts past its edge (6 cases).** On seed 376 a straight
-  block-top edge's line is tangent to the flush boss's top rim 7.75 beyond
-  the edge's end. The chamfer also bevels that rim, removing 4.0 mm³ more
-  than the box-edge closed form at rung 1.
-- **A chamfer that changes the boss wall (1 case).** On seed 432, rung 5,
-  chamfering the block top's edges at d = 5 changes the boss wall 13 above
-  the block top, outside the 10-wide zone.
+- **A chamfer that spreads along a tangent run (9 cases, #2443).** Seeds
+  89, 232, 534 and 882 chamfer one block edge, and the result also chamfers
+  the edges that continue it tangentially: a collinear segment, or a boss
+  rim it is tangent to. The result is exactly the chamfer of the G1 chain.
+  The planar and analytic chamfer routes do this silently. `chamfer_v2`
+  instead refuses (`chamfer-tangent-chain-required`, "chamfer the chain"),
+  and the wasm route tries the planar engine first. The oracle now holds a
+  chamfer to its unselected G1 continuations. Proven wrong: 89/0–2, 89/4–5,
+  882/0–1, 882/3 and 882/5. The other 15 rungs of these seeds (89/3,
+  232/0–5, 534/0–5, 882/2, 882/4) show the same defect but stay
+  `inconclusive`: each result has an ellipse edge where the bevel meets the
+  boss, the exact distance query refuses a body with one, and a mesh
+  reading decides nothing.
+- **A chamfer that cuts past its edge (3 cases, #2444).** On seed 376 a
+  straight block-top edge's line is tangent to the flush boss's top rim
+  7.75 beyond the edge's end. The chamfer also bevels that rim, removing
+  4.0 mm³ more than the box-edge closed form at rung 1. Proven wrong:
+  376/1, 376/3–4; 376/0, 376/2 and 376/5 are `inconclusive` for the same
+  reason.
 
-The 48 cases are in the committed baseline's ledger, but the gate does not
+#2445 (a chamfer changing the boss wall 13 above the block top, seed 432,
+rung 5) was an oracle false positive: the result's mesh strayed 3.4
+deflections from a boss wall the exact query and the boundary test put the
+points on. Mesh readings no longer decide a difference, and 432/5 passes.
+
+The 33 cases are in the committed baseline's ledger, but the gate does not
 allow any `wrong`. The block-boss job fails nightly until they are fixed,
 and the tee job gates normally.
 
@@ -134,7 +146,17 @@ and the tee job gates normally.
 - *Filleted tees mesh open.* 116 tee fillets validate but mesh open and stay
   `inconclusive`. All but one are on equal tees, on the outer or the bore seam.
 - *Exact distance limit.* The exact point-to-solid distance certifies edge
-  minima only on line and circle carriers, so the tee's ellipse and walked
-  edges are measured from the mesh with a stated slack.
+  minima only on line and circle carriers. On a body with ellipse or walked
+  edges (the tee, or a chamfered boss rim) a point the other witnesses
+  cannot place stays undecided: the mesh bounds it only from above. 18
+  block-boss cases and 12 tee chamfers (seeds 149 and 272) are
+  `inconclusive` for this reason. A certified distance to those carriers
+  would decide them.
+- *Tessellation straying past its deflection.* The 432/5 result's mesh lies
+  0.038 (3.4 deflections) from its boss wall.
+- *A shallow tee cut that changes nothing.* A boolean cut of a box 0.012
+  deep into a pipe tee's cap returns the tee unchanged (13 faces, the same
+  volume) without an error. Seen while writing an oracle test; not yet
+  reduced.
 - *Tee construction refusals.* 60 tee cases are skipped because the exact
   boolean pipeline refuses to build the part.

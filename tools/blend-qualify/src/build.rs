@@ -435,6 +435,44 @@ pub fn blended_edges(
     Ok(zone)
 }
 
+/// Edges a chamfer of `selected` must leave alone although they continue
+/// its G1 ridgeline.
+///
+/// The chamfer route chamfers exactly the selection (and
+/// `chamfer_v2` refuses a selection that ends inside a tangent chain), so a
+/// built result has to keep these. A fillet rounds the whole ridgeline by
+/// design ([`blended_edges`]), so it has none.
+///
+/// # Errors
+///
+/// Topology lookups, or a chain expansion the blend crate refuses.
+pub fn unselected_continuations(
+    topo: &Topology,
+    solid: SolidId,
+    selected: &Selected,
+    op: Op,
+) -> Result<Vec<EdgeId>, OperationsError> {
+    if op != Op::Chamfer {
+        return Ok(Vec::new());
+    }
+    let chains = remus_blend::g1_chain::g1_chains(
+        topo,
+        solid,
+        &selected.edges,
+        remus_math::tolerance::Tolerance::new(),
+    )
+    .map_err(|error| OperationsError::InvalidInput {
+        reason: format!("g1 chain expansion: {error}"),
+    })?;
+    let mut out: Vec<EdgeId> = Vec::new();
+    for edge in chains.into_iter().flatten() {
+        if !selected.edges.contains(&edge) && !out.contains(&edge) {
+            out.push(edge);
+        }
+    }
+    Ok(out)
+}
+
 /// Resolve the recipe's selection on the built part.
 ///
 /// # Errors

@@ -298,6 +298,17 @@ impl Indexed<'_> {
 
     /// Distance from `p` to the nearest triangle, giving up at `limit`.
     fn nearest(&self, p: [f64; 3], limit: f64) -> f64 {
+        self.nearest_by(p, limit, point_triangle_distance)
+    }
+
+    /// Smallest `measure(p, triangle)` below `limit` (else `limit`), for a
+    /// measure no smaller than the distance to the triangle's box.
+    fn nearest_by(
+        &self,
+        p: [f64; 3],
+        limit: f64,
+        measure: impl Fn([f64; 3], &[[f64; 3]; 3]) -> f64,
+    ) -> f64 {
         let mut best = limit;
         let mut stack = Vec::new();
         if !self.nodes.is_empty() {
@@ -311,7 +322,7 @@ impl Indexed<'_> {
             match node.content {
                 Content::Run(start) => {
                     for t in self.run(start) {
-                        best = best.min(point_triangle_distance(p, t));
+                        best = best.min(measure(p, t));
                     }
                 }
                 Content::Children(left, right) => {
@@ -332,6 +343,23 @@ impl Indexed<'_> {
     #[must_use]
     pub fn distance(&self, p: [f64; 3]) -> f64 {
         self.nearest(p, f64::INFINITY)
+    }
+
+    /// Distance from `p` to the nearest mesh vertex, if one lies within
+    /// `radius`. Mesh vertices are evaluated surface points, so this bounds
+    /// the distance to the surface from above.
+    #[must_use]
+    pub fn vertex_within(&self, p: [f64; 3], radius: f64) -> Option<f64> {
+        let limit = radius.next_up();
+        let best = self.nearest_by(p, limit, |p, t| {
+            t.iter()
+                .map(|v| {
+                    let d = [v[0] - p[0], v[1] - p[1], v[2] - p[2]];
+                    d[0].hypot(d[1]).hypot(d[2])
+                })
+                .fold(f64::INFINITY, f64::min)
+        });
+        (best <= radius).then_some(best)
     }
 
     /// Whether any triangle lies within `radius` of `p`.
@@ -519,6 +547,10 @@ mod tests {
         assert_eq!(index.inside([-0.5, 2.0, 0.5]), Some(false));
         assert!(index.within([0.5, 0.5, 0.75], 0.25 + 1e-12));
         assert!(!index.within([0.5, 0.5, 0.75], 0.24));
+        assert_eq!(index.vertex_within([1.0, 1.0, 1.0], 1e-9), Some(0.0));
+        assert_eq!(index.vertex_within([0.5, 0.5, 1.0], 0.1), None);
+        let near = index.vertex_within([1.0, 1.0, 1.1], 0.2).unwrap();
+        assert!((near - 0.1).abs() < 1e-12);
         for p in [[0.5, 0.5, 0.75], [2.0, 2.0, 0.5], [-1.0, 0.25, 3.0]] {
             assert!((index.distance(p) - cube.distance(p)).abs() < 1e-15);
         }

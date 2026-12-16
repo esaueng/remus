@@ -191,11 +191,9 @@ fn an_empty_selection_is_skipped() {
     }
 }
 
-#[test]
-fn the_pipe_tee_outer_seam_fillets_like_the_runout_regression() {
-    // `crates/io/tests/fillet_pipe_tee_runout.rs`: a Ø30/Ø24 equal tee whose
-    // outer seam fillets at R2, the band running out at both ends.
-    let recipe = Recipe {
+/// The #2429 tee: a Ø30/Ø24 equal tee whose outer seam fillets at R2.
+fn runout_tee() -> Recipe {
+    Recipe {
         family: PIPE_TEE.to_owned(),
         part: Part::PipeTee(Tee {
             origin: [0.0; 3],
@@ -212,7 +210,14 @@ fn the_pipe_tee_outer_seam_fillets_like_the_runout_regression() {
             region: Region::Outer,
             pick: 0,
         },
-    };
+    }
+}
+
+#[test]
+fn the_pipe_tee_outer_seam_fillets_like_the_runout_regression() {
+    // `crates/io/tests/fillet_pipe_tee_runout.rs`: the band runs out at both
+    // ends.
+    let recipe = runout_tee();
     let row = evaluate(&recipe, None, None);
     assert_eq!(row.edges, Some(4), "{row:#?}");
     assert_eq!(row.convexity, Some(Convexity::Concave), "{row:#?}");
@@ -232,4 +237,136 @@ fn a_one_edge_fillet_is_judged_over_its_g1_ridgeline() {
     let checks = row.checks.as_ref().unwrap();
     assert!(checks.zone_edges.unwrap() > 1, "{row:#?}");
     assert_eq!(row.verdict, Verdict::Pass, "{row:#?}");
+}
+
+#[test]
+fn a_chamfer_of_the_fillets_area_is_wrong() {
+    // Review of #2440: an equal-setback chamfer removing exactly the area an
+    // R1.5 round would, (1 − π/4)·1.5² = ½d², on an isolated box edge. The
+    // volume matches the closed form, the edge is gone and nothing changes
+    // outside the zone; only the profile tells it from the fillet asked for.
+    let recipe = closed_form_recipe(Op::Fillet, 1.5).recipe;
+    let d = 1.5 * (2.0 * (1.0 - std::f64::consts::FRAC_PI_4)).sqrt();
+    let row = evaluate_with(&recipe, None, None, |topo, solid, edges, _| {
+        apply_blend(topo, solid, edges, Op::Chamfer, d)
+    });
+    assert_eq!(row.verdict, Verdict::Wrong, "{row:#?}");
+    let reason = row.reason.unwrap();
+    assert!(reason.contains("profile"), "{reason}");
+}
+
+#[test]
+fn a_change_of_one_deflection_on_a_distant_tee_cap_does_not_pass() {
+    // Review of #2440: the tee's ellipse and walked edges keep the exact
+    // distance query from reading it, so its surfaces are read from the mesh.
+    // Grow the filleted tee about the far end of its run by 1.2e-4: the near
+    // cap, 100 away and far from the seam, moves out by 0.012, about one
+    // mesh deflection (the part diagonal is about 118). That is within the
+    // mesh's own uncertainty: undecided, never agreement. (A 0.012 deep
+    // boolean recess in the cap was the first choice; the cut returns the
+    // tee unchanged.)
+    let recipe = runout_tee();
+    let row = damaged(&recipe, |topo, solid| {
+        let grow = 1.0 + 1.2e-4;
+        for step in [
+            Mat4::translation(-50.0, 0.0, 0.0),
+            Mat4::scale(grow, grow, grow),
+            Mat4::translation(50.0, 0.0, 0.0),
+        ] {
+            transform_solid(topo, solid, &step).unwrap();
+        }
+        solid
+    });
+    assert_ne!(row.verdict, Verdict::Pass, "{row:#?}");
+    assert!(
+        matches!(row.verdict, Verdict::Wrong | Verdict::Inconclusive),
+        "{row:#?}"
+    );
+}
+
+#[test]
+fn a_chamfer_carried_onto_a_short_unselected_continuation_is_wrong() {
+    // Review of #2440: a boss tangent to the block's back side, flush with
+    // its top, 0.5 from the block's end, splits the back top edge in two
+    // collinear edges between the same faces. Chamfering the long one and
+    // its 0.5 continuation as well keeps every change inside the zone
+    // around the long one; only the continuation's own points show it.
+    let recipe = Recipe {
+        family: BLOCK_BOSS.to_owned(),
+        part: Part::BlockBoss {
+            block: Block {
+                min: [-7.0, -3.0],
+                size: [53.0, 69.0, 26.0],
+            },
+            boss: Boss {
+                center: [45.5, 57.75],
+                radius: 8.25,
+                height: 26.0,
+            },
+        },
+        op: Op::Chamfer,
+        value: 0.34375,
+        selection: Selection {
+            kind: SelectionKind::OneEdge,
+            region: Region::Any,
+            pick: 0,
+        },
+    };
+    let mut found = None;
+    for pick in 0..64 {
+        let mut recipe = recipe.clone();
+        recipe.selection.pick = pick;
+        let spread = std::cell::Cell::new(false);
+        let row = evaluate_with(&recipe, None, None, |topo, solid, edges, recipe| {
+            let chain: Vec<EdgeId> = remus_blend::g1_chain::g1_chains(
+                topo,
+                solid,
+                edges,
+                remus_math::tolerance::Tolerance::new(),
+            )
+            .unwrap()
+            .concat();
+            let short = chain
+                .iter()
+                .filter(|edge| !edges.contains(edge))
+                .all(|&edge| edge_length(topo, edge) < 1.0);
+            if chain.len() == 2 && short {
+                spread.set(true);
+                apply_blend(topo, solid, &chain, recipe.op, recipe.value)
+            } else {
+                apply_blend(topo, solid, edges, recipe.op, recipe.value)
+            }
+        });
+        if spread.get() {
+            found = Some(row);
+            break;
+        }
+    }
+    let row = found.expect("no edge of the part continues into a short collinear one");
+    assert_eq!(row.verdict, Verdict::Wrong, "{row:#?}");
+    let reason = row.reason.unwrap();
+    assert!(reason.contains("unselected_edge_blended"), "{reason}");
+}
+
+fn edge_length(topo: &Topology, edge: EdgeId) -> f64 {
+    let data = topo.edge(edge).unwrap();
+    let a = topo.vertex(data.start()).unwrap().point();
+    let b = topo.vertex(data.end()).unwrap().point();
+    (b - a).length()
+}
+
+#[test]
+fn a_refusal_that_moves_its_input_is_wrong() {
+    // Review of #2440: a typed refusal that leaves the input translated by
+    // 1 keeps its counts, validity and volume; its geometry has moved.
+    let recipe = closed_form_recipe(Op::Fillet, 1.5).recipe;
+    let row = evaluate_with(&recipe, None, None, |topo, solid, _: &[EdgeId], _| {
+        transform_solid(topo, solid, &Mat4::translation(1.0, 0.0, 0.0)).unwrap();
+        Err::<Blended, _>(OperationsError::InvalidInput {
+            reason: "refused".into(),
+        })
+    });
+    assert_eq!(row.verdict, Verdict::Wrong, "{row:#?}");
+    let reason = row.reason.unwrap();
+    assert!(reason.starts_with("refusal_changed_input"), "{reason}");
 }

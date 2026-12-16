@@ -80,7 +80,10 @@ The walking fillet rounds whole G1 ridgelines, not just the named edges
 (`crates/blend/src/fillet_builder.rs` expands each seed through
 `g1_chain::g1_chains`). The oracle applies the same expansion and judges the
 fillet over the ridgeline, recording the edge count as `zone_edges`. The
-chamfer route chamfers exactly the selection.
+chamfer route chamfers exactly the selection: `chamfer_v2` refuses a
+selection that ends inside a tangent chain
+(`chamfer-tangent-chain-required`), so the oracle holds a built chamfer to
+leaving the chain's unselected edges in place (check 2 below).
 
 ## Verdicts
 
@@ -93,9 +96,12 @@ chamfer route chamfers exactly the selection.
 | `inconclusive` | A check was undecided, the result mesh is open, or the worker timed out or crashed. |
 | `skipped` | The part could not be built or did not verify (validation errors or an open input mesh), or the selection found nothing. Not a blend verdict. |
 
-A refused case is also checked for damage to its input: the same entity
-counts, no validation errors, and a volume within 1e-5 relative. A refusal
-that leaves its input changed is `wrong` (`refusal_changed_input`).
+A refused case is also checked for damage to its input. Every entity of the
+input solid is compared with an untouched copy of the arena: the solid, its
+faces, wires, edges and vertices, by handle and by their full debug text
+(geometry, tolerances, orientation). Slots the refusal allocated elsewhere in
+the arena do not count. A refusal that leaves the input solid changed in any
+way, a translation included, is `wrong` (`refusal_changed_input`).
 
 ## Oracle
 
@@ -130,9 +136,21 @@ Volumes come from `solid_volume` at that deflection.
    decisively measurable (over ten times the decided band plus mesh slack,
    and over 5 % of the size) must leave the result's surface. An edge whose
    every such point still lies on the result is `edge_left_sharp`.
-2. *Volume sign.* A convex selection must lose material and a concave one
+2. *The blend's cross-section, where it is exact* (`profile`). On a straight
+   edge between two planes, or a circle where a plane square to a coaxial
+   cylinder meets it, the blend's section in the plane normal to the edge is
+   known exactly. For a fillet it is the arc of radius r tangent to both
+   faces; for a chamfer, the chord between the points d back along each
+   face. Three points of that section must lie on the result, at each of
+   seven points along the edge whose section no other edge comes within 1.5
+   setbacks of. This tells a chamfer from a fillet of the same area.
+
+   *Unselected continuations* (`unselected_edge_blended`): the chamfer
+   route must leave in place the edges continuing the selection's G1 chain,
+   so seven interior points of each must still lie on the result.
+3. *Volume sign.* A convex selection must lose material and a concave one
    gain it (`volume_sign`). Mixed selections have no sign check.
-3. *Closed form,* where it is exact (`volume_closed_form`):
+4. *Closed form,* where it is exact (`volume_closed_form`):
    - `line_between_planes`: one straight convex edge between two planes,
      each end on a third plane square to the edge, the faces clear of other
      edges for 1.05 setbacks along them and 1.5 across the end caps. The
@@ -145,10 +163,10 @@ Volumes come from `solid_volume` at that deflection.
      the axis at `R ∓ x̄` (outer wall or bore).
 
    Elsewhere the volume is held only by its sign and the zone envelope.
-4. *Zone envelope.* `|ΔV|` must not exceed the zone's volume, `πρ²` times
+5. *Zone envelope.* `|ΔV|` must not exceed the zone's volume, `πρ²` times
    the polyline length plus a ball of radius ρ at each open end
    (`volume_outside_zone`).
-5. *Material outside the zone.* Probes are taken from three sources:
+6. *Material outside the zone.* Probes are taken from three sources:
    - 48 surface samples per body, at ±10 deflections along the normal;
    - 32 uniform probes in the union's box (padded 5 %);
    - up to 240 probes at ±½ and ±1 reach about each edge along both normals,
@@ -160,11 +178,11 @@ Volumes come from `solid_volume` at that deflection.
    Inside it, a convex selection may only remove material and a concave one
    only add it (`material_added_at_convex`, `material_removed_at_concave`).
    No classified probe outside the zone leaves locality undecided.
-6. *Surface outside the zone.* Every B-rep vertex, three points of every
+7. *Surface outside the zone.* Every B-rep vertex, three points of every
    edge, and the mesh vertices strided to 4,000 points in all, taken from
    each body beyond the zone (plus a band), must lie on the other body's
    boundary (`surface_outside_zone`). A zone wider than half the diagonal
-   leaves this and check 5 undecided (`zone_too_wide`).
+   leaves this and check 6 undecided (`zone_too_wide`).
 
 **Bands**, from `tools/edit-qualify`, D the part diagonal:
 
@@ -174,16 +192,41 @@ Volumes come from `solid_volume` at that deflection.
 | Volume, exact readings | `≤ 1e-12` relative | — |
 | Volume after refinement at deflection/4 | `≤ 1e-10·V + drift` | `> 1e-5·V + 10 × drift` |
 
-`drift` is how far each volume moved between the two deflections. Surface
-distances come from `remus_check::distance`'s exact query, re-read from
-three nudged points (the nudge added back) when a trim test is undecidable.
-That query certifies edge minima only on line and circle carriers, so on a
-body with an ellipse or a walked edge it fails. There the distance is read
-from the body's mesh, with a slack of two deflections per mesh reading added
-to both bands. The judged quantity is the excess, a point's distance to the
-other body minus its distance to its own body. A boolean seam edge whose
-curve strays from its faces by more than its tolerance then does not read as
-a difference; the row counts such points as `surface_self_off`.
+`drift` is how far each volume moved between the two deflections.
+
+**Surface readings.** A point's distance to a body is known only as an
+interval `[lo, hi]`, and uncertainty never widens agreement: a point agrees
+only if `hi` is within the agreement band, differs only if `lo` is beyond
+the decided band, and is undecided otherwise. The readings:
+
+- *The body's mesh* gives `hi = d + 2δ`, δ the deflection, and no `lo`:
+  a tessellation can stray from its surface by more than its deflection
+  (in the block-boss sweep a boss wall read 3.4δ off a result it lies on,
+  which the boundary test and the exact query confirm), so a mesh distance
+  never decides a difference. A point that only the mesh reads stays
+  undecided.
+- *The exact query* (`remus_check::distance`, re-read from three nudged
+  points with the nudge added back) gives `hi`. It gives `lo` only on a body
+  whose faces are all analytic. On a NURBS face it is a local Newton
+  projection: a real surface point, but not necessarily the nearest. It also
+  certifies edge minima only on line and circle carriers, so it fails on a
+  body with an ellipse or a walked edge.
+- *These upper bounds*, each a real point of the boundary, are tried when
+  the above leave `hi` above the band:
+  - the body's own boundary test (`is_point_on_boundary`) at the agreement
+    band;
+  - a coincident mesh vertex;
+  - the single-face query (`point_to_face`) on each face that reads;
+  - the foot of the perpendicular on each line or circle edge.
+- *A shared entity.* A B-rep vertex or edge with the same handle and debug
+  text in both bodies lies on both. The blend edits copy-on-write, so the
+  entities it leaves alone keep their handles.
+
+The judged quantity is the excess: a point's distance to the other body
+minus its distance to its own body. Agreement takes the largest excess the
+intervals allow, a difference the smallest. A boolean seam edge whose curve
+strays from its faces by more than its tolerance then does not read as a
+difference; the row counts such points as `surface_self_off`.
 
 ## Classes and the ledger
 
@@ -226,13 +269,16 @@ classes below baseline.
 
 The phase 1 baseline's findings are in the
 [program's phase 1 results](../../docs/roadmap/blend-capability-program.md#phase-1-results).
-In short, 48 block-boss cases are `wrong`, in four groups:
+In short, 33 block-boss cases are `wrong`, in three groups:
 
 - invalid bodies from boss-foot seam chamfers and fillets (Euler
-  characteristic off by one);
-- chamfers that spread silently along a G1 run of the selected edge;
-- a chamfer that bevels a boss rim tangent to its edge's line;
-- a chamfer that changes the boss wall outside its zone.
+  characteristic off by one), #2442;
+- chamfers that spread silently along a G1 run of the selected edge, #2443;
+- a chamfer that bevels a boss rim tangent to its edge's line, #2444.
+
+18 more block-boss cases show the last two defects but stay
+`inconclusive`: each result has an ellipse edge, and the exact distance
+query refuses a body with one.
 
 Equal-diameter tees mesh open once face-unified, and so do most of their
 fillets. That is why tees are not unified here, and why 116 tee fillets are

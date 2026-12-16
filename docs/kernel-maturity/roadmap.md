@@ -657,7 +657,7 @@ serial rebuild from the combined source.
 <details>
 <summary>M5 — Blend depth · 9 registered items</summary>
 
-See the [blend capability program](../roadmap/blend-capability-program.md) for family-level fillet and chamfer qualification. Phase 1 (`tools/blend-qualify`, nightly `blend-qualify.yml`) judges blends through the wasm routes against their input, with no twin. At kernel main `0cf328e4`, 2,537 of 6,000 block-boss cases and 759 of 1,800 pipe-tee cases pass. It finds 48 `wrong` block-boss results: invalid boss-seam chamfers and fillets, chamfers that spread along a tangent run, and chamfers that cut past their edge.
+See the [blend capability program](../roadmap/blend-capability-program.md) for family-level fillet and chamfer qualification. Phase 1 (`tools/blend-qualify`, nightly `blend-qualify.yml`) judges blends through the wasm routes against their input, with no twin. At kernel main `0cf328e4`, 2,534 of 6,000 block-boss cases and 747 of 1,800 pipe-tee cases pass. It proves 33 block-boss results `wrong`: invalid boss-seam chamfers and fillets (#2442), chamfers that spread along a tangent run (#2443), and chamfers that cut past their edge (#2444).
 
 | Issue | State and remaining scope | Evidence |
 | --- | --- | --- |

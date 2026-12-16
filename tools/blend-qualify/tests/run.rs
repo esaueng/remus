@@ -7,8 +7,13 @@
 use std::path::Path;
 use std::process::Command;
 
+/// The tool's binary. Under a nextest archive run (CI) the build-time path
+/// is gone, and nextest names the extracted one in `NEXTEST_BIN_EXE_*`.
 fn binary() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_remus-blend-qualify"))
+    Command::new(
+        std::env::var_os("NEXTEST_BIN_EXE_remus_blend_qualify")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_remus-blend-qualify").into()),
+    )
 }
 
 fn run(output: &Path, baseline: Option<&Path>) -> std::process::Output {
