@@ -135,3 +135,51 @@ fn refused_helical_sweep_in_place_leaves_the_session_unchanged() {
         .unwrap();
     assert_eq!(counts(&kernel)[5], before[5] + 1);
 }
+
+/// #2032: a diameter-three circle whose axial extrema fall between samples.
+/// The session snapshot includes handle slots and journal history.
+#[test]
+fn helical_clearance_matches_direct_and_batch_and_preserves_handles() {
+    let mut kernel = RemusKernel::new();
+    let (s, c) = 0.09_f64.sin_cos();
+    let circle = kernel
+        .make_circle_edge(12. * c, 0., -12. * s, 0., -1., 0., 1.5)
+        .unwrap();
+    let wire = kernel.make_wire_impl(&[circle], true).unwrap();
+    let profile = kernel.make_face_from_wire(wire).unwrap();
+    let before = kernel.snapshot_impl().unwrap();
+    let result = kernel.helical_sweep_in_place_impl(profile, [0.; 3], [s, 0., c], 2.997, 1.);
+    assert!(result.unwrap_err().to_string().contains("overlap"));
+    assert_eq!(kernel.snapshot_impl().unwrap(), before);
+    let batch = |kernel: &mut RemusKernel, face: u32, x: f64, z: f64, pitch: f64| {
+        let out: Vec<serde_json::Value> = serde_json::from_str(
+            &kernel.execute_batch(
+                &serde_json::json!([{"op":"helicalSweepInPlace", "args":{
+                    "profile":face, "axisOriginX":0., "axisOriginY":0., "axisOriginZ":0.,
+                    "axisDirX":x, "axisDirY":0., "axisDirZ":z, "pitch":pitch, "turns":1.
+                }}])
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        out[0].clone()
+    };
+    let error = batch(&mut kernel, profile, s, c, -2.997);
+    assert!(error["error"].to_string().contains("overlap"), "{error}");
+    assert_eq!(kernel.snapshot_impl().unwrap(), before);
+    kernel.resolve_face(profile).unwrap();
+    let (s, c) = 0.75_f64.sin_cos();
+    let ellipse = kernel
+        .make_ellipse_edge_with_ref(12., 0., 0., 0., -1., 0., 4., 0.5, c, 0., s)
+        .unwrap();
+    let wire = kernel.make_wire_impl(&[ellipse], true).unwrap();
+    let face = kernel.make_face_from_wire(wire).unwrap();
+    let solid = kernel
+        .helical_sweep_in_place_impl(face, [0.; 3], [0., 0., 1.], 3., 2.)
+        .unwrap();
+    kernel.resolve_solid(solid).unwrap();
+    let ok = batch(&mut kernel, face, 0., 1., -3.);
+    kernel
+        .resolve_solid(u32::try_from(ok["ok"].as_u64().unwrap()).unwrap())
+        .unwrap();
+}

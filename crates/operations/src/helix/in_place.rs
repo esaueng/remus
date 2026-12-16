@@ -42,7 +42,7 @@
 //! non-finite or too-large turn count, a non-planar profile, a profile that
 //! touches, straddles, encircles or wraps around the axis, a profile the
 //! motion does not cross transversally (it would fold through itself), and
-//! coils that would overlap (see [`check_coil_clearance`]).
+//! coils that would overlap (see [`check_profile`]).
 
 use std::f64::consts::TAU;
 
@@ -62,6 +62,8 @@ use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
 use super::MAX_HELIX_SEGMENTS;
 use crate::OperationsError;
+
+mod clearance;
 
 /// Target for the rise deviation, relative to `|pitch|`.
 const RISE_RELATIVE_TOLERANCE: f64 = 1e-6;
@@ -601,7 +603,8 @@ pub fn is_ccw(samples: &[Point3], normal: Vec3) -> bool {
 ///   that the profile stays on one side of the axis.
 /// - **Encircling / wrapping**: no loop may wind around the axis, and the
 ///   profile's angular extent about it must stay below a full turn.
-/// - **Coil overlap** ([`check_coil_clearance`]).
+/// - **Coil overlap**: test translated regions in a radial plane and
+///   retain the unwound angular check for general planes.
 fn check_profile(
     loops: &[Loop],
     origin: Point3,
@@ -609,6 +612,7 @@ fn check_profile(
     normal: Vec3,
     pitch: f64,
     turns: f64,
+    segments: usize,
 ) -> Result<(), OperationsError> {
     let samples: Vec<Vec<Point3>> = loops.iter().map(Loop::samples).collect();
     let mut max_radius: f64 = 0.0;
@@ -644,10 +648,29 @@ fn check_profile(
         ));
     }
 
+    // A plane parallel to, but offset from, the axis still has angular
+    // extent. Only a radial half-plane admits the translation test.
+    let radial = if low > margin { across } else { -across };
+    if let Some(chart) = clearance::radial_chart(&loops[0], origin, axis, normal, radial, margin) {
+        if turns < 1. {
+            return Ok(());
+        }
+        // When a turn spans an integer number of arc spans, the
+        // approximated rise repeats at the same phase on every coil.
+        // Otherwise allow for both sections' axial deviations.
+        #[allow(clippy::cast_precision_loss)]
+        let per_turn = segments as f64 / turns;
+        let drift = if per_turn.fract() == 0. {
+            0.
+        } else {
+            2. * rise_deviation_bound(TAU / per_turn, pitch / per_turn)
+        };
+        return clearance::check(&loops[0], chart, pitch, turns, margin, drift);
+    }
     check_coil_clearance(&samples, origin, axis, pitch, turns, margin)
 }
 
-/// Refuse coils that would overlap.
+/// Conservative fallback for a nonradial profile.
 ///
 /// The quantity `w = z − pitch · θ / 2π` (axial coordinate minus the rise
 /// the motion attaches to the angle `θ` about the axis) is invariant under
@@ -656,11 +679,7 @@ fn check_profile(
 /// of `pitch` and the angle that requires is within the sweep, which needs
 /// the sweep plus the profile's angular extent `Δθ` to reach a full turn. So
 /// the coils are refused as overlapping when `Φ + Δθ ≥ 2π` and the profile's
-/// `w` extent reaches `|pitch|`. For a profile in a plane through the axis
-/// `w` is just the axial extent and `Δθ = 0`: more than one turn of a profile
-/// at least `|pitch|` tall is refused. The check is conservative for profiles
-/// that are not convex along the axis (two lobes that would interleave are
-/// refused too).
+/// `w` extent reaches `|pitch|`. This can refuse interleaving profiles.
 fn check_coil_clearance(
     samples: &[Vec<Point3>],
     origin: Point3,
@@ -764,11 +783,11 @@ fn check_coil_clearance(
 /// start cap is the profile's own plane and edges; the end cap is the
 /// profile moved rigidly by the full motion.
 ///
-/// Coils are refused as overlapping when the sweep plus the profile's
-/// angular extent about the axis reaches a full turn and the profile spans at
-/// least `|pitch|` along the axis once the motion's rise is unwound (for a
-/// profile in a plane through the axis: more than one turn of a profile at
-/// least `|pitch|` tall).
+/// For a profile in a plane through the axis, each reachable whole-turn
+/// translate must clear the profile, including at the end caps. Contact
+/// or an unresolved separation is refused. For other planes, the check
+/// conservatively compares the unwound axial extent with the pitch if
+/// the sweep plus the profile's angular extent reaches a full turn.
 ///
 /// # Errors
 ///
@@ -840,7 +859,7 @@ fn helical_sweep_in_place_impl(
         loops.push(read_loop(topo, wire, false)?);
     }
 
-    check_profile(&loops, axis_origin, axis, normal, pitch, turns)?;
+    check_profile(&loops, axis_origin, axis, normal, pitch, turns, segments)?;
 
     // Which way the motion leaves the profile plane: σ = sign(V · n), uniform
     // over the profile once `check_profile` passed.
