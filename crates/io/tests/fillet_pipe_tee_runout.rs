@@ -661,3 +661,24 @@ fn both_seams_fillet_in_one_call() {
         "both seams at R0.5, bore seam",
     );
 }
+
+/// The tee placed `2^28` out along x: the outer seam still fillets at R2.
+/// Every box there carries a rounding allowance of about `4.6e-4` across, so
+/// the ball left unproven about each run-out vertex grows with its distance
+/// from the origin, or no contact piece reaching the vertex would ever fit.
+#[test]
+fn a_tee_placed_far_out_still_fillets() {
+    let (mut topo, solid) = load();
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        solid,
+        &remus_math::mat::Mat4::translation(268_435_456.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let edges = seam(&topo, solid, OUTER);
+    assert_eq!(edges.len(), 4);
+    let filleted = fillet(&mut topo, solid, &edges, 2.0);
+    let report = remus_operations::validate::validate_solid(&topo, filleted).unwrap();
+    assert!(report.is_valid(), "{:?}", report.issues);
+    assert_band_census(&topo, solid, filleted, 2);
+}

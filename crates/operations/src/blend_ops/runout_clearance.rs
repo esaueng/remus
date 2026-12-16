@@ -10,7 +10,8 @@
 //!
 //! * every contact edge lies inside the input face it rolls on: it meets no
 //!   boundary edge of that face (its own periodic seam is no boundary), and
-//!   its middle point lies on the face;
+//!   a point of it (the middle, or the nearest to it a ray settles) lies on
+//!   the face;
 //! * every band face meets no other face of the input.
 //!
 //! Both are proven on convex hulls, never on samples. The band, its contacts
@@ -24,10 +25,23 @@
 //! * a band piece is clear of a face when its ball misses the face's carrier
 //!   (planes, cylinders, spheres, cones and tori, read by a lower bound on the
 //!   distance to them), or when it misses the face's boundary and a point of
-//!   the carrier in the ball lies off the face: a ball meets a plane, cylinder
-//!   or sphere in one connected patch, so a patch that holds no boundary point
+//!   the carrier in the ball lies off the face: a ball meets a plane or a
+//!   cylinder in one connected patch, so a patch that holds no boundary point
 //!   is all on the face or all off it. Against a NURBS face, the band's and the
 //!   face's pieces are halved until their boxes are apart.
+//!
+//! Which side of a face's trim a carrier point lies on is decided against the
+//! boundary pieces themselves, never a sampled polygon (whose chords cut
+//! slivers off every curved rim): a ray from the point along the carrier (any
+//! in-plane direction on a plane, the ruling on a cylinder) is crossed by the
+//! boundary an odd number of times exactly when the point is on the face, and
+//! each piece's crossings are counted by halving it until its control points
+//! lie wholly on one side of the ray's plane, wholly behind the point or on
+//! the far ruling, or wholly ahead of it with its two end points certified on
+//! opposite sides or the same side. A ray passing within the faces' tolerance
+//! of a boundary vertex, or a piece not settled within [`MAX_DEPTH`] halvings,
+//! leaves the point unread, and an unread point is never taken as off (or on)
+//! the face. Other carriers are not read so.
 //!
 //! What is not proven within [`MAX_DEPTH`] halvings, or before a piece is
 //! smaller than the faces' tolerance, or within [`WORK_LIMIT`] steps, is
@@ -36,10 +50,18 @@
 //! [`exempt_radius`]: there the band narrows to nothing between two tangent
 //! faces, and every face meeting that vertex touches it.
 //!
-//! Two readings rest on the kernel's own tools rather than on a proof: which
-//! side of a face's trim a carrier point lies on (the trim classifier every
-//! ray cast uses), and that the band and its contacts lie on their surfaces
-//! (the walk's own tolerance).
+//! Control nets are read with their weights scaled so the largest is one, and
+//! a net whose smallest scaled weight is below [`MIN_WEIGHT`] is not read: a
+//! weight so small that `w·P` loses its digits would move the hull. Every
+//! point, net and carrier is read relative to a vertex of the part, so a box's
+//! rounding allowance follows the part's size, not its distance from the
+//! origin; the rounding of that shift is added to every face's slack. Far
+//! out, an allowance read from the coordinates themselves would outgrow the
+//! ball about a run-out vertex, where the band's contacts close tangentially
+//! onto the boundary and are proven clear of it only by small boxes.
+//!
+//! One reading rests on the kernel rather than on a proof: that the band and
+//! its contacts lie on their surfaces (the walk's own tolerance).
 
 use remus_math::compact_sort::CompactSort;
 use remus_math::vec::{Point3, Vec3};
@@ -51,7 +73,6 @@ use remus_topology::solid::SolidId;
 use remus_topology::vertex::VertexId;
 
 use remus_blend::BlendResult;
-use remus_check::classify::PreparedFaceTrim;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
 
 use crate::OperationsError;
@@ -60,6 +81,12 @@ use crate::OperationsError;
 const MAX_DEPTH: usize = 60;
 /// Pieces examined in one guard call before it refuses.
 const WORK_LIMIT: usize = 1 << 22;
+/// The smallest weight of a control net, once its largest is scaled to one,
+/// that is still read.
+const MIN_WEIGHT: f64 = 1e-150;
+/// The rounding allowance of a box, relative to its largest coordinate (and
+/// at least one).
+const PAD: f64 = 1e-12;
 
 /// A homogeneous control point `(w·P, w)`.
 type Homogeneous = [f64; 4];
@@ -109,9 +136,10 @@ pub(super) fn refuse_band_off_input(
             *built_uses.entry(edge).or_default() += 1;
         }
     }
-    let mut contexts: DetHashMap<FaceId, FaceContext<'_>> = DetHashMap::default();
+    let frame = Frame::of(topo, &input_faces)?;
+    let mut contexts: DetHashMap<FaceId, FaceContext> = DetHashMap::default();
     for &face in &input_faces {
-        contexts.insert(face, FaceContext::read(topo, face)?);
+        contexts.insert(face, FaceContext::read(topo, face, &frame)?);
     }
 
     let mut budget = Budget { left: WORK_LIMIT };
@@ -146,7 +174,7 @@ pub(super) fn refuse_band_off_input(
             let data = topo.edge(edge)?;
             for vertex in [data.start(), data.end()] {
                 if run_outs.contains(&vertex) {
-                    let point = topo.vertex(vertex)?.point();
+                    let point = frame.local(topo.vertex(vertex)?.point());
                     if !centres.contains(&point) {
                         centres.push(point);
                     }
@@ -156,20 +184,21 @@ pub(super) fn refuse_band_off_input(
                 contacts.push(edge);
             }
         }
-        let exempt = Exempt {
-            centres,
-            radius: exempt_radius(radius),
-        };
+        let exempt = Exempt::new(centres, radius);
 
         // Contacts inside their supports.
         for &edge in &contacts {
-            let Some(pieces) = edge_pieces(topo, edge)? else {
+            let Some(pieces) = edge_pieces(topo, edge, &frame)? else {
                 return Err(refuse(format!(
                     "band leaves its support: its contact (edge {}) cannot be read",
                     edge.index()
                 )));
             };
-            let middle = edge_middle(topo, edge)?;
+            let points: Vec<Point3> = edge_points(topo, edge)?
+                .into_iter()
+                .map(|p| frame.local(p))
+                .collect();
+            let middle = points[0];
             let Some(support) = supports
                 .iter()
                 .copied()
@@ -180,10 +209,29 @@ pub(super) fn refuse_band_off_input(
                 continue;
             };
             let context = &contexts[&support];
-            if context.contains_projection(middle) != Some(true) {
+            // Clear of the boundary (proven below), the contact is all on
+            // the face or all off it: the first of its points a ray settles
+            // says which. A point on a line of symmetry may have a boundary
+            // vertex on every ray, so the middle is not the only one tried.
+            let mut on_face = None;
+            for &point in &points {
+                if let Some(on_carrier) = context.project(point) {
+                    on_face = context.contains_exactly(on_carrier, &mut budget)?;
+                }
+                if on_face.is_some() {
+                    break;
+                }
+            }
+            if on_face != Some(true) {
+                let middle = frame.global(middle);
+                let what = if on_face.is_some() {
+                    "off"
+                } else {
+                    "not shown on"
+                };
                 return Err(refuse(format!(
                     "band leaves its support: its contact (edge {}) passes ({:.4}, {:.4}, \
-                     {:.4}), off face {}",
+                     {:.4}), {what} face {}",
                     edge.index(),
                     middle.x(),
                     middle.y(),
@@ -195,6 +243,7 @@ pub(super) fn refuse_band_off_input(
                 if let Some(point) =
                     contact_meets_boundary(piece, context, &exempt, &mut budget, 0)?
                 {
+                    let point = frame.global(point);
                     return Err(refuse(format!(
                         "band leaves its support: its contact (edge {}) is not proven clear of \
                          the boundary of face {} near ({:.4}, {:.4}, {:.4})",
@@ -215,7 +264,7 @@ pub(super) fn refuse_band_off_input(
                 band.index()
             )));
         };
-        let patches = surface_patches(surface).ok_or_else(|| {
+        let patches = surface_patches(surface, &frame).ok_or_else(|| {
             refuse(format!(
                 "band (face {}) cannot be shown clear of the part: its surface cannot be read",
                 band.index()
@@ -230,6 +279,7 @@ pub(super) fn refuse_band_off_input(
                 if let Some(point) =
                     band_meets_face(patch.clone(), context, &exempt, &mut budget, 0)?
                 {
+                    let point = frame.global(point);
                     return Err(refuse(format!(
                         "band runs through a face of the part: it is not proven clear of face {} \
                          near ({:.4}, {:.4}, {:.4})",
@@ -250,6 +300,47 @@ pub(super) fn refuse_band_off_input(
 /// tolerance, where the band is far narrower than that.
 fn exempt_radius(radius: f64) -> f64 {
     (1e-4 * radius.abs()).max(4e-4)
+}
+
+/// Coordinates relative to a vertex of the part.
+struct Frame {
+    origin: Point3,
+    /// A bound on what the shift moves a point by in rounding: a few units
+    /// in the last place of the origin's largest coordinate.
+    error: f64,
+}
+
+impl Frame {
+    fn of(topo: &Topology, faces: &[FaceId]) -> Result<Self, OperationsError> {
+        let edge = match faces.first() {
+            Some(&face) => face_edges(topo, face)?.first().copied(),
+            None => None,
+        };
+        let origin = match edge {
+            Some(edge) => topo.vertex(topo.edge(edge)?.start())?.point(),
+            None => Point3::new(0.0, 0.0, 0.0),
+        };
+        Ok(Self::at(origin))
+    }
+
+    fn at(origin: Point3) -> Self {
+        let magnitude = [origin.x(), origin.y(), origin.z()]
+            .into_iter()
+            .fold(0.0_f64, |m, x| m.max(x.abs()));
+        Self {
+            origin,
+            error: 8.0 * f64::EPSILON * magnitude,
+        }
+    }
+
+    fn local(&self, point: Point3) -> Point3 {
+        let v = point - self.origin;
+        Point3::new(v.x(), v.y(), v.z())
+    }
+
+    fn global(&self, point: Point3) -> Point3 {
+        self.origin + position(point)
+    }
 }
 
 /// Work left in one guard call.
@@ -278,6 +369,13 @@ struct Exempt {
 }
 
 impl Exempt {
+    fn new(centres: Vec<Point3>, radius: f64) -> Self {
+        Self {
+            centres,
+            radius: exempt_radius(radius),
+        }
+    }
+
     fn covers(&self, bounds: &Bounds) -> bool {
         let (centre, half) = (bounds.centre(), bounds.half_diagonal());
         self.centres
@@ -319,7 +417,7 @@ impl Bounds {
             return None;
         }
         let magnitude = (0..3).fold(1.0_f64, |m, k| m.max(lo[k].abs()).max(hi[k].abs()));
-        let pad = 1e-12 * magnitude;
+        let pad = PAD * magnitude;
         for k in 0..3 {
             lo[k] -= pad;
             hi[k] += pad;
@@ -385,6 +483,23 @@ fn homogeneous(point: Point3, weight: f64) -> Homogeneous {
     ]
 }
 
+/// The factor that scales a net's largest weight to one, or `None` when a
+/// weight is not positive and finite or the smallest scaled weight is below
+/// [`MIN_WEIGHT`].
+fn weight_scale<'a>(weights: impl IntoIterator<Item = &'a f64>) -> Option<f64> {
+    let (mut least, mut most) = (f64::INFINITY, 0.0_f64);
+    for &w in weights {
+        if !(w.is_finite() && w > 0.0) {
+            return None;
+        }
+        least = least.min(w);
+        most = most.max(w);
+    }
+    // Each weight is divided by the largest, never multiplied by its
+    // reciprocal, which overflows for subnormal weights.
+    (most > 0.0 && least / most >= MIN_WEIGHT).then_some(most)
+}
+
 /// A point as a vector from the origin.
 fn position(point: Point3) -> Vec3 {
     Vec3::new(point.x(), point.y(), point.z())
@@ -392,6 +507,25 @@ fn position(point: Point3) -> Vec3 {
 
 fn mix(p: Homogeneous, q: Homogeneous) -> Homogeneous {
     std::array::from_fn(|k| 0.5 * (p[k] + q[k]))
+}
+
+/// A Bézier piece split at `t` in `(0, 1)`, by de Casteljau's triangle.
+fn split_at(piece: &[Homogeneous], t: f64) -> (Piece, Piece) {
+    let mut row = piece.to_vec();
+    let mut left = Vec::with_capacity(row.len());
+    let mut right = Vec::with_capacity(row.len());
+    left.push(row[0]);
+    right.push(row[row.len() - 1]);
+    while row.len() > 1 {
+        row = row
+            .windows(2)
+            .map(|pair| std::array::from_fn(|k| (1.0 - t).mul_add(pair[0][k], t * pair[1][k])))
+            .collect();
+        left.push(row[0]);
+        right.push(row[row.len() - 1]);
+    }
+    right.reverse();
+    (left, right)
 }
 
 /// The two halves of a Bézier piece, by de Casteljau's triangle at its middle.
@@ -455,21 +589,25 @@ fn halve_patch(patch: &Patch) -> (Patch, Patch) {
     }
 }
 
-/// A NURBS surface as its Bézier patches, or `None` when it cannot be cut
-/// into patches with positive weights.
-fn surface_patches(surface: &remus_math::nurbs::surface::NurbsSurface) -> Option<Vec<Patch>> {
+/// A NURBS surface as its Bézier patches in `frame`, or `None` when it cannot
+/// be cut into patches with positive weights.
+fn surface_patches(
+    surface: &remus_math::nurbs::surface::NurbsSurface,
+    frame: &Frame,
+) -> Option<Vec<Patch>> {
     let patches = remus_math::nurbs::decompose::surface_to_bezier_patches(surface).ok()?;
     let mut out = Vec::with_capacity(patches.len());
     for patch in patches {
         let points = patch.surface.control_points();
         let weights = patch.surface.weights();
+        let scale = weight_scale(weights.iter().flatten())?;
         let net: Patch = points
             .iter()
             .zip(weights)
             .map(|(row, ws)| {
                 row.iter()
                     .zip(ws)
-                    .map(|(&p, &w)| homogeneous(p, w))
+                    .map(|(&p, &w)| homogeneous(frame.local(p), w / scale))
                     .collect()
             })
             .collect();
@@ -503,24 +641,32 @@ fn face_edges(topo: &Topology, face: FaceId) -> Result<Vec<EdgeId>, OperationsEr
         .collect())
 }
 
-/// The point of an edge at the middle of its trim.
-fn edge_middle(topo: &Topology, edge: EdgeId) -> Result<Point3, OperationsError> {
-    let samples = super::sample_edge(topo, edge, 2)?;
-    samples
-        .get(1)
-        .copied()
-        .ok_or_else(|| OperationsError::InvalidInput {
+/// Interior points of an edge, at sixteenths of its trim, the middle first
+/// and then outwards from it.
+fn edge_points(topo: &Topology, edge: EdgeId) -> Result<Vec<Point3>, OperationsError> {
+    let samples = super::sample_edge(topo, edge, 16)?;
+    if samples.len() != 17 {
+        return Err(OperationsError::InvalidInput {
             reason: format!("fillet: edge {} has no middle point", edge.index()),
-        })
+        });
+    }
+    let mut order: Vec<usize> = (1..16).collect();
+    order.compact_sort_unstable_by_key(|&i| (i.abs_diff(8), i));
+    Ok(order.into_iter().map(|i| samples[i]).collect())
 }
 
-/// An edge as rational Bézier pieces whose hulls hold it over its trim, or
-/// `None` when it cannot be read so (parabolas, hyperbolas, NURBS with a
-/// weight that is not positive).
-fn edge_pieces(topo: &Topology, edge: EdgeId) -> Result<Option<Vec<Piece>>, OperationsError> {
+/// An edge over exactly its trim as rational Bézier pieces in `frame`, or
+/// `None` when it
+/// cannot be read so (parabolas, hyperbolas, NURBS with a weight that is not
+/// positive or too small, or without a trim).
+fn edge_pieces(
+    topo: &Topology,
+    edge: EdgeId,
+    frame: &Frame,
+) -> Result<Option<Vec<Piece>>, OperationsError> {
     let data = topo.edge(edge)?;
-    let start = topo.vertex(data.start())?.point();
-    let end = topo.vertex(data.end())?.point();
+    let start = frame.local(topo.vertex(data.start())?.point());
+    let end = frame.local(topo.vertex(data.end())?.point());
     let conic = |centre: Point3, u: Vec3, v: Vec3| -> Option<Vec<Piece>> {
         let (t0, t1) = data.strict_domain().ok()?;
         let (t0, t1) = (t0.min(t1), t0.max(t1));
@@ -551,58 +697,67 @@ fn edge_pieces(topo: &Topology, edge: EdgeId) -> Result<Option<Vec<Piece>>, Oper
     };
     let pieces = match data.curve() {
         EdgeCurve::Line => Some(vec![vec![homogeneous(start, 1.0), homogeneous(end, 1.0)]]),
-        EdgeCurve::Circle(c) => conic(c.center(), c.u_axis() * c.radius(), c.v_axis() * c.radius()),
+        EdgeCurve::Circle(c) => conic(
+            frame.local(c.center()),
+            c.u_axis() * c.radius(),
+            c.v_axis() * c.radius(),
+        ),
         EdgeCurve::Ellipse(e) => conic(
-            e.center(),
+            frame.local(e.center()),
             e.u_axis() * e.semi_major(),
             e.v_axis() * e.semi_minor(),
         ),
-        EdgeCurve::NurbsCurve(curve) => {
-            let trim = data.strict_domain().ok();
-            remus_math::nurbs::decompose::curve_to_bezier_segments(curve)
-                .ok()
-                .and_then(|segments| {
-                    let mut pieces = Vec::with_capacity(segments.len());
-                    for segment in segments {
-                        let knots = segment.knots();
-                        let (a, b) = (knots[0], knots[knots.len() - 1]);
-                        // Whole segments meeting the trim: a superset of it.
-                        if let Some((t0, t1)) = trim
-                            && (b < t0.min(t1) || a > t0.max(t1))
-                        {
-                            continue;
-                        }
-                        let piece: Piece = segment
-                            .control_points()
-                            .iter()
-                            .zip(segment.weights())
-                            .map(|(&p, &w)| homogeneous(p, w))
-                            .collect();
-                        Bounds::of(&piece)?;
-                        pieces.push(piece);
-                    }
-                    Some(pieces)
-                })
-        }
+        EdgeCurve::NurbsCurve(curve) => data.strict_domain().ok().and_then(|(t0, t1)| {
+            let (t0, t1) = (t0.min(t1), t0.max(t1));
+            let segments = remus_math::nurbs::decompose::curve_to_bezier_segments(curve).ok()?;
+            let mut pieces = Vec::with_capacity(segments.len());
+            for segment in segments {
+                let knots = segment.knots();
+                let (a, b) = (knots[0], knots[knots.len() - 1]);
+                // The part of the segment within the trim, exactly.
+                let (lo, hi) = (a.max(t0), b.min(t1));
+                if !(lo < hi && b > a) {
+                    continue;
+                }
+                let scale = weight_scale(segment.weights())?;
+                let mut piece: Piece = segment
+                    .control_points()
+                    .iter()
+                    .zip(segment.weights())
+                    .map(|(&p, &w)| homogeneous(frame.local(p), w / scale))
+                    .collect();
+                if lo > a {
+                    piece = split_at(&piece, (lo - a) / (b - a)).1;
+                }
+                if hi < b {
+                    piece = split_at(&piece, (hi - lo) / (b - lo)).0;
+                }
+                Bounds::of(&piece)?;
+                pieces.push(piece);
+            }
+            (!pieces.is_empty()).then_some(pieces)
+        }),
         EdgeCurve::Parabola(_) | EdgeCurve::Hyperbola(_) => None,
     };
     Ok(pieces)
 }
 
-/// An input face read for clearance: its carrier, its boundary (every edge
-/// but its own periodic seams) and, lazily, its trim.
-struct FaceContext<'a> {
-    topo: &'a Topology,
-    face: FaceId,
+/// An input face read for clearance: its carrier and its boundary (every
+/// edge but its own periodic seams).
+struct FaceContext {
     carrier: Carrier,
     /// `None` when a boundary edge cannot be read: nothing is then proven
     /// off the face by its boundary.
     boundary: Option<Vec<Piece>>,
+    /// The boundary's vertices and its edges' end points: a ray passing
+    /// nearer one than `slack` may slip between two edges.
+    corners: Vec<Point3>,
     /// How near the face counts as meeting it: four times the largest
     /// tolerance of its edges and vertices, and at least the linear
-    /// tolerance.
+    /// tolerance, plus four times the frame's shift error.
     slack: f64,
-    trim: std::cell::OnceCell<Option<PreparedFaceTrim<'a>>>,
+    /// The frame's shift error.
+    shift: f64,
 }
 
 /// A face's carrier, as far as clearance reads it.
@@ -636,43 +791,44 @@ enum Carrier {
     Unread,
 }
 
-impl<'a> FaceContext<'a> {
-    fn read(topo: &'a Topology, face: FaceId) -> Result<Self, OperationsError> {
+impl FaceContext {
+    fn read(topo: &Topology, face: FaceId, frame: &Frame) -> Result<Self, OperationsError> {
         let data = topo.face(face)?;
         let carrier = match data.surface() {
             FaceSurface::Plane { normal, d } => Carrier::Plane {
                 normal: *normal,
-                d: *d,
+                d: d - normal.dot(position(frame.origin)),
             },
             FaceSurface::Cylinder(c) => Carrier::Cylinder {
-                origin: c.origin(),
+                origin: frame.local(c.origin()),
                 axis: c.axis(),
                 radius: c.radius(),
             },
             FaceSurface::Sphere(s) => Carrier::Sphere {
-                centre: s.center(),
+                centre: frame.local(s.center()),
                 radius: s.radius(),
             },
             FaceSurface::Cone(c) => Carrier::Cone {
-                apex: c.apex(),
+                apex: frame.local(c.apex()),
                 axis: c.axis(),
                 cos: c.half_angle().cos(),
                 sin: c.half_angle().sin(),
             },
             FaceSurface::Torus(t) => Carrier::Torus {
-                centre: t.center(),
+                centre: frame.local(t.center()),
                 axis: t.z_axis(),
                 major: t.major_radius(),
                 minor: t.minor_radius(),
             },
             FaceSurface::Nurbs(surface) => {
-                surface_patches(surface).map_or(Carrier::Unread, Carrier::Nurbs)
+                surface_patches(surface, frame).map_or(Carrier::Unread, Carrier::Nurbs)
             }
         };
         let mut uses = face_edge_uses(topo, face)?;
         // Ties only between equal handles.
         uses.compact_sort_unstable_by_key(|edge| edge.index());
         let mut boundary = Some(Vec::new());
+        let mut corners = Vec::new();
         let mut slack = remus_math::tolerance::Tolerance::new().linear;
         for (index, &edge) in uses.iter().enumerate() {
             let repeated =
@@ -686,18 +842,27 @@ impl<'a> FaceContext<'a> {
             if repeated {
                 continue;
             }
-            match (edge_pieces(topo, edge)?, &mut boundary) {
-                (Some(pieces), Some(list)) => list.extend(pieces),
+            corners.push(frame.local(topo.vertex(data.start())?.point()));
+            corners.push(frame.local(topo.vertex(data.end())?.point()));
+            match (edge_pieces(topo, edge, frame)?, &mut boundary) {
+                (Some(pieces), Some(list)) => {
+                    let ends = pieces
+                        .first()
+                        .and_then(|p| p.first())
+                        .into_iter()
+                        .chain(pieces.last().and_then(|p| p.last()));
+                    corners.extend(ends.map(|&p| projected(p)));
+                    list.extend(pieces);
+                }
                 _ => boundary = None,
             }
         }
         Ok(Self {
-            topo,
-            face,
             carrier,
             boundary,
-            slack: 4.0 * slack,
-            trim: std::cell::OnceCell::new(),
+            corners,
+            slack: 4.0 * (slack + frame.error),
+            shift: frame.error,
         })
     }
 
@@ -749,7 +914,7 @@ impl<'a> FaceContext<'a> {
     }
 
     /// The nearest point of the carrier, for carriers a ball meets in one
-    /// connected patch (planes, cylinders, spheres).
+    /// connected patch (planes, cylinders).
     fn project(&self, point: Point3) -> Option<Point3> {
         match &self.carrier {
             Carrier::Plane { normal, d } => {
@@ -768,31 +933,92 @@ impl<'a> FaceContext<'a> {
                 let radial = (v - axis * h).normalize().ok()?;
                 Some(*origin + axis * h + radial * *radius)
             }
-            Carrier::Sphere { centre, radius } => {
-                let out = (point - *centre).normalize().ok()?;
-                Some(*centre + out * *radius)
-            }
             _ => None,
         }
     }
 
-    /// Whether the carrier point nearest `point` lies on the face; `None`
-    /// when that cannot be read.
-    fn contains_projection(&self, point: Point3) -> Option<bool> {
-        let on_carrier = match &self.carrier {
-            Carrier::Plane { .. } | Carrier::Cylinder { .. } | Carrier::Sphere { .. } => {
-                self.project(point)?
-            }
-            _ => {
-                let surface = self.topo.face(self.face).ok()?.surface();
-                let (u, v) = surface.project_point(point)?;
-                surface.evaluate(u, v)?
-            }
+    /// Whether `point`, on a plane or cylinder carrier, lies on the face,
+    /// read by the parity of a ray's crossings with the boundary pieces (see
+    /// the module documentation); `None` when no ray settles it.
+    fn contains_exactly(
+        &self,
+        point: Point3,
+        budget: &mut Budget,
+    ) -> Result<Option<bool>, OperationsError> {
+        let Some(boundary) = &self.boundary else {
+            return Ok(None);
         };
-        let trim = self
-            .trim
-            .get_or_init(|| PreparedFaceTrim::new(self.topo, self.face).ok());
-        trim.as_ref()?.contains(on_carrier).ok()
+        // Each ray: its direction, its plane's normal and, on a cylinder,
+        // the side of the axis its ruling is on.
+        let ray = |direction: Vec3, normal: Vec3, side: Option<(Point3, Vec3)>| Ray {
+            point,
+            direction,
+            normal,
+            side,
+            floor: 4.0 * self.shift,
+        };
+        let rays: Vec<Ray> = match &self.carrier {
+            Carrier::Plane { normal, .. } => {
+                let Ok(n) = normal.normalize() else {
+                    return Ok(None);
+                };
+                let helper = if n.x().abs() <= n.y().abs() && n.x().abs() <= n.z().abs() {
+                    Vec3::new(1.0, 0.0, 0.0)
+                } else if n.y().abs() <= n.z().abs() {
+                    Vec3::new(0.0, 1.0, 0.0)
+                } else {
+                    Vec3::new(0.0, 0.0, 1.0)
+                };
+                let Ok(d1) = n.cross(helper).normalize() else {
+                    return Ok(None);
+                };
+                let d2 = n.cross(d1);
+                [d1, -d1, d2, -d2]
+                    .into_iter()
+                    .map(|d| ray(d, d.cross(n), None))
+                    .collect()
+            }
+            Carrier::Cylinder { origin, axis, .. } => {
+                let Ok(a) = axis.normalize() else {
+                    return Ok(None);
+                };
+                let v = point - *origin;
+                let Ok(out) = (v - a * v.dot(a)).normalize() else {
+                    return Ok(None);
+                };
+                [a, -a]
+                    .into_iter()
+                    .map(|d| ray(d, d.cross(out), Some((*origin, out))))
+                    .collect()
+            }
+            _ => return Ok(None),
+        };
+        'rays: for ray in rays {
+            let Ray {
+                direction,
+                normal,
+                side,
+                ..
+            } = ray;
+            for &corner in &self.corners {
+                let v = corner - point;
+                if v.dot(normal).abs() <= self.slack
+                    && v.dot(direction) >= -self.slack
+                    && side.is_none_or(|(origin, out)| (corner - origin).dot(out) >= -self.slack)
+                {
+                    continue 'rays;
+                }
+            }
+            let mut inside = false;
+            for piece in boundary {
+                match piece_parity(piece.clone(), &ray, budget, 0)? {
+                    Some(odd) => inside ^= odd,
+                    None => continue 'rays,
+                }
+            }
+            return Ok(Some(inside));
+        }
+        Ok(None)
     }
 
     /// Whether some boundary edge may come within `radius` of `centre`.
@@ -812,6 +1038,87 @@ impl<'a> FaceContext<'a> {
         }
         Ok(false)
     }
+}
+
+/// Whether a boundary piece crosses the ray from `point` along `direction`
+/// an odd number of times, the ray's plane having the normal `normal` and, on
+/// a cylinder, its ruling being on the `out` side of the axis through
+/// `origin`; `None` when that is not settled. Within the part of the plane
+/// ahead of the point (and on the ruling's side), a curve from one end to the
+/// other crosses it an odd number of times, counted with multiplicity,
+/// exactly when its two ends are on opposite sides, and a tangency (an even
+/// multiplicity) does not move a point in or out.
+fn piece_parity(
+    piece: Piece,
+    ray: &Ray,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<Option<bool>, OperationsError> {
+    budget.spend()?;
+    let Ray {
+        point,
+        direction,
+        normal,
+        side,
+        floor,
+    } = *ray;
+    let mut magnitude = [point.x(), point.y(), point.z()]
+        .into_iter()
+        .fold(1.0_f64, |m, x| m.max(x.abs()));
+    let mut points = Vec::with_capacity(piece.len());
+    for &control in &piece {
+        if !(control[3].is_finite() && control[3] > 0.0) {
+            return Ok(None);
+        }
+        let p = projected(control);
+        if !(p.x().is_finite() && p.y().is_finite() && p.z().is_finite()) {
+            return Ok(None);
+        }
+        magnitude = magnitude.max(p.x().abs()).max(p.y().abs()).max(p.z().abs());
+        points.push(p);
+    }
+    let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+        return Ok(Some(false));
+    };
+    // Ten rounding allowances: the dot products' own rounding is far less.
+    let pad = 10.0 * PAD * magnitude + floor;
+    let across = |p: Point3| (p - point).dot(normal);
+    let ahead = |p: Point3| (p - point).dot(direction);
+    let beside = |p: Point3| side.map_or(f64::INFINITY, |(origin, out)| (p - origin).dot(out));
+    if points.iter().all(|&p| across(p) > pad)
+        || points.iter().all(|&p| across(p) < -pad)
+        || points.iter().all(|&p| ahead(p) < -pad)
+        || points.iter().all(|&p| beside(p) < -pad)
+    {
+        return Ok(Some(false));
+    }
+    if points.iter().all(|&p| ahead(p) > pad && beside(p) > pad)
+        && across(first).abs() > pad
+        && across(last).abs() > pad
+    {
+        return Ok(Some((across(first) > 0.0) != (across(last) > 0.0)));
+    }
+    if depth >= MAX_DEPTH {
+        return Ok(None);
+    }
+    let (a, b) = halve(&piece);
+    let Some(a) = piece_parity(a, ray, budget, depth + 1)? else {
+        return Ok(None);
+    };
+    Ok(piece_parity(b, ray, budget, depth + 1)?.map(|b| a ^ b))
+}
+
+/// A ray along a carrier from `point` along `direction`, in the plane with
+/// the normal `normal`; on a cylinder, `side` holds a point of the axis and
+/// the side of it the ruling is on. `floor` is added to every sign's
+/// allowance.
+#[derive(Clone, Copy)]
+struct Ray {
+    point: Point3,
+    direction: Vec3,
+    normal: Vec3,
+    side: Option<(Point3, Vec3)>,
+    floor: f64,
 }
 
 /// Whether a boundary piece may come within `radius` of `centre`: true as
@@ -851,7 +1158,7 @@ fn piece_near(
 /// boundary, or `None` when it is.
 fn contact_meets_boundary(
     piece: Piece,
-    face: &FaceContext<'_>,
+    face: &FaceContext,
     exempt: &Exempt,
     budget: &mut Budget,
     depth: usize,
@@ -881,7 +1188,7 @@ fn contact_meets_boundary(
 /// `None` when it is.
 fn band_meets_face(
     patch: Patch,
-    face: &FaceContext<'_>,
+    face: &FaceContext,
     exempt: &Exempt,
     budget: &mut Budget,
     depth: usize,
@@ -915,13 +1222,13 @@ fn band_meets_face(
             if face.distance(centre) > reach {
                 return Ok(None);
             }
-            // A ball meets a plane, cylinder or sphere in one connected
-            // patch: holding no boundary point, it is all on the face or all
-            // off it, and the carrier point nearest the centre (inside the
-            // ball) says which.
-            if face.project(centre).is_some()
+            // A ball meets a plane or cylinder in one connected patch:
+            // holding no boundary point, it is all on the face or all off
+            // it, and the carrier point nearest the centre (inside the ball)
+            // says which.
+            if let Some(on_carrier) = face.project(centre)
                 && !face.boundary_near(centre, reach, budget)?
-                && face.contains_projection(centre) == Some(false)
+                && face.contains_exactly(on_carrier, budget)? == Some(false)
             {
                 return Ok(None);
             }
@@ -998,3 +1305,6 @@ fn pairs_meet(
     }
     pairs_meet(patch, halves, slack, exempt, budget, depth + 1)
 }
+
+#[cfg(test)]
+mod tests;
