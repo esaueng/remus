@@ -10,7 +10,7 @@
 
 use remus_math::{aabb::Aabb2, vec::Point2};
 
-use super::{EdgeCurve, Loop, NurbsCurve, OperationsError, Piece, Point3, Vec3, invalid};
+use super::{EdgeCurve, Loop, NurbsCurve, OperationsError, Piece, Point3, Screw, Vec3, invalid};
 
 fn uncertain() -> OperationsError {
     invalid("helical sweep coils would overlap or clearance cannot be certified")
@@ -33,6 +33,8 @@ pub(super) struct Chart {
     radial: Vec3,
     axis: Vec3,
     off_plane: f64,
+    placement_error: f64,
+    control_radius: f64,
 }
 
 /// Include the rounding of a rigid placement, but never classify an
@@ -40,17 +42,18 @@ pub(super) struct Chart {
 /// into the clearance test, since it can change both radius and azimuth.
 pub(super) fn radial_chart(
     outer: &Loop,
-    origin: Point3,
-    axis: Vec3,
+    screw: &Screw,
     normal: Vec3,
     radial: Vec3,
     margin: f64,
 ) -> Option<Chart> {
+    let (origin, axis) = (screw.origin, screw.axis);
     if axis.dot(normal).abs() > super::Tolerance::new().angular {
         return None;
     }
     let tangent = axis.cross(radial);
     let placement = (origin - Point3::new(0., 0., 0.)).length();
+    let mut control_radius = f64::INFINITY;
     let mut off_plane = 0.0_f64;
     for &p in outer
         .pieces
@@ -63,13 +66,28 @@ pub(super) fn radial_chart(
         if offset > (f64::EPSILON * (64. * scale + 4. * placement)).min(margin) {
             return None;
         }
-        off_plane = off_plane.max(offset + 16. * f64::EPSILON * scale);
+        let local_error = 16. * f64::EPSILON * scale;
+        off_plane = off_plane.max(offset + local_error);
+        control_radius = control_radius.min(d.dot(radial) - local_error);
     }
+    // The two cap planes are stored as n·p = d in world coordinates.
+    // Even an exactly radial start can have its rotated points round
+    // back onto the start plane. Charge the placement along each actual
+    // normal: three rounded terms in d (at most 2 eps), plus two world
+    // additions at the end (one more eps). Local terms are covered by
+    // the projection allowance above. Split the total over both sections.
+    let projected = |n: Vec3| {
+        (n.x() * origin.x()).abs() + (n.y() * origin.y()).abs() + (n.z() * origin.z()).abs()
+    };
+    let end_normal = screw.end_vector(normal);
+    off_plane += f64::EPSILON * (projected(normal) + 1.5 * projected(end_normal));
     Some(Chart {
         origin,
         radial,
         axis,
         off_plane,
+        placement_error: 4. * f64::EPSILON * placement,
+        control_radius,
     })
 }
 
@@ -272,17 +290,36 @@ pub(super) fn check(
     let mut radius = f64::INFINITY;
     let mut budget = Budget(LIMIT);
     let mut spans = Vec::new();
+    // Positive weights put every curve inside its control hull. A
+    // strictly positive radial lower bound is enough to prove the sweep
+    // cannot bridge the remaining angle, without any knot extraction.
     let mut snap = 0.0_f64;
-    let mut bottom = f64::INFINITY;
-    let mut top = f64::NEG_INFINITY;
     for piece in &outer.pieces {
-        snap = snap.max(snap_error(piece));
-        let curve = &piece.nurbs;
-        let knots = curve.knots();
+        let knots = piece.nurbs.knots();
         budget.charge(knots.len())?;
         if knots.windows(2).any(|k| k[0] > k[1]) {
             return Err(uncertain());
         }
+        snap = snap.max(snap_error(piece));
+    }
+    let offset = chart.off_plane + snap;
+    let extra = |radius: f64| {
+        // |atan(y/r)| <= |y|/r; each section may shift either way.
+        let lower = radius - chart.placement_error - offset;
+        if lower > margin {
+            2. * offset / lower / super::TAU
+        } else {
+            f64::INFINITY
+        }
+    };
+    if turns + extra(chart.control_radius) < 1. {
+        return Ok(LIMIT - budget.0);
+    }
+    let mut bottom = f64::INFINITY;
+    let mut top = f64::NEG_INFINITY;
+    for piece in &outer.pieces {
+        let curve = &piece.nurbs;
+        let knots = curve.knots();
         for i in curve.degree()..curve.control_points().len() {
             if knots[i] < knots[i + 1] {
                 let span = Span::bound(curve, i, knots[i], knots[i + 1], chart, &mut budget)?;
@@ -305,13 +342,8 @@ pub(super) fn check(
             }
         }
     }
-    // |atan(y/r)| <= |y|/r; each section may shift either way.
-    let offset = chart.off_plane + snap;
-    if radius <= offset {
-        return Err(uncertain());
-    }
-    let extra_turns = 2. * offset / (radius - offset) / super::TAU;
-    let margin = margin + drift + 2. * offset + pitch.abs() * extra_turns;
+    let extra_turns = extra(radius);
+    let margin = margin + drift + 2. * (offset + chart.placement_error) + pitch.abs() * extra_turns;
     if !margin.is_finite() || spans.is_empty() {
         return Err(uncertain());
     }
@@ -397,6 +429,8 @@ mod tests {
             radial: Vec3::new(1., 0., 0.),
             axis: Vec3::new(0., 0., 1.),
             off_plane: 0.,
+            placement_error: 0.,
+            control_radius: 0.,
         };
         let margin = super::super::Tolerance::new().linear;
         check(&outer, chart, 2., 1.99, margin, 0.).unwrap();
@@ -417,6 +451,8 @@ mod tests {
             radial: Vec3::new(1., 0., 0.),
             axis: Vec3::new(0., 0., 1.),
             off_plane: 0.,
+            placement_error: 0.,
+            control_radius: 0.,
         };
         let diagonal = NurbsCurve::new(
             1,

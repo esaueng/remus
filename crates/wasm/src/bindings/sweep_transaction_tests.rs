@@ -234,3 +234,40 @@ fn review_coil_near_turn_refuses_atomically_in_both_routes() {
         .unwrap();
     assert!(batch(&mut kernel, 0.75)["ok"].is_number());
 }
+
+#[test]
+fn recheck_coil_rounded_caps_refuse_atomically_in_both_routes() {
+    let mut kernel = RemusKernel::new();
+    let y = 1e6;
+    let face = kernel
+        .make_polygon(vec![
+            0., y, 0., 0.5, y, 0., 0.5, y, 4., -0.5, y, 4., -0.5, y, 0.,
+        ])
+        .unwrap();
+    let before = kernel.snapshot_impl().unwrap();
+    let turns = 1. - 1e-13;
+    let origin = [-2.5, y, 0.];
+    let axis = [0., 0., 1.];
+    let error = kernel
+        .helical_sweep_in_place_impl(face, origin, axis, 2., turns)
+        .unwrap_err();
+    assert!(error.to_string().contains("overlap"));
+    assert_eq!(kernel.snapshot_impl().unwrap(), before);
+    let batch = |kernel: &mut RemusKernel, pitch: f64| {
+        let request = serde_json::json!([{"op":"helicalSweepInPlace", "args":{
+            "profile":face,"axisOriginX":-2.5,"axisOriginY":y,"axisOriginZ":0.,
+            "axisDirX":0.,"axisDirY":0.,"axisDirZ":1.,"pitch":pitch,"turns":turns
+        }}]);
+        let result: Vec<serde_json::Value> =
+            serde_json::from_str(&kernel.execute_batch(&request.to_string())).unwrap();
+        result[0].clone()
+    };
+    let error = batch(&mut kernel, -2.);
+    assert!(error["error"].to_string().contains("overlap"), "{error}");
+    assert_eq!(kernel.snapshot_impl().unwrap(), before);
+    kernel.resolve_face(face).unwrap();
+    kernel
+        .helical_sweep_in_place_impl(face, origin, axis, 2., 0.25)
+        .unwrap();
+    assert!(batch(&mut kernel, 5.)["ok"].is_number());
+}

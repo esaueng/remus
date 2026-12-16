@@ -521,7 +521,46 @@ fn full_turn_knots(curve: &NurbsCurve) -> Result<NurbsCurve, OperationsError> {
 
 /// Read one profile wire into traversal-ordered pieces, one per edge.
 fn read_loop(topo: &Topology, wire: WireId, outer: bool) -> Result<Loop, OperationsError> {
-    read_profile_loop(topo, wire, outer, "helical sweep")
+    let mut profile = read_profile_loop(topo, wire, outer, "helical sweep")?;
+    for piece in &mut profile.pieces {
+        prepare_screw_weights(&mut piece.nurbs)?;
+        if let EdgeCurve::NurbsCurve(cap) = &mut piece.cap {
+            prepare_screw_weights(cap)?;
+        }
+    }
+    Ok(profile)
+}
+
+/// Preserve the screw factors when forming the tensor product. Each row
+/// weight is at least cos(π/4), so twice the smallest normal leaves room
+/// for every product. With subnormal profile weights, even the entire
+/// difference between a middle row and an end row can round away.
+/// Apply the same projective scaling to the side and both NURBS rims
+/// before checking clearance, including on short sweeps and hole wires.
+fn prepare_screw_weights(curve: &mut NurbsCurve) -> Result<(), OperationsError> {
+    let min = curve
+        .weights()
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let max = curve.max_weight();
+    if min / max < 2. * f64::MIN_POSITIVE {
+        return Err(invalid(
+            "helical sweep cannot exclude overlap or construct consistent boundaries at this weight range",
+        ));
+    }
+    if min < 2. * f64::MIN_POSITIVE {
+        // Here max < 1. Shift by an exact power of two, leaving
+        // exponent room for products even with the smallest subnormal.
+        let factor = 2.0_f64.powi(512);
+        *curve = NurbsCurve::new(
+            curve.degree(),
+            curve.knots().to_vec(),
+            curve.control_points().to_vec(),
+            curve.weights().iter().map(|w| w * factor).collect(),
+        )?;
+    }
+    Ok(())
 }
 
 /// Read one planar-profile wire into traversal-ordered pieces, one per edge,
@@ -607,13 +646,13 @@ pub fn is_ccw(samples: &[Point3], normal: Vec3) -> bool {
 ///   retain the unwound angular check for general planes.
 fn check_profile(
     loops: &[Loop],
-    origin: Point3,
-    axis: Vec3,
+    screw: &Screw,
     normal: Vec3,
     pitch: f64,
     turns: f64,
     segments: usize,
 ) -> Result<(), OperationsError> {
+    let (origin, axis) = (screw.origin, screw.axis);
     let samples: Vec<Vec<Point3>> = loops.iter().map(Loop::samples).collect();
     let mut max_radius: f64 = 0.0;
     let mut min_radius = f64::INFINITY;
@@ -651,7 +690,7 @@ fn check_profile(
     // A plane parallel to, but offset from, the axis still has angular
     // extent. Only a radial half-plane admits the translation test.
     let radial = if low > margin { across } else { -across };
-    if let Some(chart) = clearance::radial_chart(&loops[0], origin, axis, normal, radial, margin) {
+    if let Some(chart) = clearance::radial_chart(&loops[0], screw, normal, radial, margin) {
         // A small residual angle or endpoint snap can bring the caps
         // together just before one turn. Let the chart bound that reach.
         // When a turn spans an integer number of arc spans, the
@@ -858,7 +897,8 @@ fn helical_sweep_in_place_impl(
         loops.push(read_loop(topo, wire, false)?);
     }
 
-    check_profile(&loops, axis_origin, axis, normal, pitch, turns, segments)?;
+    let screw = Screw::new(axis_origin, axis, pitch, turns, segments);
+    check_profile(&loops, &screw, normal, pitch, turns, segments)?;
 
     // Which way the motion leaves the profile plane: σ = sign(V · n), uniform
     // over the profile once `check_profile` passed.
@@ -869,7 +909,6 @@ fn helical_sweep_in_place_impl(
         if speed > 0.0 { 1.0 } else { -1.0 }
     };
 
-    let screw = Screw::new(axis_origin, axis, pitch, turns, segments);
     let start_normal = -normal * sigma;
     let end_normal = screw.end_vector(normal) * sigma;
 

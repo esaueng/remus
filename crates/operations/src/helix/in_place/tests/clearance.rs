@@ -240,6 +240,18 @@ fn review_coil_residual_angle_reaches_inside_the_caps_before_one_turn() {
 
 fn quadratic_roof(topo: &mut Topology, count: u32, mid: f64, weights: [f64; 3]) -> FaceId {
     let p = |r, z| Point3::new(r, 0., z);
+    let roof = NurbsCurve::new(
+        2,
+        vec![0., 0., 0., 1., 1., 1.],
+        vec![p(14., 0.5), p(10., mid), p(6., 0.5)],
+        weights.to_vec(),
+    )
+    .unwrap();
+    spline_roof(topo, count, roof)
+}
+
+fn spline_roof(topo: &mut Topology, count: u32, roof: NurbsCurve) -> FaceId {
+    let p = |r, z| Point3::new(r, 0., z);
     let mut vertices: Vec<_> = (0..=count)
         .map(|i| p(6. + 8. * f64::from(i) / f64::from(count), 0.))
         .chain([p(14., 0.5), p(6., 0.5)])
@@ -249,14 +261,7 @@ fn quadratic_roof(topo: &mut Topology, count: u32, mid: f64, weights: [f64; 3]) 
     let mut edges = Vec::new();
     for (i, v) in vertices.windows(2).enumerate() {
         let edge = if i == count as usize + 1 {
-            let n = NurbsCurve::new(
-                2,
-                vec![0., 0., 0., 1., 1., 1.],
-                vec![p(14., 0.5), p(10., mid), p(6., 0.5)],
-                weights.to_vec(),
-            )
-            .unwrap();
-            let mut e = Edge::new(v[0], v[1], EdgeCurve::NurbsCurve(n));
+            let mut e = Edge::new(v[0], v[1], EdgeCurve::NurbsCurve(roof.clone()));
             e.set_trim(Some((0., 1.)));
             e
         } else {
@@ -311,6 +316,7 @@ fn review_coil_unrepresentable_weight_ratio_refuses_atomically() {
     let mut topo = Topology::new();
     let face = quadratic_roof(&mut topo, 10, 0.5, [1e-220, 1e110, 1.]);
     refused(&mut topo, face, origin(), Z, 1.5, 1.);
+    refused(&mut topo, face, origin(), Z, 1.5, 0.25);
 }
 
 #[test]
@@ -350,7 +356,8 @@ fn scaling_review_coil_prunes_floor_segments_before_refinement() {
         let mut topo = Topology::new();
         let face = quadratic_roof(&mut topo, count, 2., [1.; 3]);
         let outer = read_loop(&topo, topo.face(face).unwrap().outer_wire(), true).unwrap();
-        let chart = radial_chart(&outer, origin(), Z, NORMAL, X, margin).unwrap();
+        let screw = Screw::new(origin(), Z, 1.5, 1., 70);
+        let chart = radial_chart(&outer, &screw, NORMAL, X, margin).unwrap();
         check(&outer, chart, 1.5, 1., margin, 0.).unwrap()
     };
     let small = work(1000);
@@ -359,4 +366,125 @@ fn scaling_review_coil_prunes_floor_segments_before_refinement() {
         large < 3 * small && large < 400_000,
         "floor segments 1000: {small}, 2000: {large}"
     );
+}
+
+/// Compare the actual side boundaries with the two incident rails and
+/// both cap rims, including the middle of the first rational screw span.
+fn check_roof_incidence(topo: &Topology, solid: SolidId) {
+    for id in solid_faces(topo, solid).unwrap() {
+        let face = topo.face(id).unwrap();
+        let FaceSurface::Nurbs(side) = face.surface() else {
+            continue;
+        };
+        let edges = topo.wire(face.outer_wire()).unwrap().edges();
+        let curve = |i: usize| topo.edge(edges[i].edge()).unwrap().curve();
+        let EdgeCurve::NurbsCurve(start) = curve(0) else {
+            continue;
+        };
+        let EdgeCurve::NurbsCurve(end) = curve(2) else {
+            panic!("missing end roof")
+        };
+        let (u0, u1) = side.domain_u();
+        for (i, u) in [(1, u1), (3, u0)] {
+            let EdgeCurve::NurbsCurve(rail) = curve(i) else {
+                panic!("missing rail")
+            };
+            for knot in side.knots_v().windows(2) {
+                for v in [knot[0], knot[0].midpoint(knot[1]), knot[1]] {
+                    let gap = (side.evaluate(u, v) - rail.evaluate(v)).length();
+                    assert!(gap < 1e-7, "rail {i} gap {gap} at v={v}");
+                }
+            }
+        }
+        for j in 0..=32 {
+            let u = f64::from(j) / 32.;
+            for (v, rim) in [(0., start), (1., end)] {
+                let gap = (side.evaluate(u, v) - rim.evaluate(u)).length();
+                assert!(gap < 1e-7, "rim gap {gap} at {u}, {v}");
+            }
+        }
+        return;
+    }
+    panic!("missing roof");
+}
+
+#[test]
+fn recheck_coil_side_and_rails_share_the_screw_weights() {
+    for scale in [f64::from_bits(1), 1e-110, 1., 1e110] {
+        for middle in [1., 2.] {
+            for turns in [1., 0.25] {
+                let mut topo = Topology::new();
+                let face = quadratic_roof(&mut topo, 1, 0.5, [scale, scale * middle, scale]);
+                let solid =
+                    helical_sweep_in_place(&mut topo, face, origin(), Z, 1.5, turns).unwrap();
+                check_roof_incidence(&topo, solid);
+            }
+        }
+    }
+}
+
+#[test]
+fn recheck_coil_rounded_end_plane_does_not_cut_the_start_cap() {
+    for sign in [1., -1.] {
+        let y = sign * 1e6;
+        let o = Point3::new(-2.5, y, 0.);
+        let pts = [(0., 0.), (0.5, 0.), (0.5, 4.), (-0.5, 4.), (-0.5, 0.)]
+            .map(|(x, z)| Point3::new(x, y, z));
+        let mut topo = Topology::new();
+        let wire = make_polygon_wire(&mut topo, &pts, 1e-7).unwrap();
+        let face = topo.add_face(Face::new(
+            wire,
+            vec![],
+            FaceSurface::Plane {
+                normal: NORMAL,
+                d: -y,
+            },
+        ));
+        let turns = 1. - 1e-13;
+        let screw = Screw::new(o, Z, 2. * sign, turns, 70);
+        let n = screw.end_vector(NORMAL);
+        let witness = Point3::new(0., y, 2. + sign);
+        assert!(
+            pts.iter()
+                .all(|&p| screw.end_point(p).y().to_bits() == y.to_bits())
+        );
+        assert_eq!(
+            crate::dot_normal_point(n, witness).to_bits(),
+            crate::dot_normal_point(n, screw.end_point(pts[0])).to_bits()
+        );
+        refused(&mut topo, face, o, Z, 2. * sign, turns);
+        for (pitch, count) in [(2., 1. - 1e-9), (5., turns), (2., 0.25)] {
+            helical_sweep_in_place(&mut topo, face, o, Z, pitch * sign, count).unwrap();
+        }
+    }
+}
+
+fn partial_roof(degree: usize, spans: u32) {
+    let mut knots = vec![0.; degree + 1];
+    knots.extend((1..spans).map(|i| f64::from(i) / f64::from(spans)));
+    knots.extend(vec![1.; degree + 1]);
+    let last = spans + u32::try_from(degree).unwrap() - 1;
+    let controls = (0..=last)
+        .map(|i| Point3::new(14. - 8. * f64::from(i) / f64::from(last), 0., 0.5))
+        .collect();
+    let mut weights = vec![1.; last as usize + 1];
+    if degree == 4 {
+        weights[2] = 1e-300;
+    }
+    let roof = NurbsCurve::new(degree, knots, controls, weights).unwrap();
+    let mut topo = Topology::new();
+    let face = spline_roof(&mut topo, 1, roof);
+    let solid = helical_sweep_in_place(&mut topo, face, origin(), Z, 2., 0.25).unwrap();
+    check_roof_incidence(&topo, solid);
+    refused(&mut topo, face, origin(), Z, 0.4, 1.);
+}
+
+#[test]
+fn recheck_coil_clear_quarter_turn_with_small_interior_weight() {
+    partial_roof(4, 1);
+}
+
+#[test]
+fn recheck_coil_clear_quarter_turn_with_many_high_degree_spans() {
+    partial_roof(32, 112);
 }
