@@ -593,13 +593,31 @@ struct SerEntityAttributes {
 
 /// Attributes of exported entities, by dense local index. Additive:
 /// absent when nothing in the document is attributed.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 #[cfg_attr(test, derive(Serialize, Deserialize))]
 struct SerAttributes {
     #[cfg_attr(test, serde(default, skip_serializing_if = "Vec::is_empty"))]
     solids: Vec<(usize, SerEntityAttributes)>,
     #[cfg_attr(test, serde(default, skip_serializing_if = "Vec::is_empty"))]
     faces: Vec<(usize, SerEntityAttributes)>,
+}
+
+/// Keep only borrowed attribute rows while discovering the topology. A
+/// later root can exhaust the entity budget before a document is emitted.
+#[derive(Default)]
+struct PendingAttributes<'a> {
+    faces: Vec<(usize, &'a remus_topology::attributes::EntityAttributes)>,
+    solids: Vec<(usize, &'a remus_topology::attributes::EntityAttributes)>,
+}
+
+impl PendingAttributes<'_> {
+    fn encode(self) -> SerAttributes {
+        let row = |(index, attr)| (index, encode_attributes(attr));
+        SerAttributes {
+            solids: self.solids.into_iter().map(row).collect(),
+            faces: self.faces.into_iter().map(row).collect(),
+        }
+    }
 }
 
 /// Version 3 moves boundary authority into Loop/Coedge records. Version 4
@@ -760,6 +778,7 @@ struct Builder<'a> {
     shell_map: DetLookupHashMap<usize, usize>,
     solids: Vec<SerSolid>,
     solid_map: DetLookupHashMap<usize, usize>,
+    attributes: Option<PendingAttributes<'a>>,
     limits: Option<ImportLimits>,
     total_entities: usize,
     reference_counts: HashMap<&'static str, usize>,
@@ -786,6 +805,7 @@ impl<'a> Builder<'a> {
             shell_map: DetLookupHashMap::default(),
             solids: Vec::new(),
             solid_map: DetLookupHashMap::default(),
+            attributes: None,
             limits: None,
             total_entities: 0,
             reference_counts: HashMap::new(),
@@ -959,6 +979,12 @@ impl<'a> Builder<'a> {
             reversed,
         });
         self.face_map.insert(id.index(), local);
+        if let Some(attr) = topo.attributes().face(id) {
+            self.attributes
+                .get_or_insert_default()
+                .faces
+                .push((local, attr));
+        }
 
         let loop_ids = topo
             .loops_of_face(id)
@@ -1088,6 +1114,12 @@ impl<'a> Builder<'a> {
             inner_shells,
         });
         self.solid_map.insert(id.index(), local);
+        if let Some(attr) = topo.attributes().solid(id) {
+            self.attributes
+                .get_or_insert_default()
+                .solids
+                .push((local, attr));
+        }
         Ok(local)
     }
 }
@@ -1215,7 +1247,7 @@ fn document_v3_view<'a>(
     }
 
     let journal = serialize_journal(topo, &builder)?;
-    let attributes = serialize_attributes(topo, &builder);
+    let attributes = builder.attributes.map(PendingAttributes::encode);
     let dump = SerializedDocumentV3View {
         version: FORMAT_VERSION,
         vertices: builder.vertices,
@@ -1452,7 +1484,7 @@ fn document_v4_view<'a>(
     }
 
     let journal = serialize_journal(topo, &builder)?;
-    let attributes = serialize_attributes(topo, &builder);
+    let attributes = builder.attributes.map(PendingAttributes::encode);
     let dump = SerializedDocumentV4View {
         version: SHEET_ROOT_FORMAT_VERSION,
         vertices: builder.vertices,
@@ -1550,7 +1582,7 @@ fn document_v5_view<'a>(
     }
 
     let journal = serialize_journal(topo, &builder)?;
-    let attributes = serialize_attributes(topo, &builder);
+    let attributes = builder.attributes.map(PendingAttributes::encode);
     let dump = SerializedDocumentV5View {
         version: WIRE_ROOT_FORMAT_VERSION,
         vertices: builder.vertices,
@@ -2133,35 +2165,21 @@ fn encode_pending_journal_gap(
     Ok(())
 }
 
-/// Serializes attributes of the document's solids and faces, by dense
-/// local index in deterministic order.
-fn serialize_attributes(topo: &Topology, builder: &Builder<'_>) -> Option<SerAttributes> {
-    let encode = |attributes: &remus_topology::attributes::EntityAttributes| SerEntityAttributes {
+#[cfg(test)]
+std::thread_local! {
+    static ENCODED_ATTRIBUTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Own the attribute after all roots and their journal have been checked.
+fn encode_attributes(
+    attributes: &remus_topology::attributes::EntityAttributes,
+) -> SerEntityAttributes {
+    #[cfg(test)]
+    ENCODED_ATTRIBUTES.with(|count| count.set(count.get() + 1));
+    SerEntityAttributes {
         name: attributes.name.clone(),
         color: attributes.color.map(|c| (c.r(), c.g(), c.b())),
-    };
-    let mut faces: Vec<(usize, SerEntityAttributes)> = builder
-        .face_map
-        .iter()
-        .filter_map(|(&arena, &local)| {
-            let id = topo.face_id_from_index(arena)?;
-            topo.attributes().face(id).map(|a| (local, encode(a)))
-        })
-        .collect();
-    faces.sort_by_key(|(local, _)| *local);
-    let mut solids: Vec<(usize, SerEntityAttributes)> = builder
-        .solid_map
-        .iter()
-        .filter_map(|(&arena, &local)| {
-            let id = topo.solid_id_from_index(arena)?;
-            topo.attributes().solid(id).map(|a| (local, encode(a)))
-        })
-        .collect();
-    solids.sort_by_key(|(local, _)| *local);
-    if faces.is_empty() && solids.is_empty() {
-        return None;
     }
-    Some(SerAttributes { solids, faces })
 }
 
 fn replay_document(
@@ -3578,7 +3596,7 @@ pub fn compact_document_with_limit(
         compound_roots.push(index);
     }
     let journal = serialize_journal(source, &builder)?;
-    let attributes = serialize_attributes(source, &builder);
+    let attributes = builder.attributes.map(PendingAttributes::encode);
     let document = ParsedDocument {
         vertices: builder.vertices,
         edges: builder
@@ -5324,6 +5342,84 @@ mod tests {
         let wires = deserialize_wires(&wire_bytes, &mut wire_restored).unwrap();
         assert_eq!(wires.len(), 2);
         assert_eq!(wires[0], wires[1]);
+    }
+
+    #[test]
+    fn entity_limit_precedes_copying_names() {
+        let mut topo = Topology::new();
+        let first = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+        let second = make_box(&mut topo, 2.0, 2.0, 2.0).unwrap();
+        let attr = remus_topology::attributes::EntityAttributes {
+            name: Some("x".repeat(8192)),
+            color: None,
+        };
+        let face = solid_faces(&topo, first).unwrap()[0];
+        topo.set_face_attributes(face, attr.clone()).unwrap();
+        topo.set_solid_attributes(first, attr).unwrap();
+        let limits = ImportLimits {
+            max_model_entities: 100,
+            max_input_bytes: 4096,
+            ..ImportLimits::default()
+        };
+        ENCODED_ATTRIBUTES.with(|count| count.set(0));
+        let err = serialize_solids_with_limits(&topo, &[first, second], limits).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                IoError::LimitExceeded {
+                    resource: "arena total entities",
+                    actual: 101,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert_eq!(ENCODED_ATTRIBUTES.with(std::cell::Cell::get), 0);
+        serialize_solids(&topo, &[first, second]).unwrap();
+        assert_eq!(ENCODED_ATTRIBUTES.with(std::cell::Cell::get), 2);
+    }
+
+    #[test]
+    fn sparse_attributes_follow_local_order_even_with_repeated_roots() {
+        use remus_topology::attributes::EntityAttributes;
+
+        let mut topo = Topology::new();
+        let a = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+        let b = make_box(&mut topo, 2.0, 2.0, 2.0).unwrap();
+        for (id, label) in [(a, "first"), (b, "second")] {
+            let attr = EntityAttributes {
+                name: Some(label.into()),
+                color: None,
+            };
+            topo.set_solid_attributes(id, attr.clone()).unwrap();
+            for i in [4, 1] {
+                let face = solid_faces(&topo, id).unwrap()[i];
+                topo.set_face_attributes(face, attr.clone()).unwrap();
+            }
+        }
+        let mut builder = Builder::new(&topo);
+        for id in [b, b, a, b] {
+            builder.intern_solid(id).unwrap();
+        }
+        let attrs = builder.attributes.unwrap().encode();
+        let names = |rows: Vec<(usize, SerEntityAttributes)>| {
+            rows.into_iter()
+                .map(|(i, attr)| (i, attr.name.unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(attrs.solids),
+            [(0, "second".into()), (1, "first".into())]
+        );
+        assert_eq!(
+            names(attrs.faces),
+            [
+                (1, "second".into()),
+                (4, "second".into()),
+                (7, "first".into()),
+                (10, "first".into())
+            ]
+        );
     }
 
     #[test]

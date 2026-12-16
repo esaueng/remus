@@ -19,12 +19,14 @@ use super::nurbs::tessellate_nurbs;
 use super::*;
 
 mod analytic_grid_oracle;
+mod circle_contacts;
 mod coil_chart;
 mod cone_chord_fold;
 mod face_cache;
 mod mesh_oracles;
 pub(super) mod mesh_passes;
 mod mutation_oracles;
+mod narrow_band;
 mod pool_fallback;
 mod shared_chord;
 mod sheared_chart;

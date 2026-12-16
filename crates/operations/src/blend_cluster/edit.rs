@@ -75,6 +75,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use remus_blend::{BlendEngine, BlendResult};
 use remus_math::compact_sort::CompactSort;
+use remus_math::det_hash::DetLookupHashMap;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -558,12 +559,13 @@ fn merged_copy(
     if history.faces_merged == 0 {
         return Ok(None);
     }
-    let merged_into: BTreeMap<usize, FaceId> = history
+    let merged_into: DetLookupHashMap<usize, FaceId> = history
         .modified
         .iter()
         .map(|&(before, after)| (before.index(), after))
         .collect();
     let mut absorbed_into: BTreeMap<usize, usize> = BTreeMap::new();
+    // Only counts escape this loop, independent of lookup table order.
     for after in merged_into.values() {
         *absorbed_into.entry(after.index()).or_default() += 1;
     }
