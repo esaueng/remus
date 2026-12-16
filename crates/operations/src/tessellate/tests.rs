@@ -26,6 +26,7 @@ mod face_cache;
 mod mesh_oracles;
 pub(super) mod mesh_passes;
 mod mutation_oracles;
+mod narrow_band;
 mod pool_fallback;
 mod shared_chord;
 mod sheared_chart;

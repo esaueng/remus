@@ -862,8 +862,10 @@ fn unpaired_half_edges(mesh: &crate::tessellate::TriangleMesh) -> usize {
 /// moved to `(1e8, 2e7, −5e7)` with 66 and 138 non-manifold ones: the run's
 /// band is a NURBS face, ruled across a run narrower than the 1e-6 at which
 /// the chart's CDT joins boundary samples, so it stitched each rim to the
-/// other. Such a band is now meshed as a ladder between its rims' samples.
-/// The ellipse, a D of a cubic spline and its chord, and the circle (the
+/// other. Such a band is now meshed as a ladder between its rims' samples,
+/// and it is the one face of each body that is, for every profile from a
+/// 2e-7 to a 1e-5 run (the ladder's gate holds on the sweep's bands, and no
+/// other face passes it). The ellipse, a D of a cubic spline and its chord, and the circle (the
 /// control), with no run and runs of 2e-7 to 1e-3, at the origin and at
 /// `(1e8, 2e7, −5e7)`: valid, every half-edge paired with one the other
 /// way at deflections 0.05 and 0.01, and the ellipse and circle at their
@@ -902,10 +904,18 @@ fn non_circular_profiles_keep_short_runs_manifold() {
                 let report = crate::validate::validate_solid(&topo, solid).unwrap();
                 assert!(report.is_valid(), "{label}: {report:?}");
                 for deflection in [0.05, 0.01] {
+                    crate::tessellate::NARROW_BAND_LADDERS.with(|count| count.set(0));
                     let mesh =
                         crate::tessellate::tessellate_solid(&topo, solid, deflection).unwrap();
+                    let ladders = crate::tessellate::NARROW_BAND_LADDERS.with(std::cell::Cell::get);
                     assert_eq!(mesh_defects(&mesh), (0, 0), "{label} at {deflection}");
                     assert_eq!(unpaired_half_edges(&mesh), 0, "{label} at {deflection}");
+                    // The run's band, its rims each other's translates
+                    // sample for sample, is the one face meshed as a ladder
+                    // (the tilted circle's 2e-7 band is not, and is held
+                    // manifold by the checks above like every other face).
+                    let narrow = run > 0.0 && run <= 1e-5 && !(shape == "circle" && run < 1e-6);
+                    assert_eq!(ladders, usize::from(narrow), "{label} at {deflection}");
                 }
                 let area = match shape {
                     "ellipse" => PI * 0.7,

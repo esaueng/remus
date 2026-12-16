@@ -6914,6 +6914,8 @@ mod cylinder_strip;
 mod narrow_band;
 mod sheared_chart;
 
+#[cfg(test)]
+pub use narrow_band::LADDERS;
 pub(super) use narrow_band::tessellate_narrow_ruled_band_shared;
 
 /// Prefer the carrier's own chart, then test great-circle frames against the

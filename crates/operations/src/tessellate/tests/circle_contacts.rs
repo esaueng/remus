@@ -191,6 +191,81 @@ fn a_vertex_pinned_onto_a_parallel_circle_is_a_contact() {
     }
 }
 
+/// Triangles using `gid`, by the disc plane (nearest of `heights` along the
+/// place's third axis) their centroid lies nearest.
+fn uses_by_level<const N: usize>(
+    mesh: &TriangleMesh,
+    gid: u32,
+    place: &Place,
+    heights: [f64; N],
+) -> [usize; N] {
+    let normal = place.dir(0.0, 0.0, 1.0);
+    let mut count = [0; N];
+    for t in mesh.indices.chunks(3) {
+        if !t.contains(&gid) {
+            continue;
+        }
+        let height = t
+            .iter()
+            .map(|&i| (mesh.positions[i as usize] - place.origin).dot(normal) / 3.0)
+            .sum::<f64>();
+        let level = (0..N)
+            .min_by(|&i, &j| {
+                (height - heights[i])
+                    .abs()
+                    .total_cmp(&(height - heights[j]).abs())
+            })
+            .unwrap();
+        count[level] += 1;
+    }
+    count
+}
+
+/// A unit disc at the origin and two discs in parallel planes whose seams
+/// share the point `q`, 2e-7 above `p = (cos 0.373, sin 0.373, 0)` on the
+/// first circle: a radius-2 disc 3e-7 up, its seam vertex pinned to `q`
+/// within 1e-6, and a radius-3 disc 2e-7 up through `q`, its seam vertex
+/// there stated to 1e-7. The first owner's tolerance reaches the unit circle,
+/// so `q` is a contact and the unit disc's mesh uses it, in either order of
+/// the faces (the stricter owner dropped it from all three of its triangles).
+/// With the radius-2 seam stated to 1e-7 too, no owner reaches the unit
+/// circle and `q` stays off its chain: the rims are distinct. Plain, rotated
+/// and translated.
+#[test]
+fn one_owner_reaching_the_circle_keeps_a_contact() {
+    for (name, place) in places() {
+        for (reach, contact) in [(1e-6, true), (1e-7, false)] {
+            for order in ["target first", "target last"] {
+                let label = format!("{name}, seam {reach}, {order}");
+                let mut topo = Topology::new();
+                let normal = place.dir(0.0, 0.0, 1.0);
+                let (c, s) = (0.373_f64.cos(), 0.373_f64.sin());
+                let q = place.at(c, s, 2e-7);
+                let target = Circle3D::new(place.at(0.0, 0.0, 0.0), normal, 1.0).unwrap();
+                let two_centre = place.at(3.0 * c, 3.0 * s, 3e-7);
+                let two = Circle3D::new_with_ref(two_centre, normal, 2.0, place.dir(-c, -s, 0.0))
+                    .unwrap();
+                let three_centre = place.at(4.0 * c, 4.0 * s, 2e-7);
+                let three =
+                    Circle3D::new_with_ref(three_centre, normal, 3.0, place.dir(-c, -s, 0.0))
+                        .unwrap();
+                let a = disc(&mut topo, &target, None, 1);
+                let b = disc(&mut topo, &two, Some((q, reach)), 1);
+                let d = disc(&mut topo, &three, Some((q, 1e-7)), 1);
+                let faces = if order == "target first" {
+                    vec![a, b, d]
+                } else {
+                    vec![d, b, a]
+                };
+                let mesh = sheet(&mut topo, faces, 0.05);
+                let uses = uses_by_level(&mesh, vertex_at(&mesh, q), &place, [0.0, 3e-7, 2e-7]);
+                assert!(uses[1] > 0 && uses[2] > 0, "{label}: {uses:?}");
+                assert_eq!(uses[0] > 0, contact, "{label}: {uses:?}");
+            }
+        }
+    }
+}
+
 /// Every triangle of a sheet of discs lies in one disc's plane: no sample
 /// of one rim was stitched into the other's chain.
 fn levels_kept(mesh: &TriangleMesh, place: &Place, lift: f64) -> bool {
@@ -221,10 +296,12 @@ fn split_rims_are_read_in_linear_work() {
         let a = disc(&mut topo, &low, None, pieces);
         let b = disc(&mut topo, &high, None, pieces);
         crate::tessellate::solid::OWNER_READS.with(|reads| reads.set(0));
+        crate::tessellate::solid::SCAN_VISITS.with(|visits| visits.set(0));
         let mesh = sheet(&mut topo, vec![a, b], 0.05);
         let reads = crate::tessellate::solid::OWNER_READS.with(std::cell::Cell::get);
+        let visits = crate::tessellate::solid::SCAN_VISITS.with(std::cell::Cell::get);
         println!(
-            "{pieces} arcs a rim: {reads} owner reads, {} vertices",
+            "{pieces} arcs a rim: {reads} owner reads, {visits} scanned candidates, {} vertices",
             mesh.positions.len()
         );
         assert!(
@@ -241,10 +318,12 @@ fn split_rims_are_read_in_linear_work() {
         let circle = Circle3D::new(place.at(0.0, 0.0, 0.0), normal, 100.0).unwrap();
         let face = disc(&mut topo, &circle, None, pieces);
         crate::tessellate::solid::OWNER_READS.with(|reads| reads.set(0));
+        crate::tessellate::solid::SCAN_VISITS.with(|visits| visits.set(0));
         let mesh = sheet(&mut topo, vec![face], 0.05);
         let reads = crate::tessellate::solid::OWNER_READS.with(std::cell::Cell::get);
+        let visits = crate::tessellate::solid::SCAN_VISITS.with(std::cell::Cell::get);
         println!(
-            "{pieces} arcs alone: {reads} owner reads, {} vertices",
+            "{pieces} arcs alone: {reads} owner reads, {visits} scanned candidates, {} vertices",
             mesh.positions.len()
         );
         assert!(

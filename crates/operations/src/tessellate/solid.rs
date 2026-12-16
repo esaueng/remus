@@ -1930,6 +1930,8 @@ fn build_boundary_plan(
             let candidates: Vec<u32> =
                 candidates.unwrap_or_else(|| (0..plan.merged.positions.len() as u32).collect());
             let mut insertions: Vec<(f64, u32)> = Vec::new();
+            #[cfg(test)]
+            SCAN_VISITS.with(|visits| visits.set(visits.get() + candidates.len()));
             for gid32 in candidates {
                 let pos = &plan.merged.positions[gid32 as usize];
                 if existing_gids.contains(&gid32) {
@@ -1998,12 +2000,14 @@ fn build_boundary_plan(
 /// both rims across the band, and the faces either side are stitched to rims
 /// they do not bound (open and non-manifold meshes). So a candidate sampled
 /// on such a circle is left out, but only when it lies off the circle being
-/// refined by more than the tolerances stated at it (the linear tolerance,
-/// either edge's, and the vertex's when the sample is an end of its edge): a
-/// vertex pinned onto the other circle within its tolerance is a contact and
-/// stays (#2423 recheck: a seam vertex on a circle 3e-7 above the other's
-/// plane, stated to 1e-6). Circles in one plane can cross and are left to
-/// the refinement.
+/// refined by more than every tolerance stated at it (the linear tolerance,
+/// the refined edge's, and each owner circle's edge and, where the sample
+/// ends that edge, vertex tolerance): a vertex pinned onto the other circle
+/// within its tolerance is a contact and stays, whatever any other circle
+/// through it states (#2423 rechecks: a seam vertex on a circle 3e-7 above
+/// the other's plane, stated to 1e-6, beside a third circle through it
+/// stated to 1e-7). Circles in one plane can cross and are left to the
+/// refinement.
 ///
 /// Each candidate is read against the few circles it was sampled on, never
 /// circle against circle, so the work is linear in the samples however many
@@ -2031,6 +2035,10 @@ thread_local! {
     /// Owner circles read by [`CircleOwners::apart`] on this thread (a work
     /// count for the tests).
     pub(super) static OWNER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Pool candidates the circle contact refinement visited on this thread,
+    /// from the spatial index or its full-scan fallback (a work count for the
+    /// tests, apart from the owner reads).
+    pub(super) static SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl CircleOwners {
@@ -2081,33 +2089,39 @@ impl CircleOwners {
 
     /// Whether `gid`, `distance` off the circle of edge `edge_idx`, was
     /// sampled on a circle in a parallel plane more than `linear` from its
-    /// own and lies off it past every tolerance stated there.
+    /// own and lies off it past every tolerance stated there: the linear
+    /// tolerance, the refined edge's, and those of every circle the sample
+    /// was taken on (each edge's, and its vertex's where the sample ends
+    /// it). One owner stating a tolerance that reaches the circle makes the
+    /// sample a contact whatever the others state (#2423 fifth recheck: a
+    /// seam vertex pinned within 1e-6 was dropped once a second circle
+    /// through it stated 1e-7).
     fn apart(&self, edge_idx: usize, gid: u32, distance: f64, linear: f64) -> bool {
         let (Some(owners), Some(own)) = (self.owners.get(&gid), self.circles.get(&edge_idx)) else {
             return false;
         };
-        owners.iter().any(|&other| {
+        let mut alongside = false;
+        let mut stated = linear.max(own.tolerance);
+        for &other in owners {
             #[cfg(test)]
             OWNER_READS.with(|reads| reads.set(reads.get() + 1));
-            let Some(circle) = self.circles.get(&other).filter(|_| other != edge_idx) else {
-                return false;
+            let Some(circle) = self.circles.get(&other) else {
+                continue;
             };
-            let tilt = own.normal.cross(circle.normal).length() * own.radius.max(circle.radius);
-            let gap = (circle.centre - own.centre).dot(own.normal).abs();
-            if tilt > linear || gap <= linear {
-                return false;
-            }
             let at_vertex = circle
                 .ends
                 .iter()
                 .filter(|end| end.0 == gid)
                 .fold(0.0_f64, |m, end| m.max(end.1));
-            let stated = linear
-                .max(own.tolerance)
-                .max(circle.tolerance)
-                .max(at_vertex);
-            distance > stated
-        })
+            stated = stated.max(circle.tolerance).max(at_vertex);
+            if other == edge_idx {
+                continue;
+            }
+            let tilt = own.normal.cross(circle.normal).length() * own.radius.max(circle.radius);
+            let gap = (circle.centre - own.centre).dot(own.normal).abs();
+            alongside |= tilt <= linear && gap > linear;
+        }
+        alongside && distance > stated
     }
 }
 
@@ -3599,6 +3613,7 @@ pub(super) fn tessellate_face_with_shared_edges(
                 || tessellate_narrow_ruled_band_shared(
                     topo,
                     face_data,
+                    deflection,
                     edge_global_indices,
                     merged,
                 )?

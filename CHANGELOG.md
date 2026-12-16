@@ -29,10 +29,15 @@ historical predecessor-line records, retained for provenance. The
   lies, for a profile square to it or tilted. Its display mesh is now
   closed and manifold: the two rims of a short straight no longer take
   each other's samples (a circle's sample is left out of a parallel
-  circle's chain only when it lies off that circle past the tolerances
-  stated there, so a vertex pinned onto it still joins it), and a ruled
-  band narrower than 1e-5 (an ellipse or spline edge along a short
-  straight) is meshed as one strip between its rims. Far from the origin,
+  circle's chain only when it lies off that circle past every tolerance
+  stated there, so a vertex pinned onto it within any of its circles'
+  tolerances still joins it), and a ruled band narrower than 1e-5 (an
+  ellipse or spline edge along a short straight) is meshed as one strip
+  between its rims. The strip is used only when its rims are each
+  other's translates sample for sample, it lies within a quarter of the
+  deflection of the band beyond the rims' own chords, and every triangle
+  faces the band's own normal; any other face keeps its usual mesh. Far
+  from the origin,
   `solid_volume` can read a tilted profile's fitted faces about 3.5e-4
   low; `mass_properties` reads the tested bodies to within 3e-9 of their
   closed form (1e-8 for an ellipse along a run of 1e-6 or less).
