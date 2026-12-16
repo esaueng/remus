@@ -796,11 +796,14 @@ impl JacobianSink for JacobianWriter<'_> {
 /// Write analytic Jacobian entries for a constraint.
 ///
 /// `row_offset` is the first residual row for this constraint.
+///
+/// The sink is a trait object, so one body serves both layouts: a copy per
+/// sink cost the wasm kernel about 35 KB.
 #[allow(clippy::too_many_lines)]
-pub fn eval_jacobian<S: JacobianSink>(
+pub fn eval_jacobian(
     c: &Constraint,
     snap: &EntitySnapshot,
-    jw: &mut S,
+    jw: &mut dyn JacobianSink,
     row_offset: usize,
 ) {
     match c {

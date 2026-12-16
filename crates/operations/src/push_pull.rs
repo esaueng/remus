@@ -2124,7 +2124,7 @@ pub(crate) fn resize_cylindrical_face_with_entity_evolution(
             &cylinder,
             new_radius,
             &mut None,
-            |topo, solid, face, result| {
+            &|topo, solid, face, result| {
                 // A full turn sweeps a whole annulus; a partial wall sweeps one
                 // over its exact (angle, height) footprint, read from the
                 // untouched source, and slides the sides that lie off its axis
@@ -2533,7 +2533,7 @@ fn resize_partial_cylindrical_face(
             cylinder,
             new_radius,
             &mut witness,
-            |topo, solid, face, result| {
+            &|topo, solid, face, result| {
                 let result = result.solid;
                 // The wall sweeps an annular prism over its exact (angle, height)
                 // footprint; sides off the axis also slide along their planes.
@@ -2601,10 +2601,21 @@ fn resize_partial_wall_by_boolean(
     crate::copy::copy_solid_between(&trial_topo, topo, trial)
 }
 
+/// The check [`replace_partial_wall`] runs on a rebuilt wall.
+type WallCheck<'a> = dyn Fn(
+        &mut Topology,
+        SolidId,
+        FaceId,
+        &remus_offset::MoveFacesEntityResult,
+    ) -> Result<(), crate::OperationsError>
+    + 'a;
+
 /// Coaxially resize the wall `face` of `solid` to `new_radius` by its
 /// topology-preserving rebuild, and check `post` on the result. `post` is
 /// handed the source solid and wall it reads, which are the caller's own on
-/// the certified path and their private copies on the fallback's.
+/// the certified path and their private copies on the fallback's. It is a
+/// trait object so the rebuild has one body for both callers: a copy per
+/// caller cost the wasm kernel about 17 KB.
 ///
 /// The rebuild's sweep-clearance certificate is the fast path. When a
 /// partial wall's certificate refuses `unproven`, the verify-after ladder
@@ -2632,12 +2643,7 @@ fn replace_partial_wall(
     cylinder: &CylindricalSurface,
     new_radius: f64,
     witness_slot: &mut Option<wall_witness::BuiltWitness>,
-    post: impl Fn(
-        &mut Topology,
-        SolidId,
-        FaceId,
-        &remus_offset::MoveFacesEntityResult,
-    ) -> Result<(), crate::OperationsError>,
+    post: &WallCheck<'_>,
 ) -> Result<(remus_offset::MoveFacesEntityResult, SplitEdges), crate::OperationsError> {
     let replacement = FaceSurface::Cylinder(CylindricalSurface::with_ref_dir(
         cylinder.origin(),
