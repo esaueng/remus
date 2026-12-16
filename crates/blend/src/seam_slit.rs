@@ -822,7 +822,8 @@ fn join_at(
     };
     let way = (through - from).signum();
     let to = way.mul_add((beyond - onto).abs(), through);
-    if (to - from).abs() >= TAU - 1e-9
+    if (to - through) * way <= 0.0
+        || (to - from).abs() >= TAU - 1e-9
         || !carries(
             [circle, other],
             [through, onto],
@@ -901,10 +902,10 @@ fn join_at(
 /// `Δc + A cos θ + B sin θ` (`A = r₂e₂ − r₁e₁`, `B = r₂t₂ − r₁t₁`), so in
 /// each coordinate it is at most `|Δc| + √(A² + B²)` over the whole circle,
 /// in length whatever the radius, and bounds a turned or tilted frame,
-/// another centre or radius, a phase off the meeting, and a second arc
-/// running the other way round alike. The ends are read as stored, so a
-/// joined trim whose end rounds short of the second arc's or past it
-/// (its sweep lost to its parameter's spacing) is caught. The rounding
+/// another centre or radius, and a phase off the meeting. Traversal must
+/// agree even when the radius fits inside the distance allowance.
+/// Compare the stored ends in a common local frame to catch a joined
+/// trim that rounds short of the second arc's end or past it. The rounding
 /// allowed is that coordinate's own (its magnitude in the two centres, not
 /// the others': a part far along one axis does not loosen the others) and
 /// the radii's, never past [`VERTEX_TOL`].
@@ -921,9 +922,16 @@ fn carries(
     };
     let (e1, t1) = frame(circle, through, ways[0]);
     let (e2, t2) = frame(other, onto, ways[1]);
+    let axis = |c: &Circle3D| c.u_axis().cross(c.v_axis());
+    if t1.dot(t2) <= 0.0 || axis(circle).dot(axis(other)) * ways[0] * ways[1] <= 0.0 {
+        return false;
+    }
     let (a, b) = (e2 - e1, t2 - t1);
     let (c1, c2) = (circle.center(), other.center());
-    let (shift, miss) = (c2 - c1, other.evaluate(beyond) - circle.evaluate(to));
+    // Subtract the radii before adding the centre offset. Forming both
+    // world points first can erase a short sweep or separate equal ends.
+    let shift = c2 - c1;
+    let miss = shift + (frame(other, beyond, ways[1]).0 - frame(circle, to, ways[0]).0);
     let radii = 4.0 * (circle.radius() + other.radius());
     (0..3).all(|i| {
         let rounding = 16.0 * f64::EPSILON * (c1.0[i].abs() + c2.0[i].abs() + radii);
@@ -1366,12 +1374,16 @@ mod tests {
     /// the joined face, or `None` when nothing was joined (and nothing
     /// made).
     fn join(disc: &mut Disc) -> Option<FaceId> {
+        let point = disc.rim.at(disc.rim.cuts[1] + 5e-7 / disc.rim.radius);
+        join_near(disc, point)
+    }
+
+    fn join_near(disc: &mut Disc, point: Point3) -> Option<FaceId> {
         let wires = disc.topo.wires().slot_len();
         let edges = disc.topo.edges().slot_len();
         let mut scope = EditScope::new(&disc.topo, [disc.face]).unwrap();
         let mut replacements = DetHashMap::default();
         let mut edit = scope.edit(&mut replacements);
-        let point = disc.rim.at(disc.rim.cuts[1] + 5e-7 / disc.rim.radius);
         let joined =
             join_rim_split_beside(&mut disc.topo, &mut edit, disc.face, point, 1e-5, &[], &[])
                 .unwrap();
@@ -1755,6 +1767,99 @@ mod tests {
                         assert_eq!(after.trim(), before.trim(), "{label}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_translation_cannot_hide_a_lost_sweep() {
+        let anchor = 2_147_485_925.414_557_f64;
+        let phase = anchor.sin().atan2(anchor.cos());
+        for sweep in [1.5e-7, 3.6e-7] {
+            // The stored end rounds back to the join or past the far end.
+            let local = Rim {
+                cuts: [phase - 2.0, phase, phase + sweep],
+                ..rim()
+            };
+            assert!((local.at(phase + sweep) - local.at(anchor + sweep)).length() > 1e-6);
+            for x in [0.0, -34_359_738_368.0] {
+                let rim = local.moved(Vec3::new(x, 0.0, 0.0));
+                let mut disc = disc(rim, 0, None, true, 1e-7);
+                set_first_trim(&mut disc, (anchor - 2.0, anchor));
+                // Keep the far vertex distinct even when both ends round to the same x.
+                let far = disc.topo.edge(disc.middle.edge()).unwrap().end();
+                disc.topo
+                    .vertex_mut(far)
+                    .unwrap()
+                    .set_point(rim.at(phase + sweep) + Vec3::new(0.0, 1e-9, 0.0));
+                assert_valid_input(&disc);
+                let before = format!("{:?}", disc.topo.to_image());
+                assert!(
+                    join_near(&mut disc, rim.at(phase - 4e-7)).is_none(),
+                    "x={x}, sweep={sweep}"
+                );
+                assert_eq!(format!("{:?}", disc.topo.to_image()), before);
+            }
+        }
+    }
+
+    // At these placements even a wrong trim can pass a world-space point
+    // comparison. Check the stored parameters on the original frame too.
+    fn assert_joined_trim(disc: &Disc, joined: FaceId) {
+        let outer = disc.topo.face(joined).unwrap().outer_wire();
+        let first = disc.topo.wire(outer).unwrap().edges()[0];
+        let [start, _, end] = disc.rim.cuts;
+        assert_eq!(
+            disc.topo.edge(first.edge()).unwrap().trim(),
+            Some((start, end))
+        );
+    }
+
+    #[test]
+    fn a_large_translation_preserves_a_turned_frame_join() {
+        for x in [0.0, 4_294_967_296.0] {
+            let rim = rim().moved(Vec3::new(x, 0.0, 0.0));
+            let middle = (rim.circle(0.2), (1.8, 3.8));
+            let mut disc = disc(rim, 0, Some(middle), true, 2e-6);
+            assert_valid_input(&disc);
+            let joined = join_near(&mut disc, rim.at(2.0 - 5e-8))
+                .unwrap_or_else(|| panic!("x={x}: equivalent arc refused"));
+            assert_joined_rim(&disc, joined, "turned frame");
+            assert_joined_trim(&disc, joined);
+        }
+    }
+
+    #[test]
+    fn opposite_traversal_is_refused_even_inside_the_rounding_allowance() {
+        let phase = std::f64::consts::FRAC_PI_4;
+        for sweep in [0.3, -0.3] {
+            let rim = Rim {
+                centre: Point3::new(2e7, 2e7, 0.0),
+                radius: 6e-8,
+                cuts: [0.1, phase, phase + sweep],
+            };
+            let mut disc = disc(rim, 0, None, true, 1e-7);
+            assert_valid_input(&disc);
+            let before = format!("{:?}", disc.topo.to_image());
+            // On this tiny circle the opposite point is nearest the cut
+            // only for the backtracking case. Aim radially for the control.
+            let point = if sweep > 0.0 {
+                rim.centre + Vec3::new(phase.cos(), phase.sin(), 0.0) * 2e-7
+            } else {
+                rim.at(0.1 + PI)
+            };
+            let distance = (rim.at(phase) - point).length();
+            assert!(distance > 1e-7 && distance < 1e-5);
+            assert!(distance < (rim.at(0.1) - point).length());
+            assert!(distance < (rim.at(phase + sweep) - point).length());
+            let joined = join_near(&mut disc, point);
+            if sweep > 0.0 {
+                let face = joined.unwrap();
+                assert_joined_rim(&disc, face, "forward");
+                assert_joined_trim(&disc, face);
+            } else {
+                assert!(joined.is_none(), "opposite traversal joined");
+                assert_eq!(format!("{:?}", disc.topo.to_image()), before);
             }
         }
     }
