@@ -8,6 +8,8 @@
 //! This works for concave profiles too, without assuming a single chord at
 //! each radius.
 
+use remus_math::{aabb::Aabb2, vec::Point2};
+
 use super::{EdgeCurve, Loop, NurbsCurve, OperationsError, Piece, Point3, Vec3, invalid};
 
 fn uncertain() -> OperationsError {
@@ -111,13 +113,24 @@ impl<'a> Span<'a> {
         };
         let mut controls = Vec::with_capacity(p + 1);
         let mut scale = 1.0_f64;
+        // A common weight factor cancels in the perspective divide.
+        // Normalize only the active controls so that distant knots cannot
+        // set the range. Reject a ratio so small that an underflow in the
+        // blends could exceed the relative error allowed by the hull pad.
+        let weight_scale = curve.weights()[knot - p..=knot]
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
         for i in knot - p..=knot {
             let v = curve.control_points()[i] - chart.origin;
-            let w = curve.weights()[i];
+            let w = curve.weights()[i] / weight_scale;
             // Keep homogeneous products and their divisions far from
             // overflow, even on platforms without extended precision.
             let size = v.length();
-            if !(1e-100..=1e100).contains(&w) || !size.is_finite() || size > 1e100 {
+            if !(f64::MIN_POSITIVE / f64::EPSILON..=1.).contains(&w)
+                || !size.is_finite()
+                || size > 1e100
+            {
                 return Err(uncertain());
             }
             scale = scale.max(size);
@@ -169,11 +182,11 @@ impl<'a> Span<'a> {
         (self.r_max - self.r_min).max(self.z_max - self.z_min)
     }
 
-    fn apart(self, other: Self, shift: f64, margin: f64) -> bool {
-        self.r_min - other.r_max > margin
-            || other.r_min - self.r_max > margin
-            || self.z_min - other.z_max - shift > margin
-            || shift - (self.z_max - other.z_min) > margin
+    const fn bounds(self) -> Aabb2 {
+        Aabb2 {
+            min: Point2::new(self.r_min, self.z_min),
+            max: Point2::new(self.r_max, self.z_max),
+        }
     }
 
     fn halves(self, chart: Chart, budget: &mut Budget) -> Result<[Self; 2], OperationsError> {
@@ -188,6 +201,13 @@ impl<'a> Span<'a> {
     }
 }
 
+fn apart(a: Aabb2, b: Aabb2, shift: f64, margin: f64) -> bool {
+    a.min.x() - b.max.x() > margin
+        || b.min.x() - a.max.x() > margin
+        || a.min.y() - b.max.y() - shift > margin
+        || shift - (a.max.y() - b.min.y()) > margin
+}
+
 fn separate(
     a: Span<'_>,
     b: Span<'_>,
@@ -197,12 +217,9 @@ fn separate(
     budget: &mut Budget,
 ) -> Result<(), OperationsError> {
     budget.charge(1)?;
-    if a.apart(b, shift, margin) {
-        return Ok(());
-    }
     let mut stack = vec![(a, b)];
     while let Some((left, right)) = stack.pop() {
-        if left.apart(right, shift, margin) {
+        if apart(left.bounds(), right.bounds(), shift, margin) {
             continue;
         }
         if left.size().max(right.size()) <= margin / 16. {
@@ -242,6 +259,7 @@ fn snap_error(piece: &Piece) -> f64 {
     (u - start).length().max((v - end).length())
 }
 
+/// Return work charged across hull extraction, pruning and refinement.
 pub(super) fn check(
     outer: &Loop,
     chart: Chart,
@@ -249,11 +267,10 @@ pub(super) fn check(
     turns: f64,
     margin: f64,
     drift: f64,
-) -> Result<(), OperationsError> {
+) -> Result<usize, OperationsError> {
+    const LIMIT: usize = 4_000_000;
     let mut radius = f64::INFINITY;
-    // At most four million pair visits, or 148k quadratic hulls,
-    // shared across the entire sweep.
-    let mut budget = Budget(4_000_000);
+    let mut budget = Budget(LIMIT);
     let mut spans = Vec::new();
     let mut snap = 0.0_f64;
     let mut bottom = f64::INFINITY;
@@ -298,18 +315,52 @@ pub(super) fn check(
     if !margin.is_finite() || spans.is_empty() {
         return Err(uncertain());
     }
+    let reach = turns + extra_turns;
+    if reach < 1. || pitch.abs() > top - bottom + margin {
+        return Ok(LIMIT - budget.0);
+    }
+
+    // A complete binary tree over consecutive spans. Adjacent pieces
+    // usually stay close in space. Every parent encloses both children,
+    // independent of wire order, so pruning never relies on that locality.
+    let leaves = spans.len() - 1;
+    budget.charge(leaves + spans.len())?;
+    let mut tree = vec![spans[0].bounds(); leaves];
+    tree.extend(spans.iter().map(|s| s.bounds()));
+    for i in (0..leaves).rev() {
+        tree[i] = tree[2 * i + 1].union(tree[2 * i + 2]);
+    }
     // Ordered pairs cover either pitch sign. Include cap contact exactly
     // at a whole turn and all reachable nonadjacent turns.
     let mut k = 1.;
-    while k <= turns + extra_turns && k * pitch.abs() <= top - bottom + margin {
-        for &a in &spans {
-            for &b in &spans {
-                separate(a, b, k * pitch.abs(), margin, chart, &mut budget)?;
+    let mut stack = Vec::new();
+    while k <= reach && k * pitch.abs() <= top - bottom + margin {
+        let shift = k * pitch.abs();
+        stack.push((0, 0));
+        while let Some((a, b)) = stack.pop() {
+            budget.charge(1)?;
+            if apart(tree[a], tree[b], shift, margin) {
+                continue;
+            }
+            // Split the shallower node (smaller heap index) first.
+            if a.min(b) >= leaves {
+                separate(
+                    spans[a - leaves],
+                    spans[b - leaves],
+                    shift,
+                    margin,
+                    chart,
+                    &mut budget,
+                )?;
+            } else if a <= b {
+                stack.extend([(2 * a + 1, b), (2 * a + 2, b)]);
+            } else {
+                stack.extend([(a, 2 * b + 1), (a, 2 * b + 2)]);
             }
         }
         k += 1.;
     }
-    Ok(())
+    Ok(LIMIT - budget.0)
 }
 
 #[cfg(test)]
@@ -356,5 +407,29 @@ mod tests {
         let a = Span::bound(&outer.pieces[0].nurbs, 1, 0., 1., chart, &mut budget).unwrap();
         let b = Span::bound(&outer.pieces[1].nurbs, 1, 0., 1., chart, &mut budget).unwrap();
         assert!(separate(b, a, 4., margin, chart, &mut budget).is_err());
+    }
+    #[test]
+    fn review_coil_refinement_must_finish_inside_its_budget() {
+        // At shift 1.5 the initial hulls overlap, but the diagonal
+        // translated along Z is clear. One split costs two line hulls.
+        let chart = Chart {
+            origin: Point3::new(0., 0., 0.),
+            radial: Vec3::new(1., 0., 0.),
+            axis: Vec3::new(0., 0., 1.),
+            off_plane: 0.,
+        };
+        let diagonal = NurbsCurve::new(
+            1,
+            vec![0., 0., 1., 1.],
+            vec![Point3::new(6., 0., 0.), Point3::new(14., 0., 2.)],
+            vec![1., 1.],
+        )
+        .unwrap();
+        let a = Span::bound(&diagonal, 1, 0., 1., chart, &mut Budget(8)).unwrap();
+        let margin = super::super::Tolerance::new().linear;
+        let mut short = Budget(16);
+        assert!(separate(a, a, 1.5, margin, chart, &mut short).is_err());
+        assert_eq!(short.0, 7);
+        separate(a, a, 1.5, margin, chart, &mut Budget(1000)).unwrap();
     }
 }

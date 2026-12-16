@@ -201,3 +201,162 @@ fn tilted_radial_plane_stays_radial_after_translation() {
     let solid = helical_sweep_in_place(&mut topo, face, o, axis * 3., 3., 2.).unwrap();
     assert_valid(&topo, solid, "tilted translated ellipse");
 }
+
+#[test]
+fn review_coil_residual_angle_reaches_inside_the_caps_before_one_turn() {
+    // M_phi(x, -s*z, z) is back on the profile plane at
+    // x = s * (z * (cos(phi)-1) - pitch*turns) / sin(phi).
+    let turns = 1. - 1e-13;
+    let (sin, cos) = (TAU * turns).sin_cos();
+    for (placement, pitch) in [(1e6, 2.), (-1e6, -2.), (3e6, 2.)] {
+        let slope = 4e-13 * pitch;
+        let z = 2. - pitch * turns / 2.;
+        let x = slope * (z * (cos - 1.) - pitch * turns) / sin;
+        assert!((2. ..3.).contains(&x));
+        assert!((2. ..3.).contains(&(x * cos + slope * z * sin)));
+        let mut topo = Topology::new();
+        let o = Point3::new(placement, 0., 0.);
+        let points =
+            [(2., 0.), (3., 0.), (3., 4.), (2., 4.)].map(|(r, h)| o + Vec3::new(r, -slope * h, h));
+        let wire = make_polygon_wire(&mut topo, &points, 1e-7).unwrap();
+        let face = topo.add_face(Face::new(
+            wire,
+            vec![],
+            FaceSurface::Plane {
+                normal: Vec3::new(0., -1., -slope),
+                d: 0.,
+            },
+        ));
+        refused(&mut topo, face, o, Z, pitch, turns);
+        for (rise, count) in [(pitch, 0.75), (pitch, 1. - 1e-10), (pitch * 3., turns)] {
+            helical_sweep_in_place(&mut topo, face, o, Z, rise, count).unwrap();
+        }
+    }
+    // With no residual angle even this small gap is real.
+    let mut topo = Topology::new();
+    let face = xz_polygon(&mut topo, &[(2., 0.), (3., 0.), (3., 4.), (2., 4.)]);
+    helical_sweep_in_place(&mut topo, face, origin(), Z, 2., turns).unwrap();
+}
+
+fn quadratic_roof(topo: &mut Topology, count: u32, mid: f64, weights: [f64; 3]) -> FaceId {
+    let p = |r, z| Point3::new(r, 0., z);
+    let mut vertices: Vec<_> = (0..=count)
+        .map(|i| p(6. + 8. * f64::from(i) / f64::from(count), 0.))
+        .chain([p(14., 0.5), p(6., 0.5)])
+        .map(|pt| topo.add_vertex(Vertex::new(pt, 1e-7)))
+        .collect();
+    vertices.push(vertices[0]);
+    let mut edges = Vec::new();
+    for (i, v) in vertices.windows(2).enumerate() {
+        let edge = if i == count as usize + 1 {
+            let n = NurbsCurve::new(
+                2,
+                vec![0., 0., 0., 1., 1., 1.],
+                vec![p(14., 0.5), p(10., mid), p(6., 0.5)],
+                weights.to_vec(),
+            )
+            .unwrap();
+            let mut e = Edge::new(v[0], v[1], EdgeCurve::NurbsCurve(n));
+            e.set_trim(Some((0., 1.)));
+            e
+        } else {
+            Edge::new(v[0], v[1], EdgeCurve::Line)
+        };
+        edges.push(OrientedEdge::new(topo.add_edge(edge), true));
+    }
+    face_from_edges(topo, edges, NORMAL, p(6., 0.))
+}
+
+#[test]
+fn review_coil_subdividing_the_floor_keeps_the_same_clearance() {
+    for count in [10, 2000] {
+        let mut topo = Topology::new();
+        let face = quadratic_roof(&mut topo, count, 2., [1.; 3]);
+        // The quadratic reaches exactly 1.25 at u=1/2.
+        refused(&mut topo, face, origin(), Z, 1.25, 1.);
+        refused(&mut topo, face, origin(), Z, -1.24, 1.);
+        helical_sweep_in_place(&mut topo, face, origin(), Z, 1.5, 1.).unwrap();
+    }
+}
+
+fn scaled_roof(scale: f64) {
+    for (mid, ratio, height) in [(0.5, 1., 0.5), (2., 2., 1.5)] {
+        let mut topo = Topology::new();
+        let face = quadratic_roof(&mut topo, 10, mid, [scale, ratio * scale, scale]);
+        helical_sweep_in_place(&mut topo, face, origin(), Z, height + 0.1, 1.).unwrap();
+        refused(&mut topo, face, origin(), Z, height, 1.);
+        refused(&mut topo, face, origin(), Z, height - 0.1, 1.);
+    }
+}
+
+#[test]
+fn review_coil_unit_weights() {
+    scaled_roof(1.);
+}
+
+#[test]
+fn review_coil_small_weights() {
+    scaled_roof(1e-110);
+}
+
+#[test]
+fn review_coil_large_weights() {
+    scaled_roof(1e110);
+}
+
+#[test]
+fn review_coil_unrepresentable_weight_ratio_refuses_atomically() {
+    // Both inputs are finite and positive, but the ratio at the
+    // endpoint underflows to zero in the local homogeneous chart.
+    let mut topo = Topology::new();
+    let face = quadratic_roof(&mut topo, 10, 0.5, [1e-220, 1e110, 1.]);
+    refused(&mut topo, face, origin(), Z, 1.5, 1.);
+}
+
+#[test]
+fn review_coil_near_turn_includes_unsnapped_cap_ends() {
+    let mut topo = Topology::new();
+    let points = [(2., 0.), (3., 0.), (3., 4.), (2., 4.)].map(|(x, z)| Point3::new(x, 0., z));
+    let v = points.map(|p| topo.add_vertex(Vertex::new(p, 1e-7)));
+    // The side snaps both end controls onto the radial plane. The cap
+    // keeps their original positions, within the supplied tolerance.
+    let offset = Vec3::new(0., -1e-8, 0.);
+    let curve = NurbsCurve::new(
+        1,
+        vec![0., 0., 1., 1.],
+        vec![points[2] + offset, points[3] + offset],
+        vec![1., 1.],
+    )
+    .unwrap();
+    let mut cap = Edge::new(v[2], v[3], EdgeCurve::NurbsCurve(curve));
+    cap.set_trim(Some((0., 1.)));
+    let edges = [
+        Edge::new(v[0], v[1], EdgeCurve::Line),
+        Edge::new(v[1], v[2], EdgeCurve::Line),
+        cap,
+        Edge::new(v[3], v[0], EdgeCurve::Line),
+    ]
+    .map(|edge| OrientedEdge::new(topo.add_edge(edge), true));
+    let face = face_from_edges(&mut topo, edges.to_vec(), NORMAL, points[0]);
+    refused(&mut topo, face, origin(), Z, 2., 1. - 1e-10);
+    helical_sweep_in_place(&mut topo, face, origin(), Z, 2., 1. - 1e-6).unwrap();
+}
+
+#[test]
+fn scaling_review_coil_prunes_floor_segments_before_refinement() {
+    use super::super::clearance::{check, radial_chart};
+    let margin = Tolerance::new().linear;
+    let work = |count| {
+        let mut topo = Topology::new();
+        let face = quadratic_roof(&mut topo, count, 2., [1.; 3]);
+        let outer = read_loop(&topo, topo.face(face).unwrap().outer_wire(), true).unwrap();
+        let chart = radial_chart(&outer, origin(), Z, NORMAL, X, margin).unwrap();
+        check(&outer, chart, 1.5, 1., margin, 0.).unwrap()
+    };
+    let small = work(1000);
+    let large = work(2000);
+    assert!(
+        large < 3 * small && large < 400_000,
+        "floor segments 1000: {small}, 2000: {large}"
+    );
+}

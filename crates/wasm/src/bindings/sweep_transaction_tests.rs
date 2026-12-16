@@ -183,3 +183,54 @@ fn helical_clearance_matches_direct_and_batch_and_preserves_handles() {
         .resolve_solid(u32::try_from(ok["ok"].as_u64().unwrap()).unwrap())
         .unwrap();
 }
+
+#[test]
+fn review_coil_near_turn_refuses_atomically_in_both_routes() {
+    let mut kernel = RemusKernel::new();
+    let x = 1e6;
+    let face = kernel
+        .make_polygon(vec![
+            x + 2.,
+            0.,
+            0.,
+            x + 3.,
+            0.,
+            0.,
+            x + 3.,
+            -3.2e-12,
+            4.,
+            x + 2.,
+            -3.2e-12,
+            4.,
+        ])
+        .unwrap();
+    let before = kernel.snapshot_impl().unwrap();
+    let turns = 1. - 1e-13;
+    let axis = [0., 0., 1.];
+    let error = kernel
+        .helical_sweep_in_place_impl(face, [x, 0., 0.], axis, 2., turns)
+        .unwrap_err();
+    assert!(error.to_string().contains("overlap"));
+    assert_eq!(kernel.snapshot_impl().unwrap(), before);
+    let batch = |kernel: &mut RemusKernel, turns: f64| {
+        let out: Vec<serde_json::Value> = serde_json::from_str(
+            &kernel.execute_batch(
+                &serde_json::json!([{"op":"helicalSweepInPlace", "args":{
+                    "profile":face,"axisOriginX":x,"axisOriginY":0.,"axisOriginZ":0.,
+                    "axisDirX":0.,"axisDirY":0.,"axisDirZ":1.,"pitch":2.,"turns":turns
+                }}])
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        out[0].clone()
+    };
+    let result = batch(&mut kernel, turns);
+    assert!(result["error"].to_string().contains("overlap"), "{result}");
+    assert_eq!(kernel.snapshot_impl().unwrap(), before);
+    kernel.resolve_face(face).unwrap();
+    kernel
+        .helical_sweep_in_place_impl(face, [x, 0., 0.], axis, 6., turns)
+        .unwrap();
+    assert!(batch(&mut kernel, 0.75)["ok"].is_number());
+}

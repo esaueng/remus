@@ -652,9 +652,8 @@ fn check_profile(
     // extent. Only a radial half-plane admits the translation test.
     let radial = if low > margin { across } else { -across };
     if let Some(chart) = clearance::radial_chart(&loops[0], origin, axis, normal, radial, margin) {
-        if turns < 1. {
-            return Ok(());
-        }
+        // A small residual angle or endpoint snap can bring the caps
+        // together just before one turn. Let the chart bound that reach.
         // When a turn spans an integer number of arc spans, the
         // approximated rise repeats at the same phase on every coil.
         // Otherwise allow for both sections' axial deviations.
@@ -665,7 +664,7 @@ fn check_profile(
         } else {
             2. * rise_deviation_bound(TAU / per_turn, pitch / per_turn)
         };
-        return clearance::check(&loops[0], chart, pitch, turns, margin, drift);
+        return clearance::check(&loops[0], chart, pitch, turns, margin, drift).map(|_| ());
     }
     check_coil_clearance(&samples, origin, axis, pitch, turns, margin)
 }
