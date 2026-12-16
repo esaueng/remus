@@ -53,7 +53,7 @@ use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::vertex::{Vertex, VertexId};
-use remus_topology::wire::OrientedEdge;
+use remus_topology::wire::{OrientedEdge, Wire};
 
 use crate::BlendError;
 use crate::body_edit::BodyEdit;
@@ -979,7 +979,8 @@ fn face_wires(
 }
 
 /// Replace the two arcs of `join` by the one arc they make, in every wire of
-/// the body that uses them (`face` names the failure).
+/// the body that uses them, every other wire kept as it is (`face` names the
+/// failure).
 fn join_arcs(
     topo: &mut Topology,
     edit: &mut BodyEdit<'_>,
@@ -1002,42 +1003,38 @@ fn join_arcs(
     let along = OrientedEdge::new(joined, join.forward);
     let against = OrientedEdge::new(joined, !join.forward);
     let reversed = |o: OrientedEdge| OrientedEdge::new(o.edge(), !o.is_forward());
-    for at in edit.body_faces(topo) {
-        let mut wires = Vec::new();
-        face_wires(topo, at, &mut wires)?;
-        let mut changed = false;
-        for uses in &mut wires {
-            if !uses
-                .iter()
-                .any(|oe| oe.edge() == join.first.edge() || oe.edge() == join.second.edge())
+    edit.rewrite_wires(topo, None, |_, wire| {
+        let uses = wire.edges();
+        let m = uses.len();
+        if !uses
+            .iter()
+            .any(|oe| oe.edge() == join.first.edge() || oe.edge() == join.second.edge())
+        {
+            return Ok(None);
+        }
+        for index in 0..m {
+            let next = (index + 1) % m;
+            let replacement = if same(uses[index], join.first) && same(uses[next], join.second) {
+                along
+            } else if same(uses[index], reversed(join.second))
+                && same(uses[next], reversed(join.first))
             {
+                against
+            } else {
                 continue;
-            }
-            let m = uses.len();
-            let mut found = None;
-            for index in 0..m {
-                let (here, next) = (uses[index], uses[(index + 1) % m]);
-                if same(here, join.first) && same(next, join.second) {
-                    found = Some((index, along));
-                } else if same(here, reversed(join.second)) && same(next, reversed(join.first)) {
-                    found = Some((index, against));
-                } else {
-                    continue;
-                }
-                break;
-            }
-            let Some((index, replacement)) = found else {
-                return Err(BlendError::TrimmingFailure { face });
             };
-            uses[index] = replacement;
-            uses.remove((index + 1) % m);
-            changed = true;
+            let mut rebuilt = Vec::with_capacity(m - 1);
+            for (k, &oe) in uses.iter().enumerate() {
+                if k == index {
+                    rebuilt.push(replacement);
+                } else if k != next {
+                    rebuilt.push(oe);
+                }
+            }
+            return Ok(Some(Wire::new(rebuilt, wire.is_closed())?));
         }
-        if changed {
-            let outer = wires.remove(0);
-            edit.rebound_face(topo, at, outer, wires)?;
-        }
-    }
+        Err(BlendError::TrimmingFailure { face })
+    })?;
     Ok(())
 }
 
@@ -1299,6 +1296,27 @@ mod tests {
         assert!((circle.evaluate(to) - on_rim(4.0)).length() < 1e-12);
         let mid = 0.5f64.mul_add(to - from, from);
         assert!((circle.evaluate(mid) - on_rim(2.0)).length() < 1e-12);
+    }
+
+    /// A cut of one rim joined away leaves every hole wire of the face as it
+    /// was: one new wire, the rim's, and the input face unchanged.
+    #[test]
+    fn a_rim_join_keeps_every_untouched_wire() {
+        let mut disc = disc(128, None, true, 1e-7);
+        let before = disc.topo.face(disc.face).unwrap().clone();
+        let (wires, live) = (disc.topo.wires().slot_len(), disc.topo.wires().len());
+        let joined = join(&mut disc).expect("the cut is joined away");
+        assert_eq!(disc.topo.wires().slot_len(), wires + 1, "wires made");
+        assert_eq!(disc.topo.wires().len(), live + 1, "live wires");
+        let after = disc.topo.face(joined).unwrap();
+        assert_eq!(after.inner_wires(), before.inner_wires(), "hole wires");
+        assert_ne!(after.outer_wire(), before.outer_wire());
+        assert_joined_rim(&disc.topo, joined);
+        // The input face is untouched.
+        let input = disc.topo.face(disc.face).unwrap();
+        assert_eq!(input.outer_wire(), before.outer_wire());
+        assert_eq!(input.inner_wires(), before.inner_wires());
+        assert_eq!(disc.topo.wire(input.outer_wire()).unwrap().edges().len(), 3);
     }
 
     /// The same circle stored with another frame, or run the other way

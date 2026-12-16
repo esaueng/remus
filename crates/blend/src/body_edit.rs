@@ -299,7 +299,19 @@ impl BodyEdit<'_> {
                 plans.push((face_id, changed));
             }
         }
+        self.apply_wire_plans(topo, plans)
+    }
 
+    /// Apply the wires [`Self::rewrite_wires`] planned, face by face: a wire
+    /// only the build's own faces can use is rewritten in place, any other
+    /// changed wire replaced by a new one, every unchanged wire kept as it
+    /// is. One body for every rewrite.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn apply_wire_plans(
+        &mut self,
+        topo: &mut Topology,
+        plans: Vec<(FaceId, Vec<(WireId, Wire)>)>,
+    ) -> Result<Vec<FaceId>, BlendError> {
         let mut rewritten = Vec::with_capacity(plans.len());
         let mut rewritten_in_place: DetHashSet<WireId> = DetHashSet::default();
         for (face_id, changed) in plans {
