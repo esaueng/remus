@@ -318,7 +318,54 @@ fn distant_zigzags_do_not_change_the_trim() {
     assert_eq!(REFINED_SPANS.with(std::cell::Cell::get), 16);
 }
 
+#[test]
+fn a_touching_return_cannot_take_only_one_end_of_a_rim() {
+    let mut polyline = [(0.75, 0.0), (0.7, 0.001), (0.0625, 0.0), (1.0625, 0.0)];
+    for start in 0..4 {
+        check_trim(
+            &polyline,
+            vec![0.0, 0.0, 0.25, 0.5, 8.0, 8.0],
+            1.0,
+            start,
+            0.0,
+        );
+    }
+    polyline.reverse();
+    for start in 0..4 {
+        check_trim(
+            &polyline,
+            vec![0.0, 0.0, 7.5, 7.75, 8.0, 8.0],
+            -1.0,
+            start,
+            0.0,
+        );
+    }
+}
+
+#[test]
+fn a_small_rim_residual_does_not_refine_every_nearby_return() {
+    use crate::tessellate::nonplanar::REFINED_SPANS;
+
+    let mut polyline = vec![(0.0, 0.0), (1.0, 0.0)];
+    for i in 1..=2048 {
+        polyline.push((f64::from(1 - i % 2), f64::from(i) * 1e-6));
+    }
+    let knots = std::iter::once(0.0)
+        .chain((0..=2049).map(f64::from))
+        .chain([2049.0])
+        .collect();
+    REFINED_SPANS.with(|count| count.set(0));
+    check_trim(&polyline, knots, 1.0, 0, 1e-10);
+    // At most the flat span and its immediate neighbour per rim.
+    let refinements = REFINED_SPANS.with(std::cell::Cell::get);
+    assert!(refinements <= 32, "{refinements} span refinements");
+}
+
 fn assert_trim_winding(polyline: &[(f64, f64)], along: Vec<f64>, direction: f64) {
+    check_trim(polyline, along, direction, 0, 0.0);
+}
+
+fn check_trim(polyline: &[(f64, f64)], along: Vec<f64>, direction: f64, start: usize, lift: f64) {
     let width = 9e-6;
     let across = vec![0.0, 0.0, 1.0, 1.0];
     let rows: Vec<Vec<Point3>> = polyline
@@ -346,12 +393,13 @@ fn assert_trim_winding(polyline: &[(f64, f64)], along: Vec<f64>, direction: f64)
         vec![vec![1.0; polyline.len()]; 2],
     )
     .unwrap();
-    let corners = [
-        Point3::new(0.25, 0.0, 0.0),
+    let mut corners = [
+        Point3::new(0.25, 0.0, lift),
         Point3::new(0.75, 0.0, 0.0),
         Point3::new(0.75, width, 0.0),
-        Point3::new(0.25, width, 0.0),
+        Point3::new(0.25, width, lift),
     ];
+    corners.rotate_left(start);
     let perimeter = 2.0 * (0.5 + width);
     for (layout, surface, native) in [
         ("rulings in v", in_v, direction),

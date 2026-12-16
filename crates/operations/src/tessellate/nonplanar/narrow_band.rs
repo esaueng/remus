@@ -338,8 +338,10 @@ impl Band {
                     [net[i][0], net[i][1]]
                 }
             });
+            // This span cannot improve the current pair if even its box
+            // misses the first point by more than the pair's worst error.
             if !Aabb3::from_points(poles)
-                .expanded(deflection)
+                .expanded(deflection.min(error))
                 .contains_point(x)
             {
                 continue;
@@ -361,8 +363,24 @@ impl Band {
                 && let Some(b) = self.foot(y, (a.along, a.across))
                 && b.distance < error
             {
+                let mut miss = a.distance.max(b.distance);
+                // A Newton step can jump from a touching return straight
+                // onto the trimmed leg. Include the intervening bend in
+                // the comparison, even if both endpoint residuals vanish.
+                if degree == 1 && (k0..=k1).contains(&a.along) && !(k0..=k1).contains(&b.along) {
+                    let exit = b.along.clamp(k0, k1);
+                    let t = (exit - a.along) / (b.along - a.along);
+                    let (u, v) = self.uv(exit, (b.across - a.across).mul_add(t, a.across));
+                    let bend = self.surface.evaluate(u, v) - x;
+                    let chord = y - x;
+                    let fraction = (bend.dot(chord) / chord.length_squared()).clamp(0.0, 1.0);
+                    miss = miss.max((bend - chord * fraction).length());
+                }
+                if miss >= error {
+                    continue;
+                }
                 best = Some((a, b));
-                error = a.distance.max(b.distance);
+                error = miss;
                 if error == 0.0 {
                     break;
                 }
