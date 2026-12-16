@@ -31,6 +31,11 @@ approved repository Git identity.
   request it opened once that PR is done (green on its exact head, no
   conflict, every review thread answered and resolved), unless the PR carries
   the `hold` label. See the merge gate in `.claude/skills/pr-workflow/SKILL.md`.
+- The owner gives a standing DCO certification for an agent session's own
+  commits made at the owner's request: sign them off (`git commit -s`) with
+  the owner's identity without asking per change. Code taken from outside
+  the repository still needs an explicit certification. See
+  `CONTRIBUTING.md`, "Owner's standing certification".
 - Before merging, verify the current head, mergeability, reviews, and required
   checks. Wait for pending checks. Existing approval remains valid for the
   authorized change.

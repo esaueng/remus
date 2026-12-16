@@ -25,6 +25,28 @@ verification before submitting a new request. The squash merge links back
 to the PR, which retains the original commit evidence.
 A review approval or a green check alone cannot certify a contribution.
 
+### Owner's standing certification
+
+The repository owner gives a standing certification for agent-assisted work
+done at the owner's request. An agent session the owner runs signs off its
+own contribution commits with the owner's approved public identity and
+GitHub noreply address, without asking for each change. This also covers
+re-made or merge commits on that session's pull requests. The owner accepts
+that independent review and the merge gate above stand in for reading each
+diff before certification. Sign-off verification before enqueueing still
+applies.
+
+The standing certification does not cover:
+
+- commits by anyone else, or by an agent the owner did not start;
+- code taken from outside this repository, such as vendored files, pasted
+  snippets or ports of another project. Before committing it, the agent
+  names its source and license in the pull request and asks the owner for
+  an explicit certification of that change.
+
+The owner can withdraw the standing certification by removing this section.
+Commits made after that need an explicit instruction again.
+
 ### Generated WASM refreshes
 
 The sole exception covers the bot's generated output. For a refresh
