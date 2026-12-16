@@ -1477,7 +1477,7 @@ fn all_seam_rulings(
 fn clear_stretches(topo: &Topology, plan: &Plan) -> Result<Vec<Stretch>, BlendError> {
     let rail = &plan.rail;
     let n = plan.runs.len();
-    let mut stretches = Vec::with_capacity(n + plan.mitres.len() + 2);
+    let mut stretches = Vec::new();
     for (i, run) in plan.runs.iter().enumerate() {
         match run.family {
             Family::Ruling => stretches.push(Stretch::between(
@@ -1506,13 +1506,12 @@ fn clear_stretches(topo: &Topology, plan: &Plan) -> Result<Vec<Stretch>, BlendEr
             }
         }
     }
-    for point in plan
-        .mitres
-        .iter()
-        .map(|mitre| mitre.p)
-        .chain(plan.ends.iter().map(|end| end.x))
-    {
-        let angle = rail.angle(point);
+    for mitre in &plan.mitres {
+        let angle = rail.angle(mitre.p);
+        stretches.push(Stretch::between(angle, angle));
+    }
+    for end in &plan.ends {
+        let angle = rail.angle(end.x);
         stretches.push(Stretch::between(angle, angle));
     }
     Ok(stretches)
@@ -1552,11 +1551,14 @@ fn rulings_used_twice(
 ) -> Result<Vec<(f64, f64, f64)>, BlendError> {
     let mut seams = Vec::new();
     for (index, oriented) in uses.iter().enumerate() {
-        if uses[..index]
-            .iter()
-            .any(|seen| seen.edge() == oriented.edge())
-            || uses.iter().filter(|o| o.edge() == oriented.edge()).count() != 2
-        {
+        let (mut seen, mut count) = (false, 0_usize);
+        for (other_index, other) in uses.iter().enumerate() {
+            if other.edge() == oriented.edge() {
+                count += 1;
+                seen |= other_index < index;
+            }
+        }
+        if seen || count != 2 {
             continue;
         }
         let edge = topo.edge(oriented.edge())?;
@@ -1616,13 +1618,13 @@ fn build(
     // there. Where it cannot move, such a slit stays.
     let stretches = clear_stretches(topo, plan)?;
     let margin = touch / rail.radius;
-    let width = runs
-        .iter()
-        .zip(&stretches)
-        .filter(|(run, _)| matches!(run.family, Family::Ruling))
-        .map(|(_, stretch)| stretch.sweep)
-        .fold(margin, f64::max);
-    let mut keep: Vec<VertexId> = Vec::with_capacity(plan.chain.len() + 1);
+    let mut width = margin;
+    for (run, stretch) in runs.iter().zip(&stretches) {
+        if matches!(run.family, Family::Ruling) {
+            width = width.max(stretch.sweep);
+        }
+    }
+    let mut keep: Vec<VertexId> = Vec::new();
     for &edge in &plan.chain {
         let data = topo.edge(edge)?;
         for vertex in [data.start(), data.end()] {

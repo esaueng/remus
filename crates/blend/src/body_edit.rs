@@ -26,7 +26,7 @@
 use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::vec::Point3;
 use remus_topology::Topology;
-use remus_topology::coedge::PeriodicWinding;
+use remus_topology::coedge::{CoedgeId, PeriodicWinding};
 use remus_topology::edge::EdgeId;
 use remus_topology::explorer::face_vertices;
 use remus_topology::face::{Face, FaceId};
@@ -344,9 +344,13 @@ impl BodyEdit<'_> {
     /// The faces of the body under construction, in the order rewrites visit
     /// them.
     pub(crate) fn body_faces(&self, topo: &Topology) -> Vec<FaceId> {
-        self.candidate_faces(topo)
-            .filter(|&face| topo.face(face).is_ok())
-            .collect()
+        let mut faces = Vec::new();
+        for face in self.candidate_faces(topo) {
+            if topo.face(face).is_ok() {
+                faces.push(face);
+            }
+        }
+        faces
     }
 
     /// Bound `face` of the body under construction (an input face, or the
@@ -376,7 +380,7 @@ impl BodyEdit<'_> {
             });
         }
         let outer = topo.add_wire(Wire::new(outer, true)?);
-        let mut inner_wires = Vec::with_capacity(inners.len());
+        let mut inner_wires = Vec::new();
         for inner in inners {
             inner_wires.push(topo.add_wire(Wire::new(inner, true)?));
         }
@@ -414,10 +418,7 @@ impl BodyEdit<'_> {
                 reason: "only an input face still in the body can be read as one walk".into(),
             });
         }
-        let wire = topo.add_wire(Wire::new(outer, true)?);
-        let copy = copy_face(topo, face, wire, Vec::new())?;
-        self.replacements.insert(face, copy);
-        Ok(copy)
+        self.rebound_face(topo, face, outer, Vec::new())
     }
 }
 
@@ -483,47 +484,50 @@ pub fn carry_unchanged_uses(
     from: FaceId,
     to: FaceId,
 ) -> Result<(), BlendError> {
-    let uses = |topo: &Topology, face: FaceId| -> Result<Vec<_>, BlendError> {
-        let mut uses = Vec::new();
-        for &loop_id in topo.loops_of_face(face).unwrap_or_default() {
-            for &coedge_id in topo.face_loop(loop_id)?.coedges() {
-                let coedge = topo.coedge(coedge_id)?;
-                uses.push(((coedge.edge(), coedge.is_forward()), coedge_id));
+    let source = sorted_uses(topo, from)?;
+    let target = sorted_uses(topo, to)?;
+    // A merge of the two sorted lists: each key is read once on each side.
+    let (mut i, mut j) = (0, 0);
+    while i < source.len() && j < target.len() {
+        let (key, other) = (source[i].0, target[j].0);
+        if key == other
+            && source.get(i + 1).is_none_or(|next| next.0 != key)
+            && target.get(j + 1).is_none_or(|next| next.0 != key)
+        {
+            let coedge = topo.coedge(source[i].1)?;
+            let (pcurve, winding) = (coedge.pcurve().cloned(), coedge.periodic_winding());
+            topo.set_coedge_periodic_winding(target[j].1, winding)?;
+            if let Some(pcurve) = pcurve {
+                topo.set_coedge_pcurve(target[j].1, pcurve)?;
             }
         }
-        Ok(uses)
-    };
-    let once = |uses: &[((EdgeId, bool), _)]| {
-        let mut counts: DetHashMap<(EdgeId, bool), usize> = DetHashMap::default();
-        for (key, _) in uses {
-            *counts.entry(*key).or_default() += 1;
+        if key <= other {
+            while source.get(i).is_some_and(|use_| use_.0 == key) {
+                i += 1;
+            }
         }
-        counts
-    };
-    let source = uses(topo, from)?;
-    let target = uses(topo, to)?;
-    let (source_counts, target_counts) = (once(&source), once(&target));
-    let mut authority: DetHashMap<(EdgeId, bool), (Option<PCurve>, PeriodicWinding)> =
-        DetHashMap::default();
-    for (key, coedge_id) in source {
-        if source_counts.get(&key) == Some(&1) {
-            let coedge = topo.coedge(coedge_id)?;
-            authority.insert(key, (coedge.pcurve().cloned(), coedge.periodic_winding()));
-        }
-    }
-    for (key, coedge_id) in target {
-        if target_counts.get(&key) != Some(&1) {
-            continue;
-        }
-        let Some((pcurve, winding)) = authority.get(&key).cloned() else {
-            continue;
-        };
-        topo.set_coedge_periodic_winding(coedge_id, winding)?;
-        if let Some(pcurve) = pcurve {
-            topo.set_coedge_pcurve(coedge_id, pcurve)?;
+        if other <= key {
+            while target.get(j).is_some_and(|use_| use_.0 == other) {
+                j += 1;
+            }
         }
     }
     Ok(())
+}
+
+/// The boundary uses of `face`, each keyed by its edge and direction, in key
+/// order (uses of one key in no particular order).
+fn sorted_uses(topo: &Topology, face: FaceId) -> Result<Vec<(usize, CoedgeId)>, BlendError> {
+    let mut uses = Vec::new();
+    for &loop_id in topo.loops_of_face(face).unwrap_or_default() {
+        for &coedge_id in topo.face_loop(loop_id)?.coedges() {
+            let coedge = topo.coedge(coedge_id)?;
+            let key = 2 * coedge.edge().index() + usize::from(coedge.is_forward());
+            uses.push((key, coedge_id));
+        }
+    }
+    uses.compact_sort_unstable_by_key(|use_| use_.0);
+    Ok(uses)
 }
 
 // Count candidates actually visited by the production lookup loops. These

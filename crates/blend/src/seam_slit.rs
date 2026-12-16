@@ -48,12 +48,12 @@ use std::f64::consts::TAU;
 use remus_math::compact_sort::CompactSort;
 use remus_math::curves::Circle3D;
 use remus_math::surfaces::CylindricalSurface;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::vertex::{Vertex, VertexId};
-use remus_topology::wire::{OrientedEdge, Wire};
+use remus_topology::wire::OrientedEdge;
 
 use crate::BlendError;
 use crate::body_edit::BodyEdit;
@@ -73,6 +73,7 @@ pub struct Stretch {
 
 impl Stretch {
     /// The stretch from `a` to `b` the short way round.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn between(a: f64, b: f64) -> Self {
         let sweep = (b - a).rem_euclid(TAU);
         if sweep <= TAU - sweep {
@@ -86,6 +87,7 @@ impl Stretch {
     }
 
     /// Whether `angle` lies within `margin` of the stretch.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn holds(self, angle: f64, margin: f64) -> bool {
         (angle - self.from + margin).rem_euclid(TAU) <= self.sweep + 2.0 * margin
     }
@@ -106,6 +108,7 @@ fn same(a: OrientedEdge, b: OrientedEdge) -> bool {
 }
 
 /// Unsigned angular distance on the circle.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn gap(a: f64, b: f64) -> f64 {
     let d = (a - b).rem_euclid(TAU);
     d.min(TAU - d)
@@ -117,16 +120,31 @@ struct Frame {
 }
 
 impl Frame {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn angle(&self, p: Point3) -> f64 {
         let d = p - self.cylinder.origin();
         d.dot(self.cylinder.y_axis())
             .atan2(d.dot(self.cylinder.x_axis()))
     }
 
+    /// The offset of `p` from the axis, square to it.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn off(&self, p: Point3) -> Vec3 {
+        let d = p - self.cylinder.origin();
+        d - self.cylinder.axis() * self.cylinder.axis().dot(d)
+    }
+
+    /// Whether the segment `a`–`b` lies along one ruling of the cylinder.
+    fn ruling(&self, a: Point3, b: Point3, tol: f64) -> bool {
+        let (a, b) = (self.off(a), self.off(b));
+        (a - b).length() <= tol && (a.length() - self.cylinder.radius()).abs() <= tol
+    }
+
     fn height(&self, p: Point3) -> f64 {
         self.cylinder.axis().dot(p - self.cylinder.origin())
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn point(&self, angle: f64, height: f64) -> Point3 {
         let (s, c) = angle.sin_cos();
         self.cylinder.origin()
@@ -172,21 +190,17 @@ impl Read {
         let axis = frame.cylinder.axis();
         let radius = frame.cylinder.radius();
         let tol = VERTEX_TOL.max(1e-12 * radius);
-        let mut starts = Vec::with_capacity(uses.len());
-        let mut pieces = Vec::with_capacity(uses.len());
+        let mut starts = Vec::new();
+        let mut pieces = Vec::new();
         for oe in &uses {
             let edge = topo.edge(oe.edge())?;
             let start = oe.oriented_start(edge);
             let a = topo.vertex(edge.start())?.point();
             let b = topo.vertex(edge.end())?.point();
-            starts.push((start, frame.angle(topo.vertex(start)?.point())));
+            starts.push((start, frame.angle(if oe.is_forward() { a } else { b })));
             pieces.push(match edge.curve() {
                 EdgeCurve::Line => {
-                    let off = |p: Point3| {
-                        let d = p - frame.cylinder.origin();
-                        d - axis * axis.dot(d)
-                    };
-                    if (off(a) - off(b)).length() > tol || (off(a).length() - radius).abs() > tol {
+                    if !frame.ruling(a, b, tol) {
                         return Ok(None);
                     }
                     Piece::Ruling {
@@ -316,7 +330,6 @@ struct Join {
 struct Plan {
     layout: Layout,
     joins: Vec<Join>,
-    angle: f64,
     foot: Point3,
     top: Point3,
 }
@@ -360,10 +373,12 @@ fn plan(
     keep_edges: &[EdgeId],
 ) -> Result<Option<Plan>, BlendError> {
     let data = topo.face(face)?;
-    let FaceSurface::Cylinder(cylinder) = data.surface().clone() else {
+    let FaceSurface::Cylinder(cylinder) = data.surface() else {
         return Ok(None);
     };
-    let frame = Frame { cylinder };
+    let frame = Frame {
+        cylinder: cylinder.clone(),
+    };
     let Some(layout) = layout(topo, &frame, face)? else {
         return Ok(None);
     };
@@ -377,25 +392,18 @@ fn plan(
 
     // Every wire of the body, the face's as it will stand once the slit is
     // taken out.
-    let mut body: Vec<Vec<OrientedEdge>> =
-        vec![layout.outer.uses.clone(), layout.ring.uses.clone()];
-    for other in edit.body_faces(topo) {
-        if other == face {
-            continue;
-        }
-        let other = topo.face(other)?;
-        for wire in std::iter::once(other.outer_wire()).chain(other.inner_wires().iter().copied()) {
-            let uses = topo.wire(wire)?.edges();
-            if uses.iter().any(|oe| layout.slit.contains(&oe.edge())) {
-                return Ok(None);
-            }
-            body.push(uses.to_vec());
+    let mut body = body_wires(topo, edit, Some(face))?;
+    for wire in &body {
+        if wire.iter().any(|oe| layout.slit.contains(&oe.edge())) {
+            return Ok(None);
         }
     }
+    body.push(layout.outer.uses.clone());
+    body.push(layout.ring.uses.clone());
 
     // Join the rim arcs either side of the slit's ends; an end inside a
     // stretch to keep clear must go.
-    let mut joins = Vec::with_capacity(2);
+    let mut joins = Vec::new();
     let inside = clear.iter().any(|s| s.holds(layout.angle, margin));
     for (read, vertex) in [(&layout.outer, layout.foot), (&layout.ring, layout.top)] {
         match join_at(topo, &read.uses, vertex, &body, &layout.slit, keep_edges)? {
@@ -404,35 +412,41 @@ fn plan(
             None => {}
         }
     }
-    let joined: Vec<VertexId> = joins.iter().map(|join| join.vertex).collect();
+    let mut joined: Vec<VertexId> = Vec::new();
+    for join in &joins {
+        joined.push(join.vertex);
+    }
     let foot_height = frame.height(topo.vertex(layout.foot)?.point());
 
     // Candidate rulings: every vertex left, and the middle of every gap
     // between them and the stretches' ends.
-    let mut angles: Vec<f64> = layout
-        .outer
-        .starts
-        .iter()
-        .chain(&layout.ring.starts)
-        .filter(|(vertex, _)| !joined.contains(vertex))
-        .map(|&(_, angle)| angle.rem_euclid(TAU))
-        .chain(
-            clear
-                .iter()
-                .flat_map(|s| [s.from, s.from + s.sweep])
-                .map(|angle| angle.rem_euclid(TAU)),
-        )
-        .collect();
+    let reads = [&layout.outer, &layout.ring];
+    let mut candidates: Vec<f64> = Vec::new();
+    for read in reads {
+        for &(vertex, angle) in &read.starts {
+            if !joined.contains(&vertex) {
+                candidates.push(angle);
+            }
+        }
+    }
+    let mut angles: Vec<f64> = Vec::new();
+    angles.extend_from_slice(&candidates);
+    for stretch in clear {
+        angles.push(stretch.from);
+        angles.push(stretch.from + stretch.sweep);
+    }
+    for angle in &mut angles {
+        *angle = angle.rem_euclid(TAU);
+    }
     angles.compact_sort_by(f64::total_cmp);
-    angles.dedup_by(|a, b| (*a - *b).abs() <= angular);
-    let mut candidates: Vec<f64> = layout
-        .outer
-        .starts
-        .iter()
-        .chain(&layout.ring.starts)
-        .filter(|(vertex, _)| !joined.contains(vertex))
-        .map(|&(_, angle)| angle)
-        .collect();
+    let mut kept = 0;
+    for index in 0..angles.len() {
+        if kept == 0 || (angles[index] - angles[kept - 1]).abs() > angular {
+            angles[kept] = angles[index];
+            kept += 1;
+        }
+    }
+    angles.truncate(kept);
     for (index, &from) in angles.iter().enumerate() {
         let to = angles[(index + 1) % angles.len()];
         let span = (to - from).rem_euclid(TAU);
@@ -470,15 +484,17 @@ fn plan(
             Crossing::Vertex(vertex) => Some(vertex),
             Crossing::Arc(_) => None,
         };
-        let mut clearance = clear
-            .iter()
-            .map(|s| s.distance(angle))
-            .fold(f64::INFINITY, f64::min);
-        for &(vertex, other) in layout.outer.starts.iter().chain(&layout.ring.starts) {
-            if joined.contains(&vertex) || Some(vertex) == at(foot) || Some(vertex) == at(top) {
-                continue;
+        let mut clearance = f64::INFINITY;
+        for stretch in clear {
+            clearance = clearance.min(stretch.distance(angle));
+        }
+        for read in reads {
+            for &(vertex, other) in &read.starts {
+                if joined.contains(&vertex) || Some(vertex) == at(foot) || Some(vertex) == at(top) {
+                    continue;
+                }
+                clearance = clearance.min(gap(angle, other));
             }
-            clearance = clearance.min(gap(angle, other));
         }
         if clearance <= margin {
             continue;
@@ -515,7 +531,6 @@ fn plan(
     Ok(Some(Plan {
         layout,
         joins,
-        angle,
         foot,
         top,
     }))
@@ -524,27 +539,32 @@ fn plan(
 /// Read `face` as the unified boss layout, or `None`.
 fn layout(topo: &Topology, frame: &Frame, face: FaceId) -> Result<Option<Layout>, BlendError> {
     let data = topo.face(face)?;
-    let outer: Vec<OrientedEdge> = topo.wire(data.outer_wire())?.edges().to_vec();
-    let inners: Vec<Vec<OrientedEdge>> = data
-        .inner_wires()
-        .iter()
-        .map(|&wire| Ok(topo.wire(wire)?.edges().to_vec()))
-        .collect::<Result<_, BlendError>>()?;
+    let mut wires: Vec<&[OrientedEdge]> = Vec::new();
+    wires.push(topo.wire(data.outer_wire())?.edges());
+    for &wire in data.inner_wires() {
+        wires.push(topo.wire(wire)?.edges());
+    }
+    let (outer, inners) = (wires[0], &wires[1..]);
     // The slit: straight edges used once each way, in inner wires only.
-    let all: Vec<OrientedEdge> = outer
-        .iter()
-        .chain(inners.iter().flatten())
-        .copied()
-        .collect();
     let mut slit: Vec<EdgeId> = Vec::new();
-    for oe in &all {
-        let uses: Vec<&OrientedEdge> = all.iter().filter(|o| o.edge() == oe.edge()).collect();
-        if uses.len() == 2
-            && uses[0].is_forward() != uses[1].is_forward()
-            && matches!(topo.edge(oe.edge())?.curve(), EdgeCurve::Line)
-            && !slit.contains(&oe.edge())
-        {
-            slit.push(oe.edge());
+    for wire in &wires {
+        for oe in *wire {
+            let (mut count, mut forward) = (0_usize, 0_usize);
+            for uses in &wires {
+                for other in *uses {
+                    if other.edge() == oe.edge() {
+                        count += 1;
+                        forward += usize::from(other.is_forward());
+                    }
+                }
+            }
+            if count == 2
+                && forward == 1
+                && !slit.contains(&oe.edge())
+                && matches!(topo.edge(oe.edge())?.curve(), EdgeCurve::Line)
+            {
+                slit.push(oe.edge());
+            }
         }
     }
     if slit.is_empty() || outer.iter().any(|oe| slit.contains(&oe.edge())) {
@@ -552,25 +572,23 @@ fn layout(topo: &Topology, frame: &Frame, face: FaceId) -> Result<Option<Layout>
     }
     // Every inner wire holds a piece of the slit; what is left of them once
     // it is taken out is the ring, one closed chain.
-    if inners
-        .iter()
-        .any(|wire| !wire.iter().any(|oe| slit.contains(&oe.edge())))
-    {
+    let mut ring: Vec<OrientedEdge> = Vec::new();
+    let mut rings = 0_usize;
+    for wire in inners {
+        let before = ring.len();
+        for &oe in *wire {
+            if !slit.contains(&oe.edge()) {
+                ring.push(oe);
+            }
+        }
+        if ring.len() == before + wire.len() {
+            return Ok(None);
+        }
+        rings += usize::from(ring.len() > before);
+    }
+    if rings != 1 {
         return Ok(None);
     }
-    let rest: Vec<Vec<OrientedEdge>> = inners
-        .iter()
-        .map(|wire| {
-            wire.iter()
-                .copied()
-                .filter(|oe| !slit.contains(&oe.edge()))
-                .collect::<Vec<_>>()
-        })
-        .filter(|rest| !rest.is_empty())
-        .collect();
-    let [ring] = rest.as_slice() else {
-        return Ok(None);
-    };
     for (index, oe) in ring.iter().enumerate() {
         let next = ring[(index + 1) % ring.len()];
         let (a, b) = (topo.edge(oe.edge())?, topo.edge(next.edge())?);
@@ -589,45 +607,45 @@ fn layout(topo: &Topology, frame: &Frame, face: FaceId) -> Result<Option<Layout>
             }
         }
     }
-    let ends: Vec<VertexId> = degree
-        .iter()
-        .filter(|(_, count)| *count == 1)
-        .map(|&(vertex, _)| vertex)
-        .collect();
-    if ends.len() != 2
-        || degree.len() != slit.len() + 1
-        || degree.iter().any(|(_, count)| *count > 2)
-    {
+    if degree.len() != slit.len() + 1 {
         return Ok(None);
     }
-    let Some(outer) = Read::of(topo, frame, outer)? else {
+    let Some(outer) = Read::of(topo, frame, outer.to_vec())? else {
         return Ok(None);
     };
-    let Some(ring) = Read::of(topo, frame, ring.clone())? else {
+    let Some(ring) = Read::of(topo, frame, ring)? else {
         return Ok(None);
     };
-    let in_outer = |vertex: VertexId| outer.starts.iter().filter(|(v, _)| *v == vertex).count();
-    let in_ring = |vertex: VertexId| ring.starts.iter().filter(|(v, _)| *v == vertex).count();
-    let (foot, top) = match (ends[0], ends[1]) {
-        (a, b) if in_outer(a) == 1 && in_ring(a) == 0 && in_ring(b) == 1 && in_outer(b) == 0 => {
-            (a, b)
-        }
-        (a, b) if in_outer(b) == 1 && in_ring(b) == 0 && in_ring(a) == 1 && in_outer(a) == 0 => {
-            (b, a)
-        }
-        _ => return Ok(None),
-    };
-    // The slit's inner vertices touch nothing else of the face.
+    // Its two ends: the foot, which the outer wire passes once and the ring
+    // never, and the top, the other way round. Its inner vertices touch
+    // nothing else of the face.
+    let (mut foot, mut top) = (None, None);
     for &(vertex, count) in &degree {
-        if count == 2 && (in_outer(vertex) > 0 || in_ring(vertex) > 0) {
+        let (mut in_outer, mut in_ring) = (0_usize, 0_usize);
+        for &(v, _) in &outer.starts {
+            in_outer += usize::from(v == vertex);
+        }
+        for &(v, _) in &ring.starts {
+            in_ring += usize::from(v == vertex);
+        }
+        let end = match (count, in_outer, in_ring) {
+            (2, 0, 0) => continue,
+            (1, 1, 0) => &mut foot,
+            (1, 0, 1) => &mut top,
+            _ => return Ok(None),
+        };
+        if end.replace(vertex).is_some() {
             return Ok(None);
         }
     }
+    let (Some(foot), Some(top)) = (foot, top) else {
+        return Ok(None);
+    };
     // The slit's pieces in order up from the foot, where they meet, and
     // which of them each inner wire holds: the move keeps all of it, so the
     // face keeps its wires and the pieces their places along the slit.
-    let mut chain: Vec<EdgeId> = Vec::with_capacity(slit.len());
-    let mut meets: Vec<VertexId> = Vec::with_capacity(slit.len());
+    let mut chain: Vec<EdgeId> = Vec::new();
+    let mut meets: Vec<VertexId> = Vec::new();
     let mut at = foot;
     while at != top {
         let mut next = None;
@@ -658,7 +676,7 @@ fn layout(topo: &Topology, frame: &Frame, face: FaceId) -> Result<Option<Layout>
         frame.height(topo.vertex(foot)?.point()),
         frame.height(topo.vertex(top)?.point()),
     );
-    let mut breaks = Vec::with_capacity(meets.len());
+    let mut breaks = Vec::new();
     let mut last = 0.0;
     for &vertex in &meets {
         let fraction = (frame.height(topo.vertex(vertex)?.point()) - low) / (high - low);
@@ -668,44 +686,35 @@ fn layout(topo: &Topology, frame: &Frame, face: FaceId) -> Result<Option<Layout>
         breaks.push(fraction);
         last = fraction;
     }
-    let mut groups = Vec::with_capacity(inners.len());
-    for wire in &inners {
-        let mut held: Vec<usize> = Vec::new();
-        for oe in wire {
+    // Each inner wire holds both uses of a run of pieces; as every piece is
+    // used twice and only in inner wires, the runs then share no piece and
+    // cover the slit.
+    let mut groups = Vec::new();
+    for wire in inners {
+        let (mut first, mut end, mut uses, mut holds_ring) = (usize::MAX, 0, 0, false);
+        for oe in *wire {
             let Some(piece) = chain.iter().position(|&edge| edge == oe.edge()) else {
+                holds_ring = true;
                 continue;
             };
-            if wire.iter().filter(|o| o.edge() == oe.edge()).count() != 2 {
+            let mut count = 0_usize;
+            for other in *wire {
+                count += usize::from(other.edge() == oe.edge());
+            }
+            if count != 2 {
                 return Ok(None);
             }
-            if !held.contains(&piece) {
-                held.push(piece);
-            }
+            first = first.min(piece);
+            end = end.max(piece + 1);
+            uses += 1;
         }
-        held.compact_sort_by(usize::cmp);
-        let (Some(&first), Some(&end)) = (held.first(), held.last()) else {
-            return Ok(None);
-        };
-        let holds_ring = wire.iter().any(|oe| !slit.contains(&oe.edge()));
-        if end - first + 1 != held.len() || holds_ring != (end + 1 == chain.len()) {
+        if uses == 0 || 2 * (end - first) != uses || holds_ring != (end == chain.len()) {
             return Ok(None);
         }
-        groups.push((first, end + 1));
-    }
-    let mut covered: Vec<(usize, usize)> = groups.clone();
-    covered.compact_sort_by(|a, b| a.0.cmp(&b.0));
-    if covered.first().map(|g| g.0) != Some(0)
-        || covered.windows(2).any(|pair| pair[0].1 != pair[1].0)
-        || covered.last().map(|g| g.1) != Some(chain.len())
-    {
-        return Ok(None);
+        groups.push((first, end));
     }
     let slit = chain;
     let tol = VERTEX_TOL.max(1e-12 * frame.cylinder.radius());
-    let off = |p: Point3| {
-        let d = p - frame.cylinder.origin();
-        d - frame.cylinder.axis() * frame.cylinder.axis().dot(d)
-    };
     let mut angle: Option<f64> = None;
     for &edge in &slit {
         let data = topo.edge(edge)?;
@@ -713,13 +722,16 @@ fn layout(topo: &Topology, frame: &Frame, face: FaceId) -> Result<Option<Layout>
             topo.vertex(data.start())?.point(),
             topo.vertex(data.end())?.point(),
         );
-        if (off(a) - off(b)).length() > tol
-            || (off(a).length() - frame.cylinder.radius()).abs() > tol
-            || angle.is_some_and(|first| (off(a) - off(frame.point(first, 0.0))).length() > tol)
+        if !frame.ruling(a, b, tol)
+            || angle.is_some_and(|first| {
+                (frame.off(a) - frame.off(frame.point(first, 0.0))).length() > tol
+            })
         {
             return Ok(None);
         }
-        angle.get_or_insert_with(|| frame.angle(a));
+        if angle.is_none() {
+            angle = Some(frame.angle(a));
+        }
     }
     let Some(angle) = angle else {
         return Ok(None);
@@ -782,10 +794,10 @@ fn join_at(
     if start == end || start == vertex || end == vertex {
         return Ok(None);
     }
-    let tol = topo
-        .vertex(start)?
+    let (from_vertex, to_vertex) = (topo.vertex(start)?, topo.vertex(end)?);
+    let tol = from_vertex
         .tolerance()
-        .max(topo.vertex(end)?.tolerance())
+        .max(to_vertex.tolerance())
         .max(topo.vertex(vertex)?.tolerance())
         .max(VERTEX_TOL);
     let n1 = circle.u_axis().cross(circle.v_axis());
@@ -808,8 +820,8 @@ fn join_at(
     let to = way.mul_add(sweep, through);
     let middle = way.mul_add(0.5 * sweep, through);
     if (to - from).abs() >= TAU - 1e-9
-        || (circle.evaluate(to) - topo.vertex(end)?.point()).length() > tol
-        || (circle.evaluate(from) - topo.vertex(start)?.point()).length() > tol
+        || (circle.evaluate(to) - to_vertex.point()).length() > tol
+        || (circle.evaluate(from) - from_vertex.point()).length() > tol
         || (circle.evaluate(middle) - other.evaluate(0.5 * (b0 + b1))).length() > tol
     {
         return Ok(None);
@@ -909,18 +921,42 @@ pub fn join_rim_split_beside(
     {
         return Ok(false);
     }
-    let mut body: Vec<Vec<OrientedEdge>> = Vec::new();
-    for other in edit.body_faces(topo) {
-        let other = topo.face(other)?;
-        for wire in std::iter::once(other.outer_wire()).chain(other.inner_wires().iter().copied()) {
-            body.push(topo.wire(wire)?.edges().to_vec());
-        }
-    }
+    let body = body_wires(topo, edit, None)?;
     let Some(join) = join_at(topo, &uses, vertex, &body, &[], keep_edges)? else {
         return Ok(false);
     };
     join_arcs(topo, edit, &join, face)?;
     Ok(true)
+}
+
+/// The uses of every wire of every face of the body but `skip`.
+fn body_wires(
+    topo: &Topology,
+    edit: &BodyEdit<'_>,
+    skip: Option<FaceId>,
+) -> Result<Vec<Vec<OrientedEdge>>, BlendError> {
+    let mut body = Vec::new();
+    for face in edit.body_faces(topo) {
+        if Some(face) == skip {
+            continue;
+        }
+        face_wires(topo, face, &mut body)?;
+    }
+    Ok(body)
+}
+
+/// Push the uses of `face`'s outer wire, then of each inner wire, to `into`.
+fn face_wires(
+    topo: &Topology,
+    face: FaceId,
+    into: &mut Vec<Vec<OrientedEdge>>,
+) -> Result<(), BlendError> {
+    let data = topo.face(face)?;
+    into.push(topo.wire(data.outer_wire())?.edges().to_vec());
+    for &wire in data.inner_wires() {
+        into.push(topo.wire(wire)?.edges().to_vec());
+    }
+    Ok(())
 }
 
 /// Replace the two arcs of `join` by the one arc they make, in every wire of
@@ -947,38 +983,42 @@ fn join_arcs(
     let along = OrientedEdge::new(joined, join.forward);
     let against = OrientedEdge::new(joined, !join.forward);
     let reversed = |o: OrientedEdge| OrientedEdge::new(o.edge(), !o.is_forward());
-    edit.rewrite_wires(topo, None, |_, wire| {
-        let uses = wire.edges();
-        let m = uses.len();
-        if !uses
-            .iter()
-            .any(|oe| oe.edge() == join.first.edge() || oe.edge() == join.second.edge())
-        {
-            return Ok(None);
-        }
-        for index in 0..m {
-            let next = (index + 1) % m;
-            let replacement = if same(uses[index], join.first) && same(uses[next], join.second) {
-                along
-            } else if same(uses[index], reversed(join.second))
-                && same(uses[next], reversed(join.first))
+    for at in edit.body_faces(topo) {
+        let mut wires = Vec::new();
+        face_wires(topo, at, &mut wires)?;
+        let mut changed = false;
+        for uses in &mut wires {
+            if !uses
+                .iter()
+                .any(|oe| oe.edge() == join.first.edge() || oe.edge() == join.second.edge())
             {
-                against
-            } else {
                 continue;
-            };
-            let mut rebuilt = Vec::with_capacity(m - 1);
-            for (k, &oe) in uses.iter().enumerate() {
-                if k == index {
-                    rebuilt.push(replacement);
-                } else if k != next {
-                    rebuilt.push(oe);
-                }
             }
-            return Ok(Some(Wire::new(rebuilt, wire.is_closed())?));
+            let m = uses.len();
+            let mut found = None;
+            for index in 0..m {
+                let (here, next) = (uses[index], uses[(index + 1) % m]);
+                if same(here, join.first) && same(next, join.second) {
+                    found = Some((index, along));
+                } else if same(here, reversed(join.second)) && same(next, reversed(join.first)) {
+                    found = Some((index, against));
+                } else {
+                    continue;
+                }
+                break;
+            }
+            let Some((index, replacement)) = found else {
+                return Err(BlendError::TrimmingFailure { face });
+            };
+            uses[index] = replacement;
+            uses.remove((index + 1) % m);
+            changed = true;
         }
-        Err(BlendError::TrimmingFailure { face })
-    })?;
+        if changed {
+            let outer = wires.remove(0);
+            edit.rebound_face(topo, at, outer, wires)?;
+        }
+    }
     Ok(())
 }
 
@@ -1023,43 +1063,52 @@ fn apply(
         .ok_or_else(failure)?;
     // The new slit, up from the rim to the ring and back.
     let (outer, ring) = wires(topo, current(edit))?;
-    let starts = |uses: &[OrientedEdge]| -> Result<Vec<VertexId>, BlendError> {
-        uses.iter()
-            .map(|oe| Ok(oe.oriented_start(topo.edge(oe.edge())?)))
-            .collect()
-    };
-    let (outer_starts, ring_starts) = (starts(&outer)?, starts(&ring)?);
-    let Some(at) = ring_starts.iter().position(|&v| v == top) else {
+    let mut at = None;
+    let mut feet = 0_usize;
+    for (index, oe) in ring.iter().enumerate() {
+        let start = oe.oriented_start(topo.edge(oe.edge())?);
+        if start == foot {
+            return Err(failure());
+        }
+        if start == top && at.is_none() {
+            at = Some(index);
+        }
+    }
+    for oe in &outer {
+        feet += usize::from(oe.oriented_start(topo.edge(oe.edge())?) == foot);
+    }
+    let Some(at) = at else {
         return Err(failure());
     };
-    if outer_starts.iter().filter(|&&v| v == foot).count() != 1 || ring_starts.contains(&foot) {
+    if feet != 1 {
         return Err(failure());
     }
     // Its pieces meet where the old ones did, along the ruling.
     let (low, high) = (topo.vertex(foot)?.point(), topo.vertex(top)?.point());
-    let mut stops = Vec::with_capacity(plan.layout.breaks.len() + 2);
+    let mut stops = Vec::new();
     stops.push(foot);
     for &fraction in &plan.layout.breaks {
         stops.push(topo.add_vertex(Vertex::new(low + (high - low) * fraction, VERTEX_TOL)));
     }
     stops.push(top);
-    let pieces: Vec<EdgeId> = stops
-        .windows(2)
-        .map(|pair| topo.add_edge(Edge::new(pair[0], pair[1], EdgeCurve::Line)))
-        .collect();
-    let mut inners = Vec::with_capacity(plan.layout.groups.len());
+    let mut pieces: Vec<EdgeId> = Vec::new();
+    for pair in stops.windows(2) {
+        pieces.push(topo.add_edge(Edge::new(pair[0], pair[1], EdgeCurve::Line)));
+    }
+    let mut inners = Vec::new();
     for &(first, end) in &plan.layout.groups {
         let held = &pieces[first..end];
-        let mut inner = Vec::with_capacity(2 * held.len() + ring.len());
-        inner.extend(held.iter().map(|&piece| OrientedEdge::new(piece, true)));
-        if end == pieces.len() {
-            inner.extend(ring[at..].iter().chain(&ring[..at]).copied());
+        let mut inner = Vec::new();
+        for &piece in held {
+            inner.push(OrientedEdge::new(piece, true));
         }
-        inner.extend(
-            held.iter()
-                .rev()
-                .map(|&piece| OrientedEdge::new(piece, false)),
-        );
+        if end == pieces.len() {
+            inner.extend_from_slice(&ring[at..]);
+            inner.extend_from_slice(&ring[..at]);
+        }
+        for &piece in held.iter().rev() {
+            inner.push(OrientedEdge::new(piece, false));
+        }
         inners.push(inner);
     }
     let moved = edit.rebound_face(topo, face, outer, inners)?;
@@ -1068,11 +1117,6 @@ fn apply(
     if !walks.spliced || !walks.holes.is_empty() {
         return Err(failure());
     }
-    log::debug!(
-        "seam slit of face {face:?} moved from {:.6} to {:.6} rad",
-        plan.layout.angle,
-        plan.angle
-    );
     Ok(moved)
 }
 
