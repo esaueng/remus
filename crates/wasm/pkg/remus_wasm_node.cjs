@@ -10566,7 +10566,7 @@ function __wbg_get_imports() {
             const ret = arg0.done;
             return ret;
         },
-        __wbg_error_0d80dc0511f742d7: function(arg0, arg1) {
+        __wbg_error_e58a1114fe5f7249: function(arg0, arg1) {
             console.error(getStringFromWasm0(arg0, arg1));
         },
         __wbg_exports_085d8a69333b42bc: function(arg0) {
@@ -10643,7 +10643,7 @@ function __wbg_get_imports() {
             const ret = arg0.length;
             return ret;
         },
-        __wbg_log_e6e417b94e4361bb: function(arg0, arg1) {
+        __wbg_log_482a53cea37e44a2: function(arg0, arg1) {
             console.log(getStringFromWasm0(arg0, arg1));
         },
         __wbg_new_32b398fb48b6d94a: function() {
@@ -10682,7 +10682,7 @@ function __wbg_get_imports() {
             const ret = arg0.next();
             return ret;
         }, arguments); },
-        __wbg_now_2e0a67ce9c6c5b17: function() {
+        __wbg_now_35e0d8beb10b756a: function() {
             const ret = performance.now();
             return ret;
         },
@@ -10710,7 +10710,7 @@ function __wbg_get_imports() {
             const ret = arg0.value;
             return ret;
         },
-        __wbg_warn_28309762d8859a97: function(arg0, arg1) {
+        __wbg_warn_8c0963e34af9f6ad: function(arg0, arg1) {
             console.warn(getStringFromWasm0(arg0, arg1));
         },
         __wbindgen_cast_0000000000000001: function(arg0) {
