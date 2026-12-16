@@ -159,7 +159,10 @@ fn unified_boss_corner_through_the_batch_matches_the_corner_seam() {
         census.remove("plane");
         census
     };
-    for (radius, witnesses) in [(1.0, [-4.41173, -4.41175]), (2.0, [-8.213215, -8.21322])] {
+    for (radius, witnesses) in [
+        (1.0, [-4.411_73, -4.411_75]),
+        (2.0, [-8.213_215, -8.213_22]),
+    ] {
         let raw = round(0.0, false, radius);
         let unified = round(0.0, true, radius);
         assert_eq!(

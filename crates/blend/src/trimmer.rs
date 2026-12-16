@@ -1716,7 +1716,7 @@ fn split_body_boundary_reusing(
 ///
 /// # Errors
 /// As [`split_body_boundary_at`].
-pub(crate) fn split_wire_at_reusing(
+pub fn split_wire_at_reusing(
     topo: &mut Topology,
     edit: &mut BodyEdit<'_>,
     wire: &[OrientedEdge],

@@ -66,14 +66,14 @@ const VERTEX_TOL: f64 = 1e-7;
 /// `sweep` radians counter-clockwise from `from`, in the face's cylinder
 /// frame.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Stretch {
-    pub(crate) from: f64,
-    pub(crate) sweep: f64,
+pub struct Stretch {
+    pub from: f64,
+    pub sweep: f64,
 }
 
 impl Stretch {
     /// The stretch from `a` to `b` the short way round.
-    pub(crate) fn between(a: f64, b: f64) -> Self {
+    pub fn between(a: f64, b: f64) -> Self {
         let sweep = (b - a).rem_euclid(TAU);
         if sweep <= TAU - sweep {
             Self { from: a, sweep }
@@ -86,7 +86,7 @@ impl Stretch {
     }
 
     /// Whether `angle` lies within `margin` of the stretch.
-    pub(crate) fn holds(self, angle: f64, margin: f64) -> bool {
+    pub fn holds(self, angle: f64, margin: f64) -> bool {
         (angle - self.from + margin).rem_euclid(TAU) <= self.sweep + 2.0 * margin
     }
 
@@ -334,7 +334,7 @@ struct Plan {
 ///
 /// Returns [`BlendError`] when a read or a rewrite fails after the move
 /// began, or the moved face no longer reads as one walk.
-pub(crate) fn move_slit(
+pub fn move_slit(
     topo: &mut Topology,
     edit: &mut BodyEdit<'_>,
     face: FaceId,
@@ -719,7 +719,7 @@ fn layout(topo: &Topology, frame: &Frame, face: FaceId) -> Result<Option<Layout>
         {
             return Ok(None);
         }
-        angle.get_or_insert(frame.angle(a));
+        angle.get_or_insert_with(|| frame.angle(a));
     }
     let Some(angle) = angle else {
         return Ok(None);
@@ -1020,7 +1020,7 @@ mod tests {
             assert!((s.sweep - 20f64.to_radians()).abs() < 1e-12, "{s:?}");
         }
         let point = Stretch::between(1.0, 1.0);
-        assert_eq!(point.sweep, 0.0);
+        assert!(point.sweep.abs() < f64::EPSILON);
     }
 
     #[test]
@@ -1042,7 +1042,7 @@ mod tests {
     #[test]
     fn distances_to_a_stretch_go_the_short_way_round() {
         let s = Stretch::between(0.0, 0.5);
-        assert_eq!(s.distance(0.25), 0.0);
+        assert!(s.distance(0.25).abs() < f64::EPSILON);
         assert!((s.distance(0.75) - 0.25).abs() < 1e-15);
         assert!((s.distance(TAU - 0.25) - 0.25).abs() < 1e-12);
         assert!((s.distance(PI + 0.25) - (PI - 0.25)).abs() < 1e-12);
