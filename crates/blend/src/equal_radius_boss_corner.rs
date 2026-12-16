@@ -381,6 +381,9 @@ struct Sources {
     /// and the ring above it) that splice into its outer walk; `None` when
     /// the boss is stored as one wire.
     boss_walk: Option<Vec<OrientedEdge>>,
+    /// Whether that walk's boss leans off its axis along an edge it shares
+    /// with the seam band ([`seam_contacts_axial`]).
+    leaning_contact: bool,
 }
 
 fn invalid(reason: impl Into<String>) -> BlendError {
@@ -573,6 +576,8 @@ fn detect(
         };
         Some(walk)
     };
+    let leaning_contact =
+        boss_walk.is_some() && !seam_contacts_axial(topo, *boss, &vertical_edges, z)?;
     let tv = face_vertices(topo, *torus)?;
     let vv = face_vertices(topo, *vertical)?;
     let joints: Vec<_> = face_vertices(topo, *boss)?
@@ -605,6 +610,7 @@ fn detect(
         far_x,
         mitre,
         boss_walk,
+        leaning_contact,
     }))
 }
 
@@ -621,6 +627,39 @@ fn spliced_boss_walk(
 ) -> Result<Option<Vec<OrientedEdge>>, BlendError> {
     let walks = remus_topology::touching_cycles::chart_walks(topo, topo.face(boss)?, true)?;
     Ok((walks.spliced && walks.holes.is_empty()).then_some(walks.outer))
+}
+
+/// Whether every edge the boss shares with the seam band is an axial ruling,
+/// within the `1e-7` the corner's roots are split at.
+///
+/// The seam band welds its boss contact's foot to the boss seam's foot when
+/// the seam stands within its touch distance of the contact (a millionth of
+/// the band's rail radius), so the contact runs from the seam's foot to its
+/// own top: a line leaning off the axis by up to that distance. The corner's
+/// closed-form contact roots then miss it by more than the split tolerance,
+/// or its contour crosses the seam slit, so no corner can be cut there (see
+/// [`blend`]).
+fn seam_contacts_axial(
+    topo: &Topology,
+    boss: FaceId,
+    vertical_edges: &[EdgeId],
+    z: Vec3,
+) -> Result<bool, BlendError> {
+    for edge in face_edges(topo, boss)? {
+        if !vertical_edges.contains(&edge) {
+            continue;
+        }
+        let data = topo.edge(edge)?;
+        if !matches!(data.curve(), EdgeCurve::Line) {
+            return Ok(false);
+        }
+        let pa = topo.vertex(data.start())?.point();
+        let pb = topo.vertex(data.end())?.point();
+        if (pb - pa).cross(z).length() > 1e-7 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The one candidate band, or the one of the call's radius among several.
@@ -975,6 +1014,7 @@ fn cut(
         }],
         avoid,
     )?;
+    crate::body_edit::carry_unchanged_uses(topo, live, image)?;
     map.insert(face, image);
     Ok(())
 }
@@ -1073,6 +1113,20 @@ pub fn blend(
     );
     let original = solid_faces(topo, solid)?;
     let seam = crossed_seam(topo, adjacency, &source, radius)?;
+    // A seam band whose boss contact leans onto the boss's seam (the band
+    // welded the two feet together) leaves the corner no contact to cut
+    // within the split tolerance. Where that seam stays out of the corner,
+    // decline before anything is changed, so the chain builds its ruled band
+    // (what it built before unified bosses were read); where it crosses the
+    // corner, refuse.
+    if source.leaning_contact {
+        if seam.is_some() {
+            return Err(invalid(
+                "boss seam band's contact leans onto a boss seam crossing the corner",
+            ));
+        }
+        return Ok(None);
+    }
     let carrier = carrier(&source, radius, seam.map(|(_, _, parameter)| parameter))?;
     let (first, last) = (&carrier.first, &carrier.last);
     let frame = source.frame;
@@ -1432,7 +1486,9 @@ fn replace_boss_boundary_with_seam(
     let wire = topo.add_wire(Wire::new(kept, true)?);
     let mut face = Face::new(wire, inner, surface);
     face.set_reversed(reversed);
-    map.insert(source.boss, topo.add_face(face));
+    let image = topo.add_face(face);
+    crate::body_edit::carry_unchanged_uses(topo, face_id, image)?;
+    map.insert(source.boss, image);
     Ok(())
 }
 

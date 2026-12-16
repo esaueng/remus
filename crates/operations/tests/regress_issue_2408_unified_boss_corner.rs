@@ -31,16 +31,28 @@
 //! angles (the merged-boss retry), the unified boss with the seam at 0° and
 //! 90° (no inner wires, the arc uncut), and a raw partial selection, which
 //! stays refused and leaves the arena as it was.
+//!
+//! From the review of #2425: seams either side of the concave seam band's
+//! touch distance from its boss contact (past it the smooth corner; within
+//! it, out of the corner, the ruled band as before #2408, valid and closed;
+//! within it on the corner's side a refusal that leaves the arena as it
+//! was); branches and windings given to the boss's straight uses (both uses
+//! of each seam, the reverse one lifted a period) kept bit for bit by every
+//! use the corner leaves, through either cut route and an arena round trip,
+//! with none on the edges it cuts or builds; and a boss with a real hole,
+//! which the corner does not read, refused with the arena unchanged.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 use remus_blend::cap_reblend::verified_corner_record;
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
 use remus_io::arena_io::{deserialize_solid, serialize_solid};
+use remus_math::curves2d::{Curve2D, Line2D};
 use remus_math::mat::Mat4;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point2, Point3, Vec2};
 use remus_operations::blend_ops::fillet_cascade;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::heal::unify_faces;
@@ -56,9 +68,11 @@ use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
 use remus_topology::adjacency::AdjacencyIndex;
+use remus_topology::coedge::{CoedgeId, PeriodicWinding};
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::explorer::{face_edges, face_vertices, solid_edges, solid_faces};
 use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::pcurve::PCurve;
 use remus_topology::solid::SolidId;
 use remus_topology::validation::validate_shell_closed;
 
@@ -741,5 +755,431 @@ fn a_unified_partial_arc_selection_runs_on_along_its_tangent_chain() {
             );
             assert_matches(&built, &reference, radius, &label);
         }
+    }
+}
+
+/// Seams just past the concave seam band's boss contact, which stands
+/// 4.41172578577° (R1) and 8.21321070174° (R2) below the corner, on either
+/// side of the band's touch distance (a millionth of its rail's radius,
+/// 1.2e-5 at the boss: 5.7e-5° here). Within it the band welds its
+/// contact's foot to the seam's foot, so its boss contact leans off the
+/// axis by up to that distance (#2425 review).
+struct Threshold {
+    radius: f64,
+    /// Past the touch distance, out of the corner: the smooth corner.
+    clear: f64,
+    /// Within it, out of the corner: the contact leans.
+    welded_out: [f64; 2],
+    /// Within it, on the corner's side of the contact.
+    welded_in: f64,
+    /// The ruled band's added material (the figures #2408 reports).
+    ruled: f64,
+}
+
+const THRESHOLDS: [Threshold; 2] = [
+    Threshold {
+        radius: 1.0,
+        clear: -4.4118,
+        welded_out: [-4.41173, -4.41175],
+        welded_in: -4.4117,
+        ruled: 4.975,
+    },
+    Threshold {
+        radius: 2.0,
+        clear: -8.2133,
+        welded_out: [-8.21322, -8.21325],
+        welded_in: -8.2132,
+        ruled: 18.818,
+    },
+];
+
+/// On both sides of the weld: past it the seam is one more seam off the
+/// corner (the smooth recorded corner, as everywhere else); within it, out
+/// of the corner, the corner has no contact to cut within its split
+/// tolerance and declines before changing anything, so the chain keeps the
+/// ruled band it built before #2408 (valid, closed, the issue's figures);
+/// within it on the corner's side, the selection is refused and the arena
+/// left as it was.
+#[test]
+fn seams_beside_the_seam_bands_contact_build_or_keep_the_ruled_band() {
+    for case in THRESHOLDS {
+        let radius = case.radius;
+        let reference = build(0.0, false, radius);
+        let unified = build(0.0, true, radius);
+
+        let label = format!("unified seam {}°, R{radius}", case.clear);
+        let built = build(case.clear, true, radius);
+        assert_eq!(built.census, unified.census, "{label}: census");
+        assert_matches(&built, &reference, radius, &label);
+        // Moving the front out by 1 takes its round within 1 of the boss's
+        // seam, which the move does not carry past (`Unproven`, here as on
+        // the raw fuse with its seam at -10°): a limit of the move, not of
+        // the corner. Every other edit answers as the reference's does.
+        for ((edit, here), (_, there)) in built.edits.iter().zip(&unified.edits) {
+            if edit == "front out by 1" {
+                assert!(
+                    here == there || matches!(here, Edit::Refused(m) if m.starts_with("Unproven:")),
+                    "{label}: {edit}: {here:?}"
+                );
+            } else {
+                assert_eq!(here, there, "{label}: {edit}");
+            }
+        }
+
+        for seam in case.welded_out {
+            let label = format!("unified seam {seam}°, R{radius}");
+            let mut topo = Topology::new();
+            let input = body(&mut topo, seam, true);
+            let input_faces = solid_faces(&topo, input).unwrap();
+            let input_volume = solid_volume(&topo, input, 0.01).unwrap();
+            let edges = selection_keeping(&topo, input, |_, _| true);
+            let solid = fillet_cascade(&mut topo, input, &edges, radius)
+                .unwrap_or_else(|error| panic!("{label}: {error:?}"))
+                .solid;
+            assert_eq!(solid_faces(&topo, input).unwrap(), input_faces, "{label}");
+            let volume = assert_valid_closed(&topo, solid, &label);
+            let carriers = census(&topo, solid);
+            assert_eq!(
+                carriers.get("nurbs (2, 1)"),
+                Some(&1),
+                "{label}: {carriers:?}"
+            );
+            assert!(
+                !carriers.contains_key("nurbs (2, 3)"),
+                "{label}: {carriers:?}"
+            );
+            assert!(
+                solid_faces(&topo, solid).unwrap().into_iter().all(|face| {
+                    !matches!(topo.face(face).unwrap().surface(),
+                        FaceSurface::Nurbs(n) if verified_corner_record(n).is_some())
+                }),
+                "{label}: a recorded corner"
+            );
+            let added = volume - input_volume;
+            assert!(
+                (added - case.ruled).abs() < 1e-3,
+                "{label}: the ruled band adds {added}"
+            );
+        }
+
+        let label = format!("unified seam {}°, R{radius}", case.welded_in);
+        let mut topo = Topology::new();
+        let input = body(&mut topo, case.welded_in, true);
+        let edges = selection_keeping(&topo, input, |_, _| true);
+        let before = live_counts(&topo);
+        let faces = solid_faces(&topo, input).unwrap();
+        assert!(
+            fillet_cascade(&mut topo, input, &edges, radius).is_err(),
+            "{label}: built"
+        );
+        assert_eq!(live_counts(&topo), before, "{label}: arena changed");
+        assert_eq!(solid_faces(&topo, input).unwrap(), faces, "{label}");
+        assert!(validate_solid(&topo, input).unwrap().is_valid(), "{label}");
+    }
+}
+
+/// Every use of `face`: its edge, its direction and its coedge.
+fn uses(topo: &Topology, face: FaceId) -> Vec<(EdgeId, bool, CoedgeId)> {
+    let mut uses = Vec::new();
+    for &loop_id in topo.loops_of_face(face).unwrap() {
+        for &coedge in topo.face_loop(loop_id).unwrap().coedges() {
+            let data = topo.coedge(coedge).unwrap();
+            uses.push((data.edge(), data.is_forward(), coedge));
+        }
+    }
+    uses
+}
+
+/// The straight edges `face` uses both ways: its seams.
+fn seams(topo: &Topology, face: FaceId) -> Vec<EdgeId> {
+    let uses = uses(topo, face);
+    let mut seams: Vec<EdgeId> = uses
+        .iter()
+        .filter(|(edge, forward, _)| {
+            *forward
+                && matches!(topo.edge(*edge).unwrap().curve(), EdgeCurve::Line)
+                && uses.iter().any(|(e, f, _)| e == edge && !f)
+        })
+        .map(|(edge, ..)| *edge)
+        .collect();
+    seams.dedup();
+    seams
+}
+
+/// A straight use's branch on the boss's cylinder: the ruling at its `u`,
+/// run the way the use runs, lifted a period when `lift`.
+fn ruling_branch(topo: &Topology, face: FaceId, edge: EdgeId, forward: bool, lift: bool) -> PCurve {
+    let FaceSurface::Cylinder(cylinder) = topo.face(face).unwrap().surface() else {
+        unreachable!()
+    };
+    let (a, b) = ends(topo, edge);
+    let (u, va) = cylinder.project_point(a);
+    let (_, vb) = cylinder.project_point(b);
+    let (from, to) = if forward { (va, vb) } else { (vb, va) };
+    let u = if lift { u + TAU } else { u };
+    PCurve::new(
+        Curve2D::Line(Line2D::new(Point2::new(u, from), Vec2::new(0.0, to - from)).unwrap()),
+        0.0,
+        (to - from).abs(),
+    )
+}
+
+/// The branch a use stores, as bits: its range and its ends and middle.
+fn branch_bits(pcurve: &PCurve) -> [u64; 8] {
+    let (s, e) = (pcurve.t_start(), pcurve.t_end());
+    let [p, q, m] = [s, e, 0.5 * (s + e)].map(|t| pcurve.evaluate(t));
+    [s, e, p.x(), p.y(), q.x(), q.y(), m.x(), m.y()].map(f64::to_bits)
+}
+
+/// Every branch stored on a boss face lies on its edge: its ends evaluate
+/// on the cylinder to the edge's ends, so no use carries data from another
+/// edge or from before a cut.
+fn assert_branches_on_their_edges(topo: &Topology, solid: SolidId, label: &str) {
+    for face in boss_faces(topo, solid) {
+        let FaceSurface::Cylinder(cylinder) = topo.face(face).unwrap().surface() else {
+            unreachable!()
+        };
+        for (edge, forward, coedge) in uses(topo, face) {
+            let Some(pcurve) = topo.coedge(coedge).unwrap().pcurve() else {
+                continue;
+            };
+            let (a, b) = ends(topo, edge);
+            let (a, b) = if forward { (a, b) } else { (b, a) };
+            let on = |t: f64| {
+                let uv = pcurve.evaluate(t);
+                cylinder.evaluate(uv.x(), uv.y())
+            };
+            assert!(
+                (on(pcurve.t_start()) - a).length() < 1e-9
+                    && (on(pcurve.t_end()) - b).length() < 1e-9,
+                "{label}: the branch on edge {edge:?} misses it"
+            );
+        }
+    }
+}
+
+/// A use's branch: its edge, its direction, its branch's bits and its
+/// winding.
+type Branch = (EdgeId, bool, [u64; 8], PeriodicWinding);
+
+/// Every branch the boss's faces store.
+fn boss_branches(topo: &Topology, solid: SolidId) -> Vec<Branch> {
+    let mut found = Vec::new();
+    for face in boss_faces(topo, solid) {
+        for (edge, forward, coedge) in uses(topo, face) {
+            let data = topo.coedge(coedge).unwrap();
+            if let Some(pcurve) = data.pcurve() {
+                found.push((edge, forward, branch_bits(pcurve), data.periodic_winding()));
+            }
+        }
+    }
+    found
+}
+
+/// Branches keyed by where their edge lies, which an arena round trip
+/// keeps (handles it does not).
+fn by_place(
+    topo: &Topology,
+    branches: &[Branch],
+) -> BTreeMap<([i64; 3], bool), ([u64; 8], PeriodicWinding)> {
+    branches
+        .iter()
+        .map(|(edge, forward, bits, winding)| {
+            let (a, b) = ends(topo, *edge);
+            let middle = a + (b - a) * 0.5;
+            let key = [middle.x(), middle.y(), middle.z()].map(|c| (c * 1e6).round() as i64);
+            ((key, *forward), (*bits, *winding))
+        })
+        .collect()
+}
+
+/// The convex top edge along y = 0 after the concave runs are rounded:
+/// from the seam band's end to the block's far end.
+fn front_edge(topo: &Topology, solid: SolidId) -> EdgeId {
+    let edges: Vec<EdgeId> = solid_edges(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&edge| {
+            let (a, b) = ends(topo, edge);
+            matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Line)
+                && [a, b]
+                    .iter()
+                    .all(|p| p.y().abs() < 1e-9 && (p.z() - TOP).abs() < 1e-9)
+                && [a, b].iter().any(|p| (p.x() - 30.0).abs() < 1e-9)
+        })
+        .collect();
+    assert_eq!(edges.len(), 1, "one front top edge");
+    edges[0]
+}
+
+/// The review's sequence: round the concave runs first, give every straight
+/// use of the boss a branch (both uses of each seam, the reverse one lifted
+/// a period; the ruling down the block's x = 0 wall), then round the front
+/// edge, which builds the corner. Each use the corner leaves on its edge
+/// keeps its branch and winding bit for bit, through an arena round trip
+/// too; the two uses of a seam keep their own; edges the corner cuts or
+/// builds carry none, and no branch lands on an edge it does not lie on. At
+/// 180° and −135° the boss is unified and cut along its walk; at 2° it is
+/// one face whose seam crosses the corner and is replaced by a ruling there,
+/// while the wall's ruling stays.
+#[test]
+fn boss_branches_survive_the_corner() {
+    for (seam, crosses) in [(180.0, false), (-135.0, false), (2.0, true)] {
+        for radius in RADII {
+            let label = format!("seam {seam}°, R{radius}");
+            let mut topo = Topology::new();
+            let input = body(&mut topo, seam, true);
+            let concave: Vec<EdgeId> = selection_keeping(&topo, input, |_, _| true)
+                .into_iter()
+                .skip(1)
+                .collect();
+            let rounded = fillet_cascade(&mut topo, input, &concave, radius)
+                .unwrap_or_else(|error| panic!("{label}: concave runs: {error:?}"))
+                .solid;
+            assert!(
+                boss_branches(&topo, rounded).is_empty(),
+                "{label}: branches already"
+            );
+            let mut given: Vec<(Branch, bool)> = Vec::new();
+            for face in boss_faces(&topo, rounded) {
+                let face_seams = seams(&topo, face);
+                for (edge, forward, coedge) in uses(&topo, face) {
+                    if !matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Line) {
+                        continue;
+                    }
+                    let is_seam = face_seams.contains(&edge);
+                    let lift = is_seam && !forward;
+                    let branch = ruling_branch(&topo, face, edge, forward, lift);
+                    let winding = if lift {
+                        PeriodicWinding::new(1, 0)
+                    } else {
+                        PeriodicWinding::ZERO
+                    };
+                    given.push(((edge, forward, branch_bits(&branch), winding), is_seam));
+                    topo.set_coedge_pcurve(coedge, branch).unwrap();
+                    topo.set_coedge_periodic_winding(coedge, winding).unwrap();
+                }
+            }
+            assert!(
+                given.iter().filter(|(_, is_seam)| *is_seam).count() >= 2,
+                "{label}: no boss seam"
+            );
+            assert_valid_closed(&topo, rounded, &label);
+            assert_branches_on_their_edges(&topo, rounded, &label);
+
+            let front = front_edge(&topo, rounded);
+            let solid = fillet_cascade(&mut topo, rounded, &[front], radius)
+                .unwrap_or_else(|error| panic!("{label}: front edge: {error:?}"))
+                .solid;
+            assert_valid_closed(&topo, solid, &label);
+            assert_smooth_corner(&topo, solid, radius, &label);
+            remus_topology::validation::validate_boundary_authority(&topo).unwrap();
+            assert_branches_on_their_edges(&topo, solid, &label);
+
+            let kept = boss_branches(&topo, solid);
+            let live: BTreeSet<EdgeId> = boss_faces(&topo, solid)
+                .into_iter()
+                .flat_map(|face| face_edges(&topo, face).unwrap())
+                .collect();
+            let mut survived = (0, 0);
+            for ((edge, forward, bits, winding), is_seam) in &given {
+                if !live.contains(edge) {
+                    assert!(!is_seam || crosses, "{label}: seam {edge:?} left the boss");
+                    continue;
+                }
+                assert!(
+                    kept.iter()
+                        .any(|k| k == &(*edge, *forward, *bits, *winding)),
+                    "{label}: the {} use of {} {edge:?} lost its branch or winding: {kept:?}",
+                    if *forward { "forward" } else { "reverse" },
+                    if *is_seam { "seam" } else { "ruling" }
+                );
+                if *is_seam {
+                    survived.0 += 1;
+                } else {
+                    survived.1 += 1;
+                }
+            }
+            // Only the uses given a branch carry one.
+            assert_eq!(kept.len(), survived.0 + survived.1, "{label}: {kept:?}");
+            if crosses {
+                assert!(
+                    given
+                        .iter()
+                        .any(|((edge, ..), is_seam)| *is_seam && !live.contains(edge)),
+                    "{label}: the crossing seam stayed"
+                );
+                assert!(survived.1 > 0, "{label}: no ruling stayed");
+            } else {
+                assert!(survived.0 >= 2, "{label}: the seams' uses");
+            }
+
+            // Through an arena round trip.
+            let bytes = serialize_solid(&topo, solid).unwrap();
+            let mut loaded = Topology::new();
+            let restored = deserialize_solid(&bytes, &mut loaded).unwrap();
+            assert_eq!(
+                by_place(&loaded, &boss_branches(&loaded, restored)),
+                by_place(&topo, &kept),
+                "{label}: after the arena round trip"
+            );
+        }
+    }
+}
+/// A boss with a real hole besides its touching cycles (a blind drill
+/// through its side above the block, away from the corner) is no walk the
+/// corner reads, so the round is what it was before #2408: refused, the
+/// arena and the boss's hole as they were.
+#[test]
+fn a_boss_with_a_real_hole_stays_refused_and_rolls_back() {
+    for radius in RADII {
+        let label = format!("drilled seam 180°, R{radius}");
+        let mut topo = Topology::new();
+        let boss = make_cylinder(&mut topo, BOSS, 40.0).unwrap();
+        transform_solid(&mut topo, boss, &Mat4::rotation_z(180f64.to_radians())).unwrap();
+        let block = make_box(&mut topo, 30.0, 18.0, TOP).unwrap();
+        let fused = boolean(&mut topo, BooleanOp::Fuse, block, boss).unwrap();
+        let drill = make_cylinder(&mut topo, 1.5, 15.0).unwrap();
+        transform_solid(
+            &mut topo,
+            drill,
+            &(Mat4::translation(-20.0, -5.0, 32.0) * Mat4::rotation_y(FRAC_PI_2)),
+        )
+        .unwrap();
+        let input = boolean(&mut topo, BooleanOp::Cut, fused, drill).unwrap();
+        unify_faces(&mut topo, input).unwrap();
+        let bosses = boss_faces(&topo, input);
+        assert_eq!(bosses.len(), 1, "{label}: one boss face");
+        let walks = remus_topology::touching_cycles::chart_walks(
+            &topo,
+            topo.face(bosses[0]).unwrap(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            walks.spliced && !walks.holes.is_empty(),
+            "{label}: no real hole"
+        );
+        let holes = walks.holes.len();
+        let edges = selection_keeping(&topo, input, |_, _| true);
+        let before = live_counts(&topo);
+        let faces = solid_faces(&topo, input).unwrap();
+        // The corner leaves such a boss alone, as before #2408, and the two
+        // stripes meeting there have no other vertex blend: refused, with
+        // nothing changed.
+        assert!(
+            fillet_cascade(&mut topo, input, &edges, radius).is_err(),
+            "{label}: built"
+        );
+        assert_eq!(live_counts(&topo), before, "{label}: arena changed");
+        assert_eq!(solid_faces(&topo, input).unwrap(), faces, "{label}");
+        assert!(validate_solid(&topo, input).unwrap().is_valid(), "{label}");
+        let walks = remus_topology::touching_cycles::chart_walks(
+            &topo,
+            topo.face(bosses[0]).unwrap(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(walks.holes.len(), holes, "{label}: the drill's hole");
     }
 }

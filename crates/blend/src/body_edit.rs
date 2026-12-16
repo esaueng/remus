@@ -419,6 +419,65 @@ fn copy_face(
     Ok(copy_id)
 }
 
+/// Carry each boundary use of `from` that `to` keeps unchanged (the same
+/// edge, the same way round, used once on each face) onto `to`: its p-curve
+/// and its periodic winding. Faces built afresh along a cut get none, so a
+/// cut keeps the parameter-space data of the uses it does not touch. A use
+/// on a new or split edge has no source use and gets nothing; the two uses
+/// of a seam are keyed by their direction and never trade data; a use that
+/// occurs twice on either face is left alone.
+///
+/// # Errors
+///
+/// Returns an error if a face, loop or coedge cannot be read or written.
+pub fn carry_unchanged_uses(
+    topo: &mut Topology,
+    from: FaceId,
+    to: FaceId,
+) -> Result<(), BlendError> {
+    let uses = |topo: &Topology, face: FaceId| -> Result<Vec<_>, BlendError> {
+        let mut uses = Vec::new();
+        for &loop_id in topo.loops_of_face(face).unwrap_or_default() {
+            for &coedge_id in topo.face_loop(loop_id)?.coedges() {
+                let coedge = topo.coedge(coedge_id)?;
+                uses.push(((coedge.edge(), coedge.is_forward()), coedge_id));
+            }
+        }
+        Ok(uses)
+    };
+    let once = |uses: &[((EdgeId, bool), _)]| {
+        let mut counts: DetHashMap<(EdgeId, bool), usize> = DetHashMap::default();
+        for (key, _) in uses {
+            *counts.entry(*key).or_default() += 1;
+        }
+        counts
+    };
+    let source = uses(topo, from)?;
+    let target = uses(topo, to)?;
+    let (source_counts, target_counts) = (once(&source), once(&target));
+    let mut authority: DetHashMap<(EdgeId, bool), (Option<PCurve>, PeriodicWinding)> =
+        DetHashMap::default();
+    for (key, coedge_id) in source {
+        if source_counts.get(&key) == Some(&1) {
+            let coedge = topo.coedge(coedge_id)?;
+            authority.insert(key, (coedge.pcurve().cloned(), coedge.periodic_winding()));
+        }
+    }
+    for (key, coedge_id) in target {
+        if target_counts.get(&key) != Some(&1) {
+            continue;
+        }
+        let Some((pcurve, winding)) = authority.get(&key).cloned() else {
+            continue;
+        };
+        topo.set_coedge_periodic_winding(coedge_id, winding)?;
+        if let Some(pcurve) = pcurve {
+            topo.set_coedge_pcurve(coedge_id, pcurve)?;
+        }
+    }
+    Ok(())
+}
+
 // Count candidates actually visited by the production lookup loops. These
 // thread-local counters are absent from shipped builds and timing-independent.
 #[cfg(test)]
