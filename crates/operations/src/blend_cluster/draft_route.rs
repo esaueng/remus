@@ -38,6 +38,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::boundary_evolution::index_map;
+
 use remus_blend::BlendError;
 use remus_math::compact_sort::CompactSort;
 use remus_math::tolerance::Tolerance;
@@ -191,11 +193,12 @@ impl SharpBody {
             Err(error) => return Err(error),
         };
 
-        let image: BTreeMap<usize, FaceId> = restoration
-            .faces
-            .iter()
-            .map(|&(source, result)| (source.index(), result))
-            .collect();
+        let image: BTreeMap<usize, FaceId> = index_map(
+            restoration
+                .faces
+                .iter()
+                .map(|&(source, result)| (source.index(), result)),
+        );
         for face in &mut self.drafted {
             *face = *image.get(&face.index()).ok_or_else(|| {
                 unsupported(
@@ -205,15 +208,16 @@ impl SharpBody {
             })?;
         }
         // The sharp edges earlier removals restored, through this one.
-        let edge_image: BTreeMap<usize, usize> = restoration
-            .boundary_history
-            .iter()
-            .filter_map(|(source, target)| {
-                let target = (*target)?;
-                (source.kind == EntityKind::Edge && target.kind == EntityKind::Edge)
-                    .then_some((source.index, target.index))
-            })
-            .collect();
+        let edge_image: BTreeMap<usize, usize> = index_map(
+            restoration
+                .boundary_history
+                .iter()
+                .filter_map(|(source, target)| {
+                    let target = (*target)?;
+                    (source.kind == EntityKind::Edge && target.kind == EntityKind::Edge)
+                        .then_some((source.index, target.index))
+                }),
+        );
         for edge in self
             .groups
             .iter_mut()
@@ -230,15 +234,11 @@ impl SharpBody {
                 })?;
         }
         let named_on_copy = reindexed(&cluster, |face| self.on_copy.get(&face.index()).copied());
-        self.on_copy = restoration
-            .faces
-            .iter()
-            .filter_map(|&(source, result)| {
-                self.on_copy
-                    .get(&source.index())
-                    .map(|&face| (result.index(), face))
-            })
-            .collect();
+        self.on_copy = index_map(restoration.faces.iter().filter_map(|&(source, result)| {
+            self.on_copy
+                .get(&source.index())
+                .map(|&face| (result.index(), face))
+        }));
         self.evolution = Some(match &self.evolution {
             None => restoration.evolution.clone(),
             Some(before) => compose_evolution(before, &restoration.evolution),
@@ -267,10 +267,11 @@ fn build(
         drafted,
         groups: Vec::new(),
         evolution: None,
-        on_copy: solid_faces(work, copy)?
-            .into_iter()
-            .map(|face| (face.index(), face))
-            .collect(),
+        on_copy: index_map(
+            solid_faces(work, copy)?
+                .into_iter()
+                .map(|face| (face.index(), face)),
+        ),
     };
     let sharp = loop {
         let refusal = match draft_sharp(work, body.solid, &body.drafted, taper) {

@@ -568,13 +568,28 @@ impl SourceIncidence {
 
 type IncidenceMaps = (BTreeMap<usize, Vec<usize>>, BTreeMap<usize, Vec<usize>>);
 
+/// Build an entity lookup without compiling a separate bulk sort for
+/// each iterator in the browser kernel. Integer keys compare by value,
+/// so repeated entries keep the last value with either construction.
+pub(crate) fn index_map<V>(entries: impl Iterator<Item = (usize, V)>) -> BTreeMap<usize, V> {
+    #[cfg(any(test, target_arch = "wasm32"))]
+    {
+        let mut map = BTreeMap::new();
+        map.extend(entries);
+        map
+    }
+    #[cfg(not(any(test, target_arch = "wasm32")))]
+    entries.collect()
+}
+
 /// Edge index to its sorted face-use multiset, and vertex index to its
 /// sorted face set, over every shell of `solid`.
 fn incidence(topo: &Topology, solid: SolidId) -> Result<IncidenceMaps, OperationsError> {
-    let mut edges: BTreeMap<usize, Vec<usize>> = edge_to_face_map(topo, solid)?
-        .into_iter()
-        .map(|(edge, faces)| (edge, faces.iter().map(|face| face.index()).collect()))
-        .collect();
+    let mut edges: BTreeMap<usize, Vec<usize>> = index_map(
+        edge_to_face_map(topo, solid)?
+            .into_iter()
+            .map(|(edge, faces)| (edge, faces.iter().map(|face| face.index()).collect())),
+    );
     let mut vertices: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for (&edge, faces) in &edges {
         let Some(edge_id) = topo.edge_id_from_index(edge) else {
@@ -595,10 +610,11 @@ fn incidence(topo: &Topology, solid: SolidId) -> Result<IncidenceMaps, Operation
     }
     Ok((
         edges,
-        vertices
-            .into_iter()
-            .map(|(vertex, faces)| (vertex, faces.into_iter().collect()))
-            .collect(),
+        index_map(
+            vertices
+                .into_iter()
+                .map(|(vertex, faces)| (vertex, faces.into_iter().collect())),
+        ),
     ))
 }
 
@@ -618,13 +634,14 @@ fn identity_sources(map: &EvolutionMap) -> BTreeMap<usize, usize> {
         .copied()
         .chain(map.unresolved.keys().copied())
         .collect();
-    sources
-        .into_iter()
-        .filter_map(|(output, inputs)| match inputs.as_slice() {
-            [single] if !generated_or_unresolved.contains(&output) => Some((output, *single)),
-            _ => None,
-        })
-        .collect()
+    index_map(
+        sources
+            .into_iter()
+            .filter_map(|(output, inputs)| match inputs.as_slice() {
+                [single] if !generated_or_unresolved.contains(&output) => Some((output, *single)),
+                _ => None,
+            }),
+    )
 }
 
 fn induced_event(
@@ -678,24 +695,18 @@ pub fn induce_boundary_evolution(
 ) -> Result<BoundaryEvolution, OperationsError> {
     let identity = identity_sources(faces);
     let (result_edges, result_vertices) = incidence(topo, result)?;
-    let edges = result_edges
-        .iter()
-        .map(|(&edge, incident)| {
-            (
-                edge,
-                induced_event(incident, &identity, &source.edges, false),
-            )
-        })
-        .collect();
-    let vertices = result_vertices
-        .iter()
-        .map(|(&vertex, incident)| {
-            (
-                vertex,
-                induced_event(incident, &identity, &source.vertices, true),
-            )
-        })
-        .collect();
+    let edges = index_map(result_edges.iter().map(|(&edge, incident)| {
+        (
+            edge,
+            induced_event(incident, &identity, &source.edges, false),
+        )
+    }));
+    let vertices = index_map(result_vertices.iter().map(|(&vertex, incident)| {
+        (
+            vertex,
+            induced_event(incident, &identity, &source.vertices, true),
+        )
+    }));
     Ok(BoundaryEvolution { edges, vertices })
 }
 
@@ -737,6 +748,15 @@ mod tests {
 
     fn claims(pairs: &[(usize, BoundaryEvent)]) -> BTreeMap<usize, BoundaryEvent> {
         pairs.iter().cloned().collect()
+    }
+
+    #[test]
+    fn browser_entity_map_keeps_sorted_keys_and_last_values() {
+        for count in [0, 1, 17, 256, 2048] {
+            let rows = (0..count).map(|i| ((i * 79) % 131, i));
+            let expected: BTreeMap<_, _> = rows.clone().collect();
+            assert_eq!(index_map(rows), expected);
+        }
     }
 
     #[test]

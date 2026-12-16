@@ -558,11 +558,12 @@ fn merged_copy(
     if history.faces_merged == 0 {
         return Ok(None);
     }
-    let merged_into: BTreeMap<usize, FaceId> = history
-        .modified
-        .iter()
-        .map(|&(before, after)| (before.index(), after))
-        .collect();
+    let merged_into = crate::boundary_evolution::index_map(
+        history
+            .modified
+            .iter()
+            .map(|&(before, after)| (before.index(), after)),
+    );
     let mut absorbed_into: BTreeMap<usize, usize> = BTreeMap::new();
     for after in merged_into.values() {
         *absorbed_into.entry(after.index()).or_default() += 1;

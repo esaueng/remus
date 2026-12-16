@@ -37,6 +37,7 @@ use std::collections::HashMap;
 
 use remus_math::det_hash::DetLookupHashMap;
 
+use remus_math::compact_sort::CompactSort;
 use remus_math::context::DEFAULT_MAX_ENTITY_TOLERANCE;
 use remus_math::curves::{Circle3D, Ellipse3D, Hyperbola3D, Parabola3D};
 use remus_math::curves2d::Curve2D;
@@ -2148,7 +2149,7 @@ fn serialize_attributes(topo: &Topology, builder: &Builder<'_>) -> Option<SerAtt
             topo.attributes().face(id).map(|a| (local, encode(a)))
         })
         .collect();
-    faces.sort_by_key(|(local, _)| *local);
+    faces.compact_sort_by_key(|(local, _)| *local);
     let mut solids: Vec<(usize, SerEntityAttributes)> = builder
         .solid_map
         .iter()
@@ -2157,7 +2158,7 @@ fn serialize_attributes(topo: &Topology, builder: &Builder<'_>) -> Option<SerAtt
             topo.attributes().solid(id).map(|a| (local, encode(a)))
         })
         .collect();
-    solids.sort_by_key(|(local, _)| *local);
+    solids.compact_sort_by_key(|(local, _)| *local);
     if faces.is_empty() && solids.is_empty() {
         return None;
     }
