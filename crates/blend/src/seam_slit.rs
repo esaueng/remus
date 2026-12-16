@@ -752,12 +752,13 @@ fn layout(topo: &Topology, frame: &Frame, face: FaceId) -> Result<Option<Layout>
 /// `None` when they are not two arcs of one circle that only the slit (or
 /// nothing at all) holds apart: the first arc's circle, run on from its end
 /// the way the second arc runs, carries every point of the second arc to
-/// within the rounding of the numbers they are read from ([`carries`]),
+/// within the rounding of the numbers they are read from, and the joined
+/// trim, as it is stored, ends where the second arc does ([`carries`]),
 /// however either circle is stored (its frame turned or reversed, its trim
-/// run either way) and whatever the tolerances of the vertices (two circles
-/// a loose vertex holds together stay apart, so neither arc's trim moves);
-/// in every wire of the body they run on into each other there, and no
-/// other edge of the body ends at `vertex`.
+/// run either way or any number of turns on) and whatever the tolerances
+/// of the vertices (two circles a loose vertex holds together stay apart,
+/// so neither arc's trim moves); in every wire of the body they run on into
+/// each other there, and no other edge of the body ends at `vertex`.
 fn join_at(
     topo: &Topology,
     uses: &[OrientedEdge],
@@ -806,34 +807,28 @@ fn join_at(
         .max(to_vertex.tolerance())
         .max(topo.vertex(vertex)?.tolerance())
         .max(VERTEX_TOL);
-    // The first arc runs from `from` through `through` on its circle; the
-    // second from `onto` to `beyond` on its own. Read in the first circle's
-    // frame, the second runs `sigma` times its parameter (−1 where its
-    // normal is the other way round), so the way it runs there is
-    // `sigma (beyond − onto)`: it must be the first arc's way, and the
-    // joined arc runs on from `through` by its sweep.
+    // The first arc runs from `from` through `through` on its circle, the
+    // second from `onto` to `beyond` on its own; the joined arc runs on from
+    // `through` by the second's sweep, to `to` as stored.
     let (from, through) = if first.is_forward() {
         (a0, a1)
     } else {
         (a1, a0)
     };
-    let way = (through - from).signum();
     let (onto, beyond) = if second.is_forward() {
         (b0, b1)
     } else {
         (b1, b0)
     };
-    let normal = |c: &Circle3D| c.u_axis().cross(c.v_axis());
-    let sigma = if normal(circle).dot(normal(other)) < 0.0 {
-        -1.0
-    } else {
-        1.0
-    };
-    let sweep = sigma * (beyond - onto);
-    let to = way.mul_add(sweep.abs(), through);
-    if sweep * way <= 0.0
-        || (to - from).abs() >= TAU - 1e-9
-        || !carries(circle, other, through, onto, sigma)
+    let way = (through - from).signum();
+    let to = way.mul_add((beyond - onto).abs(), through);
+    if (to - from).abs() >= TAU - 1e-9
+        || !carries(
+            [circle, other],
+            [through, onto],
+            [way, beyond - onto],
+            [to, beyond],
+        )
         || (circle.evaluate(to) - to_vertex.point()).length() > tol
         || (circle.evaluate(from) - from_vertex.point()).length() > tol
     {
@@ -891,38 +886,49 @@ fn join_at(
     }))
 }
 
-/// Whether `circle`, run on from its parameter `through` the way `other`
-/// runs from its parameter `onto` (`sigma` −1 where `other`'s normal is the
-/// other way round, 1 where not), traces `other` where it lies: no point of
-/// `other` stands off the point of `circle` it is carried to by more than
-/// the rounding of the numbers they are read from, in any coordinate.
+/// Whether the first circle, run on from its parameter `through` the way
+/// the second runs from its parameter `onto` (`ways`: the sign of each
+/// one's parameter along its arc), traces the second where it lies, and
+/// ends at its parameter `to` where the second does at `beyond`: neither a
+/// point of the second nor its end stands off the point of the first it is
+/// carried to by more than the rounding of the numbers they are read from,
+/// in any coordinate.
 ///
-/// In the first circle's frame (`u₁`, `v₁`) at its angle `θ`, `other`'s
-/// parameter is `σ (θ − α)` (`α` the angle of its `u₂` there) and the
-/// carried point lies at `θ + φ` (`φ` the angle the two arcs meet at, apart
-/// by whole turns); the difference of the two points is `Δc + A cos θ +
-/// B sin θ`, so in each coordinate it is at most `|Δc| + √(A² + B²)` over
-/// the whole circle, in length whatever the radius, and bounds a turned or
-/// tilted frame, another centre or radius, and a phase off the meeting
-/// alike. The rounding allowed is that coordinate's own (its magnitude in
-/// the two centres, not the others': a part far along one axis does not
-/// loosen the others) and the radii's at the angles read, never past
-/// [`VERTEX_TOL`].
-fn carries(circle: &Circle3D, other: &Circle3D, through: f64, onto: f64, sigma: f64) -> bool {
-    let (u1, v1, r1) = (circle.u_axis(), circle.v_axis(), circle.radius());
-    let (u2, v2, r2) = (other.u_axis(), other.v_axis(), other.radius());
-    let alpha = u2.dot(v1).atan2(u2.dot(u1));
-    let phase = sigma.mul_add(-onto, through - alpha);
-    let (sa, ca) = alpha.sin_cos();
-    let (sp, cp) = phase.sin_cos();
-    let a = (u2 * ca - v2 * (sigma * sa)) * r2 - (u1 * cp + v1 * sp) * r1;
-    let b = (u2 * sa + v2 * (sigma * ca)) * r2 - (v1 * cp - u1 * sp) * r1;
+/// Each circle is read at its own end, in the frame of its radius `e` and
+/// its tangent the way it runs `t` there (the sine and cosine of the stored
+/// parameter, so whole turns of it, near or far, move neither frame); at
+/// an angle `θ` on from the ends the difference of the two points is
+/// `Δc + A cos θ + B sin θ` (`A = r₂e₂ − r₁e₁`, `B = r₂t₂ − r₁t₁`), so in
+/// each coordinate it is at most `|Δc| + √(A² + B²)` over the whole circle,
+/// in length whatever the radius, and bounds a turned or tilted frame,
+/// another centre or radius, a phase off the meeting, and a second arc
+/// running the other way round alike. The ends are read as stored, so a
+/// joined trim whose end rounds short of the second arc's or past it
+/// (its sweep lost to its parameter's spacing) is caught. The rounding
+/// allowed is that coordinate's own (its magnitude in the two centres, not
+/// the others': a part far along one axis does not loosen the others) and
+/// the radii's, never past [`VERTEX_TOL`].
+fn carries(
+    [circle, other]: [&Circle3D; 2],
+    [through, onto]: [f64; 2],
+    ways: [f64; 2],
+    [to, beyond]: [f64; 2],
+) -> bool {
+    let frame = |c: &Circle3D, t: f64, way: f64| {
+        let (u, v, r) = (c.u_axis(), c.v_axis(), c.radius());
+        let (s, k) = t.sin_cos();
+        ((u * k + v * s) * r, (v * k - u * s) * (way.signum() * r))
+    };
+    let (e1, t1) = frame(circle, through, ways[0]);
+    let (e2, t2) = frame(other, onto, ways[1]);
+    let (a, b) = (e2 - e1, t2 - t1);
     let (c1, c2) = (circle.center(), other.center());
-    let shift = c2 - c1;
-    let radii = (r1 + r2) * (4.0 + through.abs() + onto.abs());
+    let (shift, miss) = (c2 - c1, other.evaluate(beyond) - circle.evaluate(to));
+    let radii = 4.0 * (circle.radius() + other.radius());
     (0..3).all(|i| {
         let rounding = 16.0 * f64::EPSILON * (c1.0[i].abs() + c2.0[i].abs() + radii);
-        shift.0[i].abs() + a.0[i].hypot(b.0[i]) <= rounding.min(VERTEX_TOL)
+        let rounding = rounding.min(VERTEX_TOL);
+        shift.0[i].abs() + a.0[i].hypot(b.0[i]) <= rounding && miss.0[i].abs() <= rounding
     })
 }
 
@@ -1177,6 +1183,7 @@ mod tests {
     use remus_topology::Topology;
     use remus_topology::edge::{Edge, EdgeCurve};
     use remus_topology::face::{Face, FaceId, FaceSurface};
+    use remus_topology::validation;
     use remus_topology::vertex::{Vertex, VertexId};
     use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
@@ -1584,6 +1591,170 @@ mod tests {
                 let mut disc = disc(rim, 0, Some((circle, trim)), forward, 1e-7);
                 assert_trace(&disc, disc.middle, c1, c2 - TAU, &label);
                 assert!(join(&mut disc).is_none(), "{label}: joined");
+            }
+        }
+    }
+
+    /// Store the trim of the disc's first arc (from its first cut to its
+    /// second) as `trim`, a whole number of turns on, say.
+    fn set_first_trim(disc: &mut Disc, trim: (f64, f64)) {
+        let outer = disc.topo.face(disc.face).unwrap().outer_wire();
+        let first = disc.topo.wire(outer).unwrap().edges()[0].edge();
+        disc.topo.edge_mut(first).unwrap().set_trim(Some(trim));
+    }
+
+    /// The disc is a valid input: its rim closes, every vertex holds the
+    /// ends of its edges and every edge's domain is strict.
+    fn assert_valid_input(disc: &Disc) {
+        let face = disc.topo.face(disc.face).unwrap();
+        validation::validate_wire_closed(disc.topo.wire(face.outer_wire()).unwrap(), &disc.topo)
+            .unwrap();
+        for (vertex, _) in disc.topo.vertices().iter() {
+            validation::validate_vertex_ball(&disc.topo, vertex).unwrap();
+        }
+        for (_, edge) in disc.topo.edges().iter() {
+            edge.strict_domain().unwrap();
+        }
+    }
+
+    /// The review's rounded trim: the first arc's trim ends at
+    /// `A = 2147487350.1268253` (the rim's cut `p` some 3.4e8 turns on, where
+    /// a parameter's spacing is 4.8e-7), the second arc runs 1.5e-7 or
+    /// 3.6e-7 on from `p` on the rim's own circle, and the far vertex
+    /// holds 2e-6. The joined trim would end at `A` plus the second arc's
+    /// sweep, which rounds to `A` (the arc swallowed) or to `A + 4.8e-7`
+    /// (the arc run 1.2e-6 past its end): neither ends where the second arc
+    /// does, so nothing is joined and nothing made. Read from `p`, where
+    /// its sweep holds, the same rim joins.
+    #[test]
+    fn a_joined_trim_that_cannot_end_where_the_second_arc_does_is_not_made() {
+        let through = 2_147_487_350.126_825_3_f64;
+        let phase = through.sin().atan2(through.cos());
+        for sweep in [1.5e-7, 3.6e-7] {
+            let landed = through + sweep - through;
+            assert!((landed - sweep).abs() > 1e-7, "{sweep}: lands at {landed}");
+            let rim = Rim {
+                cuts: [phase - 2.0, phase, phase + sweep],
+                ..rim()
+            };
+            for (anchor, joins) in [(through, false), (phase, true)] {
+                let label = format!("sweep {sweep}, first arc ending at {anchor}");
+                let mut disc = disc(rim, 0, None, true, 2e-6);
+                set_first_trim(&mut disc, (anchor - 2.0, anchor));
+                assert_valid_input(&disc);
+                let [start, middle, end] = trace(&disc.topo, disc.middle);
+                assert!(
+                    (end - start).length() > 0.99 * rim.radius * sweep,
+                    "{label}"
+                );
+                assert!(
+                    (middle - start).length() > 0.49 * rim.radius * sweep,
+                    "{label}"
+                );
+                let before = disc.topo.edge(disc.middle.edge()).unwrap().clone();
+                let joined = join(&mut disc);
+                if joins {
+                    let joined = joined.unwrap_or_else(|| panic!("{label}: not joined"));
+                    assert_joined_rim(&disc, joined, &label);
+                } else {
+                    assert!(joined.is_none(), "{label}: joined");
+                    let after = disc.topo.edge(disc.middle.edge()).unwrap();
+                    assert_eq!(after.trim(), before.trim(), "{label}");
+                }
+            }
+        }
+    }
+
+    /// The review's periodic anchor: the first arc's trim ends at
+    /// `A = 2147487356.25` or at the rim's cut `p` it lies on, and the
+    /// second arc's circle is the rim's with its frame turned to `p − 2`,
+    /// trimmed `[2, 3]`. Both ends of each use lie on the rim's points;
+    /// the arcs join either way, read at each arc's own end.
+    #[test]
+    fn arcs_of_one_circle_join_however_far_along_their_parameter() {
+        let through = 2_147_487_356.25_f64;
+        let phase = through.sin().atan2(through.cos());
+        let rim = Rim {
+            cuts: [phase - 2.0, phase, phase + 1.0],
+            ..rim()
+        };
+        for anchor in [phase, through] {
+            let label = format!("first arc ending at {anchor}");
+            let middle = Some((rim.circle(phase - 2.0), (2.0, 3.0)));
+            let mut disc = disc(rim, 0, middle, true, 1e-7);
+            set_first_trim(&mut disc, (anchor - 2.0, anchor));
+            assert_valid_input(&disc);
+            assert_trace(&disc, disc.middle, phase, phase + 1.0, &label);
+            let turned = rim.circle(0.0);
+            assert!((turned.evaluate(anchor) - rim.at(phase)).length() < rim.close());
+            assert!((turned.evaluate(anchor + 1.0) - rim.at(phase + 1.0)).length() < rim.close());
+            let joined = join(&mut disc).unwrap_or_else(|| panic!("{label}: not joined"));
+            assert_joined_rim(&disc, joined, &label);
+        }
+    }
+
+    /// Whole turns loosen nothing (the review's witness): the rim's arc from
+    /// 2 to 4 rad refitted with its centre 8e-9 along its bisector, both
+    /// arcs' trims a whole number of turns on (none, one, 25 000), is not
+    /// joined at any count and placement, its middle 3.7e-9 off the rim's;
+    /// the rim's own circle, trimmed as many turns on, joins at every count
+    /// and placement, the joined trim running from the first arc's start
+    /// to the second's end as stored.
+    #[test]
+    fn whole_turns_loosen_nothing() {
+        let normal = Vec3::new(0.0, 0.0, 1.0);
+        let near = |t: f64, old: f64| old + (t - old + PI).rem_euclid(TAU) - PI;
+        for rim in rims().into_iter().take(3) {
+            let [c0, c1, c2] = rim.cuts;
+            let (cut, far) = (rim.at(c1), rim.at(c2));
+            for turns in [0.0, 1.0, 25_000.0] {
+                let turn = turns * TAU;
+                for offset in [8e-9, -8e-9, 0.0] {
+                    let label = format!("{offset} off, {turns} turns on, at {:?}", rim.centre);
+                    let bisector = f64::midpoint(c1, c2);
+                    let centre =
+                        rim.centre + Vec3::new(bisector.cos(), bisector.sin(), 0.0) * offset;
+                    let (circle, trim) = if offset == 0.0 {
+                        (rim.circle(0.0), (c1 + turn, c2 + turn))
+                    } else {
+                        let refit = Circle3D::with_axes(
+                            centre,
+                            normal,
+                            (cut - centre).length(),
+                            Vec3::new(1.0, 0.0, 0.0),
+                            Vec3::new(0.0, 1.0, 0.0),
+                        )
+                        .unwrap();
+                        let trim = (
+                            near(refit.project(cut), c1) + turn,
+                            near(refit.project(far), c2) + turn,
+                        );
+                        (refit, trim)
+                    };
+                    let mut disc = disc(rim, 0, Some((circle, trim)), true, 1e-7);
+                    let first = (c0 + turn, c1 + turn);
+                    set_first_trim(&mut disc, first);
+                    assert_valid_input(&disc);
+                    let [start, middle, end] = trace(&disc.topo, disc.middle);
+                    assert!((start - cut).length() < 2e-8, "{label}: start");
+                    assert!((end - far).length() < 2e-8, "{label}: end");
+                    let off = (middle - rim.at(bisector)).length();
+                    let before = disc.topo.edge(disc.middle.edge()).unwrap().clone();
+                    let joined = join(&mut disc);
+                    if offset == 0.0 {
+                        let joined = joined.unwrap_or_else(|| panic!("{label}: not joined"));
+                        let outer = disc.topo.face(joined).unwrap().outer_wire();
+                        let uses = disc.topo.wire(outer).unwrap().edges().to_vec();
+                        assert_eq!(uses.len(), 2, "{label}");
+                        let edge = disc.topo.edge(uses[0].edge()).unwrap();
+                        assert_eq!(edge.trim(), Some((first.0, trim.1)), "{label}");
+                    } else {
+                        assert!((off - 3.68e-9).abs() < 1e-9, "{label}: middle {off} off");
+                        assert!(joined.is_none(), "{label}: joined");
+                        let after = disc.topo.edge(disc.middle.edge()).unwrap();
+                        assert_eq!(after.trim(), before.trim(), "{label}");
+                    }
+                }
             }
         }
     }
