@@ -14,8 +14,10 @@ historical predecessor-line records, retained for provenance. The
   solid's outer shell no longer sees the bore walls. Path edges now join
   within the same distance wherever the path lies. Gaps that used to be
   bridged far from the origin now stay open or are refused, so close
-  them when you mean to. Round corners can now use up the straight
-  between two rounds exactly.
+  them when you mean to. A closed path whose edges run past each other
+  at a joint, even within the join distance, is refused. Round corners
+  can now use up the straight between two rounds exactly, and a short
+  straight they leave is kept wherever the path lies.
 
 ## 2026.3.3 (release candidate)
 

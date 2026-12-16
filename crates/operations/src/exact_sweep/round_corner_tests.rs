@@ -623,3 +623,107 @@ fn an_overlap_square_to_a_far_offset_is_still_refused() {
         assert_solid(&topo, solid, PI * 50.0 * 0.2_f64.acos(), &label);
     }
 }
+
+/// Review of #2423 (scoped recheck): rounds that leave a run of 2e-7 between
+/// them (a 10.0000002 rise between two radius-5 rounds) keep it wherever the
+/// path lies, with the path's edges given either way round: 1e8 along x
+/// (100 km in millimetres) the run's 2e-7 advance across the profile's plane
+/// was held to a margin of 1e-9 of the coordinates (0.1 there) and refused
+/// as not crossing it. Its volume, `π (30 + 5π + 2e-7)`, tells it from the
+/// exact 10 rise, where the rounds use the run up.
+#[test]
+fn a_run_of_2e_7_between_rounds_is_kept_far_out() {
+    let rise = 10.000_000_2;
+    for offset in [0.0, 1e8, -1e8] {
+        for reversed in [false, true] {
+            let label = format!("at x = {offset}, reversed {reversed}");
+            let o = |x: f64, y: f64| p(offset + x, y, 0.0);
+            let mut topo = Topology::new();
+            let profile = disc_at(&mut topo, o(0.0, 0.0), X);
+            let mut path = vec![
+                line(&mut topo, o(0.0, 0.0), o(20.0, 0.0)),
+                line(&mut topo, o(20.0, 0.0), o(20.0, rise)),
+                line(&mut topo, o(20.0, rise), o(40.0, rise)),
+            ];
+            if reversed {
+                path.reverse();
+            }
+            let solid = sweep_exact_with_options(&mut topo, profile, &path, &round(5.0)).unwrap();
+            assert_eq!(census(&topo, solid), (2, 3, 2, 0), "{label}");
+            let exact = PI * (30.0 + 5.0 * PI + 2e-7);
+            assert!((exact - 143.595_802_241_459_13).abs() < 1e-12, "{exact}");
+            assert_solid(&topo, solid, exact, &label);
+            let mass = crate::measure::mass_properties(&topo, solid).unwrap().mass;
+            assert!(rel(mass, exact) < 1e-9, "{label}: mass {mass} vs {exact}");
+        }
+    }
+}
+
+/// The planes either side of a short run separate only the rounds it joins:
+/// the same 2e-7 run between two rounds, with the path then running on to
+/// come back down through its first run, is still refused as meeting itself
+/// (at the origin and ±1e8 out), with the topology unchanged.
+#[test]
+fn a_short_run_between_rounds_hides_no_other_contact() {
+    let rise = 10.000_000_2;
+    for offset in [0.0, 1e8, -1e8] {
+        let label = format!("at x = {offset}");
+        let o = |x: f64, y: f64| p(offset + x, y, 0.0);
+        let mut topo = Topology::new();
+        let profile = disc_at(&mut topo, o(0.0, 0.0), X);
+        let path = [
+            line(&mut topo, o(0.0, 0.0), o(20.0, 0.0)),
+            line(&mut topo, o(20.0, 0.0), o(20.0, rise)),
+            line(&mut topo, o(20.0, rise), o(5.0, rise)),
+            line(&mut topo, o(5.0, rise), o(5.0, -10.0)),
+        ];
+        let slots = topo.allocated_slot_count();
+        let swept = sweep_exact_with_options(&mut topo, profile, &path, &round(5.0));
+        assert!(
+            matches!(&swept, Err(OperationsError::InvalidInput { reason })
+                if reason.contains("could meet itself")),
+            "{label}: {swept:?}"
+        );
+        assert_eq!(topo.allocated_slot_count(), slots, "{label}");
+    }
+}
+
+/// A closed 20 × 10.0000002 rectangle rounded at radius 5 keeps a 2e-7 run
+/// (along y, square to the offset) between the two rounds at each end, the
+/// chain started from each side so a pair of rounds across a run also
+/// straddles the closure, at the origin and ±1e8 out, with its edges in
+/// either order and the profile where the chain starts: no caps, four runs,
+/// four tori, and Pappus on the centre line `20 + 4e-7 + 10π`.
+#[test]
+fn a_closed_path_keeps_short_runs_between_its_rounds() {
+    let half = 5.000_000_1;
+    for offset in [0.0, 1e8, -1e8] {
+        for reversed in [false, true] {
+            for start in 0..4 {
+                let label = format!("at x = {offset}, reversed {reversed}, from side {start}");
+                let o = |x: f64, y: f64| p(offset + x, y, 0.0);
+                let corners = [o(0.0, -half), o(0.0, half), o(-20.0, half), o(-20.0, -half)];
+                let mut topo = Topology::new();
+                let mut sides: Vec<(Point3, Point3)> = (0..4)
+                    .map(|k| {
+                        let k = (k + start) % 4;
+                        (corners[k], corners[(k + 1) % 4])
+                    })
+                    .collect();
+                if reversed {
+                    sides.reverse();
+                }
+                let path: Vec<EdgeId> = sides.iter().map(|&(a, b)| line(&mut topo, a, b)).collect();
+                // The chain starts on its first edge where that edge's
+                // starting round ends, 5 along it: the profile stands there.
+                let (a, b) = sides[0];
+                let along = (b - a).normalize().unwrap();
+                let profile = disc_at(&mut topo, a + along * 5.0, along);
+                let solid =
+                    sweep_exact_with_options(&mut topo, profile, &path, &round(5.0)).unwrap();
+                assert_eq!(census(&topo, solid), (0, 4, 4, 0), "{label}");
+                assert_solid(&topo, solid, PI * (20.0 + 4e-7 + 10.0 * PI), &label);
+            }
+        }
+    }
+}

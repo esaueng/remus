@@ -494,3 +494,124 @@ fn a_short_band_of_a_long_torus_measures_pappus() {
         }
     }
 }
+
+/// An arc of radius `PATH` about `centre` from angle `a` to `b`, counter-
+/// clockwise about +Z or, when `clockwise`, about −Z (the angle measured
+/// from +X towards −Y).
+fn arc_about(topo: &mut Topology, centre: Point3, a: f64, b: f64, clockwise: bool) -> EdgeId {
+    let (normal, side) = if clockwise { (-Z, -Y) } else { (Z, Y) };
+    let circle = Circle3D::with_axes(centre, normal, PATH, X, side).unwrap();
+    let start = topo.add_vertex(Vertex::new(circle.evaluate(a), 1e-7));
+    let end = topo.add_vertex(Vertex::new(circle.evaluate(b), 1e-7));
+    let mut edge = Edge::new(start, end, EdgeCurve::Circle(circle));
+    edge.set_trim(Some((a, b)));
+    topo.add_edge(edge)
+}
+
+/// The tube swept along two arcs of the ring, `[0, mid_first]` and
+/// `[mid_second, end]` (angles), given in either order and travelled either
+/// way round.
+fn two_arcs(
+    topo: &mut Topology,
+    offset: f64,
+    angles: [f64; 3],
+    reversed: bool,
+    clockwise: bool,
+) -> (FaceId, Vec<EdgeId>) {
+    let [first_end, second_start, second_end] = angles;
+    let centre = p(offset, 0.0, 0.0);
+    let first = arc_about(topo, centre, 0.0, first_end, clockwise);
+    let second = arc_about(topo, centre, second_start, second_end, clockwise);
+    let path = if reversed {
+        vec![second, first]
+    } else {
+        vec![first, second]
+    };
+    let face = section(topo, p(offset + PATH, 0.0, 0.0), Y, TUBE, Some(BORE));
+    (face, path)
+}
+
+/// Review of #2423 (scoped recheck): two half turns that run 5e-7 past each
+/// other, within the join, are refused with the topology unchanged, never
+/// shortened into a whole ring: once the closure moved the overlapping arc
+/// back to the joint, the turn check saw exactly one turn and the ring was
+/// built capless. The overlap at the closure (`[π, 2π + 2.5e-8]`) and at
+/// the joint between the halves (`[0, π + 2.5e-8]`), each with the path
+/// given either way round and travelled either way, at the origin and 1e8
+/// out (100 km in millimetres).
+#[test]
+fn halves_that_run_past_each_other_are_refused() {
+    let past = 5e-7 / PATH;
+    for offset in [0.0, 1e8] {
+        for (where_, angles) in [
+            ("closure", [PI, PI, 2.0 * PI + past]),
+            ("joint", [PI + past, PI, 2.0 * PI]),
+        ] {
+            for reversed in [false, true] {
+                for clockwise in [false, true] {
+                    let label = format!(
+                        "overlap at the {where_} at {offset}, reversed {reversed}, clockwise \
+                         {clockwise}"
+                    );
+                    let mut topo = Topology::new();
+                    let (face, path) = two_arcs(&mut topo, offset, angles, reversed, clockwise);
+                    let slots = topo.allocated_slot_count();
+                    let swept = sweep_exact(&mut topo, face, &path);
+                    assert!(
+                        matches!(&swept, Err(OperationsError::InvalidInput { reason })
+                            if reason.contains("runs back over itself")),
+                        "{label}: {swept:?}"
+                    );
+                    assert_eq!(topo.allocated_slot_count(), slots, "{label}");
+                }
+            }
+        }
+    }
+}
+
+/// The overlap's neighbours, every order and direction at the origin and 1e8
+/// out: an exact turn and halves 5e-7 and 9.9e-7 short of meeting (within
+/// the join) close into the ring at Pappus with the bore a cavity, the short
+/// joint at the closure or between the halves; 1.01e-6 and 1.75e-6 short
+/// (past the join) stay open with both caps.
+#[test]
+fn halves_that_meet_or_fall_short_are_ringed_or_left_open() {
+    let area = PI * BORE.mul_add(-BORE, TUBE * TUBE);
+    for offset in [0.0, 1e8] {
+        for gap in [0.0, 5e-7, 9.9e-7, 1.01e-6, 1.75e-6] {
+            let shy = gap / PATH;
+            for (where_, angles) in [
+                ("closure", [PI, PI, 2.0 * PI - shy]),
+                ("joint", [PI - shy, PI, 2.0 * PI]),
+            ] {
+                for reversed in [false, true] {
+                    for clockwise in [false, true] {
+                        let label = format!(
+                            "{gap} short at the {where_} at {offset}, reversed {reversed}, \
+                             clockwise {clockwise}"
+                        );
+                        let mut topo = Topology::new();
+                        let (face, path) = two_arcs(&mut topo, offset, angles, reversed, clockwise);
+                        let solid = sweep_exact(&mut topo, face, &path).unwrap();
+                        let report = crate::validate::validate_solid(&topo, solid).unwrap();
+                        assert!(report.is_valid(), "{label}: {report:?}");
+                        let closes = gap < 1e-6;
+                        let cavities = topo.solid(solid).unwrap().inner_shells().len();
+                        assert_eq!(cavities, usize::from(closes), "{label}");
+                        let caps = if closes { 0 } else { 2 };
+                        assert_eq!(census(&topo, solid), (caps, 4), "{label}");
+                        let exact = if closes {
+                            area * PATH * 2.0 * PI
+                        } else {
+                            area * PATH * (2.0 * PI - shy)
+                        };
+                        let read = crate::measure::solid_volume(&topo, solid, 0.1).unwrap();
+                        assert!(rel(read, exact) < 1e-9, "{label}: {read} vs {exact}");
+                        let mass = crate::measure::mass_properties(&topo, solid).unwrap().mass;
+                        assert!(rel(mass, exact) < 1e-9, "{label}: mass {mass} vs {exact}");
+                    }
+                }
+            }
+        }
+    }
+}

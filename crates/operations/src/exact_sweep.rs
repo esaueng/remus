@@ -708,9 +708,50 @@ fn read_chain(
         chain = vec![first, second];
     }
     if closed {
+        refuse_overlaps(&chain, linear)?;
         close_exactly(&mut chain);
     }
     Ok((chain, closed))
+}
+
+/// Refuse a closed chain that runs back over itself at a smooth joint: the
+/// next segment starting behind where the last one ended, along their common
+/// tangent, by more than the linear tolerance once each coordinate is allowed
+/// its rounding (as [`ends_meet`] allows it).
+///
+/// Such ends meet within the join, but [`close_exactly`] would shorten the
+/// segment to the joint and hide the overlap from the check that a ring
+/// turns once (review of #2423: two half turns of an R20 ring running 5e-7
+/// past each other were built as a capless ring). A segment falling short of
+/// the joint is lengthened to it; one running past it is the path sweeping
+/// its body over itself.
+fn refuse_overlaps(chain: &[Segment], linear: f64) -> Result<(), OperationsError> {
+    let n = chain.len();
+    for k in 0..n {
+        let (before, after) = (&chain[(k + n - 1) % n], &chain[k]);
+        let (incoming, outgoing) = (before.end_tangent, after.start_tangent);
+        if incoming.dot(outgoing).clamp(-1.0, 1.0).acos() > G1_ANGLE_TOLERANCE {
+            continue;
+        }
+        let (a, b) = (before.end, after.start);
+        let left = |d: f64, x: f64, y: f64| {
+            d.signum() * (d.abs() - JOIN_ROUNDINGS * f64::EPSILON * x.abs().max(y.abs())).max(0.0)
+        };
+        let step = Vec3::new(
+            left(b.x() - a.x(), a.x(), b.x()),
+            left(b.y() - a.y(), a.y(), b.y()),
+            left(b.z() - a.z(), a.z(), b.z()),
+        );
+        let back = -step.dot(incoming);
+        if back > linear {
+            return Err(invalid(format!(
+                "the sweep path runs back over itself by {back} at joint {k} of the closed \
+                 path (the next edge starts behind where the last one ends): the swept body would \
+                 meet itself"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Join a closed chain's segments exactly, each starting where the one before
@@ -1011,13 +1052,41 @@ fn analytic_side(
 
 /// Read the crossing sign at the profile samples. For rotations this
 /// nominates the sign for the whole-boundary proof.
+///
+/// A run carries every profile point by the same vector, so it crosses the
+/// profile's plane when its advance across the plane passes the linear
+/// tolerance (per unit length past a unit run) and the rounding of its ends'
+/// coordinates: a measure of the run alone, the same wherever the path lies.
+/// It was held to `margin`, which grows with the coordinates, so a 2e-7 run
+/// between two rounds was refused 1e8 out (review of #2423).
 fn crossing_sign(
     samples: &[Point3],
     normal: Vec3,
-    motion: &Motion,
+    segment: &Segment,
     margin: f64,
     index: usize,
 ) -> Result<f64, OperationsError> {
+    let motion = &segment.motion;
+    if let Motion::Translate(d) = *motion {
+        let advance = d.dot(normal);
+        let (s, e) = (segment.start, segment.end);
+        let roundings = JOIN_ROUNDINGS
+            * f64::EPSILON
+            * (normal.x().abs() * s.x().abs().max(e.x().abs())
+                + normal.y().abs() * s.y().abs().max(e.y().abs())
+                + normal.z().abs() * s.z().abs().max(e.z().abs()));
+        let needed = Tolerance::new().linear * d.length().max(1.0) + roundings;
+        return if advance > needed {
+            Ok(1.0)
+        } else if advance < -needed {
+            Ok(-1.0)
+        } else {
+            Err(invalid(format!(
+                "path segment {index} does not cross the sweep profile's plane transversally \
+                 (it advances {advance} across it): the profile lies along the path"
+            )))
+        };
+    }
     if let Motion::Rotate { origin, axis, .. } = *motion {
         let closest = samples
             .iter()
@@ -1419,6 +1488,11 @@ fn check_clearance(
     if closed && m > 1 {
         joints.push((m - 1, 0));
     }
+    // Whether a stretch lies strictly behind the section plane at its end,
+    // and strictly ahead of the one at its start, meeting each only in its
+    // section.
+    let mut behind_end = vec![false; m];
+    let mut ahead_of_start = vec![false; m];
     for &(u, v) in &joints {
         let (before, after) = (&stretches[u], &stretches[v]);
         if before.group == after.group {
@@ -1461,6 +1535,8 @@ fn check_clearance(
                 after.segment,
             )?,
         };
+        behind_end[u] = incoming == Side::Strict;
+        ahead_of_start[v] = outgoing == Side::Strict;
         // Past a certified turn, an arc's remainder must clear the whole
         // body on the other side of the joint.
         let remainders = [
@@ -1521,11 +1597,37 @@ fn check_clearance(
             }
         }
     }
+    // Two stretches either side of a straight run met smoothly at both ends
+    // are separated by the run's section planes: parallel (the run moves the
+    // profile without turning it) and apart by its advance across them,
+    // which `crossing_sign` holds past the linear tolerance. When the first
+    // lies strictly behind the plane at the run's start and the second
+    // strictly ahead of the one at its end, they keep apart, however short
+    // the run: a 2e-7 run left between two rounds was refused for want of a
+    // separating plane clear by the margin (review of #2423).
+    let smooth = |a: &Segment, b: &Segment| {
+        a.end_tangent.dot(b.start_tangent).clamp(-1.0, 1.0).acos() <= G1_ANGLE_TOLERANCE
+    };
+    let across_run = |first: usize, run: usize, second: usize| {
+        let (a, r, b) = (&stretches[first], &stretches[run], &stretches[second]);
+        matches!(r.path.motion, Motion::Translate(_))
+            && r.group != a.group
+            && r.group != b.group
+            && smooth(&a.path, &r.path)
+            && smooth(&r.path, &b.path)
+            && behind_end[first]
+            && ahead_of_start[second]
+    };
     for i in 0..m {
         for j in (i + 1)..m {
             let (a, b) = (&stretches[i], &stretches[j]);
             let neighbours = j == i + 1 || (closed && i == 0 && j == m - 1);
             if a.group == b.group || neighbours {
+                continue;
+            }
+            let separated_by_run = (j == i + 2 && across_run(i, i + 1, j))
+                || (closed && m > 3 && (j + 2) % m == i && across_run(j, (j + 1) % m, i));
+            if separated_by_run {
                 continue;
             }
             if !bodies_clear(loops, &Body::of(a), &Body::of(b), reach, limit, margin) {
@@ -3138,7 +3240,7 @@ fn sweep_chain(
     for (k, segment) in chain.iter().enumerate() {
         let placed: Vec<Point3> = all.iter().map(|&p| placements[k].point(p)).collect();
         let normal = placements[k].vec(normal);
-        let sign = crossing_sign(&placed, normal, &segment.motion, margin, k)?;
+        let sign = crossing_sign(&placed, normal, segment, margin, k)?;
         if let Motion::Rotate { origin, axis, .. } = segment.motion {
             for piece in loops.iter().flat_map(|lp| &lp.pieces) {
                 let curve = placements[k].nurbs(&piece.nurbs)?;
