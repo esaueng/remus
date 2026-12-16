@@ -6010,6 +6010,17 @@ impl RepeatedSpanNodes {
 
 /// Static sample expansion keeps the ordinary loop's original direct call.
 macro_rules! quadrature_sample {
+    // The browser shares the rectangular adaptive integrator for the other
+    // surfaces. Keep the cylinder concrete so its Gauss loop can reuse the
+    // row geometry without a virtual call at every node.
+    (fresh; adaptive $surface:ident) => {{
+        #[cfg(target_arch = "wasm32")]
+        let carrier = $surface as &dyn ParametricSurface;
+        #[cfg(not(target_arch = "wasm32"))]
+        let carrier = $surface;
+        carrier
+    }};
+    (cylinder; adaptive $surface:ident) => { $surface };
     (fresh; window $($args:tt)*) => { false };
     (cylinder; window $row:ident, $area:ident, $($args:expr),+) => {
         $row.add_window::<_, $area>($($args),+)
@@ -6146,7 +6157,7 @@ fn $name<S: ParametricSurface, const AREA_ONLY: bool>(
         && let Some(options) = rule.adaptive
     {
         return adaptive::integrate(
-            surface,
+            quadrature_sample!($sampler; adaptive surface),
             (u_range, v_range),
             sign,
             scale,
@@ -10077,6 +10088,43 @@ mod cylinder_row_tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn concrete_and_erased_cylinder_rectangles_match_on_all_components() {
+        let reference = Point3::new(0.25, -0.5, 7.0);
+        let domain = ((0.0, std::f64::consts::TAU), (0.0, 40.0));
+        for axis in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.3, -0.4, 0.8)] {
+            let surface = CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), axis, 12.0).unwrap();
+            for gauss_order in [5, 8, 10] {
+                let options = PropertiesOptions {
+                    adaptive_eps: 1e-5,
+                    max_depth: 6,
+                    gauss_order,
+                };
+                let concrete = adaptive::integrate(
+                    &surface,
+                    domain,
+                    1.0,
+                    PatchScale::ANGULAR,
+                    &options,
+                    reference,
+                    None,
+                )
+                .unwrap();
+                let erased = adaptive::integrate(
+                    &surface as &dyn ParametricSurface,
+                    domain,
+                    1.0,
+                    PatchScale::ANGULAR,
+                    &options,
+                    reference,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(bits(&concrete), bits(&erased));
             }
         }
     }
