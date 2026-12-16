@@ -241,6 +241,31 @@ impl<'a> FilletBuilder<'a> {
             }
         }
 
+        // Chains whose two faces are tangent at both of their ends (the two
+        // halves of an equal-diameter pipe tee's seam) run out there: each
+        // band narrows to nothing at its end vertices, so chains meeting at
+        // those vertices need no vertex blend, and a stripe could not end
+        // there either. Each is one band from end to end. No other route
+        // builds such a chain, so it is taken on the first pass too.
+        if !external_support_side && let [RadiusLaw::Constant(radius)] = laws.as_slice() {
+            let chains: Vec<Vec<EdgeId>> =
+                chain_work.iter().map(|(chain, _)| chain.clone()).collect();
+            if crate::ridge_chain::all_run_out_at_both_ends(topo, &adjacency, &chains)? {
+                let requested: Vec<EdgeId> = seeds_by_law.iter().flatten().copied().collect();
+                if let Some(result) = crate::ridge_chain::blend_all(
+                    topo,
+                    self.solid,
+                    &chains,
+                    crate::ridge_chain::RidgeBlend::Fillet(*radius),
+                    &original_faces,
+                    &inner_shells,
+                    &requested,
+                )? {
+                    return Ok(result);
+                }
+            }
+        }
+
         // Two or more chains touching the same vertex need a vertex blend
         // there. The corner solver computes exact geometry for that
         // (`corner::compute_corners` already returns patches), but this builder
