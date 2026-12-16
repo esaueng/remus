@@ -995,7 +995,8 @@ fn blend_region_supports(
 /// from its record. Before the corner became a smooth G1 carrier its ruled
 /// band was not G1 to the band within [`tangent_across`]'s gate, so it was
 /// already left out this way; a G1 corner without its record (imported from
-/// STEP, or carried by a map that is not a similarity), or with one that no
+/// a file that does not carry it, or carried by a map that is not a
+/// similarity), or with one that no
 /// longer regenerates its net, has no closed form left to rebuild it from
 /// and still refuses as freeform.
 fn is_recorded_ball_corner(surface: &FaceSurface, radius: f64) -> bool {

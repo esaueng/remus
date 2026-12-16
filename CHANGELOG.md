@@ -24,6 +24,19 @@ historical predecessor-line records, retained for provenance. The
   straight no longer take each other's samples. Far from the origin,
   `solid_volume` can read a tilted profile's fitted faces about 3.5e-4
   low; `mass_properties` reads them exactly.
+* **STEP keeps boss-corner records.** STEP export now writes the
+  generating record of an equal-radius boss corner's smooth carrier as a
+  Remus property of its `B_SPLINE_SURFACE` (a shape aspect and a property
+  definition, all within the declared AP203 schema; see the STEP
+  conformance page), and
+  STEP import attaches it again when it still regenerates the imported
+  net. Cap edits through the corner of a part read back from a Remus STEP
+  file no longer refuse with `UnrecordedCorner`. A record that does not
+  verify is not written, and an edited, mismatched or malformed one is
+  ignored on read. Files without the property import as before, and other
+  readers ignore it. The structure and assembly readers skip a record's
+  surface link whose assignment metadata cleanup removed, instead of
+  failing; any other link whose definition is missing still refuses.
 
 ## 2026.3.3 (release candidate)
 

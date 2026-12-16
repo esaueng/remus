@@ -1119,3 +1119,5 @@ fn multi_turn_coil_side_reports_each_ray_crossing_once() {
         assert_eq!(near, 1, "{direction:?}: {forward:?}");
     }
 }
+
+mod clearance;

@@ -16,9 +16,11 @@
 //! The record travels with the surface: clones keep it, the arena and
 //! snapshot codecs store it, rigid and uniformly scaled placements carry
 //! it while it verifies ([`placed_carrier`]; the placed net is always the
-//! transformed one),
-//! and any rebuilt net (an edit, a refit, a STEP import) starts without
-//! it. A persisted record is untrusted input: it is trusted only when the
+//! transformed one), STEP export writes it as a Remus property of the
+//! surface while it verifies ([`verified_corner_record`]) and STEP import
+//! attaches it again only when it verifies against the imported net,
+//! and any rebuilt net (an edit, a refit, an import from a file that does
+//! not carry it) starts without it. A persisted record is untrusted input: it is trusted only when the
 //! builder's whole net, regenerated from it, is the stored net (degrees and
 //! knots bit for bit; every pole within 64 units in the last place of the
 //! stored net's largest coordinate, as a 3D distance; weights within what
@@ -1219,7 +1221,8 @@ mod tests {
 
     /// Carriers no builder qualified carry no record and are refused, the
     /// reader no longer judging their shape: the smooth fit of a valid
-    /// corner rebuilt without its record (as a STEP import is), the R0.099
+    /// corner rebuilt without its record (as an import is that does not
+    /// carry it), the R0.099
     /// / R1 and R0.000495481 / R0.005 corners that fold (the builder
     /// refuses them before fitting), and the bad surfaces of earlier review
     /// rounds below.
