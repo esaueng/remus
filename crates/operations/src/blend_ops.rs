@@ -1,6 +1,9 @@
 // Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Thin wrappers around `remus-blend` for the operations API.
 
+/// The boss-corner record a fitted carrier holds, when the cap reader trusts
+/// it: the check the STEP writer and reader apply before they keep a record.
+pub use remus_blend::cap_reblend::verified_corner_record;
 use remus_blend::chamfer_builder::ChamferBuilder;
 use remus_blend::fillet_builder::FilletBuilder;
 pub use remus_blend::{BlendEngine, BlendError, BlendFaceOrigins, BlendResult, BlendSkip};

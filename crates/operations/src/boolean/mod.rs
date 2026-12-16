@@ -389,6 +389,26 @@ const fn stops_the_operation(error: &crate::OperationsError) -> bool {
     )
 }
 
+/// `error`, or [`crate::OperationsError::ExactOnlyUnattainable`] where it is
+/// the cylinder sampler's refusal of an unresolved section counted by
+/// `unresolved`.
+fn refused_section_as_quality_refusal(
+    error: crate::OperationsError,
+    unresolved: &remus_math::analytic_intersection::UnresolvedSectionScope,
+) -> crate::OperationsError {
+    use remus_algo::error::AlgoError;
+    match &error {
+        crate::OperationsError::Algo(AlgoError::Math(math))
+        | crate::OperationsError::Math(math)
+            if unresolved.refused_with(math) =>
+        {
+            log::debug!("exact boolean refused: an unresolved cylinder section");
+            crate::OperationsError::ExactOnlyUnattainable
+        }
+        _ => error,
+    }
+}
+
 /// Run the exact-only boolean `attempt`, and once more with phase FF's thin
 /// cap-lens keep held (see [`remus_algo::gfa::ThinCapLensKeep`]) when it
 /// refuses after dropping a closed circle that crosses into a planar face.
@@ -401,14 +421,22 @@ const fn stops_the_operation(error: &crate::OperationsError) -> bool {
 /// did before the retry. Cancellation and resource limits are never retried,
 /// and one the second run meets is returned as it is: the caller stopped the
 /// operation, which the first run's geometry refusal would not say.
+///
+/// A cylinder section the sampler refuses as unresolved (see
+/// [`remus_math::analytic_intersection::UnresolvedSectionScope`]) arrives
+/// from the GFA as a zero-iteration convergence failure. It is a quality
+/// refusal, which [`boolean`] reports as
+/// [`crate::OperationsError::ExactOnlyUnattainable`]; these entry points
+/// report it so too, and every other error as it arrives.
 pub(crate) fn with_thin_cap_lens_retry<T>(
     topo: &mut Topology,
     mut attempt: impl FnMut(&mut Topology) -> Result<T, crate::OperationsError>,
 ) -> Result<T, crate::OperationsError> {
     let lenses = remus_algo::gfa::SectionDropScope::enter();
+    let unresolved = remus_math::analytic_intersection::UnresolvedSectionScope::enter();
     let error = match attempt(topo) {
         Ok(result) => return Ok(result),
-        Err(error) => error,
+        Err(error) => refused_section_as_quality_refusal(error, &unresolved),
     };
     let retryable = match &error {
         crate::OperationsError::ExactOnlyUnattainable => true,

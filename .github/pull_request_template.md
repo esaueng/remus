@@ -2,6 +2,12 @@
 
 Describe the problem and the resulting behavior. Link the roadmap row or issue.
 
+## Contribution sign-off
+
+Record the head SHA after verifying contributor sign-offs under
+`CONTRIBUTING.md`, including for
+agent-assisted changes. Recheck before enqueueing if the head changes.
+
 ## Verification
 
 List the checks run and their results, including checks not run and why. For

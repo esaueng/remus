@@ -230,8 +230,10 @@ pub enum BlendError {
     },
 
     /// A fitted blend corner reached cap reconstruction without the
-    /// generating record its builder attaches: imported (STEP keeps the
-    /// net, not the record) or rebuilt since. Its exact sections are not
+    /// generating record its builder attaches: imported from a file that
+    /// does not carry it (STEP carries it only as Remus's surface-generator
+    /// property, and only while it verifies) or rebuilt since. Its exact
+    /// sections are not
     /// inferred from the fitted surface, so the edit is refused.
     #[error("fitted blend corner carries no generating record: {reason}")]
     UnrecordedCorner {

@@ -17,7 +17,7 @@ pub mod assembly {
 
     use super::{
         IoError, Point3, StepWriteContext, StepWriteOptions, Topology, Vec3, export_uncertainty,
-        step_string_literal,
+        solid_faces, step_string_literal,
     };
 
     /// Write a named assembly with rigid, orientation-preserving local placements.
@@ -132,6 +132,33 @@ pub mod assembly {
         for (&id, product) in &products {
             write_representation(&mut context, product, &items[&Some(id)]);
         }
+        // Every face has one STEP surface, however many solids and
+        // components share it, so each surface's record is written once, on
+        // the first component whose solid uses it: a second copy would make
+        // the reader drop both as ambiguous.
+        let records = std::mem::take(&mut context.generator_records);
+        if !records.is_empty() {
+            let mut solids_done = std::collections::BTreeSet::new();
+            let mut surfaces_done = std::collections::HashSet::new();
+            for (&id, component) in &components {
+                if !solids_done.insert(component.solid) {
+                    continue;
+                }
+                let faces: std::collections::HashSet<u64> = solid_faces(topo, component.solid)?
+                    .into_iter()
+                    .map(|face| face.index() as u64)
+                    .collect();
+                let own: Vec<_> = records
+                    .iter()
+                    .filter(|(face, surface, _)| {
+                        faces.contains(face) && surfaces_done.insert(*surface)
+                    })
+                    .cloned()
+                    .collect();
+                let product = &products[&id];
+                context.write_generator_records(&own, product.shape, product.context);
+            }
+        }
         Ok(context.finish())
     }
 
@@ -195,6 +222,8 @@ pub mod assembly {
 
     struct Product {
         definition: u64,
+        /// The product's `PRODUCT_DEFINITION_SHAPE`.
+        shape: u64,
         representation: u64,
         context: u64,
         origin: u64,
@@ -231,6 +260,7 @@ pub mod assembly {
         );
         Ok(Product {
             definition,
+            shape,
             representation,
             context: geometric,
             origin,
@@ -319,6 +349,7 @@ use std::fmt::Write as _;
 use remus_math::curves2d::{Curve2D, NurbsCurve2D};
 use remus_math::frame::Frame3;
 use remus_math::nurbs::NurbsCurve;
+use remus_math::nurbs::generator::SurfaceGenerator;
 use remus_math::nurbs::knot_ops::curve_split;
 use remus_math::vec::{Point2, Point3, Vec2, Vec3};
 use remus_topology::Topology;
@@ -334,6 +365,7 @@ use remus_topology::solid::SolidId;
 use remus_topology::vertex::VertexId;
 use remus_topology::{BodyClass, BodyId};
 
+use super::generator_record;
 use super::reader::{
     StepValidationProperties, aggregate_validation_properties, compute_validation_properties,
 };
@@ -523,6 +555,13 @@ pub fn write_step_bodies_with_options(
         &format!("#{prod_def_shape_id}, #{shape_repr_id})"),
     );
 
+    let records = std::mem::take(&mut ctx.generator_records);
+    ctx.write_generator_records(
+        &records,
+        prod_def_shape_id,
+        geometric_context.representation,
+    );
+
     if options.validation_properties {
         let area_unit = geometric_context
             .area_unit
@@ -682,6 +721,10 @@ struct StepWriteContext {
     /// STEP PCURVE entities attached to each shared EDGE_CURVE.
     edge_pcurve_map: HashMap<u64, Vec<u64>>,
     wrote_cone_pcurve: bool,
+    /// The surfaces written with a trusted generating record, in face
+    /// order: face index, surface entity, record
+    /// ([`Self::write_generator_records`]).
+    generator_records: Vec<(u64, u64, SurfaceGenerator)>,
 }
 
 /// Product structure entity IDs.
@@ -707,6 +750,7 @@ impl StepWriteContext {
             surface_map: HashMap::new(),
             edge_pcurve_map: HashMap::new(),
             wrote_cone_pcurve: false,
+            generator_records: Vec::new(),
         }
     }
 
@@ -1004,6 +1048,62 @@ impl StepWriteContext {
         Ok(())
     }
 
+    /// Write each surface's generating record as a Remus property of the
+    /// product shape `product_definition_shape` (see [`generator_record`]):
+    /// a `SHAPE_ASPECT` assigned the surface through the validation
+    /// properties' shape-representation chain, and a property on it whose
+    /// description is the record's payload. Five entities, all in AP203's
+    /// `CONFIG_CONTROL_DESIGN`.
+    fn write_generator_records(
+        &mut self,
+        records: &[(u64, u64, SurfaceGenerator)],
+        product_definition_shape: u64,
+        representation_context: u64,
+    ) {
+        for (_, surface, record) in records {
+            let aspect = self.next_id();
+            self.write_entity(
+                aspect,
+                "SHAPE_ASPECT",
+                &format!(
+                    "{}, 'surface #{surface}', #{product_definition_shape}, .F.)",
+                    step_string_literal(generator_record::PROPERTY_NAME)
+                ),
+            );
+            let assignment = self.next_id();
+            self.write_entity(
+                assignment,
+                "PROPERTY_DEFINITION",
+                &format!(
+                    "'', {}, #{aspect})",
+                    step_string_literal(generator_record::ASSIGNMENT)
+                ),
+            );
+            let geometry = self.next_id();
+            self.write_entity(
+                geometry,
+                "SHAPE_REPRESENTATION",
+                &format!("'', (#{surface}), #{representation_context})"),
+            );
+            let assignment_link = self.next_id();
+            self.write_entity(
+                assignment_link,
+                "SHAPE_DEFINITION_REPRESENTATION",
+                &format!("#{assignment}, #{geometry})"),
+            );
+            let property = self.next_id();
+            self.write_entity(
+                property,
+                "PROPERTY_DEFINITION",
+                &format!(
+                    "{}, {}, #{aspect})",
+                    step_string_literal(generator_record::PROPERTY_NAME),
+                    step_string_literal(&generator_record::encode(record))
+                ),
+            );
+        }
+    }
+
     /// Write product structure entities.
     #[allow(clippy::similar_names)]
     fn write_product_structure(&mut self) -> ProductIds {
@@ -1094,6 +1194,14 @@ impl StepWriteContext {
             let face = topo.face(face_id).map_err(topo_err)?;
             let surface_id = self.write_face_surface(face.surface())?;
             self.surface_map.insert(face_id.index() as u64, surface_id);
+            // Only a record that still regenerates its carrier is written:
+            // a stale one is not exported as trusted.
+            if let FaceSurface::Nurbs(nurbs) = face.surface()
+                && let Some(record) = generator_record::trusted(nurbs)
+            {
+                self.generator_records
+                    .push((face_id.index() as u64, surface_id, record.clone()));
+            }
         }
 
         let mut seen_coedges = HashSet::<CoedgeId>::new();
