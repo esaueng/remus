@@ -5565,6 +5565,9 @@ std::thread_local! {
 /// apart through this scope and report the refusal as its exact-only
 /// policy's own.
 ///
+/// Not a supported API: the boolean entry points of `remus-operations` read
+/// the sampler's unresolved refusals through it.
+///
 /// The count is the entering thread's, so a scope is bound to that thread: it
 /// is neither `Send` nor `Sync`, and neither it nor a reference to it can
 /// reach another thread, where it would read another count (and a count
@@ -5614,6 +5617,7 @@ std::thread_local! {
 ///     threads.spawn(|| UnresolvedSectionScope::enter().refused());
 /// });
 /// ```
+#[doc(hidden)]
 #[derive(Debug)]
 pub struct UnresolvedSectionScope {
     start: u64,

@@ -1221,6 +1221,81 @@ impl AnalyticGridSurface for ToroidalSurface {
     }
 }
 
+thread_local! {
+    /// The triangles a face's mesh may still take on this thread, while a
+    /// caller holds an allowance ([`with_triangle_allowance`]), and whether a
+    /// mesh was declined for it.
+    static TRIANGLE_ALLOWANCE: std::cell::Cell<Option<(usize, bool)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Restores the allowance held before [`with_triangle_allowance`] on any exit.
+struct TriangleAllowanceScope(Option<(usize, bool)>);
+
+impl Drop for TriangleAllowanceScope {
+    fn drop(&mut self) {
+        TRIANGLE_ALLOWANCE.set(self.0);
+    }
+}
+
+/// Run `mesh` holding `allowance` triangles for the meshes it makes whose size
+/// is known before they are made: the analytic grids every cylinder, cone,
+/// sphere and torus band is meshed into ([`tessellate_analytic`]), exactly,
+/// and the triangulations of planar faces ([`tessellate_planar`]), as many as
+/// a simple outline of their samples (and simple holes in it) takes. One that
+/// would take them past it is declined, with an error, before it is made, and
+/// the second value says one was. A planar outline that is not simple, which
+/// the triangulation may cut with vertices of its own, is charged what it took
+/// once made, and declined then if that passes the allowance. Meshes made
+/// otherwise (NURBS patches, chart triangulations of curved faces) are not held
+/// to it: their size is known only once they are made. Outside a scope nothing
+/// is held, and every mesh is made as without one.
+pub fn with_triangle_allowance<T>(allowance: usize, mesh: impl FnOnce() -> T) -> (T, bool) {
+    let scope = TriangleAllowanceScope(TRIANGLE_ALLOWANCE.replace(Some((allowance, false))));
+    let result = mesh();
+    let declined = TRIANGLE_ALLOWANCE
+        .get()
+        .is_some_and(|(_, declined)| declined);
+    drop(scope);
+    (result, declined)
+}
+
+/// Take `triangles` from the allowance held on this thread, if any: `false`
+/// (and the allowance marked declined) when they do not fit.
+fn take_triangle_allowance(triangles: usize) -> bool {
+    match TRIANGLE_ALLOWANCE.get() {
+        None => true,
+        Some((left, declined)) if triangles <= left => {
+            TRIANGLE_ALLOWANCE.set(Some((left - triangles, declined)));
+            true
+        }
+        Some((left, _)) => {
+            TRIANGLE_ALLOWANCE.set(Some((left, true)));
+            false
+        }
+    }
+}
+
+/// Settle a reservation of `reserved` triangles once `made` are: return what
+/// was not taken, or take the excess (`false` when it does not fit).
+fn settle_triangle_allowance(reserved: usize, made: usize) -> bool {
+    if made <= reserved {
+        if let Some((left, declined)) = TRIANGLE_ALLOWANCE.get() {
+            TRIANGLE_ALLOWANCE.set(Some((left + (reserved - made), declined)));
+        }
+        true
+    } else {
+        take_triangle_allowance(made - reserved)
+    }
+}
+
+/// The error a mesh past the caller's triangle allowance is declined with.
+fn past_triangle_allowance(what: &str, triangles: usize) -> crate::OperationsError {
+    crate::OperationsError::InvalidInput {
+        reason: format!("{what} of {triangles} triangles exceeds the caller's triangle allowance"),
+    }
+}
+
 /// Mesh the `(nu + 1) × (nv + 1)` iso-parametric grid of an analytic surface
 /// over `u_range × v_range`.
 ///
@@ -1256,6 +1331,23 @@ pub(super) fn tessellate_analytic(
     // cylinder, cone, sphere and torus alike.
     super::nonplanar::validate_interior_grid_size(nu + 1, nv + 1)?;
 
+    let v_min_degenerate = matches!(kind, AnalyticKind::SpherePole | AnalyticKind::ConeApex);
+    let v_max_degenerate = matches!(kind, AnalyticKind::SpherePole | AnalyticKind::VMaxPole);
+    // The triangles emitted below: a fan of `nu` on a degenerate row, two per
+    // quad on every other.
+    let fans = if nv == 1 {
+        usize::from(v_min_degenerate || v_max_degenerate)
+    } else {
+        usize::from(v_min_degenerate) + usize::from(v_max_degenerate)
+    };
+    let triangles = nu * (2 * nv - fans);
+    if !take_triangle_allowance(triangles) {
+        return Err(past_triangle_allowance(
+            "analytic face tessellation grid",
+            triangles,
+        ));
+    }
+
     let num_verts = (nu + 1) * (nv + 1);
     let num_indices = nu * nv * 6;
     let mut positions = Vec::with_capacity(num_verts);
@@ -1286,9 +1378,6 @@ pub(super) fn tessellate_analytic(
             uvs.push([u, v]);
         }
     }
-
-    let v_min_degenerate = matches!(kind, AnalyticKind::SpherePole | AnalyticKind::ConeApex);
-    let v_max_degenerate = matches!(kind, AnalyticKind::SpherePole | AnalyticKind::VMaxPole);
 
     // Vertices are pushed row by row, so `(iu, iv)` sits at
     // `iv * (nu + 1) + iu`. Wrap u only for periodic seams (full circles):
@@ -1544,8 +1633,23 @@ pub(super) fn tessellate_planar(
     }
 
     if face_data.inner_wires().is_empty() {
+        // A simple outline of `n` samples triangulates into `n - 2` triangles,
+        // with no vertex of its own (the ear-clipping and fan fallbacks alike).
+        let reserved = n - 2;
+        if !take_triangle_allowance(reserved) {
+            return Err(past_triangle_allowance(
+                "planar face triangulation",
+                reserved,
+            ));
+        }
         let normals_out = vec![normal; n];
         let mut indices = cdt_triangulate_simple(&positions, normal);
+        if !settle_triangle_allowance(reserved, indices.len() / 3) {
+            return Err(past_triangle_allowance(
+                "planar face triangulation",
+                indices.len() / 3,
+            ));
+        }
 
         // Ensure triangle winding matches the face normal.
         // cdt_triangulate_simple forces CCW in 2D projection, which may
@@ -1659,6 +1763,16 @@ fn tessellate_planar_with_holes(
         inner_wire_ranges.push((start, end));
     }
 
+    // A simple outline with `h` simple holes in it, `v` samples in all,
+    // triangulates into `v + 2h - 2` triangles with no vertex of its own.
+    let reserved = (all_positions.len() + 2 * inner_wire_ranges.len()).saturating_sub(2);
+    if !take_triangle_allowance(reserved) {
+        return Err(past_triangle_allowance(
+            "holed planar face triangulation",
+            reserved,
+        ));
+    }
+
     let pts2d: Vec<Point2> = all_positions
         .iter()
         .map(|&p| project_by_normal(p, normal))
@@ -1723,6 +1837,12 @@ fn tessellate_planar_with_holes(
     let cdt_triangles = cdt.triangles();
     let cdt_verts = cdt.vertices();
     let num_tris = cdt_triangles.len();
+    if !settle_triangle_allowance(reserved, num_tris) {
+        return Err(past_triangle_allowance(
+            "holed planar face triangulation",
+            num_tris,
+        ));
+    }
     let mut positions_out = Vec::with_capacity(cdt_verts.len());
     let mut normals_out = Vec::with_capacity(cdt_verts.len());
     let mut indices_out = Vec::with_capacity(num_tris * 3);
@@ -2603,6 +2723,113 @@ pub(super) fn run_planar_cdt(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::{MAX_CONSTRAINT_INDEX_ENTRIES, MAX_CYLINDER_GRID_POINTS, cylinder_grid_rows};
+
+    /// #2375 review (round 6): an analytic grid held to a triangle allowance
+    /// knows its triangles before it makes them. For every row kind (quads,
+    /// a fan at either or both ends) and one to three rows, the grid meshes
+    /// bit for bit as without an allowance given exactly its triangles, and
+    /// one fewer declines it before anything is made; outside a scope it is
+    /// held to nothing, and two grids in one scope share it.
+    #[test]
+    fn analytic_grid_allowance_is_exact_and_taken_before_the_mesh() {
+        use super::{AnalyticKind, tessellate_analytic, with_triangle_allowance};
+        type Kind = fn() -> AnalyticKind;
+        use remus_math::surfaces::SphericalSurface;
+        use remus_math::vec::Point3;
+        let sphere = SphericalSurface::new(Point3::new(1.0, -2.0, 0.5), 3.0).unwrap();
+        let (u, v) = ((0.0, 5.0), (-1.2, 1.4));
+        let kinds: [(&str, Kind); 4] = [
+            ("quads", || AnalyticKind::General),
+            ("apex", || AnalyticKind::ConeApex),
+            ("top pole", || AnalyticKind::VMaxPole),
+            ("poles", || AnalyticKind::SpherePole),
+        ];
+        for (name, kind) in kinds {
+            for nv in 1..=3 {
+                let free = tessellate_analytic(&sphere, u, v, 7, nv, kind()).unwrap();
+                let triangles = free.mesh.indices.len() / 3;
+                let (held, declined) = with_triangle_allowance(triangles, || {
+                    tessellate_analytic(&sphere, u, v, 7, nv, kind())
+                });
+                let held = held.unwrap();
+                assert!(!declined, "{name}, {nv} rows");
+                assert_eq!(held.mesh.indices, free.mesh.indices);
+                assert_eq!(held.mesh.positions, free.mesh.positions);
+                let (short, declined) = with_triangle_allowance(triangles - 1, || {
+                    tessellate_analytic(&sphere, u, v, 7, nv, kind())
+                });
+                assert!(short.is_err() && declined, "{name}, {nv} rows");
+                let (twice, declined) = with_triangle_allowance(2 * triangles - 1, || {
+                    tessellate_analytic(&sphere, u, v, 7, nv, kind())?;
+                    tessellate_analytic(&sphere, u, v, 7, nv, kind())
+                });
+                assert!(twice.is_err() && declined, "{name}, {nv} rows");
+            }
+        }
+        assert!(tessellate_analytic(&sphere, u, v, 7, 2, AnalyticKind::General).is_ok());
+        // A scope restores the one around it, also once it declined.
+        let (inner, outer_declined) = with_triangle_allowance(100, || {
+            let (_, declined) = with_triangle_allowance(0, || {
+                tessellate_analytic(&sphere, u, v, 7, 2, AnalyticKind::General)
+            });
+            assert!(declined);
+            tessellate_analytic(&sphere, u, v, 7, 2, AnalyticKind::General)
+        });
+        assert!(inner.is_ok() && !outer_declined);
+    }
+
+    /// #2375 review (round 6): a planar face held to a triangle allowance takes
+    /// its outline's samples less two (and two more for each hole) before it
+    /// is triangulated. A cylinder's cap and a block's top bored through by a
+    /// cylinder, at two deflections: given exactly the triangles each meshes
+    /// into they mesh bit for bit as without an allowance, and one fewer
+    /// declines them before they are triangulated.
+    #[test]
+    fn planar_triangle_allowance_is_exact_and_taken_before_the_mesh() {
+        #![allow(clippy::unwrap_used)]
+        use super::with_triangle_allowance;
+        use remus_math::mat::Mat4;
+        use remus_topology::Topology;
+        use remus_topology::face::FaceSurface;
+        let mut topo = Topology::new();
+        let rod = crate::primitives::make_cylinder(&mut topo, 2.0, 5.0).unwrap();
+        let block = crate::primitives::make_box(&mut topo, 10.0, 10.0, 4.0).unwrap();
+        let bore = crate::primitives::make_cylinder(&mut topo, 1.5, 6.0).unwrap();
+        crate::transform::transform_solid(&mut topo, bore, &Mat4::translation(5.0, 5.0, -1.0))
+            .unwrap();
+        let bored = crate::boolean::boolean(&mut topo, crate::boolean::BooleanOp::Cut, block, bore)
+            .unwrap();
+        let mut planes = Vec::new();
+        for solid in [rod, bored] {
+            for face in remus_topology::explorer::solid_faces(&topo, solid).unwrap() {
+                if matches!(
+                    topo.face(face).unwrap().surface(),
+                    FaceSurface::Plane { .. }
+                ) {
+                    planes.push(face);
+                }
+            }
+        }
+        let holed = planes
+            .iter()
+            .filter(|&&f| !topo.face(f).unwrap().inner_wires().is_empty())
+            .count();
+        assert!(planes.len() >= 4 && holed >= 2, "{planes:?}");
+        for &face in &planes {
+            for deflection in [0.1, 0.01] {
+                let mesh = || crate::tessellate::tessellate_with_uvs(&topo, face, deflection);
+                let free = mesh().unwrap();
+                let triangles = free.mesh.indices.len() / 3;
+                let (held, declined) = with_triangle_allowance(triangles, mesh);
+                let held = held.unwrap();
+                assert!(!declined, "{face:?} at {deflection}");
+                assert_eq!(held.mesh.indices, free.mesh.indices);
+                assert_eq!(held.mesh.positions, free.mesh.positions);
+                let (short, declined) = with_triangle_allowance(triangles - 1, mesh);
+                assert!(short.is_err() && declined, "{face:?} at {deflection}");
+            }
+        }
+    }
 
     #[test]
     fn native_apex_rim_requires_one_connected_non_backtracking_full_turn() {

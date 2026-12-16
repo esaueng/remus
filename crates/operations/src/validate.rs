@@ -468,39 +468,157 @@ struct SurfaceCrossingWork {
     level: u32,
     /// Candidate pairs tested at the first reading.
     first_pairs: usize,
-    /// Triangles meshed over the refined levels, both sides.
+    /// Faces meshed over the refined levels, both sides.
+    refined_faces: usize,
+    /// Triangles meshed over the refined levels, both sides, including a
+    /// face's mesh that took its side past the budget.
     refined_triangles: usize,
+    /// The most triangles one side was meshed into at one refined level.
+    widest_side: usize,
     /// Candidate pairs tested over the refined levels.
     refined_pairs: usize,
+}
+
+/// A face's mesh as triangles, as [`component_surfaces_cross`] reads it, or
+/// `None` when it holds an `allowance` of triangles and the tessellator
+/// declines a mesh past it before making it
+/// ([`crate::tessellate::with_triangle_allowance`]).
+fn face_triangles(
+    topo: &Topology,
+    face: FaceId,
+    deflection: f64,
+    allowance: Option<usize>,
+) -> Result<Option<Vec<[Point3; 3]>>, crate::OperationsError> {
+    let mesh = match allowance {
+        None => crate::tessellate::tessellate_with_uvs(topo, face, deflection)?,
+        Some(allowance) => {
+            let (mesh, declined) = crate::tessellate::with_triangle_allowance(allowance, || {
+                crate::tessellate::tessellate_with_uvs(topo, face, deflection)
+            });
+            if declined {
+                return Ok(None);
+            }
+            mesh?
+        }
+    };
+    let pos = &mesh.mesh.positions;
+    Ok(Some(
+        mesh.mesh
+            .indices
+            .chunks_exact(3)
+            .map(|tri| {
+                [
+                    pos[tri[0] as usize],
+                    pos[tri[1] as usize],
+                    pos[tri[2] as usize],
+                ]
+            })
+            .collect(),
+    ))
+}
+
+/// How far a face's mesh may stand from the face, for
+/// [`component_surfaces_cross`].
+#[derive(Clone, Copy, Debug)]
+struct FaceChord {
+    /// The largest tolerance the face's edges and vertices state.
+    stated: f64,
+    /// The face's carrier is curved: its triangles stand off it by up to the
+    /// deflection (a plane's lie in it).
+    curved_carrier: bool,
+    /// The face has a curved carrier or a curved edge: its triangles' edges
+    /// along its boundary stand within its carrier by up to the deflection (a
+    /// plane bounded by straight edges is covered exactly).
+    curved_boundary: bool,
+}
+
+impl FaceChord {
+    fn of(topo: &Topology, face: FaceId) -> Result<Self, crate::OperationsError> {
+        let data = topo.face(face)?;
+        let curved_carrier = !matches!(data.surface(), FaceSurface::Plane { .. });
+        let mut stated = 0.0_f64;
+        let mut curved_edge = false;
+        for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
+            for oe in topo.wire(wire)?.edges() {
+                let edge = topo.edge(oe.edge())?;
+                curved_edge |= !matches!(edge.curve(), EdgeCurve::Line);
+                stated = stated.max(edge.tolerance().unwrap_or(0.0));
+                for vertex in [edge.start(), edge.end()] {
+                    stated = stated.max(topo.vertex(vertex)?.tolerance());
+                }
+            }
+        }
+        Ok(Self {
+            stated,
+            curved_carrier,
+            curved_boundary: curved_carrier || curved_edge,
+        })
+    }
+
+    /// How far the face's mesh at `deflection` stands off its carrier, and
+    /// within it along its boundary.
+    fn reach(self, deflection: f64) -> (f64, f64) {
+        let charge = |curved: bool| self.stated + if curved { deflection } else { 0.0 };
+        (charge(self.curved_carrier), charge(self.curved_boundary))
+    }
+}
+
+/// A face still read by [`component_surfaces_cross`].
+#[derive(Clone, Copy, Debug)]
+struct ActiveFace {
+    id: FaceId,
+    chord: FaceChord,
+    /// The triangles its last mesh held (`0` before the first).
+    last_count: usize,
 }
 
 /// Do the surfaces of two outer components cross, so that they share material?
 ///
 /// Read on their meshes, first at a two-hundredth of each component's box
 /// diagonal (as the overlap veto always has, now with no absolute floor, so the
-/// reading is the same at every scale), every pair of triangles meeting (contact
-/// included) counting as a crossing. A mesh's triangles lie within its deflection
-/// of the faces it stands for (the tessellator's chord bound), so wherever the
-/// faces meet, a triangle of each lies within the sum of the deflections of the
-/// other; and the next level's do too, within the sum of both levels'. So the
-/// faces holding triangles nearer than twice that sum to the other component's
-/// are meshed again at a quarter of the deflection, only they, and pairs of
-/// triangles crossing through each other (contact excluded, which finer meshes
-/// of touching pieces may show where the first did not) count; once no faces
-/// come near, the surfaces meet nowhere. Inscribed meshes stand inside convex
-/// material by up to their deflection, so material both pieces share is found
-/// once it is thicker than the sum of the two components' deflections at the
-/// last level (`1 / 12800` of their diagonals): the #2375 K10 drill's cap
-/// meeting the bar's in a sliver `0.0175` of its unit deep is, at every scale
-/// and placement, where the first reading's chords missed it. Thinner shared
-/// material, as contact, is not established either way and reads as contact,
-/// as before. Triangles are read at unit size ([`unit_scale`]), and candidate
-/// pairs come from a bounding volume tree over one side's triangle boxes, so
-/// the first reading tests no more pairs than the all-pairs test it replaces,
-/// and the refined levels' work follows the pairs that come near, held to
-/// [`SURFACE_CROSSING_BUDGET`]: a face whose mesh would take a side past its
-/// triangles, or a candidate past the pairs, ends the reading unestablished,
-/// which fails closed (`true`), checked before the work is done.
+/// reading is the same at every scale). A mesh's triangles lie within its
+/// deflection of the faces it stands for (the tessellator's chord bound), and
+/// its vertices on them. Chords of a convex face stand inside its material and
+/// chords of a concave one (a notch's wall) stand out into the air, by up to the
+/// deflection, so two meshes can cross where their faces stand apart, or only
+/// touch (a post `0.05` from a notch's wall whose chords stand `0.087` out). A
+/// plane's triangles lie in it, and where it is bounded by straight edges they
+/// cover it exactly; only curved carriers, and curved boundaries within a
+/// carrier, are charged the deflection ([`FaceChord`]), and every face the
+/// tolerances its edges and vertices state. A crossing counts only when each
+/// triangle has vertices on both sides of the other's plane by more than what
+/// the two faces are charged off their carriers, and they overlap along the
+/// planes' common line by more than what they are charged along their
+/// boundaries: then each surface has points on both sides of the other beyond
+/// what its chords can account for, and they cross (an approximation resting on
+/// the chord bound, not a proof). Pairs of triangles that come within twice the
+/// deflections of each other, or cross less deeply, keep their faces: those
+/// faces alone are meshed again at a quarter of the deflection, three times
+/// over; once no faces come near, the surfaces meet nowhere, and what is left
+/// near at the last level reads as contact. So material both pieces share is
+/// found once it is thicker than about twice the sum of the two components'
+/// deflections at the last level (`1 / 6400` of their diagonals together) at
+/// most, and between planes bounded by straight edges once it is thicker than
+/// their stated tolerances: the #2375 K10 drill's cap meeting the bar's in a
+/// sliver `0.008` of its unit deep (and down to `0.005`, the drill from
+/// `z ≥ 9.905`) is found at every scale and placement, where the first
+/// reading's chords missed it, as are two slabs `1000` long crossing in a cube
+/// `0.05` across, while a post `1e-4` from a notch's wall, or an edge or a point
+/// on a floor, is contact. Triangles are read at unit size ([`unit_scale`]),
+/// and candidate pairs come from a bounding volume tree over one side's
+/// triangle boxes, so the first reading tests no more pairs than the all-pairs
+/// test it replaces, and the refined levels' work follows the pairs that come
+/// near, held to [`SURFACE_CROSSING_BUDGET`]: a side's faces are meshed one at
+/// a time only while the side has triangles left for at least as many as the
+/// face's last mesh held (a mesh at a quarter of the deflection is seldom
+/// coarser), and holding what it has left, so the analytic grid of a cylinder,
+/// cone, sphere or torus band, and the triangulation of a plane (its simple
+/// outline's samples, less two, and two more for each hole), that would take
+/// it past are declined before they are made. A face meshed otherwise (a NURBS
+/// patch, a chart triangulation of a curved face), or a planar outline that is
+/// not simple, tells its size only once it is made, so it can take its side
+/// past by its own mesh; that, a declined mesh, or candidates past the pairs
+/// end the reading unestablished, which fails closed (`true`).
 fn component_surfaces_cross(
     topo: &Topology,
     faces: [&[FaceId]; 2],
@@ -512,16 +630,26 @@ fn component_surfaces_cross(
         boxes,
         SURFACE_CROSSING_BUDGET,
         &mut SurfaceCrossingWork::default(),
+        &mut |face, deflection, allowance| face_triangles(topo, face, deflection, allowance),
     )
 }
 
-/// [`component_surfaces_cross`] under `budget`, recording its work in `work`.
+/// Meshes a face at a deflection for [`component_surfaces_cross_within`],
+/// holding an allowance of triangles past the first reading (see
+/// [`face_triangles`]).
+type FaceMesher<'a> = dyn FnMut(FaceId, f64, Option<usize>) -> Result<Option<Vec<[Point3; 3]>>, crate::OperationsError>
+    + 'a;
+
+/// [`component_surfaces_cross`] under `budget`, meshing each face through
+/// `mesh` (holding the triangles its side has left past the first reading; see
+/// [`face_triangles`]) and recording its work in `work`.
 fn component_surfaces_cross_within(
     topo: &Topology,
     faces: [&[FaceId]; 2],
     boxes: [&remus_math::aabb::Aabb3; 2],
     budget: SurfaceCrossingBudget,
     work: &mut SurfaceCrossingWork,
+    mesh: &mut FaceMesher<'_>,
 ) -> Result<bool, crate::OperationsError> {
     let eps = COMPONENT_OVERLAP_MARGIN_MM;
     // See `unit_scale`: the triangle tests' coplanarity gates are not
@@ -529,7 +657,16 @@ fn component_surfaces_cross_within(
     let unit = unit_scale(boxes[0], boxes[1]);
     let scaled = |t: [Point3; 3]| t.map(|p| Point3::new(p.x() * unit, p.y() * unit, p.z() * unit));
     let mut deflection = boxes.map(|b| (b.max - b.min).length() / 200.0);
-    let mut active = faces.map(<[FaceId]>::to_vec);
+    let mut active: [Vec<ActiveFace>; 2] = [Vec::new(), Vec::new()];
+    for (side, side_faces) in faces.iter().enumerate() {
+        for &id in *side_faces {
+            active[side].push(ActiveFace {
+                id,
+                chord: FaceChord::of(topo, id)?,
+                last_count: 0,
+            });
+        }
+    }
     let mut hits = Vec::new();
     for level in 0..=SURFACE_CROSSING_LEVELS {
         work.level = level;
@@ -537,40 +674,57 @@ fn component_surfaces_cross_within(
         // (triangle, index of its face in `active`) per side.
         let mut triangles: [Vec<([Point3; 3], usize)>; 2] = [Vec::new(), Vec::new()];
         for side in 0..2 {
-            for (index, &fid) in active[side].iter().enumerate() {
-                let mesh = crate::tessellate::tessellate_with_uvs(topo, fid, deflection[side])?;
-                let count = mesh.mesh.indices.len() / 3;
+            for (index, face) in active[side].iter_mut().enumerate() {
+                let allowance = if refined {
+                    let left = budget.triangles.saturating_sub(triangles[side].len());
+                    if left == 0 || face.last_count > left {
+                        return Ok(true);
+                    }
+                    Some(left)
+                } else {
+                    None
+                };
+                let Some(face_mesh) = mesh(face.id, deflection[side], allowance)? else {
+                    return Ok(true);
+                };
+                let count = face_mesh.len();
                 if refined {
+                    work.refined_faces += 1;
+                    work.refined_triangles += count;
                     if triangles[side].len() + count > budget.triangles {
                         return Ok(true);
                     }
-                    work.refined_triangles += count;
                 }
-                let pos = &mesh.mesh.positions;
-                for tri in mesh.mesh.indices.chunks_exact(3) {
-                    triangles[side].push((
-                        [
-                            pos[tri[0] as usize],
-                            pos[tri[1] as usize],
-                            pos[tri[2] as usize],
-                        ],
-                        index,
-                    ));
-                }
+                face.last_count = count;
+                triangles[side].extend(face_mesh.into_iter().map(|t| (t, index)));
+            }
+            if refined {
+                work.widest_side = work.widest_side.max(triangles[side].len());
             }
         }
-        let reach = 2.0 * (deflection[0] + deflection[1]) + eps;
+        // What each face's mesh at this level is charged, off its carrier and
+        // along its boundary, at unit size.
+        let reach: [Vec<(f64, f64)>; 2] = [0, 1].map(|side| {
+            active[side]
+                .iter()
+                .map(|face| {
+                    let (off, along) = face.chord.reach(deflection[side]);
+                    (off * unit, along * unit)
+                })
+                .collect()
+        });
+        let near_reach = 2.0 * (deflection[0] + deflection[1]) + eps;
         let boxed: Vec<(usize, remus_math::aabb::Aabb3)> = triangles[1]
             .iter()
             .enumerate()
             .map(|(j, (t, _))| (j, remus_math::aabb::Aabb3::from_points(*t)))
             .collect();
         let tree = remus_math::bvh::Bvh::build(&boxed);
-        let mut near = [vec![false; active[0].len()], vec![false; active[1].len()]];
+        let mut near = active.each_ref().map(|side| vec![false; side.len()]);
         let mut any_near = false;
         for &(ta, fa) in &triangles[0] {
             tree.query_overlap_into(
-                &remus_math::aabb::Aabb3::from_points(ta).expanded(reach),
+                &remus_math::aabb::Aabb3::from_points(ta).expanded(near_reach),
                 &mut hits,
             );
             if refined {
@@ -583,13 +737,14 @@ fn component_surfaces_cross_within(
             }
             for &j in &hits {
                 let (tb, fb) = triangles[1][j];
-                let (sa, sb) = (scaled(ta), scaled(tb));
-                let meet = if refined {
-                    crate::triangle_intersection::triangles_cross(sa, sb, eps * unit)
-                } else {
-                    crate::triangle_intersection::triangles_intersect(sa, sb, eps * unit)
-                };
-                if meet {
+                let ((off_a, along_a), (off_b, along_b)) = (reach[0][fa], reach[1][fb]);
+                let margin = eps * unit;
+                if crate::triangle_intersection::triangles_cross(
+                    scaled(ta),
+                    scaled(tb),
+                    off_a + off_b + margin,
+                    along_a + along_b + margin,
+                ) {
                     return Ok(true);
                 }
                 near[0][fa] = true;
@@ -601,12 +756,8 @@ fn component_surfaces_cross_within(
             return Ok(false);
         }
         for side in 0..2 {
-            let kept: Vec<FaceId> = active[side]
-                .iter()
-                .zip(&near[side])
-                .filter_map(|(&fid, &is_near)| is_near.then_some(fid))
-                .collect();
-            active[side] = kept;
+            let mut is_near = near[side].iter();
+            active[side].retain(|_| is_near.next().copied().unwrap_or(false));
             deflection[side] /= 4.0;
         }
     }
