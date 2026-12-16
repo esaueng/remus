@@ -632,12 +632,13 @@ fn spliced_boss_walk(
 /// Whether every edge the boss shares with the seam band is an axial ruling,
 /// within the `1e-7` the corner's roots are split at.
 ///
-/// The seam band welds its boss contact's foot to the boss seam's foot when
-/// the seam stands within its touch distance of the contact (a millionth of
-/// the band's rail radius), so the contact runs from the seam's foot to its
-/// own top: a line leaning off the axis by up to that distance. The corner's
-/// closed-form contact roots then miss it by more than the split tolerance,
-/// or its contour crosses the seam slit, so no corner can be cut there (see
+/// The seam band once welded its boss contact's foot to the boss seam's foot
+/// when the seam stood within its touch distance of the contact (a millionth
+/// of the band's rail radius), so the contact ran from the seam's foot to its
+/// own top: a line leaning off the axis by up to that distance. It now keeps
+/// the contact on its ruling (`seam_chain`); a leaning contact that reaches
+/// the corner all the same leaves its closed-form contact roots nothing to
+/// meet within the split tolerance, so the corner refuses it (see
 /// [`blend`]).
 fn seam_contacts_axial(
     topo: &Topology,
@@ -1113,19 +1114,15 @@ pub fn blend(
     );
     let original = solid_faces(topo, solid)?;
     let seam = crossed_seam(topo, adjacency, &source, radius)?;
-    // A seam band whose boss contact leans onto the boss's seam (the band
-    // welded the two feet together) leaves the corner no contact to cut
-    // within the split tolerance. Where that seam stays out of the corner,
-    // decline before anything is changed, so the chain builds its ruled band
-    // (what it built before unified bosses were read); where it crosses the
-    // corner, refuse.
+    // A seam band whose boss contact leans off its ruling leaves the corner
+    // no contact to cut within the split tolerance, and a ruled band built
+    // over it instead would carry the lean: refuse before anything changes.
     if source.leaning_contact {
-        if seam.is_some() {
-            return Err(invalid(
-                "boss seam band's contact leans onto a boss seam crossing the corner",
-            ));
-        }
-        return Ok(None);
+        return Err(invalid(if seam.is_some() {
+            "boss seam band's contact leans onto a boss seam crossing the corner"
+        } else {
+            "boss seam band's contact leans off its ruling"
+        }));
     }
     let carrier = carrier(&source, radius, seam.map(|(_, _, parameter)| parameter))?;
     let (first, last) = (&carrier.first, &carrier.last);

@@ -1452,6 +1452,29 @@ fn seam_rulings(
     face: FaceId,
 ) -> Result<Vec<(f64, f64, f64)>, BlendError> {
     let uses = topo.wire(topo.face(face)?.outer_wire())?.edges().to_vec();
+    rulings_used_twice(topo, rail, &uses)
+}
+
+/// [`seam_rulings`] over every wire of the face: a unified boss's seam slit
+/// is an inner wire touching its outer one.
+fn all_seam_rulings(
+    topo: &Topology,
+    rail: &Rail,
+    face: FaceId,
+) -> Result<Vec<(f64, f64, f64)>, BlendError> {
+    let data = topo.face(face)?;
+    let mut uses = topo.wire(data.outer_wire())?.edges().to_vec();
+    for &wire in data.inner_wires() {
+        uses.extend_from_slice(topo.wire(wire)?.edges());
+    }
+    rulings_used_twice(topo, rail, &uses)
+}
+
+fn rulings_used_twice(
+    topo: &Topology,
+    rail: &Rail,
+    uses: &[OrientedEdge],
+) -> Result<Vec<(f64, f64, f64)>, BlendError> {
     let mut seams = Vec::new();
     for (index, oriented) in uses.iter().enumerate() {
         if uses[..index]
@@ -1505,20 +1528,50 @@ fn build(
     let touch = 1e-6 * rail.radius.max(1.0);
     let failure = |face: FaceId| BlendError::TrimmingFailure { face };
 
+    // A ruling run must not have a seam of the rail within `touch` of its
+    // rail contact on the band's side: the band would cover that seam, which
+    // this build does not take out of the rail. (The contact's ends were
+    // once welded onto such a seam's foot, leaning the contact off its
+    // ruling; #2408.) Checked before anything changes.
+    let every_seam = all_seam_rulings(topo, rail, rail.face)?;
+    for run in runs {
+        if !matches!(run.family, Family::Ruling) {
+            continue;
+        }
+        let angle = rail.angle(run.eval(rail, run.s_from, 0.0));
+        let band_side = wrap(rail.angle(run.eval(rail, run.s_from, 1.0)) - angle);
+        let (s_lo, s_hi) = (run.s_from.min(run.s_to), run.s_from.max(run.s_to));
+        if every_seam.iter().any(|&(a, h_lo, h_hi)| {
+            let gap = wrap(a - angle);
+            gap * band_side > 0.0
+                && gap.abs() * rail.radius <= touch
+                && h_lo < s_hi - touch
+                && h_hi > s_lo + touch
+        }) {
+            return Err(failure(rail.face));
+        }
+    }
+
     // --- 1. Every boundary vertex, split into the body before any cut. ---
+    // A point within `touch` of the boundary joins it there; it takes over
+    // an existing vertex only within `reuse` of it (or that vertex's own
+    // tolerance). The rail contact's ends pass `VERTEX_TOL`: one welded onto
+    // a vertex farther off (a boss's seam foot a hair beside the contact)
+    // would lean the contact off its ruling (#2408).
     let mut split = |topo: &mut Topology,
                      replacements: &mut remus_math::det_hash::DetHashMap<FaceId, FaceId>,
                      face: FaceId,
-                     point: Point3|
+                     point: Point3,
+                     reuse: f64|
      -> Result<Option<VertexId>, BlendError> {
         let at = current(replacements, face);
         let mut edit = scope.edit(replacements);
-        trimmer::split_body_boundary_at(topo, &mut edit, at, point, touch)
+        trimmer::split_body_boundary_at_reusing(topo, &mut edit, at, point, reuse, touch)
     };
     // Mitre corners: `k` on the sharp edge.
     let mut corner_k = Vec::with_capacity(plan.mitres.len());
     for (index, mitre) in plan.mitres.iter().enumerate() {
-        let k = split(topo, &mut replacements, runs[index].support, mitre.k)?
+        let k = split(topo, &mut replacements, runs[index].support, mitre.k, touch)?
             .ok_or_else(|| failure(runs[index].support))?;
         corner_k.push(k);
     }
@@ -1526,10 +1579,10 @@ fn build(
     // or on another rail edge (a seam), or inside the rail.
     let mut end_vertices: Vec<EndVertices> = Vec::with_capacity(2);
     for end in &plan.ends {
-        let k =
-            split(topo, &mut replacements, end.face, end.k)?.ok_or_else(|| failure(end.face))?;
+        let k = split(topo, &mut replacements, end.face, end.k, touch)?
+            .ok_or_else(|| failure(end.face))?;
         // On the end face's own rail edge: the face is notched.
-        let on_face = split(topo, &mut replacements, end.rail_side, end.x)?;
+        let on_face = split(topo, &mut replacements, end.rail_side, end.x, VERTEX_TOL)?;
         if end.rail_side != end.face && on_face.is_none() {
             return Err(failure(end.rail_side));
         }
@@ -1538,7 +1591,7 @@ fn build(
                 return Err(failure(end.face));
             }
             (x, None, false)
-        } else if let Some(x) = split(topo, &mut replacements, rail.face, end.x)? {
+        } else if let Some(x) = split(topo, &mut replacements, rail.face, end.x, VERTEX_TOL)? {
             // On another rail boundary edge through the vertex: a seam ruling
             // the boss's parameter seam put there. Its piece below `x` is the
             // closure.
@@ -1607,7 +1660,7 @@ fn build(
                 let a = (turn as f64).mul_add(TAU, first);
                 if a > lo + 1e-9 && a < hi - 1e-9 {
                     let point = run.eval(rail, a, 0.0);
-                    let vertex = split(topo, &mut replacements, rail.face, point)?
+                    let vertex = split(topo, &mut replacements, rail.face, point, touch)?
                         .ok_or_else(|| failure(rail.face))?;
                     crossings[i].push((a, vertex));
                 }

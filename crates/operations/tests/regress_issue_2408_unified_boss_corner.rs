@@ -33,9 +33,10 @@
 //! stays refused and leaves the arena as it was.
 //!
 //! From the review of #2425: seams either side of the concave seam band's
-//! touch distance from its boss contact (past it the smooth corner; within
-//! it, out of the corner, the ruled band as before #2408, valid and closed;
-//! within it on the corner's side a refusal that leaves the arena as it
+//! touch distance from its boss contact, which the band once welded its
+//! contact onto (out of the corner the reference corner, down to the
+//! validator's 1e-6 wire band; within that band, and within the touch
+//! distance on the corner's side, a refusal that leaves the arena as it
 //! was); branches and windings given to the boss's straight uses (both uses
 //! of each seam, the reverse one lifted a period) kept bit for bit by every
 //! use the corner leaves, through either cut route and an arena round trip,
@@ -759,56 +760,106 @@ fn a_unified_partial_arc_selection_runs_on_along_its_tangent_chain() {
 }
 
 /// Seams just past the concave seam band's boss contact, which stands
-/// 4.41172578577° (R1) and 8.21321070174° (R2) below the corner, on either
-/// side of the band's touch distance (a millionth of its rail's radius,
-/// 1.2e-5 at the boss: 5.7e-5° here). Within it the band welds its
-/// contact's foot to the seam's foot, so its boss contact leans off the
-/// axis by up to that distance (#2425 review).
+/// 4.41172578577° (R1) and 8.21321070174° (R2) below the corner, either side
+/// of the band's touch distance (a millionth of its rail's radius, 1.2e-5 at
+/// the boss: 5.7e-5° here). The band used to weld its contact's foot onto a
+/// seam's foot within that distance, leaning its boss contact off the axis,
+/// and the corner then refused or was replaced by the ruled band (#2425
+/// review). It now keeps the contact on its ruling, so out of the corner
+/// the seam builds the reference corner however close it stands, down to
+/// the validator's wire self-intersection band (1e-6: a seam slit nearer the
+/// contact than that is two edges of the boss's wire within it, which no
+/// result with the seam where the input has it can avoid), and on the
+/// corner's side within the touch distance the band refuses: it would cover
+/// the seam, which it does not take out of the boss.
 struct Threshold {
     radius: f64,
-    /// Past the touch distance, out of the corner: the smooth corner.
-    clear: f64,
-    /// Within it, out of the corner: the contact leans.
-    welded_out: [f64; 2],
-    /// Within it, on the corner's side of the contact.
-    welded_in: f64,
-    /// The ruled band's added material (the figures #2408 reports).
-    ruled: f64,
+    /// Out of the corner: the reference corner. The validator band's edge
+    /// (1.07e-6 and 1.1e-6 from the contact), the touch distance's edge
+    /// either side, a seam clear of it, and the review's seams.
+    smooth: [f64; 5],
+    /// Out of the corner, within the validator's 1e-6 of the contact:
+    /// refused, the arena unchanged.
+    within_validator: f64,
+    /// On the corner's side, within the touch distance: refused, the arena
+    /// unchanged.
+    covered: [f64; 2],
 }
-
+// Angles to the digit that sets each seam's distance from the contact.
+#[allow(clippy::unreadable_literal)]
 const THRESHOLDS: [Threshold; 2] = [
     Threshold {
         radius: 1.0,
-        clear: -4.4118,
-        welded_out: [-4.41173, -4.41175],
-        welded_in: -4.4117,
-        ruled: 4.975,
+        smooth: [-4.411731, -4.41178, -4.41179, -4.4118, -4.41175],
+        within_validator: -4.41173,
+        covered: [-4.4117, -4.41168],
     },
     Threshold {
         radius: 2.0,
-        clear: -8.2133,
-        welded_out: [-8.21322, -8.21325],
-        welded_in: -8.2132,
-        ruled: 18.818,
+        smooth: [-8.213216, -8.21327, -8.2133, -8.21322, -8.21325],
+        within_validator: -8.213215,
+        covered: [-8.21321, -8.2132],
     },
 ];
 
-/// On both sides of the weld: past it the seam is one more seam off the
-/// corner (the smooth recorded corner, as everywhere else); within it, out
-/// of the corner, the corner has no contact to cut within its split
-/// tolerance and declines before changing anything, so the chain keeps the
-/// ruled band it built before #2408 (valid, closed, the issue's figures);
-/// within it on the corner's side, the selection is refused and the arena
-/// left as it was.
-#[test]
-fn seams_beside_the_seam_bands_contact_build_or_keep_the_ruled_band() {
-    for case in THRESHOLDS {
-        let radius = case.radius;
-        let reference = build(0.0, false, radius);
-        let unified = build(0.0, true, radius);
+/// The fillet of `edges` (by `select`) refuses and leaves the arena, the
+/// input and its validity as they were.
+fn assert_refused(
+    seam: f64,
+    radius: f64,
+    select: fn(&Topology, SolidId) -> Vec<EdgeId>,
+    label: &str,
+) {
+    let mut topo = Topology::new();
+    let input = body(&mut topo, seam, true);
+    let edges = select(&topo, input);
+    let before = live_counts(&topo);
+    let faces = solid_faces(&topo, input).unwrap();
+    let volume = solid_volume(&topo, input, 0.01).unwrap();
+    assert!(
+        fillet_cascade(&mut topo, input, &edges, radius).is_err(),
+        "{label}: built"
+    );
+    assert_eq!(live_counts(&topo), before, "{label}: arena changed");
+    assert_eq!(solid_faces(&topo, input).unwrap(), faces, "{label}");
+    assert!(validate_solid(&topo, input).unwrap().is_valid(), "{label}");
+    assert!(
+        (solid_volume(&topo, input, 0.01).unwrap() - volume).abs() < 1e-9,
+        "{label}: input volume"
+    );
+}
 
-        let label = format!("unified seam {}°, R{radius}", case.clear);
-        let built = build(case.clear, true, radius);
+/// The whole selection.
+fn whole_selection(topo: &Topology, solid: SolidId) -> Vec<EdgeId> {
+    selection_keeping(topo, solid, |_, _| true)
+}
+
+/// The seam band's concave runs alone.
+fn concave_selection(topo: &Topology, solid: SolidId) -> Vec<EdgeId> {
+    whole_selection(topo, solid).into_iter().skip(1).collect()
+}
+
+/// The refusals first, then the reference corner at every seam out of it.
+fn check_threshold(case: &Threshold) {
+    let radius = case.radius;
+    for seam in std::iter::once(case.within_validator).chain(case.covered) {
+        for (select, which) in [
+            (
+                whole_selection as fn(&Topology, SolidId) -> Vec<EdgeId>,
+                "whole",
+            ),
+            (concave_selection, "concave runs"),
+        ] {
+            let label = format!("unified seam {seam}°, R{radius}, {which}");
+            assert_refused(seam, radius, select, &label);
+        }
+    }
+
+    let reference = build(0.0, false, radius);
+    let unified = build(0.0, true, radius);
+    for seam in case.smooth {
+        let label = format!("unified seam {seam}°, R{radius}");
+        let built = build(seam, true, radius);
         assert_eq!(built.census, unified.census, "{label}: census");
         assert_matches(&built, &reference, radius, &label);
         // Moving the front out by 1 takes its round within 1 of the boss's
@@ -825,60 +876,19 @@ fn seams_beside_the_seam_bands_contact_build_or_keep_the_ruled_band() {
                 assert_eq!(here, there, "{label}: {edit}");
             }
         }
-
-        for seam in case.welded_out {
-            let label = format!("unified seam {seam}°, R{radius}");
-            let mut topo = Topology::new();
-            let input = body(&mut topo, seam, true);
-            let input_faces = solid_faces(&topo, input).unwrap();
-            let input_volume = solid_volume(&topo, input, 0.01).unwrap();
-            let edges = selection_keeping(&topo, input, |_, _| true);
-            let solid = fillet_cascade(&mut topo, input, &edges, radius)
-                .unwrap_or_else(|error| panic!("{label}: {error:?}"))
-                .solid;
-            assert_eq!(solid_faces(&topo, input).unwrap(), input_faces, "{label}");
-            let volume = assert_valid_closed(&topo, solid, &label);
-            let carriers = census(&topo, solid);
-            assert_eq!(
-                carriers.get("nurbs (2, 1)"),
-                Some(&1),
-                "{label}: {carriers:?}"
-            );
-            assert!(
-                !carriers.contains_key("nurbs (2, 3)"),
-                "{label}: {carriers:?}"
-            );
-            assert!(
-                solid_faces(&topo, solid).unwrap().into_iter().all(|face| {
-                    !matches!(topo.face(face).unwrap().surface(),
-                        FaceSurface::Nurbs(n) if verified_corner_record(n).is_some())
-                }),
-                "{label}: a recorded corner"
-            );
-            let added = volume - input_volume;
-            assert!(
-                (added - case.ruled).abs() < 1e-3,
-                "{label}: the ruled band adds {added}"
-            );
-        }
-
-        let label = format!("unified seam {}°, R{radius}", case.welded_in);
-        let mut topo = Topology::new();
-        let input = body(&mut topo, case.welded_in, true);
-        let edges = selection_keeping(&topo, input, |_, _| true);
-        let before = live_counts(&topo);
-        let faces = solid_faces(&topo, input).unwrap();
-        assert!(
-            fillet_cascade(&mut topo, input, &edges, radius).is_err(),
-            "{label}: built"
-        );
-        assert_eq!(live_counts(&topo), before, "{label}: arena changed");
-        assert_eq!(solid_faces(&topo, input).unwrap(), faces, "{label}");
-        assert!(validate_solid(&topo, input).unwrap().is_valid(), "{label}");
     }
 }
 
-/// Every use of `face`: its edge, its direction and its coedge.
+#[test]
+fn seams_beside_the_r1_seam_bands_contact_build_the_reference_corner() {
+    check_threshold(&THRESHOLDS[0]);
+}
+
+#[test]
+fn seams_beside_the_r2_seam_bands_contact_build_the_reference_corner() {
+    check_threshold(&THRESHOLDS[1]);
+}
+
 fn uses(topo: &Topology, face: FaceId) -> Vec<(EdgeId, bool, CoedgeId)> {
     let mut uses = Vec::new();
     for &loop_id in topo.loops_of_face(face).unwrap() {
@@ -1024,8 +1034,19 @@ fn front_edge(topo: &Topology, solid: SolidId) -> EdgeId {
 /// while the wall's ruling stays.
 #[test]
 fn boss_branches_survive_the_corner() {
-    for (seam, crosses) in [(180.0, false), (-135.0, false), (2.0, true)] {
+    for (seam, crosses) in [
+        (180.0, false),
+        (-135.0, false),
+        (2.0, true),
+        // Seams within the seam band's touch distance of its boss contact
+        // at R1 and R2. The R1 one lies under the R2 band, which covers it.
+        (-4.41175, false),
+        (-8.21322, false),
+    ] {
         for radius in RADII {
+            if (seam + 4.41175_f64).abs() < 1e-12 && radius > 1.0 {
+                continue;
+            }
             let label = format!("seam {seam}°, R{radius}");
             let mut topo = Topology::new();
             let input = body(&mut topo, seam, true);
