@@ -957,6 +957,11 @@ pub fn seam_offset(
 /// The chain's first and last vertices.
 pub fn chain_ends(topo: &Topology, edges: &[EdgeId]) -> Result<(VertexId, VertexId), BlendError> {
     let first = topo.edge(edges[0])?;
+    // A lone edge is its own chain, run forward (as `Spine::from_chain`
+    // runs it).
+    if edges.len() == 1 {
+        return Ok((first.start(), first.end()));
+    }
     let second = topo.edge(edges[1])?;
     let start = if [second.start(), second.end()].contains(&first.start()) {
         first.end()

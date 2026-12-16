@@ -594,6 +594,28 @@ pub(crate) fn inward_surface(surface: &FaceSurface, is_reversed: bool) -> FaceSu
     }
 }
 
+/// Whether a constant-radius fillet of `edges` on `solid` is built as bands
+/// that run out at both ends.
+///
+/// Every G1 chain of the selection then keeps one face
+/// on each side, and those faces are tangent at both of its end vertices (the
+/// two halves of an equal-diameter pipe tee's seam). Such a band narrows to
+/// nothing at its ends, so its caller cannot judge it by a stripe end or
+/// vertex blend, only by where the band itself runs.
+///
+/// # Errors
+///
+/// Returns [`crate::BlendError`] when the chains or a topology lookup fail.
+pub fn fillet_runs_out_at_both_ends(
+    topo: &Topology,
+    solid: remus_topology::solid::SolidId,
+    edges: &[EdgeId],
+) -> Result<bool, crate::BlendError> {
+    let chains = crate::g1_chain::g1_chains(topo, solid, edges, Tolerance::new())?;
+    let adjacency = topo.build_adjacency(solid)?;
+    crate::ridge_chain::all_run_out_at_both_ends(topo, &adjacency, &chains)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
