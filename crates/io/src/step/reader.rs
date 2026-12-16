@@ -33,7 +33,8 @@
 #[path = "reader/derived_pcurve.rs"]
 mod derived_pcurve;
 use super::pcurve_chart::{
-    PcurveTransform, cone_line_follows_edge, cone_uv, cone_vertex_uvs, transform_curve2d,
+    AffineTrace, PcurveTransform, affine_pcurve_line, cone_line_follows_edge, cone_offset, cone_uv,
+    cone_vertex_uvs, transform_curve2d,
 };
 mod outer_bound;
 #[path = "reader/structure.rs"]
@@ -8035,10 +8036,15 @@ impl<'a> StepBuilder<'a> {
             )?;
         }
         // The earlier Remus writer used millimetres, radians, an apex
-        // placement and a parameter-trimmed basis. Recover only its lines
-        // on generators and parallels, where the entire alternate lift is
-        // certified. A spent budget or any other non-parse error is final.
-        let legacy_line = (is_step_cone
+        // placement and a parameter-trimmed basis. Recover only its affine
+        // traces on generators and parallels (lines, and two-pole
+        // degree-one B-splines, which are lines over their knot span),
+        // where the entire alternate lift is certified. Only the trace's
+        // data is kept here: its curve is built, and charged, if the
+        // standard binding refuses. A spent budget or any other non-parse
+        // error is final.
+        let legacy_range = raw.range;
+        let legacy_trace = (is_step_cone
             && self.legacy_cone_pcurves
             && self.units
                 == (UnitScale {
@@ -8046,16 +8052,8 @@ impl<'a> StepBuilder<'a> {
                     angle: 1.0,
                 })
             && transform.origin.y() == 0.0
-            && raw.range.is_some()
             && raw.anchors.is_none())
-        .then(|| match &raw.curve {
-            Curve2D::Line(line) => Some(BuiltCurve2d {
-                curve: Curve2D::Line(line.clone()),
-                range: raw.range,
-                anchors: None,
-            }),
-            _ => None,
-        })
+        .then(|| legacy_range.and_then(|range| AffineTrace::of(&raw.curve, range)))
         .flatten();
         let result = self.bind_pcurve_candidate(
             pcurve_ref,
@@ -8066,9 +8064,20 @@ impl<'a> StepBuilder<'a> {
             is_step_cone,
             false,
         );
-        match (result, legacy_line) {
+        match (result, legacy_trace) {
             (Ok((curve, winding)), _) => Ok((curve, winding, false)),
-            (Err(standard @ IoError::ParseError { .. }), Some(raw)) => {
+            (Err(standard @ IoError::ParseError { .. }), Some(trace)) => {
+                if let Some((points, knots)) = trace.construction() {
+                    self.reserve_geometry(points, std::mem::size_of::<Point2>(), knots, 0)?;
+                }
+                let Some(curve) = trace.into_curve() else {
+                    return Err(standard);
+                };
+                let raw = BuiltCurve2d {
+                    curve,
+                    range: legacy_range,
+                    anchors: None,
+                };
                 match self.bind_pcurve_candidate(
                     pcurve_ref,
                     face_id,
@@ -8103,8 +8112,12 @@ impl<'a> StepBuilder<'a> {
             range: raw_range,
             anchors: raw_anchors,
         } = raw;
-        let (mut curve, parameter_scale, parameter_shift) =
-            transform_curve2d(transform, raw_curve, pcurve_ref, is_step_cone)?;
+        let (mut curve, parameter_scale, parameter_shift) = match raw_curve {
+            // The old chart is the kernel's: a legacy B-spline, built and
+            // charged for this binding, is kept as it is, not copied again.
+            nurbs @ Curve2D::Nurbs(_) if legacy => (nurbs, 1.0, 0.0),
+            raw_curve => transform_curve2d(transform, raw_curve, pcurve_ref, is_step_cone)?,
+        };
         let declared_range = raw_range.map(|(start, end)| {
             (
                 start.mul_add(parameter_scale, parameter_shift),
@@ -8219,28 +8232,32 @@ impl<'a> StepBuilder<'a> {
         } else {
             self.model_tolerance_cap.min(1e-6)
         };
-        let certify_line = |line: &Line2D, range| {
+        // A legacy trace may be an affine B-spline; it is certified as the
+        // line it traces, in that line's parameter, over the same trim.
+        let certify_line = |curve: &Curve2D, range| {
+            let (line, range) = affine_pcurve_line(curve, range)?;
             cone.and_then(|cone| {
                 cone_line_follows_edge(
                     cone,
                     edge,
                     coedge.is_forward(),
                     (start_point, end_point),
-                    line,
+                    &line,
                     range,
                     trace_tolerance,
                 )
             })
         };
+        let certified_trace =
+            |curve: &Curve2D| is_step_cone && (legacy || matches!(curve, Curve2D::Line(_)));
         let range = if let Some(range) = declared_range {
-            let cone_ring = if is_step_cone
-                && let Curve2D::Line(line) = &curve
+            let cone_ring = if certified_trace(&curve)
                 && matches!(edge.curve(), EdgeCurve::Circle(_))
                 && edge.start() == edge.end()
             {
                 [range, (range.1, range.0)]
                     .into_iter()
-                    .find(|&range| certify_line(line, range) == Some(true))
+                    .find(|&range| certify_line(&curve, range) == Some(true))
             } else {
                 None
             };
@@ -8332,14 +8349,16 @@ impl<'a> StepBuilder<'a> {
                     .tolerance()
                     .max(self.topo.vertex(end_vertex)?.tolerance()),
             );
+            // Measured from the apex, so the part's placement adds no
+            // rounding to the gap.
             let endpoints_match = [(ends.0, start_point), (ends.1, end_point)]
                 .into_iter()
                 .all(|(uv, vertex)| {
-                    let gap = (cone.evaluate(uv.x(), uv.y()) - vertex).length();
+                    let gap = (cone_offset(cone, uv.x(), uv.y()) - (vertex - cone.apex())).length();
                     gap.is_finite() && gap <= tolerance
                 });
-            let line_proof = if is_step_cone && let Curve2D::Line(line) = pcurve.curve() {
-                certify_line(line, range)
+            let line_proof = if certified_trace(pcurve.curve()) {
+                certify_line(pcurve.curve(), range)
             } else {
                 None
             };
