@@ -175,8 +175,8 @@ and the tee job gates normally.
   vertices). The tessellator emits non-manifold edges on that result at some
   deflections on both platforms (two at the oracle's deflection on Linux,
   one at 0.005 on Windows), so whether it can be judged depends on the
-  platform. Five block-boss chamfers refuse on one platform and build on the
-  other. Baselines are generated on Linux.
+  platform. Seven block-boss chamfers refuse on one platform and build on
+  the other. Baselines are generated on Linux.
 - *Tessellation straying past its deflection.* The 432/5 result's mesh lies
   0.038 (3.4 deflections) from its boss wall.
 - *A shallow tee cut that changes nothing.* A boolean cut of a box 0.012
