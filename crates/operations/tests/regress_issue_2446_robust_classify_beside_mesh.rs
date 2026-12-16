@@ -282,3 +282,58 @@ fn robust_reads_both_sides_of_the_outer_rim_and_the_bore() {
         }
     }
 }
+
+/// The ray used for planar trim membership is aligned with the endpoint
+/// of the box top's circular cutout. Its uncertainty must not mask the
+/// boss wall on the opposite side of the axis.
+#[test]
+fn robust_excludes_a_remote_plane_with_an_unresolved_arc_endpoint() {
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 30.0, 18.0, TOP).unwrap();
+    let boss = make_cylinder(&mut topo, BOSS, 40.0).unwrap();
+    let solid = boolean(&mut topo, BooleanOp::Fuse, block, boss).unwrap();
+    for dz in [1.5e-12, 3e-12, 0.0, 4e-13, -3e-12, -1.5e-12, -4e-13] {
+        for dr in [
+            -0.001, 0.001, -1.5e-12, 1.5e-12, -4e-13, 4e-13, -3e-12, 3e-12,
+        ] {
+            for x in [0.0, 1e-14, -1e-14, 1e-9, -1e-9] {
+                let p = Point3::new(x, -(BOSS + dr), TOP + dz);
+                let expected = if dr < 0.0 {
+                    PointClassification::Inside
+                } else {
+                    PointClassification::Outside
+                };
+                assert_eq!(
+                    classify_point_robust(&topo, solid, p, DEFLECTION, 1e-13).unwrap(),
+                    expected,
+                    "{p:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The same endpoint ambiguity directly over the top must not discard
+/// the face. A ray alone can miss the exit immediately above the point.
+#[test]
+fn robust_keeps_a_nearby_plane_with_an_unresolved_arc_endpoint() {
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 30.0, 18.0, TOP).unwrap();
+    transform_solid(&mut topo, block, &Mat4::translation(0.0, 6.0, 0.0)).unwrap();
+    let boss = make_cylinder(&mut topo, BOSS, 40.0).unwrap();
+    let solid = boolean(&mut topo, BooleanOp::Fuse, block, boss).unwrap();
+    // The arc ends where the cylinder meets the translated front at y=6.
+    let x = (BOSS * BOSS - 36.0).sqrt();
+    for (dz, expected) in [
+        (-4e-13, PointClassification::Inside),
+        (0.0, PointClassification::OnBoundary),
+        (4e-13, PointClassification::Outside),
+    ] {
+        let p = Point3::new(x, 15.0, TOP + dz);
+        assert_eq!(
+            classify_point_robust(&topo, solid, p, DEFLECTION, 1e-13).unwrap(),
+            expected,
+            "{p:?}"
+        );
+    }
+}

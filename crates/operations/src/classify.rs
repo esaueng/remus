@@ -256,12 +256,22 @@ fn ray_origin(topo: &Topology, solid: SolidId, point: Point3, tolerance: f64) ->
             // The polygon through rim samples can exclude the very strip
             // between a circle and its chord that we need to classify.
             let foot = point - *normal * offset;
-            if !remus_check::distance::PlanarTrim::build(topo, id, *normal)
-                .ok()?
-                .contains(foot)
-                .ok()?
-            {
-                continue;
+            let trim = remus_check::distance::PlanarTrim::build(topo, id, *normal).ok()?;
+            match trim.contains(foot) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => {
+                    // A trim ray can run through an arc endpoint even on
+                    // a distant face. Only discard an undecided face if
+                    // its conservative box excludes the entire origin band.
+                    let bound = remus_check::distance::face_bounds::face_bound(topo, id).ok()?;
+                    if bound.prunable
+                        && !bound.aabb.expanded(RAY_ORIGIN_REACH).contains_point(point)
+                    {
+                        continue;
+                    }
+                    return None;
+                }
             }
             foot
         } else {
