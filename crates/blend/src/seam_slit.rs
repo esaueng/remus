@@ -802,11 +802,6 @@ fn join_at(
         return Ok(None);
     }
     let (from_vertex, to_vertex) = (topo.vertex(start)?, topo.vertex(end)?);
-    let tol = from_vertex
-        .tolerance()
-        .max(to_vertex.tolerance())
-        .max(topo.vertex(vertex)?.tolerance())
-        .max(VERTEX_TOL);
     // The first arc runs from `from` through `through` on its circle, the
     // second from `onto` to `beyond` on its own; the joined arc runs on from
     // `through` by the second's sweep, to `to` as stored.
@@ -821,8 +816,13 @@ fn join_at(
         (b1, b0)
     };
     let way = (through - from).signum();
-    let to = way.mul_add((beyond - onto).abs(), through);
-    if (to - through) * way <= 0.0
+    let sweep = (beyond - onto).abs();
+    let to = way.mul_add(sweep, through);
+    // A join covers at most one turn. Allow rounding on that scale only:
+    // neither a large parameter origin nor a small radius can buy extra arc.
+    let advance = (to - through) * way;
+    if advance <= 0.0
+        || (advance - sweep).abs() > 16.0 * f64::EPSILON * TAU
         || (to - from).abs() >= TAU - 1e-9
         || !carries(
             [circle, other],
@@ -830,8 +830,8 @@ fn join_at(
             [way, beyond - onto],
             [to, beyond],
         )
-        || (circle.evaluate(to) - to_vertex.point()).length() > tol
-        || (circle.evaluate(from) - from_vertex.point()).length() > tol
+        || (circle.evaluate(to) - to_vertex.point()).length() > to_vertex.tolerance()
+        || (circle.evaluate(from) - from_vertex.point()).length() > from_vertex.tolerance()
     {
         return Ok(None);
     }
@@ -1827,6 +1827,111 @@ mod tests {
             assert_joined_rim(&disc, joined, "turned frame");
             assert_joined_trim(&disc, joined);
         }
+    }
+
+    #[test]
+    fn joined_end_must_fit_its_own_vertex_ball() {
+        let rim = rim().moved(Vec3::new(4_294_967_296.0, 0.0, 0.0));
+        let turned = rim.circle(0.2);
+        let endpoint = turned.evaluate(3.8);
+        let miss = (rim.circle(0.0).evaluate(4.0) - endpoint).length();
+        assert!(miss > 1e-7 && miss < 2e-6);
+        for far_tol in [2e-6, 1e-8] {
+            let mut disc = disc(rim, 0, Some((turned.clone(), (1.8, 3.8))), true, far_tol);
+            // Both incident arcs agree on the far vertex before joining.
+            let outer = disc.topo.face(disc.face).unwrap().outer_wire();
+            let last = disc.topo.wire(outer).unwrap().edges()[2].edge();
+            let edge = disc.topo.edge_mut(last).unwrap();
+            edge.set_curve(EdgeCurve::Circle(turned.clone()));
+            edge.set_trim(Some((3.8, TAU - 0.2)));
+            let (far, first) = (edge.start(), edge.end());
+            disc.topo.vertex_mut(far).unwrap().set_point(endpoint);
+            disc.topo
+                .vertex_mut(first)
+                .unwrap()
+                .set_tolerance(2e-6)
+                .unwrap();
+            assert_valid_input(&disc);
+            let before = format!("{:?}", disc.topo.to_image());
+            let joined = join_near(&mut disc, rim.at(2.0 - 5e-8));
+            if far_tol >= miss {
+                assert_joined_trim(&disc, joined.unwrap());
+            } else {
+                assert!(joined.is_none(), "borrowed the first vertex's tolerance");
+                assert_eq!(format!("{:?}", disc.topo.to_image()), before);
+            }
+            validation::validate_vertex_ball(&disc.topo, far).unwrap();
+            validation::validate_vertex_ball(&disc.topo, first).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_small_placed_circle_cannot_hide_an_extra_radian() {
+        let anchor = 9_007_199_254_740_992.0_f64;
+        let phase = anchor.sin().atan2(anchor.cos());
+        let sweep = 1.01;
+        assert!((anchor + sweep - anchor - sweep).abs() > 0.98);
+        for x in [0.0, 2e7] {
+            let centre = Point3::new(x, x, 0.0);
+            let point = centre + Vec3::new(phase.cos(), phase.sin(), 0.0) * 2e-7;
+            // At the large anchor a two-radian span is exactly representable.
+            for (angle, span, fits) in [
+                (phase, sweep, true),
+                (anchor, 2.0, true),
+                (anchor, sweep, false),
+            ] {
+                let rim = Rim {
+                    centre,
+                    radius: 6e-8,
+                    cuts: [phase - 2.0, phase, phase + span],
+                };
+                let mut disc = disc(rim, 0, None, true, 1e-7);
+                set_first_trim(&mut disc, (angle - 2.0, angle));
+                assert_valid_input(&disc);
+                let before = format!("{:?}", disc.topo.to_image());
+                let joined = join_near(&mut disc, point);
+                if fits {
+                    let outer = disc.topo.face(joined.unwrap()).unwrap().outer_wire();
+                    let first = disc.topo.wire(outer).unwrap().edges()[0];
+                    assert_eq!(
+                        disc.topo.edge(first.edge()).unwrap().trim(),
+                        Some((angle - 2.0, angle + span))
+                    );
+                    assert_valid_input(&disc);
+                } else {
+                    assert!(joined.is_none(), "x={x}: overshot the retained arc");
+                    assert_eq!(format!("{:?}", disc.topo.to_image()), before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_advancing_trim_can_still_overshoot_its_local_endpoint() {
+        let anchor = 2_147_485_925.414_557_f64;
+        let phase = anchor.sin().atan2(anchor.cos());
+        let sweep = 4.3e-7;
+        let to = anchor + sweep;
+        assert!(to > anchor);
+        let local = Rim {
+            cuts: [phase - 2.0, phase, phase + sweep],
+            ..rim()
+        };
+        let rim = local.moved(Vec3::new(-34_359_738_368.0, 0.0, 0.0));
+        let circle = rim.circle(0.0);
+        assert!((local.at(to) - local.at(phase + sweep)).length() > 4e-7);
+        assert!((circle.evaluate(to) - circle.evaluate(phase + sweep)).length() < 1e-7);
+        // Exercise the local endpoint test independently of the span check.
+        assert!(!super::carries(
+            [&circle, &circle],
+            [anchor, phase],
+            [1.0, sweep],
+            [to, phase + sweep],
+        ));
+        let mut disc = disc(rim, 0, None, true, 1e-7);
+        set_first_trim(&mut disc, (anchor - 2.0, anchor));
+        assert_valid_input(&disc);
+        assert!(join_near(&mut disc, rim.at(phase - 4e-7)).is_none());
     }
 
     #[test]
