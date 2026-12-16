@@ -49,8 +49,8 @@ use remus_topology::vertex::{Vertex, VertexId};
 use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
 use super::{
-    Loop, Motion, RELATIVE_MARGIN, Rigid, Section, analytic_side, invalid, read_profile_loop,
-    to_vec,
+    Loop, Motion, RELATIVE_MARGIN, Rigid, Section, analytic_side, invalid, join_distance,
+    read_profile_loop, to_vec,
 };
 use crate::OperationsError;
 use crate::helix::in_place::exact_piece;
@@ -175,7 +175,7 @@ fn read_steps(topo: &Topology, path: &[EdgeId], linear: f64) -> Result<Vec<Step>
         .iter()
         .map(|s| to_vec(s.start).length().max(to_vec(s.end).length()))
         .fold(1.0, f64::max);
-    let join = (10.0 * linear).max(RELATIVE_MARGIN * scale);
+    let join = join_distance(linear, scale);
     let meets = |a: Point3, b: Point3| (a - b).length() <= join;
     let ends_at = |p: Point3| {
         raw.iter()

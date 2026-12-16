@@ -1,0 +1,356 @@
+//! Swept rings and hollow arcs (#2033): a disc or a tube swept round a whole
+//! circle, or round an arc short of one, measured against Pappus through
+//! every reading the kernel offers (`solid_volume`, which the WASM `volume()`
+//! reads, and `mass_properties`), with a hole's walls filed as a cavity; and
+//! path ends joined by one distance wherever the path lies.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::f64::consts::PI;
+
+use remus_math::curves::Circle3D;
+use remus_math::vec::{Point3, Vec3};
+use remus_topology::Topology;
+use remus_topology::builder::{make_circle_edge, make_line_edge};
+use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
+use remus_topology::explorer::solid_faces;
+use remus_topology::face::{Face, FaceId, FaceSurface};
+use remus_topology::solid::SolidId;
+use remus_topology::vertex::Vertex;
+use remus_topology::wire::{OrientedEdge, Wire};
+
+use super::*;
+
+const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
+const Y: Vec3 = Vec3::new(0.0, 1.0, 0.0);
+const Z: Vec3 = Vec3::new(0.0, 0.0, 1.0);
+
+/// The issue's ring: path radius 20, tube radius 3, bore 1.8.
+const PATH: f64 = 20.0;
+const TUBE: f64 = 3.0;
+const BORE: f64 = 1.8;
+
+fn p(x: f64, y: f64, z: f64) -> Point3 {
+    Point3::new(x, y, z)
+}
+
+/// A disc of radius `outer` about `at`, square to `normal`, holed by a
+/// concentric `inner` circle when given.
+fn section(
+    topo: &mut Topology,
+    at: Point3,
+    normal: Vec3,
+    outer: f64,
+    inner: Option<f64>,
+) -> FaceId {
+    let edge = make_circle_edge(topo, at, normal, outer, 1e-7).unwrap();
+    let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+    let holes = inner.map_or_else(Vec::new, |r| {
+        let edge = make_circle_edge(topo, at, normal, r, 1e-7).unwrap();
+        vec![topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, false)], true).unwrap())]
+    });
+    topo.add_face(Face::new(
+        wire,
+        holes,
+        FaceSurface::Plane {
+            normal,
+            d: crate::dot_normal_point(normal, at),
+        },
+    ))
+}
+
+/// An arc of radius `radius` about `centre` in its `z` plane, counter-
+/// clockwise about +Z from angle `a` to `b`; a whole turn is one closed edge.
+fn arc(topo: &mut Topology, centre: Point3, radius: f64, a: f64, b: f64) -> EdgeId {
+    let circle = Circle3D::with_axes(centre, Z, radius, X, Y).unwrap();
+    let start = topo.add_vertex(Vertex::new(circle.evaluate(a), 1e-7));
+    #[allow(clippy::float_cmp)]
+    let end = if b - a == 2.0 * PI {
+        start
+    } else {
+        topo.add_vertex(Vertex::new(circle.evaluate(b), 1e-7))
+    };
+    let mut edge = Edge::new(start, end, EdgeCurve::Circle(circle));
+    edge.set_trim(Some((a, b)));
+    topo.add_edge(edge)
+}
+
+fn rel(measured: f64, exact: f64) -> f64 {
+    (measured - exact).abs() / exact.abs()
+}
+
+/// `(planes, tori)`; anything else fails.
+fn census(topo: &Topology, solid: SolidId) -> (usize, usize) {
+    let mut c = (0, 0);
+    for face in solid_faces(topo, solid).unwrap() {
+        match topo.face(face).unwrap().surface() {
+            FaceSurface::Plane { .. } => c.0 += 1,
+            FaceSurface::Torus(_) => c.1 += 1,
+            other => panic!("unexpected {}", other.type_tag()),
+        }
+    }
+    c
+}
+
+fn open_mesh_edges(mesh: &crate::tessellate::TriangleMesh) -> usize {
+    use std::collections::BTreeMap;
+    let mut uses: BTreeMap<(u32, u32), i32> = BTreeMap::new();
+    for t in mesh.indices.chunks(3) {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            *uses.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+        }
+    }
+    uses.values().filter(|&&c| c == 1).count()
+}
+
+/// The divergence-theorem volume of a closed mesh, about its first vertex.
+fn mesh_volume(mesh: &crate::tessellate::TriangleMesh) -> f64 {
+    let o = mesh.positions[0];
+    let mut six = 0.0;
+    for t in mesh.indices.chunks(3) {
+        let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[t[k] as usize]);
+        six += (a - o).dot((b - o).cross(c - o));
+    }
+    six / 6.0
+}
+
+fn assert_probe(topo: &Topology, solid: SolidId, at: Point3, inside: bool, label: &str) {
+    let found = crate::classify::classify_point(topo, solid, at, 0.01, 1e-9).unwrap();
+    let expected = if inside {
+        crate::classify::PointClassification::Inside
+    } else {
+        crate::classify::PointClassification::Outside
+    };
+    assert_eq!(found, expected, "{label}: probe {at:?}");
+}
+
+/// Every reading of a swept body's volume: `solid_volume` at coarse to fine
+/// deflections, `mass_properties`, and a closed mesh within its chords.
+fn assert_measures(topo: &Topology, solid: SolidId, exact: f64, label: &str) {
+    let report = crate::validate::validate_solid(topo, solid).unwrap();
+    assert!(report.is_valid(), "{label}: {report:?}");
+    for deflection in [1.0, 0.1, 0.01] {
+        let read = crate::measure::solid_volume(topo, solid, deflection).unwrap();
+        assert!(
+            rel(read, exact) < 1e-9,
+            "{label}: solid_volume at {deflection} reads {read}, Pappus {exact}"
+        );
+    }
+    let mass = crate::measure::mass_properties(topo, solid).unwrap().mass;
+    assert!(rel(mass, exact) < 1e-9, "{label}: mass {mass} vs {exact}");
+    let mesh = crate::tessellate::tessellate_solid(topo, solid, 0.05).unwrap();
+    assert_eq!(open_mesh_edges(&mesh), 0, "{label}: watertight");
+    let enclosed = mesh_volume(&mesh);
+    assert!(
+        rel(enclosed, exact) < 1e-2,
+        "{label}: mesh {enclosed} vs {exact}"
+    );
+}
+
+/// The issue's two rings, at the origin and 100 km out: a disc ring is one
+/// shell of two torus half turns; a tube ring keeps its bore as a cavity, an
+/// inner shell of the bore's two half turns. Both read Pappus everywhere:
+/// `solid_volume` read 0 for both.
+#[test]
+fn whole_rings_measure_pappus_and_keep_the_bore_as_a_cavity() {
+    let disc = PI * TUBE * TUBE * 2.0 * PI * PATH;
+    let tube = PI * BORE.mul_add(-BORE, TUBE * TUBE) * 2.0 * PI * PATH;
+    assert!((disc - 3_553.057_584).abs() < 1e-6, "{disc}");
+    assert!((tube - 2_273.956_854).abs() < 1e-6, "{tube}");
+    for offset in [0.0, 1e5] {
+        for (label, bore, exact) in [("disc ring", None, disc), ("tube ring", Some(BORE), tube)] {
+            let label = format!("{label} at {offset}");
+            let mut topo = Topology::new();
+            let centre = p(offset, 0.0, 0.0);
+            let face = section(&mut topo, p(offset + PATH, 0.0, 0.0), Y, TUBE, bore);
+            let path = make_circle_edge(&mut topo, centre, Z, PATH, 1e-7).unwrap();
+            let solid = sweep_exact(&mut topo, face, &[path]).unwrap();
+            let body = topo.solid(solid).unwrap();
+            let cavities = body.inner_shells().to_vec();
+            assert_eq!(
+                topo.shell(body.outer_shell()).unwrap().faces().len(),
+                2,
+                "{label}"
+            );
+            assert_eq!(cavities.len(), usize::from(bore.is_some()), "{label}");
+            for cavity in cavities {
+                let faces = topo.shell(cavity).unwrap().faces().to_vec();
+                assert_eq!(faces.len(), 2, "{label}");
+                for face in faces {
+                    let face = topo.face(face).unwrap();
+                    assert!(matches!(face.surface(), FaceSurface::Torus(_)), "{label}");
+                    // A cavity face faces into the void, away from the material.
+                    assert!(face.is_reversed(), "{label}");
+                }
+            }
+            assert_eq!(
+                census(&topo, solid),
+                (0, if bore.is_some() { 4 } else { 2 })
+            );
+            assert_measures(&topo, solid, exact, &label);
+
+            let wall = f64::midpoint(TUBE, BORE);
+            for turn in [0.0, 1.0, 2.5, 4.0] {
+                let (s, c) = f64::sin_cos(turn);
+                let at = |r: f64, z: f64| p(offset + r * c, r * s, z);
+                assert_probe(&topo, solid, at(PATH + wall, 0.0), true, &label);
+                assert_probe(&topo, solid, at(PATH, wall), true, &label);
+                assert_probe(&topo, solid, at(PATH, 0.0), bore.is_none(), &label);
+                assert_probe(&topo, solid, at(PATH + TUBE + 0.5, 0.0), false, &label);
+                assert_probe(&topo, solid, at(PATH - TUBE - 0.5, 0.0), false, &label);
+            }
+            assert_probe(&topo, solid, centre, false, &label);
+        }
+    }
+}
+
+/// A closed path of two half-turn arcs, as a drawing gives it, builds the
+/// same ring as one whole circle.
+#[test]
+fn a_ring_of_two_arcs_measures_pappus() {
+    let tube = PI * BORE.mul_add(-BORE, TUBE * TUBE) * 2.0 * PI * PATH;
+    let mut topo = Topology::new();
+    let face = section(&mut topo, p(PATH, 0.0, 0.0), Y, TUBE, Some(BORE));
+    let circle = Circle3D::with_axes(p(0.0, 0.0, 0.0), Z, PATH, X, Y).unwrap();
+    let a = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+    let b = topo.add_vertex(Vertex::new(circle.evaluate(PI), 1e-7));
+    let mut first = Edge::new(a, b, EdgeCurve::Circle(circle.clone()));
+    first.set_trim(Some((0.0, PI)));
+    let mut second = Edge::new(b, a, EdgeCurve::Circle(circle));
+    second.set_trim(Some((PI, 2.0 * PI)));
+    let path = [topo.add_edge(first), topo.add_edge(second)];
+    let solid = sweep_exact(&mut topo, face, &path).unwrap();
+    assert_eq!(topo.solid(solid).unwrap().inner_shells().len(), 1);
+    assert_measures(&topo, solid, tube, "two-arc tube ring");
+}
+
+/// Hollow and solid sections swept round arcs short of a whole turn, from
+/// near-full to narrow: each has two annular (or disc) caps, one shell, and
+/// reads Pappus. A tube swept 359° read 2.1 instead of 2267.6, and 180° read
+/// zero.
+#[test]
+fn partial_and_near_full_arcs_measure_pappus() {
+    for degrees in [359.9, 359.0, 300.0, 270.0, 180.0, 90.0, 30.0] {
+        for bore in [None, Some(BORE)] {
+            let label = format!("{degrees}° bore {bore:?}");
+            let turn = f64::to_radians(degrees);
+            let area = PI * bore.map_or(TUBE * TUBE, |b| b.mul_add(-b, TUBE * TUBE));
+            let mut topo = Topology::new();
+            let face = section(&mut topo, p(PATH, 0.0, 0.0), Y, TUBE, bore);
+            let path = arc(&mut topo, p(0.0, 0.0, 0.0), PATH, 0.0, turn);
+            let solid = sweep_exact(&mut topo, face, &[path]).unwrap();
+            assert!(
+                topo.solid(solid).unwrap().inner_shells().is_empty(),
+                "{label}"
+            );
+            let (planes, _) = census(&topo, solid);
+            assert_eq!(planes, 2, "{label}");
+            assert_measures(&topo, solid, area * PATH * turn, &label);
+            if bore.is_some() {
+                let mid = 0.5 * turn;
+                let (s, c) = mid.sin_cos();
+                assert_probe(&topo, solid, p(PATH * c, PATH * s, 0.0), false, &label);
+                let r = PATH + f64::midpoint(TUBE, BORE);
+                assert_probe(&topo, solid, p(r * c, r * s, 0.0), true, &label);
+            }
+        }
+    }
+}
+
+/// The issue comment's arc: R20 from 180° to 539.99985676°, a 0.00005 gap
+/// between its ends. It is an open path wherever it lies: two caps, its
+/// drawn gap kept. 100 km out it once joined into a ring and was refused.
+#[test]
+fn a_drawn_gap_stays_open_wherever_the_path_lies() {
+    let (a, b) = (PI, f64::to_radians(539.999_856_76));
+    for offset in [0.0, 1e5, -1e5] {
+        let label = format!("gap at {offset}");
+        let mut topo = Topology::new();
+        let centre = p(offset, 0.0, 0.0);
+        let start = p(offset - PATH, 0.0, 0.0);
+        let face = section(&mut topo, start, Y, TUBE, None);
+        let path = arc(&mut topo, centre, PATH, a, b);
+        let gap = (topo.vertex(topo.edge(path).unwrap().end()).unwrap().point() - start).length();
+        assert!((gap - 5e-5).abs() < 1e-6, "{label}: gap {gap}");
+        let solid = sweep_exact(&mut topo, face, &[path]).unwrap();
+        assert_eq!(census(&topo, solid), (2, 1), "{label}");
+        let report = crate::validate::validate_solid(&topo, solid).unwrap();
+        assert!(report.is_valid(), "{label}: {report:?}");
+        let exact = PI * TUBE * TUBE * PATH * (b - a);
+        let read = crate::measure::solid_volume(&topo, solid, 0.1).unwrap();
+        assert!(rel(read, exact) < 1e-9, "{label}: {read} vs {exact}");
+    }
+}
+
+/// The issue comment's large arc: a 50 mm disc along a 100 000 mm radius arc
+/// from 180° to 539.9999713521103°, 100 km out: its ends are 0.05 apart. It
+/// is never joined into a ring: it builds open, with both caps, or is refused
+/// with the arena unchanged.
+#[test]
+fn a_large_arc_short_of_a_turn_is_never_closed() {
+    let radius = 1e5;
+    let (a, b) = (PI, f64::to_radians(539.999_971_352_110_3));
+    let mut topo = Topology::new();
+    let centre = p(1e5, 0.0, 0.0);
+    let start = p(1e5 - radius, 0.0, 0.0);
+    let face = section(&mut topo, start, Y, 50.0, None);
+    let path = arc(&mut topo, centre, radius, a, b);
+    let gap = (topo.vertex(topo.edge(path).unwrap().end()).unwrap().point() - start).length();
+    assert!((gap - 0.05).abs() < 1e-3, "gap {gap}");
+    let slots = topo.allocated_slot_count();
+    match sweep_exact(&mut topo, face, &[path]) {
+        Ok(solid) => assert_eq!(census(&topo, solid).0, 2, "caps"),
+        Err(error) => {
+            assert!(
+                matches!(error, OperationsError::InvalidInput { .. }),
+                "{error:?}"
+            );
+            assert!(!error.to_string().contains("closed"), "{error}");
+            assert_eq!(topo.allocated_slot_count(), slots);
+        }
+    }
+}
+
+/// Lines 0.009 apart never join, at the origin or 10 km out (where the join
+/// once reached 0.01): the path is not one chain, refused with the arena
+/// unchanged. Ends a rounding apart still join there.
+#[test]
+fn line_ends_join_by_one_distance_wherever_they_lie() {
+    for offset in [0.0, 1e7] {
+        let mut topo = Topology::new();
+        let o = p(offset, 0.0, 0.0);
+        let face = section(&mut topo, o, X, 1.0, None);
+        let path = [
+            make_line_edge(&mut topo, o, p(offset + 10.0, 0.0, 0.0), 1e-7).unwrap(),
+            make_line_edge(
+                &mut topo,
+                p(offset + 10.009, 0.0, 0.0),
+                p(offset + 20.0, 0.0, 0.0),
+                1e-7,
+            )
+            .unwrap(),
+        ];
+        let slots = topo.allocated_slot_count();
+        let refused = sweep_exact(&mut topo, face, &path);
+        assert!(
+            matches!(&refused, Err(OperationsError::InvalidInput { reason })
+                if reason.contains("connected chain")),
+            "{offset}: {refused:?}"
+        );
+        assert_eq!(topo.allocated_slot_count(), slots, "{offset}");
+
+        // Ends one rounding apart are one joint.
+        let mut topo = Topology::new();
+        let face = section(&mut topo, o, X, 1.0, None);
+        let joint = p(offset + 10.0, 0.0, 0.0);
+        let nudged = p(f64::from_bits((offset + 10.0).to_bits() + 1), 0.0, 0.0);
+        let path = [
+            make_line_edge(&mut topo, o, joint, 1e-7).unwrap(),
+            make_line_edge(&mut topo, nudged, p(offset + 20.0, 0.0, 0.0), 1e-7).unwrap(),
+        ];
+        let solid = sweep_exact(&mut topo, face, &path).unwrap();
+        let read = crate::measure::solid_volume(&topo, solid, 0.1).unwrap();
+        assert!(rel(read, PI * 20.0) < 1e-6, "{offset}: {read}");
+    }
+}

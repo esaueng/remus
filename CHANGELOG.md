@@ -6,6 +6,17 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
+* **Exact sweeps (#2033).** `volume()` now reads a disc or tube swept
+  round a whole circle, and a hollow section swept round an arc, at its
+  exact volume. It used to read 0 or close to it. A closed sweep of a
+  holed profile now keeps each hole as a cavity, an inner shell of the
+  solid, so STEP writes it as `BREP_WITH_VOIDS`. Code that reads only a
+  solid's outer shell no longer sees the bore walls. Path edges now join
+  within the same distance wherever the path lies. Gaps that used to be
+  bridged far from the origin now stay open or are refused, so close
+  them when you mean to. Round corners can now use up the straight
+  between two rounds exactly.
+
 ## 2026.3.1 (release candidate)
 
 * **STEP and arena documents (#2025).** The writer now refuses an edge

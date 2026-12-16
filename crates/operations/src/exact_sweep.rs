@@ -21,7 +21,8 @@
 //!   and the end cap are the profile moved rigidly, edge for edge.
 //!
 //! A closed chain whose motions return the profile to where it started builds
-//! a ring with no caps.
+//! a ring with no caps; each hole of the profile then sweeps a closed surface
+//! of its own, the ring's cavity, kept as an inner shell of the solid.
 //!
 //! ## Refusals
 //!
@@ -104,6 +105,22 @@ const SEPARATION_PAIRS: usize = 128;
 
 /// Relative scale for geometric refusal margins.
 const RELATIVE_MARGIN: f64 = 1e-9;
+
+/// Roundings of a coordinate a path edge end may carry and still meet the
+/// next edge's (see [`join_distance`]).
+const JOIN_ROUNDINGS: f64 = 64.0;
+
+/// How far apart two path edge ends may lie and still join: ten linear
+/// tolerances, plus the rounding of coordinates `scale` from the origin.
+///
+/// The join is a distance, the same wherever the path lies (#2033). It once
+/// grew as `1e-9 · scale`, so a gap drawn on purpose was bridged far from
+/// the origin and kept open near it: an R20 arc 0.00005 short of a full turn
+/// closed 100 km out, and lines 0.009 apart joined 10 km out. Rounding grows
+/// only as `ε · scale`, about `1.4e-8` at 10 km.
+fn join_distance(linear: f64, scale: f64) -> f64 {
+    JOIN_ROUNDINGS.mul_add(f64::EPSILON * scale, 10.0 * linear)
+}
 
 fn invalid(reason: impl Into<String>) -> OperationsError {
     OperationsError::InvalidInput {
@@ -611,7 +628,7 @@ fn read_chain(
         .iter()
         .map(|s| to_vec(s.start).length().max(to_vec(s.end).length()))
         .fold(1.0, f64::max);
-    let join = (10.0 * linear).max(RELATIVE_MARGIN * scale);
+    let join = join_distance(linear, scale);
     let meets = |a: Point3, b: Point3| (a - b).length() <= join;
 
     // How many edge ends meet at a point: 1 is a free end, 2 a joint.
@@ -1888,7 +1905,8 @@ pub enum ExactSweepCorner {
     Mitre,
     /// Rounded: the corner is replaced by the circular arc of this radius
     /// tangent to both runs, so the profile turns about the arc's axis
-    /// instead of folding across a mitre.
+    /// instead of folding across a mitre. Two rounds may use up the run
+    /// between them exactly; they then meet tangentially.
     Round {
         /// The arc's radius, positive.
         radius: f64,
@@ -2394,7 +2412,8 @@ fn foot(side: Offset, q: Vec3, radius: f64) -> Option<Vec3> {
 /// fillet's centre is where the two sides, offset by `radius` into the turn,
 /// meet (two lines, a line and a circle, or two circles); each side is cut
 /// back to where the fillet touches it, so the chain is tangent-continuous
-/// and swept exactly.
+/// and swept exactly. A segment its two rounds use up exactly, their touch
+/// points meeting on it, is left out: the rounds meet tangentially there.
 #[allow(clippy::too_many_lines)]
 fn round_corners(
     chain: &[Segment],
@@ -2402,6 +2421,25 @@ fn round_corners(
     radius: f64,
 ) -> Result<Vec<Segment>, OperationsError> {
     let n = chain.len();
+    // A segment the rounds beside it use up to within this length is used up
+    // exactly (#2033): two tangent rounds whose touch points meet on the
+    // straight between them, with nothing of it left to sweep. The kernel's
+    // linear tolerance, plus the rounding of coordinates this far out.
+    let scale = chain
+        .iter()
+        .map(|s| to_vec(s.start).length().max(to_vec(s.end).length()))
+        .fold(1.0, f64::max);
+    let consumed = join_distance(Tolerance::new().linear, scale) / 10.0;
+    // `consumed` as a parameter along `segment`: a length along a line, a
+    // turn along an arc.
+    let slack = |segment: &Segment| {
+        let length = segment.length();
+        if length > 0.0 {
+            consumed * segment_extent(segment) / length
+        } else {
+            0.0
+        }
+    };
     // Each segment's kept span, as its new start and end points.
     let mut spans: Vec<(Point3, Point3)> = chain.iter().map(|s| (s.start, s.end)).collect();
     let mut arcs: Vec<Option<Segment>> = vec![None; n];
@@ -2451,7 +2489,9 @@ fn round_corners(
             let at_in = position_along(before, corner + t_in);
             let at_out = position_along(after, corner + t_out);
             let kept_in = position_along(before, spans[b].0);
-            let fits = at_in > kept_in
+            // A round may meet the one before it exactly, using up the
+            // straight between them.
+            let fits = at_in > kept_in - slack(before)
                 && at_in < segment_extent(before)
                 && at_out > 0.0
                 && at_out < segment_extent(after);
@@ -2514,9 +2554,17 @@ fn round_corners(
             out.push(*segment);
             continue;
         }
-        // The kept span must run forward along the segment, with room left.
+        // The kept span must run forward along the segment, with room left,
+        // or be used up exactly by the rounds either side of it: they then
+        // meet tangentially where it was, and it is left out.
         let (lo, hi) = (position_along(segment, start), position_along(segment, end));
         let extent = segment_extent(segment);
+        if (hi - lo).abs() <= slack(segment)
+            && lo >= -RELATIVE_MARGIN * extent
+            && hi <= extent * (1.0 + RELATIVE_MARGIN)
+        {
+            continue;
+        }
         if !(lo >= -RELATIVE_MARGIN * extent
             && hi <= extent * (1.0 + RELATIVE_MARGIN)
             && hi - lo > RELATIVE_MARGIN * extent.max(1.0))
@@ -3255,76 +3303,93 @@ fn sweep_chain(
                 if reversed {
                     face.set_reversed(true);
                 }
-                side_faces.push(topo.add_face(face));
+                side_faces.push((l, topo.add_face(face)));
             }
         }
     }
 
-    let mut faces = side_faces;
-    if !closed {
-        // Cap wires: an outer loop runs counter-clockwise about its cap's
-        // outward normal, a hole clockwise. The start cap faces −σ n; the end
-        // cap faces σ G(n), and the rigid placement keeps the winding.
-        let cap_wire = |topo: &mut Topology,
-                        lp: &Loop,
-                        edges: &[EdgeId],
-                        ccw: bool,
-                        along_n: bool|
-         -> Result<WireId, OperationsError> {
-            let oriented: Vec<OrientedEdge> = if (ccw == along_n) == lp.outer {
-                edges
-                    .iter()
-                    .zip(&lp.pieces)
-                    .map(|(&e, piece)| OrientedEdge::new(e, piece.forward))
-                    .collect()
-            } else {
-                edges
-                    .iter()
-                    .zip(&lp.pieces)
-                    .rev()
-                    .map(|(&e, piece)| OrientedEdge::new(e, !piece.forward))
-                    .collect()
-            };
-            Ok(topo.add_wire(Wire::new(oriented, true)?))
+    if closed {
+        // A closed ring has no caps, so each profile loop sweeps a closed
+        // surface of its own: the outer loop's is the body's outer shell, and
+        // each hole's a cavity, filed as an inner shell (#2033) as every void
+        // is. Its faces already face away from the material.
+        let of_loop = |l: usize| -> Vec<FaceId> {
+            side_faces
+                .iter()
+                .filter(|&&(loop_index, _)| loop_index == l)
+                .map(|&(_, face)| face)
+                .collect()
         };
-        let last = chain.len();
-        let mut start_wires = Vec::with_capacity(loops.len());
-        let mut end_wires = Vec::with_capacity(loops.len());
-        for (l, lp) in loops.iter().enumerate() {
-            let ccw = is_ccw(&samples[l], normal);
-            start_wires.push(cap_wire(topo, lp, &sections[0].edges[l], ccw, sigma < 0.0)?);
-            end_wires.push(cap_wire(
-                topo,
-                lp,
-                &sections[last].edges[l],
-                ccw,
-                sigma > 0.0,
-            )?);
+        let outer = topo.add_shell(Shell::new(of_loop(0))?);
+        let mut cavities = Vec::with_capacity(loops.len() - 1);
+        for l in 1..loops.len() {
+            cavities.push(topo.add_shell(Shell::new(of_loop(l))?));
         }
-        let start_point = loops[0].points[0].0;
-        let start_normal = -normal * sigma;
-        let end_normal = placements[last].vec(normal) * sigma;
-        let end_point = placements[last].point(start_point);
-        faces.insert(
-            0,
-            topo.add_face(Face::new(
-                start_wires[0],
-                start_wires[1..].to_vec(),
-                FaceSurface::Plane {
-                    normal: start_normal,
-                    d: crate::dot_normal_point(start_normal, start_point),
-                },
-            )),
-        );
-        faces.push(topo.add_face(Face::new(
-            end_wires[0],
-            end_wires[1..].to_vec(),
-            FaceSurface::Plane {
-                normal: end_normal,
-                d: crate::dot_normal_point(end_normal, end_point),
-            },
-        )));
+        return Ok(topo.add_solid(Solid::new(outer, cavities)));
     }
+    let mut faces: Vec<FaceId> = side_faces.into_iter().map(|(_, face)| face).collect();
+    // Cap wires: an outer loop runs counter-clockwise about its cap's
+    // outward normal, a hole clockwise. The start cap faces −σ n; the end
+    // cap faces σ G(n), and the rigid placement keeps the winding.
+    let cap_wire = |topo: &mut Topology,
+                    lp: &Loop,
+                    edges: &[EdgeId],
+                    ccw: bool,
+                    along_n: bool|
+     -> Result<WireId, OperationsError> {
+        let oriented: Vec<OrientedEdge> = if (ccw == along_n) == lp.outer {
+            edges
+                .iter()
+                .zip(&lp.pieces)
+                .map(|(&e, piece)| OrientedEdge::new(e, piece.forward))
+                .collect()
+        } else {
+            edges
+                .iter()
+                .zip(&lp.pieces)
+                .rev()
+                .map(|(&e, piece)| OrientedEdge::new(e, !piece.forward))
+                .collect()
+        };
+        Ok(topo.add_wire(Wire::new(oriented, true)?))
+    };
+    let last = chain.len();
+    let mut start_wires = Vec::with_capacity(loops.len());
+    let mut end_wires = Vec::with_capacity(loops.len());
+    for (l, lp) in loops.iter().enumerate() {
+        let ccw = is_ccw(&samples[l], normal);
+        start_wires.push(cap_wire(topo, lp, &sections[0].edges[l], ccw, sigma < 0.0)?);
+        end_wires.push(cap_wire(
+            topo,
+            lp,
+            &sections[last].edges[l],
+            ccw,
+            sigma > 0.0,
+        )?);
+    }
+    let start_point = loops[0].points[0].0;
+    let start_normal = -normal * sigma;
+    let end_normal = placements[last].vec(normal) * sigma;
+    let end_point = placements[last].point(start_point);
+    faces.insert(
+        0,
+        topo.add_face(Face::new(
+            start_wires[0],
+            start_wires[1..].to_vec(),
+            FaceSurface::Plane {
+                normal: start_normal,
+                d: crate::dot_normal_point(start_normal, start_point),
+            },
+        )),
+    );
+    faces.push(topo.add_face(Face::new(
+        end_wires[0],
+        end_wires[1..].to_vec(),
+        FaceSurface::Plane {
+            normal: end_normal,
+            d: crate::dot_normal_point(end_normal, end_point),
+        },
+    )));
     let shell = topo.add_shell(Shell::new(faces)?);
     Ok(topo.add_solid(Solid::new(shell, vec![])))
 }
@@ -3348,3 +3413,6 @@ mod round_corner_tests;
 
 #[cfg(test)]
 mod position_tests;
+
+#[cfg(test)]
+mod ring_tests;

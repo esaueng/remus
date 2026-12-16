@@ -381,47 +381,61 @@ fn refusals_are_typed_and_leave_the_topology_unchanged() {
     }
 }
 
-/// Review regression: a join within the relative join tolerance but well
-/// off by the absolute one (0.5 back, far from the origin) builds sections
-/// where each step ends, so the shell closes.
+/// Review regression: a join within the join distance but well off by the
+/// linear tolerance (1e-5 back, far from the origin, where the join allows
+/// for coordinate rounding) builds sections where each step ends, so the
+/// shell closes. A gap drawn on purpose (0.5) is never joined there (#2033):
+/// the join once grew to 1 at this distance.
 #[test]
 fn sections_follow_each_step_across_a_loose_join() {
-    let mut topo = Topology::new();
     let at = 1e9;
-    let wire = make_polygon_wire(
-        &mut topo,
-        &[
-            p(at - 1.0, -1.0, 0.0),
-            p(at + 1.0, -1.0, 0.0),
-            p(at + 1.0, 1.0, 0.0),
-            p(at - 1.0, 1.0, 0.0),
-        ],
-        1e-7,
-    )
-    .unwrap();
-    let profile = topo.add_face(Face::new(
-        wire,
-        vec![],
-        FaceSurface::Plane { normal: Z, d: 0.0 },
-    ));
-    let curve = NurbsCurve::new(
-        2,
-        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-        vec![p(at, 0.0, 0.0), p(at + 1.0, 0.0, 5.0), p(at, 0.0, 10.0)],
-        vec![1.0; 3],
-    )
-    .unwrap();
-    let a = topo.add_vertex(Vertex::new(p(at, 0.0, 0.0), 1e-7));
-    let b = topo.add_vertex(Vertex::new(p(at, 0.0, 10.0), 1e-7));
-    let mut bend = Edge::new(a, b, EdgeCurve::NurbsCurve(curve));
-    bend.set_trim(Some((0.0, 1.0)));
-    let bend = topo.add_edge(bend);
-    let rest = line(&mut topo, p(at, 0.0, 9.5), p(at, 0.0, 20.0));
-    let solid = sweep(&mut topo, profile, &[bend, rest]).unwrap();
-    let report = crate::validate::validate_solid(&topo, solid).unwrap();
-    assert!(report.is_valid(), "{report:?}");
-    let measured = crate::measure::solid_volume(&topo, solid, 0.05).unwrap();
-    assert!(rel(measured, 4.0 * 20.5) < 1e-6, "{measured}");
+    for (gap, joins) in [(1e-5, true), (0.5, false)] {
+        let mut topo = Topology::new();
+        let wire = make_polygon_wire(
+            &mut topo,
+            &[
+                p(at - 1.0, -1.0, 0.0),
+                p(at + 1.0, -1.0, 0.0),
+                p(at + 1.0, 1.0, 0.0),
+                p(at - 1.0, 1.0, 0.0),
+            ],
+            1e-7,
+        )
+        .unwrap();
+        let profile = topo.add_face(Face::new(
+            wire,
+            vec![],
+            FaceSurface::Plane { normal: Z, d: 0.0 },
+        ));
+        let curve = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![p(at, 0.0, 0.0), p(at + 1.0, 0.0, 5.0), p(at, 0.0, 10.0)],
+            vec![1.0; 3],
+        )
+        .unwrap();
+        let a = topo.add_vertex(Vertex::new(p(at, 0.0, 0.0), 1e-7));
+        let b = topo.add_vertex(Vertex::new(p(at, 0.0, 10.0), 1e-7));
+        let mut bend = Edge::new(a, b, EdgeCurve::NurbsCurve(curve));
+        bend.set_trim(Some((0.0, 1.0)));
+        let bend = topo.add_edge(bend);
+        let rest = line(&mut topo, p(at, 0.0, 10.0 - gap), p(at, 0.0, 20.0));
+        let swept = sweep(&mut topo, profile, &[bend, rest]);
+        if !joins {
+            assert!(
+                matches!(&swept, Err(OperationsError::InvalidInput { reason })
+                    if reason.contains("connected chain")),
+                "{swept:?}"
+            );
+            assert_eq!(topo.num_faces(), 1);
+            continue;
+        }
+        let solid = swept.unwrap();
+        let report = crate::validate::validate_solid(&topo, solid).unwrap();
+        assert!(report.is_valid(), "{report:?}");
+        let measured = crate::measure::solid_volume(&topo, solid, 0.05).unwrap();
+        assert!(rel(measured, 4.0 * (20.0 + gap)) < 1e-6, "{measured}");
+    }
 }
 
 /// Review regression: a profile whose single closed spline edge spends most

@@ -401,3 +401,108 @@ fn round_corner_refusals_are_typed_and_leave_the_topology_unchanged() {
         assert_eq!(topo.num_faces(), 1, "{label}: faces left behind");
     }
 }
+
+/// Two tangent rounds that use up the straight between them exactly
+/// (#2033): an S-bend whose 10-long middle run is taken 5 by each radius-5
+/// round. The rounds meet tangentially where the run was, and the run is
+/// left out. It was refused for keeping no positive length; the same at
+/// 1e5 out.
+#[test]
+fn rounds_that_use_up_the_run_between_them_meet_tangentially() {
+    for offset in [0.0, 1e5] {
+        let label = format!("S-bend at {offset}");
+        let mut topo = Topology::new();
+        let o = |x: f64, y: f64| p(offset + x, offset + y, 0.0);
+        let profile = disc_at(&mut topo, o(0.0, 0.0), X);
+        let path = [
+            line(&mut topo, o(0.0, 0.0), o(20.0, 0.0)),
+            line(&mut topo, o(20.0, 0.0), o(20.0, 10.0)),
+            line(&mut topo, o(20.0, 10.0), o(40.0, 10.0)),
+        ];
+        let solid = sweep_exact_with_options(&mut topo, profile, &path, &round(5.0)).unwrap();
+        assert_eq!(census(&topo, solid), (2, 2, 2, 0), "{label}");
+        assert_solid(&topo, solid, PI * (30.0 + 5.0 * PI), &label);
+    }
+}
+
+/// A run used up between a round on a straight corner and a round beside
+/// an arc: up +Y from (20, 0) to (20, h), then a radius-20 arc about
+/// (20, h + 20) leaving along +X. The radius-5 round against the arc
+/// touches the run 5 above its start (its centre (25, 5) is 25 from the
+/// arc's, so h = √600 − 15), where the first round leaves it.
+#[test]
+fn a_run_used_up_beside_an_arc_is_left_out() {
+    let h = 600.0_f64.sqrt() - 15.0;
+    let mut topo = Topology::new();
+    let profile = disc_at(&mut topo, p(0.0, 0.0, 0.0), X);
+    let circle = Circle3D::with_axes(p(20.0, h + 20.0, 0.0), Z, 20.0, X, Y).unwrap();
+    let a = topo.add_vertex(Vertex::new(p(20.0, h, 0.0), 1e-7));
+    let b = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+    let mut arc = Edge::new(a, b, EdgeCurve::Circle(circle));
+    arc.set_trim(Some((-FRAC_PI_2, 0.0)));
+    let arc = topo.add_edge(arc);
+    let path = [
+        line(&mut topo, p(0.0, 0.0, 0.0), p(20.0, 0.0, 0.0)),
+        line(&mut topo, p(20.0, 0.0, 0.0), p(20.0, h, 0.0)),
+        arc,
+    ];
+    let solid = sweep_exact_with_options(&mut topo, profile, &path, &round(5.0)).unwrap();
+    // The second round touches the arc at the angle of (25, 5) about its
+    // centre, and turns as far as the arc then keeps to its end.
+    let touch = (-600.0_f64.sqrt()).atan2(5.0);
+    let centre_line = 15.0 + 5.0 * FRAC_PI_2 + 5.0 * -touch + 20.0 * -touch;
+    assert_eq!(census(&topo, solid), (2, 1, 3, 0));
+    assert_solid(&topo, solid, PI * centre_line, "run used up beside an arc");
+}
+
+/// A closed 10 × 10 square path rounded at radius 5: every run is used up,
+/// and the ring is four quarter turns of one circle.
+#[test]
+fn a_square_rounded_at_half_its_side_is_a_whole_ring() {
+    let mut topo = Topology::new();
+    let corners = [
+        p(0.0, -5.0, 0.0),
+        p(0.0, 5.0, 0.0),
+        p(-10.0, 5.0, 0.0),
+        p(-10.0, -5.0, 0.0),
+    ];
+    let path: Vec<EdgeId> = (0..4)
+        .map(|k| line(&mut topo, corners[k], corners[(k + 1) % 4]))
+        .collect();
+    let profile = disc_at(&mut topo, p(0.0, 0.0, 0.0), Y);
+    let solid = sweep_exact_with_options(&mut topo, profile, &path, &round(5.0)).unwrap();
+    assert_eq!(census(&topo, solid), (0, 0, 4, 0));
+    assert_solid(&topo, solid, PI * 2.0 * PI * 5.0, "square ring");
+}
+
+/// Rounds that would overlap on the run between them (a 9.99 run between two
+/// radius-5 rounds) are still refused, by type, with the topology unchanged;
+/// a run they leave 0.01 of keeps it.
+#[test]
+fn rounds_that_overlap_are_refused_and_a_short_kept_run_is_built() {
+    let mut topo = Topology::new();
+    let profile = disc_at(&mut topo, p(0.0, 0.0, 0.0), X);
+    let path = [
+        line(&mut topo, p(0.0, 0.0, 0.0), p(20.0, 0.0, 0.0)),
+        line(&mut topo, p(20.0, 0.0, 0.0), p(20.0, 9.99, 0.0)),
+        line(&mut topo, p(20.0, 9.99, 0.0), p(40.0, 9.99, 0.0)),
+    ];
+    let faces = topo.num_faces();
+    let refused = sweep_exact_with_options(&mut topo, profile, &path, &round(5.0));
+    assert!(
+        matches!(refused, Err(OperationsError::InvalidInput { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(topo.num_faces(), faces);
+
+    let mut topo = Topology::new();
+    let profile = disc_at(&mut topo, p(0.0, 0.0, 0.0), X);
+    let path = [
+        line(&mut topo, p(0.0, 0.0, 0.0), p(20.0, 0.0, 0.0)),
+        line(&mut topo, p(20.0, 0.0, 0.0), p(20.0, 10.01, 0.0)),
+        line(&mut topo, p(20.0, 10.01, 0.0), p(40.0, 10.01, 0.0)),
+    ];
+    let solid = sweep_exact_with_options(&mut topo, profile, &path, &round(5.0)).unwrap();
+    assert_eq!(census(&topo, solid), (2, 3, 2, 0));
+    assert_solid(&topo, solid, PI * (30.01 + 5.0 * PI), "short kept run");
+}
