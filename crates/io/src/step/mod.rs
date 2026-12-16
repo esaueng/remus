@@ -1,5 +1,6 @@
 //! STEP (ISO 10303) data exchange.
 
+mod pcurve_chart;
 pub mod reader;
 pub mod writer;
 

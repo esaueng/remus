@@ -164,6 +164,7 @@ pub fn read_step_structure_with_limits(
     let graph = ProductGraph::read(&entities)?;
     run_append_only(topo, |topo| {
         let mut builder = StepBuilder::new(topo, &entities, units, limits)?;
+        builder.legacy_cone_pcurves = super::legacy_cone_pcurve_header(input, limits)?;
         builder.face_origins = Some(HashMap::new());
         let placements = graph.placements(&builder, limits)?;
         let definitions = builder.build_all_solids()?;

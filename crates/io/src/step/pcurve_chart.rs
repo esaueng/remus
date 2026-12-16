@@ -1,0 +1,309 @@
+//! Affine conversion of STEP pcurves and the signed cone evaluation chart.
+
+use std::f64::consts::{PI, TAU};
+
+use remus_math::curves2d::{Circle2D, Curve2D, Ellipse2D, Line2D, NurbsCurve2D};
+use remus_math::surfaces::ConicalSurface;
+use remus_math::tolerance::Tolerance;
+use remus_math::vec::{Point2, Point3, Vec2};
+use remus_topology::edge::{Edge, EdgeCurve};
+
+use crate::IoError;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PcurveTransform {
+    pub(super) origin: Point2,
+    pub(super) x_axis: Vec2,
+    pub(super) y_axis: Vec2,
+}
+
+impl PcurveTransform {
+    pub(super) const fn diagonal(x_scale: f64, y_scale: f64) -> Self {
+        Self {
+            origin: Point2::new(0.0, 0.0),
+            x_axis: Vec2::new(x_scale, 0.0),
+            y_axis: Vec2::new(0.0, y_scale),
+        }
+    }
+
+    pub(super) fn point(self, point: Point2) -> Point2 {
+        self.origin + self.x_axis * point.x() + self.y_axis * point.y()
+    }
+
+    fn vector(self, vector: Vec2) -> Vec2 {
+        self.x_axis * vector.x() + self.y_axis * vector.y()
+    }
+}
+
+pub(super) fn transform_curve2d(
+    transform: PcurveTransform,
+    curve: Curve2D,
+    pcurve_ref: u64,
+    rotate_conic_axes: bool,
+) -> Result<(Curve2D, f64, f64), IoError> {
+    let invalid = |reason: &str| IoError::ParseError {
+        reason: format!("PCURVE #{pcurve_ref} cannot be transformed exactly: {reason}"),
+    };
+    match curve {
+        Curve2D::Line(line) => {
+            let direction = transform.vector(line.direction());
+            let scale = direction.length();
+            if !scale.is_finite() || scale <= f64::EPSILON {
+                return Err(invalid("its line direction collapses"));
+            }
+            let origin = transform.point(line.origin());
+            if !origin.0.into_iter().all(f64::is_finite) {
+                return Err(invalid("its line origin is non-finite"));
+            }
+            let line = Line2D::new(origin, direction)
+                .map_err(|_| invalid("its line direction is invalid"))?;
+            Ok((Curve2D::Line(line), scale, 0.0))
+        }
+        Curve2D::Circle(circle) => {
+            let center = transform.point(circle.center());
+            let axis_a = transform.vector(Vec2::new(circle.radius(), 0.0));
+            let axis_b = transform.vector(Vec2::new(0.0, circle.radius()));
+            transformed_ellipse(center, axis_a, axis_b, true, pcurve_ref, rotate_conic_axes)
+        }
+        Curve2D::Ellipse(ellipse) => {
+            let (sin_rotation, cos_rotation) = ellipse.rotation().sin_cos();
+            let axis_a = transform.vector(Vec2::new(
+                ellipse.semi_major() * cos_rotation,
+                ellipse.semi_major() * sin_rotation,
+            ));
+            let axis_b = transform.vector(Vec2::new(
+                -ellipse.semi_minor() * sin_rotation,
+                ellipse.semi_minor() * cos_rotation,
+            ));
+            transformed_ellipse(
+                transform.point(ellipse.center()),
+                axis_a,
+                axis_b,
+                false,
+                pcurve_ref,
+                rotate_conic_axes,
+            )
+        }
+        Curve2D::Nurbs(nurbs) => {
+            let control_points: Vec<_> = nurbs
+                .control_points()
+                .iter()
+                .map(|point| transform.point(*point))
+                .collect();
+            if !control_points
+                .iter()
+                .all(|point| point.0.into_iter().all(f64::is_finite))
+            {
+                return Err(invalid("its NURBS control points are non-finite"));
+            }
+            let transformed = NurbsCurve2D::new(
+                nurbs.degree(),
+                nurbs.knots().to_vec(),
+                control_points,
+                nurbs.weights().to_vec(),
+            )
+            .map_err(|error| invalid(&format!("NURBS reconstruction failed: {error}")))?;
+            Ok((Curve2D::Nurbs(transformed), 1.0, 0.0))
+        }
+    }
+}
+
+fn transformed_ellipse(
+    center: Point2,
+    mut axis_a: Vec2,
+    mut axis_b: Vec2,
+    prefer_circle: bool,
+    pcurve_ref: u64,
+    rotate_conic_axes: bool,
+) -> Result<(Curve2D, f64, f64), IoError> {
+    // Diagonal chart scaling can shear a rotated ellipse's two axes.
+    // Diagonalize their Gram matrix by rotating the parameter phase, which
+    // preserves both the curve and the order of its parameter values.
+    let mut phase = 0.0;
+    let scale = axis_a.length().max(axis_b.length());
+    if rotate_conic_axes && scale.is_finite() && scale > 0.0 {
+        let a = axis_a * (1.0 / scale);
+        let b = axis_b * (1.0 / scale);
+        let cross = a.dot(b);
+        if cross.abs() > 128.0 * f64::EPSILON {
+            phase = 0.5 * (2.0 * cross).atan2(a.dot(a) - b.dot(b));
+            let (sin, cos) = phase.sin_cos();
+            (axis_a, axis_b) = (axis_a * cos + axis_b * sin, axis_b * cos - axis_a * sin);
+        }
+    }
+    let length_a = axis_a.length();
+    let length_b = axis_b.length();
+    let scale = length_a.max(length_b).max(1.0);
+    let orthogonal = axis_a.dot(axis_b).abs() <= 128.0 * f64::EPSILON * scale * scale;
+    let determinant = axis_a.x().mul_add(axis_b.y(), -(axis_a.y() * axis_b.x()));
+    if !center.0.into_iter().all(f64::is_finite)
+        || !length_a.is_finite()
+        || !length_b.is_finite()
+        || length_a <= f64::EPSILON
+        || length_b <= f64::EPSILON
+        || !orthogonal
+        || determinant <= 0.0
+    {
+        return Err(IoError::ParseError {
+            reason: format!(
+                "PCURVE #{pcurve_ref} has a conic whose parameter-space unit transform is not an orientation-preserving orthogonal ellipse"
+            ),
+        });
+    }
+    let equal = (length_a - length_b).abs() <= 128.0 * f64::EPSILON * scale;
+    if prefer_circle && equal {
+        let circle = Circle2D::new(center, 0.5 * (length_a + length_b)).map_err(|error| {
+            IoError::ParseError {
+                reason: format!("PCURVE #{pcurve_ref} circle transform failed: {error}"),
+            }
+        })?;
+        return Ok((
+            Curve2D::Circle(circle),
+            1.0,
+            axis_a.y().atan2(axis_a.x()) - phase,
+        ));
+    }
+    let (major, minor, shift) = if length_a >= length_b {
+        (axis_a, length_b, 0.0)
+    } else {
+        (axis_b, length_a, -std::f64::consts::FRAC_PI_2)
+    };
+    let ellipse = Ellipse2D::new(center, major.length(), minor, major.y().atan2(major.x()))
+        .map_err(|error| IoError::ParseError {
+            reason: format!("PCURVE #{pcurve_ref} ellipse transform failed: {error}"),
+        })?;
+    Ok((Curve2D::Ellipse(ellipse), 1.0, shift - phase))
+}
+
+/// The evaluator uses a signed radius. On the lower nappe the outward
+/// radial longitude returned by the kernel occurs half a turn from its
+/// evaluation longitude. STEP also uses the signed radius.
+pub(super) fn cone_uv(cone: &ConicalSurface, point: Point3) -> Point2 {
+    let offset = point - cone.apex();
+    let height = offset.dot(cone.axis());
+    let mut u = offset.dot(cone.y_axis()).atan2(offset.dot(cone.x_axis()));
+    if height < 0.0 {
+        u += PI;
+    }
+    Point2::new(u.rem_euclid(TAU), height / cone.half_angle().sin())
+}
+
+/// A generator reaching the apex keeps the longitude of its other end.
+/// At the apex every longitude evaluates to the same point.
+pub(super) fn cone_vertex_uvs(
+    cone: &ConicalSurface,
+    (start, end): (Point3, Point3),
+) -> (Point2, Point2) {
+    let (mut a, mut b) = (cone_uv(cone, start), cone_uv(cone, end));
+    let is_apex = |p: Point3| (p - cone.apex()).length() <= Tolerance::new().linear;
+    if is_apex(start) {
+        a = Point2::new(b.x(), 0.0);
+    }
+    if is_apex(end) {
+        b = Point2::new(a.x(), 0.0);
+    }
+    (a, b)
+}
+
+/// Certify the entire lift of an affine UV segment against an oriented
+/// line or circular edge. The two parameters may advance at different
+/// speeds in general; affine generators and parallels admit this direct
+/// comparison at equal trim fractions.
+pub(super) fn cone_line_follows_edge(
+    cone: &ConicalSurface,
+    edge: &Edge,
+    forward: bool,
+    (start, end): (Point3, Point3),
+    line: &Line2D,
+    (from, to): (f64, f64),
+    tolerance: f64,
+) -> Option<bool> {
+    let (a, b) = (line.evaluate(from), line.evaluate(to));
+    let world_scale = start
+        .0
+        .into_iter()
+        .chain(end.0)
+        .chain(cone.apex().0)
+        .fold(1.0_f64, |m, x| m.max(x.abs()));
+    let local_scale = a.y().abs().max(b.y().abs()).max(1.0);
+    let phase = a.x().abs().max(b.x().abs()).max(1.0);
+    let radius = cone.radius_at(a.y());
+    let max_radius = radius.abs().max(cone.radius_at(b.y()).abs());
+    let parameter_size = from.abs().max(to.abs());
+    let chart_size = line.origin() - Point2::new(0.0, 0.0);
+    let chart_roundoff = (Vec2::new(chart_size.x().abs(), chart_size.y().abs())
+        + Vec2::new(line.direction().x().abs(), line.direction().y().abs()) * parameter_size)
+        * (8.0 * f64::EPSILON);
+    let rounding = f64::EPSILON * (4.0 * world_scale + 32.0 * local_scale * phase)
+        + chart_roundoff.x() * max_radius
+        + chart_roundoff.y();
+    let sweep = b.x() - a.x();
+    let error = match edge.curve() {
+        EdgeCurve::Line => {
+            // Holding U fixed gives a straight generator. Bound the
+            // difference to that line over the full V and U excursions.
+            let endpoint_gap = (cone.evaluate(a.x(), a.y()) - start)
+                .length()
+                .max((cone.evaluate(a.x(), b.y()) - end).length());
+            if sweep.abs() >= PI / 2.0 {
+                return Some(false);
+            }
+            let angular_gap = max_radius * sweep.abs();
+            endpoint_gap + angular_gap
+        }
+        EdgeCurve::Circle(circle) => {
+            let Ok((from, to)) = edge.strict_domain() else {
+                return Some(false);
+            };
+            let (from, to) = if forward { (from, to) } else { (to, from) };
+            let sense = cone.axis().dot(circle.normal()).signum();
+            let expected_sweep = sense * (to - from);
+            let angle_gap = (sweep - expected_sweep).abs();
+            if sweep.signum() != expected_sweep.signum() || angle_gap >= PI / 2.0 {
+                return Some(false);
+            }
+            let (sin, cos) = a.x().sin_cos();
+            let radial = cone.x_axis() * cos + cone.y_axis() * sin;
+            let tangent = cone.y_axis() * cos - cone.x_axis() * sin;
+            let (edge_sin, edge_cos) = from.sin_cos();
+            let edge_radial = circle.u_axis() * edge_cos + circle.v_axis() * edge_sin;
+            let center_gap = (cone.apex() - circle.center()
+                + cone.axis() * (a.y() * cone.half_angle().sin()))
+            .length();
+            // Compare the cosine and sine coefficients at the same
+            // directed phase, then charge the angular and slant drift.
+            let cosine_gap = (radial * radius - edge_radial * circle.radius()).length();
+            let sine_gap =
+                (tangent * (radius * sense) - circle.tangent(from) * circle.radius()).length();
+            center_gap
+                + cosine_gap.hypot(sine_gap)
+                + angle_gap * radius.abs()
+                + (b.y() - a.y()).abs()
+        }
+        EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::NurbsCurve(_) => return None,
+    };
+    Some(error.is_finite() && error + rounding <= tolerance)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cone_chart_scaling_preserves_a_rotated_ellipse_and_its_trim_phase() {
+        let curve =
+            Curve2D::Ellipse(Ellipse2D::new(Point2::new(1.2, -4.3), 3.0, 0.5, 0.83).unwrap());
+        let mut chart = PcurveTransform::diagonal(0.25, 4.0);
+        chart.origin = Point2::new(0.0, 1.4);
+        let (transformed, scale, shift) = transform_curve2d(chart, curve.clone(), 1, true).unwrap();
+        for i in 0..=48 {
+            let t = f64::from(i) / 6.0 - 2.0;
+            let expected = chart.point(curve.evaluate(t));
+            assert!((transformed.evaluate(t.mul_add(scale, shift)) - expected).length() < 1e-12);
+        }
+    }
+}
