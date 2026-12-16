@@ -162,10 +162,13 @@ rules. The opt-in validation properties above do not meet this: their
   assembly writer writes each surface's record once, on the first
   component whose solid uses it, however many solids share the face.
 - **Read.** The index is built once per import and never fails the
-  import. A chain that is incomplete, ambiguous (a definition linked twice,
-  two declarations resolving to one surface, whatever their payloads) or
-  malformed anywhere (another entity type or name, a payload in any other
-  spelling, numbers that are not a well-formed record) contributes nothing. A record that parses is attached to its
+  import. A chain that is incomplete, ambiguous (an assignment linked
+  twice, even by a link whose representation does not parse; the record's
+  shape representation named by a second link; two declarations resolving
+  to one surface, whatever their payloads) or malformed anywhere (another
+  entity type or name, a payload that is not exactly one string literal or
+  is in any other spelling, numbers that are not a well-formed record)
+  contributes nothing. A record that parses is attached to its
   imported `B_SPLINE_SURFACE` only when the same check passes against the
   imported net; otherwise the surface imports unrecorded and a cap edit
   through it refuses with `UnrecordedCorner`, as before. Units are not
@@ -177,9 +180,12 @@ rules. The opt-in validation properties above do not meet this: their
   records as the same single valid solid, with no extra shapes. Remus's
   structure and assembly readers treat a `SHAPE_DEFINITION_REPRESENTATION`
   of a property definition (a shape aspect's geometry: this property's or
-  the validation properties') or of a definition the file no longer holds
-  as no product's shape, so a record orphaned by metadata cleanup is
-  dropped and the product geometry reads.
+  the validation properties') as no product's shape. One whose definition
+  the file no longer holds is skipped only when it can only be a record's
+  surface link (its `SHAPE_REPRESENTATION`'s one item is a B-spline
+  surface), so a record orphaned by metadata cleanup is dropped and the
+  product geometry reads; any other dangling link still refuses, since it
+  may have carried product geometry.
 
 ## Known deviations and limits
 

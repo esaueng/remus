@@ -296,14 +296,17 @@ pub mod assembly {
                 let shape_ref = reference(&slots, 0)?;
                 // A property-of-a-shape representation (a shape aspect's
                 // geometry: a Remus generator property's surface, validation
-                // properties) or one whose definition the file no longer
-                // holds (metadata cleanup that left the link behind) is no
-                // product's shape.
-                if entities.get(&shape_ref).is_none_or(|definition| {
-                    definition
+                // properties) is no product's shape, and neither is a
+                // generator record's surface link whose definition metadata
+                // cleanup removed. Any other dangling link still refuses
+                // below.
+                let skip = match entities.get(&shape_ref) {
+                    Some(definition) => definition
                         .type_str()
-                        .eq_ignore_ascii_case("PROPERTY_DEFINITION")
-                }) {
+                        .eq_ignore_ascii_case("PROPERTY_DEFINITION"),
+                    None => super::generator_record::is_record_geometry_link(entities, instance),
+                };
+                if skip {
                     continue;
                 }
                 let shape = entity(entities, shape_ref, "PRODUCT_DEFINITION_SHAPE")?;

@@ -480,7 +480,7 @@ impl ProductGraph {
         };
 
         let mut shapes: BTreeMap<u64, Shape> = BTreeMap::new();
-        for entity in ordered.values() {
+        for (&id, entity) in &ordered {
             if !is_type(entity, "SHAPE_DEFINITION_REPRESENTATION") {
                 continue;
             }
@@ -488,10 +488,14 @@ impl ProductGraph {
             let Some(shape) =
                 entities.get(&reference(&slots, 0, "SHAPE_DEFINITION_REPRESENTATION")?)
             else {
-                // A link whose definition the file no longer holds (metadata
-                // cleanup that removed a property's definition and left its
-                // representation link) names no product's shape.
-                continue;
+                // Only a generator record's surface link may lose its
+                // definition (metadata cleanup that removed the record's
+                // assignment): it is no product's shape. Any other link
+                // could have carried product geometry, so it still refuses.
+                if super::generator_record::is_record_geometry_link(entities, entity) {
+                    continue;
+                }
+                return Err(invalid(format!("shape definition #{id} has no shape")));
             };
             if !is_type(shape, "PRODUCT_DEFINITION_SHAPE") {
                 // A property-of-a-shape representation (validation

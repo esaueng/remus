@@ -560,6 +560,33 @@ fn self_mapping_body_geometry_refuses_with_a_limit() {
     }
 }
 
+/// A product's shape link whose `PRODUCT_DEFINITION_SHAPE` is gone refuses:
+/// the link carries product geometry (here the block and the mapped balls),
+/// so skipping it would read the representation's solids unowned and drop
+/// the placed instances. Only a generator record's surface link may lose
+/// its definition and be skipped (`step_boss_corner_record.rs`).
+#[test]
+fn a_product_shape_link_without_its_definition_refuses() {
+    let shape = "#4 = PRODUCT_DEFINITION_SHAPE('','',#5);\n";
+    let base = part_with_mapped_ball();
+    assert!(base.contains(shape));
+    let text = base.replacen(shape, "", 1);
+    let error = refuses_atomically(&text);
+    assert!(
+        error
+            .to_string()
+            .contains("shape definition #3 has no shape"),
+        "{error}"
+    );
+    let error = step::read_step_assembly(&text, &mut Topology::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("expected PRODUCT_DEFINITION_SHAPE at #4"),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_mapped_representation_shares_its_linked_group() {
     // The ball map now names an empty representation linked to the ball's:

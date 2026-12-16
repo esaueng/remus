@@ -15,7 +15,8 @@ use std::collections::HashMap;
 use remus_math::nurbs::generator::SurfaceGenerator;
 
 use super::{
-    AttrSlot, EntityKind, StepEntity, attr_text_value, exact_reference_list, split_attr_slots,
+    AttrSlot, AttrSlotSpans, EntityKind, StepEntity, attr_text_value, exact_reference_list,
+    find_exact_composite_component, split_attr_slots, step_string_inner,
 };
 use crate::step::generator_record::{ASSIGNMENT, PROPERTY_NAME, decode};
 
@@ -42,6 +43,47 @@ fn only_item(entity: &StepEntity<'_>, slot: usize) -> Option<u64> {
     }
 }
 
+/// Whether `entity` is a B-spline surface, simple or complex: the only
+/// surfaces a record is written for.
+fn is_bspline_surface(entity: &StepEntity<'_>) -> bool {
+    matches!(
+        entity.kind,
+        EntityKind::BSplineSurfaceWithKnots | EntityKind::BSplineSurface
+    ) || (entity.is_complex()
+        && find_exact_composite_component(&entity.attrs, "B_SPLINE_SURFACE").is_some())
+}
+
+/// Whether the `SHAPE_DEFINITION_REPRESENTATION` `link` can only be a
+/// generator record's assignment: its representation is a
+/// `SHAPE_REPRESENTATION` whose one item is a B-spline surface. Product
+/// geometry is solids, shells, surface models or mapped items, never one
+/// bare surface, so a reader that finds such a link's definition gone
+/// (metadata cleanup that removed a record's assignment) may skip it
+/// without losing product geometry, and must refuse any other dangling
+/// link as before.
+pub(super) fn is_record_geometry_link(
+    entities: &HashMap<u64, StepEntity<'_>>,
+    link: &StepEntity<'_>,
+) -> bool {
+    split_attr_slots(&link.attrs)
+        .get(1)
+        .and_then(AttrSlot::as_ref_id)
+        .and_then(|geometry| entities.get(&geometry))
+        .filter(|geometry| geometry.kind == EntityKind::ShapeRepresentation)
+        .and_then(|geometry| only_item(geometry, 1))
+        .and_then(|item| entities.get(&item))
+        .is_some_and(is_bspline_surface)
+}
+
+/// The text of `entity`'s attribute `slot` when that attribute is exactly
+/// one string literal, with nothing before or after it (`'a' 0` is not).
+fn exact_text(entity: &StepEntity<'_>, slot: usize) -> Option<String> {
+    let raw = AttrSlotSpans::new(&entity.attrs).nth(slot)?.trim();
+    let inner = step_string_inner(raw);
+    (raw.len() >= 2 && raw.starts_with('\'') && raw.len() == inner.len() + 2)
+        .then(|| attr_text_value(inner))
+}
+
 /// Every surface entity the file assigns exactly one generator declaration
 /// whose payload is a well-formed record, with that record. A surface two
 /// declarations resolve to is left out whatever their payloads hold, so a
@@ -52,7 +94,11 @@ pub(super) fn surface_generator_records(
     // Each declaration: the record property and its aspect.
     let mut declarations = Vec::new();
     let mut assignments = Unique::new();
+    // Each definition's one representation, `None` when a definition is
+    // linked more than once or by a link whose representation does not
+    // parse; and how many links name each representation.
     let mut shapes = Unique::new();
+    let mut uses: HashMap<u64, usize> = HashMap::new();
     for (&id, entity) in entities {
         match entity.kind {
             EntityKind::PropertyDefinition => {
@@ -74,11 +120,17 @@ pub(super) fn surface_generator_records(
             }
             EntityKind::ShapeDefinitionRepresentation => {
                 let slots = split_attr_slots(&entity.attrs);
-                if let (Some(definition), Some(shape)) = (
-                    slots.first().and_then(AttrSlot::as_ref_id),
-                    slots.get(1).and_then(AttrSlot::as_ref_id),
-                ) {
-                    note(&mut shapes, definition, shape);
+                let shape = slots.get(1).and_then(AttrSlot::as_ref_id);
+                if let Some(shape) = shape {
+                    *uses.entry(shape).or_default() += 1;
+                }
+                if let Some(definition) = slots.first().and_then(AttrSlot::as_ref_id) {
+                    match shape {
+                        Some(shape) => note(&mut shapes, definition, shape),
+                        None => {
+                            shapes.insert(definition, None);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -97,6 +149,7 @@ pub(super) fn surface_generator_records(
             .copied()
             .flatten()
             .and_then(|assignment| shapes.get(&assignment).copied().flatten())
+            .filter(|geometry| uses.get(geometry) == Some(&1))
             .and_then(|geometry| kind(geometry, EntityKind::ShapeRepresentation))
             .and_then(|geometry| only_item(geometry, 1));
         if let Some(surface) = surface {
@@ -107,11 +160,8 @@ pub(super) fn surface_generator_records(
     by_surface
         .into_iter()
         .filter_map(|(surface, property)| {
-            let slots = split_attr_slots(&entities.get(&property?)?.attrs);
-            let Some(AttrSlot::Text(raw)) = slots.get(1) else {
-                return None;
-            };
-            Some((surface, decode(&attr_text_value(raw))?))
+            let payload = exact_text(entities.get(&property?)?, 1)?;
+            Some((surface, decode(&payload)?))
         })
         .collect()
 }

@@ -16,9 +16,9 @@ historical predecessor-line records, retained for provenance. The
   file no longer refuse with `UnrecordedCorner`. A record that does not
   verify is not written, and an edited, mismatched or malformed one is
   ignored on read. Files without the property import as before, and other
-  readers ignore it. The structure and assembly readers no longer fail on a
-  `SHAPE_DEFINITION_REPRESENTATION` whose definition is a property
-  definition or missing.
+  readers ignore it. The structure and assembly readers skip a record's
+  surface link whose assignment metadata cleanup removed, instead of
+  failing; any other link whose definition is missing still refuses.
 
 ## 2026.3.3 (release candidate)
 

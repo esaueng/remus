@@ -623,6 +623,38 @@ fn malformed_properties_are_ignored() {
             ),
         ),
         (
+            "a second assignment link without a representation",
+            text.replacen(
+                assignment_link,
+                &format!(
+                    "{assignment_link}\n#999998 = SHAPE_DEFINITION_REPRESENTATION(#{}, $);",
+                    entity(assignment)
+                ),
+                1,
+            ),
+        ),
+        (
+            "a second link to the record geometry",
+            text.replacen(
+                assignment_link,
+                &format!(
+                    "{assignment_link}\n#999998 = SHAPE_DEFINITION_REPRESENTATION($, #{});",
+                    entity(geometry)
+                ),
+                1,
+            ),
+        ),
+        (
+            "a token after the payload",
+            edit(
+                property,
+                &property.replace(
+                    &format!("', #{})", entity(aspect)),
+                    &format!("' 0, #{})", entity(aspect)),
+                ),
+            ),
+        ),
+        (
             "assignment removed",
             text.replacen(&format!("{assignment}\n"), "", 1),
         ),
