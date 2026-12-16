@@ -284,7 +284,8 @@ fn levels_kept(mesh: &TriangleMesh, place: &Place, lift: f64) -> bool {
 /// rims each split into 2000, 4000 and 8000 equal arcs: no triangle mixes
 /// the two levels, and the candidates read against their owner circles stay
 /// linear in the mesh's vertices (one circle split into 4000 to 16000 arcs
-/// alone is read with the same bound).
+/// alone is read with the same bound), as do the reads of the tolerances
+/// stated at each sample.
 #[test]
 fn split_rims_are_read_in_linear_work() {
     let place = places()[3].1;
@@ -297,11 +298,13 @@ fn split_rims_are_read_in_linear_work() {
         let b = disc(&mut topo, &high, None, pieces);
         crate::tessellate::solid::OWNER_READS.with(|reads| reads.set(0));
         crate::tessellate::solid::SCAN_VISITS.with(|visits| visits.set(0));
+        crate::tessellate::solid::STATED_READS.with(|reads| reads.set(0));
         let mesh = sheet(&mut topo, vec![a, b], 0.05);
         let reads = crate::tessellate::solid::OWNER_READS.with(std::cell::Cell::get);
         let visits = crate::tessellate::solid::SCAN_VISITS.with(std::cell::Cell::get);
+        let stated = crate::tessellate::solid::STATED_READS.with(std::cell::Cell::get);
         println!(
-            "{pieces} arcs a rim: {reads} owner reads, {visits} scanned candidates, {} vertices",
+            "{pieces} arcs a rim: {reads} owner reads, {stated} stated reads, {visits} scanned candidates, {} vertices",
             mesh.positions.len()
         );
         assert!(
@@ -309,8 +312,8 @@ fn split_rims_are_read_in_linear_work() {
             "{pieces} arcs: levels mixed"
         );
         assert!(
-            reads <= 4 * mesh.positions.len(),
-            "{pieces} arcs: {reads} reads"
+            reads <= 4 * mesh.positions.len() && stated <= 4 * mesh.positions.len(),
+            "{pieces} arcs: {reads} reads, {stated} stated"
         );
     }
     for pieces in [4000, 16000] {
@@ -319,16 +322,94 @@ fn split_rims_are_read_in_linear_work() {
         let face = disc(&mut topo, &circle, None, pieces);
         crate::tessellate::solid::OWNER_READS.with(|reads| reads.set(0));
         crate::tessellate::solid::SCAN_VISITS.with(|visits| visits.set(0));
+        crate::tessellate::solid::STATED_READS.with(|reads| reads.set(0));
         let mesh = sheet(&mut topo, vec![face], 0.05);
         let reads = crate::tessellate::solid::OWNER_READS.with(std::cell::Cell::get);
         let visits = crate::tessellate::solid::SCAN_VISITS.with(std::cell::Cell::get);
+        let stated = crate::tessellate::solid::STATED_READS.with(std::cell::Cell::get);
         println!(
-            "{pieces} arcs alone: {reads} owner reads, {visits} scanned candidates, {} vertices",
+            "{pieces} arcs alone: {reads} owner reads, {stated} stated reads, {visits} scanned candidates, {} vertices",
             mesh.positions.len()
         );
         assert!(
-            reads <= 4 * mesh.positions.len(),
-            "{pieces} arcs alone: {reads} reads"
+            reads <= 4 * mesh.positions.len() && stated <= 4 * mesh.positions.len(),
+            "{pieces} arcs alone: {reads} reads, {stated} stated"
         );
+    }
+}
+
+/// `n` discs in the plane 2e-7 above `p = (cos 0.373, sin 0.373, 0)`, radii
+/// 2 to 2 + n/100 and tangent there outward, all with their seam vertex at
+/// `q`, 2e-7 above `p`; and `n` discs in the plane of `p`, radii 1 to
+/// 1 + n/100 and tangent there inward, whose circles each pass 2e-7 from
+/// `q`. With one owner's seam stated to 1e-6 (the first, middle or last
+/// disc) `q` is a contact of every inner circle, in either order of the
+/// faces; with every seam at 1e-7 it is apart from all of them. The owner
+/// circles are read once for the tolerances stated at each sample, and a
+/// query reads them only past those tolerances, until one runs alongside:
+/// the queries read at most `n` owners all told (they read all `n` each,
+/// `n²`, before), and the stated reads stay linear in the samples.
+#[test]
+fn a_seam_shared_by_many_circles_is_read_once_per_query() {
+    for (name, place) in places() {
+        for n in [16_usize, 64] {
+            #[allow(clippy::cast_precision_loss)]
+            let count = n as f64;
+            for reach in [None, Some(0), Some(n / 2), Some(n - 1)] {
+                for order in ["targets first", "targets last"] {
+                    let label = format!("{name}, {n} circles, reach {reach:?}, {order}");
+                    let mut topo = Topology::new();
+                    let normal = place.dir(0.0, 0.0, 1.0);
+                    let (c, s) = (0.373_f64.cos(), 0.373_f64.sin());
+                    let p = place.at(c, s, 0.0);
+                    let q = place.at(c, s, 2e-7);
+                    let mut targets = Vec::new();
+                    let mut owners = Vec::new();
+                    for k in 0..n {
+                        #[allow(clippy::cast_precision_loss)]
+                        let step = k as f64 / 100.0;
+                        let radius = 1.0 + step;
+                        let inner =
+                            Circle3D::new(p - place.dir(c, s, 0.0) * radius, normal, radius)
+                                .unwrap();
+                        targets.push(disc(&mut topo, &inner, None, 1));
+                        let radius = 2.0 + step;
+                        let outer = Circle3D::new_with_ref(
+                            q + place.dir(c, s, 0.0) * radius,
+                            normal,
+                            radius,
+                            place.dir(-c, -s, 0.0),
+                        )
+                        .unwrap();
+                        let tolerance = if reach == Some(k) { 1e-6 } else { 1e-7 };
+                        owners.push(disc(&mut topo, &outer, Some((q, tolerance)), 1));
+                    }
+                    let faces = if order == "targets first" {
+                        [targets, owners].concat()
+                    } else {
+                        [owners, targets].concat()
+                    };
+                    crate::tessellate::solid::OWNER_READS.with(|reads| reads.set(0));
+                    crate::tessellate::solid::STATED_READS.with(|reads| reads.set(0));
+                    let mesh = sheet(&mut topo, faces, 0.05);
+                    let reads = crate::tessellate::solid::OWNER_READS.with(std::cell::Cell::get);
+                    let stated = crate::tessellate::solid::STATED_READS.with(std::cell::Cell::get);
+                    let uses = uses_by_level(&mesh, vertex_at(&mesh, q), &place, [0.0, 2e-7]);
+                    if name == "plain" && order == "targets first" {
+                        println!(
+                            "{label}: {reads} query reads, {stated} stated reads, {} vertices, uses {uses:?}",
+                            mesh.positions.len()
+                        );
+                    }
+                    assert!(uses[1] > 0, "{label}: {uses:?}");
+                    assert_eq!(uses[0] > 0, reach.is_some(), "{label}: {uses:?}");
+                    assert!(reads <= n, "{label}: {reads} query reads ({count} circles)");
+                    assert!(
+                        stated <= 4 * mesh.positions.len(),
+                        "{label}: {stated} stated reads"
+                    );
+                }
+            }
+        }
     }
 }

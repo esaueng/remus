@@ -2011,10 +2011,17 @@ fn build_boundary_plan(
 ///
 /// Each candidate is read against the few circles it was sampled on, never
 /// circle against circle, so the work is linear in the samples however many
-/// arcs a circle is split into.
+/// arcs a circle is split into. The tolerances stated at a sample are read
+/// once for all its owners; a candidate within them is a contact without
+/// reading an owner, and one past them reads its owners only until one runs
+/// alongside (#2423 sixth recheck: a seam sample owned by 64 parallel
+/// circles and queried by 64 tangent ones read every owner per query).
 struct CircleOwners {
     /// Pool sample to the circle edges whose chains hold it.
     owners: DetHashMap<u32, Vec<usize>>,
+    /// Pool sample to the largest tolerance its owner circles state there
+    /// (each edge's, and its vertex's where the sample ends it), read once.
+    stated: DetHashMap<u32, f64>,
     /// Circle edge to its carrier, stated tolerance and chain ends.
     circles: DetHashMap<usize, OwnerCircle>,
 }
@@ -2035,6 +2042,10 @@ thread_local! {
     /// Owner circles read by [`CircleOwners::apart`] on this thread (a work
     /// count for the tests).
     pub(super) static OWNER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Owner circles read once per sample by [`CircleOwners::new`] for the
+    /// tolerances stated there (a work count for the tests, apart from the
+    /// reads per query).
+    pub(super) static STATED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Pool candidates the circle contact refinement visited on this thread,
     /// from the spatial index or its full-scan fallback (a work count for the
     /// tests, apart from the owner reads).
@@ -2084,7 +2095,28 @@ impl CircleOwners {
                 }
             }
         }
-        Ok(Self { owners, circles })
+        let stated = owners
+            .iter()
+            .map(|(&gid, list)| {
+                let most = list.iter().fold(0.0_f64, |most, other| {
+                    #[cfg(test)]
+                    STATED_READS.with(|reads| reads.set(reads.get() + 1));
+                    circles.get(other).map_or(most, |circle: &OwnerCircle| {
+                        circle
+                            .ends
+                            .iter()
+                            .filter(|end| end.0 == gid)
+                            .fold(most.max(circle.tolerance), |m, end| m.max(end.1))
+                    })
+                });
+                (gid, most)
+            })
+            .collect();
+        Ok(Self {
+            owners,
+            stated,
+            circles,
+        })
     }
 
     /// Whether `gid`, `distance` off the circle of edge `edge_idx`, was
@@ -2100,28 +2132,25 @@ impl CircleOwners {
         let (Some(owners), Some(own)) = (self.owners.get(&gid), self.circles.get(&edge_idx)) else {
             return false;
         };
-        let mut alongside = false;
-        let mut stated = linear.max(own.tolerance);
-        for &other in owners {
+        let stated = linear
+            .max(own.tolerance)
+            .max(self.stated.get(&gid).copied().unwrap_or(0.0));
+        // Within a stated tolerance, or not a number.
+        if distance.partial_cmp(&stated) != Some(std::cmp::Ordering::Greater) {
+            return false;
+        }
+        owners.iter().any(|&other| {
             #[cfg(test)]
             OWNER_READS.with(|reads| reads.set(reads.get() + 1));
-            let Some(circle) = self.circles.get(&other) else {
-                continue;
-            };
-            let at_vertex = circle
-                .ends
-                .iter()
-                .filter(|end| end.0 == gid)
-                .fold(0.0_f64, |m, end| m.max(end.1));
-            stated = stated.max(circle.tolerance).max(at_vertex);
             if other == edge_idx {
-                continue;
+                return false;
             }
-            let tilt = own.normal.cross(circle.normal).length() * own.radius.max(circle.radius);
-            let gap = (circle.centre - own.centre).dot(own.normal).abs();
-            alongside |= tilt <= linear && gap > linear;
-        }
-        alongside && distance > stated
+            self.circles.get(&other).is_some_and(|circle| {
+                let tilt = own.normal.cross(circle.normal).length() * own.radius.max(circle.radius);
+                let gap = (circle.centre - own.centre).dot(own.normal).abs();
+                tilt <= linear && gap > linear
+            })
+        })
     }
 }
 

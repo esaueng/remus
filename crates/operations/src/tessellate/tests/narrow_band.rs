@@ -1,11 +1,14 @@
 //! The narrow ruled band ladder (`nonplanar/narrow_band.rs`) is taken only
 //! where it meshes the face (#2423 fifth recheck): a concave trim, a face
 //! reversed with its wire unchanged, and a twisted band at a fine deflection
-//! were meshed wrongly by the ladder before; each now meshes its face.
+//! were meshed wrongly by the ladder before; each now meshes its face. Its
+//! sixth recheck: a trim facing against the carrier's middle, thin partial
+//! trims and rims sampled unequally, and a band whose rims' chord error
+//! leaves no room for the ladder's own.
 
 #![allow(clippy::unwrap_used, clippy::print_stdout)]
 
-use remus_math::nurbs::NurbsSurface;
+use remus_math::nurbs::{NurbsCurve, NurbsSurface};
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::face::{Face, FaceSurface};
@@ -23,21 +26,43 @@ fn mesh_face(
     reversed: bool,
     deflection: f64,
 ) -> TriangleMesh {
+    let curves = vec![None; corners.len()];
+    mesh_trim(surface, corners, &curves, false, reversed, deflection)
+}
+
+/// A sheet of one face on `surface` whose edges run from `corners[k]` to
+/// `corners[k + 1]` along `curves[k]` (a line where `None`), its wire using
+/// them in order or, `backwards`, each reversed in the opposite order;
+/// reversed or not, meshed at `deflection`.
+fn mesh_trim(
+    surface: NurbsSurface,
+    corners: &[Point3],
+    curves: &[Option<NurbsCurve>],
+    backwards: bool,
+    reversed: bool,
+    deflection: f64,
+) -> TriangleMesh {
     let mut topo = Topology::new();
     let vertices: Vec<_> = corners
         .iter()
         .map(|&p| topo.add_vertex(Vertex::new(p, 1e-9)))
         .collect();
-    let uses = (0..vertices.len())
+    let mut uses: Vec<OrientedEdge> = (0..vertices.len())
         .map(|k| {
-            let edge = Edge::new(
-                vertices[k],
-                vertices[(k + 1) % vertices.len()],
-                EdgeCurve::Line,
-            );
-            OrientedEdge::new(topo.add_edge(edge), true)
+            let curve = curves[k]
+                .clone()
+                .map_or(EdgeCurve::Line, EdgeCurve::NurbsCurve);
+            let trimmed = curves[k].is_some();
+            let mut edge = Edge::new(vertices[k], vertices[(k + 1) % vertices.len()], curve);
+            if trimmed {
+                edge.set_trim(Some((0.0, 1.0)));
+            }
+            OrientedEdge::new(topo.add_edge(edge), !backwards)
         })
         .collect();
+    if backwards {
+        uses.reverse();
+    }
     let wire = topo.add_wire(Wire::new(uses, true).unwrap());
     let mut face = Face::new(wire, vec![], FaceSurface::Nurbs(surface));
     face.set_reversed(reversed);
@@ -45,6 +70,37 @@ fn mesh_face(
     let shell = topo.add_shell(remus_topology::shell::Shell::new(vec![face]).unwrap());
     topo.set_shell_body_class(shell, BodyClass::Sheet).unwrap();
     tessellate_sheet(&topo, shell, deflection).unwrap()
+}
+
+/// The mesh with the ladder count it was made with.
+fn counting(mesh: impl FnOnce() -> TriangleMesh) -> (TriangleMesh, usize) {
+    crate::tessellate::NARROW_BAND_LADDERS.with(|count| count.set(0));
+    let mesh = mesh();
+    (
+        mesh,
+        crate::tessellate::NARROW_BAND_LADDERS.with(std::cell::Cell::get),
+    )
+}
+
+/// The mesh's undirected edges used once (its boundary) with their total
+/// length, and the most uses of any edge.
+fn boundary(mesh: &TriangleMesh) -> (usize, f64, usize) {
+    let mut uses = std::collections::BTreeMap::new();
+    for t in mesh.indices.chunks(3) {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            *uses.entry((a.min(b), a.max(b))).or_insert(0_usize) += 1;
+        }
+    }
+    let once: Vec<_> = uses.iter().filter(|(_, n)| **n == 1).collect();
+    let length = once
+        .iter()
+        .map(|((a, b), _)| (mesh.positions[*a as usize] - mesh.positions[*b as usize]).length())
+        .sum();
+    (
+        once.len(),
+        length,
+        uses.values().copied().max().unwrap_or(0),
+    )
 }
 
 /// Each triangle's area signed about +z.
@@ -195,5 +251,264 @@ fn a_twisted_band_is_meshed_within_its_deflection() {
             mesh.indices.len() / 3
         );
         assert!(worst <= deflection, "{name}: {worst:e} off the band");
+    }
+}
+
+/// A strip 9e-6 wide along the XZ polyline (0, 0), (1, 0), (1, 1), (−1, 1),
+/// (−1, 2), extruded along +y (the carrier faces −z at the middle of its
+/// domain), its ruling listed as either parameter, trimmed to `x = 0.25 …
+/// 0.75` of the first leg: the ladder faces the way the carrier faces on the
+/// trim (+z when the rulings run in `v`, −z in `u`), turned over when the
+/// face is reversed, for either wire direction, and covers the trim once
+/// with every boundary segment. Oriented at the carrier's middle it faced
+/// the trim backwards in all four cases.
+#[test]
+fn an_off_centre_trim_is_faced_by_the_carrier_there() {
+    let width = 9e-6;
+    let polyline = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (-1.0, 1.0), (-1.0, 2.0)];
+    let along = vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0];
+    let across = vec![0.0, 0.0, 1.0, 1.0];
+    let rows: Vec<Vec<Point3>> = polyline
+        .iter()
+        .map(|&(x, z)| vec![Point3::new(x, 0.0, z), Point3::new(x, width, z)])
+        .collect();
+    let columns: Vec<Vec<Point3>> = (0..2)
+        .map(|j| rows.iter().map(|row| row[j]).collect())
+        .collect();
+    let in_v = NurbsSurface::new(
+        1,
+        1,
+        along.clone(),
+        across.clone(),
+        rows,
+        vec![vec![1.0; 2]; 5],
+    )
+    .unwrap();
+    let in_u = NurbsSurface::new(1, 1, across, along, columns, vec![vec![1.0; 5]; 2]).unwrap();
+    let corners = [
+        Point3::new(0.25, 0.0, 0.0),
+        Point3::new(0.75, 0.0, 0.0),
+        Point3::new(0.75, width, 0.0),
+        Point3::new(0.25, width, 0.0),
+    ];
+    let perimeter = 2.0 * (0.5 + width);
+    for (layout, surface, native) in [("rulings in v", in_v, 1.0), ("rulings in u", in_u, -1.0)] {
+        for backwards in [false, true] {
+            for reversed in [false, true] {
+                let label = format!("{layout}, backwards {backwards}, reversed {reversed}");
+                let (mesh, ladders) = counting(|| {
+                    mesh_trim(
+                        surface.clone(),
+                        &corners,
+                        &[None, None, None, None],
+                        backwards,
+                        reversed,
+                        0.01,
+                    )
+                });
+                let sign = if reversed { -native } else { native };
+                let areas = signed_areas(&mesh);
+                assert_eq!(ladders, 1, "{label}: not laddered");
+                assert!(
+                    areas.iter().all(|&a| a * sign > 0.0),
+                    "{label}: a triangle faces the wrong way: {areas:?}"
+                );
+                let total: f64 = areas.iter().sum();
+                assert!(
+                    (total - sign * 0.5 * width).abs() < 1e-9 * width,
+                    "{label}: area {total}"
+                );
+                let (_, length, most) = boundary(&mesh);
+                assert!(
+                    most <= 2 && (length - perimeter).abs() < 1e-12,
+                    "{label}: boundary {length} of {perimeter}, an edge used {most} times"
+                );
+            }
+        }
+    }
+}
+
+/// A thin trim case's name, trim corners, edge curves and deflection.
+type TrimCase<'a> = (&'a str, &'a [Point3], &'a [Option<NurbsCurve>], f64);
+
+/// Thin trims of a narrow sheet, meshed with every boundary segment once
+/// and covering the trim once, facing +z (or −z reversed) for either wire
+/// direction: the trim `x = 0.1 … 0.9`, `y = 2.2495e-6 … 2.2515e-6` of the
+/// 1 × 9e-6 sheet at a deflection of 1e-6 (the chart mesh covered 5625 times
+/// its 1.6e-9 area in 32 triangles once the ladder refused it), and the
+/// strip `y = 4e-8 … 6e-8` bounded by two straight rational rims weighted
+/// `[1, 1]` and `[1.00001, 1]`, sampled unequally (the chart mesh kept 4 of
+/// its 14 boundary segments and 28.6 % of its area), or by a line and the
+/// rational rim (two samples against eight).
+#[test]
+fn thin_partial_trims_keep_every_boundary_sample() {
+    let sheet = flat_sheet(1.0, 9e-6);
+    let thin = [
+        Point3::new(0.1, 2.2495e-6, 0.0),
+        Point3::new(0.9, 2.2495e-6, 0.0),
+        Point3::new(0.9, 2.2515e-6, 0.0),
+        Point3::new(0.1, 2.2515e-6, 0.0),
+    ];
+    let strip = [
+        Point3::new(0.0, 4e-8, 0.0),
+        Point3::new(1.0, 4e-8, 0.0),
+        Point3::new(1.0, 6e-8, 0.0),
+        Point3::new(0.0, 6e-8, 0.0),
+    ];
+    let rim = |from: Point3, to: Point3, weights: [f64; 2]| {
+        Some(
+            NurbsCurve::new(
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![from, to],
+                weights.to_vec(),
+            )
+            .unwrap(),
+        )
+    };
+    let rims = [
+        rim(strip[0], strip[1], [1.0, 1.0]),
+        None,
+        rim(strip[2], strip[3], [1.00001, 1.0]),
+        None,
+    ];
+    let mixed = [None, None, rims[2].clone(), None];
+    let cases: [TrimCase; 5] = [
+        ("thin trim", &thin, &[None, None, None, None], 1e-6),
+        ("a line against a rational rim", &strip, &mixed, 1e-2),
+        ("rational rims, 1e-2", &strip, &rims, 1e-2),
+        ("rational rims, 1e-4", &strip, &rims, 1e-4),
+        ("rational rims, 1e-6", &strip, &rims, 1e-6),
+    ];
+    for (name, corners, curves, deflection) in cases {
+        let area = (corners[1] - corners[0]).length() * (corners[3] - corners[0]).length();
+        let perimeter =
+            2.0 * ((corners[1] - corners[0]).length() + (corners[3] - corners[0]).length());
+        for backwards in [false, true] {
+            for reversed in [false, true] {
+                let label = format!("{name}, backwards {backwards}, reversed {reversed}");
+                let (mesh, ladders) = counting(|| {
+                    mesh_trim(
+                        sheet.clone(),
+                        corners,
+                        curves,
+                        backwards,
+                        reversed,
+                        deflection,
+                    )
+                });
+                let sign = if reversed { -1.0 } else { 1.0 };
+                let areas = signed_areas(&mesh);
+                let (segments, length, most) = boundary(&mesh);
+                println!(
+                    "{label}: {} triangles, {segments} boundary segments, ladders {ladders}",
+                    areas.len()
+                );
+                assert_eq!(ladders, 1, "{label}: not laddered");
+                assert!(
+                    areas.iter().all(|&a| a * sign > 0.0),
+                    "{label}: a triangle faces the wrong way: {areas:?}"
+                );
+                let total: f64 = areas.iter().sum();
+                assert!(
+                    (total - sign * area).abs() < 1e-9 * area,
+                    "{label}: area {total} of {area}"
+                );
+                assert!(
+                    most <= 2 && (length - perimeter).abs() < 1e-12,
+                    "{label}: boundary {length} of {perimeter}, an edge used {most} times"
+                );
+            }
+        }
+    }
+}
+
+/// The band `S(u, v) = (u, 7e-6 v, c u (1 − u) + 1.2e-7 u v)` with
+/// `c = 1.95804e-4`, bounded by its two parabolic rims, at a deflection of
+/// 1e-6: each rim's seven chords sag 9.99e-7, so the ladder's diagonal,
+/// 1.2e-7 / 28 further off, passes the deflection (1.003e-6 off the band at
+/// its middle). The face is meshed with every measured point (each
+/// triangle's four-division barycentric grid) within the deflection of the
+/// band, vertically against its closed form, every triangle facing +z and
+/// the planform covered once. At 4e-6, where the coarser rims leave room
+/// for the diagonal, the ladder is taken (the measurement declines only what
+/// it must).
+#[test]
+fn rim_chord_error_is_counted_with_the_ladder_error() {
+    let deflection = 1e-6;
+    let c = 1.95804e-4;
+    let width = 7e-6;
+    let height = |x: f64, y: f64| c * x * (1.0 - x) + 1.2e-7 * x * (y / width);
+    let rows = vec![
+        vec![Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, width, 0.0)],
+        vec![
+            Point3::new(0.5, 0.0, 0.5 * c),
+            Point3::new(0.5, width, 0.5 * c + 0.6e-7),
+        ],
+        vec![Point3::new(1.0, 0.0, 0.0), Point3::new(1.0, width, 1.2e-7)],
+    ];
+    let surface = NurbsSurface::new(
+        2,
+        1,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+        rows.clone(),
+        vec![vec![1.0; 2]; 3],
+    )
+    .unwrap();
+    let parabola = |poles: Vec<Point3>| {
+        Some(NurbsCurve::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], poles, vec![1.0; 3]).unwrap())
+    };
+    let corners = [rows[0][0], rows[2][0], rows[2][1], rows[0][1]];
+    let curves = [
+        parabola(vec![rows[0][0], rows[1][0], rows[2][0]]),
+        None,
+        parabola(vec![rows[2][1], rows[1][1], rows[0][1]]),
+        None,
+    ];
+    // At 1e-6 the rims' chord error leaves no room for the ladder's own; at
+    // 4e-6 (fewer, coarser chords) it does, and the ladder is taken: the
+    // measurement declines only what it must.
+    for (deflection, laddered) in [(deflection, None), (4e-6, Some(true))] {
+        let (mesh, ladders) =
+            counting(|| mesh_trim(surface.clone(), &corners, &curves, false, false, deflection));
+        let mut worst = 0.0_f64;
+        for t in mesh.indices.chunks(3) {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|i| mesh.positions[i as usize]);
+            for i in 0..=4 {
+                for j in 0..=4 - i {
+                    let point = a + (b - a) * (f64::from(i) / 4.0) + (c - a) * (f64::from(j) / 4.0);
+                    worst = worst.max((point.z() - height(point.x(), point.y())).abs());
+                }
+            }
+        }
+        let (_, _, most) = boundary(&mesh);
+        let areas = signed_areas(&mesh);
+        let total: f64 = areas.iter().sum();
+        println!(
+            "deflection {deflection:e}: {} triangles, worst {worst:e}, ladders {ladders}",
+            areas.len()
+        );
+        assert!(
+            !areas.is_empty() && most <= 2,
+            "{deflection:e}: mesh: {most}"
+        );
+        assert!(
+            areas.iter().all(|&a| a > 0.0),
+            "{deflection:e}: a triangle faces the wrong way: {areas:?}"
+        );
+        // The rims' chords project onto the planform's straight sides, so the
+        // mesh covers its 1 × 7e-6 planform exactly once.
+        assert!(
+            (total - width).abs() < 1e-9 * width,
+            "{deflection:e}: planform area {total} of {width}"
+        );
+        assert!(
+            worst <= deflection,
+            "{deflection:e}: {worst:e} off the band"
+        );
+        if let Some(laddered) = laddered {
+            assert_eq!(ladders == 1, laddered, "{deflection:e}: ladders {ladders}");
+        }
     }
 }

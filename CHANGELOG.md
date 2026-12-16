@@ -33,10 +33,12 @@ historical predecessor-line records, retained for provenance. The
   stated there, so a vertex pinned onto it within any of its circles'
   tolerances still joins it), and a ruled band narrower than 1e-5 (an
   ellipse or spline edge along a short straight) is meshed as one strip
-  between its rims. The strip is used only when its rims are each
-  other's translates sample for sample, it lies within a quarter of the
-  deflection of the band beyond the rims' own chords, and every triangle
-  faces the band's own normal; any other face keeps its usual mesh. Far
+  between its rims, with every boundary sample, however the rims are
+  sampled and wherever the trim lies on the band. The strip is used only
+  when both rims run one way along the band, every triangle faces within
+  60° of the band's normal at the triangle, and its measured distance from
+  the band, rim chords included, is within the deflection; any other face
+  keeps its usual mesh. Far
   from the origin,
   `solid_volume` can read a tilted profile's fitted faces about 3.5e-4
   low; `mass_properties` reads the tested bodies to within 3e-9 of their
