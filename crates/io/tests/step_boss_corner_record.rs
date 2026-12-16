@@ -518,12 +518,12 @@ fn a_corrupted_or_mismatched_record_is_dropped_on_read() {
 /// A second declaration that reaches a surface through a complex
 /// representation, `( REPRESENTATION(…) SHAPE_REPRESENTATION() )`, counts
 /// like one through a simple representation: the surface it names is left
-/// unrecorded, and the other corner keeps its record. A complex
-/// representation with two `REPRESENTATION` partials counts every
-/// reference it makes, so the first partial cannot hide the second. A
-/// second declaration whose representation does not read as the statement
-/// parser read it drops every record in the file: records are optional,
-/// and Remus never writes such a representation.
+/// unrecorded, and the other corner keeps its record. A second declaration
+/// whose property or representation does not read strictly and in full (a
+/// stray token or character, an overflow in any slot, two
+/// `REPRESENTATION` partials, more partials than the bound) drops every
+/// record in the file: records are optional, and Remus never writes such a
+/// file.
 #[test]
 fn a_second_declaration_through_a_complex_representation_is_counted() {
     let (topo, solid) = shoulder_cap();
@@ -560,13 +560,6 @@ fn a_second_declaration_through_a_complex_representation_is_counted() {
             "complex",
             format!("( REPRESENTATION('', (#{surface}), #{context}) SHAPE_REPRESENTATION() )"),
         ),
-        (
-            "complex, two partials",
-            format!(
-                "( REPRESENTATION('', (#{context}), #{context}) \
-                 REPRESENTATION('', (#{surface}), #{context}) SHAPE_REPRESENTATION() )"
-            ),
-        ),
     ] {
         let (back, read) = import(&second(&representation));
         assert_eq!(
@@ -597,6 +590,29 @@ fn a_second_declaration_through_a_complex_representation_is_counted() {
                  REPRESENTATION('', ({split}), #{context}) )"
             ),
         ),
+        (
+            // Two `REPRESENTATION` partials: neither is read on its own,
+            // the instance is unreadable.
+            "complex, two partials",
+            format!(
+                "( REPRESENTATION('', (#{context}), #{context}) \
+                 REPRESENTATION('', (#{surface}), #{context}) SHAPE_REPRESENTATION() )"
+            ),
+        ),
+        (
+            // Two empty `REPRESENTATION` partials, then seven more, past
+            // the bound: a walk that stopped at the second partial must not
+            // fall back to some looser reading.
+            "two empty partials, then seven more",
+            "( REPRESENTATION('', (), #90) REPRESENTATION('', (), #90) \
+             A() A() A() A() A() A() A() )"
+                .to_owned(),
+        ),
+        (
+            // An overflow in the context, a slot no item is read from.
+            "an overflowing context",
+            format!("REPRESENTATION('', (#{surface}), #18446744073709551616)"),
+        ),
     ] {
         let (back, read) = import(&second(&representation));
         assert_eq!(
@@ -605,6 +621,18 @@ fn a_second_declaration_through_a_complex_representation_is_counted() {
             "{label}: an unreadable second declaration drops every record"
         );
     }
+    // A second declaration whose property does not read strictly (a
+    // no-break space, which the parser does not ignore, before its aspect)
+    // might name either surface, so no record is trusted.
+    let simple = format!("SHAPE_REPRESENTATION('', (#{surface}), #{context})");
+    let unreadable = second(&simple).replacen("', #999990);", "',\u{a0}#999990);", 1);
+    assert_ne!(unreadable, second(&simple));
+    let (back, read) = import(&unreadable);
+    assert_eq!(
+        any_records(&back, read),
+        0,
+        "a no-break space before the aspect"
+    );
 }
 
 /// Malformed or foreign property text never fails the import and is never
@@ -756,16 +784,6 @@ fn malformed_properties_are_ignored() {
             ),
         ),
         (
-            "a token after the payload",
-            edit(
-                property,
-                &property.replace(
-                    &format!("', #{})", entity(aspect)),
-                    &format!("' 0, #{})", entity(aspect)),
-                ),
-            ),
-        ),
-        (
             "assignment removed",
             text.replacen(&format!("{assignment}\n"), "", 1),
         ),
@@ -784,7 +802,58 @@ fn malformed_properties_are_ignored() {
         );
         assert_eq!(trusted_records(&back, read[0]).len(), 1, "{label}");
     }
-    // The untouched file keeps both, so each mutation above dropped one.
+    // A record property, or a link, that does not read strictly and in full
+    // could be a second declaration the reader cannot count, so it drops
+    // every record in the file, the intact one too.
+    let unreadable: Vec<(&str, String)> = vec![
+        (
+            "a token after the payload",
+            edit(
+                property,
+                &property.replace(
+                    &format!("', #{})", entity(aspect)),
+                    &format!("' 0, #{})", entity(aspect)),
+                ),
+            ),
+        ),
+        (
+            "a no-break space before the aspect",
+            edit(
+                property,
+                &property.replace(
+                    &format!("', #{})", entity(aspect)),
+                    &format!("',\u{a0}#{})", entity(aspect)),
+                ),
+            ),
+        ),
+        (
+            "a record property inside a complex instance",
+            text.replacen(
+                property,
+                &format!(
+                    "#{} = ( PROPERTY_DEFINITION{} CHARACTERIZED_OBJECT('', $) );",
+                    entity(property),
+                    &property[property.find('(').unwrap()..property.len() - 1]
+                ),
+                1,
+            ),
+        ),
+    ];
+    for (label, mutated) in unreadable {
+        assert_ne!(mutated, text, "{label}: the mutation applies");
+        let mut back = Topology::new();
+        let read = read_step(&mutated, &mut back)
+            .unwrap_or_else(|error| panic!("{label}: the import failed: {error}"));
+        assert_eq!(read.len(), 1, "{label}");
+        assert_eq!(solid_faces(&back, read[0]).unwrap().len(), faces, "{label}");
+        assert_eq!(
+            any_records(&back, read[0]),
+            0,
+            "{label}: no record is trusted"
+        );
+    }
+    // The untouched file keeps both, so each mutation in the first list
+    // dropped one, and each in the second dropped both.
     let (back, read) = import(&text);
     assert_eq!(any_records(&back, read), 2);
     // A payload spelled with a Part 21 escape is the same string, and reads.

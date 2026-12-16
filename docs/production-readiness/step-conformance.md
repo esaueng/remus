@@ -166,9 +166,8 @@ rules. The opt-in validation properties above do not meet this: their
   twice, even by a link whose representation does not parse; the record's
   shape representation named by a second link; a second declaration that
   reaches the surface by any path, through a simple representation or a
-  complex one's `REPRESENTATION` partial (every reference a complex one
-  makes when it has no such partial or more than one), counted before any
-  chain or payload is checked) or malformed anywhere (another
+  complex one's `REPRESENTATION` partial, counted before any chain or
+  payload is checked) or malformed anywhere (another
   entity type or name, a payload that is not exactly one string literal or
   is in any other spelling, numbers that are not a well-formed record)
   contributes nothing. A record that parses is attached to its
@@ -179,13 +178,21 @@ rules. The opt-in validation properties above do not meet this: their
   other than millimetres) drops it. Declarations are counted by carrying
   who reaches each aspect, assignment, representation and item forward
   once, so the index costs time linear in the file however many
-  declarations, links and items share a path. Every attribute the index
-  reads is lexed as the statement parser lexes it (string literals and URI
-  tokens opaque), and an item list must be references only. If a property
-  or link cannot be read that way, or a representation on a declaration's
-  path has anything else among its items, a reference that overflows, or
-  more than eight partials, no record in the file is trusted: records are
-  optional, and Remus never writes such a file.
+  declarations, links and items share a path. In a file with a
+  declaration, every `PROPERTY_DEFINITION` and
+  `SHAPE_DEFINITION_REPRESENTATION`, and every representation on a
+  declaration's path, is read strictly and in full: lexed to the end of
+  its statement as the statement parser lexes it (string literals and URI
+  tokens opaque), with exactly its attributes, each exactly a string, a
+  reference, `$` where the chain allows it, or a list of references. A
+  complex representation must have exactly one `REPRESENTATION` partial,
+  every other partial empty, and at most eight partials. If any of these
+  does not read that way (a stray token or character such as U+00A0, a
+  reference that overflows in any attribute, a second `REPRESENTATION`
+  partial, too many partials), if a representation on a path is missing,
+  or if a complex instance has a property or link partial, no record in
+  the file is trusted: records are optional, and Remus never writes such
+  a file. A file without a declaration reads as before.
 - **Other readers.** The chain is the validation properties' shape-aspect
   method: readers that do not know the property ignore it as property
   metadata. FreeCAD 1.1.4 (OCCT) reads exported files with and without
@@ -259,8 +266,11 @@ rules. The opt-in validation properties above do not meet this: their
   own surface, or all sharing one surface of that many bytes) and at 100
   and 1 000 shared declaration paths to check it stays linear. A URI
   token in another entity neither hides nor invents a reference to an
-  orphan link (`step_structure.rs`), and a complex representation with two
-  `REPRESENTATION` partials counts every reference it makes
+  orphan link (`step_structure.rs`), and a second declaration or record
+  property that does not read strictly (a no-break space before its
+  aspect, a token after its payload, an overflowing context, two
+  `REPRESENTATION` partials, a run past the partial bound, a property
+  inside a complex instance) drops every record
   (`step_boss_corner_record.rs`).
 - `crates/wasm/src/bindings/io.rs` and `batch.rs`: direct and
   `executeBatchV2` contract tests.
