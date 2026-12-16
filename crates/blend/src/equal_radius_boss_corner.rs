@@ -376,6 +376,11 @@ struct Sources {
     radii: CornerRadii,
     far_x: f64,
     mitre: Vec<EdgeId>,
+    /// The boss's boundary as one walk, when it is stored as touching
+    /// cycles (a unified boss wall: the part beside the block, the seam slit
+    /// and the ring above it) that splice into its outer walk; `None` when
+    /// the boss is stored as one wire.
+    boss_walk: Option<Vec<OrientedEdge>>,
 }
 
 fn invalid(reason: impl Into<String>) -> BlendError {
@@ -555,11 +560,19 @@ fn detect(
     let [end] = ends.as_slice() else {
         return Ok(None);
     };
-    for face in [top, wall, *torus, *vertical, *boss, *end] {
+    for face in [top, wall, *torus, *vertical, *end] {
         if !topo.face(face)?.inner_wires().is_empty() {
             return Ok(None);
         }
     }
+    let boss_walk = if topo.face(*boss)?.inner_wires().is_empty() {
+        None
+    } else {
+        let Some(walk) = spliced_boss_walk(topo, *boss)? else {
+            return Ok(None);
+        };
+        Some(walk)
+    };
     let tv = face_vertices(topo, *torus)?;
     let vv = face_vertices(topo, *vertical)?;
     let joints: Vec<_> = face_vertices(topo, *boss)?
@@ -591,7 +604,23 @@ fn detect(
         radii,
         far_x,
         mitre,
+        boss_walk,
     }))
+}
+
+/// The boss face's boundary as one walk, when its inner wires are touching
+/// cycles that all splice into its outer walk: what `unify_faces` leaves of
+/// a boss wall that stands beside the block and rises above its top with
+/// its seam off the block (the part beside the block, the seam slit and the
+/// ring above it; see [`remus_topology::touching_cycles`]). The walk holds
+/// the same oriented edges, so it bounds the same region. `None` when any
+/// cycle stays a hole.
+fn spliced_boss_walk(
+    topo: &Topology,
+    boss: FaceId,
+) -> Result<Option<Vec<OrientedEdge>>, BlendError> {
+    let walks = remus_topology::touching_cycles::chart_walks(topo, topo.face(boss)?, true)?;
+    Ok((walks.spliced && walks.holes.is_empty()).then_some(walks.outer))
 }
 
 /// The one candidate band, or the one of the call's radius among several.
@@ -1051,6 +1080,15 @@ pub fn blend(
     let et = ew + frame.y * radius + frame.z * radius;
     let mut scope = EditScope::new(topo, original.iter().copied())?;
     let mut map = remus_math::det_hash::DetHashMap::default();
+    // A boss stored as touching cycles is cut as its one walk: every cut
+    // below reads the outer wire, where the cycles holding the contacts and
+    // the old joint may not lie. The result keeps the walk, as the
+    // merged-boss retry's private body does.
+    if let Some(walk) = &source.boss_walk {
+        scope
+            .edit(&mut map)
+            .rewalk_input_face(topo, source.boss, walk.clone())?;
+    }
     let mut nodes = Vec::new();
     for (face, point) in [
         (source.wall, first.p2),

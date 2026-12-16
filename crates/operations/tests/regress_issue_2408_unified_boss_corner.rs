@@ -1,0 +1,745 @@
+//! The equal-radius boss corner on a boss `unify_faces` merged (#2408).
+//!
+//! A 30 x 18 x 24 block fused with an R12, 40-tall boss standing on its
+//! corner edge, the boss turned `seam` degrees about its axis before the
+//! fuse (the fixture of `fillet_boss_corner_seam_angle.rs`), then unified,
+//! as OpenZCAD does after every union. Rounding the straight top edge along
+//! y = 0, the concave ruling below its end and the concave top arc is one
+//! corner: the seam blend builds the concave runs and the convex round
+//! closes the corner over a smooth G1 carrier with its generating record
+//! (`remus_blend`'s equal-radius boss corner).
+//!
+//! With the seam anywhere but (0°, 90°], unification leaves the boss's side
+//! as one face stored as touching cycles: the part beside the block as its
+//! outer wire, the seam slit and the ring above the block as inner wires
+//! (`remus_topology::touching_cycles`). The corner read only outer wires
+//! and refused a boss with any inner wire, so the round fell through to the
+//! ridge chain's ruled band: degree (2, 1), no record, two boundaries off
+//! G1, and +4.975 (R1) / +18.818 (R2) of material against +4.806 / +17.639
+//! at every other seam angle. The corner now reads such a boss as its one
+//! spliced walk, the same oriented edges and so the same region.
+//!
+//! Every unified case must build what the raw fuse with the seam at the
+//! block's corner builds: the same carriers, the same volume to 1e-7
+//! relative and the same material at probes round the corner; the corner
+//! the smooth carrier with a verified record of the call's ball, G1 under
+//! the exact gate to the boss, both bands and the round; valid under strict
+//! validation with a closed, outward mesh; a face record that reads from the
+//! input's faces; and the same answers as the unified boss with its seam at
+//! the corner (which built right before) to the direct edits #2410 keeps
+//! working beside a recorded corner. Controls: the raw fuse at the same seam
+//! angles (the merged-boss retry), the unified boss with the seam at 0° and
+//! 90° (no inner wires, the arc uncut), and a raw partial selection, which
+//! stays refused and leaves the arena as it was.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use remus_blend::cap_reblend::verified_corner_record;
+use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+use remus_io::arena_io::{deserialize_solid, serialize_solid};
+use remus_math::mat::Mat4;
+use remus_math::vec::Point3;
+use remus_operations::blend_ops::fillet_cascade;
+use remus_operations::boolean::{BooleanOp, boolean};
+use remus_operations::heal::unify_faces;
+use remus_operations::measure::solid_volume;
+use remus_operations::primitives::{make_box, make_cylinder};
+use remus_operations::push_pull::move_faces;
+use remus_operations::query::edge_is_g1;
+use remus_operations::resize_blend::{blend_region, resize_blend};
+use remus_operations::tessellate::{
+    TriangleMesh, boundary_edge_count, non_manifold_edge_count, tessellate_solid,
+};
+use remus_operations::transform::transform_solid;
+use remus_operations::validate::validate_solid;
+use remus_topology::Topology;
+use remus_topology::adjacency::AdjacencyIndex;
+use remus_topology::edge::{EdgeCurve, EdgeId};
+use remus_topology::explorer::{face_edges, face_vertices, solid_edges, solid_faces};
+use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::solid::SolidId;
+use remus_topology::validation::validate_shell_closed;
+
+const BOSS: f64 = 12.0;
+const TOP: f64 = 24.0;
+
+/// Seams (degrees from +X, the block's corner) that unification stores as
+/// touching cycles: the issue's 180° and −135°, +135°, just past the block
+/// at 91°, round the far side, and near the corner at −20° and −45° (past
+/// the concave seam band's sweep, which ends 4.4° (R1) and 8.2° (R2) below
+/// the corner).
+const UNIFIED_SEAMS: [f64; 8] = [180.0, -135.0, 135.0, 91.0, 270.0, -45.0, -20.0, 300.0];
+
+/// Seams where unification leaves the boss one face with no inner wire.
+const WHOLE_SEAMS: [f64; 2] = [0.0, 90.0];
+
+const RADII: [f64; 2] = [1.0, 2.0];
+
+/// The block fused with the boss turned `seam_deg` about its axis, unified
+/// when `unify`.
+fn body(topo: &mut Topology, seam_deg: f64, unify: bool) -> SolidId {
+    let boss = make_cylinder(topo, BOSS, 40.0).unwrap();
+    transform_solid(topo, boss, &Mat4::rotation_z(seam_deg.to_radians())).unwrap();
+    let block = make_box(topo, 30.0, 18.0, TOP).unwrap();
+    let fused = boolean(topo, BooleanOp::Fuse, block, boss).unwrap();
+    if unify {
+        unify_faces(topo, fused).unwrap();
+    }
+    fused
+}
+
+fn ends(topo: &Topology, edge: EdgeId) -> (Point3, Point3) {
+    let data = topo.edge(edge).unwrap();
+    (
+        topo.vertex(data.start()).unwrap().point(),
+        topo.vertex(data.end()).unwrap().point(),
+    )
+}
+
+fn edge_between(topo: &Topology, solid: SolidId, a: Point3, b: Point3) -> EdgeId {
+    solid_edges(topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&edge| {
+            let (p, q) = ends(topo, edge);
+            ((p - a).length() < 1e-6 && (q - b).length() < 1e-6)
+                || ((p - b).length() < 1e-6 && (q - a).length() < 1e-6)
+        })
+        .unwrap_or_else(|| panic!("edge {a:?} -- {b:?}"))
+}
+
+/// The pieces of the concave top arc, each with the angles (degrees from
+/// +X) of its two ends, lower first.
+fn arc_pieces(topo: &Topology, solid: SolidId) -> Vec<(EdgeId, f64, f64)> {
+    let on_arc = |q: Point3| {
+        (q.z() - TOP).abs() < 1e-6
+            && (q.x().hypot(q.y()) - BOSS).abs() < 1e-6
+            && q.x() > -1e-6
+            && q.y() > -1e-6
+    };
+    let angle = |q: Point3| q.y().atan2(q.x()).to_degrees();
+    let pieces: Vec<(EdgeId, f64, f64)> = solid_edges(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter_map(|edge| {
+            let (a, b) = ends(topo, edge);
+            (matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Circle(_))
+                && on_arc(a)
+                && on_arc(b))
+            .then(|| (edge, angle(a).min(angle(b)), angle(a).max(angle(b))))
+        })
+        .collect();
+    assert!(!pieces.is_empty(), "no top arc");
+    pieces
+}
+
+/// The convex top edge along y = 0, the concave ruling below its end and
+/// the pieces of the concave top arc `keep` takes (by their end angles).
+fn selection_keeping(
+    topo: &Topology,
+    solid: SolidId,
+    keep: impl Fn(f64, f64) -> bool,
+) -> Vec<EdgeId> {
+    let p = Point3::new;
+    let mut edges = vec![
+        edge_between(topo, solid, p(BOSS, 0.0, TOP), p(30.0, 0.0, TOP)),
+        edge_between(topo, solid, p(BOSS, 0.0, TOP), p(BOSS, 0.0, 0.0)),
+    ];
+    edges.extend(
+        arc_pieces(topo, solid)
+            .into_iter()
+            .filter(|&(_, lo, hi)| keep(lo, hi))
+            .map(|(edge, ..)| edge),
+    );
+    edges
+}
+
+/// The boss's side faces: cylinders of the boss's radius.
+fn boss_faces(topo: &Topology, solid: SolidId) -> Vec<FaceId> {
+    solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| {
+            matches!(topo.face(face).unwrap().surface(),
+                FaceSurface::Cylinder(c) if (c.radius() - BOSS).abs() < 1e-9)
+        })
+        .collect()
+}
+
+/// Face census by carrier, with radii.
+fn census(topo: &Topology, solid: SolidId) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for face in solid_faces(topo, solid).unwrap() {
+        let key = match topo.face(face).unwrap().surface() {
+            FaceSurface::Plane { .. } => "plane".to_owned(),
+            FaceSurface::Cylinder(c) => format!("cylinder {:.3}", c.radius()),
+            FaceSurface::Torus(t) => {
+                format!("torus {:.3}/{:.3}", t.major_radius(), t.minor_radius())
+            }
+            FaceSurface::Nurbs(n) => format!("nurbs ({}, {})", n.degree_u(), n.degree_v()),
+            other => other.type_tag().to_owned(),
+        };
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Probes round the corner: through the convex round, the corner patch and
+/// the concave bands on either side of it.
+fn probes(radius: f64) -> Vec<Point3> {
+    let t = |n: i32, lo: f64, hi: f64| lo + (hi - lo) * f64::from(n) / 5.0;
+    let mut points = Vec::new();
+    for i in 0..6 {
+        for j in 0..6 {
+            for k in 0..6 {
+                points.push(Point3::new(
+                    t(i, BOSS - 0.6 * radius, BOSS + 2.2 * radius),
+                    t(j, -1.6 * radius, 1.6 * radius),
+                    t(k, TOP - 1.6 * radius, TOP + 1.6 * radius),
+                ));
+            }
+        }
+    }
+    points
+}
+
+/// Signed volume of a triangle mesh: positive when it is wound outward.
+fn mesh_volume(mesh: &TriangleMesh) -> f64 {
+    let origin = mesh.positions[0];
+    mesh.indices
+        .chunks(3)
+        .map(|tri| {
+            let a = mesh.positions[tri[0] as usize] - origin;
+            let b = mesh.positions[tri[1] as usize] - origin;
+            let c = mesh.positions[tri[2] as usize] - origin;
+            a.dot(b.cross(c)) / 6.0
+        })
+        .sum()
+}
+
+/// The one NURBS face: the corner patch.
+fn corner(topo: &Topology, solid: SolidId) -> FaceId {
+    let patches: Vec<FaceId> = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Nurbs(_)))
+        .collect();
+    assert_eq!(patches.len(), 1, "one corner patch");
+    patches[0]
+}
+
+/// The shoulder band: the torus of the call's radius.
+fn shoulder(topo: &Topology, solid: SolidId, radius: f64) -> FaceId {
+    let tori: Vec<FaceId> = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| {
+            matches!(topo.face(face).unwrap().surface(),
+                FaceSurface::Torus(t) if (t.minor_radius() - radius).abs() < 1e-9)
+        })
+        .collect();
+    assert_eq!(tori.len(), 1, "one shoulder torus");
+    tori[0]
+}
+
+/// The block's front face, on y = 0.
+fn front(topo: &Topology, solid: SolidId) -> FaceId {
+    let faces: Vec<FaceId> = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| {
+            topo.face(face)
+                .unwrap()
+                .effective_plane_normal()
+                .is_some_and(|normal| normal.y() < -0.999)
+                && face_vertices(topo, face)
+                    .unwrap()
+                    .into_iter()
+                    .all(|vertex| topo.vertex(vertex).unwrap().point().y().abs() < 1e-9)
+        })
+        .collect();
+    assert_eq!(faces.len(), 1, "one front face");
+    faces[0]
+}
+
+/// The corner is the smooth recorded carrier of the call's ball and meets
+/// every neighbour G1 under the exact gate `blend_region` reads: the boss
+/// (twice where the boss's seam crosses it), the seam band, the round and
+/// the shoulder. Returns the neighbours' carriers.
+fn assert_smooth_corner(
+    topo: &Topology,
+    solid: SolidId,
+    radius: f64,
+    label: &str,
+) -> BTreeSet<String> {
+    let patch = corner(topo, solid);
+    let FaceSurface::Nurbs(nurbs) = topo.face(patch).unwrap().surface() else {
+        unreachable!()
+    };
+    assert_eq!(
+        (nurbs.degree_u(), nurbs.degree_v()),
+        (2, 3),
+        "{label}: smooth carrier"
+    );
+    let record = verified_corner_record(nurbs)
+        .unwrap_or_else(|| panic!("{label}: no verified boss-corner record"));
+    assert!((record.radius - radius).abs() < 1e-12, "{label}: ball");
+    assert!((record.boss_radius - BOSS).abs() < 1e-9, "{label}: boss");
+    let adjacency = AdjacencyIndex::build(topo, solid).unwrap();
+    let mut neighbours = BTreeSet::new();
+    for edge in face_edges(topo, patch).unwrap() {
+        let across: Vec<FaceId> = adjacency
+            .faces_for_edge(edge)
+            .iter()
+            .copied()
+            .filter(|&face| face != patch)
+            .collect();
+        let [other] = across.as_slice() else {
+            panic!("{label}: corner edge {edge:?} has neighbours {across:?}")
+        };
+        assert!(
+            edge_is_g1(topo, edge, patch, *other).unwrap(),
+            "{label}: corner not G1 across edge {edge:?} to {}",
+            topo.face(*other).unwrap().surface().type_tag()
+        );
+        neighbours.insert(match topo.face(*other).unwrap().surface() {
+            FaceSurface::Cylinder(c) => format!("cylinder {:.3}", c.radius()),
+            FaceSurface::Torus(t) => format!("torus {:.3}", t.minor_radius()),
+            other => other.type_tag().to_owned(),
+        });
+    }
+    neighbours
+}
+
+/// Valid under both validators, a closed shell, and a closed manifold mesh
+/// wound outward whose volume agrees with the solid's.
+fn assert_valid_closed(topo: &Topology, solid: SolidId, label: &str) -> f64 {
+    let report = validate_solid(topo, solid).unwrap();
+    assert!(report.is_valid(), "{label}: {:?}", report.issues);
+    let strict = remus_check::validate::validate_solid(
+        topo,
+        solid,
+        &remus_check::validate::ValidateOptions::default(),
+    )
+    .unwrap();
+    assert!(strict.is_valid(), "{label}: {:?}", strict.issues);
+    let shell = topo
+        .shell(topo.solid(solid).unwrap().outer_shell())
+        .unwrap();
+    assert!(
+        validate_shell_closed(shell, topo).is_ok(),
+        "{label}: open shell"
+    );
+    let volume = solid_volume(topo, solid, 0.01).unwrap();
+    let mesh = tessellate_solid(topo, solid, 0.02).unwrap();
+    assert_eq!(boundary_edge_count(&mesh), 0, "{label}: open mesh edges");
+    assert_eq!(
+        non_manifold_edge_count(&mesh),
+        0,
+        "{label}: non-manifold mesh edges"
+    );
+    let enclosed = mesh_volume(&mesh);
+    assert!(
+        (enclosed - volume).abs() < 2e-3 * volume,
+        "{label}: mesh encloses {enclosed} against {volume}"
+    );
+    volume
+}
+
+/// What a fillet built and what it answers to, for comparison with the
+/// reference.
+struct Built {
+    census: BTreeMap<String, usize>,
+    neighbours: BTreeSet<String>,
+    added: f64,
+    inside: Vec<Option<bool>>,
+    edits: Vec<(String, Edit)>,
+}
+
+/// The direct edits #2410 keeps working beside a recorded corner, each as
+/// a comparable outcome: the shoulder's blend region, the shoulder resized
+/// both ways, the front moved within and past the seam band's wall limit,
+/// and the corner's record after an arena round trip.
+/// `text` with the arena index after each `face` or `edge` replaced by `#`
+/// and every other number rounded to 1e-9, so outcomes on different arenas
+/// compare (a turned boss's radius reads 12.000000000000002).
+fn without_ids(text: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    for word in text.split(' ') {
+        let entity = words
+            .last()
+            .is_some_and(|last| last.as_str() == "face" || last.as_str() == "edge");
+        let digits = word
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .count();
+        let number = word[..digits].trim_end_matches('.');
+        let rest = &word[number.len()..];
+        if entity && !number.is_empty() {
+            words.push(format!("#{rest}"));
+        } else if let Ok(value) = number.parse::<f64>() {
+            words.push(format!("{}{rest}", (value * 1e9).round() / 1e9));
+        } else {
+            words.push(word.to_owned());
+        }
+    }
+    words.join(" ")
+}
+
+/// How a direct edit came out: the edited solid's volume, or the refusal
+/// without arena indices.
+#[derive(Debug)]
+enum Edit {
+    Built(f64),
+    Refused(String),
+}
+
+impl PartialEq for Edit {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Built(a), Self::Built(b)) => ((a - b) / b).abs() < 1e-7,
+            (Self::Refused(a), Self::Refused(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+fn direct_edits(topo: &Topology, solid: SolidId, radius: f64, label: &str) -> Vec<(String, Edit)> {
+    let mut outcomes = Vec::new();
+    let torus = shoulder(topo, solid, radius);
+    let region = blend_region(topo, solid, torus)
+        .unwrap_or_else(|error| panic!("{label}: shoulder region: {error}"));
+    assert_eq!(region.faces, vec![torus], "{label}: shoulder region");
+    assert!(
+        (region.radius - radius).abs() < 1e-12,
+        "{label}: region radius"
+    );
+    outcomes.push((
+        "shoulder region".to_owned(),
+        Edit::Refused(format!("{} face", region.faces.len())),
+    ));
+    for new_radius in [0.75 * radius, 1.5 * radius] {
+        let mut copy = topo.clone();
+        let outcome = match resize_blend(&mut copy, solid, torus, radius, new_radius) {
+            Ok(resized) => Edit::Built(assert_valid_closed(&copy, resized.solid, label)),
+            Err(error) => Edit::Refused(without_ids(&error.to_string())),
+        };
+        outcomes.push((format!("shoulder to R{new_radius}"), outcome));
+    }
+    for distance in [1.0, 15.0] {
+        let mut copy = topo.clone();
+        let face = front(&copy, solid);
+        let outcome = match move_faces(&mut copy, solid, &[face], distance) {
+            Ok(moved) => Edit::Built(assert_valid_closed(&copy, moved, label)),
+            Err(error) => {
+                Edit::Refused(without_ids(&format!("{:?}: {error}", error.refusal_kind())))
+            }
+        };
+        outcomes.push((format!("front out by {distance}"), outcome));
+    }
+    let bytes = serialize_solid(topo, solid).unwrap();
+    let mut loaded = Topology::new();
+    let restored = deserialize_solid(&bytes, &mut loaded).unwrap();
+    let FaceSurface::Nurbs(nurbs) = loaded.face(corner(&loaded, restored)).unwrap().surface()
+    else {
+        unreachable!()
+    };
+    assert!(
+        verified_corner_record(nurbs).is_some(),
+        "{label}: record lost in the arena round trip"
+    );
+    outcomes
+}
+
+/// The fillet of the selection `keep` takes the arc pieces of, checked
+/// on its own and summarised for comparison with the reference.
+fn build_keeping(seam_deg: f64, unify: bool, radius: f64, keep: KeepPiece) -> Built {
+    let label = format!(
+        "{} seam {seam_deg}°, R{radius}",
+        if unify { "unified" } else { "raw" }
+    );
+    let mut topo = Topology::new();
+    let input = body(&mut topo, seam_deg, unify);
+    let input_faces = solid_faces(&topo, input).unwrap();
+    let input_volume = solid_volume(&topo, input, 0.01).unwrap();
+    let edges = selection_keeping(&topo, input, keep);
+
+    let result = fillet_cascade(&mut topo, input, &edges, radius)
+        .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+    let solid = result.solid;
+
+    // The input is untouched.
+    assert_eq!(
+        solid_faces(&topo, input).unwrap(),
+        input_faces,
+        "{label}: input faces"
+    );
+    assert!(
+        validate_solid(&topo, input).unwrap().is_valid(),
+        "{label}: input invalid"
+    );
+
+    let volume = assert_valid_closed(&topo, solid, &label);
+    let neighbours = assert_smooth_corner(&topo, solid, radius, &label);
+
+    // The record reads from the input's faces, and the corner names the
+    // boss face its contact runs on.
+    let origins = result
+        .face_origins
+        .as_ref()
+        .unwrap_or_else(|| panic!("{label}: no face record"));
+    let output = solid_faces(&topo, solid).unwrap();
+    for face in &input_faces {
+        assert!(
+            origins.survived.iter().any(|(from, _)| from == face) || origins.deleted.contains(face),
+            "{label}: input face {face:?} missing from the record"
+        );
+    }
+    for (from, to) in &origins.survived {
+        assert!(
+            input_faces.contains(from),
+            "{label}: survived from {from:?}"
+        );
+        assert!(output.contains(to), "{label}: survived into {to:?}");
+    }
+    let patch = corner(&topo, solid);
+    let (_, sources) = origins
+        .created
+        .iter()
+        .find(|(face, _)| *face == patch)
+        .unwrap_or_else(|| panic!("{label}: corner not in the record"));
+    assert!(
+        sources.iter().all(|face| input_faces.contains(face)),
+        "{label}: corner from {sources:?}"
+    );
+    let adjacency = AdjacencyIndex::build(&topo, input).unwrap();
+    let boss_on_arc: BTreeSet<FaceId> = edges[2..]
+        .iter()
+        .flat_map(|&edge| adjacency.faces_for_edge(edge).iter().copied())
+        .filter(|face| boss_faces(&topo, input).contains(face))
+        .collect();
+    assert!(
+        boss_on_arc.iter().any(|face| sources.contains(face)),
+        "{label}: corner names no boss face it runs on ({sources:?})"
+    );
+
+    let inside = probes(radius)
+        .into_iter()
+        .map(|point| {
+            match classify_point(&topo, solid, point, &ClassifyOptions::default()).unwrap() {
+                PointClassification::Inside => Some(true),
+                PointClassification::Outside => Some(false),
+                PointClassification::OnBoundary => None,
+            }
+        })
+        .collect();
+    let edits = direct_edits(&topo, solid, radius, &label);
+    Built {
+        census: census(&topo, solid),
+        neighbours,
+        added: volume - input_volume,
+        inside,
+        edits,
+    }
+}
+
+/// Which arc pieces a selection keeps, by their end angles.
+type KeepPiece = fn(f64, f64) -> bool;
+
+/// The whole selection: every piece of the arc.
+fn build(seam_deg: f64, unify: bool, radius: f64) -> Built {
+    build_keeping(seam_deg, unify, radius, |_, _| true)
+}
+
+/// `built` against the raw fuse with the seam at the block's corner: the
+/// same curved carriers (unification also merges the block's coplanar
+/// pieces, so the planes are counted against the unified reference),
+/// neighbours, material and direct-edit answers.
+fn assert_matches(built: &Built, reference: &Built, radius: f64, label: &str) {
+    let curved = |census: &BTreeMap<String, usize>| {
+        census
+            .iter()
+            .filter(|(key, _)| key.as_str() != "plane")
+            .map(|(key, count)| (key.clone(), *count))
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(
+        curved(&built.census),
+        curved(&reference.census),
+        "{label}: census"
+    );
+    assert_eq!(
+        built.neighbours, reference.neighbours,
+        "{label}: neighbours"
+    );
+    assert!(
+        ((built.added - reference.added) / reference.added).abs() < 1e-7,
+        "{label}: added {} against {}",
+        built.added,
+        reference.added
+    );
+    for ((here, there), point) in built
+        .inside
+        .iter()
+        .zip(&reference.inside)
+        .zip(&probes(radius))
+    {
+        if let (Some(here), Some(there)) = (here, there) {
+            assert_eq!(
+                here, there,
+                "{label}: probe {point:?} classifies differently"
+            );
+        }
+    }
+}
+
+/// `built` against the reference of its own family (raw or unified), which
+/// shares its planes: the same census and the same direct-edit answers.
+fn assert_family(built: &Built, reference: &Built, label: &str) {
+    assert_eq!(built.census, reference.census, "{label}: census");
+    assert_eq!(built.edits, reference.edits, "{label}: direct edits");
+}
+
+/// The issue's cases: the unified boss with its seam off the block builds
+/// the reference corner, at both radii.
+#[test]
+fn unified_boss_corner_matches_the_reference_wherever_the_seam_lies() {
+    for radius in RADII {
+        let reference = build(0.0, false, radius);
+        // The unified boss with its seam at the block's corner: one face
+        // and no inner wire, the corner as it built before #2408.
+        let unified = build(0.0, true, radius);
+        assert_matches(
+            &unified,
+            &reference,
+            radius,
+            &format!("unified 0°, R{radius}"),
+        );
+        // The issue's figures for the reference.
+        let expected = if radius < 1.5 { 4.806 } else { 17.639 };
+        assert!(
+            (reference.added - expected).abs() < 1e-3,
+            "R{radius}: reference adds {}",
+            reference.added
+        );
+        for seam in UNIFIED_SEAMS {
+            let label = format!("unified seam {seam}°, R{radius}");
+            // The case under test: the boss is one face stored as touching
+            // cycles.
+            let mut topo = Topology::new();
+            let input = body(&mut topo, seam, true);
+            let bosses = boss_faces(&topo, input);
+            assert_eq!(bosses.len(), 1, "{label}: one boss face");
+            assert!(
+                !topo.face(bosses[0]).unwrap().inner_wires().is_empty(),
+                "{label}: the boss keeps its touching cycles"
+            );
+            let built = build(seam, true, radius);
+            assert_family(&built, &unified, &label);
+            assert_matches(&built, &reference, radius, &label);
+        }
+    }
+}
+
+/// Controls: the raw fuse at the same seams (the merged-boss retry), and
+/// the unified boss whose seam the block's corner holds (one face, no inner
+/// wire, the arc uncut or cut at the seam).
+#[test]
+fn raw_and_whole_boss_controls_build_the_same_corner() {
+    for radius in RADII {
+        let reference = build(0.0, false, radius);
+        for seam in [180.0, -135.0, 135.0] {
+            let label = format!("raw seam {seam}°, R{radius}");
+            let built = build(seam, false, radius);
+            assert_family(&built, &reference, &label);
+            assert_matches(&built, &reference, radius, &label);
+        }
+        let unified = build(0.0, true, radius);
+        for seam in WHOLE_SEAMS {
+            let label = format!("unified seam {seam}°, R{radius}");
+            let mut topo = Topology::new();
+            let input = body(&mut topo, seam, true);
+            let bosses = boss_faces(&topo, input);
+            assert_eq!(bosses.len(), 1, "{label}: one boss face");
+            assert!(
+                topo.face(bosses[0]).unwrap().inner_wires().is_empty(),
+                "{label}: no touching cycles"
+            );
+            let built = build(seam, true, radius);
+            assert_family(&built, &unified, &label);
+            assert_matches(&built, &reference, radius, &label);
+        }
+    }
+}
+
+fn live_counts(topo: &Topology) -> [usize; 9] {
+    [
+        topo.solids().iter().count(),
+        topo.num_shells(),
+        topo.num_faces(),
+        topo.num_wires(),
+        topo.num_edges(),
+        topo.num_vertices(),
+        topo.num_loops(),
+        topo.num_coedges(),
+        topo.num_pcurves(),
+    ]
+}
+
+/// A raw selection that stops partway along the cut top arc stays refused,
+/// and the refusal leaves the arena exactly as it was.
+#[test]
+fn a_raw_partial_arc_selection_stays_refused_and_rolls_back() {
+    for seam in [180.0, -135.0] {
+        for radius in RADII {
+            let label = format!("raw seam {seam}°, R{radius}");
+            let mut topo = Topology::new();
+            let input = body(&mut topo, seam, false);
+            let edges = selection_keeping(&topo, input, |_, hi| hi < 45.5);
+            assert_eq!(edges.len(), 3, "{label}: one arc piece");
+            let before = live_counts(&topo);
+            let faces = solid_faces(&topo, input).unwrap();
+            assert!(
+                fillet_cascade(&mut topo, input, &edges, radius).is_err(),
+                "{label}: partial selection built"
+            );
+            assert_eq!(live_counts(&topo), before, "{label}: arena changed");
+            assert_eq!(solid_faces(&topo, input).unwrap(), faces, "{label}");
+            assert!(validate_solid(&topo, input).unwrap().is_valid(), "{label}");
+        }
+    }
+}
+
+/// On the unified boss the arc's pieces lie between the same two faces and
+/// meet tangentially, so a selection of one piece runs on along the other
+/// as the walking engine's tangent chain does on any body (it built so
+/// before #2408 too, with the ruled corner): the same corner as the whole
+/// selection.
+#[test]
+fn a_unified_partial_arc_selection_runs_on_along_its_tangent_chain() {
+    for radius in RADII {
+        let reference = build(0.0, false, radius);
+        for seam in [180.0, -135.0] {
+            let label = format!("unified partial seam {seam}°, R{radius}");
+            let mut topo = Topology::new();
+            let input = body(&mut topo, seam, true);
+            assert_eq!(
+                selection_keeping(&topo, input, |_, hi| hi < 45.5).len(),
+                3,
+                "{label}: one arc piece"
+            );
+            let built = build_keeping(seam, true, radius, |_, hi| hi < 45.5);
+            let whole = build(seam, true, radius);
+            assert_family(&built, &whole, &label);
+            assert!(
+                ((built.added - whole.added) / whole.added).abs() < 1e-12,
+                "{label}: added {} against the whole selection's {}",
+                built.added,
+                whole.added
+            );
+            assert_matches(&built, &reference, radius, &label);
+        }
+    }
+}

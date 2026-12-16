@@ -32,7 +32,7 @@ use remus_topology::explorer::face_vertices;
 use remus_topology::face::{Face, FaceId};
 use remus_topology::pcurve::PCurve;
 use remus_topology::vertex::{Vertex, VertexId};
-use remus_topology::wire::{Wire, WireId};
+use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
 use crate::BlendError;
 use remus_math::compact_sort::CompactSort;
@@ -339,6 +339,37 @@ impl BodyEdit<'_> {
             }
         }
         Ok(rewritten)
+    }
+
+    /// Replace input `face` in the body under construction by a copy bounded
+    /// by `outer` alone: the same oriented edges as its stored wires read as
+    /// one walk (a boss wall whose touching cycles splice into its outer
+    /// walk; see [`remus_topology::touching_cycles`]), so the same region.
+    /// The copy keeps the pcurve and periodic winding of every edge use, and
+    /// later rewrites of the body edit it in place. Returns the copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlendError`] if `face` is not an input face still in the
+    /// body, or `outer` is not a closed wire.
+    pub(crate) fn rewalk_input_face(
+        &mut self,
+        topo: &mut Topology,
+        face: FaceId,
+        outer: Vec<OrientedEdge>,
+    ) -> Result<FaceId, BlendError> {
+        if self.scope.allocated_face(face)
+            || self.replacements.contains_key(&face)
+            || !self.scope.input_faces.contains(&face)
+        {
+            return Err(BlendError::InvalidInput {
+                reason: "only an input face still in the body can be read as one walk".into(),
+            });
+        }
+        let wire = topo.add_wire(Wire::new(outer, true)?);
+        let copy = copy_face(topo, face, wire, Vec::new())?;
+        self.replacements.insert(face, copy);
+        Ok(copy)
     }
 }
 
