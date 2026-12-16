@@ -132,13 +132,16 @@ pub mod assembly {
         for (&id, product) in &products {
             write_representation(&mut context, product, &items[&Some(id)]);
         }
-        // A shared solid has one B-Rep definition, so its surfaces' records
-        // are written once, on the first component that uses it.
+        // Every face has one STEP surface, however many solids and
+        // components share it, so each surface's record is written once, on
+        // the first component whose solid uses it: a second copy would make
+        // the reader drop both as ambiguous.
         let records = std::mem::take(&mut context.generator_records);
         if !records.is_empty() {
-            let mut written = std::collections::BTreeSet::new();
+            let mut solids_done = std::collections::BTreeSet::new();
+            let mut surfaces_done = std::collections::HashSet::new();
             for (&id, component) in &components {
-                if !written.insert(component.solid) {
+                if !solids_done.insert(component.solid) {
                     continue;
                 }
                 let faces: std::collections::HashSet<u64> = solid_faces(topo, component.solid)?
@@ -147,7 +150,9 @@ pub mod assembly {
                     .collect();
                 let own: Vec<_> = records
                     .iter()
-                    .filter(|(face, ..)| faces.contains(face))
+                    .filter(|(face, surface, _)| {
+                        faces.contains(face) && surfaces_done.insert(*surface)
+                    })
                     .cloned()
                     .collect();
                 let product = &products[&id];
@@ -1047,7 +1052,8 @@ impl StepWriteContext {
     /// product shape `product_definition_shape` (see [`generator_record`]):
     /// a `SHAPE_ASPECT` assigned the surface through the validation
     /// properties' shape-representation chain, and a property on it whose
-    /// representation holds the record's payload.
+    /// description is the record's payload. Five entities, all in AP203's
+    /// `CONFIG_CONTROL_DESIGN`.
     fn write_generator_records(
         &mut self,
         records: &[(u64, u64, SurfaceGenerator)],
@@ -1085,22 +1091,6 @@ impl StepWriteContext {
                 "SHAPE_DEFINITION_REPRESENTATION",
                 &format!("#{assignment}, #{geometry})"),
             );
-            let item = self.next_id();
-            self.write_entity(
-                item,
-                "DESCRIPTIVE_REPRESENTATION_ITEM",
-                &format!(
-                    "{}, {})",
-                    step_string_literal(generator_record::ITEM_NAME),
-                    step_string_literal(&generator_record::encode(record))
-                ),
-            );
-            let representation = self.next_id();
-            self.write_entity(
-                representation,
-                "REPRESENTATION",
-                &format!("'', (#{item}), #{representation_context})"),
-            );
             let property = self.next_id();
             self.write_entity(
                 property,
@@ -1108,14 +1098,8 @@ impl StepWriteContext {
                 &format!(
                     "{}, {}, #{aspect})",
                     step_string_literal(generator_record::PROPERTY_NAME),
-                    step_string_literal(generator_record::PROPERTY_DESCRIPTION)
+                    step_string_literal(&generator_record::encode(record))
                 ),
-            );
-            let link = self.next_id();
-            self.write_entity(
-                link,
-                "PROPERTY_DEFINITION_REPRESENTATION",
-                &format!("#{property}, #{representation})"),
             );
         }
     }

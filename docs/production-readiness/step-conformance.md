@@ -119,18 +119,16 @@ A fitted B-spline surface may carry the generating record of the engine
 that built it (today the equal-radius boss corner's rolling ball,
 `SurfaceGenerator::BossCornerBall`). Cap edits read the corner only
 through that record, so the writer exports it and the reader restores it.
-It is Remus-namespaced metadata, written with the same AP203-compatible
-shape-aspect chain as the geometric validation properties above:
+It is Remus-namespaced metadata. The surface is identified with the
+shape-aspect chain the geometric validation properties above use for their
+solid, and the record is the description of a property on that aspect:
 
 ```text
 #a = SHAPE_ASPECT('remus surface generator', 'surface #s', #product_definition_shape, .F.);
 #b = PROPERTY_DEFINITION('', 'Shape for Remus Surface Generator', #a);
 #c = SHAPE_REPRESENTATION('', (#s), #context);
 #d = SHAPE_DEFINITION_REPRESENTATION(#b, #c);
-#e = DESCRIPTIVE_REPRESENTATION_ITEM('remus surface generator record', 'v1 3ff0000000000000 ...');
-#f = REPRESENTATION('', (#e), #context);
-#g = PROPERTY_DEFINITION('remus surface generator', 'generating record of a fitted surface', #a);
-#h = PROPERTY_DEFINITION_REPRESENTATION(#g, #f);
+#e = PROPERTY_DEFINITION('remus surface generator', 'v1 3ff0000000000000 ...', #a);
 ```
 
 `#s` is the face's `B_SPLINE_SURFACE`. The payload is `v1` followed by
@@ -138,10 +136,21 @@ the record's flat number form (`SurfaceGenerator::to_values`, the numbers
 the arena `generator` key and snapshot format 2 store), each number as its
 IEEE-754 bit pattern in sixteen lowercase hexadecimal digits, separated by
 single spaces, so every value (signed zeros included) reads back bit for
-bit. `DESCRIPTIVE_REPRESENTATION_ITEM` is an ISO 10303-41/45 entity of
-AP203 edition 2, AP214 and AP242; the header still names
-`CONFIG_CONTROL_DESIGN`, as it does for the validation properties' measure
-items.
+bit.
+
+**Schema.** All five entity types are in `CONFIG_CONTROL_DESIGN`, the AP203
+schema the header declares, and in AP214 and AP242. AP203's global rules
+admit no plain `REPRESENTATION` (`subtype_mandatory_representation`) and a
+plain `SHAPE_REPRESENTATION` only as a shape aspect's geometry
+(`subtype_mandatory_shape_representation`), which `#c` is; the schema has
+no descriptive or measure representation item, so the payload is a property
+description (`text`) rather than a representation item.
+`the_records_stay_inside_the_declared_schema` checks every entity of an
+export with records against the schema's entity list
+(`crates/io/tests/data/config_control_design_entities.txt`) and these two
+rules. The opt-in validation properties above do not meet this: their
+`MEASURE_REPRESENTATION_ITEM`s and plain `REPRESENTATION` are not
+`CONFIG_CONTROL_DESIGN` (known limit below).
 
 - **Write.** Only a record that regenerates its stored carrier under the
   cap reader's own check (`verified_corner_record`: the builder's fold
@@ -150,13 +159,13 @@ items.
   surface exports unrecorded. A file with no recorded surface is byte for
   byte the export it was before; the record entities follow the product
   shape's `SHAPE_DEFINITION_REPRESENTATION` and add nothing else. The
-  assembly writer writes a shared solid's records once, on the first
-  component that uses it.
+  assembly writer writes each surface's record once, on the first
+  component whose solid uses it, however many solids share the face.
 - **Read.** The index is built once per import and never fails the
   import. A chain that is incomplete, ambiguous (a definition linked twice,
-  two records on one surface) or malformed anywhere (another item type or
-  name, a payload in any other spelling, numbers that are not a well-formed
-  record) contributes nothing. A record that parses is attached to its
+  two declarations resolving to one surface, whatever their payloads) or
+  malformed anywhere (another entity type or name, a payload in any other
+  spelling, numbers that are not a well-formed record) contributes nothing. A record that parses is attached to its
   imported `B_SPLINE_SURFACE` only when the same check passes against the
   imported net; otherwise the surface imports unrecorded and a cap edit
   through it refuses with `UnrecordedCorner`, as before. Units are not
@@ -166,12 +175,19 @@ items.
   method: readers that do not know the property ignore it as property
   metadata. FreeCAD 1.1.4 (OCCT) reads exported files with and without
   records as the same single valid solid, with no extra shapes. Remus's
-  assembly reader skips the property's shape representation; it still
-  refuses other shape definitions that are not product shapes, such as the
-  validation properties' (unchanged).
+  structure and assembly readers treat a `SHAPE_DEFINITION_REPRESENTATION`
+  of a property definition (a shape aspect's geometry: this property's or
+  the validation properties') or of a definition the file no longer holds
+  as no product's shape, so a record orphaned by metadata cleanup is
+  dropped and the product geometry reads.
 
 ## Known deviations and limits
 
+- The opt-in validation properties write `MEASURE_REPRESENTATION_ITEM`s in
+  a plain `REPRESENTATION` under the AP203 `CONFIG_CONTROL_DESIGN` header;
+  neither is admitted by that schema (edition 1), so a schema-enforcing
+  receiver may reject such an export. Default exports, with or without
+  surface-generator records, stay inside the schema.
 - The writer remains AP203; AP242 schema output is O5.3. The geometry-level
   assignment therefore uses the Recommended Practice's Shape Representation
   method rather than `GEOMETRIC_ITEM_SPECIFIC_USAGE`.
@@ -199,8 +215,12 @@ items.
 - `crates/io/tests/step_boss_corner_record.rs`: surface-generator records
   through a STEP round trip (the joined-cap moves match the session), stale
   records not written, edited, swapped and doubled records dropped on read,
-  malformed and foreign property text ignored, a file without the property
-  read as before, and the validation, structure and assembly entry points.
+  malformed and foreign property text ignored (a malformed second
+  declaration still makes its surface ambiguous), a file without the
+  property read as before, the validation, structure and assembly entry
+  points, an orphaned record link that leaves the product geometry readable,
+  one record per surface shared by two assembly solids, and every entity of
+  an export with records inside `CONFIG_CONTROL_DESIGN`.
 - `crates/wasm/src/bindings/io.rs` and `batch.rs`: direct and
   `executeBatchV2` contract tests.
 - `scripts/test-wasm-smoke.mjs`: shipped-package direct/batch success,

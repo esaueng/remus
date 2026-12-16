@@ -3,19 +3,23 @@
 //!
 //! A fitted surface's record (the equal-radius boss corner's rolling ball)
 //! is what cap edits read the corner from. STEP has no entity for it, so the
-//! writer attaches it to the surface through the CAx-IF shape-aspect
-//! property chain the geometric validation properties already use: a
+//! writer attaches it to the surface through the shape-aspect chain the
+//! CAx-IF geometric validation properties use to identify their solid: a
 //! `SHAPE_ASPECT` identifies the `B_SPLINE_SURFACE` through
 //! `PROPERTY_DEFINITION('', 'Shape for Remus Surface Generator', ...)` →
 //! `SHAPE_DEFINITION_REPRESENTATION` → `SHAPE_REPRESENTATION` (whose only
 //! item is the surface), and a `PROPERTY_DEFINITION('remus surface
-//! generator', ...)` on that aspect holds, through a
-//! `PROPERTY_DEFINITION_REPRESENTATION`, a `REPRESENTATION` whose only item
-//! is a `DESCRIPTIVE_REPRESENTATION_ITEM` carrying the record's flat number
-//! form ([`SurfaceGenerator::to_values`], as the arena and snapshot formats
-//! store it) as IEEE-754 bit patterns: `v1` and then each number as sixteen
-//! lowercase hexadecimal digits, separated by single spaces. Readers that do
-//! not know the property skip it as metadata they do not consume.
+//! generator', '<payload>', ...)` on that aspect carries the record in its
+//! description: the record's flat number form
+//! ([`SurfaceGenerator::to_values`], as the arena and snapshot formats store
+//! it) as IEEE-754 bit patterns, `v1` and then each number as sixteen
+//! lowercase hexadecimal digits, separated by single spaces. Every one of
+//! these entities is in the AP203 schema the writer declares
+//! (`CONFIG_CONTROL_DESIGN`, whose global rules admit a plain
+//! `SHAPE_REPRESENTATION` only for a shape aspect and no plain
+//! `REPRESENTATION` or descriptive item at all), as in AP214 and AP242.
+//! Readers that do not know the property skip it as metadata they do not
+//! consume.
 //!
 //! The record is trusted on neither side for what it states. The writer
 //! writes it only while it regenerates the stored carrier under the cap
@@ -32,15 +36,11 @@ use remus_math::nurbs::surface::NurbsSurface;
 use remus_operations::blend_ops::verified_corner_record;
 
 /// The name of the `SHAPE_ASPECT` and of the `PROPERTY_DEFINITION` that
-/// carry a record.
+/// carry a record (in that property's description, [`encode`]).
 pub(super) const PROPERTY_NAME: &str = "remus surface generator";
 /// The description of the `PROPERTY_DEFINITION` that assigns the aspect its
 /// surface (the validation properties' `'Shape for Validation Properties'`).
 pub(super) const ASSIGNMENT: &str = "Shape for Remus Surface Generator";
-/// The record property's description.
-pub(super) const PROPERTY_DESCRIPTION: &str = "generating record of a fitted surface";
-/// The name of the `DESCRIPTIVE_REPRESENTATION_ITEM` holding the record.
-pub(super) const ITEM_NAME: &str = "remus surface generator record";
 /// The payload's version word.
 const VERSION: &str = "v1";
 /// Hexadecimal digits of one number.

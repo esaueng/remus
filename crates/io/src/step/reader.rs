@@ -294,9 +294,16 @@ pub mod assembly {
             }) {
                 let slots = split_attr_slots(&instance.attrs);
                 let shape_ref = reference(&slots, 0)?;
-                // The surface a Remus generator property's shape aspect is
-                // assigned is no product's shape.
-                if super::generator_record::is_generator_assignment(entities, shape_ref) {
+                // A property-of-a-shape representation (a shape aspect's
+                // geometry: a Remus generator property's surface, validation
+                // properties) or one whose definition the file no longer
+                // holds (metadata cleanup that left the link behind) is no
+                // product's shape.
+                if entities.get(&shape_ref).is_none_or(|definition| {
+                    definition
+                        .type_str()
+                        .eq_ignore_ascii_case("PROPERTY_DEFINITION")
+                }) {
                     continue;
                 }
                 let shape = entity(entities, shape_ref, "PRODUCT_DEFINITION_SHAPE")?;

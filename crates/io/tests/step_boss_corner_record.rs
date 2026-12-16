@@ -33,12 +33,15 @@ use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::explorer::{solid_edges, solid_faces};
 use remus_topology::face::{FaceId, FaceSurface};
-use remus_topology::solid::SolidId;
+use remus_topology::solid::{Solid, SolidId};
 
 /// The block's height: the shoulder plane.
 const SHOULDER: f64 = 19.1;
-/// The record property's item, as the writer names it.
-const ITEM: &str = "DESCRIPTIVE_REPRESENTATION_ITEM('remus surface generator record', '";
+/// The record property, as the writer names it; its description is the
+/// payload.
+const ITEM: &str = "PROPERTY_DEFINITION('remus surface generator', '";
+/// Entities the writer emits per record.
+const PER_RECORD: usize = 5;
 
 fn ends(topo: &Topology, edge: EdgeId) -> (Point3, Point3) {
     let data = topo.edge(edge).unwrap();
@@ -214,7 +217,7 @@ fn payload_lines(text: &str) -> Vec<&str> {
 /// `text` with the record payload of `line` replaced by `payload`.
 fn with_payload(text: &str, line: &str, payload: &str) -> String {
     let start = line.find(ITEM).unwrap() + ITEM.len();
-    let end = line.rfind("');").unwrap();
+    let end = line.rfind("', #").unwrap();
     text.replacen(
         line,
         &format!("{}{payload}{}", &line[..start], &line[end..]),
@@ -224,7 +227,7 @@ fn with_payload(text: &str, line: &str, payload: &str) -> String {
 
 fn payload(line: &str) -> &str {
     let start = line.find(ITEM).unwrap() + ITEM.len();
-    &line[start..line.rfind("');").unwrap()]
+    &line[start..line.rfind("', #").unwrap()]
 }
 
 /// The entity number a line `#n = ...` defines.
@@ -254,14 +257,14 @@ fn line_of(text: &str, id: u64) -> &str {
     text.lines().find(|line| line.starts_with(&prefix)).unwrap()
 }
 
-/// The record entities the writer emits after the product shape: eight per
-/// record, from each `SHAPE_ASPECT` to its `PROPERTY_DEFINITION_REPRESENTATION`.
+/// The record entities the writer emits after the product shape: five per
+/// record, from each `SHAPE_ASPECT` to its record `PROPERTY_DEFINITION`.
 fn record_lines(text: &str) -> Vec<&str> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     for (at, line) in lines.iter().enumerate() {
         if line.contains("SHAPE_ASPECT('remus surface generator'") {
-            out.extend(&lines[at..at + 8]);
+            out.extend(&lines[at..at + PER_RECORD]);
         }
     }
     out
@@ -314,7 +317,7 @@ fn a_file_without_the_property_reads_as_before() {
     let (mut topo, solid) = shoulder_cap();
     let text = write_step(&topo, &[solid]).unwrap();
     let lines = record_lines(&text);
-    assert_eq!(lines.len(), 16);
+    assert_eq!(lines.len(), 2 * PER_RECORD);
     // The same body with its records stripped (a new net starts without).
     for face in nurbs_faces(&topo, solid) {
         let surface = nurbs(&topo, face);
@@ -461,6 +464,36 @@ fn a_corrupted_or_mismatched_record_is_dropped_on_read() {
         0,
         "a surface named twice is not trusted"
     );
+    // The same, with the second declaration's payload truncated: it still
+    // names the surface, so the first is not taken as the only one.
+    let words: Vec<&str> = payload(lines[1]).split(' ').collect();
+    let truncated = with_payload(&doubled, lines[1], &words[..words.len() - 1].join(" "));
+    let (back, read) = import(&truncated);
+    assert_eq!(
+        any_records(&back, read),
+        0,
+        "a malformed second declaration still makes the surface ambiguous"
+    );
+    // A second, malformed declaration on the first record's own aspect.
+    let aspect = text
+        .lines()
+        .find(|line| line.contains("SHAPE_ASPECT('remus surface generator'"))
+        .unwrap();
+    let second = text.replacen(
+        lines[0],
+        &format!(
+            "{}\n#999998 = {ITEM}v1 3ff0', #{});",
+            lines[0],
+            entity(aspect)
+        ),
+        1,
+    );
+    let (back, read) = import(&second);
+    assert_eq!(
+        any_records(&back, read),
+        1,
+        "a second declaration on one aspect leaves that surface unrecorded"
+    );
 }
 
 /// Malformed or foreign property text never fails the import and is never
@@ -473,20 +506,11 @@ fn malformed_properties_are_ignored() {
     let good = payload(lines[0]);
     let item = lines[0];
     let records = record_lines(&text);
-    let first: Vec<&str> = records[..8].to_vec();
-    let [
-        aspect,
-        assignment,
-        geometry,
-        _,
-        _,
-        representation,
-        property,
-        link,
-    ] = first[..]
-    else {
+    let first: Vec<&str> = records[..PER_RECORD].to_vec();
+    let [aspect, assignment, geometry, assignment_link, property] = first[..] else {
         unreachable!()
     };
+    assert_eq!(property, item);
     let faces = solid_faces(&topo, solid).unwrap().len();
     let words: Vec<&str> = good.split(' ').collect();
     let huge = format!("{good}{}", " 3ff0000000000000".repeat(200_000));
@@ -520,45 +544,25 @@ fn malformed_properties_are_ignored() {
         ),
         ("huge payload", with_payload(&text, item, &huge)),
         (
-            "item renamed",
-            edit(
-                item,
-                &item.replace("generator record'", "generator recorded'"),
-            ),
+            "property renamed",
+            edit(property, &property.replace("generator'", "generators'")),
         ),
         (
             "payload not a string",
             edit(
-                item,
-                &format!("{}1.0);", &item[..item.find(", '").unwrap() + 2]),
+                property,
+                &format!(
+                    "{}$, #{});",
+                    &property[..property.find(", '").unwrap() + 2],
+                    entity(aspect)
+                ),
             ),
         ),
         (
-            "item of another type",
+            "property of another type",
             edit(
-                item,
-                &item.replace("DESCRIPTIVE_REPRESENTATION_ITEM", "REPRESENTATION_ITEM"),
-            ),
-        ),
-        (
-            "two items",
-            edit(
-                representation,
-                &representation.replace("(#", &format!("(#{}, #", entity(item))),
-            ),
-        ),
-        (
-            "no items",
-            edit(
-                representation,
-                &representation.replace(&format!("(#{})", entity(item)), "()"),
-            ),
-        ),
-        (
-            "dangling representation",
-            edit(
-                link,
-                &link.replace(&format!("#{})", entity(representation)), "#999999)"),
+                property,
+                &property.replace("PROPERTY_DEFINITION(", "GENERAL_PROPERTY("),
             ),
         ),
         (
@@ -607,16 +611,20 @@ fn malformed_properties_are_ignored() {
             )
         }),
         (
-            "duplicate property link",
+            "assignment linked twice",
             text.replacen(
-                link,
+                assignment_link,
                 &format!(
-                    "{link}\n#999998 = PROPERTY_DEFINITION_REPRESENTATION(#{}, #{});",
-                    entity(property),
-                    entity(representation)
+                    "{assignment_link}\n#999998 = SHAPE_DEFINITION_REPRESENTATION(#{}, #{});",
+                    entity(assignment),
+                    entity(geometry)
                 ),
                 1,
             ),
+        ),
+        (
+            "assignment removed",
+            text.replacen(&format!("{assignment}\n"), "", 1),
         ),
     ];
     for (label, mutated) in mutations {
@@ -698,4 +706,203 @@ fn the_records_survive_the_other_step_entry_points() {
     let read = read_step_assembly(&text, &mut back).unwrap();
     assert_eq!(read.solids.len(), 1);
     assert_eq!(trusted_records(&back, read.solids[0]), records);
+}
+
+/// Every entity type of a Part 21 data section: each simple instance's
+/// type, and each partial type of a complex instance `( A(..) B(..) )`.
+fn entity_types(text: &str) -> Vec<(u64, Vec<String>)> {
+    let data = &text[text.find("DATA;").unwrap()..];
+    data.lines()
+        .filter(|line| line.starts_with('#'))
+        .map(|line| {
+            let body = line[line.find('=').unwrap() + 1..].trim();
+            let mut types = Vec::new();
+            let (mut depth, mut quoted, mut word) = (0usize, false, String::new());
+            let complex = body.starts_with('(');
+            for ch in body.chars() {
+                if quoted {
+                    quoted = ch != '\'';
+                    continue;
+                }
+                match ch {
+                    '\'' => quoted = true,
+                    '(' => {
+                        if depth == usize::from(complex) && !word.trim().is_empty() {
+                            types.push(word.trim().to_string());
+                        }
+                        word.clear();
+                        depth += 1;
+                    }
+                    ')' => {
+                        word.clear();
+                        depth -= 1;
+                    }
+                    _ if depth == usize::from(complex) => word.push(ch),
+                    _ => {}
+                }
+            }
+            (entity(line), types)
+        })
+        .collect()
+}
+
+/// The writer declares AP203 (`CONFIG_CONTROL_DESIGN`), and the record
+/// entities keep the file inside it: every entity type is in that schema,
+/// no instance is a plain `REPRESENTATION` (its global rule
+/// `subtype_mandatory_representation`), and every plain
+/// `SHAPE_REPRESENTATION` defines a shape aspect
+/// (`subtype_mandatory_shape_representation`). A schema-checking receiver
+/// can then accept the part with its records.
+#[test]
+fn the_records_stay_inside_the_declared_schema() {
+    let schema: std::collections::HashSet<&str> =
+        include_str!("data/config_control_design_entities.txt")
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.is_empty())
+            .collect();
+    let (topo, solid) = shoulder_cap();
+    let text = write_step(&topo, &[solid]).unwrap();
+    assert!(text.contains("FILE_SCHEMA(('CONFIG_CONTROL_DESIGN'));"));
+    assert_eq!(payload_lines(&text).len(), 2);
+    let types = entity_types(&text);
+    let type_of = |id: u64| -> String {
+        let (_, types) = types.iter().find(|(entity, _)| *entity == id).unwrap();
+        assert_eq!(types.len(), 1, "#{id} is a simple instance");
+        types[0].clone()
+    };
+    for (id, names) in &types {
+        assert!(!names.is_empty(), "#{id} has a type");
+        for name in names {
+            assert!(
+                schema.contains(name.as_str()),
+                "#{id}: {name} is not a CONFIG_CONTROL_DESIGN entity"
+            );
+        }
+        assert_ne!(
+            names.as_slice(),
+            ["REPRESENTATION"],
+            "#{id}: a plain REPRESENTATION"
+        );
+    }
+    // Each plain SHAPE_REPRESENTATION is the geometry of a shape aspect.
+    let links: Vec<(u64, u64)> = text
+        .lines()
+        .filter(|line| line.contains("= SHAPE_DEFINITION_REPRESENTATION("))
+        .map(|line| {
+            let refs: Vec<u64> = line
+                .split('#')
+                .skip(2)
+                .map(|tail| {
+                    tail.split(|ch: char| !ch.is_ascii_digit())
+                        .next()
+                        .unwrap()
+                        .parse()
+                        .unwrap()
+                })
+                .collect();
+            (refs[0], refs[1])
+        })
+        .collect();
+    let mut plain = 0;
+    for (id, names) in &types {
+        if names.as_slice() != ["SHAPE_REPRESENTATION"] {
+            continue;
+        }
+        plain += 1;
+        let users: Vec<u64> = links
+            .iter()
+            .filter(|(_, representation)| representation == id)
+            .map(|(definition, _)| *definition)
+            .collect();
+        assert!(!users.is_empty(), "#{id} is used");
+        for definition in users {
+            assert_eq!(type_of(definition), "PROPERTY_DEFINITION");
+            let line = line_of(&text, definition);
+            let aspect: u64 = line[line.rfind('#').unwrap() + 1..line.rfind(')').unwrap()]
+                .parse()
+                .unwrap();
+            assert_eq!(
+                type_of(aspect),
+                "SHAPE_ASPECT",
+                "#{id} defines a shape aspect"
+            );
+        }
+    }
+    assert_eq!(plain, 2, "one aspect geometry per record");
+}
+
+/// Metadata cleanup that deletes a record's assignment and leaves its
+/// `SHAPE_DEFINITION_REPRESENTATION` behind does not fail any reader: the
+/// product geometry reads, and only that record is lost.
+#[test]
+fn an_orphaned_record_link_keeps_the_product_geometry() {
+    let (topo, solid) = shoulder_cap();
+    let faces = solid_faces(&topo, solid).unwrap().len();
+    let orphan = |text: &str| -> String {
+        let assignment = text
+            .lines()
+            .find(|line| line.contains("'Shape for Remus Surface Generator'"))
+            .unwrap();
+        text.replacen(&format!("{assignment}\n"), "", 1)
+    };
+
+    let text = orphan(&write_step(&topo, &[solid]).unwrap());
+    let mut back = Topology::new();
+    let read = read_step(&text, &mut back).unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(solid_faces(&back, read[0]).unwrap().len(), faces);
+    assert_eq!(any_records(&back, read[0]), 1);
+    let mut back = Topology::new();
+    let structure = read_step_structure(&text, &mut back).unwrap();
+    assert_eq!(structure.solids.len(), 1);
+    assert_eq!(
+        solid_faces(&back, structure.solids[0]).unwrap().len(),
+        faces
+    );
+    assert_eq!(any_records(&back, structure.solids[0]), 1);
+
+    let mut assembly = Assembly::new("pair");
+    assembly.add_root_component("left", solid, Mat4::identity());
+    assembly.add_root_component("right", solid, Mat4::translation(50.0, 0.0, 0.0));
+    let text = orphan(&write_step_assembly(&topo, &assembly).unwrap());
+    let mut back = Topology::new();
+    let read = read_step_assembly(&text, &mut back).unwrap();
+    assert_eq!(read.solids.len(), 1);
+    assert_eq!(read.assembly.component_count(), 2);
+    assert_eq!(solid_faces(&back, read.solids[0]).unwrap().len(), faces);
+    assert_eq!(any_records(&back, read.solids[0]), 1);
+    let mut back = Topology::new();
+    let structure = read_step_structure(&text, &mut back).unwrap();
+    assert!(!structure.solids.is_empty());
+    for &read in &structure.solids {
+        assert_eq!(solid_faces(&back, read).unwrap().len(), faces);
+        assert_eq!(any_records(&back, read), 1);
+    }
+}
+
+/// Two distinct assembly solids built on one shell share every face, so
+/// every face has one STEP surface: each record is written once, not once
+/// per solid (two copies would make the reader drop both as ambiguous).
+#[test]
+fn distinct_solids_sharing_a_face_write_its_record_once() {
+    let (mut topo, solid) = shoulder_cap();
+    let records = trusted_records(&topo, solid);
+    let shell = topo.solid(solid).unwrap().outer_shell();
+    let twin = topo.add_solid(Solid::new(shell, Vec::new()));
+    assert_ne!(twin, solid);
+    let mut assembly = Assembly::new("twins");
+    assembly.add_root_component("left", solid, Mat4::identity());
+    assembly.add_root_component("right", twin, Mat4::translation(50.0, 0.0, 0.0));
+    let text = write_step_assembly(&topo, &assembly).unwrap();
+    assert_eq!(
+        payload_lines(&text).len(),
+        2,
+        "a surface shared by two solids carries its record once"
+    );
+    let mut back = Topology::new();
+    let read = read_step_assembly(&text, &mut back).unwrap();
+    assert!(!read.solids.is_empty());
+    for &read in &read.solids {
+        assert_eq!(trusted_records(&back, read), records);
+    }
 }
