@@ -287,6 +287,9 @@ pub mod assembly {
             let mut formations = BTreeMap::new();
             let mut labels = BTreeMap::new();
             let mut definition_products = BTreeMap::new();
+            // The record links whose definition is gone, found once for
+            // the whole file when the first dangling link needs them.
+            let mut record_links = None;
             for (&link_id, instance) in ordered.iter().filter(|(_, entity)| {
                 entity
                     .type_str()
@@ -304,7 +307,11 @@ pub mod assembly {
                     Some(definition) => definition
                         .type_str()
                         .eq_ignore_ascii_case("PROPERTY_DEFINITION"),
-                    None => super::generator_record::is_record_geometry_link(entities, link_id),
+                    None => record_links
+                        .get_or_insert_with(|| {
+                            super::generator_record::record_geometry_links(entities)
+                        })
+                        .contains(&link_id),
                 };
                 if skip {
                     continue;

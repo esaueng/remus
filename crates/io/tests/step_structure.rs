@@ -656,6 +656,103 @@ fn a_related_surface_link_without_its_definition_refuses() {
     }
 }
 
+/// The part's shape link with its `PRODUCT_DEFINITION_SHAPE` gone and its
+/// representation reduced to one item, `#345 = {item}` (the block's solid
+/// `#15` replaced by a point, so it is no body of its own).
+fn part_with_one_unowned_item(item: &str) -> String {
+    let text = replace_entity(PART, 10, "#10 = SHAPE_REPRESENTATION('',(#345),#357);");
+    let text = replace_entity(&text, 15, "#15 = CARTESIAN_POINT('',(0.,0.,0.));");
+    let text = replace_entity(&text, 345, &format!("#345 = {item};"));
+    let shape = "#4 = PRODUCT_DEFINITION_SHAPE('','',#5);\n";
+    assert!(text.contains(shape));
+    append_entities(
+        &text.replacen(shape, "", 1),
+        "#9310 = CARTESIAN_POINT('',(0.,0.,50.));\n\
+         #9311 = CARTESIAN_POINT('',(0.,1.,50.));\n\
+         #9312 = CARTESIAN_POINT('',(1.,0.,50.));\n\
+         #9313 = CARTESIAN_POINT('',(1.,1.,50.));",
+    )
+}
+
+/// A dangling product shape link whose one item is a complex instance with
+/// a B-spline surface partial is still product geometry when another
+/// partial makes it a solid: only an item that is a B-spline surface and
+/// nothing else marks a generator record's link, so this one refuses as
+/// any product link without its definition does.
+#[test]
+fn a_dangling_link_to_a_surface_and_solid_item_refuses() {
+    let mixed = "( BOUNDED_SURFACE() \
+         B_SPLINE_SURFACE(1,1,((#9310,#9311),(#9312,#9313)),.UNSPECIFIED.,.F.,.F.,.F.) \
+         B_SPLINE_SURFACE_WITH_KNOTS((2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.) \
+         GEOMETRIC_REPRESENTATION_ITEM() MANIFOLD_SOLID_BREP(#346) \
+         REPRESENTATION_ITEM('') SOLID_MODEL() SURFACE() )";
+    let text = part_with_one_unowned_item(mixed);
+    let error = refuses_atomically(&text);
+    assert!(
+        error
+            .to_string()
+            .contains("shape definition #3 has no shape"),
+        "{error}"
+    );
+    let error = step::read_step_assembly(&text, &mut Topology::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("expected PRODUCT_DEFINITION_SHAPE at #4"),
+        "{error}"
+    );
+
+    // The same link to a surface and nothing else is a record's link: the
+    // structure reader skips it rather than refusing, and the assembly
+    // reader gets past it to find no product left to place.
+    let text = part_with_one_unowned_item(COMPLEX_SURFACE);
+    step::read_step_structure(&text, &mut Topology::new()).unwrap();
+    let error = step::read_step_assembly(&text, &mut Topology::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("assembly requires exactly one root"),
+        "{error}"
+    );
+}
+
+/// An orphan record link stays skippable when a label elsewhere spells its
+/// representation's number: `#9300` inside a string literal refers to
+/// nothing, so it is no second use of the representation.
+#[test]
+fn a_label_spelling_an_orphan_representation_is_no_reference() {
+    let orphan = format!(
+        "#9299 = SHAPE_DEFINITION_REPRESENTATION(#9298,#9300);\n\
+         #9300 = SHAPE_REPRESENTATION('',(#9301),#357);\n\
+         #9310 = CARTESIAN_POINT('',(0.,0.,50.));\n\
+         #9311 = CARTESIAN_POINT('',(0.,1.,50.));\n\
+         #9312 = CARTESIAN_POINT('',(1.,0.,50.));\n\
+         #9313 = CARTESIAN_POINT('',(1.,1.,50.));\n\
+         #9301 = {SIMPLE_SURFACE};"
+    );
+    let plain = append_entities(PART, &orphan);
+    let label = "#7 = PRODUCT('Bracket','Bracket','',(#8));";
+    assert!(plain.contains(label));
+    let labelled = plain.replacen(label, "#7 = PRODUCT('Bracket #9300','Bracket','',(#8));", 1);
+    let mut reference = Topology::new();
+    let expected = step::read_step_structure(PART, &mut reference).unwrap();
+    for (name, text) in [("plain", &plain), ("labelled", &labelled)] {
+        let mut topo = Topology::new();
+        let read = step::read_step_structure(text, &mut topo)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(read.solids.len(), expected.solids.len(), "{name}");
+        assert_eq!(read.solid_nodes, expected.solid_nodes, "{name}");
+        // The part's two solids are no assembly component; the orphan link
+        // must not change why.
+        let assembly = |text: &str| {
+            step::read_step_assembly(text, &mut Topology::new())
+                .map(|read| read.solids.len())
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(assembly(text), assembly(PART), "{name}");
+    }
+}
+
 #[test]
 fn a_mapped_representation_shares_its_linked_group() {
     // The ball map now names an empty representation linked to the ball's:

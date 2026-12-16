@@ -515,6 +515,57 @@ fn a_corrupted_or_mismatched_record_is_dropped_on_read() {
     );
 }
 
+/// A second declaration that reaches a surface through a complex
+/// representation, `( REPRESENTATION(…) SHAPE_REPRESENTATION() )`, counts
+/// like one through a simple representation: the surface it names is left
+/// unrecorded, and the other corner keeps its record.
+#[test]
+fn a_second_declaration_through_a_complex_representation_is_counted() {
+    let (topo, solid) = shoulder_cap();
+    let text = write_step(&topo, &[solid]).unwrap();
+    let records = record_lines(&text);
+    let [aspect, _, geometry, _, property] = records[..PER_RECORD] else {
+        unreachable!()
+    };
+    let surface = surface_of(geometry);
+    let context = geometry
+        .rsplit("), #")
+        .next()
+        .unwrap()
+        .trim_end_matches(");");
+    let second = |representation: &str| {
+        let lines = format!(
+            "{property}\n\
+             {}\n\
+             #999991 = {ITEM}{}', #999990);\n\
+             #999992 = PROPERTY_DEFINITION('', 'Shape for Remus Surface Generator', #999990);\n\
+             #999993 = {representation};\n\
+             #999994 = SHAPE_DEFINITION_REPRESENTATION(#999992, #999993);",
+            aspect.replacen(&format!("#{} = ", entity(aspect)), "#999990 = ", 1),
+            payload(property),
+        );
+        text.replacen(property, &lines, 1)
+    };
+    for (label, representation) in [
+        (
+            "simple",
+            format!("SHAPE_REPRESENTATION('', (#{surface}), #{context})"),
+        ),
+        (
+            "complex",
+            format!("( REPRESENTATION('', (#{surface}), #{context}) SHAPE_REPRESENTATION() )"),
+        ),
+    ] {
+        let (back, read) = import(&second(&representation));
+        assert_eq!(
+            any_records(&back, read),
+            1,
+            "{label}: the second declaration leaves its surface unrecorded"
+        );
+        assert_eq!(trusted_records(&back, read).len(), 1, "{label}");
+    }
+}
+
 /// Malformed or foreign property text never fails the import and is never
 /// trusted: the geometry reads as without the property.
 #[test]

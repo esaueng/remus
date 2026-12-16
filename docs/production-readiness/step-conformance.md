@@ -165,8 +165,9 @@ rules. The opt-in validation properties above do not meet this: their
   import. A chain that is incomplete, ambiguous (an assignment linked
   twice, even by a link whose representation does not parse; the record's
   shape representation named by a second link; a second declaration that
-  reaches the surface by any path, counted before any chain or payload is
-  checked) or malformed anywhere (another
+  reaches the surface by any path, through a simple representation or a
+  complex one's `REPRESENTATION` partial, counted before any chain or
+  payload is checked) or malformed anywhere (another
   entity type or name, a payload that is not exactly one string literal or
   is in any other spelling, numbers that are not a well-formed record)
   contributes nothing. A record that parses is attached to its
@@ -174,7 +175,10 @@ rules. The opt-in validation properties above do not meet this: their
   imported net; otherwise the surface imports unrecorded and a cap edit
   through it refuses with `UnrecordedCorner`, as before. Units are not
   applied to a record: a file whose geometry is scaled on import (a unit
-  other than millimetres) drops it.
+  other than millimetres) drops it. Declarations are counted by carrying
+  who reaches each aspect, assignment, representation and item forward
+  once, so the index costs time linear in the file however many
+  declarations, links and items share a path.
 - **Other readers.** The chain is the validation properties' shape-aspect
   method: readers that do not know the property ignore it as property
   metadata. FreeCAD 1.1.4 (OCCT) reads exported files with and without
@@ -184,11 +188,14 @@ rules. The opt-in validation properties above do not meet this: their
   the validation properties') as no product's shape. One whose definition
   the file no longer holds is skipped only when it can only be a record's
   surface link (its `SHAPE_REPRESENTATION`'s one item is a B-spline
-  surface, and nothing else in the file references that representation:
+  surface and nothing else, a complex item having only B-spline surface
+  partials, and nothing else in the file references that representation:
   no representation relationship, map, other link or context-dependent
-  shape representation could carry geometry through it), so a record orphaned by metadata cleanup is dropped and the
-  product geometry reads; any other dangling link still refuses, since it
-  may have carried product geometry.
+  shape representation could carry geometry through it; a `#n` inside a
+  string literal is no reference), so a record orphaned by metadata
+  cleanup is dropped and the product geometry reads; any other dangling
+  link still refuses, since it may have carried product geometry. The
+  record links are found once per file, in time linear in its size.
 
 ## Known deviations and limits
 
@@ -228,8 +235,15 @@ rules. The opt-in validation properties above do not meet this: their
   declaration still makes its surface ambiguous), a file without the
   property read as before, the validation, structure and assembly entry
   points, an orphaned record link that leaves the product geometry readable,
-  one record per surface shared by two assembly solids, and every entity of
-  an export with records inside `CONFIG_CONTROL_DESIGN`.
+  one record per surface shared by two assembly solids, a second
+  declaration through a complex representation counted, and every entity
+  of an export with records inside `CONFIG_CONTROL_DESIGN`. With it,
+  `crates/io/tests/step_structure.rs` refuses dangling product links that
+  are not record links (a related surface, a surface-and-solid complex
+  item) and reads an orphan record link whose number a label spells, and
+  the unit tests in `crates/io/src/step/reader/generator_record.rs` count
+  the record work at 2 000 and 20 000 orphan links and at 100 and 1 000
+  shared declaration paths to check it stays linear.
 - `crates/wasm/src/bindings/io.rs` and `batch.rs`: direct and
   `executeBatchV2` contract tests.
 - `scripts/test-wasm-smoke.mjs`: shipped-package direct/batch success,
