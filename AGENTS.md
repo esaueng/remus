@@ -826,7 +826,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Spatial index of the shared vertex pool for the boundary plan's circle contact refinement (PERF-D07) | `tessellate/pool_index.rs` |
 | Differential oracle for the circle contact candidates: the 27-key neighbour expansion kept verbatim against the merged z-run lookup (tests) | `tessellate/pool_index/oracle_tests.rs` |
 | Cost-model full-scan fallback of the circle contact index: decision boundary and fallback-on/off mesh identity (tests) | `tessellate/tests/pool_fallback.rs` |
-| Point classification (in/on/out solid). The public robust classifier uses ray casting within twice the deflection of the mesh. Internal batch queries retain their winding thresholds. | `classify.rs` |
+| Point classification (in/on/out solid). The public robust classifier uses ray casting within twice the deflection of the mesh but within reach of the ray-origin cutoff it checks the side of an isolated analytic wall or retains the winding decision. Internal batch queries retain their winding thresholds. | `classify.rs` |
 | Operation-local reuse of identical robust-classification meshes | `classify/mesh_memo.rs` |
 | Bounded solid-angle intervals and triangle proximity queries on the winding tree, checked against full mesh scans | `classify/winding_tree.rs` |
 | Offset face / solid | `offset_face.rs`, `offset_v2.rs` (delegates to remus-offset), `offset_trim.rs` |

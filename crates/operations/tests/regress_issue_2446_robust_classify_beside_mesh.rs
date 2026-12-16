@@ -13,7 +13,7 @@ use remus_operations::classify::{
     PointClassification, classify_point, classify_point_robust, classify_point_winding,
 };
 use remus_operations::heal::unify_faces;
-use remus_operations::primitives::{make_box, make_cylinder};
+use remus_operations::primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
 use remus_operations::query::filter_filletable_edges;
 use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
@@ -102,6 +102,13 @@ fn robust_classification_reads_the_boss_wall_exactly_beside_the_corner() {
             "seam {seam}: robust"
         );
 
+        // A small caller tolerance alone must not suppress the correction.
+        assert_eq!(
+            classify_point_robust(&topo, solid, probe, DEFLECTION, 1e-13).unwrap(),
+            PointClassification::Inside,
+            "seam {seam}: robust with tight tolerance"
+        );
+
         // Across the wall at the probe's angle and its neighbours, near
         // outside, on the boundary and near inside, at the probe's height
         // and lower down the wall.
@@ -146,6 +153,77 @@ fn robust_classification_reads_the_boss_wall_exactly_beside_the_corner() {
                 expected,
                 "seam {seam}: winding {point:?}"
             );
+        }
+    }
+}
+
+/// A ray can discard an exit or entry closer than its forward-hit cutoff.
+/// Test both sides of each box face and the caps of a curved solid, with
+/// a boundary tolerance small enough to distinguish the two sides.
+#[test]
+fn robust_keeps_winding_inside_the_ray_origin_cutoff() {
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 10.0, 10.0, 10.0).unwrap();
+    let cylinder = make_cylinder(&mut topo, 10.0, 10.0).unwrap();
+    for (solid, axes) in [(block, 0..3), (cylinder, 2..3)] {
+        for axis in axes {
+            for (wall, outward) in [(10.0, 1.0), (0.0, -1.0)] {
+                for (delta, expected) in [
+                    (-4e-13, PointClassification::Inside),
+                    (4e-13, PointClassification::Outside),
+                    (-2e-12, PointClassification::Inside),
+                    (2e-12, PointClassification::Outside),
+                    (-5e-14, PointClassification::OnBoundary),
+                    (0.0, PointClassification::OnBoundary),
+                    (5e-14, PointClassification::OnBoundary),
+                ] {
+                    let mut xyz = [2.0, 3.0, 4.0];
+                    xyz[axis] = wall + outward * delta;
+                    let p = Point3::new(xyz[0], xyz[1], xyz[2]);
+                    let actual = classify_point_robust(&topo, solid, p, DEFLECTION, 1e-13).unwrap();
+                    assert_eq!(actual, expected, "{solid:?} {p:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Neither the chord nor a ray that drops its first crossing can distinguish
+/// the two sides here. The bore uses the opposite orientation to the wall.
+#[test]
+fn robust_reads_curved_walls_inside_the_ray_origin_cutoff() {
+    let mut topo = Topology::new();
+    let cylinder = make_cylinder(&mut topo, 10.0, 10.0).unwrap();
+    let tool = make_cylinder(&mut topo, 5.0, 10.0).unwrap();
+    let tube = boolean(&mut topo, BooleanOp::Cut, cylinder, tool).unwrap();
+    let sphere = make_sphere(&mut topo, 10.0, 24).unwrap();
+    let cone = make_cone(&mut topo, 10.0, 5.0, 10.0).unwrap();
+    let torus = make_torus(&mut topo, 12.0, 5.0, 24).unwrap();
+    // A horizontal section of each solid, away from rims and poles.
+    for (solid, radius, z, outward) in [
+        (tube, 10.0, 3.0, 1.0),
+        (tube, 5.0, 3.0, -1.0),
+        (sphere, 8.0, 6.0, 1.0),
+        (cone, 8.0, 4.0, 1.0),
+        (torus, 16.0, 3.0, 1.0),
+        (torus, 8.0, 3.0, -1.0),
+    ] {
+        for i in 0..12 {
+            let deg = 0.02_f64.to_degrees() + 30.0 * f64::from(i);
+            for (delta, expected) in [
+                (-4e-13, PointClassification::Inside),
+                (4e-13, PointClassification::Outside),
+                (-1.5e-12, PointClassification::Inside),
+                (1.5e-12, PointClassification::Outside),
+                (0.0, PointClassification::OnBoundary),
+            ] {
+                let p = polar(radius + outward * delta, deg, z);
+                let actual = classify_point_robust(&topo, solid, p, DEFLECTION, 1e-13).unwrap();
+                assert_eq!(
+                    actual, expected,
+                    "{solid:?}, radius {radius}, angle {deg}, offset {delta}"
+                );
+            }
         }
     }
 }

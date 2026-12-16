@@ -207,6 +207,9 @@ pub fn classify_point_winding(
 /// Even a winding number of zero or one can then give the wrong answer for
 /// the solid. Use analytic ray casting within twice the mesh deflection and
 /// whenever the winding number falls in the ambiguous band around 0.5.
+/// Within reach of the ray-origin cutoff use the side of an isolated
+/// analytic wall when available, otherwise keep the original winding
+/// decision. Only the caller's tolerance sets the boundary.
 ///
 /// # Errors
 /// Returns an error if the solid is invalid or cannot be tessellated.
@@ -223,6 +226,59 @@ pub fn classify_point_robust(
 /// Allow one chord sag in each direction on a doubly curved patch.
 /// This is a proximity heuristic, not an error bound for arbitrary meshes.
 const MESH_BAND_FACTOR: f64 = 2.0;
+
+// remus-check discards hits with t <= 1e-12 in ray_surface and boundary.
+// Its ray directions have length below two. Only trust proximity to the
+// mesh as a reason to override winding outside this reach of the solid.
+const RAY_ORIGIN_REACH: f64 = 2.0 * 1e-12;
+
+// At sub-cutoff distances a ray can lose the first crossing and the
+// winding sum can see the opposite side of a curved wall's chord.
+// Use only a unique, trimmed analytic projection. Leave the original
+// winding path intact near a plane, multiple faces or uncertain projections.
+fn wall_side(
+    topo: &Topology,
+    solid: SolidId,
+    point: Point3,
+    tolerance: f64,
+) -> Option<PointClassification> {
+    use remus_topology::face::FaceSurface;
+
+    let mut side = None;
+    for id in remus_topology::explorer::solid_faces(topo, solid).ok()? {
+        let face = topo.face(id).ok()?;
+        let surface = face.surface();
+        if let FaceSurface::Plane { normal, d } = surface {
+            let p = remus_math::vec::Vec3::new(point.x(), point.y(), point.z());
+            if (normal.dot(p) - d).abs() <= RAY_ORIGIN_REACH {
+                return None;
+            }
+            continue;
+        }
+        let (u, v) = surface.project_point(point)?;
+        let foot = surface.evaluate(u, v)?;
+        let delta = point - foot;
+        if delta.length() > RAY_ORIGIN_REACH {
+            continue;
+        }
+        if !remus_check::classify::surface_point_in_face(topo, id, foot).ok()? {
+            continue;
+        }
+        if side.is_some() || matches!(surface, FaceSurface::Nurbs(_)) {
+            return None;
+        }
+        let signed = delta.dot(crate::query::effective_face_normal(topo, id, foot)?);
+        if !signed.is_finite() || signed.abs() < tolerance || signed == 0.0 {
+            return None;
+        }
+        side = Some(if signed < 0.0 {
+            PointClassification::Inside
+        } else {
+            PointClassification::Outside
+        });
+    }
+    side
+}
 
 /// Whether triangle `index` of `mesh` comes within `sqrt(band_squared)` of
 /// `point`. A non-finite point is never within.
@@ -317,7 +373,19 @@ impl<'a> RobustClassifier<'a> {
                     .any(|i| triangle_within(&mesh.mesh, i, point, band * band)),
             };
             if near {
-                return self.fallback_ray_cast(point);
+                if self.tolerance >= RAY_ORIGIN_REACH
+                    || !remus_check::classify::is_point_on_boundary(
+                        self.topo,
+                        self.solid,
+                        point,
+                        RAY_ORIGIN_REACH,
+                    )?
+                {
+                    return self.fallback_ray_cast(point);
+                }
+                if let Some(side) = wall_side(self.topo, self.solid, point, self.tolerance) {
+                    return Ok(side);
+                }
             }
         }
         if let Some(verdict) = mesh
