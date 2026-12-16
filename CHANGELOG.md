@@ -19,7 +19,11 @@ historical predecessor-line records, retained for provenance. The
   on their curves between their trims, so a vertex a little off its arc
   no longer changes the sweep. Round corners can now use up the
   straight between two rounds exactly, and a short straight they leave
-  is kept wherever the path lies when the profile is square to it.
+  is kept wherever the path lies, for a profile square to it or tilted.
+  Its display mesh is now closed and manifold: the two rims of a short
+  straight no longer take each other's samples. Far from the origin,
+  `solid_volume` can read a tilted profile's fitted faces about 3.5e-4
+  low; `mass_properties` reads them exactly.
 
 ## 2026.3.3 (release candidate)
 

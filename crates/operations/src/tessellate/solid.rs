@@ -1826,6 +1826,8 @@ fn build_boundary_plan(
             }
         }
 
+        let alongside =
+            alongside_circle_samples(topo, edge_indices, &plan, tol_linear, refine_tol)?;
         // Built on first use: a body without circle edges never pays for it.
         let mut pool_index: Option<Option<super::pool_index::PoolIndex>> = None;
         for &edge_idx in edge_indices {
@@ -1910,7 +1912,10 @@ fn build_boundary_plan(
 
             let existing_gids_vec: Vec<u32> =
                 plan.edge_chains.get(&edge_idx).cloned().unwrap_or_default();
-            let existing_gids: DetHashSet<u32> = existing_gids_vec.iter().copied().collect();
+            let mut existing_gids: DetHashSet<u32> = existing_gids_vec.iter().copied().collect();
+            if let Some(samples) = alongside.get(&edge_idx) {
+                existing_gids.extend(samples.iter().copied());
+            }
 
             // PERF-D07: scan only the pool vertices along the arc (in
             // ascending id order, like the full scan) when the index can
@@ -1984,6 +1989,109 @@ fn build_boundary_plan(
     }
 
     Ok(plan)
+}
+
+/// For each circle edge, the samples of the circle edges that run alongside
+/// it, which the contact refinement must not take for contacts.
+///
+/// Two circles run alongside when each is the other moved bodily off its
+/// plane: equal radii and parallel planes (the radii, and the tilt across a
+/// radius, within the linear tolerance), the planes more than the linear
+/// tolerance apart and within `reach` of each other, so that some samples of
+/// one can lie within the refinement's reach of the other. Such a pair
+/// bounds a band (the rims of a run 2e-7 long swept between two rounds,
+/// #2423): every sample of one rim then lies within the reach of the other,
+/// and the refinement merged each rim's samples into the other's chain,
+/// zigzagging both across the band, so the faces either side were stitched
+/// to rims they do not bound (open and non-manifold meshes). Circles in
+/// parallel planes farther apart than the linear tolerance share no point:
+/// where the samples of one come within the reach of the other they are not
+/// contacts. Circles in one plane (two equal holes that overlap) can cross,
+/// and are left to the refinement. A sample shared with the circle itself is
+/// already in its chain.
+///
+/// Work is linear in the circle edges past a sort: circles are grouped by
+/// radius, and within a group compared only with those whose centres share a
+/// grid cell (of the group's diameter plus the reach) or a neighbouring one.
+fn alongside_circle_samples(
+    topo: &Topology,
+    edge_indices: &[usize],
+    plan: &BoundaryPlan,
+    linear: f64,
+    reach: f64,
+) -> Result<DetHashMap<usize, Vec<u32>>, crate::OperationsError> {
+    let mut circles = Vec::new();
+    for &edge_idx in edge_indices {
+        let Some(edge_id) = topo.edge_id_from_index(edge_idx) else {
+            continue;
+        };
+        if let EdgeCurve::Circle(circle) = topo.edge(edge_id)?.curve() {
+            circles.push((circle.radius(), edge_idx, circle.center(), circle.normal()));
+        }
+    }
+    circles.compact_sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut out: DetHashMap<usize, Vec<u32>> = DetHashMap::default();
+    let mut first = 0;
+    while first < circles.len() {
+        // One group: radii within the linear tolerance of its smallest.
+        let smallest = circles[first].0;
+        let last = circles[first..]
+            .iter()
+            .position(|c| c.0 - smallest > linear)
+            .map_or(circles.len(), |n| first + n);
+        let group = &circles[first..last];
+        first = last;
+        if group.len() < 2 {
+            continue;
+        }
+        let largest = group.iter().fold(0.0_f64, |m, c| m.max(c.0));
+        let cell = 2.0f64.mul_add(largest, reach);
+        if !(cell.is_finite() && cell > 0.0) {
+            continue;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let key = |p: Point3| {
+            (
+                (p.x() / cell).floor() as i64,
+                (p.y() / cell).floor() as i64,
+                (p.z() / cell).floor() as i64,
+            )
+        };
+        let mut grid: DetHashMap<(i64, i64, i64), Vec<usize>> = DetHashMap::default();
+        for (i, c) in group.iter().enumerate() {
+            grid.entry(key(c.2)).or_default().push(i);
+        }
+        for (i, &(radius, a, centre_a, normal_a)) in group.iter().enumerate() {
+            let (cx, cy, cz) = key(centre_a);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let Some(cell) = grid.get(&(cx + dx, cy + dy, cz + dz)) else {
+                            continue;
+                        };
+                        for &j in cell {
+                            if j <= i {
+                                continue;
+                            }
+                            let (other, b, centre_b, normal_b) = group[j];
+                            let offset = centre_b - centre_a;
+                            let tilt = normal_a.cross(normal_b).length() * radius.max(other);
+                            let apart = offset.dot(normal_a).abs();
+                            if tilt > linear || apart <= linear || apart > reach {
+                                continue;
+                            }
+                            for (to, from) in [(a, b), (b, a)] {
+                                if let Some(chain) = plan.edge_chains.get(&from) {
+                                    out.entry(to).or_default().extend(chain.iter().copied());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The boundary-only mesher takes one cylindrical wire with two circular rims

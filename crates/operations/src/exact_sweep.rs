@@ -1150,75 +1150,52 @@ fn analytic_side(
     }
 }
 
-/// Whether a run along `d` is square to a section whose plane has unit
-/// normal `normal`: along it within the tangent tolerance.
-fn square_to(d: Vec3, normal: Vec3) -> bool {
-    d.normalize()
-        .is_ok_and(|t| t.dot(normal).clamp(-1.0, 1.0).abs().acos() <= G1_ANGLE_TOLERANCE)
-}
-
 /// Read the crossing sign at the profile samples. For rotations this
 /// nominates the sign for the whole-boundary proof.
 ///
-/// A run square to the profile carries every profile point by the same
-/// vector along the plane's normal, so it crosses the plane when its advance
-/// passes the linear tolerance (per unit length past a unit run) and the
-/// rounding of the coordinates the two sections are placed at: the run's
-/// ends and the profile at both of them. That holds wherever the path lies,
-/// except where the sections themselves cannot be told apart. The test used
-/// to be held to `margin`, which grows with the coordinates, so a 2e-7 run
-/// between two rounds was refused 1e8 out (review of #2423). It once read
-/// only the run's ends, so a 2.5e-6 run carrying a disc placed 1e11 out
-/// built both sections on one plane, a zero-volume body (scoped recheck of
-/// #2423).
-///
-/// A run oblique to the profile keeps the general test: its band is no
-/// coaxial cylinder or plane, and a band thinner than the mesher's 1e-6
-/// boundary snap between fitted faces cannot be meshed closed (an R1 disc
-/// tilted 0.245 rad left 2e-7 to 1e-6 runs between R5 rounds open).
+/// A run carries every profile point by the same vector, so it crosses the
+/// profile's plane when its advance across it passes the linear tolerance
+/// (per unit length past a unit run). The advance is read where the two
+/// sections are actually placed, `samples` at the run's start and `ended`
+/// at its end, so it is the run's own wherever the path lies, and none where
+/// the sections themselves round onto one plane. The test used to be held
+/// to `margin`, which grows with the coordinates, so a 2e-7 run between two
+/// rounds was refused 1e8 out (review of #2423). It once read the run's
+/// vector, so a 2.5e-6 run carrying a disc placed 1e11 out built both
+/// sections on one plane, a zero-volume body; and then sixteen roundings of
+/// the coordinates, so a 1/8192 run there, eight units in the last place of
+/// x, was refused although its sections stand that far apart (the scoped
+/// rechecks of #2423).
 fn crossing_sign(
     samples: &[Point3],
+    ended: &[Point3],
     normal: Vec3,
     segment: &Segment,
     margin: f64,
     index: usize,
 ) -> Result<f64, OperationsError> {
     let motion = &segment.motion;
-    if let Motion::Translate(d) = *motion
-        && square_to(d, normal)
-    {
-        let advance = d.dot(normal);
-        // The largest magnitude of each coordinate either section is placed
-        // at: the run's ends and every profile sample at both of them.
-        let (s, e) = (segment.start, segment.end);
-        let mut extent = [
-            s.x().abs().max(e.x().abs()),
-            s.y().abs().max(e.y().abs()),
-            s.z().abs().max(e.z().abs()),
-        ];
-        for &p in samples {
-            let q = p + d;
-            for (i, (a, b)) in [(p.x(), q.x()), (p.y(), q.y()), (p.z(), q.z())]
-                .into_iter()
-                .enumerate()
-            {
-                extent[i] = extent[i].max(a.abs()).max(b.abs());
-            }
-        }
-        let roundings = JOIN_ROUNDINGS
-            * f64::EPSILON
-            * (normal.x().abs() * extent[0]
-                + normal.y().abs() * extent[1]
-                + normal.z().abs() * extent[2]);
-        let needed = Tolerance::new().linear * d.length().max(1.0) + roundings;
-        return if advance > needed {
+    if let Motion::Translate(d) = *motion {
+        let (low, high) = samples
+            .iter()
+            .zip(ended)
+            .map(|(&p, &q)| (q - p).dot(normal))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), a| {
+                (lo.min(a), hi.max(a))
+            });
+        let length = d.length();
+        let needed = Tolerance::new()
+            .linear
+            .mul_add(length.max(1.0), rounding(length));
+        return if low > needed {
             Ok(1.0)
-        } else if advance < -needed {
+        } else if high < -needed {
             Ok(-1.0)
         } else {
+            let advance = if low.abs() < high.abs() { low } else { high };
             Err(invalid(format!(
                 "path segment {index} does not cross the sweep profile's plane transversally \
-                 (it advances {advance} across it): the profile lies along the path"
+                 (its sections stand {advance} apart across it): the profile lies along the path"
             )))
         };
     }
@@ -1553,19 +1530,37 @@ fn stretches(
             }
         }
     }
+    // Each stretch's turn, and how far rounding may have moved it: a closed
+    // chain's last arc is re-read from points joined exactly
+    // ([`close_exactly`]), and a turn read from points rounded at the part's
+    // placement is off by their rounding over the arc's radius. 2e8 out that
+    // is `1.5e-9` of a radius-20 ring, and a ring 5e-7 short, joined, read as
+    // turning past a whole turn (review of #2423). Overlapping ends are
+    // judged exactly on their carriers ([`refuse_overlaps`]), not here.
     let turn = |s: &Stretch| match s.path.motion {
-        Motion::Rotate { angle, .. } => angle,
-        Motion::Translate(_) => 0.0,
+        Motion::Rotate { origin, angle, .. } => {
+            let rho = (s.path.start - origin).length();
+            let size = (origin - Point3::new(0.0, 0.0, 0.0)).length() + rho;
+            let slack = if rho > 0.0 {
+                16.0 * f64::EPSILON * size / rho
+            } else {
+                0.0
+            };
+            (angle, slack)
+        }
+        Motion::Translate(_) => (0.0, 0.0),
     };
-    let mut angles: Vec<f64> = Vec::with_capacity(out.len());
+    let mut angles: Vec<(f64, f64)> = Vec::with_capacity(out.len());
     for i in 0..out.len() {
+        let (angle, slack) = turn(&out[i]);
         if i > 0 && co_rotational(&out[i - 1].path, &out[i].path, margin) {
             out[i].group = out[i - 1].group;
             let last = angles.len() - 1;
-            angles[last] += turn(&out[i]);
+            angles[last].0 += angle;
+            angles[last].1 += slack;
         } else {
             out[i].group = angles.len();
-            angles.push(turn(&out[i]));
+            angles.push((angle, slack));
         }
     }
     let m = out.len();
@@ -1575,13 +1570,14 @@ fn stretches(
             for s in out.iter_mut().filter(|s| s.group == tail) {
                 s.group = head;
             }
-            angles[head] += angles[tail];
-            angles[tail] = 0.0;
+            angles[head].0 += angles[tail].0;
+            angles[head].1 += angles[tail].1;
+            angles[tail] = (0.0, 0.0);
         }
     }
     if let Some(i) = angles
         .iter()
-        .position(|&a| a > std::f64::consts::TAU + Tolerance::new().angular)
+        .position(|&(a, slack)| a > std::f64::consts::TAU + Tolerance::new().angular + slack)
     {
         let segment = out.iter().find(|s| s.group == i).map_or(0, |s| s.segment);
         return Err(invalid(format!(
@@ -1739,16 +1735,15 @@ fn check_clearance(
     // lies strictly behind the plane at the run's start and the second
     // strictly ahead of the one at its end, they keep apart, however short
     // the run: a 2e-7 run left between two rounds was refused for want of a
-    // separating plane clear by the margin (review of #2423). Only a run
-    // square to the profile is read this way, as `crossing_sign` reads it:
-    // an oblique run's band is a fitted face the mesher cannot keep closed
-    // when it is thinner than its boundary snap (scoped recheck of #2423).
+    // separating plane clear by the margin (review of #2423). This holds for
+    // a run oblique to the profile too (its section planes are as parallel),
+    // so the tilted profile's run is kept as far out as at the origin.
     let smooth = |a: &Segment, b: &Segment| {
         a.end_tangent.dot(b.start_tangent).clamp(-1.0, 1.0).acos() <= G1_ANGLE_TOLERANCE
     };
     let across_run = |first: usize, run: usize, second: usize| {
         let (a, r, b) = (&stretches[first], &stretches[run], &stretches[second]);
-        matches!(r.path.motion, Motion::Translate(d) if square_to(d, r.placement.vec(normal)))
+        matches!(r.path.motion, Motion::Translate(_))
             && r.group != a.group
             && r.group != b.group
             && smooth(&a.path, &r.path)
@@ -3377,8 +3372,15 @@ fn sweep_chain(
     let mut sigma = None;
     for (k, segment) in chain.iter().enumerate() {
         let placed: Vec<Point3> = all.iter().map(|&p| placements[k].point(p)).collect();
+        // Where a run's sections stand at its end, before any corner turn.
+        let ended: Vec<Point3> = if matches!(segment.motion, Motion::Translate(_)) {
+            let end = segment.motion.rigid().after(&placements[k]);
+            all.iter().map(|&p| end.point(p)).collect()
+        } else {
+            Vec::new()
+        };
         let normal = placements[k].vec(normal);
-        let sign = crossing_sign(&placed, normal, segment, margin, k)?;
+        let sign = crossing_sign(&placed, &ended, normal, segment, margin, k)?;
         if let Motion::Rotate { origin, axis, .. } = segment.motion {
             for piece in loops.iter().flat_map(|lp| &lp.pieces) {
                 let curve = placements[k].nurbs(&piece.nurbs)?;

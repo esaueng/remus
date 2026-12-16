@@ -82,7 +82,10 @@ fn rel(measured: f64, exact: f64) -> f64 {
     (measured - exact).abs() / exact.abs()
 }
 
-fn open_mesh_edges(mesh: &crate::tessellate::TriangleMesh) -> usize {
+/// `(open, non-manifold)`: mesh edges used by one triangle, and by more than
+/// two (a band stitched to rims it does not bound shows either, or only the
+/// second: review of #2423).
+fn mesh_defects(mesh: &crate::tessellate::TriangleMesh) -> (usize, usize) {
     use std::collections::BTreeMap;
     let mut uses: BTreeMap<(u32, u32), i32> = BTreeMap::new();
     for t in mesh.indices.chunks(3) {
@@ -91,20 +94,28 @@ fn open_mesh_edges(mesh: &crate::tessellate::TriangleMesh) -> usize {
             *uses.entry((a.min(b), a.max(b))).or_insert(0) += 1;
         }
     }
-    uses.values().filter(|&&c| c == 1).count()
+    (
+        uses.values().filter(|&&c| c == 1).count(),
+        uses.values().filter(|&&c| c > 2).count(),
+    )
 }
 
-fn assert_solid(topo: &Topology, solid: SolidId, exact: f64, label: &str) {
+/// Valid, and meshed closed and manifold at deflections 0.05 and 0.01.
+fn assert_closed(topo: &Topology, solid: SolidId, label: &str) {
     let report = crate::validate::validate_solid(topo, solid).unwrap();
     assert!(report.is_valid(), "{label}: {report:?}");
     for deflection in [0.05, 0.01] {
         let mesh = crate::tessellate::tessellate_solid(topo, solid, deflection).unwrap();
         assert_eq!(
-            open_mesh_edges(&mesh),
-            0,
-            "{label}: watertight at {deflection}"
+            mesh_defects(&mesh),
+            (0, 0),
+            "{label}: closed and manifold at {deflection}"
         );
     }
+}
+
+fn assert_solid(topo: &Topology, solid: SolidId, exact: f64, label: &str) {
+    assert_closed(topo, solid, label);
     let measured = crate::measure::solid_volume(topo, solid, 0.05).unwrap();
     assert!(
         rel(measured, exact) < 1e-9,
@@ -728,43 +739,90 @@ fn a_closed_path_keeps_short_runs_between_its_rounds() {
     }
 }
 
-/// Second scoped recheck of #2423: the run tests that keep a 2e-7 run between
-/// rounds read only a run square to the profile, whose band is an exact
-/// cylinder between coaxial rims. With the R1 disc tilted to the normal
-/// `(1, 0.25, 0)` (0.245 rad off the path), the band is a fitted face that
-/// the mesher could not keep closed: runs of 2e-7, 4e-7 and 1e-6 between the
-/// R5 rounds were built with 18 open mesh edges at deflection 0.05 and 12 at
-/// 0.01 (2e-7). They are refused as before, with the topology unchanged, at
-/// the origin and ±1e8 out, either edge order. The tilted disc along the
-/// exact rise of 10 (no run left) and, at the origin, along a 1e-3 run is
-/// valid, closed at both deflections and swept at `π cos 0.245 · L` for the
-/// centre line's length `L` (the section's area square to the path), read
-/// to 1e-9 at the origin. Far out it is valid and closed; its volume
-/// readings there are looser and unchanged by this review (`solid_volume`
-/// 3.5e-4 off at −1e8, `mass_properties` 1.02e-9).
+/// A profile tilted to the path keeps the short runs between its rounds as a
+/// square one does (third recheck of #2423). Its run's band is a fitted face
+/// whose rims are two equal circles in parallel planes a run apart, and the
+/// tessellator's circle contact refinement took each rim's samples for
+/// contacts of the other, zigzagging both across the band: an R1 disc on the
+/// normal `normalize(1, 5e-7, 0)` along a 2e-7 run between R5 rounds meshed
+/// with 18 open edges at deflection 0.05 and 12 at 0.01, and the square disc
+/// along it with 102 non-manifold edges at 0.01 and none open. The tilted
+/// run was then refused, also where it was built before far out (the R1
+/// disc on `normalize(1, 0.25, 0)` along a 1e-3 run at ±1e8).
+///
+/// Each tilt (0.25, and ±5e-7 and 1e-6 off square), with no run and runs of
+/// 2e-7 to 1e-3, at the origin and ±1e8 out, either edge order, is valid,
+/// closed and manifold at deflections 0.05 and 0.01, and its mass is
+/// `π cos θ · L` (the section's area square to the path along the centre
+/// line's length `L`) to 1e-9 at the origin and 2e-9 far out. `solid_volume`
+/// reads it to 1e-9 at the origin; 1e8 out it reads these fitted faces about
+/// 3.5e-4 low, as it reads the same body built at the origin and moved there
+/// by `transform_solid` (a limit of the measurement, not of the sweep), so it
+/// is held there only to 1e-3.
 #[test]
-fn a_tilted_profile_keeps_no_run_it_cannot_mesh() {
-    let normal = Vec3::new(1.0, 0.25, 0.0).normalize().unwrap();
-    let square_area = PI * normal.x();
-    for offset in [0.0, 1e8, -1e8] {
-        // `(run, kept)`: the band left between the rounds, and whether it
-        // is built (with no run, or 1e-3 at the origin as before).
-        for (run, kept) in [
-            (0.0, true),
-            (2e-7, false),
-            (4e-7, false),
-            (1e-6, false),
-            (1e-3, true),
-        ] {
-            if run > 0.0 && kept && offset != 0.0 {
-                continue;
+fn a_tilted_profile_keeps_short_runs_between_rounds() {
+    for (tilt, runs) in [
+        (0.25, &[0.0, 2e-7, 4e-7, 1e-6, 1e-5, 1e-3][..]),
+        (5e-7, &[0.0, 2e-7, 1e-5][..]),
+        (-5e-7, &[2e-7][..]),
+        (1e-6, &[2e-7][..]),
+    ] {
+        let normal = Vec3::new(1.0, tilt, 0.0).normalize().unwrap();
+        for offset in [0.0, 1e8, -1e8] {
+            for &run in runs {
+                for reversed in [false, true] {
+                    let label =
+                        format!("tilt {tilt}, run {run} at x = {offset}, reversed {reversed}");
+                    let rise = 10.0 + run;
+                    let o = |x: f64, y: f64| p(offset + x, y, 0.0);
+                    let mut topo = Topology::new();
+                    let profile = disc_at(&mut topo, o(0.0, 0.0), normal);
+                    let mut path = vec![
+                        line(&mut topo, o(0.0, 0.0), o(20.0, 0.0)),
+                        line(&mut topo, o(20.0, 0.0), o(20.0, rise)),
+                        line(&mut topo, o(20.0, rise), o(40.0, rise)),
+                    ];
+                    if reversed {
+                        path.reverse();
+                    }
+                    let solid =
+                        sweep_exact_with_options(&mut topo, profile, &path, &round(5.0)).unwrap();
+                    let exact = PI * normal.x() * (30.0 + 5.0 * PI + run);
+                    let mass = crate::measure::mass_properties(&topo, solid).unwrap().mass;
+                    if offset == 0.0 {
+                        assert_solid(&topo, solid, exact, &label);
+                        assert!(rel(mass, exact) < 1e-9, "{label}: mass {mass} vs {exact}");
+                        continue;
+                    }
+                    assert_closed(&topo, solid, &label);
+                    assert!(rel(mass, exact) < 2e-9, "{label}: mass {mass} vs {exact}");
+                    let measured = crate::measure::solid_volume(&topo, solid, 0.05).unwrap();
+                    assert!(
+                        rel(measured, exact) < 1e-3,
+                        "{label}: solid_volume {measured} vs {exact}"
+                    );
+                }
             }
+        }
+    }
+}
+
+/// The square disc along the same short runs, read with the strengthened
+/// mesh check: at 2e-7 its rims (coaxial circles 2e-7 apart) took each
+/// other's samples and the mesh at 0.01 had 102 non-manifold edges and none
+/// open (third recheck of #2423). Runs from 1.5e-7, just past the linear
+/// tolerance, to 1e-5, at the origin and ±1e8 out, either order, are closed
+/// and manifold at both deflections with the exact census and Pappus volume.
+#[test]
+fn a_square_profile_keeps_short_runs_manifold() {
+    for run in [1.5e-7, 2e-7, 4e-7, 1e-6, 1e-5] {
+        for offset in [0.0, 1e8, -1e8] {
             for reversed in [false, true] {
                 let label = format!("run {run} at x = {offset}, reversed {reversed}");
                 let rise = 10.0 + run;
                 let o = |x: f64, y: f64| p(offset + x, y, 0.0);
                 let mut topo = Topology::new();
-                let profile = disc_at(&mut topo, o(0.0, 0.0), normal);
+                let profile = disc_at(&mut topo, o(0.0, 0.0), X);
                 let mut path = vec![
                     line(&mut topo, o(0.0, 0.0), o(20.0, 0.0)),
                     line(&mut topo, o(20.0, 0.0), o(20.0, rise)),
@@ -773,35 +831,10 @@ fn a_tilted_profile_keeps_no_run_it_cannot_mesh() {
                 if reversed {
                     path.reverse();
                 }
-                let slots = topo.allocated_slot_count();
-                let swept = sweep_exact_with_options(&mut topo, profile, &path, &round(5.0));
-                if kept {
-                    let solid = swept.unwrap();
-                    if offset == 0.0 {
-                        let exact = square_area * (30.0 + 5.0 * PI + run);
-                        assert_solid(&topo, solid, exact, &label);
-                        let mass = crate::measure::mass_properties(&topo, solid).unwrap().mass;
-                        assert!(rel(mass, exact) < 1e-9, "{label}: mass {mass} vs {exact}");
-                        continue;
-                    }
-                    // Far out the volume readings of these fitted bands are
-                    // looser (see above): the claim here is that they close.
-                    let report = crate::validate::validate_solid(&topo, solid).unwrap();
-                    assert!(report.is_valid(), "{label}: {report:?}");
-                    for deflection in [0.05, 0.01] {
-                        let mesh =
-                            crate::tessellate::tessellate_solid(&topo, solid, deflection).unwrap();
-                        assert_eq!(open_mesh_edges(&mesh), 0, "{label} at {deflection}");
-                    }
-                    continue;
-                }
-                assert!(
-                    matches!(&swept, Err(OperationsError::InvalidInput { reason })
-                        if reason.contains("could meet itself")
-                            || reason.contains("transversally")),
-                    "{label}: {swept:?}"
-                );
-                assert_eq!(topo.allocated_slot_count(), slots, "{label}");
+                let solid =
+                    sweep_exact_with_options(&mut topo, profile, &path, &round(5.0)).unwrap();
+                assert_eq!(census(&topo, solid), (2, 3, 2, 0), "{label}");
+                assert_solid(&topo, solid, PI * (30.0 + 5.0 * PI + run), &label);
             }
         }
     }

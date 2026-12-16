@@ -768,17 +768,93 @@ fn sweep_exact_refuses_a_run_whose_sections_round_onto_one_plane() {
     }
 }
 
+/// Third recheck of #2423: the radius-1 disc centred 1e11 out, swept along
+/// runs whose sections stand apart there. x steps by `2⁻¹⁶` at 1e11, and a
+/// 1/8192 run is eight steps: it was refused by an allowance of sixteen
+/// roundings of x. Runs of one step and 1/8192 are built directly and in a
+/// batch at `π × run` through `volume()`, either way along x; half a step
+/// rounds both sections onto one plane and is refused directly and in a
+/// batch with the session unchanged.
+#[test]
+fn sweep_exact_keeps_a_far_run_its_sections_stand_apart() {
+    let step = 2.0_f64.powi(-16);
+    for x in [1e11, -1e11] {
+        for run in [0.5 * step, step, 1.0 / 8192.0, -1.0 / 8192.0] {
+            let label = format!("disc at {x}, run {run}");
+            let build = |kernel: &mut RemusKernel| -> (u32, u32) {
+                let edge = kernel
+                    .make_circle_edge(x, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+                    .unwrap();
+                let wire = kernel.make_wire_impl(&[edge], true).unwrap();
+                let face = kernel.make_face_from_wire(wire).unwrap();
+                let path = kernel.make_line_edge(0.0, 0.0, 0.0, run, 0.0, 0.0).unwrap();
+                (face, path)
+            };
+            let mut kernel = RemusKernel::new();
+            let (face, path) = build(&mut kernel);
+            let op =
+                serde_json::json!({"op": "sweepExact", "args": {"profile": face, "edges": [path]}});
+            if run.abs() < step {
+                let before = counts(&kernel);
+                let refused = kernel.sweep_exact_impl(face, &[path]);
+                let expect = "does not cross the sweep profile's plane";
+                assert!(
+                    refused
+                        .as_ref()
+                        .is_err_and(|e| e.to_string().contains(expect)),
+                    "{label}: {refused:?}"
+                );
+                assert_eq!(counts(&kernel), before, "{label}");
+                assert_refused(&mut kernel, op, expect, &label);
+                continue;
+            }
+            let exact = PI * run.abs();
+            let solid = kernel.sweep_exact_impl(face, &[path]).unwrap();
+            let read = kernel.volume(solid, 0.05).unwrap();
+            assert!(
+                (read - exact).abs() / exact < 1e-9,
+                "{label}: {read} vs {exact}"
+            );
+            for deflection in [0.05, 0.01] {
+                assert_eq!(
+                    mesh_defects(&kernel, solid, deflection),
+                    (0, 0),
+                    "{label} at {deflection}"
+                );
+            }
+            let mut batched = RemusKernel::new();
+            let (face, path) = build(&mut batched);
+            let op =
+                serde_json::json!({"op": "sweepExact", "args": {"profile": face, "edges": [path]}});
+            let out: Vec<serde_json::Value> =
+                serde_json::from_str(&batched.execute_batch(&serde_json::json!([op]).to_string()))
+                    .unwrap();
+            let solid = u32::try_from(out[0]["ok"].as_u64().expect("solid handle")).unwrap();
+            let read = batched.volume(solid, 0.05).unwrap();
+            assert!(
+                (read - exact).abs() / exact < 1e-9,
+                "batch {label}: {read} vs {exact}"
+            );
+        }
+    }
+}
+
 /// Second scoped recheck of #2423: the R20 ring's two half turns about
 /// `(0, 2e8, 0)` (200 km in millimetres), the disc at `(20, 2e8, 0)`. Running
 /// 5e-7 past each other (the second ending 2.5e-8 of a turn past the first's
 /// start) they are refused directly and in a batch, the path either way
 /// round, with the session unchanged: sixteen roundings of y there (7.1e-7)
 /// hid the overlap and the ring was built. Meeting exactly, they read Pappus,
-/// 3553.057584, through `volume()`.
+/// 3553.057584, through `volume()`. Third recheck: 5e-7 short (within the
+/// join) they ring at Pappus in either order, and 1.75e-6 short they stay
+/// open at their own turn, directly and in a batch. These are controls:
+/// arcs from `makeCircleArc3d` read right here before the fix as well; the
+/// orders that were refused or read half their volume are the native
+/// `ring_tests::halves_2e8_out_along_their_joints_are_ringed_or_left_open`.
 #[test]
 fn sweep_exact_halves_2e8_out_along_their_joints() {
     let y = 2e8;
-    for past in [5e-7_f64 / 20.0, 0.0] {
+    for past in [5e-7_f64 / 20.0, 0.0, -5e-7 / 20.0, -1.75e-6 / 20.0] {
         for reversed in [false, true] {
             let label = format!("{past} past, reversed {reversed}");
             let mut kernel = RemusKernel::new();
@@ -805,13 +881,32 @@ fn sweep_exact_halves_2e8_out_along_their_joints() {
             } else {
                 vec![first, second]
             };
-            if past == 0.0 {
+            if past <= 0.0 {
+                // Within the join the ring closes at a whole turn.
+                let turn = if past * 20.0 > -1e-6 {
+                    2.0 * PI
+                } else {
+                    2.0f64.mul_add(PI, past)
+                };
+                let exact = 9.0 * PI * 20.0 * turn;
+                let op = serde_json::json!({
+                    "op": "sweepExact", "args": {"profile": face, "edges": path.clone()}
+                });
                 let solid = kernel.sweep_exact_impl(face, &path).unwrap();
                 let read = kernel.volume(solid, 0.1).unwrap();
-                let exact = 9.0 * PI * 40.0 * PI;
                 assert!(
                     (read - exact).abs() / exact < 1e-9,
                     "{label}: {read} vs {exact}"
+                );
+                let out: Vec<serde_json::Value> = serde_json::from_str(
+                    &kernel.execute_batch(&serde_json::json!([op]).to_string()),
+                )
+                .unwrap();
+                let solid = u32::try_from(out[0]["ok"].as_u64().expect("solid handle")).unwrap();
+                let read = kernel.volume(solid, 0.1).unwrap();
+                assert!(
+                    (read - exact).abs() / exact < 1e-9,
+                    "batch {label}: {read} vs {exact}"
                 );
                 continue;
             }
@@ -831,87 +926,119 @@ fn sweep_exact_halves_2e8_out_along_their_joints() {
     }
 }
 
-/// Second scoped recheck of #2423: the 2e-7 run between R5 rounds is kept only
-/// for a profile square to it. With the radius-1 disc tilted to the normal
-/// `(1, 0.25, 0)`, the run's band was built with an open mesh; it is refused
-/// directly and in a batch with the session unchanged, at the origin and 1e8
-/// out, the edges either way round. Along the exact rise of 10 the tilted
-/// disc is built, `π cos 0.245 (30 + 5π)` through `volume()` at the origin.
+/// `(open, non-manifold)` edges of the solid's display mesh at `deflection`.
+fn mesh_defects(kernel: &RemusKernel, solid: u32, deflection: f64) -> (usize, usize) {
+    let id = kernel.resolve_solid(solid).unwrap();
+    let mesh =
+        remus_operations::tessellate::tessellate_solid(kernel.topo(), id, deflection).unwrap();
+    let mut uses = std::collections::BTreeMap::<(u32, u32), u32>::new();
+    for t in mesh.indices.chunks(3) {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            *uses.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+        }
+    }
+    (
+        uses.values().filter(|&&c| c == 1).count(),
+        uses.values().filter(|&&c| c > 2).count(),
+    )
+}
+
+/// Third recheck of #2423: a radius-1 disc tilted off the path keeps the run
+/// between its R5 rounds as a square one does. On the normal
+/// `normalize(1, 5e-7, 0)` a 2e-7 run (rise 10.0000002) meshed with 18 open
+/// edges at deflection 0.05 and 12 at 0.01, and the next round refused it;
+/// on `normalize(1, 0.25, 0)` a 1e-3 run (rise 10.001) was refused 1e8 out.
+/// Both tilts, along rises of 10, 10.0000002 and 10.001, at the origin and
+/// ±1e8 out, the edges either way round, are built directly and in a batch,
+/// closed and manifold at both deflections, the batch's mass the direct
+/// one's, at `π cos θ (30 + 5π + run)` through `volume()` to 1e-9 at the
+/// origin; far out `mass_properties` holds it to 2e-9 and `volume()` to 1e-3
+/// (it reads fitted faces 1e8 out about 3.5e-4 low, as it reads the same
+/// body built at the origin and moved there).
 #[test]
-fn sweep_exact_with_options_refuses_a_tilted_run_it_cannot_mesh() {
-    let norm = 1.0625_f64.sqrt();
-    let (nx, ny) = (1.0 / norm, 0.25 / norm);
-    for x in [0.0, 1e8] {
-        for (rise, builds) in [(10.000_000_2, false), (10.0, true)] {
-            for reversed in [false, true] {
-                let label = format!("rise {rise} at {x}, reversed {reversed}");
-                let mut kernel = RemusKernel::new();
-                let edge = kernel
-                    .make_circle_edge(x, 0.0, 0.0, nx, ny, 0.0, 1.0)
-                    .unwrap();
-                let wire = kernel.make_wire_impl(&[edge], true).unwrap();
-                let face = kernel.make_face_from_wire(wire).unwrap();
-                let mut path = vec![
-                    kernel
-                        .make_line_edge(x, 0.0, 0.0, x + 20.0, 0.0, 0.0)
-                        .unwrap(),
-                    kernel
-                        .make_line_edge(x + 20.0, 0.0, 0.0, x + 20.0, rise, 0.0)
-                        .unwrap(),
-                    kernel
-                        .make_line_edge(x + 20.0, rise, 0.0, x + 40.0, rise, 0.0)
-                        .unwrap(),
-                ];
-                if reversed {
-                    path.reverse();
-                }
-                let options = super::operations::parse_exact_sweep_options(&serde_json::json!({
-                    "corner": "round",
-                    "cornerRadius": 5.0,
-                }))
-                .unwrap();
-                if builds {
+fn sweep_exact_with_options_keeps_a_tilted_run_between_rounds() {
+    for tilt in [0.25_f64, 5e-7] {
+        let norm = tilt.mul_add(tilt, 1.0).sqrt();
+        let (nx, ny) = (1.0 / norm, tilt / norm);
+        for x in [0.0, 1e8, -1e8] {
+            for rise in [10.0, 10.000_000_2, 10.001] {
+                for reversed in [false, true] {
+                    let label = format!("tilt {tilt}, rise {rise} at {x}, reversed {reversed}");
+                    let build = |kernel: &mut RemusKernel| -> (u32, Vec<u32>) {
+                        let edge = kernel
+                            .make_circle_edge(x, 0.0, 0.0, nx, ny, 0.0, 1.0)
+                            .unwrap();
+                        let wire = kernel.make_wire_impl(&[edge], true).unwrap();
+                        let face = kernel.make_face_from_wire(wire).unwrap();
+                        let mut path = vec![
+                            kernel
+                                .make_line_edge(x, 0.0, 0.0, x + 20.0, 0.0, 0.0)
+                                .unwrap(),
+                            kernel
+                                .make_line_edge(x + 20.0, 0.0, 0.0, x + 20.0, rise, 0.0)
+                                .unwrap(),
+                            kernel
+                                .make_line_edge(x + 20.0, rise, 0.0, x + 40.0, rise, 0.0)
+                                .unwrap(),
+                        ];
+                        if reversed {
+                            path.reverse();
+                        }
+                        (face, path)
+                    };
+                    let options =
+                        super::operations::parse_exact_sweep_options(&serde_json::json!({
+                            "corner": "round",
+                            "cornerRadius": 5.0,
+                        }))
+                        .unwrap();
+                    let exact = PI * nx * (5.0f64.mul_add(PI, 30.0) + (rise - 10.0));
+                    let mut kernel = RemusKernel::new();
+                    let (face, path) = build(&mut kernel);
                     let solid = kernel
                         .sweep_exact_with_options_impl(face, &path, &options)
                         .unwrap();
-                    if x == 0.0 {
-                        let read = kernel.volume(solid, 0.05).unwrap();
-                        let exact = PI * nx * 5.0f64.mul_add(PI, 30.0);
-                        assert!(
-                            (read - exact).abs() / exact < 1e-9,
-                            "{label}: {read} vs {exact}"
+                    for deflection in [0.05, 0.01] {
+                        assert_eq!(
+                            mesh_defects(&kernel, solid, deflection),
+                            (0, 0),
+                            "{label} at {deflection}"
                         );
                     }
-                    continue;
+                    let mass = volume(&kernel, solid);
+                    let read = kernel.volume(solid, 0.05).unwrap();
+                    let (mass_bound, read_bound) =
+                        if x == 0.0 { (1e-9, 1e-9) } else { (2e-9, 1e-3) };
+                    assert!(
+                        (mass - exact).abs() / exact < mass_bound,
+                        "{label}: mass {mass} vs {exact}"
+                    );
+                    assert!(
+                        (read - exact).abs() / exact < read_bound,
+                        "{label}: {read} vs {exact}"
+                    );
+
+                    let mut batched = RemusKernel::new();
+                    let (face, path) = build(&mut batched);
+                    let out: Vec<serde_json::Value> = serde_json::from_str(
+                        &batched.execute_batch(
+                            &serde_json::json!([{
+                                "op": "sweepExactWithOptions",
+                                "args": {
+                                    "profile": face,
+                                    "edges": path,
+                                    "options": {"corner": "round", "cornerRadius": 5.0}
+                                }
+                            }])
+                            .to_string(),
+                        ),
+                    )
+                    .unwrap();
+                    let solid =
+                        u32::try_from(out[0]["ok"].as_u64().expect("solid handle")).unwrap();
+                    assert_eq!(volume(&batched, solid).to_bits(), mass.to_bits(), "{label}");
                 }
-                let before = counts(&kernel);
-                let refused = kernel.sweep_exact_with_options_impl(face, &path, &options);
-                let meets =
-                    |e: &str| e.contains("could meet itself") || e.contains("transversally");
-                assert!(
-                    refused.as_ref().is_err_and(|e| meets(&e.to_string())),
-                    "{label}: {refused:?}"
-                );
-                assert_eq!(counts(&kernel), before, "{label}");
-                let out: Vec<serde_json::Value> = serde_json::from_str(
-                    &kernel.execute_batch(
-                        &serde_json::json!([{
-                            "op": "sweepExactWithOptions",
-                            "args": {
-                                "profile": face,
-                                "edges": path,
-                                "options": {"corner": "round", "cornerRadius": 5.0}
-                            }
-                        }])
-                        .to_string(),
-                    ),
-                )
-                .unwrap();
-                assert!(
-                    out[0]["error"].as_str().is_some_and(meets),
-                    "{label}: {out:?}"
-                );
-                assert_eq!(counts(&kernel), before, "{label}");
             }
         }
     }

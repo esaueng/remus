@@ -623,6 +623,19 @@ fn open_mesh_edges(mesh: &crate::tessellate::TriangleMesh) -> usize {
     uses.values().filter(|&&c| c == 1).count()
 }
 
+/// Mesh edges used by more than two triangles; 0 means manifold.
+fn non_manifold_mesh_edges(mesh: &crate::tessellate::TriangleMesh) -> usize {
+    use std::collections::HashMap;
+    let mut uses: HashMap<(u32, u32), i32> = HashMap::new();
+    for t in mesh.indices.chunks(3) {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            *uses.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+        }
+    }
+    uses.values().filter(|&&c| c > 2).count()
+}
+
 fn mesh_volume(mesh: &crate::tessellate::TriangleMesh) -> f64 {
     let o = p(0.0, 0.0, 0.0);
     let mut six = 0.0;
@@ -1174,6 +1187,66 @@ fn a_run_whose_sections_round_onto_one_plane_is_refused() {
             assert!(rel(volume(&topo, solid), exact) < 1e-9, "{label}");
             let read = crate::measure::solid_volume(&topo, solid, 0.05).unwrap();
             assert!(rel(read, exact) < 1e-9, "{label}: {read} vs {exact}");
+        }
+    }
+}
+
+/// Third recheck of #2423: a run's crossing is read where its two sections
+/// are placed, so it is held to their own distance apart, not to a rounding
+/// allowance on the coordinates. 1e11 out along x the coordinates step by
+/// `2⁻¹⁶`, and a 1/8192 run is eight such steps: its sections stand exactly
+/// 1/8192 apart, and it was built before the allowance (at `5dd9cb09`) and
+/// refused after it. The disc centred 1e11 out on either side, swept either
+/// way, along runs of one, two, eight and twenty-four steps is valid, closed
+/// and manifold at deflections 0.05 and 0.01, and read at `π × run` by
+/// `mass_properties` and `solid_volume` to 1e-9; along half a step, and the
+/// 2.5e-6 run above, both sections round onto one plane and it is refused
+/// with the topology unchanged. At the origin a 1/8192 run is the same slab.
+#[test]
+fn a_far_run_is_held_to_its_sections_own_distance() {
+    let step = 2.0_f64.powi(-16);
+    assert_eq!(
+        (1e11_f64 + step - 1e11).to_bits(),
+        step.to_bits(),
+        "one unit in the last place at 1e11"
+    );
+    for x in [1e11, -1e11, 0.0] {
+        for (run, kept) in [
+            (0.5 * step, x == 0.0),
+            (step, true),
+            (2.0 * step, true),
+            (1.0 / 8192.0, true),
+            (3.0 / 8192.0, true),
+        ] {
+            for sense in [1.0, -1.0] {
+                let label = format!("disc at x = {x}, run {}", sense * run);
+                let mut topo = Topology::new();
+                let face = circle_face(&mut topo, p(x, 0.0, 0.0), X, 1.0);
+                let path = [line(&mut topo, p(0.0, 0.0, 0.0), p(sense * run, 0.0, 0.0))];
+                let slots = topo.allocated_slot_count();
+                let swept = sweep_exact(&mut topo, face, &path);
+                if !kept {
+                    assert!(
+                        matches!(&swept, Err(OperationsError::InvalidInput { reason })
+                            if reason.contains("does not cross the sweep profile's plane")),
+                        "{label}: {swept:?}"
+                    );
+                    assert_eq!(topo.allocated_slot_count(), slots, "{label}");
+                    continue;
+                }
+                let solid = swept.unwrap();
+                assert_valid(&topo, solid, &label);
+                for deflection in [0.05, 0.01] {
+                    let mesh =
+                        crate::tessellate::tessellate_solid(&topo, solid, deflection).unwrap();
+                    assert_eq!(open_mesh_edges(&mesh), 0, "{label} at {deflection}");
+                    assert_eq!(non_manifold_mesh_edges(&mesh), 0, "{label} at {deflection}");
+                }
+                let exact = PI * run;
+                assert!(rel(volume(&topo, solid), exact) < 1e-9, "{label}");
+                let read = crate::measure::solid_volume(&topo, solid, 0.05).unwrap();
+                assert!(rel(read, exact) < 1e-9, "{label}: {read} vs {exact}");
+            }
         }
     }
 }

@@ -52,6 +52,13 @@ pub(super) fn meridian_band_window(
     let tol = remus_math::tolerance::Tolerance::default()
         .linear
         .max(1e-12 * reach);
+    // A meridian's plane is read against the direction of its centre from
+    // the axis, and that centre is rounded at the part's placement: 2e8 out
+    // the direction of a radius-20 torus's meridian is `1.07e-9` off, so a
+    // fixed angular test dropped the band and read half a hollow arc's
+    // volume (review of #2423). The lean is judged as a length instead: a
+    // meridian tilted by `lean` moves none of its points past `tol`.
+    let lean = ANGULAR.max(tol / small_r.max(tol));
 
     let mut meridians: Vec<(EdgeId, bool)> = Vec::new();
     let mut rails: Vec<(EdgeId, bool)> = Vec::new();
@@ -73,8 +80,8 @@ pub(super) fn meridian_band_window(
             let meridian = (c.radius() - small_r).abs() <= tol
                 && height.abs() <= tol
                 && (radial.length() - big_r).abs() <= tol
-                && normal.dot(z).abs() <= ANGULAR
-                && normal.dot(out).abs() <= ANGULAR;
+                && normal.dot(z).abs() <= lean
+                && normal.dot(out).abs() <= lean;
             if !meridian {
                 return None;
             }

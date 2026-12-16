@@ -683,30 +683,61 @@ fn halves_that_meet_or_fall_short_are_ringed_or_left_open() {
 }
 
 /// The ring of [`halves_that_run_past_each_other_are_refused`] 2e8 out along
-/// y, where its closure and joint lie along y: halves meeting in an exact
-/// turn close into the ring at Pappus with the bore a cavity, every order
-/// and direction. (Halves 5e-7 short there are still refused in half the
-/// orders as turning more than once, as before #2423's scoped rechecks: the
-/// joined arc's turn is read from points rounded 2e8 out, 1.5e-9 rad, past
-/// the angular tolerance.)
+/// y, where its closure and joint lie along y, every order and direction:
+/// halves meeting in an exact turn, or 5e-7 and 9.9e-7 short at the closure
+/// or between them (within the join), close into the ring at Pappus with the
+/// bore a cavity; 1.75e-6 and 1e-5 short (past it) stay open with both caps,
+/// measured at their own turn.
+///
+/// Third recheck of #2423: the halves 5e-7 short were refused in half the
+/// orders as turning more than once (the joined arc's turn, read from points
+/// rounded 2e8 out, is 1.5e-9 rad off, past the angular tolerance; the turn
+/// count now allows that rounding, and overlaps are judged on the carriers),
+/// and the open ones were valid but read by `solid_volume` at half their
+/// volume in the orders whose second half's end meridian, centred on points
+/// rounded 2e8 out, leaned 1.07e-9 rad off the axis's plane, past a fixed
+/// angular test (its lean is now read as a length on the tube).
 #[test]
-fn halves_that_meet_2e8_out_along_their_joints_are_ringed() {
+fn halves_2e8_out_along_their_joints_are_ringed_or_left_open() {
     let area = PI * BORE.mul_add(-BORE, TUBE * TUBE);
-    let exact = area * PATH * 2.0 * PI;
-    for reversed in [false, true] {
-        for travel in TRAVELS {
-            let label = format!("reversed {reversed}, {travel:?}");
-            let mut topo = Topology::new();
-            let (face, path) = two_arcs_about(
-                &mut topo,
-                p(0.0, 2e8, 0.0),
-                [PI, PI, 2.0 * PI],
-                reversed,
-                travel,
-                [[0.0; 2]; 2],
-            );
-            let solid = sweep_exact(&mut topo, face, &path).unwrap();
-            assert_ring(&topo, solid, exact, &label);
+    for gap in [0.0, 5e-7, 9.9e-7, 1.75e-6, 1e-5] {
+        let shy = gap / PATH;
+        for (where_, angles) in [
+            ("closure", [PI, PI, 2.0 * PI - shy]),
+            ("joint", [PI - shy, PI, 2.0 * PI]),
+        ] {
+            for reversed in [false, true] {
+                for travel in TRAVELS {
+                    let label =
+                        format!("{gap} short at the {where_}, reversed {reversed}, {travel:?}");
+                    let mut topo = Topology::new();
+                    let (face, path) = two_arcs_about(
+                        &mut topo,
+                        p(0.0, 2e8, 0.0),
+                        angles,
+                        reversed,
+                        travel,
+                        [[0.0; 2]; 2],
+                    );
+                    let solid = sweep_exact(&mut topo, face, &path).unwrap();
+                    if gap < 1e-6 {
+                        assert_ring(&topo, solid, area * PATH * 2.0 * PI, &label);
+                        continue;
+                    }
+                    let report = crate::validate::validate_solid(&topo, solid).unwrap();
+                    assert!(report.is_valid(), "{label}: {report:?}");
+                    assert!(
+                        topo.solid(solid).unwrap().inner_shells().is_empty(),
+                        "{label}"
+                    );
+                    assert_eq!(census(&topo, solid), (2, 4), "{label}");
+                    let exact = area * PATH * (2.0 * PI - shy);
+                    let read = crate::measure::solid_volume(&topo, solid, 0.1).unwrap();
+                    assert!(rel(read, exact) < 1e-9, "{label}: {read} vs {exact}");
+                    let mass = crate::measure::mass_properties(&topo, solid).unwrap().mass;
+                    assert!(rel(mass, exact) < 1e-9, "{label}: mass {mass} vs {exact}");
+                }
+            }
         }
     }
 }
