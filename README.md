@@ -24,7 +24,7 @@ block's dimensions and see how its volume and surface area change.
 ## Getting Started
 
 The examples use the [2026.2.2 Git snapshot](https://github.com/esaueng/remus/commit/8f5a27161fd0a95d845eceae8b9aefde046bb383).
-Use the Git instructions until the 2026.3.1 candidate is published.
+Use the Git instructions until the 2026.3.3 candidate is published.
 [Registry installation](#packages) uses the same API.
 
 | Component | Git package | Registry package |
@@ -114,19 +114,19 @@ that only model and measure solids can omit the translator package.
 
 ### Packages
 
-Once crates.io lists `remus-kernel` **2026.3.1**, replace the Git dependency
+Once crates.io lists `remus-kernel` **2026.3.3**, replace the Git dependency
 in `Cargo.toml` with the following entry.
 
 ```toml
 [dependencies]
-remus = { package = "remus-kernel", version = "=2026.3.1" }
+remus = { package = "remus-kernel", version = "=2026.3.3" }
 ```
 
 Once both npm packages are available, install the matching pair and replace
 the two import lines in the JavaScript example.
 
 ```sh
-npm install --save-exact @esaueng/remus@2026.3.1 @esaueng/remus-io@2026.3.1
+npm install --save-exact @esaueng/remus@2026.3.3 @esaueng/remus-io@2026.3.3
 ```
 
 ```js

@@ -5,7 +5,27 @@ retained as historical records. See [Remus versioning](../../docs/VERSIONING.md)
 
 ## Unreleased
 
-## 2026.3.1 (release candidate)
+## 2026.3.3 (release candidate)
+
+* **Rim fillets (#2129).** A fillet that reaches a cross-hole or
+  another boundary on the boss wall now fails before changing the
+  model. Earlier builds could return an open mesh and lose the hole.
+  Reduce the radius below the available clearance or move the hole.
+* **Oblique circular extrusions (#2400).** Sweeping a circle at an
+  angle now produces an exact ruled B-spline wall. Axial sweeps still
+  produce cylinders. If an edit selects the side by its cylinder type,
+  update the selector to accept the ruled wall and verify saved face
+  references after replay.
+* **Boss edits (#2410).** A fillet beside a smooth boss corner can be
+  resized again when its generating record matches both the stored
+  corner surface and the rolling-ball radius. Keep the record when
+  saving the model.
+* **Session snapshots.** Upgrading from an earlier rehearsal or Git
+  build, including 2026.3.2, changes the WASM build identity. On
+  `build_mismatch`, rebuild from modeling history and save a fresh
+  snapshot. Review the STEP and saved-face migration notes below too.
+
+## 2026.3.1 (rehearsal)
 
 * **STEP and arena documents (#2025).** The writer now refuses an edge
   or vertex tolerance outside the reader's existing range. A STEP import
