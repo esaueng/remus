@@ -37,7 +37,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path $env:PROBE_OUT | Out-Null
           @{runner_os=$env:RUNNER_OS; runner_arch=$env:RUNNER_ARCH; checkout_sha=$env:GITHUB_SHA; scope='tooling only; no Remus geometry qualification'} | ConvertTo-Json | Set-Content -Encoding utf8NoBOM "$env:PROBE_OUT/workflow.json"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           architecture: arm64
@@ -47,7 +47,7 @@ jobs:
           targets: wasm32-unknown-unknown
       # These pinned helpers use x64 Windows assets. Emulation is disclosed
       # separately from the actual native Node/compiler/program PE identities.
-      - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: wasm-pack@0.15.0,wasm-bindgen@0.2.126
           checksum: true
