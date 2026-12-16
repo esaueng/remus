@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797302207832,
+  "lastUpdate": 1797388849182,
   "repoUrl": "https://github.com/esaueng/remus",
   "entries": {
     "Boolean perf": [
@@ -153347,6 +153347,304 @@ window.BENCHMARK_DATA = {
             "name": "blend_walker/plane_pair_steps",
             "value": 58794,
             "range": "± 260",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Peter",
+            "username": "petertoday",
+            "email": "171875562+petertoday@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "62a0df739fa6e27a8c4ffaf398782f516cf53596",
+          "message": "build(release): prepare 2026.3.3 for validation (#2420)\n\n## Change\n\nPrepare a validation-only rehearsal after #2409 and #2415. Align all 15\nRust versions, sibling pins and both Cargo locks. Update the development\nsemver lock to 7.8.6 and explain migration for oblique sweeps, corner\nrecords, rim fillets and earlier snapshots.\n\nReuse the three coverage scheduling files from #2314 at\nb11154d6cdffd7d384c218f00fcfc94ff061a3ae. Reserve the nextest pool for\ntwo long instrumented replays. Keep their two-minute budgets, assertions\nand coverage threshold.\n\nMerge after #2419, the generated WASM sign-off policy. The bot refresh\nis a separate PR. No tag or publication.\n\n## Contribution sign-off\n\nVerified the contributor sign-off on\nc536fef507cb192663bee120d8d293f60a8bc96b.\n\n## Verification\n\n- Local repository preflight, Clippy, commit metadata, crate boundaries,\nlineage and version checks passed. Nextest passed 13,039 tests with 45\nskipped. Both instrumented replays ran within budget. Full hosted\ncoverage and dependency checks still need confirmation.\n- Locally validated 15 crate archives and both npm packages. Node and\nbrowser consumer probes and 1,324 OpenZCAD checks passed. The saved boss\nhistory replayed and STEP reimport produced one solid. Invalid\ntolerances failed at import without late export failures.\n- The separate parallel Cargo run failed on two renderer targets on\nNVIDIA. Reproduced on the unmodified #2415 source. All nine affected\ntests passed serially and all 59 renderer tests passed on Mesa software\nrendering. Cause remains open.\n\n## Independent review\n\ngpt-6.2-sol flagged oblique face selection and snapshot migration.\nUpdated both changelogs and clarified stored corner record validation\nafter recheck. Both exact replay names ran. A future rename could leave\nthe combined filter selecting only one test, a follow-up for the\ncoverage workflow.\n\n## Compatibility and risks\n\nNo generated package changes in this PR. The Git package pair must be\nrebuilt, reviewed and qualified before the hosted rehearsal. The\ndevelopment lock update has no runtime API effect.\n\n## WASM module tier\n\nWASM-Size: +791 bytes raw locally versus the 2026.3.2 Git kernel. Tier:\ncore, coordinated build identity. No new module or API.\n\nSigned-off-by: petertoday <171875562+petertoday@users.noreply.github.com>",
+          "timestamp": "2026-12-16T02:26:06Z",
+          "url": "https://github.com/esaueng/remus/commit/62a0df739fa6e27a8c4ffaf398782f516cf53596"
+        },
+        "date": 1797388845456,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "boolean/cut_box_box",
+            "value": 887548,
+            "range": "± 1809",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/fuse_box_box",
+            "value": 969631,
+            "range": "± 2130",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/intersect_box_box",
+            "value": 21463,
+            "range": "± 22",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_cut",
+            "value": 6571725,
+            "range": "± 16839",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_fuse",
+            "value": 6563911,
+            "range": "± 19012",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_intersect",
+            "value": 6451931,
+            "range": "± 9661",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/cut_cylinder_through_box",
+            "value": 21770,
+            "range": "± 22",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/cross_drilled_cylinder",
+            "value": 7742558,
+            "range": "± 5085",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/perforated_cut_36",
+            "value": 36388471,
+            "range": "± 404381",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis/degree3",
+            "value": 18,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis_derivatives/degree3",
+            "value": 75,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_evaluate/degree3",
+            "value": 42,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_derivatives/degree3",
+            "value": 130,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_evaluate/degree3",
+            "value": 139,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_derivatives/degree3",
+            "value": 566,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis/degree9",
+            "value": 100,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis_derivatives/degree9",
+            "value": 278,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_evaluate/degree9",
+            "value": 150,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_derivatives/degree9",
+            "value": 349,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_evaluate/degree9",
+            "value": 736,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_derivatives/degree9",
+            "value": 2258,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/analytic_cylinder_evaluate",
+            "value": 9,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/analytic_cylinder_project_point",
+            "value": 26,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/winding_number_64",
+            "value": 92,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/point_in_polygon_64",
+            "value": 92,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "surface_projection/cached_grid/3",
+            "value": 17323,
+            "range": "± 33",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "surface_projection/cached_grid/9",
+            "value": 98568,
+            "range": "± 381",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/bilinear_hit",
+            "value": 2721,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/rational_cylinder_secant",
+            "value": 11057,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/rational_cylinder_miss",
+            "value": 80,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/quadratic_hit",
+            "value": 4155,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/quadric_seed",
+            "value": 435480,
+            "range": "± 558",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/quadric_march",
+            "value": 1850561,
+            "range": "± 1805",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/nurbs_seed",
+            "value": 123265,
+            "range": "± 236",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/nurbs_march",
+            "value": 217335,
+            "range": "± 339",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/plane_torus_grid",
+            "value": 268804,
+            "range": "± 201",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "bezier_clip/cubic_pair",
+            "value": 47411,
+            "range": "± 75",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/narrow_bump_flank",
+            "value": 26883,
+            "range": "± 65",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_hit",
+            "value": 17621,
+            "range": "± 30",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_miss",
+            "value": 84,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_grid_build",
+            "value": 150474,
+            "range": "± 309",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cdt_insertion/1000",
+            "value": 539603,
+            "range": "± 21299",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cdt_insertion/10000",
+            "value": 6491852,
+            "range": "± 85876",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "gfa_phases/box_cylinder_cut",
+            "value": 696701,
+            "range": "± 1446",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "gfa_phases/overlapping_boxes_fuse",
+            "value": 885703,
+            "range": "± 2370",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "blend_walker/plane_pair_steps",
+            "value": 58699,
+            "range": "± 95",
             "unit": "ns/iter"
           }
         ]
