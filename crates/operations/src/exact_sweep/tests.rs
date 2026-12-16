@@ -1191,6 +1191,42 @@ fn a_run_whose_sections_round_onto_one_plane_is_refused() {
     }
 }
 
+/// Fourth recheck of #2423: a run must cross the profile's plane both as a
+/// motion and where its sections are placed. An R1 disc centred 1e11 out
+/// along x (or −x) on the normal `(1, 1, 0) / √2`, swept along the run
+/// `(d, −d, 0)` with `d = 0.9 · 2⁻¹⁶`, moves along its own plane, but the
+/// placed sections, their x rounded to a whole step there, stood `1.1e-6`
+/// apart across it: the body was built (a volume of about `4.5e9` with an
+/// open, non-manifold mesh). Refused with the topology unchanged, the run
+/// either way. The single-step and eight-step runs along x, and the
+/// half-step one rounded onto one plane, are held by
+/// [`a_far_run_is_held_to_its_sections_own_distance`].
+#[test]
+fn a_far_run_along_a_tilted_profile_is_refused() {
+    let d = 0.9 * 2.0_f64.powi(-16);
+    let normal = Vec3::new(1.0, 1.0, 0.0).normalize().unwrap();
+    for x in [1e11, -1e11] {
+        for sense in [1.0, -1.0] {
+            let label = format!("disc at x = {x}, run {}", sense * d);
+            let mut topo = Topology::new();
+            let face = circle_face(&mut topo, p(x, 0.0, 0.0), normal, 1.0);
+            let path = [line(
+                &mut topo,
+                p(0.0, 0.0, 0.0),
+                p(sense * d, -sense * d, 0.0),
+            )];
+            let slots = topo.allocated_slot_count();
+            let swept = sweep_exact(&mut topo, face, &path);
+            assert!(
+                matches!(&swept, Err(OperationsError::InvalidInput { reason })
+                    if reason.contains("does not cross the sweep profile's plane")),
+                "{label}: {swept:?}"
+            );
+            assert_eq!(topo.allocated_slot_count(), slots, "{label}");
+        }
+    }
+}
+
 /// Third recheck of #2423: a run's crossing is read where its two sections
 /// are placed, so it is held to their own distance apart, not to a rounding
 /// allowance on the coordinates. 1e11 out along x the coordinates step by

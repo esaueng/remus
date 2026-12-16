@@ -839,3 +839,128 @@ fn a_square_profile_keeps_short_runs_manifold() {
         }
     }
 }
+
+/// Mesh half-edges whose triangle use is not matched by exactly one use the
+/// other way round (a band wound against its neighbours shows here).
+fn unpaired_half_edges(mesh: &crate::tessellate::TriangleMesh) -> usize {
+    use std::collections::BTreeMap;
+    let mut uses: BTreeMap<(u32, u32), i32> = BTreeMap::new();
+    for t in mesh.indices.chunks(3) {
+        for k in 0..3 {
+            *uses.entry((t[k], t[(k + 1) % 3])).or_insert(0) += 1;
+        }
+    }
+    uses.iter()
+        .filter(|(key, count)| **count != 1 || uses.get(&(key.1, key.0)) != Some(&1))
+        .count()
+}
+
+/// Fourth recheck of #2423: an ellipse (semiaxes 1 and 0.7) on the normal
+/// `normalize(1, 0.25, 0)`, its major axis along `normalize(−0.25, 1, 0)`,
+/// along the R5-rounded path with a 2e-7 run between the rounds, was valid
+/// but meshed with 48 open edges at deflection 0.05 and 64 at 0.01, and
+/// moved to `(1e8, 2e7, −5e7)` with 66 and 138 non-manifold ones: the run's
+/// band is a NURBS face, ruled across a run narrower than the 1e-6 at which
+/// the chart's CDT joins boundary samples, so it stitched each rim to the
+/// other. Such a band is now meshed as a ladder between its rims' samples.
+/// The ellipse, a D of a cubic spline and its chord, and the circle (the
+/// control), with no run and runs of 2e-7 to 1e-3, at the origin and at
+/// `(1e8, 2e7, −5e7)`: valid, every half-edge paired with one the other
+/// way at deflections 0.05 and 0.01, and the ellipse and circle at their
+/// mass `A cos θ · L` (the section's area square to the path along the
+/// centre line), measured by `mass_properties`: the circle to 1e-9 at the
+/// origin and 3e-9 far out, the ellipse to 1e-8 (its body with a 1e-6 run
+/// reads 6.7e-9 of its volume low at the origin, a third of that run's
+/// band: a limit of the narrow band's face integral, not of the mesh).
+#[test]
+fn non_circular_profiles_keep_short_runs_manifold() {
+    let normal = Vec3::new(1.0, 0.25, 0.0).normalize().unwrap();
+    let major = Vec3::new(-0.25, 1.0, 0.0).normalize().unwrap();
+    for shape in ["ellipse", "spline", "circle"] {
+        for at in [p(0.0, 0.0, 0.0), p(1e8, 2e7, -5e7)] {
+            for run in [0.0, 2e-7, 1e-6, 1e-5, 1e-3] {
+                let label = format!("{shape} at {at:?}, run {run}");
+                let rise = 10.0 + run;
+                let o = |x: f64, y: f64| at + Vec3::new(x, y, 0.0);
+                let mut topo = Topology::new();
+                let wire = profile_wire(&mut topo, shape, o(0.0, 0.0), normal, major);
+                let profile = topo.add_face(Face::new(
+                    wire,
+                    vec![],
+                    FaceSurface::Plane {
+                        normal,
+                        d: crate::dot_normal_point(normal, o(0.0, 0.0)),
+                    },
+                ));
+                let path = [
+                    line(&mut topo, o(0.0, 0.0), o(20.0, 0.0)),
+                    line(&mut topo, o(20.0, 0.0), o(20.0, rise)),
+                    line(&mut topo, o(20.0, rise), o(40.0, rise)),
+                ];
+                let solid =
+                    sweep_exact_with_options(&mut topo, profile, &path, &round(5.0)).unwrap();
+                let report = crate::validate::validate_solid(&topo, solid).unwrap();
+                assert!(report.is_valid(), "{label}: {report:?}");
+                for deflection in [0.05, 0.01] {
+                    let mesh =
+                        crate::tessellate::tessellate_solid(&topo, solid, deflection).unwrap();
+                    assert_eq!(mesh_defects(&mesh), (0, 0), "{label} at {deflection}");
+                    assert_eq!(unpaired_half_edges(&mesh), 0, "{label} at {deflection}");
+                }
+                let area = match shape {
+                    "ellipse" => PI * 0.7,
+                    "circle" => PI,
+                    _ => continue,
+                };
+                let exact = area * normal.x() * (30.0 + 5.0 * PI + run);
+                let mass = crate::measure::mass_properties(&topo, solid).unwrap().mass;
+                let bound = match (shape, at.x() == 0.0) {
+                    ("ellipse", _) => 1e-8,
+                    (_, true) => 1e-9,
+                    _ => 3e-9,
+                };
+                assert!(rel(mass, exact) < bound, "{label}: mass {mass} vs {exact}");
+            }
+        }
+    }
+}
+
+fn profile_wire(
+    topo: &mut Topology,
+    shape: &str,
+    c: Point3,
+    normal: Vec3,
+    major: Vec3,
+) -> remus_topology::wire::WireId {
+    if shape == "spline" {
+        let a = c - major;
+        let b = c + major;
+        let va = topo.add_vertex(Vertex::new(a, 1e-7));
+        let vb = topo.add_vertex(Vertex::new(b, 1e-7));
+        let curve = remus_math::nurbs::NurbsCurve::new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![a, a + Z * 1.5 + major * 0.3, b + Z * 0.8, b],
+            vec![1.0; 4],
+        )
+        .unwrap();
+        let mut arc = Edge::new(va, vb, EdgeCurve::NurbsCurve(curve));
+        arc.set_trim(Some((0.0, 1.0)));
+        let arc = topo.add_edge(arc);
+        let chord = topo.add_edge(Edge::new(vb, va, EdgeCurve::Line));
+        return topo.add_wire(
+            Wire::new(
+                vec![OrientedEdge::new(arc, true), OrientedEdge::new(chord, true)],
+                true,
+            )
+            .unwrap(),
+        );
+    }
+    let edge = if shape == "ellipse" {
+        remus_topology::builder::make_ellipse_edge_with_ref(topo, c, normal, 1.0, 0.7, major, 1e-7)
+            .unwrap()
+    } else {
+        make_circle_edge(topo, c, normal, 1.0, 1e-7).unwrap()
+    };
+    topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap())
+}

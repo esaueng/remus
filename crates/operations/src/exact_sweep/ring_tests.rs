@@ -838,3 +838,111 @@ fn a_vertex_off_its_arc_neither_makes_nor_hides_an_overlap() {
         }
     }
 }
+
+/// The ring's first half `[0, π]` and its second half `[π, 2π + δ]` cut into
+/// `pieces` equal arcs, about `centre`, the path given either way round and
+/// travelled as `travel` goes.
+fn split_halves(
+    topo: &mut Topology,
+    centre: Point3,
+    delta: f64,
+    pieces: usize,
+    reversed: bool,
+    travel: Travel,
+) -> (FaceId, Vec<EdgeId>) {
+    let mut path = vec![arc_with_ends(
+        topo,
+        centre,
+        [0.0, PI],
+        travel,
+        [0.0; 2],
+        1e-7,
+    )];
+    let end = 2.0f64.mul_add(PI, delta);
+    for k in 0..pieces {
+        #[allow(clippy::cast_precision_loss)]
+        let (a, b) = (
+            PI + (end - PI) * k as f64 / pieces as f64,
+            PI + (end - PI) * (k + 1) as f64 / pieces as f64,
+        );
+        path.push(arc_with_ends(topo, centre, [a, b], travel, [0.0; 2], 1e-7));
+    }
+    if reversed {
+        path.reverse();
+    }
+    let face = section(
+        topo,
+        centre + Vec3::new(PATH, 0.0, 0.0),
+        Y,
+        TUBE,
+        Some(BORE),
+    );
+    (face, path)
+}
+
+/// Fourth recheck of #2423: an open path's turns are its carriers' own and
+/// take no rounding slack. Halves about `(0, 2e8, 0)` whose second runs
+/// 1.75e-6 past the first's start (just past the 1.71e-6 join there, so the
+/// path stays open) turn `8.75e-8` past a whole turn; cut into two or three
+/// arcs, the slack the turn count allowed each arc for re-read closures
+/// (1.07e-7 over three) covered that and the tube was built through itself
+/// with both caps. Refused with the topology unchanged with the second half
+/// whole or cut into two or three arcs, either way round, every direction,
+/// also about the origin and 1e8 out along x. Halves 1.75e-6 short stay
+/// open, valid and at their own turn, and 5e-7 short close into the ring,
+/// in the same cuts, orders and directions 2e8 out.
+#[test]
+fn open_halves_that_run_past_their_start_are_refused_however_cut() {
+    let area = PI * BORE.mul_add(-BORE, TUBE * TUBE);
+    let past = 1.75e-6 / PATH;
+    for centre in [p(0.0, 2e8, 0.0), p(0.0, 0.0, 0.0), p(1e8, 0.0, 0.0)] {
+        for pieces in [1, 2, 3] {
+            for reversed in [false, true] {
+                for travel in TRAVELS {
+                    let label = format!(
+                        "{pieces} pieces about {centre:?}, reversed {reversed}, {travel:?}"
+                    );
+                    let mut topo = Topology::new();
+                    let (face, path) =
+                        split_halves(&mut topo, centre, past, pieces, reversed, travel);
+                    let slots = topo.allocated_slot_count();
+                    let swept = sweep_exact(&mut topo, face, &path);
+                    assert!(
+                        matches!(&swept, Err(OperationsError::InvalidInput { reason })
+                            if reason.contains("turns more than once")
+                                || reason.contains("runs back over itself")),
+                        "{label}: {swept:?}"
+                    );
+                    assert_eq!(topo.allocated_slot_count(), slots, "{label}");
+                }
+            }
+        }
+    }
+    for gap in [1.75e-6, 5e-7] {
+        let shy = gap / PATH;
+        for pieces in [2, 3] {
+            for reversed in [false, true] {
+                for travel in TRAVELS {
+                    let label =
+                        format!("{gap} short in {pieces} pieces, reversed {reversed}, {travel:?}");
+                    let mut topo = Topology::new();
+                    let (face, path) =
+                        split_halves(&mut topo, p(0.0, 2e8, 0.0), -shy, pieces, reversed, travel);
+                    let solid = sweep_exact(&mut topo, face, &path).unwrap();
+                    let report = crate::validate::validate_solid(&topo, solid).unwrap();
+                    assert!(report.is_valid(), "{label}: {report:?}");
+                    let closes = gap < 1e-6;
+                    let cavities = topo.solid(solid).unwrap().inner_shells().len();
+                    assert_eq!(cavities, usize::from(closes), "{label}");
+                    let caps = census(&topo, solid).0;
+                    assert_eq!(caps, if closes { 0 } else { 2 }, "{label}");
+                    let exact = area * PATH * if closes { 2.0 * PI } else { 2.0 * PI - shy };
+                    let mass = crate::measure::mass_properties(&topo, solid).unwrap().mass;
+                    assert!(rel(mass, exact) < 1e-9, "{label}: mass {mass} vs {exact}");
+                    let read = crate::measure::solid_volume(&topo, solid, 0.1).unwrap();
+                    assert!(rel(read, exact) < 1e-9, "{label}: {read} vs {exact}");
+                }
+            }
+        }
+    }
+}

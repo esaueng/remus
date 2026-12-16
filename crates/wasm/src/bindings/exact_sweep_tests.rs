@@ -839,6 +839,94 @@ fn sweep_exact_keeps_a_far_run_its_sections_stand_apart() {
     }
 }
 
+/// Fourth recheck of #2423: a radius-1 disc centred 1e11 out along x on the
+/// normal `(1, 1, 0) / √2`, swept along `(d, −d, 0)` with `d = 0.9 · 2⁻¹⁶`,
+/// moves along its own plane; its placed sections stood `1.1e-6` apart
+/// across it and a non-manifold body was built. Refused directly and in a
+/// batch with the session unchanged, the run either way.
+#[test]
+fn sweep_exact_refuses_a_far_run_along_a_tilted_profile() {
+    let d = 0.9 * 2.0_f64.powi(-16);
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    for sense in [1.0, -1.0] {
+        let label = format!("run {}", sense * d);
+        let mut kernel = RemusKernel::new();
+        let edge = kernel
+            .make_circle_edge(1e11, 0.0, 0.0, s, s, 0.0, 1.0)
+            .unwrap();
+        let wire = kernel.make_wire_impl(&[edge], true).unwrap();
+        let face = kernel.make_face_from_wire(wire).unwrap();
+        let path = kernel
+            .make_line_edge(0.0, 0.0, 0.0, sense * d, -sense * d, 0.0)
+            .unwrap();
+        let before = counts(&kernel);
+        let refused = kernel.sweep_exact_impl(face, &[path]);
+        let expect = "does not cross the sweep profile's plane";
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains(expect)),
+            "{label}: {refused:?}"
+        );
+        assert_eq!(counts(&kernel), before, "{label}");
+        let op =
+            serde_json::json!({"op": "sweepExact", "args": {"profile": face, "edges": [path]}});
+        assert_refused(&mut kernel, op, expect, &label);
+    }
+}
+
+/// Fourth recheck of #2423: the R20 halves about `(0, 2e8, 0)`, the disc at
+/// `(20, 2e8, 0)`, the second half cut at its middle and running 1.75e-6
+/// past the first's start (just past the join, so the path is open): the
+/// open path's turn took rounding slack per arc and the tube was built
+/// through itself. Refused directly and in a batch, the path either way
+/// round, with the session unchanged.
+#[test]
+fn sweep_exact_refuses_open_halves_running_past_their_start() {
+    let y = 2e8;
+    let past = 1.75e-6_f64 / 20.0;
+    for reversed in [false, true] {
+        let label = format!("reversed {reversed}");
+        let mut kernel = RemusKernel::new();
+        let rim = kernel
+            .make_circle_edge(20.0, y, 0.0, 0.0, 1.0, 0.0, 3.0)
+            .unwrap();
+        let rim = kernel.make_wire_impl(&[rim], true).unwrap();
+        let face = kernel.make_face_from_wire(rim).unwrap();
+        let arc = |kernel: &mut RemusKernel, from: (f64, f64), to: (f64, f64)| {
+            kernel
+                .make_circle_arc_3d(
+                    from.0, from.1, 0.0, to.0, to.1, 0.0, 0.0, y, 0.0, 0.0, 0.0, 1.0,
+                )
+                .unwrap()
+        };
+        let mut path = vec![
+            arc(&mut kernel, (20.0, y), (-20.0, y)),
+            arc(&mut kernel, (-20.0, y), (0.0, y - 20.0)),
+            arc(
+                &mut kernel,
+                (0.0, y - 20.0),
+                (20.0 * past.cos(), y + 20.0 * past.sin()),
+            ),
+        ];
+        if reversed {
+            path.reverse();
+        }
+        let before = counts(&kernel);
+        let refused = kernel.sweep_exact_impl(face, &path);
+        let expect = "turns more than once";
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains(expect)),
+            "{label}: {refused:?}"
+        );
+        assert_eq!(counts(&kernel), before, "{label}");
+        let op = serde_json::json!({"op": "sweepExact", "args": {"profile": face, "edges": path}});
+        assert_refused(&mut kernel, op, expect, &label);
+    }
+}
+
 /// Second scoped recheck of #2423: the R20 ring's two half turns about
 /// `(0, 2e8, 0)` (200 km in millimetres), the disc at `(20, 2e8, 0)`. Running
 /// 5e-7 past each other (the second ending 2.5e-8 of a turn past the first's

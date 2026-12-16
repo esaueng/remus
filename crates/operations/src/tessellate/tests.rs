@@ -19,6 +19,7 @@ use super::nurbs::tessellate_nurbs;
 use super::*;
 
 mod analytic_grid_oracle;
+mod circle_contacts;
 mod coil_chart;
 mod cone_chord_fold;
 mod face_cache;

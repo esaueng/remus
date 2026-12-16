@@ -1165,7 +1165,13 @@ fn analytic_side(
 /// sections on one plane, a zero-volume body; and then sixteen roundings of
 /// the coordinates, so a 1/8192 run there, eight units in the last place of
 /// x, was refused although its sections stand that far apart (the scoped
-/// rechecks of #2423).
+/// rechecks of #2423). Both are read now, and must agree: the run's own
+/// vector must cross the plane, and the placed sections must stand apart
+/// across it on the same side. Read from the placed sections alone, a run
+/// along the plane of a tilted disc 1e11 out crossed it by the rounding of x
+/// (a fourth recheck of #2423: a run of `0.9 · 2⁻¹⁶` along `(1, −1, 0)`
+/// under the normal `(1, 1, 0) / √2` stood `1.1e-6` apart and built a
+/// non-manifold body).
 fn crossing_sign(
     samples: &[Point3],
     ended: &[Point3],
@@ -1187,12 +1193,18 @@ fn crossing_sign(
         let needed = Tolerance::new()
             .linear
             .mul_add(length.max(1.0), rounding(length));
-        return if low > needed {
+        let along = d.dot(normal);
+        return if low > needed && along > needed {
             Ok(1.0)
-        } else if high < -needed {
+        } else if high < -needed && along < -needed {
             Ok(-1.0)
         } else {
-            let advance = if low.abs() < high.abs() { low } else { high };
+            let placed = if low.abs() < high.abs() { low } else { high };
+            let advance = if along.abs() < placed.abs() || along * placed <= 0.0 {
+                along
+            } else {
+                placed
+            };
             Err(invalid(format!(
                 "path segment {index} does not cross the sweep profile's plane transversally \
                  (its sections stand {advance} apart across it): the profile lies along the path"
@@ -1537,11 +1549,18 @@ fn stretches(
     // is `1.5e-9` of a radius-20 ring, and a ring 5e-7 short, joined, read as
     // turning past a whole turn (review of #2423). Overlapping ends are
     // judged exactly on their carriers ([`refuse_overlaps`]), not here.
+    //
+    // Only a closed chain's turns were re-read. An open chain's are its
+    // carriers' own, read from their trims, and take no slack: an open path
+    // of two half turns 2e8 out whose second ran 1.75e-6 past the first's
+    // start, just past the join, was built over itself while three halves'
+    // slack (1.07e-7) covered its 8.75e-8 excess turn (a fourth recheck of
+    // #2423).
     let turn = |s: &Stretch| match s.path.motion {
         Motion::Rotate { origin, angle, .. } => {
             let rho = (s.path.start - origin).length();
             let size = (origin - Point3::new(0.0, 0.0, 0.0)).length() + rho;
-            let slack = if rho > 0.0 {
+            let slack = if closed && rho > 0.0 {
                 16.0 * f64::EPSILON * size / rho
             } else {
                 0.0
