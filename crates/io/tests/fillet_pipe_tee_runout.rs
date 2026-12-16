@@ -432,3 +432,71 @@ fn both_seams_fillet_one_after_the_other() {
         "outer R2 then bore R1, bore seam",
     );
 }
+
+/// A radius too large for the part is refused and the part left as it was:
+/// a bore fillet of 11 on a wall 3 thick would break out through the outer
+/// wall, and an outer fillet of 40 would run its contact past the end of the
+/// run, 50 from the branch's axis. Neither has a stripe end or vertex blend
+/// to stop it; the band itself is read against the part.
+#[test]
+fn radii_too_large_for_the_part_are_refused() {
+    for (radius, r, reason) in [
+        (BORE, 11.0, "band runs through a face of the part"),
+        (OUTER, 40.0, "band leaves its support"),
+    ] {
+        let (mut topo, solid) = load();
+        let label = format!("R{r} on the radius {radius} seam");
+        let before = measure::solid_volume(&topo, solid, 0.01).unwrap();
+        let edges = filter_filletable_edges(&topo, solid, &seam(&topo, solid, radius)).unwrap();
+        assert_eq!(edges.len(), 4, "{label}: seam edges");
+        let refusal = match fillet_cascade(&mut topo, solid, &edges, r) {
+            Ok(built) => panic!("{label} built {:?}", built.solid),
+            Err(error) => error.to_string(),
+        };
+        assert!(refusal.contains(reason), "{label}: {refusal}");
+        verify(&topo, solid, &label);
+        let after = measure::solid_volume(&topo, solid, 0.01).unwrap();
+        assert!(
+            (after - before).abs() <= 1e-9 * before,
+            "{label}: the input changed"
+        );
+    }
+}
+
+/// A cavity in the wall stays in its own shell when both seam halves are
+/// built one after the other: the second chain rebuilds the outer shell from
+/// the first one's outer faces alone.
+#[test]
+fn a_cavity_in_the_wall_stays_in_its_own_shell() {
+    use remus_operations::boolean::{BooleanOp, boolean};
+    let (mut topo, tee) = load();
+    let cavity = remus_operations::primitives::make_box(&mut topo, 1.0, 0.5, 0.5).unwrap();
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        cavity,
+        &remus_math::mat::Mat4::translation(25.0, 13.0, 0.0),
+    )
+    .unwrap();
+    let solid = boolean(&mut topo, BooleanOp::Cut, tee, cavity).unwrap();
+    assert_eq!(topo.solid(solid).unwrap().inner_shells().len(), 1);
+    let cavity_faces: Vec<_> = {
+        let inner = topo.solid(solid).unwrap().inner_shells()[0];
+        topo.shell(inner).unwrap().faces().to_vec()
+    };
+    let edges = seam(&topo, solid, OUTER);
+    assert_eq!(edges.len(), 4);
+
+    let mut builder = remus_blend::fillet_builder::FilletBuilder::new(&mut topo, solid);
+    builder.add_edges(&edges, 2.0);
+    let result = builder.build().unwrap();
+    verify(&topo, result.solid, "R2 with a cavity");
+    let data = topo.solid(result.solid).unwrap();
+    let outer = topo.shell(data.outer_shell()).unwrap().faces().to_vec();
+    assert!(
+        cavity_faces.iter().all(|face| !outer.contains(face)),
+        "a cavity face is in the outer shell"
+    );
+    assert_eq!(data.inner_shells().len(), 1);
+    let inner = topo.shell(data.inner_shells()[0]).unwrap().faces().to_vec();
+    assert_eq!(inner, cavity_faces);
+}

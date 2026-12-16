@@ -16,6 +16,7 @@ use crate::OperationsError;
 use crate::evolution::EvolutionMap;
 
 pub(crate) mod preview_checks;
+mod runout_clearance;
 
 thread_local! {
     static DISPLAY_ONLY_BLENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2028,6 +2029,10 @@ fn walking_fillet(
     radius: f64,
     configure: impl Fn(&mut FilletBuilder<'_>),
 ) -> Result<BlendResult, OperationsError> {
+    // A band that runs out at both ends has no stripe end or vertex blend to
+    // stop a radius too large for the part; its clearance is read from the
+    // band itself.
+    let runs_out = remus_blend::query::fillet_runs_out_at_both_ends(topo, solid, edges)?;
     let build = |t: &mut Topology, rail_chains: bool| {
         let mut builder = FilletBuilder::new(t, solid);
         configure(&mut builder);
@@ -2043,6 +2048,9 @@ fn walking_fillet(
             edges,
             BlendSize::Fillet { radius },
         )?;
+        if runs_out {
+            runout_clearance::refuse_band_off_input(t, "fillet", solid, &result, radius)?;
+        }
         Ok(result)
     };
     let refusal = match transactional(topo, |t| build(t, false)) {

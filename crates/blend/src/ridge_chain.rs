@@ -206,7 +206,12 @@ pub fn blend_all(
         let adjacency = topo.build_adjacency(solid)?;
         for chain in chains {
             let spine = Spine::from_chain(topo, chain.clone())?;
-            if detect(topo, &adjacency, &spine)?.is_none() {
+            let Some(ridge) = detect(topo, &adjacency, &spine)? else {
+                return Ok(None);
+            };
+            // Only the fillet's lune is qualified for a band that runs out at
+            // both ends; a chamfer there keeps the routes it had before.
+            if matches!(blend, RidgeBlend::Chamfer(_)) && ridge.runs_out_at_both_ends() {
                 return Ok(None);
             }
         }
@@ -239,7 +244,11 @@ pub fn blend_all(
             Some(before) => compose(&before, &step),
         });
         current = result.solid;
-        current_faces = remus_topology::explorer::solid_faces(topo, current)?;
+        // The next chain rebuilds the outer shell from these faces and keeps
+        // the inner shells as they stand, so only the outer shell's faces go
+        // here: a cavity face listed too would land in both shells.
+        let outer = topo.solid(current)?.outer_shell();
+        current_faces = topo.shell(outer)?.faces().to_vec();
     }
     Ok(Some(BlendResult {
         solid: current,
