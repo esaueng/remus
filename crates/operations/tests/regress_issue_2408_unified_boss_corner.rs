@@ -53,13 +53,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use remus_blend::BlendError;
 use remus_blend::cap_reblend::verified_corner_record;
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
 use remus_io::arena_io::{deserialize_solid, serialize_solid};
 use remus_math::curves::Circle3D;
 use remus_math::curves2d::{Curve2D, Line2D};
 use remus_math::mat::Mat4;
-use remus_math::vec::{Point2, Point3, Vec2, Vec3};
+use remus_math::vec::{Point2, Point3, Vec2};
+use remus_operations::OperationsError;
 use remus_operations::blend_ops::fillet_cascade;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::heal::unify_faces;
@@ -84,6 +86,8 @@ use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::pcurve::PCurve;
 use remus_topology::solid::SolidId;
 use remus_topology::validation::validate_shell_closed;
+use remus_topology::vertex::VertexId;
+use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
 const BOSS: f64 = 12.0;
 const TOP: f64 = 24.0;
@@ -482,12 +486,24 @@ fn direct_edits(topo: &Topology, solid: SolidId, radius: f64, label: &str) -> Ve
 /// The fillet of the selection `keep` takes the arc pieces of, checked
 /// on its own and summarised for comparison with the reference.
 fn build_keeping(seam_deg: f64, unify: bool, radius: f64, keep: KeepPiece) -> Built {
+    build_prepared(seam_deg, unify, radius, keep, &|_, _| {})
+}
+
+/// [`build_keeping`] of the body after `prepare` changed it.
+fn build_prepared(
+    seam_deg: f64,
+    unify: bool,
+    radius: f64,
+    keep: KeepPiece,
+    prepare: &dyn Fn(&mut Topology, SolidId),
+) -> Built {
     let label = format!(
         "{} seam {seam_deg}°, R{radius}",
         if unify { "unified" } else { "raw" }
     );
     let mut topo = Topology::new();
     let input = body(&mut topo, seam_deg, unify);
+    prepare(&mut topo, input);
     let input_faces = solid_faces(&topo, input).unwrap();
     let input_volume = solid_volume(&topo, input, 0.01).unwrap();
     let edges = selection_keeping(&topo, input, keep);
@@ -1132,19 +1148,11 @@ fn a_rim_cut_beside_the_seam_bands_end_is_joined_away() {
 }
 
 /// The boss's bottom rim arc from the seam to the fuse's cut at half the
-/// seam angle (the side the seam band leaves standing), moved onto another
-/// circle through the same two ends: its centre `offset` along the arc's
-/// bisector, its radius and trim recomputed, its far vertex (at the seam)
-/// given a tolerance of 9e-5. Returns the arc.
-fn move_rim_arc_off_its_circle(
-    topo: &mut Topology,
-    solid: SolidId,
-    seam: f64,
-    offset: f64,
-) -> EdgeId {
+/// seam angle (the side the seam band leaves standing).
+fn seam_rim_arc(topo: &Topology, solid: SolidId, seam: f64) -> EdgeId {
     let half = 0.5 * seam;
     let angle = |q: Point3| q.y().atan2(q.x()).to_degrees();
-    let edge = solid_edges(topo, solid)
+    solid_edges(topo, solid)
         .unwrap()
         .into_iter()
         .find(|&edge| {
@@ -1155,19 +1163,44 @@ fn move_rim_arc_off_its_circle(
                 && (((angle(a) - half).abs() < 1e-6 && (angle(b) - seam).abs() < 1e-6)
                     || ((angle(b) - half).abs() < 1e-6 && (angle(a) - seam).abs() < 1e-6))
         })
-        .expect("the rim arc from the seam to the cut");
+        .expect("the rim arc from the seam to the cut")
+}
+
+/// [`seam_rim_arc`] moved onto another circle through the same two ends:
+/// its centre `offset` along the arc's bisector, its radius and trim
+/// recomputed, its far vertex (at the seam) given a tolerance of 9e-5.
+/// Returns the arc.
+fn move_rim_arc_off_its_circle(
+    topo: &mut Topology,
+    solid: SolidId,
+    seam: f64,
+    offset: f64,
+) -> EdgeId {
+    let edge = seam_rim_arc(topo, solid, seam);
+    let (p, _) = ends(topo, edge);
+    let angle = |q: Point3| q.y().atan2(q.x()).to_degrees();
+    let data = topo.edge(edge).unwrap();
+    let far = if (angle(p) - seam).abs() < 1e-6 {
+        data.start()
+    } else {
+        data.end()
+    };
+    move_arc_off_its_circle(topo, edge, far, offset);
+    edge
+}
+
+/// `edge` (an arc) moved onto another circle through the same two ends:
+/// its centre `offset` along the arc's bisector (towards its middle), its
+/// radius and trim recomputed, the vertex `far` given a tolerance of 9e-5.
+fn move_arc_off_its_circle(topo: &mut Topology, edge: EdgeId, far: VertexId, offset: f64) {
     let data = topo.edge(edge).unwrap().clone();
     let EdgeCurve::Circle(circle) = data.curve().clone() else {
         unreachable!()
     };
     let (p, q) = ends(topo, edge);
-    let bisector = f64::midpoint(half, seam);
-    let centre = circle.center()
-        + Vec3::new(
-            bisector.to_radians().cos(),
-            bisector.to_radians().sin(),
-            0.0,
-        ) * offset;
+    let (t0, t1) = data.strict_domain().unwrap();
+    let bisector = circle.evaluate(f64::midpoint(t0, t1)) - circle.center();
+    let centre = circle.center() + bisector * (offset / bisector.length());
     let moved = Circle3D::with_axes(
         centre,
         circle.normal(),
@@ -1176,21 +1209,14 @@ fn move_rim_arc_off_its_circle(
         circle.v_axis(),
     )
     .unwrap();
-    let (t0, t1) = data.strict_domain().unwrap();
     let near = |t: f64, old: f64| old + (t - old + PI).rem_euclid(TAU) - PI;
     let trim = (near(moved.project(p), t0), near(moved.project(q), t1));
     assert!((moved.evaluate(trim.0) - p).length() < 1e-12);
     assert!((moved.evaluate(trim.1) - q).length() < 1e-12);
-    let far = if (angle(p) - seam).abs() < 1e-6 {
-        data.start()
-    } else {
-        data.end()
-    };
     let changed = topo.edge_mut(edge).unwrap();
     changed.set_curve(EdgeCurve::Circle(moved));
     changed.set_trim(Some(trim));
     topo.vertex_mut(far).unwrap().set_tolerance(9e-5).unwrap();
-    edge
 }
 
 /// From the recheck of #2425: the cut beside the seam band's end is joined
@@ -1687,6 +1713,272 @@ fn a_boss_with_a_real_hole_stays_refused_and_rolls_back() {
                 .unwrap();
                 assert_eq!(walks.holes.len(), holes, "{label}: the drill's hole");
             }
+        }
+    }
+}
+
+/// `edge` (an arc) stored the other way round, as the recheck of #2425
+/// stored it: its circle's frame reversed, its ends exchanged, its trim
+/// `(t₀, t₁)` made `(−t₁, −t₀)` and every use of it flipped. Each use runs
+/// through the same points in the same order as before (checked), so it
+/// keeps its branch and winding, which trace the use.
+fn store_reversed(topo: &mut Topology, solid: SolidId, edge: EdgeId) {
+    let data = topo.edge(edge).unwrap().clone();
+    let EdgeCurve::Circle(circle) = data.curve().clone() else {
+        panic!("not an arc")
+    };
+    let (t0, t1) = data.strict_domain().unwrap();
+    let mut wires: Vec<WireId> = Vec::new();
+    let mut kept = Vec::new();
+    for face in solid_faces(topo, solid).unwrap() {
+        let face_data = topo.face(face).unwrap();
+        for wire in std::iter::once(face_data.outer_wire()).chain(face_data.inner_wires().to_vec())
+        {
+            let uses_it = topo
+                .wire(wire)
+                .unwrap()
+                .edges()
+                .iter()
+                .any(|oe| oe.edge() == edge);
+            if uses_it && !wires.contains(&wire) {
+                wires.push(wire);
+            }
+        }
+        for (used, forward, coedge) in uses(topo, face) {
+            if used == edge {
+                let coedge = topo.coedge(coedge).unwrap();
+                kept.push((
+                    face,
+                    forward,
+                    coedge.pcurve().cloned(),
+                    coedge.periodic_winding(),
+                ));
+            }
+        }
+    }
+    assert!(!kept.is_empty(), "the arc is not used");
+    let changed = topo.edge_mut(edge).unwrap();
+    changed.set_curve(EdgeCurve::Circle(circle.reversed()));
+    changed.set_trim(Some((-t1, -t0)));
+    changed.set_start(data.end());
+    changed.set_end(data.start());
+    for wire in wires {
+        let old = topo.wire(wire).unwrap();
+        let flipped = old
+            .edges()
+            .iter()
+            .map(|oe| {
+                if oe.edge() == edge {
+                    OrientedEdge::new(edge, !oe.is_forward())
+                } else {
+                    *oe
+                }
+            })
+            .collect();
+        let replacement = Wire::new(flipped, old.is_closed()).unwrap();
+        topo.replace_boundary_wire(wire, replacement).unwrap();
+    }
+    for (face, forward, pcurve, winding) in kept {
+        if let Some(pcurve) = pcurve {
+            topo.set_pcurve_oriented(edge, face, !forward, pcurve)
+                .unwrap();
+        }
+        let (.., coedge) = uses(topo, face)
+            .into_iter()
+            .find(|&(used, f, _)| used == edge && f != forward)
+            .unwrap();
+        topo.set_coedge_periodic_winding(coedge, winding).unwrap();
+    }
+    // The same points in the same order along the edge's uses: the stored
+    // edge now runs from its old end to its old start.
+    let stored = topo.edge(edge).unwrap();
+    let EdgeCurve::Circle(reversed) = stored.curve() else {
+        unreachable!()
+    };
+    let (s0, s1) = stored.strict_domain().unwrap();
+    for f in [0.0_f64, 0.25, 0.5, 0.75, 1.0] {
+        let old = circle.evaluate(f.mul_add(t1 - t0, t0));
+        let new = reversed.evaluate(f.mul_add(s0 - s1, s1));
+        assert!((old - new).length() < 1e-12, "the arc moved");
+    }
+}
+
+/// The arcs of the boss's faces that end where its seam slit meets the
+/// bottom rim or the ring, in the boss faces' order: the arcs the slit move
+/// joins.
+fn slit_end_arcs(topo: &Topology, solid: SolidId) -> Vec<EdgeId> {
+    let mut ends_of_slit: Vec<VertexId> = Vec::new();
+    for edge in slit_pieces(topo, solid) {
+        let data = topo.edge(edge).unwrap();
+        ends_of_slit.extend([data.start(), data.end()]);
+    }
+    let height = |vertex: VertexId| topo.vertex(vertex).unwrap().point().z();
+    let foot = *ends_of_slit
+        .iter()
+        .min_by(|a, b| height(**a).total_cmp(&height(**b)))
+        .unwrap();
+    let top = *ends_of_slit
+        .iter()
+        .max_by(|a, b| height(**a).total_cmp(&height(**b)))
+        .unwrap();
+    let mut arcs: Vec<EdgeId> = Vec::new();
+    for face in boss_faces(topo, solid) {
+        for edge in face_edges(topo, face).unwrap() {
+            let data = topo.edge(edge).unwrap();
+            if matches!(data.curve(), EdgeCurve::Circle(_))
+                && [foot, top]
+                    .iter()
+                    .any(|&v| data.start() == v || data.end() == v)
+                && !arcs.contains(&edge)
+            {
+                arcs.push(edge);
+            }
+        }
+    }
+    assert_eq!(arcs.len(), 4, "the arcs at the slit's ends");
+    arcs
+}
+
+/// Bodies whose arcs the corner's joins read: the unified seams beside the
+/// band's contact whose slit the band moves, joining the arcs at its ends
+/// (each arc there), and the seams whose fuse cuts the rim beside the
+/// band's end, raw and unified (the arc from the seam to the cut). The
+/// arena is built the same way each time, so an arc's handle names it in
+/// every build. `(seam, unify, radius, arcs)`.
+fn joined_arcs() -> Vec<(f64, bool, f64, Vec<EdgeId>)> {
+    let mut cases = Vec::new();
+    for (seam, unify, radius, slit) in [
+        (-4.411_73, true, 1.0, true),
+        (-8.213_215, true, 2.0, true),
+        (-8.823_564_253_240, false, 1.0, false),
+        (-8.823_564_253_240, true, 1.0, false),
+        (-16.426_43, false, 2.0, false),
+        (-16.426_43, true, 2.0, false),
+    ] {
+        let mut topo = Topology::new();
+        let input = body(&mut topo, seam, unify);
+        let arcs = if slit {
+            slit_end_arcs(&topo, input)
+        } else {
+            vec![seam_rim_arc(&topo, input, seam)]
+        };
+        cases.push((seam, unify, radius, arcs));
+    }
+    cases
+}
+
+/// From the recheck of #2425: an arc stored the other way round (its
+/// circle's frame reversed, its ends exchanged, its trim `(−t₁, −t₀)`, its
+/// uses flipped) runs through the same points in the same order, and is
+/// joined as before. Reading the circles' normals alone refused such a join:
+/// the slit move at unified R1 −4.41173° and R2 −8.213215° failed, and the
+/// rim cut beside the band's end stayed. Each arc the slit move or the rim
+/// cut joins, stored so, builds what the body as built does: valid inputs,
+/// the same census, neighbours, material probes, direct edits, volume, slit,
+/// shortest boss arc and vertex count, the arc joined away alike, the corner
+/// smooth and recorded (G1 to every neighbour, a face record from the
+/// input's faces), branches on their edges and closed meshes at every
+/// deflection.
+#[test]
+fn an_arc_stored_the_other_way_round_is_joined_as_before() {
+    for (seam, unify, radius, arcs) in joined_arcs() {
+        let reference = build(seam, unify, radius);
+        let reference_edges = solid_edges(&reference.topo, reference.solid).unwrap();
+        let reference_volume = solid_volume(&reference.topo, reference.solid, 0.01).unwrap();
+        for arc in arcs {
+            let label = format!(
+                "{} seam {seam}°, R{radius}, arc {arc:?} reversed",
+                if unify { "unified" } else { "raw" }
+            );
+            let built = build_prepared(seam, unify, radius, |_, _| true, &|topo, input| {
+                store_reversed(topo, input, arc);
+                assert_valid_closed(topo, input, "the reversed input");
+            });
+            assert_eq!(built.census, reference.census, "{label}: census");
+            assert_eq!(built.neighbours, reference.neighbours, "{label}");
+            assert_eq!(built.inside, reference.inside, "{label}: probes");
+            assert_eq!(built.edits, reference.edits, "{label}: direct edits");
+            let volume = solid_volume(&built.topo, built.solid, 0.01).unwrap();
+            assert!(
+                ((volume - reference_volume) / reference_volume).abs() < 1e-9,
+                "{label}: {volume} against {reference_volume}"
+            );
+            assert_eq!(
+                slit_angles(&built.topo, built.solid),
+                slit_angles(&reference.topo, reference.solid),
+                "{label}: slits"
+            );
+            let shortest = shortest_boss_arc(&built.topo, built.solid);
+            let expected = shortest_boss_arc(&reference.topo, reference.solid);
+            assert!(
+                shortest > 1e-3 && (shortest - expected).abs() < 1e-9,
+                "{label}: shortest boss arc {shortest} against {expected}"
+            );
+            assert_eq!(
+                solid_vertices(&built.topo, built.solid).unwrap().len(),
+                solid_vertices(&reference.topo, reference.solid)
+                    .unwrap()
+                    .len(),
+                "{label}: vertices"
+            );
+            let edges = solid_edges(&built.topo, built.solid).unwrap();
+            assert_eq!(
+                edges.contains(&arc),
+                reference_edges.contains(&arc),
+                "{label}: the arc joined alike"
+            );
+            assert_branches_on_their_edges(&built.topo, built.solid, &label);
+            assert_meshes_closed(&built.topo, built.solid, &label);
+        }
+    }
+}
+
+/// The bottom rim's arcs the slit move joins, each moved onto another circle
+/// through the same two ends (8e-5 off, its far end's vertex given 9e-5;
+/// both validators pass), at the unified R1 −4.41173° and R2 −8.213215°
+/// witnesses. They are never joined, so the slit cannot leave the band's
+/// width and the round refuses (an unsupported vertex blend, as it did
+/// before the slit move joined arcs by their carriers) with the arena, the
+/// input and the arc as they were. (The ring's arcs, moved so, mesh open:
+/// no valid input.)
+#[test]
+fn an_arc_at_the_slit_on_another_circle_is_not_joined() {
+    for (seam, unify, radius, arcs) in joined_arcs().into_iter().take(2) {
+        for arc in arcs {
+            let label = format!("unified seam {seam}°, R{radius}, arc {arc:?} 8e-5 off");
+            let mut topo = Topology::new();
+            let input = body(&mut topo, seam, unify);
+            let (a, b) = ends(&topo, arc);
+            if a.z().abs() > 1e-9 || b.z().abs() > 1e-9 {
+                // The ring's arcs: moved, the input meshes open.
+                continue;
+            }
+            let data = topo.edge(arc).unwrap();
+            let on_slit = slit_pieces(&topo, input).into_iter().any(|piece| {
+                let piece = topo.edge(piece).unwrap();
+                [piece.start(), piece.end()].contains(&data.start())
+            });
+            let far = if on_slit { data.end() } else { data.start() };
+            move_arc_off_its_circle(&mut topo, arc, far, 8e-5);
+            assert_valid_closed(&topo, input, &format!("{label}: input"));
+            let input_faces = solid_faces(&topo, input).unwrap();
+            let kept = format!("{:?}", topo.edge(arc).unwrap());
+            let before = live_counts(&topo);
+            let edges = whole_selection(&topo, input);
+            let Err(error) = fillet_cascade(&mut topo, input, &edges, radius) else {
+                panic!("{label}: the slit moved over a joined arc");
+            };
+            assert!(
+                matches!(
+                    error,
+                    OperationsError::Blend(BlendError::UnsupportedVertexBlend { .. })
+                ),
+                "{label}: {error:?}"
+            );
+            assert_eq!(live_counts(&topo), before, "{label}: arena changed");
+            assert_eq!(solid_faces(&topo, input).unwrap(), input_faces, "{label}");
+            assert_eq!(format!("{:?}", topo.edge(arc).unwrap()), kept, "{label}");
+            assert!(validate_solid(&topo, input).unwrap().is_valid(), "{label}");
         }
     }
 }
