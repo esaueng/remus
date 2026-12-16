@@ -159,8 +159,12 @@ script) stays standalone automatically.
 ## Merge queue and merge gate
 
 `main` requires `checks / CI Pass` and every review conversation resolved;
-merges go through the merge queue. `gh pr merge <N>` enqueues a PR. The
-queue's template is `.github/merge-queue-ruleset.json`: squash merging (the
+merges go through the merge queue. Disable pending auto-merge before
+verifying sign-off and checks on the current head. Use the enqueue-only
+`enqueuePullRequest` mutation with `expectedHeadOid` set to that reviewed
+SHA. Repeat verification after a push.
+
+The queue's template is `.github/merge-queue-ruleset.json`: squash merging (the
 only merge method the repository allows), `ALLGREEN`, at most two entries
 built at once and a 240-minute check timeout. The full merge procedure is in
 the pr-workflow skill (`.claude/skills/pr-workflow/SKILL.md`).
