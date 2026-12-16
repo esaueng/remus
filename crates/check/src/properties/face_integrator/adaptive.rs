@@ -60,6 +60,8 @@ impl Sample {
         }
     }
 
+    // Both refinement paths combine the same 14 pairs of components.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn add(&mut self, other: &Self) {
         for i in 0..14 {
             self.value[i] += other.value[i];

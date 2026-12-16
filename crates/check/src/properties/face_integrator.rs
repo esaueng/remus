@@ -5830,7 +5830,9 @@ impl Accumulator {
         Vec3::new(self.nx * sign, self.ny * sign, self.nz * sign)
     }
 
-    fn finish(self, sign: f64) -> FaceContribution {
+    // Share the final orientation step across browser quadrature rules.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn finish(&self, sign: f64) -> FaceContribution {
         FaceContribution {
             area: self.area,
             volume: self.vol * sign,
@@ -5951,6 +5953,7 @@ fn knot_axis_patch_scale(knots: &[f64], domain: (f64, f64)) -> f64 {
 
 /// Number of patches an axis of the given span is tiled into.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn patch_count(span: f64, scale: f64) -> usize {
     ((span.abs() / scale).ceil() as usize).clamp(1, MAX_PATCHES)
 }
