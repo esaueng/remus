@@ -518,7 +518,9 @@ fn a_corrupted_or_mismatched_record_is_dropped_on_read() {
 /// A second declaration that reaches a surface through a complex
 /// representation, `( REPRESENTATION(…) SHAPE_REPRESENTATION() )`, counts
 /// like one through a simple representation: the surface it names is left
-/// unrecorded, and the other corner keeps its record.
+/// unrecorded, and the other corner keeps its record. A complex
+/// representation with two `REPRESENTATION` partials counts every
+/// reference it makes, so the first partial cannot hide the second.
 #[test]
 fn a_second_declaration_through_a_complex_representation_is_counted() {
     let (topo, solid) = shoulder_cap();
@@ -554,6 +556,13 @@ fn a_second_declaration_through_a_complex_representation_is_counted() {
         (
             "complex",
             format!("( REPRESENTATION('', (#{surface}), #{context}) SHAPE_REPRESENTATION() )"),
+        ),
+        (
+            "complex, two partials",
+            format!(
+                "( REPRESENTATION('', (#{context}), #{context}) \
+                 REPRESENTATION('', (#{surface}), #{context}) SHAPE_REPRESENTATION() )"
+            ),
         ),
     ] {
         let (back, read) = import(&second(&representation));

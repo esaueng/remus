@@ -25,8 +25,8 @@ use remus_math::nurbs::generator::SurfaceGenerator;
 
 use super::{
     AttrSlot, AttrSlotSpans, EntityKind, StepEntity, attr_text_value, exact_reference_list,
-    find_exact_composite_component, is_step_identifier_byte, is_step_ignored_byte,
-    parse_refs_outside_strings, split_attr_slots, step_string_inner, uri_token_end,
+    find_exact_composite_component, is_step_identifier_byte, is_step_ignored_byte, parse_refs,
+    split_attr_slots, step_string_inner, uri_token_end,
 };
 use crate::step::generator_record::{ASSIGNMENT, PROPERTY_NAME, decode};
 
@@ -37,8 +37,9 @@ thread_local! {
     static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Counts units of work (an entity visited, a reference or list item read)
-/// in tests, so they can check that the work grows linearly with the file.
+/// Counts units of work in tests (an entity visited, and every byte of
+/// attribute text a classification or reference scan reads), so they can
+/// check that the work grows linearly with the file.
 #[cfg(test)]
 fn tick(units: usize) {
     WORK.with(|work| work.set(work.get() + units));
@@ -83,30 +84,109 @@ fn only_item(entity: &StepEntity<'_>, slot: usize) -> Option<u64> {
     let Some(AttrSlot::List(list)) = slots.get(slot) else {
         return None;
     };
+    tick(entity.attrs.len());
     let items = exact_reference_list(list).ok()?;
-    tick(items.len());
     match items.as_slice() {
         [item] => Some(*item),
         _ => None,
     }
 }
 
+/// Every entity reference `#n` in `attrs`, read with the statement
+/// parser's lexical rules: string literals (`''` escapes a quote) and
+/// Part 21 edition 3 URI tokens (`<...>`, [`uri_token_end`]) are opaque,
+/// so neither `'#9'` nor `<urn:x#9>` refers to `#9` and a quote inside a
+/// URI opens no string; and the control characters Part 21 tells readers
+/// to ignore may sit inside a reference. `None` when a string literal never
+/// closes or a number overflows: the text cannot then be read as the parser
+/// read it, and the caller must fail closed.
+fn lexed_references(attrs: &str) -> Option<Vec<u64>> {
+    tick(attrs.len());
+    let bytes = attrs.as_bytes();
+    let mut references = Vec::new();
+    let mut in_string = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if in_string {
+            if byte == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(after) = uri_token_end(bytes, i) {
+            i = after;
+            continue;
+        }
+        match byte {
+            b'\'' => in_string = true,
+            b'#' => {
+                let mut number: Option<u64> = None;
+                i += 1;
+                while let Some(&next) = bytes.get(i) {
+                    if next.is_ascii_digit() {
+                        number = Some(
+                            number
+                                .unwrap_or(0)
+                                .checked_mul(10)?
+                                .checked_add(u64::from(next - b'0'))?,
+                        );
+                    } else if !is_step_ignored_byte(next) {
+                        break;
+                    }
+                    i += 1;
+                }
+                references.extend(number);
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (!in_string).then_some(references)
+}
+
+/// Every reference in `text` as [`lexed_references`] reads them, or, when
+/// it cannot, every `#` followed by digits anywhere: more references, never
+/// fewer.
+fn every_reference(text: &str) -> Vec<u64> {
+    lexed_references(text).unwrap_or_else(|| parse_refs(text))
+}
+
 /// Every reference a representation lists as an item, read permissively
 /// for counting: its `items` attribute (slot 1), or for a complex instance
-/// that of its `REPRESENTATION` partial; a complex instance without one
-/// counts every reference it makes. Whatever its type: a representation of
-/// any kind may carry a surface.
+/// that of its one `REPRESENTATION` partial. A complex instance without
+/// exactly one such partial (none, two, or a top level that does not read
+/// as partials) counts every reference it makes, so no partial can hide
+/// another. Whatever its type: a representation of any kind may carry a
+/// surface.
 fn listed_items(entity: &StepEntity<'_>) -> Vec<u64> {
+    tick(entity.attrs.len());
     let attrs = if entity.is_complex() {
-        match find_exact_composite_component(&entity.attrs, "REPRESENTATION") {
+        let one_representation = complex_partials(&entity.attrs).is_some_and(|partials| {
+            partials
+                .iter()
+                .filter(|partial| *partial == "REPRESENTATION")
+                .count()
+                == 1
+        });
+        match one_representation
+            .then(|| find_exact_composite_component(&entity.attrs, "REPRESENTATION"))
+            .flatten()
+        {
             Some(partial) => partial,
-            None => return parse_refs_outside_strings(&entity.attrs),
+            None => return every_reference(&entity.attrs),
         }
     } else {
         entity.attrs.as_ref()
     };
     match split_attr_slots(attrs).get(1) {
-        Some(AttrSlot::List(items)) => parse_refs_outside_strings(items),
+        Some(AttrSlot::List(items)) => every_reference(items),
         Some(AttrSlot::Ref(item)) => vec![*item],
         _ => Vec::new(),
     }
@@ -124,15 +204,16 @@ const SURFACE_PARTIALS: [&str; 7] = [
     "REPRESENTATION_ITEM",
 ];
 
-/// Whether the complex instance `text` (its attribute text, closed by the
-/// instance's own `)`) is a B-spline surface and nothing else: it has a
-/// `B_SPLINE_SURFACE` partial, every partial is one of
-/// [`SURFACE_PARTIALS`], none repeats, and nothing but partials stands at
-/// its top level. A partial of any other type (a `MANIFOLD_SOLID_BREP`
-/// beside the surface, a user keyword, a URI token) means it is not one.
-fn is_surface_only_complex(text: &str) -> bool {
+/// The partial entity names of the complex instance `text` (its attribute
+/// text, closed by the instance's own `)`), upper-cased, in order. `None`
+/// when anything but partials stands at its top level (a string, a URI
+/// token, a stray token, two names before one group, a `!` apart from its
+/// name), when it never closes, or when anything but blanks follows its
+/// close. A user keyword keeps its `!`, so it never matches a standard name.
+fn complex_partials(text: &str) -> Option<Vec<String>> {
+    tick(text.len());
     let bytes = text.as_bytes();
-    let mut seen = [false; SURFACE_PARTIALS.len()];
+    let mut partials = Vec::new();
     let mut name = String::new();
     // Whether a space came after the last byte of `name`.
     let mut spaced = false;
@@ -158,7 +239,7 @@ fn is_surface_only_complex(text: &str) -> bool {
         }
         if let Some(after) = uri_token_end(bytes, i) {
             if depth == 0 {
-                return false;
+                return None;
             }
             i = after;
             continue;
@@ -167,16 +248,10 @@ fn is_surface_only_complex(text: &str) -> bool {
             b'\'' if depth > 0 => in_string = true,
             b'(' => {
                 if depth == 0 {
-                    let Some(at) = SURFACE_PARTIALS
-                        .iter()
-                        .position(|partial| partial.eq_ignore_ascii_case(&name))
-                    else {
-                        return false;
-                    };
-                    if std::mem::replace(&mut seen[at], true) {
-                        return false;
+                    if name.is_empty() {
+                        return None;
                     }
-                    name.clear();
+                    partials.push(std::mem::take(&mut name).to_ascii_uppercase());
                     spaced = false;
                 }
                 depth += 1;
@@ -184,27 +259,43 @@ fn is_surface_only_complex(text: &str) -> bool {
             b')' => {
                 if depth == 0 {
                     // The instance's own `)`: only blanks may follow.
-                    return name.is_empty()
-                        && seen[0]
+                    let closed = name.is_empty()
                         && bytes[i + 1..]
                             .iter()
                             .all(|&rest| rest == b' ' || is_step_ignored_byte(rest));
+                    return closed.then_some(partials);
                 }
                 depth -= 1;
             }
             b' ' if depth == 0 => spaced = !name.is_empty(),
             _ if depth == 0 && is_step_identifier_byte(byte) => {
                 if spaced {
-                    return false;
+                    return None;
                 }
                 name.push(char::from(byte));
             }
-            _ if depth == 0 => return false,
+            _ if depth == 0 => return None,
             _ => {}
         }
         i += 1;
     }
-    false
+    None
+}
+
+/// Whether the complex instance `text` is a B-spline surface and nothing
+/// else: it has a `B_SPLINE_SURFACE` partial, every partial is one of
+/// [`SURFACE_PARTIALS`], and none repeats ([`complex_partials`]). A partial
+/// of any other type (a `MANIFOLD_SOLID_BREP` beside the surface, a user
+/// keyword) means it is not one.
+fn is_surface_only_complex(text: &str) -> bool {
+    let Some(partials) = complex_partials(text) else {
+        return false;
+    };
+    let mut seen = HashSet::new();
+    partials.iter().any(|partial| partial == "B_SPLINE_SURFACE")
+        && partials.iter().all(|partial| {
+            SURFACE_PARTIALS.contains(&partial.as_str()) && seen.insert(partial.as_str())
+        })
 }
 
 /// Whether `entity` is a B-spline surface and nothing else, simple or
@@ -225,24 +316,30 @@ fn is_record_surface(entity: &StepEntity<'_>) -> bool {
 /// else ([`is_record_surface`]), and no entity but the link may reference
 /// that representation: no representation relationship of any kind, map,
 /// other definition link or context-dependent shape representation could
-/// then carry geometry through it. References are read outside string
-/// literals, so a label that spells `#n` refers to nothing. Fail closed:
+/// then carry geometry through it. References are read with the statement
+/// parser's lexical rules ([`lexed_references`]), so a label or URI that
+/// spells `#n` refers to nothing; an entity whose text cannot be read that
+/// way could refer to anything, so then no link is skipped. Fail closed:
 /// any other dangling link refuses as before.
 ///
 /// Linear in the file: one pass finds the candidates (each representation
-/// checked once however many links name it), and only when there are any,
-/// one more pass builds the reverse references to the candidates'
-/// representations.
+/// and each item classified once however many links or representations
+/// name it), and only when there are any, one more pass builds the reverse
+/// references to the candidates' representations.
 pub(super) fn record_geometry_links(entities: &Entities<'_>) -> HashSet<u64> {
     let mut candidates = Vec::new();
     // Whether each representation a dangling link names is a lone record
-    // surface, decided once per representation.
+    // surface, decided once per representation, and whether each of their
+    // items is a record surface, decided once per item: many
+    // representations may share one large item.
     let mut surface_only: HashMap<u64, bool> = HashMap::new();
+    let mut record_surfaces: HashMap<u64, bool> = HashMap::new();
     for (&link, entity) in entities {
         tick(1);
         if entity.kind != EntityKind::ShapeDefinitionRepresentation {
             continue;
         }
+        tick(entity.attrs.len());
         let slots = split_attr_slots(&entity.attrs);
         let (Some(definition), Some(representation)) = (
             slots.first().and_then(AttrSlot::as_ref_id),
@@ -258,8 +355,11 @@ pub(super) fn record_geometry_links(entities: &Entities<'_>) -> HashSet<u64> {
                 .get(&representation)
                 .filter(|geometry| geometry.kind == EntityKind::ShapeRepresentation)
                 .and_then(|geometry| only_item(geometry, 1))
-                .and_then(|item| entities.get(&item))
-                .is_some_and(is_record_surface)
+                .is_some_and(|item| {
+                    *record_surfaces
+                        .entry(item)
+                        .or_insert_with(|| entities.get(&item).is_some_and(is_record_surface))
+                })
         });
         if lone_surface {
             candidates.push((link, representation));
@@ -275,8 +375,12 @@ pub(super) fn record_geometry_links(entities: &Entities<'_>) -> HashSet<u64> {
         .collect();
     let mut referrers: HashMap<u64, Reach> = HashMap::new();
     for (&id, entity) in entities {
-        let references = parse_refs_outside_strings(&entity.attrs);
-        tick(1 + references.len());
+        tick(1);
+        let Some(references) = lexed_references(&entity.attrs) else {
+            // Text the parser may have read otherwise could hide a
+            // reference to any candidate.
+            return HashSet::new();
+        };
         for target in references {
             if wanted.contains(&target) {
                 reach(&mut referrers, target, Reach::One(id));
@@ -330,6 +434,7 @@ pub(super) fn surface_generator_records(entities: &Entities<'_>) -> HashMap<u64,
         tick(1);
         match entity.kind {
             EntityKind::PropertyDefinition => {
+                tick(entity.attrs.len());
                 let slots = split_attr_slots(&entity.attrs);
                 let Some(aspect) = slots.get(2).and_then(AttrSlot::as_ref_id) else {
                     continue;
@@ -348,6 +453,7 @@ pub(super) fn surface_generator_records(entities: &Entities<'_>) -> HashMap<u64,
                 }
             }
             EntityKind::ShapeDefinitionRepresentation => {
+                tick(entity.attrs.len());
                 let slots = split_attr_slots(&entity.attrs);
                 let shape = slots.get(1).and_then(AttrSlot::as_ref_id);
                 if let Some(shape) = shape {
@@ -458,6 +564,20 @@ mod tests {
         format!("ISO-10303-21;HEADER;ENDSEC;DATA;\n{data}ENDSEC;END-ISO-10303-21;")
     }
 
+    /// The size of a file's data: every entity's attribute text, plus one
+    /// for the entity itself.
+    fn size(entities: &Entities<'_>) -> usize {
+        entities.values().map(|entity| 1 + entity.attrs.len()).sum()
+    }
+
+    /// Linear: the work per byte of data at ten times the size is the same
+    /// as at the small size (to 10 %, which allows for longer entity
+    /// numbers), and a small constant.
+    fn assert_linear(label: &str, per_byte: &[f64]) {
+        assert!(per_byte[1] <= per_byte[0] * 1.1, "{label}: {per_byte:?}");
+        assert!(per_byte[1] < 4.0, "{label}: {per_byte:?}");
+    }
+
     /// The work `run` counts, and its result.
     fn counted<T>(run: impl FnOnce() -> T) -> (T, usize) {
         WORK.with(|work| work.set(0));
@@ -492,31 +612,69 @@ mod tests {
         file(&data)
     }
 
+    /// `count` record links whose definitions are all gone, each with its
+    /// own representation, all listing one complex surface whose attribute
+    /// text is about `count` bytes long.
+    fn links_sharing_a_large_surface(count: u64) -> String {
+        let mut data = format!(
+            "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=CARTESIAN_POINT('',(0.,1.,0.));\
+             #3=CARTESIAN_POINT('',(1.,0.,0.));#4=CARTESIAN_POINT('',(1.,1.,0.));\
+             #5=GEOMETRIC_REPRESENTATION_CONTEXT(3);\n\
+             #6=( BOUNDED_SURFACE() \
+             B_SPLINE_SURFACE(1,1,((#1,#2),(#3,#4)),.UNSPECIFIED.,.F.,.F.,.F.) \
+             B_SPLINE_SURFACE_WITH_KNOTS((2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.) \
+             GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE(((1.,1.),(1.,1.))) \
+             REPRESENTATION_ITEM('{}') SURFACE() );\n",
+            "x".repeat(usize::try_from(count).unwrap())
+        );
+        for at in 0..count {
+            let id = 10 + 2 * at;
+            writeln!(
+                data,
+                "#{id}=SHAPE_DEFINITION_REPRESENTATION(#999999999,#{});\
+                 #{}=SHAPE_REPRESENTATION('',(#6),#5);",
+                id + 1,
+                id + 1,
+            )
+            .unwrap();
+        }
+        file(&data)
+    }
+
     /// Answering every dangling link costs work linear in the file: the
-    /// representations are not searched for once per link. 20 000 orphan
-    /// links used to mean 20 000 scans of 60 000 entities.
+    /// representations are not searched for once per link (20 000 orphan
+    /// links used to mean 20 000 scans of 60 000 entities), and an item
+    /// that many representations list is classified once, not once per
+    /// representation (20 000 links to one 20 000-byte surface used to mean
+    /// 20 000 scans of it).
     #[test]
     fn orphan_links_are_found_in_linear_time() {
-        let mut per_entity = Vec::new();
-        for count in [2_000, 20_000] {
-            let text = orphan_links(count);
-            let entities = entities(&text);
-            let started = std::time::Instant::now();
-            let (links, work) = counted(|| record_geometry_links(&entities));
-            let elapsed = started.elapsed();
-            assert_eq!(links.len(), usize::try_from(count).unwrap());
-            #[allow(clippy::cast_precision_loss)]
-            let ratio = work as f64 / entities.len() as f64;
-            eprintln!(
-                "{count} orphan links, {} entities: work {work} ({ratio:.2} per entity), {elapsed:?}",
-                entities.len()
-            );
-            per_entity.push(ratio);
+        type Make = fn(u64) -> String;
+        let shapes: [(&str, Make); 2] = [
+            ("distinct surfaces", orphan_links),
+            ("one large surface", links_sharing_a_large_surface),
+        ];
+        for (label, make) in shapes {
+            let mut per_byte = Vec::new();
+            for count in [2_000, 20_000] {
+                let text = make(count);
+                let entities = entities(&text);
+                let bytes = size(&entities);
+                let started = std::time::Instant::now();
+                let (links, work) = counted(|| record_geometry_links(&entities));
+                let elapsed = started.elapsed();
+                assert_eq!(links.len(), usize::try_from(count).unwrap(), "{label}");
+                #[allow(clippy::cast_precision_loss)]
+                let ratio = work as f64 / bytes as f64;
+                eprintln!(
+                    "{label}: {count} orphan links, {} entities, {bytes} bytes: \
+                     work {work} ({ratio:.3} per byte), {elapsed:?}",
+                    entities.len()
+                );
+                per_byte.push(ratio);
+            }
+            assert_linear(label, &per_byte);
         }
-        // Linear: the same work per entity at ten times the size, and a
-        // small constant of it.
-        assert!(per_entity[1] <= per_entity[0] * 1.05, "{per_entity:?}");
-        assert!(per_entity[1] < 8.0, "{per_entity:?}");
     }
 
     const PART: &str =
@@ -580,8 +738,8 @@ mod tests {
     }
 
     /// Both product readers find the orphan record links once per file, not
-    /// once per dangling link: the record work per entity stays the same
-    /// at ten times the links.
+    /// once per dangling link: the record work per byte stays the same at
+    /// ten times the links.
     #[test]
     fn the_readers_find_orphan_links_once_per_file() {
         type Read = fn(&str) -> bool;
@@ -601,10 +759,10 @@ mod tests {
             }),
         ];
         for (label, base, context, read) in readers {
-            let mut per_entity = Vec::new();
+            let mut per_byte = Vec::new();
             for count in [2_000, 20_000] {
                 let text = with_orphan_links(base, context, count);
-                let size = entities(&text).len();
+                let bytes = size(&entities(&text));
                 let started = std::time::Instant::now();
                 let (read, work) = counted(|| read(&text));
                 let elapsed = started.elapsed();
@@ -613,18 +771,14 @@ mod tests {
                     "{label}: {count} orphan links keep the product geometry"
                 );
                 #[allow(clippy::cast_precision_loss)]
-                let ratio = work as f64 / size as f64;
+                let ratio = work as f64 / bytes as f64;
                 eprintln!(
-                    "{label} reader, {count} orphan links, {size} entities: \
-                     record work {work} ({ratio:.2} per entity), read in {elapsed:?}"
+                    "{label} reader, {count} orphan links, {bytes} bytes: \
+                     record work {work} ({ratio:.3} per byte), read in {elapsed:?}"
                 );
-                per_entity.push(ratio);
+                per_byte.push(ratio);
             }
-            assert!(
-                per_entity[1] <= per_entity[0] * 1.05,
-                "{label}: {per_entity:?}"
-            );
-            assert!(per_entity[1] < 8.0, "{label}: {per_entity:?}");
+            assert_linear(label, &per_byte);
         }
     }
 
@@ -668,25 +822,25 @@ mod tests {
     /// declaration and link.
     #[test]
     fn shared_declaration_paths_are_counted_in_linear_time() {
-        let mut per_entity = Vec::new();
+        let mut per_byte = Vec::new();
         for count in [100, 1_000] {
             let text = shared_paths(count);
             let entities = entities(&text);
+            let bytes = size(&entities);
             let started = std::time::Instant::now();
             let (records, work) = counted(|| surface_generator_records(&entities));
             let elapsed = started.elapsed();
             assert!(records.is_empty(), "every surface is reached ambiguously");
             #[allow(clippy::cast_precision_loss)]
-            let ratio = work as f64 / entities.len() as f64;
+            let ratio = work as f64 / bytes as f64;
             eprintln!(
-                "{count} declarations x {count} links x {count} items, {} entities: \
-                 work {work} ({ratio:.2} per entity), {elapsed:?}",
+                "{count} declarations x {count} links x {count} items, {} entities, \
+                 {bytes} bytes: work {work} ({ratio:.3} per byte), {elapsed:?}",
                 entities.len()
             );
-            per_entity.push(ratio);
+            per_byte.push(ratio);
         }
-        assert!(per_entity[1] <= per_entity[0] * 1.05, "{per_entity:?}");
-        assert!(per_entity[1] < 8.0, "{per_entity:?}");
+        assert_linear("shared paths", &per_byte);
     }
 
     #[test]
@@ -723,5 +877,49 @@ mod tests {
         ] {
             assert!(!is_surface_only_complex(refused), "{refused}");
         }
+    }
+
+    #[test]
+    fn references_are_read_as_the_statement_parser_reads_them() {
+        for (attrs, expected) in [
+            ("'',(#1,#22),#333)", Some(vec![1, 22, 333])),
+            // Strings are opaque, `''` escapes a quote.
+            ("'#9',#2)", Some(vec![2])),
+            ("'it''s #9',#2)", Some(vec![2])),
+            // URI tokens are opaque: a quote inside one opens no string,
+            // and a fragment names no entity.
+            ("<urn:x'>,#9300)", Some(vec![9300])),
+            ("<urn:x#9300>,#2)", Some(vec![2])),
+            // A `<` that no `>` closes before a space is no URI.
+            ("< #7)", Some(vec![7])),
+            // Ignored control characters may sit inside a reference.
+            ("#1\r\n2,#3)", Some(vec![12, 3])),
+            // An unterminated string, or an overflowing number, cannot be
+            // read as the parser read it.
+            ("'open,#2)", None),
+            ("#99999999999999999999999)", None),
+        ] {
+            assert_eq!(lexed_references(attrs), expected, "{attrs}");
+        }
+    }
+
+    #[test]
+    fn a_complex_representation_lists_its_items_from_its_one_partial() {
+        let data = file(
+            "#1=( REPRESENTATION('',(#70),#90) SHAPE_REPRESENTATION() );\n\
+             #2=( REPRESENTATION('',(#80),#90) REPRESENTATION('',(#70),#90) \
+             SHAPE_REPRESENTATION() );\n\
+             #3=( SHAPE_REPRESENTATION() );\n",
+        );
+        let entities = entities(&data);
+        let items = |id| {
+            let mut items = listed_items(&entities[&id]);
+            items.sort_unstable();
+            items
+        };
+        assert_eq!(items(1), vec![70]);
+        // Two partials hide nothing: every reference counts.
+        assert_eq!(items(2), vec![70, 80, 90, 90]);
+        assert_eq!(items(3), Vec::<u64>::new());
     }
 }

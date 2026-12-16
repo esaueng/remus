@@ -166,8 +166,9 @@ rules. The opt-in validation properties above do not meet this: their
   twice, even by a link whose representation does not parse; the record's
   shape representation named by a second link; a second declaration that
   reaches the surface by any path, through a simple representation or a
-  complex one's `REPRESENTATION` partial, counted before any chain or
-  payload is checked) or malformed anywhere (another
+  complex one's `REPRESENTATION` partial (every reference a complex one
+  makes when it has no such partial or more than one), counted before any
+  chain or payload is checked) or malformed anywhere (another
   entity type or name, a payload that is not exactly one string literal or
   is in any other spelling, numbers that are not a well-formed record)
   contributes nothing. A record that parses is attached to its
@@ -191,11 +192,15 @@ rules. The opt-in validation properties above do not meet this: their
   surface and nothing else, a complex item having only B-spline surface
   partials, and nothing else in the file references that representation:
   no representation relationship, map, other link or context-dependent
-  shape representation could carry geometry through it; a `#n` inside a
-  string literal is no reference), so a record orphaned by metadata
-  cleanup is dropped and the product geometry reads; any other dangling
-  link still refuses, since it may have carried product geometry. The
-  record links are found once per file, in time linear in its size.
+  shape representation could carry geometry through it). References are
+  read as the statement parser reads them: a `#n` inside a string literal
+  or a URI token (`<...>`) is no reference, a quote inside a URI token
+  opens no string, and a file whose text cannot be read that way skips no
+  link. So a record orphaned by metadata cleanup is dropped and the
+  product geometry reads; any other dangling link still refuses, since it may have carried product geometry. The
+  record links are found once per file, in time linear in its size, with
+  each representation and each item classified once however many links
+  share it.
 
 ## Known deviations and limits
 
@@ -242,8 +247,13 @@ rules. The opt-in validation properties above do not meet this: their
   are not record links (a related surface, a surface-and-solid complex
   item) and reads an orphan record link whose number a label spells, and
   the unit tests in `crates/io/src/step/reader/generator_record.rs` count
-  the record work at 2 000 and 20 000 orphan links and at 100 and 1 000
-  shared declaration paths to check it stays linear.
+  the record work per byte at 2 000 and 20 000 orphan links (each with its
+  own surface, or all sharing one surface of that many bytes) and at 100
+  and 1 000 shared declaration paths to check it stays linear. A URI
+  token in another entity neither hides nor invents a reference to an
+  orphan link (`step_structure.rs`), and a complex representation with two
+  `REPRESENTATION` partials counts every reference it makes
+  (`step_boss_corner_record.rs`).
 - `crates/wasm/src/bindings/io.rs` and `batch.rs`: direct and
   `executeBatchV2` contract tests.
 - `scripts/test-wasm-smoke.mjs`: shipped-package direct/batch success,
