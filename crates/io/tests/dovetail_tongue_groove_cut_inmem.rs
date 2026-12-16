@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful regression guard for the baseplate doubled-dovetail groove cut.
 //!
 //! The gridfinity tool's `baseplateGenerator.scenario.dovetail.test.ts`

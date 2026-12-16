@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Boolean operations on solids: fuse, cut, and intersect.
 //!
 //! Uses the GFA pipeline (`remus_algo::gfa`) as the primary boolean engine,

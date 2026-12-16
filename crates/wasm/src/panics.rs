@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Panic capture for post-mortem diagnosis from JavaScript.
 //!
 //! On `wasm32-unknown-unknown` the panic strategy is `abort`: a panic inside

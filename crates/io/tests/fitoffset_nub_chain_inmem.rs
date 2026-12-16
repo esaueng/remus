@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful guard for the compound-relieved dovetail tongue (fit-offset tile).
 //!
 //! A 4×4 all-join interior baseplate relieves each interior tongue against

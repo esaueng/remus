@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use remus_math::mat::Mat4;

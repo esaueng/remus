@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: offsetting a sphere must produce a body you can actually see.
 //!
 //! `offset_solid` measured the offset ball perfectly (`4/3*pi*(r+d)^3`, to the

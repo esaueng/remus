@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Filtered exact arithmetic for geometric predicates.
 //!
 //! Provides fast-path floating-point computation with automatic fallback

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Deterministic hashing primitives.
 //!
 //! The standard-library `HashMap`/`HashSet` seed their hasher from a

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Knot insertion, refinement, and curve splitting.
 //!
 //! Algorithm numbers refer to Piegl & Tiller, *The NURBS Book*.

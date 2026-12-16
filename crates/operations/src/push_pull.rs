@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Direct push/pull editing of an existing solid's faces.
 //!
 //! These operations modify a solid in place (returning a new solid) by moving

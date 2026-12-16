@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Split surfaces along iso-parameter lines at continuity breaks.
 //!
 //! Provides detection of u- and v-parameter values where a NURBS surface

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shape creation bindings (vertices, edges, wires, faces, compounds).
 
 #![allow(clippy::missing_errors_doc, clippy::too_many_arguments)]

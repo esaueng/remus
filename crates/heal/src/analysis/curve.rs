@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Curve analysis — arc length, degeneracy, continuity breaks.
 
 use remus_math::nurbs::curve::NurbsCurve;

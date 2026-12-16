@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Rational NURBS STEP round trips.
 //!
 //! A STEP export must retain projective weights. Dropping them keeps the same

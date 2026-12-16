@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Offset surface construction for each face.
 
 use remus_math::nurbs::surface_fitting::interpolate_surface;

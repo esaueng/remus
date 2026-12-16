@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Create topology edges from finalized pave blocks.
 //!
 //! This is the single point where `&mut Topology` is written during the

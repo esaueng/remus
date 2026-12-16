@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Parity robustness corpus — curved-primitive booleans (cylinder, cone,
 //! sphere, torus against boxes and each other).
 //!

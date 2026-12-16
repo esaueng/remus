@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: `classify_point` must not count a ray crossing where the ray
 //! passes through a hole in a face.
 //!

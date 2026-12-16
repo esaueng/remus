@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: shrinking a widened mounting bore in the OpenZCAD bracket.
 //!
 //! The bracket has no simple analytic solid classifier. Its AABB strictly

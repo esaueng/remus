@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! SSI marching: tracing intersection curves from seed points, including
 //! branch detection, RKF45 adaptive stepping, and singular tangent analysis.
 

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Healing context: shared state for all fixers.
 //!
 //! [`HealContext`] carries tolerance settings, the [`ReShape`] tracker,

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shared utility functions for the check crate.
 
 use remus_math::aabb::Aabb3;

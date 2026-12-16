@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Edge analysis — vertex-curve deviation, degeneracy, arc length.
 
 use remus_math::tolerance::Tolerance;

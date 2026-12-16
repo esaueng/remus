@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Same-domain face detection via edge-set hashing.
 //!
 //! When two faces from opposing solids share the same underlying surface

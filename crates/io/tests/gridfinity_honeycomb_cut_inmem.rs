@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Captured-operand regression + documented residual for the gridfinity "A2"
 //! bin: width 2, depth 2, height 4, 2×1 compartments, stacking lip, honeycomb
 //! wall pattern, four u-shape wall cutouts.

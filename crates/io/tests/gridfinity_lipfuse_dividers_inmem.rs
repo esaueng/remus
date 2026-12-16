@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful regression guard: stacking-lip fuse onto a COMPARTMENTED body.
 //!
 //! The dominant correctness gap behind the uncovered gridfinity scenarios

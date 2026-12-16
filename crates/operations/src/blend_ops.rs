@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Thin wrappers around `remus-blend` for the operations API.
 
 use remus_blend::chamfer_builder::ChamferBuilder;

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Interactive viewer window (winit surface + orbit camera + click-to-pick).
 //!
 //! [`view_solid`] opens a window that renders a solid with the same Lambert

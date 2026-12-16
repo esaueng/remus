@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! File I/O (import/export) bindings.
 
 #![cfg(feature = "io")]

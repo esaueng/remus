@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! GLB parsing, then the `import_mesh` step every GLB import ends in.
 
 #![no_main]

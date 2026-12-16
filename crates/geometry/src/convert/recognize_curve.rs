@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Recognize NURBS curves as elementary analytic forms.
 //!
 //! Samples a NURBS curve at 16 evenly-spaced parameter values and

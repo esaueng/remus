@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! A cross-drilled shaft must measure the material that is left.
 //!
 //! `solid_volume` and `mass_properties` both reach

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Concentric-sphere scenarios for boolean robustness.
 //!
 //! Sphere same-domain requires matching center and radius; the SD

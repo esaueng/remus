@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Closed-form geometric properties for primitive solids.
 //!
 //! Each function returns a [`GProps`] with volume, center of mass, and inertia

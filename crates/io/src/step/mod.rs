@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! STEP (ISO 10303) data exchange.
 
 pub mod reader;

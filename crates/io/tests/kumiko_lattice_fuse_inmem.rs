@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Fusing two kumiko lattice bands aborts with "open growth shell with 67
 //! faces" in 364 ms, from two clean planar operands.
 //!

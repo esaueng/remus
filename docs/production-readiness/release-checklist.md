@@ -105,8 +105,10 @@ package metadata. Keep geometry files, binary captures, replay data, test
 trees, profiling examples and benchmark targets in the checkout. Review any
 change to the file lists against source provenance and redistribution rights.
 Review inline source examples and third-party notices as well.
-The scoped tarballs add `THIRD-PARTY-NOTICES.txt` from each module's
-locked WASM dependency tree. Verify that the selected licenses and any
+The WASM build generates `THIRD-PARTY-NOTICES.txt` for each module from
+its locked dependency tree using Python 3 and Cargo. Git packages, validation
+tarballs and scoped registry releases must all carry the same notice bytes
+for a given build. Verify that the selected licenses and any
 upstream notices match those dependencies. A new license expression may
 require review in `scripts/wasm_notices.py`.
 

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shape upgrading — geometry decomposition and merging.
 //!
 //! The most important operation is [`unify_same_domain`], which merges

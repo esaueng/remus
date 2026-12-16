@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Phase FF-Coplanar: coplanar face splitting.
 //!
 //! Handles the case where two faces from different solids lie on the same

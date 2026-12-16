@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! `mass_properties` must report the body, not the decomposition.
 //!
 //! It sums `remus_check::properties::face_integrator::integrate_face` over a

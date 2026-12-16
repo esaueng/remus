@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful coverage guard: the gridfinity multi-cavity shell cut is CLEAN.
 //!
 //! A 2×2 compartmented bin builds its divider walls via the "multi-cavity cut"

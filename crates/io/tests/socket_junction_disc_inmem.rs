@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful guard for the completed 4-way socket-junction disc.
 //!
 //! A baseplate's socket outline carries an r=4 relief circle CENTERED on each

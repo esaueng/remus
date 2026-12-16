@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! # remus-algo
 //!
 //! General Fuse Algorithm (GFA) engine for boolean operations.

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! `solid_volume` must not depend on how a solid was decomposed.
 //!
 //! A body with holed faces is measured by

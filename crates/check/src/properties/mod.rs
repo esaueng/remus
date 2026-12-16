@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Geometric properties: volume, area, center of mass, inertia tensor.
 
 pub mod accumulator;

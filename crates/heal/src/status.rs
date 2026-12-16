@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Status bitflags for healing operations.
 //!
 //! Each analysis or fix operation returns a [`Status`] indicating what

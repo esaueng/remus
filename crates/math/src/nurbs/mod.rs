@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! NURBS curve and surface representations.
 //!
 //! Non-Uniform Rational B-Spline (NURBS) geometry is the standard

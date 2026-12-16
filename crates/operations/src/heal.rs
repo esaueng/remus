@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Topology healing: repair common defects in B-Rep models.
 //!
 //! Provides repair operations for common geometry issues encountered

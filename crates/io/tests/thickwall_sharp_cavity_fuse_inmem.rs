@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Fusing a socket assembly onto a bin body whose cavity has SHARP corners
 //! must stay analytic. It used to abort with "open hole shell with 9 faces":
 //! `shell` emitted NO inner face for a corner cylinder the thickness

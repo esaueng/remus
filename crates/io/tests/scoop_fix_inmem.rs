@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful regression guard for the body × stacking-lip fuse (Failure A).
 //!
 //! The `lipfuse_3x3_*.step` fixtures (see `lipfuse_fixture.rs`) fuse CLEAN

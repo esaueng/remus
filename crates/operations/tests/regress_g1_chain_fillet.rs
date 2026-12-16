@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: a fillet must follow a G1 ridgeline that topology has split
 //! into several edges.
 //!

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shared helper functions for PaveFiller phases.
 //!
 //! Extracted from phase_ee, phase_ef, and phase_ve to eliminate

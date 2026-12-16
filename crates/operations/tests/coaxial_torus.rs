@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Coaxial-torus scenarios for boolean robustness.
 //!
 //! Validates the new Torus arm of `surfaces_same_domain()` (added

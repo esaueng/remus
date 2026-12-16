@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! A constant-radius fillet along a STRAIGHT edge between two planes is a
 //! portion of a right circular cylinder, exactly. This pins that the kernel
 //! emits it as one — `FaceSurface::Cylinder`, one face per filleted edge — and

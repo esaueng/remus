@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shared free functions and constants used across WASM binding modules.
 
 #![allow(

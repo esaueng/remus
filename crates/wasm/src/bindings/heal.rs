@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shape healing, validation, and feature recognition bindings.
 
 #![allow(clippy::missing_errors_doc)]

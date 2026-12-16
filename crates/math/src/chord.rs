@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Chord deviation computation for circular arc discretization.
 //!
 //! Given a circle of radius `r`, the chord deviation (sag) at the midpoint

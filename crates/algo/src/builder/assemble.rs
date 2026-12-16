@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Assemble selected faces into shells and solids.
 //!
 //! Delegates to [`builder_solid::build_solid`] for 4-phase

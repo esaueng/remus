@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Wire — an ordered sequence of oriented edges forming a path or loop.
 
 use crate::TopologyError;

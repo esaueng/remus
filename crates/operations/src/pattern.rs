@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Pattern operations: linear and circular arrays of solids.
 //!
 //! Creates multiple copies of a solid arranged in a pattern.

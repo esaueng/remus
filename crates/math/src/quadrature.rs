@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Gauss-Legendre quadrature for numerical integration.
 //!
 //! Provides pre-computed quadrature points and weights for orders 1–20,

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Build 2D parametric curves for split edges on their faces.
 //!
 //! Each split edge that lies on a face needs a pcurve (2D representation

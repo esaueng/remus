@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Curvature-adaptive curve sampling for NURBS curves.
 
 use remus_math::nurbs::curve::NurbsCurve;

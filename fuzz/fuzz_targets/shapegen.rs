@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Structured generation of valid, interesting solids.
 //!
 //! The reader targets feed bytes to a parser; these targets have to feed

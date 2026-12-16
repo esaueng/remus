@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regular grid sampling of parametric surfaces.
 
 use remus_math::traits::ParametricSurface;

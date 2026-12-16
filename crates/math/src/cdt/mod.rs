@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Constrained Delaunay Triangulation (CDT).
 //!
 //! Implements an incremental CDT using a triangle-adjacency data structure.

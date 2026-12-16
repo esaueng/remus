@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 #![allow(clippy::print_stdout, clippy::expect_used, missing_docs)]
 //! Report B-Rep and mesh health for a STEP file: face/surface mix, by-edge-id
 //! use counts, and position-welded mesh edge use counts.

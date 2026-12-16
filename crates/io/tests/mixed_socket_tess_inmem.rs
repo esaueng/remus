@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! The 2x2 mixed-detail per-cell half-sockets bin: every boolean in its
 //! export chain replays clean and analytic, and the final fuse here succeeds
 //! watertight (free=0, over=0). FIXED: tessellating that B-Rep at export

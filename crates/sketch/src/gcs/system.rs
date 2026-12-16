@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! GCS system: CRUD operations, parameter management, and solve orchestration.
 
 use std::collections::{HashMap, HashSet};

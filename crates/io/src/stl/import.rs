@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! STL import: convert triangle meshes into B-Rep topology.
 //!
 //! Takes a [`TriangleMesh`] (from [`read_stl`](super::reader::read_stl))

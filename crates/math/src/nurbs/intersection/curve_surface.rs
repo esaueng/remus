@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Curve-surface intersection.
 
 use crate::MathError;

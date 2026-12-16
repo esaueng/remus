@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! STEP AP203 file writer.
 //!
 //! Exports B-Rep solids to ISO 10303-21 (STEP Part 21) format.

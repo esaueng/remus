@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Helical sweep: sweep a profile along a helical path to create
 //! thread-like geometry (screws, springs, coils).
 //!

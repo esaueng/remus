@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Recognize NURBS surfaces as elementary analytic forms.
 //!
 //! Ported from `remus-heal/analysis/canonical.rs` but expressed entirely

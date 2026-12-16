@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Affine transforms applied to topological shapes.
 
 use remus_math::compact_sort::CompactSort;

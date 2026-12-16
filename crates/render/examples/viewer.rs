@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Interactive viewer demo: a box fused with a cylinder.
 //!
 //! Run (needs a display server and the `window` feature):

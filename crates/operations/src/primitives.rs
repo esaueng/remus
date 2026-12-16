@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Parametric primitive shape builders.
 //!
 //! Provides factory functions for creating standard CAD primitives as

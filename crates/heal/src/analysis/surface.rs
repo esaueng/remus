@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Surface analysis — singularity, closure, degeneracy, equivalence.
 
 use remus_math::tolerance::Tolerance;

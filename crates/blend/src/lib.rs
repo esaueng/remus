@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Walking-based fillet and chamfer engine.
 //!
 //! This crate implements blend surface computation using a

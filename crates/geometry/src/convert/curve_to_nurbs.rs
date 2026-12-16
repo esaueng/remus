@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Convert analytic curves to NURBS representation.
 //!
 //! Provides exact or near-exact rational NURBS equivalents of analytic curve

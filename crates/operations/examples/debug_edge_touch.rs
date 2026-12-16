@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Probe: census cluster 3 — tangency ERR cases (box∪box edge-touch,
 //! box∪cyl axis-tangent-to-corner-edge).
 //!

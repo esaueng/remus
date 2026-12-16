@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Phase VE: Vertex-on-edge interference detection.
 //!
 //! For each (vertex, edge) pair across solids, checks if the vertex

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Householder QR factorization with column pivoting.
 //!
 //! Rank-revealing factorization used by the DogLeg solver for least-squares

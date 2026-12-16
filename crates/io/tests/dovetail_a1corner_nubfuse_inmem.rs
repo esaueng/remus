@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful guard for the A1-corner dovetail nub fuse.
 //!
 //! The dovetail baseplate's corner nub is fused onto a plate whose cell-corner

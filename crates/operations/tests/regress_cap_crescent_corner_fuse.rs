@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Fusing a cylinder onto a box it protrudes from must keep the protruding
 //! cap.
 //!

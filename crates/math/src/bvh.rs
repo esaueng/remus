@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Flat-array AABB tree for broad-phase spatial queries.
 //!
 //! Uses SAH (Surface Area Heuristic) for tree construction, consistent

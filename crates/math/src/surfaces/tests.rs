@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 use super::*;
 use std::f64::consts::{FRAC_PI_2, PI};
 

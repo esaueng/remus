@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Error types for the algo crate.
 
 /// Errors from GFA algorithm operations.

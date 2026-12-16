@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful guard for the mesh-boolean fallback on coincident-wall contact.
 //!
 //! The dovetail relief cut (tongue prism minus tapered socket pocket) makes

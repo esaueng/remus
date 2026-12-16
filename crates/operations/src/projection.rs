@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Edge projection with hidden-line removal (HLR).
 //!
 //! Projects a solid's edges onto a view plane and splits each edge into visible

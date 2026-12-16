@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shape contents analysis — entity counts and type breakdown.
 
 use std::collections::HashSet;

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 // Walking engine infrastructure — used progressively as more blend paths are wired up.
 #![allow(dead_code)]
 //! Cross-section of a blend surface at a spine parameter.

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Edge chamfering (cutting edges at an angle).
 //!
 //! Chamfer replaces each target edge with a flat bevel face. The algorithm

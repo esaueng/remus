@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Parity robustness corpus — operations that must yield an *empty* result.
 //!
 //! Empty results are a notorious robustness cliff: a kernel must recognize that

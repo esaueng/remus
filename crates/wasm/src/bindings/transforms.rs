@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Transform, copy, mirror, and pattern bindings.
 
 #![allow(clippy::missing_errors_doc, clippy::too_many_arguments)]

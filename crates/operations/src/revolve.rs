@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Revolution of a planar profile around an axis to create solids of revolution.
 //!
 //! Revolve rotates a planar face around an arbitrary axis to produce cylinders,

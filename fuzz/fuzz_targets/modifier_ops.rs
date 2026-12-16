@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Structured fuzzing of the blend and modifier operations.
 //!
 //! Builds a bored or bossed body — a primitive with a boolean feature already

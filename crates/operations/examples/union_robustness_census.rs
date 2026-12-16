@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Union robustness census: fuse every primitive pair across a placement
 //! lattice that deliberately includes the degenerate poses CAD users create
 //! constantly — flush faces, tangencies, corner crossings, coaxial stacks —

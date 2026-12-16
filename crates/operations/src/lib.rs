@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! # remus-operations
 //!
 //! CAD modeling operations for B-Rep solids. Layer L3, depending on

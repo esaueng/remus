@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Fusing two half-socket pieces of the 3x3 O-shape bin must stay analytic.
 //! FIXED by the clean/suspicious conflict re-cast in the ray-cast classifier
 //! (votes_from_geoms): the fuse is watertight, keeps the full analytic mix,

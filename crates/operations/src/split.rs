@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Split a solid into two halves along a cutting plane.
 //!
 //! The two halves are a *decomposition* of the input: every face of the body

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: a Cut whose tool is disjoint from the target must be an
 //! identity, including when the target is a sphere.
 //!

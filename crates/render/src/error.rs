@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Error type for the offscreen renderer.
 
 /// Errors that can occur while rendering a solid offscreen.

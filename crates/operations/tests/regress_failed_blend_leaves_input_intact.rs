@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! A blend that fails must leave the input solid exactly as it was.
 //!
 //! `fillet_v2` and `chamfer_v2` take `&mut Topology`, so a failure part-way

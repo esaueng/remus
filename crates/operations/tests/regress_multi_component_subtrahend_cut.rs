@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: cutting a flange blank with a bolt circle supplied as ONE
 //! multi-component subtrahend must stay analytic.
 //!

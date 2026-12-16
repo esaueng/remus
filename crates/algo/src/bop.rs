@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Boolean operation selection — filters sub-faces by classification.
 //!
 //! Given the classified sub-faces from the Builder, selects which faces
