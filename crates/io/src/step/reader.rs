@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! STEP Part 21 file reader.
 //!
 //! Parses ISO 10303-21 files and reconstructs B-Rep topology from
@@ -12442,7 +12443,7 @@ fn select_pcurve_range(
 /// modulo a period of `periodic`, as a loop round a cylinder does) is the
 /// whole loop, but both its ends project onto one parameter. Its range is
 /// the whole domain, run the way the use leaves its start (`leaving`); when
-/// the curve's seam is not at the vertex (OCCT writes periodic B-splines
+/// the curve's seam is not at the vertex (the reference kernel writes periodic B-splines
 /// whose domain starts half a turn from it), `curve` is first replaced by
 /// the same curve re-seated at the vertex (see [`reseat_closed_nurbs2d`]).
 /// The loop must wind round the surface as the edge's use does
@@ -16520,10 +16521,10 @@ mod tests {
         );
     }
 
-    /// OCCT's periodic rational quadratic circle of radius 1.64 (knot
+    /// The reference kernel's periodic rational quadratic circle of radius 1.64 (knot
     /// multiplicities `(1,2,2,2,2,1)`), starting at (−1.64, 0) and passing
     /// (1.64, 0) at parameter π, as written for the #1832 sweep caps.
-    fn occt_periodic_circle() -> NurbsCurve2D {
+    fn reference_periodic_circle() -> NurbsCurve2D {
         let third = std::f64::consts::TAU / 3.0;
         NurbsCurve2D::new(
             2,
@@ -16575,8 +16576,8 @@ mod tests {
         )
         .unwrap();
         for (curve, seam) in [
-            (occt_periodic_circle(), std::f64::consts::PI),
-            (occt_periodic_circle(), 1.0),
+            (reference_periodic_circle(), std::f64::consts::PI),
+            (reference_periodic_circle(), 1.0),
             (cubic.clone(), 0.37),
             (cubic, 0.5),
         ] {
@@ -16658,7 +16659,7 @@ mod tests {
             (true, None, (PI, 3.0 * PI)),
             (false, None, (3.0 * PI, PI)),
         ] {
-            let mut curve = Curve2D::Nurbs(occt_periodic_circle());
+            let mut curve = Curve2D::Nurbs(reference_periodic_circle());
             let range = derive_pcurve_range(
                 &mut curve,
                 &edge,
@@ -16691,7 +16692,7 @@ mod tests {
     }
 
     /// A closed pcurve already seated at its vertex is also run the way the
-    /// use leaves the vertex, not by coedge sense: the OCCT circle leaves
+    /// use leaves the vertex, not by coedge sense: the reference circle leaves
     /// (−1.64, 0) towards +y, so a use leaving −y runs it backwards.
     #[test]
     fn closed_nurbs_pcurve_seated_at_its_vertex_follows_the_use_direction() {
@@ -16702,13 +16703,13 @@ mod tests {
         let vertex = topo.add_vertex(Vertex::new(circle.evaluate(0.0), Tolerance::new().linear));
         let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(circle));
         edge.set_trim(Some((0.0, TAU)));
-        let at = occt_periodic_circle().evaluate(0.0);
+        let at = reference_periodic_circle().evaluate(0.0);
         for (leaving, expected) in [
             (Some(Vec2::new(0.0, -1.0)), (TAU, 0.0)),
             (Some(Vec2::new(0.0, 1.0)), (0.0, TAU)),
             (None, (0.0, TAU)),
         ] {
-            let mut curve = Curve2D::Nurbs(occt_periodic_circle());
+            let mut curve = Curve2D::Nurbs(reference_periodic_circle());
             let range = derive_pcurve_range(
                 &mut curve,
                 &edge,

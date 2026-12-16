@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Central context holding all topological arenas.
 //!
 //! [`Topology`] is the single owner of every arena. All operations that

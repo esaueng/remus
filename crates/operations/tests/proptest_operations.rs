@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Property-based tests for remus operations layer.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Tolerance analysis — tolerance distribution and statistics.
 
 use remus_topology::Topology;

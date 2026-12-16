@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Headless tests for the GPU compute-shader quadric mesher (M2).
 //!
 //! These render a cylinder lateral face meshed entirely on the GPU from its

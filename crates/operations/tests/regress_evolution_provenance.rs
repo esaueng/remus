@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Provenance an operation can state exactly must not be guessed at.
 //!
 //! A blend engine that trims its base faces knows which output face carries

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Distance measurement between shapes.
 //!
 //! Computes minimum distance between solids and point-to-solid distance.

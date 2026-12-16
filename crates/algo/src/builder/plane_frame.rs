@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Ephemeral 2D parameterization for planar faces.
 //!
 //! `FaceSurface::Plane` stores only `(normal, d)` with no origin or UV axes.

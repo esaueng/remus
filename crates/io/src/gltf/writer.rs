@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! glTF 2.0 binary (.glb) writer.
 //!
 //! Produces a single-file GLB containing tessellated mesh geometry

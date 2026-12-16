@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Point projection onto NURBS curves and surfaces.
 //!
 //! Finds the closest point on a curve or surface to a given point in space.

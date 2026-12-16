@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Diagnostic: time the intersect(box,sphere) path to find the bottleneck.
 #![allow(clippy::unwrap_used, clippy::print_stdout, clippy::expect_used)]
 

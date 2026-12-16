@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 // GPU compute mesher for analytic quadric surfaces.
 //
 // Instead of CPU-tessellating an exact analytic surface and uploading the

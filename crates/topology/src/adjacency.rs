@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Solid-scoped adjacency index for edge-to-face and face-to-face queries.
 //!
 //! [`AdjacencyIndex`] precomputes adjacency relationships from a solid's shell,

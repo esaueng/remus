@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Scale-dependent tests.
 //!
 //! Verify that boolean operations, tessellation, and volume measurement

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: a Cut between two coaxial truncated cones that share their top
 //! cap must keep the inner cone wall as the cavity boundary.
 //!

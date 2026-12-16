@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Face analysis — small faces, degeneracy, wire count.
 
 use remus_math::tolerance::Tolerance;

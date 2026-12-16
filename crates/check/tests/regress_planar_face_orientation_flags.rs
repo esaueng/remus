@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! A face's measured properties must not depend on the orientation flags its
 //! wires happen to store.
 //!

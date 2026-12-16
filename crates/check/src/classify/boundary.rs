@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! UV boundary polygon construction and containment tests for face trimming.
 //!
 //! Provides the core algorithms for determining whether a ray-surface hit

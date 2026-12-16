@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Analytic 3D curve types: lines, circles, and ellipses.
 //!
 //! These provide exact evaluation (no NURBS approximation) for the

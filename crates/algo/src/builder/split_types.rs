@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Transient data structures for the face-splitting pipeline.
 //!
 //! These types carry edge and face data through the splitting stages:

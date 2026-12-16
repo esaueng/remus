@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Wire loop construction from trimmed intersection edges.
 //!
 //! After earlier phases compute intersection curves between adjacent offset

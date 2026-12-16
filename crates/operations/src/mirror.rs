@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Mirror operation: reflect a solid across a plane.
 //!
 //! Creates a new copy of the solid reflected across the specified plane.

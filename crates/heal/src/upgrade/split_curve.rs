@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Split curves at continuity breaks.
 //!
 //! Provides utilities for finding parameter values where a NURBS curve

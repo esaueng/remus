@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Planar and simple analytic face tessellation.
 
 use remus_math::compact_sort::CompactSort;

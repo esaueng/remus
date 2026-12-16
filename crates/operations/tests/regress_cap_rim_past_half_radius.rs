@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: rounding the top rim of a bare cylinder past half its radius.
 //!
 //! `plane_cylinder_fillet` capped the inward (bounded disc cap) case at

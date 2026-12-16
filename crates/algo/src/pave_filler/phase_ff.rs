@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Phase FF: Face-face intersection detection.
 //!
 //! For each (face_a, face_b) pair across solids, computes intersection

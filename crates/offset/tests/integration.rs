@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Integration tests for the offset pipeline.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

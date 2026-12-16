@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! 3MF archive parsing, then the `import_mesh` step every 3MF import ends in.
 //!
 //! The input is the whole ZIP, so it mostly exercises the archive layer: CRC

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Topological entity lifecycle bindings.
 
 use wasm_bindgen::prelude::*;

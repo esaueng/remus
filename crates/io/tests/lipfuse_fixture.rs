@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression test for the gridfinity stacking-lip fuse (the default 2×2 bin).
 //!
 //! The bin body (a shelled rounded-rect tube) is fused with the stacking-lip

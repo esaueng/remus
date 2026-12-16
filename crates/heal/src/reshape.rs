@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shape rebuilding via entity replacement tracking.
 //!
 //! [`ReShape`] records vertex/edge/wire/face/shell replacements and

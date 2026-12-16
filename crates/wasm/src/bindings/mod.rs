@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Domain-aligned binding modules.
 //!
 //! Each module adds `#[wasm_bindgen] impl RemusKernel { ... }` methods

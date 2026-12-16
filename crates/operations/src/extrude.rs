@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Linear extrusion of faces along a direction vector.
 //!
 //! Supports both planar and NURBS profile faces. For NURBS faces, the

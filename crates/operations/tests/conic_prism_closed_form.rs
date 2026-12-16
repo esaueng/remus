@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Extrude a planar face bounded by a PARABOLIC arc and check the result
 //! against a hand-derived closed form, plus full topology invariants.
 //!

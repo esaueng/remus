@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful guard for the baseplate dovetail tile-join perf + non-manifold
 //! defect — root-caused to the corner-rounding INTERSECT, NOT the connector
 //! fuse. CLOSED (see the last doc paragraph); both tests guard the fix.

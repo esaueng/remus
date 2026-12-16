@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! STL file writer: binary and ASCII formats.
 
 use std::io::Write;

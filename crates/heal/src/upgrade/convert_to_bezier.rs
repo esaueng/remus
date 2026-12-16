@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Convert B-spline geometry to Bezier segments.
 //!
 //! Delegates to [`remus_math::nurbs::decompose::curve_to_bezier_segments`]

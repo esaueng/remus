@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! `CompSolid` — a set of solids sharing faces.
 //!
 //! A `CompSolid` represents multiple solids that share boundary faces

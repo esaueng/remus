@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful regression guard for the 3×3 scoop+label+lip label-bracket fuse.
 //!
 //! Operands captured from the live gridfinity tool (the "fuse #13" that fused

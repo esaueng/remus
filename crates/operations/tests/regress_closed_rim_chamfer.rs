@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: chamfering a CLOSED circular edge (a cylinder rim).
 //!
 //! `chamfer_v2` refused every closed edge outright — `reject_closed_edges`

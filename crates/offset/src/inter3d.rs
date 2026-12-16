@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! 3D intersection of adjacent offset faces.
 
 use remus_math::analytic_intersection::{

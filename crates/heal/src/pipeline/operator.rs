@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Heal operator trait for pipeline steps.
 
 use remus_topology::Topology;

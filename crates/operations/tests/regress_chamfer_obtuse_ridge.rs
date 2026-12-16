@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Pins chamfer_v2's tangent-branch selection on a CONCAVE (reflex) edge:
 //! the bisector-projected contact direction flips onto the faces' external
 //! extensions there (a 0.02 chamfer grew the solid 6.7% pre-fix); the

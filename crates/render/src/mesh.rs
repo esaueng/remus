@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Convert a tessellated solid into GPU-ready vertex/index/edge buffers.
 //!
 //! Tessellation runs in f64. Positions are uploaded as f32 offsets from the

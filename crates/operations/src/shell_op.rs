@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shell (hollow/offset) operation for creating thin-walled solids.
 //!
 //! Offsets faces of a solid inward to create a hollow shell with

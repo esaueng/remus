@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Validation and construction for faces carrying inner (hole) wires.
 //!
 //! `addHolesToFace` and `makeFaceFromWires` are the only two entry points in

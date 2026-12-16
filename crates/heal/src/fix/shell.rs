@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shell fixing — face-level fixes, orientation consistency.
 
 use std::collections::HashMap;

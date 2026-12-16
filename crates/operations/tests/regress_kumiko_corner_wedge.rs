@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: cutting a kumiko corner wedge by a coaxial strut must stay
 //! analytic — the root of the whole kumiko export-integrity family.
 //!

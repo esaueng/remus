@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 mod wasm;
 
 use clap::{Parser, Subcommand};
@@ -71,14 +72,20 @@ fn build_packages(simd: bool, kernel_io: bool, defer_package_tests: bool) -> any
 /// and wasm-pack takes a file lock around its tool cache, so the output does
 /// not depend on the timing.
 fn build_in_parallel(specs: &[wasm::PackageSpec], simd: bool) -> anyhow::Result<()> {
+    // Resolve both inventories before wasm-pack rewrites either Git package.
+    let notices = specs
+        .iter()
+        .map(wasm::dependency_notices)
+        .collect::<anyhow::Result<Vec<_>>>()?;
     std::thread::scope(|scope| {
         let builds: Vec<_> = specs
             .iter()
-            .map(|spec| {
+            .zip(notices)
+            .map(|(spec, notice)| {
                 scope.spawn(move || -> anyhow::Result<()> {
                     wasm::build_both_targets(spec, simd)?;
-                    wasm::merge_packages(spec)?;
-                    wasm::validate_output(spec)
+                    wasm::merge_packages(spec, &notice)?;
+                    wasm::validate_output(spec, &notice)
                 })
             })
             .collect();

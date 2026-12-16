@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Cross-format IO round-trip tests.
 //!
 //! Verifies that geometric properties (bounding box, triangle count,

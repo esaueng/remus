@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Built-in pipeline operators.
 //!
 //! These wrap the analysis/fix/upgrade functions as [`super::operator::HealOperator`]

@@ -29,14 +29,14 @@ for (const [dir, scoped] of [['wasm', '@esaueng/remus'], ['wasm-io', '@esaueng/r
     const manifest = releaseManifest(source, dir, tag);
     assert.equal(manifest.name, scoped);
     assert.deepEqual(manifest.exports, before.exports);
-    assert.deepEqual(manifest.files.sort(), [...before.files, 'THIRD-PARTY-NOTICES.txt'].sort());
+    assert.deepEqual(manifest.files.sort(), [...before.files].sort());
     assert.deepEqual(source, before);
   });
   test(scoped + ' rejects mismatched names, tags, incomplete and extra contents', () => {
     assert.throws(() => releaseManifest({ ...source, name: scoped }, dir, tag));
     assert.throws(() => releaseManifest(source, dir, 'v2026.0.0'));
     assert.throws(() => releaseManifest(source, dir, tag + '0'));
-    for (const files of [source.files.filter(f => f !== 'NOTICE'), [...source.files, 'extra']]) {
+    for (const files of [source.files.filter(f => f !== 'NOTICE'), source.files.filter(f => f !== 'THIRD-PARTY-NOTICES.txt'), [...source.files, 'extra']]) {
       assert.throws(() => releaseManifest({ ...source, files }, dir, tag));
     }
   });

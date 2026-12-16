@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Face offset: create a new face offset from an existing face by a given
 //! distance along its surface normal.
 //!

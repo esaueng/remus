@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Arc-length parameterized curve sampling.
 
 use remus_math::traits::ParametricCurve;

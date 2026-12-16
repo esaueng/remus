@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Deep copy of topological entities.
 //!
 //! Creates independent copies of solids and all their sub-entities

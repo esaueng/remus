@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Geometric Constraint Solver (GCS) for 2D sketch parametric design.
 
 mod components;

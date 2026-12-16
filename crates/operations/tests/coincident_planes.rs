@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Coincident-plane scenarios for boolean robustness.
 //!
 //! Topology-organized stress corpus targeting the same-domain detector

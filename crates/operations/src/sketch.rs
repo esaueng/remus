@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! 2D constraint solver for sketch-mode parametric design.
 //!
 //! Thin wrapper around `remus-sketch`. Provides the `Sketch` struct

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Profiling harness for boolean + tessellation operations.
 //!
 //! Run with per-phase timing:

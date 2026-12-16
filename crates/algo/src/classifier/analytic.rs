@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Analytic O(1) point-in-solid classification (canonical implementation).
 //!
 //! For convex solids composed entirely of analytic surfaces (plane,

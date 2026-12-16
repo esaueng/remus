@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful repro: the 2×1 compartmented-bin EXPORT goes non-manifold (#1753).
 //!
 //! Captured the live remus boolean operands (JS monkey-patch over

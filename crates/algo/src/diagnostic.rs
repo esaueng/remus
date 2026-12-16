@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Boolean preflight diagnostics.
 //!
 //! Lightweight checks that callers can run BEFORE invoking a boolean

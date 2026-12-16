@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! 2D polygon operations: clipping, filleting, chamfering, and segment detection.
 
 use crate::vec::{Point2, Vec2};

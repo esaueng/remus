@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful regression guard: the integer-width halfSockets wall-tangency
 //! family (`compartmentBuilder.scenario.manifold` `1×6`/`2×6` halfSockets
 //! variants → nm=76/136/140; `1×4 2×8-comps` → nm=12).

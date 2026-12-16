@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! A convex ridge chamfer repairs planar winding and retains exact setbacks.
 //!
 //! This formerly failed the modifier's face-orientation gate. The construction

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Bezier decomposition and degree elevation for NURBS curves and surfaces.
 
 use crate::MathError;

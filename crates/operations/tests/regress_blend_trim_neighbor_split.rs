@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: the v2 blend trimmer must propagate boundary-edge splits into
 //! neighbor faces that are not themselves trimmed.
 //!

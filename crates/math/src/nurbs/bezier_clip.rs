@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Bezier clipping for curve-curve intersection (Sederberg-Nishita 1990).
 //!
 //! Decomposes NURBS curves into Bezier segments, then uses recursive

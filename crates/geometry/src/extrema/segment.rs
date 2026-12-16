@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Segment-to-segment minimum distance.
 //!
 //! Provides [`segment_segment_distance`] using the standard closed-form

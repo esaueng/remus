@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shell — a connected set of faces forming a surface boundary.
 
 use crate::TopologyError;

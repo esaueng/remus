@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Rolling-ball fillet algorithm producing G1-continuous blend surfaces —
 //! exact cylinders where the swept geometry is one, NURBS elsewhere.
 

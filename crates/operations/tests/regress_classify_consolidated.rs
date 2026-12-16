@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: `remus_operations::classify` must agree with the ground-truth
 //! ray caster, and its winding number must be correct on curved geometry.
 //!

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Coaxial-cylinder scenarios for boolean robustness.
 //!
 //! Tests the same-domain detector and GFA boolean pipeline against

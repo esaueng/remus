@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! A hollow body's Euler characteristic is 2 PER SHELL, not 2 in total.
 //!
 //! `check_euler` counts V, E and F over the whole solid — every shell, not

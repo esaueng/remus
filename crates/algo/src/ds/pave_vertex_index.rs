@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Spatial hash of pave-block endpoint vertices for O(1) coincidence lookup.
 //!
 //! During intersection the PaveFiller snaps every new intersection-curve

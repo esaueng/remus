@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Chaining intersection points into curves.
 
 use crate::MathError;

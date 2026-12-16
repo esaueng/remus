@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful guard for the doubled-dovetail tongue relief cut.
 //!
 //! The gridfinity tool's doubled-dovetail baseplate interior tile exported

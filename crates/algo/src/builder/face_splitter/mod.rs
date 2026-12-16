@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Face splitting via 2D wire construction.
 //!
 //! For each face, collects boundary edges and section edges, converts

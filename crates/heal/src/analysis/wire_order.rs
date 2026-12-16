@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Wire ordering — compute optimal edge ordering for a wire.
 //!
 //! Determines the best permutation of edges to form a connected chain,

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Co-refinement mesh boolean operations on triangle meshes.
 //!
 //! Implements mesh booleans (fuse, cut, intersect) using the co-refinement

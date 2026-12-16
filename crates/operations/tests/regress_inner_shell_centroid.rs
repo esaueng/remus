@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! `solid_center_of_mass` must weigh the body, not just its outer shell.
 //!
 //! remus#61 widened five VOLUME paths from `solid.outer_shell()` to

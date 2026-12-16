@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Quadrature density must not depend on the model's units.
 //!
 //! `face_integrator::patch_count` tiled a quadrature axis by comparing the raw

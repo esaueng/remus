@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Face — a bounded region of a surface.
 //!
 //! # Orientation semantics

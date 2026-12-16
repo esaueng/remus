@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Multi-solid STEP export keeps bodies distinct through a round trip.
 //!
 //! `write_step` has always accepted a slice of solids, but nothing pinned that

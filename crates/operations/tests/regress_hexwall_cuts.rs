@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: sequential disjoint hex-prism cuts through one wall of a
 //! hollow thin-walled box must each remove exactly the analytic prism
 //! volume. Historically cut 2 onward was erratic (wrong deltas, gouges)

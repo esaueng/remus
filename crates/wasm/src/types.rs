@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Typed result structs for structured WASM returns.
 //!
 //! Types annotated with `Tsify` automatically generate TypeScript definitions

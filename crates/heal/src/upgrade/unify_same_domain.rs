@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Unify same-domain faces — merge adjacent faces sharing the same
 //! underlying surface.
 //!

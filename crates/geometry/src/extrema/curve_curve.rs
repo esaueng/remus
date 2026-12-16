@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Curve-to-curve minimum distance.
 //!
 //! Provides analytic fast paths for common curve combinations and a generic

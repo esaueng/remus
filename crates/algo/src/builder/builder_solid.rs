@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! BuilderSolid — 4-phase shell assembly.
 //!
 //! Takes BOP-selected faces and assembles them into manifold shells,

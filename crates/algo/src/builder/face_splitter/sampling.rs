@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Wire and surface sampling functions for UV space.
 
 use remus_math::vec::Point2;

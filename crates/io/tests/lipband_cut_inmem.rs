@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Captured-operand READY-REPRO for the custom-shape T lip band cut — the
 //! operation that PRODUCES the malformed lip operand behind the T body+lip
 //! fuse failure ("assembly failed: no outer shell found").

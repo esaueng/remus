@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression test for the gridfinity "2×2 wall cutouts" (U-notch) bin.
 //!
 //! Each of the four bin walls is carved by a rounded-rect prism that opens at

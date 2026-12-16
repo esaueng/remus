@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Fuse two captured arena `.bin` operands and validate the RESULT's shell
 //! orientation, then report which faces own the tessellation's unmatched
 //! half-edges.

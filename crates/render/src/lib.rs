@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Offscreen GPU renderer for remus B-Rep solids.
 //!
 //! [`render_solid_offscreen`] tessellates a [`Solid`](remus_topology::solid)

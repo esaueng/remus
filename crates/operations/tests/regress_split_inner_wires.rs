@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: `split` must not fill the holes in the faces it carries over,
 //! must not lose the orientation of the faces it does not trim, and must
 //! return two halves that add back up to the body it was given.

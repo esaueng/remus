@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! PLY file reader (ASCII and binary little-endian).
 //!
 //! The header is parsed into typed elements and properties, and the body is

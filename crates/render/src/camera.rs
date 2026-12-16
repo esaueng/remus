@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Camera and view/projection matrices.
 //!
 //! All camera state is kept in f64. The render-relative-to-center (RTC)

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Phase EF: Edge-face intersection detection.
 //!
 //! For each (edge, face) pair across solids, finds points where the

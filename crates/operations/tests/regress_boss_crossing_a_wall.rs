@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! A cylinder that overhangs a planar wall of the other operand.
 //!
 //! A boss hanging over a plate's edge, or a bore drilled flush with a wall, is

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Populate [`FaceInfo`] with classified pave blocks.
 //!
 //! For each face involved in the boolean, collects:

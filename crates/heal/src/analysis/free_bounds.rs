@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Free bounds analysis — detect unshared (free) edges in a shell.
 //!
 //! Free boundary edges are those used by only one face. This module
