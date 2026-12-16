@@ -341,6 +341,54 @@ impl BodyEdit<'_> {
         Ok(rewritten)
     }
 
+    /// The faces of the body under construction, in the order rewrites visit
+    /// them.
+    pub(crate) fn body_faces(&self, topo: &Topology) -> Vec<FaceId> {
+        self.candidate_faces(topo)
+            .filter(|&face| topo.face(face).is_ok())
+            .collect()
+    }
+
+    /// Bound `face` of the body under construction (an input face, or the
+    /// face that replaced it, or a face the build allocated) by `outer` and
+    /// `inners`. An input face still in the body is copied first, as a wire
+    /// rewrite copies it; a face the build allocated is rebound in place.
+    /// Either way every edge use the new boundary keeps keeps its pcurve and
+    /// periodic winding. Returns the face that now carries the boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlendError`] if a wire is not closed, or `face` is neither
+    /// in the body nor replaced in it.
+    pub(crate) fn rebound_face(
+        &mut self,
+        topo: &mut Topology,
+        face: FaceId,
+        outer: Vec<OrientedEdge>,
+        inners: Vec<Vec<OrientedEdge>>,
+    ) -> Result<FaceId, BlendError> {
+        let current = self.replacements.get(&face).copied().unwrap_or(face);
+        let in_body = self.scope.allocated_face(current)
+            || (current == face && self.scope.input_faces.contains(&face));
+        if !in_body {
+            return Err(BlendError::InvalidInput {
+                reason: "only a face of the body can be given a new boundary".into(),
+            });
+        }
+        let outer = topo.add_wire(Wire::new(outer, true)?);
+        let mut inner_wires = Vec::with_capacity(inners.len());
+        for inner in inners {
+            inner_wires.push(topo.add_wire(Wire::new(inner, true)?));
+        }
+        if self.scope.allocated_face(current) {
+            topo.set_face_boundary_wires(current, outer, inner_wires)?;
+            return Ok(current);
+        }
+        let copy = copy_face(topo, face, outer, inner_wires)?;
+        self.replacements.insert(face, copy);
+        Ok(copy)
+    }
+
     /// Replace input `face` in the body under construction by a copy bounded
     /// by `outer` alone: the same oriented edges as its stored wires read as
     /// one walk (a boss wall whose touching cycles splice into its outer

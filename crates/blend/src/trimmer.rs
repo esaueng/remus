@@ -1707,8 +1707,35 @@ fn split_body_boundary_reusing(
         .wire(topo.face(face_id)?.outer_wire())?
         .edges()
         .to_vec();
+    split_wire_reusing(topo, edit, &wire, point, reuse, tolerance)
+}
+
+/// [`split_body_boundary_at_reusing`] on `wire`, the uses of one wire of a
+/// face of the body (an inner one, say), instead of a face's outer wire.
+///
+/// # Errors
+/// As [`split_body_boundary_at`].
+pub(crate) fn split_wire_at_reusing(
+    topo: &mut Topology,
+    edit: &mut BodyEdit<'_>,
+    wire: &[OrientedEdge],
+    point: Point3,
+    reuse: f64,
+    tolerance: f64,
+) -> Result<Option<VertexId>, BlendError> {
+    Ok(split_wire_reusing(topo, edit, wire, point, reuse, tolerance)?.map(|split| split.vertex))
+}
+
+fn split_wire_reusing(
+    topo: &mut Topology,
+    edit: &mut BodyEdit<'_>,
+    wire: &[OrientedEdge],
+    point: Point3,
+    reuse: f64,
+    tolerance: f64,
+) -> Result<Option<BoundarySplit>, BlendError> {
     let mut nearest_vertex: Option<(VertexId, f64)> = None;
-    for oriented in &wire {
+    for oriented in wire {
         let vertex = oriented.oriented_start(topo.edge(oriented.edge())?);
         let data = topo.vertex(vertex)?;
         let distance = (data.point() - point).length();

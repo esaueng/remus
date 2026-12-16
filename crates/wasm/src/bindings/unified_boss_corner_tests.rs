@@ -7,7 +7,11 @@
 //! With the boss's seam at 180° or −135°, unification leaves the boss's
 //! side as one face stored as touching cycles, and the corner fell through
 //! to the ruled band: degree (2, 1), no record, and more material than at
-//! the block's corner. The native suite
+//! the block's corner. With the seam just outside the seam band's contact
+//! (R1 at −4.41173° and −4.41175°, R2 at −8.213215° and −8.21322°) the
+//! band left the seam's foot a hair from its own and the build was refused
+//! or meshed with a sliver; the seam is now re-cut clear of the band in the
+//! result and these build the same corner. The native suite
 //! (`crates/operations/tests/regress_issue_2408_unified_boss_corner.rs`)
 //! carries the G1, material, direct-edit and validation evidence; this pins
 //! the binding's output against the references built the same way with the
@@ -155,7 +159,7 @@ fn unified_boss_corner_through_the_batch_matches_the_corner_seam() {
         census.remove("plane");
         census
     };
-    for radius in [1.0, 2.0] {
+    for (radius, witnesses) in [(1.0, [-4.41173, -4.41175]), (2.0, [-8.213215, -8.21322])] {
         let raw = round(0.0, false, radius);
         let unified = round(0.0, true, radius);
         assert_eq!(
@@ -163,7 +167,7 @@ fn unified_boss_corner_through_the_batch_matches_the_corner_seam() {
             curved(&raw.census),
             "unified seam 0°, R{radius}: curved faces"
         );
-        for seam in [180.0, -135.0, 135.0] {
+        for seam in [180.0, -135.0, 135.0].into_iter().chain(witnesses) {
             let built = round(seam, true, radius);
             let label = format!("unified seam {seam}°, R{radius}");
             assert_eq!(built.census, unified.census, "{label}: census");
