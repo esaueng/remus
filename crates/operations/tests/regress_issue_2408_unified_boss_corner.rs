@@ -76,7 +76,9 @@ use remus_topology::Topology;
 use remus_topology::adjacency::AdjacencyIndex;
 use remus_topology::coedge::{CoedgeId, PeriodicWinding};
 use remus_topology::edge::{EdgeCurve, EdgeId};
-use remus_topology::explorer::{face_edges, face_vertices, solid_edges, solid_faces};
+use remus_topology::explorer::{
+    face_edges, face_vertices, solid_edges, solid_faces, solid_vertices,
+};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::pcurve::PCurve;
 use remus_topology::solid::SolidId;
@@ -900,8 +902,13 @@ fn concave_selection(topo: &Topology, solid: SolidId) -> Vec<EdgeId> {
 /// their own: valid, closed at every deflection, the input untouched, and
 /// the volume added.
 fn concave_runs(seam: f64, radius: f64, label: &str) -> (f64, Vec<f64>) {
+    concave_runs_of(seam, true, radius, label)
+}
+
+/// [`concave_runs`] of the raw fuse too, when not `unify`.
+fn concave_runs_of(seam: f64, unify: bool, radius: f64, label: &str) -> (f64, Vec<f64>) {
     let mut topo = Topology::new();
-    let input = body(&mut topo, seam, true);
+    let input = body(&mut topo, seam, unify);
     let input_faces = solid_faces(&topo, input).unwrap();
     let input_volume = solid_volume(&topo, input, 0.01).unwrap();
     let edges = concave_selection(&topo, input);
@@ -996,6 +1003,131 @@ fn seams_beside_the_r1_seam_bands_contact_build_the_reference_corner() {
 #[test]
 fn seams_beside_the_r2_seam_bands_contact_build_the_reference_corner() {
     check_threshold(&THRESHOLDS[1]);
+}
+
+/// From the recheck of #2425: a boss seam at twice the seam band's contact
+/// angle, whose fuse cuts the boss's bottom rim at the middle of the arc from
+/// the seam to the block, a hair beside where the band's contact meets the
+/// rim (8.8e-7 at R1 −8.82346°, 1.2e-6 at R1 −8.82344°, 9.0e-7 at R2
+/// −16.42643° and 1.5e-7 at R2 −16.42642°: within the band's touch distance,
+/// outside the contact's own vertex tolerance). The band keeps its contact on
+/// its ruling, so it once split the rim there and left an arc that long,
+/// which the validator's wire band and the mesher cannot keep apart. That cut
+/// carries nothing (two arcs of one circle meet there and nothing else does),
+/// so the band joins it away and meets the rim exactly at its contact: the
+/// raw fuse and the unified boss each build their family's corner and the
+/// reference corner, with closed meshes at every deflection, no vertex left a
+/// hair beside the contact, and their concave runs alone add what they add at
+/// 0°. Controls: the cut within the contact's vertex tolerance (taken over,
+/// as before) and past the touch distance (left where it is).
+///
+/// A unified seam the band's width leaves in place but that lies between the
+/// contact and where moving the front out by 1 takes it (R1: 2c to
+/// −asin(2/13), −8.8235° to −8.8503°) stands under the moved band; that one
+/// edit refuses there with or without the cut (as at −8.84°, which has none),
+/// so it is not compared for such seams.
+#[test]
+fn a_rim_cut_beside_the_seam_bands_end_is_joined_away() {
+    // (radius, contact angle, seams whose cut is joined, the cut within the
+    // vertex tolerance, the cut past the touch distance)
+    let cases = [
+        (
+            1.0,
+            -4.411_725_785_77_f64,
+            [-8.823_46, -8.823_44],
+            -8.823_451_6,
+            -8.8237,
+        ),
+        (
+            2.0,
+            -8.213_210_701_74,
+            [-16.426_43, -16.426_42],
+            -16.426_421_4,
+            -16.4268,
+        ),
+    ];
+    for (radius, contact, joined, taken, left) in cases {
+        let reference = build(0.0, false, radius);
+        let unified = build(0.0, true, radius);
+        let (raw_concave, _) = concave_runs_of(0.0, false, radius, &format!("raw 0°, R{radius}"));
+        let (unified_concave, _) = concave_runs(0.0, radius, &format!("unified 0°, R{radius}"));
+        let moved = -((1.0 + radius) / (BOSS + radius)).asin().to_degrees();
+        let at_rim = Point3::new(
+            BOSS * contact.to_radians().cos(),
+            BOSS * contact.to_radians().sin(),
+            0.0,
+        );
+        let near = |topo: &Topology, solid: SolidId| -> Vec<f64> {
+            solid_vertices(topo, solid)
+                .unwrap()
+                .into_iter()
+                .map(|vertex| (topo.vertex(vertex).unwrap().point() - at_rim).length())
+                .filter(|&distance| distance < 1e-4)
+                .collect()
+        };
+        let seams = [
+            (joined[0], false),
+            (joined[1], false),
+            (taken, false),
+            (left, true),
+        ];
+        for (seam, past_touch) in seams {
+            let halfway = BOSS * (0.5 * seam - contact).to_radians().abs();
+            for unify in [false, true] {
+                let label = format!(
+                    "{} seam {seam}°, R{radius}",
+                    if unify { "unified" } else { "raw" }
+                );
+                // The fuse's cut of the rim at the middle of the arc from
+                // the seam to the block.
+                let mut topo = Topology::new();
+                let input = body(&mut topo, seam, unify);
+                let cut = near(&topo, input);
+                assert!(
+                    cut.len() == 1 && (cut[0] - halfway).abs() < 1e-9,
+                    "{label}: the rim cut {cut:?} from the contact, not {halfway}"
+                );
+
+                let built = build(seam, unify, radius);
+                if past_touch {
+                    // Past the touch distance the cut stays where it is.
+                    let kept = near(&built.topo, built.solid);
+                    assert!(
+                        kept.iter()
+                            .any(|&distance| (distance - halfway).abs() < 1e-9),
+                        "{label}: vertices {kept:?} from the contact's foot"
+                    );
+                    continue;
+                }
+                let family = if unify { &unified } else { &reference };
+                assert_eq!(built.census, family.census, "{label}: census");
+                let under_moved_band = unify && seam < 2.0 * contact && seam > moved;
+                for ((name, here), (_, there)) in built.edits.iter().zip(&family.edits) {
+                    if !(under_moved_band && name == "front out by 1") {
+                        assert_eq!(here, there, "{label}: {name}");
+                    }
+                }
+                assert_matches(&built, &reference, radius, &label);
+                assert_meshes_closed(&built.topo, built.solid, &label);
+                let shortest = shortest_boss_arc(&built.topo, built.solid);
+                assert!(shortest > 1e-3, "{label}: a boss arc {shortest} long");
+                // The contact meets the rim at a vertex of its own, with no
+                // other vertex a hair beside it.
+                let feet = near(&built.topo, built.solid);
+                assert!(
+                    feet.len() == 1 && feet[0] < 1e-7,
+                    "{label}: vertices {feet:?} from the contact's foot"
+                );
+                let (added, _) =
+                    concave_runs_of(seam, unify, radius, &format!("{label}, concave runs"));
+                let expected = if unify { unified_concave } else { raw_concave };
+                assert!(
+                    ((added - expected) / expected).abs() < 1e-7,
+                    "{label}: the concave runs add {added} against {expected}"
+                );
+            }
+        }
+    }
 }
 
 fn uses(topo: &Topology, face: FaceId) -> Vec<(EdgeId, bool, CoedgeId)> {

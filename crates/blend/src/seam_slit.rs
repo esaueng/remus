@@ -398,7 +398,7 @@ fn plan(
     let mut joins = Vec::with_capacity(2);
     let inside = clear.iter().any(|s| s.holds(layout.angle, margin));
     for (read, vertex) in [(&layout.outer, layout.foot), (&layout.ring, layout.top)] {
-        match join_at(topo, read, vertex, &body, &layout.slit, keep_edges)? {
+        match join_at(topo, &read.uses, vertex, &body, &layout.slit, keep_edges)? {
             Some(join) => joins.push(join),
             None if inside => return Ok(None),
             None => {}
@@ -736,27 +736,34 @@ fn layout(topo: &Topology, frame: &Frame, face: FaceId) -> Result<Option<Layout>
     }))
 }
 
-/// The join of the two arcs of `read` meeting at `vertex`, or `None` when
-/// they are not two arcs of one circle that only the slit holds apart: in
-/// every wire of the body they run on into each other there, and no other
-/// edge of the body ends at `vertex`.
+/// The join of the two arcs of the wire `uses` meeting at `vertex`, or
+/// `None` when they are not two arcs of one circle that only the slit (or
+/// nothing at all) holds apart: in every wire of the body they run on into
+/// each other there, and no other edge of the body ends at `vertex`.
 fn join_at(
     topo: &Topology,
-    read: &Read,
+    uses: &[OrientedEdge],
     vertex: VertexId,
     body: &[Vec<OrientedEdge>],
     slit: &[EdgeId],
     keep_edges: &[EdgeId],
 ) -> Result<Option<Join>, BlendError> {
-    let n = read.uses.len();
-    let Some(at) = read.starts.iter().position(|&(v, _)| v == vertex) else {
-        return Ok(None);
-    };
+    let n = uses.len();
     if n < 3 {
         return Ok(None);
     }
-    let first = read.uses[(at + n - 1) % n];
-    let second = read.uses[at];
+    let mut at = None;
+    for (index, oe) in uses.iter().enumerate() {
+        if oe.oriented_start(topo.edge(oe.edge())?) == vertex {
+            at = Some(index);
+            break;
+        }
+    }
+    let Some(at) = at else {
+        return Ok(None);
+    };
+    let first = uses[(at + n - 1) % n];
+    let second = uses[at];
     if first.edge() == second.edge()
         || keep_edges.contains(&first.edge())
         || keep_edges.contains(&second.edge())
@@ -859,6 +866,122 @@ fn join_at(
     }))
 }
 
+/// Join away the vertex of `face`'s outer wire that a split at `point`
+/// would land beside, when nothing but the way the rim was cut put it there:
+/// the vertex nearest `point` within `reach` lies farther from it than
+/// [`VERTEX_TOL`] and its own tolerance (so a split there makes a new vertex
+/// beside it rather than taking it over), it joins two arcs of one circle
+/// and nothing else of the body ends at it, every wire of the body runs from
+/// one arc into the other there, and neither it nor the arcs are among what
+/// the caller keeps. A boss rim cut at the middle of an arc (as a fuse
+/// leaves it) is such a vertex; a seam's foot, where a ruling ends too, is
+/// not. The arcs become one arc of the same circle in every face of the
+/// body, so a split at `point` cuts it exactly there, leaving no arc a hair
+/// long. Returns whether a vertex was joined away.
+///
+/// # Errors
+///
+/// Returns [`BlendError`] when a read or a rewrite fails.
+pub fn join_rim_split_beside(
+    topo: &mut Topology,
+    edit: &mut BodyEdit<'_>,
+    face: FaceId,
+    point: Point3,
+    reach: f64,
+    keep_vertices: &[VertexId],
+    keep_edges: &[EdgeId],
+) -> Result<bool, BlendError> {
+    let uses = topo.wire(topo.face(face)?.outer_wire())?.edges().to_vec();
+    let mut nearest: Option<(VertexId, f64)> = None;
+    for oe in &uses {
+        let vertex = oe.oriented_start(topo.edge(oe.edge())?);
+        let distance = (topo.vertex(vertex)?.point() - point).length();
+        if distance <= reach && nearest.is_none_or(|(_, best)| distance < best) {
+            nearest = Some((vertex, distance));
+        }
+    }
+    let Some((vertex, distance)) = nearest else {
+        return Ok(false);
+    };
+    if distance <= VERTEX_TOL
+        || distance <= topo.vertex(vertex)?.tolerance()
+        || keep_vertices.contains(&vertex)
+    {
+        return Ok(false);
+    }
+    let mut body: Vec<Vec<OrientedEdge>> = Vec::new();
+    for other in edit.body_faces(topo) {
+        let other = topo.face(other)?;
+        for wire in std::iter::once(other.outer_wire()).chain(other.inner_wires().iter().copied()) {
+            body.push(topo.wire(wire)?.edges().to_vec());
+        }
+    }
+    let Some(join) = join_at(topo, &uses, vertex, &body, &[], keep_edges)? else {
+        return Ok(false);
+    };
+    join_arcs(topo, edit, &join, face)?;
+    Ok(true)
+}
+
+/// Replace the two arcs of `join` by the one arc they make, in every wire of
+/// the body that uses them (`face` names the failure).
+fn join_arcs(
+    topo: &mut Topology,
+    edit: &mut BodyEdit<'_>,
+    join: &Join,
+    face: FaceId,
+) -> Result<(), BlendError> {
+    let (low, high) = if join.forward {
+        (join.start, join.end)
+    } else {
+        (join.end, join.start)
+    };
+    let mut edge = Edge::with_tolerance(
+        low,
+        high,
+        EdgeCurve::Circle(join.circle.clone()),
+        join.tolerance,
+    );
+    edge.set_trim(Some(join.trim));
+    let joined = topo.add_edge(edge);
+    let along = OrientedEdge::new(joined, join.forward);
+    let against = OrientedEdge::new(joined, !join.forward);
+    let reversed = |o: OrientedEdge| OrientedEdge::new(o.edge(), !o.is_forward());
+    edit.rewrite_wires(topo, None, |_, wire| {
+        let uses = wire.edges();
+        let m = uses.len();
+        if !uses
+            .iter()
+            .any(|oe| oe.edge() == join.first.edge() || oe.edge() == join.second.edge())
+        {
+            return Ok(None);
+        }
+        for index in 0..m {
+            let next = (index + 1) % m;
+            let replacement = if same(uses[index], join.first) && same(uses[next], join.second) {
+                along
+            } else if same(uses[index], reversed(join.second))
+                && same(uses[next], reversed(join.first))
+            {
+                against
+            } else {
+                continue;
+            };
+            let mut rebuilt = Vec::with_capacity(m - 1);
+            for (k, &oe) in uses.iter().enumerate() {
+                if k == index {
+                    rebuilt.push(replacement);
+                } else if k != next {
+                    rebuilt.push(oe);
+                }
+            }
+            return Ok(Some(Wire::new(rebuilt, wire.is_closed())?));
+        }
+        Err(BlendError::TrimmingFailure { face })
+    })?;
+    Ok(())
+}
+
 fn apply(
     topo: &mut Topology,
     edit: &mut BodyEdit<'_>,
@@ -875,55 +998,7 @@ fn apply(
     )?;
     // Join the arcs at its ends.
     for join in &plan.joins {
-        let (low, high) = if join.forward {
-            (join.start, join.end)
-        } else {
-            (join.end, join.start)
-        };
-        let mut edge = Edge::with_tolerance(
-            low,
-            high,
-            EdgeCurve::Circle(join.circle.clone()),
-            join.tolerance,
-        );
-        edge.set_trim(Some(join.trim));
-        let joined = topo.add_edge(edge);
-        let along = OrientedEdge::new(joined, join.forward);
-        let against = OrientedEdge::new(joined, !join.forward);
-        let reversed = |o: OrientedEdge| OrientedEdge::new(o.edge(), !o.is_forward());
-        edit.rewrite_wires(topo, None, |_, wire| {
-            let uses = wire.edges();
-            let m = uses.len();
-            if !uses
-                .iter()
-                .any(|oe| oe.edge() == join.first.edge() || oe.edge() == join.second.edge())
-            {
-                return Ok(None);
-            }
-            for index in 0..m {
-                let next = (index + 1) % m;
-                let replacement = if same(uses[index], join.first) && same(uses[next], join.second)
-                {
-                    along
-                } else if same(uses[index], reversed(join.second))
-                    && same(uses[next], reversed(join.first))
-                {
-                    against
-                } else {
-                    continue;
-                };
-                let mut rebuilt = Vec::with_capacity(m - 1);
-                for (k, &oe) in uses.iter().enumerate() {
-                    if k == index {
-                        rebuilt.push(replacement);
-                    } else if k != next {
-                        rebuilt.push(oe);
-                    }
-                }
-                return Ok(Some(Wire::new(rebuilt, wire.is_closed())?));
-            }
-            Err(failure())
-        })?;
+        join_arcs(topo, edit, join, face)?;
     }
     // Split the rim and the ring where the new slit stands.
     let current = |edit: &BodyEdit<'_>| edit.replacements().get(&face).copied().unwrap_or(face);

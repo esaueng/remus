@@ -1622,17 +1622,17 @@ fn build(
         .filter(|(run, _)| matches!(run.family, Family::Ruling))
         .map(|(_, stretch)| stretch.sweep)
         .fold(margin, f64::max);
-    let conflicts = seam_conflicts(topo, rail, rail.face, runs, &stretches, margin, touch)?;
-    if conflicts || seam_conflicts(topo, rail, rail.face, runs, &stretches, width, touch)? {
-        let mut keep: Vec<VertexId> = Vec::with_capacity(plan.chain.len() + 1);
-        for &edge in &plan.chain {
-            let data = topo.edge(edge)?;
-            for vertex in [data.start(), data.end()] {
-                if !keep.contains(&vertex) {
-                    keep.push(vertex);
-                }
+    let mut keep: Vec<VertexId> = Vec::with_capacity(plan.chain.len() + 1);
+    for &edge in &plan.chain {
+        let data = topo.edge(edge)?;
+        for vertex in [data.start(), data.end()] {
+            if !keep.contains(&vertex) {
+                keep.push(vertex);
             }
         }
+    }
+    let conflicts = seam_conflicts(topo, rail, rail.face, runs, &stretches, margin, touch)?;
+    if conflicts || seam_conflicts(topo, rail, rail.face, runs, &stretches, width, touch)? {
         let mut edit = scope.edit(&mut replacements);
         match seam_slit::move_slit(
             topo,
@@ -1658,13 +1658,30 @@ fn build(
     // an existing vertex only within `reuse` of it (or that vertex's own
     // tolerance). The rail contact's ends pass `VERTEX_TOL`: one welded onto
     // a vertex farther off (a boss's seam foot a hair beside the contact)
-    // would lean the contact off its ruling (#2408).
+    // would lean the contact off its ruling (#2408). A vertex nothing but
+    // the rim's cutting put there (two arcs of one circle meeting) that such
+    // an end would land beside, closer than `touch`, is joined away first,
+    // so the end splits the arc exactly where it lies and leaves no arc a
+    // hair long beside it.
     let mut split = |topo: &mut Topology,
                      replacements: &mut remus_math::det_hash::DetHashMap<FaceId, FaceId>,
                      face: FaceId,
                      point: Point3,
                      reuse: f64|
      -> Result<Option<VertexId>, BlendError> {
+        if reuse < touch {
+            let at = current(replacements, face);
+            let mut edit = scope.edit(replacements);
+            seam_slit::join_rim_split_beside(
+                topo,
+                &mut edit,
+                at,
+                point,
+                touch,
+                &keep,
+                &plan.chain,
+            )?;
+        }
         let at = current(replacements, face);
         let mut edit = scope.edit(replacements);
         trimmer::split_body_boundary_at_reusing(topo, &mut edit, at, point, reuse, touch)
