@@ -283,6 +283,41 @@ fn a_close_return_leg_does_not_reverse_the_trim() {
     }
 }
 
+/// A return can reach the exact endpoint. Only the trimmed span carries
+/// the rest of the rim, regardless of which end starts the projection.
+#[test]
+fn a_return_touching_the_rim_end_does_not_reverse_the_trim() {
+    for end in [0.75, 0.25] {
+        let mut polyline = [(end, 0.0), (0.125, 0.001), (0.0625, 0.0), (1.0625, 0.0)];
+        assert_trim_winding(&polyline, vec![0.0, 0.0, 1.0, 2.0, 6.0, 6.0], 1.0);
+        polyline.reverse();
+        assert_trim_winding(&polyline, vec![0.0, 0.0, 4.0, 5.0, 6.0, 6.0], -1.0);
+    }
+}
+
+#[test]
+fn distant_zigzags_do_not_change_the_trim() {
+    use crate::tessellate::nonplanar::REFINED_SPANS;
+
+    let mut polyline = Vec::new();
+    for i in 0..2048 {
+        polyline.push((
+            f64::from(i - 2048) / 1024.0,
+            if i % 2 == 0 { -1.0 } else { 1.0 },
+        ));
+    }
+    polyline.extend([(0.0, 0.0), (1.0, 0.0)]);
+    let knots = std::iter::once(0.0)
+        .chain((0..=2049).map(f64::from))
+        .chain([2049.0])
+        .collect();
+    REFINED_SPANS.with(|count| count.set(0));
+    assert_trim_winding(&polyline, knots, 1.0);
+    // Two rims in each of eight orientation cases. The zigzags are
+    // outside the deflection and need no coarse or refined evaluations.
+    assert_eq!(REFINED_SPANS.with(std::cell::Cell::get), 16);
+}
+
 fn assert_trim_winding(polyline: &[(f64, f64)], along: Vec<f64>, direction: f64) {
     let width = 9e-6;
     let across = vec![0.0, 0.0, 1.0, 1.0];

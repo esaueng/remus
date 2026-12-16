@@ -21,7 +21,7 @@
 //!   within [`NARROW_BAND`] of its partner;
 //! - each rim sample is given its parameters on the carrier, the along
 //!   parameter by a Gauss–Newton foot walked sample to sample from the closest
-//!   refined span candidate at the rim's middle, and both rims must run
+//!   refined span for the middle pair of rim samples, and both rims must run
 //!   along the band one way, strictly;
 //! - the rims are zipped in the order of that parameter, so rims holding
 //!   different numbers of samples and trims anywhere on the carrier are
@@ -41,6 +41,7 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 
+use remus_math::aabb::Aabb3;
 use remus_math::det_hash::DetHashMap;
 use remus_math::nurbs::{DerivativeScratch, NurbsSurface};
 use remus_math::vec::{Point3, Vec3};
@@ -54,7 +55,9 @@ type Pole = (Point3, f64);
 
 #[cfg(test)]
 thread_local! {
-    /// Faces meshed as ladders on this thread (a count for the tests).
+    /// Spans that passed the control hull check and needed projection.
+    pub static REFINED_SPANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Faces meshed as ladders on this thread.
     pub static LADDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -308,22 +311,41 @@ impl Band {
         best.filter(|foot| foot.distance.is_finite())
     }
 
-    /// Compare the refined feet of competing spans. A nearby return span can
-    /// have a closer coarse sample and the opposite normal to the actual
-    /// trim, even when both spans lie within the display deflection.
-    fn initial_foot(&self, x: Point3) -> Option<Foot> {
-        let knots = if self.across_u {
-            self.surface.knots_v()
+    /// A return span may carry one end of a segment exactly, with the
+    /// opposite normal. Compare how well each projection follows the rim
+    /// to the next sample before deciding which span to walk from.
+    fn initial_pair(&self, x: Point3, y: Point3, deflection: f64) -> Option<(Foot, Foot)> {
+        let (knots, degree) = if self.across_u {
+            (self.surface.knots_v(), self.surface.degree_v())
         } else {
-            self.surface.knots_u()
+            (self.surface.knots_u(), self.surface.degree_u())
         };
+        let net = self.surface.control_points();
         let across = 0.5 * (self.across_domain.0 + self.across_domain.1);
-        let mut best: Option<Foot> = None;
-        for span in knots.windows(2) {
+        let mut best = None;
+        let mut error = f64::INFINITY;
+        for (k, span) in knots.windows(2).enumerate().skip(degree) {
             let (k0, k1) = (span[0], span[1]);
             if !(k0 < k1 && k0 >= self.along_domain.0 && k1 <= self.along_domain.1) {
                 continue;
             }
+            // The positive-weight span lies in its active poles' convex
+            // hull. Skip distant spans before evaluating any basis functions.
+            let poles = (k - degree..=k).flat_map(|i| {
+                if self.across_u {
+                    [net[0][i], net[1][i]]
+                } else {
+                    [net[i][0], net[i][1]]
+                }
+            });
+            if !Aabb3::from_points(poles)
+                .expanded(deflection)
+                .contains_point(x)
+            {
+                continue;
+            }
+            #[cfg(test)]
+            REFINED_SPANS.with(|count| count.set(count.get() + 1));
             let mut seed: Option<(f64, f64)> = None;
             for i in 0..SEEDS_PER_SPAN {
                 #[allow(clippy::cast_precision_loss)]
@@ -334,11 +356,14 @@ impl Band {
                     seed = Some((along, distance));
                 }
             }
-            if let Some(foot) = self.foot(x, (seed?.0, across))
-                && best.is_none_or(|b| foot.distance < b.distance)
+            if let Some(a) = self.foot(x, (seed?.0, across))
+                && a.distance < error
+                && let Some(b) = self.foot(y, (a.along, a.across))
+                && b.distance < error
             {
-                best = Some(foot);
-                if foot.distance == 0.0 {
+                best = Some((a, b));
+                error = a.distance.max(b.distance);
+                if error == 0.0 {
                     break;
                 }
             }
@@ -346,18 +371,16 @@ impl Band {
         best
     }
 
-    /// Feet of a rim's samples (relative to the anchor): the middle one from
-    /// the span search, the rest walked from their neighbour's foot toward
-    /// either end, so a rim closing on the carrier's seam reads each end on
-    /// its own side.
-    fn chain(&self, points: &[Point3]) -> Option<Vec<Foot>> {
+    /// Walk both ways from the middle pair so that a rim closing on the
+    /// carrier's seam reads each end on its own side.
+    fn chain(&self, points: &[Point3], deflection: f64) -> Option<Vec<Foot>> {
         let mid = points.len() / 2;
         let mut feet = vec![Foot::default(); points.len()];
-        feet[mid] = self.initial_foot(points[mid])?;
+        (feet[mid], feet[mid - 1]) = self.initial_pair(points[mid], points[mid - 1], deflection)?;
         for k in mid + 1..points.len() {
             feet[k] = self.foot(points[k], (feet[k - 1].along, feet[k - 1].across))?;
         }
-        for k in (0..mid).rev() {
+        for k in (0..mid - 1).rev() {
             feet[k] = self.foot(points[k], (feet[k + 1].along, feet[k + 1].across))?;
         }
         Some(feet)
@@ -376,8 +399,8 @@ impl Band {
         let at = |gid: u32| self_relative(positions[gid as usize], self.anchor);
         let left_points: Vec<Point3> = left.iter().map(|&g| at(g)).collect();
         let right_points: Vec<Point3> = right.iter().map(|&g| at(g)).collect();
-        let left_feet = self.chain(&left_points)?;
-        let right_feet = self.chain(&right_points)?;
+        let left_feet = self.chain(&left_points, deflection)?;
+        let right_feet = self.chain(&right_points, deflection)?;
         let way = left_feet.last()?.along - left_feet.first()?.along;
         let runs = |feet: &[Foot]| {
             feet.windows(2).all(|w| {
