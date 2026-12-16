@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Post-split EE overlap detection — creates CommonBlocks for coincident
 //! leaf PaveBlocks from different original edges.
 //!

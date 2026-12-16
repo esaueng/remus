@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! NURBS curve evaluation via De Boor's algorithm.
 
 use crate::MathError;

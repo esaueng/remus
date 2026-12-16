@@ -1,7 +1,10 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! STEP AP203 file writer.
 //!
 //! Exports B-Rep solids to ISO 10303-21 (STEP Part 21) format.
 //! Supports planar faces with line edges and NURBS curves/surfaces.
+
+use super::pcurve_chart::{PcurveTransform, cone_vertex_uvs, transform_curve2d};
 
 pub mod assembly {
     //! Opt-in AP203 occurrence export; the legacy body writer stays separate.
@@ -14,7 +17,7 @@ pub mod assembly {
 
     use super::{
         IoError, Point3, StepWriteContext, StepWriteOptions, Topology, Vec3, export_uncertainty,
-        step_string_literal,
+        solid_faces, step_string_literal,
     };
 
     /// Write a named assembly with rigid, orientation-preserving local placements.
@@ -129,6 +132,33 @@ pub mod assembly {
         for (&id, product) in &products {
             write_representation(&mut context, product, &items[&Some(id)]);
         }
+        // Every face has one STEP surface, however many solids and
+        // components share it, so each surface's record is written once, on
+        // the first component whose solid uses it: a second copy would make
+        // the reader drop both as ambiguous.
+        let records = std::mem::take(&mut context.generator_records);
+        if !records.is_empty() {
+            let mut solids_done = std::collections::BTreeSet::new();
+            let mut surfaces_done = std::collections::HashSet::new();
+            for (&id, component) in &components {
+                if !solids_done.insert(component.solid) {
+                    continue;
+                }
+                let faces: std::collections::HashSet<u64> = solid_faces(topo, component.solid)?
+                    .into_iter()
+                    .map(|face| face.index() as u64)
+                    .collect();
+                let own: Vec<_> = records
+                    .iter()
+                    .filter(|(face, surface, _)| {
+                        faces.contains(face) && surfaces_done.insert(*surface)
+                    })
+                    .cloned()
+                    .collect();
+                let product = &products[&id];
+                context.write_generator_records(&own, product.shape, product.context);
+            }
+        }
         Ok(context.finish())
     }
 
@@ -192,6 +222,8 @@ pub mod assembly {
 
     struct Product {
         definition: u64,
+        /// The product's `PRODUCT_DEFINITION_SHAPE`.
+        shape: u64,
         representation: u64,
         context: u64,
         origin: u64,
@@ -228,6 +260,7 @@ pub mod assembly {
         );
         Ok(Product {
             definition,
+            shape,
             representation,
             context: geometric,
             origin,
@@ -316,6 +349,7 @@ use std::fmt::Write as _;
 use remus_math::curves2d::{Curve2D, NurbsCurve2D};
 use remus_math::frame::Frame3;
 use remus_math::nurbs::NurbsCurve;
+use remus_math::nurbs::generator::SurfaceGenerator;
 use remus_math::nurbs::knot_ops::curve_split;
 use remus_math::vec::{Point2, Point3, Vec2, Vec3};
 use remus_topology::Topology;
@@ -331,6 +365,7 @@ use remus_topology::solid::SolidId;
 use remus_topology::vertex::VertexId;
 use remus_topology::{BodyClass, BodyId};
 
+use super::generator_record;
 use super::reader::{
     StepValidationProperties, aggregate_validation_properties, compute_validation_properties,
 };
@@ -520,6 +555,13 @@ pub fn write_step_bodies_with_options(
         &format!("#{prod_def_shape_id}, #{shape_repr_id})"),
     );
 
+    let records = std::mem::take(&mut ctx.generator_records);
+    ctx.write_generator_records(
+        &records,
+        prod_def_shape_id,
+        geometric_context.representation,
+    );
+
     if options.validation_properties {
         let area_unit = geometric_context
             .area_unit
@@ -678,6 +720,11 @@ struct StepWriteContext {
     surface_map: HashMap<u64, u64>,
     /// STEP PCURVE entities attached to each shared EDGE_CURVE.
     edge_pcurve_map: HashMap<u64, Vec<u64>>,
+    wrote_cone_pcurve: bool,
+    /// The surfaces written with a trusted generating record, in face
+    /// order: face index, surface entity, record
+    /// ([`Self::write_generator_records`]).
+    generator_records: Vec<(u64, u64, SurfaceGenerator)>,
 }
 
 /// Product structure entity IDs.
@@ -702,6 +749,8 @@ impl StepWriteContext {
             edge_map: HashMap::new(),
             surface_map: HashMap::new(),
             edge_pcurve_map: HashMap::new(),
+            wrote_cone_pcurve: false,
+            generator_records: Vec::new(),
         }
     }
 
@@ -999,6 +1048,62 @@ impl StepWriteContext {
         Ok(())
     }
 
+    /// Write each surface's generating record as a Remus property of the
+    /// product shape `product_definition_shape` (see [`generator_record`]):
+    /// a `SHAPE_ASPECT` assigned the surface through the validation
+    /// properties' shape-representation chain, and a property on it whose
+    /// description is the record's payload. Five entities, all in AP203's
+    /// `CONFIG_CONTROL_DESIGN`.
+    fn write_generator_records(
+        &mut self,
+        records: &[(u64, u64, SurfaceGenerator)],
+        product_definition_shape: u64,
+        representation_context: u64,
+    ) {
+        for (_, surface, record) in records {
+            let aspect = self.next_id();
+            self.write_entity(
+                aspect,
+                "SHAPE_ASPECT",
+                &format!(
+                    "{}, 'surface #{surface}', #{product_definition_shape}, .F.)",
+                    step_string_literal(generator_record::PROPERTY_NAME)
+                ),
+            );
+            let assignment = self.next_id();
+            self.write_entity(
+                assignment,
+                "PROPERTY_DEFINITION",
+                &format!(
+                    "'', {}, #{aspect})",
+                    step_string_literal(generator_record::ASSIGNMENT)
+                ),
+            );
+            let geometry = self.next_id();
+            self.write_entity(
+                geometry,
+                "SHAPE_REPRESENTATION",
+                &format!("'', (#{surface}), #{representation_context})"),
+            );
+            let assignment_link = self.next_id();
+            self.write_entity(
+                assignment_link,
+                "SHAPE_DEFINITION_REPRESENTATION",
+                &format!("#{assignment}, #{geometry})"),
+            );
+            let property = self.next_id();
+            self.write_entity(
+                property,
+                "PROPERTY_DEFINITION",
+                &format!(
+                    "{}, {}, #{aspect})",
+                    step_string_literal(generator_record::PROPERTY_NAME),
+                    step_string_literal(&generator_record::encode(record))
+                ),
+            );
+        }
+    }
+
     /// Write product structure entities.
     #[allow(clippy::similar_names)]
     fn write_product_structure(&mut self) -> ProductIds {
@@ -1089,6 +1194,14 @@ impl StepWriteContext {
             let face = topo.face(face_id).map_err(topo_err)?;
             let surface_id = self.write_face_surface(face.surface())?;
             self.surface_map.insert(face_id.index() as u64, surface_id);
+            // Only a record that still regenerates its carrier is written:
+            // a stale one is not exported as trusted.
+            if let FaceSurface::Nurbs(nurbs) = face.surface()
+                && let Some(record) = generator_record::trusted(nurbs)
+            {
+                self.generator_records
+                    .push((face_id.index() as u64, surface_id, record.clone()));
+            }
         }
 
         let mut seen_coedges = HashSet::<CoedgeId>::new();
@@ -1114,7 +1227,7 @@ impl StepWriteContext {
                     let coedge = topo.coedge(coedge_id).map_err(topo_err)?;
                     if let Some(pcurve) = coedge.pcurve() {
                         Self::validate_pcurve_use(topo, face_id, coedge_id, pcurve)?;
-                        let pcurve_id = self.write_pcurve(surface_id, pcurve)?;
+                        let pcurve_id = self.write_pcurve(surface_id, face.surface(), pcurve)?;
                         self.edge_pcurve_map
                             .entry(coedge.edge().index() as u64)
                             .or_default()
@@ -1216,7 +1329,35 @@ impl StepWriteContext {
         Ok(())
     }
 
-    fn write_pcurve(&mut self, surface_id: u64, pcurve: &PCurve) -> Result<u64, IoError> {
+    fn write_pcurve(
+        &mut self,
+        surface_id: u64,
+        surface: &FaceSurface,
+        pcurve: &PCurve,
+    ) -> Result<u64, IoError> {
+        let axial;
+        let pcurve = if let FaceSurface::Cone(cone) = surface {
+            // The exported CONICAL_SURFACE is placed at its apex with
+            // reference radius zero. Its signed STEP V is axial distance.
+            let transform = PcurveTransform::diagonal(1.0, cone.half_angle().sin());
+            let (curve, scale, shift) =
+                transform_curve2d(transform, pcurve.curve().clone(), surface_id, true).map_err(
+                    |error| IoError::InvalidTopology {
+                        reason: format!(
+                            "cannot write cone pcurve on surface #{surface_id}: {error}"
+                        ),
+                    },
+                )?;
+            axial = PCurve::new(
+                curve,
+                pcurve.t_start().mul_add(scale, shift),
+                pcurve.t_end().mul_add(scale, shift),
+            );
+            self.wrote_cone_pcurve = true;
+            &axial
+        } else {
+            pcurve
+        };
         let basis = self.write_curve2d(pcurve.curve());
         let (start, end, sense) = if pcurve.t_end() >= pcurve.t_start() {
             (pcurve.t_start(), pcurve.t_end(), ".T.")
@@ -2008,10 +2149,15 @@ impl StepWriteContext {
             "'remus STEP export'".to_string()
         };
         let _ = writeln!(out, "FILE_DESCRIPTION(({description}), '2;1');");
+        let preprocessor = if self.wrote_cone_pcurve {
+            "remus STEP"
+        } else {
+            "remus"
+        };
         let _ = writeln!(
             out,
             "FILE_NAME({file_name}, {timestamp}, (''), (''), \
-             'remus', 'remus', '');"
+             '{preprocessor}', 'remus', '');"
         );
         let _ = writeln!(out, "FILE_SCHEMA(('CONFIG_CONTROL_DESIGN'));");
         let _ = writeln!(out, "ENDSEC;");
@@ -2143,18 +2289,19 @@ pub(crate) fn export_pcurve_winding(
             return Ok(remus_topology::PeriodicWinding::ZERO);
         }
     };
-    let principal_start =
-        surface
-            .project_point(start_point)
-            .ok_or_else(|| IoError::InvalidTopology {
-                reason: format!("cannot project pcurve start onto {}", surface.type_tag()),
-            })?;
-    let principal_end =
-        surface
-            .project_point(end_point)
-            .ok_or_else(|| IoError::InvalidTopology {
-                reason: format!("cannot project pcurve end onto {}", surface.type_tag()),
-            })?;
+    let (principal_start, principal_end) = if let FaceSurface::Cone(cone) = surface {
+        let (start, end) = cone_vertex_uvs(cone, (start_point, end_point));
+        ((start.x(), start.y()), (end.x(), end.y()))
+    } else {
+        let project = |point| {
+            surface
+                .project_point(point)
+                .ok_or_else(|| IoError::InvalidTopology {
+                    reason: format!("cannot project pcurve endpoint onto {}", surface.type_tag()),
+                })
+        };
+        (project(start_point)?, project(end_point)?)
+    };
     let uv_start = pcurve.evaluate(pcurve.t_start());
     let uv_end = pcurve.evaluate(pcurve.t_end());
     let axis_winding = |start: f64,

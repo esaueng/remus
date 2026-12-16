@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Draft angle operation for injection molding applications.
 //!
 //! Applies a taper to selected faces of a solid relative to a pull direction.

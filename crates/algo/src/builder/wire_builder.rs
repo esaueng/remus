@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! 2D wire construction from edge soup via angular-sorting traversal.
 //!
 //! Given an unordered set of [`OrientedPCurveEdge`]s on a face, builds

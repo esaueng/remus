@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression test for the OpenZCAD demo bracket corner fillet (#1240-class).
 //!
 //! Builds the demo L-bracket (base plate + wall + boss, minus a bore and two

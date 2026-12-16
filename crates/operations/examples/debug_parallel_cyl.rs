@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Probe: fuse of two parallel overlapping cylinders (census cluster 4a).
 //!
 //! `cargo run --release --example debug_parallel_cyl -p remus-operations`

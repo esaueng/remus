@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! `PCurve` — 2D parametric curves on surfaces, stored per edge **use**.
 //!
 //! A pcurve represents an edge's geometry projected into a face's surface

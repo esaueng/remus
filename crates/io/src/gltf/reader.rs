@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! glTF 2.0 binary (.glb) reader.
 //!
 //! Reads mesh geometry (positions, normals, triangle indices) from GLB files.

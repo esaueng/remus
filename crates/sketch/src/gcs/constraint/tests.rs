@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 use super::*;
 
 /// Build a simple snapshot with two points at given positions.

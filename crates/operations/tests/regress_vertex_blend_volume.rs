@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: a fillet that involves a VERTEX must remove the material a
 //! rolling ball removes — no more — and must never drop an edge it was asked
 //! to blend.
@@ -42,7 +43,7 @@
 //! ```
 //!
 //! where `kᵢ` counts the ends of edge `i` that land on a junction vertex. This
-//! is the same figure OpenCascade reaches on these picks.
+//! is the same figure the reference kernel reaches on these picks.
 //!
 //! # Why the assertions are deflection-independent
 //!

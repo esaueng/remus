@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Wire offset: produce a parallel wire at a given distance.
 //!
 //! Creates a new wire that is parallel to the input wire, offset by a

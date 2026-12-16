@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Bounding box computation for B-rep solids.
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};

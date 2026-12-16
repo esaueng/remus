@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! A curved face must measure its outer wire MINUS its holes, and a curved
 //! face bounded by closed edges must measure something at all.
 //!

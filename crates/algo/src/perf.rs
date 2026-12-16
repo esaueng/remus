@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Deterministic work counters for complexity-regression guards.
 //!
 //! These count the *inner work* of the boolean hot paths that issue #987 found

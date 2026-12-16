@@ -45,8 +45,8 @@ Local pre-commit covers only fmt, clippy, taplo, machete, and the last two only 
 
 ## Repo merge settings (verified via `gh api repos/esaueng/remus`)
 
-- Merges go through the live merge queue (`docs/ci-cadence.md`, "Merge queue and merge gate"). `gh pr merge <N>` enqueues the PR; the queue's merge method is `SQUASH`, and the repository allows squash merging only.
-- `allow_auto_merge: **true**` — `gh pr merge <N> --auto` arms the PR to enter the queue once its required checks pass.
+- Merges go through the live merge queue (`docs/ci-cadence.md`, "Merge queue and merge gate"). `enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $reviewedSha})` enqueues the PR; the queue's merge method is `SQUASH`, and the repository allows squash merging only.
+- The repository supports auto-merge. Disable any pending auto-merge before verifying sign-offs and use the enqueue-only request above. Repeat the gate for every new head.
 - `delete_branch_on_merge: **true**` — GitHub deletes the head branch on merge, which auto-closes any PR stacked on it. Retarget stacked PRs to `main` before merging the parent.
 - Branch protection on `main` (verified 2026-10-01): required status check `checks / CI Pass`; `required_conversation_resolution: true`, so every review thread must be resolved; required approvals none; `enforce_admins` false, so admins bypass the check. The merge queue setup turns `strict` off, because the queue builds each entry against current `main`; a PR no longer needs updating before it merges. The queue's template is `.github/merge-queue-ruleset.json`, which still reads `"enforcement": "disabled"`: the live rule was created from it and activated in the repository settings, and merge-group runs on `gh-readonly-queue/main/pr-<N>-*` show it is active. Not pushing to `main` is still a rule you follow.
 - Squash commit titles on `main` look like `type(scope): subject (#N)`.

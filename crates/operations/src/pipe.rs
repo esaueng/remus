@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Pipe sweep: sweep a profile along a path with optional scaling guide.
 //!
 //! Extends the basic sweep by allowing a guide curve that controls

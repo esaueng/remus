@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Import of a file whose `AXIS2_PLACEMENT_3D`s omit OPTIONAL attributes.
 //!
 //! ISO 10303-42 declares `axis` and `ref_direction` OPTIONAL, so a placement

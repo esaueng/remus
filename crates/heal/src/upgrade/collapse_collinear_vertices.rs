@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Collapse collinear interior wire vertices that are structurally orphan
 //! across the solid.
 //!

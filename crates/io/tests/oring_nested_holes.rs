@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: a planar face whose inner wires NEST must tessellate to its
 //! true area, not to the outer boundary.
 //!

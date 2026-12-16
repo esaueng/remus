@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Global self-intersection detection and removal.
 //!
 //! The qualified cell is deliberately narrow: a closed, straight-edged,

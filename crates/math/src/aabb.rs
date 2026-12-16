@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Axis-aligned bounding boxes for spatial queries.
 
 use crate::vec::{Point2, Point3, Vec2, Vec3};

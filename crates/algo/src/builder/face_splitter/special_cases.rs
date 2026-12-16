@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Special topology handlers for face splitting edge cases.
 
 use remus_math::compact_sort::CompactSort;
@@ -7578,7 +7579,6 @@ mod cylinder_seam {
         }
         Ok(Some(result))
     }
-
     #[cfg(test)]
     mod tests {
         #![allow(clippy::unwrap_used, clippy::expect_used)]

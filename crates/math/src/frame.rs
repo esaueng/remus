@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Orthonormal reference frame in 3D space.
 //!
 //! [`Frame3`] bundles an origin with three mutually perpendicular unit axes.

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! A near-tangent ridge fillet must barely change the solid. The 12% loss
 //! this pinned was not keep-side selection at all: `dihedral_half_angle`
 //! returned half the angle BETWEEN the normals where the geometry needs the

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Pin the README's first code example end-to-end.
 //!
 //! The example cuts a cylinder (radius 5, axis = z through the origin) from a

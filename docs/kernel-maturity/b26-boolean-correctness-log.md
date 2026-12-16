@@ -1,9 +1,9 @@
 # B26 boolean-correctness campaign — progress log
 
-Worktree: `/home/peter/code/Remus-boolean-correctness-20260912-0115`
+Worktree: `~/code/Remus-boolean-correctness-20260912-0115`
 Branch: `codex/boolean-correctness-20260912-0115`
 Base: `origin/main` @ `4e6499fc` (2026-09-12; #406 bench baseline).
-Constraint: the task's `/home/peter/opencode/Remus` checkout is an empty repo
+Constraint: the task's `~/opencode/Remus` checkout is an empty repo
 skeleton (no remotes, no commits); all work happens here. `~/code/Remus`
 and `~/claude/remus` checkouts are preserved untouched.
 

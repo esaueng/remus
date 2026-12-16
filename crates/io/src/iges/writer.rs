@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! IGES file writer.
 //!
 //! Exports B-Rep solids to IGES format (ANSI Y14.26M).

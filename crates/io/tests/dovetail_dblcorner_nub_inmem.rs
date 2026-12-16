@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful guard for the doubled-dovetail CORNER-tile tongue relief cut.
 //!
 //! The gridfinity tool's 2×2 A1-canonical corner baseplate with

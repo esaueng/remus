@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Solid — a volume bounded by closed shells.
 
 use crate::arena;

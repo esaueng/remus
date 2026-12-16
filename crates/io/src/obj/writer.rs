@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! OBJ file writer.
 
 use std::fmt::Write;

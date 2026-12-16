@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Assembly management: hierarchical product structure with positioned components.
 //!
 //! Provides a tree-based assembly model where each component is a solid

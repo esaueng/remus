@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful regression guard: the lite magnet-pad fuse (the lightweight
 //! export family's `4×4 stress` / `solid bin + magnet` root).
 //!

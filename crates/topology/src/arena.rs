@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! A typed arena allocator for topological entities.
 //!
 //! Entities are stored in a `Vec` and referenced by typed index handles.

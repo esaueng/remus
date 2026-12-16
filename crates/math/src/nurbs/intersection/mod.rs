@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Surface-surface and curve-surface intersection routines.
 //!
 //! These are the geometric foundations for boolean operations on NURBS solids.

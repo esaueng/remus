@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Wire analysis — edge ordering, closure, gaps, self-intersection.
 
 use remus_math::tolerance::Tolerance;

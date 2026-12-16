@@ -164,6 +164,7 @@ pub fn read_step_structure_with_limits(
     let graph = ProductGraph::read(&entities)?;
     run_append_only(topo, |topo| {
         let mut builder = StepBuilder::new(topo, &entities, units, limits)?;
+        builder.legacy_cone_pcurves = super::legacy_cone_pcurve_header(input, limits)?;
         builder.face_origins = Some(HashMap::new());
         let placements = graph.placements(&builder, limits)?;
         let definitions = builder.build_all_solids()?;
@@ -479,14 +480,29 @@ impl ProductGraph {
         };
 
         let mut shapes: BTreeMap<u64, Shape> = BTreeMap::new();
+        // The record links whose definition is gone, found once for the
+        // whole file when the first dangling link needs them.
+        let mut record_links = None;
         for (&id, entity) in &ordered {
             if !is_type(entity, "SHAPE_DEFINITION_REPRESENTATION") {
                 continue;
             }
             let slots = split_attr_slots(&entity.attrs);
-            let shape = entities
-                .get(&reference(&slots, 0, "SHAPE_DEFINITION_REPRESENTATION")?)
-                .ok_or_else(|| invalid(format!("shape definition #{id} has no shape")))?;
+            let Some(shape) =
+                entities.get(&reference(&slots, 0, "SHAPE_DEFINITION_REPRESENTATION")?)
+            else {
+                // Only a generator record's surface link may lose its
+                // definition (metadata cleanup that removed the record's
+                // assignment): it is no product's shape. Any other link
+                // could have carried product geometry, so it still refuses.
+                if record_links
+                    .get_or_insert_with(|| super::generator_record::record_geometry_links(entities))
+                    .contains(&id)
+                {
+                    continue;
+                }
+                return Err(invalid(format!("shape definition #{id} has no shape")));
+            };
             if !is_type(shape, "PRODUCT_DEFINITION_SHAPE") {
                 // A property-of-a-shape representation (validation
                 // properties, for example) is not product geometry.

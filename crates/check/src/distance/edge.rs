@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Distances on authoritative edge intervals.
 
 use remus_math::vec::Point3;

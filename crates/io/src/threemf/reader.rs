@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! 3MF file reader.
 //!
 //! Parses [3D Manufacturing Format](https://3mf.io/specification/) (`.3mf`)

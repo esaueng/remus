@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Convert analytic geometry to B-spline representation.
 //!
 //! Replaces every analytic surface (Plane, Cylinder, Cone, Sphere, Torus) with a

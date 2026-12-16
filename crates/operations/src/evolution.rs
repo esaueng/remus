@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Evolution tracking for modeling operations.
 //!
 //! Records how faces evolve through booleans, fillets, and other operations,

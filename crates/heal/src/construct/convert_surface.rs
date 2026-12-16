@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Surface type conversion utilities.
 //!
 //! Provides conversions between analytic surface types and their NURBS

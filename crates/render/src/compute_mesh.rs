@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! GPU compute-shader mesher for analytic quadric surfaces.
 //!
 //! remus emits exact analytic surfaces (cylinder, cone, sphere, torus).

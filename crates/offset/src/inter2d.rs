@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Phase 4: create new edges from face-face intersection curves.
 //!
 //! After Phase 3 computes intersection curves between adjacent offset faces,

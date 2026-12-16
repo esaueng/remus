@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful guard for the interior dovetail tile corner-rounding intersect.
 //!
 //! The gridfinity tool's `baseplateGenerator.scenario.dovetail.test.ts`

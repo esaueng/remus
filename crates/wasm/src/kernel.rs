@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! The `RemusKernel` — a WASM-exposed modeling context.
 //!
 //! JavaScript consumers create a single `RemusKernel` instance and call

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! NURBS surface fitting from a grid of data points via least-squares
 //! progressive-iterative approximation (LSPIA).
 

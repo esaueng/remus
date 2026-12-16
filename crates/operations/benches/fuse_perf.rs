@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Fuse (union) scaling benchmarks.
 //!
 //! Measures `fuse_all` (balanced pair-wise reduction) vs sequential left-fold

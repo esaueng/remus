@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Exact serialization of solid, sheet, wire, and compound topology sub-arenas.
 //!
 //! Captures every entity reachable from selected solid, sheet, wire, and compound roots —

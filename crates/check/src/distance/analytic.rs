@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Closed-form point-to-surface distance for analytic surfaces.
 //!
 //! These are thin wrappers around `remus_geometry::extrema` that extract

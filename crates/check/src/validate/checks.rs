@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Check identifiers, severity levels, and validation issue types.
 
 use remus_topology::edge::EdgeId;

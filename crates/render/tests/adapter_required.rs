@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! CI guard that prevents renderer coverage from silently self-skipping.
 
 #[test]

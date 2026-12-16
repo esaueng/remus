@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful guard for the seam-edge (flush-wall) pocket cut.
 //!
 //! A fractional-width baseplate tile on a split seam extends its seam-edge

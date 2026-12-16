@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Mesh validation and boundary operations.
 
 use remus_math::det_hash::{DetHashMap, DetHashSet};

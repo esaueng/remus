@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression tests for faces built with inner (hole) wires and then
 //! extruded — the `addHolesToFace` / `makeFaceFromWires` → `extrude` path.
 //!

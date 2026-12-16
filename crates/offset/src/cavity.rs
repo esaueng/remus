@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Cavity (inner shell) extent checks.
 //!
 //! A solid may bound its volume with an outer shell plus any number of inner

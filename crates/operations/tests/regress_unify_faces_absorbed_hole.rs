@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: `unify_faces` on a coaxial-cylinder fuse result must not
 //! leave the absorbed hub circle behind as a stale inner wire.
 //!

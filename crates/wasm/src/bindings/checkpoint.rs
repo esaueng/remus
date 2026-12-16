@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Checkpoint / restore bindings for [`RemusKernel`].
 
 use std::rc::Rc;

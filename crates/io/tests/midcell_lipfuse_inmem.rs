@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Captured-operand regression for the gridfinity "2×1 lite + mid-cell
 //! dividers (cols=3)" lip fuse — the first fallback of that scenario's
 //! export chain.

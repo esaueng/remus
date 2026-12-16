@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Oriented bounding box (OBB) for tighter spatial filtering.
 //!
 //! OBBs fit rotated and curved geometry more tightly than axis-aligned boxes.

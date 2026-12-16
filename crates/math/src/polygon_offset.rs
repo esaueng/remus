@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! 2D polygon offset via parallel edge translation and miter joins.
 //!
 //! Given a closed polygon in 2D, offsets each edge by a signed distance

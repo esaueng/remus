@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! A boolean that replaces an existing coaxial cylindrical face must still
 //! export a closed shell.
 //!

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful regression guard: the halfSockets base-clip cut. Operands captured
 //! from the live gridfinity tool via the boolean-capture probe kernel
 //! (arena-serialized at the boolean entry).

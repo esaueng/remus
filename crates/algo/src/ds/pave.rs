@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Pave, `PaveBlock`, and `CommonBlock` — the core GFA edge-splitting types.
 
 use remus_topology::arena::Id;

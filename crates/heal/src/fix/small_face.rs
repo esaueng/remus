@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Small face removal — detect and remove degenerate faces.
 //!
 //! Faces whose outer-wire bounding-box diagonal is smaller than the

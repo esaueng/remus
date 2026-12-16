@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Test helper functions for building common topological shapes.
 //!
 //! Gated behind the `test-utils` feature so production builds don't include them.

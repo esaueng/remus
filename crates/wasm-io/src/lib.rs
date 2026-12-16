@@ -1521,6 +1521,26 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn conical_step_pcurves_cross_the_arena_document_bridge() {
+        let input = include_bytes!("../../io/tests/data/iso_cone_lower_nappe.step");
+        let imported = RemusIo::import_step_with_report_impl(input, None, None).unwrap();
+        let report: serde_json::Value = serde_json::from_str(&imported.report()).unwrap();
+        assert_eq!(report["solidCount"], 1);
+        assert_eq!(report["diagnostics"], serde_json::json!([]));
+        let exported = RemusIo::export_step_impl(&imported.solids(), None).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&exported)
+                .matches(" = PCURVE(")
+                .count(),
+            3
+        );
+        let restored = RemusIo::import_step_impl(&exported, None, None).unwrap();
+        let volumes = volumes(&restored);
+        assert_eq!(volumes.len(), 1);
+        assert!((volumes[0] - 16.0 * std::f64::consts::PI).abs() < 1e-6);
+    }
+
+    #[test]
     fn step_options_and_validation_flow_through_the_report() {
         let step = RemusIo::export_step_impl(
             &box_document(),

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Checkpoint and sketch state types used by [`super::kernel::RemusKernel`].
 
 use std::collections::BTreeMap;

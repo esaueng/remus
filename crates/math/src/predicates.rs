@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Exact geometric predicates backed by the [`robust`] crate.
 //!
 //! These wrappers accept [`Point2`] and [`Point3`] values and return either

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! JS-facing shape types via `wasm-bindgen`.
 
 use remus_operations::tessellate::{EdgeLines, TriangleMesh};

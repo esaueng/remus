@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! A full-revolution quadric band whose rim was split by a boolean.
 //!
 //! `tessellate_solid` shares one polyline per edge so neighbouring faces meet on

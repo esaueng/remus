@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! V2 offset operations delegating to remus-offset.
 
 use remus_offset::{JointType, OffsetError, OffsetOptions};

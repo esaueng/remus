@@ -42,7 +42,7 @@
 //! non-finite or too-large turn count, a non-planar profile, a profile that
 //! touches, straddles, encircles or wraps around the axis, a profile the
 //! motion does not cross transversally (it would fold through itself), and
-//! coils that would overlap (see [`check_coil_clearance`]).
+//! coils that would overlap (see [`check_profile`]).
 
 use std::f64::consts::TAU;
 
@@ -62,6 +62,8 @@ use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
 use super::MAX_HELIX_SEGMENTS;
 use crate::OperationsError;
+
+mod clearance;
 
 /// Target for the rise deviation, relative to `|pitch|`.
 const RISE_RELATIVE_TOLERANCE: f64 = 1e-6;
@@ -163,6 +165,43 @@ fn segments_for(pitch: f64, turns: f64, tolerance: f64) -> Result<usize, Operati
     (estimate as usize..=MAX_HELIX_SEGMENTS)
         .find(|&n| rise_deviation_bound(total / n as f64, rise / n as f64) <= tolerance)
         .ok_or_else(too_many)
+}
+
+/// Independent of the span-refinement budget. Four million weighted
+/// controls occupy 128 MB before knots, row descriptors and topology.
+/// Keep the same limit on native and wasm32. A short partial turn can
+/// avoid all clearance refinement and still produce a very wide net.
+const MAX_SWEEP_CONTROLS: usize = 4_000_000;
+
+/// Count the actual side columns, one rail per piece, and both cap
+/// profiles (conservatively counting analytic rims as NURBS too).
+/// Use the trimmed profile sizes, before allocating any screw rows,
+/// surface nets or output topology. Include every inner wire.
+fn check_construction(
+    widths: impl Iterator<Item = usize>,
+    segments: usize,
+    limit: usize,
+) -> Result<(), OperationsError> {
+    let too_large = || {
+        invalid(format!(
+            "helical sweep construction exceeds the {limit}-control limit"
+        ))
+    };
+    let rows = segments
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(too_large)?;
+    let mut remaining = limit;
+    for width in widths {
+        let cost = width
+            .checked_mul(rows)
+            .and_then(|n| n.checked_add(rows))
+            .and_then(|n| n.checked_add(width))
+            .and_then(|n| n.checked_add(width))
+            .ok_or_else(too_large)?;
+        remaining = remaining.checked_sub(cost).ok_or_else(too_large)?;
+    }
+    Ok(())
 }
 
 /// One control row of the screw direction.
@@ -519,7 +558,50 @@ fn full_turn_knots(curve: &NurbsCurve) -> Result<NurbsCurve, OperationsError> {
 
 /// Read one profile wire into traversal-ordered pieces, one per edge.
 fn read_loop(topo: &Topology, wire: WireId, outer: bool) -> Result<Loop, OperationsError> {
-    read_profile_loop(topo, wire, outer, "helical sweep")
+    let mut profile = read_profile_loop(topo, wire, outer, "helical sweep")?;
+    for piece in &mut profile.pieces {
+        prepare_screw_weights(&mut piece.nurbs)?;
+        if let EdgeCurve::NurbsCurve(cap) = &mut piece.cap {
+            prepare_screw_weights(cap)?;
+        }
+    }
+    Ok(profile)
+}
+
+/// Preserve the screw factors when forming the tensor product. Each row
+/// weight is at least cos(π/4), so twice the smallest normal leaves room
+/// for every product. With subnormal profile weights, even the entire
+/// difference between a middle row and an end row can round away.
+/// Apply the same projective scaling to the side and both NURBS rims
+/// before checking clearance, including on short sweeps and hole wires.
+fn prepare_screw_weights(curve: &mut NurbsCurve) -> Result<(), OperationsError> {
+    let min = curve
+        .weights()
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let max = curve.max_weight();
+    // The evaluator needs a nonzero normalized weight. A subnormal
+    // ratio is fine here: the screw multiplies the original weights,
+    // not the ratios. Span extraction has its own stricter bound.
+    if min / max == 0. {
+        return Err(invalid(
+            "helical sweep cannot exclude overlap or construct consistent boundaries at this weight range",
+        ));
+    }
+    if min < 2. * f64::MIN_POSITIVE {
+        // The nonzero ratio above bounds max below 2^56 in this
+        // branch. An exact 512-bit exponent shift leaves room on both
+        // sides even for the smallest positive subnormal.
+        let factor = 2.0_f64.powi(512);
+        *curve = NurbsCurve::new(
+            curve.degree(),
+            curve.knots().to_vec(),
+            curve.control_points().to_vec(),
+            curve.weights().iter().map(|w| w * factor).collect(),
+        )?;
+    }
+    Ok(())
 }
 
 /// Read one planar-profile wire into traversal-ordered pieces, one per edge,
@@ -601,15 +683,17 @@ pub fn is_ccw(samples: &[Point3], normal: Vec3) -> bool {
 ///   that the profile stays on one side of the axis.
 /// - **Encircling / wrapping**: no loop may wind around the axis, and the
 ///   profile's angular extent about it must stay below a full turn.
-/// - **Coil overlap** ([`check_coil_clearance`]).
+/// - **Coil overlap**: test translated regions in a radial plane and
+///   retain the unwound angular check for general planes.
 fn check_profile(
     loops: &[Loop],
-    origin: Point3,
-    axis: Vec3,
+    screw: &Screw,
     normal: Vec3,
     pitch: f64,
     turns: f64,
+    segments: usize,
 ) -> Result<(), OperationsError> {
+    let (origin, axis) = (screw.origin, screw.axis);
     let samples: Vec<Vec<Point3>> = loops.iter().map(Loop::samples).collect();
     let mut max_radius: f64 = 0.0;
     let mut min_radius = f64::INFINITY;
@@ -644,10 +728,28 @@ fn check_profile(
         ));
     }
 
+    // A plane parallel to, but offset from, the axis still has angular
+    // extent. Only a radial half-plane admits the translation test.
+    let radial = if low > margin { across } else { -across };
+    if let Some(chart) = clearance::radial_chart(&loops[0], screw, normal, radial, margin) {
+        // A small residual angle or endpoint snap can bring the caps
+        // together just before one turn. Let the chart bound that reach.
+        // When a turn spans an integer number of arc spans, the
+        // approximated rise repeats at the same phase on every coil.
+        // Otherwise allow for both sections' axial deviations.
+        #[allow(clippy::cast_precision_loss)]
+        let per_turn = segments as f64 / turns;
+        let drift = if per_turn.fract() == 0. {
+            0.
+        } else {
+            2. * rise_deviation_bound(TAU / per_turn, pitch / per_turn)
+        };
+        return clearance::check(&loops[0], chart, pitch, turns, margin, drift).map(|_| ());
+    }
     check_coil_clearance(&samples, origin, axis, pitch, turns, margin)
 }
 
-/// Refuse coils that would overlap.
+/// Conservative fallback for a nonradial profile.
 ///
 /// The quantity `w = z − pitch · θ / 2π` (axial coordinate minus the rise
 /// the motion attaches to the angle `θ` about the axis) is invariant under
@@ -656,11 +758,7 @@ fn check_profile(
 /// of `pitch` and the angle that requires is within the sweep, which needs
 /// the sweep plus the profile's angular extent `Δθ` to reach a full turn. So
 /// the coils are refused as overlapping when `Φ + Δθ ≥ 2π` and the profile's
-/// `w` extent reaches `|pitch|`. For a profile in a plane through the axis
-/// `w` is just the axial extent and `Δθ = 0`: more than one turn of a profile
-/// at least `|pitch|` tall is refused. The check is conservative for profiles
-/// that are not convex along the axis (two lobes that would interleave are
-/// refused too).
+/// `w` extent reaches `|pitch|`. This can refuse interleaving profiles.
 fn check_coil_clearance(
     samples: &[Vec<Point3>],
     origin: Point3,
@@ -764,11 +862,11 @@ fn check_coil_clearance(
 /// start cap is the profile's own plane and edges; the end cap is the
 /// profile moved rigidly by the full motion.
 ///
-/// Coils are refused as overlapping when the sweep plus the profile's
-/// angular extent about the axis reaches a full turn and the profile spans at
-/// least `|pitch|` along the axis once the motion's rise is unwound (for a
-/// profile in a plane through the axis: more than one turn of a profile at
-/// least `|pitch|` tall).
+/// For a profile in a plane through the axis, each reachable whole-turn
+/// translate must clear the profile, including at the end caps. Contact
+/// or an unresolved separation is refused. For other planes, the check
+/// conservatively compares the unwound axial extent with the pitch if
+/// the sweep plus the profile's angular extent reaches a full turn.
 ///
 /// # Errors
 ///
@@ -776,8 +874,9 @@ fn check_coil_clearance(
 /// a zero or non-finite pitch, non-positive, non-finite or too many turns, a
 /// non-planar profile, a profile that touches, straddles, encircles or wraps
 /// around the axis or that the motion does not cross transversally, or coils
-/// that would overlap. Construction errors propagate. Every error leaves the
-/// topology unchanged.
+/// that would overlap. Sweeps requiring more than four million weighted
+/// controls across sides, rails and both rims are refused. Construction
+/// errors propagate. Every error leaves the topology unchanged.
 pub fn helical_sweep_in_place(
     topo: &mut Topology,
     profile: FaceId,
@@ -787,7 +886,15 @@ pub fn helical_sweep_in_place(
     turns: f64,
 ) -> Result<SolidId, OperationsError> {
     remus_topology::transaction::run_transacted(topo, |topo| {
-        helical_sweep_in_place_impl(topo, profile, axis_origin, axis_dir, pitch, turns)
+        helical_sweep_in_place_impl(
+            topo,
+            profile,
+            axis_origin,
+            axis_dir,
+            pitch,
+            turns,
+            MAX_SWEEP_CONTROLS,
+        )
     })
 }
 
@@ -799,6 +906,7 @@ fn helical_sweep_in_place_impl(
     axis_dir: Vec3,
     pitch: f64,
     turns: f64,
+    control_limit: usize,
 ) -> Result<SolidId, OperationsError> {
     if ![axis_origin.x(), axis_origin.y(), axis_origin.z()]
         .iter()
@@ -840,7 +948,13 @@ fn helical_sweep_in_place_impl(
         loops.push(read_loop(topo, wire, false)?);
     }
 
-    check_profile(&loops, axis_origin, axis, normal, pitch, turns)?;
+    let widths = loops
+        .iter()
+        .flat_map(|lp| &lp.pieces)
+        .map(|p| p.nurbs.control_points().len());
+    check_construction(widths, segments, control_limit)?;
+    let screw = Screw::new(axis_origin, axis, pitch, turns, segments);
+    check_profile(&loops, &screw, normal, pitch, turns, segments)?;
 
     // Which way the motion leaves the profile plane: σ = sign(V · n), uniform
     // over the profile once `check_profile` passed.
@@ -851,7 +965,6 @@ fn helical_sweep_in_place_impl(
         if speed > 0.0 { 1.0 } else { -1.0 }
     };
 
-    let screw = Screw::new(axis_origin, axis, pitch, turns, segments);
     let start_normal = -normal * sigma;
     let end_normal = screw.end_vector(normal) * sigma;
 

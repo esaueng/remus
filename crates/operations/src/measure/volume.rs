@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Volume, center of mass, and related computations for B-rep solids.
 
 use remus_check::properties::loop_nesting::{InnerLoopNesting, inner_loop_nesting};

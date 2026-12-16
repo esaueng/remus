@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Separate shape store for the GFA pipeline.
 //!
 //! The `GfaShapeStore` deep-copies input solids into an isolated Topology,

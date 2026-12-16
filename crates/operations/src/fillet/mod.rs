@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Edge filleting (rounding edges with a constant or variable radius).
 //!
 //! Replaces sharp edges with a smooth cylindrical fillet surface.

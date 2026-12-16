@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Feature recognition: detect geometric features from B-Rep topology.
 //!
 //! Analyzes face adjacency, surface types, and geometry to identify

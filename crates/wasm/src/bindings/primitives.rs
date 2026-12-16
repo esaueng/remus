@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Primitive solid creation bindings.
 
 #![allow(clippy::missing_errors_doc)]

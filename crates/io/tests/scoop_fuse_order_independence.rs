@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: the scoop-fuse-into-compartmented-bin result must be the same
 //! whether the bin or the scoop is operand A.
 //!

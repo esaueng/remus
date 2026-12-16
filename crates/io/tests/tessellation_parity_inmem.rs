@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Tessellation-parity guards for boolean-result faces, replayed from the
 //! gridfinity tool's literal kernel operands (captured via the arena
 //! serializer during a tool probe).

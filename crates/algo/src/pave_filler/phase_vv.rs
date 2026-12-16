@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Phase VV: Vertex-vertex coincidence detection.
 //!
 //! Finds all vertex pairs (one from each solid) that are spatially

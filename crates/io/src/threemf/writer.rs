@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! 3MF file writer.
 //!
 //! Exports one or more [`Solid`](remus_topology::solid::Solid)s to the

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Solid fixing — top-level fix orchestration.
 //!
 //! Orchestrates shell, face, wire, and edge fixes, plus solid-level

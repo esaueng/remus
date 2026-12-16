@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Split faces using `FaceInfo` data from the PaveFiller.
 //!
 //! For each face that has section pave blocks, converts them to

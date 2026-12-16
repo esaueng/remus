@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! IGES file reader.
 //!
 //! Parses IGES files and extracts geometric entities (lines, planes,

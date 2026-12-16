@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: rim FILLET on a cap that carries holes.
 //!
 //! `fillet_builder`'s annular rim rebuild (`closed_rim_info` /

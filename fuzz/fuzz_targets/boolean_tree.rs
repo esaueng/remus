@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Structured fuzzing of the boolean engine.
 //!
 //! Builds a bounded expression tree of primitives, rigid placements and

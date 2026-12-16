@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! glTF 2.0 binary (.glb) import and export.
 //!
 //! Imports and exports tessellated B-Rep geometry as glTF binary files

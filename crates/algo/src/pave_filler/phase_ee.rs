@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Phase EE: Edge-edge intersection detection.
 //!
 //! Finds intersection points and overlapping segments between edges

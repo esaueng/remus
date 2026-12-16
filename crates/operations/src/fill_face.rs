@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Face filling: create a smooth NURBS surface from boundary curves.
 //!
 //! Fills an N-sided boundary with a surface patch. For 4-sided boundaries,

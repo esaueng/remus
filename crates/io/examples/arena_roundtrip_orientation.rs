@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 #![allow(clippy::print_stdout, clippy::expect_used, missing_docs)]
 //! Does the arena `.bin` round-trip preserve solid orientation?
 //!

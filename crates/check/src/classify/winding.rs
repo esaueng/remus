@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Generalized winding number classifier.
 //!
 //! Computes the winding number of a point with respect to a closed surface

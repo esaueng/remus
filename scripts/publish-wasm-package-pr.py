@@ -211,12 +211,14 @@ def publish():
     existing = run(*auth, 'ls-remote', '--heads', 'origin', 'refs/heads/' + branch)
     if existing:
         run(*auth, 'fetch', 'origin', branch)
+        refresh_head = run('git', 'rev-parse', 'FETCH_HEAD')
         if run('git', 'rev-parse', 'FETCH_HEAD^{tree}') != tree:
             raise RuntimeError('Existing refresh branch has different output; refusing to overwrite it')
     else:
         run('git', '-c', 'user.name=github-actions[bot]',
             '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com',
             'commit', '-m', f'chore(wasm): refresh packages to v{version} from {source[:12]}')
+        refresh_head = run('git', 'rev-parse', 'HEAD')
         run(*auth, 'push', 'origin', 'HEAD:refs/heads/' + branch)
     repo = os.environ['GITHUB_REPOSITORY']
     prs = json.loads(run('gh', 'pr', 'list', '--repo', repo,
@@ -226,8 +228,13 @@ def publish():
         close_superseded(repo, source, branch, prs[0]['url'])
         return
     body = (f'Refresh both committed WASM packages built and validated from `{source}`.\n\n'
+            f'WASM-Refresh-Head: {refresh_head}\n\n'
             'The build runner completed optimized builds, smoke tests, and installed-package '
             'consumer checks before transferring the package archive to this publisher.\n\n'
+            f'[Protected build](https://github.com/{repo}/actions/runs/{os.environ["GITHUB_RUN_ID"]}). '
+            'Before applying the generated WASM sign-off exception, verify the bot branch, '
+            'source parent and package-only diff. Record the reviewed head and confirm '
+            'both package trees match this build.\n\n'
             'Review flags: generated distribution files only. This PR requires normal checks '
             'and review; it does not merge automatically or bypass branch protection. '
             'If source changes before integration, rebuild instead of reusing stale output.\n\n'

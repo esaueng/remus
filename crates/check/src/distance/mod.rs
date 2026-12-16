@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Minimum distance and extrema between shapes.
 
 #![allow(

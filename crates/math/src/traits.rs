@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Parametric geometry traits for unified curve and surface evaluation.
 //!
 //! These traits provide a common interface for evaluating both analytic

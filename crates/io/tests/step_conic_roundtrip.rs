@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! STEP round trip for the unbounded-conic edge curves.
 //!
 //! ISO 10303-42 has native `HYPERBOLA` and `PARABOLA` entities, so these

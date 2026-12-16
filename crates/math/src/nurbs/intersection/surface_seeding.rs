@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! SSI seed finding: subdivision-based and grid-based approaches, plus the
 //! main `intersect_nurbs_nurbs` entry point.
 

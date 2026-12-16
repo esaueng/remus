@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Operations on compound entities.
 //!
 //! Provides utilities for working with compounds of solids:

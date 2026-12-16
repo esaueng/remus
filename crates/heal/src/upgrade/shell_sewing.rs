@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shell sewing — close an open shell by sharing coincident free edges.
 //!
 //! A shell assembled patch-by-patch (a mesh import, a set of separately

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: a partial revolve must come back wound OUTWARD, like a full one.
 //!
 //! `revolve` has three build paths: a circle→torus fast path, an analytic

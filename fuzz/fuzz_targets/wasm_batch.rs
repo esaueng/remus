@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

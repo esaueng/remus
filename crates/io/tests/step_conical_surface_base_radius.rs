@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Import of a `CONICAL_SURFACE` whose `base_radius` is not zero.
 //!
 //! ISO 10303-42 states a cone's `radius` on its placement plane; remus's

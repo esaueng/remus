@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Per-face Gauss quadrature integration for area, volume, CoM, and inertia.
 //!
 //! Provides numerical integration of geometric properties over individual

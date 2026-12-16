@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Lightweight boolean-perf tracking benchmarks for CI regression alerts.
 //!
 //! Deliberately small and fast (reduced sample count, moderate sizes) so the

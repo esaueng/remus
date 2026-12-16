@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Headless offscreen-render smoke tests.
 //!
 //! These tests require a wgpu adapter (a real GPU or a software fallback such

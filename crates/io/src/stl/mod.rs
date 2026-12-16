@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! STL (stereolithography) import and export.
 //!
 //! Supports both binary and ASCII STL formats.

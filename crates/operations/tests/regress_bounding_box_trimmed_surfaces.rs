@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: a solid's bounding box must bound the faces, not the surfaces
 //! those faces are cut from.
 //!

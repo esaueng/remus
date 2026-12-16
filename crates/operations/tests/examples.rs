@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! # remus Examples
 //!
 //! Curated examples demonstrating common CAD workflows with remus.

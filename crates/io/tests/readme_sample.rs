@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Pins the Rust example in README.md so an API change cannot silently rot it.
 //!
 //! The calls and their arguments mirror the README fence; the assertions below

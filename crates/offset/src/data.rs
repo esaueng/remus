@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 #![allow(dead_code)]
 //! Central data structures shared across all offset pipeline phases.
 

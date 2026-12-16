@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Line (ray) - NURBS surface intersection.
 
 use crate::MathError;

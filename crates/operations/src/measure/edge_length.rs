@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Edge and wire length computation.
 
 use remus_topology::face::FaceId;

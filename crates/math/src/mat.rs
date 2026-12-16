@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Matrix types for geometric transforms.
 //!
 //! [`Mat3`] is a 3x3 matrix and [`Mat4`] is a 4x4 affine transform matrix.

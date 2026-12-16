@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! 2D analytic curve types for parametric curves on surfaces (pcurves).
 //!
 //! These curves live in a surface's (u, v) parameter space and are used

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Finalize pave block structure by splitting at extra paves.
 //!
 //! For each edge's pave blocks, if a pave block has accumulated `extra_paves`

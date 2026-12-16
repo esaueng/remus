@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: `solid_volume` must keep the exact per-face integrator on a
 //! cross-drilled shaft, WITHOUT reopening the over-count it declines a
 //! circle-outside cone/box fuse for. Both shapes are pinned here, because the
