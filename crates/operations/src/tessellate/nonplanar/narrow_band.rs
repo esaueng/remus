@@ -364,17 +364,24 @@ impl Band {
                 && b.distance < error
             {
                 let mut miss = a.distance.max(b.distance);
-                // A Newton step can jump from a touching return straight
-                // onto the trimmed leg. Include the intervening bend in
-                // the comparison, even if both endpoint residuals vanish.
-                if degree == 1 && (k0..=k1).contains(&a.along) && !(k0..=k1).contains(&b.along) {
-                    let exit = b.along.clamp(k0, k1);
-                    let t = (exit - a.along) / (b.along - a.along);
-                    let (u, v) = self.uv(exit, (b.across - a.across).mul_add(t, a.across));
-                    let bend = self.surface.evaluate(u, v) - x;
+                // Either foot can leave the seed span. Compare the rim
+                // chord with bends between the actual feet, so a touching
+                // return cannot win just by fitting the two ends exactly.
+                if degree == 1 {
+                    let lo = a.along.min(b.along);
+                    let hi = a.along.max(b.along);
+                    let first = knots.partition_point(|&knot| knot <= lo);
                     let chord = y - x;
-                    let fraction = (bend.dot(chord) / chord.length_squared()).clamp(0.0, 1.0);
-                    miss = miss.max((bend - chord * fraction).length());
+                    for &knot in &knots[first..] {
+                        if knot >= hi || miss >= error {
+                            break;
+                        }
+                        let t = (knot - a.along) / (b.along - a.along);
+                        let (u, v) = self.uv(knot, (b.across - a.across).mul_add(t, a.across));
+                        let bend = self.surface.evaluate(u, v) - x;
+                        let fraction = (bend.dot(chord) / chord.length_squared()).clamp(0.0, 1.0);
+                        miss = miss.max((bend - chord * fraction).length());
+                    }
                 }
                 if miss >= error {
                     continue;

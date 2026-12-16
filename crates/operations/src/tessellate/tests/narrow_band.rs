@@ -343,6 +343,36 @@ fn a_touching_return_cannot_take_only_one_end_of_a_rim() {
 }
 
 #[test]
+fn a_lead_in_before_the_touch_does_not_change_the_trim() {
+    let mut polyline = [
+        (0.765_625, -0.000_244_140_625),
+        (0.753_906_25, -0.000_061_035_156_25),
+        (0.6875, 0.000_976_562_5),
+        (0.0625, 0.0),
+        (1.0625, 0.0),
+    ];
+    for start in 0..4 {
+        check_trim(
+            &polyline,
+            vec![0.0, 0.0, 0.046_875, 0.3125, 0.5, 1.5, 1.5],
+            1.0,
+            start,
+            0.0,
+        );
+    }
+    polyline.reverse();
+    for start in 0..4 {
+        check_trim(
+            &polyline,
+            vec![0.0, 0.0, 1.0, 1.1875, 1.453_125, 1.5, 1.5],
+            -1.0,
+            start,
+            0.0,
+        );
+    }
+}
+
+#[test]
 fn a_small_rim_residual_does_not_refine_every_nearby_return() {
     use crate::tessellate::nonplanar::REFINED_SPANS;
 
