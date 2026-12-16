@@ -1422,7 +1422,7 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
             let (mut uv, align_polar_pockets) = build_face_uv_with_holes(
                 topo,
                 face_id,
-                |p| s.project_point(p),
+                &|p| s.project_point(p),
                 outline,
                 true,
                 false,
@@ -2964,7 +2964,7 @@ where
     build_face_uv_with_holes(
         topo,
         face_id,
-        project,
+        &project,
         outline,
         u_periodic,
         v_periodic,
@@ -2985,19 +2985,16 @@ enum WrappingHoles {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_face_uv_with_holes<F>(
+fn build_face_uv_with_holes(
     topo: &Topology,
     face_id: FaceId,
-    project: F,
+    project: &dyn Fn(Point3) -> (f64, f64),
     outline: Option<Outline>,
     u_periodic: bool,
     v_periodic: bool,
     wrapping_holes: WrappingHoles,
     prepared_holes: Option<&[Vec<Point3>]>,
-) -> Result<(FaceUv, bool), CheckError>
-where
-    F: Fn(Point3) -> (f64, f64),
-{
+) -> Result<(FaceUv, bool), CheckError> {
     let to_loop = |pts: &[Point3]| {
         UvLoop::new(
             pts.iter()

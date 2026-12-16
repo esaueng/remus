@@ -165,7 +165,7 @@ impl Work {
     }
 }
 
-struct Integrator<'a, S> {
+struct Integrator<'a, S: ?Sized> {
     surface: &'a S,
     options: &'a PropertiesOptions,
     reference: Point3,
@@ -174,7 +174,7 @@ struct Integrator<'a, S> {
     work: Work,
 }
 
-impl<S: ParametricSurface> Integrator<'_, S> {
+impl<S: ParametricSurface + ?Sized> Integrator<'_, S> {
     fn sample(&mut self, (u, v): Rect) -> Result<Sample, CheckError> {
         let order = self.options.gauss_order;
         self.work.charge(order * order)?;
@@ -244,9 +244,12 @@ impl<S: ParametricSurface> Integrator<'_, S> {
     }
 }
 
+// Share the refinement tree across carriers in the WASM kernel. Keep the
+// concrete surface on native targets so the inner Gauss loop can inline it.
 #[allow(clippy::cast_precision_loss)]
-pub(super) fn integrate<S: ParametricSurface>(
-    surface: &S,
+pub(super) fn integrate(
+    #[cfg(target_arch = "wasm32")] surface: &dyn ParametricSurface,
+    #[cfg(not(target_arch = "wasm32"))] surface: &impl ParametricSurface,
     (u, v): Rect,
     sign: f64,
     scale: PatchScale,

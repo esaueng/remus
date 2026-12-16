@@ -1668,15 +1668,82 @@ pub fn split_body_boundary_with_images(
     point: Point3,
     tolerance: f64,
 ) -> Result<Option<BoundarySplit>, BlendError> {
+    split_body_boundary_reusing(topo, edit, face_id, point, tolerance, tolerance)
+}
+
+/// [`split_body_boundary_at`], reusing an existing boundary vertex only when
+/// `point` lies within `reuse` of it or within the vertex's own tolerance.
+///
+/// A point farther from every vertex but within `tolerance` of a boundary
+/// edge splits that edge at the point itself, so a caller whose point must
+/// stay where it was computed (a contact on its ruling) is never moved onto
+/// a nearby vertex by more than the vertex claims.
+///
+/// # Errors
+/// Returns the same certification and topology errors as
+/// [`split_body_boundary_at`].
+pub fn split_body_boundary_at_reusing(
+    topo: &mut Topology,
+    edit: &mut BodyEdit<'_>,
+    face_id: FaceId,
+    point: Point3,
+    reuse: f64,
+    tolerance: f64,
+) -> Result<Option<VertexId>, BlendError> {
+    Ok(
+        split_body_boundary_reusing(topo, edit, face_id, point, reuse, tolerance)?
+            .map(|split| split.vertex),
+    )
+}
+
+fn split_body_boundary_reusing(
+    topo: &mut Topology,
+    edit: &mut BodyEdit<'_>,
+    face_id: FaceId,
+    point: Point3,
+    reuse: f64,
+    tolerance: f64,
+) -> Result<Option<BoundarySplit>, BlendError> {
     let wire = topo
         .wire(topo.face(face_id)?.outer_wire())?
         .edges()
         .to_vec();
+    split_wire_reusing(topo, edit, &wire, point, reuse, tolerance)
+}
+
+/// [`split_body_boundary_at_reusing`] on `wire`, the uses of one wire of a
+/// face of the body (an inner one, say), instead of a face's outer wire.
+///
+/// # Errors
+/// As [`split_body_boundary_at`].
+pub fn split_wire_at_reusing(
+    topo: &mut Topology,
+    edit: &mut BodyEdit<'_>,
+    wire: &[OrientedEdge],
+    point: Point3,
+    reuse: f64,
+    tolerance: f64,
+) -> Result<Option<VertexId>, BlendError> {
+    Ok(split_wire_reusing(topo, edit, wire, point, reuse, tolerance)?.map(|split| split.vertex))
+}
+
+fn split_wire_reusing(
+    topo: &mut Topology,
+    edit: &mut BodyEdit<'_>,
+    wire: &[OrientedEdge],
+    point: Point3,
+    reuse: f64,
+    tolerance: f64,
+) -> Result<Option<BoundarySplit>, BlendError> {
     let mut nearest_vertex: Option<(VertexId, f64)> = None;
-    for oriented in &wire {
+    for oriented in wire {
         let vertex = oriented.oriented_start(topo.edge(oriented.edge())?);
-        let distance = (topo.vertex(vertex)?.point() - point).length();
-        if distance <= tolerance && nearest_vertex.is_none_or(|(_, best)| distance < best) {
+        let data = topo.vertex(vertex)?;
+        let distance = (data.point() - point).length();
+        if distance <= tolerance
+            && (distance <= reuse || distance <= data.tolerance())
+            && nearest_vertex.is_none_or(|(_, best)| distance < best)
+        {
             nearest_vertex = Some((vertex, distance));
         }
     }
@@ -2724,5 +2791,42 @@ mod tests {
             Err(BlendError::InvalidInput { .. })
         ));
         assert_eq!(topo.num_edges(), edge_count);
+    }
+
+    /// A point within the reach of a boundary vertex but outside the
+    /// vertex's tolerance splits the edge at the point itself when reuse is
+    /// held to that tolerance, and takes the vertex over when it is not
+    /// (#2408: the seam band's contact foot beside a boss seam's foot).
+    #[test]
+    fn reuse_holds_a_split_point_off_a_nearby_vertex() {
+        let point = Point3::new(8.8e-7, 0.0, 0.0);
+        for (reuse, moved) in [(VERTEX_TOL, false), (1.2e-5, true)] {
+            let mut topo = Topology::new();
+            let (face, [v0, ..], _) = make_square_face(&mut topo);
+            let mut scope = input_scope(&topo);
+            let mut replacements = DetHashMap::default();
+            let vertex = split_body_boundary_at_reusing(
+                &mut topo,
+                &mut scope.edit(&mut replacements),
+                face,
+                point,
+                reuse,
+                1.2e-5,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(vertex == v0, moved, "reuse {reuse}");
+            if !moved {
+                assert!((topo.vertex(vertex).unwrap().point() - point).length() < 1e-15);
+                let wire = topo
+                    .wire(
+                        topo.face(replacements.get(&face).copied().unwrap_or(face))
+                            .unwrap()
+                            .outer_wire(),
+                    )
+                    .unwrap();
+                assert_eq!(wire.edges().len(), 5, "the bottom edge split");
+            }
+        }
     }
 }
