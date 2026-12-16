@@ -141,9 +141,66 @@ pub fn intersect_triangles(
     }]
 }
 
+/// Closest point on a triangle to a point (Ericson, Real-Time Collision
+/// Detection, 5.1.5).
+#[allow(clippy::many_single_char_names)]
+pub fn closest_point_on_triangle(p: Point3, a: Point3, b: Point3, c: Point3) -> Point3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+
+    let vc = d1.mul_add(d4, -(d3 * d2));
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let t = d1 / (d1 - d3);
+        return lerp_point(a, b, t);
+    }
+
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+
+    let vb = d5.mul_add(d2, -(d1 * d6));
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let t = d2 / (d2 - d6);
+        return lerp_point(a, c, t);
+    }
+
+    let va = d3.mul_add(d6, -(d5 * d4));
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let t = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return lerp_point(b, c, t);
+    }
+
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    Point3::new(
+        ac.x().mul_add(w, ab.x().mul_add(v, a.x())),
+        ac.y().mul_add(w, ab.y().mul_add(v, a.y())),
+        ac.z().mul_add(w, ab.z().mul_add(v, a.z())),
+    )
+}
+
 /// Whether two triangles cross through each other: each has a vertex farther
 /// than `depth` on either side of the other's plane, and their spans on the
-/// line the planes share overlap by more than `span`.
+/// line the planes share overlap by more than `span` (a length along the line,
+/// whichever way it runs).
 ///
 /// Triangles that only touch, along an edge in the other's plane or lying in
 /// one plane, never cross. Degenerate triangles cross nothing.
@@ -182,7 +239,10 @@ pub fn triangles_cross(a: [Point3; 3], b: [Point3; 3], depth: f64, span: f64) ->
     else {
         return false;
     };
-    ta_max.min(tb_max) - ta_min.max(tb_min) > span
+    // The spans are read along the line's dominant axis, which shortens them
+    // by the cosine between the two: compare the true length of the overlap.
+    let dominant = ax.max(ay).max(az);
+    ta_max.min(tb_max) - ta_min.max(tb_min) > span * (dominant / line_dir.length())
 }
 
 /// Imprint a grazing contact: `touching`'s edge that lies in `host`'s plane

@@ -2035,14 +2035,20 @@ fn overlap_veto_reads_concave_walls_and_edge_contacts() {
 /// over the same refined triangles at full scale and at `3e-4` of it (the
 /// candidate pairs differ by a few with the meshes' rounding), far under the
 /// budget. The disjoint pair, refined to the last level, reads clear with
-/// exactly the triangles its widest side took and the pairs it tests, and fails
-/// closed (as sharing material) with one triangle or one pair fewer, with half
-/// the triangles, and with one triangle or none, where it meshes no face past
-/// the first reading. Each face held, at a refined level, to just the
+/// exactly the triangles its widest side took and the pairs it tests, and
+/// still reads clear one pair short, or with only what the three established
+/// levels took (round 7: past them it keeps their reading); held to those, it
+/// fails closed (as sharing material) with one triangle or one pair fewer,
+/// with half the triangles, and with one triangle or none, where it meshes no
+/// face past the first reading. Each face held, at a refined level, to just the
 /// triangles it held at the last, fewer than it is meshed into there, is
-/// declined before it is made, so nothing past the allowance is made: the
-/// bar's wall (an analytic grid of `36` triangles, then `66`, `132` and `264`)
-/// and the caps (planar disks, `16` triangles, then `31` and more). A ball
+/// declined before it is made, so nothing past the allowance is made, failing
+/// closed at an established level and reading clear past them: the bar's wall
+/// (an analytic grid of `36` triangles, then `66`, `132`, `264`, `526` and
+/// `1052`) and the caps (planar disks, `16` triangles, then `31` and more). The
+/// drill from `z ≥ 9.905`, turned, shares a sliver the first closer level finds,
+/// at full scale and at `3e-4`: short of that level's work it reads contact,
+/// and one pair short of the established levels it fails closed. A ball
 /// touching a cube's corner reads as contact; two slabs crossing in a plus sign
 /// are found at the first reading, which no refined budget limits.
 #[test]
@@ -2053,6 +2059,8 @@ fn surface_crossing_work_is_counted_and_bounded() {
     };
     use remus_math::mat::Mat4;
     use remus_topology::solid::SolidId;
+    /// Every level the reading may mesh past its first.
+    const LEVELS: u32 = super::SURFACE_CROSSING_LEVELS + super::SURFACE_CROSSING_CLOSER_LEVELS;
     /// One mesh the reading asked for.
     #[derive(Clone, Copy, Debug)]
     struct Call {
@@ -2096,7 +2104,7 @@ fn surface_crossing_work_is_counted_and_bounded() {
                 let start = *first[side].get_or_insert(deflection);
                 // Each level meshes at a quarter of the last one's deflection.
                 let (mut level, mut at) = (0, start);
-                for _ in 0..super::SURFACE_CROSSING_LEVELS {
+                for _ in 0..LEVELS {
                     if at <= 2.0 * deflection {
                         break;
                     }
@@ -2133,7 +2141,7 @@ fn surface_crossing_work_is_counted_and_bounded() {
         // By side and level: never more than the allowance and the mesh of
         // the face that took the side past it.
         for side in 0..2 {
-            for level in 1..=super::SURFACE_CROSSING_LEVELS {
+            for level in 1..=LEVELS {
                 let meshes: Vec<usize> = refined
                     .iter()
                     .filter(|c| c.side == side && c.level == level && !c.declined)
@@ -2173,25 +2181,48 @@ fn surface_crossing_work_is_counted_and_bounded() {
             assert!(work.level > 0, "z {drill_z}, scale {s}: {work:?}");
             assert!(
                 work.refined_pairs <= SURFACE_CROSSING_BUDGET.pairs / 1000
-                    && work.refined_triangles <= SURFACE_CROSSING_BUDGET.triangles / 100,
+                    && work.refined_triangles <= SURFACE_CROSSING_BUDGET.triangles / 20,
                 "z {drill_z}, scale {s}: {work:?}"
             );
             if !shared {
-                assert_eq!(work.level, super::SURFACE_CROSSING_LEVELS);
+                assert_eq!(work.level, LEVELS);
                 let exact = SurfaceCrossingBudget {
                     triangles: work.widest_side,
                     pairs: work.refined_pairs,
                 };
                 let (crossed, spent, counted, _) = read(&topo, lumps, exact);
                 assert_eq!((crossed, spent, counted), (false, work, meshed));
+                // Short of the closer levels, it keeps the established
+                // reading: clear.
                 let short = SurfaceCrossingBudget {
                     pairs: work.refined_pairs - 1,
                     ..exact
                 };
+                assert!(
+                    !read(&topo, lumps, short).0,
+                    "one pair short of the last level"
+                );
+                let established = SurfaceCrossingBudget {
+                    triangles: work.established_widest,
+                    pairs: work.established_pairs,
+                };
+                let (crossed, spent, _, _) = read(&topo, lumps, established);
+                assert!(
+                    !crossed
+                        && spent.level == super::SURFACE_CROSSING_LEVELS + 1
+                        && spent.established_pairs == work.established_pairs,
+                    "only the established levels' budget: {spent:?}"
+                );
+                // Short of the established levels, it fails closed.
+                let exact = established;
+                let short = SurfaceCrossingBudget {
+                    pairs: exact.pairs - 1,
+                    ..exact
+                };
                 assert!(read(&topo, lumps, short).0, "one pair short reads clear");
                 for (triangles, meshes) in [
-                    (work.widest_side - 1, true),
-                    (work.widest_side / 2, true),
+                    (exact.triangles - 1, true),
+                    (exact.triangles / 2, true),
                     (1, false),
                     (0, false),
                 ] {
@@ -2219,7 +2250,7 @@ fn surface_crossing_work_is_counted_and_bounded() {
                 // the last level: it is declined before it is made (the bar's
                 // and the drill's walls are analytic grids, their caps planar
                 // disks), and nothing past the allowance is made.
-                let order: Vec<(u32, usize)> = (1..=super::SURFACE_CROSSING_LEVELS)
+                let order: Vec<(u32, usize)> = (1..=LEVELS)
                     .flat_map(|level| [(level, 0), (level, 1)])
                     .collect();
                 let total = |level: u32, side: usize| -> usize {
@@ -2248,7 +2279,7 @@ fn surface_crossing_work_is_counted_and_bounded() {
                             grown += 1;
                             let budget = SurfaceCrossingBudget {
                                 triangles: allowance,
-                                ..exact
+                                pairs: work.refined_pairs,
                             };
                             let (crossed, _, _, spent) = read(&topo, lumps, budget);
                             let made: usize = spent
@@ -2256,7 +2287,13 @@ fn surface_crossing_work_is_counted_and_bounded() {
                                 .filter(|c| c.level == level && c.side == side)
                                 .map(|c| c.triangles)
                                 .sum();
-                            assert!(crossed, "level {level}, side {side}: {spent:?}");
+                            // Declined at an established level, it fails
+                            // closed; at a closer one, it reads clear.
+                            assert_eq!(
+                                crossed,
+                                level <= super::SURFACE_CROSSING_LEVELS,
+                                "level {level}, side {side}: {spent:?}"
+                            );
                             assert!(
                                 spent
                                     .last()
@@ -2277,7 +2314,7 @@ fn surface_crossing_work_is_counted_and_bounded() {
                     .filter(|c| c.face == calls[0].face)
                     .map(|c| c.triangles)
                     .collect();
-                assert_eq!(wall, [36, 66, 132, 264], "scale {s}: {calls:?}");
+                assert_eq!(wall, [36, 66, 132, 264, 526, 1052], "scale {s}: {calls:?}");
             }
             readings.push(work);
         }
@@ -2286,6 +2323,66 @@ fn surface_crossing_work_is_counted_and_bounded() {
             (readings[1].level, readings[1].refined_triangles),
             "z {drill_z}: {readings:?}"
         );
+    }
+
+    // The drill from `z ≥ 9.905`, turned (`0.5` about x after a quarter turn
+    // about y), shares a sliver the established levels miss and the first
+    // closer level finds: held to the established levels' budget, or one pair
+    // or one triangle short of what the closer level takes, it keeps the
+    // established reading (contact); one pair short of the established
+    // levels, it fails closed.
+    for s in [1.0, 3e-4] {
+        let mut topo = Topology::new();
+        let lumps = k10(&mut topo, s, 9.905);
+        for solid in lumps {
+            for step in [
+                Mat4::rotation_y(std::f64::consts::FRAC_PI_4),
+                Mat4::rotation_x(0.5),
+            ] {
+                crate::transform::transform_solid(&mut topo, solid, &step).unwrap();
+            }
+        }
+        let (crossed, work, _, _) = read(&topo, lumps, SURFACE_CROSSING_BUDGET);
+        assert!(
+            crossed && work.level == super::SURFACE_CROSSING_LEVELS + 1,
+            "scale {s}: {work:?}"
+        );
+        let exact = SurfaceCrossingBudget {
+            triangles: work.widest_side,
+            pairs: work.refined_pairs,
+        };
+        let established = SurfaceCrossingBudget {
+            triangles: work.established_widest,
+            pairs: work.established_pairs,
+        };
+        for (budget, expected) in [
+            (exact, true),
+            (established, false),
+            (
+                SurfaceCrossingBudget {
+                    pairs: exact.pairs - 1,
+                    ..exact
+                },
+                false,
+            ),
+            (
+                SurfaceCrossingBudget {
+                    triangles: exact.triangles - 1,
+                    ..exact
+                },
+                false,
+            ),
+            (
+                SurfaceCrossingBudget {
+                    pairs: established.pairs - 1,
+                    ..exact
+                },
+                true,
+            ),
+        ] {
+            let (crossed, spent, _, _) = read(&topo, lumps, budget);
+            assert_eq!(crossed, expected, "scale {s}, {budget:?}: {spent:?}");
+        }
     }
 
     let mut topo = Topology::new();
@@ -2318,5 +2415,282 @@ fn surface_crossing_work_is_counted_and_bounded() {
     assert!(
         crossed && work.level == 0 && work.refined_pairs == 0 && meshed.faces == 0,
         "{work:?}"
+    );
+}
+
+/// The readings [`overlap_veto_probes_face_middles`] and
+/// [`overlap_veto_reads_turned_slivers`] tell apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reading {
+    Valid,
+    Disconnected,
+    InternalWall,
+}
+
+/// How strict validation reads `lumps` gathered into one shell, or the issues
+/// when it reports another error.
+fn read_union(
+    topo: &mut Topology,
+    lumps: &[remus_topology::solid::SolidId],
+) -> Result<Reading, String> {
+    let union = shell_merged(topo, lumps);
+    let issues = validate_solid(topo, union).unwrap().issues;
+    let has = |text: &str| issues.iter().any(|i| i.description.contains(text));
+    if has("disconnected") {
+        Ok(Reading::Disconnected)
+    } else if has("internal wall") {
+        Ok(Reading::InternalWall)
+    } else if issues.iter().any(|i| i.severity == Severity::Error) {
+        Err(format!("{issues:?}"))
+    } else {
+        Ok(Reading::Valid)
+    }
+}
+
+/// #2375 review (round 7): a piece whose box lies in another's was probed at
+/// one vertex, and a vertex can lie on a face the two share. A `2` cube turned
+/// half a turn about z and moved to `(10, 6, 4)` sits in a `10` cube's corner
+/// region `[8, 10] × [4, 6]²`, one face flush with the big cube's `x = 10`
+/// face: its probe vertex lay on that face, its ray left through it, and it
+/// validated though its `8` of volume is buried. So did a square prism
+/// inscribed in the cube (its vertical edges on the cube's four sides), full
+/// height, read with the prism as the enclosing piece (their boxes alike). The
+/// middles of each piece's faces are now probed in the other, clear of its
+/// surface by what both meshes' chords allow: both are disconnected, as are
+/// the cube unturned at `(8, 4, 4)` and the prism `6` tall, while the cube
+/// flush outside (`x ∈ [10, 12]`) is an internal wall, and `0.01` outside or
+/// turned `45°` to touch the face along one edge validates. Each at full
+/// scale and at `3e-4`, at the origin and placed off it, unturned and turned
+/// (`0.5` about x after a quarter turn about y), in both face orders.
+#[test]
+fn overlap_veto_probes_face_middles() {
+    use remus_math::mat::Mat4;
+    use std::f64::consts::{FRAC_PI_4, PI, SQRT_2};
+    type Lumps = Box<dyn Fn(&mut Topology) -> Vec<remus_topology::solid::SolidId>>;
+    fn placed(topo: &mut Topology, solid: remus_topology::solid::SolidId, steps: &[Mat4]) {
+        for step in steps {
+            crate::transform::transform_solid(topo, solid, step).unwrap();
+        }
+    }
+    let mut wrong = Vec::new();
+    let mut read = 0;
+    for s in [1.0, 3e-4] {
+        for (name, place) in [
+            ("origin", Mat4::identity()),
+            ("off", Mat4::translation(1.0, -2.0, 0.5)),
+        ] {
+            for turned in [false, true] {
+                let frame: Vec<Mat4> = if turned {
+                    vec![Mat4::rotation_y(FRAC_PI_4), Mat4::rotation_x(0.5), place]
+                } else {
+                    vec![place]
+                };
+                // A `10` cube and a box `size` turned `turn` about z, then
+                // moved to `at`, both in `frame`.
+                let pair = move |t: &mut Topology, size: [f64; 3], turn: f64, at: [f64; 3]| {
+                    let cube =
+                        crate::primitives::make_box(t, 10.0 * s, 10.0 * s, 10.0 * s).unwrap();
+                    placed(t, cube, &frame);
+                    let piece =
+                        crate::primitives::make_box(t, size[0] * s, size[1] * s, size[2] * s)
+                            .unwrap();
+                    placed(
+                        t,
+                        piece,
+                        &[
+                            Mat4::rotation_z(turn),
+                            Mat4::translation(at[0] * s, at[1] * s, at[2] * s),
+                        ],
+                    );
+                    placed(t, piece, &frame);
+                    vec![cube, piece]
+                };
+                let side = 50.0_f64.sqrt();
+                let cases: Vec<(&str, Reading, Lumps)> = vec![
+                    (
+                        "cube buried flush, turned",
+                        Reading::Disconnected,
+                        Box::new({
+                            let pair = pair.clone();
+                            move |t| pair(t, [2.0; 3], PI, [10.0, 6.0, 4.0])
+                        }),
+                    ),
+                    (
+                        "cube buried flush",
+                        Reading::Disconnected,
+                        Box::new({
+                            let pair = pair.clone();
+                            move |t| pair(t, [2.0; 3], 0.0, [8.0, 4.0, 4.0])
+                        }),
+                    ),
+                    (
+                        "prism inscribed, full height",
+                        Reading::Disconnected,
+                        Box::new({
+                            let pair = pair.clone();
+                            move |t| pair(t, [side, side, 10.0], FRAC_PI_4, [5.0, 0.0, 0.0])
+                        }),
+                    ),
+                    (
+                        "prism inscribed, 6 tall",
+                        Reading::Disconnected,
+                        Box::new({
+                            let pair = pair.clone();
+                            move |t| pair(t, [side, side, 6.0], FRAC_PI_4, [5.0, 0.0, 2.0])
+                        }),
+                    ),
+                    (
+                        "cube flush outside",
+                        Reading::InternalWall,
+                        Box::new({
+                            let pair = pair.clone();
+                            move |t| pair(t, [2.0; 3], 0.0, [10.0, 4.0, 4.0])
+                        }),
+                    ),
+                    (
+                        "cube 0.01 outside",
+                        Reading::Valid,
+                        Box::new({
+                            let pair = pair.clone();
+                            move |t| pair(t, [2.0; 3], 0.0, [10.01, 4.0, 4.0])
+                        }),
+                    ),
+                    (
+                        "cube on an edge outside",
+                        Reading::Valid,
+                        Box::new({
+                            let pair = pair.clone();
+                            move |t| pair(t, [2.0; 3], FRAC_PI_4, [10.0 + SQRT_2, 4.0, 4.0])
+                        }),
+                    ),
+                ];
+                for (case, expected, build) in &cases {
+                    for reversed in [false, true] {
+                        let mut topo = Topology::new();
+                        let mut lumps = build(&mut topo);
+                        if reversed {
+                            lumps.reverse();
+                        }
+                        read += 1;
+                        match read_union(&mut topo, &lumps) {
+                            Ok(reading) if reading == *expected => {}
+                            other => wrong.push(format!(
+                                "scale {s}, {name}, turned {turned}, reversed {reversed}, \
+                                 {case}: {other:?}, expected {expected:?}"
+                            )),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(read, 112);
+    assert!(
+        wrong.is_empty(),
+        "{} rows read wrong: {wrong:#?}",
+        wrong.len()
+    );
+}
+
+/// #2375 review (round 7): the K10 bar trimmed to `x ≥ 6.8` and the drill to
+/// `z ≥ 9.905` share a sliver by the corner their caps make (`(6.8002, 1.345,
+/// 9.906)` is inside both by `0.062` and `0.018` of squared radius), its
+/// inscribed ball `1.6e-3` across in radius; turned (`0.5` about x after a
+/// quarter turn about y) it validated at full scale and at `3e-4`, where it
+/// was found unturned. Turned, the boxes' diagonals (and so the meshes'
+/// deflections) change, and the triangles' common span was read along the
+/// dominant axis of their line, shortened by its cosine. It is now read as a
+/// length, and the refined reading goes on two more levels while faces come
+/// near and the budget holds them: the sliver is disconnected from `9.88` to
+/// `9.909` (radius `3.2e-4`; at `3e-4` of the scale, `9.5e-8`, about the
+/// linear tolerance, so it is held at full scale only), and the drill from
+/// `9.91` (`2.5e-6` clear), `9.912` and `9.92` validates, at both scales, at
+/// the origin and placed off it, unturned and turned, in both face orders.
+/// Thinner slivers (`9.9099`, radius `2.9e-5`) still go unseen: an overlap
+/// under the last level's chords is read as contact, never as clearance.
+#[test]
+fn overlap_veto_reads_turned_slivers() {
+    use remus_math::mat::Mat4;
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+    fn placed(topo: &mut Topology, solid: remus_topology::solid::SolidId, steps: &[Mat4]) {
+        for step in steps {
+            crate::transform::transform_solid(topo, solid, step).unwrap();
+        }
+    }
+    let mut wrong = Vec::new();
+    let mut read = 0;
+    for s in [1.0, 3e-4] {
+        // (drill start, reading, held at full scale only)
+        let cases: &[(f64, Reading, bool)] = &[
+            (9.88, Reading::Disconnected, false),
+            (9.9, Reading::Disconnected, false),
+            (9.905, Reading::Disconnected, false),
+            (9.907, Reading::Disconnected, false),
+            (9.909, Reading::Disconnected, true),
+            (9.91, Reading::Valid, false),
+            (9.912, Reading::Valid, false),
+            (9.92, Reading::Valid, false),
+        ];
+        for &(drill_z, expected, full_scale_only) in cases {
+            if full_scale_only && s < 1.0 {
+                continue;
+            }
+            for (name, place) in [
+                ("origin", Mat4::identity()),
+                ("off", Mat4::translation(1.0, -2.0, 0.5)),
+            ] {
+                for turned in [false, true] {
+                    for reversed in [false, true] {
+                        let mut topo = Topology::new();
+                        let bar = crate::primitives::make_cylinder(&mut topo, 10.0 * s, 23.2 * s)
+                            .unwrap();
+                        placed(
+                            &mut topo,
+                            bar,
+                            &[
+                                Mat4::rotation_y(FRAC_PI_2),
+                                Mat4::translation(6.8 * s, 0.0, 0.0),
+                            ],
+                        );
+                        let drill = crate::primitives::make_cylinder(
+                            &mut topo,
+                            7.0 * s,
+                            (30.0 - drill_z) * s,
+                        )
+                        .unwrap();
+                        placed(
+                            &mut topo,
+                            drill,
+                            &[Mat4::translation(0.0, (3.0 + 3e-8) * s, drill_z * s)],
+                        );
+                        for solid in [bar, drill] {
+                            if turned {
+                                placed(
+                                    &mut topo,
+                                    solid,
+                                    &[Mat4::rotation_y(FRAC_PI_4), Mat4::rotation_x(0.5)],
+                                );
+                            }
+                            placed(&mut topo, solid, &[place]);
+                        }
+                        let lumps = if reversed { [drill, bar] } else { [bar, drill] };
+                        read += 1;
+                        match read_union(&mut topo, &lumps) {
+                            Ok(reading) if reading == expected => {}
+                            other => wrong.push(format!(
+                                "scale {s}, {name}, turned {turned}, reversed {reversed}, \
+                                 drill from z {drill_z}: {other:?}, expected {expected:?}"
+                            )),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(read, 120);
+    assert!(
+        wrong.is_empty(),
+        "{} rows read wrong: {wrong:#?}",
+        wrong.len()
     );
 }

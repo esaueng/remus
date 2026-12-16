@@ -733,3 +733,151 @@ fn shell_merged_sliver_of_the_trimmed_pair_is_reported() {
         }
     }
 }
+
+/// Row-major `a · b`.
+fn product(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; 16];
+    for row in 0..4 {
+        for col in 0..4 {
+            out[4 * row + col] = (0..4).map(|k| a[4 * row + k] * b[4 * k + col]).sum();
+        }
+    }
+    out
+}
+
+/// `validateSolid`'s error count on the outer-shell faces of `lumps` gathered
+/// into one shell, each lump valid alone.
+fn merged_errors(kernel: &mut RemusKernel, lumps: &[u32]) -> u32 {
+    let mut faces = Vec::new();
+    for &lump in lumps {
+        assert_eq!(kernel.validate_solid(lump).unwrap(), 0);
+        let solid = kernel.resolve_solid(lump).unwrap();
+        let shell = kernel.topo().solid(solid).unwrap().outer_shell();
+        faces.extend_from_slice(kernel.topo().shell(shell).unwrap().faces());
+    }
+    let topo = kernel.topo_mut();
+    let shell = topo.add_shell(remus_topology::shell::Shell::new(faces).unwrap());
+    let union = topo.add_solid(remus_topology::solid::Solid::new(shell, vec![]));
+    kernel
+        .validate_solid(crate::handles::solid_id_to_u32(union))
+        .unwrap()
+}
+
+/// #2375 review (round 7): `validateSolid` through the binding, at full scale
+/// and at `3e-4`, at the origin and moved off it, unturned and turned (`0.5`
+/// about x after a quarter turn about y). The trimmed bar and the drill from
+/// `z ≥ 9.905` share a sliver (an inscribed ball `1.6e-3` across in radius,
+/// times the scale) that validated turned; it is reported, while the drill
+/// from `z ≥ 9.92` validates. A `2` cube buried in a `10` cube with one face
+/// flush with its `x = 10` face, probed at a vertex on that face, validated;
+/// it is reported, while the cube `0.01` outside validates.
+#[test]
+fn turned_sliver_and_flush_buried_cube_are_reported() {
+    let (c, s) = (
+        std::f64::consts::FRAC_PI_4.cos(),
+        std::f64::consts::FRAC_PI_4.sin(),
+    );
+    let quarter_y = [
+        c, 0.0, s, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        -s, 0.0, c, 0.0, //
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    let (c5, s5) = (0.5_f64.cos(), 0.5_f64.sin());
+    let half_x = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, c5, -s5, 0.0, //
+        0.0, s5, c5, 0.0, //
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    let turn = product(&half_x, &quarter_y);
+    let mut read = 0;
+    for scale in [1.0, 3e-4] {
+        for offset in [[0.0, 0.0, 0.0], [1.0, -2.0, 0.5]] {
+            for turned in [false, true] {
+                // `matrix`, then the turn (if any), then the offset.
+                let frame = |matrix: Vec<f64>| {
+                    let mut out = if turned {
+                        product(&turn, &matrix)
+                    } else {
+                        matrix
+                    };
+                    for (axis, shift) in [3, 7, 11].into_iter().zip(offset) {
+                        out[axis] += shift;
+                    }
+                    out
+                };
+                let label = format!("scale {scale}, offset {offset:?}, turned {turned}");
+                for (drill_z, errors) in [(9.905, true), (9.92, false)] {
+                    let mut kernel = RemusKernel::new();
+                    let mut bar_at = scaled(bar(), scale);
+                    bar_at[3] = 6.8 * scale;
+                    let mut drill_at = drill();
+                    drill_at[7] = 3.0 + 3e-8;
+                    drill_at[11] = drill_z;
+                    let a = kernel
+                        .make_cylinder_solid(10.0 * scale, 23.2 * scale)
+                        .unwrap();
+                    kernel.transform_solid_binding(a, frame(bar_at)).unwrap();
+                    let b = kernel
+                        .make_cylinder_solid(7.0 * scale, (30.0 - drill_z) * scale)
+                        .unwrap();
+                    kernel
+                        .transform_solid_binding(b, frame(scaled(drill_at, scale)))
+                        .unwrap();
+                    read += 1;
+                    let count = merged_errors(&mut kernel, &[a, b]);
+                    assert_eq!(
+                        count > 0,
+                        errors,
+                        "{label}, drill from z {drill_z}: {count} errors"
+                    );
+                }
+                for (at, errors) in [([10.0, 6.0, 4.0], true), ([12.01, 6.0, 4.0], false)] {
+                    let mut kernel = RemusKernel::new();
+                    let big = kernel
+                        .make_box_solid(10.0 * scale, 10.0 * scale, 10.0 * scale)
+                        .unwrap();
+                    let identity = vec![
+                        1.0, 0.0, 0.0, 0.0, //
+                        0.0, 1.0, 0.0, 0.0, //
+                        0.0, 0.0, 1.0, 0.0, //
+                        0.0, 0.0, 0.0, 1.0,
+                    ];
+                    kernel
+                        .transform_solid_binding(big, frame(identity))
+                        .unwrap();
+                    let small = kernel
+                        .make_box_solid(2.0 * scale, 2.0 * scale, 2.0 * scale)
+                        .unwrap();
+                    // Half a turn about z, then to `at`.
+                    let placed = vec![
+                        -1.0,
+                        0.0,
+                        0.0,
+                        at[0] * scale, //
+                        0.0,
+                        -1.0,
+                        0.0,
+                        at[1] * scale, //
+                        0.0,
+                        0.0,
+                        1.0,
+                        at[2] * scale, //
+                        0.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                    ];
+                    kernel
+                        .transform_solid_binding(small, frame(placed))
+                        .unwrap();
+                    read += 1;
+                    let count = merged_errors(&mut kernel, &[big, small]);
+                    assert_eq!(count > 0, errors, "{label}, cube at {at:?}: {count} errors");
+                }
+            }
+        }
+    }
+    assert_eq!(read, 32);
+}
