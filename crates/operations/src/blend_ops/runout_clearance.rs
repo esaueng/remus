@@ -32,13 +32,15 @@
 //!
 //! Which side of a face's trim a carrier point lies on is decided against the
 //! boundary pieces themselves, never a sampled polygon (whose chords cut
-//! slivers off every curved rim): a ray from the point along the carrier (any
-//! in-plane direction on a plane, the ruling on a cylinder) is crossed by the
+//! slivers off every curved rim): a path from the point along the carrier to
+//! infinity (a ray in the plane; on a cylinder the ruling, or an arc of the
+//! circle through the point and then the ruling there, for a point on a
+//! periodic seam whose rims hold a vertex on its own ruling) is crossed by the
 //! boundary an odd number of times exactly when the point is on the face, and
-//! each piece's crossings are counted by halving it until its control points
-//! lie wholly on one side of the ray's plane, wholly behind the point or on
-//! the far ruling, or wholly ahead of it with its two end points certified on
-//! opposite sides or the same side. A ray passing within the faces' tolerance
+//! each piece's crossings with each leg of the path are counted by halving it
+//! until its control points lie wholly on one side of the leg's plane, wholly
+//! outside the leg's region, or wholly inside it with its two end points
+//! certified on opposite sides or the same side. A path passing within the faces' tolerance
 //! of a boundary vertex, or a piece not settled within [`MAX_DEPTH`] halvings,
 //! leaves the point unread, and an unread point is never taken as off (or on)
 //! the face. Other carriers are not read so.
@@ -595,7 +597,22 @@ fn surface_patches(
     surface: &remus_math::nurbs::surface::NurbsSurface,
     frame: &Frame,
 ) -> Option<Vec<Patch>> {
-    let patches = remus_math::nurbs::decompose::surface_to_bezier_patches(surface).ok()?;
+    // Weights scaled before knot insertion, which forms `w·P` itself.
+    let scale = weight_scale(surface.weights().iter().flatten())?;
+    let scaled = remus_math::nurbs::surface::NurbsSurface::new(
+        surface.degree_u(),
+        surface.degree_v(),
+        surface.knots_u().to_vec(),
+        surface.knots_v().to_vec(),
+        surface.control_points().to_vec(),
+        surface
+            .weights()
+            .iter()
+            .map(|row| row.iter().map(|&w| w / scale).collect())
+            .collect(),
+    )
+    .ok()?;
+    let patches = remus_math::nurbs::decompose::surface_to_bezier_patches(&scaled).ok()?;
     let mut out = Vec::with_capacity(patches.len());
     for patch in patches {
         let points = patch.surface.control_points();
@@ -709,7 +726,16 @@ fn edge_pieces(
         ),
         EdgeCurve::NurbsCurve(curve) => data.strict_domain().ok().and_then(|(t0, t1)| {
             let (t0, t1) = (t0.min(t1), t0.max(t1));
-            let segments = remus_math::nurbs::decompose::curve_to_bezier_segments(curve).ok()?;
+            // Weights scaled before knot insertion, which forms `w·P` itself.
+            let scale = weight_scale(curve.weights())?;
+            let scaled = remus_math::nurbs::curve::NurbsCurve::new(
+                curve.degree(),
+                curve.knots().to_vec(),
+                curve.control_points().to_vec(),
+                curve.weights().iter().map(|&w| w / scale).collect(),
+            )
+            .ok()?;
+            let segments = remus_math::nurbs::decompose::curve_to_bezier_segments(&scaled).ok()?;
             let mut pieces = Vec::with_capacity(segments.len());
             for segment in segments {
                 let knots = segment.knots();
@@ -938,8 +964,8 @@ impl FaceContext {
     }
 
     /// Whether `point`, on a plane or cylinder carrier, lies on the face,
-    /// read by the parity of a ray's crossings with the boundary pieces (see
-    /// the module documentation); `None` when no ray settles it.
+    /// read by the parity of a path's crossings with the boundary pieces
+    /// (see the module documentation); `None` when no path settles it.
     fn contains_exactly(
         &self,
         point: Point3,
@@ -948,16 +974,7 @@ impl FaceContext {
         let Some(boundary) = &self.boundary else {
             return Ok(None);
         };
-        // Each ray: its direction, its plane's normal and, on a cylinder,
-        // the side of the axis its ruling is on.
-        let ray = |direction: Vec3, normal: Vec3, side: Option<(Point3, Vec3)>| Ray {
-            point,
-            direction,
-            normal,
-            side,
-            floor: 4.0 * self.shift,
-        };
-        let rays: Vec<Ray> = match &self.carrier {
+        let paths: Vec<Vec<Leg>> = match &self.carrier {
             Carrier::Plane { normal, .. } => {
                 let Ok(n) = normal.normalize() else {
                     return Ok(None);
@@ -975,7 +992,7 @@ impl FaceContext {
                 let d2 = n.cross(d1);
                 [d1, -d1, d2, -d2]
                     .into_iter()
-                    .map(|d| ray(d, d.cross(n), None))
+                    .map(|d| vec![Leg::ray(point, d, d.cross(n), None)])
                     .collect()
             }
             Carrier::Cylinder { origin, axis, .. } => {
@@ -983,37 +1000,62 @@ impl FaceContext {
                     return Ok(None);
                 };
                 let v = point - *origin;
-                let Ok(out) = (v - a * v.dot(a)).normalize() else {
+                let height = v.dot(a);
+                let radial = v - a * height;
+                let rho = radial.length();
+                let Ok(out) = radial.normalize() else {
                     return Ok(None);
                 };
-                [a, -a]
-                    .into_iter()
-                    .map(|d| ray(d, d.cross(out), Some((*origin, out))))
-                    .collect()
+                let along = a.cross(out);
+                let mut paths = Vec::new();
+                // The ruling first; then round the circle through the point
+                // by a turn and up or down the ruling there, for a point
+                // whose own ruling holds a boundary vertex (a periodic
+                // seam's, on a rim).
+                for turn in [0.0_f64, 0.5, -0.5, 1.5, -1.5] {
+                    let (sin, cos) = turn.sin_cos();
+                    let out_there = out * cos + along * sin;
+                    let there = *origin + a * height + out_there * rho;
+                    for d in [a, -a] {
+                        let ruling =
+                            Leg::ray(there, d, d.cross(out_there), Some((*origin, out_there)));
+                        if turn == 0.0 {
+                            paths.push(vec![ruling]);
+                            continue;
+                        }
+                        let sense = turn.signum();
+                        let arc = Leg {
+                            at: point,
+                            normal: a,
+                            within: vec![
+                                (*origin, along * sense),
+                                (*origin, a.cross(out_there) * -sense),
+                            ],
+                        };
+                        paths.push(vec![arc, ruling]);
+                    }
+                }
+                paths
             }
             _ => return Ok(None),
         };
-        'rays: for ray in rays {
-            let Ray {
-                direction,
-                normal,
-                side,
-                ..
-            } = ray;
-            for &corner in &self.corners {
-                let v = corner - point;
-                if v.dot(normal).abs() <= self.slack
-                    && v.dot(direction) >= -self.slack
-                    && side.is_none_or(|(origin, out)| (corner - origin).dot(out) >= -self.slack)
+        'paths: for path in paths {
+            for leg in &path {
+                if self
+                    .corners
+                    .iter()
+                    .any(|&corner| leg.near(corner, self.slack))
                 {
-                    continue 'rays;
+                    continue 'paths;
                 }
             }
             let mut inside = false;
-            for piece in boundary {
-                match piece_parity(piece.clone(), &ray, budget, 0)? {
-                    Some(odd) => inside ^= odd,
-                    None => continue 'rays,
+            for leg in &path {
+                for piece in boundary {
+                    match piece_parity(piece.clone(), leg, 4.0 * self.shift, budget, 0)? {
+                        Some(odd) => inside ^= odd,
+                        None => continue 'paths,
+                    }
                 }
             }
             return Ok(Some(inside));
@@ -1040,31 +1082,24 @@ impl FaceContext {
     }
 }
 
-/// Whether a boundary piece crosses the ray from `point` along `direction`
-/// an odd number of times, the ray's plane having the normal `normal` and, on
-/// a cylinder, its ruling being on the `out` side of the axis through
-/// `origin`; `None` when that is not settled. Within the part of the plane
-/// ahead of the point (and on the ruling's side), a curve from one end to the
-/// other crosses it an odd number of times, counted with multiplicity,
-/// exactly when its two ends are on opposite sides, and a tangency (an even
-/// multiplicity) does not move a point in or out.
+/// Whether a boundary piece crosses a leg of a path an odd number of times;
+/// `None` when that is not settled. Within the leg's region, a curve from one
+/// end to the other crosses the leg's plane an odd number of times, counted
+/// with multiplicity, exactly when its two ends are on opposite sides, and a
+/// tangency (an even multiplicity) does not move a point in or out. `floor`
+/// is added to every sign's allowance.
 fn piece_parity(
     piece: Piece,
-    ray: &Ray,
+    leg: &Leg,
+    floor: f64,
     budget: &mut Budget,
     depth: usize,
 ) -> Result<Option<bool>, OperationsError> {
     budget.spend()?;
-    let Ray {
-        point,
-        direction,
-        normal,
-        side,
-        floor,
-    } = *ray;
-    let mut magnitude = [point.x(), point.y(), point.z()]
-        .into_iter()
-        .fold(1.0_f64, |m, x| m.max(x.abs()));
+    let mut magnitude = std::iter::once(leg.at)
+        .chain(leg.within.iter().map(|&(at, _)| at))
+        .flat_map(|p| [p.x().abs(), p.y().abs(), p.z().abs()])
+        .fold(1.0_f64, f64::max);
     let mut points = Vec::with_capacity(piece.len());
     for &control in &piece {
         if !(control[3].is_finite() && control[3] > 0.0) {
@@ -1082,17 +1117,20 @@ fn piece_parity(
     };
     // Ten rounding allowances: the dot products' own rounding is far less.
     let pad = 10.0 * PAD * magnitude + floor;
-    let across = |p: Point3| (p - point).dot(normal);
-    let ahead = |p: Point3| (p - point).dot(direction);
-    let beside = |p: Point3| side.map_or(f64::INFINITY, |(origin, out)| (p - origin).dot(out));
+    let across = |p: Point3| (p - leg.at).dot(leg.normal);
     if points.iter().all(|&p| across(p) > pad)
         || points.iter().all(|&p| across(p) < -pad)
-        || points.iter().all(|&p| ahead(p) < -pad)
-        || points.iter().all(|&p| beside(p) < -pad)
+        || leg
+            .within
+            .iter()
+            .any(|&(at, dir)| points.iter().all(|&p| (p - at).dot(dir) < -pad))
     {
         return Ok(Some(false));
     }
-    if points.iter().all(|&p| ahead(p) > pad && beside(p) > pad)
+    if leg
+        .within
+        .iter()
+        .all(|&(at, dir)| points.iter().all(|&p| (p - at).dot(dir) > pad))
         && across(first).abs() > pad
         && across(last).abs() > pad
     {
@@ -1102,23 +1140,42 @@ fn piece_parity(
         return Ok(None);
     }
     let (a, b) = halve(&piece);
-    let Some(a) = piece_parity(a, ray, budget, depth + 1)? else {
+    let Some(a) = piece_parity(a, leg, floor, budget, depth + 1)? else {
         return Ok(None);
     };
-    Ok(piece_parity(b, ray, budget, depth + 1)?.map(|b| a ^ b))
+    Ok(piece_parity(b, leg, floor, budget, depth + 1)?.map(|b| a ^ b))
 }
 
-/// A ray along a carrier from `point` along `direction`, in the plane with
-/// the normal `normal`; on a cylinder, `side` holds a point of the axis and
-/// the side of it the ruling is on. `floor` is added to every sign's
-/// allowance.
-#[derive(Clone, Copy)]
-struct Ray {
-    point: Point3,
-    direction: Vec3,
+/// A leg of a path along a carrier: the part of the plane through `at` with
+/// the normal `normal` within every half-space `(x - p)·d > 0` of `within`,
+/// where it meets the carrier. A ray along a plane, a ruling (on the side of
+/// the axis it is on) or an arc of a cylinder's circle.
+struct Leg {
+    at: Point3,
     normal: Vec3,
-    side: Option<(Point3, Vec3)>,
-    floor: f64,
+    within: Vec<(Point3, Vec3)>,
+}
+
+impl Leg {
+    /// The ray from `at` along `direction`, in the plane with the normal
+    /// `normal`, on a cylinder on the `out` side of the axis through
+    /// `origin`.
+    fn ray(at: Point3, direction: Vec3, normal: Vec3, side: Option<(Point3, Vec3)>) -> Self {
+        Self {
+            at,
+            normal,
+            within: std::iter::once((at, direction)).chain(side).collect(),
+        }
+    }
+
+    /// Whether `point` lies within `slack` of the leg.
+    fn near(&self, point: Point3, slack: f64) -> bool {
+        (point - self.at).dot(self.normal).abs() <= slack
+            && self
+                .within
+                .iter()
+                .all(|&(at, dir)| (point - at).dot(dir) >= -slack)
+    }
 }
 
 /// Whether a boundary piece may come within `radius` of `centre`: true as

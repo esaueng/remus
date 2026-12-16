@@ -239,3 +239,50 @@ fn far_out_boxes_keep_the_part_s_rounding() {
     assert!((exempt_radius(2.0) - 4e-4).abs() < 1e-18);
     assert!((exempt_radius(40.0) - 4e-3).abs() < 1e-15);
 }
+
+/// A point on the wall's periodic seam ruling, whose rays up and down each
+/// pass a rim's vertex, is read by going round the circle first.
+#[test]
+fn a_point_on_the_seam_ruling_is_read() {
+    let mut topo = Topology::new();
+    let (_, wall) = unit_cylinder(&mut topo);
+    let context = FaceContext::read(&topo, wall, &Frame::at(Point3::new(0.0, 0.0, 0.0))).unwrap();
+    let seam = context.corners[0];
+    for (z, inside) in [(0.5, true), (1e-3, true), (1.5, false), (-0.5, false)] {
+        let point = Point3::new(seam.x(), seam.y(), z);
+        assert_eq!(
+            context.contains_exactly(point, &mut budget()).unwrap(),
+            Some(inside),
+            "height {z} on the seam ruling"
+        );
+    }
+}
+
+/// Weights are scaled before a surface of several spans is cut into patches:
+/// knot insertion forms `w·P` itself, and with weights of `1e-320` it moved a
+/// plane at `x = 0.37` by `4.35e-4`.
+#[test]
+fn subnormal_weights_keep_the_hull_across_spans() {
+    let points: Vec<Vec<Point3>> = (0..4)
+        .map(|i| {
+            (0..2)
+                .map(|j| Point3::new(0.37, 0.3 * f64::from(i), 0.7 * f64::from(j)))
+                .collect()
+        })
+        .collect();
+    let surface = remus_math::nurbs::surface::NurbsSurface::new(
+        2,
+        1,
+        vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+        points,
+        vec![vec![1e-320; 2]; 4],
+    )
+    .unwrap();
+    let patches = surface_patches(&surface, &Frame::at(Point3::new(0.0, 0.0, 0.0))).unwrap();
+    assert_eq!(patches.len(), 2);
+    for point in patches.iter().flatten().flatten() {
+        let x = projected(*point).x();
+        assert!((x - 0.37).abs() < 1e-12, "x = {x}");
+    }
+}
