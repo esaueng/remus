@@ -560,6 +560,278 @@ fn self_mapping_body_geometry_refuses_with_a_limit() {
     }
 }
 
+/// A product's shape link whose `PRODUCT_DEFINITION_SHAPE` is gone refuses:
+/// the link carries product geometry (here the block and the mapped balls),
+/// so skipping it would read the representation's solids unowned and drop
+/// the placed instances. Only a generator record's surface link may lose
+/// its definition and be skipped (`step_boss_corner_record.rs`).
+#[test]
+fn a_product_shape_link_without_its_definition_refuses() {
+    let shape = "#4 = PRODUCT_DEFINITION_SHAPE('','',#5);\n";
+    let base = part_with_mapped_ball();
+    assert!(base.contains(shape));
+    let text = base.replacen(shape, "", 1);
+    let error = refuses_atomically(&text);
+    assert!(
+        error
+            .to_string()
+            .contains("shape definition #3 has no shape"),
+        "{error}"
+    );
+    let error = step::read_step_assembly(&text, &mut Topology::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("expected PRODUCT_DEFINITION_SHAPE at #4"),
+        "{error}"
+    );
+}
+
+/// The part's shape link moved onto a representation of one bare B-spline
+/// surface, related to the part's geometry `#10`, simple and complex.
+fn part_linked_through_a_surface(surface: &str) -> String {
+    let text = replace_entity(
+        &part_with_mapped_ball(),
+        3,
+        "#3 = SHAPE_DEFINITION_REPRESENTATION(#4,#9300);",
+    );
+    append_entities(
+        &text,
+        &format!(
+            "#9300 = SHAPE_REPRESENTATION('',(#9301),#357);\n\
+             #9302 = SHAPE_REPRESENTATION_RELATIONSHIP('','',#9300,#10);\n\
+             #9310 = CARTESIAN_POINT('',(0.,0.,50.));\n\
+             #9311 = CARTESIAN_POINT('',(0.,1.,50.));\n\
+             #9312 = CARTESIAN_POINT('',(1.,0.,50.));\n\
+             #9313 = CARTESIAN_POINT('',(1.,1.,50.));\n\
+             #9301 = {surface};"
+        ),
+    )
+}
+
+const SIMPLE_SURFACE: &str = "B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#9310,#9311),(#9312,#9313)),\
+     .UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)";
+const COMPLEX_SURFACE: &str = "( BOUNDED_SURFACE() \
+     B_SPLINE_SURFACE(1,1,((#9310,#9311),(#9312,#9313)),.UNSPECIFIED.,.F.,.F.,.F.) \
+     B_SPLINE_SURFACE_WITH_KNOTS((2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.) \
+     GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE(((1.,1.),(1.,1.))) \
+     REPRESENTATION_ITEM('') SURFACE() )";
+
+/// A product shape link whose representation holds one bare B-spline
+/// surface still carries the product's geometry when a representation
+/// relationship ties it to the solids, so losing its
+/// `PRODUCT_DEFINITION_SHAPE` refuses: it is not a generator record's
+/// surface link, which nothing else references.
+#[test]
+fn a_related_surface_link_without_its_definition_refuses() {
+    for (label, surface) in [("simple", SIMPLE_SURFACE), ("complex", COMPLEX_SURFACE)] {
+        let text = part_linked_through_a_surface(surface);
+        let mut topo = Topology::new();
+        let placed = step::read_step_structure(&text, &mut topo)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(
+            placed.solids.len(),
+            3,
+            "{label}: the relationship places all three"
+        );
+        assert_eq!(placed.solid_nodes, vec![Some(0); 3], "{label}");
+
+        let shape = "#4 = PRODUCT_DEFINITION_SHAPE('','',#5);\n";
+        assert!(text.contains(shape));
+        let text = text.replacen(shape, "", 1);
+        let error = refuses_atomically(&text);
+        assert!(
+            error
+                .to_string()
+                .contains("shape definition #3 has no shape"),
+            "{label}: {error}"
+        );
+        let error = step::read_step_assembly(&text, &mut Topology::new()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("expected PRODUCT_DEFINITION_SHAPE at #4"),
+            "{label}: {error}"
+        );
+    }
+}
+
+/// The part's shape link with its `PRODUCT_DEFINITION_SHAPE` gone and its
+/// representation reduced to one item, `#345 = {item}` (the block's solid
+/// `#15` replaced by a point, so it is no body of its own).
+fn part_with_one_unowned_item(item: &str) -> String {
+    let text = replace_entity(PART, 10, "#10 = SHAPE_REPRESENTATION('',(#345),#357);");
+    let text = replace_entity(&text, 15, "#15 = CARTESIAN_POINT('',(0.,0.,0.));");
+    let text = replace_entity(&text, 345, &format!("#345 = {item};"));
+    let shape = "#4 = PRODUCT_DEFINITION_SHAPE('','',#5);\n";
+    assert!(text.contains(shape));
+    append_entities(
+        &text.replacen(shape, "", 1),
+        "#9310 = CARTESIAN_POINT('',(0.,0.,50.));\n\
+         #9311 = CARTESIAN_POINT('',(0.,1.,50.));\n\
+         #9312 = CARTESIAN_POINT('',(1.,0.,50.));\n\
+         #9313 = CARTESIAN_POINT('',(1.,1.,50.));",
+    )
+}
+
+/// A dangling product shape link whose one item is a complex instance with
+/// a B-spline surface partial is still product geometry when another
+/// partial makes it a solid: only an item that is a B-spline surface and
+/// nothing else marks a generator record's link, so this one refuses as
+/// any product link without its definition does.
+#[test]
+fn a_dangling_link_to_a_surface_and_solid_item_refuses() {
+    let mixed = "( BOUNDED_SURFACE() \
+         B_SPLINE_SURFACE(1,1,((#9310,#9311),(#9312,#9313)),.UNSPECIFIED.,.F.,.F.,.F.) \
+         B_SPLINE_SURFACE_WITH_KNOTS((2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.) \
+         GEOMETRIC_REPRESENTATION_ITEM() MANIFOLD_SOLID_BREP(#346) \
+         REPRESENTATION_ITEM('') SOLID_MODEL() SURFACE() )";
+    let text = part_with_one_unowned_item(mixed);
+    let error = refuses_atomically(&text);
+    assert!(
+        error
+            .to_string()
+            .contains("shape definition #3 has no shape"),
+        "{error}"
+    );
+    let error = step::read_step_assembly(&text, &mut Topology::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("expected PRODUCT_DEFINITION_SHAPE at #4"),
+        "{error}"
+    );
+
+    // The same link to a surface and nothing else is a record's link: the
+    // structure reader skips it rather than refusing, and the assembly
+    // reader gets past it to find no product left to place.
+    let text = part_with_one_unowned_item(COMPLEX_SURFACE);
+    step::read_step_structure(&text, &mut Topology::new()).unwrap();
+    let error = step::read_step_assembly(&text, &mut Topology::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("assembly requires exactly one root"),
+        "{error}"
+    );
+}
+
+/// An orphan record link (its definition `#10009298` gone) to a
+/// representation `#10009300` of one B-spline surface in `#context`.
+fn orphan_record_link(context: u64) -> String {
+    format!(
+        "#10009299 = SHAPE_DEFINITION_REPRESENTATION(#10009298,#10009300);\n\
+         #10009300 = SHAPE_REPRESENTATION('',(#10009301),#{context});\n\
+         #10009310 = CARTESIAN_POINT('',(0.,0.,50.));\n\
+         #10009311 = CARTESIAN_POINT('',(0.,1.,50.));\n\
+         #10009312 = CARTESIAN_POINT('',(1.,0.,50.));\n\
+         #10009313 = CARTESIAN_POINT('',(1.,1.,50.));\n\
+         #10009301 = B_SPLINE_SURFACE_WITH_KNOTS('',1,1,\
+         ((#10009310,#10009311),(#10009312,#10009313)),.UNSPECIFIED.,.F.,.F.,.F.,\
+         (2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);"
+    )
+}
+
+/// A Remus assembly of one box placed twice, which `read_step_assembly`
+/// reads whole (the part fixture's two solids stop it at the part's own
+/// link, before any orphan), and its geometric context.
+fn box_pair() -> (String, u64) {
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, 1., 2., 3.).unwrap();
+    let mut assembly = Assembly::new("pair");
+    assembly.add_root_component("left", solid, Mat4::identity());
+    assembly.add_root_component("right", solid, Mat4::translation(5., 0., 0.));
+    let text = step::write_step_assembly(&topo, &assembly).unwrap();
+    let context = text
+        .lines()
+        .find(|line| line.contains("GEOMETRIC_REPRESENTATION_CONTEXT"))
+        .and_then(|line| line.trim_start_matches('#').split(' ').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    (text, context)
+}
+
+/// What the structure reader places from `text`: its solids' product nodes.
+fn structure_nodes(text: &str) -> Result<Vec<Option<usize>>, String> {
+    step::read_step_structure(text, &mut Topology::new())
+        .map(|read| read.solid_nodes)
+        .map_err(|error| error.to_string())
+}
+
+/// What the assembly reader reads from `text`: solids and components.
+fn assembly_counts(text: &str) -> Result<(usize, usize), String> {
+    step::read_step_assembly(text, &mut Topology::new())
+        .map(|read| (read.solids.len(), read.assembly.component_count()))
+        .map_err(|error| error.to_string())
+}
+
+/// `base` (context `#context`) with an orphan record link and `extra`.
+fn with_orphan(base: &str, context: u64, extra: &str) -> String {
+    append_entities(base, &format!("{}\n{extra}", orphan_record_link(context)))
+}
+
+/// An orphan record link stays skippable when a label elsewhere spells its
+/// representation's number: `#10009300` inside a string literal refers to
+/// nothing, so it is no second use of the representation. Checked through
+/// the structure reader on the part and the assembly reader on a box pair.
+#[test]
+fn a_label_spelling_an_orphan_representation_is_no_reference() {
+    let label = "#10009314 = PRODUCT_CATEGORY('#10009300','');";
+    let part = structure_nodes(PART).unwrap();
+    for extra in ["", label] {
+        assert_eq!(
+            structure_nodes(&with_orphan(PART, 357, extra)),
+            Ok(part.clone()),
+            "{extra}"
+        );
+    }
+    let (pair, context) = box_pair();
+    assert_eq!(assembly_counts(&pair), Ok((1, 2)));
+    for extra in ["", label] {
+        assert_eq!(
+            assembly_counts(&with_orphan(&pair, context, extra)),
+            Ok((1, 2)),
+            "{extra}"
+        );
+    }
+}
+
+/// The reverse-reference scan reads URI tokens (`<...>`) as the statement
+/// parser does, as opaque: a quote inside one opens no string, so a real
+/// reference after it still makes an orphan record link's representation
+/// used, and the link refuses; and a fragment that spells the
+/// representation's number names no entity, so the orphan link is still
+/// skipped. Both product readers.
+#[test]
+fn a_uri_token_neither_hides_nor_invents_a_reference() {
+    let hidden = "#10009314 = !VENDOR(<urn:x'>,#10009300);";
+    let invented = "#10009314 = !VENDOR(<urn:x#10009300>);";
+    let (pair, context) = box_pair();
+
+    let error = refuses_atomically(&with_orphan(PART, 357, hidden));
+    assert!(
+        error
+            .to_string()
+            .contains("shape definition #10009299 has no shape"),
+        "{error}"
+    );
+    let error = assembly_counts(&with_orphan(&pair, context, hidden)).unwrap_err();
+    assert!(
+        error.contains("expected PRODUCT_DEFINITION_SHAPE at #10009298"),
+        "{error}"
+    );
+
+    assert_eq!(
+        structure_nodes(&with_orphan(PART, 357, invented)),
+        Ok(structure_nodes(PART).unwrap())
+    );
+    assert_eq!(
+        assembly_counts(&with_orphan(&pair, context, invented)),
+        Ok((1, 2))
+    );
+}
+
 #[test]
 fn a_mapped_representation_shares_its_linked_group() {
     // The ball map now names an empty representation linked to the ball's:

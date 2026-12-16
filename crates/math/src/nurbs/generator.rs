@@ -7,9 +7,12 @@
 //! fitted net) reads them from this record instead of inferring them from
 //! the net. Like [`ExactForm`](super::surface::ExactForm), the record is
 //! provenance: only the constructing engine attaches it, clones keep it,
-//! and any new net (an edit, a refit, an import) starts without it.
+//! and any new net (an edit, a refit, an import) starts without it, unless
+//! the format it came from carried the record and the reader verified it
+//! against the imported net.
 //!
-//! Persistent formats store it as the flat list of numbers
+//! Persistent formats (the arena and snapshot codecs, and STEP as a Remus
+//! property of the surface) store it as the flat list of numbers
 //! [`SurfaceGenerator::to_values`] writes and
 //! [`SurfaceGenerator::from_values`] reads back bit for bit.
 

@@ -6,6 +6,20 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
+* **STEP keeps boss-corner records.** STEP export now writes the
+  generating record of an equal-radius boss corner's smooth carrier as a
+  Remus property of its `B_SPLINE_SURFACE` (a shape aspect and a property
+  definition, all within the declared AP203 schema; see the STEP
+  conformance page), and
+  STEP import attaches it again when it still regenerates the imported
+  net. Cap edits through the corner of a part read back from a Remus STEP
+  file no longer refuse with `UnrecordedCorner`. A record that does not
+  verify is not written, and an edited, mismatched or malformed one is
+  ignored on read. Files without the property import as before, and other
+  readers ignore it. The structure and assembly readers skip a record's
+  surface link whose assignment metadata cleanup removed, instead of
+  failing; any other link whose definition is missing still refuses.
+
 ## 2026.3.3 (release candidate)
 
 * **Rim fillets (#2129).** A fillet that reaches a cross-hole or

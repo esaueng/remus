@@ -36,6 +36,7 @@ use super::pcurve_chart::{
     AffineTrace, PcurveTransform, affine_pcurve_line, cone_line_follows_edge, cone_offset, cone_uv,
     cone_vertex_uvs, transform_curve2d,
 };
+mod generator_record;
 mod outer_bound;
 #[path = "reader/structure.rs"]
 pub mod structure;
@@ -287,13 +288,36 @@ pub mod assembly {
             let mut formations = BTreeMap::new();
             let mut labels = BTreeMap::new();
             let mut definition_products = BTreeMap::new();
-            for instance in ordered.values().filter(|entity| {
+            // The record links whose definition is gone, found once for
+            // the whole file when the first dangling link needs them.
+            let mut record_links = None;
+            for (&link_id, instance) in ordered.iter().filter(|(_, entity)| {
                 entity
                     .type_str()
                     .eq_ignore_ascii_case("SHAPE_DEFINITION_REPRESENTATION")
             }) {
                 let slots = split_attr_slots(&instance.attrs);
-                let shape = entity(entities, reference(&slots, 0)?, "PRODUCT_DEFINITION_SHAPE")?;
+                let shape_ref = reference(&slots, 0)?;
+                // A property-of-a-shape representation (a shape aspect's
+                // geometry: a Remus generator property's surface, validation
+                // properties) is no product's shape, and neither is a
+                // generator record's surface link whose definition metadata
+                // cleanup removed. Any other dangling link still refuses
+                // below.
+                let skip = match entities.get(&shape_ref) {
+                    Some(definition) => definition
+                        .type_str()
+                        .eq_ignore_ascii_case("PROPERTY_DEFINITION"),
+                    None => record_links
+                        .get_or_insert_with(|| {
+                            super::generator_record::record_geometry_links(entities)
+                        })
+                        .contains(&link_id),
+                };
+                if skip {
+                    continue;
+                }
+                let shape = entity(entities, shape_ref, "PRODUCT_DEFINITION_SHAPE")?;
                 let definition = reference(&split_attr_slots(&shape.attrs), 2)?;
                 if products.contains_key(&definition) {
                     return Err(invalid("ambiguous product shape representations"));
@@ -646,6 +670,7 @@ use remus_math::curves::Circle3D;
 use remus_math::curves2d::{Circle2D, Curve2D, Ellipse2D, Line2D, NurbsCurve2D};
 use remus_math::frame::Frame3;
 use remus_math::nurbs::NurbsSurface;
+use remus_math::nurbs::generator::SurfaceGenerator;
 use remus_math::predicates::{orient2d, point_in_polygon, winding_number};
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point2, Point3, Vec2, Vec3};
@@ -3926,6 +3951,10 @@ struct StepBuilder<'a> {
     /// Carriers built for the corner placement, by curve entity; `None` for
     /// a curve it cannot project onto.
     corner_carriers: HashMap<u64, Option<CornerCarrier>>,
+    /// The generating record the file's Remus property assigns each
+    /// B-spline surface entity, still unverified
+    /// ([`generator_record::surface_generator_records`]).
+    surface_generators: HashMap<u64, SurfaceGenerator>,
 }
 
 /// One change to the builder's `face_origins`, undone in reverse order.
@@ -4036,6 +4065,7 @@ impl<'a> StepBuilder<'a> {
             placing_vertices_on_carriers: false,
             vertex_incidence: None,
             corner_carriers: HashMap::new(),
+            surface_generators: generator_record::surface_generator_records(entities),
         })
     }
 
@@ -7087,7 +7117,21 @@ impl<'a> StepBuilder<'a> {
     fn build_surface(&self, surface_ref: u64) -> Result<FaceSurface, IoError> {
         let surface = self.build_surface_geometry(surface_ref)?;
         if surface_is_finite(&surface) {
-            Ok(surface)
+            // A B-spline surface the file assigns a generating record keeps
+            // it only when the record regenerates the net as imported.
+            let Some(record) = self.surface_generators.get(&surface_ref) else {
+                return Ok(surface);
+            };
+            Ok(match surface {
+                FaceSurface::Nurbs(nurbs) => FaceSurface::Nurbs(
+                    crate::step::generator_record::attach_verified(nurbs, record),
+                ),
+                analytic @ (FaceSurface::Plane { .. }
+                | FaceSurface::Cylinder(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_)) => analytic,
+            })
         } else {
             Err(IoError::ParseError {
                 reason: format!(
