@@ -192,6 +192,10 @@ pub struct Checks {
     pub zone_radius: Option<f64>,
     /// Exact blend-surface points checked, undecided, and off the result.
     pub profile_points: [usize; 3],
+    /// Edges whose cross-section is exact but where every station lies too
+    /// near another edge to probe it: their profile goes unchecked.
+    #[serde(default)]
+    pub profile_unsampled: usize,
     /// Points on unselected G1 continuations of a chamfered selection
     /// checked, undecided, and off the result.
     pub continuation_points: [usize; 3],
@@ -559,6 +563,8 @@ struct Analysis {
     /// Points of the exact blend surface a correct result passes through,
     /// where its cross-section is exact and undisturbed.
     profile: Vec<[f64; 3]>,
+    /// Edges with an exact cross-section that yielded no profile point.
+    profile_unsampled: usize,
     /// Points on unselected edges that continue the selection's G1
     /// ridgeline: a chamfer must leave them on its result.
     continuations: Vec<[f64; 3]>,
@@ -616,6 +622,7 @@ fn analyse(
     let mut zone_probes = Vec::new();
     let mut open_ends = 0;
     let mut profile = Vec::new();
+    let mut profile_unsampled = 0;
     for (index, (&edge, &faces)) in selected.edges.iter().zip(&selected.faces).enumerate() {
         let data = topo.edge(edge)?;
         if data.start() != data.end() {
@@ -648,7 +655,9 @@ fn analyse(
         if let Some(kind @ (Convexity::Convex | Convexity::Concave)) = edge_kind
             && profile_is_exact(topo, edge, faces)?
         {
-            profile.extend(profile_points(topo, solid, edge, faces, kind, op, value)?);
+            let points = profile_points(topo, solid, edge, faces, kind, op, value)?;
+            profile_unsampled += usize::from(points.is_empty());
+            profile.extend(points);
         }
         let mut edge_setback = value;
         for p in edge_points(topo, edge, &[0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9])? {
@@ -702,6 +711,7 @@ fn analyse(
         open_ends,
         closed_form,
         profile,
+        profile_unsampled,
         continuations: continuations
             .iter()
             .map(|&edge| edge_points(topo, edge, &CONTINUATION_FRACTIONS))
@@ -1198,9 +1208,16 @@ pub fn evaluate_with(
             row.refusal = Some(refusal);
             // A refusal must leave the input as it was.
             crate::phase("input after refusal");
-            if let Some(damage) = input_damage(&input_topo, &topo, input) {
-                row.verdict = Verdict::Wrong;
-                row.reason = Some(format!("refusal_changed_input: {damage}"));
+            match input_damage(&input_topo, &topo, input) {
+                Ok(None) => {}
+                Ok(Some(damage)) => {
+                    row.verdict = Verdict::Wrong;
+                    row.reason = Some(format!("refusal_changed_input: {damage}"));
+                }
+                Err(error) => {
+                    row.verdict = Verdict::Inconclusive;
+                    row.reason = Some(format!("refusal_unverified: {error}"));
+                }
             }
             return finish(row);
         }
@@ -1235,39 +1252,57 @@ pub fn evaluate_with(
     finish(row)
 }
 
-/// How a refused blend changed its input, if it did: any entity of the
-/// input solid (geometry, tolerances, handles) that no longer reads as it
-/// did in the untouched copy.
-fn input_damage(before: &Topology, after: &Topology, solid: SolidId) -> Option<String> {
-    let old = solid_signature(before, solid);
-    let new = solid_signature(after, solid);
-    match (old, new) {
-        (Ok(old), Ok(new)) if old == new => None,
-        (Ok(old), Ok(new)) => {
-            let at = old
-                .lines()
-                .zip(new.lines())
-                .position(|(a, b)| a != b)
-                .unwrap_or_else(|| old.lines().count().min(new.lines().count()));
-            Some(format!("input solid differs from entity {at} on"))
-        }
-        (_, Err(error)) => Some(format!("input solid unreadable: {error}")),
-        (Err(error), _) => Some(format!("untouched copy unreadable: {error}")),
+/// How a refused blend changed its input, if it did: any entity reachable
+/// from the input solid (the solid, its shells and their faces, each face's
+/// wires, loops and coedges with their pcurves and periodic winding, every
+/// edge and vertex, with geometry, tolerances and handles) that no longer
+/// reads as it did in the untouched copy. Entities the refusal allocated
+/// and left unreachable do not count: the input is what must not change.
+/// `Err` when either body cannot be read.
+fn input_damage(
+    before: &Topology,
+    after: &Topology,
+    solid: SolidId,
+) -> Result<Option<String>, String> {
+    let old = solid_signature(before, solid).map_err(|error| format!("untouched copy: {error}"))?;
+    let new = solid_signature(after, solid).map_err(|error| format!("input: {error}"))?;
+    if old == new {
+        return Ok(None);
     }
+    let at = old
+        .lines()
+        .zip(new.lines())
+        .position(|(a, b)| a != b)
+        .unwrap_or_else(|| old.lines().count().min(new.lines().count()));
+    Ok(Some(format!("input solid differs from entity {at} on")))
 }
 
-/// Every entity of `solid` as its debug text, in traversal order: the solid,
-/// its faces, their wires, edges and vertices, geometry and handles.
+/// Every entity reachable from `solid` as its debug text, in traversal
+/// order.
 fn solid_signature(topo: &Topology, solid: SolidId) -> Result<String, OperationsError> {
     use std::fmt::Write as _;
-    let mut out = format!("{solid:?} {:?}\n", topo.solid(solid)?);
-    for face in solid_faces(topo, solid)? {
-        let data = topo.face(face)?;
-        let _ = writeln!(out, "{face:?} {data:?}");
-        for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
-            let wire_data = topo.wire(wire)?;
-            let _ = writeln!(out, "{wire:?} {wire_data:?}");
-            for oriented in wire_data.edges() {
+    let data = topo.solid(solid)?;
+    let mut out = format!("{solid:?} {data:?}\n");
+    for shell in std::iter::once(data.outer_shell()).chain(data.inner_shells().iter().copied()) {
+        let shell_data = topo.shell(shell)?;
+        let _ = writeln!(out, "{shell:?} {shell_data:?}");
+        for &face in shell_data.faces() {
+            let face_data = topo.face(face)?;
+            let _ = writeln!(out, "{face:?} {face_data:?}");
+            for wire in std::iter::once(face_data.outer_wire())
+                .chain(face_data.inner_wires().iter().copied())
+            {
+                let _ = writeln!(out, "{wire:?} {:?}", topo.wire(wire)?);
+            }
+            for &loop_id in topo.loops_of_face(face).unwrap_or_default() {
+                let loop_data = topo.face_loop(loop_id)?;
+                let _ = writeln!(out, "{loop_id:?} {loop_data:?}");
+                for &coedge in loop_data.coedges() {
+                    let coedge_data = topo.coedge(coedge)?;
+                    let _ = writeln!(out, "{coedge:?} {coedge_data:?}");
+                }
+            }
+            for oriented in topo.face_oriented_edges(face)? {
                 let edge = topo.edge(oriented.edge())?;
                 let _ = writeln!(out, "{:?} {edge:?}", oriented.edge());
                 for vertex in [edge.start(), edge.end()] {
@@ -1418,6 +1453,12 @@ fn judge(
         counts
     };
     checks.profile_points = tally(&analysis.profile, &mut |_| Bound::ON);
+    // An exact cross-section no station could probe is unchecked: a blend
+    // of the same volume but another profile would pass the closed form.
+    checks.profile_unsampled = analysis.profile_unsampled;
+    if checks.profile_unsampled > 0 {
+        undecided.push("profile_unsampled");
+    }
     // ── Unselected continuations of a chamfered ridgeline stay ──
     checks.continuation_points = tally(&analysis.continuations, &mut |q| to_input.read(q));
     for (counts, name) in [
@@ -1726,8 +1767,8 @@ pub struct Bound {
     pub lo: f64,
     /// Proven upper bound.
     pub hi: f64,
-    /// Whether only the mesh bounds it (no exact reading, boundary test,
-    /// mesh vertex, face or edge witness).
+    /// Whether only the mesh bounds it (no exact reading, mesh vertex, face
+    /// or edge witness).
     pub mesh_only: bool,
 }
 
@@ -1750,13 +1791,11 @@ pub struct Readings {
     /// The exact query's distance and the nudge it was read at, if it read.
     pub exact: Option<(f64, f64)>,
     /// Whether the exact query is a global minimum on this body: every face
-    /// is analytic. On a NURBS face it is a local Newton projection, a real
-    /// surface point but not necessarily the nearest (see
-    /// `remus_check::distance::prepared`), so only an upper bound.
+    /// is analytic and every edge a line or a circle. On a NURBS face it is a
+    /// local Newton projection, and on a NURBS trim a local boundary
+    /// estimate: a real boundary point but not necessarily the nearest (see
+    /// `remus_check::distance::point_to_face`), so only an upper bound.
     pub exact_is_global: bool,
-    /// The body's own boundary test accepted the point within this
-    /// tolerance.
-    pub on_boundary: Option<f64>,
     /// Distance to a coincident mesh vertex (an evaluated surface point).
     pub vertex: Option<f64>,
     /// Smallest distance to a witness on one of the faces the single-face
@@ -1770,9 +1809,11 @@ pub struct Readings {
 
 impl Readings {
     /// The interval the readings prove. Only an exact reading that is a
-    /// global minimum bounds from below; an exact reading of any kind, the
-    /// boundary test, a mesh vertex and the face and edge witnesses bound
-    /// from above. The mesh bounds from above only to within the slack, and
+    /// global minimum bounds from below; an exact reading of any kind, a
+    /// mesh vertex and the face and edge witnesses bound from above. (The
+    /// body's boundary test is not a witness: it decides trim membership
+    /// against sampled trim polygons, which cut inside a curved trim.) A
+    /// witness below a proven lower bound leaves the point undecided. The mesh bounds from above only to within the slack, and
     /// never from below: a tessellation can stray from its surface by more
     /// than its deflection (a boss wall in the block-boss sweep read 3.4
     /// deflections off a result it lies on), so a mesh distance decides no
@@ -1787,17 +1828,31 @@ impl Readings {
                 lo = (d - moved).max(0.0);
             }
         }
-        let uppers = [self.on_boundary, self.vertex, self.face, self.edge];
+        let uppers = [self.vertex, self.face, self.edge];
         for upper in uppers.into_iter().flatten() {
             hi = hi.min(upper);
+        }
+        let mesh_only = self.exact.is_none() && uppers.iter().all(Option::is_none);
+        // A witness nearer than a proven lower bound means one of them is
+        // not what it claims: trust neither bound beyond the larger reading.
+        if lo - hi > CONTRADICTION_REL * (1.0 + lo) {
+            return Bound {
+                lo: 0.0,
+                hi: lo,
+                mesh_only,
+            };
         }
         Bound {
             lo: lo.min(hi),
             hi,
-            mesh_only: self.exact.is_none() && uppers.iter().all(Option::is_none),
+            mesh_only,
         }
     }
 }
+
+/// Relative gap between a lower bound and a witness beyond which the two
+/// readings contradict each other rather than differ by rounding.
+const CONTRADICTION_REL: f64 = 1e-9;
 
 /// How a reading compares with the bands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1848,9 +1903,28 @@ enum Entity {
     Vertex(remus_topology::vertex::VertexId),
 }
 
+/// Whether the exact distance query is a global minimum on `solid`: only
+/// where every face is analytic and every edge a line or a circle, the
+/// carriers whose trim membership and boundary extrema the query certifies.
+fn exact_is_global(topo: &Topology, solid: SolidId) -> bool {
+    let faces = solid_faces(topo, solid).is_ok_and(|faces| {
+        faces.iter().all(|&face| {
+            topo.face(face)
+                .is_ok_and(|data| !matches!(data.surface(), FaceSurface::Nurbs(_)))
+        })
+    });
+    let edges = solid_edges(topo, solid).is_ok_and(|edges| {
+        edges.iter().all(|&edge| {
+            topo.edge(edge)
+                .is_ok_and(|data| matches!(data.curve(), EdgeCurve::Line | EdgeCurve::Circle(_)))
+        })
+    });
+    faces && edges
+}
+
 /// Reads distances to one body: the exact query where it can, the body's
-/// own boundary test and mesh vertices for agreement, and the mesh for an
-/// upper bound within its slack.
+/// mesh vertices, single-face queries and edge feet for agreement, and the
+/// mesh for an upper bound within its slack.
 struct Reader<'a> {
     topo: &'a Topology,
     faces: Vec<FaceId>,
@@ -1859,7 +1933,6 @@ struct Reader<'a> {
     entities: BTreeMap<Entity, String>,
     exact: Option<PreparedDistanceSolid<'a>>,
     exact_is_global: bool,
-    boundary: Option<PreparedSolid<'a>>,
     scratch: DistanceScratch,
     mesh: Indexed<'a>,
     nudge: f64,
@@ -1884,12 +1957,7 @@ impl<'a> Reader<'a> {
         slack: f64,
         agree: f64,
     ) -> Self {
-        let exact_is_global = solid_faces(topo, solid).is_ok_and(|faces| {
-            faces.iter().all(|&face| {
-                topo.face(face)
-                    .is_ok_and(|data| !matches!(data.surface(), FaceSurface::Nurbs(_)))
-            })
-        });
+        let exact_is_global = exact_is_global(topo, solid);
         let mut entities = BTreeMap::new();
         for edge in solid_edges(topo, solid).unwrap_or_default() {
             if let Ok(data) = topo.edge(edge) {
@@ -1912,7 +1980,6 @@ impl<'a> Reader<'a> {
             entities,
             exact: PreparedDistanceSolid::prepare(topo, solid).ok(),
             exact_is_global,
-            boundary: PreparedSolid::prepare(topo, solid).ok(),
             scratch: DistanceScratch::new(),
             mesh: soup.index(),
             nudge,
@@ -1986,7 +2053,6 @@ impl<'a> Reader<'a> {
             slack: self.slack,
             exact: None,
             exact_is_global: self.exact_is_global,
-            on_boundary: None,
             vertex: None,
             face: None,
             edge: None,
@@ -1997,16 +2063,7 @@ impl<'a> Reader<'a> {
             self.tally[usize::from(readings.exact.is_some())] += 1;
         }
         if readings.bound().hi > self.agree {
-            let at = Point3::new(p[0], p[1], p[2]);
-            if let Some(boundary) = &self.boundary
-                && boundary
-                    .is_point_on_boundary(at, self.agree)
-                    .unwrap_or(false)
-            {
-                readings.on_boundary = Some(self.agree);
-            } else {
-                readings.vertex = self.mesh.vertex_within(p, self.agree);
-            }
+            readings.vertex = self.mesh.vertex_within(p, self.agree);
         }
         if readings.bound().hi > self.agree {
             let at = Point3::new(p[0], p[1], p[2]);
@@ -2134,7 +2191,6 @@ mod tests {
             slack: 0.02,
             exact: Some((1.0, 0.0)),
             exact_is_global: false,
-            on_boundary: None,
             vertex: None,
             face: None,
             edge: None,
@@ -2152,8 +2208,8 @@ mod tests {
     #[test]
     fn a_mesh_reading_decides_nothing_alone() {
         // Review of #2440: a recess one deflection deep read from meshes
-        // alone is no agreement; the boundary test or a coincident mesh
-        // vertex can prove one. Nor is a mesh distance past the slack a
+        // alone is no agreement; a face witness or a coincident mesh vertex
+        // can prove one. Nor is a mesh distance past the slack a
         // difference: a tessellation can stray further than its deflection.
         let bands = Bands {
             agree: 1e-6,
@@ -2164,7 +2220,6 @@ mod tests {
             slack: 0.02,
             exact: None,
             exact_is_global: false,
-            on_boundary: None,
             vertex: None,
             face: None,
             edge: None,
@@ -2172,16 +2227,117 @@ mod tests {
         assert_eq!(bands.judge(mesh.bound(), Bound::ON), Agreement::Undecided);
         let far = Readings { mesh: 0.05, ..mesh };
         assert_eq!(bands.judge(far.bound(), Bound::ON), Agreement::Undecided);
-        let tested = Readings {
-            on_boundary: Some(1e-6),
+        let witnessed = Readings {
+            face: Some(1e-7),
             ..mesh
         };
-        assert_eq!(bands.judge(tested.bound(), Bound::ON), Agreement::Agrees);
+        assert_eq!(bands.judge(witnessed.bound(), Bound::ON), Agreement::Agrees);
         let vertex = Readings {
             vertex: Some(0.0),
             ..mesh
         };
         assert_eq!(bands.judge(vertex.bound(), Bound::ON), Agreement::Agrees);
+    }
+
+    #[test]
+    fn a_witness_below_a_proven_bound_leaves_the_point_undecided() {
+        // Re-check of #2440: an exact global reading of 0.024 and a witness
+        // on the body read as 1e-7 cannot both hold; neither decides.
+        let bands = Bands {
+            agree: 1e-6,
+            differ: 1e-5,
+        };
+        let contradicted = Readings {
+            mesh: 0.0,
+            slack: 0.02,
+            exact: Some((0.024, 0.0)),
+            exact_is_global: true,
+            vertex: None,
+            face: Some(1e-7),
+            edge: None,
+        };
+        assert_eq!(
+            bands.judge(contradicted.bound(), Bound::ON),
+            Agreement::Undecided
+        );
+    }
+
+    /// A 40 × 40 × 10 box with an r10 bore through it about (20, 20).
+    fn bored_box(topo: &mut Topology) -> SolidId {
+        use remus_operations::boolean::{BooleanOp, boolean};
+        use remus_operations::primitives::{make_box, make_cylinder};
+        use remus_operations::transform::transform_solid;
+        let block = make_box(topo, 40.0, 40.0, 10.0).unwrap();
+        let bore = make_cylinder(topo, 10.0, 12.0).unwrap();
+        transform_solid(
+            topo,
+            bore,
+            &remus_math::mat::Mat4::translation(20.0, 20.0, -1.0),
+        )
+        .unwrap();
+        boolean(topo, BooleanOp::Cut, block, bore).unwrap()
+    }
+
+    #[test]
+    fn a_point_in_a_bore_between_trim_samples_is_off_the_cap() {
+        // Re-check of #2440: the boundary test decides trim membership
+        // against a 32-gon inscribed in the bore's rim. Halfway between the
+        // chord (9.9518 from the axis) and the rim, a point on the cap's
+        // plane lies 0.024 inside the bore, off the body, yet outside the
+        // sampled hole wherever it falls between two samples.
+        let mut topo = Topology::new();
+        let solid = bored_box(&mut topo);
+        let measured = measure(&topo, solid, 0.01).unwrap();
+        let mut reader = Reader::new(&topo, solid, &measured.soup, 1e-8, 0.02, 1e-6);
+        let bands = Bands {
+            agree: 1e-6,
+            differ: 1e-5,
+        };
+        let radius = 10.0 * 0.5 * (1.0 + (std::f64::consts::PI / 32.0).cos());
+        for k in 0..256 {
+            let angle = std::f64::consts::TAU * f64::from(k) / 256.0;
+            let p = [
+                radius.mul_add(angle.cos(), 20.0),
+                radius.mul_add(angle.sin(), 20.0),
+                10.0,
+            ];
+            assert_ne!(
+                bands.judge(reader.read(p), Bound::ON),
+                Agreement::Agrees,
+                "{p:?} read as on the cap"
+            );
+        }
+    }
+
+    #[test]
+    fn walked_or_conic_edges_keep_the_exact_query_local() {
+        // Re-check of #2440: the exact query certifies trim membership and
+        // boundary extrema only on line and circle trims; on the tee's
+        // intersection edges it estimates them locally, though every face
+        // is analytic.
+        for branch_radius in [15.0, 10.0] {
+            let mut topo = Topology::new();
+            let part = crate::recipe::Part::PipeTee(crate::recipe::Tee {
+                origin: [0.0; 3],
+                run_radius: 15.0,
+                branch_radius,
+                half_length: 50.0,
+                branch_height: 40.0,
+                wall: None,
+            });
+            let solid = crate::build::construct(&mut topo, &part).unwrap();
+            let faces = solid_faces(&topo, solid).unwrap();
+            assert!(
+                faces.iter().all(|&face| !matches!(
+                    topo.face(face).unwrap().surface(),
+                    FaceSurface::Nurbs(_)
+                ))
+            );
+            assert!(!exact_is_global(&topo, solid), "branch {branch_radius}");
+        }
+        let mut topo = Topology::new();
+        let solid = bored_box(&mut topo);
+        assert!(exact_is_global(&topo, solid));
     }
 
     #[test]

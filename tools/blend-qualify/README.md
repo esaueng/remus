@@ -96,12 +96,16 @@ leaving the chain's unselected edges in place (check 2 below).
 | `inconclusive` | A check was undecided, the result mesh is open, or the worker timed out or crashed. |
 | `skipped` | The part could not be built or did not verify (validation errors or an open input mesh), or the selection found nothing. Not a blend verdict. |
 
-A refused case is also checked for damage to its input. Every entity of the
-input solid is compared with an untouched copy of the arena: the solid, its
-faces, wires, edges and vertices, by handle and by their full debug text
-(geometry, tolerances, orientation). Slots the refusal allocated elsewhere in
-the arena do not count. A refusal that leaves the input solid changed in any
-way, a translation included, is `wrong` (`refusal_changed_input`).
+A refused case is also checked for damage to its input. Every entity
+reachable from the input solid is compared with an untouched copy of the
+arena, by handle and by its full debug text: the solid, its shells, their
+faces, each face's wires, loops and coedges (with their pcurves and
+periodic winding), and every edge and vertex (geometry, tolerances,
+orientation). Entities the refusal allocated and left unreachable do not
+count: many refusals leave such slots behind, and the input is what must
+not change. A refusal that leaves the input changed in any way, a
+translation or a replaced pcurve included, is `wrong`
+(`refusal_changed_input`).
 
 ## Oracle
 
@@ -143,7 +147,11 @@ Volumes come from `solid_volume` at that deflection.
    faces; for a chamfer, the chord between the points d back along each
    face. Three points of that section must lie on the result, at each of
    seven points along the edge whose section no other edge comes within 1.5
-   setbacks of. This tells a chamfer from a fillet of the same area.
+   setbacks of. This tells a chamfer from a fillet of the same area. An
+   edge with an exact section where every station is too near another edge
+   (a short edge between end caps) leaves the case undecided
+   (`profile_unsampled`): its closed-form volume alone cannot tell the two
+   apart.
 
    *Unselected continuations* (`unselected_edge_blended`): the chamfer
    route must leave in place the edges continuing the selection's G1 chain,
@@ -202,25 +210,29 @@ the decided band, and is undecided otherwise. The readings:
 - *The body's mesh* gives `hi = d + 2δ`, δ the deflection, and no `lo`:
   a tessellation can stray from its surface by more than its deflection
   (in the block-boss sweep a boss wall read 3.4δ off a result it lies on,
-  which the boundary test and the exact query confirm), so a mesh distance
+  which the exact query confirms), so a mesh distance
   never decides a difference. A point that only the mesh reads stays
   undecided.
 - *The exact query* (`remus_check::distance`, re-read from three nudged
   points with the nudge added back) gives `hi`. It gives `lo` only on a body
-  whose faces are all analytic. On a NURBS face it is a local Newton
-  projection: a real surface point, but not necessarily the nearest. It also
-  certifies edge minima only on line and circle carriers, so it fails on a
-  body with an ellipse or a walked edge.
+  whose faces are all analytic and whose edges are all lines and circles:
+  on a NURBS face it is a local Newton projection, and on a NURBS trim a
+  local boundary estimate, a real boundary point but not necessarily the
+  nearest. It fails outright on a body with an ellipse edge.
 - *These upper bounds*, each a real point of the boundary, are tried when
   the above leave `hi` above the band:
-  - the body's own boundary test (`is_point_on_boundary`) at the agreement
-    band;
   - a coincident mesh vertex;
   - the single-face query (`point_to_face`) on each face that reads;
   - the foot of the perpendicular on each line or circle edge.
 - *A shared entity.* A B-rep vertex or edge with the same handle and debug
   text in both bodies lies on both. The blend edits copy-on-write, so the
   entities it leaves alone keep their handles.
+
+The body's own boundary test (`is_point_on_boundary`) is not a reading: it
+decides trim membership against a 32-gon inscribed in each curved trim, so
+it accepts points up to the chord's sag inside a bore. A witness nearer
+than a proven lower bound means one of the two is wrong; the point is then
+undecided.
 
 The judged quantity is the excess: a point's distance to the other body
 minus its distance to its own body. Agreement takes the largest excess the
@@ -260,6 +272,12 @@ when:
   timeouts included) has more cases than the baseline allows; a new class
   counts against zero.
 
+Generate baselines on Linux, as the nightly runner is. Some results differ
+by platform below the bands: a walked tee fillet's surfaces differ slightly
+between Windows and Linux builds, and the tessellator emits non-manifold
+edges on some of them at some deflections, so whether such a result meshes
+closed (and the case can be judged) depends on the platform.
+
 A family whose baseline holds `wrong` cases cannot gate green until they are
 fixed. The gate is meant to report them nightly, not to hide them. Raising a
 baseline is a reviewed change to its file; lower it when the run reports
@@ -282,7 +300,8 @@ query refuses a body with one.
 
 Equal-diameter tees mesh open once face-unified, and so do most of their
 fillets. That is why tees are not unified here, and why 116 tee fillets are
-`inconclusive`.
+`inconclusive`. Most other tee fillets are `inconclusive` too: no certified
+reading places points on faces trimmed by walked or elliptic edges.
 
 ## Later phases
 

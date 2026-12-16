@@ -57,23 +57,36 @@ Each job fails on any `wrong` case or crash, on a lost baseline pass, or on
 any non-passing class (timeouts included) above
 `tools/blend-qualify/baseline/<family>.json`.
 
-Baseline, 2026-12-16, `ci-test` profile, kernel main at `0cf328e4`.
+Baseline, 2026-12-16, `ci-test` profile on Linux (the nightly runner's
+platform), kernel main at `0cf328e4`.
 
 | Verdict | Block-boss | Pipe tee |
 | --- | ---: | ---: |
-| `pass` | 2,534 | 747 |
+| `pass` | 2,088 | 616 |
 | `limit` | 113 | 125 |
-| `gap` | 3,279 | 737 |
+| `gap` | 3,280 | 737 |
 | `wrong` | 33 | 0 |
-| `inconclusive` | 41 | 131 |
+| `inconclusive` | 486 | 262 |
 | `skipped` | 0 | 60 |
 
-The gap rate is 55.0 % on block-boss and 45.8 % on the tee (gaps over pass,
-limit, gap and wrong). 735 block-boss passes are held to the box-edge closed
-form and 117 tee passes to the circular-rim form. The blend takes 105 ms at
-the median and 1.5 s at p95 on block-boss, and 667 ms and 2.8 s on the tee.
+The gap rate is 59.5 % on block-boss and 49.9 % on the tee (gaps over pass,
+limit, gap and wrong). 699 block-boss passes are held to the box-edge closed
+form and 117 tee passes to the circular-rim form. The blend takes 117 ms at
+the median and 1.5 s at p95 on block-boss, and 708 ms and 3.0 s on the tee.
 A second run of each family, gated against its baseline, reproduced it
 case for case.
+
+The oracle abstains wherever it cannot certify a reading, so `inconclusive`
+is large:
+
+- 418 block-boss and 28 tee cases have an edge whose exact cross-section no
+  station could probe: every station lies within 1.5 setbacks of another
+  edge (short boss-foot arcs where the boss straddles a block side, large
+  rungs on short edges). Their volume alone cannot tell a chamfer from a
+  fillet (`profile_unsampled`).
+- 118 tee and 45 block-boss cases have surface or profile points no
+  certified reading can place (see *Exact distance limit* below).
+- 116 tee and 23 block-boss fillets mesh open or non-manifold.
 
 Timing, measured on one machine at `--jobs 4`:
 
@@ -131,7 +144,8 @@ probes, by a closed form, or by exact surface readings.
 #2445 (a chamfer changing the boss wall 13 above the block top, seed 432,
 rung 5) was an oracle false positive: the result's mesh strayed 3.4
 deflections from a boss wall the exact query and the boundary test put the
-points on. Mesh readings no longer decide a difference, and 432/5 passes.
+points on. Mesh readings no longer decide a difference. 432/5 is now
+`inconclusive` (`profile_unsampled`).
 
 The 33 cases are in the committed baseline's ledger, but the gate does not
 allow any `wrong`. The block-boss job fails nightly until they are fixed,
@@ -148,10 +162,21 @@ and the tee job gates normally.
 - *Exact distance limit.* The exact point-to-solid distance certifies edge
   minima only on line and circle carriers. On a body with ellipse or walked
   edges (the tee, or a chamfered boss rim) a point the other witnesses
-  cannot place stays undecided: the mesh bounds it only from above. 18
-  block-boss cases and 12 tee chamfers (seeds 149 and 272) are
-  `inconclusive` for this reason. A certified distance to those carriers
-  would decide them.
+  cannot place stays undecided: the mesh bounds it only from above. On a
+  NURBS trim the query's boundary minimum is a local estimate, so it bounds
+  from below only on bodies with line and circle edges. The body's own
+  boundary test is not used: it decides trim membership against a 32-gon
+  inscribed in each curved trim. Most tee fillets that passed through that
+  test are now `inconclusive`. A certified distance to ellipse and walked
+  carriers would decide them.
+- *Platform-dependent results.* A walked tee fillet's surfaces differ
+  slightly between Windows and Linux builds (the #2429 runout tee's volume
+  reads 31265.816101 and 31265.816050 at every deflection, with identical
+  vertices). The tessellator emits non-manifold edges on that result at some
+  deflections on both platforms (two at the oracle's deflection on Linux,
+  one at 0.005 on Windows), so whether it can be judged depends on the
+  platform. Five block-boss chamfers refuse on one platform and build on the
+  other. Baselines are generated on Linux.
 - *Tessellation straying past its deflection.* The 432/5 result's mesh lies
   0.038 (3.4 deflections) from its boss wall.
 - *A shallow tee cut that changes nothing.* A boolean cut of a box 0.012

@@ -221,7 +221,27 @@ fn the_pipe_tee_outer_seam_fillets_like_the_runout_regression() {
     let row = evaluate(&recipe, None, None);
     assert_eq!(row.edges, Some(4), "{row:#?}");
     assert_eq!(row.convexity, Some(Convexity::Concave), "{row:#?}");
-    assert_eq!(row.verdict, Verdict::Pass, "{row:#?}");
+    assert_not_wrong(&row);
+}
+
+/// A correct blend the oracle cannot fully certify: never `wrong`. Where
+/// it abstains, it is for one of the two reasons that do not depend on the
+/// blend being right: the result's tessellation (which differs between
+/// platforms on the tee's walked fillets: this case meshes closed on
+/// Windows and open on Linux CI), or a surface point no certified reading
+/// can place (the tee's walked and elliptic trims).
+fn assert_not_wrong(row: &CaseRow) {
+    match row.verdict {
+        Verdict::Pass => {}
+        Verdict::Inconclusive => assert!(
+            matches!(
+                row.reason.as_deref(),
+                Some("result_mesh_open" | "undecided: surface_outside_zone")
+            ),
+            "{row:#?}"
+        ),
+        _ => panic!("{row:#?}"),
+    }
 }
 
 #[test]
@@ -236,7 +256,7 @@ fn a_one_edge_fillet_is_judged_over_its_g1_ridgeline() {
     assert_eq!(row.edges, Some(1), "{row:#?}");
     let checks = row.checks.as_ref().unwrap();
     assert!(checks.zone_edges.unwrap() > 1, "{row:#?}");
-    assert_eq!(row.verdict, Verdict::Pass, "{row:#?}");
+    assert_not_wrong(&row);
 }
 
 #[test]
@@ -362,6 +382,62 @@ fn a_refusal_that_moves_its_input_is_wrong() {
     let recipe = closed_form_recipe(Op::Fillet, 1.5).recipe;
     let row = evaluate_with(&recipe, None, None, |topo, solid, _: &[EdgeId], _| {
         transform_solid(topo, solid, &Mat4::translation(1.0, 0.0, 0.0)).unwrap();
+        Err::<Blended, _>(OperationsError::InvalidInput {
+            reason: "refused".into(),
+        })
+    });
+    assert_eq!(row.verdict, Verdict::Wrong, "{row:#?}");
+    let reason = row.reason.unwrap();
+    assert!(reason.starts_with("refusal_changed_input"), "{reason}");
+}
+
+#[test]
+fn a_short_edge_whose_profile_goes_unprobed_does_not_pass() {
+    // Re-check of #2440: on a 3-long box edge every profile station of an
+    // R1.5 round lies within 1.5 setbacks (2.25) of an end cap's edges, so
+    // none is probed. A chamfer removing the round's area matches the closed
+    // form there; with no profile point checked it must not pass.
+    let mut recipe = block_recipe(Op::Fillet, 1.5, SelectionKind::OneEdge, Region::Any, 0);
+    let Part::BlockBoss { block, .. } = &mut recipe.part else {
+        unreachable!()
+    };
+    block.size[2] = 3.0;
+    let d = 1.5 * (2.0 * (1.0 - std::f64::consts::FRAC_PI_4)).sqrt();
+    let mut found = None;
+    for pick in 0..40 {
+        recipe.selection.pick = pick;
+        let short = std::cell::Cell::new(false);
+        let row = evaluate_with(&recipe, None, None, |topo, solid, edges, _| {
+            short.set(edges.len() == 1 && (edge_length(topo, edges[0]) - 3.0).abs() < 1e-9);
+            apply_blend(topo, solid, edges, Op::Chamfer, d)
+        });
+        if short.get() && row.checks.as_ref().is_some_and(|c| c.closed_form.is_some()) {
+            found = Some(row);
+            break;
+        }
+    }
+    let row = found.expect("no 3-long box edge with a closed form");
+    assert_ne!(row.verdict, Verdict::Pass, "{row:#?}");
+    let reason = row.reason.unwrap();
+    assert!(reason.contains("profile"), "{reason}");
+}
+
+#[test]
+fn a_refusal_that_replaces_a_pcurve_is_wrong() {
+    // Re-check of #2440: a refusal that stores another pcurve for one
+    // face's use of an edge leaves every solid, face, wire, edge and vertex
+    // reading as before; the arena has still changed.
+    use remus_math::curves2d::{Curve2D, Line2D};
+    use remus_math::vec::{Point2, Vec2};
+    use remus_topology::pcurve::PCurve;
+    let recipe = closed_form_recipe(Op::Fillet, 1.5).recipe;
+    let row = evaluate_with(&recipe, None, None, |topo, solid, _: &[EdgeId], _| {
+        let face = remus_topology::explorer::solid_faces(topo, solid).unwrap()[0];
+        let wire = topo.face(face).unwrap().outer_wire();
+        let edge = topo.wire(wire).unwrap().edges()[0].edge();
+        let line = Line2D::new(Point2::new(0.0, 0.0), Vec2::new(1.0, 0.0)).unwrap();
+        topo.set_pcurve(edge, face, PCurve::new(Curve2D::Line(line), 0.0, 1.0))
+            .unwrap();
         Err::<Blended, _>(OperationsError::InvalidInput {
             reason: "refused".into(),
         })
