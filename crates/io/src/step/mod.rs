@@ -1,6 +1,7 @@
 // Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! STEP (ISO 10303) data exchange.
 
+mod pcurve_chart;
 pub mod reader;
 pub mod writer;
 

@@ -4,6 +4,8 @@
 //! Exports B-Rep solids to ISO 10303-21 (STEP Part 21) format.
 //! Supports planar faces with line edges and NURBS curves/surfaces.
 
+use super::pcurve_chart::{PcurveTransform, cone_vertex_uvs, transform_curve2d};
+
 pub mod assembly {
     //! Opt-in AP203 occurrence export; the legacy body writer stays separate.
 
@@ -679,6 +681,7 @@ struct StepWriteContext {
     surface_map: HashMap<u64, u64>,
     /// STEP PCURVE entities attached to each shared EDGE_CURVE.
     edge_pcurve_map: HashMap<u64, Vec<u64>>,
+    wrote_cone_pcurve: bool,
 }
 
 /// Product structure entity IDs.
@@ -703,6 +706,7 @@ impl StepWriteContext {
             edge_map: HashMap::new(),
             surface_map: HashMap::new(),
             edge_pcurve_map: HashMap::new(),
+            wrote_cone_pcurve: false,
         }
     }
 
@@ -1115,7 +1119,7 @@ impl StepWriteContext {
                     let coedge = topo.coedge(coedge_id).map_err(topo_err)?;
                     if let Some(pcurve) = coedge.pcurve() {
                         Self::validate_pcurve_use(topo, face_id, coedge_id, pcurve)?;
-                        let pcurve_id = self.write_pcurve(surface_id, pcurve)?;
+                        let pcurve_id = self.write_pcurve(surface_id, face.surface(), pcurve)?;
                         self.edge_pcurve_map
                             .entry(coedge.edge().index() as u64)
                             .or_default()
@@ -1217,7 +1221,35 @@ impl StepWriteContext {
         Ok(())
     }
 
-    fn write_pcurve(&mut self, surface_id: u64, pcurve: &PCurve) -> Result<u64, IoError> {
+    fn write_pcurve(
+        &mut self,
+        surface_id: u64,
+        surface: &FaceSurface,
+        pcurve: &PCurve,
+    ) -> Result<u64, IoError> {
+        let axial;
+        let pcurve = if let FaceSurface::Cone(cone) = surface {
+            // The exported CONICAL_SURFACE is placed at its apex with
+            // reference radius zero. Its signed STEP V is axial distance.
+            let transform = PcurveTransform::diagonal(1.0, cone.half_angle().sin());
+            let (curve, scale, shift) =
+                transform_curve2d(transform, pcurve.curve().clone(), surface_id, true).map_err(
+                    |error| IoError::InvalidTopology {
+                        reason: format!(
+                            "cannot write cone pcurve on surface #{surface_id}: {error}"
+                        ),
+                    },
+                )?;
+            axial = PCurve::new(
+                curve,
+                pcurve.t_start().mul_add(scale, shift),
+                pcurve.t_end().mul_add(scale, shift),
+            );
+            self.wrote_cone_pcurve = true;
+            &axial
+        } else {
+            pcurve
+        };
         let basis = self.write_curve2d(pcurve.curve());
         let (start, end, sense) = if pcurve.t_end() >= pcurve.t_start() {
             (pcurve.t_start(), pcurve.t_end(), ".T.")
@@ -2009,10 +2041,15 @@ impl StepWriteContext {
             "'remus STEP export'".to_string()
         };
         let _ = writeln!(out, "FILE_DESCRIPTION(({description}), '2;1');");
+        let preprocessor = if self.wrote_cone_pcurve {
+            "remus STEP"
+        } else {
+            "remus"
+        };
         let _ = writeln!(
             out,
             "FILE_NAME({file_name}, {timestamp}, (''), (''), \
-             'remus', 'remus', '');"
+             '{preprocessor}', 'remus', '');"
         );
         let _ = writeln!(out, "FILE_SCHEMA(('CONFIG_CONTROL_DESIGN'));");
         let _ = writeln!(out, "ENDSEC;");
@@ -2144,18 +2181,19 @@ pub(crate) fn export_pcurve_winding(
             return Ok(remus_topology::PeriodicWinding::ZERO);
         }
     };
-    let principal_start =
-        surface
-            .project_point(start_point)
-            .ok_or_else(|| IoError::InvalidTopology {
-                reason: format!("cannot project pcurve start onto {}", surface.type_tag()),
-            })?;
-    let principal_end =
-        surface
-            .project_point(end_point)
-            .ok_or_else(|| IoError::InvalidTopology {
-                reason: format!("cannot project pcurve end onto {}", surface.type_tag()),
-            })?;
+    let (principal_start, principal_end) = if let FaceSurface::Cone(cone) = surface {
+        let (start, end) = cone_vertex_uvs(cone, (start_point, end_point));
+        ((start.x(), start.y()), (end.x(), end.y()))
+    } else {
+        let project = |point| {
+            surface
+                .project_point(point)
+                .ok_or_else(|| IoError::InvalidTopology {
+                    reason: format!("cannot project pcurve endpoint onto {}", surface.type_tag()),
+                })
+        };
+        (project(start_point)?, project(end_point)?)
+    };
     let uv_start = pcurve.evaluate(pcurve.t_start());
     let uv_end = pcurve.evaluate(pcurve.t_end());
     let axis_winding = |start: f64,
