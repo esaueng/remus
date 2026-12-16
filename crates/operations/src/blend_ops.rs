@@ -2039,6 +2039,9 @@ fn walking_fillet(
         if !rail_chains {
             builder.without_rail_chains();
         }
+        if runs_out {
+            builder.with_runout_bands();
+        }
         let result = builder.build()?;
         validate_complete_blend(
             t,

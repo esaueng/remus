@@ -487,6 +487,7 @@ fn a_cavity_in_the_wall_stays_in_its_own_shell() {
     assert_eq!(edges.len(), 4);
 
     let mut builder = remus_blend::fillet_builder::FilletBuilder::new(&mut topo, solid);
+    builder.with_runout_bands();
     builder.add_edges(&edges, 2.0);
     let result = builder.build().unwrap();
     verify(&topo, result.solid, "R2 with a cavity");
@@ -499,4 +500,164 @@ fn a_cavity_in_the_wall_stays_in_its_own_shell() {
     assert_eq!(data.inner_shells().len(), 1);
     let inner = topo.shell(data.inner_shells()[0]).unwrap().faces().to_vec();
     assert_eq!(inner, cavity_faces);
+}
+
+/// `fillet_cascade` refused with `reason`, the input untouched.
+fn assert_refused(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    r: f64,
+    reason: &str,
+    label: &str,
+) {
+    let before = measure::solid_volume(topo, solid, 0.01).unwrap();
+    let edges = filter_filletable_edges(topo, solid, edges).unwrap();
+    assert!(!edges.is_empty(), "{label}: no filletable edges");
+    let refusal = match fillet_cascade(topo, solid, &edges, r) {
+        Ok(built) => panic!("{label} built {:?}", built.solid),
+        Err(error) => error.to_string(),
+    };
+    assert!(refusal.contains(reason), "{label}: {refusal}");
+    verify(topo, solid, label);
+    let after = measure::solid_volume(topo, solid, 0.01).unwrap();
+    assert!(
+        (after - before).abs() <= 1e-9 * before,
+        "{label}: the input changed"
+    );
+}
+
+/// The builder in `remus-blend` checks no band's clearance, so it builds
+/// bands that run out at both ends only when asked to: by default it keeps
+/// the refusal it gave before, so a radius too large for the part cannot be
+/// built through it either.
+#[test]
+fn the_blend_builder_builds_runout_bands_only_when_asked() {
+    for (radius, r) in [(OUTER, 2.0), (OUTER, 40.0), (BORE, 11.0)] {
+        let (mut topo, solid) = load();
+        let edges = seam(&topo, solid, radius);
+        let mut builder = remus_blend::fillet_builder::FilletBuilder::new(&mut topo, solid);
+        builder.add_edges(&edges, r);
+        match builder.build() {
+            Err(_) => {}
+            Ok(result) => assert!(
+                !result.failed.is_empty() || result.solid == solid,
+                "R{r} on the radius {radius} seam built through the default builder"
+            ),
+        }
+    }
+    let (mut topo, solid) = load();
+    let edges = seam(&topo, solid, OUTER);
+    let mut builder = remus_blend::fillet_builder::FilletBuilder::new(&mut topo, solid);
+    builder.with_runout_bands();
+    builder.add_edges(&edges, 2.0);
+    let result = builder.build().unwrap();
+    verify(&topo, result.solid, "R2 with run-out bands");
+}
+
+/// A slot 0.12 wide cut through the wall just above the bore's seam: a bore
+/// fillet of 4 would run its band through the slot's faces. Only a narrow
+/// strip of the band crosses it, between any grid of samples.
+#[test]
+fn a_band_through_a_narrow_slot_is_refused() {
+    use remus_operations::boolean::{BooleanOp, boolean};
+    let (mut topo, tee) = load();
+    let slot = remus_operations::primitives::make_box(&mut topo, 38.0, 0.12, 0.30).unwrap();
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        slot,
+        &remus_math::mat::Mat4::translation(13.05, 0.15, 13.02),
+    )
+    .unwrap();
+    let solid = boolean(&mut topo, BooleanOp::Cut, tee, slot).unwrap();
+    let edges = seam(&topo, solid, BORE);
+    assert_refused(
+        &mut topo,
+        solid,
+        &edges,
+        4.0,
+        "band runs through a face of the part",
+        "bore R4 under a slot",
+    );
+}
+
+/// The branch cut off at `z = 18.99`: an outer fillet of 4 runs its contact
+/// on the branch up to `z ≈ 19.0`, past the new cap, on the half whose band
+/// crosses the branch's own seam.
+#[test]
+fn a_contact_past_a_cap_is_refused() {
+    use remus_operations::boolean::{BooleanOp, boolean};
+    let (mut topo, tee) = load();
+    let cap = remus_operations::primitives::make_box(&mut topo, 100.0, 100.0, 50.0).unwrap();
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        cap,
+        &remus_math::mat::Mat4::translation(-50.0, -50.0, 18.99),
+    )
+    .unwrap();
+    let solid = boolean(&mut topo, BooleanOp::Cut, tee, cap).unwrap();
+    let positive: Vec<EdgeId> = seam(&topo, solid, OUTER)
+        .into_iter()
+        .filter(|&edge| {
+            let data = topo.edge(edge).unwrap();
+            let start = topo.vertex(data.start()).unwrap().point();
+            let end = topo.vertex(data.end()).unwrap().point();
+            start.x() + end.x() > 0.0
+        })
+        .collect();
+    assert_eq!(positive.len(), 2, "the +x half of the outer seam");
+    assert_refused(
+        &mut topo,
+        solid,
+        &positive,
+        4.0,
+        "band leaves its support",
+        "outer R4 under a cap at 18.99",
+    );
+    // A radius whose contact stays below the cap builds.
+    let filleted = fillet(&mut topo, solid, &positive, 2.0);
+    verify(&topo, filleted, "outer R2 under a cap at 18.99");
+}
+
+/// A bore fillet of 10.25 breaks out through the outer seam's ridge by about
+/// 0.002, less than a thousandth of its radius.
+#[test]
+fn a_band_just_through_the_outer_ridge_is_refused() {
+    let (mut topo, solid) = load();
+    let edges = seam(&topo, solid, BORE);
+    assert_refused(
+        &mut topo,
+        solid,
+        &edges,
+        10.25,
+        "band runs through a face of the part",
+        "bore R10.25",
+    );
+}
+
+/// Both seams in one call: each band is read against the faces of the part
+/// it does not roll on, the other seam's bands' supports included.
+#[test]
+fn both_seams_fillet_in_one_call() {
+    let (mut topo, solid) = load();
+    let mut edges = seam(&topo, solid, OUTER);
+    edges.extend(seam(&topo, solid, BORE));
+    assert_eq!(edges.len(), 8);
+    let both = fillet(&mut topo, solid, &edges, 0.5);
+    assert_band_census(&topo, solid, both, 4);
+    verify(&topo, both, "both seams at R0.5");
+    check_probes(
+        &topo,
+        both,
+        &seam_probes(OUTER, 0.5, &[-1.0, 1.0], 0.01),
+        true,
+        "both seams at R0.5, outer seam",
+    );
+    check_probes(
+        &topo,
+        both,
+        &seam_probes(BORE, 0.5, &[-1.0, 1.0], 0.01),
+        false,
+        "both seams at R0.5, bore seam",
+    );
 }

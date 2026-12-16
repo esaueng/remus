@@ -55,6 +55,9 @@ pub struct FilletBuilder<'a> {
     /// Whether a chain refused as a seam crossing may be built as one band
     /// along a shared face (`rail_chain`).
     rail_chains: bool,
+    /// Whether chains that run out at both ends may be built as one band
+    /// each (`ridge_chain`); see [`Self::with_runout_bands`].
+    runout_bands: bool,
 }
 
 impl<'a> FilletBuilder<'a> {
@@ -67,6 +70,7 @@ impl<'a> FilletBuilder<'a> {
             edge_sets: Vec::new(),
             external_support_side: false,
             rail_chains: true,
+            runout_bands: false,
         }
     }
 
@@ -88,6 +92,21 @@ impl<'a> FilletBuilder<'a> {
     /// rail chain only for the seam-crossing refusal.
     pub fn without_rail_chains(&mut self) -> &mut Self {
         self.rail_chains = false;
+        self
+    }
+
+    /// Build chains whose two faces are tangent at both of their ends (the
+    /// halves of an equal-diameter pipe tee's seam) as one band each, running
+    /// out to nothing at those ends.
+    ///
+    /// Off by default: such a band has no stripe end or vertex blend to stop
+    /// a radius too large for the part, so it can run through another face or
+    /// off its support, and this builder does not check that. A caller that
+    /// turns it on must prove the band clear of the part before accepting it,
+    /// as the operations crate's fillet does. Without it such a selection is
+    /// refused as before, at the vertices the chains share.
+    pub fn with_runout_bands(&mut self) -> &mut Self {
+        self.runout_bands = true;
         self
     }
 
@@ -129,6 +148,7 @@ impl<'a> FilletBuilder<'a> {
     pub fn build(self) -> Result<BlendResult, BlendError> {
         let external_support_side = self.external_support_side;
         let rail_chains = self.rail_chains;
+        let runout_bands = self.runout_bands;
         // Keep each edge set beside its RadiusLaw via a shared index.
         let mut seeds_by_law: Vec<Vec<EdgeId>> = Vec::with_capacity(self.edge_sets.len());
         let mut laws: Vec<RadiusLaw> = Vec::with_capacity(self.edge_sets.len());
@@ -246,8 +266,12 @@ impl<'a> FilletBuilder<'a> {
         // band narrows to nothing at its end vertices, so chains meeting at
         // those vertices need no vertex blend, and a stripe could not end
         // there either. Each is one band from end to end. No other route
-        // builds such a chain, so it is taken on the first pass too.
-        if !external_support_side && let [RadiusLaw::Constant(radius)] = laws.as_slice() {
+        // builds such a chain, so it is taken on the first pass too, but only
+        // for a caller that checks the band's clearance.
+        if runout_bands
+            && !external_support_side
+            && let [RadiusLaw::Constant(radius)] = laws.as_slice()
+        {
             let chains: Vec<Vec<EdgeId>> =
                 chain_work.iter().map(|(chain, _)| chain.clone()).collect();
             if crate::ridge_chain::all_run_out_at_both_ends(topo, &adjacency, &chains)? {
