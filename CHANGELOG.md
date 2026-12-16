@@ -15,9 +15,11 @@ historical predecessor-line records, retained for provenance. The
   within the same distance wherever the path lies. Gaps that used to be
   bridged far from the origin now stay open or are refused, so close
   them when you mean to. A closed path whose edges run past each other
-  at a joint, even within the join distance, is refused. Round corners
-  can now use up the straight between two rounds exactly, and a short
-  straight they leave is kept wherever the path lies.
+  at a joint, even within the join distance, is refused. Arcs are read
+  on their curves between their trims, so a vertex a little off its arc
+  no longer changes the sweep. Round corners can now use up the
+  straight between two rounds exactly, and a short straight they leave
+  is kept wherever the path lies when the profile is square to it.
 
 ## 2026.3.3 (release candidate)
 

@@ -727,3 +727,82 @@ fn a_closed_path_keeps_short_runs_between_its_rounds() {
         }
     }
 }
+
+/// Second scoped recheck of #2423: the run tests that keep a 2e-7 run between
+/// rounds read only a run square to the profile, whose band is an exact
+/// cylinder between coaxial rims. With the R1 disc tilted to the normal
+/// `(1, 0.25, 0)` (0.245 rad off the path), the band is a fitted face that
+/// the mesher could not keep closed: runs of 2e-7, 4e-7 and 1e-6 between the
+/// R5 rounds were built with 18 open mesh edges at deflection 0.05 and 12 at
+/// 0.01 (2e-7). They are refused as before, with the topology unchanged, at
+/// the origin and ±1e8 out, either edge order. The tilted disc along the
+/// exact rise of 10 (no run left) and, at the origin, along a 1e-3 run is
+/// valid, closed at both deflections and swept at `π cos 0.245 · L` for the
+/// centre line's length `L` (the section's area square to the path), read
+/// to 1e-9 at the origin. Far out it is valid and closed; its volume
+/// readings there are looser and unchanged by this review (`solid_volume`
+/// 3.5e-4 off at −1e8, `mass_properties` 1.02e-9).
+#[test]
+fn a_tilted_profile_keeps_no_run_it_cannot_mesh() {
+    let normal = Vec3::new(1.0, 0.25, 0.0).normalize().unwrap();
+    let square_area = PI * normal.x();
+    for offset in [0.0, 1e8, -1e8] {
+        // `(run, kept)`: the band left between the rounds, and whether it
+        // is built (with no run, or 1e-3 at the origin as before).
+        for (run, kept) in [
+            (0.0, true),
+            (2e-7, false),
+            (4e-7, false),
+            (1e-6, false),
+            (1e-3, true),
+        ] {
+            if run > 0.0 && kept && offset != 0.0 {
+                continue;
+            }
+            for reversed in [false, true] {
+                let label = format!("run {run} at x = {offset}, reversed {reversed}");
+                let rise = 10.0 + run;
+                let o = |x: f64, y: f64| p(offset + x, y, 0.0);
+                let mut topo = Topology::new();
+                let profile = disc_at(&mut topo, o(0.0, 0.0), normal);
+                let mut path = vec![
+                    line(&mut topo, o(0.0, 0.0), o(20.0, 0.0)),
+                    line(&mut topo, o(20.0, 0.0), o(20.0, rise)),
+                    line(&mut topo, o(20.0, rise), o(40.0, rise)),
+                ];
+                if reversed {
+                    path.reverse();
+                }
+                let slots = topo.allocated_slot_count();
+                let swept = sweep_exact_with_options(&mut topo, profile, &path, &round(5.0));
+                if kept {
+                    let solid = swept.unwrap();
+                    if offset == 0.0 {
+                        let exact = square_area * (30.0 + 5.0 * PI + run);
+                        assert_solid(&topo, solid, exact, &label);
+                        let mass = crate::measure::mass_properties(&topo, solid).unwrap().mass;
+                        assert!(rel(mass, exact) < 1e-9, "{label}: mass {mass} vs {exact}");
+                        continue;
+                    }
+                    // Far out the volume readings of these fitted bands are
+                    // looser (see above): the claim here is that they close.
+                    let report = crate::validate::validate_solid(&topo, solid).unwrap();
+                    assert!(report.is_valid(), "{label}: {report:?}");
+                    for deflection in [0.05, 0.01] {
+                        let mesh =
+                            crate::tessellate::tessellate_solid(&topo, solid, deflection).unwrap();
+                        assert_eq!(open_mesh_edges(&mesh), 0, "{label} at {deflection}");
+                    }
+                    continue;
+                }
+                assert!(
+                    matches!(&swept, Err(OperationsError::InvalidInput { reason })
+                        if reason.contains("could meet itself")
+                            || reason.contains("transversally")),
+                    "{label}: {swept:?}"
+                );
+                assert_eq!(topo.allocated_slot_count(), slots, "{label}");
+            }
+        }
+    }
+}

@@ -495,40 +495,101 @@ fn a_short_band_of_a_long_torus_measures_pappus() {
     }
 }
 
-/// An arc of radius `PATH` about `centre` from angle `a` to `b`, counter-
-/// clockwise about +Z or, when `clockwise`, about −Z (the angle measured
-/// from +X towards −Y).
-fn arc_about(topo: &mut Topology, centre: Point3, a: f64, b: f64, clockwise: bool) -> EdgeId {
-    let (normal, side) = if clockwise { (-Z, -Y) } else { (Z, Y) };
+/// How a ring is travelled: counter-clockwise about +Z; clockwise on a
+/// circle about −Z (its angle measured from +X towards −Y); or clockwise on
+/// the circle about +Z, its trims descending.
+#[derive(Debug, Clone, Copy)]
+enum Travel {
+    Counter,
+    Clockwise,
+    Descending,
+}
+
+const TRAVELS: [Travel; 3] = [Travel::Counter, Travel::Clockwise, Travel::Descending];
+
+/// An arc of radius `PATH` about `centre` from angle `a` to `b` (`a < b`,
+/// along the ring the way `travel` goes round it), its start vertex moved
+/// `shift[0]` back along the way it is travelled and its end vertex
+/// `shift[1]` on along it, with vertex tolerance `tolerance`.
+fn arc_with_ends(
+    topo: &mut Topology,
+    centre: Point3,
+    [a, b]: [f64; 2],
+    travel: Travel,
+    shift: [f64; 2],
+    tolerance: f64,
+) -> EdgeId {
+    let (normal, side, a, b) = match travel {
+        Travel::Counter => (Z, Y, a, b),
+        Travel::Clockwise => (-Z, -Y, a, b),
+        Travel::Descending => (Z, Y, -a, -b),
+    };
     let circle = Circle3D::with_axes(centre, normal, PATH, X, side).unwrap();
-    let start = topo.add_vertex(Vertex::new(circle.evaluate(a), 1e-7));
-    let end = topo.add_vertex(Vertex::new(circle.evaluate(b), 1e-7));
+    let way = (b - a).signum();
+    let start = circle.evaluate(a) - circle.tangent(a) * (way * shift[0]);
+    let end = circle.evaluate(b) + circle.tangent(b) * (way * shift[1]);
+    let start = topo.add_vertex(Vertex::new(start, tolerance));
+    let end = topo.add_vertex(Vertex::new(end, tolerance));
     let mut edge = Edge::new(start, end, EdgeCurve::Circle(circle));
     edge.set_trim(Some((a, b)));
     topo.add_edge(edge)
 }
 
-/// The tube swept along two arcs of the ring, `[0, mid_first]` and
-/// `[mid_second, end]` (angles), given in either order and travelled either
-/// way round.
-fn two_arcs(
+/// The tube swept along two arcs of the ring about `centre`, `[0, first_end]`
+/// and `[second_start, second_end]` (angles the way `travel` goes round),
+/// given in either order, with the vertices at the arcs' ends moved by
+/// `shifts` as [`arc_with_ends`] moves them (tolerance 2e-7 when any is).
+fn two_arcs_about(
     topo: &mut Topology,
-    offset: f64,
+    centre: Point3,
     angles: [f64; 3],
     reversed: bool,
-    clockwise: bool,
+    travel: Travel,
+    shifts: [[f64; 2]; 2],
 ) -> (FaceId, Vec<EdgeId>) {
     let [first_end, second_start, second_end] = angles;
-    let centre = p(offset, 0.0, 0.0);
-    let first = arc_about(topo, centre, 0.0, first_end, clockwise);
-    let second = arc_about(topo, centre, second_start, second_end, clockwise);
+    let tolerance = if shifts == [[0.0; 2]; 2] { 1e-7 } else { 2e-7 };
+    let first = arc_with_ends(topo, centre, [0.0, first_end], travel, shifts[0], tolerance);
+    let second = arc_with_ends(
+        topo,
+        centre,
+        [second_start, second_end],
+        travel,
+        shifts[1],
+        tolerance,
+    );
     let path = if reversed {
         vec![second, first]
     } else {
         vec![first, second]
     };
-    let face = section(topo, p(offset + PATH, 0.0, 0.0), Y, TUBE, Some(BORE));
+    let face = section(
+        topo,
+        centre + Vec3::new(PATH, 0.0, 0.0),
+        Y,
+        TUBE,
+        Some(BORE),
+    );
     (face, path)
+}
+
+/// The ring's two halves about `(offset, 0, 0)` with their vertices on
+/// their carriers.
+fn two_arcs(
+    topo: &mut Topology,
+    offset: f64,
+    angles: [f64; 3],
+    reversed: bool,
+    travel: Travel,
+) -> (FaceId, Vec<EdgeId>) {
+    two_arcs_about(
+        topo,
+        p(offset, 0.0, 0.0),
+        angles,
+        reversed,
+        travel,
+        [[0.0; 2]; 2],
+    )
 }
 
 /// Review of #2423 (scoped recheck): two half turns that run 5e-7 past each
@@ -537,24 +598,29 @@ fn two_arcs(
 /// back to the joint, the turn check saw exactly one turn and the ring was
 /// built capless. The overlap at the closure (`[π, 2π + 2.5e-8]`) and at
 /// the joint between the halves (`[0, π + 2.5e-8]`), each with the path
-/// given either way round and travelled either way, at the origin and 1e8
-/// out (100 km in millimetres).
+/// given either way round and travelled either way (clockwise both on a
+/// circle about −Z and on one about +Z with descending trims), about the
+/// origin, 1e8 out along x and 2e8 out along y (100 and 200 km in
+/// millimetres). The overlap is read on the carriers, anchor and offset
+/// apart: 2e8 out along y it was hidden in sixteen roundings of the
+/// coordinate (7.1e-7) and the ring was built whole (the second recheck).
 #[test]
 fn halves_that_run_past_each_other_are_refused() {
     let past = 5e-7 / PATH;
-    for offset in [0.0, 1e8] {
+    for centre in [p(0.0, 0.0, 0.0), p(1e8, 0.0, 0.0), p(0.0, 2e8, 0.0)] {
         for (where_, angles) in [
             ("closure", [PI, PI, 2.0 * PI + past]),
             ("joint", [PI + past, PI, 2.0 * PI]),
         ] {
             for reversed in [false, true] {
-                for clockwise in [false, true] {
+                for travel in TRAVELS {
                     let label = format!(
-                        "overlap at the {where_} at {offset}, reversed {reversed}, clockwise \
-                         {clockwise}"
+                        "overlap at the {where_} about {centre:?}, reversed {reversed}, \
+                         {travel:?}"
                     );
                     let mut topo = Topology::new();
-                    let (face, path) = two_arcs(&mut topo, offset, angles, reversed, clockwise);
+                    let (face, path) =
+                        two_arcs_about(&mut topo, centre, angles, reversed, travel, [[0.0; 2]; 2]);
                     let slots = topo.allocated_slot_count();
                     let swept = sweep_exact(&mut topo, face, &path);
                     assert!(
@@ -569,8 +635,8 @@ fn halves_that_run_past_each_other_are_refused() {
     }
 }
 
-/// The overlap's neighbours, every order and direction at the origin and 1e8
-/// out: an exact turn and halves 5e-7 and 9.9e-7 short of meeting (within
+/// The overlap's neighbours, every order and direction (both clockwise
+/// spellings) at the origin and 1e8 out: an exact turn and halves 5e-7 and 9.9e-7 short of meeting (within
 /// the join) close into the ring at Pappus with the bore a cavity, the short
 /// joint at the closure or between the halves; 1.01e-6 and 1.75e-6 short
 /// (past the join) stay open with both caps.
@@ -585,13 +651,13 @@ fn halves_that_meet_or_fall_short_are_ringed_or_left_open() {
                 ("joint", [PI - shy, PI, 2.0 * PI]),
             ] {
                 for reversed in [false, true] {
-                    for clockwise in [false, true] {
+                    for travel in TRAVELS {
                         let label = format!(
                             "{gap} short at the {where_} at {offset}, reversed {reversed}, \
-                             clockwise {clockwise}"
+                             {travel:?}"
                         );
                         let mut topo = Topology::new();
-                        let (face, path) = two_arcs(&mut topo, offset, angles, reversed, clockwise);
+                        let (face, path) = two_arcs(&mut topo, offset, angles, reversed, travel);
                         let solid = sweep_exact(&mut topo, face, &path).unwrap();
                         let report = crate::validate::validate_solid(&topo, solid).unwrap();
                         assert!(report.is_valid(), "{label}: {report:?}");
@@ -610,6 +676,132 @@ fn halves_that_meet_or_fall_short_are_ringed_or_left_open() {
                         let mass = crate::measure::mass_properties(&topo, solid).unwrap().mass;
                         assert!(rel(mass, exact) < 1e-9, "{label}: mass {mass} vs {exact}");
                     }
+                }
+            }
+        }
+    }
+}
+
+/// The ring of [`halves_that_run_past_each_other_are_refused`] 2e8 out along
+/// y, where its closure and joint lie along y: halves meeting in an exact
+/// turn close into the ring at Pappus with the bore a cavity, every order
+/// and direction. (Halves 5e-7 short there are still refused in half the
+/// orders as turning more than once, as before #2423's scoped rechecks: the
+/// joined arc's turn is read from points rounded 2e8 out, 1.5e-9 rad, past
+/// the angular tolerance.)
+#[test]
+fn halves_that_meet_2e8_out_along_their_joints_are_ringed() {
+    let area = PI * BORE.mul_add(-BORE, TUBE * TUBE);
+    let exact = area * PATH * 2.0 * PI;
+    for reversed in [false, true] {
+        for travel in TRAVELS {
+            let label = format!("reversed {reversed}, {travel:?}");
+            let mut topo = Topology::new();
+            let (face, path) = two_arcs_about(
+                &mut topo,
+                p(0.0, 2e8, 0.0),
+                [PI, PI, 2.0 * PI],
+                reversed,
+                travel,
+                [[0.0; 2]; 2],
+            );
+            let solid = sweep_exact(&mut topo, face, &path).unwrap();
+            assert_ring(&topo, solid, exact, &label);
+        }
+    }
+}
+
+/// A closed ring at Pappus: valid, the bore its one cavity, four tori and no
+/// caps, `solid_volume` and `mass_properties` within 1e-9 of `exact`.
+fn assert_ring(topo: &Topology, solid: SolidId, exact: f64, label: &str) {
+    let report = crate::validate::validate_solid(topo, solid).unwrap();
+    assert!(report.is_valid(), "{label}: {report:?}");
+    assert_eq!(
+        topo.solid(solid).unwrap().inner_shells().len(),
+        1,
+        "{label}"
+    );
+    assert_eq!(census(topo, solid), (0, 4), "{label}");
+    let read = crate::measure::solid_volume(topo, solid, 0.1).unwrap();
+    assert!(rel(read, exact) < 1e-9, "{label}: {read} vs {exact}");
+    let mass = crate::measure::mass_properties(topo, solid).unwrap().mass;
+    assert!(rel(mass, exact) < 1e-9, "{label}: mass {mass} vs {exact}");
+}
+
+/// Second scoped recheck of #2423: a vertex standing off its arc within its
+/// tolerance is no overlap. Each of the four vertices at the ring's two
+/// joints (the halves' ends at the closure and between them), stored 1.5e-7
+/// past where its arc ends, along the way the ring runs (an end on beyond
+/// the joint, a start back before it), with tolerance 2e-7: the carriers
+/// meet exactly, and the ring is built at Pappus, every order and direction
+/// at the origin and 1e8 out. It was refused as running back over itself,
+/// and before that built valid at half its volume in half the orders, the
+/// arc read from its vertices but turned by its trims. The other way round, halves whose carriers run
+/// 5e-7 past each other with the overlapping arc's vertex stored at the
+/// joint, so the vertices meet, are refused with the topology unchanged: a
+/// vertex never hides an overlap of its carrier.
+#[test]
+fn a_vertex_off_its_arc_neither_makes_nor_hides_an_overlap() {
+    let area = PI * BORE.mul_add(-BORE, TUBE * TUBE);
+    let exact = area * PATH * 2.0 * PI;
+    let off = 1.5e-7;
+    let past = 5e-7 / PATH;
+    for centre in [p(0.0, 0.0, 0.0), p(1e8, 0.0, 0.0)] {
+        // `[arc][start or end]`: the end of the first half and the start of
+        // the second meet between the halves, the end of the second and the
+        // start of the first at the closure.
+        for (arc, end) in [(0, 1), (1, 0), (1, 1), (0, 0)] {
+            for reversed in [false, true] {
+                for travel in TRAVELS {
+                    let label = format!(
+                        "vertex {end} of arc {arc} off its carrier about {centre:?}, \
+                         reversed {reversed}, {travel:?}"
+                    );
+                    let mut shifts = [[0.0; 2]; 2];
+                    shifts[arc][end] = off;
+                    let mut topo = Topology::new();
+                    let (face, path) = two_arcs_about(
+                        &mut topo,
+                        centre,
+                        [PI, PI, 2.0 * PI],
+                        reversed,
+                        travel,
+                        shifts,
+                    );
+                    let solid = sweep_exact(&mut topo, face, &path).unwrap();
+                    assert_ring(&topo, solid, exact, &label);
+                }
+            }
+        }
+        for (where_, angles, shifts) in [
+            (
+                "closure",
+                [PI, PI, 2.0 * PI + past],
+                [[0.0, 0.0], [0.0, -5e-7]],
+            ),
+            (
+                "joint",
+                [PI + past, PI, 2.0 * PI],
+                [[0.0, -5e-7], [0.0, 0.0]],
+            ),
+        ] {
+            for reversed in [false, true] {
+                for travel in TRAVELS {
+                    let label = format!(
+                        "overlap at the {where_} hidden by its vertex about {centre:?}, \
+                         reversed {reversed}, {travel:?}"
+                    );
+                    let mut topo = Topology::new();
+                    let (face, path) =
+                        two_arcs_about(&mut topo, centre, angles, reversed, travel, shifts);
+                    let slots = topo.allocated_slot_count();
+                    let swept = sweep_exact(&mut topo, face, &path);
+                    assert!(
+                        matches!(&swept, Err(OperationsError::InvalidInput { reason })
+                            if reason.contains("runs back over itself")),
+                        "{label}: {swept:?}"
+                    );
+                    assert_eq!(topo.allocated_slot_count(), slots, "{label}");
                 }
             }
         }

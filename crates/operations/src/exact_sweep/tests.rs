@@ -1135,3 +1135,45 @@ fn oblique_profiles_into_a_turn_build_exactly() {
         }
     }
 }
+
+/// Review of #2423 (scoped recheck): a run square to the profile is held to
+/// the rounding of the coordinates its two sections are placed at, not only
+/// to its own ends'. An R1 disc centred 1e11 out along x, square to x, swept
+/// along a 2.5e-6 run at the origin places both sections on one plane (the
+/// run is below the rounding of x there): it was built as a zero-volume body
+/// with an open mesh, and is refused with the topology unchanged, swept
+/// either way along x, 1e11 out on either side. At the origin the same disc
+/// builds the 2.5e-6 slab: valid, closed at both deflections, `π × 2.5e-6`.
+#[test]
+fn a_run_whose_sections_round_onto_one_plane_is_refused() {
+    let run = 2.5e-6;
+    for x in [1e11, -1e11, 0.0] {
+        for sense in [1.0, -1.0] {
+            let label = format!("disc at x = {x}, run {}", sense * run);
+            let mut topo = Topology::new();
+            let face = circle_face(&mut topo, p(x, 0.0, 0.0), X, 1.0);
+            let path = [line(&mut topo, p(0.0, 0.0, 0.0), p(sense * run, 0.0, 0.0))];
+            let slots = topo.allocated_slot_count();
+            let swept = sweep_exact(&mut topo, face, &path);
+            if x != 0.0 {
+                assert!(
+                    matches!(&swept, Err(OperationsError::InvalidInput { reason })
+                        if reason.contains("does not cross the sweep profile's plane")),
+                    "{label}: {swept:?}"
+                );
+                assert_eq!(topo.allocated_slot_count(), slots, "{label}");
+                continue;
+            }
+            let solid = swept.unwrap();
+            assert_valid(&topo, solid, &label);
+            for deflection in [0.05, 0.01] {
+                let mesh = crate::tessellate::tessellate_solid(&topo, solid, deflection).unwrap();
+                assert_eq!(open_mesh_edges(&mesh), 0, "{label} at {deflection}");
+            }
+            let exact = PI * run;
+            assert!(rel(volume(&topo, solid), exact) < 1e-9, "{label}");
+            let read = crate::measure::solid_volume(&topo, solid, 0.05).unwrap();
+            assert!(rel(read, exact) < 1e-9, "{label}: {read} vs {exact}");
+        }
+    }
+}

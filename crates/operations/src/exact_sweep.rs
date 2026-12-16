@@ -552,12 +552,52 @@ impl Segment {
     }
 }
 
+/// Where a path edge's carrier ends, as an anchor and an offset from it
+/// kept apart: an arc's centre and its radius vector at the trim, or a
+/// line's vertex with no offset. Two ends compared anchor to anchor and
+/// offset to offset are read to the size of the gap between them, not to
+/// the size of their coordinates (see [`refuse_overlaps`]).
+#[derive(Debug, Clone, Copy)]
+struct CarrierEnd {
+    anchor: Point3,
+    offset: Vec3,
+}
+
+/// The carrier ends of a path edge, in the direction it is travelled.
+#[derive(Debug, Clone, Copy)]
+struct CarrierEnds {
+    start: CarrierEnd,
+    end: CarrierEnd,
+}
+
+/// One path edge as read: its segment (on its carrier), its carrier's ends,
+/// and its vertices, by which the chain is linked.
+#[derive(Debug, Clone, Copy)]
+struct PathEdge {
+    segment: Segment,
+    carrier: CarrierEnds,
+    vertices: (Point3, Point3),
+}
+
+impl PathEdge {
+    fn reversed(self) -> Self {
+        Self {
+            segment: self.segment.reversed(),
+            carrier: CarrierEnds {
+                start: self.carrier.end,
+                end: self.carrier.start,
+            },
+            vertices: (self.vertices.1, self.vertices.0),
+        }
+    }
+}
+
 /// Read one path edge in its natural direction.
 fn read_segment(
     topo: &Topology,
     edge_id: EdgeId,
     index: usize,
-) -> Result<Segment, OperationsError> {
+) -> Result<PathEdge, OperationsError> {
     let edge = topo.edge(edge_id)?;
     let start = topo.vertex(edge.start())?.point();
     let end = topo.vertex(edge.end())?.point();
@@ -569,12 +609,23 @@ fn read_segment(
                     "exact sweep path edge {index} has zero length"
                 )));
             };
-            Ok(Segment {
-                start,
-                end,
-                start_tangent: t,
-                end_tangent: t,
-                motion: Motion::Translate(d),
+            let at = |anchor| CarrierEnd {
+                anchor,
+                offset: Vec3::new(0.0, 0.0, 0.0),
+            };
+            Ok(PathEdge {
+                segment: Segment {
+                    start,
+                    end,
+                    start_tangent: t,
+                    end_tangent: t,
+                    motion: Motion::Translate(d),
+                },
+                carrier: CarrierEnds {
+                    start: at(start),
+                    end: at(end),
+                },
+                vertices: (start, end),
             })
         }
         EdgeCurve::Circle(c) => {
@@ -597,16 +648,33 @@ fn read_segment(
             }
             let axis = if span > 0.0 { c.normal() } else { -c.normal() };
             let sign = span.signum();
-            Ok(Segment {
-                start,
-                end,
-                start_tangent: c.tangent(a) * sign,
-                end_tangent: c.tangent(b) * sign,
-                motion: Motion::Rotate {
-                    origin: c.center(),
-                    axis: axis.normalize()?,
-                    angle: span.abs(),
+            let at = |t: f64| CarrierEnd {
+                anchor: c.center(),
+                offset: c.u_axis() * (c.radius() * t.cos()) + c.v_axis() * (c.radius() * t.sin()),
+            };
+            // The arc runs on its carrier between its trims; its vertices may
+            // stand off it within their tolerance, and only link the chain.
+            // Read from the vertices, its turn (from the trims) and its ends
+            // disagreed, and a ring whose first half's end vertex stood 1.5e-7
+            // past its carrier was built valid at half its volume (second
+            // scoped recheck of #2423).
+            Ok(PathEdge {
+                segment: Segment {
+                    start: c.evaluate(a),
+                    end: c.evaluate(b),
+                    start_tangent: c.tangent(a) * sign,
+                    end_tangent: c.tangent(b) * sign,
+                    motion: Motion::Rotate {
+                        origin: c.center(),
+                        axis: axis.normalize()?,
+                        angle: span.abs(),
+                    },
                 },
+                carrier: CarrierEnds {
+                    start: at(a),
+                    end: at(b),
+                },
+                vertices: (start, end),
             })
         }
         other @ (EdgeCurve::Ellipse(_)
@@ -630,7 +698,7 @@ fn read_chain(
     if path.is_empty() {
         return Err(invalid("exact sweep needs at least one path edge"));
     }
-    let raw: Vec<Segment> = path
+    let raw: Vec<PathEdge> = path
         .iter()
         .enumerate()
         .map(|(i, &e)| read_segment(topo, e, i))
@@ -640,11 +708,11 @@ fn read_chain(
     // How many edge ends meet at a point: 1 is a free end, 2 a joint.
     let ends_at = |p: Point3| {
         raw.iter()
-            .map(|s| usize::from(meets(s.start, p)) + usize::from(meets(s.end, p)))
+            .map(|e| usize::from(meets(e.vertices.0, p)) + usize::from(meets(e.vertices.1, p)))
             .sum::<usize>()
     };
-    for (i, s) in raw.iter().enumerate() {
-        for point in [s.start, s.end] {
+    for (i, e) in raw.iter().enumerate() {
+        for point in [e.vertices.0, e.vertices.1] {
             if ends_at(point) > 2 {
                 return Err(invalid(format!(
                     "exact sweep path branches at an end of path edge {i}; a sweep path is \
@@ -658,11 +726,11 @@ fn read_chain(
     let first = raw
         .iter()
         .enumerate()
-        .find_map(|(i, s)| {
-            if ends_at(s.start) == 1 {
-                Some((i, *s))
-            } else if ends_at(s.end) == 1 {
-                Some((i, s.reversed()))
+        .find_map(|(i, e)| {
+            if ends_at(e.vertices.0) == 1 {
+                Some((i, *e))
+            } else if ends_at(e.vertices.1) == 1 {
+                Some((i, e.reversed()))
             } else {
                 None
             }
@@ -670,33 +738,35 @@ fn read_chain(
         .unwrap_or((0, raw[0]));
     let mut used = vec![false; raw.len()];
     used[first.0] = true;
-    let mut chain = Vec::with_capacity(raw.len());
-    chain.push(first.1);
-    while chain.len() < raw.len() {
-        let tail = chain[chain.len() - 1].end;
-        let next = raw.iter().enumerate().find_map(|(i, s)| {
+    let mut linked = Vec::with_capacity(raw.len());
+    linked.push(first.1);
+    while linked.len() < raw.len() {
+        let tail = linked[linked.len() - 1].vertices.1;
+        let next = raw.iter().enumerate().find_map(|(i, e)| {
             if used[i] {
                 None
-            } else if meets(s.start, tail) {
-                Some((i, *s))
-            } else if meets(s.end, tail) {
-                Some((i, s.reversed()))
+            } else if meets(e.vertices.0, tail) {
+                Some((i, *e))
+            } else if meets(e.vertices.1, tail) {
+                Some((i, e.reversed()))
             } else {
                 None
             }
         });
-        let Some((i, segment)) = next else {
+        let Some((i, edge)) = next else {
             return Err(invalid(format!(
                 "exact sweep path edges do not form one connected chain ({} of {} meet end to \
                  end)",
-                chain.len(),
+                linked.len(),
                 raw.len()
             )));
         };
         used[i] = true;
-        chain.push(segment);
+        linked.push(edge);
     }
-    let closed = meets(chain[chain.len() - 1].end, chain[0].start);
+    let closed = meets(linked[linked.len() - 1].vertices.1, linked[0].vertices.0);
+    let mut chain: Vec<Segment> = linked.iter().map(|e| e.segment).collect();
+    let ends: Vec<CarrierEnds> = linked.iter().map(|e| e.carrier).collect();
     if closed && chain.len() == 1 {
         // One full-turn arc: two half turns, so the ring has two sections
         // like any other closed chain rather than one section met twice.
@@ -708,16 +778,19 @@ fn read_chain(
         chain = vec![first, second];
     }
     if closed {
-        refuse_overlaps(&chain, linear)?;
+        // A lone arc's halves meet exactly, and its turn was held to one
+        // whole turn as it was read.
+        if chain.len() == ends.len() {
+            refuse_overlaps(&chain, &ends, linear)?;
+        }
         close_exactly(&mut chain);
     }
     Ok((chain, closed))
 }
 
 /// Refuse a closed chain that runs back over itself at a smooth joint: the
-/// next segment starting behind where the last one ended, along their common
-/// tangent, by more than the linear tolerance once each coordinate is allowed
-/// its rounding (as [`ends_meet`] allows it).
+/// next edge's carrier starting behind where the last one's ends, along
+/// their common tangent, by more than the linear tolerance.
 ///
 /// Such ends meet within the join, but [`close_exactly`] would shorten the
 /// segment to the joint and hide the overlap from the check that a ring
@@ -725,22 +798,49 @@ fn read_chain(
 /// past each other were built as a capless ring). A segment falling short of
 /// the joint is lengthened to it; one running past it is the path sweeping
 /// its body over itself.
-fn refuse_overlaps(chain: &[Segment], linear: f64) -> Result<(), OperationsError> {
+///
+/// The ends compared are the carriers' (an arc's trims, a line's vertices),
+/// never an arc's vertices, which may stand off its carrier within their
+/// tolerance: a vertex moved back along the tangent is no overlap (scoped
+/// recheck of #2423: an R20 ring with a half turn's start vertex 1.5e-7 off
+/// its carrier was refused). They are compared anchor to anchor and offset
+/// to offset, allowing only the rounding of those differences and of the
+/// anchors as stored, never the rounding of the coordinates the path lies
+/// at: an allowance of sixteen roundings of each coordinate hid a 5e-7
+/// overlap of a ring 2e8 out (the same scoped recheck).
+fn refuse_overlaps(
+    chain: &[Segment],
+    ends: &[CarrierEnds],
+    linear: f64,
+) -> Result<(), OperationsError> {
     let n = chain.len();
     for k in 0..n {
-        let (before, after) = (&chain[(k + n - 1) % n], &chain[k]);
-        let (incoming, outgoing) = (before.end_tangent, after.start_tangent);
+        let before = (k + n - 1) % n;
+        let (incoming, outgoing) = (chain[before].end_tangent, chain[k].start_tangent);
         if incoming.dot(outgoing).clamp(-1.0, 1.0).acos() > G1_ANGLE_TOLERANCE {
             continue;
         }
-        let (a, b) = (before.end, after.start);
-        let left = |d: f64, x: f64, y: f64| {
-            d.signum() * (d.abs() - JOIN_ROUNDINGS * f64::EPSILON * x.abs().max(y.abs())).max(0.0)
+        let (a, b) = (ends[before].end, ends[k].start);
+        let gap = |a_anchor: f64, b_anchor: f64, a_offset: f64, b_offset: f64| {
+            let anchors = b_anchor - a_anchor;
+            let d = anchors + (b_offset - a_offset);
+            // Each anchor is one rounding from where it was meant to be
+            // (none when the anchors are one: their difference is zero only
+            // then), and each difference and sum here is a rounding of its
+            // own size.
+            let stored = if anchors.abs() > 0.0 {
+                f64::EPSILON * a_anchor.abs().max(b_anchor.abs())
+            } else {
+                0.0
+            };
+            let slack =
+                stored + 4.0 * f64::EPSILON * (anchors.abs() + a_offset.abs() + b_offset.abs());
+            d.signum() * (d.abs() - slack).max(0.0)
         };
         let step = Vec3::new(
-            left(b.x() - a.x(), a.x(), b.x()),
-            left(b.y() - a.y(), a.y(), b.y()),
-            left(b.z() - a.z(), a.z(), b.z()),
+            gap(a.anchor.x(), b.anchor.x(), a.offset.x(), b.offset.x()),
+            gap(a.anchor.y(), b.anchor.y(), a.offset.y(), b.offset.y()),
+            gap(a.anchor.z(), b.anchor.z(), a.offset.z(), b.offset.z()),
         );
         let back = -step.dot(incoming);
         if back > linear {
@@ -1050,15 +1150,32 @@ fn analytic_side(
     }
 }
 
+/// Whether a run along `d` is square to a section whose plane has unit
+/// normal `normal`: along it within the tangent tolerance.
+fn square_to(d: Vec3, normal: Vec3) -> bool {
+    d.normalize()
+        .is_ok_and(|t| t.dot(normal).clamp(-1.0, 1.0).abs().acos() <= G1_ANGLE_TOLERANCE)
+}
+
 /// Read the crossing sign at the profile samples. For rotations this
 /// nominates the sign for the whole-boundary proof.
 ///
-/// A run carries every profile point by the same vector, so it crosses the
-/// profile's plane when its advance across the plane passes the linear
-/// tolerance (per unit length past a unit run) and the rounding of its ends'
-/// coordinates: a measure of the run alone, the same wherever the path lies.
-/// It was held to `margin`, which grows with the coordinates, so a 2e-7 run
-/// between two rounds was refused 1e8 out (review of #2423).
+/// A run square to the profile carries every profile point by the same
+/// vector along the plane's normal, so it crosses the plane when its advance
+/// passes the linear tolerance (per unit length past a unit run) and the
+/// rounding of the coordinates the two sections are placed at: the run's
+/// ends and the profile at both of them. That holds wherever the path lies,
+/// except where the sections themselves cannot be told apart. The test used
+/// to be held to `margin`, which grows with the coordinates, so a 2e-7 run
+/// between two rounds was refused 1e8 out (review of #2423). It once read
+/// only the run's ends, so a 2.5e-6 run carrying a disc placed 1e11 out
+/// built both sections on one plane, a zero-volume body (scoped recheck of
+/// #2423).
+///
+/// A run oblique to the profile keeps the general test: its band is no
+/// coaxial cylinder or plane, and a band thinner than the mesher's 1e-6
+/// boundary snap between fitted faces cannot be meshed closed (an R1 disc
+/// tilted 0.245 rad left 2e-7 to 1e-6 runs between R5 rounds open).
 fn crossing_sign(
     samples: &[Point3],
     normal: Vec3,
@@ -1067,14 +1184,32 @@ fn crossing_sign(
     index: usize,
 ) -> Result<f64, OperationsError> {
     let motion = &segment.motion;
-    if let Motion::Translate(d) = *motion {
+    if let Motion::Translate(d) = *motion
+        && square_to(d, normal)
+    {
         let advance = d.dot(normal);
+        // The largest magnitude of each coordinate either section is placed
+        // at: the run's ends and every profile sample at both of them.
         let (s, e) = (segment.start, segment.end);
+        let mut extent = [
+            s.x().abs().max(e.x().abs()),
+            s.y().abs().max(e.y().abs()),
+            s.z().abs().max(e.z().abs()),
+        ];
+        for &p in samples {
+            let q = p + d;
+            for (i, (a, b)) in [(p.x(), q.x()), (p.y(), q.y()), (p.z(), q.z())]
+                .into_iter()
+                .enumerate()
+            {
+                extent[i] = extent[i].max(a.abs()).max(b.abs());
+            }
+        }
         let roundings = JOIN_ROUNDINGS
             * f64::EPSILON
-            * (normal.x().abs() * s.x().abs().max(e.x().abs())
-                + normal.y().abs() * s.y().abs().max(e.y().abs())
-                + normal.z().abs() * s.z().abs().max(e.z().abs()));
+            * (normal.x().abs() * extent[0]
+                + normal.y().abs() * extent[1]
+                + normal.z().abs() * extent[2]);
         let needed = Tolerance::new().linear * d.length().max(1.0) + roundings;
         return if advance > needed {
             Ok(1.0)
@@ -1604,13 +1739,16 @@ fn check_clearance(
     // lies strictly behind the plane at the run's start and the second
     // strictly ahead of the one at its end, they keep apart, however short
     // the run: a 2e-7 run left between two rounds was refused for want of a
-    // separating plane clear by the margin (review of #2423).
+    // separating plane clear by the margin (review of #2423). Only a run
+    // square to the profile is read this way, as `crossing_sign` reads it:
+    // an oblique run's band is a fitted face the mesher cannot keep closed
+    // when it is thinner than its boundary snap (scoped recheck of #2423).
     let smooth = |a: &Segment, b: &Segment| {
         a.end_tangent.dot(b.start_tangent).clamp(-1.0, 1.0).acos() <= G1_ANGLE_TOLERANCE
     };
     let across_run = |first: usize, run: usize, second: usize| {
         let (a, r, b) = (&stretches[first], &stretches[run], &stretches[second]);
-        matches!(r.path.motion, Motion::Translate(_))
+        matches!(r.path.motion, Motion::Translate(d) if square_to(d, r.placement.vec(normal)))
             && r.group != a.group
             && r.group != b.group
             && smooth(&a.path, &r.path)
