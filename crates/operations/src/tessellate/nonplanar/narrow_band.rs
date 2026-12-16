@@ -57,6 +57,8 @@ type Pole = (Point3, f64);
 thread_local! {
     /// Spans that passed the control hull check and needed projection.
     pub static REFINED_SPANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Intervening knot evaluations during rim projection.
+    pub static BENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Faces meshed as ladders on this thread.
     pub static LADDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -324,6 +326,7 @@ impl Band {
         let across = 0.5 * (self.across_domain.0 + self.across_domain.1);
         let mut best = None;
         let mut error = f64::INFINITY;
+        let mut previous = None;
         for (k, span) in knots.windows(2).enumerate().skip(degree) {
             let (k0, k1) = (span[0], span[1]);
             if !(k0 < k1 && k0 >= self.along_domain.0 && k1 <= self.along_domain.1) {
@@ -358,8 +361,17 @@ impl Band {
                     seed = Some((along, distance));
                 }
             }
-            if let Some(a) = self.foot(x, (seed?.0, across))
-                && a.distance < error
+            let Some(a) = self.foot(x, (seed?.0, across)) else {
+                continue;
+            };
+            // Adjacent spans may walk to exactly the same first foot.
+            // That seed determines the second foot and all bend samples.
+            // A repeated candidate cannot improve on its previous score.
+            let key = (a.along.to_bits(), a.across.to_bits());
+            if previous.replace(key) == Some(key) {
+                continue;
+            }
+            if a.distance < error
                 && let Some(b) = self.foot(y, (a.along, a.across))
                 && b.distance < error
             {
@@ -378,6 +390,8 @@ impl Band {
                         }
                         let t = (knot - a.along) / (b.along - a.along);
                         let (u, v) = self.uv(knot, (b.across - a.across).mul_add(t, a.across));
+                        #[cfg(test)]
+                        BENDS.with(|c| c.set(c.get() + 1));
                         let bend = self.surface.evaluate(u, v) - x;
                         let fraction = (bend.dot(chord) / chord.length_squared()).clamp(0.0, 1.0);
                         miss = miss.max((bend - chord * fraction).length());

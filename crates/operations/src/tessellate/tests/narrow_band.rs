@@ -343,6 +343,74 @@ fn a_touching_return_cannot_take_only_one_end_of_a_rim() {
 }
 
 #[test]
+fn clustered_knots_do_not_rescan_the_same_bend() {
+    use crate::tessellate::nonplanar::{BENDS, REFINED_SPANS};
+    let n = 1024;
+    let mut path = vec![(0.0, 0.0)];
+    let cluster = |start: f64, length: f64| {
+        (0..n).map(move |i| (start + length * f64::from(i) / f64::from(n), 0.0))
+    };
+    path.extend(cluster(63.0 / 127.0 + 0.0001, 0.0025));
+    path.extend([(0.499, 0.0), (0.5, 0.0001), (0.501, 0.0)]);
+    path.extend(cluster(64.0 / 127.0 - 0.00009, 0.00008));
+    path.push((1.0, 0.0));
+    let knots: Vec<_> = std::iter::once(0.0)
+        .chain(path.iter().map(|&(x, _)| x))
+        .chain([1.0])
+        .collect();
+    let width = 9e-6;
+    let poles = path
+        .iter()
+        .map(|&(x, z)| vec![Point3::new(x, 0.0, z), Point3::new(x, width, z)])
+        .collect();
+    let surface = NurbsSurface::new(
+        1,
+        1,
+        knots.clone(),
+        vec![0.0, 0.0, 1.0, 1.0],
+        poles,
+        vec![vec![1.0; 2]; path.len()],
+    )
+    .unwrap();
+    let rim = |y, reversed| {
+        let mut points: Vec<_> = path.iter().map(|&(x, z)| Point3::new(x, y, z)).collect();
+        let parameters = if reversed {
+            points.reverse();
+            knots.iter().rev().map(|x| 1.0 - x).collect()
+        } else {
+            knots.clone()
+        };
+        Some(NurbsCurve::new(1, parameters, points, vec![1.0; path.len()]).unwrap())
+    };
+    let corners = [
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(1.0, 0.0, 0.0),
+        Point3::new(1.0, width, 0.0),
+        Point3::new(0.0, width, 0.0),
+    ];
+    let curves = [rim(0.0, false), None, rim(width, true), None];
+    BENDS.with(|c| c.set(0));
+    REFINED_SPANS.with(|c| c.set(0));
+    let (mesh, ladders) = counting(|| mesh_trim(surface, &corners, &curves, false, false, 0.01));
+    let bends = BENDS.with(std::cell::Cell::get);
+    let spans = REFINED_SPANS.with(std::cell::Cell::get);
+    println!(
+        "{ladders} ladders, {} triangles, {spans} spans, {bends} bends",
+        mesh.indices.len() / 3
+    );
+    assert_eq!(ladders, 1);
+    assert_eq!(mesh.indices.len(), 254 * 3);
+    let areas = signed_areas(&mesh);
+    assert!(areas.iter().all(|a| *a > 0.0));
+    assert!((areas.iter().sum::<f64>() - width).abs() < 1e-15);
+    assert!(
+        bends <= 4 * path.len(),
+        "{bends} bends for {} poles",
+        path.len()
+    );
+}
+
+#[test]
 fn a_lead_in_before_the_touch_does_not_change_the_trim() {
     let mut polyline = [
         (0.765_625, -0.000_244_140_625),

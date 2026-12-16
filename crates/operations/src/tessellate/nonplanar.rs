@@ -6916,7 +6916,7 @@ mod sheared_chart;
 
 pub(super) use narrow_band::tessellate_narrow_ruled_band_shared;
 #[cfg(test)]
-pub use narrow_band::{LADDERS, REFINED_SPANS};
+pub use narrow_band::{BENDS, LADDERS, REFINED_SPANS};
 
 /// Prefer the carrier's own chart, then test great-circle frames against the
 /// entire sampled boundary. A meridian's normal alone does not identify the
