@@ -264,9 +264,27 @@ fn a_twisted_band_is_meshed_within_its_deflection() {
 /// the trim backwards in all four cases.
 #[test]
 fn an_off_centre_trim_is_faced_by_the_carrier_there() {
-    let width = 9e-6;
     let polyline = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (-1.0, 1.0), (-1.0, 2.0)];
     let along = vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0];
+    assert_trim_winding(&polyline, along, 1.0);
+}
+
+/// The return leg is within the display deflection and has a closer coarse
+/// sample than the trimmed leg. Only the first leg contains the rim points.
+#[test]
+fn a_close_return_leg_does_not_reverse_the_trim() {
+    for gap in [0.001, 0.00001, -0.001] {
+        let polyline = [(0.0, 0.0), (1.0, 0.0), (1.0, gap), (0.2, gap)];
+        assert_trim_winding(&polyline, vec![0.0, 0.0, 4.0, 5.0, 6.0, 6.0], 1.0);
+        // Also visit the misleading span first in parameter order.
+        let mut reversed = polyline;
+        reversed.reverse();
+        assert_trim_winding(&reversed, vec![0.0, 0.0, 1.0, 2.0, 6.0, 6.0], -1.0);
+    }
+}
+
+fn assert_trim_winding(polyline: &[(f64, f64)], along: Vec<f64>, direction: f64) {
+    let width = 9e-6;
     let across = vec![0.0, 0.0, 1.0, 1.0];
     let rows: Vec<Vec<Point3>> = polyline
         .iter()
@@ -281,10 +299,18 @@ fn an_off_centre_trim_is_faced_by_the_carrier_there() {
         along.clone(),
         across.clone(),
         rows,
-        vec![vec![1.0; 2]; 5],
+        vec![vec![1.0; 2]; polyline.len()],
     )
     .unwrap();
-    let in_u = NurbsSurface::new(1, 1, across, along, columns, vec![vec![1.0; 5]; 2]).unwrap();
+    let in_u = NurbsSurface::new(
+        1,
+        1,
+        across,
+        along,
+        columns,
+        vec![vec![1.0; polyline.len()]; 2],
+    )
+    .unwrap();
     let corners = [
         Point3::new(0.25, 0.0, 0.0),
         Point3::new(0.75, 0.0, 0.0),
@@ -292,7 +318,10 @@ fn an_off_centre_trim_is_faced_by_the_carrier_there() {
         Point3::new(0.25, width, 0.0),
     ];
     let perimeter = 2.0 * (0.5 + width);
-    for (layout, surface, native) in [("rulings in v", in_v, 1.0), ("rulings in u", in_u, -1.0)] {
+    for (layout, surface, native) in [
+        ("rulings in v", in_v, direction),
+        ("rulings in u", in_u, -direction),
+    ] {
         for backwards in [false, true] {
             for reversed in [false, true] {
                 let label = format!("{layout}, backwards {backwards}, reversed {reversed}");

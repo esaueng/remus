@@ -20,9 +20,9 @@
 //! - the carrier is ruled with equal weights across each ruling, every pole
 //!   within [`NARROW_BAND`] of its partner;
 //! - each rim sample is given its parameters on the carrier, the along
-//!   parameter by a Gauss–Newton foot walked sample to sample from a coarse
-//!   seed at the rim's middle, and both rims must run along the band one
-//!   way, strictly;
+//!   parameter by a Gauss–Newton foot walked sample to sample from the closest
+//!   refined span candidate at the rim's middle, and both rims must run
+//!   along the band one way, strictly;
 //! - the rims are zipped in the order of that parameter, so rims holding
 //!   different numbers of samples and trims anywhere on the carrier are
 //!   meshed with every boundary sample;
@@ -308,42 +308,52 @@ impl Band {
         best.filter(|foot| foot.distance.is_finite())
     }
 
-    /// The along parameter of the coarse seed nearest `x`: evenly placed
-    /// through every knot span of the along direction, across the middle.
-    fn coarse(&self, x: Point3) -> Option<(f64, f64)> {
+    /// Compare the refined feet of competing spans. A nearby return span can
+    /// have a closer coarse sample and the opposite normal to the actual
+    /// trim, even when both spans lie within the display deflection.
+    fn initial_foot(&self, x: Point3) -> Option<Foot> {
         let knots = if self.across_u {
             self.surface.knots_v()
         } else {
             self.surface.knots_u()
         };
         let across = 0.5 * (self.across_domain.0 + self.across_domain.1);
-        let mut best: Option<(f64, f64)> = None;
+        let mut best: Option<Foot> = None;
         for span in knots.windows(2) {
             let (k0, k1) = (span[0], span[1]);
             if !(k0 < k1 && k0 >= self.along_domain.0 && k1 <= self.along_domain.1) {
                 continue;
             }
+            let mut seed: Option<(f64, f64)> = None;
             for i in 0..SEEDS_PER_SPAN {
                 #[allow(clippy::cast_precision_loss)]
                 let along = (k1 - k0).mul_add((i as f64 + 0.5) / SEEDS_PER_SPAN as f64, k0);
                 let (u, v) = self.uv(along, across);
                 let distance = (self.surface.evaluate(u, v) - x).length();
-                if best.is_none_or(|b| distance < b.1) {
-                    best = Some((along, distance));
+                if seed.is_none_or(|b| distance < b.1) {
+                    seed = Some((along, distance));
+                }
+            }
+            if let Some(foot) = self.foot(x, (seed?.0, across))
+                && best.is_none_or(|b| foot.distance < b.distance)
+            {
+                best = Some(foot);
+                if foot.distance == 0.0 {
+                    break;
                 }
             }
         }
-        best.map(|(along, _)| (along, across))
+        best
     }
 
     /// Feet of a rim's samples (relative to the anchor): the middle one from
-    /// the coarse seed, the rest walked from their neighbour's foot toward
+    /// the span search, the rest walked from their neighbour's foot toward
     /// either end, so a rim closing on the carrier's seam reads each end on
     /// its own side.
     fn chain(&self, points: &[Point3]) -> Option<Vec<Foot>> {
         let mid = points.len() / 2;
         let mut feet = vec![Foot::default(); points.len()];
-        feet[mid] = self.foot(points[mid], self.coarse(points[mid])?)?;
+        feet[mid] = self.initial_foot(points[mid])?;
         for k in mid + 1..points.len() {
             feet[k] = self.foot(points[k], (feet[k - 1].along, feet[k - 1].across))?;
         }
