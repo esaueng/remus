@@ -12,7 +12,7 @@
 //! - [`classify_point_winding`]: a true generalized winding number, summing
 //!   signed solid angles over a watertight tessellation of the solid.
 //! - [`classify_point_robust`]: winding numbers with a ray-casting fallback in
-//!   the ambiguous band.
+//!   the ambiguous band and near the mesh.
 //!
 //! # Why winding lives here and not in `remus-check`
 //!
@@ -203,10 +203,10 @@ pub fn classify_point_winding(
 
 /// Robust point classification combining winding numbers and ray casting.
 ///
-/// Uses the winding number when it is decisive, and falls back to analytic ray
-/// casting when it lands in the ambiguous band around the 0.5 threshold — the
-/// regime where a mesh defect or a probe very close to a thin wall makes the
-/// sum untrustworthy.
+/// A curved wall and its mesh can lie on opposite sides of the query point.
+/// Even a winding number of zero or one can then give the wrong answer for
+/// the solid. Use analytic ray casting within twice the mesh deflection and
+/// whenever the winding number falls in the ambiguous band around 0.5.
 ///
 /// # Errors
 /// Returns an error if the solid is invalid or cannot be tessellated.
@@ -217,7 +217,29 @@ pub fn classify_point_robust(
     deflection: f64,
     tolerance: f64,
 ) -> Result<PointClassification, OperationsError> {
-    RobustClassifier::new(topo, solid, deflection, tolerance).classify(point)
+    RobustClassifier::new(topo, solid, deflection, tolerance).classify_with(point, true)
+}
+
+/// Allow one chord sag in each direction on a doubly curved patch.
+/// This is a proximity heuristic, not an error bound for arbitrary meshes.
+const MESH_BAND_FACTOR: f64 = 2.0;
+
+/// Whether triangle `index` of `mesh` comes within `sqrt(band_squared)` of
+/// `point`. A non-finite point is never within.
+fn triangle_within(
+    mesh: &crate::tessellate::TriangleMesh,
+    index: usize,
+    point: Point3,
+    band_squared: f64,
+) -> bool {
+    let tri = &mesh.indices[3 * index..3 * index + 3];
+    let foot = crate::triangle_intersection::closest_point_on_triangle(
+        point,
+        mesh.positions[tri[0] as usize],
+        mesh.positions[tri[1] as usize],
+        mesh.positions[tri[2] as usize],
+    );
+    (foot - point).length_squared() <= band_squared
 }
 
 #[cfg(test)]
@@ -229,7 +251,7 @@ thread_local! {
 }
 
 /// Reuses one immutable operand tessellation across a batch of point queries.
-/// Boundary checks and ambiguous winding fallback retain the scalar contract.
+/// Internal batch callers keep their original winding and ambiguity thresholds.
 pub(crate) struct RobustClassifier<'a> {
     topo: &'a Topology,
     solid: SolidId,
@@ -264,6 +286,14 @@ impl<'a> RobustClassifier<'a> {
         &mut self,
         point: Point3,
     ) -> Result<PointClassification, OperationsError> {
+        self.classify_with(point, false)
+    }
+
+    fn classify_with(
+        &mut self,
+        point: Point3,
+        ray_cast_near_mesh: bool,
+    ) -> Result<PointClassification, OperationsError> {
         if remus_check::classify::is_point_on_boundary(
             self.topo,
             self.solid,
@@ -279,6 +309,17 @@ impl<'a> RobustClassifier<'a> {
                 slot.insert(mesh)
             }
         };
+        if ray_cast_near_mesh {
+            let band = MESH_BAND_FACTOR * self.deflection;
+            let near = match &mesh.winding {
+                Some(tree) => tree.reaches(&mesh.mesh, point, band),
+                None => (0..mesh.mesh.indices.len() / 3)
+                    .any(|i| triangle_within(&mesh.mesh, i, point, band * band)),
+            };
+            if near {
+                return self.fallback_ray_cast(point);
+            }
+        }
         if let Some(verdict) = mesh
             .winding
             .as_ref()
@@ -395,6 +436,118 @@ mod tests {
                 expected
             );
         }
+    }
+
+    /// #2446: a point just inside a cylinder's wall but outside the mesh
+    /// chord under it has a decisive winding number of 0 on the mesh. The
+    /// public robust classifier reads it, and every point within the mesh
+    /// band, by the exact ray cast; points past the band keep the winding
+    /// verdict without preparing the ray cast; the classifiers booleans and
+    /// blends hold are unchanged.
+    #[test]
+    fn robust_reads_points_beside_the_mesh_exactly() {
+        let (radius, deflection, tolerance) = (12.0, 0.1, 1e-6);
+        let mut topo = Topology::new();
+        let cylinder = make_cylinder(&mut topo, radius, 40.0).unwrap();
+        let mesh = crate::tessellate::tessellate_solid_for_analysis(
+            &topo,
+            cylinder,
+            deflection,
+            remus_math::chord::DEFAULT_ANGULAR_TOL,
+        )
+        .unwrap();
+        // The widest angular gap between the wall's vertex columns.
+        let mut angles: Vec<f64> = mesh
+            .positions
+            .iter()
+            .filter(|q| (q.x().hypot(q.y()) - radius).abs() < 1e-9)
+            .map(|q| q.y().atan2(q.x()))
+            .collect();
+        angles.sort_by(f64::total_cmp);
+        angles.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+        let (gap, middle) = angles
+            .windows(2)
+            .map(|w| (w[1] - w[0], f64::midpoint(w[0], w[1])))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap();
+        let sagitta = radius * (1.0 - (gap / 2.0).cos());
+        assert!(sagitta > 100.0 * tolerance && sagitta < deflection);
+        let at = |r: f64, z: f64| Point3::new(r * middle.cos(), r * middle.sin(), z);
+
+        let beside = at(radius - sagitta / 2.0, 20.0);
+        let exact = classify_point(&topo, cylinder, beside, deflection, tolerance).unwrap();
+        assert_eq!(exact, PointClassification::Inside);
+        assert_eq!(
+            RobustClassifier::new(&topo, cylinder, deflection, tolerance)
+                .classify(beside)
+                .unwrap(),
+            PointClassification::Outside,
+            "the mesh winding reads the point outside: the premise"
+        );
+        assert_eq!(
+            classify_point_robust(&topo, cylinder, beside, deflection, tolerance).unwrap(),
+            exact
+        );
+
+        // Across the wall and the band: the exact answer everywhere.
+        for (r, z, expected) in [
+            (radius - 3.0 * sagitta, 20.0, PointClassification::Inside),
+            (radius - sagitta, 20.0, PointClassification::Inside),
+            (radius - 10.0 * tolerance, 20.0, PointClassification::Inside),
+            (radius, 20.0, PointClassification::OnBoundary),
+            (
+                radius - 0.5 * tolerance,
+                20.0,
+                PointClassification::OnBoundary,
+            ),
+            (
+                radius + 10.0 * tolerance,
+                20.0,
+                PointClassification::Outside,
+            ),
+            (radius + sagitta / 2.0, 20.0, PointClassification::Outside),
+            (radius + 3.0 * sagitta, 20.0, PointClassification::Outside),
+            (
+                radius - sagitta / 2.0,
+                40.0 - sagitta / 2.0,
+                PointClassification::Inside,
+            ),
+            (
+                radius - sagitta / 2.0,
+                40.0 + sagitta / 2.0,
+                PointClassification::Outside,
+            ),
+        ] {
+            let point = at(r, z);
+            assert_eq!(
+                classify_point_robust(&topo, cylinder, point, deflection, tolerance).unwrap(),
+                expected,
+                "r {r} z {z}"
+            );
+            assert_eq!(
+                classify_point(&topo, cylinder, point, deflection, tolerance).unwrap(),
+                expected,
+                "exact, r {r} z {z}"
+            );
+        }
+
+        // Past the band the winding verdict stands and no ray cast is
+        // prepared; inside it the ray cast answers.
+        let mut classifier = RobustClassifier::new(&topo, cylinder, deflection, tolerance);
+        for point in [
+            at(radius - 2.5 * deflection - sagitta, 20.0),
+            at(radius + 2.5 * deflection, 20.0),
+            Point3::new(0.0, 0.0, 20.0),
+        ] {
+            let verdict = classifier.classify_with(point, true).unwrap();
+            assert_eq!(verdict, classifier.classify(point).unwrap());
+        }
+        assert!(classifier.prepared.is_none(), "no ray cast past the band");
+        assert_eq!(
+            classifier.classify_with(beside, true).unwrap(),
+            PointClassification::Inside
+        );
+        assert!(classifier.prepared.is_some());
     }
 
     /// The ambiguous-winding fallback answers through one lazily prepared

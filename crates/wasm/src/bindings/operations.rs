@@ -2779,6 +2779,10 @@ impl RemusKernel {
 
     /// Classify a point relative to a solid using generalized winding numbers.
     ///
+    /// Uses a mesh with deflection 0.1. Near curved walls the mesh can
+    /// disagree with the solid. Use `classifyPoint` or `classifyPointRobust`
+    /// for points close to the boundary.
+    ///
     /// Returns "inside", "outside", or "boundary".
     #[wasm_bindgen(js_name = "classifyPointWinding")]
     pub fn classify_point_winding(
@@ -2801,6 +2805,9 @@ impl RemusKernel {
     }
 
     /// Classify a point using robust dual-method (winding + ray casting).
+    ///
+    /// Uses analytic ray casting within 0.2 of the mesh (twice its deflection)
+    /// and whenever the mesh winding number is ambiguous.
     ///
     /// Returns "inside", "outside", or "boundary".
     #[wasm_bindgen(js_name = "classifyPointRobust")]
