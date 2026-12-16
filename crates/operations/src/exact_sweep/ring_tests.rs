@@ -382,3 +382,115 @@ fn line_ends_join_by_one_distance_wherever_they_lie() {
         assert!(rel(read, PI * 20.0) < 1e-6, "{offset}: {read}");
     }
 }
+
+/// A ring of two half turns whose second ends `gap` short of the first's
+/// start, about `(offset, 0, 0)`, its edges given second first when
+/// `reversed` (the gap then falls between them, not where the chain closes).
+fn two_half_turns(
+    topo: &mut Topology,
+    offset: f64,
+    gap: f64,
+    reversed: bool,
+) -> (FaceId, Vec<EdgeId>) {
+    let shy = gap / PATH;
+    let first = arc(topo, p(offset, 0.0, 0.0), PATH, 0.0, PI);
+    let second = arc(topo, p(offset, 0.0, 0.0), PATH, PI, 2.0 * PI - shy);
+    let path = if reversed {
+        vec![second, first]
+    } else {
+        vec![first, second]
+    };
+    let face = section(topo, p(offset + PATH, 0.0, 0.0), Y, TUBE, Some(BORE));
+    (face, path)
+}
+
+/// Review of #2423: a ring of two half turns whose second stops 5e-7 short
+/// of the first's start (within the join) is closed exactly where it was
+/// joined. Its second half's walls ended 2.5e-8 of a turn short of their
+/// closing meridians, so `solid_volume` read only the first half (1136.98
+/// for the 3/1.8 tube); now Pappus at the origin and 1e8 out (100 km in
+/// millimetres), the path given either way round, with the bore a cavity.
+#[test]
+fn a_ring_closed_a_hair_short_is_closed_exactly() {
+    let tube = PI * BORE.mul_add(-BORE, TUBE * TUBE) * 2.0 * PI * PATH;
+    for offset in [0.0, 1e8] {
+        for reversed in [false, true] {
+            let label = format!("ring 5e-7 short at {offset}, reversed {reversed}");
+            let mut topo = Topology::new();
+            let (face, path) = two_half_turns(&mut topo, offset, 5e-7, reversed);
+            let solid = sweep_exact(&mut topo, face, &path).unwrap();
+            assert_eq!(
+                topo.solid(solid).unwrap().inner_shells().len(),
+                1,
+                "{label}"
+            );
+            assert_eq!(census(&topo, solid), (0, 4), "{label}");
+            assert_measures(&topo, solid, tube, &label);
+            let wall = PATH + f64::midpoint(TUBE, BORE);
+            for turn in [0.5, 2.0, 4.0, 6.2] {
+                let (s, c) = f64::sin_cos(turn);
+                let at = |r: f64| p(offset + r * c, r * s, 0.0);
+                assert_probe(&topo, solid, at(wall), true, &label);
+                assert_probe(&topo, solid, at(PATH), false, &label);
+            }
+        }
+    }
+}
+
+/// Review of #2423: its open neighbour, the second half 1.75e-6 short (past
+/// the join, in y alone), stays open with both caps at the origin and 1e8
+/// out, where the join once allowed for the rounding of x (2.4e-6 there).
+#[test]
+fn a_ring_left_open_past_the_join_keeps_its_caps_far_out() {
+    let gap = 1.75e-6;
+    let area = PI * BORE.mul_add(-BORE, TUBE * TUBE);
+    for offset in [0.0, 1e8] {
+        for reversed in [false, true] {
+            let label = format!("ring 1.75e-6 short at {offset}, reversed {reversed}");
+            let mut topo = Topology::new();
+            let (face, path) = two_half_turns(&mut topo, offset, gap, reversed);
+            let built = sweep_exact(&mut topo, face, &path);
+            let solid = built.unwrap();
+            assert!(
+                topo.solid(solid).unwrap().inner_shells().is_empty(),
+                "{label}"
+            );
+            assert_eq!(census(&topo, solid), (2, 4), "{label}");
+            let exact = area * PATH * (2.0 * PI - gap / PATH);
+            let report = crate::validate::validate_solid(&topo, solid).unwrap();
+            assert!(report.is_valid(), "{label}: {report:?}");
+            let read = crate::measure::solid_volume(&topo, solid, 0.1).unwrap();
+            assert!(rel(read, exact) < 1e-9, "{label}: {read} vs {exact}");
+            let mass = crate::measure::mass_properties(&topo, solid).unwrap().mass;
+            assert!(rel(mass, exact) < 1e-9, "{label}: mass {mass} vs {exact}");
+        }
+    }
+}
+
+/// Review of #2423: a short band of a long torus, a 1/0.5 annulus (and a
+/// disc of radius 1) swept 9e-10 of a turn round a radius-1e7 arc, 0.009
+/// long. Its walls were read as no band below a 1e-9 turn, so the annulus
+/// read 0.00707 instead of 0.0212; 1.1e-9 read right. Both, with the arc's
+/// centre at the origin, 1e8 out, and 1e7 behind the profile (the profile at
+/// the origin).
+#[test]
+fn a_short_band_of_a_long_torus_measures_pappus() {
+    let radius = 1e7;
+    for turn in [9e-10, 1.1e-9] {
+        for bore in [Some(0.5), None] {
+            for offset in [0.0, 1e8, -radius] {
+                let label = format!("{turn} of a turn, bore {bore:?}, at {offset}");
+                let area = PI * bore.map_or(1.0, |b: f64| b.mul_add(-b, 1.0));
+                let mut topo = Topology::new();
+                let face = section(&mut topo, p(offset + radius, 0.0, 0.0), Y, 1.0, bore);
+                let path = arc(&mut topo, p(offset, 0.0, 0.0), radius, 0.0, turn);
+                let solid = sweep_exact(&mut topo, face, &[path]).unwrap();
+                let exact = area * radius * turn;
+                let read = crate::measure::solid_volume(&topo, solid, 0.01).unwrap();
+                assert!(rel(read, exact) < 1e-6, "{label}: {read} vs {exact}");
+                let mass = crate::measure::mass_properties(&topo, solid).unwrap().mass;
+                assert!(rel(mass, exact) < 1e-6, "{label}: mass {mass} vs {exact}");
+            }
+        }
+    }
+}

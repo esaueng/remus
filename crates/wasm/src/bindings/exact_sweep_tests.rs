@@ -509,3 +509,81 @@ fn sweep_exact_hollow_arcs_read_pappus_through_volume() {
         );
     }
 }
+
+/// A disc of radius `outer` at `(x, 0, 0)` square to +Y, bored `inner` when
+/// given. (The holed-face binding refuses a bore far from the origin, its
+/// boundary-touch tolerance growing with the distance, so the far cases
+/// below sweep a disc.)
+fn section_at(kernel: &mut RemusKernel, x: f64, outer: f64, inner: Option<f64>) -> u32 {
+    let rim = kernel
+        .make_circle_edge(x, 0.0, 0.0, 0.0, 1.0, 0.0, outer)
+        .unwrap();
+    let rim = kernel.make_wire_impl(&[rim], true).unwrap();
+    let Some(inner) = inner else {
+        return kernel.make_face_from_wire(rim).unwrap();
+    };
+    let hole = kernel
+        .make_circle_edge(x, 0.0, 0.0, 0.0, 1.0, 0.0, inner)
+        .unwrap();
+    let hole = kernel.make_wire_impl(&[hole], true).unwrap();
+    kernel.make_face_from_wires_impl(rim, &[hole]).unwrap()
+}
+
+/// An arc about `(cx, 0, 0)` counter-clockwise about +Z between two points.
+fn arc_about(kernel: &mut RemusKernel, cx: f64, from: (f64, f64), to: (f64, f64)) -> u32 {
+    kernel
+        .make_circle_arc_3d(
+            from.0, from.1, 0.0, to.0, to.1, 0.0, cx, 0.0, 0.0, 0.0, 0.0, 1.0,
+        )
+        .unwrap()
+}
+
+/// Review of #2423: a ring of two half turns whose second stops 5e-7 short
+/// reads Pappus through `volume()`: the tube at the origin (it read
+/// 1136.978427, half of 2273.956854), its bore a cavity, and the disc 1e8
+/// out (100 km in millimetres).
+#[test]
+fn sweep_exact_ring_closed_a_hair_short_reads_pappus_through_volume() {
+    for (x, bore, exact) in [(0.0, Some(1.8), 2_273.956_854), (1e8, None, 3_553.057_584)] {
+        let mut kernel = RemusKernel::new();
+        let face = section_at(&mut kernel, x + 20.0, 3.0, bore);
+        let shy = 5e-7_f64 / 20.0;
+        let first = arc_about(&mut kernel, x, (x + 20.0, 0.0), (x - 20.0, 0.0));
+        let second = arc_about(
+            &mut kernel,
+            x,
+            (x - 20.0, 0.0),
+            (x + 20.0 * shy.cos(), -20.0 * shy.sin()),
+        );
+        let solid = kernel.sweep_exact_impl(face, &[first, second]).unwrap();
+        let id = kernel.resolve_solid(solid).unwrap();
+        assert_eq!(
+            kernel.topo().solid(id).unwrap().inner_shells().len(),
+            usize::from(bore.is_some())
+        );
+        let read = kernel.volume(solid, 0.1).unwrap();
+        assert!((read - exact).abs() < 1e-6, "at {x}: {read} vs {exact}");
+    }
+}
+
+/// Review of #2423: a short band of a long torus, the review's 1/0.5 annulus
+/// swept 9e-10 of a turn round a radius-1e7 arc (0.009 long), reads Pappus,
+/// 0.0212057504, through `volume()` (it read 0.0070685835). The arc's centre
+/// stands 1e7 behind the profile, so the bore is built at the origin.
+#[test]
+fn sweep_exact_short_band_of_a_long_torus_reads_pappus_through_volume() {
+    let (radius, turn) = (1e7, 9e-10_f64);
+    let mut kernel = RemusKernel::new();
+    let face = section_at(&mut kernel, 0.0, 1.0, Some(0.5));
+    let path = arc_about(
+        &mut kernel,
+        -radius,
+        (0.0, 0.0),
+        (radius.mul_add(turn.cos(), -radius), radius * turn.sin()),
+    );
+    let solid = kernel.sweep_exact_impl(face, &[path]).unwrap();
+    let exact = PI * 0.75 * radius * turn;
+    assert!((exact - 0.021_205_750_4).abs() < 1e-10);
+    let read = kernel.volume(solid, 0.01).unwrap();
+    assert!((read - exact).abs() / exact < 1e-6, "{read} vs {exact}");
+}

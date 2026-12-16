@@ -115,7 +115,10 @@ pub(super) fn meridian_band_window(
         };
         let (a, b) = edge.strict_domain().ok()?;
         let span = b - a;
-        if !span.is_finite() || span.abs() <= ANGULAR || span.abs() > TAU + ANGULAR {
+        // A band is no band only when its rail is too short to measure: a
+        // length, not a turn (review of #2423: 9e-10 of a turn of a
+        // radius-1e7 torus is 0.009 long).
+        if !span.is_finite() || span.abs() * c.radius() <= tol || span.abs() > TAU + ANGULAR {
             return None;
         }
         let (u0, _) = tor.project_point(c.evaluate(a));

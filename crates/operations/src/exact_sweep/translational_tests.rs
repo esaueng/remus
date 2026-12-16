@@ -382,14 +382,15 @@ fn refusals_are_typed_and_leave_the_topology_unchanged() {
 }
 
 /// Review regression: a join within the join distance but well off by the
-/// linear tolerance (1e-5 back, far from the origin, where the join allows
-/// for coordinate rounding) builds sections where each step ends, so the
-/// shell closes. A gap drawn on purpose (0.5) is never joined there (#2033):
-/// the join once grew to 1 at this distance.
+/// linear tolerance (2e-6 along x, far out along x, where the join allows
+/// for the rounding of x) builds sections where each step ends, so the shell
+/// closes. Gaps along z, whose coordinates are small, are allowed no such
+/// rounding (#2033, review of #2423): 1e-5 is never joined there, nor a gap
+/// drawn on purpose (0.5), and the join once grew to 1 at this distance.
 #[test]
 fn sections_follow_each_step_across_a_loose_join() {
     let at = 1e9;
-    for (gap, joins) in [(1e-5, true), (0.5, false)] {
+    for (shift, gap, joins) in [(2e-6, 0.0, true), (0.0, 1e-5, false), (0.0, 0.5, false)] {
         let mut topo = Topology::new();
         let wire = make_polygon_wire(
             &mut topo,
@@ -419,7 +420,11 @@ fn sections_follow_each_step_across_a_loose_join() {
         let mut bend = Edge::new(a, b, EdgeCurve::NurbsCurve(curve));
         bend.set_trim(Some((0.0, 1.0)));
         let bend = topo.add_edge(bend);
-        let rest = line(&mut topo, p(at, 0.0, 10.0 - gap), p(at, 0.0, 20.0));
+        let rest = line(
+            &mut topo,
+            p(at + shift, 0.0, 10.0 - gap),
+            p(at + shift, 0.0, 20.0),
+        );
         let swept = sweep(&mut topo, profile, &[bend, rest]);
         if !joins {
             assert!(

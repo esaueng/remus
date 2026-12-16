@@ -106,21 +106,31 @@ const SEPARATION_PAIRS: usize = 128;
 /// Relative scale for geometric refusal margins.
 const RELATIVE_MARGIN: f64 = 1e-9;
 
-/// Roundings of a coordinate a path edge end may carry and still meet the
-/// next edge's (see [`join_distance`]).
-const JOIN_ROUNDINGS: f64 = 64.0;
+/// Roundings of each coordinate a path edge end may carry and still meet
+/// the next edge's (see [`ends_meet`]).
+const JOIN_ROUNDINGS: f64 = 16.0;
 
-/// How far apart two path edge ends may lie and still join: ten linear
-/// tolerances, plus the rounding of coordinates `scale` from the origin.
+/// Whether two path edge ends meet: their gap within ten linear tolerances
+/// once each coordinate's difference is allowed the rounding of that
+/// coordinate.
 ///
 /// The join is a distance, the same wherever the path lies (#2033). It once
 /// grew as `1e-9 · scale`, so a gap drawn on purpose was bridged far from
 /// the origin and kept open near it: an R20 arc 0.00005 short of a full turn
 /// closed 1e5 out, and lines 0.009 apart joined 1e7 out (100 m and 10 km in
-/// millimetres). The rounding allowance is `64 ε · scale`, about `1.4e-7` at
-/// 1e7.
-fn join_distance(linear: f64, scale: f64) -> f64 {
-    JOIN_ROUNDINGS.mul_add(f64::EPSILON * scale, 10.0 * linear)
+/// millimetres). Rounding is allowed coordinate by coordinate, so a path far
+/// out along x is allowed nothing extra for a gap along y (review of #2423:
+/// a 1.75e-6 gap in y closed 1e8 out along x).
+fn ends_meet(linear: f64, a: Point3, b: Point3) -> bool {
+    let left = |d: f64, x: f64, y: f64| {
+        (d.abs() - JOIN_ROUNDINGS * f64::EPSILON * x.abs().max(y.abs())).max(0.0)
+    };
+    let gap = Vec3::new(
+        left(a.x() - b.x(), a.x(), b.x()),
+        left(a.y() - b.y(), a.y(), b.y()),
+        left(a.z() - b.z(), a.z(), b.z()),
+    );
+    gap.length() <= 10.0 * linear
 }
 
 fn invalid(reason: impl Into<String>) -> OperationsError {
@@ -625,12 +635,7 @@ fn read_chain(
         .enumerate()
         .map(|(i, &e)| read_segment(topo, e, i))
         .collect::<Result<_, _>>()?;
-    let scale = raw
-        .iter()
-        .map(|s| to_vec(s.start).length().max(to_vec(s.end).length()))
-        .fold(1.0, f64::max);
-    let join = join_distance(linear, scale);
-    let meets = |a: Point3, b: Point3| (a - b).length() <= join;
+    let meets = |a: Point3, b: Point3| ends_meet(linear, a, b);
 
     // How many edge ends meet at a point: 1 is a free end, 2 a joint.
     let ends_at = |p: Point3| {
@@ -702,7 +707,63 @@ fn read_chain(
         };
         chain = vec![first, second];
     }
+    if closed {
+        close_exactly(&mut chain);
+    }
     Ok((chain, closed))
+}
+
+/// Join a closed chain's segments exactly, each starting where the one before
+/// it ends and the last ending where the first starts. Its ends met within
+/// the join, but a gap left at any joint would carry the profile round to
+/// miss the section it closes on, leaving the last segment's rails short of
+/// it (review of #2423: a ring of two half turns 5e-7 short read half its
+/// volume). A segment is moved to its neighbours' ends only when that moves
+/// it by no more than the gap and turns its tangents by no more than the
+/// tangent tolerance; otherwise it is kept as it is, and the closure check
+/// judges the chain.
+fn close_exactly(chain: &mut [Segment]) {
+    let n = chain.len();
+    if n < 2 {
+        return;
+    }
+    for k in 1..n {
+        let start = chain[k - 1].end;
+        let end = if k + 1 == n {
+            chain[0].start
+        } else {
+            chain[k].end
+        };
+        let segment = chain[k];
+        if (segment.start != start || segment.end != end)
+            && let Some(joined) = moved_to(&segment, start, end)
+        {
+            chain[k] = joined;
+        }
+    }
+}
+
+/// `segment` moved to run from `start` to `end`, each within a gap of where
+/// it ran, when that changes its length or turn by no more than the gaps
+/// and its tangents by no more than the tangent tolerance.
+fn moved_to(segment: &Segment, start: Point3, end: Point3) -> Option<Segment> {
+    let gaps = (segment.start - start).length() + (segment.end - end).length();
+    let joined = segment_from(segment, start, end).ok()?;
+    let moved = match (segment.motion, joined.motion) {
+        (Motion::Translate(_), Motion::Translate(_)) => true,
+        (Motion::Rotate { origin, angle, .. }, Motion::Rotate { angle: now, .. }) => {
+            // The turn changes by the gaps' share of the arc's radius, never
+            // by a whole turn.
+            let rho = (segment.start - origin).length();
+            rho > 0.0 && (now - angle).abs() * rho <= 2.0 * gaps + 1e-12
+        }
+        _ => false,
+    };
+    let turned = |a: Vec3, b: Vec3| a.dot(b).clamp(-1.0, 1.0).acos() <= G1_ANGLE_TOLERANCE;
+    (moved
+        && turned(segment.start_tangent, joined.start_tangent)
+        && turned(segment.end_tangent, joined.end_tangent))
+    .then_some(joined)
 }
 
 /// `joints[i]` is the joint at the start of segment `i`; the first is the
@@ -2254,13 +2315,17 @@ fn turn_between(from: Vec3, to: Vec3, axis: Vec3) -> f64 {
     }
 }
 
-/// How far along `segment` the point `x` on it lies, from its start: a
-/// length along a line, a turn along an arc.
-fn position_along(segment: &Segment, x: Point3) -> f64 {
+/// How far along `segment` the point `offset` from `from` lies, from its
+/// start: a length along a line, a turn along an arc. `from` lies on or
+/// beside the segment (a corner it meets), so `from` less the segment's own
+/// start or centre is exact; the offset is added to that, never to `from`'s
+/// coordinates, so the position carries no rounding of where the segment
+/// lies (review of #2423).
+fn position_from(segment: &Segment, from: Point3, offset: Vec3) -> f64 {
     match segment.motion {
-        Motion::Translate(d) => (x - segment.start).dot(d.normalize().unwrap_or(d)),
+        Motion::Translate(d) => ((from - segment.start) + offset).dot(d.normalize().unwrap_or(d)),
         Motion::Rotate { origin, axis, .. } => {
-            let at = turn_between(segment.start - origin, x - origin, axis);
+            let at = turn_between(segment.start - origin, (from - origin) + offset, axis);
             // A point a hair before the start reads as a full turn.
             if at > std::f64::consts::PI + 0.5 * segment_extent(segment) {
                 at - std::f64::consts::TAU
@@ -2425,24 +2490,26 @@ fn round_corners(
     // A segment the rounds beside it use up to within this length is used up
     // exactly (#2033): two tangent rounds whose touch points meet on the
     // straight between them, with nothing of it left to sweep. The kernel's
-    // linear tolerance, plus the rounding of coordinates this far out.
-    let scale = chain
-        .iter()
-        .map(|s| to_vec(s.start).length().max(to_vec(s.end).length()))
-        .fold(1.0, f64::max);
-    let consumed = join_distance(Tolerance::new().linear, scale) / 10.0;
-    // `consumed` as a parameter along `segment`: a length along a line, a
+    // linear tolerance, plus the rounding of the segment's own lengths:
+    // positions along it are read from its own vectors (`position_from`), so
+    // where it lies adds nothing (review of #2423: a 2e-7 overlap passed 1e8
+    // out).
+    let linear = Tolerance::new().linear;
+    // That length as a parameter along `segment`: a length along a line, a
     // turn along an arc.
     let slack = |segment: &Segment| {
         let length = segment.length();
         if length > 0.0 {
+            let consumed = (16.0 * f64::EPSILON).mul_add(length + radius, linear);
             consumed * segment_extent(segment) / length
         } else {
             0.0
         }
     };
-    // Each segment's kept span, as its new start and end points.
+    // Each segment's kept span, as its new start and end points and as
+    // positions along it.
     let mut spans: Vec<(Point3, Point3)> = chain.iter().map(|s| (s.start, s.end)).collect();
+    let mut kept: Vec<(f64, f64)> = chain.iter().map(|s| (0.0, segment_extent(s))).collect();
     let mut arcs: Vec<Option<Segment>> = vec![None; n];
     let joints = if closed { 0..n } else { 1..n };
     for i in joints {
@@ -2487,9 +2554,9 @@ fn round_corners(
             else {
                 continue;
             };
-            let at_in = position_along(before, corner + t_in);
-            let at_out = position_along(after, corner + t_out);
-            let kept_in = position_along(before, spans[b].0);
+            let at_in = position_from(before, corner, t_in);
+            let at_out = position_from(after, corner, t_out);
+            let kept_in = kept[b].0;
             // A round may meet the one before it exactly, using up the
             // straight between them.
             let fits = at_in > kept_in - slack(before)
@@ -2544,6 +2611,8 @@ fn round_corners(
         });
         spans[b].1 = from;
         spans[i].0 = to;
+        kept[b].1 = position_from(before, corner, t_in);
+        kept[i].0 = position_from(after, corner, t_out);
     }
     let mut out = Vec::with_capacity(2 * n);
     for (k, segment) in chain.iter().enumerate() {
@@ -2558,7 +2627,7 @@ fn round_corners(
         // The kept span must run forward along the segment, with room left,
         // or be used up exactly by the rounds either side of it: they then
         // meet tangentially where it was, and it is left out.
-        let (lo, hi) = (position_along(segment, start), position_along(segment, end));
+        let (lo, hi) = kept[k];
         let extent = segment_extent(segment);
         if (hi - lo).abs() <= slack(segment)
             && lo >= -RELATIVE_MARGIN * extent

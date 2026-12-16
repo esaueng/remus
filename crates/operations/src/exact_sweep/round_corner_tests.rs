@@ -513,7 +513,12 @@ fn rounds_that_overlap_are_refused_and_a_short_kept_run_is_built() {
 /// and about (20, h + 20), counter-clockwise from (20, h) leaving along +X;
 /// the whole path moved by `offset` along x and y.
 fn arc_run_arc(topo: &mut Topology, h: f64, offset: f64) -> (FaceId, Vec<EdgeId>) {
-    let o = |x: f64, y: f64| p(offset + x, offset + y, 0.0);
+    arc_run_arc_at(topo, h, offset, offset)
+}
+
+/// [`arc_run_arc`] moved by `dx` along x and `dy` along y.
+fn arc_run_arc_at(topo: &mut Topology, h: f64, dx: f64, dy: f64) -> (FaceId, Vec<EdgeId>) {
+    let o = |x: f64, y: f64| p(dx + x, dy + y, 0.0);
     let below = Circle3D::with_axes(o(20.0, -h - 20.0), -Z, 20.0, X, -Y).unwrap();
     let start = topo.add_vertex(Vertex::new(below.evaluate(PI), 1e-7));
     let foot = topo.add_vertex(Vertex::new(o(20.0, -h), 1e-7));
@@ -576,4 +581,45 @@ fn rounds_beside_two_arcs_overlap_or_keep_the_rest_of_the_run() {
     assert_eq!(census(&topo, solid), (2, 1, 4, 0));
     let centre_line = 50.0f64.mul_add(0.2_f64.acos(), 0.02);
     assert_solid(&topo, solid, PI * centre_line, "kept 0.02 of the run");
+}
+
+/// Review of #2423: rounds that overlap by 2e-7 (a 9.9999998 run between two
+/// radius-5 rounds) are refused wherever the path lies: moving it 1e8 along
+/// x, square to the run, once let the overlap pass as rounding of x. The
+/// exact 10 run still builds there, and so does the two-arc run.
+#[test]
+fn an_overlap_square_to_a_far_offset_is_still_refused() {
+    for offset in [0.0, 1e8, -1e8] {
+        let label = format!("at x = {offset}");
+        let o = |x: f64, y: f64| p(offset + x, y, 0.0);
+        for (rise, builds) in [(9.999_999_8, false), (10.0, true)] {
+            let mut topo = Topology::new();
+            let profile = disc_at(&mut topo, o(0.0, 0.0), X);
+            let path = [
+                line(&mut topo, o(0.0, 0.0), o(20.0, 0.0)),
+                line(&mut topo, o(20.0, 0.0), o(20.0, rise)),
+                line(&mut topo, o(20.0, rise), o(40.0, rise)),
+            ];
+            let slots = topo.allocated_slot_count();
+            let swept = sweep_exact_with_options(&mut topo, profile, &path, &round(5.0));
+            if builds {
+                let solid = swept.unwrap();
+                assert_eq!(census(&topo, solid), (2, 2, 2, 0), "{label}");
+                assert_solid(&topo, solid, PI * (30.0 + 5.0 * PI), &label);
+            } else {
+                assert!(
+                    matches!(&swept, Err(OperationsError::InvalidInput { reason })
+                        if reason.starts_with("no round corner of radius 5 fits at joint 2")),
+                    "{label}: {swept:?}"
+                );
+                assert_eq!(topo.allocated_slot_count(), slots, "{label}");
+            }
+        }
+        let h = 600.0_f64.sqrt() - 20.0;
+        let mut topo = Topology::new();
+        let (profile, path) = arc_run_arc_at(&mut topo, h, offset, 0.0);
+        let solid = sweep_exact_with_options(&mut topo, profile, &path, &round(5.0)).unwrap();
+        assert_eq!(census(&topo, solid), (2, 0, 4, 0), "{label}");
+        assert_solid(&topo, solid, PI * 50.0 * 0.2_f64.acos(), &label);
+    }
 }
