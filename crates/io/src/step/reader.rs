@@ -33,7 +33,7 @@
 #[path = "reader/derived_pcurve.rs"]
 mod derived_pcurve;
 use super::pcurve_chart::{
-    PcurveTransform, affine_pcurve_line, cone_line_follows_edge, cone_offset, cone_uv,
+    AffineTrace, PcurveTransform, affine_pcurve_line, cone_line_follows_edge, cone_offset, cone_uv,
     cone_vertex_uvs, transform_curve2d,
 };
 mod outer_bound;
@@ -8039,9 +8039,12 @@ impl<'a> StepBuilder<'a> {
         // placement and a parameter-trimmed basis. Recover only its affine
         // traces on generators and parallels (lines, and two-pole
         // degree-one B-splines, which are lines over their knot span),
-        // where the entire alternate lift is certified. A spent budget or
-        // any other non-parse error is final.
-        let legacy_line = (is_step_cone
+        // where the entire alternate lift is certified. Only the trace's
+        // data is kept here: its curve is built, and charged, if the
+        // standard binding refuses. A spent budget or any other non-parse
+        // error is final.
+        let legacy_range = raw.range;
+        let legacy_trace = (is_step_cone
             && self.legacy_cone_pcurves
             && self.units
                 == (UnitScale {
@@ -8049,15 +8052,9 @@ impl<'a> StepBuilder<'a> {
                     angle: 1.0,
                 })
             && transform.origin.y() == 0.0
-            && raw.anchors.is_none()
-            && raw
-                .range
-                .is_some_and(|range| affine_pcurve_line(&raw.curve, range).is_some()))
-        .then(|| BuiltCurve2d {
-            curve: raw.curve.clone(),
-            range: raw.range,
-            anchors: None,
-        });
+            && raw.anchors.is_none())
+        .then(|| legacy_range.and_then(|range| AffineTrace::of(&raw.curve, range)))
+        .flatten();
         let result = self.bind_pcurve_candidate(
             pcurve_ref,
             face_id,
@@ -8067,9 +8064,20 @@ impl<'a> StepBuilder<'a> {
             is_step_cone,
             false,
         );
-        match (result, legacy_line) {
+        match (result, legacy_trace) {
             (Ok((curve, winding)), _) => Ok((curve, winding, false)),
-            (Err(standard @ IoError::ParseError { .. }), Some(raw)) => {
+            (Err(standard @ IoError::ParseError { .. }), Some(trace)) => {
+                if let Some((points, knots)) = trace.construction() {
+                    self.reserve_geometry(points, std::mem::size_of::<Point2>(), knots, 0)?;
+                }
+                let Some(curve) = trace.into_curve() else {
+                    return Err(standard);
+                };
+                let raw = BuiltCurve2d {
+                    curve,
+                    range: legacy_range,
+                    anchors: None,
+                };
                 match self.bind_pcurve_candidate(
                     pcurve_ref,
                     face_id,
@@ -8104,8 +8112,12 @@ impl<'a> StepBuilder<'a> {
             range: raw_range,
             anchors: raw_anchors,
         } = raw;
-        let (mut curve, parameter_scale, parameter_shift) =
-            transform_curve2d(transform, raw_curve, pcurve_ref, is_step_cone)?;
+        let (mut curve, parameter_scale, parameter_shift) = match raw_curve {
+            // The old chart is the kernel's: a legacy B-spline, built and
+            // charged for this binding, is kept as it is, not copied again.
+            nurbs @ Curve2D::Nurbs(_) if legacy => (nurbs, 1.0, 0.0),
+            raw_curve => transform_curve2d(transform, raw_curve, pcurve_ref, is_step_cone)?,
+        };
         let declared_range = raw_range.map(|(start, end)| {
             (
                 start.mul_add(parameter_scale, parameter_shift),

@@ -3,13 +3,20 @@
 //! - A Remus export of a cone placed far from the origin reopens: the lift
 //!   certificate's rounding follows the part's size, not its placement.
 //! - A 2026.3.2 export whose rim pcurve is a two-pole degree-one B-spline in
-//!   the old apex chart reopens as the line it traces, with its knots kept.
+//!   the old apex chart reopens as the line it traces, with its knots kept
+//!   and unit weights, whatever equal weights it was written with.
+//! - That recovery is charged to the import budget before it is built, and
+//!   only when it is used.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use std::f64::consts::PI;
 
 use remus_io::IoError;
-use remus_io::step::{StepImportDiagnostic, read_step_with_report, write_step};
+use remus_io::limits::ImportLimits;
+use remus_io::step::{
+    StepImportDiagnostic, StepReadResult, read_step_with_limits_and_report, read_step_with_report,
+    write_step,
+};
 use remus_math::curves2d::Curve2D;
 use remus_math::mat::Mat4;
 use remus_math::surfaces::ConicalSurface;
@@ -355,4 +362,215 @@ fn old_remus_spline_rim_with_reversed_poles_binds_on_its_reversed_trim() {
     assert_eq!(report.diagnostics().len(), 3);
     let pcurves = assert_cone_solid(&topo, report.solids()[0], Point3::new(10.0, 20.0, 30.0));
     assert_eq!(pcurves.len(), 3);
+}
+
+/// The 2026.3.2 export's rim B-spline (#25) and its trim (#26).
+const RIM_SPLINE: &str = "#25 = B_SPLINE_CURVE_WITH_KNOTS('', 1, (#23, #24), .UNSPECIFIED., .F., .F., (2, 2), (8.00000000000000000E0, 1.10000000000000000E1), .UNSPECIFIED.);";
+const RIM_TRIM: &str =
+    "(PARAMETER_VALUE(8.00000000000000000E0)), (PARAMETER_VALUE(1.10000000000000000E1))";
+
+/// The rim's B-spline pcurve.
+fn rim_spline(pcurves: &[Curve2D]) -> &remus_math::curves2d::NurbsCurve2D {
+    let mut splines = pcurves.iter().filter_map(|curve| match curve {
+        Curve2D::Nurbs(nurbs) => Some(nurbs),
+        _ => None,
+    });
+    let spline = splines.next().expect("a B-spline rim");
+    assert!(splines.next().is_none());
+    spline
+}
+
+#[test]
+fn old_remus_spline_rims_with_extreme_equal_weights_trace_their_rim() {
+    assert!(SPLINE_3_2.contains(RIM_SPLINE) && SPLINE_3_2.contains(RIM_TRIM));
+    // Equal weights cancel, so each spelling is the affine rim. As stored,
+    // weights at or below machine epsilon collapse the evaluator to the
+    // first pole (#2430 review: 8 mm off the rim's far point), and the
+    // largest overflow its weighted sums. Spans from 3 to 1e-3.
+    for weight in [
+        "1.E-18",
+        "1.E-16",
+        "2.3E-16",
+        "1.E-300",
+        "1.E300",
+        "1.7976931348623157E308",
+    ] {
+        for (k1, trim_end) in [("11.", "1.10000000000000000E1"), ("8.001", "8.001")] {
+            for poles in ["#23, #24", "#24, #23"] {
+                let input = SPLINE_3_2
+                    .replace(
+                        RIM_SPLINE,
+                        &format!(
+                            "#25 = ( BOUNDED_CURVE() B_SPLINE_CURVE(1, ({poles}), .UNSPECIFIED., .F., .F.) B_SPLINE_CURVE_WITH_KNOTS((2, 2), (8., {k1}), .UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({weight}, {weight})) REPRESENTATION_ITEM('') );"
+                        ),
+                    )
+                    .replace(
+                        RIM_TRIM,
+                        &format!(
+                            "(PARAMETER_VALUE(8.00000000000000000E0)), (PARAMETER_VALUE({trim_end}))"
+                        ),
+                    );
+                let case = format!("{weight} on [8, {k1}] with ({poles})");
+                let mut topo = Topology::new();
+                let report = read_step_with_report(&input, &mut topo)
+                    .unwrap_or_else(|error| panic!("{case}: {error}"));
+                assert_eq!(report.diagnostics().len(), 3, "{case}");
+                // The kept rim traces its oriented edge over the whole trim.
+                let pcurves =
+                    assert_cone_solid(&topo, report.solids()[0], Point3::new(10.0, 20.0, 30.0));
+                let rim = rim_spline(&pcurves);
+                let k1: f64 = k1.parse().unwrap();
+                assert_eq!(rim.knots(), [8.0, 8.0, k1, k1], "{case}");
+                assert_eq!(rim.weights(), [1.0, 1.0], "{case}");
+            }
+        }
+    }
+}
+
+/// The file with `count` roots sharing its one shell, all in its shape
+/// representation, so each binds its own copy of every face.
+fn with_roots(input: &str, count: usize) -> String {
+    let root_line = input
+        .lines()
+        .find(|line| line.contains("= MANIFOLD_SOLID_BREP("))
+        .unwrap();
+    let (root, body) = root_line.split_once(" = ").unwrap();
+    let extra: Vec<_> = (1..count)
+        .map(|index| format!("#{}", 9000 + index))
+        .collect();
+    let mut lines = vec![root_line.to_string()];
+    lines.extend(extra.iter().map(|id| format!("{id} = {body}")));
+    let listed = std::iter::once(root.to_string())
+        .chain(extra.iter().cloned())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let output = input
+        .replace(root_line, &lines.join("\n"))
+        .replace(&format!("({root}),"), &format!("({listed}),"));
+    assert_eq!(output.matches("MANIFOLD_SOLID_BREP(").count(), count);
+    output
+}
+
+fn read_with_budget(
+    input: &str,
+    topo: &mut Topology,
+    budget: usize,
+) -> Result<StepReadResult, IoError> {
+    read_step_with_limits_and_report(
+        input,
+        topo,
+        ImportLimits {
+            max_model_entities: budget,
+            ..ImportLimits::default()
+        },
+    )
+}
+
+/// The least `max_model_entities` that reads `input`.
+fn least_budget(input: &str) -> usize {
+    let (mut low, mut high) = (1, 1000);
+    assert!(read_with_budget(input, &mut Topology::new(), high).is_ok());
+    while low < high {
+        let middle = usize::midpoint(low, high);
+        if read_with_budget(input, &mut Topology::new(), middle).is_ok() {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    low
+}
+
+/// `input` reads into a populated arena at `exact`; one short it refuses on
+/// `resource` and leaves the arena as it was.
+fn assert_exact_budget(name: &str, input: &str, exact: usize, resource: &str, solids: usize) {
+    let mut topo = Topology::new();
+    let box_id = make_box(&mut topo, 1., 2., 3.).unwrap();
+    let cone = read_step_with_report(SPLINE_3_2, &mut topo)
+        .unwrap()
+        .solids()[0];
+    let before = write_step(&topo, &[box_id, cone]).unwrap();
+    let counts = |topo: &Topology| {
+        (
+            topo.num_faces(),
+            topo.num_edges(),
+            topo.num_vertices(),
+            topo.journal().len(),
+        )
+    };
+    let counts_before = counts(&topo);
+    let error = read_with_budget(input, &mut topo, exact - 1)
+        .err()
+        .unwrap_or_else(|| panic!("{name} read one short of {exact}"));
+    assert!(
+        matches!(&error, IoError::LimitExceeded { resource: spent, limit, .. }
+            if *spent == resource && *limit == exact - 1),
+        "{name}: {error:?}"
+    );
+    assert_eq!(counts(&topo), counts_before, "{name}");
+    assert_eq!(
+        write_step(&topo, &[box_id, cone]).unwrap(),
+        before,
+        "{name}"
+    );
+    let report = read_with_budget(input, &mut topo, exact)
+        .unwrap_or_else(|error| panic!("{name} at {exact}: {error}"));
+    assert_eq!(report.solids().len(), solids, "{name}");
+    for &solid in report.solids() {
+        assert!(validate_solid(&topo, solid).unwrap().is_valid(), "{name}");
+    }
+}
+
+#[test]
+fn old_remus_spline_recovery_is_charged_before_it_is_built() {
+    const GEOMETRY: &str = "STEP constructed geometry items";
+    const ENTITIES: &str = "STEP entities";
+    // The #2430 review's six roots under a budget of 100, which recovered
+    // all six while charging only 72 of their 108 constructed items.
+    let six = with_roots(SPLINE_3_2, 6);
+    let error = read_with_budget(&six, &mut Topology::new(), 100).unwrap_err();
+    assert!(
+        matches!(&error, IoError::LimitExceeded { resource, limit: 100, .. } if *resource == GEOMETRY),
+        "{error:?}"
+    );
+    // Each binding of the rim builds its two poles and four knots, copies
+    // them into the kernel chart, and, refused there, builds the recovered
+    // curve: 18 items, charged before each is built.
+    assert_exact_budget("six roots", &six, 6 * 18, GEOMETRY, 6);
+    assert_exact_budget(
+        "twelve roots",
+        &with_roots(SPLINE_3_2, 12),
+        12 * 18,
+        GEOMETRY,
+        12,
+    );
+
+    // Written in the ISO chart, the standard binding takes the same rim and
+    // the recovery is never built, under the old writer's header or not:
+    // both need the same budget, short of the 18 items a root would take to
+    // build it (their arena entities run out first).
+    let mut topo = Topology::new();
+    let report = read_step_with_report(SPLINE_3_2, &mut topo).unwrap();
+    let iso = with_roots(&write_step(&topo, report.solids()).unwrap(), 12);
+    let marked = iso.replace("'remus STEP', 'remus'", "'remus', 'remus'");
+    assert_ne!(marked, iso);
+    let exact = least_budget(&iso);
+    assert!(exact < 12 * 18, "{exact}");
+    assert_eq!(least_budget(&marked), exact);
+    for (name, input) in [("ISO", &iso), ("ISO, old header", &marked)] {
+        assert_exact_budget(name, input, exact, "STEP generated arena entities", 12);
+        let report = read_with_budget(input, &mut Topology::new(), exact).unwrap();
+        assert!(report.diagnostics().is_empty(), "{name}");
+    }
+
+    // One root of each is bound by its entity count, the line-traced ISO
+    // fixtures too.
+    for (name, input) in [
+        ("2026.3.2", SPLINE_3_2),
+        ("ISO upper", UPPER),
+        ("ISO lower", LOWER),
+    ] {
+        let entities = input.lines().filter(|line| line.starts_with('#')).count();
+        assert_exact_budget(name, input, entities, ENTITIES, 1);
+    }
 }

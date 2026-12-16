@@ -217,57 +217,114 @@ pub(super) fn cone_offset(cone: &ConicalSurface, u: f64, v: f64) -> Vec3 {
     (radial * cos_a + cone.axis() * sin_a) * v
 }
 
-/// The line an affine pcurve traces over a trim inside its knot span, and
-/// that trim in the line's own (arc-length) parameter.
-///
-/// A line is itself. A degree-one B-spline with exactly two equally
-/// weighted poles and the clamped knots `[k0, k0, k1, k1]` is exactly
+/// An affine pcurve over a trim inside its knot span: a line, or a
+/// degree-one B-spline with exactly two equally weighted poles and the
+/// clamped knots `[k0, k0, k1, k1]`, which is exactly
 /// `P0 + (t - k0) / (k1 - k0) · (P1 - P0)` on `[k0, k1]`. Anything else (an
-/// interior pole, unequal weights, a trim outside the span) has no line.
+/// interior pole, unequal weights, a trim outside the span) is not one.
+#[derive(Debug, Clone)]
+pub(super) enum AffineTrace {
+    Line(Line2D),
+    Spline { poles: [Point2; 2], knots: [f64; 2] },
+}
+
+impl AffineTrace {
+    pub(super) fn of(curve: &Curve2D, (from, to): (f64, f64)) -> Option<Self> {
+        match curve {
+            Curve2D::Line(line) => Some(Self::Line(line.clone())),
+            Curve2D::Nurbs(nurbs) => {
+                let &[p0, p1] = nurbs.control_points() else {
+                    return None;
+                };
+                let &[k0, k0_end, k1_start, k1] = nurbs.knots() else {
+                    return None;
+                };
+                let &[w0, w1] = nurbs.weights() else {
+                    return None;
+                };
+                // The clamped knots and the two weights must agree exactly.
+                #[allow(clippy::float_cmp)]
+                let clamped_equal = k0 == k0_end && k1 == k1_start && w0 == w1;
+                let finite = [k0, k1, k1 - k0, w0, from, to]
+                    .into_iter()
+                    .chain(p0.0)
+                    .chain(p1.0)
+                    .all(f64::is_finite);
+                let in_span = |t: f64| k0 <= t && t <= k1;
+                if nurbs.degree() != 1
+                    || !clamped_equal
+                    || !finite
+                    || k0 >= k1
+                    || w0 <= 0.0
+                    || !in_span(from)
+                    || !in_span(to)
+                {
+                    return None;
+                }
+                Some(Self::Spline {
+                    poles: [p0, p1],
+                    knots: [k0, k1],
+                })
+            }
+            Curve2D::Circle(_) | Curve2D::Ellipse(_) => None,
+        }
+    }
+
+    /// The line it traces, and the trim in that line's own (arc-length)
+    /// parameter.
+    pub(super) fn line(&self, (from, to): (f64, f64)) -> Option<(Line2D, (f64, f64))> {
+        match self {
+            Self::Line(line) => Some((line.clone(), (from, to))),
+            Self::Spline {
+                poles: [p0, p1],
+                knots: [k0, k1],
+            } => {
+                let span = *p1 - *p0;
+                let length = span.length();
+                if !length.is_finite() {
+                    return None;
+                }
+                let line = Line2D::new(*p0, span).ok()?;
+                let at = |t: f64| (t - k0) / (k1 - k0) * length;
+                Some((line, (at(from), at(to))))
+            }
+        }
+    }
+
+    /// The control points and knots [`Self::into_curve`] allocates.
+    pub(super) const fn construction(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::Line(_) => None,
+            Self::Spline { .. } => Some((2, 4)),
+        }
+    }
+
+    /// The curve to keep: a line as it is, a B-spline with its poles and
+    /// knots and unit weights. Its equal weights cancel exactly, but
+    /// evaluated as stored they can vanish or overflow in the weighted sums
+    /// (the evaluator falls back to the first pole below machine epsilon),
+    /// so the kept curve would not trace the certified line.
+    pub(super) fn into_curve(self) -> Option<Curve2D> {
+        match self {
+            Self::Line(line) => Some(Curve2D::Line(line)),
+            Self::Spline {
+                poles,
+                knots: [k0, k1],
+            } => NurbsCurve2D::new(1, vec![k0, k0, k1, k1], poles.to_vec(), vec![1.0, 1.0])
+                .ok()
+                .map(Curve2D::Nurbs),
+        }
+    }
+}
+
+/// The line an affine pcurve traces over a trim inside its knot span, and
+/// that trim in the line's own (arc-length) parameter (see
+/// [`AffineTrace`]).
 pub(super) fn affine_pcurve_line(
     curve: &Curve2D,
-    (from, to): (f64, f64),
+    range: (f64, f64),
 ) -> Option<(Line2D, (f64, f64))> {
-    match curve {
-        Curve2D::Line(line) => Some((line.clone(), (from, to))),
-        Curve2D::Nurbs(nurbs) => {
-            let &[p0, p1] = nurbs.control_points() else {
-                return None;
-            };
-            let &[k0, k0_end, k1_start, k1] = nurbs.knots() else {
-                return None;
-            };
-            let &[w0, w1] = nurbs.weights() else {
-                return None;
-            };
-            // The clamped knots and the two weights must agree exactly.
-            #[allow(clippy::float_cmp)]
-            let clamped_equal = k0 == k0_end && k1 == k1_start && w0 == w1;
-            let finite = [k0, k1, k1 - k0, w0, from, to]
-                .into_iter()
-                .all(f64::is_finite);
-            let in_span = |t: f64| k0 <= t && t <= k1;
-            if nurbs.degree() != 1
-                || !clamped_equal
-                || !finite
-                || k0 >= k1
-                || w0 <= 0.0
-                || !in_span(from)
-                || !in_span(to)
-            {
-                return None;
-            }
-            let span = p1 - p0;
-            let length = span.length();
-            if !length.is_finite() {
-                return None;
-            }
-            let line = Line2D::new(p0, span).ok()?;
-            let at = |t: f64| (t - k0) / (k1 - k0) * length;
-            Some((line, (at(from), at(to))))
-        }
-        Curve2D::Circle(_) | Curve2D::Ellipse(_) => None,
-    }
+    AffineTrace::of(curve, range)?.line(range)
 }
 
 /// Certify the entire lift of an affine UV segment against an oriented
@@ -408,5 +465,59 @@ mod tests {
             let curve = spline(degree, vec![p0, middle, p1], knots, vec![1.0; 3]);
             assert!(affine_pcurve_line(&curve, (8.0, 11.0)).is_none());
         }
+    }
+
+    #[test]
+    fn affine_trace_keeps_a_curve_that_traces_its_line() {
+        let (p0, p1) = (Point2::new(0.0, 5.0), Point2::new(TAU, 5.0));
+        // Equal weights that vanish (the evaluator's epsilon cutoff returns
+        // the first pole) or overflow in its weighted sums, and spans from
+        // 1e-9 down to one ulp.
+        for weight in [1e-18, f64::EPSILON / 2.0, 5e-324, 1e300, f64::MAX] {
+            for (k0, k1) in [(8.0, 11.0), (8.0, 8.0 + 1e-9), (8.0, 8.0_f64.next_up())] {
+                let stored = Curve2D::Nurbs(
+                    NurbsCurve2D::new(1, vec![k0, k0, k1, k1], vec![p0, p1], vec![weight; 2])
+                        .unwrap(),
+                );
+                for range in [(k0, k1), (k1, k0)] {
+                    let trace = AffineTrace::of(&stored, range).unwrap();
+                    assert_eq!(trace.construction(), Some((2, 4)));
+                    let (line, _) = trace.line(range).unwrap();
+                    let kept = match trace.clone().into_curve() {
+                        Some(Curve2D::Nurbs(kept)) => kept,
+                        other => unreachable!("{weight} on [{k0}, {k1}]: {other:?}"),
+                    };
+                    assert_eq!(kept.knots(), [k0, k0, k1, k1]);
+                    assert_eq!(kept.control_points(), [p0, p1]);
+                    assert_eq!(kept.weights(), [1.0, 1.0]);
+                    // The kept curve's whole trim is the certified line's.
+                    let ends = [kept.evaluate(range.0), kept.evaluate(range.1)];
+                    let expected = if range.0 < range.1 {
+                        [p0, p1]
+                    } else {
+                        [p1, p0]
+                    };
+                    for (end, expected) in ends.into_iter().zip(expected) {
+                        assert!((end - expected).length() < 1e-14, "{weight} {range:?}");
+                    }
+                    // Every trim parameter lands on the certified line, at
+                    // the point the line's own parameter puts it.
+                    for i in 0..=16 {
+                        let fraction = f64::from(i) / 16.0;
+                        let t = (range.1 - range.0).mul_add(fraction, range.0);
+                        let (_, (s, _)) = trace.line((t, t)).unwrap();
+                        let gap = (line.evaluate(s) - kept.evaluate(t)).length();
+                        assert!(
+                            gap < 1e-12,
+                            "{weight} [{k0}, {k1}] {range:?} {fraction}: {gap}"
+                        );
+                    }
+                }
+            }
+        }
+        let line = Curve2D::Line(Line2D::new(p0, Vec2::new(1.0, 0.0)).unwrap());
+        let trace = AffineTrace::of(&line, (0.0, 1.0)).unwrap();
+        assert_eq!(trace.construction(), None);
+        assert!(matches!(trace.into_curve(), Some(Curve2D::Line(_))));
     }
 }
