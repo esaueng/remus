@@ -506,3 +506,74 @@ fn rounds_that_overlap_are_refused_and_a_short_kept_run_is_built() {
     assert_eq!(census(&topo, solid), (2, 3, 2, 0));
     assert_solid(&topo, solid, PI * (30.01 + 5.0 * PI), "short kept run");
 }
+
+/// An arc, a run up +Y of half-length `h`, then an arc, each corner square
+/// and rounded at radius 5 on opposite sides (an S): radius-20 arcs about
+/// (20, −h − 20), clockwise from (0, −h − 20) to (20, −h) arriving along +X,
+/// and about (20, h + 20), counter-clockwise from (20, h) leaving along +X;
+/// the whole path moved by `offset` along x and y.
+fn arc_run_arc(topo: &mut Topology, h: f64, offset: f64) -> (FaceId, Vec<EdgeId>) {
+    let o = |x: f64, y: f64| p(offset + x, offset + y, 0.0);
+    let below = Circle3D::with_axes(o(20.0, -h - 20.0), -Z, 20.0, X, -Y).unwrap();
+    let start = topo.add_vertex(Vertex::new(below.evaluate(PI), 1e-7));
+    let foot = topo.add_vertex(Vertex::new(o(20.0, -h), 1e-7));
+    let mut first = Edge::new(start, foot, EdgeCurve::Circle(below));
+    first.set_trim(Some((PI, 1.5 * PI)));
+    let first = topo.add_edge(first);
+    let above = Circle3D::with_axes(o(20.0, h + 20.0), Z, 20.0, X, Y).unwrap();
+    let head = topo.add_vertex(Vertex::new(o(20.0, h), 1e-7));
+    let end = topo.add_vertex(Vertex::new(above.evaluate(0.0), 1e-7));
+    let mut last = Edge::new(head, end, EdgeCurve::Circle(above));
+    last.set_trim(Some((-FRAC_PI_2, 0.0)));
+    let last = topo.add_edge(last);
+    let run = line(topo, o(20.0, -h), o(20.0, h));
+    let profile = disc_at(topo, o(0.0, -h - 20.0), Y);
+    (profile, vec![first, run, last])
+}
+
+/// Two rounds beside arcs that use up the run between them exactly
+/// (#2033): with `h = √600 − 20` each radius-5 round, 25 from its arc's
+/// centre, touches the run at its middle (the rounds' centres (15, 0) and
+/// (25, 0)), so the run is left out and the rounds meet tangentially there.
+/// Each round and the arc it meets turn `acos(1/5)` (the angle between the
+/// round's touch points about its centre, and the arc's), so the centre line
+/// is `2 (20 + 5) acos(1/5)`. The same at 1e5 out.
+#[test]
+fn rounds_beside_two_arcs_use_up_the_run_between_them() {
+    let h = 600.0_f64.sqrt() - 20.0;
+    let centre_line = 50.0 * 0.2_f64.acos();
+    for offset in [0.0, 1e5] {
+        let label = format!("arc, run, arc at {offset}");
+        let mut topo = Topology::new();
+        let (profile, path) = arc_run_arc(&mut topo, h, offset);
+        let solid = sweep_exact_with_options(&mut topo, profile, &path, &round(5.0)).unwrap();
+        assert_eq!(census(&topo, solid), (2, 0, 4, 0), "{label}");
+        assert_solid(&topo, solid, PI * centre_line, &label);
+    }
+}
+
+/// Its neighbours: a run 0.02 short of what the two rounds need makes them
+/// overlap, refused by type with the topology unchanged; a run 0.02 longer
+/// keeps the 0.02 between them as a cylinder.
+#[test]
+fn rounds_beside_two_arcs_overlap_or_keep_the_rest_of_the_run() {
+    let exhausted = 600.0_f64.sqrt() - 20.0;
+    let mut topo = Topology::new();
+    let (profile, path) = arc_run_arc(&mut topo, exhausted - 0.01, 0.0);
+    let (faces, slots) = (topo.num_faces(), topo.allocated_slot_count());
+    let refused = sweep_exact_with_options(&mut topo, profile, &path, &round(5.0));
+    assert!(
+        matches!(&refused, Err(OperationsError::InvalidInput { reason })
+            if reason.starts_with("no round corner of radius 5 fits at joint 2")),
+        "{refused:?}"
+    );
+    assert_eq!(topo.num_faces(), faces);
+    assert_eq!(topo.allocated_slot_count(), slots);
+
+    let mut topo = Topology::new();
+    let (profile, path) = arc_run_arc(&mut topo, exhausted + 0.01, 0.0);
+    let solid = sweep_exact_with_options(&mut topo, profile, &path, &round(5.0)).unwrap();
+    assert_eq!(census(&topo, solid), (2, 1, 4, 0));
+    let centre_line = 50.0f64.mul_add(0.2_f64.acos(), 0.02);
+    assert_solid(&topo, solid, PI * centre_line, "kept 0.02 of the run");
+}

@@ -148,7 +148,8 @@ fn assert_measures(topo: &Topology, solid: SolidId, exact: f64, label: &str) {
     );
 }
 
-/// The issue's two rings, at the origin and 100 km out: a disc ring is one
+/// The issue's two rings, at the origin and 1e5 out (100 m in the issue's
+/// millimetres): a disc ring is one
 /// shell of two torus half turns; a tube ring keeps its bore as a cavity, an
 /// inner shell of the bore's two half turns. Both read Pappus everywhere:
 /// `solid_volume` read 0 for both.
@@ -260,7 +261,8 @@ fn partial_and_near_full_arcs_measure_pappus() {
 
 /// The issue comment's arc: R20 from 180° to 539.99985676°, a 0.00005 gap
 /// between its ends. It is an open path wherever it lies: two caps, its
-/// drawn gap kept. 100 km out it once joined into a ring and was refused.
+/// drawn gap kept. 1e5 out (100 m in the issue's millimetres) the old join
+/// (1e-4 there) closed it into a ring, which was then refused.
 #[test]
 fn a_drawn_gap_stays_open_wherever_the_path_lies() {
     let (a, b) = (PI, f64::to_radians(539.999_856_76));
@@ -283,37 +285,63 @@ fn a_drawn_gap_stays_open_wherever_the_path_lies() {
     }
 }
 
-/// The issue comment's large arc: a 50 mm disc along a 100 000 mm radius arc
-/// from 180° to 539.9999713521103°, 100 km out: its ends are 0.05 apart. It
-/// is never joined into a ring: it builds open, with both caps, or is refused
-/// with the arena unchanged.
+/// The issue comment's large arc: a radius-50 disc along a radius-100 000
+/// arc from 180° to 539.9999713521103°, so its ends are 0.05 apart. The
+/// comment places its centre 100 km out (1e8 in the issue's millimetres),
+/// where the old join (`1e-9` of the distance, 0.1 there) silently closed it
+/// into a capless ring of two tori: the slit read as material and
+/// `solid_volume` as 0. The control 1e5 out (100 m), where that join was
+/// 1e-4, kept it open already. It builds open at both: two caps 0.05 apart, one shell, sound
+/// and exactly measured, the slit between the caps empty.
 #[test]
-fn a_large_arc_short_of_a_turn_is_never_closed() {
-    let radius = 1e5;
+fn a_large_arc_short_of_a_turn_stays_open_far_out() {
+    let (radius, disc) = (1e5, 50.0);
     let (a, b) = (PI, f64::to_radians(539.999_971_352_110_3));
-    let mut topo = Topology::new();
-    let centre = p(1e5, 0.0, 0.0);
-    let start = p(1e5 - radius, 0.0, 0.0);
-    let face = section(&mut topo, start, Y, 50.0, None);
-    let path = arc(&mut topo, centre, radius, a, b);
-    let gap = (topo.vertex(topo.edge(path).unwrap().end()).unwrap().point() - start).length();
-    assert!((gap - 0.05).abs() < 1e-3, "gap {gap}");
-    let slots = topo.allocated_slot_count();
-    match sweep_exact(&mut topo, face, &[path]) {
-        Ok(solid) => assert_eq!(census(&topo, solid).0, 2, "caps"),
-        Err(error) => {
-            assert!(
-                matches!(error, OperationsError::InvalidInput { .. }),
-                "{error:?}"
-            );
-            assert!(!error.to_string().contains("closed"), "{error}");
-            assert_eq!(topo.allocated_slot_count(), slots);
+    let exact = PI * disc * disc * radius * (b - a);
+    for offset in [1e5, 1e8] {
+        let label = format!("large arc about x = {offset}");
+        let mut topo = Topology::new();
+        let centre = p(offset, 0.0, 0.0);
+        let start = p(offset - radius, 0.0, 0.0);
+        let face = section(&mut topo, start, Y, disc, None);
+        let path = arc(&mut topo, centre, radius, a, b);
+        let end = topo.vertex(topo.edge(path).unwrap().end()).unwrap().point();
+        let gap = (end - start).length();
+        assert!((gap - 0.05).abs() < 1e-6, "{label}: gap {gap}");
+        let solid = sweep_exact(&mut topo, face, &[path]).unwrap();
+        assert!(
+            topo.solid(solid).unwrap().inner_shells().is_empty(),
+            "{label}"
+        );
+        assert_eq!(census(&topo, solid), (2, 1), "{label}");
+        let report = crate::validate::validate_solid(&topo, solid).unwrap();
+        assert!(report.is_valid(), "{label}: {report:?}");
+        for deflection in [100.0, 10.0, 1.0] {
+            let read = crate::measure::solid_volume(&topo, solid, deflection).unwrap();
+            assert!(rel(read, exact) < 1e-9, "{label}: {read} vs {exact}");
         }
+        let mass = crate::measure::mass_properties(&topo, solid).unwrap().mass;
+        assert!(rel(mass, exact) < 1e-9, "{label}: mass {mass} vs {exact}");
+        let mesh = crate::tessellate::tessellate_solid(&topo, solid, 5.0).unwrap();
+        assert_eq!(open_mesh_edges(&mesh), 0, "{label}: watertight");
+        let enclosed = mesh_volume(&mesh);
+        assert!(rel(enclosed, exact) < 1e-4, "{label}: mesh {enclosed}");
+
+        // The path leaves the start cap (y = 0) towards -y and comes back to
+        // the end cap 0.05 above it: material either side, none between.
+        let slit = |y: f64, z: f64| p(start.x(), y, z);
+        for z in [0.0, 30.0, -45.0] {
+            assert_probe(&topo, solid, slit(0.025, z), false, &label);
+            assert_probe(&topo, solid, slit(-1.0, z), true, &label);
+            assert_probe(&topo, solid, slit(1.0, z), true, &label);
+        }
+        assert_probe(&topo, solid, slit(0.025, 60.0), false, &label);
+        assert_probe(&topo, solid, centre, false, &label);
     }
 }
 
-/// Lines 0.009 apart never join, at the origin or 10 km out (where the join
-/// once reached 0.01): the path is not one chain, refused with the arena
+/// Lines 0.009 apart never join, at the origin or 1e7 out (10 km in the
+/// issue's millimetres, where the join once reached 0.01): the path is not one chain, refused with the arena
 /// unchanged. Ends a rounding apart still join there.
 #[test]
 fn line_ends_join_by_one_distance_wherever_they_lie() {

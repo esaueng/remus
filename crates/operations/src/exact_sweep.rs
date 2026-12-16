@@ -116,8 +116,9 @@ const JOIN_ROUNDINGS: f64 = 64.0;
 /// The join is a distance, the same wherever the path lies (#2033). It once
 /// grew as `1e-9 · scale`, so a gap drawn on purpose was bridged far from
 /// the origin and kept open near it: an R20 arc 0.00005 short of a full turn
-/// closed 100 km out, and lines 0.009 apart joined 10 km out. Rounding grows
-/// only as `ε · scale`, about `1.4e-8` at 10 km.
+/// closed 1e5 out, and lines 0.009 apart joined 1e7 out (100 m and 10 km in
+/// millimetres). The rounding allowance is `64 ε · scale`, about `1.4e-7` at
+/// 1e7.
 fn join_distance(linear: f64, scale: f64) -> f64 {
     JOIN_ROUNDINGS.mul_add(f64::EPSILON * scale, 10.0 * linear)
 }
