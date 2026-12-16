@@ -1268,7 +1268,7 @@ fn the_slit_move_keeps_the_branches_it_leaves() {
     for (seam, radius) in [
         (-4.41173, 1.0),
         (-2.0, 1.0),
-        (-8.213215, 2.0),
+        (-8.213_215, 2.0),
         (-4.41175, 2.0),
     ] {
         let label = format!("seam {seam}°, R{radius}");
@@ -1369,7 +1369,7 @@ fn the_slit_move_keeps_the_branches_it_leaves() {
 #[test]
 fn a_boss_with_a_real_hole_stays_refused_and_rolls_back() {
     for radius in RADII {
-        let witness = if radius < 1.5 { -4.41173 } else { -8.213215 };
+        let witness = if radius < 1.5 { -4.41173 } else { -8.213_215 };
         for (seam, concave_too) in [(180.0, false), (witness, true), (-2.0, true)] {
             let label = format!("drilled seam {seam}°, R{radius}");
             let mut topo = Topology::new();
