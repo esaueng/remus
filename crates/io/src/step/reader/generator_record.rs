@@ -10,13 +10,13 @@
 //! builder attaches it only once it regenerates the imported net
 //! ([`crate::step::generator_record::attach_verified`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use remus_math::nurbs::generator::SurfaceGenerator;
 
 use super::{
     AttrSlot, AttrSlotSpans, EntityKind, StepEntity, attr_text_value, exact_reference_list,
-    find_exact_composite_component, split_attr_slots, step_string_inner,
+    find_exact_composite_component, parse_refs, split_attr_slots, step_string_inner,
 };
 use crate::step::generator_record::{ASSIGNMENT, PROPERTY_NAME, decode};
 
@@ -53,26 +53,34 @@ fn is_bspline_surface(entity: &StepEntity<'_>) -> bool {
         && find_exact_composite_component(&entity.attrs, "B_SPLINE_SURFACE").is_some())
 }
 
-/// Whether the `SHAPE_DEFINITION_REPRESENTATION` `link` can only be a
-/// generator record's assignment: its representation is a
-/// `SHAPE_REPRESENTATION` whose one item is a B-spline surface. Product
-/// geometry is solids, shells, surface models or mapped items, never one
-/// bare surface, so a reader that finds such a link's definition gone
-/// (metadata cleanup that removed a record's assignment) may skip it
-/// without losing product geometry, and must refuse any other dangling
-/// link as before.
-pub(super) fn is_record_geometry_link(
-    entities: &HashMap<u64, StepEntity<'_>>,
-    link: &StepEntity<'_>,
-) -> bool {
-    split_attr_slots(&link.attrs)
-        .get(1)
-        .and_then(AttrSlot::as_ref_id)
-        .and_then(|geometry| entities.get(&geometry))
-        .filter(|geometry| geometry.kind == EntityKind::ShapeRepresentation)
-        .and_then(|geometry| only_item(geometry, 1))
-        .and_then(|item| entities.get(&item))
-        .is_some_and(is_bspline_surface)
+/// Whether the `SHAPE_DEFINITION_REPRESENTATION` `#link` can only be a
+/// generator record's assignment, so that a reader that finds its
+/// definition gone (metadata cleanup that removed a record's assignment)
+/// may skip it without losing product geometry. Its representation must be
+/// a `SHAPE_REPRESENTATION` whose one item is a B-spline surface, and
+/// nothing else in the file may reference that representation: no
+/// representation relationship of any kind, map, other definition link or
+/// context-dependent shape representation could then carry geometry
+/// through it. Fail closed: any other dangling link refuses as before, and
+/// so does one whose representation is mentioned anywhere else, even
+/// inside a string.
+pub(super) fn is_record_geometry_link(entities: &HashMap<u64, StepEntity<'_>>, link: u64) -> bool {
+    let Some(geometry) = entities.get(&link).and_then(|link| {
+        split_attr_slots(&link.attrs)
+            .get(1)
+            .and_then(AttrSlot::as_ref_id)
+    }) else {
+        return false;
+    };
+    let surface = entities
+        .get(&geometry)
+        .filter(|representation| representation.kind == EntityKind::ShapeRepresentation)
+        .and_then(|representation| only_item(representation, 1))
+        .and_then(|item| entities.get(&item));
+    surface.is_some_and(is_bspline_surface)
+        && !entities
+            .iter()
+            .any(|(&id, entity)| id != link && parse_refs(&entity.attrs).contains(&geometry))
 }
 
 /// The text of `entity`'s attribute `slot` when that attribute is exactly
@@ -85,9 +93,11 @@ fn exact_text(entity: &StepEntity<'_>, slot: usize) -> Option<String> {
 }
 
 /// Every surface entity the file assigns exactly one generator declaration
-/// whose payload is a well-formed record, with that record. A surface two
-/// declarations resolve to is left out whatever their payloads hold, so a
-/// malformed copy cannot make the other one look unique.
+/// whose payload is a well-formed record, with that record. A surface that
+/// any second declaration reaches, through any assignment, link and
+/// representation item, valid or not, is left out whatever either payload
+/// holds: declarations are counted before any chain or payload is checked,
+/// so no malformed or broken copy can make another one look unique.
 pub(super) fn surface_generator_records(
     entities: &HashMap<u64, StepEntity<'_>>,
 ) -> HashMap<u64, SurfaceGenerator> {
@@ -99,6 +109,10 @@ pub(super) fn surface_generator_records(
     // parse; and how many links name each representation.
     let mut shapes = Unique::new();
     let mut uses: HashMap<u64, usize> = HashMap::new();
+    // Every assignment of each aspect and every representation each
+    // definition is linked to, unfiltered, for counting declarations.
+    let mut all_assignments: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut all_links: HashMap<u64, Vec<u64>> = HashMap::new();
     for (&id, entity) in entities {
         match entity.kind {
             EntityKind::PropertyDefinition => {
@@ -116,6 +130,7 @@ pub(super) fn surface_generator_records(
                     .is_some_and(|text| text.text_equals(ASSIGNMENT))
                 {
                     note(&mut assignments, aspect, id);
+                    all_assignments.entry(aspect).or_default().push(id);
                 }
             }
             EntityKind::ShapeDefinitionRepresentation => {
@@ -126,7 +141,10 @@ pub(super) fn surface_generator_records(
                 }
                 if let Some(definition) = slots.first().and_then(AttrSlot::as_ref_id) {
                     match shape {
-                        Some(shape) => note(&mut shapes, definition, shape),
+                        Some(shape) => {
+                            note(&mut shapes, definition, shape);
+                            all_links.entry(definition).or_default().push(shape);
+                        }
                         None => {
                             shapes.insert(definition, None);
                         }
@@ -137,30 +155,48 @@ pub(super) fn surface_generator_records(
         }
     }
 
-    let kind = |id: u64, kind: EntityKind| entities.get(&id).filter(|entity| entity.kind == kind);
-    // The surface each declaration resolves to, before any payload is read.
-    let mut by_surface: Unique = HashMap::new();
-    for (property, aspect) in declarations {
-        if kind(aspect, EntityKind::ShapeAspect).is_none() {
-            continue;
+    // How many declarations reach each surface by any path: every
+    // assignment of the aspect, every link of each assignment and every item
+    // of each linked representation, whatever their types.
+    let mut reached: HashMap<u64, usize> = HashMap::new();
+    for &(_, aspect) in &declarations {
+        let mut surfaces = HashSet::new();
+        for assignment in all_assignments.get(&aspect).into_iter().flatten() {
+            for representation in all_links.get(assignment).into_iter().flatten() {
+                let Some(representation) = entities.get(representation) else {
+                    continue;
+                };
+                match split_attr_slots(&representation.attrs).get(1) {
+                    Some(AttrSlot::List(items)) => surfaces.extend(parse_refs(items)),
+                    Some(AttrSlot::Ref(item)) => {
+                        surfaces.insert(*item);
+                    }
+                    _ => {}
+                }
+            }
         }
-        let surface = assignments
-            .get(&aspect)
-            .copied()
-            .flatten()
-            .and_then(|assignment| shapes.get(&assignment).copied().flatten())
-            .filter(|geometry| uses.get(geometry) == Some(&1))
-            .and_then(|geometry| kind(geometry, EntityKind::ShapeRepresentation))
-            .and_then(|geometry| only_item(geometry, 1));
-        if let Some(surface) = surface {
-            note(&mut by_surface, surface, property);
+        for surface in surfaces {
+            *reached.entry(surface).or_default() += 1;
         }
     }
 
-    by_surface
+    let kind = |id: u64, kind: EntityKind| entities.get(&id).filter(|entity| entity.kind == kind);
+    declarations
         .into_iter()
-        .filter_map(|(surface, property)| {
-            let payload = exact_text(entities.get(&property?)?, 1)?;
+        .filter_map(|(property, aspect)| {
+            kind(aspect, EntityKind::ShapeAspect)?;
+            let surface = assignments
+                .get(&aspect)
+                .copied()
+                .flatten()
+                .and_then(|assignment| shapes.get(&assignment).copied().flatten())
+                .filter(|geometry| uses.get(geometry) == Some(&1))
+                .and_then(|geometry| kind(geometry, EntityKind::ShapeRepresentation))
+                .and_then(|geometry| only_item(geometry, 1))?;
+            if reached.get(&surface) != Some(&1) {
+                return None;
+            }
+            let payload = exact_text(entities.get(&property)?, 1)?;
             Some((surface, decode(&payload)?))
         })
         .collect()

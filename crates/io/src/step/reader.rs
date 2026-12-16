@@ -287,7 +287,7 @@ pub mod assembly {
             let mut formations = BTreeMap::new();
             let mut labels = BTreeMap::new();
             let mut definition_products = BTreeMap::new();
-            for instance in ordered.values().filter(|entity| {
+            for (&link_id, instance) in ordered.iter().filter(|(_, entity)| {
                 entity
                     .type_str()
                     .eq_ignore_ascii_case("SHAPE_DEFINITION_REPRESENTATION")
@@ -304,7 +304,7 @@ pub mod assembly {
                     Some(definition) => definition
                         .type_str()
                         .eq_ignore_ascii_case("PROPERTY_DEFINITION"),
-                    None => super::generator_record::is_record_geometry_link(entities, instance),
+                    None => super::generator_record::is_record_geometry_link(entities, link_id),
                 };
                 if skip {
                     continue;

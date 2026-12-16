@@ -464,6 +464,25 @@ fn a_corrupted_or_mismatched_record_is_dropped_on_read() {
         0,
         "a surface named twice is not trusted"
     );
+    // The same, with the second declaration's geometry also named by a
+    // malformed extra link: the second declaration's own chain is then
+    // broken, but it still reaches the surface, so neither is kept.
+    let moved = geometry[1].replace(&format!("(#{second})"), &format!("(#{first})"));
+    let relinked = doubled.replacen(
+        &moved,
+        &format!(
+            "{moved}\n#999997 = SHAPE_DEFINITION_REPRESENTATION($, #{});",
+            entity(geometry[1])
+        ),
+        1,
+    );
+    assert_ne!(relinked, doubled);
+    let (back, read) = import(&relinked);
+    assert_eq!(
+        any_records(&back, read),
+        0,
+        "a second declaration with a broken chain still makes the surface ambiguous"
+    );
     // The same, with the second declaration's payload truncated: it still
     // names the surface, so the first is not taken as the only one.
     let words: Vec<&str> = payload(lines[1]).split(' ').collect();

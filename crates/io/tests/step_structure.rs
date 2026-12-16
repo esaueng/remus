@@ -587,6 +587,75 @@ fn a_product_shape_link_without_its_definition_refuses() {
     );
 }
 
+/// The part's shape link moved onto a representation of one bare B-spline
+/// surface, related to the part's geometry `#10`, simple and complex.
+fn part_linked_through_a_surface(surface: &str) -> String {
+    let text = replace_entity(
+        &part_with_mapped_ball(),
+        3,
+        "#3 = SHAPE_DEFINITION_REPRESENTATION(#4,#9300);",
+    );
+    append_entities(
+        &text,
+        &format!(
+            "#9300 = SHAPE_REPRESENTATION('',(#9301),#357);\n\
+             #9302 = SHAPE_REPRESENTATION_RELATIONSHIP('','',#9300,#10);\n\
+             #9310 = CARTESIAN_POINT('',(0.,0.,50.));\n\
+             #9311 = CARTESIAN_POINT('',(0.,1.,50.));\n\
+             #9312 = CARTESIAN_POINT('',(1.,0.,50.));\n\
+             #9313 = CARTESIAN_POINT('',(1.,1.,50.));\n\
+             #9301 = {surface};"
+        ),
+    )
+}
+
+const SIMPLE_SURFACE: &str = "B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#9310,#9311),(#9312,#9313)),\
+     .UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)";
+const COMPLEX_SURFACE: &str = "( BOUNDED_SURFACE() \
+     B_SPLINE_SURFACE(1,1,((#9310,#9311),(#9312,#9313)),.UNSPECIFIED.,.F.,.F.,.F.) \
+     B_SPLINE_SURFACE_WITH_KNOTS((2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.) \
+     GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE(((1.,1.),(1.,1.))) \
+     REPRESENTATION_ITEM('') SURFACE() )";
+
+/// A product shape link whose representation holds one bare B-spline
+/// surface still carries the product's geometry when a representation
+/// relationship ties it to the solids, so losing its
+/// `PRODUCT_DEFINITION_SHAPE` refuses: it is not a generator record's
+/// surface link, which nothing else references.
+#[test]
+fn a_related_surface_link_without_its_definition_refuses() {
+    for (label, surface) in [("simple", SIMPLE_SURFACE), ("complex", COMPLEX_SURFACE)] {
+        let text = part_linked_through_a_surface(surface);
+        let mut topo = Topology::new();
+        let placed = step::read_step_structure(&text, &mut topo)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(
+            placed.solids.len(),
+            3,
+            "{label}: the relationship places all three"
+        );
+        assert_eq!(placed.solid_nodes, vec![Some(0); 3], "{label}");
+
+        let shape = "#4 = PRODUCT_DEFINITION_SHAPE('','',#5);\n";
+        assert!(text.contains(shape));
+        let text = text.replacen(shape, "", 1);
+        let error = refuses_atomically(&text);
+        assert!(
+            error
+                .to_string()
+                .contains("shape definition #3 has no shape"),
+            "{label}: {error}"
+        );
+        let error = step::read_step_assembly(&text, &mut Topology::new()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("expected PRODUCT_DEFINITION_SHAPE at #4"),
+            "{label}: {error}"
+        );
+    }
+}
+
 #[test]
 fn a_mapped_representation_shares_its_linked_group() {
     // The ball map now names an empty representation linked to the ball's:

@@ -492,7 +492,7 @@ impl ProductGraph {
                 // definition (metadata cleanup that removed the record's
                 // assignment): it is no product's shape. Any other link
                 // could have carried product geometry, so it still refuses.
-                if super::generator_record::is_record_geometry_link(entities, entity) {
+                if super::generator_record::is_record_geometry_link(entities, id) {
                     continue;
                 }
                 return Err(invalid(format!("shape definition #{id} has no shape")));

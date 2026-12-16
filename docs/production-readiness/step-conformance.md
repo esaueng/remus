@@ -164,8 +164,9 @@ rules. The opt-in validation properties above do not meet this: their
 - **Read.** The index is built once per import and never fails the
   import. A chain that is incomplete, ambiguous (an assignment linked
   twice, even by a link whose representation does not parse; the record's
-  shape representation named by a second link; two declarations resolving
-  to one surface, whatever their payloads) or malformed anywhere (another
+  shape representation named by a second link; a second declaration that
+  reaches the surface by any path, counted before any chain or payload is
+  checked) or malformed anywhere (another
   entity type or name, a payload that is not exactly one string literal or
   is in any other spelling, numbers that are not a well-formed record)
   contributes nothing. A record that parses is attached to its
@@ -183,7 +184,9 @@ rules. The opt-in validation properties above do not meet this: their
   the validation properties') as no product's shape. One whose definition
   the file no longer holds is skipped only when it can only be a record's
   surface link (its `SHAPE_REPRESENTATION`'s one item is a B-spline
-  surface), so a record orphaned by metadata cleanup is dropped and the
+  surface, and nothing else in the file references that representation:
+  no representation relationship, map, other link or context-dependent
+  shape representation could carry geometry through it), so a record orphaned by metadata cleanup is dropped and the
   product geometry reads; any other dangling link still refuses, since it
   may have carried product geometry.
 
