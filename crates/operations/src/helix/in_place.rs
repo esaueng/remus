@@ -167,6 +167,43 @@ fn segments_for(pitch: f64, turns: f64, tolerance: f64) -> Result<usize, Operati
         .ok_or_else(too_many)
 }
 
+/// Independent of the span-refinement budget. Four million weighted
+/// controls occupy 128 MB before knots, row descriptors and topology.
+/// Keep the same limit on native and wasm32. A short partial turn can
+/// avoid all clearance refinement and still produce a very wide net.
+const MAX_SWEEP_CONTROLS: usize = 4_000_000;
+
+/// Count the actual side columns, one rail per piece, and both cap
+/// profiles (conservatively counting analytic rims as NURBS too).
+/// Use the trimmed profile sizes, before allocating any screw rows,
+/// surface nets or output topology. Include every inner wire.
+fn check_construction(
+    widths: impl Iterator<Item = usize>,
+    segments: usize,
+    limit: usize,
+) -> Result<(), OperationsError> {
+    let too_large = || {
+        invalid(format!(
+            "helical sweep construction exceeds the {limit}-control limit"
+        ))
+    };
+    let rows = segments
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(too_large)?;
+    let mut remaining = limit;
+    for width in widths {
+        let cost = width
+            .checked_mul(rows)
+            .and_then(|n| n.checked_add(rows))
+            .and_then(|n| n.checked_add(width))
+            .and_then(|n| n.checked_add(width))
+            .ok_or_else(too_large)?;
+        remaining = remaining.checked_sub(cost).ok_or_else(too_large)?;
+    }
+    Ok(())
+}
+
 /// One control row of the screw direction.
 #[derive(Debug, Clone, Copy)]
 struct Row {
@@ -544,14 +581,18 @@ fn prepare_screw_weights(curve: &mut NurbsCurve) -> Result<(), OperationsError> 
         .copied()
         .fold(f64::INFINITY, f64::min);
     let max = curve.max_weight();
-    if min / max < 2. * f64::MIN_POSITIVE {
+    // The evaluator needs a nonzero normalized weight. A subnormal
+    // ratio is fine here: the screw multiplies the original weights,
+    // not the ratios. Span extraction has its own stricter bound.
+    if min / max == 0. {
         return Err(invalid(
             "helical sweep cannot exclude overlap or construct consistent boundaries at this weight range",
         ));
     }
     if min < 2. * f64::MIN_POSITIVE {
-        // Here max < 1. Shift by an exact power of two, leaving
-        // exponent room for products even with the smallest subnormal.
+        // The nonzero ratio above bounds max below 2^56 in this
+        // branch. An exact 512-bit exponent shift leaves room on both
+        // sides even for the smallest positive subnormal.
         let factor = 2.0_f64.powi(512);
         *curve = NurbsCurve::new(
             curve.degree(),
@@ -833,8 +874,9 @@ fn check_coil_clearance(
 /// a zero or non-finite pitch, non-positive, non-finite or too many turns, a
 /// non-planar profile, a profile that touches, straddles, encircles or wraps
 /// around the axis or that the motion does not cross transversally, or coils
-/// that would overlap. Construction errors propagate. Every error leaves the
-/// topology unchanged.
+/// that would overlap. Sweeps requiring more than four million weighted
+/// controls across sides, rails and both rims are refused. Construction
+/// errors propagate. Every error leaves the topology unchanged.
 pub fn helical_sweep_in_place(
     topo: &mut Topology,
     profile: FaceId,
@@ -844,7 +886,15 @@ pub fn helical_sweep_in_place(
     turns: f64,
 ) -> Result<SolidId, OperationsError> {
     remus_topology::transaction::run_transacted(topo, |topo| {
-        helical_sweep_in_place_impl(topo, profile, axis_origin, axis_dir, pitch, turns)
+        helical_sweep_in_place_impl(
+            topo,
+            profile,
+            axis_origin,
+            axis_dir,
+            pitch,
+            turns,
+            MAX_SWEEP_CONTROLS,
+        )
     })
 }
 
@@ -856,6 +906,7 @@ fn helical_sweep_in_place_impl(
     axis_dir: Vec3,
     pitch: f64,
     turns: f64,
+    control_limit: usize,
 ) -> Result<SolidId, OperationsError> {
     if ![axis_origin.x(), axis_origin.y(), axis_origin.z()]
         .iter()
@@ -897,6 +948,11 @@ fn helical_sweep_in_place_impl(
         loops.push(read_loop(topo, wire, false)?);
     }
 
+    let widths = loops
+        .iter()
+        .flat_map(|lp| &lp.pieces)
+        .map(|p| p.nurbs.control_points().len());
+    check_construction(widths, segments, control_limit)?;
     let screw = Screw::new(axis_origin, axis, pitch, turns, segments);
     check_profile(&loops, &screw, normal, pitch, turns, segments)?;
 

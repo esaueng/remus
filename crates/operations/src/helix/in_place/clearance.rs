@@ -34,6 +34,7 @@ pub(super) struct Chart {
     axis: Vec3,
     off_plane: f64,
     placement_error: f64,
+    axial_error: f64,
     control_radius: f64,
 }
 
@@ -86,7 +87,10 @@ pub(super) fn radial_chart(
         radial,
         axis,
         off_plane,
+        // A radial displacement can point in any direction during the
+        // sweep. Only its projection on the fixed axis perturbs height.
         placement_error: 4. * f64::EPSILON * placement,
+        axial_error: 4. * f64::EPSILON * projected(axis),
         control_radius,
     })
 }
@@ -219,18 +223,24 @@ impl<'a> Span<'a> {
     }
 }
 
-fn apart(a: Aabb2, b: Aabb2, shift: f64, margin: f64) -> bool {
-    a.min.x() - b.max.x() > margin
-        || b.min.x() - a.max.x() > margin
-        || a.min.y() - b.max.y() - shift > margin
-        || shift - (a.max.y() - b.min.y()) > margin
+#[derive(Clone, Copy)]
+struct Margins {
+    radial: f64,
+    axial: f64,
+}
+
+fn apart(a: Aabb2, b: Aabb2, shift: f64, margin: Margins) -> bool {
+    a.min.x() - b.max.x() > margin.radial
+        || b.min.x() - a.max.x() > margin.radial
+        || a.min.y() - b.max.y() - shift > margin.axial
+        || shift - (a.max.y() - b.min.y()) > margin.axial
 }
 
 fn separate(
     a: Span<'_>,
     b: Span<'_>,
     shift: f64,
-    margin: f64,
+    margin: Margins,
     chart: Chart,
     budget: &mut Budget,
 ) -> Result<(), OperationsError> {
@@ -240,7 +250,7 @@ fn separate(
         if apart(left.bounds(), right.bounds(), shift, margin) {
             continue;
         }
-        if left.size().max(right.size()) <= margin / 16. {
+        if left.size().max(right.size()) <= margin.axial.min(margin.radial) / 16. {
             return Err(uncertain());
         }
         if left.size() >= right.size() {
@@ -343,12 +353,16 @@ pub(super) fn check(
         }
     }
     let extra_turns = extra(radius);
-    let margin = margin + drift + 2. * (offset + chart.placement_error) + pitch.abs() * extra_turns;
-    if !margin.is_finite() || spans.is_empty() {
+    let common = margin + drift + 2. * offset + pitch.abs() * extra_turns;
+    let margin = Margins {
+        radial: common + 2. * chart.placement_error,
+        axial: common + 2. * chart.axial_error,
+    };
+    if !margin.radial.is_finite() || !margin.axial.is_finite() || spans.is_empty() {
         return Err(uncertain());
     }
     let reach = turns + extra_turns;
-    if reach < 1. || pitch.abs() > top - bottom + margin {
+    if reach < 1. || pitch.abs() > top - bottom + margin.axial {
         return Ok(LIMIT - budget.0);
     }
 
@@ -366,7 +380,7 @@ pub(super) fn check(
     // at a whole turn and all reachable nonadjacent turns.
     let mut k = 1.;
     let mut stack = Vec::new();
-    while k <= reach && k * pitch.abs() <= top - bottom + margin {
+    while k <= reach && k * pitch.abs() <= top - bottom + margin.axial {
         let shift = k * pitch.abs();
         stack.push((0, 0));
         while let Some((a, b)) = stack.pop() {
@@ -430,6 +444,7 @@ mod tests {
             axis: Vec3::new(0., 0., 1.),
             off_plane: 0.,
             placement_error: 0.,
+            axial_error: 0.,
             control_radius: 0.,
         };
         let margin = super::super::Tolerance::new().linear;
@@ -437,6 +452,10 @@ mod tests {
         assert!(check(&outer, chart, 2., 2., margin, 0.).is_err());
         // With the first comparison paid for but no subdivision budget,
         // a pair of coincident hulls must still be refused.
+        let margin = Margins {
+            radial: margin,
+            axial: margin,
+        };
         let mut budget = Budget(17);
         let a = Span::bound(&outer.pieces[0].nurbs, 1, 0., 1., chart, &mut budget).unwrap();
         let b = Span::bound(&outer.pieces[1].nurbs, 1, 0., 1., chart, &mut budget).unwrap();
@@ -452,6 +471,7 @@ mod tests {
             axis: Vec3::new(0., 0., 1.),
             off_plane: 0.,
             placement_error: 0.,
+            axial_error: 0.,
             control_radius: 0.,
         };
         let diagonal = NurbsCurve::new(
@@ -463,6 +483,10 @@ mod tests {
         .unwrap();
         let a = Span::bound(&diagonal, 1, 0., 1., chart, &mut Budget(8)).unwrap();
         let margin = super::super::Tolerance::new().linear;
+        let margin = Margins {
+            radial: margin,
+            axial: margin,
+        };
         let mut short = Budget(16);
         assert!(separate(a, a, 1.5, margin, chart, &mut short).is_err());
         assert_eq!(short.0, 7);

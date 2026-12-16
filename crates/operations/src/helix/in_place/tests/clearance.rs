@@ -459,7 +459,7 @@ fn recheck_coil_rounded_end_plane_does_not_cut_the_start_cap() {
     }
 }
 
-fn partial_roof(degree: usize, spans: u32) {
+fn flat_roof(degree: usize, spans: u32) -> NurbsCurve {
     let mut knots = vec![0.; degree + 1];
     knots.extend((1..spans).map(|i| f64::from(i) / f64::from(spans)));
     knots.extend(vec![1.; degree + 1]);
@@ -471,7 +471,11 @@ fn partial_roof(degree: usize, spans: u32) {
     if degree == 4 {
         weights[2] = 1e-300;
     }
-    let roof = NurbsCurve::new(degree, knots, controls, weights).unwrap();
+    NurbsCurve::new(degree, knots, controls, weights).unwrap()
+}
+
+fn partial_roof(degree: usize, spans: u32) {
+    let roof = flat_roof(degree, spans);
     let mut topo = Topology::new();
     let face = spline_roof(&mut topo, 1, roof);
     let solid = helical_sweep_in_place(&mut topo, face, origin(), Z, 2., 0.25).unwrap();
@@ -487,4 +491,113 @@ fn recheck_coil_clear_quarter_turn_with_small_interior_weight() {
 #[test]
 fn recheck_coil_clear_quarter_turn_with_many_high_degree_spans() {
     partial_roof(32, 112);
+}
+
+#[test]
+fn round3_coil_normal_screw_products_with_subnormal_weight_ratio() {
+    for end in [1e7, 1e8] {
+        for y in [-1., 0.] {
+            let mut topo = Topology::new();
+            let face = quadratic_roof(&mut topo, 1, 0.5, [end, 1e-300, end]);
+            let o = Point3::new(0., y, 0.);
+            let solid = helical_sweep_in_place(&mut topo, face, o, Z, 2., 0.25)
+                .unwrap_or_else(|e| panic!("end {end}, axis y {y}: {e}"));
+            check_roof_incidence(&topo, solid);
+        }
+    }
+}
+
+#[test]
+fn round3_coil_radial_translation_preserves_axial_gap() {
+    for x in [0., 1e12, -1e12] {
+        for height in [2., 2.001, 1.999] {
+            let mut topo = Topology::new();
+            let face = xz_polygon(
+                &mut topo,
+                &[
+                    (x + 6., 0.),
+                    (x + 14., 0.),
+                    (x + 14., height),
+                    (x + 6., height),
+                ],
+            );
+            let o = Point3::new(x, 0., 0.);
+            for pitch in [2., -2.] {
+                if height < 2. {
+                    helical_sweep_in_place(&mut topo, face, o, Z, pitch, 1.)
+                        .unwrap_or_else(|e| panic!("x {x}, pitch {pitch}: {e}"));
+                } else {
+                    refused(&mut topo, face, o, Z, pitch, 1.);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn round3_coil_partial_sweep_control_dimensions() {
+    // Only build the 112-span control. Extrapolate the side net alone
+    // arithmetically, without allocating the million-span input or output.
+    let mut topo = Topology::new();
+    let face = spline_roof(&mut topo, 1, flat_roof(32, 112));
+    let solid = helical_sweep_in_place(&mut topo, face, origin(), Z, 2., 0.99).unwrap();
+    let roof = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find_map(|id| match topo.face(id).unwrap().surface() {
+            FaceSurface::Nurbs(s) if s.control_points().len() == 144 => Some(s),
+            _ => None,
+        })
+        .unwrap();
+    let rows = roof.control_points()[0].len();
+    assert_eq!(rows, 141);
+    assert!(roof.control_points().iter().all(|row| row.len() == rows));
+    assert!(roof.weights().iter().all(|row| row.len() == rows));
+    let bytes = 1_000_032_u64 * u64::try_from(rows).unwrap() * 32;
+    assert_eq!(bytes, 4_512_144_384);
+    assert!(bytes > u64::from(u32::MAX));
+}
+
+#[test]
+fn round3_coil_construction_arithmetic_is_checked_before_allocation() {
+    let limit = MAX_SWEEP_CONTROLS;
+    let check = |width, segments| check_construction(std::iter::once(width), segments, limit);
+    assert!(check(1_000_032, 70).is_err());
+    assert!(check(usize::MAX, 1).is_err());
+    assert!(check(2, usize::MAX).is_err());
+    // With three rows and two rims each piece costs 5w + 3. Five
+    // pieces total 4,000,000 controls, two wider ones total 4,000,001.
+    let exact = [2, 2, 2, 2, 799_989];
+    let over = [2, 799_997];
+    check_construction(exact.into_iter(), 1, limit).unwrap();
+    assert!(check_construction(over.into_iter(), 1, limit).is_err());
+    check_construction(over.into_iter(), 1, limit + 1).unwrap();
+}
+
+#[test]
+fn round3_coil_partial_budget_includes_hole_and_both_caps() {
+    let mut topo = Topology::new();
+    let face = holed_profile(&mut topo);
+    // Four lines and a four-arc circular hole, five rails, 18 spans.
+    let cost = (8 + 9 + 5) * 37 + 2 * (8 + 9);
+    let run = |t: &mut Topology, limit| {
+        remus_topology::transaction::run_transacted(t, |t| {
+            helical_sweep_in_place_impl(t, face, origin(), Z, 4., 0.25, limit)
+        })
+    };
+    let snapshot = |t: &Topology| {
+        remus_io::snapshot::write_snapshot(
+            t,
+            "construction",
+            &[],
+            remus_io::ImportLimits::default(),
+        )
+        .unwrap()
+    };
+    let before = snapshot(&topo);
+    let error = run(&mut topo, cost - 1).unwrap_err();
+    assert!(error.to_string().contains("construction"), "{error}");
+    assert_eq!(snapshot(&topo), before);
+    let solid = run(&mut topo, cost).unwrap();
+    assert_eq!(solid_faces(&topo, solid).unwrap().len(), 7);
 }

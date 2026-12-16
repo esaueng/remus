@@ -271,3 +271,37 @@ fn recheck_coil_rounded_caps_refuse_atomically_in_both_routes() {
         .unwrap();
     assert!(batch(&mut kernel, 5.)["ok"].is_number());
 }
+
+#[test]
+fn round3_coil_construction_limit_precedes_geometry_and_preserves_session() {
+    // Eight short edges, 24 rail and side columns. The axis crosses
+    // the profile so a missing preflight still cannot construct the net.
+    let mut kernel = RemusKernel::new();
+    let face = kernel
+        .make_polygon(vec![
+            -1., 0., 0., 0., 0., 0., 1., 0., 0., 1., 0., 1., 1., 0., 2., 0., 0., 2., -1., 0., 2.,
+            -1., 0., 1.,
+        ])
+        .unwrap();
+    let before = kernel.snapshot_impl().unwrap();
+    let error = kernel
+        .helical_sweep_in_place_impl(face, [0.; 3], [0., 0., 1.], 3., 1350.)
+        .unwrap_err();
+    assert!(error.to_string().contains("construction"), "{error}");
+    assert_eq!(kernel.snapshot_impl().unwrap(), before);
+    let request = serde_json::json!([{"op":"helicalSweepInPlace","args":{
+        "profile":face, "axisOriginX":0., "axisOriginY":0., "axisOriginZ":0.,
+        "axisDirX":0., "axisDirY":0., "axisDirZ":1., "pitch":3., "turns":1350.
+    }}]);
+    let result: Vec<serde_json::Value> =
+        serde_json::from_str(&kernel.execute_batch(&request.to_string())).unwrap();
+    assert!(
+        result[0]["error"].to_string().contains("construction"),
+        "{result:?}"
+    );
+    assert_eq!(kernel.snapshot_impl().unwrap(), before);
+    kernel.resolve_face(face).unwrap();
+    kernel
+        .helical_sweep_in_place_impl(face, [-4., 0., 0.], [0., 0., 1.], 3., 0.25)
+        .unwrap();
+}
