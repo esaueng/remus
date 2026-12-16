@@ -27,7 +27,7 @@ use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
-use remus_operations::blend_ops::{BlendEngine, BlendResult, fillet_cascade};
+use remus_operations::blend_ops::{BlendEngine, BlendResult, blend_failure_code, fillet_cascade};
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::classify::{PointClassification, classify_points};
 use remus_operations::measure::solid_volume;
@@ -37,7 +37,7 @@ use remus_operations::transform::transform_solid;
 use remus_operations::validate::{Severity, validate_solid};
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
-use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
+use remus_topology::explorer::{solid_edges, solid_entity_counts, solid_faces, solid_vertices};
 use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::shell::Shell;
 use remus_topology::solid::SolidId;
@@ -870,6 +870,74 @@ fn bore_seam_on_the_tongue_stays_where_it_is() {
         let done = bore_fillet(0.0, EVEN, &[which], r);
         assert_eq!(done.walls, 2, "edge {which} r={r}");
     }
+}
+
+/// The boss's foot already rounded, at a smaller radius than the edge's:
+/// the band cannot reach the wall past the foot's round, so the rebuild
+/// refuses with the typed cliff and leaves the body as it was.
+///
+/// The band-fit guard holds that cliff until the runout verdict. A later
+/// check of the rebuild (here the foot round's curvature against the band's
+/// radius) used to fail first, the cascade went on to the walking builder,
+/// and the edge was refused with an untyped tangent-seam failure instead
+/// (seeds 443 and 726 of the edit qualifier's block-boss family).
+#[test]
+fn edge_into_a_rounded_boss_foot_refuses_with_the_cliff() {
+    let mut topo = Topology::new();
+    let body = boss_body(&mut topo, 0.0);
+    let faces = solid_faces(&topo, body).unwrap();
+    let wall_faces: Vec<FaceId> = faces
+        .iter()
+        .copied()
+        .filter(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cylinder(_)))
+        .collect();
+    let top_faces: Vec<FaceId> = faces
+        .iter()
+        .copied()
+        .filter(|&face| {
+            matches!(
+                topo.face(face).unwrap().surface(),
+                FaceSurface::Plane { .. }
+            ) && face_points(&topo, face)
+                .iter()
+                .all(|p| (p.z() - BLOCK.2).abs() < 1e-9)
+        })
+        .collect();
+    let foot: Vec<EdgeId> = solid_edges(&topo, body)
+        .unwrap()
+        .into_iter()
+        .filter(|&edge| {
+            let on = |set: &[FaceId]| set.iter().any(|&f| face_edges(&topo, f).contains(&edge));
+            on(&wall_faces) && on(&top_faces)
+        })
+        .collect();
+    assert!(!foot.is_empty(), "the boss's foot on the block's top");
+    let body = fillet_cascade(&mut topo, body, &foot, 0.5)
+        .expect("the foot rounds")
+        .solid;
+
+    // The front edge now ends on the foot's round, a little short of the
+    // wall.
+    let front = solid_edges(&topo, body)
+        .unwrap()
+        .into_iter()
+        .find(|&edge| {
+            let edge = topo.edge(edge).unwrap();
+            let ends = [edge.start(), edge.end()].map(|v| topo.vertex(v).unwrap().point());
+            ends.iter().any(|p| (*p - FRONT.far).length() < 1e-6)
+                && ends
+                    .iter()
+                    .all(|p| p.y().abs() < 1e-9 && (p.z() - BLOCK.2).abs() < 1e-9)
+        })
+        .expect("the block's front top edge");
+    let counts = solid_entity_counts(&topo, body).unwrap();
+    let volume = solid_volume(&topo, body, MEASURE_DEFLECTION).unwrap();
+    let Err(error) = fillet_cascade(&mut topo, body, &[front], 1.5) else {
+        panic!("a band wider than the foot's round cannot end against the wall");
+    };
+    assert_eq!(blend_failure_code(&error), "cliff-encountered", "{error}");
+    assert_eq!(solid_entity_counts(&topo, body).unwrap(), counts);
+    assert!((solid_volume(&topo, body, MEASURE_DEFLECTION).unwrap() - volume).abs() < 1e-9);
 }
 
 /// Put `pieces` in place of `face` in the solid's shell.
