@@ -51,14 +51,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use remus_blend::cap_reblend::verified_corner_record;
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
 use remus_io::arena_io::{deserialize_solid, serialize_solid};
+use remus_math::curves::Circle3D;
 use remus_math::curves2d::{Curve2D, Line2D};
 use remus_math::mat::Mat4;
-use remus_math::vec::{Point2, Point3, Vec2};
+use remus_math::vec::{Point2, Point3, Vec2, Vec3};
 use remus_operations::blend_ops::fillet_cascade;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::heal::unify_faces;
@@ -1126,6 +1127,132 @@ fn a_rim_cut_beside_the_seam_bands_end_is_joined_away() {
                     "{label}: the concave runs add {added} against {expected}"
                 );
             }
+        }
+    }
+}
+
+/// The boss's bottom rim arc from the seam to the fuse's cut at half the
+/// seam angle (the side the seam band leaves standing), moved onto another
+/// circle through the same two ends: its centre `offset` along the arc's
+/// bisector, its radius and trim recomputed, its far vertex (at the seam)
+/// given a tolerance of 9e-5. Returns the arc.
+fn move_rim_arc_off_its_circle(
+    topo: &mut Topology,
+    solid: SolidId,
+    seam: f64,
+    offset: f64,
+) -> EdgeId {
+    let half = 0.5 * seam;
+    let angle = |q: Point3| q.y().atan2(q.x()).to_degrees();
+    let edge = solid_edges(topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&edge| {
+            let (a, b) = ends(topo, edge);
+            matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Circle(_))
+                && a.z().abs() < 1e-9
+                && b.z().abs() < 1e-9
+                && (((angle(a) - half).abs() < 1e-6 && (angle(b) - seam).abs() < 1e-6)
+                    || ((angle(b) - half).abs() < 1e-6 && (angle(a) - seam).abs() < 1e-6))
+        })
+        .expect("the rim arc from the seam to the cut");
+    let data = topo.edge(edge).unwrap().clone();
+    let EdgeCurve::Circle(circle) = data.curve().clone() else {
+        unreachable!()
+    };
+    let (p, q) = ends(topo, edge);
+    let bisector = f64::midpoint(half, seam);
+    let centre = circle.center()
+        + Vec3::new(
+            bisector.to_radians().cos(),
+            bisector.to_radians().sin(),
+            0.0,
+        ) * offset;
+    let moved = Circle3D::with_axes(
+        centre,
+        circle.normal(),
+        (p - centre).length(),
+        circle.u_axis(),
+        circle.v_axis(),
+    )
+    .unwrap();
+    let (t0, t1) = data.strict_domain().unwrap();
+    let near = |t: f64, old: f64| old + (t - old + PI).rem_euclid(TAU) - PI;
+    let trim = (near(moved.project(p), t0), near(moved.project(q), t1));
+    assert!((moved.evaluate(trim.0) - p).length() < 1e-12);
+    assert!((moved.evaluate(trim.1) - q).length() < 1e-12);
+    let far = if (angle(p) - seam).abs() < 1e-6 {
+        data.start()
+    } else {
+        data.end()
+    };
+    let changed = topo.edge_mut(edge).unwrap();
+    changed.set_curve(EdgeCurve::Circle(moved));
+    changed.set_trim(Some(trim));
+    topo.vertex_mut(far).unwrap().set_tolerance(9e-5).unwrap();
+    edge
+}
+
+/// From the recheck of #2425: the cut beside the seam band's end is joined
+/// away only where the two arcs meeting there are one circle, never two
+/// circles that only the loose tolerance of a vertex holds together. With
+/// the seam at −8.823564253240° the fuse cuts the rim 1.18e-5 beside the R1
+/// band's contact, within its touch distance; with the arc from the seam to
+/// that cut moved onto another circle through the same ends (8e-5 off, a
+/// far vertex of 9e-5: both validators pass), joining the two arcs onto one
+/// circle moved the arc's trim and the round refused with an unsupported
+/// vertex blend. The arcs now stay apart: the raw fuse and the unified boss
+/// each build the smooth recorded corner, valid and closed at every
+/// deflection, the moved arc kept as it was, the input untouched. Control:
+/// with the arc on its circle the cut is joined away as before.
+#[test]
+fn a_rim_arc_on_another_circle_is_not_joined_to_its_neighbour() {
+    let seam = -8.823_564_253_240;
+    let radius = 1.0;
+    let reference = build(0.0, false, radius);
+    for unify in [false, true] {
+        let mut on_circle = None;
+        for (offset, moved) in [(0.0, false), (8e-5, true), (-8e-5, true)] {
+            let label = format!(
+                "{} seam {seam}°, rim arc {offset} off",
+                if unify { "unified" } else { "raw" }
+            );
+            let mut topo = Topology::new();
+            let input = body(&mut topo, seam, unify);
+            let arc = move_rim_arc_off_its_circle(&mut topo, input, seam, offset);
+            let input_volume = assert_valid_closed(&topo, input, &format!("{label}: input"));
+            let input_faces = solid_faces(&topo, input).unwrap();
+            let kept = format!("{:?}", topo.edge(arc).unwrap());
+            let edges = whole_selection(&topo, input);
+
+            let rounded = fillet_cascade(&mut topo, input, &edges, radius)
+                .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            let solid = rounded.solid;
+            assert_eq!(
+                solid_faces(&topo, input).unwrap(),
+                input_faces,
+                "{label}: input faces"
+            );
+            assert_eq!(
+                format!("{:?}", topo.edge(arc).unwrap()),
+                kept,
+                "{label}: input arc"
+            );
+            let volume = assert_valid_closed(&topo, solid, &label);
+            assert_smooth_corner(&topo, solid, radius, &label);
+            assert_meshes_closed(&topo, solid, &label);
+            // The unmoved body adds the reference's material; a moved arc
+            // (whose input `solid_volume` reads on its mesh) builds the same
+            // solid as the unmoved one.
+            let expected = *on_circle.get_or_insert(input_volume + reference.added);
+            assert!(
+                ((volume - expected) / expected).abs() < 1e-9,
+                "{label}: {volume} against {expected}"
+            );
+            let result_edges = solid_edges(&topo, solid).unwrap();
+            // The arc of another circle is kept as it was; on its own
+            // circle the cut is joined away and the arc is gone.
+            assert_eq!(result_edges.contains(&arc), moved, "{label}: the arc kept");
         }
     }
 }

@@ -750,8 +750,12 @@ fn layout(topo: &Topology, frame: &Frame, face: FaceId) -> Result<Option<Layout>
 
 /// The join of the two arcs of the wire `uses` meeting at `vertex`, or
 /// `None` when they are not two arcs of one circle that only the slit (or
-/// nothing at all) holds apart: in every wire of the body they run on into
-/// each other there, and no other edge of the body ends at `vertex`.
+/// nothing at all) holds apart: one carrier up to the rounding of its
+/// numbers whatever the tolerances of the vertices (two circles a loose
+/// vertex holds together stay apart, so neither arc's trim moves), run the
+/// same way, the second arc starting where the first ends; in every wire of
+/// the body they run on into each other there, and no other edge of the body
+/// ends at `vertex`.
 fn join_at(
     topo: &Topology,
     uses: &[OrientedEdge],
@@ -800,29 +804,44 @@ fn join_at(
         .max(to_vertex.tolerance())
         .max(topo.vertex(vertex)?.tolerance())
         .max(VERTEX_TOL);
+    // One circle: the same carrier up to the rounding of its numbers, run
+    // the same way round. The vertices' tolerances say how far a vertex may
+    // stand off its edges, never that two carriers are one.
     let n1 = circle.u_axis().cross(circle.v_axis());
     let n2 = other.u_axis().cross(other.v_axis());
-    if (circle.center() - other.center()).length() > tol
-        || (circle.radius() - other.radius()).abs() > tol
+    let close = (64.0
+        * f64::EPSILON
+        * ((circle.center() - Point3::new(0.0, 0.0, 0.0)).length() + circle.radius()))
+    .min(VERTEX_TOL);
+    if (circle.center() - other.center()).length() > close
+        || (circle.radius() - other.radius()).abs() > close
         || n1.cross(n2).length() > 1e-12
+        || n1.dot(n2) <= 0.0
     {
         return Ok(None);
     }
     // Along the first arc's circle from its far end through `vertex`, and
-    // on by the second arc's sweep, the same way.
+    // on by the second arc's sweep, the same way: the second arc must run
+    // that way too, from where the first ends to its own far end, so the
+    // joined arc keeps both arcs' trims.
     let (from, through) = if first.is_forward() {
         (a0, a1)
     } else {
         (a1, a0)
     };
     let way = (through - from).signum();
-    let sweep = (b1 - b0).abs();
-    let to = way.mul_add(sweep, through);
-    let middle = way.mul_add(0.5 * sweep, through);
-    if (to - from).abs() >= TAU - 1e-9
+    let (onto, beyond) = if second.is_forward() {
+        (b0, b1)
+    } else {
+        (b1, b0)
+    };
+    let to = way.mul_add((beyond - onto).abs(), through);
+    if (beyond - onto) * way <= 0.0
+        || (to - from).abs() >= TAU - 1e-9
+        || (circle.evaluate(through) - other.evaluate(onto)).length() > close
+        || (circle.evaluate(to) - other.evaluate(beyond)).length() > close
         || (circle.evaluate(to) - to_vertex.point()).length() > tol
         || (circle.evaluate(from) - from_vertex.point()).length() > tol
-        || (circle.evaluate(middle) - other.evaluate(0.5 * (b0 + b1))).length() > tol
     {
         return Ok(None);
     }
@@ -1122,11 +1141,246 @@ fn apply(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-    use super::{Stretch, gap};
+    use remus_math::curves::Circle3D;
+    use remus_math::det_hash::DetHashMap;
+    use remus_math::vec::{Point3, Vec3};
+    use remus_topology::Topology;
+    use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
+    use remus_topology::face::{Face, FaceId, FaceSurface};
+    use remus_topology::vertex::{Vertex, VertexId};
+    use remus_topology::wire::{OrientedEdge, Wire, WireId};
+
+    use super::{Stretch, gap, join_rim_split_beside};
+    use crate::body_edit::EditScope;
+
+    const RIM: f64 = 10.0;
+
+    fn on_rim(angle: f64) -> Point3 {
+        Point3::new(RIM * angle.cos(), RIM * angle.sin(), 0.0)
+    }
+
+    /// An arc of `circle` from `a` to `b`, its trim `(ta, tb)`, used the way
+    /// `forward` says (stored from `b` to `a` when not).
+    fn arc(
+        topo: &mut Topology,
+        circle: Circle3D,
+        (a, b): (VertexId, VertexId),
+        (ta, tb): (f64, f64),
+        forward: bool,
+    ) -> OrientedEdge {
+        let (start, end, trim) = if forward {
+            (a, b, (ta, tb))
+        } else {
+            (b, a, (tb, ta))
+        };
+        let mut edge = Edge::new(start, end, EdgeCurve::Circle(circle));
+        edge.set_trim(Some(trim));
+        OrientedEdge::new(topo.add_edge(edge), forward)
+    }
+
+    fn square(topo: &mut Topology, x: f64, y: f64) -> WireId {
+        let corners = [(0.0, 0.0), (0.0, 0.1), (0.1, 0.1), (0.1, 0.0)]
+            .map(|(dx, dy)| topo.add_vertex(Vertex::new(Point3::new(x + dx, y + dy, 0.0), 1e-7)));
+        let uses = (0..4)
+            .map(|k| {
+                let edge = Edge::new(corners[k], corners[(k + 1) % 4], EdgeCurve::Line);
+                OrientedEdge::new(topo.add_edge(edge), true)
+            })
+            .collect();
+        topo.add_wire(Wire::new(uses, true).unwrap())
+    }
+
+    fn unit_circle(frame: f64) -> Circle3D {
+        Circle3D::with_axes(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            RIM,
+            Vec3::new(frame.cos(), frame.sin(), 0.0),
+            Vec3::new(-frame.sin(), frame.cos(), 0.0),
+        )
+        .unwrap()
+    }
+
+    /// A planar face and the arc of its rim beside the cut.
+    struct Disc {
+        topo: Topology,
+        face: FaceId,
+        middle: EdgeId,
+    }
+
+    /// A disc of radius [`RIM`] whose rim is three arcs, cut at 0, 2 and 4
+    /// rad, holed by `holes` small squares. The arc from 2 to 4 lies on
+    /// `middle`'s circle with its trim (`None`: the rim's own), used forward
+    /// when `forward`; its far end at 4 has tolerance `far_tolerance`.
+    fn disc(
+        holes: usize,
+        middle: Option<(Circle3D, (f64, f64))>,
+        forward: bool,
+        far_tolerance: f64,
+    ) -> Disc {
+        let mut topo = Topology::new();
+        let [zero, cut, far] =
+            [0.0, 2.0, 4.0].map(|angle| topo.add_vertex(Vertex::new(on_rim(angle), 1e-7)));
+        topo.vertex_mut(far)
+            .unwrap()
+            .set_tolerance(far_tolerance)
+            .unwrap();
+        let first = arc(&mut topo, unit_circle(0.0), (zero, cut), (0.0, 2.0), true);
+        let (circle, trim) = middle.unwrap_or_else(|| (unit_circle(0.0), (2.0, 4.0)));
+        let second = arc(&mut topo, circle, (cut, far), trim, forward);
+        let third = arc(&mut topo, unit_circle(0.0), (far, zero), (4.0, TAU), true);
+        let outer = topo.add_wire(Wire::new(vec![first, second, third], true).unwrap());
+        let inners = (0..holes)
+            .map(|k| {
+                let (i, j) = (k % 16, k / 16);
+                #[allow(clippy::cast_precision_loss)]
+                square(
+                    &mut topo,
+                    0.6f64.mul_add(i as f64, -5.0),
+                    0.6f64.mul_add(j as f64, -4.0),
+                )
+            })
+            .collect();
+        let face = topo.add_face(Face::new(
+            outer,
+            inners,
+            FaceSurface::Plane {
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                d: 0.0,
+            },
+        ));
+        Disc {
+            topo,
+            face,
+            middle: second.edge(),
+        }
+    }
+
+    /// Join the rim's cut at 2 rad from a split 5e-7 along the rim: the
+    /// joined face, or `None` when nothing was joined (and nothing made).
+    fn join(disc: &mut Disc) -> Option<FaceId> {
+        let wires = disc.topo.wires().slot_len();
+        let mut scope = EditScope::new(&disc.topo, [disc.face]).unwrap();
+        let mut replacements = DetHashMap::default();
+        let mut edit = scope.edit(&mut replacements);
+        let point = on_rim(2.0 + 5e-8);
+        let joined =
+            join_rim_split_beside(&mut disc.topo, &mut edit, disc.face, point, 1e-5, &[], &[])
+                .unwrap();
+        if !joined {
+            assert!(replacements.is_empty());
+            assert_eq!(disc.topo.wires().slot_len(), wires, "a wire was made");
+            return None;
+        }
+        Some(replacements[&disc.face])
+    }
+
+    /// The joined rim's arc through where the cut was: it runs from 0 to 4
+    /// rad on the rim, both ends where the arcs it joins ended.
+    fn assert_joined_rim(topo: &Topology, face: FaceId) {
+        let outer = topo.wire(topo.face(face).unwrap().outer_wire()).unwrap();
+        assert_eq!(outer.edges().len(), 2);
+        let joined = outer.edges()[0];
+        let edge = topo.edge(joined.edge()).unwrap();
+        let EdgeCurve::Circle(circle) = edge.curve() else {
+            panic!("not an arc");
+        };
+        let (t0, t1) = edge.strict_domain().unwrap();
+        let (from, to) = if joined.is_forward() {
+            (t0, t1)
+        } else {
+            (t1, t0)
+        };
+        assert!((circle.evaluate(from) - on_rim(0.0)).length() < 1e-12);
+        assert!((circle.evaluate(to) - on_rim(4.0)).length() < 1e-12);
+        let mid = 0.5f64.mul_add(to - from, from);
+        assert!((circle.evaluate(mid) - on_rim(2.0)).length() < 1e-12);
+    }
+
+    /// The same circle stored with another frame, or run the other way
+    /// round its storage, is one circle: the arcs join, both trims kept.
+    #[test]
+    fn arcs_of_one_circle_in_other_frames_join() {
+        for (frame, forward) in [(0.3, true), (-1.1, true), (0.0, false), (2.5, false)] {
+            let mut disc = disc(
+                0,
+                Some((unit_circle(frame), (2.0 - frame, 4.0 - frame))),
+                forward,
+                1e-7,
+            );
+            let joined = join(&mut disc)
+                .unwrap_or_else(|| panic!("frame {frame}, forward {forward}: not joined"));
+            assert_joined_rim(&disc.topo, joined);
+        }
+    }
+
+    /// An arc of another circle through the cut's ends is not the rim's,
+    /// however loose its far vertex: moved off the rim along its bisector
+    /// or tangent to it at the cut, run the same way or reversed, or the
+    /// rim's own circle stored the other way round (the review's witness:
+    /// 8e-5 off, a far vertex of 9e-5). Nothing is joined and nothing made,
+    /// so the arc's trim stays where it was.
+    #[test]
+    fn arcs_of_another_circle_are_not_joined() {
+        let normal = Vec3::new(0.0, 0.0, 1.0);
+        let (cut, far) = (on_rim(2.0), on_rim(4.0));
+        let mut cases = Vec::new();
+        for offset in [8e-5, -8e-5, 1e-6, -1e-6] {
+            // Through both ends, the centre moved along the bisector.
+            let centre =
+                Point3::new(0.0, 0.0, 0.0) + Vec3::new(3f64.cos(), 3f64.sin(), 0.0) * offset;
+            let radius = (cut - centre).length();
+            let moved = Circle3D::with_axes(
+                centre,
+                normal,
+                radius,
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap();
+            let trim = (moved.project(cut), moved.project(far));
+            cases.push((moved, trim));
+            // Tangent to the rim at the cut.
+            let centre =
+                Point3::new(0.0, 0.0, 0.0) + Vec3::new(2f64.cos(), 2f64.sin(), 0.0) * offset;
+            let tangent = Circle3D::with_axes(
+                centre,
+                normal,
+                RIM - offset,
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap();
+            let trim = (tangent.project(cut), tangent.project(far));
+            cases.push((tangent, trim));
+        }
+        for (circle, (a, b)) in cases {
+            for forward in [true, false] {
+                let label = format!("{circle:?} {forward}");
+                let mut disc = disc(0, Some((circle.clone(), (a, b))), forward, 9e-5);
+                let before = disc.topo.edge(disc.middle).unwrap().clone();
+                assert!(join(&mut disc).is_none(), "{label}: joined");
+                let after = disc.topo.edge(disc.middle).unwrap();
+                assert_eq!(after.trim(), before.trim(), "{label}");
+            }
+        }
+        // The rim's circle with its normal turned over: the same points,
+        // run the other way; not read as one circle.
+        let flipped = Circle3D::with_axes(
+            Point3::new(0.0, 0.0, 0.0),
+            -normal,
+            RIM,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+        )
+        .unwrap();
+        let mut disc = disc(0, Some((flipped, (TAU - 2.0, TAU - 4.0))), false, 1e-7);
+        assert!(join(&mut disc).is_none(), "flipped: joined");
+    }
 
     #[test]
     fn a_stretch_runs_the_short_way_round() {
