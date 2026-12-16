@@ -2142,6 +2142,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "remus-blend-qualify"
+version = "0.1.0"
+dependencies = [
+ "remus-blend",
+ "remus-check",
+ "remus-math",
+ "remus-operations",
+ "remus-topology",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "remus-check"
 version = "2026.3.3"
 dependencies = [
