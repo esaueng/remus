@@ -238,6 +238,34 @@ impl OuterComponents {
     }
 }
 
+/// The exact power of two that brings a pair of component boxes smaller than
+/// a unit (their union's diagonal) to between one and two units across, or
+/// `1` for a pair a unit or more across. Scaling by it is exact (no
+/// coordinate is brought past a sixteenth of the largest float).
+fn unit_scale(a: &remus_math::aabb::Aabb3, b: &remus_math::aabb::Aabb3) -> f64 {
+    let span = Vec3::new(
+        a.max.x().max(b.max.x()) - a.min.x().min(b.min.x()),
+        a.max.y().max(b.max.y()) - a.min.y().min(b.min.y()),
+        a.max.z().max(b.max.z()) - a.min.z().min(b.min.z()),
+    )
+    .length();
+    if !(span.is_finite() && span > 0.0 && span < 1.0) {
+        return 1.0;
+    }
+    // Its coordinates stay finite: doubling stops while the farthest one,
+    // doubled again, would pass a sixteenth of the largest float.
+    let reach = [a.min, a.max, b.min, b.max]
+        .iter()
+        .flat_map(|p| [p.x().abs(), p.y().abs(), p.z().abs()])
+        .fold(span, f64::max);
+    // The doublings that bring `span` to `[1, 2)`.
+    let mut unit = 1.0_f64;
+    while span * unit < 1.0 && reach * unit < f64::MAX / 32.0 {
+        unit *= 2.0;
+    }
+    unit
+}
+
 /// Whether any two OUTER-shell face components materially overlap in space.
 ///
 /// The hazard is NESTING — a tool fragment left closed but floating inside the
@@ -261,7 +289,10 @@ impl OuterComponents {
 /// is the cheap PRE-FILTER, and a suspect pair earns its verdict from a real
 /// ray-parity test against the enclosing candidate's own surface. That second
 /// stage matters because containment is necessary but not sufficient: a ring's
-/// box contains the box of a separate piece sitting in its hole.
+/// box contains the box of a separate piece sitting in its hole. A vertex can
+/// lie on the other's surface, so the middles of both pieces' faces are probed
+/// in the other too ([`component_surface_reaches_into`]), and their surfaces
+/// read for a crossing ([`component_surfaces_cross`]).
 ///
 /// Two exemptions mirror how legitimate containment arises: components carrying
 /// any inner-shell (cavity) face (containment is a cavity's defining property),
@@ -304,7 +335,15 @@ fn outer_components_materially_overlap(
             // "disconnected" report rather than blessing the unknown.
             return Ok(true);
         }
-        boxes.push((ci, remus_math::aabb::Aabb3::from_points(pts), genus_2));
+        // A face's sampled polygon follows its boundary only: a hemisphere's
+        // is its equator, so a ball's box was flat and a ball pressed into a
+        // block's corner passed as disjoint. Widen it to the box of each
+        // face's patch of its carrier.
+        let mut bbox = remus_math::aabb::Aabb3::from_points(pts);
+        if let Ok(patches) = crate::measure::face_set_bounding_box(topo, comp) {
+            bbox = bbox.union(patches);
+        }
+        boxes.push((ci, bbox, genus_2));
     }
 
     let eps = COMPONENT_OVERLAP_MARGIN_MM;
@@ -336,34 +375,16 @@ fn outer_components_materially_overlap(
             // every boundary vertex in both directions: accepting the pair
             // solely because neither box contains the other would let ordinary
             // interpenetrating components bypass validation.
-            let (outer_ci, outer_box, inner_ci) = if contains(a, b) {
-                (*ci_a, a, *ci_b)
+            let (outer_ci, outer_box, inner_ci, inner_box) = if contains(a, b) {
+                (*ci_a, a, *ci_b, b)
             } else if contains(b, a) {
-                (*ci_b, b, *ci_a)
+                (*ci_b, b, *ci_a, a)
             } else {
                 if !materially_intersects(a, b) {
                     continue;
                 }
-                let mut triangles = [Vec::new(), Vec::new()];
-                for (slot, (ci, bbox)) in triangles.iter_mut().zip([(*ci_a, a), (*ci_b, b)]) {
-                    let diag = (bbox.max - bbox.min).length();
-                    let deflection = (diag / 200.0).max(1e-4);
-                    for &fid in &components[ci] {
-                        let mesh = crate::tessellate::tessellate_with_uvs(topo, fid, deflection)?;
-                        for tri in mesh.mesh.indices.chunks_exact(3) {
-                            slot.push([
-                                mesh.mesh.positions[tri[0] as usize],
-                                mesh.mesh.positions[tri[1] as usize],
-                                mesh.mesh.positions[tri[2] as usize],
-                            ]);
-                        }
-                    }
-                }
-                if triangles[0].iter().any(|&ta| {
-                    triangles[1]
-                        .iter()
-                        .any(|&tb| crate::triangle_intersection::triangles_intersect(ta, tb, eps))
-                }) {
+                if component_surfaces_cross(topo, [&components[*ci_a], &components[*ci_b]], [a, b])?
+                {
                     return Ok(true);
                 }
                 for (probe_ci, surface_ci, surface_box) in [(*ci_a, *ci_b, b), (*ci_b, *ci_a, a)] {
@@ -383,7 +404,7 @@ fn outer_components_materially_overlap(
                     if probes.is_empty() {
                         return Ok(true);
                     }
-                    match component_encloses_any_point(
+                    match component_encloses_any_point_in_mesh_box(
                         topo,
                         &components[surface_ci],
                         &probes,
@@ -408,9 +429,654 @@ fn outer_components_materially_overlap(
                 Some(false) => {}
                 None => return Ok(true),
             }
+            // The vertex can lie on a face the two share (a cube buried with
+            // a face flush with the other's), and an inscribed piece touches
+            // the other's faces with all its edges: probe the middles of the
+            // faces of each in the other, which boxes alike may hold either
+            // way round.
+            for (surface_ci, surface_box, probe_ci, probe_box) in [
+                (outer_ci, outer_box, inner_ci, inner_box),
+                (inner_ci, inner_box, outer_ci, outer_box),
+            ] {
+                match component_surface_reaches_into(
+                    topo,
+                    &components[surface_ci],
+                    surface_box,
+                    &components[probe_ci],
+                    probe_box,
+                )? {
+                    Some(false) => {}
+                    Some(true) | None => return Ok(true),
+                }
+            }
+            // The probe stands outside, yet the inner piece may still reach
+            // into the outer one's material (a post in a notch whose wall
+            // runs into the notch's arm): their surfaces then cross.
+            if component_surfaces_cross(
+                topo,
+                [&components[outer_ci], &components[inner_ci]],
+                [outer_box, inner_box],
+            )? {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
+}
+
+/// Refinement levels past the first reading in [`component_surfaces_cross`],
+/// each with a quarter of the last one's deflection, by which its reading is
+/// established: out of budget before the last, it fails closed.
+const SURFACE_CROSSING_LEVELS: u32 = 3;
+
+/// Further levels [`component_surfaces_cross`] reads while faces still come
+/// near and its budget holds them, each at a quarter of the last one's
+/// deflection: out of budget, it keeps the established reading.
+const SURFACE_CROSSING_CLOSER_LEVELS: u32 = 2;
+
+/// Triangles one component may be meshed into at a closer level (at most
+/// [`SurfaceCrossingBudget::triangles`]).
+const SURFACE_CROSSING_CLOSER_TRIANGLES: usize = 1 << 14;
+
+/// The work [`component_surfaces_cross`] may spend past its first reading.
+#[derive(Clone, Copy, Debug)]
+struct SurfaceCrossingBudget {
+    /// Triangles one component may be meshed into at a refined level.
+    triangles: usize,
+    /// Candidate triangle pairs tested over all refined levels together.
+    pairs: usize,
+}
+
+/// The budget strict validation reads with: with `2¹⁸` triangles a side and
+/// `2²²` candidate pairs, a pair of components spends at most about four
+/// million triangle tests past the first reading, however their boxes nest.
+const SURFACE_CROSSING_BUDGET: SurfaceCrossingBudget = SurfaceCrossingBudget {
+    triangles: 1 << 18,
+    pairs: 1 << 22,
+};
+
+/// The work one [`component_surfaces_cross`] reading spent, for tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SurfaceCrossingWork {
+    /// The last level read (`0` for the first reading).
+    level: u32,
+    /// Candidate pairs tested at the first reading.
+    first_pairs: usize,
+    /// Faces meshed over the refined levels, both sides.
+    refined_faces: usize,
+    /// Triangles meshed over the refined levels, both sides, including a
+    /// face's mesh that took its side past the budget.
+    refined_triangles: usize,
+    /// The most triangles one side was meshed into at one refined level.
+    widest_side: usize,
+    /// Candidate pairs tested over the refined levels.
+    refined_pairs: usize,
+    /// [`Self::refined_pairs`] by the end of the last established level.
+    established_pairs: usize,
+    /// [`Self::widest_side`] by the end of the last established level.
+    established_widest: usize,
+}
+
+/// A face's mesh as triangles, as [`component_surfaces_cross`] reads it, or
+/// `None` when it holds an `allowance` of triangles and the tessellator
+/// declines a mesh past it before making it
+/// ([`crate::tessellate::with_triangle_allowance`]).
+fn face_triangles(
+    topo: &Topology,
+    face: FaceId,
+    deflection: f64,
+    allowance: Option<usize>,
+) -> Result<Option<Vec<[Point3; 3]>>, crate::OperationsError> {
+    let mesh = match allowance {
+        None => crate::tessellate::tessellate_with_uvs(topo, face, deflection)?,
+        Some(allowance) => {
+            let (mesh, declined) = crate::tessellate::with_triangle_allowance(allowance, || {
+                crate::tessellate::tessellate_with_uvs(topo, face, deflection)
+            });
+            if declined {
+                return Ok(None);
+            }
+            mesh?
+        }
+    };
+    let pos = &mesh.mesh.positions;
+    Ok(Some(
+        mesh.mesh
+            .indices
+            .chunks_exact(3)
+            .map(|tri| {
+                [
+                    pos[tri[0] as usize],
+                    pos[tri[1] as usize],
+                    pos[tri[2] as usize],
+                ]
+            })
+            .collect(),
+    ))
+}
+
+/// How far a face's mesh may stand from the face, for
+/// [`component_surfaces_cross`].
+#[derive(Clone, Copy, Debug)]
+struct FaceChord {
+    /// The largest tolerance the face's edges and vertices state.
+    stated: f64,
+    /// The face's carrier is curved: its triangles stand off it by up to the
+    /// deflection (a plane's lie in it).
+    curved_carrier: bool,
+    /// The face has a curved carrier or a curved edge: its triangles' edges
+    /// along its boundary stand within its carrier by up to the deflection (a
+    /// plane bounded by straight edges is covered exactly).
+    curved_boundary: bool,
+}
+
+impl FaceChord {
+    fn of(topo: &Topology, face: FaceId) -> Result<Self, crate::OperationsError> {
+        let data = topo.face(face)?;
+        let curved_carrier = !matches!(data.surface(), FaceSurface::Plane { .. });
+        let mut stated = 0.0_f64;
+        let mut curved_edge = false;
+        for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
+            for oe in topo.wire(wire)?.edges() {
+                let edge = topo.edge(oe.edge())?;
+                curved_edge |= !matches!(edge.curve(), EdgeCurve::Line);
+                stated = stated.max(edge.tolerance().unwrap_or(0.0));
+                for vertex in [edge.start(), edge.end()] {
+                    stated = stated.max(topo.vertex(vertex)?.tolerance());
+                }
+            }
+        }
+        Ok(Self {
+            stated,
+            curved_carrier,
+            curved_boundary: curved_carrier || curved_edge,
+        })
+    }
+
+    /// How far the face's mesh at `deflection` stands off its carrier, and
+    /// within it along its boundary.
+    fn reach(self, deflection: f64) -> (f64, f64) {
+        let charge = |curved: bool| self.stated + if curved { deflection } else { 0.0 };
+        (charge(self.curved_carrier), charge(self.curved_boundary))
+    }
+}
+
+/// A face still read by [`component_surfaces_cross`].
+#[derive(Clone, Copy, Debug)]
+struct ActiveFace {
+    id: FaceId,
+    chord: FaceChord,
+    /// The triangles its last mesh held (`0` before the first).
+    last_count: usize,
+}
+
+/// Do the surfaces of two outer components cross, so that they share material?
+///
+/// Read on their meshes, first at a two-hundredth of each component's box
+/// diagonal (as the overlap veto always has, now with no absolute floor, so the
+/// reading is the same at every scale). A mesh's triangles lie within its
+/// deflection of the faces it stands for (the tessellator's chord bound), and
+/// its vertices on them. Chords of a convex face stand inside its material and
+/// chords of a concave one (a notch's wall) stand out into the air, by up to
+/// the deflection, so two meshes can cross where their faces stand apart, or
+/// only touch (a post `0.05` from a notch's wall whose chords stand `0.087`
+/// out). A plane's triangles lie in it, and where it is bounded by straight
+/// edges they cover it exactly; only curved carriers, and curved boundaries
+/// within a carrier, are charged the deflection ([`FaceChord`]), and every face
+/// the tolerances its edges and vertices state. A crossing counts only when
+/// each triangle has vertices on both sides of the other's plane by more than
+/// what the two faces are charged off their carriers, and they overlap along
+/// the planes' common line by more than what they are charged along their
+/// boundaries: then each surface has points on both sides of the other beyond
+/// what its chords can account for, and they cross (an approximation resting on
+/// the chord bound, not a proof). Pairs of triangles that come within twice the
+/// deflections of each other, or cross less deeply, keep their faces: those
+/// faces alone are meshed again at a quarter of the deflection, three times
+/// over ([`SURFACE_CROSSING_LEVELS`]), and while faces still come near, twice
+/// more ([`SURFACE_CROSSING_CLOSER_LEVELS`], each side held to
+/// [`SURFACE_CROSSING_CLOSER_TRIANGLES`], so a ball touching a floor, whose
+/// mesh grows fourfold a level, is not meshed finer than that); once no faces
+/// come near, the surfaces meet nowhere, and what is left near at the last
+/// level reads as contact. The common line's overlap is measured as a length
+/// along it, so it reads alike whichever way the line runs. So material both
+/// pieces share is found once it is thicker than about twice the sum of the two
+/// components' deflections at the third level (`1 / 6400` of their box
+/// diagonals together, which turning the part changes by up to `√3`) at most,
+/// often down to the fifth's, and between planes bounded by straight edges once
+/// it is thicker than their stated tolerances: the #2375 K10 drill's cap
+/// meeting the bar's in a sliver `0.008` of its unit deep is found at every
+/// scale and placement, where the first reading's chords missed it, and, at the
+/// closer levels, the drill from `z ≥ 9.905` to `9.909` (an inscribed ball
+/// `1.6e-3` to `3.2e-4` of the unit in radius) at full scale and at `3e-4`,
+/// turned or not, as are two slabs `1000` long crossing in a cube `0.05`
+/// across, while a post `1e-4` from a notch's wall, or an edge or a point on a
+/// floor, is contact. Thinner material goes unseen (from `z ≥ 9.9099`, `2.9e-5`
+/// in radius, and at `3e-4` of the scale near the linear tolerance, `9.9095`
+/// turned): it is read as contact, which is not a proof of clearance. Triangles
+/// are read at unit size ([`unit_scale`]), and candidate pairs come from a
+/// bounding volume tree over one side's triangle boxes, so the first reading
+/// tests no more pairs than the all-pairs test it replaces, and the refined
+/// levels' work follows the pairs that come near, held to
+/// [`SURFACE_CROSSING_BUDGET`] over all of them: a side's faces are meshed one
+/// at a time only while the side has triangles left for at least as many as the
+/// face's last mesh held (a mesh at a quarter of the deflection is seldom
+/// coarser), and holding what it has left, so the analytic grid of a cylinder,
+/// cone, sphere or torus band, and the triangulation of a plane (its simple
+/// outline's samples, less two, and two more for each hole), that would take it
+/// past are declined before they are made. A face meshed otherwise (a NURBS
+/// patch, a chart triangulation of a curved face), or a planar outline that is
+/// not simple, tells its size only once it is made, so it can take its side
+/// past by its own mesh; that, a declined mesh, or candidates past the pairs
+/// end the reading: by the third level unestablished, which fails closed
+/// (`true`), past it keeping the third level's reading (contact).
+fn component_surfaces_cross(
+    topo: &Topology,
+    faces: [&[FaceId]; 2],
+    boxes: [&remus_math::aabb::Aabb3; 2],
+) -> Result<bool, crate::OperationsError> {
+    component_surfaces_cross_within(
+        topo,
+        faces,
+        boxes,
+        SURFACE_CROSSING_BUDGET,
+        &mut SurfaceCrossingWork::default(),
+        &mut |face, deflection, allowance| face_triangles(topo, face, deflection, allowance),
+    )
+}
+
+/// Meshes a face at a deflection for [`component_surfaces_cross_within`],
+/// holding an allowance of triangles past the first reading (see
+/// [`face_triangles`]).
+type FaceMesher<'a> = dyn FnMut(FaceId, f64, Option<usize>) -> Result<Option<Vec<[Point3; 3]>>, crate::OperationsError>
+    + 'a;
+
+/// [`component_surfaces_cross`] under `budget`, meshing each face through
+/// `mesh` (holding the triangles its side has left past the first reading; see
+/// [`face_triangles`]) and recording its work in `work`.
+fn component_surfaces_cross_within(
+    topo: &Topology,
+    faces: [&[FaceId]; 2],
+    boxes: [&remus_math::aabb::Aabb3; 2],
+    budget: SurfaceCrossingBudget,
+    work: &mut SurfaceCrossingWork,
+    mesh: &mut FaceMesher<'_>,
+) -> Result<bool, crate::OperationsError> {
+    let eps = COMPONENT_OVERLAP_MARGIN_MM;
+    // See `unit_scale`: the triangle tests' coplanarity gates are not
+    // dimensionless, so a part smaller than a unit is read at unit size.
+    let unit = unit_scale(boxes[0], boxes[1]);
+    let scaled = |t: [Point3; 3]| t.map(|p| Point3::new(p.x() * unit, p.y() * unit, p.z() * unit));
+    let mut deflection = boxes.map(|b| (b.max - b.min).length() / 200.0);
+    let mut active: [Vec<ActiveFace>; 2] = [Vec::new(), Vec::new()];
+    for (side, side_faces) in faces.iter().enumerate() {
+        for &id in *side_faces {
+            active[side].push(ActiveFace {
+                id,
+                chord: FaceChord::of(topo, id)?,
+                last_count: 0,
+            });
+        }
+    }
+    let mut hits = Vec::new();
+    for level in 0..=SURFACE_CROSSING_LEVELS + SURFACE_CROSSING_CLOSER_LEVELS {
+        work.level = level;
+        let refined = level > 0;
+        // Out of budget by the last established level, the reading is
+        // unestablished and fails closed; past it, it keeps that reading
+        // (contact).
+        let exhausted = level <= SURFACE_CROSSING_LEVELS;
+        let side_triangles = if exhausted {
+            budget.triangles
+        } else {
+            budget.triangles.min(SURFACE_CROSSING_CLOSER_TRIANGLES)
+        };
+        // (triangle, index of its face in `active`) per side.
+        let mut triangles: [Vec<([Point3; 3], usize)>; 2] = [Vec::new(), Vec::new()];
+        for side in 0..2 {
+            for (index, face) in active[side].iter_mut().enumerate() {
+                let allowance = if refined {
+                    let left = side_triangles.saturating_sub(triangles[side].len());
+                    if left == 0 || face.last_count > left {
+                        return Ok(exhausted);
+                    }
+                    Some(left)
+                } else {
+                    None
+                };
+                let Some(face_mesh) = mesh(face.id, deflection[side], allowance)? else {
+                    return Ok(exhausted);
+                };
+                let count = face_mesh.len();
+                if refined {
+                    work.refined_faces += 1;
+                    work.refined_triangles += count;
+                    if triangles[side].len() + count > side_triangles {
+                        return Ok(exhausted);
+                    }
+                }
+                face.last_count = count;
+                triangles[side].extend(face_mesh.into_iter().map(|t| (t, index)));
+            }
+            if refined {
+                work.widest_side = work.widest_side.max(triangles[side].len());
+            }
+        }
+        // What each face's mesh at this level is charged, off its carrier and
+        // along its boundary, at unit size.
+        let reach: [Vec<(f64, f64)>; 2] = [0, 1].map(|side| {
+            active[side]
+                .iter()
+                .map(|face| {
+                    let (off, along) = face.chord.reach(deflection[side]);
+                    (off * unit, along * unit)
+                })
+                .collect()
+        });
+        let near_reach = 2.0 * (deflection[0] + deflection[1]) + eps;
+        let boxed: Vec<(usize, remus_math::aabb::Aabb3)> = triangles[1]
+            .iter()
+            .enumerate()
+            .map(|(j, (t, _))| (j, remus_math::aabb::Aabb3::from_points(*t)))
+            .collect();
+        let tree = remus_math::bvh::Bvh::build(&boxed);
+        let mut near = active.each_ref().map(|side| vec![false; side.len()]);
+        let mut any_near = false;
+        for &(ta, fa) in &triangles[0] {
+            tree.query_overlap_into(
+                &remus_math::aabb::Aabb3::from_points(ta).expanded(near_reach),
+                &mut hits,
+            );
+            if refined {
+                if work.refined_pairs + hits.len() > budget.pairs {
+                    return Ok(exhausted);
+                }
+                work.refined_pairs += hits.len();
+            } else {
+                work.first_pairs += hits.len();
+            }
+            for &j in &hits {
+                let (tb, fb) = triangles[1][j];
+                let ((off_a, along_a), (off_b, along_b)) = (reach[0][fa], reach[1][fb]);
+                let margin = eps * unit;
+                if crate::triangle_intersection::triangles_cross(
+                    scaled(ta),
+                    scaled(tb),
+                    off_a + off_b + margin,
+                    along_a + along_b + margin,
+                ) {
+                    return Ok(true);
+                }
+                near[0][fa] = true;
+                near[1][fb] = true;
+                any_near = true;
+            }
+        }
+        if level == SURFACE_CROSSING_LEVELS {
+            work.established_pairs = work.refined_pairs;
+            work.established_widest = work.widest_side;
+        }
+        if !any_near {
+            return Ok(false);
+        }
+        for side in 0..2 {
+            let mut is_near = near[side].iter();
+            active[side].retain(|_| is_near.next().copied().unwrap_or(false));
+            deflection[side] /= 4.0;
+        }
+    }
+    Ok(false)
+}
+
+/// Most points [`component_surface_reaches_into`] probes on one component's
+/// surface.
+const MAX_SURFACE_PROBES: usize = 512;
+
+/// Points [`component_surface_reaches_into`] probes on one face, at most: the
+/// centroids of its largest triangles.
+const SURFACE_PROBES_PER_FACE: usize = 4;
+
+/// Does the surface of `probe_faces` reach into the material `faces` bound,
+/// clear of their surface, so that the two components share material?
+///
+/// A point of one closed component's surface strictly inside another holds
+/// material of both about it. Points are taken inside the faces, never on
+/// their edges or vertices: a vertex can lie on a face the two share (a cube
+/// buried with one face flush with the other's, its ray leaving through that
+/// face), and the edges of a prism inscribed in a box lie on the box's faces,
+/// while the middle of each face of either lies in the other's material.
+/// They are the centroids of each face's largest triangles in its mesh at a
+/// two-hundredth of its component's box diagonal, taken face by face, the
+/// largest of each face first, at most [`SURFACE_PROBES_PER_FACE`] a face and
+/// [`MAX_SURFACE_PROBES`] in all, so the work is bounded however many faces it
+/// has. A centroid stands off its face by what the face is charged off its
+/// carrier ([`FaceChord`]), and the other component's mesh (at a two-hundredth
+/// of its own diagonal) from its surface by what each of its faces is charged
+/// off its carrier and along its boundary: a centroid counts only when it lies
+/// farther from that mesh than both charges and the overlap margin together,
+/// so a point of a face the two share, or touching or standing near the
+/// other's surface, never does (a post beside a notch's concave wall, whose
+/// chords stand into the air). Then it lies on the same side of the mesh as of
+/// the surface, which ray parity reads, every crossing decided exactly
+/// ([`exact_ray_parity`]), at most [`PARITY_DIRECTIONS`] rays a point. `None`
+/// when a face has no mesh, or no two of a point's rays agree.
+fn component_surface_reaches_into(
+    topo: &Topology,
+    faces: &[FaceId],
+    faces_box: &remus_math::aabb::Aabb3,
+    probe_faces: &[FaceId],
+    probe_box: &remus_math::aabb::Aabb3,
+) -> Result<Option<bool>, crate::OperationsError> {
+    use remus_math::aabb::Aabb3;
+    let eps = COMPONENT_OVERLAP_MARGIN_MM;
+    let [deflection, probe_deflection] =
+        [faces_box, probe_box].map(|b| (b.max - b.min).length() / 200.0);
+    // The surface's triangles, each with how far its face may stand from it.
+    let mut surface: Vec<([Point3; 3], f64)> = Vec::new();
+    for &face in faces {
+        let (off, along) = FaceChord::of(topo, face)?.reach(deflection);
+        let Some(triangles) = face_triangles(topo, face, deflection, None)? else {
+            return Ok(None);
+        };
+        surface.extend(triangles.into_iter().map(|t| (t, off + along)));
+    }
+    let Some(widest) = surface.iter().map(|&(_, reach)| reach).reduce(f64::max) else {
+        return Ok(None);
+    };
+    // Each probe face's triangles, largest first, with its charge off its
+    // carrier.
+    let mut by_face: Vec<(Vec<[Point3; 3]>, f64)> = Vec::with_capacity(probe_faces.len());
+    for &face in probe_faces {
+        let (off, _) = FaceChord::of(topo, face)?.reach(probe_deflection);
+        let Some(mut triangles) = face_triangles(topo, face, probe_deflection, None)? else {
+            return Ok(None);
+        };
+        let area = |t: &[Point3; 3]| (t[1] - t[0]).cross(t[2] - t[0]).length();
+        triangles.compact_sort_by(|a, b| area(b).total_cmp(&area(a)));
+        triangles.truncate(SURFACE_PROBES_PER_FACE);
+        triangles.retain(|t| area(t) > 0.0);
+        by_face.push((triangles, off));
+    }
+    let mut probes: Vec<(Point3, f64)> = Vec::new();
+    'ranks: for rank in 0..SURFACE_PROBES_PER_FACE {
+        for (triangles, off) in &by_face {
+            if let Some(t) = triangles.get(rank) {
+                if probes.len() == MAX_SURFACE_PROBES {
+                    break 'ranks;
+                }
+                let c = Point3::new(
+                    (t[0].x() + t[1].x() + t[2].x()) / 3.0,
+                    (t[0].y() + t[1].y() + t[2].y()) / 3.0,
+                    (t[0].z() + t[1].z() + t[2].z()) / 3.0,
+                );
+                probes.push((c, *off));
+            }
+        }
+    }
+    let boxed: Vec<(usize, Aabb3)> = surface
+        .iter()
+        .enumerate()
+        .map(|(i, (t, _))| (i, Aabb3::from_points(*t)))
+        .collect();
+    let tree = remus_math::bvh::Bvh::build(&boxed);
+    let mut hits = Vec::new();
+    let clear: Vec<Point3> = probes
+        .into_iter()
+        .filter(|&(p, off)| {
+            tree.query_overlap_into(
+                &Aabb3::from_points([p]).expanded(widest + off + eps),
+                &mut hits,
+            );
+            hits.iter().all(|&i| {
+                let (t, reach) = surface[i];
+                let q =
+                    crate::triangle_intersection::closest_point_on_triangle(p, t[0], t[1], t[2]);
+                (p - q).length() > reach + off + eps
+            })
+        })
+        .map(|(p, _)| p)
+        .collect();
+    if clear.is_empty() {
+        return Ok(Some(false));
+    }
+    let triangles: Vec<[Point3; 3]> = surface.iter().map(|&(t, _)| t).collect();
+    let Some(extent) = triangles
+        .iter()
+        .map(|t| Aabb3::from_points(*t))
+        .reduce(Aabb3::union)
+    else {
+        return Ok(None);
+    };
+    for p in clear {
+        match exact_ray_parity(p, &triangles, &extent) {
+            Some(false) => {}
+            Some(true) => return Ok(Some(true)),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(false))
+}
+
+/// Directions [`exact_ray_parity`] casts along, in turn: irrational in every
+/// component, no two parallel.
+fn parity_directions() -> [Vec3; PARITY_DIRECTIONS] {
+    let [r2, r3, r5, r7] = [2.0_f64, 3.0, 5.0, 7.0].map(f64::sqrt);
+    [
+        Vec3::new(r2, r3, r5),
+        Vec3::new(r7, -r2, r3),
+        Vec3::new(-r5, r7, -r2),
+        Vec3::new(r3, r5, -r7),
+    ]
+}
+
+/// Rays [`exact_ray_parity`] may cast from one point.
+const PARITY_DIRECTIONS: usize = 4;
+
+/// Is `p` inside the closed triangle mesh `triangles` (whose box is
+/// `extent`), by the parity of rays' crossings, each decided exactly?
+///
+/// A point outside the mesh's box is outside it, and no ray is cast. Inside
+/// it, a ray is the segment from `p` to a point `q` along a direction of
+/// [`parity_directions`], farther from `p` than any point of `extent`, so it
+/// crosses every triangle the ray does; [`segment_parity`] decides each
+/// crossing by exact orientations. The sign for an edge is the same
+/// computation, reversed exactly, in the two triangles sharing it, so a line
+/// passing near a shared edge (the diagonal of a planar face's two triangles)
+/// crosses exactly one of them; the watertight floating-point test reads its
+/// edge functions with fused multiply-adds, which do not reverse exactly, and
+/// a ray through a U block's inner face counted that diagonal twice, so a cube
+/// standing clear in the block's slot read as inside it. A line through an
+/// edge or vertex, or in a triangle's plane, is not read, and the next
+/// direction is tried. Nothing is merged by distance, so no crossing of thin
+/// material is lost.
+///
+/// Faces are meshed one by one, and two faces sharing a curved edge may
+/// sample it apart (a sphere cap's band and the disc closing it), leaving a
+/// sliver where a ray crosses one face's mesh and not the other's. So the
+/// answer is the first parity two rays agree on: a ray through such a sliver
+/// is outvoted, and when the rays split, or too few can be read, the point is
+/// undecided (`None`).
+///
+/// `p` must be clear of every triangle (the caller keeps only such points), so
+/// a triangle whose plane holds `p` or `q` is not crossed.
+fn exact_ray_parity(
+    p: Point3,
+    triangles: &[[Point3; 3]],
+    extent: &remus_math::aabb::Aabb3,
+) -> Option<bool> {
+    if !extent.contains_point(p) {
+        return Some(false);
+    }
+    let reach = 2.0 * ((extent.max - extent.min).length() + (p - extent.min).length());
+    let mut seen = [0_u8; 2];
+    for dir in parity_directions() {
+        let Ok(dir) = dir.normalize() else {
+            continue;
+        };
+        let q = p + dir * reach;
+        if !(q.x().is_finite() && q.y().is_finite() && q.z().is_finite()) || q == p {
+            return None;
+        }
+        if let Some(odd) = segment_parity(p, q, triangles) {
+            let count = &mut seen[usize::from(odd)];
+            *count += 1;
+            if *count == 2 {
+                return Some(odd);
+            }
+        }
+    }
+    None
+}
+
+/// Does the segment `pq` cross `triangles` an odd number of times, decided
+/// exactly? `None` when the line `pq` passes through an edge or vertex of a
+/// triangle it meets, or lies in a triangle's plane. Neither end may lie on a
+/// triangle.
+fn segment_parity(p: Point3, q: Point3, triangles: &[[Point3; 3]]) -> Option<bool> {
+    use remus_math::predicates::orient3d;
+    let mut odd = false;
+    for &[a, b, c] in triangles {
+        let side_p = orient3d(a, b, c, p);
+        let side_q = orient3d(a, b, c, q);
+        if side_p == 0.0 && side_q == 0.0 {
+            if collinear(a, b, c) {
+                continue;
+            }
+            return None; // the line lies in the triangle's plane
+        }
+        if side_p == 0.0 || side_q == 0.0 || (side_p > 0.0) == (side_q > 0.0) {
+            continue;
+        }
+        let edges = [
+            orient3d(p, q, a, b),
+            orient3d(p, q, b, c),
+            orient3d(p, q, c, a),
+        ];
+        let positive = edges.iter().any(|&e| e > 0.0);
+        let negative = edges.iter().any(|&e| e < 0.0);
+        if positive && negative {
+            continue;
+        }
+        if edges.contains(&0.0) {
+            return None; // through an edge or a vertex
+        }
+        odd = !odd;
+    }
+    Some(odd)
+}
+
+/// Are `a`, `b` and `c` exactly collinear (every coordinate projection of
+/// their triangle exactly degenerate)?
+fn collinear(a: Point3, b: Point3, c: Point3) -> bool {
+    use remus_math::predicates::orient2d;
+    use remus_math::vec::Point2;
+    let projections: [fn(Point3) -> Point2; 3] = [
+        |p| Point2::new(p.x(), p.y()),
+        |p| Point2::new(p.y(), p.z()),
+        |p| Point2::new(p.z(), p.x()),
+    ];
+    projections
+        .iter()
+        .all(|f| orient2d(f(a), f(b), f(c)) == 0.0)
 }
 
 /// A planar face of two different OUTER-shell components that lie on one plane
@@ -1922,6 +2588,65 @@ pub(crate) fn component_encloses_any_point(
         }
     }
     any_triangle.then_some(crossings.into_iter().any(|count| count % 2 == 1))
+}
+
+/// [`component_encloses_any_point`] for the overlap veto's partial branch,
+/// reading only the points inside the component's mesh box.
+///
+/// A point outside the box of a closed mesh has even ray parity, so leaving it
+/// out cannot hide material the mesh encloses: it only drops the odd counts a
+/// ray picks up through a crack between two faces' independently sampled
+/// meshes of a shared curved edge, which made a lidded box's cap (its rim
+/// 0.03 clear of the wall's cap) read as inside the wall's component. The box
+/// is the triangles' own, grown by the chord error `deflection` and
+/// [`COMPONENT_OVERLAP_MARGIN_MM`], so a point on the surface past a chord is
+/// still read. The points inside it are read exactly as
+/// [`component_encloses_any_point`] reads them; `None` when a face cannot be
+/// meshed or the component has no triangle, `Some(false)` when no point lies
+/// in the box.
+fn component_encloses_any_point_in_mesh_box(
+    topo: &Topology,
+    faces: &[FaceId],
+    points: &[Point3],
+    deflection: f64,
+) -> Option<bool> {
+    let dir = Vec3::new(2.0_f64.sqrt(), 3.0_f64.sqrt(), 5.0_f64.sqrt())
+        .normalize()
+        .ok()?;
+    let mut triangles = Vec::new();
+    for &fid in faces {
+        let mesh = crate::tessellate::tessellate_with_uvs(topo, fid, deflection).ok()?;
+        let pos = &mesh.mesh.positions;
+        for tri in mesh.mesh.indices.chunks_exact(3) {
+            triangles.push([
+                pos[tri[0] as usize],
+                pos[tri[1] as usize],
+                pos[tri[2] as usize],
+            ]);
+        }
+    }
+    let extent = triangles
+        .iter()
+        .map(|t| remus_math::aabb::Aabb3::from_points(*t))
+        .reduce(remus_math::aabb::Aabb3::union)?
+        .expanded(deflection + COMPONENT_OVERLAP_MARGIN_MM);
+    let inside: Vec<Point3> = points
+        .iter()
+        .copied()
+        .filter(|&p| extent.contains_point(p))
+        .collect();
+    let mut crossings = vec![0usize; inside.len()];
+    for [a, b, c] in &triangles {
+        for (&point, count) in inside.iter().zip(&mut crossings) {
+            if let Some(hit) =
+                remus_math::ray_triangle::watertight_ray_triangle_intersect(point, dir, *a, *b, *c)
+                && hit.t > 1e-9
+            {
+                *count += 1;
+            }
+        }
+    }
+    Some(crossings.into_iter().any(|count| count % 2 == 1))
 }
 
 /// Any vertex position on `faces`, for use as a probe point.

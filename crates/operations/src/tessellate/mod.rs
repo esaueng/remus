@@ -55,6 +55,7 @@ use remus_topology::face::FaceId;
 
 // Re-export all public items.
 pub use edge_sampling::edge_param_span;
+pub(crate) use planar::with_triangle_allowance;
 pub use planar::{MAX_EAR_CLIP_POINT_TESTS, triangulate_polygon};
 
 /// Fixed-count samples in edge traversal order. Lines have two points. Closed
