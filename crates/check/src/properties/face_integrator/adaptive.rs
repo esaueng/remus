@@ -165,8 +165,10 @@ impl Work {
     }
 }
 
-struct Integrator<'a, S> {
-    surface: &'a S,
+// Share the rectangular refinement tree across carriers, as the sliced
+// integrator does. Only the surface evaluation depends on the carrier.
+struct Integrator<'a> {
+    surface: &'a dyn ParametricSurface,
     options: &'a PropertiesOptions,
     reference: Point3,
     cone_apex: Option<Point3>,
@@ -174,7 +176,7 @@ struct Integrator<'a, S> {
     work: Work,
 }
 
-impl<S: ParametricSurface> Integrator<'_, S> {
+impl Integrator<'_> {
     fn sample(&mut self, (u, v): Rect) -> Result<Sample, CheckError> {
         let order = self.options.gauss_order;
         self.work.charge(order * order)?;
@@ -245,8 +247,8 @@ impl<S: ParametricSurface> Integrator<'_, S> {
 }
 
 #[allow(clippy::cast_precision_loss)]
-pub(super) fn integrate<S: ParametricSurface>(
-    surface: &S,
+pub(super) fn integrate(
+    surface: &dyn ParametricSurface,
     (u, v): Rect,
     sign: f64,
     scale: PatchScale,

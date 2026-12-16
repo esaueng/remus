@@ -425,7 +425,7 @@ impl<'a> PocketIndex<'a> {
 fn sample_cylinder_wire(
     topo: &Topology,
     wire: &remus_topology::wire::Wire,
-    cyl: &impl remus_math::traits::ParametricSurface,
+    cyl: &dyn remus_math::traits::ParametricSurface,
     deflection: f64,
     angular_tol: f64,
     edge_points: Option<&DetHashMap<usize, Vec<Point3>>>,
@@ -481,7 +481,7 @@ fn clip_cylinder_pocket(
     samples: &[CylinderSample],
     boundary_u: f64,
     keep_greater: bool,
-    cyl: &impl remus_math::traits::ParametricSurface,
+    cyl: &dyn remus_math::traits::ParametricSurface,
 ) -> Vec<CylinderSample> {
     let Some(&last) = samples.last() else {
         return Vec::new();
@@ -543,7 +543,7 @@ fn cylinder_pocket_pieces(
     positions: &[Point3],
     uvs: &[CylinderUv],
     outer_u: (f64, f64),
-    cyl: &impl remus_math::traits::ParametricSurface,
+    cyl: &dyn remus_math::traits::ParametricSurface,
 ) -> Vec<CylinderLoop> {
     if uvs.len() < 3 {
         return Vec::new();
@@ -709,7 +709,7 @@ fn is_closed_full_turn_circle_rim(
 pub(super) fn tessellate_revolved_with_holes(
     topo: &Topology,
     face_data: &remus_topology::face::Face,
-    cyl: &impl remus_math::traits::ParametricSurface,
+    cyl: &dyn remus_math::traits::ParametricSurface,
     radius: f64,
     deflection: f64,
     angular_tol: f64,
