@@ -113,6 +113,63 @@ Stable report/refusal codes:
 | `step_validation_invalid_centroid` | `invalid_input` | The centroid is not a finite 3D point. |
 | `step_validation_invalid_unit` | `invalid_input` | The declared unit is missing, dimensionally wrong, or cannot be resolved. |
 
+## Remus surface-generator records
+
+A fitted B-spline surface may carry the generating record of the engine
+that built it (today the equal-radius boss corner's rolling ball,
+`SurfaceGenerator::BossCornerBall`). Cap edits read the corner only
+through that record, so the writer exports it and the reader restores it.
+It is Remus-namespaced metadata, written with the same AP203-compatible
+shape-aspect chain as the geometric validation properties above:
+
+```text
+#a = SHAPE_ASPECT('remus surface generator', 'surface #s', #product_definition_shape, .F.);
+#b = PROPERTY_DEFINITION('', 'Shape for Remus Surface Generator', #a);
+#c = SHAPE_REPRESENTATION('', (#s), #context);
+#d = SHAPE_DEFINITION_REPRESENTATION(#b, #c);
+#e = DESCRIPTIVE_REPRESENTATION_ITEM('remus surface generator record', 'v1 3ff0000000000000 ...');
+#f = REPRESENTATION('', (#e), #context);
+#g = PROPERTY_DEFINITION('remus surface generator', 'generating record of a fitted surface', #a);
+#h = PROPERTY_DEFINITION_REPRESENTATION(#g, #f);
+```
+
+`#s` is the face's `B_SPLINE_SURFACE`. The payload is `v1` followed by
+the record's flat number form (`SurfaceGenerator::to_values`, the numbers
+the arena `generator` key and snapshot format 2 store), each number as its
+IEEE-754 bit pattern in sixteen lowercase hexadecimal digits, separated by
+single spaces, so every value (signed zeros included) reads back bit for
+bit. `DESCRIPTIVE_REPRESENTATION_ITEM` is an ISO 10303-41/45 entity of
+AP203 edition 2, AP214 and AP242; the header still names
+`CONFIG_CONTROL_DESIGN`, as it does for the validation properties' measure
+items.
+
+- **Write.** Only a record that regenerates its stored carrier under the
+  cap reader's own check (`verified_corner_record`: the builder's fold
+  guard, then the whole regenerated net against the stored one with the
+  reader's allowances) is written. A stale record is left out, and the
+  surface exports unrecorded. A file with no recorded surface is byte for
+  byte the export it was before; the record entities follow the product
+  shape's `SHAPE_DEFINITION_REPRESENTATION` and add nothing else. The
+  assembly writer writes a shared solid's records once, on the first
+  component that uses it.
+- **Read.** The index is built once per import and never fails the
+  import. A chain that is incomplete, ambiguous (a definition linked twice,
+  two records on one surface) or malformed anywhere (another item type or
+  name, a payload in any other spelling, numbers that are not a well-formed
+  record) contributes nothing. A record that parses is attached to its
+  imported `B_SPLINE_SURFACE` only when the same check passes against the
+  imported net; otherwise the surface imports unrecorded and a cap edit
+  through it refuses with `UnrecordedCorner`, as before. Units are not
+  applied to a record: a file whose geometry is scaled on import (a unit
+  other than millimetres) drops it.
+- **Other readers.** The chain is the validation properties' shape-aspect
+  method: readers that do not know the property ignore it as property
+  metadata. FreeCAD 1.1.4 (OCCT) reads exported files with and without
+  records as the same single valid solid, with no extra shapes. Remus's
+  assembly reader skips the property's shape representation; it still
+  refuses other shape definitions that are not product shapes, such as the
+  validation properties' (unchanged).
+
 ## Known deviations and limits
 
 - The writer remains AP203; AP242 schema output is O5.3. The geometry-level
@@ -139,6 +196,11 @@ Stable report/refusal codes:
 - `crates/io/tests/step_sheet_body_roundtrip.rs`: deterministic trimmed-NURBS
   surface-model round trip, mixed-root separation, open/closed shell mapping,
   legacy isolation, body-class refusal, and rollback.
+- `crates/io/tests/step_boss_corner_record.rs`: surface-generator records
+  through a STEP round trip (the joined-cap moves match the session), stale
+  records not written, edited, swapped and doubled records dropped on read,
+  malformed and foreign property text ignored, a file without the property
+  read as before, and the validation, structure and assembly entry points.
 - `crates/wasm/src/bindings/io.rs` and `batch.rs`: direct and
   `executeBatchV2` contract tests.
 - `scripts/test-wasm-smoke.mjs`: shipped-package direct/batch success,

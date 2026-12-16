@@ -218,7 +218,12 @@ scales, reflections, and the translations the cap move itself makes) places
 it with the carrier. Its sections are linear in its frame, so a mirrored
 record, its frame left-handed, describes the mirrored corner; the read runs
 its arcs the way the stored carrier's `u` does. Any new net drops it: an
-edit, a refit, a non-uniform scale, a STEP import. A smooth corner without
+edit, a refit, a non-uniform scale, an import from a file that does not
+carry it. STEP export writes a record that verifies as a Remus property of
+its `B_SPLINE_SURFACE` (see [STEP conformance](../production-readiness/step-conformance.md#remus-surface-generator-records)),
+and STEP import attaches it again only when the same check passes on the
+imported net; a stale record is not written and a mismatched or malformed
+one is dropped on read. A smooth corner without
 its record refuses the cap edit with a typed `UnrecordedCorner`
 (`Unsupported`) rather than guessing; a degree-1 ruled carrier, such as a
 corner built before the smooth carrier, keeps its own read. The arena
@@ -233,8 +238,8 @@ read they stood 1.7e-6 and more off it, against a tolerance of 1e-7).
 Booleans through the corner: the exact pipeline refuses a notch or slab
 through it (`ExactOnlyUnattainable`), as it refused the same cuts through
 the former ruled corner; the disclosed approximate fallback cuts it into a
-valid closed solid. STEP export and import keep the carrier, its census
-and its continuity.
+valid closed solid. STEP export and import keep the carrier, its census,
+its continuity and, while it verifies, its record.
 
 ### Alternatives considered
 

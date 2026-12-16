@@ -36,6 +36,7 @@ use std::collections::BTreeMap;
 
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
 use remus_math::mat::Mat4;
+use remus_math::nurbs::generator::SurfaceGenerator;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::blend_cluster::{Convexity, recognize_blend_cluster};
 use remus_operations::blend_ops::{fillet_cascade, fillet_cascade_radii};
@@ -1065,11 +1066,24 @@ fn a_cut_through_the_smooth_corner_is_valid_and_closed() {
 }
 
 /// A STEP export and import of the R12 / R1 body keeps the smooth corner:
-/// the same census, a valid closed solid of the same volume, and a patch
-/// that still meets its neighbours G1 on the rolling-ball surface.
+/// the same census, a valid closed solid of the same volume, a patch that
+/// still meets its neighbours G1 on the rolling-ball surface, and its
+/// generating record bit for bit (the Remus surface-generator property).
 #[test]
 fn the_smooth_corner_survives_a_step_round_trip() {
     let (topo, solid) = large_boss_corner(30.0);
+    let record = |topo: &Topology, patch: FaceId| {
+        let FaceSurface::Nurbs(nurbs) = topo.face(patch).unwrap().surface() else {
+            panic!("the corner patch is NURBS");
+        };
+        remus_operations::blend_ops::verified_corner_record(nurbs)
+            .expect("a trusted record")
+            .clone()
+    };
+    let own = record(
+        &topo,
+        assert_large_boss_patch(&topo, solid, "R12 / R1 corner"),
+    );
     let volume = verify(&topo, solid, "R12 / R1 corner");
     let text = remus_io::step::writer::write_step(&topo, &[solid]).unwrap();
     let (back, read) = import(&text);
@@ -1083,4 +1097,9 @@ fn the_smooth_corner_survives_a_step_round_trip() {
     assert_eq!(census(&back, read), large_boss_census(), "{label}");
     let patch = assert_large_boss_patch(&back, read, label);
     check_sides(&back, read, patch, label);
+    assert!(
+        SurfaceGenerator::BossCornerBall(record(&back, patch))
+            .same_bits(&SurfaceGenerator::BossCornerBall(own)),
+        "{label}: the record survives bit for bit"
+    );
 }
