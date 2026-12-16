@@ -520,7 +520,10 @@ fn a_corrupted_or_mismatched_record_is_dropped_on_read() {
 /// like one through a simple representation: the surface it names is left
 /// unrecorded, and the other corner keeps its record. A complex
 /// representation with two `REPRESENTATION` partials counts every
-/// reference it makes, so the first partial cannot hide the second.
+/// reference it makes, so the first partial cannot hide the second. A
+/// second declaration whose representation does not read as the statement
+/// parser read it drops every record in the file: records are optional,
+/// and Remus never writes such a representation.
 #[test]
 fn a_second_declaration_through_a_complex_representation_is_counted() {
     let (topo, solid) = shoulder_cap();
@@ -572,6 +575,35 @@ fn a_second_declaration_through_a_complex_representation_is_counted() {
             "{label}: the second declaration leaves its surface unrecorded"
         );
         assert_eq!(trusted_records(&back, read).len(), 1, "{label}");
+    }
+    let digits = surface.to_string();
+    let split = format!("#{}\n{}", &digits[..1], &digits[1..]);
+    for (label, representation) in [
+        (
+            // A slot splitter that does not lex URIs ends the list at the
+            // `)` inside the URI and never sees the surface.
+            "a URI among the items",
+            format!("REPRESENTATION('', (<urn:x)>, #{surface}), #{context})"),
+        ),
+        (
+            // Two partials, so every reference counts, and one overflows: a
+            // reader that fell back to a looser scan read the split
+            // reference as its first digit only. (With a
+            // `SHAPE_REPRESENTATION` partial the product reader itself
+            // refuses the overflow.)
+            "an overflowing reference beside a split one",
+            format!(
+                "( REPRESENTATION('', (#99999999999999999999999), #{context}) \
+                 REPRESENTATION('', ({split}), #{context}) )"
+            ),
+        ),
+    ] {
+        let (back, read) = import(&second(&representation));
+        assert_eq!(
+            any_records(&back, read),
+            0,
+            "{label}: an unreadable second declaration drops every record"
+        );
     }
 }
 

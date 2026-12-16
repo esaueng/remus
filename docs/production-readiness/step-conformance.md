@@ -179,7 +179,13 @@ rules. The opt-in validation properties above do not meet this: their
   other than millimetres) drops it. Declarations are counted by carrying
   who reaches each aspect, assignment, representation and item forward
   once, so the index costs time linear in the file however many
-  declarations, links and items share a path.
+  declarations, links and items share a path. Every attribute the index
+  reads is lexed as the statement parser lexes it (string literals and URI
+  tokens opaque), and an item list must be references only. If a property
+  or link cannot be read that way, or a representation on a declaration's
+  path has anything else among its items, a reference that overflows, or
+  more than eight partials, no record in the file is trusted: records are
+  optional, and Remus never writes such a file.
 - **Other readers.** The chain is the validation properties' shape-aspect
   method: readers that do not know the property ignore it as property
   metadata. FreeCAD 1.1.4 (OCCT) reads exported files with and without
@@ -196,11 +202,13 @@ rules. The opt-in validation properties above do not meet this: their
   read as the statement parser reads them: a `#n` inside a string literal
   or a URI token (`<...>`) is no reference, a quote inside a URI token
   opens no string, and a file whose text cannot be read that way skips no
-  link. So a record orphaned by metadata cleanup is dropped and the
-  product geometry reads; any other dangling link still refuses, since it may have carried product geometry. The
-  record links are found once per file, in time linear in its size, with
-  each representation and each item classified once however many links
-  share it.
+  link. A complex item is classified partial by partial and stops at the
+  first that is not a B-spline surface's, so its size does not matter. So
+  a record orphaned by metadata cleanup is dropped and the product
+  geometry reads; any other dangling link still refuses, since it may have
+  carried product geometry. The record links are found once per file, in
+  time linear in its size, with each representation and each item
+  classified once however many links share it.
 
 ## Known deviations and limits
 

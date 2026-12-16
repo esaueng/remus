@@ -13,9 +13,9 @@
 //! Both questions asked here, which surfaces carry one record and which
 //! dangling shape links are record links, are answered from maps built in a
 //! fixed number of linear passes over the entities: each entity's
-//! attributes are parsed once per pass, each representation's item list
-//! once, and references are taken only from parsed attribute text outside
-//! string literals. No answer walks the file per link or per path, so a
+//! attributes are lexed once per pass (by [`Lexer`], with the statement
+//! parser's rules), each representation's item list once, and each item
+//! classified once. No answer walks the file per link or per path, so a
 //! hostile file with many links, declarations or shared paths costs time
 //! linear in its size.
 
@@ -24,9 +24,8 @@ use std::collections::{HashMap, HashSet};
 use remus_math::nurbs::generator::SurfaceGenerator;
 
 use super::{
-    AttrSlot, AttrSlotSpans, EntityKind, StepEntity, attr_text_value, exact_reference_list,
-    find_exact_composite_component, is_step_identifier_byte, is_step_ignored_byte, parse_refs,
-    split_attr_slots, step_string_inner, uri_token_end,
+    EntityKind, StepEntity, attr_text_value, is_step_identifier_byte, is_step_ignored_byte,
+    step_text_equals, uri_token_end,
 };
 use crate::step::generator_record::{ASSIGNMENT, PROPERTY_NAME, decode};
 
@@ -77,118 +76,332 @@ fn reach(map: &mut HashMap<u64, Reach>, key: u64, by: Reach) {
         .or_insert(by);
 }
 
-/// The only member of `entity`'s reference list at `slot`, if it has
-/// exactly one.
-fn only_item(entity: &StepEntity<'_>, slot: usize) -> Option<u64> {
-    let slots = split_attr_slots(&entity.attrs);
-    let Some(AttrSlot::List(list)) = slots.get(slot) else {
-        return None;
+/// Text the statement parser read but this module cannot read the same
+/// way: an unterminated string literal, a reference number that overflows,
+/// or anything unusual where only references and partials may stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Unreadable;
+
+/// One token of attribute text, as the statement parser reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Token<'a> {
+    Open,
+    Close,
+    Comma,
+    /// An entity reference `#n`; ignored control characters may sit
+    /// between its digits (`#1⏎2` is `#12`).
+    Reference(u64),
+    /// A string literal with its quotes; `''` inside is an escaped quote.
+    Text(&'a str),
+    /// A Part 21 edition 3 URI token (`<...>`, [`uri_token_end`]): opaque,
+    /// so a quote, parenthesis or `#n` inside it is part of the URI.
+    Uri,
+    /// Any other run: a keyword or partial name, a number, an enumeration,
+    /// `$`, `*`.
+    Other(&'a str),
+}
+
+/// The tokens of attribute text, read with the statement parser's lexical
+/// rules: spaces and the control characters Part 21 tells readers to
+/// ignore separate tokens, string literals and URI tokens are opaque. Every
+/// byte it reads is counted by [`tick`].
+struct Lexer<'a> {
+    text: &'a str,
+    at: usize,
+    /// Where the last token returned starts.
+    start: usize,
+}
+
+impl<'a> Lexer<'a> {
+    const fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            at: 0,
+            start: 0,
+        }
+    }
+
+    fn token(&mut self) -> Option<Result<Token<'a>, Unreadable>> {
+        let bytes = self.text.as_bytes();
+        while bytes
+            .get(self.at)
+            .is_some_and(|&byte| byte == b' ' || is_step_ignored_byte(byte))
+        {
+            self.at += 1;
+        }
+        self.start = self.at;
+        let &byte = bytes.get(self.at)?;
+        if let Some(after) = uri_token_end(bytes, self.at) {
+            self.at = after;
+            return Some(Ok(Token::Uri));
+        }
+        self.at += 1;
+        Some(Ok(match byte {
+            b'(' => Token::Open,
+            b')' => Token::Close,
+            b',' => Token::Comma,
+            b'\'' => loop {
+                match bytes.get(self.at) {
+                    None => return Some(Err(Unreadable)),
+                    Some(b'\'') if bytes.get(self.at + 1) == Some(&b'\'') => self.at += 2,
+                    Some(b'\'') => {
+                        self.at += 1;
+                        break Token::Text(&self.text[self.start..self.at]);
+                    }
+                    Some(_) => self.at += 1,
+                }
+            },
+            b'#' => {
+                let mut number: Option<u64> = None;
+                while let Some(&next) = bytes.get(self.at) {
+                    if next.is_ascii_digit() {
+                        let Some(value) = number
+                            .unwrap_or(0)
+                            .checked_mul(10)
+                            .and_then(|value| value.checked_add(u64::from(next - b'0')))
+                        else {
+                            return Some(Err(Unreadable));
+                        };
+                        number = Some(value);
+                    } else if !is_step_ignored_byte(next) {
+                        break;
+                    }
+                    self.at += 1;
+                }
+                number.map_or(Token::Other("#"), Token::Reference)
+            }
+            _ => {
+                while bytes.get(self.at).is_some_and(|&next| {
+                    !matches!(next, b'(' | b')' | b',' | b'\'' | b'#' | b' ' | b'<')
+                        && !is_step_ignored_byte(next)
+                }) {
+                    self.at += 1;
+                }
+                Token::Other(&self.text[self.start..self.at])
+            }
+        }))
+    }
+}
+
+impl<'a> Iterator for Lexer<'a> {
+    type Item = Result<Token<'a>, Unreadable>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let before = self.at;
+        let token = self.token();
+        tick(self.at - before);
+        token
+    }
+}
+
+/// Every entity reference in `text`, in order, to `visit`.
+fn references(text: &str, mut visit: impl FnMut(u64)) -> Result<(), Unreadable> {
+    for token in Lexer::new(text) {
+        if let Token::Reference(id) = token? {
+            visit(id);
+        }
+    }
+    Ok(())
+}
+
+/// The first `N` top-level attributes of `attrs` (an entity's attribute
+/// text, closed by its own `)`, or a partial's parameters without one), as
+/// spans; `None` for one it does not have. Only those attributes are read.
+fn slots<const N: usize>(attrs: &str) -> Result<[Option<&str>; N], Unreadable> {
+    let mut spans = [None; N];
+    let mut lexer = Lexer::new(attrs);
+    let mut begin = 0;
+    let mut depth = 0usize;
+    let mut slot = 0;
+    while slot < N {
+        match lexer.next().transpose()? {
+            Some(Token::Open) => depth += 1,
+            Some(Token::Close) if depth > 0 => depth -= 1,
+            Some(Token::Comma) if depth == 0 => {
+                spans[slot] = Some(&attrs[begin..lexer.start]);
+                slot += 1;
+                begin = lexer.at;
+            }
+            Some(Token::Close) => {
+                spans[slot] = Some(&attrs[begin..lexer.start]);
+                break;
+            }
+            None => {
+                spans[slot] = Some(&attrs[begin..]);
+                break;
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(spans)
+}
+
+/// The reference `slot` holds when it is exactly one reference.
+fn slot_reference(slot: Option<&str>) -> Result<Option<u64>, Unreadable> {
+    let Some(slot) = slot else {
+        return Ok(None);
     };
-    tick(entity.attrs.len());
-    let items = exact_reference_list(list).ok()?;
-    match items.as_slice() {
-        [item] => Some(*item),
+    let mut lexer = Lexer::new(slot);
+    Ok(
+        match (lexer.next().transpose()?, lexer.next().transpose()?) {
+            (Some(Token::Reference(id)), None) => Some(id),
+            _ => None,
+        },
+    )
+}
+
+/// The string literal `slot` holds when it is exactly one, without its
+/// quotes (`''` kept).
+fn slot_text(slot: Option<&str>) -> Result<Option<&str>, Unreadable> {
+    let Some(slot) = slot else {
+        return Ok(None);
+    };
+    let mut lexer = Lexer::new(slot);
+    Ok(
+        match (lexer.next().transpose()?, lexer.next().transpose()?) {
+            (Some(Token::Text(text)), None) => Some(&text[1..text.len() - 1]),
+            _ => None,
+        },
+    )
+}
+
+/// Every member of the list `slot`, to `visit`. The slot must be a
+/// parenthesised list of references and nothing else: a URI, string,
+/// nested list or any other token in it is [`Unreadable`], so nothing in
+/// an item list can hide a reference from the count.
+fn item_list(slot: Option<&str>, mut visit: impl FnMut(u64)) -> Result<(), Unreadable> {
+    let mut lexer = Lexer::new(slot.ok_or(Unreadable)?);
+    if lexer.next().transpose()? != Some(Token::Open) {
+        return Err(Unreadable);
+    }
+    let mut first = true;
+    loop {
+        match lexer.next().transpose()? {
+            Some(Token::Close) if first => break,
+            Some(Token::Reference(id)) => visit(id),
+            _ => return Err(Unreadable),
+        }
+        first = false;
+        match lexer.next().transpose()? {
+            Some(Token::Comma) => {}
+            Some(Token::Close) => break,
+            _ => return Err(Unreadable),
+        }
+    }
+    match lexer.next().transpose()? {
+        None => Ok(()),
+        Some(_) => Err(Unreadable),
+    }
+}
+
+/// The only member of the list attribute `slot` of the simple instance
+/// `entity`, if the list reads ([`item_list`]) and has exactly one.
+fn only_item(entity: &StepEntity<'_>, slot: usize) -> Option<u64> {
+    if entity.is_complex() || slot >= 2 {
+        return None;
+    }
+    let spans = slots::<2>(&entity.attrs).ok()?;
+    let mut items = (None, 0usize);
+    item_list(spans[slot], |item| {
+        items = (Some(item), items.1 + 1);
+    })
+    .ok()?;
+    match items {
+        (Some(item), 1) => Some(item),
         _ => None,
     }
 }
 
-/// Every entity reference `#n` in `attrs`, read with the statement
-/// parser's lexical rules: string literals (`''` escapes a quote) and
-/// Part 21 edition 3 URI tokens (`<...>`, [`uri_token_end`]) are opaque,
-/// so neither `'#9'` nor `<urn:x#9>` refers to `#9` and a quote inside a
-/// URI opens no string; and the control characters Part 21 tells readers
-/// to ignore may sit inside a reference. `None` when a string literal never
-/// closes or a number overflows: the text cannot then be read as the parser
-/// read it, and the caller must fail closed.
-fn lexed_references(attrs: &str) -> Option<Vec<u64>> {
-    tick(attrs.len());
-    let bytes = attrs.as_bytes();
-    let mut references = Vec::new();
-    let mut in_string = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if in_string {
-            if byte == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                    continue;
-                }
-                in_string = false;
+/// The most partial entities a complex instance this module reads may
+/// have: the writer's B-spline surface has seven, a complex representation
+/// two or three. Past it a walk stops, so no instance of millions of
+/// partials is ever walked.
+const MAX_PARTIALS: usize = 8;
+
+/// How a walk over a complex instance's partials ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Walk {
+    /// Every partial was visited and accepted.
+    Read,
+    /// The visitor stopped it.
+    Stopped,
+    /// The instance is not a run of at most [`MAX_PARTIALS`] partials
+    /// (`NAME(...)`, with nothing else at its top level) closed by its own
+    /// `)` with nothing after it.
+    Unreadable,
+}
+
+/// Each partial of the complex instance `text` (its attribute text, closed
+/// by the instance's own `)`), in order, as its name and its parameters
+/// (without their parentheses), to `visit`, which returns whether to go on.
+/// Nothing is collected and the walk stops at the first partial `visit`
+/// refuses, so the work is bounded by what is visited. A user keyword keeps
+/// its `!` (`!NAME`), so it never matches a standard name.
+fn walk_partials<'a>(text: &'a str, mut visit: impl FnMut(&'a str, &'a str) -> bool) -> Walk {
+    let mut lexer = Lexer::new(text);
+    let mut count = 0;
+    loop {
+        match lexer.next() {
+            Some(Ok(Token::Close)) => {
+                return if lexer.next().is_none() {
+                    Walk::Read
+                } else {
+                    Walk::Unreadable
+                };
             }
-            i += 1;
-            continue;
-        }
-        if let Some(after) = uri_token_end(bytes, i) {
-            i = after;
-            continue;
-        }
-        match byte {
-            b'\'' => in_string = true,
-            b'#' => {
-                let mut number: Option<u64> = None;
-                i += 1;
-                while let Some(&next) = bytes.get(i) {
-                    if next.is_ascii_digit() {
-                        number = Some(
-                            number
-                                .unwrap_or(0)
-                                .checked_mul(10)?
-                                .checked_add(u64::from(next - b'0'))?,
-                        );
-                    } else if !is_step_ignored_byte(next) {
-                        break;
+            Some(Ok(Token::Other(name)))
+                if name.bytes().all(is_step_identifier_byte)
+                    && lexer.next() == Some(Ok(Token::Open)) =>
+            {
+                count += 1;
+                if count > MAX_PARTIALS {
+                    return Walk::Unreadable;
+                }
+                let begin = lexer.at;
+                let mut depth = 1usize;
+                while depth > 0 {
+                    match lexer.next() {
+                        Some(Ok(Token::Open)) => depth += 1,
+                        Some(Ok(Token::Close)) => depth -= 1,
+                        Some(Ok(_)) => {}
+                        Some(Err(Unreadable)) | None => return Walk::Unreadable,
                     }
-                    i += 1;
                 }
-                references.extend(number);
-                continue;
+                if !visit(name, &text[begin..lexer.start]) {
+                    return Walk::Stopped;
+                }
             }
-            _ => {}
+            _ => return Walk::Unreadable,
         }
-        i += 1;
     }
-    (!in_string).then_some(references)
 }
 
-/// Every reference in `text` as [`lexed_references`] reads them, or, when
-/// it cannot, every `#` followed by digits anywhere: more references, never
-/// fewer.
-fn every_reference(text: &str) -> Vec<u64> {
-    lexed_references(text).unwrap_or_else(|| parse_refs(text))
-}
-
-/// Every reference a representation lists as an item, read permissively
-/// for counting: its `items` attribute (slot 1), or for a complex instance
-/// that of its one `REPRESENTATION` partial. A complex instance without
-/// exactly one such partial (none, two, or a top level that does not read
-/// as partials) counts every reference it makes, so no partial can hide
-/// another. Whatever its type: a representation of any kind may carry a
-/// surface.
-fn listed_items(entity: &StepEntity<'_>) -> Vec<u64> {
-    tick(entity.attrs.len());
-    let attrs = if entity.is_complex() {
-        let one_representation = complex_partials(&entity.attrs).is_some_and(|partials| {
-            partials
-                .iter()
-                .filter(|partial| *partial == "REPRESENTATION")
-                .count()
-                == 1
-        });
-        match one_representation
-            .then(|| find_exact_composite_component(&entity.attrs, "REPRESENTATION"))
-            .flatten()
-        {
-            Some(partial) => partial,
-            None => return every_reference(&entity.attrs),
+/// Every reference a representation lists as an item, to `visit`, read for
+/// counting: its `items` attribute (slot 1), or for a complex instance
+/// that of its one `REPRESENTATION` partial. A complex instance with a
+/// second `REPRESENTATION` partial, or with none, counts every reference
+/// it makes, so no partial can hide another. Whatever its type: a
+/// representation of any kind may carry a surface. [`Unreadable`] when the
+/// item list, or the instance, does not read as the statement parser read
+/// it.
+fn listed_items(entity: &StepEntity<'_>, visit: impl FnMut(u64)) -> Result<(), Unreadable> {
+    if !entity.is_complex() {
+        return item_list(slots::<2>(&entity.attrs)?[1], visit);
+    }
+    let mut representation = None;
+    let mut second = false;
+    let walk = walk_partials(&entity.attrs, |name, parameters| {
+        if !name.eq_ignore_ascii_case("REPRESENTATION") {
+            return true;
         }
-    } else {
-        entity.attrs.as_ref()
-    };
-    match split_attr_slots(attrs).get(1) {
-        Some(AttrSlot::List(items)) => every_reference(items),
-        Some(AttrSlot::Ref(item)) => vec![*item],
-        _ => Vec::new(),
+        second = representation.is_some();
+        representation = Some(parameters);
+        !second
+    });
+    match (walk, representation) {
+        (Walk::Read, Some(parameters)) => item_list(slots::<2>(parameters)?[1], visit),
+        (Walk::Read, None) | (Walk::Stopped, _) => references(&entity.attrs, visit),
+        (Walk::Unreadable, _) => Err(Unreadable),
     }
 }
 
@@ -204,98 +417,21 @@ const SURFACE_PARTIALS: [&str; 7] = [
     "REPRESENTATION_ITEM",
 ];
 
-/// The partial entity names of the complex instance `text` (its attribute
-/// text, closed by the instance's own `)`), upper-cased, in order. `None`
-/// when anything but partials stands at its top level (a string, a URI
-/// token, a stray token, two names before one group, a `!` apart from its
-/// name), when it never closes, or when anything but blanks follows its
-/// close. A user keyword keeps its `!`, so it never matches a standard name.
-fn complex_partials(text: &str) -> Option<Vec<String>> {
-    tick(text.len());
-    let bytes = text.as_bytes();
-    let mut partials = Vec::new();
-    let mut name = String::new();
-    // Whether a space came after the last byte of `name`.
-    let mut spaced = false;
-    let mut in_string = false;
-    let mut depth = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if in_string {
-            if byte == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                    continue;
-                }
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if is_step_ignored_byte(byte) {
-            i += 1;
-            continue;
-        }
-        if let Some(after) = uri_token_end(bytes, i) {
-            if depth == 0 {
-                return None;
-            }
-            i = after;
-            continue;
-        }
-        match byte {
-            b'\'' if depth > 0 => in_string = true,
-            b'(' => {
-                if depth == 0 {
-                    if name.is_empty() {
-                        return None;
-                    }
-                    partials.push(std::mem::take(&mut name).to_ascii_uppercase());
-                    spaced = false;
-                }
-                depth += 1;
-            }
-            b')' => {
-                if depth == 0 {
-                    // The instance's own `)`: only blanks may follow.
-                    let closed = name.is_empty()
-                        && bytes[i + 1..]
-                            .iter()
-                            .all(|&rest| rest == b' ' || is_step_ignored_byte(rest));
-                    return closed.then_some(partials);
-                }
-                depth -= 1;
-            }
-            b' ' if depth == 0 => spaced = !name.is_empty(),
-            _ if depth == 0 && is_step_identifier_byte(byte) => {
-                if spaced {
-                    return None;
-                }
-                name.push(char::from(byte));
-            }
-            _ if depth == 0 => return None,
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
 /// Whether the complex instance `text` is a B-spline surface and nothing
 /// else: it has a `B_SPLINE_SURFACE` partial, every partial is one of
-/// [`SURFACE_PARTIALS`], and none repeats ([`complex_partials`]). A partial
-/// of any other type (a `MANIFOLD_SOLID_BREP` beside the surface, a user
-/// keyword) means it is not one.
+/// [`SURFACE_PARTIALS`], and none repeats. The walk stops at the first
+/// partial that fails this (a `MANIFOLD_SOLID_BREP` beside the surface, a
+/// user keyword), so an instance of many partials costs no more than its
+/// first bad one.
 fn is_surface_only_complex(text: &str) -> bool {
-    let Some(partials) = complex_partials(text) else {
-        return false;
-    };
-    let mut seen = HashSet::new();
-    partials.iter().any(|partial| partial == "B_SPLINE_SURFACE")
-        && partials.iter().all(|partial| {
-            SURFACE_PARTIALS.contains(&partial.as_str()) && seen.insert(partial.as_str())
-        })
+    let mut seen = [false; SURFACE_PARTIALS.len()];
+    let walk = walk_partials(text, |name, _| {
+        SURFACE_PARTIALS
+            .iter()
+            .position(|partial| partial.eq_ignore_ascii_case(name))
+            .is_some_and(|at| !std::mem::replace(&mut seen[at], true))
+    });
+    walk == Walk::Read && seen[0]
 }
 
 /// Whether `entity` is a B-spline surface and nothing else, simple or
@@ -317,7 +453,7 @@ fn is_record_surface(entity: &StepEntity<'_>) -> bool {
 /// that representation: no representation relationship of any kind, map,
 /// other definition link or context-dependent shape representation could
 /// then carry geometry through it. References are read with the statement
-/// parser's lexical rules ([`lexed_references`]), so a label or URI that
+/// parser's lexical rules ([`Lexer`]), so a label or URI that
 /// spells `#n` refers to nothing; an entity whose text cannot be read that
 /// way could refer to anything, so then no link is skipped. Fail closed:
 /// any other dangling link refuses as before.
@@ -339,12 +475,7 @@ pub(super) fn record_geometry_links(entities: &Entities<'_>) -> HashSet<u64> {
         if entity.kind != EntityKind::ShapeDefinitionRepresentation {
             continue;
         }
-        tick(entity.attrs.len());
-        let slots = split_attr_slots(&entity.attrs);
-        let (Some(definition), Some(representation)) = (
-            slots.first().and_then(AttrSlot::as_ref_id),
-            slots.get(1).and_then(AttrSlot::as_ref_id),
-        ) else {
+        let Ok((Some(definition), Some(representation))) = link_attributes(entity) else {
             continue;
         };
         if entities.contains_key(&definition) {
@@ -376,15 +507,15 @@ pub(super) fn record_geometry_links(entities: &Entities<'_>) -> HashSet<u64> {
     let mut referrers: HashMap<u64, Reach> = HashMap::new();
     for (&id, entity) in entities {
         tick(1);
-        let Some(references) = lexed_references(&entity.attrs) else {
-            // Text the parser may have read otherwise could hide a
-            // reference to any candidate.
-            return HashSet::new();
-        };
-        for target in references {
+        let read = references(&entity.attrs, |target| {
             if wanted.contains(&target) {
                 reach(&mut referrers, target, Reach::One(id));
             }
+        });
+        if read.is_err() {
+            // Text this module cannot read as the parser did could hide a
+            // reference to any candidate.
+            return HashSet::new();
         }
     }
     candidates
@@ -394,13 +525,28 @@ pub(super) fn record_geometry_links(entities: &Entities<'_>) -> HashSet<u64> {
         .collect()
 }
 
-/// The text of `entity`'s attribute `slot` when that attribute is exactly
-/// one string literal, with nothing before or after it (`'a' 0` is not).
-fn exact_text(entity: &StepEntity<'_>, slot: usize) -> Option<String> {
-    let raw = AttrSlotSpans::new(&entity.attrs).nth(slot)?.trim();
-    let inner = step_string_inner(raw);
-    (raw.len() >= 2 && raw.starts_with('\'') && raw.len() == inner.len() + 2)
-        .then(|| attr_text_value(inner))
+/// A `SHAPE_DEFINITION_REPRESENTATION`'s definition and representation,
+/// each when its attribute is exactly one reference.
+fn link_attributes(entity: &StepEntity<'_>) -> Result<(Option<u64>, Option<u64>), Unreadable> {
+    let [definition, representation] = slots::<2>(&entity.attrs)?;
+    Ok((slot_reference(definition)?, slot_reference(representation)?))
+}
+
+/// A `PROPERTY_DEFINITION`'s name and description, each when its
+/// attribute is exactly one string literal (quotes removed, `''` kept),
+/// and its definition when that is exactly one reference.
+type PropertyAttributes<'a> = (Option<&'a str>, Option<&'a str>, Option<u64>);
+
+/// The [`PropertyAttributes`] of a `PROPERTY_DEFINITION`.
+fn property_attributes<'a>(
+    entity: &'a StepEntity<'_>,
+) -> Result<PropertyAttributes<'a>, Unreadable> {
+    let [name, description, definition] = slots::<3>(&entity.attrs)?;
+    Ok((
+        slot_text(name)?,
+        slot_text(description)?,
+        slot_reference(definition)?,
+    ))
 }
 
 /// Every surface entity the file assigns exactly one generator declaration
@@ -430,36 +576,36 @@ pub(super) fn surface_generator_records(entities: &Entities<'_>) -> HashMap<u64,
     let mut all_links = Vec::new();
     let mut shapes = Unique::new();
     let mut uses: HashMap<u64, usize> = HashMap::new();
+    // Whether a property or link could not be read as the parser read it:
+    // it might be a declaration's path, so then no record is trusted.
+    let mut unreadable = false;
     for (&id, entity) in entities {
         tick(1);
         match entity.kind {
             EntityKind::PropertyDefinition => {
-                tick(entity.attrs.len());
-                let slots = split_attr_slots(&entity.attrs);
-                let Some(aspect) = slots.get(2).and_then(AttrSlot::as_ref_id) else {
+                let Ok((name, description, aspect)) = property_attributes(entity) else {
+                    unreadable = true;
                     continue;
                 };
-                if slots
-                    .first()
-                    .is_some_and(|name| name.text_equals(PROPERTY_NAME))
-                {
+                let Some(aspect) = aspect else {
+                    continue;
+                };
+                if name.is_some_and(|name| step_text_equals(name, PROPERTY_NAME)) {
                     declarations.push((id, aspect));
-                } else if slots
-                    .get(1)
-                    .is_some_and(|text| text.text_equals(ASSIGNMENT))
-                {
+                } else if description.is_some_and(|text| step_text_equals(text, ASSIGNMENT)) {
                     note(&mut assignments, aspect, id);
                     all_assignments.push((id, aspect));
                 }
             }
             EntityKind::ShapeDefinitionRepresentation => {
-                tick(entity.attrs.len());
-                let slots = split_attr_slots(&entity.attrs);
-                let shape = slots.get(1).and_then(AttrSlot::as_ref_id);
+                let Ok((definition, shape)) = link_attributes(entity) else {
+                    unreadable = true;
+                    continue;
+                };
                 if let Some(shape) = shape {
                     *uses.entry(shape).or_default() += 1;
                 }
-                if let Some(definition) = slots.first().and_then(AttrSlot::as_ref_id) {
+                if let Some(definition) = definition {
                     match shape {
                         Some(shape) => {
                             note(&mut shapes, definition, shape);
@@ -474,7 +620,7 @@ pub(super) fn surface_generator_records(entities: &Entities<'_>) -> HashMap<u64,
             _ => {}
         }
     }
-    if declarations.is_empty() {
+    if declarations.is_empty() || unreadable {
         return HashMap::new();
     }
 
@@ -505,10 +651,13 @@ pub(super) fn surface_generator_records(entities: &Entities<'_>) -> HashMap<u64,
         let Some(entity) = entities.get(representation) else {
             continue;
         };
-        let items = listed_items(entity);
-        tick(items.len());
-        for item in items {
-            reach(&mut surfaces, item, by);
+        if listed_items(entity, |item| reach(&mut surfaces, item, by)).is_err() {
+            // Records are optional: a representation on a declaration's
+            // path that cannot be read as the parser read it (a URI or
+            // other token among its items, a number that overflows, more
+            // partials than any representation has) could hide a second
+            // declaration, so no record in the file is trusted.
+            return HashMap::new();
         }
     }
 
@@ -535,8 +684,8 @@ pub(super) fn surface_generator_records(entities: &Entities<'_>) -> HashMap<u64,
             if surfaces.get(&surface) != Some(&Reach::One(property)) {
                 return None;
             }
-            let payload = exact_text(entities.get(&property)?, 1)?;
-            Some((surface, decode(&payload)?))
+            let (_, payload, _) = property_attributes(entities.get(&property)?).ok()?;
+            Some((surface, decode(&attr_text_value(payload?))?))
         })
         .collect()
 }
@@ -899,27 +1048,139 @@ mod tests {
             ("'open,#2)", None),
             ("#99999999999999999999999)", None),
         ] {
-            assert_eq!(lexed_references(attrs), expected, "{attrs}");
+            let mut found = Vec::new();
+            let read = references(attrs, |id| found.push(id)).ok().map(|()| found);
+            assert_eq!(read, expected, "{attrs}");
         }
+    }
+
+    /// The items each entity of `data` lists, sorted.
+    fn listed(data: &str) -> Vec<Result<Vec<u64>, Unreadable>> {
+        let entities = entities(data);
+        let mut ids: Vec<u64> = entities.keys().copied().collect();
+        ids.sort_unstable();
+        ids.into_iter()
+            .map(|id| {
+                let mut items = Vec::new();
+                listed_items(&entities[&id], |item| items.push(item))?;
+                items.sort_unstable();
+                Ok(items)
+            })
+            .collect()
     }
 
     #[test]
     fn a_complex_representation_lists_its_items_from_its_one_partial() {
-        let data = file(
+        let lists = listed(&file(
             "#1=( REPRESENTATION('',(#70),#90) SHAPE_REPRESENTATION() );\n\
              #2=( REPRESENTATION('',(#80),#90) REPRESENTATION('',(#70),#90) \
              SHAPE_REPRESENTATION() );\n\
              #3=( SHAPE_REPRESENTATION() );\n",
-        );
-        let entities = entities(&data);
-        let items = |id| {
-            let mut items = listed_items(&entities[&id]);
-            items.sort_unstable();
-            items
-        };
-        assert_eq!(items(1), vec![70]);
+        ));
+        assert_eq!(lists[0], Ok(vec![70]));
         // Two partials hide nothing: every reference counts.
-        assert_eq!(items(2), vec![70, 80, 90, 90]);
-        assert_eq!(items(3), Vec::<u64>::new());
+        assert_eq!(lists[1], Ok(vec![70, 80, 90, 90]));
+        assert_eq!(lists[2], Ok(Vec::new()));
+    }
+
+    /// An item list on a declaration's path reads only as the statement
+    /// parser reads it, or not at all: a URI or any other token among the
+    /// items, or a number that overflows anywhere in a representation whose
+    /// every reference counts, is `Unreadable`, never a shorter list.
+    #[test]
+    fn an_item_list_reads_whole_or_not_at_all() {
+        let lists = listed(&file(
+            "#1=SHAPE_REPRESENTATION('',(#5,#1\n2),#90);\n\
+             #2=SHAPE_REPRESENTATION('',(<urn:x)>,#12),#90);\n\
+             #3=SHAPE_REPRESENTATION('',(#5,'#12'),#90);\n\
+             #4=SHAPE_REPRESENTATION('',(#5,(#12)),#90);\n\
+             #5=SHAPE_REPRESENTATION('',#12,#90);\n\
+             #6=( REPRESENTATION('',(#99999999999999999999999),#90) \
+             REPRESENTATION('',(#1\n2),#90) SHAPE_REPRESENTATION() );\n\
+             #7=SHAPE_REPRESENTATION('',(),#90);\n",
+        ));
+        assert_eq!(lists[0], Ok(vec![5, 12]));
+        for (at, list) in lists.iter().enumerate().take(6).skip(1) {
+            assert_eq!(*list, Err(Unreadable), "#{}", at + 1);
+        }
+        assert_eq!(lists[6], Ok(Vec::new()));
+    }
+
+    /// `count` partials `A()` before a B-spline surface partial.
+    fn many_partials(count: usize, last: &str) -> String {
+        format!("{}{last} )", "A() ".repeat(count))
+    }
+
+    /// Classifying a complex item stops at its first partial that is not a
+    /// B-spline surface's, so an item of millions of partials costs what
+    /// one costs, and nothing is collected per partial.
+    #[test]
+    fn surface_classification_stops_at_the_first_bad_partial() {
+        let last = "B_SPLINE_SURFACE(1,1,((#1,#2),(#3,#4)),.UNSPECIFIED.,.F.,.F.,.F.)";
+        let mut work = Vec::new();
+        for count in [1, 1_000, 1_000_000] {
+            let text = many_partials(count, last);
+            let (surface, read) = counted(|| is_surface_only_complex(&text));
+            assert!(!surface, "{count}");
+            eprintln!("{count} partials A(): classified in {read} bytes read");
+            work.push(read);
+        }
+        assert!(work.iter().all(|&read| read == work[0]), "{work:?}");
+        assert!(work[0] <= 4, "{work:?}");
+    }
+
+    /// Reading a complex representation's items stops past
+    /// [`MAX_PARTIALS`] partials: an instance of millions of them is
+    /// `Unreadable` after the same bounded work as one of nine.
+    #[test]
+    fn representation_partials_are_read_to_a_bound() {
+        let last = "REPRESENTATION('',(#5),#6)";
+        let mut work = Vec::new();
+        for count in [MAX_PARTIALS + 1, 1_000, 1_000_000] {
+            let data = file(&format!(
+                "#1=( {} );\n",
+                many_partials(count, last).trim_end_matches(" )")
+            ));
+            let entities = entities(&data);
+            let (read, units) = counted(|| listed_items(&entities[&1], |_| {}));
+            assert_eq!(read, Err(Unreadable), "{count}");
+            eprintln!(
+                "{count} partials A() before REPRESENTATION: unreadable after {units} bytes read"
+            );
+            work.push(units);
+        }
+        assert!(work.iter().all(|&units| units == work[0]), "{work:?}");
+        assert!(work[0] <= 64, "{work:?}");
+        // Within the bound the same instance reads.
+        let data = file(&format!(
+            "#1=( {} );\n",
+            many_partials(MAX_PARTIALS - 1, last).trim_end_matches(" )")
+        ));
+        let entities = entities(&data);
+        let mut items = Vec::new();
+        assert_eq!(listed_items(&entities[&1], |item| items.push(item)), Ok(()));
+        assert_eq!(items, vec![5]);
+    }
+
+    /// A dangling link whose one item has many partials that are not a
+    /// B-spline surface's is no record link, and finding that out reads a
+    /// bounded part of the item.
+    #[test]
+    fn a_link_to_an_item_of_many_partials_is_no_record_link() {
+        let mut work = Vec::new();
+        for count in [10, 1_000_000] {
+            let data = file(&format!(
+                "#1=SHAPE_DEFINITION_REPRESENTATION(#999,#2);\n\
+                 #2=SHAPE_REPRESENTATION('',(#3),#4);\n\
+                 #3=( {} );\n",
+                many_partials(count, "B_SPLINE_SURFACE(1)").trim_end_matches(" )")
+            ));
+            let entities = entities(&data);
+            let (links, units) = counted(|| record_geometry_links(&entities));
+            assert!(links.is_empty(), "{count}");
+            eprintln!("{count} partials A() in the item: record-link work {units}");
+            work.push(units);
+        }
+        assert_eq!(work[0], work[1], "{work:?}");
     }
 }
