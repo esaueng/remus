@@ -3502,17 +3502,17 @@ fn translated_solid_copy(
     Ok(copied)
 }
 
-/// A stretched edge has exactly one moving end. Its line on a stationary
-/// plane or along a cylinder ruling is parameterized by signed distance.
-/// Keep the line (including its periodic branch) and its fixed parameter,
-/// moving only the other trim on the copied use.
+/// A stretched line has exactly one moving end. Rebuild its UV segment
+/// from the copied endpoints: an imported line need not have unit speed,
+/// and extrapolating even a small angular error can exceed the tolerance.
 fn trim_stretched_uses(
     topo: &mut Topology,
     faces: &[FaceId],
     translation: &BlendTranslation,
     copied: &crate::copy::CopiedSolidEntities,
 ) -> Result<(), OperationsError> {
-    use remus_math::curves2d::Curve2D;
+    use remus_math::curves2d::{Curve2D, Line2D};
+    use remus_math::vec::Point2;
     use remus_topology::pcurve::PCurve;
     let mut uses = Vec::new();
     let mut images = Vec::new();
@@ -3520,9 +3520,10 @@ fn trim_stretched_uses(
         if translation.faces.contains(&face) {
             continue;
         }
-        let surface = topo.face(face)?.surface();
-        let cylindrical = matches!(surface, FaceSurface::Cylinder(_));
-        if !cylindrical && !matches!(surface, FaceSurface::Plane { .. }) {
+        if !matches!(
+            topo.face(face)?.surface(),
+            FaceSurface::Plane { .. } | FaceSurface::Cylinder(_)
+        ) {
             continue;
         }
         // The copy preserves loop and use order. Match by position, so
@@ -3545,9 +3546,6 @@ fn trim_stretched_uses(
             let Curve2D::Line(line) = pc.curve() else {
                 continue;
             };
-            if cylindrical && line.direction().x() != 0.0 {
-                continue;
-            }
             let edge = topo.edge(coedge.edge())?;
             let start = translation.vertices.contains(&edge.start());
             if start == translation.vertices.contains(&edge.end())
@@ -3557,17 +3555,36 @@ fn trim_stretched_uses(
             }
             let new_id = topo.coedge(image)?.edge();
             let new_edge = topo.edge(new_id)?;
-            let length = (topo.vertex(new_edge.end())?.point()
-                - topo.vertex(new_edge.start())?.point())
-            .length();
-            let (mut a, mut b) = (pc.t_start(), pc.t_end());
-            let span = length.copysign(b - a);
-            if start == coedge.is_forward() {
-                a = b - span;
+            let first = topo.vertex(new_edge.start())?.point();
+            let last = topo.vertex(new_edge.end())?.point();
+            let (a, b) = match topo.face(image_face)?.surface() {
+                FaceSurface::Plane { normal, d } => {
+                    let frame = remus_algo::PlaneFrame::from_normal_and_point(
+                        *normal,
+                        Point3::new(normal.x() * d, normal.y() * d, normal.z() * d),
+                    );
+                    (frame.project(first), frame.project(last))
+                }
+                FaceSurface::Cylinder(c) if line.direction().x() == 0.0 => {
+                    // Project only along the axis. The stored angle distinguishes
+                    // the two periodic uses of the same generator.
+                    let project = |p| Point2::new(line.origin().x(), c.axis().dot(p - c.origin()));
+                    (project(first), project(last))
+                }
+                FaceSurface::Cylinder(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_)
+                | FaceSurface::Nurbs(_) => continue,
+            };
+            let span = (b - a).length();
+            let curve = Curve2D::Line(Line2D::new(a, b - a)?);
+            let (u, v) = if coedge.is_forward() {
+                (0., span)
             } else {
-                b = a + span;
-            }
-            topo.set_coedge_pcurve(image, PCurve::new(Curve2D::Line(line.clone()), a, b))?;
+                (span, 0.)
+            };
+            topo.set_coedge_pcurve(image, PCurve::new(curve, u, v))?;
         }
     }
     Ok(())

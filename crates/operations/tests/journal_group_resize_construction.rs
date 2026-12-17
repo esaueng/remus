@@ -365,14 +365,7 @@ fn replay_top_move_after_rimmed_boss_resize() {
         assert_eq!(moved.quality, expected);
         let image = moved.result.solid;
         assert_plane(topo, image, normal, BLOCK_TOP + offset);
-        let far = edges_between(
-            topo,
-            image,
-            |f| is_plane(topo, f, [1., 0., 0.], 30.),
-            |f| is_plane(topo, f, [0., 1., 0.], 18.),
-        );
-        assert_eq!(far.len(), 1);
-        let uses = topo.pcurves_for_edge(far[0]);
+        let uses = topo.pcurves_for_edge(far_edge(topo, image));
         assert_eq!(uses.len(), 2);
         assert_ne!(uses[0].1, uses[1].1);
         for (_, _, pc) in uses {
@@ -383,4 +376,100 @@ fn replay_top_move_after_rimmed_boss_resize() {
             remus_io::arena_io::serialize_solid(topo, resized).unwrap()
         );
     }
+}
+
+fn far_edge(topo: &Topology, solid: SolidId) -> EdgeId {
+    let far = edges_between(
+        topo,
+        solid,
+        |f| is_plane(topo, f, [1., 0., 0.], 30.),
+        |f| is_plane(topo, f, [0., 1., 0.], 18.),
+    );
+    assert_eq!(far.len(), 1);
+    far[0]
+}
+
+fn check_far_uses(topo: &Topology, solid: SolidId) {
+    use remus_topology::validation::{validate_same_parameter_strict, validate_same_range_strict};
+    remus_io::step::write_step(topo, &[solid]).unwrap();
+    let edge = far_edge(topo, solid);
+    let uses = topo.pcurves_for_edge(edge);
+    assert_eq!(uses.len(), 2);
+    for (face, forward, _) in uses {
+        validate_same_parameter_strict(topo, edge, face, forward, 1e-7, 32).unwrap();
+        validate_same_range_strict(topo, edge, face, forward, 1e-7).unwrap();
+    }
+}
+
+fn move_saved_shoulder(scaled: bool) {
+    use remus_math::curves2d::{Curve2D, Line2D};
+    use remus_math::vec::Vec2;
+    use remus_topology::pcurve::PCurve;
+    let topo = &mut Topology::new();
+    let solid = unified_junction(topo, BLOCK_TOP, BOSS_TOP);
+    let rounded = round_rim(topo, solid);
+    let resized = resize_wall(topo, rounded, 4.75);
+    let edge = far_edge(topo, resized);
+    let start_moves = topo
+        .vertex(topo.edge(edge).unwrap().start())
+        .unwrap()
+        .point()
+        .z()
+        > 0.0;
+    let uses: Vec<_> = topo
+        .pcurves_for_edge(edge)
+        .into_iter()
+        .map(|(f, forward, p)| (f, forward, p.clone()))
+        .collect();
+    assert_eq!(uses.len(), 2);
+    for (face, forward, pc) in uses {
+        let Curve2D::Line(line) = pc.curve() else {
+            panic!("expected line")
+        };
+        let (a, b) = (pc.t_start(), pc.t_end());
+        let d = line.direction();
+        let replacement = if scaled {
+            // Saved lines can have a non-unit parameter speed. The normal
+            // constructor would normalize it, so load the stored form.
+            let mut data = serde_json::to_value(line).unwrap();
+            data["direction"] = serde_json::to_value(d * 2.).unwrap();
+            let loaded: Line2D = serde_json::from_value(data).unwrap();
+            assert_eq!(loaded.direction(), d * 2.);
+            PCurve::new(Curve2D::Line(loaded), a / 2., b / 2.)
+        } else {
+            let fixed = if start_moves == forward { b } else { a };
+            let tilted = d + Vec2::new(-d.y(), d.x()) * 3.7e-9;
+            let line = Line2D::new(line.evaluate(fixed) - tilted * fixed, tilted).unwrap();
+            PCurve::new(Curve2D::Line(line), a, b)
+        };
+        topo.set_pcurve_oriented(edge, face, forward, replacement)
+            .unwrap();
+        if !scaled {
+            break;
+        }
+    }
+    let before = remus_io::arena_io::serialize_solid(topo, resized).unwrap();
+    let topo = &mut Topology::new();
+    let saved = remus_io::arena_io::deserialize_solid(&before, topo).unwrap();
+    check_far_uses(topo, saved);
+    let original = remus_io::arena_io::serialize_solid(topo, saved).unwrap();
+    let normal = [0., 0., 1.];
+    let top = assert_plane(topo, saved, normal, BLOCK_TOP);
+    let moved = remus_operations::push_pull::move_faces(topo, saved, &[top], 2.).unwrap();
+    assert_plane(topo, moved, normal, BLOCK_TOP + 2.);
+    check_far_uses(topo, moved);
+    assert_eq!(
+        original,
+        remus_io::arena_io::serialize_solid(topo, saved).unwrap()
+    );
+}
+
+#[test]
+fn replay_saved_scaled_line_parameters() {
+    move_saved_shoulder(true);
+}
+
+#[test]
+fn replay_saved_line_within_tolerance_at_the_old_top() {
+    move_saved_shoulder(false);
 }
