@@ -1569,6 +1569,42 @@ fn hidden_wall(r: f64, other: f64) -> f64 {
     4.0 * r * step * sum
 }
 
+/// On a shared saddle chord, proximity to the two infinite cylinders
+/// separately can hide a shortcut through a cutout. Project the midpoint
+/// radially onto the smaller cylinder, then solve for the missing coordinate
+/// on the other one. Distance to this actual rim point bounds the distance
+/// to both trimmed faces from above.
+fn saddle_deviation(mid: Vec3, run: f64, branch: f64) -> f64 {
+    let rim = if branch < run {
+        let scale = branch / mid.x().hypot(mid.y());
+        let y = mid.y() * scale;
+        Vec3::new(mid.x() * scale, y, (run * run - y * y).sqrt())
+    } else {
+        let scale = run / mid.y().hypot(mid.z());
+        let y = mid.y() * scale;
+        Vec3::new(
+            (branch * branch - y * y).sqrt().copysign(mid.x()),
+            y,
+            mid.z() * scale,
+        )
+    };
+    (mid - rim).length()
+}
+
+#[test]
+fn a_chord_across_the_waist_can_miss_the_trimmed_run() {
+    let (run, branch, d) = (15.0_f64, 14.0_f64, 0.02);
+    let x = 0.629_787;
+    let y = (branch * branch - x * x).sqrt();
+    let z = (run * run - y * y).sqrt();
+    let mid = Vec3::new(0.0, y, z);
+    assert!((run - y.hypot(z)).abs() < d && branch - y < d);
+    // Within d, the run wall would require |x| <= d and z >= z_mid - d.
+    // Even its largest possible x² + y² then lies inside the branch.
+    assert!(d * d + run * run - (z - d).powi(2) < branch * branch);
+    assert!(saddle_deviation(mid, run, branch) > d);
+}
+
 #[derive(Default)]
 struct WallMesh {
     area: f64,
@@ -1659,6 +1695,9 @@ fn resized_tee_mesh_tracks_both_exterior_walls_and_volume() {
                     tessellate_solid_grouped_with_tolerance(&topo, solid, d, angular).unwrap();
                 assert!(welded_mesh_quality(&mesh).is_watertight(), "{label}");
                 assert_eq!(faces.len() + 1, offsets.len());
+                let mut rim_chords = 0;
+                let on_rim =
+                    |p: Vec3| p.z() >= -1e-9 && (p.x().hypot(p.y()) - branch_r).abs() < 1e-9;
                 let mut run = WallMesh::default();
                 let mut branch = WallMesh::default();
                 let mut signed = 0.0;
@@ -1677,12 +1716,24 @@ fn resized_tee_mesh_tracks_both_exterior_walls_and_volume() {
                         }
                         if cyl.axis().x().abs() > 1.0 - 1e-9 {
                             run.add([a, b, c], Pipe::Run, run_r, &label);
+                            for (p, q) in [(a, b), (b, c), (c, a)] {
+                                // A straight ruling at z=0 borders a foot, not the branch wall.
+                                if on_rim(p) && on_rim(q) && p.z().max(q.z()) > 1e-9 {
+                                    let distance = saddle_deviation((p + q) * 0.5, run_r, branch_r);
+                                    assert!(
+                                        distance <= d,
+                                        "{label}: saddle deviation {distance} exceeds {d}"
+                                    );
+                                    rim_chords += 1;
+                                }
+                            }
                         } else {
                             assert!(cyl.axis().z().abs() > 1.0 - 1e-9);
                             branch.add([a, b, c], Pipe::Branch, branch_r, &label);
                         }
                     }
                 }
+                assert!(rim_chords > 0, "{label}: missing saddle chords");
                 run.check(run_area, run_r, d, &format!("{label} run"));
                 branch.check(branch_area, branch_r, d, &format!("{label} branch"));
                 // One deflection over the exposed exterior walls, using

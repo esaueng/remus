@@ -694,6 +694,44 @@ fn is_closed_full_turn_circle_rim(
     Ok((turn.abs() - std::f64::consts::TAU).abs() <= 1e-10)
 }
 
+/// Collect support points only for the part of the chart that will be meshed.
+/// An unconstrained diagonal cannot cross a wire, so its midpoint determines
+/// which side it lies on even when an endpoint is on the saddle itself.
+fn saddle_support(
+    cdt: &remus_math::cdt::Cdt,
+    saddle: &[bool],
+    constraints: &ConstraintIndex,
+    max_arc: f64,
+    remaining: usize,
+    retained: impl Fn(remus_math::vec::Point2) -> bool,
+) -> Result<Vec<remus_math::vec::Point2>, crate::OperationsError> {
+    use remus_math::vec::Point2;
+    let mut support = Vec::new();
+    // One bounded pass. Each interior edge occurs in both directions.
+    for (a, b, c) in cdt.triangles() {
+        for (i, j) in [(a, b), (b, c), (c, a)] {
+            if i >= j || !(saddle[i] || saddle[j]) {
+                continue;
+            }
+            let (p, q) = (cdt.vertices()[i], cdt.vertices()[j]);
+            if (p.x() - q.x()).abs() > max_arc && !cdt.constraint_edges().contains(&(i, j)) {
+                let mid = Point2::new(p.x().midpoint(q.x()), p.y().midpoint(q.y()));
+                if !constraints.contains(mid) && retained(mid) {
+                    if support.len() == remaining {
+                        return Err(crate::OperationsError::InvalidInput {
+                            reason: format!(
+                                "cylindrical face tessellation grid exceeds the {MAX_CYLINDER_GRID_POINTS}-point work limit"
+                            ),
+                        });
+                    }
+                    support.push(mid);
+                }
+            }
+        }
+    }
+    Ok(support)
+}
+
 /// Tessellate a cylindrical or conical face with inner wires in its unwrapped
 /// UV chart. All wire polylines become CDT constraints; inner-loop cells are
 /// then removed before the vertices are mapped back to the analytic surface.
@@ -1068,6 +1106,23 @@ pub(super) fn tessellate_revolved_with_holes(
             }
         }
     }
+    let pockets: Vec<PocketIndex> = pocket_ranges
+        .iter()
+        .map(|&(start, end)| PocketIndex::new(&pts2d[start..end]))
+        .collect();
+    let retained = |u: f64, v: f64| {
+        let centroid = Point2::new(radius * u, v);
+        let pocket_depth = pockets
+            .iter()
+            .filter(|pocket| pocket.contains(centroid))
+            .count();
+        pocket_depth.is_multiple_of(2)
+            && band_ranges
+                .iter()
+                .map(|&range| cylinder_band_strands_above(&all_uvs, range, u, v))
+                .sum::<usize>()
+                .is_multiple_of(2)
+    };
     // A saddle sample between grid rows can connect diagonally to a
     // column more than one chord away. Split only overlong, unconstrained
     // edges incident to the pocket, in the developed chart. Keep the
@@ -1083,29 +1138,9 @@ pub(super) fn tessellate_revolved_with_holes(
         // without subtracting two nearly equal lengths at fine tolerances.
         let max_arc = 4.0 * radius * (0.5 * deflection / radius).min(0.5).sqrt().asin();
         let remaining = MAX_CYLINDER_GRID_POINTS.saturating_sub((nu - 1) * (nv - 1));
-        let mut support = Vec::new();
-        // One bounded pass. Each interior edge occurs in both directions.
-        for (a, b, c) in cdt.triangles() {
-            for (i, j) in [(a, b), (b, c), (c, a)] {
-                if i >= j || !(saddle[i] || saddle[j]) {
-                    continue;
-                }
-                let (p, q) = (cdt.vertices()[i], cdt.vertices()[j]);
-                if (p.x() - q.x()).abs() > max_arc && !cdt.constraint_edges().contains(&(i, j)) {
-                    let mid = Point2::new(p.x().midpoint(q.x()), p.y().midpoint(q.y()));
-                    if !constraints.contains(mid) {
-                        if support.len() == remaining {
-                            return Err(crate::OperationsError::InvalidInput {
-                                reason: format!(
-                                    "cylindrical face tessellation grid exceeds the {MAX_CYLINDER_GRID_POINTS}-point work limit"
-                                ),
-                            });
-                        }
-                        support.push(mid);
-                    }
-                }
-            }
-        }
+        let support = saddle_support(&cdt, &saddle, &constraints, max_arc, remaining, |mid| {
+            retained(mid.x() / radius, mid.y())
+        })?;
         cdt.insert_points_hilbert(&support)
             .map_err(crate::OperationsError::Math)?;
     }
@@ -1118,10 +1153,6 @@ pub(super) fn tessellate_revolved_with_holes(
         .collect();
     cdt.remove_exterior(&outer_constraints);
 
-    let pockets: Vec<PocketIndex> = pocket_ranges
-        .iter()
-        .map(|&(start, end)| PocketIndex::new(&pts2d[start..end]))
-        .collect();
     let triangles: Vec<(usize, usize, usize)> = cdt
         .triangles()
         .into_iter()
@@ -1131,17 +1162,7 @@ pub(super) fn tessellate_revolved_with_holes(
             let pc = cdt.vertices()[c];
             let u = (pa.x() + pb.x() + pc.x()) / (3.0 * radius);
             let v = (pa.y() + pb.y() + pc.y()) / 3.0;
-            let centroid = Point2::new(radius * u, v);
-            let pocket_depth = pockets
-                .iter()
-                .filter(|pocket| pocket.contains(centroid))
-                .count();
-            pocket_depth.is_multiple_of(2)
-                && band_ranges
-                    .iter()
-                    .map(|&range| cylinder_band_strands_above(&all_uvs, range, u, v))
-                    .sum::<usize>()
-                    .is_multiple_of(2)
+            retained(u, v)
         })
         .collect();
     let cdt_vertices = cdt.vertices();
@@ -3101,6 +3122,43 @@ mod tests {
             reaches_apex(&mesh(&topo)),
             "the lifted rim keeps the wall's tip"
         );
+    }
+
+    #[test]
+    fn saddle_diagonal_inside_a_removed_pocket_needs_no_grid_budget() {
+        use remus_math::cdt::Cdt;
+        use remus_math::vec::Point2;
+
+        // Only the diagonal spans more than one allowed arc without being
+        // constrained. Both triangles lie inside the rectangular cutout.
+        let rim = [
+            Point2::new(0.0, 0.0),
+            Point2::new(2.0, 0.0),
+            Point2::new(2.0, 1.0),
+            Point2::new(0.0, 1.0),
+        ];
+        let mut cdt = Cdt::with_capacity(super::compute_cdt_bounds(&rim), rim.len());
+        let ids = cdt.insert_points_hilbert(&rim).unwrap();
+        let mut segments = Vec::new();
+        for i in 0..rim.len() {
+            let j = (i + 1) % rim.len();
+            cdt.insert_constraint(ids[i], ids[j]).unwrap();
+            segments.push((rim[i], rim[j]));
+        }
+        let constraints = super::ConstraintIndex::new(segments, (0.0, 1.0), 1e-9).unwrap();
+        let saddle = vec![true; cdt.vertices().len()];
+        let pocket = super::PocketIndex::new(&rim);
+        let refine = |budget, remove| {
+            super::saddle_support(&cdt, &saddle, &constraints, 1.5, budget, |mid| {
+                !(remove && pocket.contains(mid))
+            })
+        };
+        assert!(refine(0, true).unwrap().is_empty());
+        assert!(matches!(
+            refine(0, false),
+            Err(crate::OperationsError::InvalidInput { .. })
+        ));
+        assert_eq!(refine(1, false).unwrap(), vec![Point2::new(1.0, 0.5)]);
     }
 
     #[test]
