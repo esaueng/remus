@@ -165,6 +165,12 @@ pub enum PerpendicularSectionError {
     OrientationReversing,
 }
 
+/// How far, relative to the lengths involved, the image of the normal
+/// `small × large` may stray from orthogonal to the images of the two axes
+/// in [`PerpendicularCylinderSectionCurve::similarity_image`]: rounding of
+/// the linear part's products, never a shear.
+const NORMAL_IMAGE_ROUNDING: f64 = 32.0 * f64::EPSILON;
+
 /// An unequal-radius perpendicular cylinder section as an edge carrier:
 /// the validated [`PerpendicularCylinderSectionData`] and the
 /// [`PerpendicularCylinderSection`] rebuilt from it.
@@ -424,7 +430,8 @@ impl PerpendicularCylinderSectionCurve {
     ///
     /// # Errors
     ///
-    /// [`PerpendicularSectionError::NotSimilarity`] when the ratios differ,
+    /// [`PerpendicularSectionError::NotSimilarity`] when the ratios differ
+    /// or the normal's image is not normal to the axes' images (a shear),
     /// [`PerpendicularSectionError::OrientationReversing`] for a mirror, and
     /// any error of [`Self::new`] for the image data (notably
     /// [`PerpendicularSectionError::AxesNotPerpendicular`]).
@@ -448,6 +455,20 @@ impl PerpendicularCylinderSectionCurve {
             .any(|l| (l - scale).abs() > 8.0 * f64::EPSILON * scale)
         {
             return Err(PerpendicularSectionError::NotSimilarity);
+        }
+        // Equal lengths and a positive determinant do not make a similarity:
+        // a shear can keep every length and the handedness while tilting the
+        // normal's image off the axes' normal, and the image data (built from
+        // the axis images alone) would then drop the shear's displacement.
+        // The normal's image must be orthogonal to both axis images, up to
+        // the rounding of applying the linear part (a few units in the last
+        // place of the products); the axes themselves are still held to the
+        // exact orthogonality of `Self::new` below.
+        for axis in [small_image, large_image] {
+            let noise = NORMAL_IMAGE_ROUNDING * normal_image.length() * axis.length();
+            if normal_image.dot(axis).abs() > noise {
+                return Err(PerpendicularSectionError::NotSimilarity);
+            }
         }
         if small_image.cross(large_image).dot(normal_image) <= 0.0 {
             return Err(PerpendicularSectionError::OrientationReversing);

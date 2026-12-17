@@ -1751,3 +1751,77 @@ fn perpendicular_cylinder_sections_move_exactly_under_similarities() {
         ));
     }
 }
+
+/// A shear that maps the section's small and large axes to themselves and
+/// tilts their normal to `(0.6, 0, 0.8)` keeps every axis length and a
+/// positive determinant, but moves the loop's point at `t = π/2` by
+/// `0.6 r` along the small axis. The transform refuses it instead of
+/// returning the unchanged carrier.
+#[test]
+fn a_shear_of_a_perpendicular_cylinder_section_is_refused() {
+    use remus_math::analytic_intersection::{
+        PerpendicularCylinderSectionCurve, PerpendicularCylinderSectionData,
+        PerpendicularSectionSide,
+    };
+    use remus_math::traits::ParametricCurve;
+    use remus_math::vec::Vec3;
+    use remus_topology::edge::EdgeCurve;
+
+    let source = PerpendicularCylinderSectionCurve::new(PerpendicularCylinderSectionData {
+        center: Point3::new(0.0, 0.0, 0.0),
+        small_axis: Vec3::new(1.0, 0.0, 0.0),
+        large_axis: Vec3::new(0.0, 1.0, 0.0),
+        small_radius: 12.0,
+        large_radius: 15.0,
+        side: PerpendicularSectionSide::Positive,
+    })
+    .unwrap();
+    let shear = Mat4([
+        [1.0, 0.0, 0.6, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.8, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    let quarter = source.evaluate(std::f64::consts::FRAC_PI_2);
+    let moved = shear.mul_point(quarter) - quarter;
+    assert!((moved.x() - 0.6 * 12.0).abs() < 1e-12, "{moved:?}");
+    let start = source.evaluate(0.0);
+    let curve = EdgeCurve::PerpendicularCylinderSection(Box::new(source));
+    match transform_edge_curve_with_trim(&curve, Some((0.25, 2.0)), &shear) {
+        Err(crate::OperationsError::Unsupported {
+            operation: "transform",
+            reason,
+        }) => assert!(reason.contains("not a similarity"), "{reason}"),
+        other => panic!("a shear must be refused, got {other:?}"),
+    }
+
+    // Through the public wire transform: refused and rolled back.
+    let mut topo = Topology::new();
+    let vertex = topo.add_vertex(remus_topology::vertex::Vertex::new(start, 1e-7));
+    let mut edge = remus_topology::edge::Edge::new(vertex, vertex, curve);
+    edge.set_trim(Some((0.0, std::f64::consts::TAU)));
+    let edge = topo.add_edge(edge);
+    let wire = topo.add_wire(
+        remus_topology::wire::Wire::new(
+            vec![remus_topology::wire::OrientedEdge::new(edge, true)],
+            true,
+        )
+        .unwrap(),
+    );
+    let before = format!("{:?}", topo.edge(edge).unwrap());
+    assert!(matches!(
+        transform_wire(&mut topo, wire, &shear),
+        Err(crate::OperationsError::Unsupported {
+            operation: "transform",
+            ..
+        })
+    ));
+    assert_eq!(format!("{:?}", topo.edge(edge).unwrap()), before);
+    assert_eq!(topo.vertex(vertex).unwrap().point(), start);
+    // A rigid move of the same wire still carries the exact carrier.
+    transform_wire(&mut topo, wire, &Mat4::translation(1.0, 2.0, 3.0)).unwrap();
+    assert!(matches!(
+        topo.edge(edge).unwrap().curve(),
+        EdgeCurve::PerpendicularCylinderSection(_)
+    ));
+}
