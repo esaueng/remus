@@ -245,6 +245,19 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     rule: &IntegrationRule<'_>,
     sign: f64,
 ) -> Result<Option<GreenReading>, CheckError> {
+    integrate_boundary(topo, face, cylinder, rule, sign, AREA_ONLY)
+}
+
+// Select the edge accumulator after the shared domain and orientation checks.
+#[inline(never)]
+fn integrate_boundary(
+    topo: &Topology,
+    face: &Face,
+    cylinder: &CylindricalSurface,
+    rule: &IntegrationRule<'_>,
+    sign: f64,
+    area_only: bool,
+) -> Result<Option<GreenReading>, CheckError> {
     let fresh = || Accumulator {
         moments: rule.moments,
         ..Accumulator::default()
@@ -262,7 +275,7 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     // Fitted trims only for a moment reading (module docs).
     // `integrate_face_area` never asks for one area-only: it reads a fitted
     // face with its moments, whose volume the guard needs.
-    let fitted_trims_allowed = !AREA_ONLY;
+    let fitted_trims_allowed = !area_only;
     let mut fitted = FittedEdges::default();
     // Every term compared at its own dimension of this length: the radius,
     // plus how far the integration reference lies from the cylinder.
@@ -288,12 +301,16 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
             };
             if !matches!(span.curve, EdgeCurve::NurbsCurve(_)) {
                 let intervals: Vec<_> = pieces(lo, hi, EDGE_PIECES).collect();
-                if !reading.edge::<AREA_ONLY>(
-                    &span,
-                    direction,
-                    &intervals,
-                    &mut acc,
-                    &mut EdgeMeasure::default(),
+                if !by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    reading.edge::<AREA_ONLY>(
+                        &span,
+                        direction,
+                        &intervals,
+                        &mut acc,
+                        &mut EdgeMeasure::default(),
+                    )
                 ) {
                     return Ok(None);
                 }

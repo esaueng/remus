@@ -2,14 +2,11 @@
 
 use super::{
     CheckError, FaceContribution, IntegrationRule, NurbsSurface, ParametricSurface, PatchScale,
-    Point2, UvBounds, UvLoop, UvTrim, integrate_knot_aligned, knot_aligned_work_refusal,
+    Point2, UvBounds, UvLoop, UvTrim, integrate_knot_windows, knot_aligned_work_refusal,
 };
 
-/// Retain every admitted quadrature unchanged. Only a preflight refusal may
-/// try a different slicing direction, and that attempt has the same cell cap.
-/// Periodic bands retain their existing refusal: their domain semantics are
-/// tied to the original u direction. The dense axis moves outwards only once,
-/// so a failed retry cannot recurse back to the original sweep.
+// Keep the original call signature for the pre-optimization oracle.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn retry<S: ParametricSurface, const AREA_ONLY: bool>(
     surface: &S,
@@ -18,6 +15,23 @@ pub(super) fn retry<S: ParametricSurface, const AREA_ONLY: bool>(
     sign: f64,
     trim: &UvTrim<'_>,
     scale: PatchScale,
+) -> Result<Option<FaceContribution>, CheckError> {
+    retry_transposed(surface, range, rule, sign, trim, scale, AREA_ONLY)
+}
+
+/// Retain every admitted quadrature unchanged. Only a preflight refusal may
+/// try a different slicing direction, and that attempt has the same cell cap.
+/// Periodic bands retain their existing refusal: their domain semantics are
+/// tied to the original u direction. The dense axis moves outwards only once,
+/// so a failed retry cannot recurse back to the original sweep.
+pub(super) fn retry_transposed<S: ParametricSurface>(
+    surface: &S,
+    range: UvBounds,
+    rule: IntegrationRule<'_>,
+    sign: f64,
+    trim: &UvTrim<'_>,
+    scale: PatchScale,
+    area_only: bool,
 ) -> Result<Option<FaceContribution>, CheckError> {
     let refused = knot_aligned_work_refusal;
     // The generator certificate is tied to linear v. Its caller can retry
@@ -71,7 +85,7 @@ pub(super) fn retry<S: ParametricSurface, const AREA_ONLY: bool>(
     };
     // Swapping partial derivatives reverses the carrier's normal; reverse its
     // sign too so signed volume, vector area and all moments retain orientation.
-    integrate_knot_aligned::<_, AREA_ONLY>(
+    integrate_knot_windows(
         &transposed,
         range.1,
         range.0,
@@ -83,5 +97,6 @@ pub(super) fn retry<S: ParametricSurface, const AREA_ONLY: bool>(
             v: scale.u,
         },
         knots,
+        area_only,
     )
 }
