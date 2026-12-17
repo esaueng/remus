@@ -261,17 +261,9 @@ fn branch_larger_tees_resize_to_equal_radii() {
         for &patch in &patches {
             let case = format!("{label} face {}", patch.index());
             let before = topo.clone();
-            let mut scratch = topo.clone();
-            assert!(
-                crate::push_pull::resize_cylindrical_face(&mut scratch, source, patch, radius)
-                    .is_err(),
-                "{case}: the shipped resize refuses it"
-            );
-            let result = remus_topology::transaction::run_transacted(&mut topo, |topo| {
-                resize_tee_exterior(topo, source, patch, radius)
-            })
-            .unwrap_or_else(|error| panic!("{case}: {error}"))
-            .unwrap_or_else(|| panic!("{case}: declined"));
+            let result =
+                crate::push_pull::resize_cylindrical_face(&mut topo, source, patch, radius)
+                    .unwrap_or_else(|error| panic!("{case}: {error}"));
             assert_ne!(result, source, "{case}");
             assert_eq!(
                 surfaces(&topo, source),
@@ -803,5 +795,378 @@ fn near_equal_is_never_snapped_or_skew_recentered() {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+// Journal every entity of the import so references are real operation
+// outputs and any missing history severs a reference.
+mod journal {
+    use super::*;
+    use crate::journal_ops::{
+        JournaledSolidOp, ResizeRoute, begin_scoped, resize_cylindrical_face_journaled_routed,
+        solid_entity_keys,
+    };
+    use remus_topology::explorer::{face_edges, face_vertices};
+    use remus_topology::journal::{
+        EntityEvent, EntityKey, EntityKind, EntryPayload, EventDraft, EvolutionDraft, OpId,
+    };
+    use remus_topology::naming::{PersistentRef, Provenance, Resolution, resolve};
+
+    type Keys = BTreeMap<EntityKey, PersistentRef>;
+
+    fn outputs(topo: &Topology, solid: SolidId, op: OpId) -> Keys {
+        let mut refs = Keys::new();
+        for kind in [EntityKind::Face, EntityKind::Edge, EntityKind::Vertex] {
+            for i in 0.. {
+                let reference = PersistentRef::operation_output(op, kind, i);
+                match resolve(topo, &reference) {
+                    Resolution::Bound {
+                        entity,
+                        provenance: Provenance::Construction,
+                    } => {
+                        assert!(refs.insert(entity, reference).is_none());
+                    }
+                    Resolution::NoMatch { .. } => break,
+                    other => panic!("{kind:?} output {i}: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            refs.keys().copied().collect::<BTreeSet<_>>(),
+            solid_entity_keys(topo, solid)
+                .unwrap()
+                .into_iter()
+                .collect()
+        );
+        refs
+    }
+
+    fn anchor(topo: &mut Topology, solid: SolidId) -> Keys {
+        let pending = begin_scoped(topo, "import", &[solid]).unwrap();
+        let mut draft = EvolutionDraft::construction();
+        for key in solid_entity_keys(topo, solid).unwrap() {
+            draft.push(
+                key,
+                EventDraft::Generated {
+                    sources: Vec::new(),
+                },
+            );
+        }
+        let op = topo.journal_record_evolution(pending, draft).unwrap();
+        outputs(topo, solid, op)
+    }
+
+    fn image(topo: &Topology, refs: &Keys, from: EntityKey) -> EntityKey {
+        let Resolution::Bound {
+            entity,
+            provenance: Provenance::Construction,
+        } = resolve(topo, &refs[&from])
+        else {
+            panic!("no unique construction image of {from:?}");
+        };
+        entity
+    }
+
+    fn edit(topo: &mut Topology, solid: SolidId, face: FaceId, radius: f64) -> JournaledSolidOp {
+        let before = remus_io::arena_io::serialize_solid(topo, solid).unwrap();
+        let keys = solid_entity_keys(topo, solid).unwrap();
+        let history = topo.journal().clone();
+        let (result, route) =
+            resize_cylindrical_face_journaled_routed(topo, solid, face, radius).unwrap();
+        assert_eq!(route, ResizeRoute::Local);
+        assert_eq!(topo.journal().len(), history.len() + 1);
+        assert_eq!(
+            &topo.journal().entries()[..history.len()],
+            history.entries()
+        );
+        assert_eq!(topo.journal().entries().last().unwrap().op(), result.op);
+        assert_eq!(solid_entity_keys(topo, solid).unwrap(), keys);
+        // Arena documents include the lineage closure, including the
+        // operation we just appended. Compare the entire source document
+        // at the same journal revision, leaving the real journal intact.
+        let mut at_source = topo.clone();
+        at_source.load_journal(history);
+        assert_eq!(
+            remus_io::arena_io::serialize_solid(&at_source, solid).unwrap(),
+            before
+        );
+        assert!(result.map.origin.is_exact());
+        assert!(result.map.unresolved.is_empty());
+        result
+    }
+
+    fn assert_carried(
+        topo: &Topology,
+        solid: SolidId,
+        refs: &Keys,
+        result: &JournaledSolidOp,
+        tee: &PipeTee,
+    ) {
+        let faces = solid_faces(topo, result.solid).unwrap();
+        for old in solid_faces(topo, solid).unwrap() {
+            let target = image(topo, refs, EntityKey::face(old.index()));
+            assert_eq!(result.map.modified[&old.index()], [target.index]);
+            let new = *faces.iter().find(|f| f.index() == target.index).unwrap();
+            if tee.run.faces.contains(&old) || tee.branch.faces.contains(&old) {
+                let axis = if tee.run.faces.contains(&old) { X } else { Z };
+                let radius = if axis == X { 15. } else { 20. };
+                assert_eq!(cylinder_faces(topo, result.solid, radius, axis), [new]);
+                continue;
+            }
+            let data = topo.face(old).unwrap();
+            if matches!(data.surface(), FaceSurface::Plane { .. }) {
+                let rims = wire_edges(topo, topo.face(new).unwrap().outer_wire()).unwrap();
+                assert_eq!(rims.len(), 1);
+                for edge in wire_edges(topo, data.outer_wire()).unwrap() {
+                    assert_eq!(
+                        image(topo, refs, EntityKey::edge(edge.index())),
+                        EntityKey::edge(rims.first().unwrap().index())
+                    );
+                }
+            } else {
+                // All the bore edges and vertices stay on their copied faces.
+                for edge in face_edges(topo, old).unwrap() {
+                    let output = image(topo, refs, EntityKey::edge(edge.index()));
+                    assert!(
+                        face_edges(topo, new)
+                            .unwrap()
+                            .iter()
+                            .any(|e| e.index() == output.index)
+                    );
+                }
+                for vertex in face_vertices(topo, old).unwrap() {
+                    let output = image(topo, refs, EntityKey::vertex(vertex.index()));
+                    let copied = topo.vertex_id_from_index(output.index).unwrap();
+                    assert_eq!(
+                        topo.vertex(vertex).unwrap().point(),
+                        topo.vertex(copied).unwrap().point()
+                    );
+                }
+            }
+        }
+        for &edge in tee
+            .run
+            .seams
+            .iter()
+            .chain(&tee.branch.seams)
+            .chain(tee.run.crossings.iter().map(|c| &c.edge))
+        {
+            assert_eq!(
+                resolve(topo, &refs[&EntityKey::edge(edge.index())]),
+                Resolution::Dangling {
+                    deleted_at: result.op
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn split_move_and_merge_both_feet() {
+        for (_, text) in FIXTURES {
+            let mut topo = Topology::new();
+            let solid = remus_io::step::read_step_structure(text, &mut topo)
+                .unwrap()
+                .solids[0];
+            let branch = cylinder_faces(&topo, solid, 15., Z)[0];
+            let tee = pipe_tee(&topo, solid, branch).unwrap().unwrap();
+            let refs = anchor(&mut topo, solid);
+            let split = edit(&mut topo, solid, branch, 20.);
+            let parts = outputs(&topo, split.solid, split.op);
+            assert_carried(&topo, solid, &refs, &split, &tee);
+            let wall = cylinder_faces(&topo, split.solid, 20., Z)[0];
+            let exposed = pipe_tee(&topo, split.solid, wall).unwrap().unwrap();
+            let BranchFoot::Plane(feet) = &exposed.foot else {
+                panic!("no feet")
+            };
+            assert_eq!(feet.len(), 2);
+            let mut retire = BTreeSet::new();
+            let EntryPayload::Evolution { events, .. } =
+                topo.journal().entries().last().unwrap().payload()
+            else {
+                panic!()
+            };
+            for foot in feet {
+                assert!(split.map.generated[&branch.index()].contains(&foot.index()));
+                retire.insert(EntityKey::face(foot.index()));
+                for edge in face_edges(&topo, *foot).unwrap() {
+                    retire.insert(EntityKey::edge(edge.index()));
+                }
+            }
+            assert_eq!(retire.len(), 6);
+            assert_eq!(exposed.run.crossings.len(), 4);
+            for key in retire.iter().copied().chain(
+                exposed
+                    .run
+                    .crossings
+                    .iter()
+                    .map(|c| EntityKey::edge(c.edge.index())),
+            ) {
+                let ordinal = topo.journal().ordinal_of(key).unwrap();
+                let (_, event) = events.iter().find(|(id, _)| *id == ordinal).unwrap();
+                let EntityEvent::Generated { sources } = event else {
+                    panic!("{key:?}: {event:?}")
+                };
+                assert_eq!(sources.len(), tee.run.faces.len() + tee.branch.faces.len());
+            }
+            for &junction in &tee.junctions {
+                let Resolution::BoundMany {
+                    entities,
+                    provenance: Provenance::Construction,
+                } = resolve(&topo, &refs[&EntityKey::vertex(junction.index())])
+                else {
+                    panic!("not split")
+                };
+                let y = topo.vertex(junction).unwrap().point().y();
+                assert_eq!(entities.len(), 2);
+                assert!(feet.iter().any(|&foot| {
+                    let vertices = face_vertices(&topo, foot).unwrap();
+                    vertices.len() == 2
+                        && vertices.iter().all(|v| {
+                            entities.contains(&EntityKey::vertex(v.index()))
+                                && (topo.vertex(*v).unwrap().point().y() - y).abs() < 1e-9
+                        })
+                }));
+            }
+            let moved = edit(&mut topo, split.solid, wall, 18.);
+            let moved_keys = outputs(&topo, moved.solid, moved.op);
+            for key in &retire {
+                assert!(moved_keys.contains_key(&image(&topo, &parts, *key)));
+            }
+            let wall = cylinder_faces(&topo, moved.solid, 18., Z)[0];
+            let merged = edit(&mut topo, moved.solid, wall, 15.);
+            outputs(&topo, merged.solid, merged.op);
+            assert_eq!(merged.map.deleted.len(), 2);
+            for key in retire {
+                assert_eq!(
+                    resolve(&topo, &parts[&key]),
+                    Resolution::Dangling {
+                        deleted_at: merged.op
+                    }
+                );
+            }
+            for vertex in tee.junctions {
+                let key = image(&topo, &refs, EntityKey::vertex(vertex.index()));
+                let v = topo.vertex_id_from_index(key.index).unwrap();
+                assert!(
+                    (topo.vertex(v).unwrap().point() - topo.vertex(vertex).unwrap().point())
+                        .length()
+                        < 1e-9
+                );
+            }
+        }
+    }
+
+    fn counts(topo: &Topology) -> [usize; 8] {
+        [
+            topo.num_vertices(),
+            topo.num_edges(),
+            topo.num_wires(),
+            topo.num_loops(),
+            topo.num_coedges(),
+            topo.num_faces(),
+            topo.num_shells(),
+            topo.num_solids(),
+        ]
+    }
+
+    #[test]
+    fn late_decline_and_refusal_discard_the_complete_construction() {
+        let mut topo = Topology::new();
+        let solid = remus_io::step::read_step_structure(FIXTURES[0].1, &mut topo)
+            .unwrap()
+            .solids[0];
+        let wall = cylinder_faces(&topo, solid, 15., Z)[0];
+        let refs = anchor(&mut topo, solid);
+        let journal = topo.journal().entries().to_vec();
+        let live = counts(&topo);
+        for decline in [true, false] {
+            let mut allocated = None;
+            let attempt = rebuild(&mut topo, solid, wall, 20., |topo, built| {
+                assert!(topo.solid(built.solid).is_ok());
+                allocated = Some(built.solid);
+                if decline {
+                    Ok(None::<()>)
+                } else {
+                    Err(crate::OperationsError::EditRefused {
+                        kind: crate::RefusalKind::Unproven,
+                        reason: "forced late refusal".into(),
+                    })
+                }
+            });
+            if decline {
+                assert!(attempt.unwrap().is_none());
+            } else {
+                assert!(attempt.is_err());
+            }
+            assert!(topo.solid(allocated.unwrap()).is_err());
+            assert_eq!(counts(&topo), live);
+            assert_eq!(topo.journal().entries(), journal);
+            let key = EntityKey::face(wall.index());
+            assert_eq!(image(&topo, &refs, key), key);
+        }
+    }
+
+    #[test]
+    fn hidden_end_refuses_and_complete_edit_rolls_back() {
+        for (_, text) in FIXTURES {
+            let mut topo = Topology::new();
+            let solid = remus_io::step::read_step_structure(text, &mut topo)
+                .unwrap()
+                .solids[0];
+            let wall = cylinder_faces(&topo, solid, 15., X)[0];
+            let refs = anchor(&mut topo, solid);
+            let result = edit(&mut topo, solid, wall, 20.);
+            let keys = outputs(&topo, result.solid, result.op);
+            let run = image(&topo, &refs, EntityKey::face(wall.index()));
+            let wall = topo.face_id_from_index(run.index).unwrap();
+            let before = remus_io::arena_io::serialize_solid(&topo, result.solid).unwrap();
+            let journal = topo.journal().entries().to_vec();
+            let live = counts(&topo);
+            for radius in [19., 15., 14.] {
+                assert!(
+                    crate::push_pull::resize_cylindrical_face(
+                        &mut topo,
+                        result.solid,
+                        wall,
+                        radius
+                    )
+                    .is_err()
+                );
+                assert!(
+                    resize_cylindrical_face_journaled_routed(&mut topo, result.solid, wall, radius)
+                        .is_err()
+                );
+                assert_eq!(counts(&topo), live);
+                assert_eq!(topo.journal().entries(), journal);
+            }
+            assert_eq!(
+                remus_io::arena_io::serialize_solid(&topo, result.solid).unwrap(),
+                before
+            );
+            let mut expected = topo.clone();
+            let mut history = topo.journal().snapshot();
+            let rolled = remus_topology::transaction::run_transacted(&mut topo, |topo| {
+                let next = edit(topo, result.solid, wall, 25.);
+                let issued = outputs(topo, next.solid, next.op);
+                // The operation and every fresh result ordinal stay
+                // retired forever, even after the entry rolls back.
+                history.next_op += 1;
+                history.next_ordinal += u64::try_from(issued.len()).unwrap();
+                assert_ne!(image(topo, &keys, run), run);
+                Err::<(), _>(next.solid)
+            })
+            .unwrap_err();
+            assert!(topo.solid(rolled).is_err());
+            assert_eq!(counts(&topo), live);
+            assert_eq!(topo.journal().entries(), journal);
+            assert_eq!(image(&topo, &keys, run), run);
+            assert_eq!(topo.journal().snapshot(), history);
+            expected
+                .load_journal(remus_topology::journal::Journal::from_snapshot(history).unwrap());
+            assert_eq!(
+                remus_io::arena_io::serialize_solid(&topo, result.solid).unwrap(),
+                remus_io::arena_io::serialize_solid(&expected, result.solid).unwrap()
+            );
+        }
     }
 }

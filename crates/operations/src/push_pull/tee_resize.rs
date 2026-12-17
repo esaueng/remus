@@ -21,8 +21,6 @@
 //! pipe tee of its own on the same axes, its caps on the exterior's caps and
 //! its radii below the new exterior's by more than the linear tolerance.
 //! Anything else is declined.
-//!
-//! Test-only. The public single-face resize does not route here.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, SQRT_2, TAU};
@@ -47,6 +45,7 @@ use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
 use super::Concavity;
 use super::connected_wall::{BranchFoot, PipeTee, TeePipe, pipe_tee};
+use history::Ends;
 
 /// The faces of a tee's exterior and its bore, read from the source and
 /// checked to make up the whole solid.
@@ -407,6 +406,8 @@ fn exterior_volume(radii: (f64, f64), run_span: f64, rise: f64) -> f64 {
 /// The two boundary walks meet at the same edges with opposite uses.
 /// The branch starts at its +run seam and increases in azimuth.
 struct Junction {
+    // In order along ±(run × branch), independent of wire orientation.
+    ends: [Ends; 2],
     apex: VertexId,
     run_hole: Vec<(EdgeId, bool)>,
     branch_base: Vec<(EdgeId, bool)>,
@@ -449,6 +450,7 @@ fn smaller_branch(
     let cuts = [start, FRAC_PI_2, PI, 3.0 * FRAC_PI_2, end];
     let apex = vertex(topo, curve.evaluate(start));
     let mut from = apex;
+    let mut quarters = [apex; 4];
     let mut branch_base = Vec::new();
     for (i, span) in cuts.windows(2).enumerate() {
         let to = if i == 3 {
@@ -456,12 +458,16 @@ fn smaller_branch(
         } else {
             vertex(topo, curve.evaluate(span[1]))
         };
+        quarters[i] = from;
         let section = EdgeCurve::PerpendicularCylinderSection(Box::new(curve.clone()));
         let edge = trimmed(topo, from, to, section, (span[0], span[1]));
         branch_base.push((edge, true));
         from = to;
     }
     Junction {
+        // The small axis is the branch, so its quarter-turn points
+        // along branch × run, the negative side.
+        ends: [Ends::single(quarters[3]), Ends::single(quarters[1])],
         apex,
         run_hole: branch_base
             .iter()
@@ -522,6 +528,7 @@ fn larger_branch(
     let (chord0, arc0, foot0) = foot(p0, n0, (alpha, PI - alpha))?;
     let (chord1, arc1, foot1) = foot(n1, p1, (PI + alpha, TAU - alpha))?;
     Ok(Junction {
+        ends: [Ends::split(p1, n1, foot1), Ends::split(p0, n0, foot0)],
         apex,
         run_hole: vec![
             (before, true),
@@ -623,6 +630,7 @@ fn equal_junction(
     );
 
     Ok(Junction {
+        ends: [Ends::single(plus), Ends::single(minus)],
         apex,
         run_hole: vec![(upper_low, true), (upper_high, true), (lower, false)],
         branch_base: vec![(upper_low, false), (lower, true), (upper_high, false)],
@@ -631,6 +639,7 @@ fn equal_junction(
 }
 
 struct Exterior {
+    ends: [Ends; 2],
     run_face: FaceId,
     branch_face: FaceId,
     feet: Vec<FaceId>,
@@ -719,6 +728,7 @@ fn build_exterior(
         FaceSurface::Cylinder(branch_carrier),
     ));
     Ok(Some(Exterior {
+        ends: junction.ends,
         feet: junction.feet,
         run_face,
         branch_face,
@@ -731,6 +741,10 @@ fn build_exterior(
 /// its whole new wall. Kept faces map to their copies. Foot regions
 /// may disappear or be generated, so record those two sets separately.
 struct Construction {
+    tee: PipeTee,
+    copied: crate::copy::CopiedSolidEntities,
+    ends: [Ends; 2],
+    rims: [(FaceId, EdgeId); 3],
     solid: SolidId,
     face_map: BTreeMap<FaceId, FaceId>,
     old_feet: Vec<FaceId>,
@@ -745,41 +759,105 @@ pub(super) fn resize_tee_exterior(
     face: FaceId,
     new_radius: f64,
 ) -> Result<Option<SolidId>, crate::OperationsError> {
-    Ok(resize_tee_exterior_with_map(topo, solid, face, new_radius)?.map(|built| built.solid))
+    rebuild(topo, solid, face, new_radius, |_, built| {
+        Ok(Some(built.solid))
+    })
 }
 
+pub(super) fn resize_with_evolution(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    new_radius: f64,
+) -> Result<Option<super::DirectEditEvolution>, crate::OperationsError> {
+    rebuild(topo, solid, face, new_radius, |topo, built| {
+        built.evolution(topo, solid).map(Some)
+    })
+}
+
+#[cfg(test)]
 fn resize_tee_exterior_with_map(
     topo: &mut Topology,
     solid: SolidId,
     face: FaceId,
     new_radius: f64,
 ) -> Result<Option<Construction>, crate::OperationsError> {
-    let Some(built) = construct_tee_exterior(topo, solid, face, new_radius)? else {
+    rebuild(topo, solid, face, new_radius, |_, built| Ok(Some(built)))
+}
+
+fn rebuild<T>(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    new_radius: f64,
+    finish: impl FnOnce(&Topology, Construction) -> Result<Option<T>, crate::OperationsError>,
+) -> Result<Option<T>, crate::OperationsError> {
+    let Some(tee) = candidate(topo, solid, face, new_radius)? else {
         return Ok(None);
     };
+    // Only a completed edit commits. A declined attempt must roll back
+    // even when the caller goes on to succeed through a legacy route.
+    match remus_topology::transaction::run_transacted(topo, |topo| {
+        let built = construct_tee_exterior(topo, solid, tee, new_radius)
+            .map_err(Some)?
+            .ok_or(None)?;
+        validate_exterior(topo, solid, face, &built).map_err(Some)?;
+        finish(topo, built).map_err(Some)?.ok_or(None)
+    }) {
+        Ok(edit) => Ok(Some(edit)),
+        Err(None) => Ok(None),
+        Err(Some(error)) => Err(error),
+    }
+}
+
+fn candidate(
+    topo: &Topology,
+    solid: SolidId,
+    face: FaceId,
+    new_radius: f64,
+) -> Result<Option<PipeTee>, crate::OperationsError> {
+    let tol = Tolerance::new();
+    if !new_radius.is_finite() || new_radius <= tol.linear || topo.face(face)?.is_reversed() {
+        return Ok(None);
+    }
+    // Avoid building adjacency on ordinary bores, bosses and strips. Even a
+    // patch with only lines and arcs can belong to a split run, so look for
+    // the other exterior cylinder on the shell, not just across its edges.
+    let FaceSurface::Cylinder(seed) = topo.face(face)?.surface() else {
+        return Ok(None);
+    };
+    let shell = topo.shell(topo.solid(solid)?.outer_shell())?;
+    if !shell.faces().iter().any(|&id| {
+        topo.face(id).is_ok_and(|other| {
+            !other.is_reversed()
+                && matches!(other.surface(), FaceSurface::Cylinder(c)
+                if seed.axis().cross(c.axis()).length_squared() > 0.25)
+        })
+    }) {
+        return Ok(None);
+    }
+    Ok(pipe_tee(topo, solid, face)?.filter(|tee| tee.concavity == Concavity::Boss))
+}
+
+fn validate_exterior(
+    topo: &Topology,
+    solid: SolidId,
+    face: FaceId,
+    built: &Construction,
+) -> Result<(), crate::OperationsError> {
     let expected = super::oracle_volume(topo, solid)?.map(|before| before + built.volume_delta);
     super::validate_moved_solid(topo, &[face], built.solid)?;
     super::ensure_closed_shell(topo, built.solid, "pipe-tee exterior resize")?;
-    super::ensure_volume(topo, built.solid, expected, "pipe-tee exterior resize")?;
-    Ok(Some(built))
+    super::ensure_volume(topo, built.solid, expected, "pipe-tee exterior resize")
 }
 
 fn construct_tee_exterior(
     topo: &mut Topology,
     solid: SolidId,
-    face: FaceId,
+    tee: PipeTee,
     new_radius: f64,
 ) -> Result<Option<Construction>, crate::OperationsError> {
     let tol = Tolerance::new();
-    if !new_radius.is_finite() || new_radius <= tol.linear {
-        return Ok(None);
-    }
-    let Some(tee) = pipe_tee(topo, solid, face)? else {
-        return Ok(None);
-    };
-    if tee.concavity != Concavity::Boss {
-        return Ok(None);
-    }
     let source = (tee.run.cylinder.radius(), tee.branch.cylinder.radius());
     let target = match tee.selected {
         TeePipe::Run => (new_radius, source.1),
@@ -869,11 +947,342 @@ fn construct_tee_exterior(
     }
     Ok(Some(Construction {
         solid: copied.solid,
+        tee,
+        copied,
+        ends: walls.ends,
+        rims: [
+            (faces.run_caps[0].0, walls.run_circles[0]),
+            (faces.run_caps[1].0, walls.run_circles[1]),
+            (faces.top.0, walls.top_circle),
+        ],
         face_map,
         old_feet: faces.feet,
         new_feet: walls.feet,
         volume_delta,
     }))
+}
+
+mod history {
+    //! Construction history of an exterior rebuild. Only the bore survives in
+    //! the copy. The caps keep their holes and acquire one rim apiece. All the
+    //! old patch seams and crossing curves retire, even if a new chart happens
+    //! to place a cut on an old one.
+
+    use remus_topology::explorer::{face_edges, face_vertices};
+    use remus_topology::journal::{EntityKey, EntityKind, EventDraft};
+
+    use super::super::connected_wall::{ConnectedWall, RadiusOrder};
+    use super::super::{BoundaryClaims, DirectEditEvolution, EvolutionMap, MoveFacesResult};
+    use super::{
+        BTreeMap, BTreeSet, BranchFoot, Construction, EdgeCurve, FaceId, PipeTee, SolidId, TeePipe,
+        Tolerance, Topology, VertexId, wire_edges,
+    };
+    use crate::OperationsError;
+    use crate::evolution::solid_entity_keys;
+
+    /// The two crossing chains terminate on each side in run-positive and
+    /// run-negative order. At tangency (or at the quarter cut on a smaller
+    /// branch), both slots name the same vertex.
+    #[derive(Clone, Copy)]
+    pub(super) struct Ends {
+        vertices: [VertexId; 2],
+        foot: Option<FaceId>,
+    }
+
+    impl Ends {
+        pub(super) const fn single(vertex: VertexId) -> Self {
+            Self {
+                vertices: [vertex; 2],
+                foot: None,
+            }
+        }
+
+        pub(super) const fn split(positive: VertexId, negative: VertexId, foot: FaceId) -> Self {
+            Self {
+                vertices: [positive, negative],
+                foot: Some(foot),
+            }
+        }
+    }
+
+    fn ambiguous() -> OperationsError {
+        OperationsError::EditRefused {
+            kind: crate::RefusalKind::Unproven,
+            reason: "cannot establish pipe tee junction history".into(),
+        }
+    }
+
+    /// In the same ±(run × branch) order as the builder. A buried end has no
+    /// physical corner to carry. At an exposed foot use the incidence of the
+    /// two chain ends with that cap, never the nearest vertex to a new cut.
+    fn source_ends(topo: &Topology, tee: &PipeTee) -> Result<Option<[Ends; 2]>, OperationsError> {
+        match tee.order {
+            RadiusOrder::RunLarger => return Ok(None),
+            RadiusOrder::Equal => {
+                let [plus, minus] = tee.junctions[..] else {
+                    return Err(ambiguous());
+                };
+                return Ok(Some([Ends::single(plus), Ends::single(minus)]));
+            }
+            RadiusOrder::BranchLarger => {}
+        }
+        let BranchFoot::Plane(feet) = &tee.foot else {
+            return Err(ambiguous());
+        };
+        let axis = tee.run.cylinder.axis();
+        let across = axis.cross(tee.branch_direction);
+        let mut sides = [None; 2];
+        let mut ends = BTreeSet::new();
+        for chain in &tee.chains {
+            let (first, last) = chain.ends.ok_or_else(ambiguous)?;
+            ends.extend([first, last]);
+        }
+        for &foot in feet {
+            let mut pair = [None; 2];
+            let mut side = None;
+            for vertex in face_vertices(topo, foot)? {
+                if !ends.remove(&vertex) {
+                    continue;
+                }
+                let delta = topo.vertex(vertex)?.point() - tee.centre;
+                let along = delta.dot(axis);
+                let transverse = delta.dot(across);
+                let index = usize::from(transverse < 0.);
+                if !(along.abs() > Tolerance::new().linear
+                    && transverse.abs() > Tolerance::new().linear)
+                    || side
+                        .replace(index)
+                        .is_some_and(|previous| previous != index)
+                    || pair[usize::from(along < 0.)].replace(vertex).is_some()
+                {
+                    return Err(ambiguous());
+                }
+            }
+            let [Some(p), Some(n)] = pair else {
+                return Err(ambiguous());
+            };
+            if sides[side.ok_or_else(ambiguous)?]
+                .replace(Ends::split(p, n, foot))
+                .is_some()
+            {
+                return Err(ambiguous());
+            }
+        }
+        let [Some(plus), Some(minus)] = sides else {
+            return Err(ambiguous());
+        };
+        if !ends.is_empty() {
+            return Err(ambiguous());
+        }
+        Ok(Some([plus, minus]))
+    }
+
+    impl Construction {
+        fn junction_history(
+            &self,
+            topo: &Topology,
+            map: &mut EvolutionMap,
+            claims: &mut BoundaryClaims,
+        ) -> Result<(), OperationsError> {
+            let Some(old) = source_ends(topo, &self.tee)? else {
+                return Ok(());
+            };
+            for (before, after) in old.into_iter().zip(self.ends) {
+                // The journal groups many inputs to one output as Merged. A
+                // repeated input going to two outputs is a split.
+                for (from, to) in before.vertices.into_iter().zip(after.vertices) {
+                    claims.pairs.push((
+                        EntityKey::vertex(from.index()),
+                        EntityKey::vertex(to.index()),
+                    ));
+                }
+                if let (Some(input), Some(output)) = (before.foot, after.foot) {
+                    map.add_modified(input.index(), output.index());
+                    // The chord and arc continue separately. A source may
+                    // subdivide either of them at patch seams.
+                    for edge in face_edges(topo, output)? {
+                        let chord = matches!(topo.edge(edge)?.curve(), EdgeCurve::Line);
+                        let contacts = if chord {
+                            &self.tee.run.sides
+                        } else {
+                            &self.tee.branch.caps
+                        };
+                        for contact in contacts.iter().filter(|c| c.neighbour == input) {
+                            claims.pairs.push((
+                                EntityKey::edge(contact.edge.index()),
+                                EntityKey::edge(edge.index()),
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn evolution(
+            &self,
+            topo: &Topology,
+            source: SolidId,
+        ) -> Result<DirectEditEvolution, OperationsError> {
+            let mut map = EvolutionMap::exact();
+            for (&old, &new) in &self.face_map {
+                map.add_modified(old.index(), new.index());
+            }
+            let mut claims = BoundaryClaims::default();
+            self.junction_history(topo, &mut map, &mut claims)?;
+            if self.new_feet.is_empty() {
+                for foot in &self.old_feet {
+                    map.add_deleted(foot.index());
+                }
+            } else if self.old_feet.is_empty() {
+                for foot in &self.new_feet {
+                    for wall in self.tee.run.faces.iter().chain(&self.tee.branch.faces) {
+                        map.add_generated(wall.index(), foot.index());
+                    }
+                }
+            }
+            for (cap, rim) in self.rims {
+                for edge in wire_edges(topo, topo.face(cap)?.outer_wire())? {
+                    claims
+                        .pairs
+                        .push((EntityKey::edge(edge.index()), EntityKey::edge(rim.index())));
+                }
+            }
+
+            let outputs: BTreeSet<_> = solid_entity_keys(topo, self.solid)?.into_iter().collect();
+            self.copy_and_retire(topo, source, &outputs, &mut claims)?;
+            self.generate_boundaries(topo, &outputs, &mut claims)?;
+            Ok((
+                MoveFacesResult {
+                    solid: self.solid,
+                    evolution: map,
+                },
+                claims,
+            ))
+        }
+
+        fn copy_and_retire(
+            &self,
+            topo: &Topology,
+            source: SolidId,
+            outputs: &BTreeSet<EntityKey>,
+            claims: &mut BoundaryClaims,
+        ) -> Result<(), OperationsError> {
+            // A copy of a removed face or wire can still have live arena
+            // handles. Only copies actually retained by this solid carry identity.
+            let inputs = solid_entity_keys(topo, source)?;
+            for &key in &inputs {
+                let image = match key.kind {
+                    EntityKind::Face => continue,
+                    EntityKind::Edge => self
+                        .copied
+                        .edge_map
+                        .get(&key.index)
+                        .map(|id| EntityKey::edge(id.index())),
+                    EntityKind::Vertex => self
+                        .copied
+                        .vertex_map
+                        .get(&key.index)
+                        .map(|id| EntityKey::vertex(id.index())),
+                }
+                .ok_or_else(ambiguous)?;
+                if outputs.contains(&image) {
+                    claims.pairs.push((key, image));
+                }
+            }
+            let carried = claims.claimed_sources();
+            // No other source edge may disappear. In particular a missed
+            // bore copy or cap identity is a refusal, not a deletion.
+            let retired: BTreeSet<_> = self
+                .tee
+                .run
+                .seams
+                .iter()
+                .chain(&self.tee.branch.seams)
+                .map(|edge| edge.index())
+                .chain(
+                    self.tee
+                        .chains
+                        .iter()
+                        .flat_map(|chain| chain.edges.iter().map(|e| e.edge().index())),
+                )
+                .chain(
+                    self.tee
+                        .run
+                        .sides
+                        .iter()
+                        .chain(&self.tee.branch.caps)
+                        .filter(|c| self.old_feet.contains(&c.neighbour))
+                        .map(|c| c.edge.index()),
+                )
+                .collect();
+            for key in inputs {
+                if key.kind != EntityKind::Face && !carried.contains(&key) {
+                    if key.kind == EntityKind::Edge && !retired.contains(&key.index) {
+                        return Err(ambiguous());
+                    }
+                    claims.events.push((key, EventDraft::Deleted));
+                }
+            }
+
+            Ok(())
+        }
+
+        fn generate_boundaries(
+            &self,
+            topo: &Topology,
+            outputs: &BTreeSet<EntityKey>,
+            claims: &mut BoundaryClaims,
+        ) -> Result<(), OperationsError> {
+            // Remaining entities belong to the two newly built charts. A
+            // ruling names its own wall, a section and the foot connectors
+            // depend on both. Give new vertices their own claims as well.
+            let known = claims.claimed_targets();
+            let mut generated: BTreeMap<EntityKey, BTreeSet<EntityKey>> = BTreeMap::new();
+            let mut add_chart = |face, wall: &ConnectedWall| -> Result<(), OperationsError> {
+                let edges = face_edges(topo, face)?
+                    .into_iter()
+                    .map(|id| EntityKey::edge(id.index()));
+                let vertices = face_vertices(topo, face)?
+                    .into_iter()
+                    .map(|id| EntityKey::vertex(id.index()));
+                for key in edges.chain(vertices).filter(|k| !known.contains(k)) {
+                    generated
+                        .entry(key)
+                        .or_default()
+                        .extend(wall.faces.iter().map(|id| EntityKey::face(id.index())));
+                }
+                Ok(())
+            };
+            for pipe in [TeePipe::Run, TeePipe::Branch] {
+                let wall = self.tee.wall(pipe);
+                let face = self
+                    .face_map
+                    .get(wall.faces.first().ok_or_else(ambiguous)?)
+                    .ok_or_else(ambiguous)?;
+                add_chart(*face, wall)?;
+                for &foot in &self.new_feet {
+                    add_chart(foot, wall)?;
+                }
+            }
+            for (key, sources) in generated {
+                claims.events.push((
+                    key,
+                    EventDraft::Generated {
+                        sources: sources.into_iter().collect(),
+                    },
+                ));
+            }
+            let named = claims.claimed_targets();
+            if outputs
+                .iter()
+                .any(|k| k.kind != EntityKind::Face && !named.contains(k))
+            {
+                return Err(ambiguous());
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

@@ -40,8 +40,8 @@
 //! valid diameter invalid input. Requests that make a wall vanish or invert
 //! must refuse; near-degenerate requests (walls a hair thick, radii a hair
 //! off the equal-radius seam) may refuse but never return a wrong body. The
-//! ignored `*_resize_exactly` tests are the ready repros that require all 45
-//! cases to succeed on each fixture.
+//! exterior tests require all 20 cases per fixture to succeed. The 25 bore
+//! successes per fixture remain ignored repros.
 
 #![allow(
     clippy::unwrap_used,
@@ -1168,7 +1168,6 @@ fn assert_all_build(fixture: Fixture, wall: Wall) {
 }
 
 #[test]
-#[ignore = "open: tee wall patches refuse resize (wall_support_surface, wall_boundary_curve)"]
 fn remus_export_outer_patches_resize_exactly() {
     assert_all_build(Fixture::RemusExport, Wall::Outer);
 }
@@ -1180,7 +1179,6 @@ fn remus_export_bore_patches_resize_exactly() {
 }
 
 #[test]
-#[ignore = "open: tee wall patches refuse resize (wall_support_surface, wall_boundary_curve)"]
 fn independent_outer_patches_resize_exactly() {
     assert_all_build(Fixture::Independent, Wall::Outer);
 }
@@ -1278,7 +1276,7 @@ fn near_degenerate_resizes_are_correct_or_refused() {
 }
 
 // ---------------------------------------------------------------------------
-// The success bar itself, which no resize reaches while every case refuses.
+// The success bar itself, exercised against independent controls.
 
 /// A cylinder of `radius` along x over `from..from + length`, its axis
 /// through `(0, y, 0)`.

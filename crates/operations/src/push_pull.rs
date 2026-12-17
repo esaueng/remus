@@ -13,20 +13,10 @@
 mod arc_merge;
 pub(crate) mod blend_support;
 mod companion_sweep;
-// Recognition of a cylindrical wall split into patches and of the pipe tee
-// two such walls form. No edit consumes it yet, so it is compiled for its
-// tests only; the resize that resizes a whole tee wall calls it.
-#[cfg(test)]
 mod connected_wall;
 mod move_boolean;
 mod radial_clearance;
 pub(crate) mod sphere_rim_resize;
-// The whole-wall resize of a pipe tee's exterior, built on the recognition
-// above. Compiled for its tests only: wiring it into
-// `resize_cylindrical_face` adds about 21.6 kB gzip to the browser kernel,
-// past its size headroom, and every resize of the #2456 fixtures still needs
-// an exact edge carrier for unequal-radius crossings.
-#[cfg(test)]
 mod tee_resize;
 #[cfg(test)]
 mod verify_after_tests;
@@ -1984,8 +1974,9 @@ fn simple_cylinder_cap_position(
 /// inside it); the concavity is read from the face's own orientation. The
 /// cylinder's axial extent is taken from the face, so the caps at either end
 /// are preserved and only the wall moves. Outward quarter walls with radial
-/// planar sides and perpendicular planar caps are re-limited exactly; other
-/// partial-wall configurations return a typed refusal.
+/// planar sides and perpendicular planar caps are re-limited exactly. On a
+/// recognized pipe tee, selecting any exterior patch resizes its whole pipe
+/// wall, rebuilding the crossing and retaining the bore and cap planes.
 ///
 /// # Errors
 ///
@@ -2041,6 +2032,10 @@ pub(crate) fn resize_cylindrical_face_with(
             Ok(Some(result)) => return Ok(result.solid),
             Ok(None) | Err(crate::OperationsError::ExactOnlyUnattainable) => {}
             Err(error) => return Err(error),
+        }
+
+        if let Some(result) = tee_resize::resize_tee_exterior(topo, solid, face, new_radius)? {
+            return Ok(result);
         }
 
         if !cylindrical_face_is_full_turn(topo, face, &cyl)? {
@@ -2166,6 +2161,9 @@ pub(crate) fn resize_cylindrical_face_with_entity_evolution(
         sphere_rim_resize::resize_sphere_rimmed_wall(topo, solid, face, &cylinder, new_radius)?
     {
         return Ok(result);
+    }
+    if let Some(edit) = tee_resize::resize_with_evolution(topo, solid, face, new_radius)? {
+        return Ok(edit);
     }
     let full_turn = cylindrical_face_is_full_turn(topo, face, &cylinder)?;
     if full_turn
