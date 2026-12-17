@@ -158,7 +158,8 @@ fn ring(curve: &EdgeCurve, sphere: &SphericalSurface) -> Option<Ring> {
         | EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return None,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return None,
     };
     let normal = x.cross(y).normalize().ok()?;
     // The singular values of the axes stray from 1 by at most this.

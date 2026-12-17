@@ -138,7 +138,8 @@ fn recover_form(
             EdgeCurve::Line
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         }
     }
     let rate = rate?;

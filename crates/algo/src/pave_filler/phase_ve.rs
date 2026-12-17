@@ -40,7 +40,9 @@ fn edge_aabb(
             .then(|| super::helpers::conservative_curve_aabb(edge.curve(), start_pos, end_pos))
             .flatten()
             .map(|a| a.expanded(margin + tol_linear + super::helpers::coordinate_slack(a))),
-        EdgeCurve::Parabola(_) | EdgeCurve::Hyperbola(_) => None,
+        EdgeCurve::Parabola(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     })
 }
 
@@ -287,7 +289,8 @@ fn project_point_on_edge(
         EdgeCurve::Ellipse(_)
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => None,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     };
     Ok(exact
         .filter(|&t| t >= domain_lo && t <= domain_hi)

@@ -40,6 +40,14 @@ pub fn sample_edge_curve(curve: &EdgeCurve, n: usize) -> Vec<Point3> {
                 e.evaluate(t)
             })
             .collect(),
+        // A closed carrier, periodic on `[0, 2π)` like a circle.
+        EdgeCurve::PerpendicularCylinderSection(s) => (0..n)
+            .map(|i| {
+                #[allow(clippy::cast_precision_loss)]
+                let t = std::f64::consts::TAU * (i as f64) / (n as f64);
+                remus_math::traits::ParametricCurve::evaluate(s.as_ref(), t)
+            })
+            .collect(),
         EdgeCurve::NurbsCurve(nc) => {
             let (u0, u1) = nc.domain();
             // For closed curves (start ~ end), use n as divisor to avoid

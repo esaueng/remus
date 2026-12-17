@@ -15,6 +15,7 @@
 pub mod arena_io;
 #[cfg(feature = "formats")]
 pub mod brep;
+pub mod exact_edges;
 #[cfg(feature = "formats")]
 pub mod gltf;
 #[cfg(feature = "formats")]
@@ -179,6 +180,18 @@ pub enum IoError {
     UnsupportedEntity {
         /// The entity type name.
         entity: String,
+    },
+
+    /// An edge carrier the format has no exact encoding for. Strict writers
+    /// refuse the whole export with this before producing any output.
+    #[error("{format} cannot state edge {edge} ({curve}) exactly")]
+    UnsupportedEdgeCurve {
+        /// The refusing format, e.g. `"STEP"`.
+        format: &'static str,
+        /// The carrier's type tag.
+        curve: &'static str,
+        /// The edge's arena index.
+        edge: usize,
     },
 
     /// The topology is incomplete or inconsistent for export.

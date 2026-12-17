@@ -28,6 +28,14 @@ pub(super) fn sample_edge_point(
             }
             circle.evaluate(ts + (te - ts) * t)
         }
+        EdgeCurve::PerpendicularCylinderSection(section) => {
+            let ts = section.angle_of(p_start);
+            let mut te = section.angle_of(p_end);
+            if te <= ts {
+                te += std::f64::consts::TAU;
+            }
+            remus_math::traits::ParametricCurve::evaluate(section.as_ref(), ts + (te - ts) * t)
+        }
         EdgeCurve::Ellipse(ellipse) => {
             let ts = ellipse.project(p_start);
             let mut te = ellipse.project(p_end);
@@ -74,6 +82,14 @@ pub(super) fn sample_edge_tangent(
             }
             circle.tangent(ts + (te - ts) * t)
         }
+        EdgeCurve::PerpendicularCylinderSection(section) => {
+            let ts = section.angle_of(p_start);
+            let mut te = section.angle_of(p_end);
+            if te <= ts {
+                te += std::f64::consts::TAU;
+            }
+            remus_math::traits::ParametricCurve::tangent(section.as_ref(), ts + (te - ts) * t)
+        }
         EdgeCurve::Ellipse(ellipse) => {
             let ts = ellipse.project(p_start);
             let mut te = ellipse.project(p_end);
@@ -109,7 +125,9 @@ pub(super) fn edge_v_samples(curve: &EdgeCurve) -> usize {
         EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => 9,
         // Same station count as the periodic conics: a hyperbolic or
         // parabolic spine curves as strongly and needs the same resolution.
-        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => 9,
+        EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => 9,
         EdgeCurve::NurbsCurve(_) => 7,
     }
 }

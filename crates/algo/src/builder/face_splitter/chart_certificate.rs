@@ -868,7 +868,10 @@ pub(super) fn exact_curve_supported(curve: &EdgeCurve) -> bool {
             (1..=MAX_DEGREE).contains(&n.degree())
                 && n.weights().iter().all(|w| *w > 0.0 && w.is_finite())
         }
-        EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
+        EdgeCurve::Line
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => false,
     }
 }
 
@@ -1113,7 +1116,9 @@ fn piece_geoms(map: &ChartMap, cache: &mut BezierCache, e: &GraphEdge) -> Option
             Some(out)
         }
         // Hyperbolic and parabolic arcs are outside the qualified family.
-        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => None,
+        EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     }
 }
 

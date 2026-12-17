@@ -208,6 +208,12 @@ fn plan_edge_curve_conversion(
                 parabola_to_nurbs(p, source_domain.1, source_domain.0)?.reversed()
             }
         }
+        EdgeCurve::PerpendicularCylinderSection(_) => {
+            return Err(HealError::UpgradeFailed(format!(
+                "edge {eid:?} is an exact perpendicular cylinder section, which has no exact \
+                 B-spline form"
+            )));
+        }
         EdgeCurve::NurbsCurve(_) => return Ok(None),
     };
 
@@ -270,6 +276,7 @@ fn certify_curve_conversion(
             EdgeCurve::Ellipse(curve) => curve.project(actual),
             EdgeCurve::Hyperbola(curve) => curve.project(actual),
             EdgeCurve::Parabola(curve) => curve.project(actual),
+            EdgeCurve::PerpendicularCylinderSection(curve) => curve.angle_of(actual),
             EdgeCurve::NurbsCurve(_) => return Ok(()),
         };
         let on_source = source.evaluate_with_endpoints(source_parameter, start, end);
@@ -412,6 +419,23 @@ fn edge_projection_bounds(
                     dot_product_scale(axis, parabola.axis_dir()) * squared_extent
                         / (4.0 * parabola.focal_length()),
                 );
+            expanded_bounds([constant - radius, constant + radius], geometry_scale)
+        }
+        EdgeCurve::PerpendicularCylinderSection(section) => {
+            // Whole-loop bound: the small-cylinder angle traces a circle of
+            // radius `r` in the plane of the large axis and their normal, and
+            // the offset along the small axis never exceeds `R`.
+            let data = section.data();
+            let normal = data.small_axis.cross(data.large_axis);
+            let constant = offset(data.center);
+            let radius = data.small_radius.mul_add(
+                axis.dot(data.large_axis).hypot(axis.dot(normal)),
+                data.large_radius * axis.dot(data.small_axis).abs(),
+            );
+            let geometry_scale = point_projection_scale(data.center, origin, axis)
+                .max(data.small_radius * dot_product_scale(axis, data.large_axis))
+                .max(data.small_radius * dot_product_scale(axis, normal))
+                .max(data.large_radius * dot_product_scale(axis, data.small_axis));
             expanded_bounds([constant - radius, constant + radius], geometry_scale)
         }
         EdgeCurve::NurbsCurve(nurbs) => {

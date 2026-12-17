@@ -207,6 +207,9 @@ fn edge_match(template: &Topology, a: EdgeId, topo: &Topology, b: EdgeId) -> Opt
                 && points(x.control_points(), y.control_points())
                 && weights(x.weights(), y.weights())
         }
-        EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
+        EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => false,
     })
 }

@@ -986,7 +986,8 @@ fn register_pcurve(
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_),
         )
         | (
             FaceSurface::Sphere(_),
@@ -994,7 +995,8 @@ fn register_pcurve(
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_),
         )
         | (
             FaceSurface::Nurbs(_)
@@ -1006,7 +1008,8 @@ fn register_pcurve(
             | EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_),
         ) => {
             return Err(reconstruction(format!(
                 "exact local-wound p-curve is unavailable for {} on {}",

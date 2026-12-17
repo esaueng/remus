@@ -577,7 +577,8 @@ fn describe_wire(
             EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_)
-            | EdgeCurve::NurbsCurve(_) => return Ok(None),
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
         }
     }
     // The loop must close: the last segment must return to the first start.

@@ -91,6 +91,7 @@ pub mod assembly {
         for &solid in &solids {
             validate_component_solid(topo, solid)?;
         }
+        crate::exact_edges::refuse_perpendicular_section_edges(topo, &solids, &[], "STEP")?;
         let relocated = super::seam::relocate_crossed_seams(topo, &solids, &[])?;
         let topo = relocated.as_ref().unwrap_or(topo);
         let uncertainty = export_uncertainty(topo, &solids, &[])?;
@@ -491,6 +492,10 @@ pub fn write_step_bodies_with_options(
             reason: "STEP validation properties are not defined for sheet bodies".to_string(),
         });
     }
+
+    // Strict STEP has no exact entity for a perpendicular cylinder section:
+    // refuse before anything is written.
+    crate::exact_edges::refuse_perpendicular_section_edges(topo, solids, sheets, "STEP")?;
 
     // A STEP face may not run its seam through one of its own holes; move
     // any such seam on a private copy before anything is written.
@@ -1559,6 +1564,13 @@ impl StepWriteContext {
                     ((range.1 - range.0).abs() - std::f64::consts::TAU).abs()
                         <= 4.0 * f64::EPSILON * std::f64::consts::TAU
                 }
+                // Refused before writing begins (`exact_edges`).
+                EdgeCurve::PerpendicularCylinderSection(_) => {
+                    return Err(crate::exact_edges::perpendicular_section_refusal(
+                        "STEP",
+                        eid.index(),
+                    ));
+                }
                 EdgeCurve::Line
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Hyperbola(_)
@@ -1602,6 +1614,13 @@ impl StepWriteContext {
         let same_sense = authoritative_range.is_none_or(|(t0, t1)| t0 < t1);
 
         let curve_id = match edge.curve() {
+            // Refused before writing begins (`exact_edges`).
+            EdgeCurve::PerpendicularCylinderSection(_) => {
+                return Err(crate::exact_edges::perpendicular_section_refusal(
+                    "STEP",
+                    eid.index(),
+                ));
+            }
             EdgeCurve::Line => {
                 let start_pt = topo.vertex(edge.start()).map_err(topo_err)?.point();
                 let end_pt = topo.vertex(edge.end()).map_err(topo_err)?.point();
@@ -2411,6 +2430,13 @@ fn check_conic_span_survives(
     };
     let (parameters_agree, deviation) = match curve {
         EdgeCurve::Line | EdgeCurve::NurbsCurve(_) => return Ok(()),
+        // Refused before writing begins (`exact_edges`).
+        EdgeCurve::PerpendicularCylinderSection(_) => {
+            return Err(crate::exact_edges::perpendicular_section_refusal(
+                "STEP",
+                eid.index(),
+            ));
+        }
         EdgeCurve::Circle(circle) => {
             let oriented = if forward {
                 circle.clone()

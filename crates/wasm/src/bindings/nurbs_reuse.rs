@@ -227,7 +227,8 @@ impl RemusKernel {
             | EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => Err(ReuseError::Unsupported {
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => Err(ReuseError::Unsupported {
                 reason: "source edge must store a NURBS carrier",
             }
             .into()),

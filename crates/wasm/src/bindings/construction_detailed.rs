@@ -78,6 +78,9 @@ fn ensure_exact_extrude_profile(topo: &Topology, face: FaceId) -> Result<(), Str
                 EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => true,
                 EdgeCurve::Circle(_) => !is_inner || wire.edges().len() == 1,
                 EdgeCurve::Ellipse(_) => !is_inner,
+                // Never chorded here: the extrusion itself refuses this
+                // carrier with a typed error before building anything.
+                EdgeCurve::PerpendicularCylinderSection(_) => true,
                 EdgeCurve::NurbsCurve(nurbs) => {
                     use remus_geometry::convert::{RecognizedCurve, recognize_curve};
                     match recognize_curve(nurbs, Tolerance::new().linear * 100.0) {

@@ -10,6 +10,7 @@
 
 use std::f64::consts::TAU;
 
+use remus_math::analytic_intersection::PerpendicularCylinderSectionCurve;
 use remus_math::curves::{Circle3D, Ellipse3D, Hyperbola3D, Parabola3D};
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::vec::Point3;
@@ -67,6 +68,33 @@ pub fn circle_arc_bounds(circle: &Circle3D, t0: f64, t1: f64) -> FiniteBound {
         hi,
         |t| circle.evaluate(t),
     )
+}
+
+/// Conservative box of a whole perpendicular cylinder section loop.
+///
+/// Each world coordinate is `c + r (l cos t + w sin t) + side·s·h(t)` with
+/// `w = s × l` and `0 < h(t) ≤ R`, so it lies within
+/// `r·hypot(l, w) + R·|s|` of the centre. The box covers every arc of the
+/// loop (a trim only shrinks it), widened by a relative rounding allowance
+/// for the carrier's own evaluation.
+#[must_use]
+pub fn perpendicular_section_bounds(curve: &PerpendicularCylinderSectionCurve) -> FiniteBound {
+    let d = curve.data();
+    let w = d.small_axis.cross(d.large_axis);
+    let mut min = d.center;
+    let mut max = d.center;
+    for i in 0..3 {
+        let extent = d.small_radius * d.large_axis.0[i].hypot(w.0[i])
+            + d.large_radius * d.small_axis.0[i].abs();
+        let pad = 16.0 * f64::EPSILON * (d.center.0[i].abs() + extent);
+        min.0[i] = d.center.0[i] - extent - pad;
+        max.0[i] = d.center.0[i] + extent + pad;
+    }
+    if min.0.iter().chain(&max.0).all(|x| x.is_finite()) {
+        FiniteBound::conservative(remus_math::aabb::Aabb3 { min, max })
+    } else {
+        FiniteBound::infinite_unknown("non_finite_carrier")
+    }
 }
 
 /// Conservative box of an ellipse arc over `[t0, t1]`.
@@ -1012,6 +1040,57 @@ mod proptests {
             prop_assert!(bound.aabb().contains_point(circle.evaluate(0.3)));
             prop_assert!(bound.aabb().contains_point(circle.evaluate(2.1)));
             prop_assert!(bound.aabb().contains_point(circle.evaluate(1.2)));
+        }
+    }
+
+    #[test]
+    fn perpendicular_section_box_holds_the_whole_loop() {
+        use remus_math::analytic_intersection::{
+            PerpendicularCylinderSectionData, PerpendicularSectionSide,
+        };
+        use remus_math::traits::ParametricCurve;
+        let small = Vec3::new(1.0, 2.0, 2.0).normalize().unwrap();
+        let large = Vec3::new(2.0, 1.0, -2.0).normalize().unwrap();
+        for (r, big, center) in [
+            (12.0, 15.0, Point3::new(11.0, -7.0, 9.0)),
+            (1e-3, 1.0, Point3::new(0.0, 0.0, 0.0)),
+            (1.0, 1.001, Point3::new(1e4, 2e4, -3e4)),
+        ] {
+            for side in [
+                PerpendicularSectionSide::Positive,
+                PerpendicularSectionSide::Negative,
+            ] {
+                let curve =
+                    PerpendicularCylinderSectionCurve::new(PerpendicularCylinderSectionData {
+                        center,
+                        small_axis: small,
+                        large_axis: large,
+                        small_radius: r,
+                        large_radius: big,
+                        side,
+                    })
+                    .unwrap();
+                let bound = perpendicular_section_bounds(&curve);
+                assert_eq!(
+                    bound.confidence(),
+                    super::super::BoundConfidence::Conservative
+                );
+                let aabb = bound.aabb();
+                for i in 0..=4096 {
+                    let t = std::f64::consts::TAU * f64::from(i) / 4096.0;
+                    let p = curve.evaluate(t);
+                    for k in 0..3 {
+                        assert!(
+                            aabb.min.0[k] <= p.0[k] && p.0[k] <= aabb.max.0[k],
+                            "{p:?} outside {aabb:?}"
+                        );
+                    }
+                }
+                // Not wildly loose: within the loop's own size of the box.
+                for k in 0..3 {
+                    assert!(aabb.max.0[k] - aabb.min.0[k] <= 2.0 * (r + big) * (1.0 + 1e-9));
+                }
+            }
         }
     }
 }

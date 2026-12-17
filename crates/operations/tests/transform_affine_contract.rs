@@ -1552,7 +1552,8 @@ fn assert_rational_arc_image(
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => panic!("source conic"),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => panic!("source conic"),
     };
     let EdgeCurve::NurbsCurve(image) = image else {
         panic!("rational image")

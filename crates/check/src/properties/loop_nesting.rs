@@ -994,6 +994,8 @@ fn edge_pieces(
             conic_pieces(trim?, conic, vertex_err, reach, tol)
         }
         EdgeCurve::NurbsCurve(nc) => nurbs_pieces(edge, nc, plane, tol, trim),
+        // Not a planar curve: the nesting is left undecided.
+        EdgeCurve::PerpendicularCylinderSection(_) => None,
     }
 }
 

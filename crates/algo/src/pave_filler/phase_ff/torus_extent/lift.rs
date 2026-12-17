@@ -538,7 +538,10 @@ fn edge_spans(
         EdgeCurve::NurbsCurve(curve) => nurbs_spans(curve, t0, t1, carrier),
         // B24: exhaustive over `EdgeCurve` — conics other than the circle
         // are not certified here; the caller falls back to a sound bound.
-        EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => None,
+        EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     };
     Ok(spans.map(|mut spans| {
         if !oe.is_forward() {

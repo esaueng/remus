@@ -412,6 +412,10 @@ fn curve_bounds(curve: &EdgeCurve, t0: f64, t1: f64) -> Option<FiniteBound> {
         EdgeCurve::Parabola(p) => Some(parabola_arc_bounds(p, t0, t1)),
         EdgeCurve::Hyperbola(h) => Some(hyperbola_arc_bounds(h, t0, t1)),
         EdgeCurve::NurbsCurve(n) => Some(nurbs_curve_bounds(n, t0, t1)),
+        // The whole loop's box contains every arc of it.
+        EdgeCurve::PerpendicularCylinderSection(s) => Some(
+            remus_geometry::bounds::curve::perpendicular_section_bounds(s),
+        ),
     }
 }
 
@@ -442,7 +446,10 @@ fn sample_chords(topo: &Topology, id: EdgeId) -> Result<Vec<Segment>, CheckError
                     Some(a),
                 ))
             }
-            EdgeCurve::Line | EdgeCurve::Parabola(_) | EdgeCurve::Hyperbola(_) => None,
+            EdgeCurve::Line
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         }
     } else {
         None

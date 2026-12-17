@@ -131,7 +131,10 @@ pub(super) fn tessellate_band_face_local(
                     curved.push((oe.edge(), e.start(), e.end()));
                 }
             }
-            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 return Ok(None);
             }
         }
@@ -514,7 +517,10 @@ pub(super) fn revolution_band_shared(
             // NURBS are handled above; near-circle ellipses join the
             // collected rims while genuine ellipses, hyperbolas, and
             // parabolas decline.
-            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 return Ok(BandOutcome::Declined);
             }
         }
@@ -553,7 +559,8 @@ pub(super) fn revolution_band_shared(
                 EdgeCurve::Line
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => return Ok(BandOutcome::Declined),
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(BandOutcome::Declined),
             }
         }
         let Some(two) = collect_full_turn_rim_cycles(topo, &inner_curved, &project_u, 1)? else {
@@ -903,7 +910,10 @@ pub(super) fn tessellate_cone_apex_fan_shared(
         match edge.curve() {
             EdgeCurve::Circle(_) => {}
             EdgeCurve::NurbsCurve(_) | EdgeCurve::Line => needs_winding_check = true,
-            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 return Ok(false);
             }
         }
@@ -1125,7 +1135,8 @@ pub(super) fn tessellate_torus_two_rim_band(
             | EdgeCurve::Line
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Ok(false),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(false),
         }
     }
 
@@ -2135,7 +2146,8 @@ fn collect_constant_v_ring(
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Ok(None),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
         }
         let Some(edge_gids) = edge_global_indices.get(&oe.edge().index()) else {
             return Ok(None);
@@ -2236,7 +2248,10 @@ fn collect_var_v_ring(
             // B24: exhaustive over `EdgeCurve` — only
             // line/circle/NURBS edges bound a variable-v ring;
             // ellipses and open conics decline.
-            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 return Ok(None);
             }
         }
@@ -2660,7 +2675,8 @@ fn converted_wall_boundary<'a>(
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Ok(None),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
         }
         tolerance = tolerance
             .max(edge.tolerance().unwrap_or(0.0))
@@ -6717,7 +6733,8 @@ fn sphere_boundary_conic(curve: &EdgeCurve) -> Option<SphereBoundaryConic> {
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => None,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     }
 }
 
@@ -6951,7 +6968,8 @@ fn sphere_hemisphere_chart(
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => continue,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => continue,
         };
         if (center - sphere.center()).length() <= sphere.radius() * 1e-10
             && (radius - sphere.radius()).abs() <= sphere.radius() * 1e-10
@@ -8181,7 +8199,8 @@ pub(super) fn tessellate_sphere_cap_shared(
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => {
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 circular_rim = false;
                 break;
             }

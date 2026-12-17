@@ -143,7 +143,9 @@ fn velocity(curve: &EdgeCurve, range: (f64, f64), ends: (Point3, Point3)) -> Opt
             e.tangent(f64::midpoint(range.0, range.1)) * dt,
             (e.semi_major().max(e.semi_minor()) * dt * dt * 0.5).next_up(),
         ),
-        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
+        EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return None,
     };
     let error = (error + 1e-14 * v.length().max(f64::MIN_POSITIVE)).next_up();
     (error.is_finite() && v.0.iter().all(|x| x.is_finite())).then_some((v, error))
@@ -226,7 +228,8 @@ fn at(boundary: &Boundary, t: f64) -> Point3 {
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_)) => {
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_)) => {
             curve.evaluate_with_endpoints(t, boundary.ends.0, boundary.ends.1)
         }
     }

@@ -193,6 +193,15 @@ pub(super) fn curve_outside(curve: &EdgeCurve) -> Option<&'static str> {
             }
             point_within(parabola.vertex()) && radius_within(parabola.focal_length())
         }
+        EdgeCurve::PerpendicularCylinderSection(section) => {
+            let data = section.data();
+            if !frame_within(&[data.small_axis, data.large_axis]) {
+                return Some(FRAME);
+            }
+            point_within(data.center)
+                && radius_within(data.small_radius)
+                && radius_within(data.large_radius)
+        }
         EdgeCurve::NurbsCurve(curve) => {
             if !weights_within(curve.weights()) {
                 return Some("a weight it stores is not positive and normal");

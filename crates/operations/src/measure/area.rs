@@ -164,6 +164,8 @@ fn planar_boundary(
                     }
                     class = PlanarBoundary::Exact;
                 }
+                // Not a planar curve, so no exact planar rule applies.
+                EdgeCurve::PerpendicularCylinderSection(_) => return Ok(PlanarBoundary::Adaptive),
             }
         }
     }

@@ -629,7 +629,10 @@ fn detect(
             // An ellipse qualifies only as the foot of a leaning round
             // (`oblique_element`).
             EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => circular = true,
-            EdgeCurve::NurbsCurve(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 return Ok(None);
             }
         }
@@ -821,7 +824,8 @@ fn element_for(
         EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Ok(None),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
     };
     if !oriented.is_forward() {
         std::mem::swap(&mut f0, &mut f1);

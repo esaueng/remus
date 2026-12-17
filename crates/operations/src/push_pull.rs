@@ -2474,7 +2474,8 @@ fn partial_wall_volume_change(
                 EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => {
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {
                     return Err(crate::OperationsError::EditRefused {
                         kind: crate::RefusalKind::Unsupported,
                         reason: "partial-cylinder footprint requires line and circle edges".into(),

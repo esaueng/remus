@@ -193,7 +193,8 @@ fn crossed_band(topo: &Topology, face_id: FaceId) -> Result<Option<SeamMove>, Io
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Ok(None),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
         }
     }
     let (Some((seam, _, 2)), [first, second]) = (seam, rims.as_slice()) else {
@@ -301,7 +302,8 @@ fn analytic_angular_span(
         EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => Ok(None),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => Ok(None),
     }
 }
 

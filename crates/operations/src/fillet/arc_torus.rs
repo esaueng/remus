@@ -719,7 +719,8 @@ mod bounded_tab_supports {
                 EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => return false,
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => return false,
             }
         }
         circles == 2
@@ -1239,7 +1240,8 @@ mod bounded_tab_supports {
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         }
     }
     fn face_bounds(topo: &Topology, face: &Support, frame: Frame) -> Option<Bounds> {
@@ -1760,7 +1762,8 @@ mod bounded_tab_supports {
                 EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => return None,
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => return None,
             }
         }
         let (circle, a, b, p0, p1) = curved?;
@@ -2401,7 +2404,8 @@ mod bounded_tab_supports {
                 EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_),
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_),
             )
             | (
                 FaceSurface::Cone(_) | FaceSurface::Sphere(_) | FaceSurface::Nurbs(_),
@@ -2410,7 +2414,8 @@ mod bounded_tab_supports {
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_),
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_),
             ) => None,
         }
     }

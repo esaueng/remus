@@ -2118,6 +2118,7 @@ fn remap_feature_group(
                 EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
                 | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_)
                 | EdgeCurve::NurbsCurve(_) => 2,
             };
             if edge_tag != *tag {
@@ -2215,6 +2216,7 @@ fn fillet_by_feature(
             EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_)
             | EdgeCurve::NurbsCurve(_) => 2,
         };
         seed_geom.insert(eid.index(), (a.point(), b.point(), tag));
@@ -2946,7 +2948,8 @@ fn same_carrier(topo: &Topology, a: EdgeId, b: EdgeId) -> Result<bool, Operation
             EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => false,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => false,
             // A NURBS curve may be a straight line in disguise.
             EdgeCurve::NurbsCurve(_) => true,
         },
@@ -2956,7 +2959,10 @@ fn same_carrier(topo: &Topology, a: EdgeId, b: EdgeId) -> Result<bool, Operation
                     && (ca.radius() - cb.radius()).abs() <= tolerance
                     && ca.normal().cross(cb.normal()).length() <= 1e-9
             }
-            EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
+            EdgeCurve::Line
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => false,
             // An ellipse with equal axes or a rational NURBS may be this
             // circle in another form.
             EdgeCurve::Ellipse(_) | EdgeCurve::NurbsCurve(_) => true,
@@ -2966,7 +2972,8 @@ fn same_carrier(topo: &Topology, a: EdgeId, b: EdgeId) -> Result<bool, Operation
         EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => true,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => true,
     })
 }
 
@@ -3130,7 +3137,8 @@ impl SeedCarrier {
             EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_)
-            | EdgeCurve::NurbsCurve(_) => None,
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         }
     }
 
@@ -3176,7 +3184,8 @@ impl SeedCarrier {
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
                 | EdgeCurve::Parabola(_)
-                | EdgeCurve::NurbsCurve(_) => false,
+                | EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => false,
             },
         }
     }
@@ -4375,6 +4384,7 @@ mod tests {
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
                 | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_)
                 | EdgeCurve::NurbsCurve(_) => {}
             }
         }

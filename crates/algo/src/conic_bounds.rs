@@ -28,7 +28,8 @@ pub fn conic_arc_axis_extrema(curve: &EdgeCurve, t0: f64, t1: f64) -> Vec<Point3
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Vec::new(),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return Vec::new(),
     };
     let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
     if !(lo.is_finite() && hi.is_finite()) {

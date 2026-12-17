@@ -1012,7 +1012,9 @@ fn edge_is_degenerate(
             .windows(2)
             .map(|pair| (pair[1] - pair[0]).length())
             .sum(),
-        EdgeCurve::NurbsCurve(_) | EdgeCurve::Line => return Ok(false),
+        EdgeCurve::NurbsCurve(_) | EdgeCurve::Line | EdgeCurve::PerpendicularCylinderSection(_) => {
+            return Ok(false);
+        }
     };
     // A NaN bound is unmeasurable, not short.
     Ok(upper_bound < tol_sq.sqrt())
@@ -2228,7 +2230,8 @@ fn plan_unify(
                     remus_topology::edge::EdgeCurve::Line
                     | remus_topology::edge::EdgeCurve::Hyperbola(_)
                     | remus_topology::edge::EdgeCurve::Parabola(_)
-                    | remus_topology::edge::EdgeCurve::NurbsCurve(_) => None,
+                    | remus_topology::edge::EdgeCurve::NurbsCurve(_)
+                    | remus_topology::edge::EdgeCurve::PerpendicularCylinderSection(_) => None,
                 };
                 if let Some(k) = key {
                     geom_edge_faces.entry(k).or_default().push(fid);

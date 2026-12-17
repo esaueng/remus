@@ -502,7 +502,10 @@ fn closed_edge(
             (points, bound, nurbs_rounding(nc))
         }
         // `closed` admits only the three curves above.
-        EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return Ok(None),
+        EdgeCurve::Line
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
     };
     let rounding_length = 2.0 * rho * chord_length(&points);
     let magnitude_points = magnitude_points(edge.curve());
@@ -571,6 +574,8 @@ fn open_edge(
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
         | EdgeCurve::Parabola(_) => (conic_bound(curve, t0, t1, n), CONIC_ROUNDING),
+        // Never on a planar face, and no closed-form chord bound: no fan bound.
+        EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
     };
     let rounding_length = 2.0 * rho * chord_length(&seq);
     let end = seq.pop();
@@ -608,6 +613,7 @@ fn magnitude_points(curve: &EdgeCurve) -> Vec<Point3> {
         EdgeCurve::Ellipse(e) => vec![e.center()],
         EdgeCurve::Hyperbola(h) => vec![h.center()],
         EdgeCurve::Parabola(p) => vec![p.vertex()],
+        EdgeCurve::PerpendicularCylinderSection(s) => vec![s.data().center],
         EdgeCurve::Line => Vec::new(),
     }
 }
@@ -687,7 +693,10 @@ fn conic_bound(curve: &EdgeCurve, t0: f64, t1: f64, n: usize) -> f64 {
             }
             // A line is its own chord; NURBS edges take the hull bound.
             EdgeCurve::Line => (0.0, 0.0),
-            EdgeCurve::NurbsCurve(_) => (f64::INFINITY, f64::INFINITY),
+            // No closed-form chord bound: never certified.
+            EdgeCurve::NurbsCurve(_) | EdgeCurve::PerpendicularCylinderSection(_) => {
+                (f64::INFINITY, f64::INFINITY)
+            }
         };
         bound += delta.powi(3) * m1 * m2 / 8.0;
     }

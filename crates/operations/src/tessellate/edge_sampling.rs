@@ -123,6 +123,15 @@ pub fn edge_sample_count(
             segments_for_chord_deviation_a(radius, arc_range, deflection, angular_tol, circle_floor)
                 + 1
         }
+        EdgeCurve::PerpendicularCylinderSection(s) => {
+            let (t0, t1) = crate::authoritative_edge_domain(edge, "edge sample count")?;
+            open_conic_segments(
+                s.curvature_radius_bound(),
+                s.speed_bound() * (t1 - t0).abs(),
+                deflection,
+                angular_tol,
+            ) + 1
+        }
         EdgeCurve::Hyperbola(h) => {
             let (t0, t1) = crate::authoritative_edge_domain(edge, "edge sample count")?;
             open_conic_segments(
@@ -336,6 +345,7 @@ pub fn edge_param_span(
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
         | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_)
         | EdgeCurve::NurbsCurve(_) => crate::authoritative_edge_domain(edge, "edge parameter span"),
     }
 }
@@ -549,6 +559,10 @@ pub(super) fn sample_edge_with_params(
             let (t_start, t_end) = edge_param_span(topo, edge)?;
             uniform_edge_params(t_start, t_end, points.len())
         }
+        EdgeCurve::PerpendicularCylinderSection(_) => {
+            let (t0, t1) = crate::authoritative_edge_domain(edge, "section sampling")?;
+            uniform_edge_params(t0, t1, points.len())
+        }
         EdgeCurve::Hyperbola(_) => {
             let (t0, t1) = crate::authoritative_edge_domain(edge, "hyperbola sampling")?;
             uniform_edge_params(t0, t1, points.len())
@@ -666,6 +680,17 @@ pub(super) fn sample_edge_at_count(
         EdgeCurve::Ellipse(ellipse) => {
             let (t_start, t_end) = edge_param_span(topo, edge)?;
             sample_ellipse_uniform(ellipse, t_start, t_end, n)
+        }
+        EdgeCurve::PerpendicularCylinderSection(s) => {
+            let (t0, t1) = crate::authoritative_edge_domain(edge, "section sampling")?;
+            (0..n)
+                .map(|i| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let f = i as f64 / (n.max(2) - 1) as f64;
+                    let t = (t1 - t0).mul_add(f, t0);
+                    remus_math::traits::ParametricCurve::evaluate(s.as_ref(), t)
+                })
+                .collect()
         }
         EdgeCurve::Hyperbola(h) => {
             let (t0, t1) = crate::authoritative_edge_domain(edge, "hyperbola sampling")?;
@@ -877,6 +902,24 @@ pub fn sample_wire_positions(
             // exactly, so the arc is the straight parameter interval between
             // the two vertices. Density comes from the tightest osculating
             // circle on that span (see `open_conic_segments`), never a chord.
+            EdgeCurve::PerpendicularCylinderSection(s) => {
+                let (t0, t1) = crate::authoritative_edge_domain(edge, "section wire sampling")?;
+                let n_samples = open_conic_segments(
+                    s.curvature_radius_bound(),
+                    s.speed_bound() * (t1 - t0).abs(),
+                    deflection,
+                    angular_tol,
+                );
+                enforce_edge_sample_limit(n_samples)?;
+                #[allow(clippy::cast_precision_loss)]
+                sample_curve_into(
+                    &|t| remus_math::traits::ParametricCurve::evaluate(s.as_ref(), t),
+                    &|i| t0 + (t1 - t0) * (i as f64) / (n_samples as f64),
+                    n_samples,
+                    oe.is_forward(),
+                    &mut positions,
+                );
+            }
             EdgeCurve::Hyperbola(h) => {
                 let (t0, t1) = crate::authoritative_edge_domain(edge, "hyperbola wire sampling")?;
                 let n_samples = open_conic_segments(

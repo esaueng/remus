@@ -200,7 +200,10 @@ fn plan_wire(
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Err(unsupported("a closed edge off the axis")),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
+                return Err(unsupported("a closed edge off the axis"));
+            }
         }
     }
     // The far curves are translated copies of the profile's: undo the
@@ -243,7 +246,10 @@ fn plan_wire(
                 }
                 ruled(taper, snap(curve.clone(), start, end)?, &old)?
             }
-            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 return Err(unsupported("an ellipse or open conic edge"));
             }
         };
@@ -263,7 +269,10 @@ fn plan_wire(
                 curve.control_points().iter().map(|&p| far(p)).collect(),
                 curve.weights().to_vec(),
             )?),
-            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 return Err(unsupported("a far edge unlike its profile edge"));
             }
         };

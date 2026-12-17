@@ -284,7 +284,8 @@ fn edge_key(
         }
         remus_topology::edge::EdgeCurve::NurbsCurve(_)
         | remus_topology::edge::EdgeCurve::Hyperbola(_)
-        | remus_topology::edge::EdgeCurve::Parabola(_) => return Ok(None),
+        | remus_topology::edge::EdgeCurve::Parabola(_)
+        | remus_topology::edge::EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
     }
     match edge.trim() {
         Some((t0, t1)) => words.extend([1.0, t0, t1]),

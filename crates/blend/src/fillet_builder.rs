@@ -834,7 +834,8 @@ fn wire_in_arc_plane(
         EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Ok(false),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(false),
     };
     for oe in oes {
         let edge = topo.edge(oe.edge())?;
@@ -2608,7 +2609,8 @@ fn rebuild_closed_walking_support(
                 | EdgeCurve::Circle(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => {
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {
                     return Err(BlendError::TrimmingFailure { face: face_id });
                 }
             };

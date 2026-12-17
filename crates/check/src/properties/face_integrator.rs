@@ -2015,7 +2015,8 @@ fn cylinder_band_domain(
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Ok(None),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
         }
     }
     let [(a, sweep_a), (b, sweep_b)] = levels.as_slice() else {
@@ -4176,6 +4177,9 @@ fn planar_wire_monomial_moments(
         let dir_sign = if forward { 1.0 } else { -1.0 };
 
         match edge.curve() {
+            // Never on a planar face and outside the proven polynomial
+            // family: no moments, as for an unrecognized NURBS edge.
+            EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
             EdgeCurve::Line => {
                 // P(u) = start + (end - start)·u, u ∈ [0, 1].
                 let d = end - start;
@@ -5340,6 +5344,19 @@ fn wire_newell_normal(
                 for k in 0..ARC_SAMPLES {
                     let f = k as f64 / ARC_SAMPLES as f64;
                     pts.push(p.evaluate((to - from).fma(f, from)));
+                }
+            }
+            EdgeCurve::PerpendicularCylinderSection(s) => {
+                let (t0, t1) = edge
+                    .strict_domain()
+                    .map_err(crate::error::edge_domain_validation)?;
+                let (from, to) = if forward { (t0, t1) } else { (t1, t0) };
+                for k in 0..ARC_SAMPLES {
+                    let f = k as f64 / ARC_SAMPLES as f64;
+                    pts.push(remus_math::traits::ParametricCurve::evaluate(
+                        s.as_ref(),
+                        (to - from).fma(f, from),
+                    ));
                 }
             }
             EdgeCurve::Hyperbola(h) => {

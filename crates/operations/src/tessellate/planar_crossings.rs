@@ -375,7 +375,8 @@ fn bisect_chords(
         | EdgeCurve::Circle(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => None,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     };
     // The samplers' own expressions (see `sample_circle_uniform`), so an
     // inserted sample moves with a rigid translation exactly as its
@@ -397,6 +398,9 @@ fn bisect_chords(
             ),
             EdgeCurve::Hyperbola(hyperbola) => Some(hyperbola.evaluate(t)),
             EdgeCurve::Parabola(parabola) => Some(parabola.evaluate(t)),
+            EdgeCurve::PerpendicularCylinderSection(section) => Some(
+                remus_math::traits::ParametricCurve::evaluate(section.as_ref(), t),
+            ),
             EdgeCurve::NurbsCurve(nurbs) => Some(
                 anchored
                     .as_ref()
@@ -415,7 +419,8 @@ fn bisect_chords(
         | EdgeCurve::Circle(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => f64::INFINITY,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => f64::INFINITY,
     };
     let (Some(points), Some(params)) = (edge_points.get_mut(&edge), edge_params.get_mut(&edge))
     else {

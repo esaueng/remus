@@ -63,7 +63,8 @@ fn sphere_equator_is_a_partition_of_exact_circle_carriers() {
                         | EdgeCurve::Ellipse(_)
                         | EdgeCurve::NurbsCurve(_)
                         | EdgeCurve::Hyperbola(_)
-                        | EdgeCurve::Parabola(_) => {
+                        | EdgeCurve::Parabola(_)
+                        | EdgeCurve::PerpendicularCylinderSection(_) => {
                             panic!("sphere equator must retain a circle carrier")
                         }
                     };

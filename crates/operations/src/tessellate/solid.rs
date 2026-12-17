@@ -165,7 +165,8 @@ fn has_complete_circular_cylinder_rims(topo: &Topology, face: &remus_topology::f
             EdgeCurve::Ellipse(_)
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return false,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return false,
         }
     }
     if levels.len() != 2 || seam_directions.len() != 2 || seam_directions[0] == seam_directions[1] {
@@ -2181,6 +2182,7 @@ fn cylinder_strip_eligible(topo: &Topology, id: FaceId) -> bool {
                 EdgeCurve::Line
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_)
                 | EdgeCurve::Hyperbola(_),
             )
             | Err(_) => return false,

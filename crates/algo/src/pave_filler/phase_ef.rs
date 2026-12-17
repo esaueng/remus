@@ -2123,7 +2123,8 @@ fn legacy_reach_aabb(curve: &EdgeCurve, start: Point3, end: Point3) -> Option<Aa
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Parabola(_)
-        | EdgeCurve::Hyperbola(_) => return None,
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return None,
     };
     if !reach.is_finite() {
         return None;

@@ -914,6 +914,7 @@ fn edge_curve_tag(curve: &EdgeCurve) -> &'static str {
         EdgeCurve::Hyperbola(_) => "hyperbola",
         EdgeCurve::Parabola(_) => "parabola",
         EdgeCurve::NurbsCurve(_) => "NURBS curve",
+        EdgeCurve::PerpendicularCylinderSection(_) => "perpendicular cylinder section",
     }
 }
 
@@ -1091,7 +1092,9 @@ fn reject_variable_support_cliffs(
                             ellipse.u_axis() * ellipse.semi_major(),
                             ellipse.v_axis() * ellipse.semi_minor(),
                         ),
-                        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+                        EdgeCurve::Hyperbola(_)
+                        | EdgeCurve::Parabola(_)
+                        | EdgeCurve::PerpendicularCylinderSection(_) => {
                             return Err(crate::OperationsError::Blend(
                                 remus_blend::BlendError::UnsupportedVariableSupport {
                                     edge: *edge_id,

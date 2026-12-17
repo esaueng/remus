@@ -914,7 +914,8 @@ fn rational_conic_edge_image(
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => {
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => {
             return Err(crate::OperationsError::InvalidInput {
                 reason: "rational boundary conversion requires a Circle or Ellipse".into(),
             });
@@ -2196,6 +2197,27 @@ pub(crate) fn transform_edge_curve_with_trim(
                 trim,
             )
         }
+        // Exact under an orientation-preserving similarity whose image the
+        // section's own qualification accepts; refused otherwise, never
+        // approximated.
+        EdgeCurve::PerpendicularCylinderSection(section) => {
+            let data = section.data();
+            let image = section
+                .similarity_image(
+                    matrix.mul_point(data.center),
+                    transform_dir(data.small_axis),
+                    transform_dir(data.large_axis),
+                    transform_dir(data.small_axis.cross(data.large_axis)),
+                )
+                .map_err(|error| crate::OperationsError::Unsupported {
+                    operation: "transform",
+                    reason: format!("perpendicular cylinder section edge: {error}"),
+                })?;
+            (
+                Some(EdgeCurve::PerpendicularCylinderSection(Box::new(image))),
+                trim,
+            )
+        }
         EdgeCurve::Circle(c) => {
             let new_center = matrix.mul_point(c.center());
             let new_u = transform_dir(c.u_axis());
@@ -2633,7 +2655,8 @@ pub(crate) fn transform_open_conic(
         EdgeCurve::Line
         | EdgeCurve::Circle(_)
         | EdgeCurve::Ellipse(_)
-        | EdgeCurve::NurbsCurve(_) => Err(crate::OperationsError::Unsupported {
+        | EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => Err(crate::OperationsError::Unsupported {
             operation: "transform",
             reason: format!(
                 "transform_open_conic called with `{}`, which is not an \

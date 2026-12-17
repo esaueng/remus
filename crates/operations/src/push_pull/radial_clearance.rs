@@ -106,7 +106,8 @@ pub(super) fn cylinder_envelope(
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Parabola(_)
-            | EdgeCurve::Hyperbola(_) => return None,
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         }
     }
     radius.is_finite().then_some(radius)
