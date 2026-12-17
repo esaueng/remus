@@ -851,9 +851,18 @@ pub fn sample_wire_positions(
     use remus_topology::edge::EdgeCurve;
 
     let mut positions = Vec::new();
-    // The index of the last perpendicular section sample past the vertex its
-    // edge arrives at, which no weld may drop (see that arm below).
+    // The last section sample and the shared endpoint that follows it
+    // must stay distinct even if their separation is below the wire weld.
     let mut necessary: Option<usize> = None;
+    let keep = |points: &[Point3], pt: Point3, protected: Option<usize>| {
+        points.last().is_none_or(|last| {
+            if protected == Some(points.len() - 1) {
+                *last != pt
+            } else {
+                (*last - pt).length() > tol
+            }
+        })
+    };
 
     // Half-open in TRAVERSAL order: emit the vertex the wire arrives at and
     // stop one step short of the vertex it leaves at, which the next edge
@@ -869,7 +878,8 @@ pub fn sample_wire_positions(
                              t_for_index: &dyn Fn(usize) -> f64,
                              n_samples: usize,
                              forward: bool,
-                             positions: &mut Vec<Point3>| {
+                             positions: &mut Vec<Point3>,
+                             protected: Option<usize>| {
         let indices: Box<dyn Iterator<Item = usize>> = if forward {
             Box::new(0..n_samples)
         } else {
@@ -887,10 +897,7 @@ pub fn sample_wire_positions(
             #[allow(clippy::cast_precision_loss)]
             let t = t_for_index(i);
             let pt = evaluate(t);
-            if positions
-                .last()
-                .is_none_or(|p: &Point3| (*p - pt).length() > tol)
-            {
+            if keep(positions, pt, protected) {
                 positions.push(pt);
             }
         }
@@ -917,6 +924,7 @@ pub fn sample_wire_positions(
                     n_samples,
                     oe.is_forward(),
                     &mut positions,
+                    necessary,
                 );
             }
             EdgeCurve::Ellipse(ellipse) => {
@@ -942,15 +950,11 @@ pub fn sample_wire_positions(
                     n_samples,
                     oe.is_forward(),
                     &mut positions,
+                    necessary,
                 );
             }
-            // The edge's shared adaptive sequence (see `section_params`),
-            // half-open in traversal order like every other curve. Only the
-            // vertex it arrives at is welded to the previous edge by `tol`:
-            // every later sample is certified necessary (near a quarter turn
-            // of nearly equal radii they lie closer than `tol` while the
-            // tangent turns a right angle between them), so it is dropped
-            // only when it repeats the previous point exactly.
+            // The preceding edge is half-open. This edge supplies the
+            // junction, even when the previous sample is within tolerance.
             EdgeCurve::PerpendicularCylinderSection(s) => {
                 let params =
                     section_params(edge, s, deflection, angular_tol, "section wire sampling")?;
@@ -960,21 +964,12 @@ pub fn sample_wire_positions(
                 } else {
                     Box::new((1..=n).rev())
                 };
-                for (k, i) in indices.enumerate() {
+                for i in indices {
                     let pt = remus_math::traits::ParametricCurve::evaluate(s.as_ref(), params[i]);
-                    let keep = positions.last().is_none_or(|p: &Point3| {
-                        if k == 0 {
-                            (*p - pt).length() > tol
-                        } else {
-                            *p != pt
-                        }
-                    });
-                    if keep {
+                    if positions.last() != Some(&pt) {
                         positions.push(pt);
-                        if k > 0 {
-                            necessary = Some(positions.len() - 1);
-                        }
                     }
+                    necessary = positions.len().checked_sub(1);
                 }
             }
             // Unbounded branches: `project` inverts the parameterization
@@ -997,6 +992,7 @@ pub fn sample_wire_positions(
                     n_samples,
                     oe.is_forward(),
                     &mut positions,
+                    necessary,
                 );
             }
             EdgeCurve::Parabola(p) => {
@@ -1015,6 +1011,7 @@ pub fn sample_wire_positions(
                     n_samples,
                     oe.is_forward(),
                     &mut positions,
+                    necessary,
                 );
             }
             EdgeCurve::NurbsCurve(nurbs) => {
@@ -1063,6 +1060,7 @@ pub fn sample_wire_positions(
                     n_samples,
                     forward,
                     &mut positions,
+                    necessary,
                 );
             }
             EdgeCurve::Line => {
@@ -1072,10 +1070,7 @@ pub fn sample_wire_positions(
                     edge.end()
                 };
                 let pt = topo.vertex(vid)?.point();
-                if positions
-                    .last()
-                    .is_none_or(|p: &Point3| (*p - pt).length() > tol)
-                {
+                if keep(&positions, pt, necessary) {
                     positions.push(pt);
                 }
             }

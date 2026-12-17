@@ -833,6 +833,13 @@ fn close_section_samples_stay_shared_vertices_of_the_solid() {
         let (topo, solid) = inside_both(12.0, 12.0f64.next_up(), seam);
         let refused =
             tessellate_solid_grouped_with_tolerance(&topo, solid, 0.005, 0.5).unwrap_err();
+        let ungrouped =
+            crate::tessellate::tessellate_solid_with_tolerance(&topo, solid, 0.005, 0.5)
+                .unwrap_err();
+        assert!(
+            ungrouped.to_string().contains("cannot keep sample"),
+            "{ungrouped}"
+        );
         assert!(
             refused.to_string().contains("cannot keep sample"),
             "seam {seam}: {refused}"
@@ -1025,4 +1032,133 @@ fn section_band_to_a_level_rim_meshes_in_the_unrolled_chart() {
             );
         }
     }
+}
+
+fn split_loop(r: f64) -> (Topology, [EdgeId; 2], PerpendicularCylinderSectionCurve) {
+    let curve = carrier(r, r.next_up(), PerpendicularSectionSide::Positive);
+    let mut topo = Topology::new();
+    let first = section_edge(&mut topo, &curve, (0.0, FRAC_PI_2));
+    let data = topo.edge(first).unwrap();
+    let mut next = Edge::new(data.end(), data.start(), data.curve().clone());
+    next.set_trim(Some((FRAC_PI_2, TAU)));
+    let second = topo.add_edge(next);
+    (topo, [first, second], curve)
+}
+
+#[test]
+fn split_section_walk_keeps_the_shared_quarter_turn() {
+    let (topo, edges, curve) = split_loop(12.0);
+    for forward in [true, false] {
+        let mut uses = edges.map(|edge| OrientedEdge::new(edge, forward));
+        if !forward {
+            uses.reverse();
+        }
+        let wire = Wire::new(uses.to_vec(), true).unwrap();
+        let mut expected = Vec::new();
+        for oe in wire.edges() {
+            let (_, mut params) = samples(&topo, oe.edge(), 0.005, 0.5);
+            if !forward {
+                params.reverse();
+            }
+            params.pop();
+            expected.extend(params.into_iter().map(|t| curve.evaluate(t)));
+        }
+        let actual = sample_wire_positions(&topo, &wire, 1e-7, 0.005, 0.5).unwrap();
+        assert!(
+            actual.contains(&curve.evaluate(FRAC_PI_2)),
+            "forward={forward}"
+        );
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn split_section_pool_shares_only_the_true_junctions() {
+    use crate::tessellate::boundary_plan::BoundaryPlan;
+    // At radius 1 the incoming edge's penultimate sample shares a grid
+    // cell with the junction and the next edge's first interior sample.
+    let (topo, [a, b], _) = split_loop(1.0);
+    let mut points = remus_math::det_hash::DetHashMap::default();
+    let mut params = remus_math::det_hash::DetHashMap::default();
+    for edge in [a, b] {
+        let (pts, ts) = samples(&topo, edge, 0.005, 0.5);
+        points.insert(edge.index(), pts);
+        params.insert(edge.index(), ts.into_iter().map(Some).collect());
+    }
+    let plan = BoundaryPlan::from_samples(&topo, points, params, 0.005, 0.5, false);
+    let left = &plan.edge_chains[&a.index()];
+    let right = &plan.edge_chains[&b.index()];
+    assert_eq!(left.last(), right.first());
+    assert_eq!(right.last(), left.first());
+    for edge in [a, b] {
+        for (&id, &pt) in plan.edge_chains[&edge.index()]
+            .iter()
+            .zip(&plan.edge_points[&edge.index()])
+        {
+            assert_eq!(plan.merged.positions[id as usize], pt);
+        }
+    }
+}
+
+/// Both faces mention all three sample IDs, but the second crosses the
+/// first segment. With unmatched edges the closing weld coalesces 0 and 1.
+#[test]
+fn split_section_mesh_requires_segments_after_welding() {
+    use crate::tessellate::{mesh_ops::weld_boundary_vertices, solid::keeps_section_samples};
+    let (topo, solid) = inside_both(5.0, 10.0, 0.0);
+    let faces = remus_topology::explorer::solid_faces(&topo, solid).unwrap();
+    let owners = remus_topology::explorer::edge_to_face_map_for_faces(&topo, &faces).unwrap();
+    let (&edge, pair) = owners
+        .iter()
+        .find(|(_, pair)| pair.len() == 2 && pair[0] != pair[1])
+        .unwrap();
+    let mut chains = remus_math::det_hash::DetHashMap::default();
+    chains.insert(edge, vec![0, 1, 2]);
+    let mut mesh = TriangleMesh {
+        positions: vec![
+            ORIGIN,
+            Point3::new(0.005, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+            Point3::new(0.0, -1.0, 0.0),
+        ],
+        normals: vec![Z; 5],
+        indices: vec![0, 1, 3, 1, 2, 3, 1, 0, 4, 2, 1, 4],
+    };
+    let mut labels = vec![0, 0, 1, 1];
+    let validate = |mesh: &TriangleMesh, labels: &[u32]| {
+        keeps_section_samples(&[(edge, pair.as_slice())], &chains, mesh, pair, labels)
+    };
+    validate(&mesh, &labels).unwrap();
+
+    // Even with both segments initially intact, an unrelated opening
+    // touching sample 1 can put it and endpoint 0 into the weld set.
+    let mut opened = mesh.clone();
+    opened
+        .positions
+        .extend([Point3::new(0.5, 0.0, 1.0), Point3::new(1.0, 0.0, 1.0)]);
+    opened.normals.extend([Z, Z]);
+    opened.indices.extend([1, 5, 6]);
+    let mut opened_labels = vec![0, 0, 1, 1, 0];
+    validate(&opened, &opened_labels).unwrap();
+    assert!(weld_boundary_vertices(
+        &mut opened,
+        0.005,
+        Some(&mut opened_labels)
+    ));
+    assert!(!opened.indices.contains(&1));
+    assert!(validate(&opened, &opened_labels).is_err());
+
+    mesh.indices[6..].copy_from_slice(&[2, 0, 4, 1, 2, 4]);
+    let missing = validate(&mesh, &labels);
+    assert!(weld_boundary_vertices(&mut mesh, 0.005, Some(&mut labels)));
+    assert!(!mesh.indices.contains(&1));
+    assert!(
+        missing.is_err(),
+        "a shared sample without the segment was accepted"
+    );
+    assert!(
+        validate(&mesh, &labels).is_err(),
+        "a welded-away junction was accepted"
+    );
 }

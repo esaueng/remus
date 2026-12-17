@@ -169,12 +169,16 @@ carrier still samples the negated parameters.
 
 Near a quarter turn of radii one unit in the last place apart, certified
 samples lie closer than the wire tolerance and the boundary plan's merge
-grid. The wire walk welds a section only at the vertex it arrives at, and
-the plan gives a section sample its own global vertex when an earlier,
-different sample of the chain took its merge cell. A curved face whose
-triangles still leave a sample out (the wall's chart drops boundary points
-within its duplicate tolerance) is refused naming the sample, rather than
-meshed with the angular tolerance broken.
+grid. The half-open wire walk keeps the junction supplied by the next
+edge even when it lies within the wire tolerance of an interior sample.
+The boundary plan gives distinct section points separate vertex IDs and
+reuses the same ID for a shared endpoint across split pieces.
+
+For solid meshes, each consecutive pair of section samples must still
+form a triangle edge on each owning face after welding, deduplication
+and gap filling. A missing or extra use causes a refusal identifying the
+face, edge and segment. Ungrouped requests retain face labels internally
+for this check only when there are section edges.
 
 Every deflection-driven sampler of the edge shares that sequence: the
 sample count, the shared-boundary plan's points and retained parameters,

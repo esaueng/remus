@@ -2283,8 +2283,18 @@ fn tessellate_faces_core(
 
     // When tracking, `tri_faces` runs parallel to the mesh triangles:
     // tri_faces[t] is the index (into `all_faces`) of the face that produced
-    // triangle t. The ungrouped caller skips this bookkeeping entirely.
-    let mut tri_faces: Option<Vec<u32>> = track_faces.then(Vec::new);
+    // triangle t. Even an ungrouped request needs these labels internally
+    // when checking section segments after the final weld.
+    let sections: Vec<_> = edge_face_map
+        .iter()
+        .filter_map(|(&edge, faces)| {
+            plan.authorities
+                .get(&edge)
+                .filter(|authority| authority.curve_tag == super::boundary_plan::SECTION_TAG)
+                .map(|_| (edge, faces.as_slice()))
+        })
+        .collect();
+    let mut tri_faces: Option<Vec<u32>> = (track_faces || !sections.is_empty()).then(Vec::new);
     #[allow(clippy::items_after_statements)]
     struct CdtJob {
         face_index: u32,
@@ -2681,12 +2691,6 @@ fn tessellate_faces_core(
                 &mut plan.point_to_global,
             ) {
                 Ok(()) => {
-                    keeps_section_samples(
-                        topo,
-                        face_id,
-                        &plan.edge_chains,
-                        &plan.merged.indices[face_start * 3..],
-                    )?;
                     if let Some(tf) = tri_faces.as_mut() {
                         #[allow(clippy::cast_possible_truncation)]
                         tf.resize(plan.merged.indices.len() / 3, fi as u32);
@@ -2728,12 +2732,6 @@ fn tessellate_faces_core(
                 &plan.point_to_global,
             );
         }
-        keeps_section_samples(
-            topo,
-            face_id,
-            &plan.edge_chains,
-            &plan.merged.indices[face_start * 3..],
-        )?;
         // Attribute every triangle appended by this face so `tri_faces` stays
         // parallel to the triangle list.
         if let Some(tf) = tri_faces.as_mut() {
@@ -2918,6 +2916,21 @@ fn tessellate_faces_core(
         fill_sub_deflection_triangular_gaps(&mut plan.merged, plan.deflection, tri_faces.as_mut());
     }
 
+    // Check after every pass that can change connectivity, while the
+    // original boundary-pool vertex IDs still address the mesh.
+    if !sections.is_empty() {
+        keeps_section_samples(
+            &sections,
+            &plan.edge_chains,
+            &plan.merged,
+            all_faces,
+            tri_faces.as_deref().unwrap_or_default(),
+        )?;
+    }
+    if !track_faces {
+        tri_faces = None;
+    }
+
     if allow_analytic_hemisphere {
         // The smooth equator's topology partitions need not coincide with the
         // analytic grid. Discard unused pool samples before transferring the
@@ -2946,54 +2959,62 @@ fn tessellate_faces_core(
     Ok((plan.merged, tri_faces, all_faces.len()))
 }
 
-/// Refuse a face mesh that leaves out a sample of a perpendicular cylinder
-/// section edge bounding it.
-///
-/// Each such sample is certified necessary (see
-/// `edge_sampling::section_params`) and keeps its own global id in the plan
-/// even where two share a merge cell. A face mesher that cannot separate
-/// two of them (a chart whose duplicate tolerance they fall within, near a
-/// quarter turn of nearly equal radii) leaves one out of its triangles; the
-/// closing weld would then fold the samples together again, and the
-/// section's tangent would turn past the angular tolerance between the
-/// vertices left. That mesh is refused here instead, naming the face and the
-/// sample, rather than returned with the tolerance silently broken.
-fn keeps_section_samples(
-    topo: &Topology,
-    face_id: FaceId,
+/// Each consecutive pair in a certified chain must occur as a triangle
+/// edge on each owning face. Merely using the vertices somewhere on the
+/// face misses shortcuts across the rim. Count each seam use separately.
+pub(super) fn keeps_section_samples(
+    sections: &[(usize, &[FaceId])],
     chains: &DetHashMap<usize, Vec<u32>>,
-    indices: &[u32],
+    mesh: &TriangleMesh,
+    faces: &[FaceId],
+    labels: &[u32],
 ) -> Result<(), crate::OperationsError> {
-    let face = topo.face(face_id)?;
-    let mut sections: Vec<usize> = Vec::new();
-    for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
-        for oriented in topo.wire(wire_id)?.edges() {
-            if matches!(
-                topo.edge(oriented.edge())?.curve(),
-                EdgeCurve::PerpendicularCylinderSection(_)
-            ) {
-                sections.push(oriented.edge().index());
+    let key = |face: FaceId, a: u32, b: u32| (face.index(), a.min(b), a.max(b));
+    let mut required = DetHashMap::default();
+    let mut last_sample = 0;
+    for &(edge, owners) in sections {
+        let chain = chains.get(&edge).filter(|c| c.len() >= 2).ok_or_else(|| {
+            crate::OperationsError::InvalidInput {
+                reason: format!("perpendicular section edge {edge} has no sample chain"),
+            }
+        })?;
+        for (position, pair) in chain.windows(2).enumerate() {
+            last_sample = last_sample.max(pair[0]).max(pair[1]);
+            for &face in owners {
+                let entry = required
+                    .entry(key(face, pair[0], pair[1]))
+                    .or_insert((edge, position, 0_i64));
+                entry.2 += 1;
             }
         }
     }
-    if sections.is_empty() {
-        return Ok(());
-    }
-    let used: DetHashSet<u32> = indices.iter().copied().collect();
-    for edge_index in sections {
-        let Some(chain) = chains.get(&edge_index) else {
+    for (tri, &label) in mesh.indices.chunks_exact(3).zip(labels) {
+        let Some(&face) = faces.get(label as usize) else {
             continue;
         };
-        if let Some(position) = chain.iter().position(|gid| !used.contains(gid)) {
-            return Err(crate::OperationsError::InvalidInput {
-                reason: format!(
-                    "face {} cannot keep sample {position} of perpendicular section edge \
-                     {edge_index}: its triangulation merges samples the deflection and \
-                     angular tolerance need apart; increase the angular tolerance",
-                    face_id.index()
-                ),
-            });
+        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            // Interior vertices normally follow the entire boundary pool.
+            if a <= last_sample
+                && b <= last_sample
+                && let Some(entry) = required.get_mut(&key(face, a, b))
+            {
+                entry.2 -= 1;
+            }
         }
+    }
+    // Report in face and sample order independently of map iteration.
+    if let Some((face, edge, position)) = required
+        .iter()
+        .filter_map(|(&(face, _, _), &(edge, pos, count))| {
+            (count != 0).then_some((face, edge, pos))
+        })
+        .min()
+    {
+        return Err(crate::OperationsError::InvalidInput {
+            reason: format!(
+                "face {face} cannot keep sample segment {position} of perpendicular section edge {edge} at the requested mesh tolerances"
+            ),
+        });
     }
     Ok(())
 }
