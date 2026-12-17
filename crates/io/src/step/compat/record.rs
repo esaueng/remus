@@ -21,12 +21,19 @@
 //! | 32, 33 | tolerance, certified bound |
 //! | 34 | span count |
 //!
-//! Nothing in a record is trusted. [`recover`] rederives the carrier from
-//! the *imported* support surfaces (standard STEP geometry read on its
-//! own), requires every recorded quantity to agree with what it rederives,
-//! rebuilds the spline the record describes and re-certifies the imported
-//! spline against the exact section. Any disagreement refuses the recovery
-//! and leaves the certified spline as the edge's geometry.
+//! Every length is in the file's length unit, before any conversion a
+//! reader applies to millimetres; recovery works on the file's own values.
+//!
+//! Nothing in a record is trusted, and nothing in it widens what recovery
+//! accepts: the record's tolerance and bound never serve as an acceptance
+//! threshold. [`recover`] rederives the carrier from the *imported* support
+//! surfaces (standard STEP geometry read on its own), requires every
+//! recorded quantity to equal what it rederives, rebuilds the canonical
+//! spline from those supports and the record's trim, tolerance and span
+//! count, and requires the imported spline, its ends and the edge's
+//! vertices to agree with it within a budget computed from the rebuild's
+//! own rounding enclosures (a few ulps). Any disagreement refuses the
+//! recovery and leaves the certified spline as the edge's geometry.
 
 use std::fmt::Write as _;
 
@@ -36,8 +43,11 @@ use remus_math::surfaces::CylindricalSurface;
 use remus_math::vec::{Point3, Vec3};
 
 use super::carrier::{Carrier, rederive};
-use super::certify::{CertifiedSpline, MAX_SPANS, breaks_of, build, check_trim};
-use super::{Refusal, Side};
+use super::certify::{
+    CertifiedSpline, MAX_SPANS, approximate, breaks_of, build, check_trim, distance_upper,
+};
+use super::interval::add_upper;
+use super::{CompatibilityRequest, LengthUnit, Refusal, Side};
 
 /// The name of the property that carries a record.
 pub const PROPERTY_NAME: &str = "remus perpendicular cylinder section";
@@ -47,11 +57,8 @@ const VERSION: &str = "v1";
 const WORD: usize = 16;
 /// Numbers in a `v1` record.
 const FIELDS: usize = 35;
-
-/// Relative slack allowed between a recorded bound and the recomputed one:
-/// the imported supports may differ from the written ones by the reader's
-/// re-normalization of an axis.
-const BOUND_SLACK: f64 = 1e-6;
+/// The exact length of a canonical `v1` payload.
+const PAYLOAD_LENGTH: usize = VERSION.len() + FIELDS * (WORD + 1);
 
 /// A support cylinder as recorded.
 #[derive(Debug, Clone, Copy)]
@@ -116,19 +123,23 @@ fn read_sense(value: f64) -> Option<bool> {
     }
 }
 
+/// A positive normal double: the only acceptable radius, tolerance, bound
+/// or unit (a subnormal one is below every certifiable scale).
+fn positive_normal(value: f64) -> bool {
+    value.is_normal() && value > 0.0
+}
+
 impl SectionRecord {
-    /// The record of a certified spline built on `carrier`, written into a
-    /// file whose length unit is `length_scale_to_mm` millimetres.
+    /// The record of a certified spline built on `carrier`.
     pub fn issue(
         carrier: &Carrier,
         spline: &CertifiedSpline,
         supports: (&CylindricalSurface, &CylindricalSurface),
         senses: (bool, bool, bool),
-        length_scale_to_mm: f64,
     ) -> Self {
         let breaks = &spline.breaks;
         Self {
-            length_scale_to_mm,
+            length_scale_to_mm: spline.unit.scale_to_mm(),
             side: carrier.side,
             radius: carrier.radius,
             big: carrier.big,
@@ -170,11 +181,15 @@ impl SectionRecord {
 
     /// A record from its flat form, or `None` unless it is well formed:
     /// exactly [`FIELDS`] finite numbers, signs exactly `±1`, positive
-    /// radii with `r < R`, a positive unit, a valid trim, a positive
-    /// tolerance no smaller than the bound, and a whole span count within
-    /// the ceiling.
+    /// normal radii with `r < R`, unit, tolerance and bound, a valid trim,
+    /// a bound no larger than the tolerance, and a whole span count from
+    /// one to [`MAX_SPANS`] (checked before it is converted).
     pub fn from_values(values: &[f64]) -> Option<Self> {
         if values.len() != FIELDS || !values.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        let spans = values[34];
+        if !(spans.fract() == 0.0 && spans >= 1.0 && spans <= MAX_SPANS as f64) {
             return None;
         }
         let point = |at: usize| Point3::new(values[at], values[at + 1], values[at + 2]);
@@ -205,19 +220,21 @@ impl SectionRecord {
             trim: (values[30], values[31]),
             tolerance: values[32],
             bound: values[33],
-            spans: values[34] as usize,
+            spans: spans as usize,
         };
-        let spans_whole = values[34].fract() == 0.0 && values[34] >= 1.0;
-        let sound = record.length_scale_to_mm > 0.0
-            && record.radius > 0.0
+        let sound = [
+            record.length_scale_to_mm,
+            record.radius,
+            record.big,
+            record.run.radius,
+            record.branch.radius,
+            record.tolerance,
+            record.bound,
+        ]
+        .into_iter()
+        .all(positive_normal)
             && record.radius < record.big
-            && record.run.radius > 0.0
-            && record.branch.radius > 0.0
-            && record.tolerance > 0.0
-            && record.bound >= 0.0
             && record.bound <= record.tolerance
-            && spans_whole
-            && record.spans <= MAX_SPANS
             && check_trim(record.trim).is_ok();
         sound.then_some(record)
     }
@@ -236,7 +253,7 @@ impl SectionRecord {
 /// form as its bit pattern.
 pub fn encode(record: &SectionRecord) -> String {
     let values = record.to_values();
-    let mut text = String::with_capacity(VERSION.len() + values.len() * (WORD + 1));
+    let mut text = String::with_capacity(PAYLOAD_LENGTH);
     text.push_str(VERSION);
     for value in values {
         let _ = write!(text, " {:016x}", value.to_bits());
@@ -245,30 +262,38 @@ pub fn encode(record: &SectionRecord) -> String {
 }
 
 /// The record a payload [`encode`] wrote, or `None` for any other text.
+/// The length is checked before anything is split or allocated.
 pub fn decode(text: &str) -> Option<SectionRecord> {
+    if text.len() != PAYLOAD_LENGTH {
+        return None;
+    }
     let mut words = text.split(' ');
     if words.next()? != VERSION {
         return None;
     }
-    let values = words
-        .map(|word| {
-            let lower_hex = word.len() == WORD
-                && word
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-            if lower_hex {
-                u64::from_str_radix(word, 16).ok().map(f64::from_bits)
-            } else {
-                None
-            }
-        })
-        .collect::<Option<Vec<f64>>>()?;
+    let mut values = [0.0_f64; FIELDS];
+    let mut count = 0;
+    for word in words {
+        let lower_hex = word.len() == WORD
+            && word
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if !lower_hex || count == FIELDS {
+            return None;
+        }
+        values[count] = f64::from_bits(u64::from_str_radix(word, 16).ok()?);
+        count += 1;
+    }
+    if count != FIELDS {
+        return None;
+    }
     SectionRecord::from_values(&values)
 }
 
-/// An edge as imported from STEP: the two face supports read from their
-/// own `CYLINDRICAL_SURFACE` entities, the face and edge senses, the edge's
-/// B-spline and the file's length unit.
+/// An edge as imported from STEP, in the file's own length unit: the two
+/// face supports read from their own `CYLINDRICAL_SURFACE` entities, the
+/// face and edge senses, the edge's B-spline, the edge's start and end
+/// vertex points in the edge's orientation, and the file's length unit.
 #[derive(Debug, Clone, Copy)]
 pub struct ImportedEdge<'a> {
     pub run: &'a CylindricalSurface,
@@ -277,6 +302,8 @@ pub struct ImportedEdge<'a> {
     pub branch_sense: bool,
     pub edge_sense: bool,
     pub curve: &'a NurbsCurve,
+    pub start: Point3,
+    pub end: Point3,
     pub length_scale_to_mm: f64,
 }
 
@@ -290,8 +317,8 @@ pub struct Recovered {
     pub trim: (f64, f64),
     /// Whether the edge runs with the section's parameter.
     pub edge_sense: bool,
-    /// The recomputed bound on the imported spline's distance from the
-    /// exact section over the trim.
+    /// The rebuilt bound on the imported spline's distance from the exact
+    /// section over the trim, in the file's length unit.
     pub deviation: f64,
 }
 
@@ -299,17 +326,21 @@ pub struct Recovered {
 ///
 /// # Errors
 ///
-/// [`Refusal::MalformedRecord`] for text that is not a canonical `v1`
-/// payload; [`Refusal::UnitMismatch`], [`Refusal::SupportMismatch`] and
-/// [`Refusal::RecordMismatch`] when the record disagrees with the file or
-/// with what the imported supports rederive; [`Refusal::SplineMismatch`]
-/// when the imported spline is not the one the record describes or lies
-/// outside the tolerance; [`Refusal::BoundUnderstated`] when the recorded
-/// bound is smaller than the recomputed one; and any refusal of the
-/// carrier rederivation itself.
+/// [`Refusal::MalformedRecord`] for text that is not a canonical,
+/// well-formed `v1` payload; [`Refusal::UnitMismatch`],
+/// [`Refusal::SupportMismatch`] and [`Refusal::RecordMismatch`] when the
+/// record disagrees with the file or with what the imported supports
+/// rederive; [`Refusal::SplineMismatch`] when the imported spline is not the
+/// canonical one; [`Refusal::AmbiguousSide`] when it would equally match
+/// the other side; [`Refusal::EndpointMismatch`] when the edge's vertices
+/// are not its ends in the edge's orientation; [`Refusal::BoundMismatch`]
+/// when the recorded bound is not the rebuilt one; and any refusal of the
+/// carrier rederivation or of the canonical rebuild itself.
 pub fn recover(text: &str, edge: &ImportedEdge<'_>) -> Result<Recovered, Refusal> {
     let record = decode(text).ok_or(Refusal::MalformedRecord)?;
-    if record.length_scale_to_mm.to_bits() != edge.length_scale_to_mm.to_bits() {
+    let unit =
+        LengthUnit::from_scale_to_mm(edge.length_scale_to_mm).map_err(|_| Refusal::UnitMismatch)?;
+    if record.length_scale_to_mm.to_bits() != unit.scale_to_mm().to_bits() {
         return Err(Refusal::UnitMismatch);
     }
     let senses_agree = record.run_sense == edge.run_sense
@@ -323,39 +354,53 @@ pub fn recover(text: &str, edge: &ImportedEdge<'_>) -> Result<Recovered, Refusal
     }
 
     let (carrier, section) = rederive(edge.run, edge.branch, record.side)?;
-    let axes_agree =
-        near_axis(record.small, carrier.small) && near_axis(record.large, carrier.large);
-    let center_agrees = (record.center - carrier.center).length() <= 2.0 * carrier.allowance;
-    if record.radius.to_bits() != carrier.radius.to_bits()
-        || record.big.to_bits() != carrier.big.to_bits()
-        || !axes_agree
-        || !center_agrees
+    let same = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    if !(same(&[record.radius, record.big], &[carrier.radius, carrier.big])
+        && same(&record.center.0, &carrier.center.0)
+        && same(&record.small.0, &carrier.small.0)
+        && same(&record.large.0, &carrier.large.0))
     {
         return Err(Refusal::RecordMismatch);
     }
 
+    // The structure, span count and trim, before anything is rebuilt.
+    let knots = edge.curve.knots().len();
+    if knots != 2 * record.spans + 6 {
+        return Err(Refusal::SplineMismatch);
+    }
     let breaks = breaks_of(edge.curve).ok_or(Refusal::SplineMismatch)?;
     let ends = (breaks[0], breaks[breaks.len() - 1]);
-    if breaks.len() - 1 != record.spans
-        || ends.0.to_bits() != record.trim.0.to_bits()
-        || ends.1.to_bits() != record.trim.1.to_bits()
-    {
+    if ends.0.to_bits() != record.trim.0.to_bits() || ends.1.to_bits() != record.trim.1.to_bits() {
         return Err(Refusal::SplineMismatch);
     }
-    let rebuilt = build(&carrier, &breaks, record.tolerance)?;
-    let displacement = rebuilt
-        .curve
-        .control_points()
-        .iter()
-        .zip(edge.curve.control_points())
-        .map(|(a, b)| (*a - *b).length())
-        .fold(0.0_f64, f64::max);
-    let deviation = rebuilt.certificate.total + displacement;
-    if deviation.is_nan() || deviation > record.tolerance {
+
+    // The canonical spline: what the writer's construction gives for the
+    // imported supports, the recorded trim and tolerance and exactly the
+    // recorded span count. Its knots must be the imported ones, so neither
+    // the tolerance nor the span count can be inflated or deflated.
+    let request = CompatibilityRequest {
+        tolerance: record.tolerance,
+        max_spans: record.spans,
+        unit,
+    };
+    let canonical =
+        approximate(&carrier, record.trim, &request).map_err(|_| Refusal::SplineMismatch)?;
+    let same_knots = canonical.breaks.len() == breaks.len() && same(&canonical.breaks, &breaks);
+    if !same_knots {
         return Err(Refusal::SplineMismatch);
     }
-    if deviation > record.bound * (1.0 + BOUND_SLACK) + carrier.point_error {
-        return Err(Refusal::BoundUnderstated);
+    let displacement = agreement(&canonical, edge.curve).ok_or(Refusal::SplineMismatch)?;
+    if other_side_agrees(edge, &record, &breaks, unit) {
+        return Err(Refusal::AmbiguousSide);
+    }
+    endpoints(&canonical, edge)?;
+    if record.bound.to_bits() != canonical.certificate.total.to_bits() {
+        return Err(Refusal::BoundMismatch);
+    }
+
+    let deviation = add_upper(&[canonical.certificate.total, displacement]);
+    if !deviation.is_finite() {
+        return Err(Refusal::SplineMismatch);
     }
     Ok(Recovered {
         section,
@@ -366,23 +411,75 @@ pub fn recover(text: &str, edge: &ImportedEdge<'_>) -> Result<Recovered, Refusal
     })
 }
 
-/// A recorded support agrees with an imported one: radius and origin bit
-/// for bit (both travel as round-trip reals), the axis within the few ulps
-/// a reader's re-normalization can move it.
-fn same_support(recorded: &Support, imported: &CylindricalSurface) -> bool {
-    let origin = imported.origin();
-    recorded.radius.to_bits() == imported.radius().to_bits()
-        && recorded
-            .origin
-            .0
-            .iter()
-            .zip(origin.0)
-            .all(|(a, b)| a.to_bits() == b.to_bits())
-        && near_axis(recorded.axis, imported.axis())
+/// The largest displacement of `curve`'s control points from the canonical
+/// ones, or `None` if any exceeds twice its canonical budget. Both
+/// splines' control points lie within their budgets of the same exact
+/// control points (the budget covers the frame, evaluation, unit change
+/// and decimal text), so twice the budget is the most two faithful copies
+/// can differ; it is a few ulps of the model scale and never depends on
+/// the record's tolerance or bound.
+fn agreement(canonical: &CertifiedSpline, curve: &NurbsCurve) -> Option<f64> {
+    let ours = canonical.curve.control_points();
+    let theirs = curve.control_points();
+    if ours.len() != theirs.len() || ours.len() != canonical.budgets.len() {
+        return None;
+    }
+    let mut largest = 0.0_f64;
+    for ((a, b), &budget) in ours.iter().zip(theirs).zip(&canonical.budgets) {
+        let distance = distance_upper(*a, *b);
+        if distance.is_nan() || distance > 2.0 * budget {
+            return None;
+        }
+        largest = largest.max(distance);
+    }
+    Some(largest)
 }
 
-fn near_axis(a: Vec3, b: Vec3) -> bool {
-    a.0.iter()
-        .zip(b.0)
-        .all(|(x, y)| (x - y).abs() <= 4.0 * f64::EPSILON)
+/// Whether the imported spline would also pass as the other side's
+/// canonical spline on the same knots: then the sides cannot be told apart
+/// at this scale and recovery is refused.
+fn other_side_agrees(
+    edge: &ImportedEdge<'_>,
+    record: &SectionRecord,
+    breaks: &[f64],
+    unit: LengthUnit,
+) -> bool {
+    let Ok((other, _)) = rederive(edge.run, edge.branch, record.side.other()) else {
+        return false;
+    };
+    build(&other, breaks, record.tolerance, unit)
+        .ok()
+        .and_then(|spline| agreement(&spline, edge.curve))
+        .is_some()
+}
+
+/// The edge's vertices must be the canonical spline's ends, in the edge's
+/// orientation, within twice the end control points' budgets.
+fn endpoints(canonical: &CertifiedSpline, edge: &ImportedEdge<'_>) -> Result<(), Refusal> {
+    let points = canonical.curve.control_points();
+    let last = points.len() - 1;
+    let (first, final_) = if edge.edge_sense {
+        (0, last)
+    } else {
+        (last, 0)
+    };
+    let near =
+        |vertex: Point3, i: usize| distance_upper(vertex, points[i]) <= 2.0 * canonical.budgets[i];
+    if near(edge.start, first) && near(edge.end, final_) {
+        Ok(())
+    } else {
+        Err(Refusal::EndpointMismatch)
+    }
+}
+
+/// A recorded support agrees with an imported one bit for bit: radius,
+/// origin and axis all travel as round-trip reals, and the canonical
+/// rebuild is only reproducible from identical supports. A reader that
+/// re-normalizes an axis therefore refuses recovery, and the spline stays.
+fn same_support(recorded: &Support, imported: &CylindricalSurface) -> bool {
+    recorded
+        .values()
+        .iter()
+        .zip(Support::of(imported).values())
+        .all(|(a, b)| a.to_bits() == b.to_bits())
 }

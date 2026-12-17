@@ -1,21 +1,37 @@
 //! The quartic carrier of an unequal-radius perpendicular cylinder section,
-//! rederived from its two support cylinders.
+//! rederived from its two support cylinders as rigorous enclosures.
 //!
 //! [`exact_perpendicular_cylinder_sections`] qualifies the pair (exactly
 //! orthogonal stored axes, exactly coplanar axis lines, resolved scale) and
 //! returns the two closed sections. Its carrier frame is private to the math
-//! crate, so this module rebuilds the same carrier from the supports with
-//! the same formulas, checks that it agrees with the qualified section, and
-//! bounds how far its stored `f64` frame lies from the true intersection of
-//! the two support cylinders taken as exact real surfaces.
+//! crate, so this module rebuilds the carrier from the supports and checks
+//! that it describes the same curve as the qualified section.
 //!
-//! In the frame `(L, S × L, S)` at the axis crossing `c`, with `S` the
-//! smaller cylinder's signed unit axis, `L` the larger one's, `r < R` the
-//! radii and `g = sqrt(R² − r²)`, the branch on side `σ = ±1` is
+//! With `S` and `L` the smaller and larger supports' stored axes, `Ŝ` and
+//! `L̂` their exact unit directions, `c` the exact axis crossing, `r < R`
+//! the radii and `g² = R² − r²`, the branch on side `σ = ±1` is
 //!
 //! ```text
-//! T(t) = c + r cos t · L + r sin t · (S × L) + σ S sqrt(g² + r² cos² t).
+//! T(t) = c + r cos t · L̂ + r sin t · (Ŝ × L̂) + σ Ŝ sqrt(g² + r² cos² t).
 //! ```
+//!
+//! That formula is exact for the supports taken as exact real surfaces
+//! because the math crate qualifies only exactly orthogonal, exactly
+//! coplanar stored axes: then the crossing is the foot of the branch origin
+//! on the run axis, `o + a ((p − o)·a)/(a·a)`, and `Ŝ ⟂ L̂` exactly.
+//!
+//! # Dynamic range
+//!
+//! Everything is evaluated in a *normalized* frame: the model divided by
+//! `2^e`, `e` the binary exponent of `R`, so that `R` lies in `[1, 2)`. A
+//! power-of-two change of units is exact for every value that stays normal;
+//! the qualified pair keeps `r >= 2⁻²⁶ R`, so the radii, their squares and
+//! the gap are normal there, whatever the model's own scale (`r` down to
+//! the least normal double, `R` up to `f64::MAX / 4`). An input that falls
+//! into the subnormal range when normalized is widened, not trusted.
+//! Every quantity is an outward-rounded [`Interval`] ([`super::interval`]),
+//! so the enclosures hold through rounding, underflow and cancellation; a
+//! non-finite enclosure refuses the pair.
 
 use remus_math::analytic_intersection::{
     PerpendicularCylinderSection, exact_perpendicular_cylinder_sections,
@@ -24,19 +40,23 @@ use remus_math::surfaces::CylindricalSurface;
 use remus_math::traits::ParametricCurve;
 use remus_math::vec::{Point3, Vec3};
 
+use super::interval::{IVec, Interval, exponent, pow2, scaled, sin_cos};
 use super::{Refusal, Side};
-
-const EPS: f64 = f64::EPSILON;
 
 /// Parameters at which the rebuilt carrier is compared with the qualified
 /// section: both pinch points, both extremes and the octants between them.
 const AGREEMENT_SAMPLES: usize = 16;
 
-/// The rederived carrier of one side of an unequal-radius pair, with the
-/// bound on how far its rounded frame lies from the exact section.
+/// Relative distance, in units of the normalized scale, within which the
+/// math crate's own (libm-evaluated) section must meet the enclosure. It
+/// only confirms that both describe the same side and parameterization;
+/// the two sides are at least `2r >= 2⁻²⁵` apart at `t = 0`.
+const AGREEMENT_LIMIT: f64 = 1.0 / (1u64 << 40) as f64;
+
+/// The rederived carrier of one side of an unequal-radius pair.
 #[derive(Debug, Clone)]
 pub struct Carrier {
-    /// The axis crossing, as computed here (not the math crate's value).
+    /// The axis crossing in model units: the midpoint of its enclosure.
     pub center: Point3,
     /// The smaller support's stored axis, signed as stored.
     pub small: Vec3,
@@ -44,52 +64,60 @@ pub struct Carrier {
     pub large: Vec3,
     /// Which branch of the section this is.
     pub side: Side,
-    /// The smaller radius `r`.
+    /// The smaller radius `r`, in model units.
     pub radius: f64,
-    /// The larger radius `R`.
+    /// The larger radius `R`, in model units.
     pub big: f64,
-    /// `sqrt(R² − r²)`, factored as the math crate factors it.
-    pub gap: f64,
-    /// `L r`.
-    u: Vec3,
-    /// `(S × L) r`.
-    v: Vec3,
-    /// `σ S`.
-    w: Vec3,
-    /// Bound on `|Q(t) − T(t)|` for every real `t`, where `Q` is this
-    /// carrier's formula evaluated in exact arithmetic on its stored `f64`
-    /// frame and `T` the exact section of the support cylinders.
-    pub allowance: f64,
-    /// Bound on the rounding error of [`Self::point`] at any parameter.
-    pub point_error: f64,
-    /// Bound on the rounding error of [`Self::velocity`] at any parameter.
-    pub velocity_error: f64,
+    /// The normalized frame is the model divided by `2^exponent`.
+    pub exponent: i32,
+    frame: Frame,
+}
+
+/// Enclosures in normalized units.
+#[derive(Debug, Clone)]
+struct Frame {
+    center: IVec,
+    /// `Ŝ`, `L̂` and `Ŝ × L̂`.
+    small: IVec,
+    large: IVec,
+    normal: IVec,
+    radius: Interval,
+    gap_squared: Interval,
+    sign: f64,
+    /// `max(R, |c|∞)`, at least one.
+    scale: f64,
 }
 
 impl Carrier {
-    /// `Q(t)` in floating point, with the math crate's arithmetic.
-    pub fn point(&self, t: f64) -> Point3 {
-        let (s, c) = t.sin_cos();
-        self.center + self.u * c + self.v * s + self.w * self.gap.hypot(self.radius * c)
+    /// An enclosure of `T(t)` in normalized units.
+    pub fn point(&self, t: f64) -> Option<IVec> {
+        self.node(t).map(|(point, _)| point)
     }
 
-    /// `Q'(t)` in floating point, with the math crate's arithmetic.
-    pub fn velocity(&self, t: f64) -> Vec3 {
-        let (s, c) = t.sin_cos();
-        let x = self.radius * c;
-        let dh = -self.radius * s * (x / self.gap.hypot(x));
-        self.v * c - self.u * s + self.w * dh
+    /// Enclosures of `T(t)` and `T'(t)` in normalized units, `None` for an
+    /// argument outside the supported trigonometric range or a non-finite
+    /// enclosure.
+    pub fn node(&self, t: f64) -> Option<(IVec, IVec)> {
+        let f = &self.frame;
+        let (s, c) = sin_cos(t)?;
+        let x = f.radius * c;
+        let y = f.radius * s;
+        let h = (f.gap_squared + x.square()).sqrt()?;
+        let dh = -(y * x).checked_div(h)?;
+        let side = f.small.scale(Interval::point(f.sign));
+        let point = f.center + f.large.scale(x) + f.normal.scale(y) + side.scale(h);
+        let velocity = f.normal.scale(x) - f.large.scale(y) + side.scale(dh);
+        (point.is_finite() && velocity.is_finite()).then_some((point, velocity))
     }
 
-    /// `|u| + |v|`: bounds the vector of per-coordinate fourth derivatives
-    /// of the circular part `u cos t + v sin t`.
-    pub fn circular_bound(&self) -> f64 {
-        self.u.length() + self.v.length()
+    /// The smaller radius in normalized units.
+    pub fn radius_normalized(&self) -> Interval {
+        self.frame.radius
     }
 
-    /// `|w|`, the length of the stored signed side axis.
-    pub fn side_length(&self) -> f64 {
-        self.w.length()
+    /// `g² = R² − r²` in normalized units.
+    pub fn gap_squared(&self) -> Interval {
+        self.frame.gap_squared
     }
 }
 
@@ -97,10 +125,11 @@ impl Carrier {
 ///
 /// # Errors
 ///
-/// [`Refusal::Unqualified`] when the math crate does not qualify the pair,
-/// [`Refusal::ExactConicAvailable`] for exactly equal radii (STEP carries
-/// that section exactly as an `ELLIPSE`), and [`Refusal::CarrierDisagrees`]
-/// when the rebuilt carrier does not reproduce the qualified section.
+/// [`Refusal::Unqualified`] when the math crate does not qualify the pair
+/// or an enclosure is not finite, [`Refusal::ExactConicAvailable`] for
+/// exactly equal radii (STEP carries that section exactly as an `ELLIPSE`),
+/// and [`Refusal::CarrierDisagrees`] when the rebuilt carrier does not
+/// describe the qualified section.
 pub fn rederive(
     run: &CylindricalSurface,
     branch: &CylindricalSurface,
@@ -126,43 +155,21 @@ pub fn rederive(
     };
     let radius = run.radius().min(branch.radius());
     let big = run.radius().max(branch.radius());
-    let gap = big * (((big - radius) / big) * (1.0 + radius / big)).sqrt();
-    let (center, center_error) = crossing(run.origin(), run.axis(), branch.origin())?;
-    let u = large * radius;
-    let v = small.cross(large) * radius;
-    let w = small * side.sign();
-
-    // Stored axes are within a few ulps of unit length (the qualified pair
-    // checks 4 eps); measure each, with the rounding of the measurement.
-    let unit_error = |axis: Vec3| (axis.length() - 1.0).abs() + 2.0 * EPS;
-    let (ds, dl) = (unit_error(small), unit_error(large));
-    let magnitude = |p: Point3| Vec3::new(p.x(), p.y(), p.z()).length();
-    let center_size = magnitude(center);
-    // u = L r: |L − L̂| r plus the rounding of three products.
-    // v = (S × L) r: |S × L − Ŝ × L̂| <= ds + dl, plus the rounding of the
-    // cross product (two products and a difference per coordinate) and of
-    // the scaling. The side term |S − Ŝ| h <= ds R, and the factored gap
-    // carries at most about 3 eps relative error, which moves h by at most
-    // that much of g <= R. Doubled for margin.
-    let allowance = 2.0
-        * (center_error
-            + radius * (dl + EPS)
-            + radius * (ds + dl + 4.0 * EPS)
-            + big * ds
-            + 4.0 * EPS * big);
-    // Evaluation rounding, assuming `sin_cos` within 2 eps absolute and
-    // `hypot` within one ulp: about eps (1.5 |c| + 12 r + 3.5 R) for the
-    // point; the velocity's x / h is conditioned like r / g near a pinch.
-    // A factor of about ten covers the derivation's constants.
-    let point_error = 32.0 * EPS * (center_size + 2.0 * radius + 2.0 * big);
-    let velocity_error = 32.0 * EPS * radius * (3.0 + radius / gap);
-    if ![allowance, point_error, velocity_error]
-        .iter()
-        .all(|value| value.is_finite())
-    {
+    // The math crate qualifies only `r >= f64::MIN_POSITIVE` and
+    // `R <= f64::MAX / 4`; check again rather than rely on it.
+    if !(radius.is_normal() && big.is_normal() && radius > 0.0 && big <= f64::MAX / 4.0) {
         return Err(Refusal::Unqualified);
     }
-
+    let e = exponent(big);
+    let frame = build_frame(run, branch, small, large, radius, big, side, e)?;
+    let center = Point3::new(
+        frame.center.0[0].mid() * pow2(e),
+        frame.center.0[1].mid() * pow2(e),
+        frame.center.0[2].mid() * pow2(e),
+    );
+    if !center.0.iter().all(|x| x.is_finite()) {
+        return Err(Refusal::Unqualified);
+    }
     let carrier = Carrier {
         center,
         small,
@@ -170,50 +177,85 @@ pub fn rederive(
         side,
         radius,
         big,
-        gap,
-        u,
-        v,
-        w,
-        allowance,
-        point_error,
-        velocity_error,
+        exponent: e,
+        frame,
     };
     agree(&carrier, &section)?;
     Ok((carrier, section))
 }
 
-/// Where the run axis `o + s a` meets the branch axis through `p`, for
-/// perpendicular coplanar axes: the foot of `p` on the run axis,
-/// `o + a ((p − o) · a) / (a · a)`, with a bound on its rounding error.
-///
-/// With `d = p − o`, the computed `s` is within about `8 u |d|` of the exact
-/// one (one rounding per difference, three per dot product, three for
-/// `a · a`, one for the quotient), and the final `o + a s` adds two
-/// roundings per coordinate: about `9 u |d| + u |c|`. Bounded here by
-/// `16 eps (|d| + |c|)`, a margin of more than three.
-fn crossing(o: Point3, a: Vec3, p: Point3) -> Result<(Point3, f64), Refusal> {
-    let d = p - o;
-    let s = d.dot(a) / a.dot(a);
-    let c = o + a * s;
-    let size = Vec3::new(c.x(), c.y(), c.z()).length();
-    let error = 16.0 * EPS * (d.length() + size);
-    if !(s.is_finite() && size.is_finite() && error.is_finite()) {
-        return Err(Refusal::Unqualified);
-    }
-    Ok((c, error))
+#[allow(clippy::too_many_arguments)]
+fn build_frame(
+    run: &CylindricalSurface,
+    branch: &CylindricalSurface,
+    small: Vec3,
+    large: Vec3,
+    radius: f64,
+    big: f64,
+    side: Side,
+    e: i32,
+) -> Result<Frame, Refusal> {
+    let point = |p: Point3| IVec(p.0.map(|x| scaled(x, -e)));
+    let vector = |v: Vec3| IVec::from_f64(v.0);
+    let unit = |v: Vec3| {
+        let v = vector(v);
+        let length = v.dot(&v).sqrt()?;
+        let inverse = Interval::ONE.checked_div(length)?;
+        Some(v.scale(inverse))
+    };
+
+    // The foot of the branch origin on the run axis.
+    let (o, a, p) = (
+        point(run.origin()),
+        vector(run.axis()),
+        point(branch.origin()),
+    );
+    let along = (p - o)
+        .dot(&a)
+        .checked_div(a.dot(&a))
+        .ok_or(Refusal::Unqualified)?;
+    let center = o + a.scale(along);
+
+    let small = unit(small).ok_or(Refusal::Unqualified)?;
+    let large = unit(large).ok_or(Refusal::Unqualified)?;
+    let normal = small.cross(&large);
+    let radius = scaled(radius, -e);
+    let big = scaled(big, -e);
+    let gap_squared = (big - radius) * (big + radius);
+    let scale = center.magnitude().max(big.hi).max(1.0);
+    let frame = Frame {
+        center,
+        small,
+        large,
+        normal,
+        radius,
+        gap_squared,
+        sign: side.sign(),
+        scale,
+    };
+    let finite = [center, small, large, normal].iter().all(IVec::is_finite)
+        && radius.is_positive()
+        && gap_squared.is_positive()
+        && scale.is_finite();
+    finite.then_some(frame).ok_or(Refusal::Unqualified)
 }
 
 /// Check the rebuilt carrier against the qualified section at fixed
-/// parameters. Both are rounded evaluations of carriers within
-/// `allowance` of the same exact curve, so they must agree within twice
-/// the allowance plus both evaluation errors (the math crate's evaluation
-/// uses the same arithmetic, so the same bound). This is a consistency
-/// check of the rebuild, not part of the certificate.
+/// parameters: the math crate's evaluation (libm sine and cosine) must lie
+/// within [`AGREEMENT_LIMIT`] of the scale of the enclosure. This confirms
+/// the side and parameterization of the curve that recovery hands out; it
+/// is not part of the certificate.
 fn agree(carrier: &Carrier, section: &PerpendicularCylinderSection) -> Result<(), Refusal> {
-    let limit = 2.0 * (carrier.allowance + carrier.point_error);
+    let limit = AGREEMENT_LIMIT * carrier.frame.scale;
     for i in 0..AGREEMENT_SAMPLES {
         let t = std::f64::consts::TAU * i as f64 / AGREEMENT_SAMPLES as f64;
-        let gap = (carrier.point(t) - section.evaluate(t)).length();
+        let enclosure = carrier.point(t).ok_or(Refusal::CarrierDisagrees)?;
+        let q = section.evaluate(t);
+        if !q.0.iter().all(|x| x.is_finite()) {
+            return Err(Refusal::CarrierDisagrees);
+        }
+        let q = IVec(q.0.map(|x| scaled(x, -carrier.exponent)));
+        let gap = enclosure.gap(q.mid()) + q.reach(q.mid());
         if gap.is_nan() || gap > limit {
             return Err(Refusal::CarrierDisagrees);
         }
