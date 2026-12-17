@@ -30,11 +30,15 @@
 //! underflowed at a common length scale of `2⁻⁶⁰⁰` and dropped the bend,
 //! so the turn went unbounded, and overflows at the reciprocal scale.
 //!
-//! The pieces are bisected at `f64::midpoint` and tested on `|cos|`, both
-//! symmetric under negation, so the carrier traced backward over the
-//! negated trim (`reversed()`) samples the negated parameters. The
-//! parameters returned are the ones every caller evaluates and retains: no
-//! caller rebuilds them from a count.
+//! The pieces are bisected at `f64::midpoint`. Halving doubles past what
+//! nearly even bounds need, so a trim it takes past the point budget is
+//! sampled again splitting each piece into the fewest equal pieces its own
+//! bound certifies (at most sixteen, halves beyond), and refused only when
+//! that passes the budget too. Split points are taken from the nearer end
+//! of their piece and tested on `|cos|`, all symmetric under negation, so
+//! the carrier traced backward over the negated trim (`reversed()`) samples
+//! the negated parameters. The parameters returned are the ones every
+//! caller evaluates and retains: no caller rebuilds them from a count.
 
 use remus_math::analytic_intersection::PerpendicularCylinderSectionCurve;
 
@@ -198,29 +202,144 @@ pub(super) fn section_sample_params(
             && (!turn_active || width * bend * bounds.speed_ratio() <= angular_tol)
     };
 
-    // Depth-first, left piece first, so accepted pieces arrive in order.
-    let mut params = vec![t0];
-    let mut pending = vec![(t0, t1, 0u32)];
+    // Bisection first: it refines only where the local bounds need it, and
+    // is what every trim within the budget samples. Its pieces halve, so
+    // where the bounds are nearly even the count doubles past what they need
+    // (a whole turn of `r = 5`, `R = 10` at deflection 2.7e-7 bisected to
+    // 16 385 points where 13 066 even ones certify). Only a budget refusal
+    // retries with fitted splits, and the trim is refused when both pass it.
+    let run = |split: Split| {
+        subdivide(
+            (t0, t1),
+            min_depth,
+            &certified,
+            &|a: f64, b: f64| {
+                let width = (b - a).abs();
+                let bend = bounds.bend(a, b);
+                let sag = if sag_active {
+                    width * (bend / (8.0 * sag_limit)).sqrt()
+                } else {
+                    0.0
+                };
+                let turn = if turn_active {
+                    width * bend * bounds.speed_ratio() / angular_tol
+                } else {
+                    0.0
+                };
+                sag.max(turn)
+            },
+            split,
+            limit,
+        )
+    };
+    match run(Split::Halves) {
+        Err(Unfinished::OverBudget) => run(Split::Fitted),
+        done => done,
+    }
+    .map_err(|unfinished| match unfinished {
+        Unfinished::OverBudget => over_budget(limit),
+        Unfinished::Unresolved(a) => crate::OperationsError::InvalidInput {
+            reason: format!(
+                "perpendicular section sampling cannot resolve deflection {deflection} \
+                 and angular tolerance {angular_tol} near parameter {a}"
+            ),
+        },
+    })
+}
+
+/// How a piece that fails its certificate is split.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Split {
+    /// Into halves at `f64::midpoint`.
+    Halves,
+    /// Into the fewest equal pieces its own bound certifies (`k`, at most
+    /// [`MAX_FITTED_WAYS`]), or into halves when that bound asks for more,
+    /// so steep bounds near a quarter turn still localise by bisection.
+    Fitted,
+}
+
+/// The most pieces a fitted split makes of one piece.
+const MAX_FITTED_WAYS: u32 = 16;
+
+/// Relative margin on a fitted split's piece count, far above the rounding
+/// of its split points, so its pieces pass the bound they were sized by.
+const FIT_MARGIN: f64 = 1e-6;
+
+/// Why a subdivision stopped before certifying every piece.
+enum Unfinished {
+    /// The sequence would pass the point budget.
+    OverBudget,
+    /// A piece starting here could not be split further.
+    Unresolved(f64),
+}
+
+/// Subdivide `trim` depth first, left piece first (so accepted pieces arrive
+/// in order), until `certified` accepts every piece at depth `min_depth` or
+/// more. `needed(a, b)` is how many times wider the piece is than its own
+/// bound certifies, read by fitted splits.
+///
+/// Every split point is computed from the end of the piece it is nearer to
+/// (the middle one, if any, at `f64::midpoint`), and the tests read `|cos|`
+/// and widths only, so the negated trim of the reversed carrier is split at
+/// the negated points.
+#[allow(clippy::float_cmp)] // A midpoint that cannot split is an exact identity.
+fn subdivide(
+    trim: (f64, f64),
+    min_depth: u32,
+    certified: &dyn Fn(f64, f64) -> bool,
+    needed: &dyn Fn(f64, f64) -> f64,
+    split: Split,
+    limit: usize,
+) -> Result<Vec<f64>, Unfinished> {
+    let mut params = vec![trim.0];
+    let mut pending = vec![(trim.0, trim.1, 0u32)];
+    let mut points: Vec<f64> = Vec::new();
     while let Some((a, b, depth)) = pending.pop() {
         if depth >= min_depth && certified(a, b) {
             params.push(b);
             continue;
         }
-        let mid = a.midpoint(b);
-        if depth >= MAX_DEPTH || mid == a || mid == b {
-            return Err(crate::OperationsError::InvalidInput {
-                reason: format!(
-                    "perpendicular section sampling cannot resolve deflection {deflection} \
-                     and angular tolerance {angular_tol} near parameter {a}"
-                ),
-            });
+        if depth >= MAX_DEPTH {
+            return Err(Unfinished::Unresolved(a));
+        }
+        let ways = match split {
+            // The fewest equal pieces the bound certifies; a bound that is
+            // not finite, or asks for more, compares false and halves.
+            Split::Fitted if depth >= min_depth => {
+                let need = needed(a, b) * (1.0 + FIT_MARGIN);
+                (2..=MAX_FITTED_WAYS)
+                    .find(|&k| f64::from(k) >= need)
+                    .unwrap_or(2)
+            }
+            Split::Halves | Split::Fitted => 2,
+        };
+        points.clear();
+        points.push(a);
+        let width = b - a;
+        let parts = f64::from(ways);
+        for i in 1..ways {
+            let point = match (2 * i).cmp(&ways) {
+                std::cmp::Ordering::Less => width.mul_add(f64::from(i) / parts, a),
+                std::cmp::Ordering::Equal => a.midpoint(b),
+                std::cmp::Ordering::Greater => (-width).mul_add(f64::from(ways - i) / parts, b),
+            };
+            points.push(point);
+        }
+        points.push(b);
+        let rising = b > a;
+        if points
+            .windows(2)
+            .any(|pair| (pair[1] > pair[0]) != rising || pair[1] == pair[0])
+        {
+            return Err(Unfinished::Unresolved(a));
         }
         // Every pending piece ends in at least one more point.
-        if params.len() + pending.len() + 2 > limit {
-            return Err(over_budget(limit));
+        if params.len() + pending.len() + (points.len() - 1) > limit {
+            return Err(Unfinished::OverBudget);
         }
-        pending.push((mid, b, depth + 1));
-        pending.push((a, mid, depth + 1));
+        for pair in points.windows(2).rev() {
+            pending.push((pair[0], pair[1], depth + 1));
+        }
     }
     Ok(params)
 }
@@ -288,6 +407,50 @@ mod tests {
                 let params =
                     section_sample_params(&curve, trim, 0.005 * scale, 0.5, 16_384).unwrap();
                 assert_eq!(params, unscaled, "2^{exponent}, {trim:?}");
+            }
+        }
+    }
+
+    /// Fitted splits certify every piece they make, are symmetric under the
+    /// negated trim like halves, and fit the whole turn of `r = 5`, `R = 10`
+    /// at deflection 2.7e-7 that halves take past the 16 384-point budget.
+    #[test]
+    fn fitted_splits_stay_within_what_halves_take() {
+        let curve = carrier(5.0, 10.0);
+        for (deflection, angular_tol) in [(0.005, 0.5), (1e-4, 0.1), (2.7e-7, 0.5)] {
+            let bounds = Bounds::new(&curve).unwrap();
+            let sag_limit = deflection / bounds.r_hi;
+            let certified = |a: f64, b: f64| {
+                let (width, bend) = ((b - a).abs(), bounds.bend(a, b));
+                bend * width * width / 8.0 <= sag_limit
+                    && width * bend * bounds.speed_ratio() <= angular_tol
+            };
+            let needed = |a: f64, b: f64| {
+                let (width, bend) = ((b - a).abs(), bounds.bend(a, b));
+                (width * (bend / (8.0 * sag_limit)).sqrt())
+                    .max(width * bend * bounds.speed_ratio() / angular_tol)
+            };
+            for trim in [(0.0, TAU), (0.3, -2.0)] {
+                let run = |trim: (f64, f64), split| {
+                    subdivide(trim, MIN_DEPTH, &certified, &needed, split, usize::MAX)
+                        .map_err(|_| trim)
+                        .unwrap()
+                };
+                let halves = run(trim, Split::Halves);
+                let fitted = run(trim, Split::Fitted);
+                if deflection < 1e-6 && trim == (0.0, TAU) {
+                    assert_eq!(halves.len(), 16_385);
+                    assert!(fitted.len() <= 16_384, "{}", fitted.len());
+                }
+                for pair in fitted.windows(2) {
+                    assert!(certified(pair[0], pair[1]), "{deflection} {pair:?}");
+                }
+                for split in [Split::Halves, Split::Fitted] {
+                    let forward = run(trim, split);
+                    let back = run((-trim.0, -trim.1), split);
+                    let negated: Vec<f64> = back.iter().map(|t| -t).collect();
+                    assert_eq!(forward, negated, "{split:?} {trim:?}");
+                }
             }
         }
     }

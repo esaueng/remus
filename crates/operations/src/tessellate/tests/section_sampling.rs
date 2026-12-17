@@ -838,3 +838,40 @@ fn close_section_samples_stay_shared_vertices_of_the_solid() {
         );
     }
 }
+/// Bisection halves its pieces, so where the bounds are nearly even it
+/// doubles past what they certify: a full turn of `r = 5`, `R = 10` at
+/// deflection 2.7e-7 bisected to 16 385 points and was refused at the
+/// 16 384-point budget, where 13 066 even pieces certify. The budget retry
+/// splits each piece into the fewest its own bound certifies, honours both
+/// tolerances on the curve, samples the reversed carrier's negated trim at
+/// the negated parameters, and still refuses a deflection no sequence
+/// within the budget meets.
+#[test]
+fn even_bounds_past_the_bisection_budget_still_sample() {
+    let deflection = 2.7e-7;
+    for side in [
+        PerpendicularSectionSide::Positive,
+        PerpendicularSectionSide::Negative,
+    ] {
+        let curve = carrier(5.0, 10.0, side);
+        let reversed = curve.reversed().unwrap();
+        for trim in [(0.0, TAU), (TAU, 0.0), (0.3, 0.3 + TAU)] {
+            let n = check_trim(&curve, trim, deflection, 0.5);
+            eprintln!("r 5, R 10, {side:?}, {trim:?}, {deflection}: {n} points");
+            let mut topo = Topology::new();
+            let forward = section_edge(&mut topo, &curve, trim);
+            let backward = section_edge(&mut topo, &reversed, (-trim.0, -trim.1));
+            let (_, params) = samples(&topo, forward, deflection, 0.5);
+            let (_, back) = samples(&topo, backward, deflection, 0.5);
+            assert_eq!(params.len(), back.len(), "{trim:?}");
+            for (t, u) in params.iter().zip(&back) {
+                assert_eq!(t.to_bits(), (-u).to_bits(), "{trim:?}");
+            }
+        }
+        // Past what any sequence within the budget certifies.
+        let mut topo = Topology::new();
+        let edge = section_edge(&mut topo, &curve, (0.0, TAU));
+        let refused = sample_edge(&topo, topo.edge(edge).unwrap(), 1.0e-7, 0.5, false).unwrap_err();
+        assert!(refused.to_string().contains("16384"), "{refused}");
+    }
+}
