@@ -25,6 +25,10 @@
 //! `|x|_max` come from the extremes of `|cos t|` over the piece (a quarter
 //! turn or a half turn inside it pins them to 0 or 1). Every bound is
 //! inflated by a relative slack far above the rounding of its inputs.
+//! Both are read relative to `r` (`M₂ ≤ r · bend` with `bend`
+//! dimensionless, the sag against `deflection / r`): squaring `r` itself
+//! underflowed at a common length scale of `2⁻⁶⁰⁰` and dropped the bend,
+//! so the turn went unbounded, and overflows at the reciprocal scale.
 //!
 //! The pieces are bisected at `f64::midpoint` and tested on `|cos|`, both
 //! symmetric under negation, so the carrier traced backward over the
@@ -49,7 +53,11 @@ const MAX_DEPTH: u32 = 64;
 const MIN_DEPTH: u32 = 2;
 const MIN_DEPTH_WITHOUT_DEFLECTION: u32 = 3;
 
-/// Local derivative bounds of one carrier.
+/// Local derivative bounds of one carrier, all relative to the small
+/// radius: `|C''| ≤ r_hi · bend(a, b)` with `bend` a dimensionless ratio, so
+/// no length is ever squared or cubed and the bounds read the same at every
+/// length scale (a carrier `2⁻⁶⁰⁰` or `2⁶⁰⁰` the size of another samples the
+/// same parameters, with neither underflow nor overflow).
 struct Bounds {
     /// `r` inflated, for `|C''|`.
     r_hi: f64,
@@ -72,21 +80,29 @@ impl Bounds {
             g_hi: g * (1.0 + SLACK),
             g_lo: g * (1.0 - SLACK),
         };
-        (bounds.r_lo > 0.0
-            && bounds.g_lo > 0.0
+        // A subnormal radius or gap carries no relative precision for the
+        // slack to cover: such a carrier is refused, never under-sampled.
+        (bounds.r_lo >= f64::MIN_POSITIVE
+            && bounds.g_lo >= f64::MIN_POSITIVE
             && bounds.r_hi.is_finite()
             && bounds.g_hi.is_finite())
         .then_some(bounds)
     }
 
-    /// An upper bound on `|C''|` over the parameters between `a` and `b`.
-    fn second_derivative(&self, a: f64, b: f64) -> f64 {
+    /// A dimensionless upper bound on `|C''| / r_hi` over the parameters
+    /// between `a` and `b`: with `|h''| ≤ r²g²/h_min³ + |x|_max`,
+    /// `|C''| ≤ r_hi · hypot(1, (r_hi/h_min)(g_hi/h_min)² + |cos|_max)`.
+    fn bend(&self, a: f64, b: f64) -> f64 {
         let (cos_min, cos_max) = abs_cos_range(a.min(b), a.max(b));
         let h_min = self.g_lo.hypot(self.r_lo * cos_min);
-        let ratio = self.g_hi / h_min;
-        let bend = (self.r_hi * ratio) * (self.r_hi * ratio) / h_min;
-        let height = bend + self.r_hi * cos_max;
-        self.r_hi.hypot(height) * (1.0 + SLACK)
+        let squeeze = self.g_hi / h_min;
+        let height = (self.r_hi / h_min) * squeeze * squeeze + cos_max;
+        1.0f64.hypot(height) * (1.0 + SLACK)
+    }
+
+    /// The least speed relative to `r_hi`, `r_lo / r_hi`, as its inverse.
+    fn speed_ratio(&self) -> f64 {
+        self.r_hi / self.r_lo
     }
 }
 
@@ -162,14 +178,24 @@ pub(super) fn section_sample_params(
     } else {
         MIN_DEPTH_WITHOUT_DEFLECTION
     };
+    // Both criteria are read relative to the small radius: the sag
+    // `r_hi · bend · w² / 8` against `deflection / r_hi`, the turn
+    // `w · r_hi · bend / r_lo` as it stands. A deflection whose ratio to the
+    // radius is not a normal float certifies nothing.
+    let sag_limit = deflection / bounds.r_hi;
+    let sag_limit = if sag_limit >= f64::MIN_POSITIVE {
+        sag_limit
+    } else {
+        0.0
+    };
     let certified = |a: f64, b: f64| {
         let width = (b - a).abs();
-        let m2 = bounds.second_derivative(a, b);
-        if !m2.is_finite() {
+        let bend = bounds.bend(a, b);
+        if !bend.is_finite() {
             return false;
         }
-        (!sag_active || m2 * width * width / 8.0 <= deflection)
-            && (!turn_active || width * m2 / bounds.r_lo <= angular_tol)
+        (!sag_active || bend * width * width / 8.0 <= sag_limit)
+            && (!turn_active || width * bend * bounds.speed_ratio() <= angular_tol)
     };
 
     // Depth-first, left piece first, so accepted pieces arrive in order.
@@ -227,6 +253,42 @@ mod tests {
         // Symmetric under negation.
         for (lo, hi) in [(0.3, 1.9), (-2.0, -1.5), (1.5, PI), (-TAU, 0.1)] {
             assert_eq!(abs_cos_range(lo, hi), abs_cos_range(-hi, -lo));
+        }
+    }
+
+    fn carrier(r: f64, big: f64) -> PerpendicularCylinderSectionCurve {
+        use remus_math::analytic_intersection::{
+            PerpendicularCylinderSectionData, PerpendicularSectionSide,
+        };
+        use remus_math::vec::{Point3, Vec3};
+        PerpendicularCylinderSectionCurve::new(PerpendicularCylinderSectionData {
+            center: Point3::new(0.0, 0.0, 0.0),
+            small_axis: Vec3::new(0.0, 0.0, 1.0),
+            large_axis: Vec3::new(1.0, 0.0, 0.0),
+            small_radius: r,
+            large_radius: big,
+            side: PerpendicularSectionSide::Positive,
+        })
+        .unwrap()
+    }
+
+    /// The bounds never square a length: whole turns of `12`, `12.01` at
+    /// 0.005 / 0.5 scaled by `2⁻¹⁰⁰⁰` to `2¹⁰⁰⁰` (past where an edge can
+    /// still state its closure) sample the unscaled parameters bit for bit.
+    /// The squared radius underflowed at `2⁻⁶⁰⁰` (157 samples) and
+    /// overflowed at `2⁶⁰⁰` (refused).
+    #[test]
+    fn whole_turns_sample_alike_at_every_scale() {
+        for trim in [(0.0, TAU), (TAU, 0.0), (-1.0, TAU - 1.0)] {
+            let unscaled =
+                section_sample_params(&carrier(12.0, 12.01), trim, 0.005, 0.5, 16_384).unwrap();
+            for exponent in [-1000, -600, -300, 300, 600, 1000] {
+                let scale = 2.0f64.powi(exponent);
+                let curve = carrier(12.0 * scale, 12.01 * scale);
+                let params =
+                    section_sample_params(&curve, trim, 0.005 * scale, 0.5, 16_384).unwrap();
+                assert_eq!(params, unscaled, "2^{exponent}, {trim:?}");
+            }
         }
     }
 }

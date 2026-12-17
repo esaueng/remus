@@ -599,3 +599,112 @@ fn solid_bounded_by_sections_meshes_exactly_from_any_seam() {
         }
     }
 }
+
+/// The section's tangent divided by `r`, read in closed form from the
+/// ratio `g / r` alone: `(−sin t, cos t, σ (−sin t cos t) / hypot(g/r, cos t))`
+/// in the frame `(x, y, z)` of [`carrier`]. Independent of the carrier's own
+/// derivatives and of its length scale.
+fn unit_free_tangent(gap_ratio: f64, side: PerpendicularSectionSide, t: f64) -> Vec3 {
+    let (s, c) = t.sin_cos();
+    let sigma = match side {
+        PerpendicularSectionSide::Positive => 1.0,
+        PerpendicularSectionSide::Negative => -1.0,
+    };
+    Vec3::new(-s, c, sigma * (-s * c) / gap_ratio.hypot(c))
+}
+
+/// One carrier of the pair `12 · scale`, `12.01 · scale` sampled at
+/// deflection `0.005 · scale` and angular tolerance 0.5: its parameters and
+/// the largest chord sag (in units of `scale`) and tangent turn read densely
+/// between them, the turn on [`unit_free_tangent`].
+fn scaled_trim(
+    scale: f64,
+    side: PerpendicularSectionSide,
+    reversed: bool,
+    trim: (f64, f64),
+) -> (Vec<f64>, f64, f64) {
+    const DENSE: u32 = 64;
+    let curve = carrier(12.0 * scale, 12.01 * scale, side);
+    let (curve, trim) = if reversed {
+        (curve.reversed().unwrap(), (-trim.0, -trim.1))
+    } else {
+        (curve, trim)
+    };
+    let mut topo = Topology::new();
+    let edge = section_edge(&mut topo, &curve, trim);
+    // A closed trim's ends meet within the rounding of the carrier's size.
+    topo.edge_mut(edge)
+        .unwrap()
+        .set_tolerance(Some(1e-7 * scale.max(1.0)))
+        .unwrap();
+    let (points, params) = samples(&topo, edge, 0.005 * scale, 0.5);
+    let gap_ratio = (12.01f64 - 12.0).sqrt() * (12.01f64 + 12.0).sqrt() / 12.0;
+    // The reversed carrier at `t` is the forward one at `−t`, its tangent
+    // turned round, which leaves every turn between tangents as it was.
+    let unit_t = |t: f64| if reversed { -t } else { t };
+    let back = 1.0 / scale;
+    let mut sag: f64 = 0.0;
+    let mut turn: f64 = 0.0;
+    for (pair, ends) in params.windows(2).zip(points.windows(2)) {
+        let (a, b) = (pair[0], pair[1]);
+        let (pa, pb) = (
+            ORIGIN + (ends[0] - ORIGIN) * back,
+            ORIGIN + (ends[1] - ORIGIN) * back,
+        );
+        let ta = unit_free_tangent(gap_ratio, side, unit_t(a));
+        for k in 1..=DENSE {
+            let t = (b - a).mul_add(f64::from(k) / f64::from(DENSE), a);
+            let p = ORIGIN + (curve.evaluate(t) - ORIGIN) * back;
+            sag = sag.max(segment_distance(p, pa, pb));
+            turn = turn.max(angle(ta, unit_free_tangent(gap_ratio, side, unit_t(t))));
+        }
+    }
+    (params, sag, turn)
+}
+
+/// The section bounds squared the small radius: at a common length scale of
+/// `2⁻⁶⁰⁰` it underflowed, the curvature dropped out and a full turn of
+/// `r = 12`, `R = 12.01` at 0.005 / 0.5 took 157 samples turning up to 0.656
+/// rad (185 at most 0.196 unscaled), and at `2⁶⁰⁰` the bound overflowed and
+/// the edge was refused. Every scale from `2⁻¹⁰⁰⁰` to `2¹⁰⁰⁰` now samples the
+/// unscaled parameters bit for bit, rising and falling, either loop, and the
+/// reversed carrier their negation, all within both tolerances on the curve.
+/// Whole turns stop at `2⁵⁰⁰`: past it an edge cannot state that its ends
+/// meet (their distance squared overflows), and the sampler's own test reads
+/// them on to `2¹⁰²⁰`.
+#[test]
+fn common_length_scale_samples_the_same_parameters() {
+    let trims = [
+        (0.0, TAU),
+        (TAU, 0.0),
+        (0.3, 0.3 + TAU),
+        (2.0, 1.0),
+        (-1.0, 2.9),
+    ];
+    for side in [
+        PerpendicularSectionSide::Positive,
+        PerpendicularSectionSide::Negative,
+    ] {
+        for trim in trims {
+            let (unscaled, _, _) = scaled_trim(1.0, side, false, trim);
+            let whole = (trim.1 - trim.0).abs() == TAU;
+            for exponent in [-1000, -600, -300, 0, 300, 500, 600, 1000] {
+                if whole && exponent > 500 {
+                    continue;
+                }
+                let scale = 2.0f64.powi(exponent);
+                for reversed in [false, true] {
+                    let case = format!("2^{exponent}, {side:?}, {trim:?}, reversed {reversed}");
+                    let (params, sag, turn) = scaled_trim(scale, side, reversed, trim);
+                    assert_eq!(params.len(), unscaled.len(), "{case}");
+                    let sign = if reversed { -1.0 } else { 1.0 };
+                    for (t, u) in params.iter().zip(&unscaled) {
+                        assert_eq!(t.to_bits(), (sign * u).to_bits(), "{case}");
+                    }
+                    assert!(sag <= 0.005 * (1.0 + 1e-9), "{case}: sag {sag}");
+                    assert!(turn <= 0.5 * (1.0 + 1e-9), "{case}: turn {turn}");
+                }
+            }
+        }
+    }
+}
