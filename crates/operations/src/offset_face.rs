@@ -822,6 +822,13 @@ fn translated_edge_curve(
             )
             .map_err(OperationsError::Math)?,
         ),
+        EdgeCurve::PerpendicularCylinderSection(section) => {
+            EdgeCurve::PerpendicularCylinderSection(Box::new(
+                section
+                    .translated(offset)
+                    .map_err(|e| crate::perpendicular_section_refusal("offset face", e))?,
+            ))
+        }
         EdgeCurve::NurbsCurve(nurbs) => {
             let control_points = nurbs
                 .control_points()

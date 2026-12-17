@@ -3994,7 +3994,9 @@ impl CornerCarrier {
                 .ok()?
                 .point
             }
-            Self::Curve(EdgeCurve::Line) => return None,
+            Self::Curve(EdgeCurve::Line | EdgeCurve::PerpendicularCylinderSection(_)) => {
+                return None;
+            }
         };
         foot.0.iter().all(|value| value.is_finite()).then_some(foot)
     }
@@ -7443,14 +7445,14 @@ impl<'a> StepBuilder<'a> {
                 // `FaceSurface` cannot yet hold. Refused by name rather than
                 // approximated into a NURBS profile whose sweep would be a
                 // different surface from the one the file describes.
-                other @ (EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_)) => {
-                    Err(IoError::UnsupportedEntity {
-                        entity: format!(
-                            "swept profile #{curve_ref}: `{}` profiles are not supported",
-                            other.type_tag()
-                        ),
-                    })
-                }
+                other @ (EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_)) => Err(IoError::UnsupportedEntity {
+                    entity: format!(
+                        "swept profile #{curve_ref}: `{}` profiles are not supported",
+                        other.type_tag()
+                    ),
+                }),
             },
         }
     }
@@ -8951,6 +8953,15 @@ impl<'a> StepBuilder<'a> {
                     ),
                 });
             }
+            // STEP names no such carrier, so none is ever read.
+            EdgeCurve::PerpendicularCylinderSection(_) => {
+                return Err(IoError::ParseError {
+                    reason: format!(
+                        "EDGE_CURVE #{ec_ref} reached the curved import adapter with a \
+                         perpendicular cylinder section"
+                    ),
+                });
+            }
             EdgeCurve::Circle(circle) => {
                 let t0 = circle.project(start);
                 let start_residual = (circle.evaluate(t0) - start).length();
@@ -10007,7 +10018,9 @@ impl<'a> StepBuilder<'a> {
                 }
 
                 let convert_parameter = |value: f64| match &basis_curve {
-                    EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => value * self.units.angle,
+                    EdgeCurve::Circle(_)
+                    | EdgeCurve::Ellipse(_)
+                    | EdgeCurve::PerpendicularCylinderSection(_) => value * self.units.angle,
                     EdgeCurve::Parabola(parabola) => value * 2.0 * parabola.focal_length(),
                     EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::NurbsCurve(_) => value,
                 };
@@ -10042,7 +10055,8 @@ impl<'a> StepBuilder<'a> {
                     EdgeCurve::Line
                     | EdgeCurve::NurbsCurve(_)
                     | EdgeCurve::Circle(_)
-                    | EdgeCurve::Ellipse(_) => None,
+                    | EdgeCurve::Ellipse(_)
+                    | EdgeCurve::PerpendicularCylinderSection(_) => None,
                 };
                 let parameters = match parsed.master {
                     TrimMaster::Cartesian => projected_open_parameters,
@@ -10057,7 +10071,8 @@ impl<'a> StepBuilder<'a> {
                         EdgeCurve::Line
                         | EdgeCurve::NurbsCurve(_)
                         | EdgeCurve::Hyperbola(_)
-                        | EdgeCurve::Parabola(_),
+                        | EdgeCurve::Parabola(_)
+                        | EdgeCurve::PerpendicularCylinderSection(_),
                         _,
                     )
                     | (EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_), None) => None,
@@ -14309,7 +14324,12 @@ fn canonicalize_sense(curve: EdgeCurve) -> EdgeCurve {
         EdgeCurve::Circle(c) => EdgeCurve::Circle(c.reversed()),
         EdgeCurve::Ellipse(e) => EdgeCurve::Ellipse(e.reversed()),
         EdgeCurve::NurbsCurve(n) => EdgeCurve::NurbsCurve(n.reversed()),
-        other @ (EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_)) => other,
+        // Never read from STEP; its loop runs one way round its small
+        // cylinder and is kept as stored.
+        other @ (EdgeCurve::Line
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_)) => other,
     }
 }
 
@@ -14345,7 +14365,10 @@ fn reversed_closed_edge_with_authority(
                 (mapped_start, mapped_end),
             )
         }
-        EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+        EdgeCurve::Line
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => {
             return Err(IoError::ParseError {
                 reason: format!(
                     "ADVANCED_FACE #{face_ref} cannot reverse a closed {} edge",

@@ -28,7 +28,8 @@ pub fn is_linear_curve(curve: &EdgeCurve) -> bool {
         EdgeCurve::Circle(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => false,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => false,
     }
 }
 
@@ -104,7 +105,8 @@ pub fn point_to_edge(
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
         | EdgeCurve::Parabola(_)
-        | EdgeCurve::NurbsCurve(_) => {
+        | EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => {
             return Err(CheckError::DistanceFailed(
                 "a certified edge minimum is currently supported only for line and circle carriers"
                     .into(),

@@ -56,7 +56,8 @@ fn edge_area(
         EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Ok(None),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
     };
     if !area.length().is_finite() {
         return Ok(None);

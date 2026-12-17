@@ -217,6 +217,9 @@ pub fn edge_span_bound(topo: &Topology, edge_id: EdgeId) -> Result<FiniteBound, 
                 ));
             }
         },
+        EdgeCurve::PerpendicularCylinderSection(section) => {
+            remus_geometry::bounds::curve::perpendicular_section_bounds(section)
+        }
         EdgeCurve::NurbsCurve(nurbs) => {
             if edge.trim().is_none() {
                 let (d0, d1) = nurbs.domain();

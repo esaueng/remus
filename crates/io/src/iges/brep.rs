@@ -397,7 +397,9 @@ impl SolidWriter<'_> {
             ),
             EdgeCurve::Circle(circle) => self.circle(circle, start, end),
             EdgeCurve::Ellipse(ellipse) => self.ellipse(ellipse, start, end),
-            EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 return Err(unsupported(format!(
                     "IGES export of a {} edge",
                     edge.curve().type_tag()
@@ -670,6 +672,7 @@ pub fn write_iges_brep(
     if solids.is_empty() {
         return Err(invalid("IGES export needs at least one solid"));
     }
+    crate::exact_edges::refuse_perpendicular_section_edges(topo, solids, &[], "IGES")?;
     let mut w = Writer::default();
     for &solid_id in solids {
         let solid = topo.solid(solid_id).map_err(topo_err)?;

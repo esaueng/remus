@@ -737,7 +737,8 @@ impl LoopOutline {
                 EdgeCurve::Line
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => None,
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => None,
             };
             // Every arc `loop_wire` lays down stores its span; an edge with
             // no authoritative one counts as its chord.
@@ -2792,7 +2793,8 @@ mod cylinder {
                 EdgeCurve::Ellipse(_)
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Parabola(_)
-                | EdgeCurve::Hyperbola(_) => return Err(refuse()),
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => return Err(refuse()),
             }
         }
         if rims.len() != 2
@@ -3571,6 +3573,11 @@ mod curved {
                 EdgeCurve::Line => to(self.start).max(to(self.end)),
                 EdgeCurve::Circle(c) => to(c.center()) + c.radius(),
                 EdgeCurve::Ellipse(e) => to(e.center()) + e.semi_major().max(e.semi_minor()),
+                // Radial offset `r`, height along the small axis at most `R`.
+                EdgeCurve::PerpendicularCylinderSection(s) => {
+                    let d = s.data();
+                    to(d.center) + d.small_radius.hypot(d.large_radius)
+                }
                 EdgeCurve::Parabola(p) => {
                     to(p.vertex()) + (far * far / (4.0 * p.focal_length().abs())).hypot(far)
                 }
@@ -3636,6 +3643,17 @@ mod curved {
                     let amp = (e.semi_major() * axis.dot(e.u_axis()))
                         .hypot(e.semi_minor() * axis.dot(e.v_axis()));
                     (h(e.center()) - amp, h(e.center()) + amp)
+                }
+                // Whole loop: the radial circle's amplitude plus the
+                // largest height along the small axis.
+                EdgeCurve::PerpendicularCylinderSection(s) => {
+                    let d = s.data();
+                    let normal = d.small_axis.cross(d.large_axis);
+                    let amp = d.small_radius.mul_add(
+                        axis.dot(d.large_axis).hypot(axis.dot(normal)),
+                        d.large_radius * axis.dot(d.small_axis).abs(),
+                    );
+                    (h(d.center) - amp, h(d.center) + amp)
                 }
                 EdgeCurve::Parabola(pb) => {
                     // h(t) = h₀ + q t² + l t, stationary at −l / 2q.
@@ -3760,7 +3778,8 @@ mod curved {
                 | EdgeCurve::Circle(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => None,
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => None,
             };
             let (roots, periodic) = match plane {
                 Some((normal, d)) => plane_roots(curve, normal, d, range)?,
@@ -3779,7 +3798,10 @@ mod curved {
                         let eps = 1e-12 * (u1 - u0).abs();
                         (t0 - u0).abs() <= eps && (t1 - u1).abs() <= eps
                     }
-                    EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
+                    EdgeCurve::Line
+                    | EdgeCurve::Hyperbola(_)
+                    | EdgeCurve::Parabola(_)
+                    | EdgeCurve::PerpendicularCylinderSection(_) => false,
                 };
             // Lines and whole closed curves as `wire_polygon` lays them down,
             // plus the roots in parameter order.
@@ -3801,7 +3823,10 @@ mod curved {
                     | EdgeCurve::Circle(_)
                     | EdgeCurve::Ellipse(_)
                     | EdgeCurve::Hyperbola(_)
-                    | EdgeCurve::Parabola(_) => (0.0, TAU, WIRE_POLYGON_SAMPLES),
+                    | EdgeCurve::Parabola(_)
+                    | EdgeCurve::PerpendicularCylinderSection(_) => {
+                        (0.0, TAU, WIRE_POLYGON_SAMPLES)
+                    }
                 };
                 #[allow(clippy::cast_precision_loss)]
                 let mut run: Vec<(f64, (Point3, Laid))> = sampled
@@ -3826,6 +3851,7 @@ mod curved {
                             (r.dot(e.v_axis()) / e.semi_minor())
                                 .atan2(r.dot(e.u_axis()) / e.semi_major())
                         }
+                        EdgeCurve::PerpendicularCylinderSection(s) => s.angle_of(vertex),
                         EdgeCurve::Line
                         | EdgeCurve::NurbsCurve(_)
                         | EdgeCurve::Hyperbola(_)
@@ -4011,7 +4037,8 @@ mod curved {
                     EdgeCurve::Line
                     | EdgeCurve::NurbsCurve(_)
                     | EdgeCurve::Hyperbola(_)
-                    | EdgeCurve::Parabola(_) => return Ok((Vec::new(), true)),
+                    | EdgeCurve::Parabola(_)
+                    | EdgeCurve::PerpendicularCylinderSection(_) => return Ok((Vec::new(), true)),
                 };
                 let (a, b, c) = (normal.dot(u), normal.dot(v), signed(center));
                 let amplitude = a.hypot(b);
@@ -4056,6 +4083,12 @@ mod curved {
                 let at = |t: f64| nc.evaluate(t);
                 let range = range.unwrap_or_else(|| nc.domain());
                 (with_points(nurbs_roots(nc, normal, d, range)?, &at), false)
+            }
+            // A quartic trim: its plane crossings are not solved here.
+            EdgeCurve::PerpendicularCylinderSection(_) => {
+                return Err(unsupported(
+                    "section of a face trimmed by a perpendicular cylinder section".into(),
+                ));
             }
             EdgeCurve::Line => (Vec::new(), false),
         })

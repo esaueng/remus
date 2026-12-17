@@ -987,6 +987,31 @@ fn edge_raw_params(
                 c.radius(),
             ]
         }
+        // The loop does not depend on the sign of either stored axis: flip
+        // the small axis with the side, or the large axis with a half-turn
+        // of the parameter, and the same loop results. Sign it by the
+        // canonical axes and the side relative to the canonical small axis.
+        EdgeCurve::PerpendicularCylinderSection(s) => {
+            let d = s.data();
+            let small = canonical_direction(d.small_axis, quantum);
+            let large = canonical_direction(d.large_axis, quantum);
+            let side = (d.small_axis * d.side.sign()).dot(small).signum();
+            let center = d.center;
+            vec![
+                small.x(),
+                small.y(),
+                small.z(),
+                large.x(),
+                large.y(),
+                large.z(),
+                center.x(),
+                center.y(),
+                center.z(),
+                d.small_radius,
+                d.large_radius,
+                side,
+            ]
+        }
         EdgeCurve::Ellipse(e) => {
             let normal = canonical_direction(e.normal(), quantum);
             let center = e.center();

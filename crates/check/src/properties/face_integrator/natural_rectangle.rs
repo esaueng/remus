@@ -219,7 +219,10 @@ pub(super) fn ruled_full_turn_is_complete(
                 rows.iter()
                     .position(|row| same_curve(row, curve, tolerance))
             }
-            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => None,
+            EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         };
         let Some(row) = row else {
             return Ok(false);
@@ -472,7 +475,10 @@ pub(super) fn iso_bounded_is_complete(
             }
             EdgeCurve::Line => side_shapes.contains(&(1, 2)),
             EdgeCurve::Circle(_) => side_shapes.contains(&(2, 3)),
-            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
+            EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => false,
         };
         if !fits {
             return Ok(false);
@@ -574,7 +580,8 @@ pub(super) fn iso_bounded_is_complete(
                 | EdgeCurve::Circle(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => {}
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {}
             }
         }
         // An edge two sides could claim (a collapsed or doubled side) is not
@@ -720,7 +727,10 @@ pub(super) fn periodic_band_is_complete(
             }
             EdgeCurve::Line => seam_shape == (1, 2),
             EdgeCurve::Circle(_) => rim_shape.0 == 2,
-            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
+            EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => false,
         };
         if !fits {
             return Ok(false);
@@ -806,7 +816,8 @@ pub(super) fn periodic_band_is_complete(
             EdgeCurve::Line
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         };
         let Some(rim) = rim else {
             return Ok(false);
@@ -921,7 +932,8 @@ pub(super) fn is_complete(
                 | EdgeCurve::Circle(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => {}
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {}
             }
         }
         // A full-turn band (periodic in v) closes on one seam section: its

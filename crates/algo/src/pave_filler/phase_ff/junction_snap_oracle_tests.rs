@@ -217,7 +217,10 @@ fn closed_edge(topo: &mut Topology, curve: EdgeCurve, trim: Option<(f64, f64)>) 
         EdgeCurve::Circle(c) => c.evaluate(trim.map_or(0.0, |t| t.0)),
         EdgeCurve::Ellipse(e) => e.evaluate(trim.map_or(0.0, |t| t.0)),
         EdgeCurve::NurbsCurve(n) => n.evaluate(n.domain().0),
-        EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+        EdgeCurve::Line
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => {
             unreachable!("closed fixture edges are curved")
         }
     };
@@ -470,7 +473,8 @@ fn curve_box_distance_never_exceeds_a_sampled_distance() {
             | EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => (0.0, std::f64::consts::TAU),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => (0.0, std::f64::consts::TAU),
         };
         for &p in &probes {
             let bound = curve_box_distance(curve, p).expect("curved fixtures are bounded");

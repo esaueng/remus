@@ -43,6 +43,7 @@ fn edge_curve_name(curve: &EdgeCurve) -> &'static str {
         EdgeCurve::Hyperbola(_) => "Hyperbola",
         EdgeCurve::Parabola(_) => "Parabola",
         EdgeCurve::NurbsCurve(_) => "Nurbs",
+        EdgeCurve::PerpendicularCylinderSection(_) => "PerpendicularCylinderSection",
     }
 }
 

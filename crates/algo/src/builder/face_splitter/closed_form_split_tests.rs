@@ -228,7 +228,10 @@ fn edge_polyline(e: &OrientedPCurveEdge) -> Vec<Point3> {
             );
             pts
         }
-        EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+        EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => {
             panic!("unexpected wire curve {}", e.curve_3d.type_tag())
         }
     }
@@ -397,7 +400,8 @@ fn assert_chart_consistent(region: &SplitSubFace, surface: &FaceSurface, scale: 
                 | EdgeCurve::Circle(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_),
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_),
                 _,
             ) => {}
         }

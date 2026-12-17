@@ -1859,7 +1859,9 @@ impl EdgeSpan {
                 }
                 Self::Hull(nurbs.control_points().to_vec())
             }
-            EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
+            EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         })
     }
 

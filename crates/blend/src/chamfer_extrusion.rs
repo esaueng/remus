@@ -585,6 +585,9 @@ pub fn register_pcurves(topo: &mut Topology, faces: &[FaceId]) -> Result<(), Ble
                     | FaceSurface::Sphere(_)
                     | FaceSurface::Torus(_),
                 ) => return Err(BlendError::TrimmingFailure { face }),
+                (EdgeCurve::PerpendicularCylinderSection(_), _) => {
+                    return Err(BlendError::TrimmingFailure { face });
+                }
             };
             let (t0, t1) = if usage.is_forward() {
                 pc_domain

@@ -38,6 +38,10 @@ pub fn write_iges(topo: &Topology, solids: &[SolidId]) -> Result<String, IoError
         });
     }
 
+    // IGES has no exact entity for a perpendicular cylinder section; refuse
+    // before anything is written.
+    crate::exact_edges::refuse_perpendicular_section_edges(topo, solids, &[], "IGES")?;
+
     let mut ctx = IgesWriteContext::new();
 
     // Write all faces from all solids as trimmed surfaces (entity 144).
@@ -105,6 +109,13 @@ impl IgesWriteContext {
             let end_pt = topo.vertex(edge.end()).map_err(topo_err)?.point();
 
             match edge.curve() {
+                // Refused before writing begins (`exact_edges`).
+                EdgeCurve::PerpendicularCylinderSection(_) => {
+                    return Err(crate::exact_edges::perpendicular_section_refusal(
+                        "IGES",
+                        oe.edge().index(),
+                    ));
+                }
                 EdgeCurve::Line => {
                     self.write_line_entity(start_pt, end_pt);
                 }

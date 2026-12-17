@@ -86,7 +86,8 @@ fn corner_post(
                 EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => false,
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => false,
             }
         })
         .collect();
@@ -127,7 +128,8 @@ fn part_a(topo: &mut Topology) -> SolidId {
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => false,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => false,
     });
     assert_eq!(crown.len(), 4);
     let capped = fillet_cascade(topo, shoulder, &crown, 1.5).unwrap().solid;

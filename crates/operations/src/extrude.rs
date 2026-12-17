@@ -167,7 +167,10 @@ fn curve_is_analytic_circle(curve: &EdgeCurve) -> bool {
     match curve {
         // A hyperbola or parabola is unbounded and never closed, so it can
         // never be a closed analytic ring for the extrude side-wall path.
-        EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
+        EdgeCurve::Line
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => false,
         EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => true,
         EdgeCurve::NurbsCurve(nc) => matches!(
             remus_geometry::convert::recognize_curve(nc, tol * 100.0),
@@ -192,7 +195,8 @@ fn wire_has_circular_edge(topo: &Topology, wire: WireId) -> Result<bool, crate::
             EdgeCurve::Line
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Parabola(_)
-            | EdgeCurve::Hyperbola(_) => false,
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => false,
         };
         if circular {
             return Ok(true);
@@ -252,7 +256,10 @@ fn closed_edge_segments(curve: &EdgeCurve, deflection: f64) -> usize {
         // Lines can't be closed with start==end in a meaningful way;
         // split_closed_edge already returns early for them. The same is
         // true of the unbounded conics, which never close at all.
-        EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => 8,
+        EdgeCurve::Line
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => 8,
     }
 }
 
@@ -280,7 +287,10 @@ pub fn split_closed_edge(
         // unbounded conic branch never closes either — there is nothing to
         // split, so the edge is returned whole rather than being cut at
         // invented parameters.
-        EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+        EdgeCurve::Line
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => {
             return Ok(vec![edge_id]);
         }
     };
@@ -292,9 +302,10 @@ pub fn split_closed_edge(
             EdgeCurve::Ellipse(e) => e.evaluate(u),
             // Line and the unbounded conics were handled above (early
             // return), so these arms are unreachable.
-            EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
-                Point3::new(0.0, 0.0, 0.0)
-            }
+            EdgeCurve::Line
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => Point3::new(0.0, 0.0, 0.0),
         }
     };
 
@@ -417,6 +428,7 @@ fn reversed_curve_trim(curve: &EdgeCurve, trim: (f64, f64)) -> (f64, f64) {
         }
         EdgeCurve::Line => (0.0, 1.0),
         EdgeCurve::Circle(_)
+        | EdgeCurve::PerpendicularCylinderSection(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
         | EdgeCurve::Parabola(_) => (-trim.1, -trim.0),
@@ -648,6 +660,12 @@ fn side_face_surface(
             outer_is_cw,
             |start, end| Ok(remus_geometry::convert::circle_to_nurbs(c, start, end)?),
         ),
+        // A profile edge off any plane: extrusion has no exact side face.
+        EdgeCurve::PerpendicularCylinderSection(_) => Err(crate::OperationsError::Unsupported {
+            operation: "extrude",
+            reason: "a perpendicular cylinder section profile edge has no exact extruded side"
+                .into(),
+        }),
         EdgeCurve::NurbsCurve(nc) => {
             if let remus_geometry::convert::RecognizedCurve::Circle {
                 center,
@@ -1008,7 +1026,8 @@ fn normalize_profile_wire_curves(
                 EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
                 | EdgeCurve::Parabola(_)
-                | EdgeCurve::NurbsCurve(_) => {
+                | EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {
                     return Err(crate::OperationsError::InvalidInput {
                         reason: "extrude profile recognition produced an unexpected curve type"
                             .into(),
@@ -1738,7 +1757,8 @@ fn open_conic_to_nurbs(
         EdgeCurve::Line
         | EdgeCurve::Circle(_)
         | EdgeCurve::Ellipse(_)
-        | EdgeCurve::NurbsCurve(_) => Err(crate::OperationsError::Unsupported {
+        | EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => Err(crate::OperationsError::Unsupported {
             operation: "extrude",
             reason: format!(
                 "open_conic_to_nurbs called with `{}`, which is not an \
@@ -1807,6 +1827,12 @@ fn translate_edge_curve(
             )
             .map_err(crate::OperationsError::Math)?,
         ),
+        EdgeCurve::PerpendicularCylinderSection(s) => {
+            EdgeCurve::PerpendicularCylinderSection(Box::new(
+                s.translated(offset)
+                    .map_err(|e| crate::perpendicular_section_refusal("extrude", e))?,
+            ))
+        }
         EdgeCurve::NurbsCurve(nc) => {
             let translated_cps: Vec<Point3> =
                 nc.control_points().iter().map(|&p| p + offset).collect();
@@ -1881,6 +1907,12 @@ fn reverse_edge_curve(curve: &EdgeCurve) -> Result<EdgeCurve, crate::OperationsE
             )
             .map_err(crate::OperationsError::Math)?,
         ),
+        EdgeCurve::PerpendicularCylinderSection(s) => {
+            EdgeCurve::PerpendicularCylinderSection(Box::new(
+                s.reversed()
+                    .map_err(|e| crate::perpendicular_section_refusal("extrude", e))?,
+            ))
+        }
         EdgeCurve::NurbsCurve(nc) => {
             let knots = nc.knots();
             let span = knots[0] + knots[knots.len() - 1];

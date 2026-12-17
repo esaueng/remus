@@ -1378,7 +1378,8 @@ fn reanchor_rebuilt_curve_trim(
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => None,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     };
     let Some(start_parameter) = project(start) else {
         return Ok(());
@@ -1704,6 +1705,14 @@ fn project_to_edge(topo: &Topology, edge_id: EdgeId, point: Point3) -> Result<Po
             face: None,
             edge: Some(edge_id),
             reason: "move-face vertex reconstruction does not approximate NURBS edges".into(),
+        }),
+        EdgeCurve::PerpendicularCylinderSection(_) => Err(OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Unsupported,
+            face: None,
+            edge: Some(edge_id),
+            reason: "move-face vertex reconstruction does not project onto perpendicular \
+                     cylinder sections"
+                .into(),
         }),
     }
 }

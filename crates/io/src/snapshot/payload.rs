@@ -233,6 +233,9 @@ struct Out<'a> {
     pcurves: Table<'a, NurbsCurve2D>,
     /// Bytes the reader will spend copying pcurve back-references.
     pcurve_copies: usize,
+    /// An edge carrier this format version has no encoding for was met;
+    /// the encoding is discarded and the snapshot refused.
+    unencodable_curve: bool,
 }
 
 impl<'a> Out<'a> {
@@ -350,13 +353,16 @@ const fn kind_tag(kind: EntityKind) -> u8 {
 #[allow(clippy::too_many_lines)]
 /// Encodes the payload, and reports the bytes its pcurve back-references
 /// will take once decoded (see the module docs).
-pub(super) fn encode(view: &TopologyView<'_>, session: &[u64]) -> (Vec<u8>, usize) {
+/// `None` when an edge carrier has no encoding in this format version (a
+/// perpendicular cylinder section), so no snapshot is written.
+pub(super) fn encode(view: &TopologyView<'_>, session: &[u64]) -> Option<(Vec<u8>, usize)> {
     let mut out = Out {
         bytes: Vec::new(),
         curves: Table::default(),
         surfaces: Table::default(),
         pcurves: Table::default(),
         pcurve_copies: 0,
+        unencodable_curve: false,
     };
     out.ordinals(session);
     out.varint(view.mutation_ticks);
@@ -492,7 +498,7 @@ pub(super) fn encode(view: &TopologyView<'_>, session: &[u64]) -> (Vec<u8>, usiz
         out.varint(recorded.ticks_after());
         write_payload(&mut out, &entry.payload);
     }
-    (out.bytes, out.pcurve_copies)
+    (!out.unencodable_curve).then_some((out.bytes, out.pcurve_copies))
 }
 
 #[inline(never)]
@@ -556,6 +562,8 @@ fn write_payload(out: &mut Out<'_>, payload: &PayloadSnapshot) {
 #[inline(never)]
 fn write_edge_curve<'a>(out: &mut Out<'a>, curve: &'a EdgeCurve) {
     match curve {
+        // No encoding in this format version: `encode` refuses the snapshot.
+        EdgeCurve::PerpendicularCylinderSection(_) => out.unencodable_curve = true,
         EdgeCurve::Line => out.byte(0),
         EdgeCurve::NurbsCurve(curve) => {
             if let Some(index) = out.curves.intern(curve, curve_hash(curve), same_curve) {

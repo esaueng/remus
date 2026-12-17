@@ -1114,9 +1114,10 @@ fn merge_collinear_edges_with_history(
             // `EdgeKind::Other` never joins a merge run, so an unbounded
             // conic edge is left untouched rather than folded into a
             // neighbouring line or arc.
-            EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) | EdgeCurve::NurbsCurve(_) => {
-                EdgeKind::Other
-            }
+            EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_)
+            | EdgeCurve::NurbsCurve(_) => EdgeKind::Other,
         };
         let start_vid = oe.oriented_start(edge);
         let end_vid = oe.oriented_end(edge);

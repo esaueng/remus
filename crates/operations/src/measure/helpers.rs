@@ -166,6 +166,18 @@ pub(super) fn collect_wire_positions(
                     &mut positions,
                 );
             }
+            EdgeCurve::PerpendicularCylinderSection(section) => {
+                let (t0, t1) = crate::authoritative_edge_domain(edge, "measure sampling")?;
+                sample_edge_curve(
+                    &|t| remus_math::traits::ParametricCurve::evaluate(section.as_ref(), t),
+                    t0,
+                    t1,
+                    n_samples,
+                    oe.is_forward(),
+                    tol,
+                    &mut positions,
+                );
+            }
             EdgeCurve::NurbsCurve(nc) => {
                 let (u0, u1) = nc.domain();
                 sample_edge_curve(

@@ -667,6 +667,16 @@ impl ContentWriter {
                 self.real(c.focal_length());
                 self.vector(c.u_axis());
             }
+            EdgeCurve::PerpendicularCylinderSection(c) => {
+                let d = c.data();
+                self.word(7);
+                self.point(d.center);
+                self.vector(d.small_axis);
+                self.vector(d.large_axis);
+                self.real(d.small_radius);
+                self.real(d.large_radius);
+                self.real(d.side.sign());
+            }
         }
     }
 

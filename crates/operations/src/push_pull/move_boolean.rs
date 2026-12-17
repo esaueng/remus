@@ -538,6 +538,7 @@ fn read_section(
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
                 | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_)
                 | EdgeCurve::NurbsCurve(_) => {
                     return disagree("a boss wall has an edge off its rulings and rims");
                 }
@@ -1375,7 +1376,9 @@ fn edge_off_carrier(
                         0.0,
                     )
                 }
-                EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
+                EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => return None,
             };
             // `|normal|` is within two roundings of its value: the quotient
             // by it is rounded up with room for both.
@@ -1430,7 +1433,8 @@ fn edge_off_carrier(
                         EdgeCurve::Line
                         | EdgeCurve::Hyperbola(_)
                         | EdgeCurve::Parabola(_)
-                        | EdgeCurve::NurbsCurve(_) => return None,
+                        | EdgeCurve::NurbsCurve(_)
+                        | EdgeCurve::PerpendicularCylinderSection(_) => return None,
                     };
                     if !(radius.is_finite() && radius > 0.0) {
                         return None;
@@ -1448,7 +1452,10 @@ fn edge_off_carrier(
                             * (1.0 + (size + radius) / radius),
                     )
                 }
-                EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) | EdgeCurve::NurbsCurve(_) => {
+                EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {
                     return None;
                 }
             };

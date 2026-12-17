@@ -818,7 +818,10 @@ fn sphere_loop_projected_area(
                     }
                 }
             }
-            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 return None;
             }
         }
@@ -2558,7 +2561,8 @@ pub(super) fn split_periodic_face_into_bands(
                 | EdgeCurve::Circle(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_),
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_),
                 _,
             ) => return None,
         }
@@ -3013,7 +3017,8 @@ pub(super) fn split_periodic_face_into_sectors(
                 | EdgeCurve::Circle(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_),
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_),
                 _,
             ) => return None,
         }
@@ -3134,7 +3139,8 @@ pub(super) fn split_periodic_face_into_sectors(
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         }
     };
     let bot_circle = rim_circle(bot_edge)?;
@@ -7311,7 +7317,8 @@ mod cylinder_seam {
             EdgeCurve::Line
             | EdgeCurve::Circle(_)
             | EdgeCurve::Parabola(_)
-            | EdgeCurve::Hyperbola(_) => false,
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => false,
         })
     }
 
@@ -7354,7 +7361,8 @@ mod cylinder_seam {
                 EdgeCurve::Ellipse(_)
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Parabola(_)
-                | EdgeCurve::Hyperbola(_) => return None,
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => return None,
             }
         }
         let [r0, r1] = rims.as_slice() else {
@@ -7456,7 +7464,8 @@ mod cylinder_seam {
                 EdgeCurve::Ellipse(_)
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Parabola(_)
-                | EdgeCurve::Hyperbola(_) => return None,
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => return None,
             }
         }
         let ([r0, r1], [s0, s1]) = (rims.as_slice(), seams.as_slice()) else {

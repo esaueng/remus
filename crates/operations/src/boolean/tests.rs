@@ -5861,6 +5861,9 @@ fn dump_boundary_edges_after_two_pocket_cuts() {
             remus_topology::edge::EdgeCurve::NurbsCurve(_) => "Nurbs",
             remus_topology::edge::EdgeCurve::Hyperbola(_) => "Hyperbola",
             remus_topology::edge::EdgeCurve::Parabola(_) => "Parabola",
+            remus_topology::edge::EdgeCurve::PerpendicularCylinderSection(_) => {
+                "PerpendicularCylinderSection"
+            }
         };
         eprintln!(
             "  Edge {eidx:>4} [{curve_kind}] ({:.3}, {:.3}, {:.3}) → ({:.3}, {:.3}, {:.3}) owner={owner:?}",

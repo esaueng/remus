@@ -24,6 +24,9 @@ impl Span {
             EdgeCurve::Ellipse(c) => ellipse_arc_bounds(c, a, b),
             EdgeCurve::Hyperbola(c) => hyperbola_arc_bounds(c, a, b),
             EdgeCurve::Parabola(c) => parabola_arc_bounds(c, a, b),
+            EdgeCurve::PerpendicularCylinderSection(s) => {
+                remus_geometry::bounds::curve::perpendicular_section_bounds(s)
+            }
             EdgeCurve::NurbsCurve(c) => {
                 // Clip the control net to the actual trim before taking its hull.
                 // Using the original carrier's active poles can include distant

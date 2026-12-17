@@ -119,7 +119,8 @@ impl Cap {
             EdgeCurve::Ellipse(_)
             | EdgeCurve::Line
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         };
         let Some(rim) = rim else {
             return Ok(None);

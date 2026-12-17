@@ -91,6 +91,7 @@ fn shoulder_cap() -> (Topology, SolidId) {
                 }
                 EdgeCurve::Ellipse(_)
                 | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_)
                 | EdgeCurve::Hyperbola(_)
                 | EdgeCurve::NurbsCurve(_) => false,
             }

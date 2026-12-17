@@ -386,7 +386,8 @@ fn sample_wire(
             EdgeCurve::Line
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Ok(WireReading::Unsupported),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(WireReading::Unsupported),
         }
     }
     let Some(&first) = points.first() else {

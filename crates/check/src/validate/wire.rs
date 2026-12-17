@@ -234,6 +234,22 @@ fn check_wire_self_intersection_impl(
                 }
                 edge_segments.push(pts);
             }
+            remus_topology::edge::EdgeCurve::PerpendicularCylinderSection(s) => {
+                // The declared trim, else the forward span between the
+                // edge's own vertices (a full period when closed).
+                let (t0, t1) = edge
+                    .trim()
+                    .unwrap_or_else(|| edge.curve().reconstruct_domain_from_endpoints(p0, p1));
+                let mut pts = Vec::with_capacity(samples_per_edge + 1);
+                for k in 0..=samples_per_edge {
+                    let t = t0 + (t1 - t0) * (k as f64) / (samples_per_edge as f64);
+                    pts.push(remus_math::traits::ParametricCurve::evaluate(s.as_ref(), t));
+                }
+                if !oe.is_forward() {
+                    pts.reverse();
+                }
+                edge_segments.push(pts);
+            }
             remus_topology::edge::EdgeCurve::Hyperbola(h) => {
                 // Unbounded branch: the vertices are the only trim, and
                 // `project` inverts the parameterization exactly, so the

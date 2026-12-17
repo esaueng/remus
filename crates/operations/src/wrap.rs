@@ -351,7 +351,8 @@ pub(crate) fn read_wrap_loop(
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => None,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     };
     let (first, second) = match &piece.cap {
         EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => {
@@ -398,7 +399,10 @@ pub(crate) fn read_wrap_loop(
                 forward: piece.forward,
             },
         ),
-        EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+        EdgeCurve::Line
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => {
             return Err(unsupported(format!(
                 "{label}: a closed profile edge must be a circle, an ellipse or a spline"
             )));
@@ -533,13 +537,14 @@ fn unroll_piece<'a, U: Unroll>(
                 spans,
             })
         }
-        other @ (EdgeCurve::NurbsCurve(_) | EdgeCurve::Parabola(_) | EdgeCurve::Hyperbola(_)) => {
-            Err(unsupported(format!(
-                "a wrapped profile is made of lines, circles, ellipses and non-rational splines; \
+        other @ (EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_)
+        | EdgeCurve::Hyperbola(_)) => Err(unsupported(format!(
+            "a wrapped profile is made of lines, circles, ellipses and non-rational splines; \
              this one holds a {}",
-                other.type_tag()
-            )))
-        }
+            other.type_tag()
+        ))),
     }
 }
 

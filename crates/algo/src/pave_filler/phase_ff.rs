@@ -1568,7 +1568,8 @@ fn perform_seeded(
                     | EdgeCurve::Ellipse(_)
                     | EdgeCurve::Hyperbola(_)
                     | EdgeCurve::Parabola(_)
-                    | EdgeCurve::Circle(_) => None,
+                    | EdgeCurve::Circle(_)
+                    | EdgeCurve::PerpendicularCylinderSection(_) => None,
                 };
                 if let Some((_, t_seam, p_seam)) = adopted_seam {
                     let span = raw.t_range.1 - raw.t_range.0;
@@ -3319,6 +3320,7 @@ fn kind_counts(curves: &[RawCurve]) -> [usize; 6] {
             EdgeCurve::NurbsCurve(_) => 3,
             EdgeCurve::Hyperbola(_) => 4,
             EdgeCurve::Parabola(_) => 5,
+            EdgeCurve::PerpendicularCylinderSection(_) => 6,
         };
         n[i] += 1;
     }
@@ -3667,7 +3669,8 @@ fn restrict_curves_to_faces(
                 EdgeCurve::Line
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => 0.0,
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => 0.0,
             }
             .max(tol.linear * 100.0);
             // A plane extent's polygon chords its curved edges (16 samples a
@@ -4757,7 +4760,8 @@ fn torus_oval_box_arcs(
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         }
     }
     let straight_box = rim_arcs.is_empty() && box_edges.len() >= 3;
@@ -5772,7 +5776,10 @@ fn curve_box(curve: &EdgeCurve) -> Option<([f64; 3], [f64; 3])> {
             }
             (lo, hi)
         }
-        EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
+        EdgeCurve::Line
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return None,
     };
     Some((lo, hi))
 }
@@ -6245,7 +6252,8 @@ fn trim_ellipse_to_boundary_crossings_impl(
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return None,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return None,
     };
     // Must be a closed full section (the raw plane×analytic intersection).
     if (raw.p_start - raw.p_end).length() > 1e-7 {
@@ -6367,7 +6375,10 @@ fn trim_ellipse_to_boundary_crossings_impl(
                 // B24: exhaustive over `EdgeCurve` — lines are handled
                 // above, circle/ellipse rims here; NURBS and open
                 // conics contribute no exact seam/rim crossing.
-                EdgeCurve::NurbsCurve(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {}
+                EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {}
             }
         }
     }
@@ -6859,7 +6870,8 @@ impl SectionConic {
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         }
     }
 
@@ -7253,7 +7265,8 @@ fn conic_edge_plane_crossings(
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Some(Vec::new()),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return Some(Vec::new()),
     };
     let domain = if edge.is_closed() {
         None
@@ -8106,7 +8119,8 @@ fn conic_arc_axis_extrema(curve: &EdgeCurve, t0: f64, t1: f64) -> Vec<Point3> {
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Vec::new(),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return Vec::new(),
     };
     let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
     if !(lo.is_finite() && hi.is_finite()) {
@@ -8451,7 +8465,8 @@ fn torus_cylinder_faces_have_only_point_contact(
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Ok(false),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(false),
         }
     }
     let Some(range) = face_v_range(topo, cf, face.surface(), tol)? else {
@@ -9951,7 +9966,8 @@ fn complete_cone_band(
             EdgeCurve::Ellipse(_)
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         }
     }
     if levels.len() != 2
@@ -10951,7 +10967,8 @@ fn find_boundary_vertex_on_curve(
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         }
     };
 
@@ -11051,7 +11068,8 @@ fn closed_circle_crosses_face_boundaries(
                     EdgeCurve::Ellipse(_)
                     | EdgeCurve::NurbsCurve(_)
                     | EdgeCurve::Hyperbola(_)
-                    | EdgeCurve::Parabola(_) => {}
+                    | EdgeCurve::Parabola(_)
+                    | EdgeCurve::PerpendicularCylinderSection(_) => {}
                 }
             }
         }
@@ -11141,7 +11159,8 @@ fn circle_exits_plane_boundary(
                 EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => {}
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {}
             }
         }
     }
@@ -11346,7 +11365,8 @@ fn closed_circle_boundary_crossings(
                     EdgeCurve::NurbsCurve(_)
                     | EdgeCurve::Ellipse(_)
                     | EdgeCurve::Hyperbola(_)
-                    | EdgeCurve::Parabola(_) => continue,
+                    | EdgeCurve::Parabola(_)
+                    | EdgeCurve::PerpendicularCylinderSection(_) => continue,
                 }
                 for (t, p, src) in edge_hits {
                     let dup = hits
@@ -14341,7 +14361,8 @@ mod context_budget_tests {
                 | EdgeCurve::Circle(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => 0,
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => 0,
             })
             .sum()
     }

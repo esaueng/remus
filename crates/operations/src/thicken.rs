@@ -324,6 +324,7 @@ fn thicken_curved(
                 EdgeCurve::Ellipse(_)
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_)
                 | EdgeCurve::Hyperbola(_) => unreachable_curve()?,
             };
             if !oriented.is_forward() {

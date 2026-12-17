@@ -403,7 +403,10 @@ fn rectangles(
                 EdgeCurve::Circle(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => return Err(ClipError::UnsupportedDomain),
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {
+                    return Err(ClipError::UnsupportedDomain);
+                }
             };
             if matches!(edge.curve(), EdgeCurve::Line) && !coedge.is_forward() {
                 for p in &mut h {

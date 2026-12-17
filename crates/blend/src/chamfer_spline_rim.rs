@@ -42,7 +42,10 @@ fn boundary_points(topo: &Topology, face: FaceId) -> Result<Vec<Point3>, BlendEr
             EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Err(BlendError::TrimmingFailure { face }),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
+                return Err(BlendError::TrimmingFailure { face });
+            }
         }
     }
     Ok(result)

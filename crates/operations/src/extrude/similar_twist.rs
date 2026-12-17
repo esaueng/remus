@@ -442,7 +442,10 @@ fn plan_wire(
                 }
                 Side::Sweep(snap(curve.clone(), start, end)?)
             }
-            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 return Err(unsupported("an ellipse or open conic edge"));
             }
         };
@@ -467,7 +470,8 @@ fn plan_wire(
                 EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_),
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_),
                 _,
             ) => return Err(unsupported("a top edge unlike its profile edge")),
         };

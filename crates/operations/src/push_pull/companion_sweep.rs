@@ -655,7 +655,8 @@ impl Sweep {
                 EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Parabola(_)
-                | EdgeCurve::Hyperbola(_) => return Ok(None),
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
             }
         }
         Ok(upper.is_finite().then_some(upper))
@@ -1112,7 +1113,8 @@ fn carrier_angles(
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Parabola(_)
-            | EdgeCurve::Hyperbola(_) => return Ok(None),
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
         }
     }
     Ok(circular_union(&arcs).map(|(a, b)| (a - ANGLE_SLACK, b + ANGLE_SLACK)))
@@ -1399,7 +1401,8 @@ fn boundary_heights(
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Parabola(_)
-            | EdgeCurve::Hyperbola(_) => return Ok(None),
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
         }
     }
     Ok((low.is_finite() && high.is_finite()).then_some((low, high)))

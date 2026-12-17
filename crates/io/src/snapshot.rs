@@ -212,7 +212,11 @@ pub fn write_snapshot(
             actual: slots,
         });
     }
-    let (body, pcurve_copies) = payload::encode(&view, session);
+    let (body, pcurve_copies) =
+        payload::encode(&view, session).ok_or_else(|| SnapshotError::InvalidRequest {
+            reason: "this snapshot format cannot store perpendicular cylinder section edges"
+                .to_string(),
+        })?;
     if pcurve_copies > limits.max_input_bytes {
         return Err(SnapshotError::LimitExceeded {
             resource: "snapshot pcurve copies",

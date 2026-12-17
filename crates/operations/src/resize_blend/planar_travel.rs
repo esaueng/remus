@@ -70,7 +70,8 @@ fn append_edge_boxes(
         EdgeCurve::Ellipse(_)
         | EdgeCurve::Parabola(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::NurbsCurve(_) => return None,
+        | EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return None,
     }
     Some(())
 }

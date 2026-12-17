@@ -1147,7 +1147,8 @@ fn check_same_parameter_strict_with_tolerance(
         }
         crate::edge::EdgeCurve::Ellipse(_)
         | crate::edge::EdgeCurve::Hyperbola(_)
-        | crate::edge::EdgeCurve::Parabola(_) => None,
+        | crate::edge::EdgeCurve::Parabola(_)
+        | crate::edge::EdgeCurve::PerpendicularCylinderSection(_) => None,
     };
     if let Some(proof) = proof {
         match proof {

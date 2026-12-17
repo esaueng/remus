@@ -376,6 +376,10 @@ fn same_carrier(a: &EdgeCurve, b: &EdgeCurve) -> bool {
                 && same_bits(p.semi_major(), q.semi_major())
                 && same_bits(p.semi_minor(), q.semi_minor())
         }
+        (
+            EdgeCurve::PerpendicularCylinderSection(p),
+            EdgeCurve::PerpendicularCylinderSection(q),
+        ) => p.data().bits_eq(q.data()),
         (EdgeCurve::NurbsCurve(p), EdgeCurve::NurbsCurve(q)) => {
             p.degree() == q.degree()
                 && same_slice(p.knots(), q.knots())
@@ -394,7 +398,8 @@ fn same_carrier(a: &EdgeCurve, b: &EdgeCurve) -> bool {
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_),
             _,
         ) => false,
     }

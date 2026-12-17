@@ -763,7 +763,9 @@ fn edge_pieces(
             }
             (!pieces.is_empty()).then_some(pieces)
         }),
-        EdgeCurve::Parabola(_) | EdgeCurve::Hyperbola(_) => None,
+        EdgeCurve::Parabola(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     };
     Ok(pieces)
 }

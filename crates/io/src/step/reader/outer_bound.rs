@@ -159,7 +159,9 @@ pub(super) fn bounds_in_plane(topo: &Topology, wires: &[WireId], normal: Vec3, d
                     .all(|&weight| weight.is_finite() && weight > 0.0)
                     && curve.control_points().iter().all(|&p| within(p, 0.0))
             }
-            EdgeCurve::Parabola(_) | EdgeCurve::Hyperbola(_) => false,
+            EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_)
+            | EdgeCurve::Hyperbola(_) => false,
         }
     })
 }
@@ -359,6 +361,7 @@ fn loop_is_simple_inner(topo: &Topology, wire: WireId, normal: Vec3) -> Option<b
             EdgeCurve::Ellipse(_)
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_)
             | EdgeCurve::Hyperbola(_) => return Some(false),
         };
         for vertex in [edge.start(), edge.end()] {

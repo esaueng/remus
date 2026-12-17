@@ -134,15 +134,22 @@ enum SerEdgeCurveView<'a> {
 }
 
 impl<'a> SerEdgeCurveView<'a> {
-    fn from_curve(curve: &'a EdgeCurve) -> Self {
-        match curve {
+    /// The view of `curve`, or a typed refusal for a carrier this arena
+    /// format version has no encoding for.
+    fn from_curve(curve: &'a EdgeCurve, edge: usize) -> Result<Self, IoError> {
+        Ok(match curve {
+            EdgeCurve::PerpendicularCylinderSection(_) => {
+                return Err(crate::exact_edges::perpendicular_section_refusal(
+                    "arena", edge,
+                ));
+            }
             EdgeCurve::Line => Self::Line,
             EdgeCurve::NurbsCurve(c) => Self::NurbsCurve(c),
             EdgeCurve::Circle(c) => Self::Circle(c),
             EdgeCurve::Ellipse(e) => Self::Ellipse(e),
             EdgeCurve::Hyperbola(h) => Self::Hyperbola(h),
             EdgeCurve::Parabola(pb) => Self::Parabola(pb),
-        }
+        })
     }
 }
 
@@ -884,7 +891,7 @@ impl<'a> Builder<'a> {
         let trim = e.trim();
         let start = self.intern_vertex(start_id)?;
         let end = self.intern_vertex(end_id)?;
-        let curve = SerEdgeCurveView::from_curve(curve);
+        let curve = SerEdgeCurveView::from_curve(curve, id.index())?;
         let local = self.edges.len();
         if let Some(value) = tolerance {
             validate_arena_tolerance(value, "edge", local)?;
@@ -2797,6 +2804,13 @@ fn reconstruct_legacy_arena_trim(
         }
         EdgeCurve::Hyperbola(hyperbola) => (hyperbola.project(start), hyperbola.project(end)),
         EdgeCurve::Parabola(parabola) => (parabola.project(start), parabola.project(end)),
+        // No legacy document can hold one.
+        EdgeCurve::PerpendicularCylinderSection(_) => {
+            return Err(arena_edge_error(
+                edge_index,
+                "a perpendicular cylinder section edge has no legacy trim",
+            ));
+        }
         EdgeCurve::NurbsCurve(nurbs) => {
             legacy_nurbs_trim(edge_index, nurbs, closed, start, end, tolerance)?
         }
@@ -3028,7 +3042,10 @@ fn arena_frame_bound(scale: f64) -> f64 {
 /// checked separately, by `NurbsCurve::validate`.
 fn curve_carrier_defect(curve: &EdgeCurve) -> Option<&'static str> {
     match curve {
-        EdgeCurve::Line | EdgeCurve::NurbsCurve(_) => None,
+        // Validated whenever one is built.
+        EdgeCurve::Line | EdgeCurve::NurbsCurve(_) | EdgeCurve::PerpendicularCylinderSection(_) => {
+            None
+        }
         EdgeCurve::Circle(circle) => frame_defect(
             circle.center(),
             &[circle.normal(), circle.u_axis(), circle.v_axis()],

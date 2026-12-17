@@ -89,7 +89,9 @@ fn stored_vector_area(topo: &Topology, face: FaceId) -> Vec3 {
                         EdgeCurve::NurbsCurve(n) => {
                             ParametricCurve::derivative_pair(n, t).unwrap().0
                         }
-                        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+                        EdgeCurve::Hyperbola(_)
+                        | EdgeCurve::Parabola(_)
+                        | EdgeCurve::PerpendicularCylinderSection(_) => {
                             panic!("no conic rims here")
                         }
                     };
