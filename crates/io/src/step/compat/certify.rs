@@ -1,67 +1,84 @@
 //! Bounded adaptive cubic spline for a perpendicular cylinder section, with
-//! a conservative error certificate over the whole trimmed interval.
+//! a rigorous error certificate over the whole trimmed interval.
 //!
 //! # Construction
 //!
-//! The spline is the piecewise cubic Hermite interpolant of the carrier
-//! `Q(t)` ([`super::carrier`]) at breakpoints `t₀ < … < tₙ`, written as a
-//! non-rational degree-3 B-spline whose parameter *is* the section angle:
-//! knots `t₀` and `tₙ` with multiplicity four and every interior breakpoint
-//! with multiplicity two (C¹). Its control points are `Q(t₀)`, then for each
-//! span `Q(tᵢ) + Δᵢ/3 · Q'(tᵢ)` and `Q(tᵢ₊₁) − Δᵢ/3 · Q'(tᵢ₊₁)`, then
-//! `Q(tₙ)`. In exact arithmetic that B-spline equals the Hermite interpolant
-//! (at a double knot the junction point is the `Δ`-weighted mean of its two
-//! neighbours, which is `Q(tᵢ)` exactly because both carry `Q'(tᵢ)`).
+//! The spline is the piecewise cubic Hermite interpolant of the exact
+//! section `T(t)` ([`super::carrier`]) at breakpoints `t₀ < … < tₙ`, written
+//! as a non-rational degree-3 B-spline whose parameter *is* the section
+//! angle: knots `t₀` and `tₙ` with multiplicity four and every interior
+//! breakpoint with multiplicity two (C¹). Its exact control points are
+//! `T(t₀)`, then for each span `T(tᵢ) + Δᵢ/3 · T'(tᵢ)` and
+//! `T(tᵢ₊₁) − Δᵢ/3 · T'(tᵢ₊₁)`, then `T(tₙ)`. With those control points the
+//! B-spline *is* the Hermite interpolant (at a double knot the junction
+//! point is the `Δ`-weighted mean of its two neighbours, which is `T(tᵢ)`
+//! exactly because both carry `T'(tᵢ)`). The emitted control points are
+//! doubles inside rigorous enclosures of those exact ones.
 //!
 //! Breakpoints start at the trim ends and every multiple of π/2 between
 //! them (the pinch points and the extremes) and spans are bisected until
-//! each one's bound meets the approximation share of the tolerance. The
-//! span count is capped by the request's budget; past it, or when a span
-//! can no longer be split in `f64`, construction is refused.
+//! each one's remainder bound meets half the tolerance. The span count is
+//! capped by the request's budget; past it, or when a span can no longer be
+//! split in `f64`, construction is refused.
 //!
 //! # Certificate
 //!
-//! For every `t` in the trim the emitted spline `S̃` and the exact section
-//! `T` of the two support cylinders satisfy
+//! For every `t` in the trim, the emitted spline `S̃` and the exact section
+//! `T` of the two support cylinders (as exact real surfaces) satisfy
 //!
 //! ```text
-//! |S̃(t) − T(t)| ≤ approximation + rounding + carrier + serialization
+//! |S̃(t) − T(t)| ≤ approximation + maxᵢ budgetᵢ = total
 //! ```
 //!
 //! * **approximation** — the Hermite remainder, per coordinate
-//!   `e_k(t) = Q_k⁗(ξ)/4! · (t − a)²(t − b)²`, so each span is within
-//!   `B₄ Δ⁴ / 384` where `B₄ = |u| + |v| + |w| H₄` bounds the vector of
-//!   per-coordinate fourth derivatives. `H₄` bounds `h⁗` for
+//!   `e_k(t) = T_k⁗(ξ)/4! · (t − a)²(t − b)²`, so each span is within
+//!   `B₄ Δ⁴ / 384`. `T⁗ = r cos · L̂ + r sin · (Ŝ × L̂) + σ h⁗ Ŝ` with
+//!   orthonormal `L̂, Ŝ × L̂, Ŝ`, so the vector of per-coordinate maxima has
+//!   norm at most `B₄ = √2 r + H₄`. `H₄` bounds `h⁗` for
 //!   `h(t) = sqrt(g² + r² cos² t)` by a Cauchy estimate on discs of radius
 //!   `ρ` centred on the span: there `Re(g² + r² cos² z) ≥ g² + r² m − r²
 //!   sinh² ρ > 0` (`m` the least `cos²` over the widened span), so the
 //!   principal root is analytic, and `|h(z) − h(t)| ≤ r² (s + sinh ρ) sinh ρ
 //!   / (2 sqrt(min Re))` (`s` the largest `|sin|` over the doubled widened
 //!   span). The best of a geometric ladder of radii is used.
-//! * **rounding** — the largest bound on a control point's distance from
-//!   its exact-arithmetic value (evaluation, the `Δ/3` scaling, and any
-//!   seam closure). A B-spline is a convex combination of its control
-//!   points, so this bounds the whole curve's displacement.
-//! * **carrier** — the rederived frame's distance from the exact section
-//!   ([`super::carrier::Carrier::allowance`]).
-//! * **serialization** — every number is formatted as the STEP writer
-//!   formats reals (`{:.17E}`), parsed back with Rust's correctly rounded
-//!   parser, and any control point change is added; a knot that does not
-//!   read back bit for bit refuses the spline.
+//! * **budgetᵢ** — for each control point, the distance from the emitted
+//!   double to every point of the enclosure of its exact value (frame,
+//!   evaluation and the `Δ/3` scaling, all enclosed; for a closed loop the
+//!   last point is the first one, measured against the last enclosure),
+//!   plus the rounding of the change back to model units (nonzero only for
+//!   a subnormal coordinate), plus the decimal representation: the STEP
+//!   writer's `{:.17E}` text of a coordinate is within `2⁻⁵⁷` of it,
+//!   relatively, and is required to parse back to the same double. A
+//!   B-spline is a convex combination of its control points, so the largest
+//!   budget bounds the whole curve's displacement from the exact-control
+//!   Hermite interpolant, both for the doubles and for the decimal values
+//!   written to the file.
 //!
-//! Nothing here samples the curve to certify it; the tests sample only to
-//! cross-check the certificate.
+//! All of it is outward-rounded interval arithmetic over IEEE-754 basic
+//! operations ([`super::interval`]), evaluated in the normalized frame of
+//! [`super::carrier`] and changed back to model units with upward
+//! rounding. No libm function is trusted, and nothing samples the curve;
+//! the tests sample only to cross-check the certificate.
+//!
+//! # Numerical scope
+//!
+//! The certificate holds for trims within `±4π`, model scales the math
+//! crate qualifies, and tolerances that are normal doubles. It holds for a
+//! reader that parses the written reals correctly rounded (or uses their
+//! exact decimal values). Anything outside is refused, never certified.
 
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt::Write as _;
 
 use remus_math::nurbs::curve::NurbsCurve;
-use remus_math::vec::{Point3, Vec3};
+use remus_math::vec::Point3;
 
 use super::carrier::Carrier;
-use super::{CompatibilityRequest, Refusal};
-
-const EPS: f64 = f64::EPSILON;
+use super::interval::{
+    IVec, Interval, add_upper, max_abs_sin, min_cos_squared, norm_upper, pow2, scaled,
+    scaled_upper, sinh_upper,
+};
+use super::{CompatibilityRequest, LengthUnit, Refusal};
 
 /// Hard ceiling on spans, whatever the request asks for.
 pub const MAX_SPANS: usize = 1 << 14;
@@ -69,23 +86,31 @@ pub const MAX_SPANS: usize = 1 << 14;
 /// Disc radii tried for each span's Cauchy estimate: `2⁰ … 2⁻⁶⁰`.
 const RHO_STEPS: i32 = 60;
 
-/// Relative headroom for the floating-point evaluation of each bound.
-const BOUND_HEADROOM: f64 = 1.0 + 1e-9;
+/// Stop the radius ladder after this many valid radii without improvement
+/// (any radius gives a valid bound; this only saves work).
+const RHO_PATIENCE: u32 = 6;
 
-/// The pieces of a full-interval certificate, all in model length units.
+/// `2⁻⁵⁶`: twice the relative error of an 18-significant-digit decimal.
+const DECIMAL_RELATIVE: f64 = 1.0 / (1u64 << 56) as f64;
+
+/// An upper bound on the rounding of one subnormal coordinate's change of
+/// units (half the least subnormal), for three coordinates: `2⁻¹⁰⁷³`.
+const SUBNORMAL_POINT: f64 = 2.0 * 2.0 * f64::MIN_POSITIVE * f64::EPSILON;
+
+/// The pieces of a full-interval certificate, in model (file) length units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Certificate {
     /// The tolerance the spline was certified against.
     pub tolerance: f64,
     /// Largest Hermite remainder bound over the spans.
     pub approximation: f64,
-    /// Largest control-point rounding bound.
-    pub rounding: f64,
-    /// The carrier frame's distance from the exact section.
-    pub carrier: f64,
-    /// Largest control-point change through STEP text.
+    /// Largest control-point enclosure (frame, evaluation, scaling and the
+    /// change back to model units).
+    pub enclosure: f64,
+    /// Largest decimal representation bound of a control point.
     pub serialization: f64,
-    /// Sum of the above: the certified deviation.
+    /// `approximation` plus the largest control-point budget: the certified
+    /// deviation, at most the sum of the three terms above.
     pub total: f64,
     /// Number of polynomial spans.
     pub spans: usize,
@@ -94,12 +119,19 @@ pub struct Certificate {
 /// A certified approximation of one trimmed section.
 #[derive(Debug, Clone)]
 pub struct CertifiedSpline {
-    /// The B-spline in the parameterization of the section angle.
+    /// The B-spline in the parameterization of the section angle, in model
+    /// units.
     pub curve: NurbsCurve,
     /// Distinct breakpoints `t₀ < … < tₙ`.
     pub breaks: Vec<f64>,
     /// Whether the trim is a full period and the spline closes exactly.
     pub closed: bool,
+    /// For each control point, an upper bound on its distance from the
+    /// exact control point it stands for (and on the distance of its
+    /// decimal text from that point), in model units.
+    pub budgets: Vec<f64>,
+    /// The file length unit the spline and its certificate are in.
+    pub unit: LengthUnit,
     /// Its certificate.
     pub certificate: Certificate,
 }
@@ -123,27 +155,38 @@ fn is_full_period((start, end): (f64, f64)) -> bool {
     (start + TAU).to_bits() == end.to_bits()
 }
 
+/// A lower bound on the tolerance in normalized units, refusing tolerances
+/// that are not positive normal doubles.
+fn normalized_tolerance(carrier: &Carrier, tolerance: f64) -> Result<f64, Refusal> {
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(Refusal::InvalidTolerance);
+    }
+    if !tolerance.is_normal() {
+        return Err(Refusal::ToleranceBelowRoundingFloor);
+    }
+    Ok(scaled(tolerance, -carrier.exponent).lo)
+}
+
 /// Build and certify the adaptive spline for `carrier` over `trim`.
 pub fn approximate(
     carrier: &Carrier,
     trim: (f64, f64),
     request: &CompatibilityRequest,
 ) -> Result<CertifiedSpline, Refusal> {
-    let tolerance = request.tolerance;
-    if !(tolerance.is_finite() && tolerance > 0.0) {
-        return Err(Refusal::InvalidTolerance);
-    }
+    let tolerance = normalized_tolerance(carrier, request.tolerance)?;
     if request.max_spans == 0 || request.max_spans > MAX_SPANS {
         return Err(Refusal::InvalidBudget);
     }
     check_trim(trim)?;
-    // The parts no amount of subdivision reduces must leave at least half
-    // the tolerance for the approximation itself.
-    let floor = carrier.allowance + 4.0 * carrier.point_error;
-    if floor.is_nan() || floor >= tolerance / 2.0 {
+    let share = (tolerance / 2.0).next_down();
+    // What no amount of subdivision reduces must leave room for the
+    // approximation itself: a control point carries about twice the
+    // enclosure of the point it starts from.
+    let (point, _) = carrier.node(trim.0).ok_or(Refusal::NotCertified)?;
+    let floor = (4.0 * point.reach(point.mid())).next_up();
+    if floor.is_nan() || floor >= share {
         return Err(Refusal::ToleranceBelowRoundingFloor);
     }
-    let share = tolerance / 2.0;
 
     let mut pending: Vec<(f64, f64)> = initial_spans(trim).into_iter().rev().collect();
     let mut breaks = vec![trim.0];
@@ -156,7 +199,7 @@ pub fn approximate(
             continue;
         }
         let mid = a + (b - a) / 2.0;
-        if !(a < mid && mid < b) || b - a <= 64.0 * EPS * a.abs().max(b.abs()).max(1.0) {
+        if !(a < mid && mid < b) || b - a <= 64.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0) {
             return Err(Refusal::BudgetExceeded);
         }
         if breaks.len() + pending.len() + 1 > request.max_spans {
@@ -165,8 +208,8 @@ pub fn approximate(
         pending.push((mid, b));
         pending.push((a, mid));
     }
-    let spline = build(carrier, &breaks, tolerance)?;
-    if spline.certificate.total > tolerance {
+    let spline = build(carrier, &breaks, request.tolerance, request.unit)?;
+    if spline.certificate.total.is_nan() || spline.certificate.total > request.tolerance {
         return Err(Refusal::NotCertified);
     }
     Ok(spline)
@@ -192,73 +235,86 @@ fn initial_spans((start, end): (f64, f64)) -> Vec<(f64, f64)> {
     cuts.windows(2).map(|pair| (pair[0], pair[1])).collect()
 }
 
-/// The spline on fixed `breaks` and its certificate against `tolerance`.
-/// Used for construction and, on import, to rebuild the spline a record
-/// claims from the imported supports.
+/// The spline on fixed `breaks` and its certificate against `tolerance`
+/// (which it records but does not enforce). Used for construction and, on
+/// import, to rebuild the spline a record describes from the imported
+/// supports.
 pub fn build(
     carrier: &Carrier,
     breaks: &[f64],
     tolerance: f64,
+    unit: LengthUnit,
 ) -> Result<CertifiedSpline, Refusal> {
-    if breaks.len() < 2 || breaks.windows(2).any(|pair| !increasing(pair[0], pair[1])) {
+    if breaks.len() < 2 || breaks.len() - 1 > MAX_SPANS {
+        return Err(Refusal::BudgetExceeded);
+    }
+    if breaks.windows(2).any(|pair| !increasing(pair[0], pair[1])) {
         return Err(Refusal::InvalidTrim);
     }
     let trim = (breaks[0], breaks[breaks.len() - 1]);
     check_trim(trim)?;
     let spans = breaks.len() - 1;
-    if spans > MAX_SPANS {
-        return Err(Refusal::BudgetExceeded);
-    }
+    let e = carrier.exponent;
 
     let mut approximation = 0.0_f64;
     for pair in breaks.windows(2) {
         approximation = approximation.max(hermite_bound(carrier, pair[0], pair[1]));
     }
+    if !approximation.is_finite() {
+        return Err(Refusal::NotCertified);
+    }
 
-    // Control points and, for each, a bound on its rounding error.
-    let mut points: Vec<Point3> = Vec::with_capacity(2 * spans + 2);
-    let mut errors: Vec<f64> = Vec::with_capacity(2 * spans + 2);
-    let node = |t: f64| (carrier.point(t), carrier.velocity(t));
-    let size = |p: Point3| Vec3::new(p.x(), p.y(), p.z()).length();
-    let (p0, _) = node(breaks[0]);
-    points.push(p0);
-    errors.push(carrier.point_error);
+    // Enclosures of the exact control points, in normalized units.
+    let mut boxes: Vec<IVec> = Vec::with_capacity(2 * spans + 2);
+    let node = |t: f64| carrier.node(t).ok_or(Refusal::NotCertified);
+    let mut previous = node(trim.0)?;
+    boxes.push(previous.0);
     for pair in breaks.windows(2) {
         let (a, b) = (pair[0], pair[1]);
-        let delta = b - a;
-        let third = delta / 3.0;
-        for (t, sign) in [(a, 1.0), (b, -1.0)] {
-            let (q, dq) = node(t);
-            let p = q + dq * (sign * third);
-            // Evaluation of Q and Q', the rounding of Δ and Δ/3 against the
-            // exact knot difference, the product and the sum.
-            let error = carrier.point_error
-                + (delta / 3.0) * (carrier.velocity_error + 4.0 * EPS * dq.length())
-                + 2.0 * EPS * (size(q) + delta * dq.length());
-            points.push(p);
-            errors.push(error * BOUND_HEADROOM);
-        }
+        let third = (Interval::point(b) - Interval::point(a)) / Interval::point(3.0);
+        let next = node(b)?;
+        boxes.push(previous.0 + previous.1.scale(third));
+        boxes.push(next.0 - next.1.scale(third));
+        previous = next;
     }
-    let (pn, _) = node(trim.1);
-    points.push(pn);
-    errors.push(carrier.point_error);
+    boxes.push(previous.0);
+    if !boxes.iter().all(IVec::is_finite) {
+        return Err(Refusal::NotCertified);
+    }
 
-    // A full period closes on the first point; the snap moves the last
-    // point by its own distance, added to that point's bound.
+    // A full period closes on the first point, measured against the last
+    // enclosure.
     let closed = is_full_period(trim);
-    if closed {
-        let last = points.len() - 1;
-        let moved = (points[last] - points[0]).length();
-        points[last] = points[0];
-        errors[last] += moved * BOUND_HEADROOM;
-    }
-    let rounding = errors.iter().copied().fold(0.0_f64, f64::max);
-
-    let mut serialization = 0.0_f64;
-    for point in &mut points {
-        let read = read_back_point(*point).ok_or(Refusal::NotCertified)?;
-        serialization = serialization.max((read - *point).length() * BOUND_HEADROOM);
-        *point = read;
+    let first = boxes[0].mid();
+    let mut points = Vec::with_capacity(boxes.len());
+    let mut budgets = Vec::with_capacity(boxes.len());
+    let (mut enclosure, mut serialization) = (0.0_f64, 0.0_f64);
+    let last = boxes.len() - 1;
+    for (i, enclosed) in boxes.iter().enumerate() {
+        let chosen = if closed && i == last {
+            first
+        } else {
+            enclosed.mid()
+        };
+        let reach = enclosed.reach(chosen);
+        let mut model = [0.0; 3];
+        let mut exact = true;
+        for k in 0..3 {
+            model[k] = chosen[k] * pow2(e);
+            exact &= model[k].is_finite() && (model[k] * pow2(-e)).to_bits() == chosen[k].to_bits();
+        }
+        if !model.iter().all(|x| x.is_finite()) {
+            return Err(Refusal::NotCertified);
+        }
+        let point_enclosure = add_upper(&[
+            scaled_upper(reach, e),
+            if exact { 0.0 } else { SUBNORMAL_POINT },
+        ]);
+        let decimal = decimal_bound(model).ok_or(Refusal::NotCertified)?;
+        enclosure = enclosure.max(point_enclosure);
+        serialization = serialization.max(decimal);
+        budgets.push(add_upper(&[point_enclosure, decimal]));
+        points.push(Point3::new(model[0], model[1], model[2]));
     }
     let knots = expanded_knots(breaks);
     for &knot in &knots {
@@ -267,8 +323,10 @@ pub fn build(
         }
     }
 
-    let total = (approximation + rounding + carrier.allowance + serialization) * BOUND_HEADROOM;
-    if !total.is_finite() {
+    let approximation = scaled_upper(approximation, e);
+    let largest = budgets.iter().copied().fold(0.0_f64, f64::max);
+    let total = add_upper(&[approximation, largest]);
+    if !(total.is_finite() && enclosure.is_finite()) {
         return Err(Refusal::NotCertified);
     }
     let weights = vec![1.0; points.len()];
@@ -277,16 +335,31 @@ pub fn build(
         curve,
         breaks: breaks.to_vec(),
         closed,
+        budgets,
+        unit,
         certificate: Certificate {
             tolerance,
             approximation,
-            rounding,
-            carrier: carrier.allowance,
+            enclosure,
             serialization,
             total,
             spans,
         },
     })
+}
+
+/// An upper bound on the distance between a model point and the point its
+/// three [`format_real`] texts denote, `None` unless every coordinate reads
+/// back to the same double.
+fn decimal_bound(point: [f64; 3]) -> Option<f64> {
+    let mut sum = 0.0_f64;
+    for x in point {
+        if read_back(x)?.to_bits() != x.to_bits() && x != 0.0 {
+            return None;
+        }
+        sum = (sum + x.abs()).next_up();
+    }
+    Some((sum * DECIMAL_RELATIVE).next_up())
 }
 
 /// Knot vector with end multiplicity four and interior multiplicity two.
@@ -302,9 +375,14 @@ pub fn expanded_knots(breaks: &[f64]) -> Vec<f64> {
 
 /// The distinct breakpoints of a spline with exactly the structure
 /// [`build`] emits: non-rational degree 3, end knots of multiplicity four,
-/// interior knots of multiplicity two, `2n + 2` control points.
+/// interior knots of multiplicity two, `2n + 2` control points, and at most
+/// [`MAX_SPANS`] spans (checked before anything is allocated).
 pub fn breaks_of(curve: &NurbsCurve) -> Option<Vec<f64>> {
+    let knots = curve.knots();
     if curve.degree() != 3
+        || knots.len() < 8
+        || knots.len() > 2 * MAX_SPANS + 6
+        || !knots.len().is_multiple_of(2)
         || curve
             .weights()
             .iter()
@@ -312,11 +390,10 @@ pub fn breaks_of(curve: &NurbsCurve) -> Option<Vec<f64>> {
     {
         return None;
     }
-    let knots = curve.knots();
-    if knots.len() < 8 || !knots.len().is_multiple_of(2) {
+    let distinct = (knots.len() - 4) / 2;
+    if curve.control_points().len() != 2 * distinct {
         return None;
     }
-    let distinct = (knots.len() - 4) / 2;
     let rebuilt: Vec<f64> = (0..distinct)
         .map(|i| if i == 0 { knots[0] } else { knots[2 * i + 2] })
         .collect();
@@ -327,66 +404,70 @@ pub fn breaks_of(curve: &NurbsCurve) -> Option<Vec<f64>> {
         .iter()
         .zip(knots)
         .all(|(a, b)| a.to_bits() == b.to_bits());
-    (same && curve.control_points().len() == 2 * distinct).then_some(rebuilt)
+    same.then_some(rebuilt)
 }
 
-/// `B₄ Δ⁴ / 384` for the span `[a, b]`, or `+∞` when no disc qualifies.
+/// `B₄ Δ⁴ / 384` for the span `[a, b]` in normalized units, or `+∞` when no
+/// disc qualifies or an enclosure is not finite.
 pub fn hermite_bound(carrier: &Carrier, a: f64, b: f64) -> f64 {
-    let delta = b - a;
-    let fourth = carrier.circular_bound() + carrier.side_length() * h4_bound(carrier, a, b);
-    let bound = fourth * delta.powi(4) / 384.0 * BOUND_HEADROOM;
-    if bound.is_nan() { f64::INFINITY } else { bound }
+    let delta = Interval::point(b) - Interval::point(a);
+    let sqrt2 = Interval {
+        lo: std::f64::consts::SQRT_2.next_down(),
+        hi: std::f64::consts::SQRT_2.next_up(),
+    };
+    let fourth = sqrt2 * carrier.radius_normalized() + Interval::point(h4_bound(carrier, a, b));
+    let delta4 = delta.square().square();
+    let bound = (fourth * delta4 / Interval::point(384.0)).hi;
+    if bound.is_finite() {
+        bound
+    } else {
+        f64::INFINITY
+    }
 }
 
-/// A bound on `|h⁗(t)|` over `[a, b]` for `h = sqrt(g² + r² cos² t)`.
+/// An upper bound on `|h⁗(t)|` over `[a, b]` for `h = sqrt(g² + r² cos² t)`
+/// in normalized units, `+∞` when no radius of the ladder qualifies.
 fn h4_bound(carrier: &Carrier, a: f64, b: f64) -> f64 {
-    let (g, r) = (carrier.gap, carrier.radius);
-    // Widen every interval by a few ulps of its ends so the rounded ends
-    // cannot exclude a critical point.
-    let slack = 8.0 * EPS * a.abs().max(b.abs()).max(1.0);
+    let r = carrier.radius_normalized();
+    let r2 = r.square();
+    let g2 = carrier.gap_squared();
     let mut best = f64::INFINITY;
+    let mut stale = 0;
     for step in 0..=RHO_STEPS {
-        let rho = 2.0_f64.powi(-step);
-        let sh = rho.sinh() * (1.0 + 4.0 * EPS);
-        let m = min_cos_squared(a - rho - slack, b + rho + slack);
-        let raw = g * g + r * r * m - (r * sh) * (r * sh);
-        let min_re = raw - 8.0 * EPS * (g * g + r * r * (m + sh * sh));
+        let rho = pow2(-step);
+        let sh = Interval::point(sinh_upper(rho));
+        let (lo, hi) = ((a - rho).next_down(), (b + rho).next_up());
+        let Some(m) = min_cos_squared(lo, hi) else {
+            continue;
+        };
+        let min_re = (g2 + r2 * Interval::point(m) - (r * sh).square()).lo;
         if min_re.is_nan() || min_re <= 0.0 {
             continue;
         }
-        let s = max_abs_sin(2.0 * a - rho - 2.0 * slack, 2.0 * b + rho + 2.0 * slack);
-        let m_disc = r * r * (s + sh) * sh / (2.0 * min_re.sqrt());
-        let h4 = 24.0 * m_disc / rho.powi(4);
+        let (lo2, hi2) = ((2.0 * a - rho).next_down(), (2.0 * b + rho).next_up());
+        let Some(s) = max_abs_sin(lo2, hi2) else {
+            continue;
+        };
+        let Some(root) = Interval::point(min_re).sqrt() else {
+            continue;
+        };
+        let disc = r2 * (Interval::point(s) + sh) * sh / (Interval::point(2.0) * root);
+        let rho4 = Interval::point(rho).square().square();
+        let h4 = (Interval::point(24.0) * disc / rho4).hi;
+        if !h4.is_finite() {
+            continue;
+        }
         if h4 < best {
             best = h4;
+            stale = 0;
+        } else {
+            stale += 1;
+            if stale >= RHO_PATIENCE {
+                break;
+            }
         }
     }
-    best * BOUND_HEADROOM
-}
-
-/// A lower bound on `cos² x` over `[lo, hi]`.
-fn min_cos_squared(lo: f64, hi: f64) -> f64 {
-    if hi - lo >= PI || contains_odd_half_pi(lo, hi) {
-        return 0.0;
-    }
-    let ends = lo.cos().powi(2).min(hi.cos().powi(2));
-    (ends - 4.0 * EPS).max(0.0)
-}
-
-/// An upper bound on `|sin x|` over `[lo, hi]`.
-fn max_abs_sin(lo: f64, hi: f64) -> f64 {
-    if hi - lo >= PI || contains_odd_half_pi(lo, hi) {
-        return 1.0;
-    }
-    let ends = lo.sin().abs().max(hi.sin().abs());
-    (ends + 4.0 * EPS).min(1.0)
-}
-
-/// Whether `[lo, hi]` contains (or comes within 1e-12 of) some `π/2 + kπ`.
-fn contains_odd_half_pi(lo: f64, hi: f64) -> bool {
-    let k = ((lo - FRAC_PI_2) / PI).ceil();
-    let first = FRAC_PI_2 + k * PI;
-    first <= hi + 1e-12 || (first - PI) >= lo - 1e-12
+    best
 }
 
 /// A finite number as the STEP writer formats it.
@@ -398,19 +479,18 @@ pub fn format_real(value: f64) -> String {
     }
 }
 
+/// A short decimal no smaller than a non-negative bound: three significant
+/// digits of the bound raised by one percent (the rounding to three digits
+/// moves it by at most half a percent).
+pub fn format_bound(value: f64) -> String {
+    format!("{:.2E}", value * 1.01)
+}
+
 /// The value a correctly rounded reader recovers from [`format_real`].
 fn read_back(value: f64) -> Option<f64> {
     let text = format_real(value);
     let text = if text == "0." { "0.0" } else { text.as_str() };
     text.parse::<f64>().ok().filter(|read| read.is_finite())
-}
-
-fn read_back_point(point: Point3) -> Option<Point3> {
-    Some(Point3::new(
-        read_back(point.x())?,
-        read_back(point.y())?,
-        read_back(point.z())?,
-    ))
 }
 
 /// The certified spline as STEP Part 21 instances, numbered from `first`:
@@ -440,11 +520,23 @@ pub fn step_instances(spline: &CertifiedSpline, first: u64) -> (String, u64) {
     let _ = writeln!(
         text,
         "#{id} = B_SPLINE_CURVE_WITH_KNOTS('{}', 3, ({}), .UNSPECIFIED., {}, .F., ({}), ({}), .UNSPECIFIED.);",
-        super::disclosure(&spline.certificate),
+        super::disclosure(&spline.certificate, spline.unit),
         refs.join(", "),
         if spline.closed { ".T." } else { ".F." },
         multiplicities.join(", "),
         knots.join(", ")
     );
     (text, id)
+}
+
+/// An upper bound on the distance between two model points, computed
+/// without squaring anything that could underflow.
+pub fn distance_upper(a: Point3, b: Point3) -> f64 {
+    // With gradual underflow a difference of doubles rounds to zero only
+    // when they are equal.
+    let gap = |x: f64, y: f64| {
+        let d = x - y;
+        if d == 0.0 { 0.0 } else { d.abs().next_up() }
+    };
+    norm_upper([gap(a.x(), b.x()), gap(a.y(), b.y()), gap(a.z(), b.z())])
 }
