@@ -2542,6 +2542,9 @@ fn sorted_edge_vertices(
 }
 
 mod pcurves;
+mod placement;
+
+pub use placement::{near_rotation_defect, rotation_degrees};
 
 pub(crate) use pcurves::{ChartMap, reexpress_face_pcurves};
 use pcurves::{UvAffine, linear};

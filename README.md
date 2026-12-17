@@ -112,6 +112,9 @@ try {
 For browser builds, enable WebAssembly imports in your bundler. Applications
 that only model and measure solids can omit the translator package.
 
+To let an AI agent design parts with Remus, see
+[Using Remus from an AI agent](docs/ai-agents.md).
+
 ### Packages
 
 Once crates.io lists `remus-kernel` **2026.3.3**, replace the Git dependency

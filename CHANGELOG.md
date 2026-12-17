@@ -6,6 +6,16 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
+* **Placing solids without matrices.** New `rotate` and `translate` batch
+  ops (direct: `rotateSolid`, `translateSolid`; Rust: `Model::rotate`,
+  `Model::translate`) build the placement matrix in the kernel, so a
+  rotation is exact and every analytic face keeps its exact carrier. A
+  hand-written rotation matrix with `cos`/`sin` rounded to a few digits is
+  a slight stretch, and moving a filleted box with one was refused; such a
+  `transform` refusal now ends with a hint naming `rotate`, also in
+  `details.hint`. [Using Remus from an AI agent](docs/ai-agents.md) lists
+  the operations and rules to give a model.
+
 * **Box and sphere cuts (#2305).** When a sphere cuts through the sides
   of a box just below its top, the exact cut now keeps the four small
   corner pieces as separate solids alongside the lower piece. Earlier

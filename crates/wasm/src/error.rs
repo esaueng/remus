@@ -316,6 +316,14 @@ impl StructuredWasmError {
         structured
     }
 
+    /// Append a hint telling the caller what to do instead, to the message
+    /// (which agents read) and as `details.hint`.
+    pub(crate) fn with_hint(mut self, hint: String) -> Self {
+        self.message = format!("{}. {hint}", self.message.trim_end_matches('.'));
+        self.details.insert("hint".to_string(), Value::from(hint));
+        self
+    }
+
     pub(crate) fn invalid_argument(message: impl Into<String>, argument: Option<&str>) -> Self {
         let mut error = Self::new(WasmErrorCode::InvalidArgument, message);
         if let Some(argument) = argument {
