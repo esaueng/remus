@@ -508,3 +508,76 @@ fn selected_edges_left_sharp_but_for_an_undecided_sample_do_not_pass() {
         (0, 2)
     );
 }
+
+/// The boss's seams (two straight seams on the block's `x = 0` side and the
+/// arcs) with a boss centred at `center`.
+fn boss_seams(value: f64, center: [f64; 2]) -> Recipe {
+    let mut recipe = block_recipe(Op::Fillet, value, SelectionKind::AllSeams, Region::Boss, 0);
+    if let Part::BlockBoss { boss, .. } = &mut recipe.part {
+        boss.center = center;
+    }
+    recipe
+}
+
+/// The selection's straight seams and its arcs.
+fn lines_and_arcs(topo: &Topology, edges: &[EdgeId]) -> (Vec<EdgeId>, Vec<EdgeId>) {
+    edges
+        .iter()
+        .partition(|&&edge| matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Line))
+}
+
+#[test]
+fn a_pad_over_one_sample_of_a_sharp_seam_does_not_pass() {
+    // Fourth re-check of #2440: the arc and one straight seam are filleted
+    // (a walked fillet, so no reading on the result certifies a lower
+    // bound); the other straight seam is left sharp under a 0.2 pad fused
+    // over its midpoint. The classifiers put that one sample in material, as
+    // a concave blend would; the other six lie on the sharp seam. One sample
+    // off does not make the edge blended.
+    let recipe = boss_seams(1.5, [0.0, 0.0]);
+    let row = evaluate_with(&recipe, None, None, |topo, solid, edges, recipe| {
+        let (lines, mut blend) = lines_and_arcs(topo, edges);
+        assert_eq!(lines.len(), 2);
+        blend.push(lines[0]);
+        let middle = edge_points(topo, lines[1], &[0.5]).unwrap()[0];
+        let blended = apply_blend(topo, solid, &blend, recipe.op, recipe.value)?;
+        let pad = make_cylinder(topo, 0.2, 0.4).unwrap();
+        transform_solid(
+            topo,
+            pad,
+            &Mat4::translation(middle[0], middle[1], middle[2] - 0.2),
+        )
+        .unwrap();
+        let solid = boolean(topo, BooleanOp::Fuse, blended.solid, pad).unwrap();
+        Ok(Blended { solid, ..blended })
+    });
+    assert_eq!(row.verdict, Verdict::Inconclusive, "{row:#?}");
+    assert_eq!(row.reason.as_deref(), Some("undecided: edge_sharpness"));
+    let checks = row.checks.unwrap();
+    assert_eq!(
+        (
+            checks.edges_left_sharp,
+            checks.edges_sharpness_undecided,
+            checks.edges_unsampled
+        ),
+        (0, 1, 0)
+    );
+}
+
+#[test]
+fn a_seam_too_shallow_to_sample_left_sharp_does_not_pass() {
+    // Fourth re-check of #2440: a boss straddling the block's `x = 0` side
+    // meets it at about 29°, where a fillet of 1 cuts 0.03 deep: under the
+    // depth the oracle samples. Only the arcs are filleted; the two straight
+    // seams are left sharp and have no deep sample to show it.
+    let recipe = boss_seams(1.0, [3.5, 15.0]);
+    let row = evaluate_with(&recipe, None, None, |topo, solid, edges, recipe| {
+        let (lines, arcs) = lines_and_arcs(topo, edges);
+        assert_eq!(lines.len(), 2);
+        apply_blend(topo, solid, &arcs, recipe.op, recipe.value)
+    });
+    assert_eq!(row.verdict, Verdict::Inconclusive, "{row:#?}");
+    assert_eq!(row.reason.as_deref(), Some("undecided: edge_sharpness"));
+    let checks = row.checks.unwrap();
+    assert_eq!((checks.edges_left_sharp, checks.edges_unsampled), (0, 2));
+}

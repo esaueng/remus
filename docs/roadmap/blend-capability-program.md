@@ -62,16 +62,16 @@ platform), kernel main at `0cf328e4`.
 
 | Verdict | Block-boss | Pipe tee |
 | --- | ---: | ---: |
-| `pass` | 2,087 | 616 |
+| `pass` | 1,749 | 356 |
 | `limit` | 113 | 125 |
 | `gap` | 3,280 | 737 |
 | `wrong` | 33 | 0 |
-| `inconclusive` | 487 | 262 |
+| `inconclusive` | 825 | 522 |
 | `skipped` | 0 | 60 |
 
-The gap rate is 59.5 % on block-boss and 49.9 % on the tee (gaps over pass,
-limit, gap and wrong). 699 block-boss passes are held to the box-edge closed
-form and 117 tee passes to the circular-rim form. The blend takes 117 ms at
+The gap rate is 63.4 % on block-boss and 60.5 % on the tee (gaps over pass,
+limit, gap and wrong). 616 block-boss passes are held to the box-edge closed
+form and 75 tee passes to the circular-rim form. The blend takes 117 ms at
 the median and 1.5 s at p95 on block-boss, and 708 ms and 3.0 s on the tee.
 A second run of each family, gated against its baseline, reproduced it
 case for case.
@@ -84,12 +84,15 @@ is large:
   edge (short boss-foot arcs where the boss straddles a block side, large
   rungs on short edges). Their volume alone cannot tell a chamfer from a
   fillet (`profile_unsampled`).
-- 118 tee and 45 block-boss cases have surface or profile points no
+- 98 tee and 42 block-boss cases have surface or profile points no
   certified reading can place (see *Exact distance limit* below).
 - 116 tee and 23 block-boss fillets mesh open or non-manifold.
-- 1 block-boss fillet has seam edges no deep sample proves blended: the
-  distance readings are uncertified and the material classifiers cannot
-  place the samples (`edge_sharpness`).
+- 342 block-boss and 280 tee cases have a selected edge whose blending
+  no deep sample proves (`edge_sharpness`). An edge counts as blended only
+  when every sample deep enough to judge is proven off the result. Most
+  are first rungs, whose blends cut shallower than the sampling floor
+  (ten times the decided band plus two deflections, and 5 % of the size),
+  so the edge has no sample at all.
 
 Timing, measured on one machine at `--jobs 4`:
 

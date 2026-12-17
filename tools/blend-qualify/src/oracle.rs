@@ -211,10 +211,14 @@ pub struct Checks {
     pub result_watertight: Option<bool>,
     /// Selected edges whose every deep sample still lies on the result.
     pub edges_left_sharp: usize,
-    /// Selected edges with no deep sample proven off the result and some
-    /// undecided: whether they were blended is unproven.
+    /// Selected edges with deep samples not all off the result nor all on
+    /// it: whether they were blended is unproven.
     #[serde(default)]
     pub edges_sharpness_undecided: usize,
+    /// Selected edges with no sample deep enough to judge: whether they
+    /// were blended is unchecked.
+    #[serde(default)]
+    pub edges_unsampled: usize,
     /// Probes compared outside the zone, and mismatches.
     pub probes_outside: [usize; 2],
     /// Probes compared inside the zone, and containment violations.
@@ -557,6 +561,8 @@ struct Analysis {
     setback: f64,
     /// Edge sample points and the depth a correct blend cuts or fills there.
     depths: Vec<(usize, [f64; 3], f64)>,
+    /// Each edge's convexity, by its index in `depths`.
+    edge_kinds: Vec<Convexity>,
     /// Zone probes: point and edge index.
     zone_probes: Vec<[f64; 3]>,
     polylines: Polylines,
@@ -623,6 +629,7 @@ fn analyse(
     let mut kinds = BTreeSet::new();
     let mut setback_max = 0.0_f64;
     let mut depths = Vec::new();
+    let mut edge_kinds = Vec::new();
     let mut zone_probes = Vec::new();
     let mut open_ends = 0;
     let mut profile = Vec::new();
@@ -656,6 +663,7 @@ fn analyse(
             };
         }
         kinds.insert(format!("{:?}", edge_kind.unwrap_or(Convexity::Mixed)));
+        edge_kinds.push(edge_kind.unwrap_or(Convexity::Mixed));
         if let Some(kind @ (Convexity::Convex | Convexity::Concave)) = edge_kind
             && profile_is_exact(topo, edge, faces)?
         {
@@ -709,6 +717,7 @@ fn analyse(
         convexity,
         setback: setback_max,
         depths,
+        edge_kinds,
         zone_probes,
         polylines: Polylines::new(topo, &selected.edges)?,
         zone_edges: selected.edges.len(),
@@ -1432,34 +1441,48 @@ fn judge(
     // Per selected edge: its deep samples on the result, undecided, and
     // proven off it. A sample no reading places (on a result without a
     // certified lower bound: walked or NURBS carriers) is off the result
-    // where the material probes' classifiers agree it lies strictly inside
-    // or outside it, clear of its mesh: a point left on the boundary reads
-    // as on it to the exact classifier.
+    // where the material probes' classifiers agree it lies strictly on the
+    // side a correct blend leaves it (air beside a convex edge, material
+    // beside a concave one), clear of the result's mesh: a point left on
+    // the boundary reads as on it to the exact classifier. An edge is
+    // blended only where every one of its deep samples is off the result.
     let prepared_result = PreparedSolid::prepare(topo, result).ok();
     let result_mesh = measured.soup.index();
     let clearance = PROBE_CLEARANCE_DEFLECTIONS * deflection;
-    let mut per_edge: BTreeMap<usize, [usize; 3]> = BTreeMap::new();
+    let mut per_edge: BTreeMap<usize, [usize; 3]> = (0..analysis.edge_kinds.len())
+        .map(|index| (index, [0; 3]))
+        .collect();
     for &(index, p, deep) in &analysis.depths {
         if !deep_enough(deep) {
             continue;
         }
+        let blended_side = match analysis.edge_kinds.get(index) {
+            Some(Convexity::Convex) => Some(false),
+            Some(Convexity::Concave) => Some(true),
+            _ => None,
+        };
         let entry = per_edge.entry(index).or_default();
         entry[match bands.judge(to_result.read(p), to_input.read(p)) {
             Agreement::Agrees => 0,
             Agreement::Differs => 2,
-            Agreement::Undecided => match &prepared_result {
-                Some(prepared) if classify(prepared, &result_mesh, p, clearance).is_some() => 2,
+            Agreement::Undecided => match (&prepared_result, blended_side) {
+                (Some(prepared), Some(side))
+                    if classify(prepared, &result_mesh, p, clearance) == Some(side) =>
+                {
+                    2
+                }
                 _ => 1,
             },
         }] += 1;
     }
-    let (sharp, unproven) = edge_sharpness(per_edge.values());
-    checks.edges_left_sharp = sharp;
-    checks.edges_sharpness_undecided = unproven;
-    if sharp > 0 {
+    let sharpness = edge_sharpness(per_edge.values());
+    checks.edges_left_sharp = sharpness.sharp;
+    checks.edges_sharpness_undecided = sharpness.unproven;
+    checks.edges_unsampled = sharpness.unsampled;
+    if sharpness.sharp > 0 {
         wrong.push("edge_left_sharp");
     }
-    if unproven > 0 {
+    if sharpness.unproven + sharpness.unsampled > 0 {
         undecided.push("edge_sharpness");
     }
 
@@ -1888,23 +1911,35 @@ impl Readings {
     }
 }
 
+/// How the selected edges' deep samples judge their blending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Sharpness {
+    /// Edges every deep sample of which lies on the result.
+    sharp: usize,
+    /// Edges whose deep samples are neither all off the result nor all on
+    /// it: some undecided, or some on and some off.
+    unproven: usize,
+    /// Edges with no deep sample.
+    unsampled: usize,
+}
+
 /// From each selected edge's deep samples (on the result, undecided, off
-/// it): the edges left sharp, every sample on the result, and the edges
-/// whose blending is unproven, none off the result and some undecided.
-fn edge_sharpness<'a>(tallies: impl IntoIterator<Item = &'a [usize; 3]>) -> (usize, usize) {
-    let mut sharp = 0;
-    let mut unproven = 0;
+/// it): an edge is blended only where every sample is off the result, and
+/// left sharp where every sample is on it. Anything else, a mix or no
+/// sample at all, proves neither.
+fn edge_sharpness<'a>(tallies: impl IntoIterator<Item = &'a [usize; 3]>) -> Sharpness {
+    let mut sharpness = Sharpness::default();
     for &[on, undecided, off] in tallies {
-        if off > 0 {
-            continue;
-        }
-        if undecided > 0 {
-            unproven += 1;
-        } else if on > 0 {
-            sharp += 1;
+        let samples = on + undecided + off;
+        if samples == 0 {
+            sharpness.unsampled += 1;
+        } else if on == samples {
+            sharpness.sharp += 1;
+        } else if off != samples {
+            sharpness.unproven += 1;
         }
     }
-    (sharp, unproven)
+    sharpness
 }
 
 /// Relative gap between a lower bound and a witness beyond which the two
@@ -2367,27 +2402,39 @@ mod tests {
         // Read without mesh slack, the contradicted interval lies within the
         // agreement band: only the guard keeps it from agreeing as the
         // other body's reading, too.
-        let certified = Readings {
+        let no_slack = Readings {
             slack: 0.0,
             ..readings
         }
         .bound();
-        assert!(certified.contradicted, "{certified:?}");
-        assert!(certified.hi <= bands.agree, "{certified:?}");
-        assert_eq!(bands.judge(certified, Bound::ON), Agreement::Undecided);
-        assert_eq!(bands.judge(Bound::ON, certified), Agreement::Undecided);
+        assert!(no_slack.contradicted, "{no_slack:?}");
+        assert!(no_slack.hi <= bands.agree, "{no_slack:?}");
+        assert_eq!(bands.judge(no_slack, Bound::ON), Agreement::Undecided);
+        assert_eq!(bands.judge(Bound::ON, no_slack), Agreement::Undecided);
     }
 
     #[test]
-    fn an_edge_with_undecided_deep_samples_and_none_off_is_unproven() {
-        // Third re-check of #2440: [on, undecided, off] per edge. All on is
-        // sharp; any off is blended; none off and some undecided is
-        // unproven, however many agree.
-        assert_eq!(edge_sharpness(&[[7, 0, 0]]), (1, 0));
-        assert_eq!(edge_sharpness(&[[6, 1, 0]]), (0, 1));
-        assert_eq!(edge_sharpness(&[[0, 7, 0]]), (0, 1));
-        assert_eq!(edge_sharpness(&[[3, 3, 1]]), (0, 0));
-        assert_eq!(edge_sharpness(&[[7, 0, 0], [6, 1, 0], [0, 0, 7]]), (1, 1));
+    fn an_edge_is_blended_only_where_every_deep_sample_is_off() {
+        // Re-checks of #2440: [on, undecided, off] per edge. All on is
+        // sharp; all off is blended; a mix, any undecided sample, or no
+        // sample at all proves neither.
+        let judge = |tallies: &[[usize; 3]]| {
+            let s = edge_sharpness(tallies);
+            (s.sharp, s.unproven, s.unsampled)
+        };
+        assert_eq!(judge(&[[7, 0, 0]]), (1, 0, 0));
+        assert_eq!(judge(&[[0, 0, 7]]), (0, 0, 0));
+        assert_eq!(judge(&[[6, 1, 0]]), (0, 1, 0));
+        assert_eq!(judge(&[[0, 7, 0]]), (0, 1, 0));
+        // One sample off an otherwise sharp edge: a pad or a notch over it.
+        assert_eq!(judge(&[[6, 0, 1]]), (0, 1, 0));
+        assert_eq!(judge(&[[3, 3, 1]]), (0, 1, 0));
+        assert_eq!(judge(&[[0, 1, 6]]), (0, 1, 0));
+        assert_eq!(judge(&[[0, 0, 0]]), (0, 0, 1));
+        assert_eq!(
+            judge(&[[7, 0, 0], [6, 1, 0], [0, 0, 7], [0, 0, 0]]),
+            (1, 1, 1)
+        );
     }
 
     /// A 40 × 40 × 10 box with an r10 bore through it about (20, 20).
