@@ -7,6 +7,7 @@
 //! An isolated ridge uses one such plane, including its cylindrical end
 //! rounds. This is a bounded addition: other selections keep their route.
 
+use crate::boundary_evolution::CollectEntityMap;
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_blend::BlendFaceOrigins;
@@ -390,7 +391,7 @@ fn build_cuts(
     let mut origins: BTreeMap<usize, Origin> = input_faces
         .iter()
         .map(|&f| (f.index(), Origin::Input(f)))
-        .collect();
+        .collect_entity_map();
     let before = solid_volume(topo, solid, super::VOLUME_DEFLECTION)?;
     let bounds = conservative_solid_bounding_box(topo, solid)?;
     let center = bounds.min + (bounds.max - bounds.min) * 0.5;

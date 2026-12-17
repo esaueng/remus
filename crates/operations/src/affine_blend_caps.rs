@@ -8,6 +8,7 @@
 //! original NURBS carrier and authoritative affine p-curves before publishing
 //! the result.
 
+use crate::boundary_evolution::CollectEntityMap;
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_geometry::convert::{CertifiedAffinePlane, certify_affine_nurbs_plane};
@@ -362,11 +363,11 @@ fn compose_boundary_history(
     let edge_sources: BTreeMap<_, _> = copied_edges
         .iter()
         .map(|(&source, copied)| (copied.index(), source))
-        .collect();
+        .collect_entity_map();
     let vertex_sources: BTreeMap<_, _> = copied_vertices
         .iter()
         .map(|(&source, copied)| (copied.index(), source))
-        .collect();
+        .collect_entity_map();
     let mut composed = Vec::with_capacity(history.len());
     for (source, target) in history {
         let original = match source.kind {
@@ -479,12 +480,12 @@ fn execute(
         .edge_map
         .iter()
         .map(|(&source, &target)| (source, target))
-        .collect();
+        .collect_entity_map();
     let copied_vertices = copied
         .vertex_map
         .iter()
         .map(|(&source, &target)| (source, target))
-        .collect();
+        .collect_entity_map();
     let boundary_history = compose_boundary_history(
         &copied_edges,
         &copied_vertices,

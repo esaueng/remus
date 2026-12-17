@@ -7,6 +7,7 @@
 //! which is rejected unless the strict p-curve validator proves a full-interval
 //! error bound at the kernel's standard tolerance.
 
+use crate::boundary_evolution::CollectEntityMap;
 use remus_math::compact_sort::CompactSort;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1255,7 +1256,7 @@ fn heal_cylinder_plane_band_sphere_end_impl(
         .zip(planar_boundaries)
         .chain(plan.sphere_boundaries.iter().zip(sphere_boundaries))
         .map(|(source, copied_source)| (source.index(), replacements[&copied_source]))
-        .collect();
+        .collect_entity_map();
     let spring_sources: BTreeSet<_> = plan.springs.iter().map(|edge| edge.index()).collect();
     let cross_sources: BTreeSet<_> = [plan.planar_cross.index(), plan.sphere_cross.index()]
         .into_iter()
