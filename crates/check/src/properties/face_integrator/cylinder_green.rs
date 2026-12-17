@@ -52,6 +52,12 @@
 //! needed: `u` enters only through the periodic surface point.
 
 mod fitted_readings;
+// Read by the exact perpendicular section edge once it lands in topology.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "pending the exact perpendicular section edge")
+)]
+mod perpendicular_section;
 pub use fitted_readings::with_fitted_edge_readings;
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::nurbs::surface::DerivativeScratch;
