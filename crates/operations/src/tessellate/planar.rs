@@ -1532,29 +1532,27 @@ pub(super) fn tessellate_planar(
                     &mut positions,
                 );
             }
-            // Unbounded branches: `project` inverts the parameterization
-            // exactly, so the arc is the straight parameter interval between
-            // the two vertices. Density comes from the tightest osculating
-            // circle on that span (see `open_conic_segments`), never a chord.
+            // The edge's shared adaptive sequence (see `section_params`).
             EdgeCurve::PerpendicularCylinderSection(s) => {
-                let (t0, t1) =
-                    crate::authoritative_edge_domain(edge, "planar section tessellation")?;
-                let n_samples = super::edge_sampling::open_conic_segments(
-                    s.curvature_radius_bound(),
-                    s.speed_bound() * (t1 - t0).abs(),
+                let params = super::edge_sampling::section_params(
+                    edge,
+                    s,
                     deflection,
                     angular_tol,
-                );
-                enforce_edge_sample_limit(n_samples)?;
-                #[allow(clippy::cast_precision_loss)]
+                    "planar section tessellation",
+                )?;
                 sample_curve(
                     &|t| remus_math::traits::ParametricCurve::evaluate(s.as_ref(), t),
-                    &|i| t0 + (t1 - t0) * (i as f64) / (n_samples as f64),
-                    n_samples,
+                    &|i| params[i],
+                    params.len() - 1,
                     oe.is_forward(),
                     &mut positions,
                 );
             }
+            // Unbounded branches: `project` inverts the parameterization
+            // exactly, so the arc is the straight parameter interval between
+            // the two vertices. Density comes from the tightest osculating
+            // circle on that span (see `open_conic_segments`), never a chord.
             EdgeCurve::Hyperbola(h) => {
                 let (t0, t1) =
                     crate::authoritative_edge_domain(edge, "planar hyperbola tessellation")?;
