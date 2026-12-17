@@ -6,7 +6,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use remus_blend_qualify::build::{Blended, apply_blend};
+use remus_blend_qualify::build::{Blended, apply_blend, edge_points};
 use remus_blend_qualify::oracle::{CaseRow, Convexity, Verdict, evaluate, evaluate_with};
 use remus_blend_qualify::recipe::{
     BLOCK_BOSS, Block, Boss, Op, PIPE_TEE, Part, Recipe, Region, Selection, SelectionKind, Tee,
@@ -14,10 +14,10 @@ use remus_blend_qualify::recipe::{
 use remus_math::mat::Mat4;
 use remus_operations::OperationsError;
 use remus_operations::boolean::{BooleanOp, boolean};
-use remus_operations::primitives::make_box;
+use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
-use remus_topology::edge::EdgeId;
+use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::solid::SolidId;
 
 /// A 40 × 30 × 12 block with an r4 boss of height 30 at its `(0, 0)` corner,
@@ -462,4 +462,49 @@ fn a_refusal_that_deletes_its_input_is_wrong() {
     assert_eq!(row.verdict, Verdict::Wrong, "{row:#?}");
     let reason = row.reason.unwrap();
     assert!(reason.starts_with("refusal_changed_input"), "{reason}");
+}
+
+#[test]
+fn selected_edges_left_sharp_but_for_an_undecided_sample_do_not_pass() {
+    // Third re-check of #2440: the boss's three seams are selected; the arc
+    // is filleted and the two straight seams are left sharp, each with a
+    // notch at its midpoint sample whose depth (2e-5) lies between the
+    // agreement and decided bands. Every other deep sample agrees with the
+    // input, so no seam is proven sharp; nor is either proven blended.
+    let recipe = block_recipe(Op::Fillet, 1.5, SelectionKind::AllSeams, Region::Boss, 0);
+    let row = evaluate_with(&recipe, None, None, |topo, solid, edges, recipe| {
+        let (lines, arcs): (Vec<EdgeId>, Vec<EdgeId>) = edges
+            .iter()
+            .partition(|&&edge| matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Line));
+        assert_eq!((lines.len(), arcs.len()), (2, 1));
+        let middles: Vec<[f64; 3]> = lines
+            .iter()
+            .map(|&line| edge_points(topo, line, &[0.5]).unwrap()[0])
+            .collect();
+        let blended = apply_blend(topo, solid, &arcs, recipe.op, recipe.value)?;
+        let mut result = blended.solid;
+        for p in middles {
+            let size = 4e-5;
+            let notch = make_cylinder(topo, size, size).unwrap();
+            transform_solid(
+                topo,
+                notch,
+                &Mat4::translation(p[0], p[1], p[2] - 0.5 * size),
+            )
+            .unwrap();
+            result = boolean(topo, BooleanOp::Cut, result, notch).unwrap();
+        }
+        Ok(Blended {
+            solid: result,
+            ..blended
+        })
+    });
+    assert_ne!(row.verdict, Verdict::Pass, "{row:#?}");
+    assert_eq!(row.verdict, Verdict::Inconclusive, "{row:#?}");
+    assert!(row.reason.unwrap().contains("edge_sharpness"));
+    let checks = row.checks.unwrap();
+    assert_eq!(
+        (checks.edges_left_sharp, checks.edges_sharpness_undecided),
+        (0, 2)
+    );
 }

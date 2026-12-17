@@ -62,11 +62,11 @@ platform), kernel main at `0cf328e4`.
 
 | Verdict | Block-boss | Pipe tee |
 | --- | ---: | ---: |
-| `pass` | 2,088 | 616 |
+| `pass` | 2,087 | 616 |
 | `limit` | 113 | 125 |
 | `gap` | 3,280 | 737 |
 | `wrong` | 33 | 0 |
-| `inconclusive` | 486 | 262 |
+| `inconclusive` | 487 | 262 |
 | `skipped` | 0 | 60 |
 
 The gap rate is 59.5 % on block-boss and 49.9 % on the tee (gaps over pass,
@@ -87,6 +87,9 @@ is large:
 - 118 tee and 45 block-boss cases have surface or profile points no
   certified reading can place (see *Exact distance limit* below).
 - 116 tee and 23 block-boss fillets mesh open or non-manifold.
+- 1 block-boss fillet has seam edges no deep sample proves blended: the
+  distance readings are uncertified and the material classifiers cannot
+  place the samples (`edge_sharpness`).
 
 Timing, measured on one machine at `--jobs 4`:
 

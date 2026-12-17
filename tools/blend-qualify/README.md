@@ -140,7 +140,12 @@ Volumes come from `solid_volume` at that deflection.
 1. *No selected edge is left sharp.* Corner points whose blend depth is
    decisively measurable (over ten times the decided band plus mesh slack,
    and over 5 % of the size) must leave the result's surface. An edge whose
-   every such point still lies on the result is `edge_left_sharp`.
+   every such point still lies on the result is `edge_left_sharp`. A point
+   no surface reading places (a result with walked or NURBS carriers has no
+   certified lower bound) leaves the surface where both material
+   classifiers agree it lies strictly inside or outside the result, clear of
+   its mesh. An edge with no point proven off the result and some
+   undecided is `undecided: edge_sharpness`.
 2. *The blend's cross-section, where it is exact* (`profile`). On a straight
    edge between two planes, or a circle where a plane square to a coaxial
    cylinder meets it, the blend's section in the plane normal to the edge is

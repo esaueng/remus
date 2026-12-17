@@ -211,6 +211,10 @@ pub struct Checks {
     pub result_watertight: Option<bool>,
     /// Selected edges whose every deep sample still lies on the result.
     pub edges_left_sharp: usize,
+    /// Selected edges with no deep sample proven off the result and some
+    /// undecided: whether they were blended is unproven.
+    #[serde(default)]
+    pub edges_sharpness_undecided: usize,
     /// Probes compared outside the zone, and mismatches.
     pub probes_outside: [usize; 2],
     /// Probes compared inside the zone, and containment violations.
@@ -1425,23 +1429,38 @@ fn judge(
         agree_band,
     );
     let deep_enough = |d: f64| d > (10.0 * (bands.differ + slack)).max(0.05 * recipe.value);
-    let mut per_edge: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    // Per selected edge: its deep samples on the result, undecided, and
+    // proven off it. A sample no reading places (on a result without a
+    // certified lower bound: walked or NURBS carriers) is off the result
+    // where the material probes' classifiers agree it lies strictly inside
+    // or outside it, clear of its mesh: a point left on the boundary reads
+    // as on it to the exact classifier.
+    let prepared_result = PreparedSolid::prepare(topo, result).ok();
+    let result_mesh = measured.soup.index();
+    let clearance = PROBE_CLEARANCE_DEFLECTIONS * deflection;
+    let mut per_edge: BTreeMap<usize, [usize; 3]> = BTreeMap::new();
     for &(index, p, deep) in &analysis.depths {
         if !deep_enough(deep) {
             continue;
         }
         let entry = per_edge.entry(index).or_default();
-        entry.0 += 1;
-        if bands.judge(to_result.read(p), to_input.read(p)) == Agreement::Agrees {
-            entry.1 += 1;
-        }
+        entry[match bands.judge(to_result.read(p), to_input.read(p)) {
+            Agreement::Agrees => 0,
+            Agreement::Differs => 2,
+            Agreement::Undecided => match &prepared_result {
+                Some(prepared) if classify(prepared, &result_mesh, p, clearance).is_some() => 2,
+                _ => 1,
+            },
+        }] += 1;
     }
-    checks.edges_left_sharp = per_edge
-        .values()
-        .filter(|(deep, on)| *deep > 0 && deep == on)
-        .count();
-    if checks.edges_left_sharp > 0 {
+    let (sharp, unproven) = edge_sharpness(per_edge.values());
+    checks.edges_left_sharp = sharp;
+    checks.edges_sharpness_undecided = unproven;
+    if sharp > 0 {
         wrong.push("edge_left_sharp");
+    }
+    if unproven > 0 {
+        undecided.push("edge_sharpness");
     }
 
     // ── The blend's cross-section, where it is exact ──
@@ -1867,6 +1886,25 @@ impl Readings {
             contradicted: false,
         }
     }
+}
+
+/// From each selected edge's deep samples (on the result, undecided, off
+/// it): the edges left sharp, every sample on the result, and the edges
+/// whose blending is unproven, none off the result and some undecided.
+fn edge_sharpness<'a>(tallies: impl IntoIterator<Item = &'a [usize; 3]>) -> (usize, usize) {
+    let mut sharp = 0;
+    let mut unproven = 0;
+    for &[on, undecided, off] in tallies {
+        if off > 0 {
+            continue;
+        }
+        if undecided > 0 {
+            unproven += 1;
+        } else if on > 0 {
+            sharp += 1;
+        }
+    }
+    (sharp, unproven)
 }
 
 /// Relative gap between a lower bound and a witness beyond which the two
@@ -2325,8 +2363,31 @@ mod tests {
         };
         let bound = readings.bound();
         assert!(bound.contradicted, "{bound:?}");
-        assert_eq!(bands.judge(bound, Bound::ON), Agreement::Undecided);
         assert_eq!(bands.judge(Bound::ON, bound), Agreement::Undecided);
+        // Read without mesh slack, the contradicted interval lies within the
+        // agreement band: only the guard keeps it from agreeing as the
+        // other body's reading, too.
+        let certified = Readings {
+            slack: 0.0,
+            ..readings
+        }
+        .bound();
+        assert!(certified.contradicted, "{certified:?}");
+        assert!(certified.hi <= bands.agree, "{certified:?}");
+        assert_eq!(bands.judge(certified, Bound::ON), Agreement::Undecided);
+        assert_eq!(bands.judge(Bound::ON, certified), Agreement::Undecided);
+    }
+
+    #[test]
+    fn an_edge_with_undecided_deep_samples_and_none_off_is_unproven() {
+        // Third re-check of #2440: [on, undecided, off] per edge. All on is
+        // sharp; any off is blended; none off and some undecided is
+        // unproven, however many agree.
+        assert_eq!(edge_sharpness(&[[7, 0, 0]]), (1, 0));
+        assert_eq!(edge_sharpness(&[[6, 1, 0]]), (0, 1));
+        assert_eq!(edge_sharpness(&[[0, 7, 0]]), (0, 1));
+        assert_eq!(edge_sharpness(&[[3, 3, 1]]), (0, 0));
+        assert_eq!(edge_sharpness(&[[7, 0, 0], [6, 1, 0], [0, 0, 7]]), (1, 1));
     }
 
     /// A 40 × 40 × 10 box with an r10 bore through it about (20, 20).
