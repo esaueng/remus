@@ -4513,20 +4513,9 @@ mod perpendicular_cylinders {
         }
     }
 
-    // Scale tiny origins up so low terms of the quotient residual stay
-    // representable. Scale large ones down only for overflow headroom:
-    // tiny direction products can still need the original magnitude.
-    fn crossing_unit(o: Point3, p: Point3, limit: f64) -> f64 {
-        let coords = o.0.into_iter().chain(p.0).map(f64::abs);
-        let largest = coords.clone().fold(f64::MIN_POSITIVE, f64::max);
-        // With |D| >= 1/2 the crossing is bounded by 9 times the
-        // largest origin component. Leave room below the 2^1000 product
-        // ceiling, without shifting any input or the limit below unity.
-        let smallest = coords.filter(|&x| x > 0.0).fold(limit, f64::min);
-        let down = (largest / 2.0_f64.powi(995)).min(smallest);
-        let magnitude = down.max(1.0).min(largest);
-        // Clear the significand to make the change of units exact.
-        f64::from_bits(magnitude.to_bits() & 0x7ff0_0000_0000_0000)
+    // Round down to a normal power of two for an exact change of units.
+    fn binary_unit(magnitude: f64) -> f64 {
+        f64::from_bits(magnitude.max(f64::MIN_POSITIVE).to_bits() & 0x7ff0_0000_0000_0000)
     }
 
     // Solve in a coordinate plane where the axes have a well-conditioned
@@ -4559,41 +4548,74 @@ mod perpendicular_cylinders {
         } else {
             (p, b, o, a)
         };
-        // Keep the two stored origins separate even when p - o rounds.
-        let unit = crossing_unit(o, p, limit);
-        let delta = std::array::from_fn(|k| [p.0[k] / unit, -o.0[k] / unit]);
-        if !coplanar_delta(delta, a, b)? {
-            return None;
-        }
-
-        // C = o + a * (delta_i b_j - delta_j b_i) / D. Accumulate
-        // C_k D before dividing so distant origins cancel exactly.
         let mut denominator = AxisExpansion::default();
         denominator.add_product(a.0[i], b.0[j])?;
         denominator.add_product(-a.0[j], b.0[i])?;
-        let mut center = o;
-        for k in 0..3 {
-            if a.0[k] == 0.0 {
-                continue;
+
+        // Try the stored units first. A distant origin can cancel completely,
+        // and scaling it down can lose a product at the other end of the range.
+        let solve = |unit: f64| {
+            // Keep the two stored origins separate even when p - o rounds.
+            let delta = std::array::from_fn(|k| [p.0[k] / unit, -o.0[k] / unit]);
+            if !coplanar_delta(delta, a, b)? {
+                return None;
             }
-            if b.0[k] == 0.0 {
-                center.0[k] = p.0[k];
-                continue;
-            }
-            let mut numerator = AxisExpansion::default();
-            for &term in &denominator.0 {
-                numerator.add_product(term, o.0[k] / unit)?;
-            }
-            for (row, factor) in [(i, b.0[j]), (j, -b.0[i])] {
-                for d in delta[row] {
-                    if d != 0.0 {
-                        numerator.add_triple(a.0[k], factor, d)?;
+
+            // C = o + a * (delta_i b_j - delta_j b_i) / D. Accumulate
+            // C_k D before dividing so distant origins cancel exactly.
+            let mut center = o;
+            for k in 0..3 {
+                if a.0[k] == 0.0 {
+                    continue;
+                }
+                if b.0[k] == 0.0 {
+                    center.0[k] = p.0[k];
+                    continue;
+                }
+                let mut numerator = AxisExpansion::default();
+                for &term in &denominator.0 {
+                    numerator.add_product(term, o.0[k] / unit)?;
+                }
+                for (row, factor) in [(i, b.0[j]), (j, -b.0[i])] {
+                    for d in delta[row] {
+                        if d != 0.0 {
+                            numerator.add_triple(a.0[k], factor, d)?;
+                        }
                     }
                 }
+                center.0[k] = coordinate(numerator, &denominator, limit / unit)? * unit;
             }
-            center.0[k] = coordinate(numerator, &denominator, limit / unit)? * unit;
+            Some(center)
+        };
+        if let Some(center) = solve(1.0) {
+            return Some(center);
         }
-        Some(center)
+        let coords = o.0.into_iter().chain(p.0).map(f64::abs);
+        let largest = coords.clone().fold(0.0, f64::max);
+        if largest < 1.0 {
+            return solve(binary_unit(largest));
+        }
+
+        // With |D| >= 1/2 the crossing is bounded by 9 times the largest
+        // component. Only extreme origins can need overflow headroom. Try
+        // one bit at a time there: even one extra bit can lose a low product.
+        // Stop before rounding any input (even a subnormal skew offset) or
+        // moving the inclusive limit into the subnormal range.
+        for shift in 1..=f64::MAX_EXP - 995 {
+            let unit = 2.0_f64.powi(shift);
+            if largest / unit < 2.0_f64.powi(995)
+                || limit / unit < f64::MIN_POSITIVE
+                || coords
+                    .clone()
+                    .any(|x| ((x / unit) * unit).to_bits() != x.to_bits())
+            {
+                break;
+            }
+            if let Some(center) = solve(unit) {
+                return Some(center);
+            }
+        }
+        None
     }
 
     // Correct the rounded quotient with its exact residual. If the result
@@ -4604,13 +4626,23 @@ mod perpendicular_cylinders {
         denominator: &AxisExpansion,
         limit: f64,
     ) -> Option<f64> {
+        // After cancellation the numerator can be tiny even for enormous
+        // origins. Scale it up independently before multiplying the quotient
+        // by the low terms of D. Every expansion component scales exactly.
+        let Some(leading) = numerator.0.last() else {
+            return Some(0.0);
+        };
+        let unit = binary_unit(leading.abs().min(1.0));
+        for term in &mut numerator.0 {
+            *term /= unit;
+        }
         let d = denominator.0.iter().sum::<f64>();
         let q = numerator.0.iter().sum::<f64>() / d;
         for &term in &denominator.0 {
             numerator.add_product(-q, term)?;
         }
         let value = q + numerator.0.iter().sum::<f64>() / d;
-        if value.abs().to_bits() == limit.to_bits() {
+        if value.abs().to_bits() == (limit / unit).to_bits() {
             for &term in &denominator.0 {
                 numerator.add_product(q - value, term)?;
             }
@@ -4622,7 +4654,7 @@ mod perpendicular_cylinders {
                 return None;
             }
         }
-        Some(value)
+        Some(value * unit)
     }
 
     /// Returns both exact sections of two infinite cylinders with perpendicular,

@@ -439,3 +439,81 @@ fn large_origins_preserve_products_with_tiny_direction_components() {
         check_qualification(&run, &branch, true);
     }
 }
+
+fn check_distant_crossing(small: &CylindricalSurface, large: &CylindricalSurface, center: Point3) {
+    for (first, second) in [(small, large), (large, small)] {
+        // An error in the tiny component is invisible in unit-radius samples.
+        for section in exact_perpendicular_cylinder_sections(first, second)
+            .unwrap()
+            .unwrap()
+        {
+            let Carrier::Quartic { center: actual, .. } = section.carrier else {
+                unreachable!();
+            };
+            assert_eq!(actual, center);
+        }
+        check_scaled_trims(first, second, center, 1.0);
+    }
+}
+
+#[test]
+fn distant_axial_shift_preserves_the_small_crossing_coordinate() {
+    let e = 2.0_f64.powi(-321);
+    // For p = (x, 0, 0) the crossing is (x, ex, 0)/(1 + e²).
+    // Both nonzero components round to the numerator. The correction
+    // product ex·e² hits the lower guard at x = 8 in original units.
+    for shift in [995, 996, 997, 998, 999, 1000, 1001, 1023] {
+        let l = 2.0_f64.powi(shift);
+        let o = Point3::new(l, e * l, 0.0);
+        for (a, b) in signed_pairs(X + Y * e, X * e - Y) {
+            let small = CylindricalSurface::new(o, a, 1.0).unwrap();
+            for x in [16.0, 8.0, 8.0_f64.next_down()] {
+                let p = Point3::new(x, 0.0, 0.0);
+                let center = Point3::new(x, e * x, 0.0);
+                let large = CylindricalSurface::new(p, b, 2.0).unwrap();
+                check_distant_crossing(&small, &large, center);
+                for z in [f64::from_bits(1), 1.0] {
+                    let skew = CylindricalSurface::new(p + Z * z, b, 2.0).unwrap();
+                    check_qualification(&small, &skew, false);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn distant_axial_shift_checks_the_unrounded_scale_limit() {
+    let e = 2.0_f64.powi(-321);
+    let limit = 2.0_f64.powi(26);
+    for shift in [995, 998, 1001] {
+        let l = 2.0_f64.powi(shift);
+        for (a, b) in signed_pairs(X + Y * e, X * e - Y) {
+            let small = CylindricalSurface::new(Point3::new(l, e * l, 0.0), a, 1.0).unwrap();
+            // x = limit (1 + k e²)/(1 + e²) rounds to limit on both sides.
+            for k in [0.0, 1.0, 2.0] {
+                let p = Point3::new(limit, k * e * limit, 0.0);
+                let large = CylindricalSurface::new(p, b, 2.0).unwrap();
+                check_qualification(&small, &large, k <= 1.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn distant_axial_shift_uses_only_the_required_overflow_headroom() {
+    let e = 2.0_f64.powi(-321);
+    for shift in [1000, 1001, 1016, 1023] {
+        let l = 2.0_f64.powi(shift);
+        // With the other line shifted, L and e²x hit the upper and lower
+        // product guards simultaneously after dividing by 2^(shift-1000).
+        let x = 2.0_f64.powi(shift - 1318);
+        let o = Point3::new(e * l, -l, 0.0);
+        let p = Point3::new(x, 0.0, 0.0);
+        let center = Point3::new(e * e * x, -e * x, 0.0);
+        for (a, b) in signed_pairs(X * e - Y, X + Y * e) {
+            let small = CylindricalSurface::new(o, a, 1.0).unwrap();
+            let large = CylindricalSurface::new(p, b, 2.0).unwrap();
+            check_distant_crossing(&small, &large, center);
+        }
+    }
+}
