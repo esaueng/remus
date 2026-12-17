@@ -499,14 +499,16 @@ fn selected_edges_left_sharp_but_for_an_undecided_sample_do_not_pass() {
             ..blended
         })
     });
-    assert_ne!(row.verdict, Verdict::Pass, "{row:#?}");
-    assert_eq!(row.verdict, Verdict::Inconclusive, "{row:#?}");
-    assert!(row.reason.unwrap().contains("edge_sharpness"));
+    // Neither seam is proven sharp or blended at its stations; the spans
+    // between them are proven sharp.
+    assert_eq!(row.verdict, Verdict::Wrong, "{row:#?}");
+    assert!(row.reason.unwrap().contains("edge_left_sharp"));
     let checks = row.checks.unwrap();
     assert_eq!(
         (checks.edges_left_sharp, checks.edges_sharpness_undecided),
         (0, 2)
     );
+    assert!(checks.sharp_spans >= 2, "{checks:#?}");
 }
 
 /// The boss's seams (two straight seams on the block's `x = 0` side and the
@@ -551,8 +553,10 @@ fn a_pad_over_one_sample_of_a_sharp_seam_does_not_pass() {
         let solid = boolean(topo, BooleanOp::Fuse, blended.solid, pad).unwrap();
         Ok(Blended { solid, ..blended })
     });
-    assert_eq!(row.verdict, Verdict::Inconclusive, "{row:#?}");
-    assert_eq!(row.reason.as_deref(), Some("undecided: edge_sharpness"));
+    // The padded seam is unproven at its stations, and proven sharp
+    // between them.
+    assert_eq!(row.verdict, Verdict::Wrong, "{row:#?}");
+    assert_eq!(row.reason.as_deref(), Some("wrong: edge_left_sharp"));
     let checks = row.checks.unwrap();
     assert_eq!(
         (
@@ -562,6 +566,7 @@ fn a_pad_over_one_sample_of_a_sharp_seam_does_not_pass() {
         ),
         (0, 1, 0)
     );
+    assert!(checks.sharp_spans > 0, "{checks:#?}");
 }
 
 #[test]
@@ -580,4 +585,166 @@ fn a_seam_too_shallow_to_sample_left_sharp_does_not_pass() {
     assert_eq!(row.reason.as_deref(), Some("undecided: edge_sharpness"));
     let checks = row.checks.unwrap();
     assert_eq!((checks.edges_left_sharp, checks.edges_unsampled), (0, 2));
+}
+
+/// One of the boss's straight seams (concave, between the block's side and
+/// the boss wall), "blended" by `feature`: the input with `op` applied by a
+/// short vertical cylinder of radius `radius` at each of its stations, its
+/// axis `shift` radii off the seam, and a pad in the zone beside the seam,
+/// so the volume grows as a concave blend's does.
+fn seam_with_features(op: BooleanOp, radius: f64, shift: f64) -> CaseRow {
+    let recipe = block_recipe(Op::Fillet, 1.5, SelectionKind::OneEdge, Region::Any, 4);
+    evaluate_with(&recipe, None, None, |topo, solid, edges, _| {
+        let stations = edge_points(topo, edges[0], &[0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9]).unwrap();
+        let middle = stations[3];
+        assert!(
+            middle[0].abs() < 1e-9 && (middle[1] - 4.0).abs() < 1e-9,
+            "{middle:?}"
+        );
+        let mut result = solid;
+        for p in stations {
+            let tool = make_cylinder(topo, radius, 2.0 * radius).unwrap();
+            let at = [
+                p[0] + shift * radius,
+                p[1] + 0.7 * shift * radius,
+                p[2] - radius,
+            ];
+            transform_solid(topo, tool, &Mat4::translation(at[0], at[1], at[2])).unwrap();
+            result = boolean(topo, op, result, tool).unwrap();
+        }
+        let pad = make_cylinder(topo, 0.4, 1.0).unwrap();
+        transform_solid(
+            topo,
+            pad,
+            &Mat4::translation(-0.2, middle[1] + 1.0, middle[2] - 0.5),
+        )
+        .unwrap();
+        let solid = boolean(topo, BooleanOp::Fuse, result, pad).unwrap();
+        Ok::<_, OperationsError>(Blended {
+            solid,
+            failed: 0,
+            engine: "None".into(),
+        })
+    })
+}
+
+#[test]
+fn sharp_spans_between_padded_stations_are_wrong() {
+    // Fifth re-check of #2440: a 0.1 pad over each of the seam's seven
+    // stations puts every one in material, where a concave blend leaves it,
+    // and the stations clear the seam; it stays sharp between them, and the
+    // result's edges along it say so.
+    let row = seam_with_features(BooleanOp::Fuse, 0.1, 0.0);
+    assert_eq!(row.verdict, Verdict::Wrong, "{row:#?}");
+    assert_eq!(row.reason.as_deref(), Some("wrong: edge_left_sharp"));
+    let checks = row.checks.unwrap();
+    assert_eq!(
+        (checks.edges_left_sharp, checks.edges_sharpness_undecided),
+        (0, 0),
+        "{checks:#?}"
+    );
+    assert!(checks.sharp_spans > 0, "{checks:#?}");
+}
+
+#[test]
+fn a_station_off_the_result_but_on_no_proven_side_is_not_blended() {
+    // Fifth re-check of #2440: a 0.003-deep notch at each station puts it
+    // off the result by more than the decided band, but in air, where a
+    // concave blend does not leave it, and too near the mesh for the
+    // classifiers to say so. Off the result is not blended.
+    let row = seam_with_features(BooleanOp::Cut, 0.003, 0.3);
+    assert_ne!(row.verdict, Verdict::Pass, "{row:#?}");
+    let checks = row.checks.unwrap();
+    assert_eq!(
+        (
+            checks.edges_left_sharp,
+            checks.edges_sharpness_undecided,
+            checks.stations_wrong_side
+        ),
+        (0, 1, 0),
+        "{checks:#?}"
+    );
+}
+
+#[test]
+fn a_blend_on_the_wrong_side_of_its_edge_is_wrong() {
+    // Fifth re-check of #2440: a 0.04 notch at each station of a concave
+    // seam puts the station in air, clear of the mesh: material taken where
+    // a concave blend adds it.
+    let row = seam_with_features(BooleanOp::Cut, 0.04, 0.0);
+    assert_eq!(row.verdict, Verdict::Wrong, "{row:#?}");
+    assert!(row.reason.as_deref().unwrap().contains("blend_wrong_side"));
+    assert_eq!(row.checks.unwrap().stations_wrong_side, 7);
+}
+
+#[test]
+fn convexity_is_read_from_the_dihedral_not_from_probes() {
+    // Fifth re-check of #2440: on a 1000-long block an r3 boss near its
+    // corner meets the block's side in a concave seam 0.01 from the corner
+    // edge. Probes a thousandth of the diagonal (about 1) off it step past
+    // both walls into air and read it convex.
+    let mut recipe = block_recipe(Op::Fillet, 0.5, SelectionKind::OneEdge, Region::Any, 0);
+    if let Part::BlockBoss { block, boss } = &mut recipe.part {
+        block.size = [1000.0, 100.0, 10.0];
+        boss.center = [2.866, 0.897];
+        boss.radius = 3.0;
+    }
+    let mut found = false;
+    for pick in 0..24 {
+        recipe.selection.pick = pick;
+        let mut middle = None;
+        let row = evaluate_with(&recipe, None, None, |topo, solid, edges, _| {
+            middle = Some(edge_points(topo, edges[0], &[0.5]).unwrap()[0]);
+            Ok::<_, OperationsError>(Blended {
+                solid,
+                failed: 0,
+                engine: "None".into(),
+            })
+        });
+        let Some(m) = middle else { continue };
+        if m[0].abs() < 1e-9 && (m[1] - 0.0104).abs() < 1e-3 && (m[2] - 5.0).abs() < 1e-9 {
+            assert_eq!(row.convexity, Some(Convexity::Concave), "{row:#?}");
+            found = true;
+        }
+    }
+    assert!(found, "no seam near (0, 0.0104)");
+}
+
+#[test]
+fn the_tee_seams_read_concave_outside_and_convex_in_the_bore() {
+    // The tee's seams are NURBS whose parameter runs from the edge's end to
+    // its start: the tangent must be turned to the edge's run before the
+    // dihedral sign is read, or both seams read inside out.
+    for (region, expected) in [
+        (Region::Outer, Convexity::Concave),
+        (Region::Bore, Convexity::Convex),
+    ] {
+        let recipe = Recipe {
+            family: PIPE_TEE.to_owned(),
+            part: Part::PipeTee(Tee {
+                origin: [0.0; 3],
+                run_radius: 23.0,
+                branch_radius: 19.0,
+                half_length: 84.5,
+                branch_height: 45.5,
+                wall: Some(6.25),
+            }),
+            op: Op::Fillet,
+            value: 0.75,
+            selection: Selection {
+                kind: SelectionKind::AllSeams,
+                region,
+                pick: 0,
+            },
+        };
+        let row = evaluate_with(&recipe, None, None, |_, solid, _, _| {
+            Ok::<_, OperationsError>(Blended {
+                solid,
+                failed: 0,
+                engine: "None".into(),
+            })
+        });
+        assert!(row.edges.is_some_and(|n| n >= 2), "{row:#?}");
+        assert_eq!(row.convexity, Some(expected), "{region:?}: {row:#?}");
+    }
 }

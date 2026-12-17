@@ -123,10 +123,15 @@ Volumes come from `solid_volume` at that deflection.
 
 **Analysis of the selection**, before the blend:
 
-- *Convexity.* At three points of each edge the oracle steps ±1e-3 diagonals
-  along `n₁ − n₂` (the faces' outward normals). Air on both sides is convex,
-  material on both sides concave; anything else, or edges that disagree, is
-  mixed.
+- *Convexity.* At seven stations of each edge (0.1 to 0.9 of its length)
+  the oracle reads the exact dihedral sign `(n_A × n_B) · t`, from the
+  faces' outward normals and the edge's tangent oriented as face A's loop
+  runs along it (a loop winds about its surface's normal, so a reversed
+  face's runs the other way). Positive is convex, negative concave. A
+  station whose sine is within 1e-4 of zero (faces near tangent), or an
+  edge the two faces do not each use once in opposite senses, is mixed; so is a selection whose stations
+  disagree. No probes: a probe's step can pass a nearby wall and read the
+  wrong side. Each station keeps its own label for the checks below.
 - *Reach.* At seven points of each edge, the wedge angle θ between the faces
   gives the setback (`r·cot(θ/2)` for a fillet, the chamfer distance
   otherwise) and the depth the blend cuts into the corner
@@ -146,17 +151,42 @@ Volumes come from `solid_volume` at that deflection.
    certified lower bound) is off it where both material classifiers agree
    it lies strictly on the side a correct blend leaves it (air beside a
    convex edge, material beside a concave one), clear of the result's mesh.
-   Any other edge (some points on and some off, any undecided, or none deep
+   A point proven off the result is blended only on that side: where both
+   classifiers place it on the opposite side (material taken beside a
+   concave edge, or added beside a convex one) the case is
+   `blend_wrong_side` (`stations_wrong_side` counts them), and where they
+   do not agree, or the station's convexity is mixed, it is undecided. Any
+   other edge (some points on and some off, any undecided, or none deep
    enough to sample) is `undecided: edge_sharpness`; the checks count the
-   unsampled edges apart (`edges_unsampled`).
+   unsampled edges apart (`edges_unsampled`). A station's mesh reading is
+   taken half a clearance off it when the station's own parity is
+   ambiguous (it lies in the planes beside it); the mesh is farther than
+   the clearance, so the parity is the same.
+
+   *Sharp spans between stations* (`sharp_spans`). Every result edge whose
+   quarter, half and three-quarter points lie on a selected edge within the
+   agreement band is checked, whatever the stations say. On a line the
+   distance to the segment is exact; on a circle the distance to the circle
+   is, and a point within the chord sag of the edge's polyline lies over the
+   arc. Another curve is never certified on, and counts as off only beyond
+   four times its polyline's chord sag. Where a correct blend there cuts
+   deeper than the stations' floor, a result edge on the selected edge,
+   longer than a deflection, whose two faces carry the input's two normals
+   (within the tangent angle) is a sharp span, and the case is
+   `edge_left_sharp`. A correct blend leaves no edge there. Any other such
+   edge (not certified on, shorter, or with other normals) leaves the case
+   `undecided: edge_sharpness` (`sharp_spans_undecided`). Where the blend
+   cuts shallow (run-outs, the ends of an open chain) a short stub may be
+   correct, and the check passes it over.
 2. *The blend's cross-section, where it is exact* (`profile`). On a straight
    edge between two planes, or a circle where a plane square to a coaxial
    cylinder meets it, the blend's section in the plane normal to the edge is
    known exactly. For a fillet it is the arc of radius r tangent to both
    faces; for a chamfer, the chord between the points d back along each
    face. Three points of that section must lie on the result, at each of
-   seven points along the edge whose section no other edge comes within 1.5
-   setbacks of. This tells a chamfer from a fillet of the same area. An
+   seven stations along the edge whose convexity is decided (the section
+   lies on that station's side) and whose section no other edge comes
+   within 1.5 setbacks of. This tells a chamfer from a fillet of the same area. An
    edge with an exact section where every station is too near another edge
    (a short edge between end caps) leaves the case undecided
    (`profile_unsampled`): its closed-form volume alone cannot tell the two

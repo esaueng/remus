@@ -52,8 +52,8 @@ use remus_topology::solid::SolidId;
 use serde::{Deserialize, Serialize};
 
 use crate::build::{
-    BuildFailure, Selected, angle, apply_blend, blended_edges, construct, edge_faces, edge_points,
-    fractions, normals_at, select, unselected_continuations,
+    BuildFailure, Selected, TANGENT_ANGLE, angle, apply_blend, blended_edges, construct,
+    edge_faces, edge_points, fractions, normals_at, select, unselected_continuations,
 };
 use crate::probe::{Indexed, Soup, offset};
 use crate::recipe::{Op, Recipe};
@@ -219,6 +219,19 @@ pub struct Checks {
     /// were blended is unchecked.
     #[serde(default)]
     pub edges_unsampled: usize,
+    /// Deep stations the classifiers place on the side a correct blend
+    /// does not leave them: material beside a convex edge, air beside a
+    /// concave one.
+    #[serde(default)]
+    pub stations_wrong_side: usize,
+    /// Result edges that keep a span of a selected edge sharp: along it,
+    /// between the input's two faces, where a correct blend cuts deep.
+    #[serde(default)]
+    pub sharp_spans: usize,
+    /// Result edges near a selected edge where a correct blend cuts deep
+    /// that cannot be placed on it or off it.
+    #[serde(default)]
+    pub sharp_spans_undecided: usize,
     /// Probes compared outside the zone, and mismatches.
     pub probes_outside: [usize; 2],
     /// Probes compared inside the zone, and containment violations.
@@ -483,6 +496,14 @@ fn norm(a: [f64; 3]) -> f64 {
     dot(a, a).sqrt()
 }
 
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1].mul_add(b[2], -a[2] * b[1]),
+        a[2].mul_add(b[0], -a[0] * b[2]),
+        a[0].mul_add(b[1], -a[1] * b[0]),
+    ]
+}
+
 fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
     let length = norm(a);
     (length > 1e-12).then(|| a.map(|x| x / length))
@@ -510,27 +531,43 @@ fn segment_distance(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
 /// strays from them.
 struct Polylines {
     lines: Vec<Vec<[f64; 3]>>,
+    /// The largest chord sag over every line.
     sag: f64,
+    /// Each line's chord sag: exact for a line or a circle (where the arc's
+    /// midpoint is the farthest from its chord), an estimate otherwise.
+    sags: Vec<f64>,
 }
 
 impl Polylines {
     fn new(topo: &Topology, edges: &[EdgeId]) -> Result<Self, OperationsError> {
         let mut lines = Vec::new();
-        let mut sag = 0.0_f64;
+        let mut sags = Vec::new();
         let n = ZONE_SEGMENTS;
         for &edge in edges {
             #[allow(clippy::cast_precision_loss)]
             let mid: Vec<f64> = (0..n).map(|i| (i as f64 + 0.5) / n as f64).collect();
             let points = edge_points(topo, edge, &fractions(n))?;
             let halves = edge_points(topo, edge, &mid)?;
+            let mut sag = 0.0_f64;
             for (i, h) in halves.iter().enumerate() {
                 if let (Some(a), Some(b)) = (points.get(i), points.get(i + 1)) {
                     sag = sag.max(segment_distance(*h, *a, *b));
                 }
             }
+            sags.push(sag);
             lines.push(points);
         }
-        Ok(Self { lines, sag })
+        let sag = sags.iter().copied().fold(0.0, f64::max);
+        Ok(Self { lines, sag, sags })
+    }
+
+    /// Distance from `p` to line `index`.
+    fn distance_to(&self, index: usize, p: [f64; 3]) -> f64 {
+        self.lines.get(index).map_or(f64::INFINITY, |line| {
+            line.windows(2)
+                .map(|pair| segment_distance(p, pair[0], pair[1]))
+                .fold(f64::INFINITY, f64::min)
+        })
     }
 
     /// Distance from `p` to the nearest polyline.
@@ -559,10 +596,11 @@ struct Analysis {
     convexity: Convexity,
     /// Largest setback over the edges' samples.
     setback: f64,
-    /// Edge sample points and the depth a correct blend cuts or fills there.
-    depths: Vec<(usize, [f64; 3], f64)>,
-    /// Each edge's convexity, by its index in `depths`.
-    edge_kinds: Vec<Convexity>,
+    /// Edge stations: the edge's index, the point, the depth a correct
+    /// blend cuts or fills there, and the station's convexity.
+    depths: Vec<(usize, [f64; 3], f64, Convexity)>,
+    /// The selected edges (with their ridgelines) and their faces.
+    edges: Vec<(EdgeId, (FaceId, FaceId))>,
     /// Zone probes: point and edge index.
     zone_probes: Vec<[f64; 3]>,
     polylines: Polylines,
@@ -619,17 +657,10 @@ fn analyse(
     continuations: &[EdgeId],
     op: Op,
     value: f64,
-    diagonal: f64,
 ) -> Result<Analysis, OperationsError> {
-    let prepared =
-        PreparedSolid::prepare(topo, solid).map_err(|error| OperationsError::InvalidInput {
-            reason: error.to_string(),
-        })?;
-    let probe = 1e-3 * diagonal;
     let mut kinds = BTreeSet::new();
     let mut setback_max = 0.0_f64;
     let mut depths = Vec::new();
-    let mut edge_kinds = Vec::new();
     let mut zone_probes = Vec::new();
     let mut open_ends = 0;
     let mut profile = Vec::new();
@@ -639,47 +670,27 @@ fn analyse(
         if data.start() != data.end() {
             open_ends += 2;
         }
-        // Convexity: the two points off the edge along ±(n₁ − n₂) are air
-        // beside a convex edge and material beside a concave one.
-        let mut edge_kind = None;
-        for p in edge_points(topo, edge, &[0.25, 0.5, 0.75])? {
-            let Some((a, b)) = normals_at(topo, faces, p) else {
-                continue;
-            };
-            let Some(d) = unit(sub(a, b)) else { continue };
-            let reads = (
-                classify_exact(&prepared, offset(p, d, probe)),
-                classify_exact(&prepared, offset(p, d, -probe)),
-            );
-            let kind = match reads {
-                (Some(false), Some(false)) => Convexity::Convex,
-                (Some(true), Some(true)) => Convexity::Concave,
-                _ => Convexity::Mixed,
-            };
-            edge_kind = match edge_kind {
-                None => Some(kind),
-                Some(previous) if previous == kind => Some(kind),
-                Some(_) => Some(Convexity::Mixed),
-            };
+        // Convexity, station by station, from the exact dihedral sign.
+        let stations = station_kinds(topo, edge, faces)?;
+        for &(_, kind) in &stations {
+            kinds.insert(format!("{kind:?}"));
         }
-        kinds.insert(format!("{:?}", edge_kind.unwrap_or(Convexity::Mixed)));
-        edge_kinds.push(edge_kind.unwrap_or(Convexity::Mixed));
-        if let Some(kind @ (Convexity::Convex | Convexity::Concave)) = edge_kind
-            && profile_is_exact(topo, edge, faces)?
+        if profile_is_exact(topo, edge, faces)?
+            && stations.iter().any(|&(_, kind)| kind != Convexity::Mixed)
         {
-            let points = profile_points(topo, solid, edge, faces, kind, op, value)?;
+            let points = profile_points(topo, solid, edge, faces, &stations, op, value)?;
             profile_unsampled += usize::from(points.is_empty());
             profile.extend(points);
         }
         let mut edge_setback = value;
-        for p in edge_points(topo, edge, &[0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9])? {
+        for &(p, kind) in &stations {
             let Some((a, b)) = normals_at(topo, faces, p) else {
                 continue;
             };
             let w = wedge(angle(a, b));
             edge_setback = edge_setback.max(setback(op, value, w));
             let deep = depth(op, value, w);
-            depths.push((index, p, deep));
+            depths.push((index, p, deep, kind));
             // Probes about the edge within its blend's reach.
             let Some(bisector) = unit([a[0] + b[0], a[1] + b[1], a[2] + b[2]]) else {
                 continue;
@@ -717,7 +728,12 @@ fn analyse(
         convexity,
         setback: setback_max,
         depths,
-        edge_kinds,
+        edges: selected
+            .edges
+            .iter()
+            .copied()
+            .zip(selected.faces.iter().copied())
+            .collect(),
         zone_probes,
         polylines: Polylines::new(topo, &selected.edges)?,
         zone_edges: selected.edges.len(),
@@ -737,8 +753,98 @@ fn analyse(
 /// result: its interior, not the vertex it shares with the selection.
 const CONTINUATION_FRACTIONS: [f64; 7] = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875];
 
-/// Fractions along an edge where the blend's cross-section is checked.
-const PROFILE_FRACTIONS: [f64; 7] = [0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9];
+/// Fractions along an edge where it is judged: its convexity, the depth a
+/// correct blend reaches, and the blend's cross-section.
+const STATIONS: [f64; 7] = [0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9];
+
+/// The sine of the dihedral angle below which a station's faces count as
+/// tangent and its convexity as undecided (`TANGENT_ANGLE`).
+const CREASE_SIN: f64 = 1e-4;
+
+/// Each station of `edge` with its convexity, from the exact dihedral sign.
+/// With the faces' outward normals `n_A`, `n_B` and the edge's tangent `t`
+/// oriented as face A's loop traverses it (counterclockwise about `n_A`
+/// seen from outside), the edge is convex where `(n_A × n_B) · t > 0` and
+/// concave where it is negative. A station whose faces are near tangent,
+/// or an edge the two faces do not each use once, in opposite senses, is
+/// `Mixed`. No probes: a
+/// probe's step can pass a nearby wall and read the wrong side.
+fn station_kinds(
+    topo: &Topology,
+    edge: EdgeId,
+    faces: (FaceId, FaceId),
+) -> Result<Vec<([f64; 3], Convexity)>, OperationsError> {
+    let data = topo.edge(edge)?;
+    let start = topo.vertex(data.start())?.point();
+    let end = topo.vertex(data.end())?.point();
+    let (t0, t1) = data.domain_with_endpoints(start, end);
+    if !(t0.is_finite() && t1.is_finite()) {
+        return Ok(Vec::new());
+    }
+    // How each face's loops run along the edge, against its outward
+    // normal: a loop winds about the surface normal, so a reversed face's
+    // runs the other way (`is_forward() != is_reversed()`).
+    let uses = |face: FaceId| -> Result<Vec<bool>, OperationsError> {
+        let reversed = topo.face(face)?.is_reversed();
+        let mut uses = Vec::new();
+        for &loop_id in topo.loops_of_face(face).unwrap_or_default() {
+            for &coedge in topo.face_loop(loop_id)?.coedges() {
+                let coedge = topo.coedge(coedge)?;
+                if coedge.edge() == edge {
+                    uses.push(coedge.is_forward() != reversed);
+                }
+            }
+        }
+        Ok(uses)
+    };
+    let (uses_a, uses_b) = (uses(faces.0)?, uses(faces.1)?);
+    // The tangent is the curve's derivative, along increasing parameter.
+    // The edge runs from `t0` to `t1`, which may decrease (a NURBS seam of
+    // the tee), and from its start unless `t0` reads its end (a closed
+    // edge runs from `t0`).
+    let first = data.curve().evaluate_with_endpoints(t0, start, end);
+    let from_start = if (first - end).length() < (first - start).length() {
+        -1.0
+    } else {
+        1.0
+    };
+    let along = from_start * (t1 - t0).signum();
+    // A manifold edge runs one way in each face; any other reading of the
+    // loops leaves the sense unknown.
+    let sense = match (uses_a.as_slice(), uses_b.as_slice()) {
+        ([true], [false]) => Some(along),
+        ([false], [true]) => Some(-along),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for &fraction in &STATIONS {
+        let t = (t1 - t0).mul_add(fraction, t0);
+        let p = data.curve().evaluate_with_endpoints(t, start, end).0;
+        if !p.iter().all(|x| x.is_finite()) {
+            continue;
+        }
+        let tangent = data.curve().tangent_with_endpoints(t, start, end);
+        let kind = match (
+            sense,
+            normals_at(topo, faces, p),
+            unit([tangent.x(), tangent.y(), tangent.z()]),
+        ) {
+            (Some(sense), Some((a, b)), Some(t)) => {
+                let sine = sense * dot(cross(a, b), t);
+                if sine > CREASE_SIN {
+                    Convexity::Convex
+                } else if sine < -CREASE_SIN {
+                    Convexity::Concave
+                } else {
+                    Convexity::Mixed
+                }
+            }
+            _ => Convexity::Mixed,
+        };
+        out.push((p, kind));
+    }
+    Ok(out)
+}
 
 /// Whether the blend of `edge` has an exact, constant cross-section in the
 /// plane normal to the edge, so its surface can be written down: a straight
@@ -797,7 +903,7 @@ fn profile_points(
     solid: SolidId,
     edge: EdgeId,
     faces: (FaceId, FaceId),
-    kind: Convexity,
+    stations: &[([f64; 3], Convexity)],
     op: Op,
     value: f64,
 ) -> Result<Vec<[f64; 3]>, OperationsError> {
@@ -806,11 +912,15 @@ fn profile_points(
         .filter(|&other| other != edge)
         .collect();
     let others = Polylines::new(topo, &others)?;
-    // Along a face, away from the edge: against the other face's normal
-    // beside a convex edge, with it beside a concave one.
-    let sign = if kind == Convexity::Convex { -1.0 } else { 1.0 };
     let mut out = Vec::new();
-    for p in edge_points(topo, edge, &PROFILE_FRACTIONS)? {
+    for &(p, kind) in stations {
+        // Along a face, away from the edge: against the other face's normal
+        // beside a convex edge, with it beside a concave one.
+        let sign = match kind {
+            Convexity::Convex => -1.0,
+            Convexity::Concave => 1.0,
+            Convexity::Mixed => continue,
+        };
         let Some((a, b)) = normals_at(topo, faces, p) else {
             continue;
         };
@@ -1181,15 +1291,7 @@ pub fn evaluate_with(
             return finish(row);
         }
     };
-    let analysis = match analyse(
-        &topo,
-        input,
-        &zone,
-        &continuations,
-        recipe.op,
-        recipe.value,
-        diagonal,
-    ) {
+    let analysis = match analyse(&topo, input, &zone, &continuations, recipe.op, recipe.value) {
         Ok(analysis) => analysis,
         Err(error) => {
             row.reason = Some(format!(
@@ -1350,6 +1452,33 @@ fn classify(
     (by_mesh == by_rays).then_some(by_rays)
 }
 
+/// [`classify`] for an edge station. A station lies in the planes of the
+/// faces beside it, where every ray grazes one and the mesh's parity is
+/// ambiguous. The mesh lies farther than `clearance` from the station, so a
+/// point within half of it has the same parity: the first such point off
+/// those planes stands in for the station's mesh reading. The exact
+/// classifier still reads the station itself.
+fn classify_station(
+    prepared: &PreparedSolid<'_>,
+    mesh: &Indexed<'_>,
+    p: [f64; 3],
+    clearance: f64,
+) -> Option<bool> {
+    if mesh.within(p, clearance) {
+        return None;
+    }
+    let by_mesh = mesh.inside(p).or_else(|| {
+        STATION_NUDGES.iter().find_map(|&direction| {
+            unit(direction).and_then(|direction| mesh.inside(offset(p, direction, 0.5 * clearance)))
+        })
+    })?;
+    let by_rays = classify_exact(prepared, p)?;
+    (by_mesh == by_rays).then_some(by_rays)
+}
+
+/// Directions a station's mesh reading is nudged along, off any axis plane.
+const STATION_NUDGES: [[f64; 3]; 3] = [[1.0, 2.0, 3.0], [-3.0, 1.0, 2.0], [2.0, -3.0, -1.0]];
+
 /// The result of the checks.
 type Judgement = (Verdict, Option<String>, Checks);
 
@@ -1438,51 +1567,76 @@ fn judge(
         agree_band,
     );
     let deep_enough = |d: f64| d > (10.0 * (bands.differ + slack)).max(0.05 * recipe.value);
-    // Per selected edge: its deep samples on the result, undecided, and
-    // proven off it. A sample no reading places (on a result without a
-    // certified lower bound: walked or NURBS carriers) is off the result
-    // where the material probes' classifiers agree it lies strictly on the
-    // side a correct blend leaves it (air beside a convex edge, material
-    // beside a concave one), clear of the result's mesh: a point left on
-    // the boundary reads as on it to the exact classifier. An edge is
-    // blended only where every one of its deep samples is off the result.
+    // Per selected edge: its deep stations on the result, undecided, and
+    // off it. A station a reading puts on the result is on it. Off it (proven
+    // by a reading, or by none), it is off only where the material probes'
+    // classifiers agree it lies on the side a correct blend leaves it: air
+    // beside a convex station, material beside a concave one, clear of the
+    // result's mesh. On the other side the blend is built the wrong way
+    // round; with no side, or a station of no convexity, it is undecided. An
+    // edge is blended only where every deep station is off the result.
     let prepared_result = PreparedSolid::prepare(topo, result).ok();
     let result_mesh = measured.soup.index();
     let clearance = PROBE_CLEARANCE_DEFLECTIONS * deflection;
-    let mut per_edge: BTreeMap<usize, [usize; 3]> = (0..analysis.edge_kinds.len())
+    let mut per_edge: BTreeMap<usize, [usize; 3]> = (0..analysis.edges.len())
         .map(|index| (index, [0; 3]))
         .collect();
-    for &(index, p, deep) in &analysis.depths {
+    for &(index, p, deep, kind) in &analysis.depths {
         if !deep_enough(deep) {
             continue;
         }
-        let blended_side = match analysis.edge_kinds.get(index) {
-            Some(Convexity::Convex) => Some(false),
-            Some(Convexity::Concave) => Some(true),
-            _ => None,
-        };
         let entry = per_edge.entry(index).or_default();
-        entry[match bands.judge(to_result.read(p), to_input.read(p)) {
-            Agreement::Agrees => 0,
-            Agreement::Differs => 2,
-            Agreement::Undecided => match (&prepared_result, blended_side) {
-                (Some(prepared), Some(side))
-                    if classify(prepared, &result_mesh, p, clearance) == Some(side) =>
-                {
-                    2
+        let bucket = if bands.judge(to_result.read(p), to_input.read(p)) == Agreement::Agrees {
+            0
+        } else {
+            let side = prepared_result
+                .as_ref()
+                .and_then(|prepared| classify_station(prepared, &result_mesh, p, clearance));
+            let blended = match kind {
+                Convexity::Convex => Some(false),
+                Convexity::Concave => Some(true),
+                Convexity::Mixed => None,
+            };
+            match (side, blended) {
+                (Some(side), Some(blended)) if side == blended => 2,
+                (Some(_), Some(_)) => {
+                    checks.stations_wrong_side += 1;
+                    1
                 }
                 _ => 1,
-            },
-        }] += 1;
+            }
+        };
+        entry[bucket] += 1;
     }
     let sharpness = edge_sharpness(per_edge.values());
     checks.edges_left_sharp = sharpness.sharp;
     checks.edges_sharpness_undecided = sharpness.unproven;
     checks.edges_unsampled = sharpness.unsampled;
-    if sharpness.sharp > 0 {
+    if checks.stations_wrong_side > 0 {
+        wrong.push("blend_wrong_side");
+    }
+    // Spans of a selected edge the result keeps sharp, between stations.
+    let spans = sharp_spans(
+        input_topo,
+        topo,
+        result,
+        analysis,
+        agree_band,
+        &deep_enough,
+        recipe,
+        deflection,
+    );
+    match spans {
+        Ok([proven, unproven]) => {
+            checks.sharp_spans = proven;
+            checks.sharp_spans_undecided = unproven;
+        }
+        Err(_) => checks.sharp_spans_undecided += 1,
+    }
+    if sharpness.sharp + checks.sharp_spans > 0 {
         wrong.push("edge_left_sharp");
     }
-    if sharpness.unproven + sharpness.unsampled > 0 {
+    if sharpness.unproven + sharpness.unsampled + checks.sharp_spans_undecided > 0 {
         undecided.push("edge_sharpness");
     }
 
@@ -1940,6 +2094,122 @@ fn edge_sharpness<'a>(tallies: impl IntoIterator<Item = &'a [usize; 3]>) -> Shar
         }
     }
     sharpness
+}
+
+/// Where a result edge lies against a selected edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Along {
+    /// Every sample on the selected edge, certified.
+    On,
+    /// Some sample proven off it.
+    Off,
+    /// Neither.
+    Unknown,
+}
+
+/// Where the points `samples` of a result edge lie against selected edge
+/// `index`. On a line the distance to the segment (its polyline) is exact;
+/// on a circle the distance to the circle is exact, and a point within the
+/// chord sag (exact for an arc) of the polyline lies over the arc. Any
+/// other curve is never certified on, and is off only beyond four times its
+/// polyline's chord sag.
+fn along(
+    input_topo: &Topology,
+    edge: EdgeId,
+    polylines: &Polylines,
+    index: usize,
+    samples: &[[f64; 3]],
+    agree: f64,
+) -> Result<Along, OperationsError> {
+    let curve = input_topo.edge(edge)?.curve();
+    let sag = polylines.sags.get(index).copied().unwrap_or(f64::INFINITY);
+    let mut all_on = true;
+    for &q in samples {
+        let polyline = polylines.distance_to(index, q);
+        let (on, off) = match curve {
+            EdgeCurve::Line => (polyline <= agree, polyline > agree),
+            EdgeCurve::Circle(circle) => {
+                let center = circle.center().0;
+                let axis = circle.normal();
+                let axis = [axis.x(), axis.y(), axis.z()];
+                let offset = sub(q, center);
+                let height = dot(offset, axis);
+                let radial = norm(sub(offset, axis.map(|x| x * height)));
+                let distance = (radial - circle.radius()).hypot(height);
+                let over = polyline <= sag + agree;
+                (distance <= agree && over, distance > agree || !over)
+            }
+            _ => (false, polyline > 4.0f64.mul_add(sag, agree)),
+        };
+        if off {
+            return Ok(Along::Off);
+        }
+        all_on &= on;
+    }
+    Ok(if all_on { Along::On } else { Along::Unknown })
+}
+
+/// Result edges that keep a selected edge sharp between its stations, and
+/// those that cannot be decided. A result edge lies along a selected edge
+/// when its quarter, half and three-quarter points do ([`along`]). Where a
+/// correct blend there cuts deeper than the stations' floor, it is a sharp
+/// span when its two faces carry the input's two normals and it is longer
+/// than a deflection; a correct blend leaves no result edge there. An edge
+/// that cannot be placed on or off, a shorter one, or one whose faces read
+/// otherwise is undecided. Where the blend cuts shallow (a run-out) a span
+/// may be correct and is passed over.
+#[allow(clippy::too_many_arguments)]
+fn sharp_spans(
+    input_topo: &Topology,
+    topo: &Topology,
+    result: SolidId,
+    analysis: &Analysis,
+    agree: f64,
+    deep_enough: &dyn Fn(f64) -> bool,
+    recipe: &Recipe,
+    deflection: f64,
+) -> Result<[usize; 2], OperationsError> {
+    let same = |x: [f64; 3], y: [f64; 3]| angle(x, y) <= TANGENT_ANGLE;
+    let mut counts = [0, 0];
+    for (&edge, faces) in &edge_faces(topo, result)? {
+        let &[face_a, face_b] = faces.as_slice() else {
+            continue;
+        };
+        let samples = edge_points(topo, edge, &[0.25, 0.5, 0.75])?;
+        if samples.len() != 3 {
+            continue;
+        }
+        let trace = edge_points(topo, edge, &fractions(16))?;
+        let length: f64 = trace.windows(2).map(|w| norm(sub(w[1], w[0]))).sum();
+        for (index, &(selected, selected_faces)) in analysis.edges.iter().enumerate() {
+            let place = along(
+                input_topo,
+                selected,
+                &analysis.polylines,
+                index,
+                &samples,
+                agree,
+            )?;
+            if place == Along::Off {
+                continue;
+            }
+            let middle = samples[1];
+            let Some((in_a, in_b)) = normals_at(input_topo, selected_faces, middle) else {
+                counts[1] += 1;
+                continue;
+            };
+            if !deep_enough(depth(recipe.op, recipe.value, wedge(angle(in_a, in_b)))) {
+                continue;
+            }
+            let sharp = place == Along::On
+                && length > deflection
+                && normals_at(topo, (face_a, face_b), middle).is_some_and(|(a, b)| {
+                    (same(a, in_a) && same(b, in_b)) || (same(a, in_b) && same(b, in_a))
+                });
+            counts[usize::from(!sharp)] += 1;
+        }
+    }
+    Ok(counts)
 }
 
 /// Relative gap between a lower bound and a witness beyond which the two
