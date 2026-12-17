@@ -1573,6 +1573,7 @@ fn hidden_wall(r: f64, other: f64) -> f64 {
 struct WallMesh {
     area: f64,
     max_sag: f64,
+    max_centroid: f64,
 }
 
 impl WallMesh {
@@ -1587,6 +1588,8 @@ impl WallMesh {
             "{label} {pipe:?}: inward or degenerate"
         );
         self.area += normal.length() / 2.0;
+        let centroid = radial(a + b + c) * (1.0 / 3.0);
+        self.max_centroid = self.max_centroid.max((radius - centroid.length()).abs());
         // On a cylinder the projected vertices lie on one circle. For
         // these short arcs the widest chord's midpoint is the deepest
         // point of the projected triangle, even on a long axial diagonal.
@@ -1608,6 +1611,11 @@ impl WallMesh {
             self.area
         );
         assert!(
+            self.max_centroid <= d,
+            "{label}: centroid deviation {} exceeds {d}",
+            self.max_centroid
+        );
+        assert!(
             self.max_sag <= d,
             "{label}: chord sag {} exceeds {d}",
             self.max_sag
@@ -1621,22 +1629,34 @@ impl WallMesh {
 fn resized_tee_mesh_tracks_both_exterior_walls_and_volume() {
     use remus_operations::tessellate::tessellate_solid_grouped_with_tolerance;
 
+    // One selection per pipe covers each distinct pair of exterior
+    // radii. Exercise the display default and the original 0.5 rad
+    // branch witnesses at both resolutions.
     for fixture in FIXTURES {
-        for radius in [25.0, 14.0] {
+        let standard = OUTER_DIAMETERS.into_iter().flat_map(|diameter| {
+            [Place::RunLowerYNeg, Place::Branch]
+                .map(|place| (place, diameter, remus_math::chord::DEFAULT_ANGULAR_TOL))
+        });
+        for (place, diameter, angular) in
+            standard.chain([(Place::Branch, 50.0, 0.5), (Place::Branch, 28.0, 0.5)])
+        {
+            let radius = diameter * 0.5;
             let (mut topo, source) = load(fixture);
             let patch = patches(&topo, source)
                 .into_iter()
-                .find(|p| p.wall == Wall::Outer && p.place == Place::Branch)
+                .find(|p| p.wall == Wall::Outer && p.place == place)
                 .unwrap();
             let solid = resize_cylindrical_face(&mut topo, source, patch.face, radius).unwrap();
             let faces = solid_faces(&topo, solid).unwrap();
-            let run_area = 4.0 * PI * RUN_HALF * OUTER - hidden_wall(OUTER, radius);
-            let branch_area = 2.0 * PI * BRANCH_TOP * radius - hidden_wall(radius, OUTER);
-            let volume = Tee::SOURCE.resized(patch, radius).volume();
+            let tee = Tee::SOURCE.resized(patch, radius);
+            let (run_r, branch_r) = (tee.run_outer, tee.branch_outer);
+            let run_area = 4.0 * PI * RUN_HALF * run_r - hidden_wall(run_r, branch_r);
+            let branch_area = 2.0 * PI * BRANCH_TOP * branch_r - hidden_wall(branch_r, run_r);
+            let volume = tee.volume();
             for d in [0.02, 0.005] {
-                let label = format!("{fixture:?} branch {radius} d={d}");
+                let label = format!("{fixture:?} {place:?} Ø{diameter} d={d} angle={angular}");
                 let (mesh, offsets) =
-                    tessellate_solid_grouped_with_tolerance(&topo, solid, d, 0.5).unwrap();
+                    tessellate_solid_grouped_with_tolerance(&topo, solid, d, angular).unwrap();
                 assert!(welded_mesh_quality(&mesh).is_watertight(), "{label}");
                 assert_eq!(faces.len() + 1, offsets.len());
                 let mut run = WallMesh::default();
@@ -1656,15 +1676,15 @@ fn resized_tee_mesh_tracks_both_exterior_walls_and_volume() {
                             continue;
                         }
                         if cyl.axis().x().abs() > 1.0 - 1e-9 {
-                            run.add([a, b, c], Pipe::Run, OUTER, &label);
+                            run.add([a, b, c], Pipe::Run, run_r, &label);
                         } else {
                             assert!(cyl.axis().z().abs() > 1.0 - 1e-9);
-                            branch.add([a, b, c], Pipe::Branch, radius, &label);
+                            branch.add([a, b, c], Pipe::Branch, branch_r, &label);
                         }
                     }
                 }
-                run.check(run_area, OUTER, d, &format!("{label} run"));
-                branch.check(branch_area, radius, d, &format!("{label} branch"));
+                run.check(run_area, run_r, d, &format!("{label} run"));
+                branch.check(branch_area, branch_r, d, &format!("{label} branch"));
                 // One deflection over the exposed exterior walls, using
                 // their analytic areas so an inflated mesh cannot relax it.
                 assert!(
