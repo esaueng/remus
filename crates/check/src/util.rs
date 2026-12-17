@@ -536,10 +536,17 @@ fn walk_polygon_curve_sampled_except(
                 // A marched conic's stored curve direction can oppose its
                 // vertex order. Orient the sampled span positionally to the
                 // actual wire traversal, then leave the far endpoint for the
-                // next edge so the polygon stays half-open.
-                if (seq[0] - traversal_start).length_squared()
-                    > (seq[seq.len() - 1] - traversal_start).length_squared()
-                {
+                // next edge so the polygon stays half-open. A closed edge
+                // here (a whole perpendicular section loop; closed conics
+                // and NURBS take the branch above) starts and ends at one
+                // vertex, so only its use's sense orients it.
+                let reverse = if start_vid == end_vid {
+                    !forward
+                } else {
+                    (seq[0] - traversal_start).length_squared()
+                        > (seq[seq.len() - 1] - traversal_start).length_squared()
+                };
+                if reverse {
                     seq.reverse();
                 }
                 seq.pop();
@@ -1310,6 +1317,73 @@ mod tests {
         }
         let e = topo.add_edge(edge);
         topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap())
+    }
+
+    /// A closed exact perpendicular section loop is walked the way its use
+    /// runs it: a reversed use (or a descending trim) winds the other way
+    /// round the smaller cylinder. Its two ends are one vertex, so nothing
+    /// positional can orient it.
+    #[test]
+    fn wire_polygon_walks_a_closed_section_loop_the_way_its_use_runs() {
+        use remus_math::analytic_intersection::{
+            PerpendicularCylinderSectionCurve, PerpendicularCylinderSectionData,
+            PerpendicularSectionSide,
+        };
+        use remus_math::traits::ParametricCurve;
+        let small_axis = Vec3::new(0.0, 0.0, 1.0);
+        let carrier = PerpendicularCylinderSectionCurve::new(PerpendicularCylinderSectionData {
+            center: Point3::new(1.0, -2.0, 3.0),
+            small_axis,
+            large_axis: Vec3::new(1.0, 0.0, 0.0),
+            small_radius: 4.0,
+            large_radius: 5.0,
+            side: PerpendicularSectionSide::Positive,
+        })
+        .unwrap();
+        // Twice the signed area the polygon encloses about the smaller axis.
+        let winding = |pts: &[Point3]| {
+            (0..pts.len())
+                .map(|i| {
+                    let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                    a.x().mul_add(b.y(), -(a.y() * b.x()))
+                })
+                .sum::<f64>()
+        };
+        let seam = 0.3;
+        for (descending, forward, sign) in [
+            (false, true, 1.0),
+            (false, false, -1.0),
+            (true, true, -1.0),
+            (true, false, 1.0),
+        ] {
+            let mut topo = Topology::new();
+            let v = topo.add_vertex(Vertex::new(carrier.section().evaluate(seam), 1e-7));
+            let mut edge = Edge::new(
+                v,
+                v,
+                EdgeCurve::PerpendicularCylinderSection(Box::new(carrier.clone())),
+            );
+            edge.set_trim(Some(if descending {
+                (seam + std::f64::consts::TAU, seam)
+            } else {
+                (seam, seam + std::f64::consts::TAU)
+            }));
+            let e = topo.add_edge(edge);
+            let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap());
+            let pts = wire_polygon_curve_sampled(&topo, wire, 64, 64).unwrap();
+            let centre = carrier.data().center;
+            let about: Vec<Point3> = pts
+                .iter()
+                .map(|&p| Point3::new(p.x() - centre.x(), p.y() - centre.y(), 0.0))
+                .collect();
+            // Nearly the disc of radius 4 (a chord polygon of 64 sides).
+            let area = 0.5 * winding(&about);
+            assert!(
+                (area * sign - 16.0 * std::f64::consts::PI).abs() < 0.1,
+                "descending {descending}, forward {forward}: {area}"
+            );
+            assert!((pts[0] - topo.vertex(v).unwrap().point()).length() < 1e-9);
+        }
     }
 
     #[test]

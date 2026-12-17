@@ -48,8 +48,9 @@
 //! an area only from identical content, so both stay bit-identical to a fresh
 //! integration.
 //!
-//! A cylinder or cone face with a fitted (NURBS) trim is read on its own
-//! boundary where that reading agrees with the sampled one (`cylinder_green`,
+//! A cylinder or cone face with a fitted (NURBS) trim, or a cylinder face
+//! trimmed by an exact perpendicular section, is read on its own boundary
+//! where that reading agrees with the sampled one (`cylinder_green`,
 //! `cone_green`), and whether it does turns on the reference the volume term
 //! is taken about. Such a face's volume term is therefore served only from an
 //! entry of identical content integrated about the very same reference, with
@@ -1073,8 +1074,9 @@ fn memoized(topo: &Topology, face: FaceId, request: Request) -> Result<Answer, C
     Ok(answer)
 }
 
-/// Whether `face` is a cylinder or cone face with a fitted (NURBS) trim, the
-/// faces whose full contribution the uncached integrator reads on their
+/// Whether `face` is a cylinder or cone face with a fitted (NURBS) trim, or a
+/// cylinder face with an exact perpendicular section trim, the faces whose
+/// full contribution the uncached integrator reads on their
 /// boundary where a flux-collecting reading samples the trim. Unreadable
 /// faces answer `false`; the integrator reports their error.
 fn reads_fitted_boundary(topo: &Topology, face: FaceId) -> bool {

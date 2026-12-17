@@ -26,7 +26,8 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use remus_math::analytic_intersection::{
-    PerpendicularCylinderSection, exact_perpendicular_cylinder_sections,
+    PerpendicularCylinderSection, PerpendicularCylinderSectionCurve,
+    exact_perpendicular_cylinder_sections,
 };
 use remus_math::curves::Circle3D;
 use remus_math::nurbs::surface::DerivativeScratch;
@@ -37,7 +38,7 @@ use remus_math::vec::{Point3, Vec3};
 use super::super::{EDGE_PIECES, FittedEdges, GreenReading, finish, pieces};
 use super::{
     Accumulator, MAX_PIECES, NumericalQuadrature, OrientedTrim, Reader, SECTION_TOLERANCE,
-    SectionRefusal, read_curve, read_section_edge,
+    SectionEdgeReading, SectionRefusal, SectionUse, read_curve, read_section_edge, supports,
 };
 
 const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
@@ -74,7 +75,7 @@ fn complete_elliptic(k: f64, kp: f64) -> (f64, f64) {
 /// With `k = r / R`: `V = (8/3) R ((R² + r²) E − (R² − r²) K)`, the band
 /// `∫₀^{2π} 2 √(R² − r² sin² t) r dt = 8 r R E`, and the two caps
 /// `8 R² (E − k'² K)`.
-fn bicylinder(r1: f64, r2: f64) -> (f64, f64, f64) {
+pub(super) fn bicylinder(r1: f64, r2: f64) -> (f64, f64, f64) {
     let (r, big) = (r1.min(r2), r1.max(r2));
     if r.to_bits() == big.to_bits() {
         // k = 1: E = 1, and (R² − r²) K vanishes with k'.
@@ -295,6 +296,31 @@ fn pair(run: f64, branch: f64, center: Point3, a: Vec3, b: Vec3) -> Pair {
         center,
         sections,
     }
+}
+
+/// The stored edge carrier of one of `pair`'s sections.
+fn carrier(pair: &Pair, s: &PerpendicularCylinderSection) -> PerpendicularCylinderSectionCurve {
+    PerpendicularCylinderSectionCurve::from_section(&pair.run, &pair.branch, s)
+        .unwrap()
+        .expect("unequal radii give a quartic carrier")
+}
+
+/// `trim` of `carrier` read on `support` through the edge entry point, used
+/// between the points the trim's ends evaluate to.
+fn read_use(
+    support: &CylindricalSurface,
+    carrier: &PerpendicularCylinderSectionCurve,
+    trim: OrientedTrim,
+    reference: Point3,
+) -> Result<SectionEdgeReading, SectionRefusal> {
+    let section = carrier.section();
+    let edge = SectionUse {
+        carrier,
+        trim,
+        from: (section.evaluate(trim.start), 0.0),
+        to: (section.evaluate(trim.end), 0.0),
+    };
+    read_section_edge(support, &edge, reference)
 }
 
 /// Another chart of `cylinder`: its origin `shift` along the axis, its
@@ -791,7 +817,7 @@ fn fixed_conic_rule_misreads_a_near_tangent_section_off_its_breaks() {
             for s in &pair.sections {
                 let trim = orient(&pair.branch, s, phase, phase + TAU, &in_small);
                 fixed += fixed_rule(&pair.branch, s, trim, pair.center).area;
-                adaptive += read_section_edge(&pair.branch, s, trim, pair.center)
+                adaptive += read_use(&pair.branch, &carrier(&pair, s), trim, pair.center)
                     .unwrap()
                     .reading
                     .area;
@@ -827,8 +853,9 @@ fn reversed_trims_negate_an_edge_and_a_reversed_face_is_refused() {
     );
     let reference = pair.center + Vec3::new(1.0, 0.0, 0.0);
     for s in &pair.sections {
+        let s = &carrier(&pair, s);
         for support in [&pair.run, &pair.branch] {
-            let forward = read_section_edge(
+            let forward = read_use(
                 support,
                 s,
                 OrientedTrim {
@@ -839,7 +866,7 @@ fn reversed_trims_negate_an_edge_and_a_reversed_face_is_refused() {
             )
             .unwrap()
             .reading;
-            let backward = read_section_edge(
+            let backward = read_use(
                 support,
                 s,
                 OrientedTrim {
@@ -944,7 +971,8 @@ fn invalid_off_support_and_exhausted_readings_are_refused() {
     let pair = pair(12.0, 12.0 * (1.0 + 1e-8), Point3::new(0.0, 0.0, 0.0), X, Z);
     let s = &pair.sections[0];
     let center = pair.center;
-    let read = |trim: OrientedTrim| read_section_edge(&pair.branch, s, trim, center).err();
+    let stored = carrier(&pair, s);
+    let read = |trim: OrientedTrim| read_use(&pair.branch, &stored, trim, center).err();
     let trim = |start: f64, end: f64| OrientedTrim { start, end };
     for bad in [
         trim(f64::NAN, 1.0),
@@ -960,23 +988,29 @@ fn invalid_off_support_and_exhausted_readings_are_refused() {
     assert_eq!(read(trim(0.0, TAU)), None);
     // The reference must be finite.
     assert_eq!(
-        read_section_edge(
+        read_use(
             &pair.branch,
-            s,
+            &stored,
             trim(0.0, 1.0),
             Point3::new(f64::NAN, 0.0, 0.0)
         )
         .err(),
         Some(SectionRefusal::NonFinite)
     );
-    // Not this section's cylinder: another radius, or another axis.
+    // Not this section's cylinder: another radius, or another axis. The
+    // edge entry point refuses it from the defining numbers; the quadrature
+    // points' own check refuses it too.
     for wrong in [
         CylindricalSurface::new(center, Z, 12.0 * (1.0 + 1e-6)).unwrap(),
         CylindricalSurface::new(center, Y, pair.branch.radius()).unwrap(),
         pair.branch.translated(X * 1e-6),
     ] {
         assert_eq!(
-            read_section_edge(&wrong, s, trim(0.0, 1.0), center).err(),
+            read_use(&wrong, &stored, trim(0.0, 1.0), center).err(),
+            Some(SectionRefusal::Unsupported)
+        );
+        assert_eq!(
+            read_curve(&wrong, s, trim(0.0, 1.0), center, MAX_PIECES).err(),
             Some(SectionRefusal::OffSupport)
         );
     }
@@ -1044,5 +1078,101 @@ fn invalid_off_support_and_exhausted_readings_are_refused() {
     assert_eq!(
         (Opaque(None).domain(), Wild.domain()),
         ((0.0, TAU), (0.0, 1.0))
+    );
+}
+
+/// The support is proven from the carrier's defining numbers, not from where
+/// its points fall: every chart of either cylinder (origin slid, axis
+/// reversed, seam turned) is one of the section's, aligned, rotated and far
+/// out, in both radius orders; a cylinder a relative 5e-13 wider, whose
+/// every quadrature point the reading's own check still accepts, is not.
+#[test]
+fn the_support_is_proven_from_the_defining_numbers() {
+    let (a, b) = rotated_axes();
+    for (center, run_axis, branch_axis) in [
+        (Point3::new(0.0, 0.0, 0.0), X, Z),
+        (Point3::new(11.0, -7.0, 9.0), a, b),
+        (Point3::new(2e4, -3e4, 1e4), a, -b),
+    ] {
+        for (run, branch) in [(12.0, 15.0), (15.0, 12.0), (12.0, 12.0 * (1.0 + 1e-8))] {
+            let pair = pair(run, branch, center, run_axis, branch_axis);
+            for s in &pair.sections {
+                let stored = carrier(&pair, s);
+                for cylinder in [&pair.run, &pair.branch] {
+                    for (k, (shift, flip)) in [(0.0, false), (-37.5, true), (1e3, false)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let other = chart(
+                            cylinder,
+                            shift,
+                            flip,
+                            turned(cylinder.axis(), 0.7 * k as f64),
+                        );
+                        assert_eq!(supports(&stored, &other), Ok(true));
+                    }
+                    let wider = CylindricalSurface::with_ref_dir(
+                        cylinder.origin(),
+                        cylinder.axis(),
+                        cylinder.radius() * (1.0 + 5e-13),
+                        turned(cylinder.axis(), 0.0),
+                    )
+                    .unwrap();
+                    assert_eq!(supports(&stored, &wider), Ok(false));
+                    let trim = OrientedTrim {
+                        start: 0.2,
+                        end: 1.4,
+                    };
+                    assert_eq!(
+                        read_use(&wider, &stored, trim, center).err(),
+                        Some(SectionRefusal::Unsupported)
+                    );
+                    if center.x() == 0.0 {
+                        // Near the origin the points' own check is the
+                        // looser one: it reads the wider cylinder.
+                        assert!(read_curve(&wider, s, trim, center, MAX_PIECES).is_ok());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An edge use whose trim does not end at the vertices it runs between is
+/// refused: the face's boundary would not close where Green's theorem needs
+/// it to. Ends within the vertices' tolerance are read.
+#[test]
+fn a_trim_off_its_vertices_is_refused() {
+    let pair = pair(12.0, 15.0, Point3::new(0.0, 0.0, 0.0), X, Z);
+    let stored = carrier(&pair, &pair.sections[0]);
+    let section = stored.section();
+    let trim = OrientedTrim {
+        start: -0.5,
+        end: 2.0,
+    };
+    let (from, to) = (section.evaluate(trim.start), section.evaluate(trim.end));
+    let read = |from: (Point3, f64), to: (Point3, f64)| {
+        read_section_edge(
+            &pair.run,
+            &SectionUse {
+                carrier: &stored,
+                trim,
+                from,
+                to,
+            },
+            pair.center,
+        )
+    };
+    assert!(read((from, 0.0), (to, 0.0)).is_ok());
+    let off = Vec3::new(0.0, 1e-6, 0.0);
+    assert!(read((from + off, 2e-6), (to, 0.0)).is_ok());
+    assert_eq!(
+        read((from + off, 1e-7), (to, 0.0)).err(),
+        Some(SectionRefusal::LooseEnd)
+    );
+    // The ends swapped: the use runs the trim from the other vertex.
+    assert_eq!(
+        read((to, 1e-7), (from, 1e-7)).err(),
+        Some(SectionRefusal::LooseEnd)
     );
 }

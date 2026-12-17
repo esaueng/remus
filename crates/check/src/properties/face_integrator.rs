@@ -201,8 +201,11 @@ impl<'a> IntegrationRule<'a> {
     }
 }
 
-/// What certifies a cylinder or cone face's reading on its own fitted
-/// (NURBS) boundary (`cylinder_green`, `cone_green`).
+/// What certifies a cylinder or cone face's reading on its own boundary.
+///
+/// The boundary is fitted (NURBS; `cylinder_green`, `cone_green`), or on a
+/// cylinder an exact perpendicular section read by convergence-controlled
+/// quadrature.
 ///
 /// It is for a caller that qualifies the reading it is handed, such as the
 /// shell-closure and convergence certificates of `solid_volume`.
@@ -215,13 +218,15 @@ impl<'a> IntegrationRule<'a> {
 /// projection moves, which a closure check must allow for.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FittedBoundaryReading {
-    /// `Σ |V_span − V_halved|` over the fitted edges, the volume term's own
+    /// `Σ |V_span − V_halved|` over the fitted edges, and `Σ |V_whole −
+    /// V_halved|` over an exact section's pieces: the volume term's own
     /// quadrature disagreement (about the reading's reference).
     pub span_disagreement: f64,
     /// Estimated bound on `|N − N_stored|`, the reading's vector area against
     /// the one its stored boundary bounds, from the fitted edges' offsets
     /// read at the quadrature points; not certified between them (see
-    /// `cylinder_green::FittedEdges::add`).
+    /// `cylinder_green::FittedEdges::add`). An exact section is read where it
+    /// lies and adds nothing.
     pub closure_allowance: f64,
 }
 
@@ -845,24 +850,37 @@ pub fn integrate_face_area(
     Ok(integrate_face_impl(true, topo, face_id, rule)?.area)
 }
 
-/// Whether `face` is a cylinder or cone face with a fitted (NURBS) trim: the
-/// faces whose moment readings take their boundary (`cylinder_green`,
-/// `cone_green`) where a sampled or flux-collecting reading chords the trim.
-/// Unreadable wires and edges answer `false`; the integrator reports them.
+/// Whether `face` is a cylinder or cone face with a fitted (NURBS) trim, or
+/// a cylinder face trimmed by an exact perpendicular section: the faces
+/// whose moment readings take their boundary (`cylinder_green`,
+/// `cone_green`) with a certificate ([`FittedBoundaryReading`]) about the
+/// reading's own reference, where a sampled reading chords the trim. An area
+/// is read with the moments, so it is the full reading's. Unreadable wires
+/// and edges answer `false`; the integrator reports them.
 pub(crate) fn has_fitted_curved_trim(face: &Face, topo: &Topology) -> bool {
-    if !matches!(
-        face.surface(),
-        FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
-    ) {
-        return false;
-    }
+    let cylinder = match face.surface() {
+        FaceSurface::Cylinder(_) => true,
+        FaceSurface::Cone(_) => false,
+        FaceSurface::Plane { .. }
+        | FaceSurface::Nurbs(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => return false,
+    };
     std::iter::once(face.outer_wire())
         .chain(face.inner_wires().iter().copied())
         .any(|wire| {
             topo.wire(wire).is_ok_and(|wire| {
                 wire.edges().iter().any(|oriented| {
                     topo.edge(oriented.edge())
-                        .is_ok_and(|edge| matches!(edge.curve(), EdgeCurve::NurbsCurve(_)))
+                        .is_ok_and(|edge| match edge.curve() {
+                            EdgeCurve::NurbsCurve(_) => true,
+                            EdgeCurve::PerpendicularCylinderSection(_) => cylinder,
+                            EdgeCurve::Line
+                            | EdgeCurve::Circle(_)
+                            | EdgeCurve::Ellipse(_)
+                            | EdgeCurve::Hyperbola(_)
+                            | EdgeCurve::Parabola(_) => false,
+                        })
                 })
             })
         })

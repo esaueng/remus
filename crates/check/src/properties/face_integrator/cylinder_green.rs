@@ -17,6 +17,17 @@
 //! surface has no boundary on the cylinder to integrate, and the sampled
 //! path keeps measuring it.
 //!
+//! An exact perpendicular cylinder section (the seam of a pipe tee of
+//! unequal radii, [`EdgeCurve::PerpendicularCylinderSection`]) is read along
+//! the section itself, on a face whose cylinder is proven to be one of the
+//! section's two, by convergence-controlled quadrature
+//! (`perpendicular_section`): a fixed rule cannot resolve the corner it turns
+//! through as the radii approach each other. Every term is read whatever the
+//! request, so an area-only and a full reading share the area bit for bit.
+//! Its quadrature disagreement joins the face's certificate below as volume
+//! disagreement; the section is read where it lies, so it adds nothing to
+//! the closure allowance.
+//!
 //! Fitted trims are read here only for a moment (not area-only) reading. An
 //! area-only request on a fitted face (`integrate_face_area`) is answered by
 //! the moment reading, so it takes this path under the same guard.
@@ -52,11 +63,6 @@
 //! needed: `u` enters only through the periodic surface point.
 
 mod fitted_readings;
-// Read by the exact perpendicular section edge once it lands in topology.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pending the exact perpendicular section edge")
-)]
 mod perpendicular_section;
 pub use fitted_readings::with_fitted_edge_readings;
 use remus_math::nurbs::curve::NurbsCurve;
@@ -106,8 +112,8 @@ pub(super) struct GreenReading {
     pub(super) contribution: FaceContribution,
     /// The vector area `∫ n dA` from the same quadrature points.
     pub(super) flux: Vec3,
-    /// What certifies the reading of its fitted edges; `None` when the face
-    /// has none (exact trims only).
+    /// What certifies the reading of its fitted edges and exact sections;
+    /// `None` when the face has neither (conic and line trims only).
     pub(super) fitted: Option<FittedBoundaryReading>,
 }
 
@@ -185,6 +191,17 @@ impl FittedEdges {
             );
         self.span_disagreement += (coarse.0.vol - fine.0.vol).abs();
         self.closure_allowance += CLOSURE_ALLOWANCE_MARGIN * bound;
+        self.count += 1;
+    }
+
+    /// Add one exact perpendicular section edge, read by
+    /// convergence-controlled quadrature: its volume term's disagreement
+    /// between whole and halved pieces is the counterpart of a fitted edge's
+    /// span-by-span disagreement, and an order comparison cannot see it (the
+    /// reading does not depend on the order). The section is read where it
+    /// is stored, on the surface, so the closure allowance is unchanged.
+    fn add_numerical(&mut self, quadrature: perpendicular_section::NumericalQuadrature) {
+        self.span_disagreement += quadrature.volume_disagreement;
         self.count += 1;
     }
 
@@ -307,6 +324,39 @@ fn integrate_boundary(
             } else {
                 -1.0
             };
+            if let EdgeCurve::PerpendicularCylinderSection(carrier) = span.curve {
+                // The use's own trim, run the way the wire runs it, between
+                // the vertices it leaves and reaches.
+                let (first, last) = (topo.vertex(edge.start())?, topo.vertex(edge.end())?);
+                let (first, last) = (
+                    (first.point(), first.tolerance()),
+                    (last.point(), last.tolerance()),
+                );
+                let (trim, from, to) = if oriented.is_forward() {
+                    ((t0, t1), first, last)
+                } else {
+                    ((t1, t0), last, first)
+                };
+                let section_use = perpendicular_section::SectionUse {
+                    carrier,
+                    trim: perpendicular_section::OrientedTrim {
+                        start: trim.0,
+                        end: trim.1,
+                    },
+                    from,
+                    to,
+                };
+                let Ok(read) = perpendicular_section::read_section_edge(
+                    cylinder,
+                    &section_use,
+                    rule.reference,
+                ) else {
+                    return Ok(None);
+                };
+                fitted.add_numerical(read.quadrature);
+                acc.absorb(&read.reading);
+                continue;
+            }
             if !matches!(span.curve, EdgeCurve::NurbsCurve(_)) {
                 let intervals: Vec<_> = pieces(lo, hi, EDGE_PIECES).collect();
                 if !by_area_mode!(
