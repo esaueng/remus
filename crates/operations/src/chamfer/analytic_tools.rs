@@ -4,6 +4,7 @@
 //! plane/cone rims use revolved triangles. GFA retains the existing carriers
 //! and exact trim curves. Tier: core (edits B-Rep and construction origins).
 
+use crate::boundary_evolution::CollectEntityMap;
 use crate::{
     OperationsError,
     boolean::{BooleanOp, require_exact_boolean_result},
@@ -142,7 +143,7 @@ fn apply_tools(
     let mut origins: BTreeMap<usize, Origin> = input
         .iter()
         .map(|&f| (f.index(), Origin::Input(f)))
-        .collect();
+        .collect_entity_map();
     let mut current = solid;
     for tool in tools {
         if let Some((point, normal)) = tool.plane {
@@ -192,7 +193,7 @@ fn apply_tools(
                     source.map_or_else(|| Origin::Bevel(tool.supports.clone()), Origin::Input),
                 )
             })
-            .collect();
+            .collect_entity_map();
         let faithful = remus_topology::transaction::run_transacted(topo, |t| {
             let drops = remus_algo::gfa::SectionDropScope::enter();
             let (result, sources) =
@@ -592,7 +593,10 @@ fn corner_tools(
     d1: f64,
     d2: f64,
 ) -> Result<Vec<Tool>, OperationsError> {
-    let distances = seeds.iter().map(|&edge| (edge, [d1, d2])).collect();
+    let distances = seeds
+        .iter()
+        .map(|&edge| (edge, [d1, d2]))
+        .collect_entity_map();
     corner_tools_with_distances(topo, solid, seeds, &distances)
 }
 

@@ -4,6 +4,7 @@
 //! Provides repair operations for common geometry issues encountered
 //! in imported CAD files and boolean results.
 
+use crate::boundary_evolution::CollectEntityMap;
 use remus_math::compact_sort::CompactSort;
 use std::collections::{HashMap, HashSet};
 
@@ -514,7 +515,7 @@ fn merge_shell_coincident_vertices(
                 None
             }
         })
-        .collect();
+        .collect_entity_map();
 
     apply_edge_repairs(topo, solid, &moved, &std::collections::BTreeSet::new())?;
 

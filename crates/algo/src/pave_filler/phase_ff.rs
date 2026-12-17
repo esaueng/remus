@@ -1144,119 +1144,7 @@ fn perform_seeded(
             let raw_curves: Vec<RawCurve> = raw_curves
                 .into_iter()
                 .filter(|raw| {
-                    const N: usize = 16;
-                    let sample = |i: usize, n: usize| -> Point3 {
-                        #[allow(clippy::cast_precision_loss)]
-                        let f = i as f64 / n as f64;
-                        // Line t_range is absolute arc length, not a
-                        // normalized [0,1] span — sample by endpoint lerp.
-                        if matches!(raw.curve, EdgeCurve::Line) {
-                            raw.p_start + (raw.p_end - raw.p_start) * f
-                        } else {
-                            let t = raw.t_range.0 + (raw.t_range.1 - raw.t_range.0) * f;
-                            raw.curve.evaluate_with_endpoints(t, raw.p_start, raw.p_end)
-                        }
-                    };
-                    let in_both =
-                        |p: Point3| -> bool { bb_a.contains_point(p) && bb_b.contains_point(p) };
-                    // A straight section against a BANDED quadric partner
-                    // admits an EXACT answer, so never sample one: the
-                    // predicate is membership in bb_a ∩ bb_b, itself an AABB,
-                    // so slab-clip the segment against it. Sampling is not
-                    // merely wasteful here, it is unsound — the in-both window
-                    // can be far shorter than the sample pitch. A kumiko
-                    // lattice band cuts a bin's corner cylinder in a
-                    // full-height generator (~20mm) whose true in-both span is
-                    // one ~0.8mm opening, well under this filter's ~1.3mm
-                    // pitch, so whether the section survived was aliasing luck:
-                    // 12 of 16 band×cylinder pairs kept their generator and 4
-                    // silently lost both, leaving 30 free edges that sent the
-                    // whole kumiko export family to the mesh fallback.
-                    //
-                    // Deliberately NOT applied to plane×plane. The two tests
-                    // can only disagree when the in-both window is shorter than
-                    // the sample pitch, and on that difference set the inflated
-                    // AABB is a gross over-approximation of a planar face, so
-                    // the exact test also admits lines that cross bb_a ∩ bb_b
-                    // while missing both faces. Widening it there admits two
-                    // such lines into the dovetail A1-corner nub fuse and takes
-                    // it from watertight to bnd=158. Plane×plane keeps the
-                    // sampled test and stays theoretically susceptible to the
-                    // same aliasing; no repro exhibits it, and closing it needs
-                    // a test against true face extents rather than AABBs.
-                    let banded_partner =
-                        matches!(surf_a, FaceSurface::Cylinder(_) | FaceSurface::Cone(_))
-                            || matches!(surf_b, FaceSurface::Cylinder(_) | FaceSurface::Cone(_));
-                    if banded_partner && matches!(raw.curve, EdgeCurve::Line) {
-                        return segment_meets_both_boxes(raw.p_start, raw.p_end, bb_a, bb_b);
-                    }
-                    if (0..=N).map(|i| sample(i, N)).any(in_both) {
-                        return true;
-                    }
-                    // If the AABB samples miss a plane×plane line, upgrade the
-                    // decision to exact convex face outlines. This stays after
-                    // the sampled keep: junction-snapped boundary sections rely
-                    // on the inflated-AABB tolerance band and must not be
-                    // rejected by a second exact clip. Holes, curved borders,
-                    // and non-convex outlines fall through to refined sampling.
-                    let both_planes = matches!(surf_a, FaceSurface::Plane { .. })
-                        && matches!(surf_b, FaceSurface::Plane { .. });
-                    if both_planes
-                        && matches!(raw.curve, EdgeCurve::Line)
-                        && let Some(intersects) = exact_plane_line_in_both(topo, fa, fb, raw, tol)
-                    {
-                        return intersects;
-                    }
-                    if traced && std::env::var("BK_F2_TRACE").is_ok() {
-                        let dist = |bb: &Aabb3, p: Point3| -> f64 {
-                            let dx = (bb.min.x() - p.x()).max(0.0).max(p.x() - bb.max.x());
-                            let dy = (bb.min.y() - p.y()).max(0.0).max(p.y() - bb.max.y());
-                            let dz = (bb.min.z() - p.z()).max(0.0).max(p.z() - bb.max.z());
-                            dx.max(dy).max(dz)
-                        };
-                        let da: Vec<f64> = (0..=N).map(|i| dist(&bb_a, sample(i, N))).collect();
-                        let db: Vec<f64> = (0..=N).map(|i| dist(&bb_b, sample(i, N))).collect();
-                        let fmin = |v: &[f64]| v.iter().copied().fold(f64::MAX, f64::min);
-                        log::debug!(
-                            "F2_TRACE drop-candidate {} min_dist_a={:.2e} min_dist_b={:.2e} span=({:.3},{:.3},{:.3})->({:.3},{:.3},{:.3})",
-                            raw.curve.type_tag(),
-                            fmin(&da),
-                            fmin(&db),
-                            raw.p_start.x(), raw.p_start.y(), raw.p_start.z(),
-                            raw.p_end.x(), raw.p_end.y(), raw.p_end.z()
-                        );
-                    }
-                    let approx_len: f64 = (0..N)
-                        .map(|i| (sample(i + 1, N) - sample(i, N)).length())
-                        .sum();
-                    // Smallest POSITIVE extent: a planar face's bbox is flat
-                    // along its normal, and that zero span says nothing about
-                    // how finely the in-both region must be sampled.
-                    let min_dim = |bb: &Aabb3| -> f64 {
-                        let e = bb.max - bb.min;
-                        [e.x(), e.y(), e.z()]
-                            .into_iter()
-                            .filter(|&s| s > tol.linear * 1e2)
-                            .fold(f64::INFINITY, f64::min)
-                    };
-                    let dim_of = |a: &Aabb3, b: &Aabb3| -> f64 {
-                        let d = min_dim(a).min(min_dim(b));
-                        if d.is_finite() { d } else { tol.linear * 1e2 }
-                    };
-                    let dim = dim_of(&bb_a, &bb_b);
-                    let Some(n_fine) = fine_sample_count(approx_len, dim, N) else {
-                        return true;
-                    };
-                    if n_fine > N && (0..=n_fine).map(|i| sample(i, n_fine)).any(in_both) {
-                        return true;
-                    }
-                    // A plane × torus oval can enter a box face for an arc
-                    // far shorter than any sample pitch (B266: a notch 1e-5
-                    // deep on a box edge enters the side face for 1.3e-2 of
-                    // a 2.2 oval). The box edges' exact crossings with the
-                    // torus are points of the section: one inside both boxes
-                    // answers this filter's question without sampling.
-                    torus_oval_boundary_witness(topo, fa, fb, surf_a, surf_b, raw, bb_a, bb_b)
+                    in_both_filter_keeps(topo, fa, fb, surf_a, surf_b, raw, bb_a, bb_b, tol, traced)
                 })
                 .collect();
             if traced {
@@ -3372,6 +3260,425 @@ fn segment_meets_both_boxes(p0: Point3, p1: Point3, a: Aabb3, b: Aabb3) -> bool 
     true
 }
 
+/// A bound on how far `acos` moves over the ratios within `error` of
+/// `ratio` (clamped to `[-1, 1]`): at most `error / √s` where every such
+/// ratio stands at least `s` from ±1 (`1 − y² ≥ 1 − |y|`), and at most
+/// `acos(1 − error)` across any two ratios `error` apart (the steepest pair
+/// ends at ±1). The derivative at the computed ratio alone is no bound: at
+/// `ratio = 1 − error` it gives `√(error / 2)` where `acos` moves `√(2·error)`
+/// (re-check of remus#2322).
+fn acos_turn_bound(ratio: f64, error: f64) -> f64 {
+    // Rounded outward throughout: the slack down, the ratio `1 − error` the
+    // far bound is read at down, and each result up by a few roundings. Read
+    // as computed, the far bound at `error = 33.25 · 2⁻⁵³` came out 8.5601e-8
+    // against an exact 8.5924e-8 (re-check of remus#2322).
+    let outward = 1.0 + 8.0 * f64::EPSILON;
+    let slack = (1.0 - (ratio.abs() + error).min(1.0)).next_down();
+    let local = if slack > 0.0 {
+        error / slack.sqrt() * outward
+    } else {
+        f64::INFINITY
+    };
+    let far = (1.0 - error).next_down().max(-1.0).acos().next_up() * outward;
+    local.min(far)
+}
+
+/// Whether phase FF's in-both filter keeps `raw` for the face pair (`fa`,
+/// `fb`) whose inflated boxes are `bb_a` and `bb_b`: a curve is kept only if
+/// some point of it lies inside both boxes, found by samples, by an exact
+/// test where the curve admits one, or by refined samples.
+///
+/// A circle is kept on the exact test only when it is
+/// [`CircleBoxMeet::Proven`]; otherwise its verdict is exactly the sampled
+/// filter's, as before the exact test existed (re-check of remus#2322: a
+/// circle kept within rounding of the boxes and passed on reached the
+/// restriction's fine-run keep, which took it whole from samples inside a
+/// plane extent's margin, and the writer emitted it off the face).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn in_both_filter_keeps(
+    topo: &Topology,
+    fa: FaceId,
+    fb: FaceId,
+    surf_a: &FaceSurface,
+    surf_b: &FaceSurface,
+    raw: &RawCurve,
+    bb_a: Aabb3,
+    bb_b: Aabb3,
+    tol: Tolerance,
+    traced: bool,
+) -> bool {
+    const N: usize = 16;
+    let sample = |i: usize, n: usize| -> Point3 {
+        #[allow(clippy::cast_precision_loss)]
+        let f = i as f64 / n as f64;
+        // Line t_range is absolute arc length, not a
+        // normalized [0,1] span — sample by endpoint lerp.
+        if matches!(raw.curve, EdgeCurve::Line) {
+            raw.p_start + (raw.p_end - raw.p_start) * f
+        } else {
+            let t = raw.t_range.0 + (raw.t_range.1 - raw.t_range.0) * f;
+            raw.curve.evaluate_with_endpoints(t, raw.p_start, raw.p_end)
+        }
+    };
+    let in_both = |p: Point3| -> bool { bb_a.contains_point(p) && bb_b.contains_point(p) };
+    // A straight section against a BANDED quadric partner
+    // admits an EXACT answer, so never sample one: the
+    // predicate is membership in bb_a ∩ bb_b, itself an AABB,
+    // so slab-clip the segment against it. Sampling is not
+    // merely wasteful here, it is unsound — the in-both window
+    // can be far shorter than the sample pitch. A kumiko
+    // lattice band cuts a bin's corner cylinder in a
+    // full-height generator (~20mm) whose true in-both span is
+    // one ~0.8mm opening, well under this filter's ~1.3mm
+    // pitch, so whether the section survived was aliasing luck:
+    // 12 of 16 band×cylinder pairs kept their generator and 4
+    // silently lost both, leaving 30 free edges that sent the
+    // whole kumiko export family to the mesh fallback.
+    //
+    // Deliberately NOT applied to plane×plane. The two tests
+    // can only disagree when the in-both window is shorter than
+    // the sample pitch, and on that difference set the inflated
+    // AABB is a gross over-approximation of a planar face, so
+    // the exact test also admits lines that cross bb_a ∩ bb_b
+    // while missing both faces. Widening it there admits two
+    // such lines into the dovetail A1-corner nub fuse and takes
+    // it from watertight to bnd=158. Plane×plane keeps the
+    // sampled test and stays theoretically susceptible to the
+    // same aliasing; no repro exhibits it, and closing it needs
+    // a test against true face extents rather than AABBs.
+    let banded_partner = matches!(surf_a, FaceSurface::Cylinder(_) | FaceSurface::Cone(_))
+        || matches!(surf_b, FaceSurface::Cylinder(_) | FaceSurface::Cone(_));
+    if banded_partner && matches!(raw.curve, EdgeCurve::Line) {
+        return segment_meets_both_boxes(raw.p_start, raw.p_end, bb_a, bb_b);
+    }
+    if (0..=N).map(|i| sample(i, N)).any(in_both) {
+        return true;
+    }
+    // A circle's in-both window can be far shorter than any
+    // sample pitch too (remus#2305: a wall's corner arc above
+    // a sphere), and it admits the same exact answer as a
+    // line. A witness clear of rounding in all three slabs
+    // keeps it. Anything less proves nothing (a circle
+    // within rounding of the boxes, review of remus#2322): it
+    // takes exactly the refinement below as before the exact
+    // test, and is dropped here if that drops it, so no later
+    // pass sees a circle the filter did not keep before.
+    let meet = match &raw.curve {
+        EdgeCurve::Circle(circle) => circle_meets_both_boxes(circle, raw.t_range, bb_a, bb_b),
+        EdgeCurve::Line
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => CircleBoxMeet::Clear,
+    };
+    if meet == CircleBoxMeet::Proven {
+        return true;
+    }
+    // If the AABB samples miss a plane×plane line, upgrade the
+    // decision to exact convex face outlines. This stays after
+    // the sampled keep: junction-snapped boundary sections rely
+    // on the inflated-AABB tolerance band and must not be
+    // rejected by a second exact clip. Holes, curved borders,
+    // and non-convex outlines fall through to refined sampling.
+    let both_planes =
+        matches!(surf_a, FaceSurface::Plane { .. }) && matches!(surf_b, FaceSurface::Plane { .. });
+    if both_planes
+        && matches!(raw.curve, EdgeCurve::Line)
+        && let Some(intersects) = exact_plane_line_in_both(topo, fa, fb, raw, tol)
+    {
+        return intersects;
+    }
+    if traced && std::env::var("BK_F2_TRACE").is_ok() {
+        let dist = |bb: &Aabb3, p: Point3| -> f64 {
+            let dx = (bb.min.x() - p.x()).max(0.0).max(p.x() - bb.max.x());
+            let dy = (bb.min.y() - p.y()).max(0.0).max(p.y() - bb.max.y());
+            let dz = (bb.min.z() - p.z()).max(0.0).max(p.z() - bb.max.z());
+            dx.max(dy).max(dz)
+        };
+        let da: Vec<f64> = (0..=N).map(|i| dist(&bb_a, sample(i, N))).collect();
+        let db: Vec<f64> = (0..=N).map(|i| dist(&bb_b, sample(i, N))).collect();
+        let fmin = |v: &[f64]| v.iter().copied().fold(f64::MAX, f64::min);
+        log::debug!(
+            "F2_TRACE drop-candidate {} min_dist_a={:.2e} min_dist_b={:.2e} span=({:.3},{:.3},{:.3})->({:.3},{:.3},{:.3})",
+            raw.curve.type_tag(),
+            fmin(&da),
+            fmin(&db),
+            raw.p_start.x(),
+            raw.p_start.y(),
+            raw.p_start.z(),
+            raw.p_end.x(),
+            raw.p_end.y(),
+            raw.p_end.z()
+        );
+    }
+    let approx_len: f64 = (0..N)
+        .map(|i| (sample(i + 1, N) - sample(i, N)).length())
+        .sum();
+    // Smallest POSITIVE extent: a planar face's bbox is flat
+    // along its normal, and that zero span says nothing about
+    // how finely the in-both region must be sampled.
+    let min_dim = |bb: &Aabb3| -> f64 {
+        let e = bb.max - bb.min;
+        [e.x(), e.y(), e.z()]
+            .into_iter()
+            .filter(|&s| s > tol.linear * 1e2)
+            .fold(f64::INFINITY, f64::min)
+    };
+    let dim_of = |a: &Aabb3, b: &Aabb3| -> f64 {
+        let d = min_dim(a).min(min_dim(b));
+        if d.is_finite() { d } else { tol.linear * 1e2 }
+    };
+    let dim = dim_of(&bb_a, &bb_b);
+    let Some(n_fine) = fine_sample_count(approx_len, dim, N) else {
+        return true;
+    };
+    if n_fine > N && (0..=n_fine).map(|i| sample(i, n_fine)).any(in_both) {
+        return true;
+    }
+    // A plane × torus oval can enter a box face for an arc
+    // far shorter than any sample pitch (B266: a notch 1e-5
+    // deep on a box edge enters the side face for 1.3e-2 of
+    // a 2.2 oval). The box edges' exact crossings with the
+    // torus are points of the section: one inside both boxes
+    // answers this filter's question without sampling.
+    torus_oval_boundary_witness(topo, fa, fb, surf_a, surf_b, raw, bb_a, bb_b)
+}
+
+/// How a circle arc stands against the intersection of two AABBs (see
+/// [`circle_meets_both_boxes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CircleBoxMeet {
+    /// A point of the arc lies inside the box with rounding accounted for.
+    Proven,
+    /// There is only a possible contact within the rounding bounds.
+    WithinRounding,
+    /// The arc misses the box by more than any rounding.
+    Clear,
+}
+
+// Knuth's TwoSum for the residuals of dot products and translations.
+fn circle_two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let b_hi = s - a;
+    (s, (a - (s - b_hi)) + (b - b_hi))
+}
+
+struct CircleCoordinate {
+    displacement: f64,
+    correction: f64,
+    margin: f64,
+}
+
+impl CircleCoordinate {
+    fn gap(&self, center: f64, bound: f64) -> f64 {
+        let (offset, tail) = circle_two_sum(bound, -center);
+        (self.displacement - offset) + (self.correction - tail)
+    }
+}
+
+/// Project one direction into the circle plane and normalize it as a
+/// vector. Separately correcting three amplitudes can admit coordinates
+/// from different points on a tilted circle (#2322).
+fn circle_box_point(
+    circle: &remus_math::curves::Circle3D,
+    t: f64,
+) -> Option<[CircleCoordinate; 3]> {
+    // Build a single radius direction as tangent × normal. Unlike
+    // subtracting an axial residual from an almost horizontal radius,
+    // each product for z is bounded by |nx| + |ny| even at tiny tilts.
+    // Retain product and sum residuals through normalization.
+    let axis = |d: Vec3| [d.x(), d.y(), d.z()];
+    let (sin, cos) = t.sin_cos();
+    let tangent = axis(circle.v_axis() * cos - circle.u_axis() * sin);
+    let n = axis(circle.normal());
+    let r = circle.radius();
+    let eps = f64::EPSILON;
+    let mut p = [0.0; 3];
+    let mut tail = [0.0; 3];
+    let (mut excess, mut excess_tail) = (-1.0, 0.0);
+    for k in 0..3 {
+        let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+        let a = tangent[i] * n[j];
+        let b = tangent[j] * n[i];
+        let (value, error) = circle_two_sum(a, -b);
+        p[k] = value;
+        tail[k] = error + tangent[i].mul_add(n[j], -a) - tangent[j].mul_add(n[i], -b);
+        let square = value * value;
+        let (next, remainder) = circle_two_sum(excess, square);
+        excess_tail += remainder + value.mul_add(value, -square) + 2.0 * value * tail[k];
+        excess = next;
+    }
+    excess += excess_tail;
+    if excess.abs() > 32.0 * eps {
+        return None;
+    }
+
+    Some(std::array::from_fn(|k| {
+        let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+        let amplitude_bound = n[i].abs() + n[j].abs();
+        // For e = |p + tail|² - 1, the reciprocal length is 1 - e/2
+        // to first order. Keep the low part through the slab comparison.
+        let d = r * p[k];
+        let correction = r.mul_add(p[k], -d) + r * (tail[k] - 0.5 * p[k] * excess);
+        // Angular error acts at the coordinate's tangential speed. Bound
+        // second-order terms (including e²) at its projected amplitude.
+        let speed = n[i] * p[j] - n[j] * p[i];
+        let margin = 32.0 * eps * (r * speed).abs()
+            + 4096.0 * eps * eps * r * amplitude_bound
+            + 32.0 * f64::from_bits(1) * r.max(1.0);
+        CircleCoordinate {
+            displacement: d,
+            correction,
+            margin,
+        }
+    }))
+}
+
+/// A circle can cross the common box between every two samples (#2305).
+/// Partition one turn of the trim at the slab crossings. Between consecutive
+/// crossings no coordinate changes sides, so test a point in each interval.
+/// The computed crossings themselves are poor witnesses: they can round
+/// outside a real arc or into a box missed by one ulp (#2322).
+///
+/// A rounded crossing is only a partition hint. A positive answer requires
+/// a separate interior witness. The wider crossing and extremum checks only
+/// distinguish a possible contact from a clear miss.
+fn circle_meets_both_boxes(
+    circle: &remus_math::curves::Circle3D,
+    (t0, t1): (f64, f64),
+    a: Aabb3,
+    b: Aabb3,
+) -> CircleBoxMeet {
+    use std::f64::consts::TAU;
+    let lo = [
+        a.min.x().max(b.min.x()),
+        a.min.y().max(b.min.y()),
+        a.min.z().max(b.min.z()),
+    ];
+    let hi = [
+        a.max.x().min(b.max.x()),
+        a.max.y().min(b.max.y()),
+        a.max.z().min(b.max.z()),
+    ];
+    if (0..3).any(|k| lo[k] > hi[k]) || !t0.is_finite() || !t1.is_finite() {
+        return CircleBoxMeet::Clear;
+    }
+    let coords = |p: Point3| [p.x(), p.y(), p.z()];
+    let (c, r) = (coords(circle.center()), circle.radius());
+    let axis = |d: Vec3| [d.x(), d.y(), d.z()];
+    // Use the same in-plane directions as the witness. A residual in
+    // the stored frame can exceed the entire span of a near-flat axis.
+    let n = circle.normal();
+    let u = axis(circle.v_axis().cross(n));
+    let v = axis(n.cross(circle.u_axis()));
+    let eps = f64::EPSILON;
+    let scale = (0..3)
+        .map(|k| c[k].abs().max(lo[k].abs()).max(hi[k].abs()))
+        .fold(r, f64::max);
+    let span = (t1 - t0).abs();
+    let start = t0.min(t1);
+    let end = t0.max(t1);
+    // Keep the ordinary and compensated partitions separate. Even one
+    // extra cut can move a narrow interval's midpoint out of the region
+    // where we can prove clearance. Each partition holds two trim ends
+    // and at most two crossings per slab plane.
+    let mut partitions = [([0.0; 14], 2_usize); 2];
+    let limit = span.min(TAU);
+    for (cuts, _) in &mut partitions {
+        cuts[1] = limit;
+    }
+    let mut retry = false;
+    let point_pad = |t: f64| 16.0 * eps * (scale + r * (1.0 + t.abs()));
+    let near = |p: Point3, pad: f64| {
+        let p = coords(p);
+        (0..3).all(|k| lo[k] - pad <= p[k] && p[k] <= hi[k] + pad)
+    };
+    let ends_pad = point_pad(t0.abs().max(t1.abs()) + TAU);
+    let mut possible = [circle.evaluate(t0), circle.evaluate(t1)]
+        .into_iter()
+        .chain(circle_arc_axis_extrema(circle, t0, t1))
+        .any(|p| near(p, ends_pad));
+    for k in 0..3 {
+        let (ak, bk) = (r * u[k], r * v[k]);
+        let amplitude = ak.hypot(bk);
+        if amplitude == 0.0 {
+            continue;
+        }
+        let phase = bk.atan2(ak);
+        for w in [lo[k], hi[k]] {
+            // Solve r(u_k cos t + v_k sin t) = w - c_k.
+            let ratio = (w - c[k]) / amplitude;
+            let error = 8.0 * eps * (w.abs() + c[k].abs() + amplitude) / amplitude;
+            if !ratio.is_finite() || ratio.abs() > 1.0 + error {
+                continue;
+            }
+            // Near an extremum, rounding the amplitude or ratio can
+            // collapse both crossings onto the extremum. Another slab
+            // may exclude that point but admit half the arc. Recover
+            // 1 - |ratio| from the compensated gap before taking the
+            // half-angle: 1 - cos(theta) = 2 sin²(theta/2).
+            let ordinary = ratio.clamp(-1.0, 1.0).acos();
+            let refined = if ratio.abs() > 0.5
+                && let Some(peak) = circle_box_point(circle, phase)
+            {
+                let sign = ratio.signum();
+                let gap = peak[k].gap(sign * c[k], sign * w);
+                let angle = 2.0 * (0.5 * (gap / amplitude).clamp(0.0, 1.0)).sqrt().asin();
+                if ratio < 0.0 {
+                    std::f64::consts::PI - angle
+                } else {
+                    angle
+                }
+            } else {
+                ordinary
+            };
+            retry |= ordinary.to_bits() != refined.to_bits();
+            let slack =
+                acos_turn_bound(ratio, error) + 8.0 * eps * (phase.abs() + ordinary.abs() + 1.0);
+            for ((cuts, count), half) in partitions.iter_mut().zip([ordinary, refined]) {
+                for t in [phase + half, phase - half] {
+                    let along = (t - start).rem_euclid(TAU);
+                    if along > 0.0 && along < limit {
+                        cuts[*count] = along;
+                        *count += 1;
+                    }
+                    if !possible && (along <= span + slack || along >= TAU - slack) {
+                        possible = near(circle.evaluate(t), r * slack + point_pad(t));
+                    }
+                }
+            }
+        }
+    }
+    let inside = |pair: &[f64]| {
+        let t = (start + pair[0].midpoint(pair[1])).min(end);
+        circle_box_point(circle, t).is_some_and(|point| {
+            (0..3).all(|k| {
+                let normal = axis(n);
+                if normal[(k + 1) % 3] == 0.0 && normal[(k + 2) % 3] == 0.0 {
+                    return lo[k] <= c[k] && c[k] <= hi[k];
+                }
+                point[k].gap(c[k], lo[k]) > point[k].margin
+                    && point[k].gap(c[k], hi[k]) < -point[k].margin
+            })
+        })
+    };
+    let proven = partitions
+        .iter_mut()
+        .take(1 + usize::from(retry))
+        .any(|(cuts, count)| {
+            let cuts = &mut cuts[..*count];
+            cuts.compact_sort_unstable_by(f64::total_cmp);
+            cuts.windows(2).any(inside)
+        });
+    if proven {
+        CircleBoxMeet::Proven
+    } else if possible {
+        CircleBoxMeet::WithinRounding
+    } else {
+        CircleBoxMeet::Clear
+    }
+}
+
 /// Restrict surface-surface intersection curves to the region inside BOTH
 /// faces. `compute_raw_curves` works on the unbounded surfaces, so a
 /// plane-analytic or algebraic curve (e.g. a cylinder/tilted-plane ellipse)
@@ -5175,11 +5482,12 @@ fn closed_circle_enters_plane_face(
         | FaceSurface::Sphere(_)
         | FaceSurface::Torus(_) => None,
     };
-    let ((plane_face, (normal, d)), partner) = match (plane_of(first.1), plane_of(second.1)) {
-        (Some(plane), None) => ((first.0, plane), second.2),
-        (None, Some(plane)) => ((second.0, plane), first.2),
-        (Some(_), Some(_)) | (None, None) => return None,
-    };
+    let ((plane_face, (normal, d)), (partner_surface, partner)) =
+        match (plane_of(first.1), plane_of(second.1)) {
+            (Some(plane), None) => ((first.0, plane), (second.1, second.2)),
+            (None, Some(plane)) => ((second.0, plane), (first.1, first.2)),
+            (Some(_), Some(_)) | (None, None) => return None,
+        };
     let length = normal.length();
     if !length.is_finite() || length <= 0.0 {
         return None;
@@ -5209,13 +5517,16 @@ fn closed_circle_enters_plane_face(
     Some(
         entered
             .into_iter()
-            .filter_map(|entered| {
+            .flat_map(|entered| {
                 crossing_probes(
                     entered.point,
                     entered.clearance,
                     circle.center(),
                     circle.radius(),
                     unit_normal,
+                    partner_surface
+                        .project_point(entered.point)
+                        .map(|(u, v)| partner_surface.normal(u, v)),
                     LEAST_REACH_IN_TOLERANCES * tol.linear,
                     tol.linear,
                 )
@@ -5244,37 +5555,73 @@ const LEAST_REACH_IN_TOLERANCES: f64 = 1.25;
 /// `point` lies on a section circle (`centre`, `radius`) in a planar face
 /// with unit normal `normal`, proven `clearance` clear of that face's loops.
 /// The circle is where the partner's surface meets the plane, so the two
-/// surfaces cross along it: stepping along the circle's radius leaves the
-/// partner's surface on one side or the other, and stepping along the
-/// plane's normal leaves the planar face (the step along the radius, shorter
-/// than `clearance`, stays over the face). The first steps are half the
-/// smaller of `clearance` and `radius` long. Nothing here bounds either
-/// operand's other faces (a tool whose own cap lies a thousandth off the
-/// plane), which is why the reader halves the steps toward the crossing,
-/// down to `least_reach`, with an on-boundary band of at least `band`.
-/// `None` when the radius direction cannot be read.
+/// surfaces cross along it: stepping along the partner's normal there
+/// (`partner_normal`) leaves the partner's surface on one side or the other,
+/// and stepping along the plane's normal leaves the planar face (the steps,
+/// shorter than `clearance`, stay over the face). The first steps are half
+/// the smaller of `clearance` and `radius` long.
+///
+/// Two ladders, each read on its own, so the check is never weaker than
+/// either alone. The first steps across along the circle's radius in the
+/// plane, the partner's normal only where the partner stands square to the
+/// plane (a cylinder along the plane's normal). Its points fall on the wrong
+/// side of a partner meeting the plane under 45 degrees: a sphere cut out of a
+/// prism under its top face (43.5 degrees, remus#2305) left the top's corner
+/// slivers in no point, and a result without them passed. The second steps
+/// along the partner's normal: two equal steps along the two normals put the
+/// four points one in each of the four wedges the surfaces make, for any
+/// crossing angle (a point's distance from either surface is `s₁ + s₂ cos θ`,
+/// `θ` the angle between the normals, which keeps the sign of its own step).
+/// The second ladder alone is not enough either: its points stand further off
+/// the plane at the same step (`s(1 + cos θ)` for the one inside the
+/// partner), so a slab removed under the plane by a tool whose own cap lies
+/// 2.5 tolerances under it holds a decided point of the radius ladder's last
+/// level and none of the normal ladder's (review of remus#2322). The second
+/// ladder is added only where the partner's normal is read, not within a
+/// thousandth of the plane's, and not within a millionth of the radius.
+///
+/// Nothing here bounds either operand's other faces (a tool whose own cap
+/// lies a thousandth off the plane), which is why the reader halves the steps
+/// toward the crossing, down to `least_reach`, with an on-boundary band of at
+/// least `band`. Empty when the radius direction cannot be read.
+#[allow(clippy::too_many_arguments)]
 fn crossing_probes(
     point: Point3,
     clearance: f64,
     centre: Point3,
     radius: f64,
     normal: Vec3,
+    partner_normal: Option<Vec3>,
     least_reach: f64,
     band: f64,
-) -> Option<crate::gfa::CrossingProbes> {
+) -> Vec<crate::gfa::CrossingProbes> {
     let radial = point - centre;
     let length = radial.length();
     let reach = 0.5 * clearance.min(radius);
     if !length.is_finite() || length <= 0.0 || !reach.is_finite() || reach <= 0.0 {
-        return None;
+        return Vec::new();
     }
-    Some(crate::gfa::CrossingProbes {
+    // `across` is the whole first step. The radius ladder's is `radial *
+    // (reach / length)`, the arithmetic it has always had, bit for bit: a
+    // step one ulp off can move a point into a boundary band.
+    let ladder = |across: Vec3| crate::gfa::CrossingProbes {
         crossing: point,
-        across: radial * (reach / length),
+        across,
         off: normal * reach,
         least_reach,
         band,
-    })
+    };
+    let mut ladders = vec![ladder(radial * (reach / length))];
+    let radial_unit = radial * (1.0 / length);
+    if let Some(across) = partner_normal
+        .and_then(|n| n.normalize().ok())
+        .filter(|n| n.x().is_finite() && n.y().is_finite() && n.z().is_finite())
+        .filter(|n| n.dot(normal).abs() < 1.0 - 1e-3)
+        .filter(|n| n.dot(radial_unit).abs() < 1.0 - 1e-6)
+    {
+        ladders.push(ladder(across * reach));
+    }
+    ladders
 }
 
 /// Rescue a real-but-tiny corner crossing from the graze-drop.
@@ -12768,6 +13115,140 @@ mod tests {
         }
     }
 
+    /// Re-checks of remus#2322: circles within rounding of the faces' boxes,
+    /// which the sampled filter drops, are dropped by the in-both filter
+    /// itself and never reach the restriction. At z = 1e9 a radius-10 circle
+    /// stands 4e-6 under a coaxial cylindrical band 4e-6 tall; on a sphere of
+    /// radius 10 centred at (1e9, 0, 0), the radius-8 section at z = 6 misses
+    /// a 1 × 1 planar face whose left edge stands at x = 1e9 + 8 + 4e-6. Each
+    /// misses its box grown by ten tolerances by about 3e-6, inside the
+    /// rounding of coordinates near 1e9 (about 3.6e-6), so the exact test
+    /// calls it within rounding; passed on, the restriction's budget keep or
+    /// its fine-run keep (samples inside the plane extent's margin) took it
+    /// whole and the writer emitted it off the face.
+    #[test]
+    fn circles_within_rounding_of_the_boxes_are_dropped_by_the_in_both_filter() {
+        use remus_math::{
+            curves::Circle3D,
+            surfaces::{CylindricalSurface, SphericalSurface},
+        };
+        use remus_topology::{
+            face::Face,
+            wire::{OrientedEdge, Wire},
+        };
+        use std::f64::consts::TAU;
+        let tol = Tolerance::default();
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let full_circle = |topo: &mut Topology, centre: Point3, radius: f64, at: Point3| {
+            let vertex = topo.add_vertex(Vertex::new(at, 1e-7));
+            let circle = Circle3D::new_with_ref(centre, z, radius, at - centre).unwrap();
+            let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(circle));
+            edge.set_trim(Some((0.0, TAU)));
+            (vertex, topo.add_edge(edge))
+        };
+        let section = |centre: Point3, radius: f64| {
+            let start = centre + Vec3::new(radius, 0.0, 0.0);
+            let circle =
+                Circle3D::new_with_ref(centre, z, radius, Vec3::new(1.0, 0.0, 0.0)).unwrap();
+            RawCurve {
+                bbox: circle_bbox(&circle),
+                curve: EdgeCurve::Circle(circle),
+                p_start: start,
+                p_end: start,
+                t_range: (0.0, TAU),
+            }
+        };
+        let grown = |topo: &Topology, face: FaceId| {
+            compute_face_bbox(topo, face, tol)
+                .unwrap()
+                .expanded(tol.linear * 10.0)
+        };
+        let verdicts = |topo: &Topology, fa: FaceId, fb: FaceId, raw: &RawCurve| {
+            let (bb_a, bb_b) = (grown(topo, fa), grown(topo, fb));
+            let EdgeCurve::Circle(circle) = &raw.curve else {
+                unreachable!()
+            };
+            let (surf_a, surf_b) = (
+                topo.face(fa).unwrap().surface().clone(),
+                topo.face(fb).unwrap().surface().clone(),
+            );
+            (
+                circle_meets_both_boxes(circle, raw.t_range, bb_a, bb_b),
+                in_both_filter_keeps(topo, fa, fb, &surf_a, &surf_b, raw, bb_a, bb_b, tol, false),
+            )
+        };
+
+        // The cylindrical band 4e-6 above the circle.
+        let mut topo = Topology::new();
+        let z0 = 1e9;
+        let cylinder = CylindricalSurface::new(Point3::new(0.0, 0.0, z0), z, 10.0).unwrap();
+        let rim = |topo: &mut Topology, v: f64| {
+            full_circle(
+                topo,
+                Point3::new(0.0, 0.0, z0 + v),
+                10.0,
+                cylinder.evaluate(0.0, v),
+            )
+        };
+        let (bottom_vertex, bottom) = rim(&mut topo, 4e-6);
+        let (top_vertex, top) = rim(&mut topo, 8e-6);
+        let seam = topo.add_edge(Edge::new(bottom_vertex, top_vertex, EdgeCurve::Line));
+        let wire = topo.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(bottom, true),
+                    OrientedEdge::new(seam, true),
+                    OrientedEdge::new(top, false),
+                    OrientedEdge::new(seam, false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+        let band = topo.add_face(Face::new(wire, vec![], FaceSurface::Cylinder(cylinder)));
+        let raw = section(Point3::new(0.0, 0.0, z0), 10.0);
+        assert_eq!(
+            verdicts(&topo, band, band, &raw),
+            (CircleBoxMeet::WithinRounding, false)
+        );
+
+        // The upper hemisphere and the planar face beside its section.
+        let mut topo = Topology::new();
+        let centre = Point3::new(1e9, 0.0, 0.0);
+        let (_, equator) = full_circle(&mut topo, centre, 10.0, centre + Vec3::new(10.0, 0.0, 0.0));
+        let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(equator, true)], true).unwrap());
+        let sphere = SphericalSurface::new(centre, 10.0).unwrap();
+        let hemisphere = topo.add_face(Face::new(wire, vec![], FaceSurface::Sphere(sphere)));
+        let left = 1e9 + 8.0 + 4e-6;
+        let corners = [
+            Point3::new(left, -0.5, 6.0),
+            Point3::new(left + 1.0, -0.5, 6.0),
+            Point3::new(left + 1.0, 0.5, 6.0),
+            Point3::new(left, 0.5, 6.0),
+        ];
+        let vertices: Vec<_> = corners
+            .iter()
+            .map(|&p| topo.add_vertex(Vertex::new(p, 1e-7)))
+            .collect();
+        let edges: Vec<_> = (0..4)
+            .map(|i| {
+                let edge = Edge::new(vertices[i], vertices[(i + 1) % 4], EdgeCurve::Line);
+                OrientedEdge::new(topo.add_edge(edge), true)
+            })
+            .collect();
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        let plane = topo.add_face(Face::new(
+            wire,
+            vec![],
+            FaceSurface::Plane { normal: z, d: 6.0 },
+        ));
+        let raw = section(Point3::new(1e9, 0.0, 6.0), 8.0);
+        assert_eq!(
+            verdicts(&topo, hemisphere, plane, &raw),
+            (CircleBoxMeet::WithinRounding, false)
+        );
+    }
+
     #[test]
     fn convex_sphere_patch_rejects_only_proven_outside_circles() {
         use remus_math::{curves::Circle3D, surfaces::SphericalSurface};
@@ -13681,6 +14162,585 @@ mod tests {
             a,
             b
         ));
+    }
+
+    /// The tangency bound covers the whole interval of ratios: at
+    /// `1 − d` the derivative there gives `√(d/2)` while `acos` moves
+    /// `√(2d)` to 1 (re-check of remus#2322). Checked against the true
+    /// largest move over a grid of ratios and errors.
+    #[test]
+    fn acos_turn_bound_covers_the_whole_ratio_interval() {
+        // Production-scale errors at the ends, against the exact move
+        // `acos(1 − d) = √(2d)(1 + d/12 + …)`, which floats cannot evaluate
+        // at these sizes (re-check of remus#2322: 33.25 · 2⁻⁵³ rounded in).
+        for d in [
+            8.0 * f64::EPSILON,
+            33.25 * 2.0_f64.powi(-53),
+            1e-15,
+            1e-14,
+            1e-13,
+        ] {
+            let exact = (2.0 * d).sqrt() * (1.0 + d / 12.0);
+            for x in [1.0, -1.0] {
+                assert!(
+                    acos_turn_bound(x, d) >= exact,
+                    "bound {} under {exact} at x = {x}, d = {d}",
+                    acos_turn_bound(x, d)
+                );
+            }
+        }
+        // Errors from 1e-12 up: in use an error is never under 8ε, and a grid
+        // finer than the float spacing at ±1 would round past `d` itself.
+        for d in [1e-12, 1e-10, 1e-8, 1e-4, 1e-2] {
+            let old_local = |x: f64| (d / (1.0 - x * x).sqrt()).min((2.0 * d).sqrt());
+            let x = 1.0 - d;
+            let truth = x.clamp(-1.0, 1.0).acos();
+            assert!(
+                old_local(x) < 0.75 * truth,
+                "the old pad undershoots at d = {d}"
+            );
+            for k in 0..=40_i32 {
+                let x = (-0.1 * f64::from(k)).mul_add(d, 1.0);
+                for x in [x, -x, 0.3] {
+                    let centre = x.clamp(-1.0, 1.0).acos();
+                    let mut worst = 0.0_f64;
+                    for j in 0..=64 {
+                        let y = (x - d + 2.0 * d * f64::from(j) / 64.0).clamp(-1.0, 1.0);
+                        worst = worst.max((y.acos() - centre).abs());
+                    }
+                    assert!(
+                        acos_turn_bound(x, d) >= worst * (1.0 - 1e-3),
+                        "bound {} under {worst} at x = {x}, d = {d}",
+                        acos_turn_bound(x, d)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_crossings_must_not_hide_the_interior_of_a_corner_arc() {
+        use remus_math::curves::Circle3D;
+        use std::f64::consts::TAU;
+
+        let (x, y, z) = (5.0164, 5.0217_f64, 7.256);
+        let r = (100.0 - y * y).sqrt();
+        let circle = Circle3D::new_with_ref(
+            Point3::new(0.0, -y, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            r,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let (wall, upper) = boxes(
+            ([-x, -y, -40.0], [x, -y, z]),
+            ([-10.0, -10.0, 0.0], [10.0, 10.0, 10.0]),
+        );
+        let (wall, upper) = (wall.expanded(1e-6), upper.expanded(1e-6));
+        // Both scans miss two arcs longer than 0.37. Even the four computed
+        // slab crossings round outside, though the arcs have ample interior.
+        assert!(r * ((x / r).asin() - (z / r).acos()) > 0.37);
+        for n in [16_u32, 44] {
+            assert!((0..=n).all(|i| {
+                let p = circle.evaluate(TAU * f64::from(i) / f64::from(n));
+                !wall.contains_point(p) || !upper.contains_point(p)
+            }));
+        }
+        for range in [(0.0, TAU), (TAU, 0.0)] {
+            assert_eq!(
+                circle_meets_both_boxes(&circle, range, wall, upper),
+                CircleBoxMeet::Proven
+            );
+        }
+    }
+
+    #[test]
+    fn shallow_window_around_a_rotated_extremum_survives_rounding() {
+        use remus_math::curves::Circle3D;
+        use std::f64::consts::TAU;
+
+        // The angular width is tiny, but the arc is over 2,000 units long.
+        // An error allowance proportional to the radius hides the entire arc.
+        let r = 2.0_f64.powi(34);
+        let circle = Circle3D::new_with_ref(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            r,
+            Vec3::new(3.0, 4.0, 0.0),
+        )
+        .unwrap();
+        let window = |x| boxes(([x, -r, -1e-6], [2.0 * r, r, 1e-6]), ([0.0; 3], [1.0; 3])).0;
+        let inside = window(r - 2.0_f64.powi(-15));
+        let outside = window(r.next_up());
+        for n in [16_u32, 50] {
+            assert!((0..=n).all(|i| {
+                !inside.contains_point(circle.evaluate(TAU * f64::from(i) / f64::from(n)))
+            }));
+        }
+        for range in [(0.0, TAU), (TAU, 0.0)] {
+            assert_eq!(
+                circle_meets_both_boxes(&circle, range, inside, inside),
+                CircleBoxMeet::Proven
+            );
+            assert_ne!(
+                circle_meets_both_boxes(&circle, range, outside, outside),
+                CircleBoxMeet::Proven
+            );
+        }
+    }
+
+    #[test]
+    fn a_peak_retry_must_preserve_the_original_interior_witness() {
+        use remus_math::curves::Circle3D;
+
+        let r = 2.0_f64.powi(34);
+        let circle = Circle3D::new_with_ref(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            r,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        // A one-ulp shift of the midpoint loses its clearance on the
+        // upper side of this narrow window near x = 0.6 r.
+        let lo = r * f64::from_bits(0x3fe3_3333_3333_3333);
+        let hi = r * f64::from_bits(0x3fe3_3333_3333_339b);
+        let (a, b) = boxes(
+            ([lo, -2.0 * r, -r], [2.0 * r, 2.0 * r, r]),
+            ([-2.0 * r, -2.0 * r, -r], [hi, 2.0 * r, r]),
+        );
+        for range in [(0.0, 1.0), (1.0, 0.0)] {
+            for (first, second) in [(a, b), (b, a)] {
+                assert_eq!(
+                    circle_meets_both_boxes(&circle, range, first, second),
+                    CircleBoxMeet::Proven
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_rounded_amplitude_must_not_collapse_a_half_arc() {
+        use remus_math::curves::Circle3D;
+        use std::f64::consts::TAU;
+
+        let r = 2.0_f64.powi(34);
+        let tilt = 2.0_f64.powi(-10);
+        let z = f64::from_bits(0x416f_ffff_0000_0bff);
+        let circle = Circle3D::new_with_ref(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(tilt, 0.0, 1.0),
+            r,
+            Vec3::new(4.0, 3.0, 1.0),
+        )
+        .unwrap();
+        // The computed amplitude rounds down to z. The exact squared
+        // maximum 2^68 / (2^20 + 1) lies between z² and next_up(z)².
+        // At the extremum y = 0, but either open half contains a real arc.
+        for range in [(0.0, TAU), (TAU, 0.0)] {
+            for (low, high) in [(0.0, 2.0 * r), (-2.0 * r, 0.0)] {
+                for (height, expected) in [
+                    (z, CircleBoxMeet::Proven),
+                    (z.next_up(), CircleBoxMeet::WithinRounding),
+                ] {
+                    let (slab, _) = boxes(
+                        ([-2.0 * r, low, height], [2.0 * r, high, 2.0 * r]),
+                        ([0.0; 3], [1.0; 3]),
+                    );
+                    assert_eq!(
+                        circle_meets_both_boxes(&circle, range, slab, slab),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_nearly_horizontal_circle_can_still_cross_a_thin_slab() {
+        use remus_math::curves::Circle3D;
+        use std::f64::consts::TAU;
+
+        let r = 2.0_f64.powi(34);
+        let tilt = 2.0_f64.powi(-65);
+        let height = r * tilt;
+        let circle = Circle3D::new_with_ref(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(tilt, 0.0, 1.0),
+            r,
+            Vec3::new(3.0, 4.0, 0.0),
+        )
+        .unwrap();
+        for range in [(0.0, TAU), (TAU, 0.0)] {
+            // The z amplitude is height / sqrt(1 + tilt²). The lower
+            // plane cuts an arc about 262144 units long, the upper misses.
+            for (z, expected) in [
+                (height * (1.0 - 2.0_f64.powi(-35)), CircleBoxMeet::Proven),
+                (height.next_up(), CircleBoxMeet::WithinRounding),
+            ] {
+                let (slab, _) = boxes(
+                    ([-2.0 * r, -2.0 * r, z], [2.0 * r; 3]),
+                    ([0.0; 3], [1.0; 3]),
+                );
+                assert_eq!(
+                    circle_meets_both_boxes(&circle, range, slab, slab),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tilted_circle_witness_must_be_one_point_in_the_plane() {
+        use remus_math::curves::Circle3D;
+        use std::f64::consts::TAU;
+
+        let r = 2.0_f64.powi(34);
+        let tilt = 2.0_f64.powi(-30);
+        // z = -tilt * x on the circle. At the least x of this box,
+        // even the greatest possible z is 2^-48 below its lower slab.
+        let x = -r + 3.0 * 2.0_f64.powi(-19);
+        let z = 16.0_f64.next_down();
+        assert_eq!((z + tilt * x).to_bits(), 2.0_f64.powi(-48).to_bits());
+        let (slab, _) = boxes(([x, -r, z], [r, r, 32.0]), ([0.0; 3], [1.0; 3]));
+        // Lowering that slab opens a real, shallow arc.
+        let (hit, _) = boxes(
+            ([x, -r, 16.0 - 2.0_f64.powi(-44)], [r, r, 32.0]),
+            ([0.0; 3], [1.0; 3]),
+        );
+        for reference in [
+            Vec3::new(tilt + 2.0_f64.powi(-25), 1.0, 1.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ] {
+            let circle = Circle3D::new_with_ref(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(tilt, 0.0, 1.0),
+                r,
+                reference,
+            )
+            .unwrap();
+            for range in [(0.0, TAU), (TAU, 0.0)] {
+                assert_eq!(
+                    circle_meets_both_boxes(&circle, range, hit, hit),
+                    CircleBoxMeet::Proven
+                );
+                assert_ne!(
+                    circle_meets_both_boxes(&circle, range, slab, slab),
+                    CircleBoxMeet::Proven
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rotated_reference_cannot_enlarge_the_geometric_circle() {
+        use remus_math::curves::Circle3D;
+        use std::f64::consts::TAU;
+
+        let r = 13.0 * 2.0_f64.powi(34);
+        // The rounded (1,56) basis makes its x amplitude exceed r by
+        // more than one ulp. The true radius is independent of the seam.
+        for reference in [Vec3::new(1.0, 56.0, 0.0), Vec3::new(1.0, 0.0, 0.0)] {
+            let circle = Circle3D::new_with_ref(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                r,
+                reference,
+            )
+            .unwrap();
+            for range in [(0.0, TAU), (TAU, 0.0)] {
+                for (x, expected) in [
+                    (r.next_up(), CircleBoxMeet::WithinRounding),
+                    (r.next_down(), CircleBoxMeet::Proven),
+                ] {
+                    let (slab, _) =
+                        boxes(([x, -r, -1e-6], [2.0 * r, r, 1e-6]), ([0.0; 3], [1.0; 3]));
+                    assert_eq!(
+                        circle_meets_both_boxes(&circle, range, slab, slab),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rounded_corner_is_not_a_witness_for_a_disjoint_circle() {
+        use remus_math::curves::Circle3D;
+        use std::f64::consts::TAU;
+
+        // 5² + 12² = 13². Moving x up one ulp separates the entire box,
+        // even when evaluating the x crossing rounds y back up to 12.
+        for scale in [1.0, 2.0_f64.powi(34)] {
+            let circle = Circle3D::new_with_ref(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                13.0 * scale,
+                Vec3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap();
+            let (outside, _) = boxes(
+                (
+                    [5.0_f64.next_up() * scale, 12.0 * scale, -1.0],
+                    [6.0 * scale, 13.0 * scale, 1.0],
+                ),
+                ([0.0; 3], [1.0; 3]),
+            );
+            assert_eq!(
+                circle_meets_both_boxes(&circle, (0.0, TAU), outside, outside),
+                CircleBoxMeet::WithinRounding
+            );
+        }
+    }
+
+    /// Re-check of remus#2322: the radius-13 circle about the origin in the
+    /// xy-plane passes through (5, 12), just outside a box whose x runs from
+    /// 5.000000000000002. Its computed x = 5 crossing came back at
+    /// 5.000000000000001 and, with that axis skipped, read as a point inside:
+    /// a crossing must pass all three slabs to prove the circle meets the box.
+    #[test]
+    fn a_crossing_proves_nothing_off_the_slab_it_was_solved_on() {
+        use remus_math::curves::Circle3D;
+        use std::f64::consts::TAU;
+        assert_eq!(5_i64 * 5 + 12 * 12, 13 * 13);
+        let circle = Circle3D::new_with_ref(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            13.0,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let (just_past, _) = boxes(
+            ([5.000_000_000_000_002, 12.0, -1.0], [6.0, 13.0, 1.0]),
+            ([0.0; 3], [1.0; 3]),
+        );
+        assert_eq!(
+            circle_meets_both_boxes(&circle, (0.0, TAU), just_past, just_past),
+            CircleBoxMeet::WithinRounding
+        );
+        // A box the circle crosses well inside is proven.
+        let (across, _) = boxes(([4.0, 11.0, -1.0], [6.0, 13.0, 1.0]), ([0.0; 3], [1.0; 3]));
+        assert_eq!(
+            circle_meets_both_boxes(&circle, (0.0, TAU), across, across),
+            CircleBoxMeet::Proven
+        );
+    }
+
+    /// Review of remus#2322: the circle of radius 2098 about the origin in
+    /// the xy-plane passes exactly through (640, 1998, 0) (640² + 1998² =
+    /// 2098²), the corner of a box whose low x bound is the float just under
+    /// 640. The computed crossings of its slab planes land a rounding off the
+    /// strict slabs; the test must still find the circle in the box.
+    #[test]
+    fn circle_meets_a_box_it_touches_at_a_corner_under_rounding() {
+        use remus_math::curves::Circle3D;
+        use std::f64::consts::TAU;
+        assert_eq!(640_i64 * 640 + 1998 * 1998, 2098 * 2098);
+        let circle = Circle3D::new_with_ref(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            2098.0,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let (corner, _) = boxes(
+            ([640.0_f64.next_down(), 1998.0, -1.0], [641.0, 1999.0, 1.0]),
+            ([0.0; 3], [1.0; 3]),
+        );
+        assert_eq!(
+            circle_meets_both_boxes(&circle, (0.0, TAU), corner, corner),
+            CircleBoxMeet::WithinRounding
+        );
+        // A box a hair further out still misses it.
+        let (beyond, _) = boxes(
+            ([641.0, 1999.0, -1.0], [642.0, 2000.0, 1.0]),
+            ([0.0; 3], [1.0; 3]),
+        );
+        assert_eq!(
+            circle_meets_both_boxes(&circle, (0.0, TAU), beyond, beyond),
+            CircleBoxMeet::Clear
+        );
+    }
+
+    /// remus#2305: the wall `y = -5` of a 10 × 10 prism topped at 47.25 meets
+    /// a radius-10 sphere at (0, 0, 40) in a circle of radius √75 about
+    /// (0, -5, 40). It enters the box the wall shares with the upper
+    /// hemisphere only at the two corners, for a 0.3 arc each between
+    /// (∓5, 47.07) and (∓4.74, 47.25), and every sample a 16- or 44-point
+    /// scan takes misses both. The exact test finds them, keeps an arc over a
+    /// window and rejects one that stops short of it, the lower half of the
+    /// circle, and a box the circle passes under.
+    #[test]
+    fn circle_meets_corner_window_far_shorter_than_sample_pitch() {
+        use remus_math::curves::Circle3D;
+        use std::f64::consts::{PI, TAU};
+        let circle = Circle3D::new_with_ref(
+            Point3::new(0.0, -5.0, 40.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            75.0_f64.sqrt(),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let (wall, upper) = boxes(
+            ([-5.0, -5.0, 0.0], [5.0, -5.0, 47.25]),
+            ([-10.0, -10.0, 40.0], [10.0, 10.0, 50.0]),
+        );
+        let (wall, upper) = (wall.expanded(1e-6), upper.expanded(1e-6));
+        let in_both = |t: f64| {
+            let p = circle.evaluate(t);
+            wall.contains_point(p) && upper.contains_point(p)
+        };
+        for n in [16_u32, 44] {
+            assert!(
+                (0..=n).all(|i| !in_both(TAU * f64::from(i) / f64::from(n))),
+                "{n} samples unexpectedly find a window"
+            );
+        }
+        assert_eq!(
+            circle_meets_both_boxes(&circle, (0.0, TAU), wall, upper),
+            CircleBoxMeet::Proven
+        );
+        // The first window along the circle, from a dense scan.
+        let steps = 400_000_u32;
+        let window = (0..steps)
+            .map(|i| TAU * f64::from(i) / f64::from(steps))
+            .find(|&t| in_both(t))
+            .expect("a dense scan finds a window");
+        assert!(window > PI, "the windows lie on the upper half");
+        assert_eq!(
+            circle_meets_both_boxes(&circle, (window, window + 1e-3), wall, upper),
+            CircleBoxMeet::Proven
+        );
+        assert_eq!(
+            circle_meets_both_boxes(&circle, (window - 0.3, window - 1e-3), wall, upper),
+            CircleBoxMeet::Clear
+        );
+        assert_eq!(
+            circle_meets_both_boxes(&circle, (0.0, PI), wall, upper),
+            CircleBoxMeet::Clear
+        );
+        // A box over the circle's top (z = 48.66), which it passes under.
+        let (above, _) = boxes(
+            ([-5.0, -6.0, 48.7], [5.0, -4.0, 50.0]),
+            ([0.0; 3], [1.0; 3]),
+        );
+        assert_eq!(
+            circle_meets_both_boxes(&circle, (0.0, TAU), above, above),
+            CircleBoxMeet::Clear
+        );
+    }
+
+    /// remus#2305: a sphere of radius 10 at (0, 0, 40) meets the plane
+    /// z = 47.25 at 43.5 degrees. Stepped along the section circle's radius,
+    /// no point of a crossing lies under the plane and outside the ball, where
+    /// a prism's corner sliver stands. The ladder stepped along the sphere's
+    /// normal, added beside it, puts the four points one on each side of each
+    /// surface.
+    #[test]
+    fn crossing_probes_add_a_ladder_across_an_oblique_partner_along_its_normal() {
+        let centre = Point3::new(0.0, 0.0, 40.0);
+        let (r, top) = (10.0_f64, 47.25_f64);
+        let r0 = (r * r - (top - 40.0) * (top - 40.0)).sqrt();
+        let crossing = Point3::new(r0 * 0.6, r0 * 0.8, top);
+        let rim_centre = Point3::new(0.0, 0.0, top);
+        let plane_normal = Vec3::new(0.0, 0.0, 1.0);
+        let sides = |probes: &crate::gfa::CrossingProbes| -> Vec<(bool, bool)> {
+            let mut seen: Vec<(bool, bool)> = Vec::new();
+            for probe in probes.level(0).unwrap() {
+                let side = (probe.point.z() > top, (probe.point - centre).length() > r);
+                if !seen.contains(&side) {
+                    seen.push(side);
+                }
+            }
+            seen
+        };
+        // A clearance of 0.02: the ladder's steps come down from there.
+        let probes = |partner: Option<Vec3>| {
+            crossing_probes(
+                crossing,
+                0.02,
+                rim_centre,
+                r0,
+                plane_normal,
+                partner,
+                1.25e-7,
+                1e-7,
+            )
+        };
+        let radial_only = probes(None);
+        assert_eq!(radial_only.len(), 1);
+        assert!(
+            !sides(&radial_only[0]).contains(&(false, true)),
+            "the radius steps unexpectedly reach the wedge"
+        );
+        let both = probes(Some(crossing - centre));
+        assert_eq!(both.len(), 2);
+        assert_eq!(
+            both[0].across, radial_only[0].across,
+            "the radius ladder stays"
+        );
+        // Bit for bit main's arithmetic: the radius times reach over length.
+        let radial = crossing - rim_centre;
+        let reach = 0.5 * 0.02_f64.min(r0);
+        let main_step = radial * (reach / radial.length());
+        for (got, want) in [
+            (both[0].across.x(), main_step.x()),
+            (both[0].across.y(), main_step.y()),
+            (both[0].across.z(), main_step.z()),
+        ] {
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+        assert_eq!(sides(&both[1]).len(), 4);
+        // A partner normal within a thousandth of the plane's (a tangent
+        // touch), or along the radius (a partner square to the plane), adds
+        // nothing.
+        assert_eq!(probes(Some(Vec3::new(1e-5, 0.0, 1.0))).len(), 1);
+        assert_eq!(probes(Some(Vec3::new(0.6, 0.8, 0.0))).len(), 1);
+    }
+
+    /// Review of remus#2322: a blank topped at z = 0 cut by a radius-10
+    /// sphere at (0, 0, -8) clipped to z ≥ -2.5τ removes a slab 2.5τ thick
+    /// under the plane. At the crossing (6, 0, 0) the radius ladder's last
+    /// level holds a point decided inside both operands (clear of the blank's
+    /// top, the tool's cap and the sphere by more than its band); the normal
+    /// ladder's points inside the sphere stand `s(1 + 0.8)` under the plane
+    /// and never do. The two ladders are read together, so a blank returned
+    /// unchanged is still contradicted.
+    #[test]
+    fn the_radius_ladder_still_reads_a_slab_the_normal_ladder_misses() {
+        let tau = 1e-7;
+        let centre = Point3::new(0.0, 0.0, -8.0);
+        let r = 10.0_f64;
+        let crossing = Point3::new(6.0, 0.0, 0.0);
+        let ladders = crossing_probes(
+            crossing,
+            0.5,
+            Point3::new(0.0, 0.0, 0.0),
+            6.0,
+            Vec3::new(0.0, 0.0, 1.0),
+            Some(crossing - centre),
+            LEAST_REACH_IN_TOLERANCES * tau,
+            tau,
+        );
+        assert_eq!(ladders.len(), 2);
+        // A point decided inside the blank (z < 0) and inside the clipped
+        // tool, clear of all three surfaces by more than its band.
+        let in_removed_slab = |probe: &crate::gfa::MaterialProbe| {
+            let p = probe.point;
+            let ball = r - (p - centre).length();
+            let blank_top = -p.z();
+            let tool_cap = p.z() + 2.5 * tau;
+            [ball, blank_top, tool_cap]
+                .into_iter()
+                .all(|clearance| clearance > probe.band)
+        };
+        let reads = |ladder: &crate::gfa::CrossingProbes| {
+            (0..crate::gfa::CrossingProbes::MAX_LEVELS)
+                .map_while(|level| ladder.level(level))
+                .any(|level| level.iter().any(in_removed_slab))
+        };
+        assert!(reads(&ladders[0]), "the radius ladder reads the slab");
+        assert!(!reads(&ladders[1]), "the normal ladder alone misses it");
     }
 
     #[test]

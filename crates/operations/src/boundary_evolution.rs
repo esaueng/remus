@@ -571,18 +571,24 @@ impl SourceIncidence {
 // consumers only iterate, so do not reinsert those rows into another tree.
 type IncidenceRows = Vec<(usize, Vec<usize>)>;
 
-/// Only the final event maps require a tree. Avoid instantiating a bulk
-/// sort in the browser for these already-ordered rows.
-fn index_map<V>(entries: impl Iterator<Item = (usize, V)>) -> BTreeMap<usize, V> {
-    #[cfg(any(test, target_arch = "wasm32"))]
-    {
-        let mut map = BTreeMap::new();
-        map.extend(entries);
-        map
+/// Build cold construction-history maps without compiling the standard
+/// library's bulk stable sort for every iterator in the browser. These keys
+/// are indices, typed handles or entity keys: ordering equality means the
+/// same identity. Extend preserves sorted iteration and last-value wins.
+pub(crate) trait CollectEntityMap<K: Ord, V>: Iterator<Item = (K, V)> + Sized {
+    fn collect_entity_map(self) -> BTreeMap<K, V> {
+        #[cfg(any(test, target_arch = "wasm32"))]
+        {
+            let mut map = BTreeMap::new();
+            map.extend(self);
+            map
+        }
+        #[cfg(not(any(test, target_arch = "wasm32")))]
+        self.collect()
     }
-    #[cfg(not(any(test, target_arch = "wasm32")))]
-    entries.collect()
 }
+
+impl<K: Ord, V, I: Iterator<Item = (K, V)>> CollectEntityMap<K, V> for I {}
 
 /// Edge index to its sorted face-use multiset, and vertex index to its
 /// sorted face set, over every shell of `solid`.
@@ -701,9 +707,11 @@ pub fn induce_boundary_evolution(
     let identity = identity_sources(faces);
     let (result_edges, result_vertices) = incidence(topo, result)?;
     let events = |rows: &IncidenceRows, candidates: &BTreeMap<Vec<usize>, Vec<usize>>, dedup| {
-        index_map(rows.iter().map(|&(index, ref incident)| {
-            (index, induced_event(incident, &identity, candidates, dedup))
-        }))
+        rows.iter()
+            .map(|&(index, ref incident)| {
+                (index, induced_event(incident, &identity, candidates, dedup))
+            })
+            .collect_entity_map()
     };
     let edges = events(&result_edges, &source.edges, false);
     let vertices = events(&result_vertices, &source.vertices, true);
@@ -755,8 +763,24 @@ mod tests {
         for count in [0, 1, 17, 256, 2048] {
             let rows = (0..count).map(|i| ((i * 79) % 131, i));
             let expected: BTreeMap<_, _> = rows.clone().collect();
-            assert_eq!(index_map(rows), expected);
+            assert_eq!(rows.collect_entity_map(), expected);
         }
+    }
+
+    #[test]
+    fn browser_entity_map_keeps_distinct_kinds_and_last_history() {
+        let edge = EntityKey::edge(7);
+        let vertex = EntityKey::vertex(7);
+        let rows = [
+            (vertex, Some(vec![vertex])),
+            (edge, Some(vec![edge])),
+            (vertex, None),
+            (edge, Some(vec![EntityKey::edge(12), EntityKey::edge(13)])),
+        ];
+        let expected: BTreeMap<_, _> = rows.iter().cloned().collect();
+        let actual = rows.into_iter().collect_entity_map();
+        assert_eq!(actual.len(), 2);
+        assert_eq!(actual, expected);
     }
 
     #[test]
