@@ -2454,11 +2454,12 @@ pub enum BandCoverage {
     /// coverage, whatever its width: a wrap-straddling certified band, or an
     /// uncertified face, marched over the whole period.
     Bounded,
-    /// The face is the whole band of its torus between the two parallels at
-    /// the ends of the hint's range: every major angle, bounded by those two
-    /// rim circles all the way round and by nothing else but a meridian
-    /// seam (a round on a boss's rim). A trace leaving the range leaves the
-    /// face through a rim, inside a boundary edge, never at a patch corner.
+    /// The face is the whole band of its torus, cylinder or cone between the
+    /// two parallels at the ends of the hint's range: every major angle,
+    /// bounded by those two rim circles all the way round and by nothing
+    /// else but a seam (a round on a boss's rim, a frustum, a cylinder
+    /// side). A trace leaving the range leaves the face through a rim,
+    /// inside a boundary edge, never at a patch corner.
     Rims,
 }
 
@@ -7344,7 +7345,18 @@ fn correct_to_intersection(
 /// Whether a marched trace between `s` (with its `v` band and that band's
 /// provenance) and `t` lands its band exits exactly on the band edge.
 ///
-/// Band exits land exactly on the band edge only for a torus against a
+/// Band exits land exactly on the band edge for a cone against a cylinder
+/// (crossing axes; a coaxial pair is solved exactly before marching) when
+/// either one's band is a full-turn RIM BAND ([`BandCoverage::Rims`]: the
+/// face is the whole band between its two end parallels, bounded only by
+/// them and a seam, as a frustum or a cylinder side). A trace leaving that
+/// band leaves the face through a rim, where the cap plane's section
+/// through the same rim point ends too. A step-short end there was up to a
+/// whole step off the rim (0.38 on a frustum collar over a pipe, `R12→R8`
+/// against `R15`), which no weld closes: the section dangled, the face
+/// split kept no loop and the exact boolean was refused.
+///
+/// Otherwise they land exactly on the band edge only for a torus against a
 /// frustum or cylinder WALL whose exits are all rim crossings:
 /// - a FULL-TUBE torus — the family whose wall arcs must chain with
 ///   cap-plane sections at exact rim crossings (B39). With the torus band
@@ -7394,9 +7406,16 @@ fn exits_land_on_rims(
         BandCoverage::Rims => !whole_width,
         BandCoverage::Bounded => false,
     };
-    matches!(s, AnalyticSurface::Torus(_))
-        && proved
-        && matches!(t, AnalyticSurface::Cone(_) | AnalyticSurface::Cylinder(_))
+    match (s, t) {
+        (AnalyticSurface::Torus(_), AnalyticSurface::Cone(_) | AnalyticSurface::Cylinder(_)) => {
+            proved
+        }
+        (AnalyticSurface::Cone(_), AnalyticSurface::Cylinder(_))
+        | (AnalyticSurface::Cylinder(_), AnalyticSurface::Cone(_)) => {
+            coverage == BandCoverage::Rims
+        }
+        _ => false,
+    }
 }
 
 /// March along the intersection of two surfaces from a seed point.
@@ -7526,24 +7545,43 @@ fn march_analytic_intersection(
                     v_range_b,
                     10,
                 );
-                let out_a = (!u_periodic_a && (ua2 <= u_range_a.0 || ua2 >= u_range_a.1))
-                    || va2 <= v_range_a.0
-                    || va2 >= v_range_a.1;
-                let out_b = (!u_periodic_b && (ub2 <= u_range_b.0 || ub2 >= u_range_b.1))
-                    || vb2 <= v_range_b.0
-                    || vb2 >= v_range_b.1;
-                if !(out_a || out_b) && h > h_min {
+                let leaves_a = |u: f64, v: f64| {
+                    (!u_periodic_a && (u <= u_range_a.0 || u >= u_range_a.1))
+                        || v <= v_range_a.0
+                        || v >= v_range_a.1
+                };
+                let leaves_b = |u: f64, v: f64| {
+                    (!u_periodic_b && (u <= u_range_b.0 || u >= u_range_b.1))
+                        || v <= v_range_b.0
+                        || v >= v_range_b.1
+                };
+                let mut out_a = leaves_a(ua2, va2);
+                let mut out_b = leaves_b(ub2, vb2);
+                if !(out_a || out_b) {
                     let (ua3, va3) = project_analytic(a, mid, u_range_a, v_range_a);
                     let (ub3, vb3) = project_analytic(b, mid, u_range_b, v_range_b);
-                    let onward = norm_a(ua3, va3).cross(norm_b(ub3, vb3)) * direction;
-                    let onward_len = onward.length();
-                    let chord = mid - current;
-                    let turned =
-                        onward_len > 1e-10 && onward.dot(t_dir) < max_turn_cos * onward_len;
-                    let fell_back = chord.dot(t_dir) < max_turn_cos * chord.length();
-                    if turned || fell_back {
-                        h = (h * 0.5).max(h_min);
-                        continue;
+                    if h > h_min {
+                        let onward = norm_a(ua3, va3).cross(norm_b(ub3, vb3)) * direction;
+                        let onward_len = onward.length();
+                        let chord = mid - current;
+                        let turned =
+                            onward_len > 1e-10 && onward.dot(t_dir) < max_turn_cos * onward_len;
+                        let fell_back = chord.dot(t_dir) < max_turn_cos * chord.length();
+                        if turned || fell_back {
+                            h = (h * 0.5).max(h_min);
+                            continue;
+                        }
+                    }
+                    // Where exits land on the band edge, a step on the branch
+                    // whose prediction stays in the band but whose correction
+                    // leaves it is an exit too. Kept as a sample, it put the
+                    // trace past the edge, and the next step's bisection,
+                    // which starts in the band, could no longer land it: a
+                    // cone rim crossing a pipe bore at a hundredth of the
+                    // demo tee's size ended 7e-5 past the rim.
+                    if bisect_exits {
+                        out_a = leaves_a(ua3, va3);
+                        out_b = leaves_b(ub3, vb3);
                     }
                 }
                 break (mid, out_a, out_b);
@@ -7956,6 +7994,9 @@ mod marcher_scale_tests;
 
 #[cfg(test)]
 mod marcher_closure_tests;
+
+#[cfg(test)]
+mod marcher_rim_exit_tests;
 
 #[cfg(test)]
 mod bounded_cylinder_tests;
