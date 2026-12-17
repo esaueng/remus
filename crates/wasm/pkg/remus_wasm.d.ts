@@ -4662,6 +4662,22 @@ export class RemusKernel {
      */
     revolveJournaled(face: number, origin_x: number, origin_y: number, origin_z: number, axis_x: number, axis_y: number, axis_z: number, angle_degrees: number): string;
     /**
+     * Rotate a solid (in place) by `degrees` about the line through
+     * `(pivotX, pivotY, pivotZ)` along `(axisX, axisY, axisZ)`, by the
+     * right-hand rule.
+     *
+     * The kernel builds the rotation, so it is exact: every analytic face
+     * keeps its exact carrier, and quarter turns about a coordinate axis are
+     * exact bit for bit. Prefer this to `transformSolid` with a hand-written
+     * matrix, whose rounded `cos`/`sin` reads as a slight stretch.
+     *
+     * # Errors
+     *
+     * Returns an error if the solid handle is invalid, the axis has zero
+     * length, or any value is not finite.
+     */
+    rotateSolid(solid: number, axis_x: number, axis_y: number, axis_z: number, degrees: number, pivot_x: number, pivot_y: number, pivot_z: number): void;
+    /**
      * Run a custom sequence of healing operators on a solid.
      *
      * `steps` names built-in operators, executed in order: `fix_shape`,
@@ -5419,6 +5435,15 @@ export class RemusKernel {
      * have 16 elements, or the matrix is singular.
      */
     transformWire(wire: number, matrix: Float64Array): void;
+    /**
+     * Move a solid (in place) by `(dx, dy, dz)`.
+     *
+     * # Errors
+     *
+     * Returns an error if the solid handle is invalid or an offset is not
+     * finite.
+     */
+    translateSolid(solid: number, dx: number, dy: number, dz: number): void;
     /**
      * Trim one planar sheet by one oriented side of another planar sheet.
      */
