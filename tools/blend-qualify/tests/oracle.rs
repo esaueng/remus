@@ -446,3 +446,20 @@ fn a_refusal_that_replaces_a_pcurve_is_wrong() {
     let reason = row.reason.unwrap();
     assert!(reason.starts_with("refusal_changed_input"), "{reason}");
 }
+
+#[test]
+fn a_refusal_that_deletes_its_input_is_wrong() {
+    // Re-check of #2440: the input read before the blend; after a refusal
+    // that deleted it, it no longer reads. That is damage, not an
+    // unverifiable refusal.
+    let recipe = closed_form_recipe(Op::Fillet, 1.5).recipe;
+    let row = evaluate_with(&recipe, None, None, |topo, solid, _: &[EdgeId], _| {
+        topo.delete_solid(solid).unwrap();
+        Err::<Blended, _>(OperationsError::InvalidInput {
+            reason: "refused".into(),
+        })
+    });
+    assert_eq!(row.verdict, Verdict::Wrong, "{row:#?}");
+    let reason = row.reason.unwrap();
+    assert!(reason.starts_with("refusal_changed_input"), "{reason}");
+}

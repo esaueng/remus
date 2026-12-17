@@ -101,7 +101,8 @@ reachable from the input solid is compared with an untouched copy of the
 arena, by handle and by its full debug text: the solid, its shells, their
 faces, each face's wires, loops and coedges (with their pcurves and
 periodic winding), and every edge and vertex (geometry, tolerances,
-orientation). Entities the refusal allocated and left unreachable do not
+orientation). An input that no longer reads after the refusal (deleted or
+broken) is damaged. Entities the refusal allocated and left unreachable do not
 count: many refusals leave such slots behind, and the input is what must
 not change. A refusal that leaves the input changed in any way, a
 translation or a replaced pcurve included, is `wrong`
@@ -230,9 +231,11 @@ the decided band, and is undecided otherwise. The readings:
 
 The body's own boundary test (`is_point_on_boundary`) is not a reading: it
 decides trim membership against a 32-gon inscribed in each curved trim, so
-it accepts points up to the chord's sag inside a bore. A witness nearer
-than a proven lower bound means one of the two is wrong; the point is then
-undecided.
+it accepts points up to the chord's sag inside a bore. A geometric
+witness (the exact query, a mesh vertex, a face or edge witness) nearer than
+a proven lower bound means one of the two is wrong: the point is then
+undecided, never agreed. A mesh distance below a proven lower bound is the
+mesh straying and is ignored.
 
 The judged quantity is the excess: a point's distance to the other body
 minus its distance to its own body. Agreement takes the largest excess the

@@ -1258,14 +1258,20 @@ pub fn evaluate_with(
 /// edge and vertex, with geometry, tolerances and handles) that no longer
 /// reads as it did in the untouched copy. Entities the refusal allocated
 /// and left unreachable do not count: the input is what must not change.
-/// `Err` when either body cannot be read.
+/// An input that read before and no longer reads is damaged; `Err` only
+/// when the untouched copy itself cannot be read.
 fn input_damage(
     before: &Topology,
     after: &Topology,
     solid: SolidId,
 ) -> Result<Option<String>, String> {
     let old = solid_signature(before, solid).map_err(|error| format!("untouched copy: {error}"))?;
-    let new = solid_signature(after, solid).map_err(|error| format!("input: {error}"))?;
+    // The input read before the blend: if it no longer reads, the refusal
+    // removed or broke it.
+    let new = match solid_signature(after, solid) {
+        Ok(new) => new,
+        Err(error) => return Ok(Some(format!("input solid unreadable: {error}"))),
+    };
     if old == new {
         return Ok(None);
     }
@@ -1770,6 +1776,9 @@ pub struct Bound {
     /// Whether only the mesh bounds it (no exact reading, mesh vertex, face
     /// or edge witness).
     pub mesh_only: bool,
+    /// Whether a geometric witness lies nearer than a proven lower bound:
+    /// one of them is not what it claims, so the point decides nothing.
+    pub contradicted: bool,
 }
 
 impl Bound {
@@ -1778,6 +1787,7 @@ impl Bound {
         lo: 0.0,
         hi: 0.0,
         mesh_only: false,
+        contradicted: false,
     };
 }
 
@@ -1821,9 +1831,10 @@ impl Readings {
     #[must_use]
     pub fn bound(&self) -> Bound {
         let mut lo: f64 = 0.0;
-        let mut hi = self.mesh + self.slack;
+        // Geometric witnesses: real points of the boundary.
+        let mut hi = f64::INFINITY;
         if let Some((d, moved)) = self.exact {
-            hi = hi.min(d + moved);
+            hi = d + moved;
             if self.exact_is_global {
                 lo = (d - moved).max(0.0);
             }
@@ -1834,18 +1845,26 @@ impl Readings {
         }
         let mesh_only = self.exact.is_none() && uppers.iter().all(Option::is_none);
         // A witness nearer than a proven lower bound means one of them is
-        // not what it claims: trust neither bound beyond the larger reading.
+        // not what it claims: the point decides nothing either way.
         if lo - hi > CONTRADICTION_REL * (1.0 + lo) {
             return Bound {
                 lo: 0.0,
-                hi: lo,
+                hi: lo.max(self.mesh + self.slack),
                 mesh_only,
+                contradicted: true,
             };
+        }
+        // The mesh only tightens: below a proven lower bound it is the mesh
+        // that strays, and it is ignored.
+        let mesh = self.mesh + self.slack;
+        if mesh >= lo {
+            hi = hi.min(mesh);
         }
         Bound {
             lo: lo.min(hi),
             hi,
             mesh_only,
+            contradicted: false,
         }
     }
 }
@@ -1884,6 +1903,9 @@ impl Bands {
     /// decided band.
     #[must_use]
     pub fn judge(&self, other: Bound, own: Bound) -> Agreement {
+        if other.contradicted || own.contradicted {
+            return Agreement::Undecided;
+        }
         let most = (other.hi - own.lo).max(0.0);
         let least = (other.lo - own.hi).max(0.0);
         if most <= self.agree {
@@ -2260,6 +2282,51 @@ mod tests {
             bands.judge(contradicted.bound(), Bound::ON),
             Agreement::Undecided
         );
+    }
+
+    #[test]
+    fn a_mesh_reading_never_erases_a_certified_difference() {
+        // Re-check of #2440: a global exact reading of 0.024 proves the
+        // point is off the body; a mesh reading of 0.002 within 0.02 slack is
+        // the mesh straying, not a witness against it.
+        let bands = Bands {
+            agree: 1e-6,
+            differ: 1e-4,
+        };
+        let readings = Readings {
+            mesh: 0.002,
+            slack: 0.02,
+            exact: Some((0.024, 0.0)),
+            exact_is_global: true,
+            vertex: None,
+            face: None,
+            edge: None,
+        };
+        assert_eq!(bands.judge(readings.bound(), Bound::ON), Agreement::Differs);
+    }
+
+    #[test]
+    fn a_contradiction_never_agrees() {
+        // Re-check of #2440: a nudged global reading of 5e-7 ± 4e-7 and a
+        // face witness on the point contradict each other; neither the
+        // lower bound nor the witness may then prove agreement.
+        let bands = Bands {
+            agree: 1e-6,
+            differ: 1e-5,
+        };
+        let readings = Readings {
+            mesh: 0.0,
+            slack: 0.02,
+            exact: Some((5e-7, 4e-7)),
+            exact_is_global: true,
+            vertex: None,
+            face: Some(0.0),
+            edge: None,
+        };
+        let bound = readings.bound();
+        assert!(bound.contradicted, "{bound:?}");
+        assert_eq!(bands.judge(bound, Bound::ON), Agreement::Undecided);
+        assert_eq!(bands.judge(Bound::ON, bound), Agreement::Undecided);
     }
 
     /// A 40 × 40 × 10 box with an r10 bore through it about (20, 20).
