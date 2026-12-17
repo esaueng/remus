@@ -3233,6 +3233,11 @@ pub(crate) fn radius_subdivision_outputs(
     if !claims.states_identities() {
         return Ok(Vec::new());
     }
+    let mapped_targets = claims.claimed(true);
+    // A rebuilt cap may reuse a source key as a result subject without
+    // proving continuity (for example, an Unresolved diagonal). Never
+    // retire that key or count its edge as gone for vertex retirement.
+    let claimed = |key| has_key(&mapped_sources, key) || has_key(&mapped_targets, key);
     let source_adjacency = edge_to_face_map(topo, source)?;
     let mut retired = Vec::new();
     let mut retired_edges: HashSet<_> = claims
@@ -3253,7 +3258,7 @@ pub(crate) fn radius_subdivision_outputs(
                 .or_default()
                 .push(edge.index());
         }
-        if has_key(&mapped_sources, EntityKey::edge(edge.index())) {
+        if claimed(EntityKey::edge(edge.index())) {
             continue;
         }
         let faces: HashSet<_> = source_adjacency[&edge.index()]
@@ -3271,7 +3276,7 @@ pub(crate) fn radius_subdivision_outputs(
         retired.push((EntityKey::edge(edge.index()), EventDraft::Deleted));
     }
     for vertex in solid_vertices(topo, source)? {
-        if has_key(&mapped_sources, EntityKey::vertex(vertex.index())) {
+        if claimed(EntityKey::vertex(vertex.index())) {
             continue;
         }
         if !source_vertex_edges
@@ -3290,7 +3295,6 @@ pub(crate) fn radius_subdivision_outputs(
             }
         }
     }
-    let mapped_targets = claims.claimed(true);
     let adjacency = edge_to_face_map(topo, result)?;
     let mut generated_edges = BTreeMap::new();
     let mut vertex_edges = BTreeMap::<usize, Vec<usize>>::new();

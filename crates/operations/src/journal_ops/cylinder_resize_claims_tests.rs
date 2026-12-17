@@ -1406,3 +1406,55 @@ fn event_only_identities_complete_cap_subdivision_inference() {
         }
     }
 }
+
+/// Rebuild both cap triangles from one source face, keeping the diagonal
+/// handle without asserting its identity. Its explicit result event must
+/// be the only event for that key, even though its old face was deleted.
+#[test]
+fn reused_cap_diagonal_keeps_its_unresolved_event() {
+    use remus_topology::journal::EntityEvent;
+    use remus_topology::shell::Shell;
+
+    let mut cap = diagonal_cap();
+    let mut evolution = EvolutionMap::exact();
+    let top = cap.to_split[&cap.plain_top];
+    let mut faces = solid_faces(&cap.topo, cap.split).unwrap();
+    for face in &mut faces {
+        let source = EntityKey::face(face.index());
+        if source == top || source == cap.other {
+            *face = cap.topo.add_face(cap.topo.face(*face).unwrap().clone());
+            evolution.add_modified(top.index, face.index());
+        } else {
+            evolution.add_modified(source.index, face.index());
+        }
+    }
+    evolution.add_deleted(cap.other.index);
+    let shell = cap.topo.add_shell(Shell::new(faces).unwrap());
+    let solid = cap.topo.add_solid(Solid::new(shell, Vec::new()));
+    let mut claims = BoundaryClaims::default();
+    for key in keys(&cap.topo, cap.split) {
+        if key.kind == EntityKind::Face {
+            continue;
+        }
+        let event = if key == cap.diagonal {
+            EventDraft::Unresolved {
+                candidates: vec![key],
+            }
+        } else {
+            EventDraft::Preserved { from: key }
+        };
+        claims.events.push((key, event));
+    }
+
+    let pending = begin_scoped(&mut cap.topo, "resize_cylindrical_face", &[cap.split]).unwrap();
+    let edit = (MoveFacesResult { solid, evolution }, claims);
+    let op = record_cylinder_resize(&mut cap.topo, pending, cap.split, edit)
+        .unwrap()
+        .op;
+    let journal = cap.topo.journal();
+    let diagonal = journal.ordinal_of(cap.diagonal).unwrap();
+    let expected = EntityEvent::Unresolved {
+        candidates: vec![diagonal],
+    };
+    assert_eq!(journal.events_for(diagonal), vec![(op, &expected)]);
+}
