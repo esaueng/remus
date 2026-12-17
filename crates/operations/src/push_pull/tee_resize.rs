@@ -18,9 +18,11 @@
 //! some such end is ambiguous.
 //!
 //! Everything inside the exterior must be the tee's bore, recognized as a
-//! pipe tee of its own on the same axes, its caps on the exterior's caps and
-//! its radii below the new exterior's by more than the linear tolerance.
-//! Anything else is declined.
+//! pipe tee of its own on the same axes, its caps on the exterior's caps.
+//! Each pipe's bore stays below that pipe's new exterior radius by more than
+//! the linear tolerance, and the branch's bore below the run's as well: it
+//! reaches the run's wall, and at an exposed foot would open through the
+//! foot's underside. Anything else is declined.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, SQRT_2, TAU};
@@ -164,6 +166,10 @@ fn inner_wires_within(
 /// clear of a new exterior of radii `radii` (run, branch), and the run's caps
 /// and the branch's top beyond the larger of each pipe's radii, source or new
 /// (`reach`: run, branch).
+///
+/// The clearances are per pipe: the run's bore and the holes of the run's
+/// caps clear the run's wall, the holes of the top cap the branch's wall,
+/// and the branch's bore both walls.
 #[allow(clippy::too_many_lines)]
 fn tee_faces(
     topo: &Topology,
@@ -257,13 +263,20 @@ fn tee_faces(
         }
     }
 
-    // What lies inside the exterior: its caps' holes reach no farther than
-    // the new walls, and the faces are the bore's.
-    // Both bores must clear both walls. In particular a branch bore
-    // reaching the run radius opens through (or touches) the underside
-    // of the exposed foot, even when each pipe has positive thickness.
-    let limit = radii.0.min(radii.1) - tol.linear;
-    for (face, axis) in [(low.0, run_axis), (high.0, run_axis), (top.0, branch_axis)] {
+    // What lies inside the exterior: each cap's holes reach no farther than
+    // its own pipe's new wall, and the faces are the bore's. The run's bore
+    // stays inside the run, so only the run's wall bounds it. The branch's
+    // bore runs down into the run: reaching the run radius, it opens
+    // through (or touches) the run's wall and the underside of an exposed
+    // foot, even when each pipe has positive thickness.
+    let run_limit = radii.0 - tol.linear;
+    let branch_limit = radii.1 - tol.linear;
+    let limits = (run_limit, run_limit.min(branch_limit));
+    for (face, axis, limit) in [
+        (low.0, run_axis, run_limit),
+        (high.0, run_axis, run_limit),
+        (top.0, branch_axis, branch_limit),
+    ] {
         if !inner_wires_within(topo, face, centre, axis, limit)? {
             return Ok(None);
         }
@@ -288,7 +301,7 @@ fn tee_faces(
             tee,
             &interior,
             [low.0, high.0, top.0],
-            limit,
+            limits,
             tol,
         )?
     {
@@ -304,14 +317,15 @@ fn tee_faces(
 
 /// Whether `interior`, every face of the solid inside `tee`'s exterior, is a
 /// bore: one pipe tee of holes on the exterior's axes, its caps on the
-/// exterior's `caps`, every radius below `limit`.
+/// exterior's `caps`, its run's radius below `limits.0` and its branch's
+/// below `limits.1`.
 fn bore_is_inside(
     topo: &Topology,
     solid: SolidId,
     tee: &PipeTee,
     interior: &BTreeSet<FaceId>,
     caps: [FaceId; 3],
-    limit: f64,
+    limits: (f64, f64),
     tol: Tolerance,
 ) -> Result<bool, crate::OperationsError> {
     let mut seed = None;
@@ -338,8 +352,8 @@ fn bore_is_inside(
         && bore.branch_direction.dot(tee.branch_direction) >= 1.0 - tol.angular.max(1e-12);
     if bore.concavity != Concavity::Hole
         || !same_axes
-        || bore.run.cylinder.radius() >= limit
-        || bore.branch.cylinder.radius() >= limit
+        || bore.run.cylinder.radius() >= limits.0
+        || bore.branch.cylinder.radius() >= limits.1
     {
         return Ok(false);
     }

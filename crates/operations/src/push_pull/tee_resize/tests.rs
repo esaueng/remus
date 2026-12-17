@@ -755,6 +755,117 @@ fn run_wall_must_clear_the_branch_bore_at_the_foot() {
     }
 }
 
+/// Each pipe's bore clears its own wall, and the branch's bore the run's
+/// as well. A run bore wider than the new branch is still inside the run.
+#[test]
+fn bores_clear_their_own_walls_and_the_branch_bore_the_run() {
+    let tol = Tolerance::new();
+    // (exterior, bore, resized pipe, accepted radii, refused radii)
+    let cases = [
+        // The branch shrinks below the run's bore, but clears its own.
+        (
+            (12.0, 15.0),
+            (10.0, 8.0),
+            Z,
+            vec![9.0, 8.5],
+            vec![8.0, 8.0 + 0.5 * tol.linear, 7.0],
+        ),
+        // The run's bore bounds the run's wall alone.
+        (
+            (12.0, 15.0),
+            (10.0, 8.0),
+            X,
+            vec![11.0, 10.5],
+            vec![10.0, 10.0 + 0.5 * tol.linear],
+        ),
+        // The branch's bore still bounds the run at the exposed foot.
+        (
+            (12.0, 15.0),
+            (8.0, 10.0),
+            X,
+            vec![11.0],
+            vec![9.0, 10.0, 10.0 + 0.5 * tol.linear],
+        ),
+    ];
+    for (outer, bore, pipe, accepted, refused) in cases {
+        let mut topo = Topology::new();
+        let source = square_tee(&mut topo, outer, Some(bore));
+        let old = if pipe == X { outer.0 } else { outer.1 };
+        let patches = cylinder_faces(&topo, source, old, pipe);
+        assert!(!patches.is_empty());
+        let tee = pipe_tee(&topo, source, patches[0]).unwrap().unwrap();
+        assert!(matches!(tee.foot, BranchFoot::Plane(_)));
+        let target = |radius: f64| {
+            if pipe == X {
+                (radius, outer.1)
+            } else {
+                (outer.0, radius)
+            }
+        };
+        let eligible = |topo: &Topology, radius: f64| {
+            let radii = target(radius);
+            tee_faces(
+                topo,
+                source,
+                &tee,
+                (tee.run.cylinder.axis(), tee.branch_direction),
+                radii,
+                (outer.0.max(radii.0), outer.1.max(radii.1)),
+                tol,
+            )
+            .unwrap()
+            .is_some()
+        };
+        for &patch in &patches {
+            for &radius in &accepted {
+                let case = format!("{outer:?} {bore:?} face {} to {radius}", patch.index());
+                assert!(eligible(&topo, radius), "{case}");
+                let before = topo.clone();
+                let result =
+                    crate::push_pull::resize_cylindrical_face(&mut topo, source, patch, radius)
+                        .unwrap_or_else(|error| panic!("{case}: {error}"));
+                assert_tee(&topo, source, result, target(radius), Some(bore), &case);
+                topo = before.clone();
+                let (journaled, route) =
+                    crate::journal_ops::resize_cylindrical_face_journaled_routed(
+                        &mut topo, source, patch, radius,
+                    )
+                    .unwrap_or_else(|error| panic!("{case} journaled: {error}"));
+                assert_eq!(route, crate::journal_ops::ResizeRoute::Local, "{case}");
+                assert_tee(
+                    &topo,
+                    source,
+                    journaled.solid,
+                    target(radius),
+                    Some(bore),
+                    &case,
+                );
+                topo = before;
+            }
+            for &radius in &refused {
+                let case = format!("{outer:?} {bore:?} face {} to {radius}", patch.index());
+                assert!(!eligible(&topo, radius), "{case}");
+                let slots = topo.allocated_slot_count();
+                let journal = topo.journal().entries().to_vec();
+                assert!(
+                    resize_tee_exterior(&mut topo, source, patch, radius)
+                        .unwrap()
+                        .is_none(),
+                    "{case}"
+                );
+                assert_eq!(topo.allocated_slot_count(), slots, "{case}");
+                assert_eq!(topo.journal().entries(), journal, "{case}");
+                let mut scratch = topo.clone();
+                assert!(
+                    crate::push_pull::resize_cylindrical_face(&mut scratch, source, patch, radius)
+                        .is_err(),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn exposed_feet_can_move_but_a_buried_end_cannot_be_guessed() {
     let mut topo = Topology::new();
