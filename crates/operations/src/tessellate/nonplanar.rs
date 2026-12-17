@@ -4676,7 +4676,9 @@ pub(super) fn tessellate_nonplanar_cdt(
         // densification below even when it merely grazes the wall's v
         // extremes: a cross-drilled saddle touches them at only four points
         // yet traverses the full v range in between, and the two-row ruling
-        // grid bridges its valley with chords through the solid (B71). Level
+        // grid bridges its valley with chords through the solid (B71). An
+        // exact perpendicular section is that saddle stored exactly, and is
+        // read the same way (see `may_climb_rulings`). Level
         // rims and straight seams also arrive as NURBS but span a single
         // parameter direction, and densifying those only perturbs the CDT
         // (B49) — so the gate is the per-edge two-dimensional span, the same
@@ -4689,7 +4691,7 @@ pub(super) fn tessellate_nonplanar_cdt(
             FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
         ) && outer_edges.iter().any(|oriented| {
             topo.edge(oriented.edge()).is_ok_and(|edge| {
-                if !matches!(edge.curve(), EdgeCurve::NurbsCurve(_)) {
+                if !may_climb_rulings(edge.curve()) {
                     return false;
                 }
                 let mut span = (
@@ -4726,9 +4728,7 @@ pub(super) fn tessellate_nonplanar_cdt(
                         if matches!(edge.curve(), EdgeCurve::Ellipse(_)) {
                             return true;
                         }
-                        if !has_nurbs_revolved_wire
-                            || !matches!(edge.curve(), EdgeCurve::NurbsCurve(_))
-                        {
+                        if !has_nurbs_revolved_wire || !may_climb_rulings(edge.curve()) {
                             return false;
                         }
                         // NURBS also represents level rims and straight seams.
@@ -5928,11 +5928,29 @@ fn unrolled_samples_stay_apart(rings: &[&[(f64, f64)]], radius: f64) -> bool {
     true
 }
 
-/// Whether a cylinder face's outer wire has a NURBS edge whose
-/// samples move through both `u` and `v`: a trim that climbs across the
-/// rulings rather than following a rim or a seam (`has_nurbs_revolved_wire`
-/// in `tessellate_nonplanar_cdt`), and no ellipse edge, whose seeding reads
-/// the raw parameter box.
+/// Whether `curve` can trim a cylinder or cone wall across its rulings with
+/// no seeding of its own: a NURBS curve (a fitted section, or a level rim or
+/// straight seam, which the callers tell apart by the span of its samples)
+/// or an exact perpendicular cylinder section (a cross-drilled saddle, which
+/// climbs the wall's whole height between quarter turns). Lines, circles and
+/// open conics follow rulings, rims or a plane; an ellipse has its own
+/// seeding (`has_ellipse_wire` in `tessellate_nonplanar_cdt`).
+fn may_climb_rulings(curve: &EdgeCurve) -> bool {
+    match curve {
+        EdgeCurve::NurbsCurve(_) | EdgeCurve::PerpendicularCylinderSection(_) => true,
+        EdgeCurve::Line
+        | EdgeCurve::Circle(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => false,
+    }
+}
+
+/// Whether a cylinder face's outer wire has a NURBS or exact perpendicular
+/// section edge (see [`may_climb_rulings`]) whose samples move through both
+/// `u` and `v`: a trim that climbs across the rulings rather than following
+/// a rim or a seam (`has_nurbs_revolved_wire` in `tessellate_nonplanar_cdt`),
+/// and no ellipse edge, whose seeding reads the raw parameter box.
 fn climbing_nurbs_trim(
     topo: &Topology,
     outer_edges: &[remus_topology::wire::OrientedEdge],
@@ -5946,7 +5964,7 @@ fn climbing_nurbs_trim(
             if ellipse {
                 matches!(edge.curve(), EdgeCurve::Ellipse(_))
             } else {
-                matches!(edge.curve(), EdgeCurve::NurbsCurve(_))
+                may_climb_rulings(edge.curve())
             }
         })
     };
