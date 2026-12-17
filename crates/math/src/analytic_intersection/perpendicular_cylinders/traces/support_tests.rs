@@ -637,3 +637,43 @@ fn a_start_a_rounding_below_the_smaller_chart_seam_is_no_crossing() {
         }
     }
 }
+
+/// At this scale the seam-side coordinate r sin(t) rounds to zero even
+/// for both ends of a nonempty use entirely on one side of the seam.
+#[test]
+fn a_subnormal_trim_keeps_the_geometric_seam_at_zero() {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let delta = f64::from_bits(1);
+    for radius in [0.125, 1.0, 2.0_f64.powi(-600)] {
+        for sigma in [-1.0, 1.0] {
+            let run = CylindricalSurface::with_ref_dir(origin, X, 2.0 * radius, Z * sigma).unwrap();
+            let branch = CylindricalSurface::with_ref_dir(origin, Z, radius, X).unwrap();
+            let pair = stored(run, branch);
+            let curve = pair
+                .curves
+                .iter()
+                .find(|c| c.data().side.sign() == sigma)
+                .unwrap();
+            let reversed = curve.reversed().unwrap();
+            for c in [curve, &reversed] {
+                for chart in [&pair.run, &pair.branch] {
+                    for t in [-delta, delta] {
+                        for span in [(2.0 * t, t), (t, 2.0 * t)] {
+                            assert!(
+                                crossings(c, chart, span).is_empty(),
+                                "{radius} {sigma} {span:?}"
+                            );
+                        }
+                        for span in [(0.0, t), (t, 0.0), (-t, t)] {
+                            assert_eq!(
+                                crossings(c, chart, span),
+                                vec![0.0],
+                                "{radius} {sigma} {span:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

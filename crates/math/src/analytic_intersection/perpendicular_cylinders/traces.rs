@@ -167,6 +167,8 @@ pub(super) struct ChartTrace {
     /// from the chart origin, `u`, `v` and `side`: each dot product with the
     /// sum of its products' magnitudes (see [`Self::seam_side`]).
     probe: [(f64, f64); 4],
+    /// The chart ordinate is a nonzero multiple of sin(t) alone.
+    sine_only: bool,
 }
 
 /// A conservative *estimate* of a chart box: lifted angle and height
@@ -498,11 +500,19 @@ impl ChartTrace {
             .fold(frame.large, |s, c| s.max(c.abs()));
         let rho = chart.radius();
         let read = |w: Vec3| {
-            let size = w.0.iter().zip(&y.0).map(|(a, b)| (a * b).abs()).sum();
+            let size: f64 = w.0.iter().zip(&y.0).map(|(a, b)| (a * b).abs()).sum();
             (w.dot(y), size)
         };
         let (carrier_center, [u, v, side]) = frame.carrier;
-        let probe = [read(carrier_center - o), read(u), read(v), read(side)];
+        let offset = carrier_center - o;
+        let probe = [read(offset), read(u), read(v), read(side)];
+        // Prove the other terms vanish from the factors themselves.
+        // Even a sum of absolute products can underflow to zero.
+        let sine_only = [offset, u, side]
+            .iter()
+            .all(|w| w.0.iter().zip(&y.0).all(|(&a, &b)| a == 0.0 || b == 0.0))
+            && probe[2].0.is_normal()
+            && probe[2].0.abs() > 16.0 * EPS * probe[2].1;
         let trace = Self {
             role,
             phase: reference.dot(y).atan2(reference.dot(x)),
@@ -519,6 +529,7 @@ impl ChartTrace {
             length_pad: 64.0 * EPS * scale,
             angle_pad: 64.0 * EPS * (scale / rho),
             probe,
+            sine_only,
         };
         // The worst chart point envelope over every use.
         let worst = 64.0f64.mul_add(EPS * (ANGLE_LIMIT + PARAMETER_LIMIT), trace.angle_pad);
@@ -541,7 +552,7 @@ impl ChartTrace {
     /// at `t`, read `j` float periods back (as a closed turn identifies its
     /// ends, so `2π` reads as `0`): how that point's `y` coordinate in the
     /// chart compares with zero, `None` when its rounding cannot decide it,
-    /// and equal only when it is exactly zero.
+    /// with a rounded zero always undecided.
     ///
     /// The coordinate is `(C − O)·y + cos t (u·y) + sin t (v·y) + h (side·y)`
     /// over the stored fields. Its bound charges every product, sum, sine,
@@ -560,7 +571,7 @@ impl ChartTrace {
         // |dy/dt| ≤ |u·y| + |v·y| + |h'| |side·y|, with |h'| ≤ r.
         let rate = self.small.mul_add(w.1, u.1 + v.1);
         let bound = (16.0 * EPS).mul_add(size, 2.0 * moved * rate);
-        let decided = y.abs() > bound || (y == 0.0 && bound == 0.0);
+        let decided = y.abs() > bound;
         if decided { y.partial_cmp(&0.0) } else { None }
     }
 
@@ -878,7 +889,8 @@ impl TraceUse {
     /// zero), and which holds while the crossing stays clear of the larger
     /// chart's extremes: at the lower end already on that side,
     /// or at the upper end still on the other, the crossing lies outside
-    /// the use and is dropped; exactly on the seam, it is read on that end.
+    /// the use and is dropped. A pure sine near a whole turn instead
+    /// gives the crossing parameter directly.
     /// An undecided side, or an undecided direction (`after` is `None`),
     /// keeps the crossing, read on the end, as before.
     fn certified(&self, t: f64, err: f64, after: Option<Ordering>) -> Option<f64> {
@@ -886,29 +898,23 @@ impl TraceUse {
         if !(lo - err <= t && t <= hi + err) {
             return None;
         }
-        let mut at = t.clamp(lo, hi);
+        let at = t.clamp(lo, hi);
         let Some(after) = after else {
             return Some(at);
         };
         let periods = (t / TAU).round();
+        // Near a whole turn a pure sine has exactly one possible zero.
+        // Compare its parameter directly: r sin(t) can vanish in floating
+        // point at both ends even when the trim excludes the crossing.
+        let turn = periods * TAU;
+        if self.trace.sine_only && (t - turn).abs() < FRAC_PI_2 {
+            return (lo..=hi).contains(&turn).then_some(turn);
+        }
         let side = |end: f64| self.trace.seam_side(end, periods);
-        let mut on_end = None;
-        if t - err < lo {
-            match side(lo) {
-                Some(Ordering::Equal) => on_end = Some(lo),
-                Some(s) if s == after => return None,
-                _ => {}
-            }
-        }
-        if t + err > hi {
-            match side(hi) {
-                Some(Ordering::Equal) => on_end = on_end.or(Some(hi)),
-                Some(s) if s == after.reverse() => return None,
-                _ => {}
-            }
-        }
-        if let Some(end) = on_end {
-            at = end;
+        if (t - err < lo && side(lo) == Some(after))
+            || (t + err > hi && side(hi) == Some(after.reverse()))
+        {
+            return None;
         }
         Some(at)
     }
@@ -1030,8 +1036,9 @@ impl PerpendicularCylinderSectionCurve {
     /// the smaller cylinder every meeting, even at an end of the use). A
     /// crossing within rounding of an end is reported only when the
     /// cylinder's own chart does not place that end beyond it: a seam just
-    /// outside the use is none, and a start lifted onto `0` from a rounding
-    /// below the seam is no crossing unless the use runs into the seam.
+    /// outside the use is omitted when the endpoint side is resolved.
+    /// If rounding leaves the endpoint side undecided, the crossing
+    /// estimate is retained and clamped to the trim.
     ///
     /// `window` is `Some((lo, hi))` for a touch on the larger cylinder: the
     /// seam lies within the trace's rounding envelope of an extreme of its
