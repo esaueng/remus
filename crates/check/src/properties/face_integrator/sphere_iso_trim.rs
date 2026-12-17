@@ -445,6 +445,19 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     rule: IntegrationRule<'_>,
     sign: f64,
 ) -> Result<Option<FaceContribution>, CheckError> {
+    integrate_polygon(topo, face, sphere, rule, sign, AREA_ONLY)
+}
+
+// Share the exact polygon construction, keeping the Gauss loops specialized.
+#[inline(never)]
+fn integrate_polygon(
+    topo: &Topology,
+    face: &Face,
+    sphere: &SphericalSurface,
+    rule: IntegrationRule<'_>,
+    sign: f64,
+    area_only: bool,
+) -> Result<Option<FaceContribution>, CheckError> {
     if !face.inner_wires().is_empty() {
         return Ok(None);
     }
@@ -535,14 +548,18 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
         seamless_outer: true,
         ..FaceUv::default()
     };
-    integrate_parametric::<_, AREA_ONLY>(
-        &frame,
-        u_range,
-        v_range,
-        rule,
-        sign,
-        &UvTrim::boundary_of(&uv),
-        PatchScale::ANGULAR,
+    by_area_mode!(
+        area_only,
+        AREA_ONLY,
+        integrate_parametric::<_, AREA_ONLY>(
+            &frame,
+            u_range,
+            v_range,
+            rule,
+            sign,
+            &UvTrim::boundary_of(&uv),
+            PatchScale::ANGULAR,
+        )
     )
     .map(Some)
 }

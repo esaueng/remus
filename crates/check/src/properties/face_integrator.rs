@@ -21,6 +21,21 @@ use super::PropertiesOptions;
 use super::loop_nesting::{InnerLoopNesting, inner_loop_nesting};
 use crate::CheckError;
 
+// Keep both numerical kernels specialized, with one shared copy of the
+// surrounding setup. Bind the const parameter only at the call or loop
+// that actually needs it.
+macro_rules! by_area_mode {
+    ($area_only:expr, $mode:ident, $call:expr $(,)?) => {
+        if $area_only {
+            const $mode: bool = true;
+            $call
+        } else {
+            const $mode: bool = false;
+            $call
+        }
+    };
+}
+
 mod adaptive;
 #[cfg(test)]
 mod anisotropic_tests;
@@ -340,7 +355,8 @@ pub fn integrate_face_fixed_about(
             "integration reference point must be finite".into(),
         ));
     }
-    integrate_face_impl::<false>(
+    integrate_face_impl(
+        false,
         topo,
         face_id,
         IntegrationRule {
@@ -393,7 +409,8 @@ pub(crate) fn integrate_face_fixed_flux_with_boundary_about(
     }
     let flux = Cell::new(None);
     let boundary = Cell::new(None);
-    let contribution = integrate_face_impl::<false>(
+    let contribution = integrate_face_impl(
+        false,
         topo,
         face_id,
         IntegrationRule {
@@ -769,7 +786,8 @@ pub fn integrate_ruled_guard_volume_about(
         ));
     }
     let flux = Cell::new(None);
-    let term = integrate_face_impl::<false>(
+    let term = integrate_face_impl(
+        false,
         topo,
         face,
         IntegrationRule {
@@ -822,9 +840,9 @@ pub fn integrate_face_area(
         boundary: None,
     };
     if has_fitted_curved_trim(topo.face(face_id)?, topo) {
-        return Ok(integrate_face_impl::<false>(topo, face_id, rule)?.area);
+        return Ok(integrate_face_impl(false, topo, face_id, rule)?.area);
     }
-    Ok(integrate_face_impl::<true>(topo, face_id, rule)?.area)
+    Ok(integrate_face_impl(true, topo, face_id, rule)?.area)
 }
 
 /// Whether `face` is a cylinder or cone face with a fitted (NURBS) trim: the
@@ -1037,7 +1055,7 @@ fn integrate_face_for_request(
     {
         rule.moments = request;
     }
-    integrate_face_impl::<false>(topo, face_id, rule)
+    integrate_face_impl(false, topo, face_id, rule)
 }
 
 /// The cone face's reading on its own boundary when it qualifies (see
@@ -1084,7 +1102,12 @@ pub fn is_circular_sphere_band(topo: &Topology, face_id: FaceId) -> Result<bool,
     Ok(sphere_circular_band::Band::read(topo, face, sphere)?.is_some())
 }
 
-fn integrate_face_impl<const AREA_ONLY: bool>(
+// Share the face and trim setup between area and moment requests. Only
+// specialize the numerical routines below, so the sample loops still know
+// at compile time which accumulators they need.
+#[inline(never)]
+fn integrate_face_impl(
+    area_only: bool,
     topo: &Topology,
     face_id: FaceId,
     rule: IntegrationRule<'_>,
@@ -1099,14 +1122,18 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
             // representation fragmentation that the old budget rejects.
             if let FaceSurface::Sphere(sphere) = face.surface() {
                 if let Some(v_range) = sphere_latitude::domain(topo, face, sphere)? {
-                    return integrate_parametric::<_, AREA_ONLY>(
-                        sphere,
-                        (0.0, std::f64::consts::TAU),
-                        v_range,
-                        rule,
-                        if face.is_reversed() { -1.0 } else { 1.0 },
-                        &UvTrim::new(None, &[], &[], true),
-                        PatchScale::ANGULAR,
+                    return by_area_mode!(
+                        area_only,
+                        AREA_ONLY,
+                        integrate_parametric::<_, AREA_ONLY>(
+                            sphere,
+                            (0.0, std::f64::consts::TAU),
+                            v_range,
+                            rule,
+                            if face.is_reversed() { -1.0 } else { 1.0 },
+                            &UvTrim::new(None, &[], &[], true),
+                            PatchScale::ANGULAR,
+                        )
                     );
                 }
                 partition_samples = sphere_latitude::partition_samples(topo, face, sphere)?;
@@ -1118,14 +1145,18 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
             if let FaceSurface::Cylinder(cylinder) = face.surface()
                 && let Some(v_range) = cylinder_band_domain(topo, face, cylinder)?
             {
-                return integrate_parametric::<_, AREA_ONLY>(
-                    cylinder,
-                    (0.0, std::f64::consts::TAU),
-                    v_range,
-                    rule,
-                    if face.is_reversed() { -1.0 } else { 1.0 },
-                    &UvTrim::new(None, &[], &[], true),
-                    PatchScale::ANGULAR,
+                return by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    integrate_parametric::<_, AREA_ONLY>(
+                        cylinder,
+                        (0.0, std::f64::consts::TAU),
+                        v_range,
+                        rule,
+                        if face.is_reversed() { -1.0 } else { 1.0 },
+                        &UvTrim::new(None, &[], &[], true),
+                        PatchScale::ANGULAR,
+                    )
                 );
             }
             if partition_samples.is_none() {
@@ -1178,25 +1209,33 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
             // constant density. Each quadrature weight still contributes in
             // its original order (see `cylinder_row_tests`).
             #[cfg(target_arch = "wasm32")]
-            let sampled = integrate_cylinder_with_trimming::<_, AREA_ONLY>(
-                s,
-                u_range,
-                v_range,
-                rule,
-                sign,
-                &uv,
-                PatchScale::ANGULAR,
-                None,
+            let sampled = by_area_mode!(
+                area_only,
+                AREA_ONLY,
+                integrate_cylinder_with_trimming::<_, AREA_ONLY>(
+                    s,
+                    u_range,
+                    v_range,
+                    rule,
+                    sign,
+                    &uv,
+                    PatchScale::ANGULAR,
+                    None,
+                )
             );
             #[cfg(not(target_arch = "wasm32"))]
-            let sampled = integrate_with_trimming::<_, AREA_ONLY>(
-                s,
-                u_range,
-                v_range,
-                rule,
-                sign,
-                &uv,
-                PatchScale::ANGULAR,
+            let sampled = by_area_mode!(
+                area_only,
+                AREA_ONLY,
+                integrate_with_trimming::<_, AREA_ONLY>(
+                    s,
+                    u_range,
+                    v_range,
+                    rule,
+                    sign,
+                    &uv,
+                    PatchScale::ANGULAR,
+                )
             );
             // A face trimmed only by exact curves integrates exactly on its
             // own boundary (see `cylinder_green`). The sampled reading stays
@@ -1208,17 +1247,20 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
             // (their accuracy is part of the options contract).
             let sampled = sampled?;
             if rule.requested_refinement().is_none()
-                && let Some(reading) =
-                    cylinder_green::integrate::<AREA_ONLY>(topo, face, s, &rule, sign)?
+                && let Some(reading) = by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    cylinder_green::integrate::<AREA_ONLY>(topo, face, s, &rule, sign)
+                )?
             {
                 let exact = reading.contribution;
                 let scale = sampled.area.max(f64::MIN_POSITIVE);
                 let agrees = (exact.area - sampled.area).abs() <= 1e-3 * scale
-                    && (AREA_ONLY
+                    && (area_only
                         || (exact.volume - sampled.volume).abs()
                             <= 1e-3 * sampled.volume.abs().max(scale * s.radius()));
                 if agrees {
-                    if !AREA_ONLY {
+                    if !area_only {
                         rule.record_boundary_reading(reading.flux, reading.fitted);
                     }
                     return Ok(exact);
@@ -1299,17 +1341,23 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                         .iter()
                         .map(|p| p.x())
                         .fold(f64::NEG_INFINITY, f64::max);
-                    let sampled = integrate_parametric::<_, AREA_ONLY>(
-                        s,
-                        (lo, hi),
-                        v_range,
-                        rule,
-                        sign,
-                        &UvTrim::boundary_of(&uv),
-                        PatchScale::ANGULAR,
+                    let sampled = by_area_mode!(
+                        area_only,
+                        AREA_ONLY,
+                        integrate_parametric::<_, AREA_ONLY>(
+                            s,
+                            (lo, hi),
+                            v_range,
+                            rule,
+                            sign,
+                            &UvTrim::boundary_of(&uv),
+                            PatchScale::ANGULAR,
+                        )
                     )?;
-                    return cone_boundary_or_sampled::<AREA_ONLY>(
-                        topo, face, s, rule, sign, sampled,
+                    return by_area_mode!(
+                        area_only,
+                        AREA_ONLY,
+                        cone_boundary_or_sampled::<AREA_ONLY>(topo, face, s, rule, sign, sampled,)
                     );
                 }
                 return Err(CheckError::IntegrationFailed(
@@ -1332,27 +1380,42 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                     }
                 }
             }
-            let sampled = integrate_with_trimming_to_pole::<_, AREA_ONLY>(
-                s,
-                u_range,
-                v_range,
-                rule,
-                sign,
-                &uv,
-                PatchScale::ANGULAR,
-                Some(0.0),
+            let sampled = by_area_mode!(
+                area_only,
+                AREA_ONLY,
+                integrate_with_trimming_to_pole::<_, AREA_ONLY>(
+                    s,
+                    u_range,
+                    v_range,
+                    rule,
+                    sign,
+                    &uv,
+                    PatchScale::ANGULAR,
+                    Some(0.0),
+                )
             )?;
-            cone_boundary_or_sampled::<AREA_ONLY>(topo, face, s, rule, sign, sampled)
+            by_area_mode!(
+                area_only,
+                AREA_ONLY,
+                cone_boundary_or_sampled::<AREA_ONLY>(topo, face, s, rule, sign, sampled)
+            )
         }
         FaceSurface::Sphere(s) => {
             if let Some(band) = sphere_circular_band::Band::read(topo, face, s)? {
-                return Ok(band.integrate::<AREA_ONLY>(s, rule, sign));
+                return Ok(by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    band.integrate::<AREA_ONLY>(s, rule, sign)
+                ));
             }
             // A face bounded by latitudes and meridians of one frame is read
             // on its exact polygon there, poles included (#2303).
             if partition_samples.is_none()
-                && let Some(exact) =
-                    sphere_iso_trim::integrate::<AREA_ONLY>(topo, face, s, rule, sign)?
+                && let Some(exact) = by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    sphere_iso_trim::integrate::<AREA_ONLY>(topo, face, s, rule, sign)
+                )?
             {
                 return Ok(exact);
             }
@@ -1439,14 +1502,18 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                 if align_polar_pockets {
                     uv.align_pockets_u(u_bounds);
                 }
-                return integrate_parametric::<_, AREA_ONLY>(
-                    s,
-                    u_bounds,
-                    full.1,
-                    rule,
-                    sign,
-                    &UvTrim::boundary_of(&uv),
-                    PatchScale::ANGULAR,
+                return by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    integrate_parametric::<_, AREA_ONLY>(
+                        s,
+                        u_bounds,
+                        full.1,
+                        rule,
+                        sign,
+                        &UvTrim::boundary_of(&uv),
+                        PatchScale::ANGULAR,
+                    )
                 );
             }
             if winding.abs() >= std::f64::consts::TAU - WRAP_EPS && align_polar_pockets {
@@ -1458,19 +1525,22 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                     .fold(f64::INFINITY, f64::min);
                 uv.align_pockets_u((u_min, u_min + std::f64::consts::TAU));
             }
-            integrate_with_trimming::<_, AREA_ONLY>(
-                s,
-                u_range,
-                v_range,
-                rule,
-                sign,
-                &uv,
-                PatchScale::ANGULAR,
+            by_area_mode!(
+                area_only,
+                AREA_ONLY,
+                integrate_with_trimming::<_, AREA_ONLY>(
+                    s,
+                    u_range,
+                    v_range,
+                    rule,
+                    sign,
+                    &uv,
+                    PatchScale::ANGULAR,
+                )
             )
         }
         FaceSurface::Torus(s) => {
-            if let Some(band) =
-                integrate_torus_tube_band::<AREA_ONLY>(topo, face_id, s, rule, sign)?
+            if let Some(band) = integrate_torus_tube_band(area_only, topo, face_id, s, rule, sign)?
             {
                 return Ok(band);
             }
@@ -1490,14 +1560,18 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                 false,
             )?;
             align_torus_pockets(&mut uv, (u_range, v_range), face.inner_wires().len())?;
-            integrate_with_trimming::<_, AREA_ONLY>(
-                s,
-                u_range,
-                v_range,
-                rule,
-                sign,
-                &uv,
-                PatchScale::ANGULAR,
+            by_area_mode!(
+                area_only,
+                AREA_ONLY,
+                integrate_with_trimming::<_, AREA_ONLY>(
+                    s,
+                    u_range,
+                    v_range,
+                    rule,
+                    sign,
+                    &uv,
+                    PatchScale::ANGULAR,
+                )
             )
         }
         FaceSurface::Nurbs(s) => {
@@ -1507,17 +1581,21 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
             };
             let full = (s.domain_u(), s.domain_v());
             if natural_rectangle::is_complete(topo, face_id, s)? {
-                return integrate_parametric::<_, AREA_ONLY>(
-                    s,
-                    full.0,
-                    full.1,
-                    rule,
-                    sign,
-                    &UvTrim::new(None, &[], &[], true),
-                    PatchScale {
-                        u: knot_axis_patch_scale(s.knots_u(), full.0),
-                        v: knot_axis_patch_scale(s.knots_v(), full.1),
-                    },
+                return by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    integrate_parametric::<_, AREA_ONLY>(
+                        s,
+                        full.0,
+                        full.1,
+                        rule,
+                        sign,
+                        &UvTrim::new(None, &[], &[], true),
+                        PatchScale {
+                            u: knot_axis_patch_scale(s.knots_u(), full.0),
+                            v: knot_axis_patch_scale(s.knots_v(), full.1),
+                        },
+                    )
                 );
             }
             // A face whose outer wire runs exactly along its carrier's four
@@ -1535,21 +1613,25 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                 || natural_rectangle::periodic_band_is_complete(topo, face_id, s)?
             {
                 let spans_u = interior_knots(s.knots_u(), full.0).len() + 1;
-                return integrate_parametric::<_, AREA_ONLY>(
-                    s,
-                    full.0,
-                    full.1,
-                    rule,
-                    sign,
-                    &UvTrim::new(None, &[], &[], true).with_min_u_cells(
-                        spans_u
-                            .saturating_mul(ISO_BOUNDED_U_CELLS_PER_SPAN)
-                            .min(TRIM_SAMPLES),
-                    ),
-                    PatchScale {
-                        u: knot_axis_patch_scale(s.knots_u(), full.0),
-                        v: knot_axis_patch_scale(s.knots_v(), full.1),
-                    },
+                return by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    integrate_parametric::<_, AREA_ONLY>(
+                        s,
+                        full.0,
+                        full.1,
+                        rule,
+                        sign,
+                        &UvTrim::new(None, &[], &[], true).with_min_u_cells(
+                            spans_u
+                                .saturating_mul(ISO_BOUNDED_U_CELLS_PER_SPAN)
+                                .min(TRIM_SAMPLES),
+                        ),
+                        PatchScale {
+                            u: knot_axis_patch_scale(s.knots_u(), full.0),
+                            v: knot_axis_patch_scale(s.knots_v(), full.1),
+                        },
+                    )
                 );
             }
             let stated = periodic_nurbs_trim_tolerance(topo, face, s)?;
@@ -1569,7 +1651,11 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                     .as_ref()
                     .and_then(|o| LiftedNurbsTrim::new(o, full.0))
             {
-                return trim.integrate::<AREA_ONLY>(s, rule, sign, scale);
+                return by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    trim.integrate::<AREA_ONLY>(s, rule, sign, scale)
+                );
             }
             let uv = build_face_uv(
                 topo,
@@ -1580,7 +1666,13 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                 false,
                 false,
             )?;
-            integrate_with_trimming::<_, AREA_ONLY>(s, u_range, v_range, rule, sign, &uv, scale)
+            by_area_mode!(
+                area_only,
+                AREA_ONLY,
+                integrate_with_trimming::<_, AREA_ONLY>(
+                    s, u_range, v_range, rule, sign, &uv, scale
+                )
+            )
         }
     }
 }
@@ -2127,7 +2219,8 @@ pub fn integrate_torus_band_face_about(
     let FaceSurface::Torus(torus) = face.surface() else {
         return Ok(None);
     };
-    integrate_torus_tube_band::<false>(
+    integrate_torus_tube_band(
+        false,
         topo,
         face_id,
         torus,
@@ -2161,7 +2254,8 @@ pub fn integrate_torus_band_face_about(
 /// wrapped angle at every rim sample, sweep spans between the rims); the
 /// default controls and the order-only API keep the fixed rule.
 #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
-fn integrate_torus_tube_band<const AREA_ONLY: bool>(
+fn integrate_torus_tube_band(
+    area_only: bool,
     topo: &Topology,
     face_id: FaceId,
     torus: &remus_math::surfaces::ToroidalSurface,
@@ -2323,36 +2417,40 @@ fn integrate_torus_tube_band<const AREA_ONLY: bool>(
         ..Accumulator::default()
     };
     let mut scratch = DerivativeScratch::new();
-    for interval in breaks.windows(2) {
-        let outer_scale = (interval[1] - interval[0]) / 2.0;
-        let outer_mid = f64::midpoint(interval[0], interval[1]);
-        for g_outer in gauss {
-            let outer = outer_scale.fma(g_outer.x, outer_mid);
-            let (a, span) = sweep(outer);
-            let patches = patch_count(span.abs(), inner_scale);
-            let step = span / patches as f64;
-            for patch in 0..patches {
-                let mid = a + (patch as f64 + 0.5) * step;
-                for g_inner in gauss {
-                    let inner = (step / 2.0).fma(g_inner.x, mid);
-                    let (u, v) = if wraps_tube {
-                        (inner, outer)
-                    } else {
-                        (outer, inner)
-                    };
-                    acc.add::<_, AREA_ONLY>(
-                        torus,
-                        u,
-                        v,
-                        g_inner.w * g_outer.w * step.abs() / 2.0 * outer_scale,
-                        reference,
-                        &mut scratch,
-                    );
+    by_area_mode!(
+        area_only,
+        AREA_ONLY,
+        for interval in breaks.windows(2) {
+            let outer_scale = (interval[1] - interval[0]) / 2.0;
+            let outer_mid = f64::midpoint(interval[0], interval[1]);
+            for g_outer in gauss {
+                let outer = outer_scale.fma(g_outer.x, outer_mid);
+                let (a, span) = sweep(outer);
+                let patches = patch_count(span.abs(), inner_scale);
+                let step = span / patches as f64;
+                for patch in 0..patches {
+                    let mid = a + (patch as f64 + 0.5) * step;
+                    for g_inner in gauss {
+                        let inner = (step / 2.0).fma(g_inner.x, mid);
+                        let (u, v) = if wraps_tube {
+                            (inner, outer)
+                        } else {
+                            (outer, inner)
+                        };
+                        acc.add::<_, AREA_ONLY>(
+                            torus,
+                            u,
+                            v,
+                            g_inner.w * g_outer.w * step.abs() / 2.0 * outer_scale,
+                            reference,
+                            &mut scratch,
+                        );
+                    }
                 }
             }
         }
-    }
-    if !AREA_ONLY {
+    );
+    if !area_only {
         rule.record_flux(acc.flux(sign));
     }
     Ok(Some(acc.finish(sign)))
@@ -6637,7 +6735,7 @@ fn knot_aligned_cells(len: f64, cell: f64) -> usize {
 /// # Errors
 ///
 /// [`CheckError::IntegrationFailed`] past [`MAX_KNOT_ALIGNED_CELLS`].
-#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+#[allow(clippy::too_many_arguments)]
 fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
     surface: &S,
     u_range: (f64, f64),
@@ -6648,11 +6746,42 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
     scale: PatchScale,
     knots: (&[f64], &[f64]),
 ) -> Result<Option<FaceContribution>, CheckError> {
+    integrate_knot_windows(
+        surface, u_range, v_range, rule, sign, trim, scale, knots, AREA_ONLY,
+    )
+}
+
+// The knot partition, work limit and preflight are the same for either
+// request. Select the accumulation mode outside the per-window sample loop.
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+fn integrate_knot_windows<S: ParametricSurface>(
+    surface: &S,
+    u_range: (f64, f64),
+    v_range: (f64, f64),
+    rule: IntegrationRule<'_>,
+    sign: f64,
+    trim: &UvTrim<'_>,
+    scale: PatchScale,
+    knots: (&[f64], &[f64]),
+    area_only: bool,
+) -> Result<Option<FaceContribution>, CheckError> {
     let knots_u = interior_knots(knots.0, u_range);
     let knots_v = interior_knots(knots.1, v_range);
     if knots_u.is_empty() && knots_v.is_empty() {
         return Ok(None);
     }
+    let retry = || {
+        knot_axis::retry_transposed(
+            surface,
+            (u_range, v_range),
+            rule,
+            sign,
+            trim,
+            scale,
+            area_only,
+        )
+    };
     let splits = trim.splits_domain();
     let mut breaks = if splits {
         trim.u_breaks(u_range)
@@ -6665,26 +6794,12 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
     if splits {
         let room = MAX_KNOT_ALIGNED_CELLS.saturating_sub(breaks.len());
         let Some(crossings) = trim.knot_crossing_breaks(u_range, &knots_v, room) else {
-            return knot_axis::retry::<_, AREA_ONLY>(
-                surface,
-                (u_range, v_range),
-                rule,
-                sign,
-                trim,
-                scale,
-            );
+            return retry();
         };
         breaks.extend(crossings);
     }
     if breaks.len() > MAX_KNOT_ALIGNED_CELLS {
-        return knot_axis::retry::<_, AREA_ONLY>(
-            surface,
-            (u_range, v_range),
-            rule,
-            sign,
-            trim,
-            scale,
-        );
+        return retry();
     }
     breaks.compact_sort_by(f64::total_cmp);
     breaks.dedup();
@@ -6768,7 +6883,8 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                     .saturating_mul(gauss_pts.len())
                     .saturating_mul(row_bound.unwrap_or(usize::MAX))
             });
-            let outcome = integrate_error_controlled::<_, AREA_ONLY>(
+            let outcome = integrate_error_controlled(
+                area_only,
                 surface,
                 (u_range, v_range),
                 &rule,
@@ -6788,7 +6904,7 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                 crate::perf::add_error_controlled_face(outcome.reading.is_none(), outcome.splits);
                 if let Some(reading) = outcome.reading {
                     if !outcome.caller_sums_unread {
-                        if !AREA_ONLY {
+                        if !area_only {
                             rule.record_flux(reading.flux(sign));
                         }
                         return Ok(Some(reading.finish(sign)));
@@ -6835,14 +6951,7 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                             ));
                         }
                         if chord_lines > budget {
-                            return knot_axis::retry::<_, AREA_ONLY>(
-                                surface,
-                                (u_range, v_range),
-                                rule,
-                                sign,
-                                trim,
-                                scale,
-                            );
+                            return retry();
                         }
                     }
                     for &(a, b) in &spans {
@@ -6855,14 +6964,7 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                             let nv = knot_aligned_cells(p1 - p0, cell_v);
                             lines = lines.saturating_add(nv);
                             if lines > budget {
-                                return knot_axis::retry::<_, AREA_ONLY>(
-                                    surface,
-                                    (u_range, v_range),
-                                    rule,
-                                    sign,
-                                    trim,
-                                    scale,
-                                );
+                                return retry();
                             }
                             if preflight {
                                 continue;
@@ -6892,36 +6994,45 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                                 continue;
                             }
                             if let Some(rows) = rows.as_mut() {
-                                rows.add_window::<AREA_ONLY>(
-                                    &mut acc,
-                                    (u, gpu.w, u_scale),
-                                    (
-                                        p0,
-                                        p1,
-                                        nv,
-                                        (piece > 0 && piece < inner.len()).then_some(first + piece),
-                                    ),
-                                    rule.reference,
-                                    &mut scratch,
+                                by_area_mode!(
+                                    area_only,
+                                    AREA_ONLY,
+                                    rows.add_window::<AREA_ONLY>(
+                                        &mut acc,
+                                        (u, gpu.w, u_scale),
+                                        (
+                                            p0,
+                                            p1,
+                                            nv,
+                                            (piece > 0 && piece < inner.len())
+                                                .then_some(first + piece),
+                                        ),
+                                        rule.reference,
+                                        &mut scratch,
+                                    )
                                 );
                                 continue;
                             }
                             let dv_patch = (p1 - p0) / nv as f64;
                             let v_scale = dv_patch / 2.0;
-                            for iv in 0..nv {
-                                let v_mid = dv_patch.fma(iv as f64, p0) + v_scale;
-                                for gpv in gauss_pts {
-                                    let v = v_scale.fma(gpv.x, v_mid);
-                                    acc.add::<_, AREA_ONLY>(
-                                        surface,
-                                        u,
-                                        v,
-                                        gpu.w * gpv.w * u_scale * v_scale,
-                                        rule.reference,
-                                        &mut scratch,
-                                    );
+                            by_area_mode!(
+                                area_only,
+                                AREA_ONLY,
+                                for iv in 0..nv {
+                                    let v_mid = dv_patch.fma(iv as f64, p0) + v_scale;
+                                    for gpv in gauss_pts {
+                                        let v = v_scale.fma(gpv.x, v_mid);
+                                        acc.add::<_, AREA_ONLY>(
+                                            surface,
+                                            u,
+                                            v,
+                                            gpu.w * gpv.w * u_scale * v_scale,
+                                            rule.reference,
+                                            &mut scratch,
+                                        );
+                                    }
                                 }
-                            }
+                            );
                         }
                     }
                 }
@@ -6962,7 +7073,7 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
         }
         None => acc,
     };
-    if !AREA_ONLY {
+    if !area_only {
         rule.record_flux(acc.flux(sign));
     }
     Ok(Some(acc.finish(sign)))
@@ -7074,7 +7185,8 @@ struct KnotAlignedReuse<'r, 's> {
     clippy::too_many_lines,
     clippy::cast_precision_loss
 )]
-fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
+fn integrate_error_controlled<S: ParametricSurface>(
+    area_only: bool,
     surface: &S,
     (u_range, v_range): ((f64, f64), (f64, f64)),
     rule: &IntegrationRule<'_>,
@@ -7105,7 +7217,7 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
     // back then depend on neither the reference nor the request. The face
     // cache re-references a volume term on that premise, and a volume-only
     // reading must refine as a full one does.
-    let reference = if AREA_ONLY {
+    let reference = if area_only {
         rule.reference
     } else {
         // A point of the face: the first vertex of its trim, which lies on
@@ -7248,35 +7360,43 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
                 return;
             }
             if let Some(rows) = rows.as_mut() {
-                rows.add_window::<AREA_ONLY>(
-                    acc,
-                    (u, 1.0, 1.0),
-                    (p0, p1, nv, span),
-                    reference,
-                    scratch,
+                by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    rows.add_window::<AREA_ONLY>(
+                        acc,
+                        (u, 1.0, 1.0),
+                        (p0, p1, nv, span),
+                        reference,
+                        scratch,
+                    )
                 );
                 return;
             }
             let dv_patch = (p1 - p0) / nv as f64;
             let v_scale = dv_patch / 2.0;
-            for iv in 0..nv {
-                let v_mid = dv_patch.fma(iv as f64, p0) + v_scale;
-                for gpv in gauss_pts {
-                    let v = v_scale.fma(gpv.x, v_mid);
-                    acc.add::<_, AREA_ONLY>(surface, u, v, gpv.w * v_scale, reference, scratch);
+            by_area_mode!(
+                area_only,
+                AREA_ONLY,
+                for iv in 0..nv {
+                    let v_mid = dv_patch.fma(iv as f64, p0) + v_scale;
+                    for gpv in gauss_pts {
+                        let v = v_scale.fma(gpv.x, v_mid);
+                        acc.add::<_, AREA_ONLY>(surface, u, v, gpv.w * v_scale, reference, scratch);
+                    }
                 }
-            }
+            );
         });
         result.map(|()| lines)
     };
-    let moments = if AREA_ONLY {
+    let moments = if area_only {
         rule.moments
     } else {
         MomentRequest::Full
     };
     let template = Accumulator {
         moments,
-        out_reference: (!AREA_ONLY).then_some(rule.reference),
+        out_reference: (!area_only).then_some(rule.reference),
         ..Accumulator::default()
     };
     let mut outcome = error_control::integrate(
@@ -7285,14 +7405,14 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
             cell_u,
             order: rule.order,
             template: &template,
-            area_only: AREA_ONLY,
+            area_only,
             budget,
             row_bound,
         },
         count,
         row,
     );
-    if !AREA_ONLY && let Some(reading) = outcome.reading.as_mut() {
+    if !area_only && let Some(reading) = outcome.reading.as_mut() {
         // The reading about `R₀` is finite (the rule returns none
         // otherwise), so whether the face falls back is settled there. The
         // caller's sums are summed at other abscissae than the fixed rule's.
@@ -7652,169 +7772,137 @@ macro_rules! define_trimmed_integrator {
             scale: PatchScale,
             apex_v: Option<f64>,
         ) -> Result<FaceContribution, CheckError> {
-            if uv.boundary.points.len() < 3 {
-                return $integrate::<_, AREA_ONLY>(
-                    surface,
-                    u_range,
-                    v_range,
-                    rule,
-                    sign,
-                    &UvTrim::holes_of(uv),
-                    scale,
-                );
-            }
-
-            let u_min = uv
-                .boundary
-                .points
-                .iter()
-                .map(|p| p.x())
-                .fold(f64::INFINITY, f64::min);
-            let v_min = uv
-                .boundary
-                .points
-                .iter()
-                .map(|p| p.y())
-                .fold(f64::INFINITY, f64::min);
-            let v_max = uv
-                .boundary
-                .points
-                .iter()
-                .map(|p| p.y())
-                .fold(f64::NEG_INFINITY, f64::max);
-            let tau = std::f64::consts::TAU;
-            let winding = uv.boundary.u_winding();
-            let branch = trimmed_branch(uv, apex_v.is_some());
-
-            if branch == TrimmedBranch::PolarCap {
-                // Polar cap (e.g. a sphere hemisphere bounded only by one latitude
-                // circle): the cap runs from that latitude to a pole. The winding sign
-                // (CCW vs CW boundary) selects which pole — the boundary's interior
-                // side — so the two hemispheres do not both integrate the whole sphere.
-                let v_pole = apex_v.unwrap_or(if winding >= 0.0 { v_range.1 } else { v_range.0 });
-                // A full-revolution hole at a latitude between the outer circle and the
-                // pole (the drilled-tunnel rim) clips the cap into a band: integrate
-                // only from the outer latitude to the hole, not on to the pole.
-                let v_far = uv
-                    .hole_vs
-                    .iter()
-                    .copied()
-                    // Same side of v_min as the pole (strict same sign → positive
-                    // product), and not coincident with v_min.
-                    .filter(|&hv| {
-                        (hv - v_min) * (v_pole - v_min) > 0.0 && (hv - v_min).abs() > 1e-9
-                    })
-                    .min_by(|a, b| (a - v_min).abs().total_cmp(&(b - v_min).abs()))
-                    .unwrap_or(v_pole);
-                let v_dom = (v_min.min(v_far), v_min.max(v_far));
-                $integrate::<_, AREA_ONLY>(
-                    surface,
-                    (u_min, u_min + tau),
-                    v_dom,
-                    rule,
-                    sign,
-                    &UvTrim::pockets_of(uv),
-                    scale,
-                )
-            } else if branch == TrimmedBranch::Strands {
-                // An outer wire that wraps the axis with no seam and climbs and
-                // falls (an oblique section's rim), or a latitude outer wire
-                // over an inner one that does: the face runs from the rim to
-                // the cone's apex, or between the wrapping rims of a band, not
-                // over the band of the outer rim's own `v` extent (nor from the
-                // latitude to the inner rim's mean `v`), which read such faces
-                // several percent to several times off. Every wrapping loop is
-                // a strand of that boundary; the face is where an odd number of
-                // them lie above.
-                let mut bands = vec![uv.boundary.clone().oriented_along_u()];
-                bands.extend(uv.bands.iter().cloned());
-                let (lo, hi) = bands
-                    .iter()
-                    .flat_map(|band| band.points.iter().map(|p| p.y()))
-                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-                        (lo.min(v), hi.max(v))
-                    });
-                let v_dom = match apex_v {
-                    None => (lo, hi),
-                    // A strand at the apex (a sampled degenerate apex edge)
-                    // projects to it only to rounding.
-                    Some(apex) if apex <= 1e-9f64.mul_add(hi - lo, lo) => (apex.min(lo), hi),
-                    // Below the apex (`v < 0`) the cone's chart is the
-                    // carrier's mirror image across its axis, which reads the
-                    // area but not the moments; across it, the boundary is not
-                    // on one nappe. The cone arm charts every face at `v > 0`
-                    // (`upper_nappe_cone`), so only a strand it cannot place
-                    // gets here: refuse rather than return either.
-                    Some(_) => {
-                        return Err(CheckError::IntegrationFailed(
-                            "a cone face's wrapping boundary reaches below its apex".into(),
-                        ));
-                    }
-                };
-                $integrate::<_, AREA_ONLY>(
-                    surface,
-                    (u_min, u_min + tau),
-                    v_dom,
-                    rule,
-                    sign,
-                    &UvTrim::wrapping_boundary(&uv.pockets, &bands),
-                    scale,
-                )
-            } else if branch == TrimmedBranch::FullRevolution {
-                // A lone wrapping loop on a cylinder bounds no finite face on
-                // its own: integrate the whole revolution over its v-extent,
-                // as this path always has.
-                $integrate::<_, AREA_ONLY>(
-                    surface,
-                    (u_min, u_min + tau),
-                    (v_min, v_max),
-                    rule,
-                    sign,
-                    &UvTrim::holes_of(uv),
-                    scale,
-                )
-            } else if branch == TrimmedBranch::Collapsed {
-                // Collapsed polygon (e.g. a closed torus whose seam projects to a
-                // point): trust the analytic full-domain range from `face_uv_bounds`.
-                $integrate::<_, AREA_ONLY>(
-                    surface,
-                    u_range,
-                    v_range,
-                    rule,
-                    sign,
-                    &UvTrim::holes_of(uv),
-                    scale,
-                )
-            } else if let TrimmedBranch::WiderThanOneTurn(u_max) = branch {
-                // The outline closes without winding (it climbs a seam and
-                // comes back down it) yet spans more than one period: a full
-                // rim plus a tab beyond it, as on a thread's chamfer cone.
-                // Wrapping abscissae into one period around the outline's
-                // centre cannot read such a loop: part of it is counted twice
-                // and part never. It is simple in the unwrapped chart, so
-                // integrate it there, over its own extent, unwrapped.
-                $integrate::<_, AREA_ONLY>(
-                    surface,
-                    (u_min, u_max),
-                    v_range,
-                    rule,
-                    sign,
-                    &UvTrim::new(Some(&uv.boundary), &[], &[], false),
-                    scale,
-                )
-            } else {
-                $integrate::<_, AREA_ONLY>(
-                    surface,
-                    u_range,
-                    v_range,
-                    rule,
-                    sign,
-                    &UvTrim::boundary_of(uv),
-                    scale,
-                )
-            }
+            with_trimmed_domain((u_range, v_range), uv, apex_v, &|(u, v), trim| {
+                $integrate::<_, AREA_ONLY>(surface, u, v, rule, sign, trim, scale)
+            })
         }
     };
+}
+
+// Domain selection depends on the outline, not on the surface type or
+// the requested moments. Dispatch once per domain, never per sample.
+// The callback borrows the wrapping bands only for the duration of the read.
+type DomainReader<'a> = dyn Fn(UvBounds, &UvTrim<'_>) -> Result<FaceContribution, CheckError> + 'a;
+
+#[inline(never)]
+fn with_trimmed_domain(
+    (u_range, v_range): UvBounds,
+    uv: &FaceUv,
+    apex_v: Option<f64>,
+    integrate: &DomainReader<'_>,
+) -> Result<FaceContribution, CheckError> {
+    if uv.boundary.points.len() < 3 {
+        return integrate((u_range, v_range), &UvTrim::holes_of(uv));
+    }
+
+    let u_min = uv
+        .boundary
+        .points
+        .iter()
+        .map(|p| p.x())
+        .fold(f64::INFINITY, f64::min);
+    let v_min = uv
+        .boundary
+        .points
+        .iter()
+        .map(|p| p.y())
+        .fold(f64::INFINITY, f64::min);
+    let v_max = uv
+        .boundary
+        .points
+        .iter()
+        .map(|p| p.y())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let tau = std::f64::consts::TAU;
+    let winding = uv.boundary.u_winding();
+    let branch = trimmed_branch(uv, apex_v.is_some());
+
+    if branch == TrimmedBranch::PolarCap {
+        // Polar cap (e.g. a sphere hemisphere bounded only by one latitude
+        // circle): the cap runs from that latitude to a pole. The winding sign
+        // (CCW vs CW boundary) selects which pole — the boundary's interior
+        // side — so the two hemispheres do not both integrate the whole sphere.
+        let v_pole = apex_v.unwrap_or(if winding >= 0.0 { v_range.1 } else { v_range.0 });
+        // A full-revolution hole at a latitude between the outer circle and the
+        // pole (the drilled-tunnel rim) clips the cap into a band: integrate
+        // only from the outer latitude to the hole, not on to the pole.
+        let v_far = uv
+            .hole_vs
+            .iter()
+            .copied()
+            // Same side of v_min as the pole (strict same sign → positive
+            // product), and not coincident with v_min.
+            .filter(|&hv| (hv - v_min) * (v_pole - v_min) > 0.0 && (hv - v_min).abs() > 1e-9)
+            .min_by(|a, b| (a - v_min).abs().total_cmp(&(b - v_min).abs()))
+            .unwrap_or(v_pole);
+        let v_dom = (v_min.min(v_far), v_min.max(v_far));
+        integrate(((u_min, u_min + tau), v_dom), &UvTrim::pockets_of(uv))
+    } else if branch == TrimmedBranch::Strands {
+        // An outer wire that wraps the axis with no seam and climbs and
+        // falls (an oblique section's rim), or a latitude outer wire
+        // over an inner one that does: the face runs from the rim to
+        // the cone's apex, or between the wrapping rims of a band, not
+        // over the band of the outer rim's own `v` extent (nor from the
+        // latitude to the inner rim's mean `v`), which read such faces
+        // several percent to several times off. Every wrapping loop is
+        // a strand of that boundary; the face is where an odd number of
+        // them lie above.
+        let mut bands = vec![uv.boundary.clone().oriented_along_u()];
+        bands.extend(uv.bands.iter().cloned());
+        let (lo, hi) = bands
+            .iter()
+            .flat_map(|band| band.points.iter().map(|p| p.y()))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                (lo.min(v), hi.max(v))
+            });
+        let v_dom = match apex_v {
+            None => (lo, hi),
+            // A strand at the apex (a sampled degenerate apex edge)
+            // projects to it only to rounding.
+            Some(apex) if apex <= 1e-9f64.mul_add(hi - lo, lo) => (apex.min(lo), hi),
+            // Below the apex (`v < 0`) the cone's chart is the
+            // carrier's mirror image across its axis, which reads the
+            // area but not the moments; across it, the boundary is not
+            // on one nappe. The cone arm charts every face at `v > 0`
+            // (`upper_nappe_cone`), so only a strand it cannot place
+            // gets here: refuse rather than return either.
+            Some(_) => {
+                return Err(CheckError::IntegrationFailed(
+                    "a cone face's wrapping boundary reaches below its apex".into(),
+                ));
+            }
+        };
+        integrate(
+            ((u_min, u_min + tau), v_dom),
+            &UvTrim::wrapping_boundary(&uv.pockets, &bands),
+        )
+    } else if branch == TrimmedBranch::FullRevolution {
+        // A lone wrapping loop on a cylinder bounds no finite face on
+        // its own: integrate the whole revolution over its v-extent,
+        // as this path always has.
+        integrate(
+            ((u_min, u_min + tau), (v_min, v_max)),
+            &UvTrim::holes_of(uv),
+        )
+    } else if branch == TrimmedBranch::Collapsed {
+        // Collapsed polygon (e.g. a closed torus whose seam projects to a
+        // point): trust the analytic full-domain range from `face_uv_bounds`.
+        integrate((u_range, v_range), &UvTrim::holes_of(uv))
+    } else if let TrimmedBranch::WiderThanOneTurn(u_max) = branch {
+        // The outline closes without winding (it climbs a seam and
+        // comes back down it) yet spans more than one period: a full
+        // rim plus a tab beyond it, as on a thread's chamfer cone.
+        // Wrapping abscissae into one period around the outline's
+        // centre cannot read such a loop: part of it is counted twice
+        // and part never. It is simple in the unwrapped chart, so
+        // integrate it there, over its own extent, unwrapped.
+        integrate(
+            ((u_min, u_max), v_range),
+            &UvTrim::new(Some(&uv.boundary), &[], &[], false),
+        )
+    } else {
+        integrate((u_range, v_range), &UvTrim::boundary_of(uv))
+    }
 }
 
 /// The reading `define_trimmed_integrator` takes of a face's projected
