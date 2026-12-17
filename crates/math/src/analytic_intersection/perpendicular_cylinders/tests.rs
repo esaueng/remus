@@ -343,16 +343,22 @@ fn crossing_scale_is_inclusive_in_both_orders() {
 
 #[test]
 fn shifted_diagonals_check_the_exact_crossing_before_rounding() {
-    let limit = 2.0_f64.powi(26);
     // The crossing is ±(limit + delta, 0, 0), even when the addition
     // rounds back to limit. Neither origin alone determines its scale.
-    for sign in [-1.0, 1.0] {
-        for delta in [-1.0, -2.0_f64.powi(-30), 0.0, 2.0_f64.powi(-30), 1.0] {
-            let x = sign * (limit - 1.0);
-            let y = sign * (1.0 + delta);
-            let a = CylindricalSurface::new(Point3::new(x, -y, 0.0), X + Y, 1.0).unwrap();
-            let b = CylindricalSurface::new(Point3::new(x, y, 0.0), X - Y, 2.0).unwrap();
-            check_qualification(&a, &b, delta <= 0.0);
+    for exponent in [-1022, -838, 0, 990] {
+        let r = 2.0_f64.powi(exponent);
+        let limit = r * 2.0_f64.powi(26);
+        for sign in [-1.0, 1.0] {
+            for delta in [-1.0, -2.0_f64.powi(-30), 0.0, 2.0_f64.powi(-30), 1.0] {
+                let x = sign * (limit - r);
+                let y = sign * (1.0 + delta) * r;
+                for (a, b) in signed_pairs(X + Y, X - Y) {
+                    let run = CylindricalSurface::new(Point3::new(x, -y, 0.0), a, r).unwrap();
+                    let branch =
+                        CylindricalSurface::new(Point3::new(x, y, 0.0), b, 2.0 * r).unwrap();
+                    check_qualification(&run, &branch, delta <= 0.0);
+                }
+            }
         }
     }
 }
@@ -363,4 +369,73 @@ fn shared_origin_still_needs_room_for_the_frame_offsets() {
     let a = CylindricalSurface::new(center, X, f64::MAX / 8.0).unwrap();
     let b = CylindricalSurface::new(center, Y, f64::MAX / 4.0).unwrap();
     check_qualification(&a, &b, false);
+}
+
+fn signed_pairs(a: Vec3, b: Vec3) -> [(Vec3, Vec3); 4] {
+    [(a, b), (a, -b), (-a, b), (-a, -b)]
+}
+
+fn check_scaled_trims(
+    run: &CylindricalSurface,
+    branch: &CylindricalSurface,
+    center: Point3,
+    s: f64,
+) {
+    let sections = exact_perpendicular_cylinder_sections(run, branch)
+        .unwrap()
+        .unwrap();
+    for section in sections {
+        for t in [0.0, std::f64::consts::PI] {
+            // Rescale before computing lengths to avoid squaring extreme radii.
+            let offset = (section.evaluate(t) - center) * s.recip();
+            let upper = section
+                .upper_domain()
+                .is_some_and(|(lo, hi)| (lo..=hi).contains(&t));
+            assert_eq!(upper, offset.dot(branch.axis()) > 0.0);
+            for cylinder in [run, branch] {
+                let radius = offset.cross(cylinder.axis()).length();
+                assert!((radius - cylinder.radius() / s).abs() < 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn crossing_is_independent_of_axis_signs_and_order_at_extreme_scales() {
+    let a = Vec3::new(1.0, 22.0, 0.0);
+    let b = Vec3::new(22.0, -1.0, 0.0);
+    // With s = 2^-838 one orientation used to lose the low determinant
+    // term to the product range guard while correcting the quotient.
+    for exponent in [0, -838, -1022, 1000] {
+        let s = 2.0_f64.powi(exponent);
+        for slide in [0.0, -4.0, 8.0] {
+            let o = ORIGIN + a * (slide * s);
+            let p = Point3::new(s, 0.0, 0.0) - b * (slide * s);
+            let center = ORIGIN + a * (s / 485.0);
+            for (u, v) in signed_pairs(a, b) {
+                let small = CylindricalSurface::new(o, u, s).unwrap();
+                let large = CylindricalSurface::new(p, v, 2.0 * s).unwrap();
+                check_qualification(&small, &large, true);
+                check_scaled_trims(&small, &large, center, s);
+                check_scaled_trims(&large, &small, center, s);
+
+                // Even the smallest nonzero out-of-plane offset is skew.
+                let skew = CylindricalSurface::new(p + Z * f64::from_bits(1), v, 2.0 * s).unwrap();
+                check_qualification(&small, &skew, false);
+            }
+        }
+    }
+}
+
+#[test]
+fn large_origins_preserve_products_with_tiny_direction_components() {
+    // Scaling all the way down to unit origins would push the y coordinate
+    // times the low term of the determinant below the product range.
+    let s = 2.0_f64.powi(700);
+    let e = 2.0_f64.powi(-470);
+    for (a, b) in signed_pairs(X + Y * e, X * e - Y) {
+        let run = CylindricalSurface::new(ORIGIN, a, s).unwrap();
+        let branch = CylindricalSurface::new(Point3::new(s, 0.0, 0.0), b, 2.0 * s).unwrap();
+        check_qualification(&run, &branch, true);
+    }
 }

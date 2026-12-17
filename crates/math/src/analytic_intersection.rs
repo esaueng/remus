@@ -4503,6 +4503,32 @@ mod perpendicular_cylinders {
         }
     }
 
+    // Give each unoriented line one direction before ordering the pair by
+    // its minor. Keep the caller's signed axes for the carriers and trims.
+    fn line_direction(axis: Vec3) -> Vec3 {
+        if axis.0.iter().find(|&&x| x != 0.0).is_some_and(|&x| x < 0.0) {
+            -axis
+        } else {
+            axis
+        }
+    }
+
+    // Scale tiny origins up so low terms of the quotient residual stay
+    // representable. Scale large ones down only for overflow headroom:
+    // tiny direction products can still need the original magnitude.
+    fn crossing_unit(o: Point3, p: Point3, limit: f64) -> f64 {
+        let coords = o.0.into_iter().chain(p.0).map(f64::abs);
+        let largest = coords.clone().fold(f64::MIN_POSITIVE, f64::max);
+        // With |D| >= 1/2 the crossing is bounded by 9 times the
+        // largest origin component. Leave room below the 2^1000 product
+        // ceiling, without shifting any input or the limit below unity.
+        let smallest = coords.filter(|&x| x > 0.0).fold(limit, f64::min);
+        let down = (largest / 2.0_f64.powi(995)).min(smallest);
+        let magnitude = down.max(1.0).min(largest);
+        // Clear the significand to make the change of units exact.
+        f64::from_bits(magnitude.to_bits() & 0x7ff0_0000_0000_0000)
+    }
+
     // Solve in a coordinate plane where the axes have a well-conditioned
     // minor. At least one has magnitude >= 1/sqrt(3) for orthonormal axes.
     // Round both products alike (no fused cross product) so swapping the
@@ -4512,6 +4538,7 @@ mod perpendicular_cylinders {
         if !o.0.iter().chain(&p.0).all(|x| x.is_finite()) {
             return None;
         }
+        let (a, b) = (line_direction(a), line_direction(b));
         let mut dot = AxisExpansion::default();
         for i in 0..3 {
             dot.add_product(a.0[i], b.0[i])?;
@@ -4533,7 +4560,8 @@ mod perpendicular_cylinders {
             (p, b, o, a)
         };
         // Keep the two stored origins separate even when p - o rounds.
-        let delta = std::array::from_fn(|k| [p.0[k], -o.0[k]]);
+        let unit = crossing_unit(o, p, limit);
+        let delta = std::array::from_fn(|k| [p.0[k] / unit, -o.0[k] / unit]);
         if !coplanar_delta(delta, a, b)? {
             return None;
         }
@@ -4554,7 +4582,7 @@ mod perpendicular_cylinders {
             }
             let mut numerator = AxisExpansion::default();
             for &term in &denominator.0 {
-                numerator.add_product(term, o.0[k])?;
+                numerator.add_product(term, o.0[k] / unit)?;
             }
             for (row, factor) in [(i, b.0[j]), (j, -b.0[i])] {
                 for d in delta[row] {
@@ -4563,7 +4591,7 @@ mod perpendicular_cylinders {
                     }
                 }
             }
-            center.0[k] = coordinate(numerator, &denominator, limit)?;
+            center.0[k] = coordinate(numerator, &denominator, limit / unit)? * unit;
         }
         Some(center)
     }
