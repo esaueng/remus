@@ -95,7 +95,11 @@ pub(super) fn full_turn_rims(
     let mut sweep = [0.0_f64; 2];
     for oe in topo.wire(face.outer_wire())?.edges() {
         let edge = topo.edge(oe.edge())?;
-        let reach = tol.linear.max(edge.tolerance().unwrap_or(0.0));
+        // The linear tolerance, never an edge's own: the marcher lands exits
+        // on the sampled band's edge, so a rim tilted or shifted within a
+        // loose edge tolerance (an import's) would move them off the face's
+        // real boundary. Such a face stays unproved.
+        let reach = tol.linear;
         match edge.curve() {
             EdgeCurve::Circle(circle) => {
                 let d = circle.center() - parallels.base;

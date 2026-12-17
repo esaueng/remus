@@ -165,3 +165,58 @@ fn holed_partial_and_pointed_bands_prove_nothing() {
     let (topo, pointed) = cone_side(2.0);
     assert_eq!(proof(&topo, pointed), BandProof::Bounded, "pointed cone");
 }
+
+/// A radius-10 wall from `z = 0` to `z = 4` whose bottom rim is turned by
+/// `tilt` about `x` (its `+x` point stays at `z = 0`), every edge stating
+/// `edge_tolerance`.
+fn wall_with_tilted_rim(tilt: f64, edge_tolerance: f64) -> (Topology, FaceId) {
+    let mut topo = Topology::new();
+    let bottom_v = vertex(&mut topo, 10.0, 0.0, 0.0);
+    let top_v = vertex(&mut topo, 10.0, 0.0, 4.0);
+    let (sin_t, cos_t) = tilt.sin_cos();
+    let tilted = Circle3D::new_with_ref(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, -sin_t, cos_t),
+        10.0,
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let mut bottom = Edge::new(bottom_v, bottom_v, EdgeCurve::Circle(tilted));
+    bottom.set_trim(Some((0.0, TAU)));
+    let bottom = topo.add_edge(bottom);
+    let top = rim(&mut topo, top_v, top_v, 4.0, 10.0, TAU);
+    let seam = topo.add_edge(Edge::new(bottom_v, top_v, EdgeCurve::Line));
+    for edge in [bottom, top, seam] {
+        topo.edge_mut(edge)
+            .unwrap()
+            .set_tolerance(Some(edge_tolerance))
+            .unwrap();
+    }
+    let cylinder = FaceSurface::Cylinder(
+        CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0)
+            .unwrap(),
+    );
+    let wall = face(
+        &mut topo,
+        vec![
+            OrientedEdge::new(bottom, true),
+            OrientedEdge::new(seam, true),
+            OrientedEdge::new(top, false),
+            OrientedEdge::new(seam, false),
+        ],
+        cylinder,
+    );
+    (topo, wall)
+}
+
+#[test]
+fn a_rim_off_its_parallel_within_a_loose_edge_tolerance_proves_nothing() {
+    // Tilted 1e-3: the rim strays 0.01 from z = 0, inside the 0.011 its
+    // edges state. Its sampled band edge is not the face's boundary, so
+    // exits must not be moved onto it.
+    let (topo, wall) = wall_with_tilted_rim(1e-3, 0.011);
+    assert_eq!(proof(&topo, wall), BandProof::Bounded, "tilted rim");
+    // The same loose tolerance on level rims takes nothing away.
+    let (topo, wall) = wall_with_tilted_rim(0.0, 0.011);
+    assert_eq!(proof(&topo, wall), BandProof::Rims, "level rims");
+}
