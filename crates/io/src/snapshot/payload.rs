@@ -50,6 +50,8 @@ use crate::arena_io::codec::{
 };
 use crate::limits::ImportLimits;
 
+mod section_codec;
+
 /// Every arena slot in the view, live or retired.
 pub(super) fn slot_count(view: &TopologyView<'_>) -> usize {
     [

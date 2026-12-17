@@ -62,10 +62,14 @@ use crate::IoError;
 #[cfg(test)]
 use crate::limits::ensure_input_size;
 use crate::limits::{ImportLimits, ensure_limit};
+use crate::perpendicular_section::PerpendicularSectionRecord;
 
 pub(crate) mod codec;
 #[cfg(test)]
 mod codec_oracle_tests;
+mod section_codec;
+#[cfg(test)]
+mod section_tests;
 
 /// Serialized form of an [`EdgeCurve`].
 #[derive(Debug, Clone)]
@@ -77,18 +81,27 @@ enum SerEdgeCurve {
     Ellipse(Ellipse3D),
     Hyperbola(Hyperbola3D),
     Parabola(Parabola3D),
+    /// An unequal-radius perpendicular cylinder section (arena format 6
+    /// only; see [`crate::perpendicular_section`]). Read by replay only
+    /// once the live edge variant lands.
+    #[cfg_attr(not(test), allow(dead_code))]
+    PerpendicularCylinderSection(PerpendicularSectionRecord),
 }
 
 impl SerEdgeCurve {
-    fn into_curve(self) -> EdgeCurve {
-        match self {
+    /// The live carrier, or `None` for a carrier this build's topology has
+    /// no variant for (a perpendicular cylinder section, until the live
+    /// `EdgeCurve` variant lands). Never a substitute carrier.
+    fn into_curve(self) -> Option<EdgeCurve> {
+        Some(match self {
             Self::Line => EdgeCurve::Line,
             Self::NurbsCurve(c) => EdgeCurve::NurbsCurve(c),
             Self::Circle(c) => EdgeCurve::Circle(c),
             Self::Ellipse(e) => EdgeCurve::Ellipse(e),
             Self::Hyperbola(h) => EdgeCurve::Hyperbola(h),
             Self::Parabola(pb) => EdgeCurve::Parabola(pb),
-        }
+            Self::PerpendicularCylinderSection(_) => return None,
+        })
     }
 }
 
@@ -131,6 +144,10 @@ enum SerEdgeCurveView<'a> {
     Ellipse(&'a Ellipse3D),
     Hyperbola(&'a Hyperbola3D),
     Parabola(&'a Parabola3D),
+    /// Copied, not borrowed: the record is a few numbers. No live curve
+    /// produces it yet, so only the staged arena v6 tests build it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    PerpendicularCylinderSection(PerpendicularSectionRecord),
 }
 
 impl<'a> SerEdgeCurveView<'a> {
@@ -2266,7 +2283,12 @@ fn replay_document_into(
                 reason: format!("invalid arena NURBS curve: {err}"),
             })?;
         }
-        let curve = e.curve.into_curve();
+        let curve = e.curve.into_curve().ok_or_else(|| {
+            arena_edge_error(
+                index,
+                "perpendicular cylinder section carriers have no topology variant in this build",
+            )
+        })?;
         if let Some(defect) = curve_carrier_defect(&curve) {
             return Err(IoError::ParseError {
                 reason: analytic_carrier_error(
@@ -3669,6 +3691,9 @@ fn owned_curve(curve: SerEdgeCurveView<'_>) -> SerEdgeCurve {
         SerEdgeCurveView::Ellipse(curve) => SerEdgeCurve::Ellipse(curve.clone()),
         SerEdgeCurveView::Hyperbola(curve) => SerEdgeCurve::Hyperbola(curve.clone()),
         SerEdgeCurveView::Parabola(curve) => SerEdgeCurve::Parabola(curve.clone()),
+        SerEdgeCurveView::PerpendicularCylinderSection(record) => {
+            SerEdgeCurve::PerpendicularCylinderSection(record)
+        }
     }
 }
 
