@@ -1181,6 +1181,18 @@ New capabilities pick a module first: see [WASM module tiers](#wasm-module-tiers
 | Oracle qualification: identical bodies pass, a 0.25 larger boss, a missing R1 round and a 1.1e-3 corner notch (the generator's narrowest sliver, also beside a vertex loosened to 0.01) are not passed, seed 549/1's sliver face with every corner on the edited body is not passed, a 0.2 thick block is no limit, the off-axis-side resize passes, a detached boss is a limit, a few generated cases end to end (tests) | `edit-qualify/tests/oracle.rs` |
 | Emitted repro bundles replayed through `replay_edit`'s own code to the qualifier's outcome: a split face move (`"all"`), one band of a two-band blend (`"near"`), a passing resize; skeletons asserting the failure (tests) | `edit-qualify/tests/replay.rs` |
 
+### Native tool: blend-qualify (`tools/blend-qualify/src/`)
+| Task | File(s) |
+|------|---------|
+| Blend qualification CLI: `run` (seed range per family, isolated cases, ledger, repro bundles, `--baseline` gate), `case`, `recipe`, `gate`, `baseline`, and the `worker` subprocess entry point | `blend-qualify/src/main.rs` |
+| Recipe model (part, fillet or equal-setback chamfer, selection, size) and the seeded `block-boss` and `pipe-tee` generators with their six-rung size ladders | `blend-qualify/src/recipe.rs` |
+| Part construction (block + boss fused and unified; run and branch cylinders fused, optional through bores), geometric selectors (one edge, tangent chain, all seams, a feature's edges), the wasm `fillet`/`chamfer` routes, and the fillet's G1 ridgeline expansion the oracle judges over | `blend-qualify/src/build.rs` |
+| The twin-free oracle: validation and closed meshes, convexity, no selected edge left sharp, volume sign, exact closed forms (box edge, circular rim), a zone envelope, material probes and exact bidirectional surface distance outside the zone (mesh fallback with slack where the exact query cannot read), refusal classification and input-damage checks | `blend-qualify/src/oracle.rs` |
+| Surface sampling, point–triangle distance and a triangle BVH with three-ray parity for the probes | `blend-qualify/src/probe.rs` |
+| `SplitMix64`, and the bounded worker subprocesses with their parallel driver | `blend-qualify/src/rng.rs`, `blend-qualify/src/runner.rs` |
+| Ledger (verdicts by operation and selection, classes, wrong cases, closed-form passes, timing, gap rate), Markdown, the committed baseline and the gate | `blend-qualify/src/ledger.rs` |
+| Oracle qualification: box-edge fillet and chamfer pass against their closed forms; a far notch, a lump, an unblended edge and a doubled radius are `wrong`; a refusal is a limit or gap by its kind; the #2429 tee passes; a one-edge fillet is judged over its ridgeline; a small `run` gates against its own baseline (tests) | `blend-qualify/tests/oracle.rs`, `blend-qualify/tests/run.rs` |
+
 ## Ripple-Effect Checklists
 
 **These enums appear in `match` arms across many files. Adding a variant requires updating

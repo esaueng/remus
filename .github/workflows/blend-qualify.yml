@@ -1,0 +1,88 @@
+name: Blend Qualification
+
+on:
+  schedule:
+    # Nightly, after the edit qualification (04:11) and clear of parity (05:43).
+    - cron: "37 4 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Seed range A..B for both families (the gate only applies to each baseline's range)
+        required: false
+        default: ""
+        type: string
+
+# Generated parts only: no corpus, no write token.
+permissions: {}
+
+concurrency:
+  group: blend-qualify
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  run:
+    name: Blend ledger (${{ matrix.family }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Each range must match tools/blend-qualify/baseline/<family>.json.
+          - family: block-boss
+            nightly_seeds: "0..1000"
+          - family: pipe-tee
+            nightly_seeds: "0..300"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build
+        run: cargo build -p remus-blend-qualify --profile ci-test
+      - name: Run seeded cases and apply the gate
+        env:
+          FAMILY: ${{ matrix.family }}
+          NIGHTLY_SEEDS: ${{ matrix.nightly_seeds }}
+          SEEDS: ${{ inputs.seeds || matrix.nightly_seeds }}
+        run: |
+          [[ "$SEEDS" =~ ^[0-9]+\.\.[0-9]+$ ]] || { echo "bad seed range $SEEDS" >&2; exit 2; }
+          # Compare as integers, so "00..0100" is the baseline range too.
+          SEEDS="$((10#${SEEDS%%..*}))..$((10#${SEEDS##*..}))"
+          gate=()
+          if [ "$SEEDS" = "$NIGHTLY_SEEDS" ]; then
+            gate=(--baseline "tools/blend-qualify/baseline/$FAMILY.json")
+          fi
+          set +e
+          target/ci-test/remus-blend-qualify run \
+            --family "$FAMILY" \
+            --seeds "$SEEDS" \
+            --output "$RUNNER_TEMP/blend-qualify" \
+            --jobs "$(nproc)" \
+            --timeout-ms 60000 \
+            "${gate[@]}" 2> "$RUNNER_TEMP/blend-qualify.log"
+          status=$?
+          set -e
+          tail -n 40 "$RUNNER_TEMP/blend-qualify.log"
+          cat "$RUNNER_TEMP/blend-qualify/ledger.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Upload ledger and repros
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blend-qualify-${{ matrix.family }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/blend-qualify/ledger.json
+            ${{ runner.temp }}/blend-qualify/ledger.md
+            ${{ runner.temp }}/blend-qualify/cases.jsonl
+            ${{ runner.temp }}/blend-qualify/repros
+            ${{ runner.temp }}/blend-qualify.log
+          if-no-files-found: warn
+          retention-days: 30
