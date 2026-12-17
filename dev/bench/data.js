@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797442672486,
+  "lastUpdate": 1797515278381,
   "repoUrl": "https://github.com/esaueng/remus",
   "entries": {
     "Boolean perf": [
@@ -153943,6 +153943,304 @@ window.BENCHMARK_DATA = {
             "name": "blend_walker/plane_pair_steps",
             "value": 54438,
             "range": "± 594",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Peter",
+            "username": "petertoday",
+            "email": "171875562+petertoday@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3c579493f19a3397dcb36d9bd66042c27680f4d8",
+          "message": "feat(tools): add blend qualification, phase 1 (#2440)\n\nPhase 1 of the blend capability program\n(`docs/roadmap/blend-capability-program.md`). It adds\n`tools/blend-qualify` (`remus-blend-qualify`, native tier, `publish =\nfalse`) and a nightly gate `.github/workflows/blend-qualify.yml`.\n\n## Coverage\n\n**Recipes.** A recipe is seeded and reproducible from (family, seed,\ncase index), and serializes to JSON.\n- `block-boss` uses edit-qualify's part space exactly.\n- `pipe-tee` is the #2429 fitting:\n  - equal outer diameters 45 % of the time;\n  - through bores 60 % of the time;\n  - optionally off the origin.\n- Tees are not face-unified, matching the #2429 regression tests (see\nfindings).\n\n**Operations.** Both run the routes the wasm bindings use.\n- `fillet`: `filter_filletable_edges`, then `fillet_cascade`.\n- `chamfer` with equal setbacks: `planar_chamfer_with_origins`, kept\nonly if the shell is closed; otherwise the arena is restored and\n`chamfer_v2` runs.\n\n**Selections.** One edge, a tangent chain, all seam edges, or all edges\nof a feature.\n\n**Ladder.** Six rungs per seed: 0.04–0.8 × the part's scale, quantized\nto 1/32.\n\n## Oracle (no twin)\n\nThe oracle decides only what it can prove and abstains (`inconclusive`,\nwith a named reason) elsewhere.\n\n**Verdicts**\n\n| Verdict | Meaning |\n| --- | --- |\n| `pass` | The blend built and every check agrees. |\n| `limit` | Refusal typed `limit`. |\n| `gap` | Any other refusal. |\n| `wrong` | P0. Also covers a partial blend, and a refusal that changed\nits input. |\n| `inconclusive` | An undecided check, an open result mesh, a timeout or\na crash. |\n| `skipped` | The part failed to build, its input did not verify, or the\nselection was empty. |\n\n**Checks**, all documented in the README:\n- `validate_solid`, and a closed, manifold mesh.\n- No selected edge left sharp. An edge is blended only when every deep\nsample on it is proven off the result; all on is `wrong`; anything else\n(a mix, an undecided sample, or no sample deep enough to judge) abstains\n(`edge_sharpness`). Where no distance reading places a sample, it counts\nas off the result if the two material classifiers agree it lies strictly\non the side a correct blend leaves it. A sample off the result on the\nopposite side is `wrong` (`blend_wrong_side`). Result edges lying along\na selected edge between its samples (projecting strictly inside it),\nwith the input's two face normals, are `wrong` too (sharp spans). These\nchecks are sampled, not adversarially complete: see *Known limits* in\nthe README (#2466).\n- The blend's exact cross-section where it has one (a line between two\nplanes, a circle where a plane caps a coaxial cylinder): a fillet's arc\nor a chamfer's chord. An eligible edge no station can probe (each within\n1.5 setbacks of another edge) leaves the case undecided\n(`profile_unsampled`).\n- A chamfer's unselected G1 continuations stay on the result.\n- Convexity, per station, from the exact dihedral sign `(n_A × n_B) ·\nt`, with `t` the curve's exact derivative (a stationary parameter leaves\nthe station mixed).\n- Volume sign.\n- Exact closed forms where exact:\n  - box edge: `r²(cot(θ/2) − (π − θ)/2)·L`, or `½d² sin θ·L`;\n  - circular rim, by Pappus: `(1 − π/4)r²` or `d²/2`.\n- A zone-volume envelope.\n- Locality, with zone ρ = 2 × max(size, setback) + 4 deflections:\n- material probes (mesh ray parity and the exact classifier must agree);\n  - bidirectional surface distance outside the zone.\n- A refusal must leave everything reachable from the input untouched:\nthe solid, its shells and faces, wires, loops, coedges with pcurves and\nwinding, edges and vertices. An input that no longer reads after a\nrefusal is damaged.\n\n**Bands** are edit-qualify's:\n- surface: 1e-7·D + 2e-7 to agree; 1e-6·D + 4 × the loosest entity\ntolerance to differ;\n- volume: 1e-10·V + drift to agree; 1e-5·V + 10 × drift to differ.\n\n**Surface readings are proven intervals.** Points are judged by excess\ndistance (to the other body minus to their own).\n- Lower bound: the exact query only, on a body whose faces are all\nanalytic and whose edges are all lines and circles. On a NURBS face, or\na NURBS trim, it is a local estimate, so it bounds only from above.\n- Upper bounds: the exact query, a coincident mesh vertex, single-face\nqueries (which refuse uncertified trims), line/circle edge feet, and\nentities both bodies share.\n- The mesh bounds only from above (by two deflections) and never decides\na difference: a result's tessellation was seen 3.4 deflections off its\nsurface. A mesh distance below a proven lower bound is ignored.\n- The body's boundary test is not a reading. It tests trim membership\nagainst a 32-gon inscribed in each curved trim.\n- A geometric witness below a proven lower bound leaves the point\nundecided, never agreed.\n\n**Fillet ridgelines.** The walking fillet rounds whole G1 ridgelines\n(`g1_chain::g1_chains`). The oracle judges fillets over that expansion,\nrecorded as `zone_edges`.\n\n## Runner, ledger, gate\n\n- One worker subprocess per case, with a 60 s timeout and one retry at\n3×.\n- Outputs: `cases.jsonl`, `ledger.json`, `ledger.md`, and `repros/`\n(`recipe.json` + `row.json` for the first case of each wrong/gap class).\n- Classes are `verdict|family|op|kind|code|cause`, with numbers replaced\nby `#`.\n- Subcommands: `run`, `case`, `recipe`, `gate`, `baseline`.\n- The gate follows edit-qualify's rules: fail on any wrong or crash, a\nmissing row, a lost baseline pass, or a class above its baseline count.\n\n## Baseline (ci-test profile, **Linux**; block-boss at the merge with\nmain `62028648c`, pipe-tee at `0cf328e4` and reproduced at `62028648c`)\n\nGenerated on Linux (WSL Ubuntu), the nightly runner's platform. Some\nresults differ by platform (see findings).\n\n| Verdict | block-boss `0..1000` | pipe-tee `0..300` |\n| --- | ---: | ---: |\n| pass | 1,765 | 356 |\n| limit | 113 | 125 |\n| gap | 3,287 | 737 |\n| **wrong** | **12** | 0 |\n| inconclusive | 823 | 522 |\n| skipped | 0 | 60 |\n\n- Gap rates: 63.5 % (block-boss) and 60.5 % (pipe-tee).\n- Passes held to a closed form: 616 box edges and 75 circular rims.\n- Each family ran a second time on Linux, gated against the committed\nbaseline, and reproduced it case for case:\n  - pipe-tee: gate passed;\n  - block-boss: the only failures are the 12 `wrong` cases.\n\n**Why `inconclusive` is large:**\n\n| Reason | block-boss | pipe-tee |\n| --- | ---: | ---: |\n| `profile_unsampled` (alone or with others) | 430 | 28 |\n| other undecided readings (surface/profile points no certified reading\nplaces) | 42 | 100 |\n| result mesh open or non-manifold | 23 | 116 |\n| `edge_sharpness` (an edge not proven blended; mostly first rungs with\nno sample deep enough to judge) | 328 | 278 |\n\n**Timing.** Measured on one machine at `--jobs 4`, per seed:\n\n| Run | Seconds per seed |\n| --- | ---: |\n| block-boss | 1.7 |\n| pipe-tee | 5.8 |\n| edit-qualify, same machine | 3.3 |\n\nEdit-qualify's 1,000 seeds take 22–28 min on CI's 4-core runner. So each\nmatrix job is estimated at about half that, and both together at about\nedit-qualify's runner time. That is an estimate, not measured on CI.\n\n## Wrong findings (reported, not fixed here)\n\n12 cases at the merge with main `62028648c`, all block-boss, all proven\n(by validation, material probes, a closed form or exact surface\nreadings). At `0cf328e4` there were 33; the 21 of group 1 no longer\nreproduce (see *CI*).\n\n1. **Invalid body: Euler characteristic off by one (21 cases at\n`0cf328e4`; none at `62028648c`), #2442.**\n- Boss-foot seam chamfers (13): seeds 35/3–5, 153/3–5, 259/5, 364/2–5,\n686/4–5.\n- Boss-foot seam fillets (8): seeds 468/5, 658/5, 689/3–5, 713/5,\n844/3–4.\n   - Seed 35/3 example: V − E + F = 3, where 2 + L = 4 is expected.\n2. **Chamfer spreads silently along the selected edge's G1 run (9\ncases), #2443.** 89/0–2, 89/4–5, 882/0–1, 882/3, 882/5.\n- `chamfer_v2` refuses this case (`chamfer-tangent-chain-required`), but\nthe planar and analytic engines tried first build it.\n- 15 more rungs show the same defect but are `inconclusive`: 89/3,\n232/0–5, 534/0–5, 882/2, 882/4.\n3. **Chamfer bevels a boss rim tangent to its edge's line, 7.75 beyond\nthe edge's end (3 cases), #2444.** 376/1, 376/3–4. At rung 1 it removes\n4.0 mm³ more than the box-edge closed form. 376/0, 376/2 and 376/5 are\n`inconclusive`.\n\nThe 18 `inconclusive` defect rungs each have an ellipse edge, and the\nexact distance query refuses such a body. A certified ellipse distance\nwould decide them.\n\n**#2445 (closed) was an oracle false positive.** 432/5 came from a mesh\nlower bound: the tessellation lies 3.4 deflections off a boss wall that\nthe exact query puts the points on. It is now `inconclusive`\n(`profile_unsampled`).\n\nBecause the gate allows no `wrong`, **the block-boss nightly job will\nfail until these are fixed**. The pipe-tee job gates normally.\n\n**Other findings**\n- *Platform-dependent results.* The #2429 runout tee fillet has\nidentical vertices on Windows and Linux, but its walked surfaces differ\nslightly: volume 31265.816101 vs 31265.816050 at every deflection. The\ntessellator emits non-manifold edges on it depending on deflection: 2 at\nthe oracle's deflection on Linux (hence `result_mesh_open` on CI), 1 at\n0.005 on Windows. Seven block-boss chamfers refuse on one platform and\nbuild on the other. Hence the Linux baseline.\n- `unify_faces_checked` on an equal-diameter tee yields a body that\nvalidates but tessellates open.\n- 116 tee fillets (all but one on equal tees) validate but mesh open or\nnon-manifold, and are `inconclusive`.\n- 60 tee constructions are refused by the exact-only boolean policy.\n- A boolean cut of a 0.012-deep box into a tee's cap returns the tee\nunchanged, with no error. Seen while writing a test; not yet reduced.\n\n## Later phases (out of scope)\n\n- Shrinking, and bundles beyond `recipe.json` + `row.json`.\n- `resize_blend` sweeps.\n- Variable radius.\n- Vertex blends beyond those the selections produce.\n- Twins.\n- Recovering certified coverage: qualifying end-cap clearance for the\nprofile (most of `profile_unsampled`), and certified distances to\nellipse and walked carriers (most tee abstentions).\n\n## Tests\n\n`cargo test -p remus-blend-qualify --profile ci-test`: all pass on\nWindows and on Linux.\n- 22 unit tests: recipe determinism and round trip, ladder, coverage,\nclosed-form sections, ledger and gate, mesh vertex lookup, and the\ninterval reading. The interval tests cover local projections, mesh-only\nreadings, contradictory bounds (never agreeing), a mesh reading below a\ncertified bound, a point inside a bore between trim samples (real code\npath on a bored box), walked/elliptic trims not counting as global, the\nper-edge sharpness rule, a continuation past a selected arc or line not\nlying along it, and a stationary NURBS parameter leaving its station\nmixed.\n- 25 oracle tests:\n  - box-edge fillet and chamfer pass against their closed forms;\n- wrong bodies are caught: a far notch, a lump, an unblended edge, a\ndoubled radius, a chamfer in place of a fillet, a chamfer carried onto a\nshort unselected continuation;\n- refusals that move the input, replace a pcurve or delete the input are\n`wrong`;\n  - a fillet-area chamfer on an unprobeable 3-long edge does not pass;\n- seams left sharp do not pass: with one undecided sample, with a pad\nover one sample, with a pad over every station (sharp spans between\nthem), or too shallow to sample;\n- a station off the result counts only on the blended side: a 0.04 notch\nat a concave seam is `blend_wrong_side`, a 0.003 notch is undecided;\n- convexity is the exact dihedral sign: a concave seam 0.01 from a\ncorner reads concave, and the tee's outer seam concave and bore convex;\n  - a one-deflection change on a distant tee cap does not pass;\n  - refusal kinds;\n- the #2429 tee and a one-edge tee fillet are never called wrong. They\nare not pinned to `pass`, which depends on the platform's tessellation\nand on certification.\n- 1 `run` smoke test (finds the binary through `NEXTEST_BIN_EXE_*` under\nCI's nextest archive).\n\nOther checks:\n- clippy on the crate is clean. Locally, `-A\nclippy::missing_const_for_thread_local` was needed for a pre-existing\nremus-math error on this Windows toolchain.\n- `rustfmt --check` passes.\n- `scripts/check-boundaries.sh` and `scripts/check-doc-paths.sh` pass.\n\n## Review\n\nIndependent review by **gpt-6.2-sol** (high effort, standard tier,\nStandard access, static read-only) at 5cff53fc6, then scoped re-checks\nof 94bb2a648, e21adfd33, 6bc63efb1, e50bbe117, cc1c8fee0 and 5f2347679.\nEach fix has a regression test that fails on the code before it.\n\n**Round 1, at 5cff53fc6:** five findings, all fixed in 94bb2a648.\n\n| # | Finding | Status | Test |\n| --- | --- | --- | --- |\n| 1 | A chamfer of the fillet's area passes (profile never checked) |\nFixed, 94bb2a648; completed in e21adfd33 (re-check 1) |\n`a_chamfer_of_the_fillets_area_is_wrong` |\n| 2 | Local NURBS projection read as exact, giving false `wrong` |\nFixed, 94bb2a648; completed in e21adfd33 (re-check 3) |\n`a_local_projection_bounds_only_from_above` (unit) |\n| 3 | Mesh slack counted as agreement | Fixed, 94bb2a648 |\n`a_change_of_one_deflection_on_a_distant_tee_cap_does_not_pass`,\n`a_mesh_reading_decides_nothing_alone` (unit) |\n| 4 | Chamfer propagated onto a short unselected continuation passes |\nFixed, 94bb2a648 |\n`a_chamfer_carried_onto_a_short_unselected_continuation_is_wrong` |\n| 5 | A refusal that moves its input reads as gap/limit | Fixed,\n94bb2a648; extended in e21adfd33 (re-check 4) |\n`a_refusal_that_moves_its_input_is_wrong` |\n\n**Re-check, at 94bb2a648:** findings 3, 4 and 5 fixed for the reported\ncases; 1 and 2 not fully fixed; four new findings, all confirmed and\nfixed in e21adfd33.\n\n| # | Finding | Status | Test |\n| --- | --- | --- | --- |\n| R1 | An eligible edge with no profile probes lets a same-area chamfer\npass | Fixed, e21adfd33: abstain (`profile_unsampled`) |\n`a_short_edge_whose_profile_goes_unprobed_does_not_pass` |\n| R2 | The boundary test's sampled trim accepts points inside a bore,\noverriding a valid lower bound | Fixed, e21adfd33: the boundary test is\nno longer a reading; contradictory bounds are undecided |\n`a_point_in_a_bore_between_trim_samples_is_off_the_cap`,\n`a_witness_below_a_proven_bound_leaves_the_point_undecided` (unit) |\n| R3 | Analytic carriers don't certify the trim minimum (NURBS trims) |\nFixed, e21adfd33: lower bound only when every edge is a line or circle |\n`walked_or_conic_edges_keep_the_exact_query_local` (unit) |\n| R4 | The refusal check omits shells, loops, coedges and pcurves |\nFixed, e21adfd33: compares all reachable state |\n`a_refusal_that_replaces_a_pcurve_is_wrong` |\n\n**Second re-check, at e21adfd33:** R1 and R3 fixed; two regressions and\ntwo partial fixes, all confirmed and fixed in 6bc63efb1.\n\n| # | Finding | Status | Test |\n| --- | --- | --- | --- |\n| S1 | A refusal that deletes its input reads `inconclusive:\nrefusal_unverified` (R4 regression) | Fixed, 6bc63efb1: an input that\nread before and no longer reads is `refusal_changed_input` |\n`a_refusal_that_deletes_its_input_is_wrong` |\n| S2 | A mesh reading below a certified lower bound erases a proven\ndifference (R2 regression) | Fixed, 6bc63efb1: only geometric witnesses\ncan contradict a lower bound; a mesh distance below one is ignored |\n`a_mesh_reading_never_erases_a_certified_difference` (unit) |\n| S3 | A contradiction can still agree via the nudged lower bound (R2\npartial) | Fixed, 6bc63efb1: a contradicted point is undecided |\n`a_contradiction_never_agrees` (unit) |\n| S4 | R4 partial | Covered by S1 | — |\n\nAll three tests fail on e21adfd33. Both baselines, regenerated on Linux\nafter 6bc63efb1, are unchanged (no verdict moved), and gated reruns\nreproduce them.\n\nNone declined.\n- R4: the full-arena byte comparison the reviewer suggested was tried\nfirst. It flagged 22 of 120 sampled tee refusals that leave unreachable\nslots behind with the input untouched, so the check compares reachable\nstate instead. The topology has no sheet/solid shell flag to flip;\nshells are compared by their face lists.\n\n**Third re-check, at 6bc63efb1:** S1 and S2 fixed; S3 partly (its test\ndid not exercise the other-position guard); one new blocking finding,\nconfirmed and fixed in e50bbe117.\n\n| # | Finding | Status | Test |\n| --- | --- | --- | --- |\n| T1 | A selected edge whose deep samples all agree but one undecided is\nneither sharp nor undecided, so a result leaving it sharp passes |\nFixed, e50bbe117: per-edge tally; no sample off and some undecided is\n`undecided: edge_sharpness`; `edge_left_sharp` unchanged |\n`selected_edges_left_sharp_but_for_an_undecided_sample_do_not_pass`\n(real oracle path: seams left sharp but for a 2e-5 notch; `pass` on\n6bc63efb1),\n`an_edge_with_undecided_deep_samples_and_none_off_is_unproven` (unit) |\n| S3 | The contradiction test did not cover the other-position guard |\nFixed, e50bbe117: asserts a certified (no mesh slack) contradicted bound\nwithin the agreement band, which fails without the guard |\n`a_contradiction_never_agrees` (unit) |\n\n- Without more, T1's rule makes every correct walked fillet abstain: no\nreading certifies a lower bound on a result with NURBS carriers. A\nsample no distance reading places therefore counts as off the result\nwhen the material probes' two classifiers (exact and mesh parity, 2.5\ndeflections clear of the mesh) agree it lies strictly inside or outside.\nThat is the evidence the locality probes already use to call `wrong`. A\nsample left on the boundary reads `OnBoundary` to the exact classifier.\n- Verdict shift on Linux: block-boss 801/2 (fillet of two boss seams)\nmoves from `pass` to `inconclusive: edge_sharpness`. No other case\nmoved, and none touch #2442, #2443 or #2444. The gated reruns reproduce\nboth new baselines.\n\n**Fourth re-check, at e50bbe117:** T1 partly fixed; two blocking\nfindings, both confirmed and fixed in cc1c8fee0; reviewed in the fifth\nre-check.\n\n| # | Finding | Status | Test |\n| --- | --- | --- | --- |\n| U1 | One sample off the result clears the whole edge: a pad over one\npoint of a seam left sharp passes (the classifier fallback widens a\npre-existing hole) | Fixed, cc1c8fee0: an edge is blended only when\nevery deep sample is off; a mix is `undecided: edge_sharpness`. The\nclassifier fallback also needs the side a correct blend leaves (air at a\nconvex edge, material at a concave one) |\n`a_pad_over_one_sample_of_a_sharp_seam_does_not_pass` (real oracle path\nthrough the classifier fallback; `pass` on e50bbe117),\n`an_edge_is_blended_only_where_every_deep_sample_is_off` (unit) |\n| U2 | An edge with no deep sample is never tallied: a shallow seam left\nsharp passes | Fixed, cc1c8fee0: the tally is seeded from every selected\nedge; an unsampled edge is `undecided: edge_sharpness`, counted as\n`edges_unsampled` |\n`a_seam_too_shallow_to_sample_left_sharp_does_not_pass` (a 29° seam\nwhose fillet cuts 0.03 deep; `pass` on e50bbe117) |\n\n- Verdict shifts on Linux: 338 block-boss and 260 pipe-tee cases move\nfrom `pass` to `inconclusive: edge_sharpness`, and nothing else moves.\nIn 583 of them an edge has no deep sample; 323 block-boss and all 260\ntee moves are of this kind, at rungs 0–2. In the other 15 (block-boss),\nan edge's samples are not all proven off. No `wrong` case moves, and\nnone of the cases listed under #2442, #2443 or #2444 changes verdict;\nfirst-rung passes on some of their seeds do (153/0, 259/0, 468/0, 658/0,\n689/0, 713/0–1, 844/0). Correct walked fillets do not abstain wholesale:\ndeep samples on walked results are placed by the classifier fallback,\nand the #2429 tee tests are unchanged. The loss is the first rungs,\nwhich the sampling floor leaves unsampled.\n- CodeQL `rust/cleartext-logging` (alerts 1492, 1493) flagged a test\nvariable named `certified` printed in an assertion message. It is\nrenamed to `no_slack`; the alerts were not dismissed.\n\n**Fifth re-check, at cc1c8fee0:** three blocking findings, all confirmed\nand fixed in 5f2347679; reviewed in the sixth re-check.\n\n| # | Finding | Status | Test |\n| --- | --- | --- | --- |\n| V1 | Only stations are checked: a seam padded over each station passes\nwhile sharp between them | Fixed, 5f2347679: every result edge whose\nquarter, half and three-quarter points lie on a selected edge (exact on\nlines and circles; other curves never certified on) is checked where a\ncorrect blend cuts deeper than the sampling floor. One longer than a\ndeflection whose two faces carry the input's normals is\n`edge_left_sharp` (`sharp_spans`); any other is `undecided:\nedge_sharpness` (`sharp_spans_undecided`). Shallow run-out stubs are\npassed over | `sharp_spans_between_padded_stations_are_wrong` (r0.1 pads\nover all seven stations; `pass` on cc1c8fee0);\n`selected_edges_left_sharp_but_for_an_undecided_sample_do_not_pass` and\n`a_pad_over_one_sample_of_a_sharp_seam_does_not_pass` now read `wrong:\nedge_left_sharp` (both `inconclusive` on cc1c8fee0) |\n| V2 | A station off the result counts as blended on either side: a\nshallow notch at each station of a concave seam passes | Fixed,\n5f2347679: off counts only where both classifiers place the station on\nthe side a correct blend leaves it. Where they agree on the opposite\nside the case is `wrong: blend_wrong_side` (`stations_wrong_side`);\notherwise, or at a mixed station, it is undecided. The classifier\nfallback follows the same rule |\n`a_blend_on_the_wrong_side_of_its_edge_is_wrong` (r0.04 notches, 7\nstations on the wrong side),\n`a_station_off_the_result_but_on_no_proven_side_is_not_blended` (0.003\nnotches, too near the mesh to classify); both `pass` on cc1c8fee0 |\n| V3 | Convexity probes 1e-3 diagonals long step past a nearby wall and\nreverse the side | Fixed, 5f2347679: each station reads the exact\ndihedral sign `(n_A × n_B) · t`, with `t` turned to the edge's run and\nto face A's loop. A station within 1e-4 of tangent, or an edge the faces\ndo not each use once in opposite senses, is mixed. The profile and depth\nchecks use each station's own label |\n`convexity_is_read_from_the_dihedral_not_from_probes` (Sol's r3 boss at\n(2.866, 0.897) on a 1000-long block; `Convex` on cc1c8fee0),\n`the_tee_seams_read_concave_outside_and_convex_in_the_bore` |\n\n- Box-edge stations lie in the planes beside them, where the mesh's ray\nparity is ambiguous, so V2's side rule first left the closed-form\nbox-edge tests undecided. A station's mesh reading is now taken half a\nclearance off it when its own parity is ambiguous. The mesh lies farther\nthan the clearance, so the parity is the same, and the exact classifier\nstill reads the station itself.\n- The first Linux run of V3 read every tee seam inside out (380 tee\n`wrong`, from 197 passes and 183 inconclusive). The tee's NURBS seams\nrun from a larger parameter to a smaller one, and its bore faces are\nreversed: their loops wind about the surface normal (`is_forward() !=\nis_reversed()`, as the boolean assembly reads them). Both are now\nhandled. `the_tee_seams_read_concave_outside_and_convex_in_the_bore`\npins it; it fails on that first attempt and passes on cc1c8fee0, whose\nprobes read the tee correctly.\n- Verdict shifts on Linux against cc1c8fee0: 14 block-boss cases move\nfrom `inconclusive: edge_sharpness` to `pass` (62/0–5, 281/1–5, 360/3,\n604/1–2). Their convexity is unchanged; they are walked blends whose\nstations the nudged mesh reading now places on the blended side. Nothing\nelse moves. Four block-boss chamfers and two tee fillets (201/1–2) drop\n`edge_sharpness` from an `inconclusive` reason that remains for other\nchecks. No `wrong` case moves, and none of the cases listed under #2442,\n#2443 or #2444 changes verdict. 72 block-boss boss-seam selections read\n`concave` rather than `mixed`; no tee label changes; no profile check\nchanges. No baseline case has a sharp span, an undecided span or a\nstation on the wrong side. The #2429 tee tests pass, and the gated\nreruns reproduce both new baselines.\n\n**Sixth re-check, at 5f2347679** (final round, capped by the owner): V2\nfixed; V1 and V3 partly. Four blocking findings: two fixed in d82cc006f,\ntwo accepted as known limits.\n\n| # | Finding | Status | Test |\n| --- | --- | --- | --- |\n| S3 | A stationary NURBS parameter flips the dihedral sign: the unit\ntangent falls back to +X where the derivative vanishes (a straight\nconvex seam with x(t) ~ (1−2t)³ reads concave at its middle station) |\nFixed, d82cc006f: the tangent is the curve's exact derivative\n(`derivative_pair`; a line's chord), trusted only where its speed\nexceeds 1e-3 of the edge's length per parameter span and it runs within\n~8° of the chord through the station; otherwise the station is mixed. No\nunit-tangent accessor remains in the crate. Reviewed: see seventh\nre-check | `a_stationary_parameter_leaves_its_station_mixed` (unit, real\n`station_kinds` on a box edge carried by that NURBS; reads `Concave` at\nthe middle on 5f2347679) |\n| S4 | A correct blend is called wrong for keeping a circular\ncontinuation: probes just past a selected arc's end lie within its\npolyline's chord sag (~1.9e-4 on an r10 semicircle) and read as on it |\nFixed, d82cc006f: a probe is on a selected edge only where it projects\nstrictly inside it, more than the agreement band from either end; past\nan end by more than the band it is off, and within the band of one it is\nundecided (never sharp). Exact on lines (projection) and circles (angle\nalong the arc); other curves are still never certified on. Reviewed: see\nseventh re-check | `a_continuation_past_a_selected_edge_is_not_along_it`\n(unit, real `along` on an r10 semicircle and a line; the continuation\nreads `On` on 5f2347679) |\n| S1 | A sharp NURBS span with a local excursion between its chord\nprobes is discarded as off the edge | Accepted known limit (owner\ndecision), #2466. Documented in the README's *Known limits* | — |\n| S2 | A sharp tail of a selected edge merged into an unchanged\ncollinear continuation (selected [0, 1], [0.92, 1] left sharp and merged\ninto [1, 10]) escapes: the merged edge's probes land on the continuation\n| Accepted known limit (owner decision), #2466. Documented in the\nREADME's *Known limits* | — |\n\n- Verdict shifts on Linux against 5f2347679: none. No verdict, reason,\nconvexity label or profile reading moves on either family; no baseline\ncase has a sharp span, an undecided span or a station on the wrong side.\nThe regenerated baselines are byte-identical, the gated reruns reproduce\nthem (block-boss fails only on its 33 `wrong` cases), no case listed\nunder #2442, #2443 or #2444 moves, and the #2429 tee tests pass. Docs\ncounts are unchanged.\n\n**Seventh re-check, at d82cc006f** (gpt-6.2-sol, low effort under the\nowner's updated review defaults; scoped to S3 and S4): S3 fixed. S4\nfixed for the reported case; one residual precision case found:\n`along_arc` subtracts the stored trim angle before reducing modulo 2π,\nso a circle trimmed at a huge parameter (2^45) can read probes\n0.002–0.006 past its end as on it and call a correct blend `wrong:\nedge_left_sharp`. Per the owner's cap on this final round, it is\nrecorded in #2466 instead of another fix round; no baseline circle has\nsuch a trim parameter, and the case can only produce a false `wrong`,\nnever a false `pass`.\n\n**CI:** at 94bb2a648,\n`the_pipe_tee_outer_seam_fillets_like_the_runout_regression` failed on\nLinux with `result_mesh_open`. Cause: the result's walked surfaces\ndiffer slightly by platform, and the tessellator emits non-manifold\nedges on it at the oracle's deflection on Linux (see findings). The test\nnow asserts what is platform-independent (no false `wrong`, its\nconvexity and edge count) rather than a tessellation-dependent `pass`.\n\n**CI, at the merge with main (95b2258f4):** main's kernel changes up to\n62028648c move 22 block-boss cases, 21 of them from the #2442 set, so\n`wrong` goes from 33 to 12. The remaining 12 are exactly #2443 (9) and\n#2444 (3).\n\n| Move | Count | Cases |\n| --- | ---: | --- |\n| `wrong` → `inconclusive: profile_unsampled` | 12 | 35/3–4, 153/3–4,\n364/3–4, 686/4, 689/4–5, 713/5, 844/3–4 |\n| `wrong` → `gap: trimming-failure` | 7 | 35/5, 153/5, 259/5, 364/5,\n468/5, 658/5, 686/5 |\n| `wrong` → `pass` | 2 | 364/2, 689/3 |\n| `gap: invalid-input` → `gap: trimming-failure` | 1 | 897/5 |\n\nThe block-boss baseline was regenerated on Linux at the merge\n(e055989d7, data and docs only). A gated rerun reproduces it case for\ncase and fails only on the 12 `wrong` cases. The pipe-tee baseline\nreproduces unchanged and its gate passes.\n\n## Contribution sign-off\n\nThe owner certified this PR under the DCO. All eleven commits carry\n`Signed-off-by: petertoday`. 0509326f8 is 5cff53fc6 re-made with the\ntrailer; its tree is unchanged. 95b2258f4 merges origin/main (62028648c)\nwithout conflicts and changes no oracle or code; e055989d7 regenerates\nthe block-boss baseline and the docs counts. Final head:\n**e055989d7fbce5b54e7cfa28901c6f871467a276**.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nSigned-off-by: petertoday <171875562+petertoday@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-17T12:51:01Z",
+          "url": "https://github.com/esaueng/remus/commit/3c579493f19a3397dcb36d9bd66042c27680f4d8"
+        },
+        "date": 1797515274132,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "boolean/cut_box_box",
+            "value": 866162,
+            "range": "± 1513",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/fuse_box_box",
+            "value": 950277,
+            "range": "± 1934",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/intersect_box_box",
+            "value": 21795,
+            "range": "± 22",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_cut",
+            "value": 6599177,
+            "range": "± 8630",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_fuse",
+            "value": 6592270,
+            "range": "± 52109",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_intersect",
+            "value": 6478975,
+            "range": "± 21378",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/cut_cylinder_through_box",
+            "value": 21171,
+            "range": "± 27",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/cross_drilled_cylinder",
+            "value": 7771957,
+            "range": "± 9203",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/perforated_cut_36",
+            "value": 35996654,
+            "range": "± 319116",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis/degree3",
+            "value": 18,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis_derivatives/degree3",
+            "value": 78,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_evaluate/degree3",
+            "value": 42,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_derivatives/degree3",
+            "value": 130,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_evaluate/degree3",
+            "value": 139,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_derivatives/degree3",
+            "value": 563,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis/degree9",
+            "value": 100,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis_derivatives/degree9",
+            "value": 281,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_evaluate/degree9",
+            "value": 149,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_derivatives/degree9",
+            "value": 359,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_evaluate/degree9",
+            "value": 735,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_derivatives/degree9",
+            "value": 2238,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/analytic_cylinder_evaluate",
+            "value": 9,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/analytic_cylinder_project_point",
+            "value": 26,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/winding_number_64",
+            "value": 92,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/point_in_polygon_64",
+            "value": 92,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "surface_projection/cached_grid/3",
+            "value": 17401,
+            "range": "± 74",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "surface_projection/cached_grid/9",
+            "value": 97895,
+            "range": "± 277",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/bilinear_hit",
+            "value": 2778,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/rational_cylinder_secant",
+            "value": 11193,
+            "range": "± 217",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/rational_cylinder_miss",
+            "value": 80,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/quadratic_hit",
+            "value": 4200,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/quadric_seed",
+            "value": 436891,
+            "range": "± 784",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/quadric_march",
+            "value": 1848568,
+            "range": "± 4335",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/nurbs_seed",
+            "value": 124121,
+            "range": "± 133",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/nurbs_march",
+            "value": 217912,
+            "range": "± 225",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/plane_torus_grid",
+            "value": 268061,
+            "range": "± 282",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "bezier_clip/cubic_pair",
+            "value": 47280,
+            "range": "± 88",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/narrow_bump_flank",
+            "value": 26654,
+            "range": "± 29",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_hit",
+            "value": 17817,
+            "range": "± 22",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_miss",
+            "value": 84,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_grid_build",
+            "value": 151115,
+            "range": "± 195",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cdt_insertion/1000",
+            "value": 557554,
+            "range": "± 26409",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cdt_insertion/10000",
+            "value": 6471097,
+            "range": "± 102015",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "gfa_phases/box_cylinder_cut",
+            "value": 684407,
+            "range": "± 3354",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "gfa_phases/overlapping_boxes_fuse",
+            "value": 878872,
+            "range": "± 2787",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "blend_walker/plane_pair_steps",
+            "value": 58157,
+            "range": "± 289",
             "unit": "ns/iter"
           }
         ]
