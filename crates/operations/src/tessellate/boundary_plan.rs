@@ -55,6 +55,9 @@ use super::{MERGE_GRID, TriangleMesh, point_merge_key};
 /// quality silently.
 const MAX_BOUNDARY_REFINEMENT_POINTS: usize = 1_000_000;
 
+/// Curve tag of an exact perpendicular cylinder section edge.
+const SECTION_TAG: &str = "perpendicular_cylinder_section";
+
 /// Per-edge sample chains in stored start-to-end order, keyed by edge index.
 pub(super) type SampleChains = DetHashMap<usize, Vec<Point3>>;
 
@@ -347,17 +350,38 @@ impl BoundaryPlan {
             let Some(points) = self.edge_points.get(&edge_idx) else {
                 continue;
             };
-            let mut global_ids = Vec::with_capacity(points.len());
+            let distinct = self
+                .authorities
+                .get(&edge_idx)
+                .is_some_and(|authority| authority.curve_tag == SECTION_TAG);
+            let mut global_ids: Vec<u32> = Vec::with_capacity(points.len());
+            // The sample that took each id of this chain, for a section.
+            let mut taken: DetHashMap<u32, Point3> = DetHashMap::default();
             for &pt in points {
                 let key = point_merge_key(pt, MERGE_GRID);
-                let idx = self.point_to_global.entry(key).or_insert_with(|| {
+                let idx = *self.point_to_global.entry(key).or_insert_with(|| {
                     #[allow(clippy::cast_possible_truncation)]
                     let idx = self.merged.positions.len() as u32;
                     self.merged.positions.push(pt);
                     self.merged.normals.push(Vec3::new(0.0, 0.0, 0.0));
                     idx
                 });
-                global_ids.push(*idx);
+                // A perpendicular section's samples are each certified
+                // necessary: two of them sharing a merge cell keep their own
+                // ids (the pool's cell keeps its first writer), so the chain
+                // never welds them into one vertex. Equal points (a closed
+                // edge's shared vertex) still share theirs.
+                let idx = if distinct && *taken.entry(idx).or_insert(pt) != pt {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let own = self.merged.positions.len() as u32;
+                    self.merged.positions.push(pt);
+                    self.merged.normals.push(Vec3::new(0.0, 0.0, 0.0));
+                    taken.insert(own, pt);
+                    own
+                } else {
+                    idx
+                };
+                global_ids.push(idx);
             }
             self.edge_chains.insert(edge_idx, global_ids);
         }

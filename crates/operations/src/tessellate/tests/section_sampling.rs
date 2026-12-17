@@ -708,3 +708,133 @@ fn common_length_scale_samples_the_same_parameters() {
         }
     }
 }
+
+/// The adjacent radii `12` and `12.next_up()`: near each quarter turn the
+/// certified samples stand closer than the wire tolerance (1e-7) and the
+/// boundary plan's merge grid. The wire walk kept 244 of the 248 samples of
+/// a whole turn and the plan gave them 244 global vertices, bridging a
+/// quarter turn and its neighbour with a chord turning 0.512 rad past the
+/// 0.5 asked. Both walks, from seams on and off a quarter turn, keep every
+/// sample, and the plan gives each its own vertex, its closing vertex the
+/// first one's.
+#[test]
+fn adjacent_radii_keep_every_sample_through_wires_and_the_plan() {
+    use crate::tessellate::boundary_plan::BoundaryPlan;
+    let curve = carrier(12.0, 12.0f64.next_up(), PerpendicularSectionSide::Positive);
+    for seam in [0.0, FRAC_PI_2, 0.3] {
+        let trim = (seam, seam + TAU);
+        let mut topo = Topology::new();
+        let edge = section_edge(&mut topo, &curve, trim);
+        let (points, params) = samples(&topo, edge, 0.005, 0.5);
+        let n = points.len();
+        let (_, turn) = chord_and_turn(&curve, &params);
+        assert!(turn <= 0.5 * (1.0 + 1e-9), "seam {seam}: turn {turn}");
+
+        for forward in [true, false] {
+            let case = format!("seam {seam}, forward {forward}");
+            let wire = Wire::new(vec![OrientedEdge::new(edge, forward)], true).unwrap();
+            let walked = sample_wire_positions(&topo, &wire, 1e-7, 0.005, 0.5).unwrap();
+            // The walk evaluates every parameter, the trim's ends included.
+            let mut expected: Vec<Point3> = params.iter().map(|&t| curve.evaluate(t)).collect();
+            if forward {
+                expected.pop();
+            } else {
+                expected.remove(0);
+                expected.reverse();
+            }
+            assert_eq!(walked.len(), n - 1, "{case}: wire keeps every sample");
+            assert_eq!(walked, expected, "{case}");
+        }
+
+        let mut chains = remus_math::det_hash::DetHashMap::default();
+        let mut chain_params = remus_math::det_hash::DetHashMap::default();
+        chains.insert(edge.index(), points.clone());
+        chain_params.insert(edge.index(), params.iter().map(|&t| Some(t)).collect());
+        let plan = BoundaryPlan::from_samples(&topo, chains, chain_params, 0.005, 0.5, false);
+        let chain = &plan.edge_chains[&edge.index()];
+        assert_eq!(chain.len(), n, "seam {seam}");
+        assert_eq!(chain[0], chain[n - 1], "seam {seam}: closing vertex");
+        let distinct: std::collections::HashSet<u32> = chain.iter().copied().collect();
+        assert_eq!(distinct.len(), n - 1, "seam {seam}: one vertex per sample");
+        for (gid, point) in chain.iter().zip(&points) {
+            assert_eq!(plan.merged.positions[*gid as usize], *point, "seam {seam}");
+        }
+        for forward in [true, false] {
+            let wire = Wire::new(vec![OrientedEdge::new(edge, forward)], true).unwrap();
+            let (positions, gids) = plan.collect_wire_vertices(&wire, 1e-7);
+            assert_eq!(gids.len(), n, "seam {seam}, forward {forward}");
+            let mut expected = chain.clone();
+            if !forward {
+                expected.reverse();
+            }
+            let gids: Vec<u32> = gids.into_iter().map(Option::unwrap).collect();
+            assert_eq!(gids, expected, "seam {seam}, forward {forward}");
+            for (gid, point) in gids.iter().zip(&positions) {
+                assert_eq!(plan.merged.positions[*gid as usize], *point);
+            }
+        }
+    }
+}
+
+/// Section samples closer than the merge grid through a whole solid: each
+/// is one mesh vertex, shared by the wall and the patch the section bounds,
+/// and the solid closes. Where the wall's chart cannot keep samples apart
+/// (adjacent radii at 12, whose quarter-turn samples stand 7e-8 apart, a
+/// few 1e-9 radians in the wall's chart) the solid is refused by name
+/// rather than meshed with them merged.
+#[test]
+fn close_section_samples_stay_shared_vertices_of_the_solid() {
+    for (r, big, deflection) in [(1.0, 1.0 + 1e-14, 0.0005), (1.0, 1.0 + 4e-15, 0.0005)] {
+        for seam in [0.0, 0.3, FRAC_PI_2] {
+            let case = format!("r {r}, R {big:e}, seam {seam}");
+            let (topo, solid) = inside_both(r, big, seam);
+            let (mesh, offsets) =
+                tessellate_solid_grouped_with_tolerance(&topo, solid, deflection, 0.5)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(boundary_edge_count(&mesh), 0, "{case}: open");
+            assert_eq!(non_manifold_edge_count(&mesh), 0, "{case}: non-manifold");
+            let used = |face: usize| -> std::collections::HashSet<u32> {
+                mesh.indices[offsets[face] as usize..offsets[face + 1] as usize]
+                    .iter()
+                    .copied()
+                    .collect()
+            };
+            let (wall, roof, floor) = (used(0), used(1), used(2));
+            for (side, patch) in [
+                (PerpendicularSectionSide::Positive, &roof),
+                (PerpendicularSectionSide::Negative, &floor),
+            ] {
+                let curve = carrier(r, big, side);
+                let mut sampled = Topology::new();
+                let edge = section_edge(&mut sampled, &curve, (seam, seam + TAU));
+                let (points, _) = samples(&sampled, edge, deflection, 0.5);
+                let mut cells = std::collections::HashSet::new();
+                for point in &points[..points.len() - 1] {
+                    cells.insert(crate::tessellate::point_merge_key(*point, 1e-7));
+                    let at: Vec<u32> = (0..mesh.positions.len())
+                        .filter(|&i| mesh.positions[i] == *point)
+                        .map(|i| u32::try_from(i).unwrap())
+                        .collect();
+                    assert_eq!(at.len(), 1, "{case}, {side:?}: {point:?} is one vertex");
+                    assert!(
+                        wall.contains(&at[0]) && patch.contains(&at[0]),
+                        "{case}, {side:?}: {point:?} bounds the wall and its patch"
+                    );
+                }
+                assert!(
+                    cells.len() < points.len() - 1,
+                    "{case}: samples share merge cells"
+                );
+            }
+        }
+    }
+    for seam in [0.0, 0.3, FRAC_PI_2] {
+        let (topo, solid) = inside_both(12.0, 12.0f64.next_up(), seam);
+        let refused =
+            tessellate_solid_grouped_with_tolerance(&topo, solid, 0.005, 0.5).unwrap_err();
+        assert!(
+            refused.to_string().contains("cannot keep sample"),
+            "seam {seam}: {refused}"
+        );
+    }
+}

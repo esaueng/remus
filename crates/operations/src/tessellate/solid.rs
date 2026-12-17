@@ -2681,6 +2681,12 @@ fn tessellate_faces_core(
                 &mut plan.point_to_global,
             ) {
                 Ok(()) => {
+                    keeps_section_samples(
+                        topo,
+                        face_id,
+                        &plan.edge_chains,
+                        &plan.merged.indices[face_start * 3..],
+                    )?;
                     if let Some(tf) = tri_faces.as_mut() {
                         #[allow(clippy::cast_possible_truncation)]
                         tf.resize(plan.merged.indices.len() / 3, fi as u32);
@@ -2722,6 +2728,12 @@ fn tessellate_faces_core(
                 &plan.point_to_global,
             );
         }
+        keeps_section_samples(
+            topo,
+            face_id,
+            &plan.edge_chains,
+            &plan.merged.indices[face_start * 3..],
+        )?;
         // Attribute every triangle appended by this face so `tri_faces` stays
         // parallel to the triangle list.
         if let Some(tf) = tri_faces.as_mut() {
@@ -2932,6 +2944,58 @@ fn tessellate_faces_core(
     }
 
     Ok((plan.merged, tri_faces, all_faces.len()))
+}
+
+/// Refuse a face mesh that leaves out a sample of a perpendicular cylinder
+/// section edge bounding it.
+///
+/// Each such sample is certified necessary (see
+/// `edge_sampling::section_params`) and keeps its own global id in the plan
+/// even where two share a merge cell. A face mesher that cannot separate
+/// two of them (a chart whose duplicate tolerance they fall within, near a
+/// quarter turn of nearly equal radii) leaves one out of its triangles; the
+/// closing weld would then fold the samples together again, and the
+/// section's tangent would turn past the angular tolerance between the
+/// vertices left. That mesh is refused here instead, naming the face and the
+/// sample, rather than returned with the tolerance silently broken.
+fn keeps_section_samples(
+    topo: &Topology,
+    face_id: FaceId,
+    chains: &DetHashMap<usize, Vec<u32>>,
+    indices: &[u32],
+) -> Result<(), crate::OperationsError> {
+    let face = topo.face(face_id)?;
+    let mut sections: Vec<usize> = Vec::new();
+    for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oriented in topo.wire(wire_id)?.edges() {
+            if matches!(
+                topo.edge(oriented.edge())?.curve(),
+                EdgeCurve::PerpendicularCylinderSection(_)
+            ) {
+                sections.push(oriented.edge().index());
+            }
+        }
+    }
+    if sections.is_empty() {
+        return Ok(());
+    }
+    let used: DetHashSet<u32> = indices.iter().copied().collect();
+    for edge_index in sections {
+        let Some(chain) = chains.get(&edge_index) else {
+            continue;
+        };
+        if let Some(position) = chain.iter().position(|gid| !used.contains(gid)) {
+            return Err(crate::OperationsError::InvalidInput {
+                reason: format!(
+                    "face {} cannot keep sample {position} of perpendicular section edge \
+                     {edge_index}: its triangulation merges samples the deflection and \
+                     angular tolerance need apart; increase the angular tolerance",
+                    face_id.index()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Split every triangle in `indices[start..]` whose edge spans a boundary

@@ -851,6 +851,9 @@ pub fn sample_wire_positions(
     use remus_topology::edge::EdgeCurve;
 
     let mut positions = Vec::new();
+    // The index of the last perpendicular section sample past the vertex its
+    // edge arrives at, which no weld may drop (see that arm below).
+    let mut necessary: Option<usize> = None;
 
     // Half-open in TRAVERSAL order: emit the vertex the wire arrives at and
     // stop one step short of the vertex it leaves at, which the next edge
@@ -941,17 +944,38 @@ pub fn sample_wire_positions(
                     &mut positions,
                 );
             }
-            // The edge's shared adaptive sequence (see `section_params`).
+            // The edge's shared adaptive sequence (see `section_params`),
+            // half-open in traversal order like every other curve. Only the
+            // vertex it arrives at is welded to the previous edge by `tol`:
+            // every later sample is certified necessary (near a quarter turn
+            // of nearly equal radii they lie closer than `tol` while the
+            // tangent turns a right angle between them), so it is dropped
+            // only when it repeats the previous point exactly.
             EdgeCurve::PerpendicularCylinderSection(s) => {
                 let params =
                     section_params(edge, s, deflection, angular_tol, "section wire sampling")?;
-                sample_curve_into(
-                    &|t| remus_math::traits::ParametricCurve::evaluate(s.as_ref(), t),
-                    &|i| params[i],
-                    params.len() - 1,
-                    oe.is_forward(),
-                    &mut positions,
-                );
+                let n = params.len() - 1;
+                let indices: Box<dyn Iterator<Item = usize>> = if oe.is_forward() {
+                    Box::new(0..n)
+                } else {
+                    Box::new((1..=n).rev())
+                };
+                for (k, i) in indices.enumerate() {
+                    let pt = remus_math::traits::ParametricCurve::evaluate(s.as_ref(), params[i]);
+                    let keep = positions.last().is_none_or(|p: &Point3| {
+                        if k == 0 {
+                            (*p - pt).length() > tol
+                        } else {
+                            *p != pt
+                        }
+                    });
+                    if keep {
+                        positions.push(pt);
+                        if k > 0 {
+                            necessary = Some(positions.len() - 1);
+                        }
+                    }
+                }
             }
             // Unbounded branches: `project` inverts the parameterization
             // exactly, so the arc is the straight parameter interval between
@@ -1058,9 +1082,13 @@ pub fn sample_wire_positions(
         }
     }
 
+    // The closing weld drops a last point within `tol` of the first, unless
+    // it is a section's necessary sample (a seam on a quarter turn ends the
+    // loop among them): that one goes only when it repeats the first exactly.
     if positions.len() > 2
         && let (Some(first), Some(last)) = (positions.first(), positions.last())
         && (*last - *first).length() < tol
+        && (necessary != Some(positions.len() - 1) || *last == *first)
     {
         positions.pop();
     }
