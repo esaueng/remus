@@ -2984,7 +2984,13 @@ fn certify_arena_edge_authority(
     for (label, parameter, expected) in [("start", trim.0, start), ("end", trim.1, end)] {
         let actual = curve.evaluate_with_endpoints(parameter, start, end);
         validate_arena_point(actual, &format!("edge {edge_index} {label} evaluation"))?;
-        let residual = (actual - expected).length();
+        let delta = actual - expected;
+        let residual = if matches!(curve, EdgeCurve::PerpendicularCylinderSection(_)) {
+            // Match section_endpoint_defect even when squaring would underflow.
+            delta.x().hypot(delta.y()).hypot(delta.z())
+        } else {
+            delta.length()
+        };
         if !residual.is_finite() || residual > tolerance {
             return Err(arena_edge_error(
                 edge_index,

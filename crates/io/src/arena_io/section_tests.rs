@@ -656,3 +656,40 @@ fn descending_section_trims_round_trip() {
     let again = serialize_body_document_with_wires(&restored, &[], &[], &roots.wires, &[]).unwrap();
     assert_eq!(again, bytes);
 }
+
+/// A representable displacement need not have a representable square.
+#[test]
+fn zero_tolerance_refuses_a_section_gap_whose_square_underflows() {
+    use crate::snapshot::{SnapshotError, write_snapshot};
+    let mut topo = Topology::new();
+    let edge = add_section(&mut topo, tee(1), (0.0, 1.0));
+    let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], false).unwrap());
+    let start = topo.edge(edge).unwrap().start();
+    let end = topo.edge(edge).unwrap().end();
+    for id in [start, end] {
+        topo.vertex_mut(id).unwrap().set_tolerance(0.0).unwrap();
+    }
+    let limits = ImportLimits::default();
+    let bytes = serialize_wires(&topo, &[wire]).unwrap();
+    write_snapshot(&topo, "test", &[], limits).unwrap();
+    let point = topo.vertex(start).unwrap().point();
+    assert_eq!(point.y().abs().to_bits(), 0);
+    topo.vertex_mut(start)
+        .unwrap()
+        .set_point(Point3::new(point.x(), 1e-200, point.z()));
+    let arena = serialize_wires(&topo, &[wire]);
+    let snapshot = write_snapshot(&topo, "test", &[], limits);
+    let image = Topology::from_image(topo.to_image());
+    assert!(
+        matches!(arena, Err(IoError::InvalidTopology { reason }) if reason.contains("trim start lies"))
+    );
+    assert!(
+        matches!(snapshot, Err(SnapshotError::InvalidRequest { reason }) if reason.contains("trim start lies"))
+    );
+    assert!(image.is_err());
+
+    let mut doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    doc["vertices"][0]["point"][1] = serde_json::json!(1e-200);
+    let reason = refused_into_existing(&serde_json::to_vec(&doc).unwrap());
+    assert!(reason.contains("start residual"), "{reason}");
+}

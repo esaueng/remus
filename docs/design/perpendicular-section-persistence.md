@@ -84,8 +84,9 @@ The math section's optional `upper` interval is not persisted.
 * New externally tagged edge-curve variant `PerpendicularCylinderSection`:
   `{"center":[..],"small_axis":[..],"large_axis":[..],"small_radius":r,"large_radius":R,"side":±1}`,
   byte-identical to `serde_json` on the derived record (tested).
-* Document fields are version 5's. A version 3 or 4 request holding a
-  section edge is promoted to 6 with empty `sheet_roots` and `wire_roots`.
+* Version 6 uses the fields from version 5. Promotion preserves all supplied
+  roots. Version 3 gains empty `sheet_roots` and `wire_roots` lists. Version 4
+  keeps its `sheet_roots` and gains an empty `wire_roots` list.
 * The writer emits 6 **only** when a section edge is present; every other
   document keeps its version and bytes (tested against the legacy writers).
 * Versions 1–5 refuse the variant name as an unknown variant, exactly as
@@ -112,8 +113,9 @@ The math section's optional `upper` interval is not persisted.
   identity names `NEWEST_SNAPSHOT_FORMAT_VERSION` instead (below).
 * The writer refuses (`InvalidRequest`, naming the edge slot) a section edge
   the reader would refuse: a trim with no authority on its loop, or a live
-  edge whose trim misses its vertices. The reader refuses the same snapshots
-  (`Invalid`, from `Topology::from_image`) before building anything.
+  edge whose trim misses its vertices. The payload decoder returns `Corrupt`
+  for invalid trim authority. For a valid trim that misses a live vertex,
+  restore returns `Invalid` from `Topology::from_image`.
 
 ## WASM build identity
 

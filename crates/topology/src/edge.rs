@@ -699,7 +699,9 @@ pub fn section_endpoint_defect(
     }
     let effective = tolerance.unwrap_or_else(|| start.1.max(end.1));
     for (label, parameter, (point, _)) in [("start", trim.0, start), ("end", trim.1, end)] {
-        let residual = (curve.evaluate(parameter) - point).length();
+        // A nonzero offset can have a squared norm that rounds to zero.
+        let delta = curve.evaluate(parameter) - point;
+        let residual = delta.x().hypot(delta.y()).hypot(delta.z());
         // Anything but `Less` or `Equal` refuses, a NaN residual (a
         // non-finite vertex point) included.
         if !matches!(
