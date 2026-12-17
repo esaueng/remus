@@ -277,6 +277,8 @@ Quick reference — find the right file for any task:
 | PCurve registry | `pcurve.rs` |
 | Topology validation | `validation.rs` |
 | Narrow whole-interval SameParameter certificates | `validation/same_parameter_proof.rs` |
+| Derived cylinder traces of perpendicular section edges (`validate_solid_section_traces`, and the same visit inside `validate_solid_pcurve_contracts`): each use on an exact support, no stored pcurve or lift, finite lifted ends within tolerance of the oriented vertices (measured, not certified), a continuous lift and well-formed seam crossings and touches; each edge one opposite use on each support; legacy edges untouched | `validation/section_trace.rs` |
+| Junction rings in both radius orders and loops, recharted, axis-negated, translated, reversed-carrier, off-quarter, near-equal and closed trims validated; foreign radii, axes and lines, rounded-off and unresolvable origins, non-cylinders, one support twice, same-way or lone uses, the other loop, short trims and stray lifts refused, both gates agreeing (tests) | `validation/section_trace/tests.rs` |
 | Test utilities (`test-utils` feature) | `test_utils.rs` |
 | Coedge — one directed use of an edge by a face boundary | `coedge.rs` |
 | Loop — ordered cycle of coedges bounding a face | `face_loop.rs` |

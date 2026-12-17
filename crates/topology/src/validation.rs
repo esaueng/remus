@@ -15,6 +15,7 @@ use crate::shell::Shell;
 use crate::wire::{Wire, WireId};
 
 mod same_parameter_proof;
+mod section_trace;
 
 /// Linear tolerance for treating two distinct vertices as coincident during
 /// wire-closure checks. Matches the default linear tolerance (`1e-7`) and the
@@ -1601,6 +1602,11 @@ pub struct PcurveContractSummary {
 /// return a typed refusal. The returned summary lets callers require
 /// non-vacuous coverage for fixtures that are expected to carry pcurves.
 ///
+/// Uses of exact perpendicular cylinder section edges store no pcurve:
+/// each is validated on its derived cylinder trace instead, as
+/// [`validate_solid_section_traces`] does, in the same visit. The summary
+/// does not count them (see that function for their count).
+///
 /// # Errors
 ///
 /// Returns [`CurveUseValidationError`] on stale topology, invalid tolerance,
@@ -1618,6 +1624,7 @@ pub fn validate_solid_pcurve_contracts(
     }
 
     let mut summary = PcurveContractSummary::default();
+    let mut sections = section_trace::SectionUses::default();
     for face_id in crate::explorer::solid_faces(topo, solid)? {
         let face = topo.face(face_id)?;
         validate_face_loops(topo, face_id)?;
@@ -1628,6 +1635,9 @@ pub fn validate_solid_pcurve_contracts(
                 let edge_id = coedge.edge();
                 let forward = coedge.is_forward();
                 topo.edge(edge_id)?;
+                if sections.visit(topo, face_id, coedge, tolerance)? {
+                    continue;
+                }
                 if coedge.pcurve().is_none() {
                     continue;
                 }
@@ -1675,7 +1685,59 @@ pub fn validate_solid_pcurve_contracts(
             }
         }
     }
+    sections.finish()?;
     Ok(summary)
+}
+
+/// Validates the derived cylinder trace of every use of an exact
+/// perpendicular cylinder section edge in a solid, and returns how many
+/// uses were validated.
+///
+/// Section edges store no pcurve (no `Curve2D` represents their traces).
+/// Each use derives its trace from the edge's defining data, its cylinder
+/// face's own chart, the stored trim, the use's direction and its periodic
+/// winding, and is refused unless the cylinder is one of the carrier's two
+/// supports exactly and its chart resolves the trace. The chart's
+/// evaluation at the trace's lifted ends must lie within the larger of
+/// `tolerance` and the edge's effective tolerance of the oriented vertices
+/// (a measured distance, as for the stored-pcurve range checks), the lift
+/// must be continuous and its seam crossings and touches well formed, and
+/// each section edge must have exactly two such uses, one on each support,
+/// running opposite ways. No sampled distance or rounding estimate is
+/// claimed as a bound on the trace between its ends: it is the carrier's
+/// closed form in the chart.
+///
+/// Other edges are not visited beyond reading their carrier, so a solid
+/// without section edges returns `Ok(0)`; callers that expect section
+/// edges should require a nonzero count.
+///
+/// # Errors
+///
+/// Returns [`CurveUseValidationError`] on stale topology, an invalid
+/// tolerance, missing edge-domain authority, a use on a face that is not a
+/// support or whose chart cannot resolve the trace, a stored pcurve or
+/// periodic lift on a section use, non-finite geometry, an endpoint beyond
+/// tolerance ([`TopologyError::SameRangeExceeded`]), or an edge without
+/// exactly one opposite use on each support.
+pub fn validate_solid_section_traces(
+    topo: &Topology,
+    solid: crate::solid::SolidId,
+    tolerance: f64,
+) -> Result<usize, CurveUseValidationError> {
+    if !tolerance.is_finite() || tolerance.is_sign_negative() {
+        return Err(CurveUseValidationError::InvalidTolerance { tolerance });
+    }
+    let mut sections = section_trace::SectionUses::default();
+    for face_id in crate::explorer::solid_faces(topo, solid)? {
+        let face = topo.face(face_id)?;
+        validate_face_loops(topo, face_id)?;
+        for &loop_id in face.boundary_loops() {
+            for &coedge_id in topo.face_loop(loop_id)?.coedges() {
+                sections.visit(topo, face_id, topo.coedge(coedge_id)?, tolerance)?;
+            }
+        }
+    }
+    sections.finish()
 }
 
 /// Enforces `SameRange` within the larger of `tolerance` and the edge's
