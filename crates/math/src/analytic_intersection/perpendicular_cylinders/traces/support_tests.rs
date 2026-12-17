@@ -529,3 +529,111 @@ fn a_seam_just_outside_a_short_use_is_no_crossing() {
         assert_eq!(seams((0.0, TAU)), vec![(0.0, None), (TAU, None)]);
     }
 }
+
+/// `seams` of a use, with each crossing's parameter checked to lie in it.
+fn crossings(
+    curve: &PerpendicularCylinderSectionCurve,
+    chart: &CylindricalSurface,
+    span: (f64, f64),
+) -> Vec<f64> {
+    let (lo, hi) = (span.0.min(span.1), span.0.max(span.1));
+    let seams = curve.cylinder_trace_seams(chart, span).unwrap();
+    seams
+        .iter()
+        .map(|&(t, window)| {
+            assert!(window.is_none(), "{span:?}: {seams:?}");
+            assert!((lo..=hi).contains(&t), "{span:?}: {seams:?}");
+            t
+        })
+        .collect()
+}
+
+/// R = 2 along X charted from `σZ`, r = 1 along Z, both through the origin:
+/// the run chart's seam meets the `σ` loop at `t = 0` exactly and at `t = π`
+/// (between `π`'s float and the next), where its larger-chart roots are read
+/// from `π/2 ∓ τ`, which rounds `0` to about `−2.2e-16`. A use beside either
+/// seam, inside the old period-sized slack of that root, is no crossing in
+/// either direction, through the carrier or its reverse; a use ending
+/// exactly on the seam at `0`, holding it, or a whole loop still is.
+#[test]
+fn a_larger_chart_seam_just_outside_a_short_use_is_no_crossing() {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    for sigma in [1.0, -1.0] {
+        let run = CylindricalSurface::with_ref_dir(origin, X, 2.0, Z * sigma).unwrap();
+        let branch = CylindricalSurface::with_ref_dir(origin, Z, 1.0, X).unwrap();
+        let pair = stored(run, branch);
+        let curve = pair
+            .curves
+            .iter()
+            .find(|c| c.data().side.sign() == sigma)
+            .unwrap();
+        let back = curve.reversed().unwrap();
+        for (c, flip) in [(curve, 1.0), (&back, -1.0)] {
+            let seams = |a: f64, b: f64| crossings(c, &pair.run, (flip * a, flip * b));
+            for (a, b) in [
+                (-2e-15, -1e-15),
+                (1e-15, 2e-15),
+                (PI - 2e-15, PI - 1e-15),
+                (PI + 1e-15, PI + 2e-15),
+            ] {
+                assert_eq!(seams(a, b), Vec::<f64>::new(), "{sigma} {flip}: {a}..{b}");
+                assert_eq!(seams(b, a), Vec::<f64>::new(), "{sigma} {flip}: {b}..{a}");
+                check(c, &pair.run, (flip * a, flip * b));
+                check(c, &pair.run, (flip * b, flip * a));
+            }
+            for (a, b) in [(0.0, 1e-15), (-1e-15, 0.0)] {
+                assert_eq!(seams(a, b), vec![0.0], "{sigma} {flip}: {a}..{b}");
+                assert_eq!(seams(b, a), vec![0.0], "{sigma} {flip}: {b}..{a}");
+            }
+            for (a, b) in [(-1e-15, 1e-15), (PI - 1e-15, PI + 1e-15)] {
+                assert_eq!(seams(a, b).len(), 1, "{sigma} {flip}: {a}..{b}");
+                assert_eq!(seams(b, a).len(), 1, "{sigma} {flip}: {b}..{a}");
+                check(c, &pair.run, (flip * a, flip * b));
+            }
+            let whole = seams(0.0, TAU);
+            assert_eq!(whole.len(), 3, "{sigma} {flip}: {whole:?}");
+            assert_eq!((whole[0], whole[2]), (0.0, flip * TAU));
+            assert!((whole[1] - flip * PI).abs() <= 1e-12, "{whole:?}");
+            let mut reversed = seams(TAU, 0.0);
+            reversed.reverse();
+            assert_eq!(reversed, whole);
+        }
+    }
+}
+
+/// r = 1 along Z charted from X (and from X about −Z), R = 2 along X, both
+/// through the origin: the branch chart's seam sits at `t = 0`. A use
+/// starting a rounding below it (`−2e-17`, whose angle no multiple of `2π`
+/// lands in `[0, 2π)`) starts its display on `0`, but the seam is no
+/// crossing of it in either direction; nor of the mirrored use on the
+/// mirrored chart. A use ending exactly on the seam or holding it still
+/// crosses it at `0`.
+#[test]
+fn a_start_a_rounding_below_the_smaller_chart_seam_is_no_crossing() {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let run = CylindricalSurface::with_ref_dir(origin, X, 2.0, Z).unwrap();
+    let branch = CylindricalSurface::with_ref_dir(origin, Z, 1.0, X).unwrap();
+    let pair = stored(run, branch);
+    let mirror = rechart(&pair.branch, true, 0.0, 0.0);
+    for curve in &pair.curves {
+        let back = curve.reversed().unwrap();
+        for (c, flip) in [(curve, 1.0), (&back, -1.0)] {
+            for chart in [&pair.branch, &mirror] {
+                let seams = |a: f64, b: f64| crossings(c, chart, (flip * a, flip * b));
+                for (a, b) in [(-2e-17, -1e-17), (1e-17, 2e-17)] {
+                    assert_eq!(seams(a, b), Vec::<f64>::new(), "{flip}: {a}..{b}");
+                    assert_eq!(seams(b, a), Vec::<f64>::new(), "{flip}: {b}..{a}");
+                    check(c, chart, (flip * a, flip * b));
+                    check(c, chart, (flip * b, flip * a));
+                }
+                for (a, b) in [(-1e-17, 0.0), (0.0, 1e-17), (-1e-17, 1e-17)] {
+                    assert_eq!(seams(a, b), vec![0.0], "{flip}: {a}..{b}");
+                    assert_eq!(seams(b, a), vec![0.0], "{flip}: {b}..{a}");
+                    check(c, chart, (flip * a, flip * b));
+                }
+                let whole = seams(0.0, TAU);
+                assert_eq!(whole, vec![0.0, flip * TAU]);
+            }
+        }
+    }
+}

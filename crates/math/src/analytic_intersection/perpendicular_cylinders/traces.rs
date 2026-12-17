@@ -52,7 +52,11 @@
 //! is the caller's. Its angle is lifted by one constant shift
 //! (a multiple of 2π, or within rounding of one) so it starts in `[0, 2π)`
 //! and stays continuous, which is where chart seams show up as multiples of
-//! 2π.
+//! 2π, to rounding. That shift is display only: a start a rounding below a
+//! seam is lifted onto `0`, but the seams are placed by the chart's own
+//! angle, and a crossing within rounding of an end is kept only if the
+//! stored chart does not put it outside the use (see
+//! [`TraceUse::seam_events`]).
 //!
 //! # Envelopes are estimates
 //!
@@ -88,6 +92,7 @@ use super::{PerpendicularCylinderSection, exact_perpendicular_cylinder_sections}
 use crate::compact_sort::CompactSort;
 use crate::surfaces::CylindricalSurface;
 use crate::vec::{Point3, Vec3};
+use std::cmp::Ordering;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 const EPS: f64 = f64::EPSILON;
@@ -158,6 +163,10 @@ pub(super) struct ChartTrace {
     /// angle's own magnitude is charged (estimates, see the module notes).
     pub(super) length_pad: f64,
     angle_pad: f64,
+    /// The stored chart's `y` axis read against the stored carrier's offset
+    /// from the chart origin, `u`, `v` and `side`: each dot product with the
+    /// sum of its products' magnitudes (see [`Self::seam_side`]).
+    probe: [(f64, f64); 4],
 }
 
 /// A conservative *estimate* of a chart box: lifted angle and height
@@ -212,6 +221,9 @@ pub(super) struct TraceUse {
 /// loop sign, the radii `r < R` and the gap `g`.
 struct Frame {
     center: Point3,
+    /// The stored carrier's centre, `u = rL`, `v = r(S×L)` and `side = σS`,
+    /// which the stored chart's own seam side is read from.
+    carrier: (Point3, [Vec3; 3]),
     small_axis: Vec3,
     large_axis: Vec3,
     sigma: f64,
@@ -258,12 +270,16 @@ fn reaches(lo: f64, hi: f64, target: f64, slack: f64) -> bool {
         .is_some()
 }
 
-/// `t`, a computed event parameter within `err` of its value, read in the
-/// use `[lo, hi]`: itself when it lies inside, the nearer end when it lies
-/// outside by no more than `err` (undecided, so read on that end), `None`
-/// when it lies definitely outside.
-fn held(t: f64, err: f64, lo: f64, hi: f64) -> Option<f64> {
-    (lo - err <= t && t <= hi + err).then(|| t.clamp(lo, hi))
+/// `t − j·2π` for a whole `j` (with the float period `2π`), rounded, and a
+/// bound on that rounding: the exact errors of the product and of the
+/// difference, so an exact reduction (`2π − 2π`, any `j = 0`) costs nothing.
+fn reduced(t: f64, j: f64) -> (f64, f64) {
+    let p = j * TAU;
+    let p_err = j.mul_add(TAU, -p);
+    let x = t - p;
+    let back = x - t;
+    let x_err = (t - (x - back)) + (-p - back);
+    (x, x_err.abs() + p_err.abs())
 }
 
 /// Whether `point` lies exactly on the line through `origin` along `axis`:
@@ -331,10 +347,11 @@ impl ChartTrace {
     ) -> Option<Self> {
         let Carrier::Quartic {
             center,
+            u,
+            v,
             side,
             radius,
             gap,
-            ..
         } = section.carrier
         else {
             return None;
@@ -367,6 +384,7 @@ impl ChartTrace {
         };
         let frame = Frame {
             center,
+            carrier: (center, [u, v, side]),
             small_axis: small.axis(),
             large_axis: large.axis(),
             sigma,
@@ -391,7 +409,15 @@ impl ChartTrace {
         curve: &PerpendicularCylinderSectionCurve,
         chart: &CylindricalSurface,
     ) -> Option<Self> {
-        let Carrier::Quartic { gap, .. } = curve.section().carrier else {
+        let Carrier::Quartic {
+            center,
+            u,
+            v,
+            side,
+            gap,
+            ..
+        } = curve.section().carrier
+        else {
             return None;
         };
         let d = curve.data();
@@ -418,6 +444,7 @@ impl ChartTrace {
         }
         let frame = Frame {
             center: d.center,
+            carrier: (center, [u, v, side]),
             small_axis: d.small_axis,
             large_axis: d.large_axis,
             sigma: d.side.sign(),
@@ -470,6 +497,12 @@ impl ChartTrace {
             .chain(&o.0)
             .fold(frame.large, |s, c| s.max(c.abs()));
         let rho = chart.radius();
+        let read = |w: Vec3| {
+            let size = w.0.iter().zip(&y.0).map(|(a, b)| (a * b).abs()).sum();
+            (w.dot(y), size)
+        };
+        let (carrier_center, [u, v, side]) = frame.carrier;
+        let probe = [read(carrier_center - o), read(u), read(v), read(side)];
         let trace = Self {
             role,
             phase: reference.dot(y).atan2(reference.dot(x)),
@@ -485,6 +518,7 @@ impl ChartTrace {
             gap: frame.gap,
             length_pad: 64.0 * EPS * scale,
             angle_pad: 64.0 * EPS * (scale / rho),
+            probe,
         };
         // The worst chart point envelope over every use.
         let worst = 64.0f64.mul_add(EPS * (ANGLE_LIMIT + PARAMETER_LIMIT), trace.angle_pad);
@@ -501,6 +535,33 @@ impl ChartTrace {
             && reach <= RESOLUTION * frame.small
             && LOOP_CLEARANCE * reach <= frame.gap)
             .then_some(trace)
+    }
+
+    /// The side of its seam the stored chart puts the stored carrier's point
+    /// at `t`, read `j` float periods back (as a closed turn identifies its
+    /// ends, so `2π` reads as `0`): how that point's `y` coordinate in the
+    /// chart compares with zero, `None` when its rounding cannot decide it,
+    /// and equal only when it is exactly zero.
+    ///
+    /// The coordinate is `(C − O)·y + cos t (u·y) + sin t (v·y) + h (side·y)`
+    /// over the stored fields. Its bound charges every product, sum, sine,
+    /// cosine and `hypot` a rounding unit of its size (each dot product the
+    /// sum of its products' magnitudes) sixteen times over, and the reduced
+    /// parameter's rounding at the coordinate's largest rate. Near the seam
+    /// the point lies on the chart's `+x` side, so this sign is the side of
+    /// the seam ray itself: no closed-form angle, phase or root is read.
+    fn seam_side(&self, t: f64, j: f64) -> Option<Ordering> {
+        let (x, moved) = reduced(t, j);
+        let (s, c) = x.sin_cos();
+        let h = self.gap.hypot(self.small * c);
+        let [d, u, v, w] = self.probe;
+        let y = h.mul_add(w.0, s.mul_add(v.0, c.mul_add(u.0, d.0)));
+        let size = h.mul_add(w.1, s.abs().mul_add(v.1, c.abs().mul_add(u.1, d.1)));
+        // |dy/dt| ≤ |u·y| + |v·y| + |h'| |side·y|, with |h'| ≤ r.
+        let rate = self.small.mul_add(w.1, u.1 + v.1);
+        let bound = (16.0 * EPS).mul_add(size, 2.0 * moved * rate);
+        let decided = y.abs() > bound || (y == 0.0 && bound == 0.0);
+        if decided { y.partial_cmp(&0.0) } else { None }
     }
 
     /// The larger chart's touch threshold: the angle envelope at the
@@ -699,34 +760,50 @@ impl TraceUse {
     /// into two roots `~√ε` apart); within the envelope either side it is
     /// one [`SeamEvent::Touch`] at the extreme; beyond it outside, nothing.
     /// The envelope is [`ChartTrace::seam_envelope`], the same in every use.
-    /// A crossing is kept when its parameter lies in the use; within its own
-    /// rounding outside an end it is undecided and read on that end; beyond
-    /// that it is outside the use and dropped, however short the use. On the
-    /// smaller chart that rounding is charged to the sizes the seam's lift is
-    /// computed from (none when they cancel exactly, so a seam at `t = 0` is
-    /// no crossing of a use from `1e-15`); on the larger, whose crossings are
-    /// read through closed-form angles, to a period besides.
+    /// Seams are placed by the chart's own angle (a multiple of 2π less the
+    /// phase), never by the use's display shift, so a start lifted onto `0`
+    /// from a rounding below a seam does not move the seam onto it.
+    /// A crossing is kept when its parameter lies in the use beyond its own
+    /// rounding of either end; beyond that rounding outside an end it is
+    /// dropped, however short the use. On the smaller chart that rounding is
+    /// charged to the sizes the seam's lift is computed from (none when they
+    /// cancel exactly, so a seam at `t = 0` is no crossing of a use from
+    /// `1e-15`); on the larger, whose crossings are read through closed-form
+    /// angles, to a period besides. Within that rounding of an end, the
+    /// stored chart's own side of its seam at that end decides
+    /// ([`Self::certified`]): outside, dropped; exactly on it, read on that
+    /// end; undecided, read on that end.
     pub(super) fn seam_events(&self) -> Vec<SeamEvent> {
         let tr = &self.trace;
         let (lo, hi) = self.interval();
         let slack = 4.0 * EPS * (lo.abs() + hi.abs() + TAU);
+        // The stored chart's own angles: the display shift, which may be a
+        // rounding off a multiple of 2π (a start just below a seam), only
+        // sizes the search and never places a seam.
         let ((a, b), _) = self.range();
+        let (a, b) = (a - self.shift, b - self.shift);
         let mut events = Vec::new();
         // The range is at most a period wide: five multiples at most.
         let (first, last) = ((a / TAU).floor() - 1.0, (b / TAU).ceil() + 1.0);
         let multiples = (0..6).map(|i| first + f64::from(i));
         for m in multiples.take_while(|&m| m <= last) {
-            // The lift value where the lifted angle is m 2π: the fused
-            // difference and the subtraction each round once, by at most half
-            // a unit of their results (an exact cancellation costs nothing).
-            let turned = m.mul_add(TAU, -self.shift);
+            // The lift value where the chart's angle is m 2π: the product and
+            // the subtraction each round once, by at most half a unit of
+            // their results (an exact one costs nothing).
+            let turned = m * TAU;
             let lift = tr.turn * (turned - tr.phase);
             match tr.role {
                 Role::Small => {
                     // Twice those roundings: the lifted angle `at` reads at
-                    // `t` rounds as often.
+                    // `t` rounds as often. The angle moves with `t` at the
+                    // chart's handedness.
                     let err = 2.0 * EPS * (turned.abs() + lift.abs());
-                    if let Some(t) = held(lift, err, lo, hi) {
+                    let after = if tr.turn > 0.0 {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    };
+                    if let Some(t) = self.certified(lift, err, Some(after)) {
                         events.push(SeamEvent::Crossing(t));
                     }
                 }
@@ -774,12 +851,66 @@ impl TraceUse {
             for t in representatives(lo - slack, hi + slack, base) {
                 // Read through closed-form angles up to a period (the
                 // extreme, the depth, `seam_offset`), not one linear step:
-                // charged a period's rounding besides its own size.
-                if let Some(t) = held(t, 4.0 * EPS * (t.abs() + TAU), lo, hi) {
+                // charged a period's rounding besides its own size. The angle
+                // moves as `−εσ cos t`: a crossing lies more than the envelope
+                // inside the range, so well clear of the extremes, and its
+                // direction is undecided only when `cos t` is within that
+                // rounding of zero.
+                let err = 4.0 * EPS * (t.abs() + TAU);
+                let c = t.cos();
+                let after = (c.abs() > 2.0 * err)
+                    .then(|| (-tr.turn * tr.sigma * c).partial_cmp(&0.0))
+                    .flatten();
+                if let Some(t) = self.certified(t, err, after) {
                     out.push(SeamEvent::Crossing(t));
                 }
             }
         }
+    }
+
+    /// A seam crossing computed at `t`, within `err` of the closed form's,
+    /// read in the use: `None` when it lies definitely outside; else itself,
+    /// clamped to the use, unless an end within `err` of it settles where it
+    /// lies against that end. At such an end the stored chart's own side of
+    /// the seam ([`ChartTrace::seam_side`], read `t`'s whole periods back)
+    /// is compared with `after`, the side the chart's `y` moves to as `t`
+    /// grows through the crossing (the chart's angle rising puts it above
+    /// zero), and which holds while the crossing stays clear of the larger
+    /// chart's extremes: at the lower end already on that side,
+    /// or at the upper end still on the other, the crossing lies outside
+    /// the use and is dropped; exactly on the seam, it is read on that end.
+    /// An undecided side, or an undecided direction (`after` is `None`),
+    /// keeps the crossing, read on the end, as before.
+    fn certified(&self, t: f64, err: f64, after: Option<Ordering>) -> Option<f64> {
+        let (lo, hi) = self.interval();
+        if !(lo - err <= t && t <= hi + err) {
+            return None;
+        }
+        let mut at = t.clamp(lo, hi);
+        let Some(after) = after else {
+            return Some(at);
+        };
+        let periods = (t / TAU).round();
+        let side = |end: f64| self.trace.seam_side(end, periods);
+        let mut on_end = None;
+        if t - err < lo {
+            match side(lo) {
+                Some(Ordering::Equal) => on_end = Some(lo),
+                Some(s) if s == after => return None,
+                _ => {}
+            }
+        }
+        if t + err > hi {
+            match side(hi) {
+                Some(Ordering::Equal) => on_end = on_end.or(Some(hi)),
+                Some(s) if s == after.reverse() => return None,
+                _ => {}
+            }
+        }
+        if let Some(end) = on_end {
+            at = end;
+        }
+        Some(at)
     }
 
     /// The parameters of [`Self::seam_events`], a touch counted once.
@@ -894,9 +1025,15 @@ impl PerpendicularCylinderSectionCurve {
     /// the use's direction, as `(parameter, window)`, under the conditions
     /// of [`Self::cylinder_trace_point`].
     ///
-    /// `window` is `None` for a crossing: the lift passes a multiple of `2π`
-    /// there (on the smaller cylinder every meeting, even at an end of the
-    /// use). It is `Some((lo, hi))` for a touch on the larger cylinder: the
+    /// `window` is `None` for a crossing: the chart's angle passes its seam
+    /// there, where the lift is within rounding of a multiple of `2π` (on
+    /// the smaller cylinder every meeting, even at an end of the use). A
+    /// crossing within rounding of an end is reported only when the
+    /// cylinder's own chart does not place that end beyond it: a seam just
+    /// outside the use is none, and a start lifted onto `0` from a rounding
+    /// below the seam is no crossing unless the use runs into the seam.
+    ///
+    /// `window` is `Some((lo, hi))` for a touch on the larger cylinder: the
     /// seam lies within the trace's rounding envelope of an extreme of its
     /// angle, at `parameter`, and the stored chart may touch it, miss it or
     /// cross it twice, but only within `lo..=hi`. A touch is one event, never

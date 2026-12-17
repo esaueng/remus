@@ -913,12 +913,18 @@ fn near_tangent_seams_read_as_the_stored_chart_reads_them() {
 }
 
 /// A start a rounding below a seam, where no multiple of 2π lands it in
-/// `[0, 2π)`, reads exactly 0 and its lift stays continuous, with the seam
-/// event at the start. Before, a start of `−5e-324` on a chart of phase 0
-/// read `2π`, and a start an ulp below read a rounding below 0.
+/// `[0, 2π)`, reads exactly 0 and its lift stays continuous. Its display's
+/// zero is not the seam: a use running toward the seam crosses it within
+/// rounding of the start, and one running away from it has no crossing
+/// there, unless the stored chart cannot tell which side of its seam the
+/// start lies (undecided, so read on the start). Before, a start of
+/// `−5e-324` on a chart of phase 0 read `2π`, and a start an ulp below read
+/// a rounding below 0; and the shift that reads such a start on 0 put a
+/// crossing at the start whichever way the use ran.
 #[test]
 fn starts_a_rounding_below_a_seam_read_zero_with_a_continuous_lift() {
     let mut found = [0_usize; 2];
+    let mut cleared = [0_usize; 2];
     let fails = |raw: f64| {
         let k = -(raw / TAU).floor();
         ![k - 1.0, k, k + 1.0]
@@ -954,8 +960,25 @@ fn starts_a_rounding_below_a_seam_read_zero_with_a_continuous_lift() {
                             let step = 1e-9 * (end - start);
                             let (u1, _) = used.at(start + step);
                             assert!((u1 - u0).abs() <= 2e-9, "{start}: {u0} {u1}");
-                            let first = used.seam_roots()[0];
-                            assert!((first - start).abs() <= 1e-12, "{start}: {first}");
+                            // Just below a seam, the angle reaches it moving
+                            // up: the use runs toward the seam when its angle
+                            // rises from the start.
+                            let rate = tr.rates(start).0 * (end - start).signum();
+                            let events = used.seam_events();
+                            let near = events
+                                .iter()
+                                .find(|e| (e.parameter() - start).abs() <= 1e-12);
+                            if rate > 0.0 {
+                                assert!(near.is_some(), "{start}..{end}: {events:?}");
+                            } else if let Some(SeamEvent::Crossing(_)) = near {
+                                // Read on the start only while the stored chart
+                                // cannot say which side of its seam the start
+                                // lies.
+                                let side = tr.seam_side(start, (start / TAU).round());
+                                assert_eq!(side, None, "{start}..{end}: {events:?}");
+                            } else if near.is_none() {
+                                cleared[usize::from(tr.role == Role::Large)] += 1;
+                            }
                             check_use(pair, section, support, (start, end));
                             check_events(pair, section, support, (start, end));
                         }
@@ -973,7 +996,14 @@ fn starts_a_rounding_below_a_seam_read_zero_with_a_continuous_lift() {
     assert_eq!(tr.phase, 0.0);
     let tiny = -f64::from_bits(1);
     assert_eq!(tr.over(tiny, 1.0).unwrap().at(tiny).0, 0.0);
+    // The seam is at 0 exactly: crossed there toward it, not at all away.
+    assert_eq!(tr.over(tiny, 1.0).unwrap().seam_roots(), vec![0.0]);
+    assert_eq!(tr.over(1.0, tiny).unwrap().seam_roots(), vec![0.0]);
+    assert_eq!(tr.over(tiny, -1.0).unwrap().seam_roots(), Vec::<f64>::new());
+    assert_eq!(tr.over(-1.0, tiny).unwrap().seam_roots(), Vec::<f64>::new());
     assert!(found.iter().all(|&n| n > 0), "{found:?}");
+    // Uses leaving the seam behind with no crossing, on both charts.
+    assert!(cleared.iter().all(|&n| n > 0), "{cleared:?}");
 }
 
 /// Uses beyond `PARAMETER_LIMIT`, non-finite or far chart points and
