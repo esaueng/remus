@@ -22,13 +22,14 @@
 //! outside the certificate's numerical scope (see [`certify`]). Nothing
 //! falls back to an uncertified approximation.
 //!
-//! This module is not yet wired into the writer or reader; the live
-//! `EdgeCurve` for these sections and the strict writer's refusal land
-//! separately, and the integration follows both. See
+//! The writer reaches it through
+//! [`write_step_bodies_compatible`](super::write_step_bodies_compatible)
+//! (`writer/compat.rs`), the reader through its record index and verified
+//! recovery (`reader/section_record.rs`). See
 //! `docs/design/step-compatibility-mode.md`.
 
-// Integration into the writer and reader is deferred until the live edge
-// curve lands; until then only the tests reach this module.
+// The qualified sections carried by `Approximation` and `Recovered` are read
+// only by the tests.
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub mod carrier;
@@ -70,8 +71,9 @@ impl Side {
     }
 }
 
-/// The length unit of the file the geometry is written in. The supports,
-/// the tolerance, the spline and its certificate are all in this unit (a
+/// The length unit of the file the geometry is written in.
+///
+/// The supports, the tolerance, the spline and its certificate are all in this unit (a
 /// caller that scales its solids to the file's unit scales the tolerance
 /// with them); the disclosure names it and the record carries it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -80,7 +82,9 @@ pub struct LengthUnit {
 }
 
 impl LengthUnit {
+    /// The millimetre, the unit the Remus writer declares.
     pub const MILLIMETRE: Self = Self { scale_to_mm: 1.0 };
+    /// The inch, 25.4 mm.
     pub const INCH: Self = Self { scale_to_mm: 25.4 };
 
     /// A unit of `scale_to_mm` millimetres, which must be a positive normal
@@ -98,12 +102,15 @@ impl LengthUnit {
         }
     }
 
+    /// The unit's size in millimetres.
+    #[must_use]
     pub const fn scale_to_mm(self) -> f64 {
         self.scale_to_mm
     }
 
     /// The conventional symbol of a unit whose scale is exactly one of the
     /// common ones.
+    #[must_use]
     pub fn symbol(self) -> Option<&'static str> {
         const KNOWN: [(f64, &str); 6] = [
             (1.0, "mm"),
@@ -122,6 +129,7 @@ impl LengthUnit {
     /// How the disclosure names the unit: the symbol and, for anything but
     /// millimetres, its size in millimetres; or plainly "file length units"
     /// with their size.
+    #[must_use]
     pub fn describe(self) -> String {
         match self.symbol() {
             Some("mm") => "mm".to_string(),
@@ -229,11 +237,15 @@ pub fn approximate_section(
     })
 }
 
+/// How every disclosure begins, so a reader can tell a compatibility spline
+/// whose record is missing.
+pub const DISCLOSURE_PREFIX: &str = "Remus approximate perpendicular cylinder section";
+
 /// The approximation disclosure carried in the spline entity's name: the
 /// certified bound (rounded up) in the file's length unit.
 pub fn disclosure(certificate: &Certificate, unit: LengthUnit) -> String {
     format!(
-        "Remus approximate perpendicular cylinder section: cubic B-spline within {} {} of the exact curve, {} spans",
+        "{DISCLOSURE_PREFIX}: cubic B-spline within {} {} of the exact curve, {} spans",
         format_bound(certificate.total),
         unit.describe(),
         certificate.spans

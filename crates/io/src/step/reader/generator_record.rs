@@ -614,6 +614,23 @@ fn has_partial(text: &str, names: &[&str]) -> Result<bool, Unreadable> {
 /// [`Reach`] values, and each reached representation's items are read
 /// once however many paths lead to it.
 pub(super) fn surface_generator_records(entities: &Entities<'_>) -> HashMap<u64, SurfaceGenerator> {
+    declared_payloads(entities, PROPERTY_NAME, ASSIGNMENT)
+        .into_iter()
+        .filter_map(|(surface, payload)| Some((surface, decode(&payload)?)))
+        .collect()
+}
+
+/// Every item the file assigns exactly one declaration named
+/// `property_name` through an assignment described as `assignment`, with
+/// the declaration's payload (its description, unquoted), under the rules
+/// of [`surface_generator_records`]; the caller checks the item's kind and
+/// decodes the payload. The Remus perpendicular section records
+/// ([`crate::step::compat::record`]) are read through the same chain.
+pub(super) fn declared_payloads(
+    entities: &Entities<'_>,
+    property_name: &str,
+    assignment: &str,
+) -> HashMap<u64, String> {
     // Each declaration: the record property and its aspect.
     let mut declarations = Vec::new();
     // Every assignment property and its aspect, unfiltered, for counting;
@@ -641,9 +658,9 @@ pub(super) fn surface_generator_records(entities: &Entities<'_>) -> HashMap<u64,
                     unreadable = true;
                     continue;
                 };
-                if step_text_equals(name, PROPERTY_NAME) {
+                if step_text_equals(name, property_name) {
                     declarations.push((id, aspect));
-                } else if description.is_some_and(|text| step_text_equals(text, ASSIGNMENT)) {
+                } else if description.is_some_and(|text| step_text_equals(text, assignment)) {
                     note(&mut assignments, aspect, id);
                     all_assignments.push((id, aspect));
                 }
@@ -751,7 +768,7 @@ pub(super) fn surface_generator_records(entities: &Entities<'_>) -> HashMap<u64,
                 return None;
             }
             let (_, payload, _) = property_attributes(entities.get(&property)?).ok()?;
-            Some((surface, decode(&attr_text_value(payload?))?))
+            Some((surface, attr_text_value(payload?)))
         })
         .collect()
 }

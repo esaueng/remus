@@ -2,6 +2,7 @@
 //! STEP (ISO 10303) data exchange.
 
 mod compat;
+pub mod compatibility;
 mod generator_record;
 mod pcurve_chart;
 pub mod reader;
@@ -24,8 +25,8 @@ pub use reader::{
 };
 pub use writer::assembly::write_step_assembly;
 pub use writer::{
-    StepWriteOptions, write_step, write_step_bodies, write_step_bodies_with_options,
-    write_step_sheets, write_step_with_options,
+    StepWriteOptions, write_step, write_step_bodies, write_step_bodies_compatible,
+    write_step_bodies_with_options, write_step_sheets, write_step_with_options,
 };
 
 /// Origin of a plane's STEP chart: the foot of `normal · p = d`.

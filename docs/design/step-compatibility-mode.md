@@ -1,8 +1,11 @@
 # STEP compatibility mode: certified splines with exact recovery
 
-Status: prototype on a development branch (`crates/io/src/step/compat/`).
-Not wired into the writer or reader, and not exposed through any public
-API. The strict writer's refusal stays the default.
+Status: staged on a development branch. The certificate and record live in
+`crates/io/src/step/compat/`; the opt-in writer entry point
+(`step::write_step_bodies_compatible`, `step/writer/compat.rs`) and the
+reader's verified recovery (`step/reader/section_record.rs`) are wired for
+solids and sheets in one product. The strict writer's refusal stays the
+default, and every existing entry point writes what it wrote before.
 
 ## Problem
 
@@ -44,7 +47,8 @@ passes the unit as a `LengthUnit`; the unit must be a positive normal
 number of millimetres. The disclosure names that unit, and the record
 carries it. Recovery works on the file's own values, before any
 conversion a reader applies, and refuses a record whose unit is not the
-file's bit for bit.
+file's bit for bit. The Remus writer declares millimetres, so its public
+entry point takes only `LengthUnit::MILLIMETRE` (below).
 
 ## Construction
 
@@ -171,26 +175,111 @@ threshold:
 
 Any failure leaves the spline as the edge's geometry.
 
-## Remaining blockers before integration
+## Writer integration
 
-- **Live edge curve**: there is no `EdgeCurve` variant for the section yet. It
-  is in progress separately. Recovery returns the qualified
-  `PerpendicularCylinderSection`, its side, trim and edge sense, and the
-  recomputed deviation. It does not yet build topology.
-- **Writer and reader wiring**: the opt-in request on `StepWriteOptions`, the
-  shape-aspect chain that attaches the record to the edge curve (as
-  `generator_record` does for surfaces), the reader index, and where the
-  reader runs recovery relative to its unit conversion. All of these wait
-  for the live edge curve and the strict refusal.
-- **Vertices**: recovery requires the edge's vertices to be the spline's ends
-  within rounding. A writer that emits topology vertices with a larger
-  vertex tolerance would have its records refused (safely) until the
-  integration settles which vertex points it writes.
-- **Axis round trip**: recovery needs the imported supports to equal the
-  recorded ones bit for bit. A reader that re-normalizes an imported axis
-  refuses recovery safely, and the spline stays. Cardinal axes are
-  unaffected; rotated axes the math crate does not qualify as exactly
-  orthogonal are refused at the writer already.
+`write_step_bodies_compatible(topo, solids, sheets, options, compatibility)`
+is a new entry point beside `write_step_bodies_with_options`; no existing
+function, option struct or literal changes. `StepCompatibilityOptions`
+holds the tolerance, the span budget (`DEFAULT_MAX_SPANS = 1024`, at most
+`MAX_SPANS = 2¹⁴`) and the file's length unit;
+`StepCompatibilityOptions::millimetres(tolerance)` is the usual request.
+
+- **Request checks, before anything is written.** The tolerance must be a
+  positive finite normal double (subnormal tolerances are below the
+  rounding floor), the budget between 1 and `MAX_SPANS`, and the unit the
+  unit the writer declares. The writer always declares millimetres
+  (`SI_UNIT(.MILLI.,.METRE.)`), so any other unit is refused as
+  `UnitMismatch`: the caller's numbers are millimetres, and a record in
+  another unit would never verify.
+- **Plan, before any output.** Every section edge used by an exported face
+  is bound to its supports: exactly two uses, on two distinct cylinder
+  faces, with opposite senses, the run the larger radius. The edge's stored
+  carrier must be the carrier the math crate qualifies for those supports,
+  in their own chart or in the reversed chart (whose trim is negated), bit
+  for bit; anything else is refused with a typed `SectionRefusal` naming
+  the edge, and no partial text is returned. A face sense accounts for the
+  face's reversal and for inner shells, which the writer writes flipped.
+- **Supports as written.** The writer prints `-0.0` as `0.`, so the
+  supports are certified and recorded with negative zeros made positive:
+  the record's supports are then the ones a reader imports, bit for bit.
+- **Vertices.** Each loop's vertices are written at the certified spline's
+  ends (the edge's orientation decides which end is the start). The move
+  must be within the vertex's tolerance by a rigorous upper distance bound,
+  and a vertex two sections would place differently is refused.
+- **Edge.** The spline is written in place of the edge's curve, with the
+  disclosed name, the edge's `EDGE_CURVE` same-sense flag the trim's
+  direction, and no `PCURVE`s on the section edge. The record is written
+  at the end of the data section through its own shape-aspect chain
+  (`SHAPE_ASPECT` → `PROPERTY_DEFINITION` → `SHAPE_REPRESENTATION` holding
+  the `EDGE_CURVE`, assignment `Shape for Remus Perpendicular Cylinder
+  Section`, and the payload property), after every other entity, so the
+  numbering of every entity that strict output also writes is unchanged.
+- **Uncertainty.** The file's declared uncertainty is raised to the largest
+  certified bound or vertex move, so a generic reader interprets the
+  splines within what the file states. A file with no section edge is the
+  strict writer's output byte for byte.
+
+## Reader integration
+
+The reader indexes record payloads once per import (the generator record's
+shape-aspect index, parameterized by property name and assignment), and
+consults the index when it builds an `EDGE_CURVE`, after its vertices. An
+edge with a record is recovered only after every check below; recovery
+happens in the file's unit, before the reader's conversion to millimetres.
+
+1. The edge is read strictly: a simple `EDGE_CURVE`, `VERTEX_POINT`s, a
+   simple non-rational cubic `B_SPLINE_CURVE_WITH_KNOTS` within the span
+   ceiling (reserved against the import budget before allocation).
+2. Its uses are found independently: exactly two `ORIENTED_EDGE`s, each in
+   one `EDGE_LOOP` of one bound of one `ADVANCED_FACE`, on two distinct
+   faces whose `CYLINDRICAL_SURFACE`s are read strictly in the file's unit.
+   The senses come from the oriented edges and bounds.
+3. `record::recover` then checks the record against those supports, senses,
+   the file's unit, the spline and the vertices (above).
+4. The exact edge is rebuilt from the imported supports converted to
+   millimetres, and its ends must lie within the recovered deviation (plus
+   rounding) of the imported vertices. Its tolerance is the larger of the
+   default, the deviation and that residual.
+
+Diagnostics: `PerpendicularSectionRecovered { edge_curve_entity,
+deviation_mm }` for each exact edge, and `PerpendicularSectionKeptApproximate
+{ edge_curve_entity, reason }` for a disclosed spline kept as a spline
+(missing record, refused record, unreadable entity graph, wrong use count,
+supports that are not cylinders, failed rebuild). A spline without a record
+and without the disclosure prefix is an ordinary spline and reports nothing.
+
+## Unsupported paths
+
+- **Assemblies** (`write_step_assembly`) and the single-product strict entry
+  points (`write_step`, `write_step_with_options`, `write_step_sheets`,
+  `write_step_bodies`, `write_step_bodies_with_options`) keep refusing
+  section edges; only `write_step_bodies_compatible` writes them.
+- **IGES** keeps refusing them.
+- **Edges the plan cannot bind**: an edge used once, by one face, by faces
+  that are not cylinders, by two uses of one sense, or whose carrier is not
+  the qualified carrier of its supports (equal radii, translated or
+  re-derived carriers) are refused, not approximated another way.
+- **Other units**: the writer declares millimetres only, so the public
+  entry point accepts only millimetres. The reader recovers records in
+  any unit a file declares (tested with inches through the internal
+  writer); a writer that declares other units needs only the request's
+  unit passed through.
+- **Readers that rewrite entities**: a file re-exported by another system
+  (renumbered, `SURFACE_CURVE`-wrapped, rational or re-knotted splines,
+  re-normalized axes, edited supports or vertices) keeps its splines; the
+  record never verifies against anything but the canonical spline.
 - **Construction versioning**: recovery reproduces the `v1` construction bit
   for bit. Any change to the construction, its constants or its interval
   arithmetic needs a new version word.
+
+## Recommended adapter API
+
+Applications should call `write_step_bodies_compatible` only when a user
+explicitly asks for a compatibility export, with
+`StepCompatibilityOptions::millimetres(tolerance)` and the tolerance in the
+same millimetres as the model, surface every `StepCompatibilityError`
+(`Section { edge, reason }` names the edge), and show the
+`PerpendicularSectionKeptApproximate` diagnostics on import. A future
+`remus-wasm-io` binding (`exportStepCompatible(bytes, tolerance)`, tier
+`lazy:io`) would pass the same options through the arena document; it is
+not added here.

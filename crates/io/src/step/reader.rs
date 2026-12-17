@@ -38,6 +38,7 @@ use super::pcurve_chart::{
 };
 mod generator_record;
 mod outer_bound;
+mod section_record;
 #[path = "reader/structure.rs"]
 pub mod structure;
 
@@ -811,6 +812,25 @@ pub enum StepImportDiagnostic {
         /// Tessellated body entities in the file.
         tessellated_body_count: usize,
     },
+    /// A Remus STEP compatibility spline was replaced by the exact
+    /// perpendicular cylinder section its record describes, after the
+    /// record was verified against the imported supports, senses, unit,
+    /// vertices and spline ([`crate::step::compatibility`]).
+    PerpendicularSectionRecovered {
+        /// STEP `EDGE_CURVE` entity number.
+        edge_curve_entity: u64,
+        /// Bound on the imported spline's distance from the recovered
+        /// section, in millimetres.
+        deviation_mm: f64,
+    },
+    /// A Remus STEP compatibility spline was kept as the disclosed
+    /// approximation: its record is missing or did not verify.
+    PerpendicularSectionKeptApproximate {
+        /// STEP `EDGE_CURVE` entity number.
+        edge_curve_entity: u64,
+        /// Why the exact section was not recovered.
+        reason: crate::step::compatibility::SectionRecoveryFailure,
+    },
 }
 
 impl StepImportDiagnostic {
@@ -835,6 +855,12 @@ impl StepImportDiagnostic {
                 edge_curve_entity, ..
             }
             | Self::LegacyConePcurve {
+                edge_curve_entity, ..
+            }
+            | Self::PerpendicularSectionRecovered {
+                edge_curve_entity, ..
+            }
+            | Self::PerpendicularSectionKeptApproximate {
                 edge_curve_entity, ..
             } => *edge_curve_entity,
         }
@@ -949,6 +975,38 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
             )
             .with_detail("edgeCurveEntity", usize::try_from(*edge_curve_entity).unwrap_or(usize::MAX))
             .with_detail("pcurveEntity", usize::try_from(*pcurve_entity).unwrap_or(usize::MAX)),
+            Self::PerpendicularSectionRecovered {
+                edge_curve_entity,
+                deviation_mm,
+            } => Diagnostic::new(
+                FailureCategory::ToleranceViolation,
+                "step_perpendicular_section_recovered",
+                format!(
+                    "EDGE_CURVE #{edge_curve_entity} recovered its exact perpendicular cylinder \
+                     section from a verified Remus record; the spline was within \
+                     {deviation_mm:.3e} mm of it"
+                ),
+            )
+            .with_detail(
+                "edgeCurveEntity",
+                usize::try_from(*edge_curve_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("deviationMm", *deviation_mm),
+            Self::PerpendicularSectionKeptApproximate {
+                edge_curve_entity,
+                reason,
+            } => Diagnostic::new(
+                FailureCategory::QualityRefused,
+                "step_perpendicular_section_kept_approximate",
+                format!(
+                    "EDGE_CURVE #{edge_curve_entity} keeps its disclosed compatibility spline: \
+                     {reason}"
+                ),
+            )
+            .with_detail(
+                "edgeCurveEntity",
+                usize::try_from(*edge_curve_entity).unwrap_or(usize::MAX),
+            ),
             Self::TessellatedBodiesOnly {
                 tessellated_entity,
                 tessellated_body_count,
@@ -3955,6 +4013,9 @@ struct StepBuilder<'a> {
     /// B-spline surface entity, still unverified
     /// ([`generator_record::surface_generator_records`]).
     surface_generators: HashMap<u64, SurfaceGenerator>,
+    /// The Remus perpendicular section record the file assigns each
+    /// `EDGE_CURVE`, still unverified ([`section_record::section_records`]).
+    section_records: HashMap<u64, String>,
 }
 
 /// One change to the builder's `face_origins`, undone in reverse order.
@@ -4068,6 +4129,7 @@ impl<'a> StepBuilder<'a> {
             vertex_incidence: None,
             corner_carriers: HashMap::new(),
             surface_generators: generator_record::surface_generator_records(entities),
+            section_records: section_record::section_records(entities),
         })
     }
 
@@ -8852,6 +8914,15 @@ impl<'a> StepBuilder<'a> {
 
         let start_vp = self.build_vertex_point(start_ref)?;
         let end_vp = self.build_vertex_point(end_ref)?;
+
+        // A Remus compatibility spline whose record verifies is the exact
+        // perpendicular section it records; any other keeps its spline.
+        if let Some(edge) = self.recovered_section_edge(ec_ref, start_vp, end_vp)? {
+            self.reserve_entities(1)?;
+            let edge_id = self.topo.add_edge(edge);
+            self.edge_cache.insert(ec_ref, edge_id);
+            return Ok(edge_id);
+        }
 
         let mut declared_curve_trim = self.declared_curve_trim(curve_ref, 0)?;
         let curve = self.build_curve_geometry(curve_ref)?;

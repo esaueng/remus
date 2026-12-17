@@ -341,6 +341,7 @@ pub mod assembly {
     }
 }
 
+mod compat;
 mod seam;
 
 use std::borrow::Cow;
@@ -366,11 +367,21 @@ use remus_topology::solid::SolidId;
 use remus_topology::vertex::VertexId;
 use remus_topology::{BodyClass, BodyId};
 
+use super::compat::certify::step_instances;
+use super::compat::record::{self as section_record, SectionRecord};
+use super::compat::{
+    CompatibilityRequest, LengthUnit as CompatibilityLengthUnit, Refusal as CompatibilityRefusal,
+};
+use super::compatibility::{StepCompatibilityError, StepCompatibilityOptions};
 use super::generator_record;
 use super::reader::{
     StepValidationProperties, aggregate_validation_properties, compute_validation_properties,
 };
 use crate::IoError;
+
+/// The description of the `PROPERTY_DEFINITION` that assigns a section
+/// record's aspect its `EDGE_CURVE`.
+pub(super) const SECTION_ASSIGNMENT: &str = "Shape for Remus Perpendicular Cylinder Section";
 
 const CAX_IF_GVP_HEADER: &str =
     "CAx-IF Rec.Pracs.---Geometric and Assembly Validation Properties---4.6---2023-04-21";
@@ -482,28 +493,128 @@ pub fn write_step_bodies_with_options(
     sheets: &[remus_topology::shell::ShellId],
     options: &StepWriteOptions,
 ) -> Result<String, IoError> {
+    write_bodies(topo, solids, sheets, options, None).map_err(|error| match error {
+        StepCompatibilityError::Io(error) => error,
+        // The strict path never plans a section.
+        other => IoError::InvalidTopology {
+            reason: other.to_string(),
+        },
+    })
+}
+
+/// Write solid and sheet body roots in the opt-in STEP compatibility mode.
+///
+/// Every body without a perpendicular cylinder section edge is written
+/// exactly as [`write_step_bodies_with_options`] writes it, byte for byte.
+/// Each `EdgeCurve::PerpendicularCylinderSection` edge, which the strict
+/// writers refuse, is instead written as a cubic
+/// `B_SPLINE_CURVE_WITH_KNOTS` certified to lie within
+/// `compatibility.tolerance` of the exact section over the edge's whole trim
+/// (its name discloses that, the bound and the unit), its vertices at the
+/// spline's ends, without `PCURVE`s, and with a versioned Remus record
+/// attached to its `EDGE_CURVE`, from which [`read_step`](super::read_step)
+/// recovers the exact edge once it has verified the record against the
+/// imported supports, senses, unit, vertices and spline. The file's
+/// declared uncertainty is raised to cover the largest certified bound and
+/// vertex placement, so a generic reader sews the approximate edges.
+///
+/// The writer declares millimetres, so `compatibility.length_unit` must be
+/// [`LengthUnit::MILLIMETRE`](super::compatibility::LengthUnit::MILLIMETRE).
+///
+/// # Errors
+///
+/// [`StepCompatibilityError::InvalidRequest`] for a tolerance or span budget
+/// the certificate cannot accept, [`StepCompatibilityError::UnitMismatch`]
+/// for another unit, [`StepCompatibilityError::Section`] naming the first
+/// section edge that cannot be planned (see [`SectionRefusal`]), and
+/// [`StepCompatibilityError::Io`] for anything the ordinary export refuses.
+/// Nothing is written on refusal.
+///
+/// [`SectionRefusal`]: super::compatibility::SectionRefusal
+pub fn write_step_bodies_compatible(
+    topo: &Topology,
+    solids: &[SolidId],
+    sheets: &[remus_topology::shell::ShellId],
+    options: &StepWriteOptions,
+    compatibility: &StepCompatibilityOptions,
+) -> Result<String, StepCompatibilityError> {
+    let tolerance = compatibility.tolerance;
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(StepCompatibilityError::InvalidRequest(
+            CompatibilityRefusal::InvalidTolerance,
+        ));
+    }
+    if !tolerance.is_normal() {
+        return Err(StepCompatibilityError::InvalidRequest(
+            CompatibilityRefusal::ToleranceBelowRoundingFloor,
+        ));
+    }
+    if compatibility.max_spans == 0 || compatibility.max_spans > super::compatibility::MAX_SPANS {
+        return Err(StepCompatibilityError::InvalidRequest(
+            CompatibilityRefusal::InvalidBudget,
+        ));
+    }
+    let file_unit = CompatibilityLengthUnit::MILLIMETRE;
+    let requested = compatibility.length_unit.scale_to_mm();
+    if requested.to_bits() != file_unit.scale_to_mm().to_bits() {
+        return Err(StepCompatibilityError::UnitMismatch {
+            requested_scale_to_mm: requested,
+            file_scale_to_mm: file_unit.scale_to_mm(),
+        });
+    }
+    let request = CompatibilityRequest {
+        tolerance,
+        max_spans: compatibility.max_spans,
+        unit: file_unit,
+    };
+    write_bodies(topo, solids, sheets, options, Some(&request))
+}
+
+#[allow(clippy::too_many_lines)]
+fn write_bodies(
+    topo: &Topology,
+    solids: &[SolidId],
+    sheets: &[remus_topology::shell::ShellId],
+    options: &StepWriteOptions,
+    compatibility: Option<&CompatibilityRequest>,
+) -> Result<String, StepCompatibilityError> {
     if solids.is_empty() && sheets.is_empty() {
         return Err(IoError::InvalidTopology {
             reason: "no bodies to export".to_string(),
-        });
+        }
+        .into());
     }
     if options.validation_properties && !sheets.is_empty() {
         return Err(IoError::InvalidTopology {
             reason: "STEP validation properties are not defined for sheet bodies".to_string(),
-        });
+        }
+        .into());
     }
 
     // Strict STEP has no exact entity for a perpendicular cylinder section:
-    // refuse before anything is written.
-    crate::exact_edges::refuse_perpendicular_section_edges(topo, solids, sheets, "STEP")?;
+    // refuse before anything is written, unless the caller asked for the
+    // compatibility mode.
+    if compatibility.is_none() {
+        crate::exact_edges::refuse_perpendicular_section_edges(topo, solids, sheets, "STEP")?;
+    }
 
     // A STEP face may not run its seam through one of its own holes; move
     // any such seam on a private copy before anything is written.
     let relocated = seam::relocate_crossed_seams(topo, solids, sheets)?;
     let topo = relocated.as_ref().unwrap_or(topo);
-    let uncertainty = export_uncertainty(topo, solids, sheets)?;
+    let mut uncertainty = export_uncertainty(topo, solids, sheets)?;
 
     let mut ctx = StepWriteContext::new(options.clone());
+    if let Some(request) = compatibility {
+        let plan = compat::plan(topo, solids, sheets, request)?;
+        if !plan.sections.is_empty() {
+            // The file's geometry is only as accurate as its least accurate
+            // edge: declare that.
+            uncertainty = uncertainty.max(plan.largest_deviation);
+        }
+        ctx.sections = plan.sections;
+        ctx.vertex_points = plan.vertex_points;
+    }
 
     let geometric_context =
         ctx.write_geometric_context(uncertainty, options.validation_properties)?;
@@ -567,6 +678,7 @@ pub fn write_step_bodies_with_options(
         geometric_context.representation,
     );
 
+    let section_records = std::mem::take(&mut ctx.section_records);
     if options.validation_properties {
         let area_unit = geometric_context
             .area_unit
@@ -600,6 +712,14 @@ pub fn write_step_bodies_with_options(
             )?;
         }
     }
+
+    // After every other entity, so the numbering of everything else is the
+    // strict writer's.
+    ctx.write_section_records(
+        &section_records,
+        prod_def_shape_id,
+        geometric_context.representation,
+    );
 
     Ok(ctx.finish())
 }
@@ -730,6 +850,15 @@ struct StepWriteContext {
     /// order: face index, surface entity, record
     /// ([`Self::write_generator_records`]).
     generator_records: Vec<(u64, u64, SurfaceGenerator)>,
+    /// Compatibility mode: the perpendicular section edges to write as
+    /// certified splines, by edge index.
+    sections: HashMap<u64, compat::PlannedSection>,
+    /// Compatibility mode: where those edges' vertices are written, by
+    /// vertex index.
+    vertex_points: HashMap<u64, Point3>,
+    /// Compatibility mode: each written section's `EDGE_CURVE` and record,
+    /// in writing order ([`Self::write_section_records`]).
+    section_records: Vec<(u64, SectionRecord)>,
 }
 
 /// Product structure entity IDs.
@@ -756,6 +885,9 @@ impl StepWriteContext {
             edge_pcurve_map: HashMap::new(),
             wrote_cone_pcurve: false,
             generator_records: Vec::new(),
+            sections: HashMap::new(),
+            vertex_points: HashMap::new(),
+            section_records: Vec::new(),
         }
     }
 
@@ -1230,6 +1362,11 @@ impl StepWriteContext {
                         continue;
                     }
                     let coedge = topo.coedge(coedge_id).map_err(topo_err)?;
+                    // A compatibility spline is not the curve its exact
+                    // edge's pcurves trace: it is written without them.
+                    if self.sections.contains_key(&(coedge.edge().index() as u64)) {
+                        continue;
+                    }
                     if let Some(pcurve) = coedge.pcurve() {
                         Self::validate_pcurve_use(topo, face_id, coedge_id, pcurve)?;
                         let pcurve_id = self.write_pcurve(surface_id, face.surface(), pcurve)?;
@@ -1500,8 +1637,11 @@ impl StepWriteContext {
             return Ok(cached);
         }
 
-        let vertex = topo.vertex(vid).map_err(topo_err)?;
-        let pt_id = self.write_point(vertex.point());
+        let point = match self.vertex_points.get(&key) {
+            Some(&placed) => placed,
+            None => topo.vertex(vid).map_err(topo_err)?.point(),
+        };
+        let pt_id = self.write_point(point);
         let vp_id = self.next_id();
         self.write_entity(vp_id, "VERTEX_POINT", &format!("'', #{pt_id})"));
 
@@ -1513,6 +1653,9 @@ impl StepWriteContext {
         let key = eid.index() as u64;
         if let Some(&cached) = self.edge_map.get(&key) {
             return Ok(cached);
+        }
+        if let Some(planned) = self.sections.remove(&key) {
+            return self.write_section_edge(topo, eid, planned);
         }
 
         let edge = topo.edge(eid).map_err(topo_err)?;
@@ -1739,6 +1882,98 @@ impl StepWriteContext {
 
         self.edge_map.insert(key, edge_curve);
         Ok(edge_curve)
+    }
+
+    /// A planned perpendicular section edge: its vertices at the spline's
+    /// ends, the certified spline with its disclosure, and an `EDGE_CURVE`
+    /// that runs with the section's parameter when the record's edge sense
+    /// says so.
+    fn write_section_edge(
+        &mut self,
+        topo: &Topology,
+        eid: EdgeId,
+        planned: compat::PlannedSection,
+    ) -> Result<u64, IoError> {
+        let edge = topo.edge(eid).map_err(topo_err)?;
+        let start_vp = self.write_vertex(topo, edge.start())?;
+        let end_vp = if edge.start() == edge.end() {
+            start_vp
+        } else {
+            self.write_vertex(topo, edge.end())?
+        };
+        let (text, curve_id) = step_instances(&planned.spline, self.next);
+        self.entities.push_str(&text);
+        self.next = curve_id + 1;
+        let edge_curve = self.next_id();
+        let sense = if planned.record.edge_sense {
+            ".T."
+        } else {
+            ".F."
+        };
+        self.write_entity(
+            edge_curve,
+            "EDGE_CURVE",
+            &format!("'', #{start_vp}, #{end_vp}, #{curve_id}, {sense})"),
+        );
+        self.edge_map.insert(eid.index() as u64, edge_curve);
+        self.section_records.push((edge_curve, planned.record));
+        Ok(edge_curve)
+    }
+
+    /// Attach each section record to its `EDGE_CURVE` through the shape
+    /// aspect chain the generator records use
+    /// ([`Self::write_generator_records`]): `SHAPE_ASPECT` →
+    /// `PROPERTY_DEFINITION` (assignment) → `SHAPE_DEFINITION_REPRESENTATION`
+    /// → `SHAPE_REPRESENTATION` whose only item is the edge, and the record
+    /// in the description of a second `PROPERTY_DEFINITION` on the aspect.
+    fn write_section_records(
+        &mut self,
+        records: &[(u64, SectionRecord)],
+        product_definition_shape: u64,
+        representation_context: u64,
+    ) {
+        for (edge_curve, record) in records {
+            let aspect = self.next_id();
+            self.write_entity(
+                aspect,
+                "SHAPE_ASPECT",
+                &format!(
+                    "{}, 'edge #{edge_curve}', #{product_definition_shape}, .F.)",
+                    step_string_literal(section_record::PROPERTY_NAME)
+                ),
+            );
+            let assignment = self.next_id();
+            self.write_entity(
+                assignment,
+                "PROPERTY_DEFINITION",
+                &format!(
+                    "'', {}, #{aspect})",
+                    step_string_literal(SECTION_ASSIGNMENT)
+                ),
+            );
+            let geometry = self.next_id();
+            self.write_entity(
+                geometry,
+                "SHAPE_REPRESENTATION",
+                &format!("'', (#{edge_curve}), #{representation_context})"),
+            );
+            let assignment_link = self.next_id();
+            self.write_entity(
+                assignment_link,
+                "SHAPE_DEFINITION_REPRESENTATION",
+                &format!("#{assignment}, #{geometry})"),
+            );
+            let property = self.next_id();
+            self.write_entity(
+                property,
+                "PROPERTY_DEFINITION",
+                &format!(
+                    "{}, {}, #{aspect})",
+                    step_string_literal(section_record::PROPERTY_NAME),
+                    step_string_literal(&section_record::encode(record))
+                ),
+            );
+        }
     }
 
     fn write_nurbs_curve(&mut self, nurbs: &remus_math::nurbs::NurbsCurve) -> u64 {
