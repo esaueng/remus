@@ -152,6 +152,30 @@ unit in the last place apart 249. The sequence has at least four segments,
 keeps the trim's exact ends, and is refused once it would pass the edge
 budget.
 
+Both certificates are read relative to `r`: the bound on `|C''| / r` is a
+ratio of `r`, `g` and the piece's `|cos t|` range, the sag is compared with
+`deflection / r`. Squaring `r` underflowed at a common length scale of
+`2⁻⁶⁰⁰` (the curvature dropped out and the turn reached 0.656 rad) and
+overflowed at `2⁶⁰⁰`; the sequence is now the same bit for bit at every
+power-of-two scale.
+
+Halving doubles past what nearly even bounds need: a full turn of `r = 5`,
+`R = 10` at deflection 2.7e-7 bisected to 16 385 points, where 13 066 even
+pieces certify. A trim bisection takes past the budget is sampled again,
+splitting each piece into the fewest equal pieces its own bound certifies
+(at most sixteen, halves beyond): that turn takes 12 269 points. Split
+points are taken from the nearer end of their piece, so the reversed
+carrier still samples the negated parameters.
+
+Near a quarter turn of radii one unit in the last place apart, certified
+samples lie closer than the wire tolerance and the boundary plan's merge
+grid. The wire walk welds a section only at the vertex it arrives at, and
+the plan gives a section sample its own global vertex when an earlier,
+different sample of the chain took its merge cell. A curved face whose
+triangles still leave a sample out (the wall's chart drops boundary points
+within its duplicate tolerance) is refused naming the sample, rather than
+meshed with the angular tolerance broken.
+
 Every deflection-driven sampler of the edge shares that sequence: the
 sample count, the shared-boundary plan's points and retained parameters,
 wire outlines and planar outlines (forward and reversed uses). Only
