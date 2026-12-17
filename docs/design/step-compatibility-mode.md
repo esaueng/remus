@@ -110,7 +110,9 @@ platform.
   start point is refused as below the rounding floor. So are origins so far from the
   crossing that the crossing's enclosure swamps the tolerance, and models so
   large that the tolerance is below the normalized rounding.
-- **Trims** must lie within `±4π` and span at most one period.
+- **Trims** must lie within `±4π` and span at most one period. Zero knots
+  use positive zero in both the spline and the record because STEP writes
+  either sign as `0.`.
 - **Arithmetic.** The bounds assume IEEE-754 binary64 arithmetic in
   round-to-nearest, as on every target this crate builds for. x87-only
   32-bit x86 without SSE2 is out of scope.
@@ -161,7 +163,11 @@ threshold:
    spline, the sides cannot be told apart and recovery is refused.
 8. The edge's start and end vertices must be the canonical spline's ends in
    the edge's orientation, within the same budget.
-9. The recorded bound must equal the rebuilt certificate's total bit for bit.
+9. The recorded bound must match the rebuilt bound bit for bit. Both
+   writer and reader round a subnormal total up to the smallest positive
+   normal double for the v1 record only. The actual error calculation and
+   disclosure retain the tighter bound. Every accepted tolerance is at
+   least this large.
 
 Any failure leaves the spline as the edge's geometry.
 
