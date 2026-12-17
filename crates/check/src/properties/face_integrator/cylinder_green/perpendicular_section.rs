@@ -55,14 +55,19 @@
 //! and the volume term's disagreement, the counterpart of a fitted edge's
 //! span-by-span disagreement (`FittedBoundaryReading::span_disagreement`).
 //!
-//! No face or topology is read here: the caller states the support, the
-//! section, the trim with its direction of travel, and the reference, and
-//! absorbs the edge's reading into its face's accumulator with the face's
-//! other edges (see `tests` for whole faces composed so).
+//! The face's cylinder is proven to be one of the two the section is
+//! defined by before anything is read ([`supports`]): from the carrier's
+//! defining data (crossing, unit axes, radii), not from where the section's
+//! points fall. Every quadrature point is then still checked to lie on it.
+//!
+//! No topology is read here: the caller (the parent module's `integrate`)
+//! states the support, the stored carrier, one oriented use of its trim
+//! with the vertices it runs between, and the reference, and absorbs the
+//! edge's reading into its face's accumulator with the face's other edges.
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use remus_math::analytic_intersection::PerpendicularCylinderSection;
+use remus_math::analytic_intersection::PerpendicularCylinderSectionCurve;
 use remus_math::compact_sort::CompactSort;
 use remus_math::nurbs::surface::DerivativeScratch;
 use remus_math::quadrature::gauss_legendre_points;
@@ -82,6 +87,14 @@ const MAX_PIECES: usize = 2048;
 const MAX_DEPTH: u32 = 60;
 /// Widest seed piece: an eighth of a half turn of the section's parameter.
 const SEED_WIDTH: f64 = PI / 8.0;
+/// How many units in the last place a face's cylinder may stand off the
+/// section's defining cylinder (its axis direction, the crossing's distance
+/// from its axis, its radius) and still be that cylinder: the rounding of
+/// building both from one pair, or of moving both by one similarity, with
+/// room to spare. Two distinct cylinders that both hold the section do not
+/// exist (the only other quadric of the pencil is a hyperbolic cylinder),
+/// so this only absorbs rounding.
+const SUPPORT_ULPS: f64 = 1024.0;
 /// How many units in the last place of the magnitudes involved a quadrature
 /// point's distance from the support's axis may differ from the support's
 /// radius. It bounds the rounding of evaluating the section and of measuring
@@ -129,6 +142,10 @@ pub(super) enum SectionRefusal {
     InvalidTrim,
     /// The support's axis does not normalize.
     InvalidSupport,
+    /// The face's cylinder is not one of the two the section is defined by.
+    Unsupported,
+    /// An end of the trim is not the vertex the edge use runs from or to.
+    LooseEnd,
     /// The curve gives no analytic derivative at a quadrature point.
     NoDerivative,
     /// A quadrature point lies off the support beyond the rounding of its
@@ -144,27 +161,38 @@ pub(super) enum SectionRefusal {
 /// How a reading was integrated: numerically, along the exact section.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct NumericalQuadrature {
+    /// `Σ |V_whole − V_halved|` over the pieces, in volume units about the
+    /// reading's reference: what the parent module's face certificate
+    /// (`FittedEdges::add_numerical`) carries into the volume's error
+    /// control.
+    pub(super) volume_disagreement: f64,
     /// Pieces the trim was cut into.
+    #[cfg(test)]
     pub(super) pieces: usize,
     /// The total of the pieces' disagreements, each term against its own
-    /// power of [`Self::length`]; at most [`SECTION_TOLERANCE`].
+    /// power of the reading's length; at most [`SECTION_TOLERANCE`].
+    #[cfg(test)]
     pub(super) estimated_error: f64,
-    /// `Σ |V_whole − V_halved|` over the pieces, in volume units about the
-    /// reading's reference.
-    pub(super) volume_disagreement: f64,
-    /// The length every term was compared against: the support's radius,
-    /// plus how far its chart origin and the section lie from the reference.
-    pub(super) length: f64,
 }
 
+#[cfg(test)]
 impl NumericalQuadrature {
     /// Add another edge's report, for a face read on several.
     pub(super) fn merge(&mut self, other: &Self) {
         self.pieces += other.pieces;
         self.estimated_error += other.estimated_error;
         self.volume_disagreement += other.volume_disagreement;
-        self.length = self.length.max(other.length);
     }
+}
+
+/// One use of a stored section edge by a face boundary: the carrier, the
+/// trim in the direction the use runs, and the vertices it runs from and
+/// to with their tolerances.
+pub(super) struct SectionUse<'a> {
+    pub(super) carrier: &'a PerpendicularCylinderSectionCurve,
+    pub(super) trim: OrientedTrim,
+    pub(super) from: (Point3, f64),
+    pub(super) to: (Point3, f64),
 }
 
 /// One trim's Green reading: every term the accumulator carries, about the
@@ -174,17 +202,109 @@ pub(super) struct SectionEdgeReading {
     pub(super) quadrature: NumericalQuadrature,
 }
 
-/// Read `trim` of `section` on `support` about `reference`.
+/// Read one use of a section edge on the face's `support` about
+/// `reference`.
 ///
-/// `support` must be one of the two cylinders `section` was computed from
-/// (any chart of it: origin, reference direction and axis sense are free).
+/// `support` must be one of the two cylinders the carrier is defined by
+/// (any chart of it: origin, reference direction and axis sense are free),
+/// which [`supports`] proves from both sets of defining numbers. The trim's
+/// ends must be the use's vertices, within their tolerances, so the face's
+/// boundary closes where Green's theorem needs it to. The carrier's exact
+/// section ([`PerpendicularCylinderSectionCurve::section`]) is what is read.
 pub(super) fn read_section_edge(
     support: &CylindricalSurface,
-    section: &PerpendicularCylinderSection,
-    trim: OrientedTrim,
+    edge: &SectionUse<'_>,
     reference: Point3,
 ) -> Result<SectionEdgeReading, SectionRefusal> {
-    read_curve(support, section, trim, reference, MAX_PIECES)
+    edge.trim.interval()?;
+    if !supports(edge.carrier, support)? {
+        return Err(SectionRefusal::Unsupported);
+    }
+    let section = edge.carrier.section();
+    let radius = edge.carrier.data().large_radius;
+    for (t, (vertex, tolerance)) in [(edge.trim.start, edge.from), (edge.trim.end, edge.to)] {
+        let gap = (section.evaluate(t) - vertex).length();
+        // Evaluating at `t` rounds with the point's magnitude and, through
+        // the angle, with `t` itself.
+        let rounding =
+            ON_SUPPORT_ULPS * f64::EPSILON * radius.mul_add(1.0 + t.abs(), magnitude(vertex));
+        if !gap.is_finite() {
+            return Err(SectionRefusal::NonFinite);
+        }
+        if gap > tolerance.max(0.0) + rounding {
+            return Err(SectionRefusal::LooseEnd);
+        }
+    }
+    read_curve(support, section, edge.trim, reference, piece_budget())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The piece budget [`read_section_edge`] reads under, lowered only by
+    /// tests of a face whose section does not converge.
+    static PIECE_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_PIECES) };
+}
+
+/// The piece budget of one trim: [`MAX_PIECES`] (lowered only by tests).
+fn piece_budget() -> usize {
+    #[cfg(test)]
+    {
+        PIECE_BUDGET.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        MAX_PIECES
+    }
+}
+
+/// Run `f` with [`read_section_edge`]'s piece budget lowered to `budget`.
+#[cfg(test)]
+pub(super) fn with_piece_budget<T>(budget: usize, f: impl FnOnce() -> T) -> T {
+    let previous = PIECE_BUDGET.with(|cell| cell.replace(budget));
+    let out = f();
+    PIECE_BUDGET.with(|cell| cell.set(previous));
+    out
+}
+
+/// Whether `support` is one of the two cylinders `carrier` is defined by,
+/// decided from their defining numbers alone: its axis along the small or
+/// the large axis (either sense), the crossing on its axis line, and its
+/// radius that axis's radius, each to [`SUPPORT_ULPS`] of its rounding.
+/// The small and large axes are exactly perpendicular, so radii a unit in
+/// the last place apart still name one cylinder.
+///
+/// # Errors
+///
+/// [`SectionRefusal::InvalidSupport`] when the support's axis does not
+/// normalize, [`SectionRefusal::NonFinite`] when a measure is not finite.
+pub(super) fn supports(
+    carrier: &PerpendicularCylinderSectionCurve,
+    support: &CylindricalSurface,
+) -> Result<bool, SectionRefusal> {
+    let data = carrier.data();
+    let axis = support
+        .axis()
+        .normalize()
+        .map_err(|_| SectionRefusal::InvalidSupport)?;
+    let rounding = SUPPORT_ULPS * f64::EPSILON;
+    let offset = data.center - support.origin();
+    let off_axis = (offset - axis * offset.dot(axis)).length();
+    let reach = magnitude(data.center) + magnitude(support.origin()) + data.large_radius;
+    if !off_axis.is_finite() || !reach.is_finite() || !support.radius().is_finite() {
+        return Err(SectionRefusal::NonFinite);
+    }
+    if off_axis > rounding * reach {
+        return Ok(false);
+    }
+    Ok([
+        (data.small_axis, data.small_radius),
+        (data.large_axis, data.large_radius),
+    ]
+    .into_iter()
+    .any(|(own, radius)| {
+        axis.cross(own).length() <= rounding
+            && (support.radius() - radius).abs() <= rounding * radius
+    }))
 }
 
 /// [`read_section_edge`] for any curve with analytic derivatives on
@@ -272,15 +392,18 @@ fn read_curve<C: ParametricCurve + ?Sized>(
     // In parameter order (the pieces stay sorted), so a reading does not
     // depend on the order they were refined in.
     let mut reading = Accumulator::default();
-    let mut quadrature = NumericalQuadrature {
-        pieces: pieces.len(),
-        length,
-        ..NumericalQuadrature::default()
-    };
+    let mut quadrature = NumericalQuadrature::default();
+    #[cfg(test)]
+    {
+        quadrature.pieces = pieces.len();
+    }
     for piece in &pieces {
         reading.absorb(&piece.left);
         reading.absorb(&piece.right);
-        quadrature.estimated_error += piece.error;
+        #[cfg(test)]
+        {
+            quadrature.estimated_error += piece.error;
+        }
         quadrature.volume_disagreement += piece.volume_disagreement;
     }
     if !finite(&reading) {
@@ -528,5 +651,7 @@ fn disagreement(whole: &Accumulator, halved: &Accumulator, length: f64) -> f64 {
         .fold(0.0, f64::max)
 }
 
+#[cfg(test)]
+mod face_tests;
 #[cfg(test)]
 mod tests;
