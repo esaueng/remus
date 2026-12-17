@@ -441,3 +441,51 @@ fn speed_and_curvature_bounds_hold_over_the_loop() {
         }
     }
 }
+
+/// A shear can keep all three image lengths and a positive determinant: the
+/// small and large axes map to themselves while the normal tilts to
+/// `(0.6, 0, 0.8)`. Every point at `t = π/2` then moves `0.6 r` along the
+/// small axis, which an image built from the axis images alone would drop,
+/// so the map is refused as no similarity.
+#[test]
+fn a_shear_of_the_normal_is_not_a_similarity() {
+    let curve = PerpendicularCylinderSectionCurve::new(PerpendicularCylinderSectionData {
+        center: ORIGIN,
+        small_axis: X,
+        large_axis: Y,
+        small_radius: 12.0,
+        large_radius: 15.0,
+        side: PerpendicularSectionSide::Positive,
+    })
+    .unwrap();
+    let sheared = Vec3::new(0.6, 0.0, 0.8);
+    assert_eq!(X.cross(Y), Z);
+    assert_eq!(sheared.length().to_bits(), 1.0_f64.to_bits());
+    assert!(X.cross(Y).dot(sheared) > 0.0);
+    // The displacement the shear moves the loop's point at `t = π/2` by.
+    let point = curve.evaluate(std::f64::consts::FRAC_PI_2);
+    let normal_part = (point - ORIGIN).dot(Z);
+    assert!((normal_part - 12.0).abs() < 1e-12);
+    assert_eq!(
+        curve
+            .similarity_image(ORIGIN, X, Y, sheared)
+            .unwrap_err(),
+        PerpendicularSectionError::NotSimilarity
+    );
+    // Shears toward the other axis, and a hair past rounding, too.
+    for normal in [
+        Vec3::new(0.0, 0.6, 0.8),
+        Vec3::new(1e-9, 0.0, 1.0).normalize().unwrap(),
+    ] {
+        assert_eq!(
+            curve.similarity_image(ORIGIN, X, Y, normal).unwrap_err(),
+            PerpendicularSectionError::NotSimilarity
+        );
+    }
+    // The true image still passes, and so does a normal image off by one
+    // unit in the last place (the rounding of applying a linear map).
+    assert!(curve.similarity_image(ORIGIN, X, Y, Z).is_ok());
+    let rounded = Vec3::new(f64::EPSILON, -f64::EPSILON, 1.0);
+    let image = curve.similarity_image(ORIGIN, X, Y, rounded).unwrap();
+    assert!(image.data().bits_eq(curve.data()));
+}
