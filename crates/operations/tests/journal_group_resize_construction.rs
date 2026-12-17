@@ -389,10 +389,9 @@ fn far_edge(topo: &Topology, solid: SolidId) -> EdgeId {
     far[0]
 }
 
-fn check_far_uses(topo: &Topology, solid: SolidId) {
+fn check_far_uses(topo: &Topology, solid: SolidId, edge: EdgeId) {
     use remus_topology::validation::{validate_same_parameter_strict, validate_same_range_strict};
     remus_io::step::write_step(topo, &[solid]).unwrap();
-    let edge = far_edge(topo, solid);
     let uses = topo.pcurves_for_edge(edge);
     assert_eq!(uses.len(), 2);
     for (face, forward, _) in uses {
@@ -451,13 +450,13 @@ fn move_saved_shoulder(scaled: bool) {
     let before = remus_io::arena_io::serialize_solid(topo, resized).unwrap();
     let topo = &mut Topology::new();
     let saved = remus_io::arena_io::deserialize_solid(&before, topo).unwrap();
-    check_far_uses(topo, saved);
+    check_far_uses(topo, saved, far_edge(topo, saved));
     let original = remus_io::arena_io::serialize_solid(topo, saved).unwrap();
     let normal = [0., 0., 1.];
     let top = assert_plane(topo, saved, normal, BLOCK_TOP);
     let moved = remus_operations::push_pull::move_faces(topo, saved, &[top], 2.).unwrap();
     assert_plane(topo, moved, normal, BLOCK_TOP + 2.);
-    check_far_uses(topo, moved);
+    check_far_uses(topo, moved, far_edge(topo, moved));
     assert_eq!(
         original,
         remus_io::arena_io::serialize_solid(topo, saved).unwrap()
@@ -472,4 +471,46 @@ fn replay_saved_scaled_line_parameters() {
 #[test]
 fn replay_saved_line_within_tolerance_at_the_old_top() {
     move_saved_shoulder(false);
+}
+
+#[test]
+fn replay_oblique_planes_with_scaled_equations() {
+    use remus_math::mat::Mat4;
+    use remus_operations::transform::transform_solid;
+    const SCALE: f64 = 32_768.;
+    let topo = &mut Topology::new();
+    let solid = unified_junction(topo, BLOCK_TOP, BOSS_TOP);
+    let rounded = round_rim(topo, solid);
+    let resized = resize_wall(topo, rounded, 4.75);
+    let edge = far_edge(topo, resized);
+    transform_solid(topo, resized, &Mat4::rotation_z(0.31)).unwrap();
+
+    // Rescaling both sides of n · x = d leaves the plane unchanged.
+    let faces = edge_to_face_map(topo, resized).unwrap();
+    let sides = &faces[&edge.index()];
+    assert_eq!(sides.len(), 2);
+    for &face in sides {
+        let &FaceSurface::Plane { normal, d } = topo.face(face).unwrap().surface() else {
+            panic!("expected planar side")
+        };
+        topo.face_mut(face)
+            .unwrap()
+            .set_surface(FaceSurface::Plane {
+                normal: normal * SCALE,
+                d: d * SCALE,
+            });
+    }
+    let normal = [0., 0., 1.];
+    let top = assert_plane(topo, resized, normal, BLOCK_TOP);
+    check_far_uses(topo, resized, edge);
+    let moved = remus_operations::push_pull::move_faces(topo, resized, &[top], 2.).unwrap();
+    assert_plane(topo, moved, normal, BLOCK_TOP + 2.);
+    let side = |face: FaceId, distance: f64| {
+        matches!(topo.face(face).unwrap().surface(),
+        FaceSurface::Plane { d, .. } if (d.abs() / SCALE - distance).abs() < 1e-9)
+    };
+    let image = edges_between(topo, moved, |f| side(f, 30.), |f| side(f, 18.));
+    assert_eq!(image.len(), 1);
+    check_far_uses(topo, moved, image[0]);
+    check_far_uses(topo, resized, edge);
 }

@@ -3559,10 +3559,18 @@ fn trim_stretched_uses(
             let last = topo.vertex(new_edge.end())?.point();
             let (a, b) = match topo.face(image_face)?.surface() {
                 FaceSurface::Plane { normal, d } => {
-                    let frame = remus_algo::PlaneFrame::from_normal_and_point(
-                        *normal,
-                        Point3::new(normal.x() * d, normal.y() * d, normal.z() * d),
+                    // Match the plane chart used by SameParameter and STEP.
+                    // The stored equation need not have a unit normal.
+                    let square = normal.dot(*normal);
+                    let origin = Point3::new(
+                        normal.x() * d / square,
+                        normal.y() * d / square,
+                        normal.z() * d / square,
                     );
+                    if !square.is_finite() || !origin.0.iter().all(|v| v.is_finite()) {
+                        return Err(reconstruction("invalid plane in blend translation"));
+                    }
+                    let frame = remus_algo::PlaneFrame::from_normal_and_point(*normal, origin);
                     (frame.project(first), frame.project(last))
                 }
                 FaceSurface::Cylinder(c) if line.direction().x() == 0.0 => {
