@@ -35,6 +35,7 @@ use std::time::Instant;
 use remus_check::classify::{ClassifyOptions, PointClassification, prepared::PreparedSolid};
 use remus_check::distance::point_to_face;
 use remus_check::distance::prepared::{DistanceScratch, PreparedDistanceSolid};
+use remus_math::traits::ParametricCurve;
 use remus_math::vec::Point3;
 use remus_operations::OperationsError;
 use remus_operations::measure::solid_volume;
@@ -816,19 +817,32 @@ fn station_kinds(
         ([false], [true]) => Some(-along),
         _ => None,
     };
+    let curve = data.curve();
+    let at = |t: f64| curve.evaluate_with_endpoints(t, start, end).0;
+    let trace: Vec<[f64; 3]> = fractions(16)
+        .iter()
+        .map(|&f| at((t1 - t0).mul_add(f, t0)))
+        .collect();
+    let length: f64 = trace.windows(2).map(|w| norm(sub(w[1], w[0]))).sum();
+    let step = TANGENT_STEP * (t1 - t0).abs();
     let mut out = Vec::new();
     for &fraction in &STATIONS {
         let t = (t1 - t0).mul_add(fraction, t0);
-        let p = data.curve().evaluate_with_endpoints(t, start, end).0;
+        let p = at(t);
         if !p.iter().all(|x| x.is_finite()) {
             continue;
         }
-        let tangent = data.curve().tangent_with_endpoints(t, start, end);
-        let kind = match (
-            sense,
-            normals_at(topo, faces, p),
-            unit([tangent.x(), tangent.y(), tangent.z()]),
-        ) {
+        // The tangent is the curve's exact derivative, trusted only where
+        // its speed is a real share of the edge's and the chord through the
+        // station runs its way: a stationary parameter has no direction,
+        // and no unit fallback stands in for one.
+        let tangent = derivative(curve, t, start, end).and_then(|d| {
+            let chord = sub(at(t + step), at(t - step));
+            let fast = norm(d) * (t1 - t0).abs() > SPEED_FLOOR * length;
+            let d = unit(d)?;
+            (fast && unit(chord).is_some_and(|c| dot(c, d) >= CHORD_COS)).then_some(d)
+        });
+        let kind = match (sense, normals_at(topo, faces, p), tangent) {
             (Some(sense), Some((a, b)), Some(t)) => {
                 let sine = sense * dot(cross(a, b), t);
                 if sine > CREASE_SIN {
@@ -844,6 +858,32 @@ fn station_kinds(
         out.push((p, kind));
     }
     Ok(out)
+}
+
+/// Below this share of the edge's length per unit of its parameter span,
+/// a station's derivative is too slow to give the edge a direction.
+const SPEED_FLOOR: f64 = 1e-3;
+
+/// The share of the parameter span the chord through a station spans on
+/// each side, and the least cosine between it and the derivative.
+const TANGENT_STEP: f64 = 1e-3;
+const CHORD_COS: f64 = 0.99;
+
+/// The exact first derivative of `curve` at `t`, along increasing
+/// parameter: a line's is its chord (its parameter runs over `[0, 1]`);
+/// every other curve reports its own, and none is replaced by a unit
+/// fallback.
+fn derivative(curve: &EdgeCurve, t: f64, start: Point3, end: Point3) -> Option<[f64; 3]> {
+    let d = match curve {
+        EdgeCurve::Line => end - start,
+        EdgeCurve::Circle(c) => ParametricCurve::derivative_pair(c, t)?.0,
+        EdgeCurve::Ellipse(e) => ParametricCurve::derivative_pair(e, t)?.0,
+        EdgeCurve::Hyperbola(h) => ParametricCurve::derivative_pair(h, t)?.0,
+        EdgeCurve::Parabola(p) => ParametricCurve::derivative_pair(p, t)?.0,
+        EdgeCurve::NurbsCurve(n) => ParametricCurve::derivative_pair(n, t)?.0,
+    };
+    let d = [d.x(), d.y(), d.z()];
+    d.iter().all(|x| x.is_finite()).then_some(d)
 }
 
 /// Whether the blend of `edge` has an exact, constant cross-section in the
@@ -2108,11 +2148,13 @@ enum Along {
 }
 
 /// Where the points `samples` of a result edge lie against selected edge
-/// `index`. On a line the distance to the segment (its polyline) is exact;
-/// on a circle the distance to the circle is exact, and a point within the
-/// chord sag (exact for an arc) of the polyline lies over the arc. Any
-/// other curve is never certified on, and is off only beyond four times its
-/// polyline's chord sag.
+/// `index`. A point is on the edge only where it projects strictly inside
+/// it, farther than `agree` from either end: a result edge continuing the
+/// selected one past its end (an unchanged continuation on the same line
+/// or circle) is not on it. On a line the projection is exact; on a circle
+/// so are the distance to the circle and the angle along the arc. Any
+/// other curve is never certified on, and is off only beyond four times
+/// its polyline's chord sag.
 fn along(
     input_topo: &Topology,
     edge: EdgeId,
@@ -2121,32 +2163,96 @@ fn along(
     samples: &[[f64; 3]],
     agree: f64,
 ) -> Result<Along, OperationsError> {
-    let curve = input_topo.edge(edge)?.curve();
+    let data = input_topo.edge(edge)?;
+    let start = input_topo.vertex(data.start())?.point();
+    let end = input_topo.vertex(data.end())?.point();
     let sag = polylines.sags.get(index).copied().unwrap_or(f64::INFINITY);
     let mut all_on = true;
     for &q in samples {
-        let polyline = polylines.distance_to(index, q);
-        let (on, off) = match curve {
-            EdgeCurve::Line => (polyline <= agree, polyline > agree),
+        let place = match data.curve() {
+            EdgeCurve::Line => along_line(q, start.0, end.0, agree),
             EdgeCurve::Circle(circle) => {
-                let center = circle.center().0;
-                let axis = circle.normal();
-                let axis = [axis.x(), axis.y(), axis.z()];
-                let offset = sub(q, center);
-                let height = dot(offset, axis);
-                let radial = norm(sub(offset, axis.map(|x| x * height)));
-                let distance = (radial - circle.radius()).hypot(height);
-                let over = polyline <= sag + agree;
-                (distance <= agree && over, distance > agree || !over)
+                along_arc(circle, data.domain_with_endpoints(start, end), q, agree)
             }
-            _ => (false, polyline > 4.0f64.mul_add(sag, agree)),
+            _ => {
+                if polylines.distance_to(index, q) > 4.0f64.mul_add(sag, agree) {
+                    Along::Off
+                } else {
+                    Along::Unknown
+                }
+            }
         };
-        if off {
-            return Ok(Along::Off);
+        match place {
+            Along::Off => return Ok(Along::Off),
+            Along::Unknown => all_on = false,
+            Along::On => {}
         }
-        all_on &= on;
     }
     Ok(if all_on { Along::On } else { Along::Unknown })
+}
+
+/// Where `q` lies against the segment from `a` to `b`: on it within `agree`
+/// and more than `agree` inside both ends, off it by more than `agree`
+/// (beside it, or beyond an end), or neither.
+fn along_line(q: [f64; 3], a: [f64; 3], b: [f64; 3], agree: f64) -> Along {
+    let run = sub(b, a);
+    let length = norm(run);
+    let Some(direction) = unit(run) else {
+        return Along::Unknown;
+    };
+    let s = dot(sub(q, a), direction);
+    let beside = norm(sub(sub(q, a), direction.map(|x| x * s)));
+    let (inside, beyond) = (s.min(length - s), (-s).max(s - length));
+    if beside > agree || beyond > agree {
+        Along::Off
+    } else if inside > agree {
+        Along::On
+    } else {
+        Along::Unknown
+    }
+}
+
+/// Where `q` lies against the arc of `circle` over the parameter range
+/// `(t0, t1)` (which may run either way): on it within `agree` and more
+/// than `agree` of arc inside both ends, off the circle or beyond an end by
+/// more than `agree`, or neither.
+fn along_arc(
+    circle: &remus_math::curves::Circle3D,
+    (t0, t1): (f64, f64),
+    q: [f64; 3],
+    agree: f64,
+) -> Along {
+    use std::f64::consts::TAU;
+    let radius = circle.radius();
+    let to = |v: remus_math::vec::Vec3| [v.x(), v.y(), v.z()];
+    let (axis, u, v) = (
+        to(circle.normal()),
+        to(circle.u_axis()),
+        to(circle.v_axis()),
+    );
+    let offset = sub(q, circle.center().0);
+    let height = dot(offset, axis);
+    let radial = sub(offset, axis.map(|x| x * height));
+    let distance = (norm(radial) - radius).hypot(height);
+    if !(t0.is_finite() && t1.is_finite()) || radius <= 0.0 {
+        return Along::Unknown;
+    }
+    let angle = dot(radial, v).atan2(dot(radial, u));
+    let span = (t1 - t0).abs().min(TAU);
+    let swept = if t1 >= t0 {
+        (angle - t0).rem_euclid(TAU)
+    } else {
+        (t0 - angle).rem_euclid(TAU)
+    };
+    let margin = agree / radius;
+    let beyond = swept > span + margin && swept < TAU - margin;
+    if distance > agree || beyond {
+        Along::Off
+    } else if swept > margin && swept < span - margin {
+        Along::On
+    } else {
+        Along::Unknown
+    }
 }
 
 /// Result edges that keep a selected edge sharp between its stations, and
@@ -2539,6 +2645,101 @@ fn surface_gap(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn a_continuation_past_a_selected_edge_is_not_along_it() {
+        // Sixth re-check of #2440: an unchanged continuation of a selected
+        // radius-10 semicircle, on the same circle, has its probes a few
+        // 1e-5 past the selected end: on the circle, and within the arc
+        // polyline's chord sag (about 1.9e-4) of its last vertex. It is not
+        // on the selected edge, which ends there.
+        use remus_math::curves::Circle3D;
+        use remus_math::vec::Vec3;
+        use remus_topology::edge::Edge;
+        use remus_topology::vertex::Vertex;
+        use std::f64::consts::PI;
+        let agree = 6.5e-6;
+        let mut topo = Topology::new();
+        let circle =
+            Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0).unwrap();
+        let on = |t: f64| circle.evaluate(t).0;
+        let a = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+        let b = topo.add_vertex(Vertex::new(circle.evaluate(PI), 1e-7));
+        let mut arc = Edge::new(a, b, EdgeCurve::Circle(circle.clone()));
+        arc.set_trim(Some((0.0, PI)));
+        let arc = topo.add_edge(arc);
+        let c = topo.add_vertex(Vertex::new(Point3::new(10.0, 0.0, 0.0), 1e-7));
+        let d = topo.add_vertex(Vertex::new(Point3::new(0.0, 0.0, 0.0), 1e-7));
+        let line = topo.add_edge(Edge::new(c, d, EdgeCurve::Line));
+        let polylines = Polylines::new(&topo, &[arc, line]).unwrap();
+        assert!(polylines.sags[0] > 1.8e-4, "{:?}", polylines.sags);
+        let place = |edge, index, samples: &[[f64; 3]]| {
+            along(&topo, edge, &polylines, index, samples, agree).unwrap()
+        };
+        let past = [2e-6, 5e-6, 8e-6].map(|d| on(PI + d));
+        assert_eq!(place(arc, 0, &past), Along::Off);
+        let inside = [0.25, 0.5, 0.75].map(|f| on(PI * f));
+        assert_eq!(place(arc, 0, &inside), Along::On);
+        // Within the agreement band of the end: neither.
+        let at_end = [on(PI * 0.5), on(PI * 0.75), on(PI - 1e-7)];
+        assert_eq!(place(arc, 0, &at_end), Along::Unknown);
+        // The same rule on a line, run from x = 10 to x = 0.
+        let x = |x: f64| [x, 0.0, 0.0];
+        assert_eq!(place(line, 1, &[x(-2e-5), x(-5e-5), x(-8e-5)]), Along::Off);
+        assert_eq!(place(line, 1, &[x(7.5), x(5.0), x(2.5)]), Along::On);
+        assert_eq!(place(line, 1, &[x(5.0), x(2.5), x(1e-6)]), Along::Unknown);
+    }
+
+    #[test]
+    fn a_stationary_parameter_leaves_its_station_mixed() {
+        // Sixth re-check of #2440: a straight convex box edge carried by a
+        // NURBS whose parameter stalls at its middle, x(t) ~ (1 - 2t)^3. Its
+        // derivative there is zero, and the unit tangent the curve falls
+        // back to (+X) runs against the edge: the dihedral sign flips. A
+        // station with no direction is mixed.
+        use remus_math::nurbs::NurbsCurve;
+        let mut topo = Topology::new();
+        let solid = remus_operations::primitives::make_box(&mut topo, 10.0, 10.0, 10.0).unwrap();
+        let (edge, faces, a, b) = crate::build::edge_faces(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .find_map(|(edge, faces)| {
+                let data = topo.edge(edge).ok()?;
+                let a = topo.vertex(data.start()).ok()?.point();
+                let b = topo.vertex(data.end()).ok()?.point();
+                let &[f, g] = faces.as_slice() else {
+                    return None;
+                };
+                (a.0[0] - b.0[0] > 1.0).then_some((edge, (f, g), a, b))
+            })
+            .expect("a box edge run toward -X");
+        let kinds = |topo: &Topology| -> Vec<Convexity> {
+            station_kinds(topo, edge, faces)
+                .unwrap()
+                .into_iter()
+                .map(|(_, kind)| kind)
+                .collect()
+        };
+        assert_eq!(kinds(&topo), vec![Convexity::Convex; STATIONS.len()]);
+        let curve = NurbsCurve::new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![a, b, a, b],
+            vec![1.0; 4],
+        )
+        .unwrap();
+        let data = topo.edge_mut(edge).unwrap();
+        data.set_curve(EdgeCurve::NurbsCurve(curve));
+        data.set_trim(Some((0.0, 1.0)));
+        let read = kinds(&topo);
+        assert!((STATIONS[3] - 0.5).abs() < f64::EPSILON);
+        assert_eq!(read[3], Convexity::Mixed, "{read:?}");
+        for (i, kind) in read.iter().enumerate() {
+            if i != 3 {
+                assert_eq!(*kind, Convexity::Convex, "station {i}: {read:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_local_projection_bounds_only_from_above() {

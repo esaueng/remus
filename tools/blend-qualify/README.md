@@ -127,10 +127,14 @@ Volumes come from `solid_volume` at that deflection.
   the oracle reads the exact dihedral sign `(n_A × n_B) · t`, from the
   faces' outward normals and the edge's tangent oriented as face A's loop
   runs along it (a loop winds about its surface's normal, so a reversed
-  face's runs the other way). Positive is convex, negative concave. A
-  station whose sine is within 1e-4 of zero (faces near tangent), or an
-  edge the two faces do not each use once in opposite senses, is mixed; so is a selection whose stations
-  disagree. No probes: a probe's step can pass a nearby wall and read the
+  face's runs the other way). Positive is convex, negative concave. The
+  tangent is the curve's exact derivative, never a unit fallback; a
+  station whose derivative is slower than 1e-3 of the edge's length per
+  parameter span, or runs more than about 8° off the chord through the
+  station (a stationary parameter), has no direction. A station with no
+  direction, a station whose sine is within 1e-4 of zero (faces near
+  tangent), and an edge the two faces do not each use once in opposite
+  senses are mixed; so is a selection whose stations disagree. No probes: a probe's step can pass a nearby wall and read the
   wrong side. Each station keeps its own label for the checks below.
 - *Reach.* At seven points of each edge, the wedge angle θ between the faces
   gives the setback (`r·cot(θ/2)` for a fillet, the chamfer distance
@@ -164,12 +168,17 @@ Volumes come from `solid_volume` at that deflection.
    the clearance, so the parity is the same.
 
    *Sharp spans between stations* (`sharp_spans`). Every result edge whose
-   quarter, half and three-quarter points lie on a selected edge within the
-   agreement band is checked, whatever the stations say. On a line the
-   distance to the segment is exact; on a circle the distance to the circle
-   is, and a point within the chord sag of the edge's polyline lies over the
-   arc. Another curve is never certified on, and counts as off only beyond
-   four times its polyline's chord sag. Where a correct blend there cuts
+   quarter, half and three-quarter points lie on a selected edge is
+   checked, whatever the stations say. A point lies on the selected edge
+   only where it is within the agreement band of it and projects strictly
+   inside it, more than the agreement band from either end: an unchanged
+   continuation on the same line or circle, just past the selected end, is
+   not on it. A point beside the edge or past an end by more than the band
+   is off it; one within the band of an end is neither, and leaves the span
+   undecided, never sharp. On a line the projection is exact; on a circle
+   so are the distance to the circle and the angle along the arc. Another
+   curve is never certified on, and counts as off only beyond four times
+   its polyline's chord sag. Where a correct blend there cuts
    deeper than the stations' floor, a result edge on the selected edge,
    longer than a deflection, whose two faces carry the input's two normals
    (within the tangent angle) is a sharp span, and the case is
@@ -343,6 +352,24 @@ Equal-diameter tees mesh open once face-unified, and so do most of their
 fillets. That is why tees are not unified here, and why 116 tee fillets are
 `inconclusive`. Most other tee fillets are `inconclusive` too: no certified
 reading places points on faces trimmed by walked or elliptic edges.
+
+## Known limits
+
+The edge-coverage checks (stations and sharp spans) sample the result;
+they are not adversarially complete. Two constructions are known to
+escape them (#2466):
+
+- *A sharp NURBS span with an excursion between its probes.* A result
+  edge on a NURBS selected edge is checked at its quarter, half and
+  three-quarter points only. A span left sharp whose curve makes a local
+  excursion off the selected edge at one of those points, and runs on it
+  elsewhere, reads off the edge and is passed over.
+- *A sharp tail merged into an unchanged continuation.* With [0, 1]
+  selected on a line, a result that blends [0, 0.92], leaves [0.92, 1]
+  sharp and merges it into the unchanged collinear continuation [1, 10]
+  has one edge [0.92, 10], whose probes land on the continuation, past
+  the selected end: off the edge. If no station falls on the sharp tail,
+  nothing catches it.
 
 ## Later phases
 
