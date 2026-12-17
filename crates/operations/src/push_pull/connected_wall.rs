@@ -326,7 +326,10 @@ fn contact_kind(
         }
         FaceSurface::Cylinder(other) => (perpendicular_crossing(cylinder, other, tol) && on(other))
             .then_some(ContactKind::Crossing),
-        _ => None,
+        FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => None,
     }
 }
 
@@ -384,7 +387,11 @@ pub(super) fn connected_wall(
                             || members.contains(&other)
                             || on_wall_cylinder(topo, &cylinder, other, other_cylinder, tol)?
                     }
-                    _ => false,
+                    FaceSurface::Plane { .. }
+                    | FaceSurface::Cone(_)
+                    | FaceSurface::Sphere(_)
+                    | FaceSurface::Torus(_)
+                    | FaceSurface::Nurbs(_) => false,
                 };
                 if same_carrier && other_data.is_reversed() != reversed {
                     return Ok(None);

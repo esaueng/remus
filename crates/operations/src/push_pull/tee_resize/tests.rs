@@ -1,13 +1,6 @@
-//! Whole-wall exterior resizes of pipe tees: natively built tees whose branch
-//! is larger than the run, resized to equal radii (the run grown or the
-//! branch shrunk) from every patch of the resized wall, held to an
-//! independent volume oracle, validation, a closed mesh, the bore and caps
-//! left as they were and material probes (each of which today's
-//! `resize_cylindrical_face` refuses); and the resizes it declines: every
-//! exterior resize of both #2456 fixtures (their crossings need a carrier
-//! edges do not store), a buried branch end the result would uncover,
-//! unequal targets, bores, and tees with a feature inside them (a blind hole
-//! in an end cap, a cavity).
+//! Whole-wall exterior resizes of native pipe tees and every exterior
+//! patch of the two #2456 fixtures. Exercise the checked private edit,
+//! exact trim geometry and independent material and volume oracles.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -309,31 +302,9 @@ const FIXTURES: [(&str, &str); 2] = [
 ];
 
 #[test]
-fn unequal_crossings_are_declined() {
-    // Every exterior resize of both fixtures crosses unequal radii: the
-    // quartic their walls meet in has no stored edge carrier, so the resize
-    // is declined.
-    for (label, text) in FIXTURES {
-        let mut topo = Topology::new();
-        let read = remus_io::step::read_step_structure(text, &mut topo).unwrap();
-        let solid = read.solids[0];
-        for axis in [X, Z] {
-            for face in cylinder_faces(&topo, solid, 15.0, axis) {
-                for diameter in [28.0, 31.0, 40.0, 50.0] {
-                    let mut scratch = topo.clone();
-                    assert!(
-                        resize_tee_exterior(&mut scratch, solid, face, diameter / 2.0)
-                            .unwrap()
-                            .is_none(),
-                        "{label} face {} to {diameter}",
-                        face.index()
-                    );
-                }
-            }
-        }
-    }
-
-    // A branch-larger tee resized to other unequal radii.
+fn almost_perpendicular_native_axes_are_not_squared_for_quartics() {
+    // The native setup uses a trigonometric quarter turn, whose cosine
+    // is nonzero. Recognition within tolerance cannot certify a quartic.
     let mut topo = Topology::new();
     let solid = native_tee(&mut topo, (12.0, 15.0), Some((9.0, 9.0)));
     for (axis, old, radius) in [
@@ -434,6 +405,403 @@ fn branch_in_run_matches_the_slices() {
         assert!(
             (module - slices).abs() <= 1e-9 * slices,
             "{run} {branch}: {module} vs {slices}"
+        );
+    }
+}
+
+/// Check handles, not just coincident endpoints, and check the actual
+/// spatial trim on each incident support independently of the section API.
+fn check_boundary(topo: &Topology, solid: SolidId, (run, branch): (f64, f64)) {
+    let mut uses = BTreeMap::<EdgeId, Vec<bool>>::new();
+    let mut sides = [0.0; 2];
+    for face in solid_faces(topo, solid).unwrap() {
+        let data = topo.face(face).unwrap();
+        let bore =
+            matches!(data.surface(),FaceSurface::Cylinder(c) if (c.radius()-12.).abs()<1e-10);
+        for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
+            let edges = topo.wire(wire).unwrap().edges();
+            for (usage, next) in edges.iter().zip(edges.iter().cycle().skip(1)) {
+                let edge = topo.edge(usage.edge()).unwrap();
+                assert_eq!(
+                    usage.oriented_end(edge),
+                    next.oriented_start(topo.edge(next.edge()).unwrap())
+                );
+                uses.entry(usage.edge())
+                    .or_default()
+                    .push(usage.is_forward() != data.is_reversed());
+                if bore
+                    || (matches!(data.surface(), FaceSurface::Plane { .. })
+                        && wire != data.outer_wire())
+                {
+                    continue;
+                }
+                let start = topo.vertex(edge.start()).unwrap().point();
+                let end = topo.vertex(edge.end()).unwrap().point();
+                let (a, b) = edge.strict_domain().unwrap();
+                assert_eq!(edge.trim(), Some((a, b)));
+                let at = |t| edge.curve().evaluate_with_endpoints(t, start, end);
+                assert!((at(a) - start).length() < 1e-10 && (at(b) - end).length() < 1e-10);
+                if let EdgeCurve::PerpendicularCylinderSection(curve) = edge.curve() {
+                    let side = curve.data().side.sign();
+                    sides[usize::from(side < 0.)] += b - a;
+                    let mid = at((a + b) * 0.5);
+                    let along = if run > branch {
+                        mid.z()
+                    } else {
+                        mid.x() * curve.data().small_axis.x()
+                    };
+                    assert!(side * along > 0.);
+                }
+                for i in 0..=32 {
+                    let p = at(a + (b - a) * f64::from(i) / 32.);
+                    let residual = match data.surface() {
+                        FaceSurface::Plane { normal, d } => {
+                            normal.dot(p - Point3::new(0., 0., 0.)) - d
+                        }
+                        FaceSurface::Cylinder(c) if c.axis().x().abs() > 0.99 => {
+                            p.y().hypot(p.z()) - run
+                        }
+                        FaceSurface::Cylinder(_) => p.x().hypot(p.y()) - branch,
+                        _ => panic!("foreign support"),
+                    };
+                    assert!(residual.abs() < 1e-10);
+                    if matches!(edge.curve(), EdgeCurve::PerpendicularCylinderSection(_)) {
+                        assert!(p.z() >= -1e-10);
+                    }
+                }
+            }
+        }
+    }
+    for (edge, directions) in uses {
+        assert_eq!(directions.len(), 2, "{edge:?}");
+        assert_ne!(directions[0], directions[1], "{edge:?}");
+    }
+    // Both incident cylinders use the same edge, hence twice the angle.
+    let expected = if run > branch {
+        [2. * TAU, 0.]
+    } else {
+        [TAU, TAU]
+    };
+    for (angle, want) in sides.into_iter().zip(expected) {
+        assert!((angle - want).abs() < 1e-10);
+    }
+}
+
+/// Flux of position through a cylindrical wall about the origin.
+/// With axial coordinate v and azimuth u, Green's theorem gives
+/// integral r² du dv = -integral v (p × dp)·axis over its oriented wires.
+/// This reads the actual result, independently of the tee overlap formula
+/// and of the production measurement and UV paths.
+fn wall_flux(topo: &Topology, wall: FaceId) -> f64 {
+    let data = topo.face(wall).unwrap();
+    let FaceSurface::Cylinder(cylinder) = data.surface() else {
+        panic!("missing cylinder")
+    };
+    assert!(!data.is_reversed());
+    let axis = cylinder.axis();
+    let mut flux = 0.0;
+    for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
+        let mut integral = 0.0;
+        for usage in topo.wire(wire).unwrap().edges() {
+            let edge = topo.edge(usage.edge()).unwrap();
+            let (a, b) = edge.strict_domain().unwrap();
+            let sign = if usage.is_forward() { 1.0 } else { -1.0 };
+            // Lines are generators or foot chords at v varying and u fixed.
+            if matches!(edge.curve(), EdgeCurve::Line) {
+                continue;
+            }
+            let step = (b - a) / 16.0;
+            for i in 0..16 {
+                for q in gauss_legendre_points(20) {
+                    let t = a + (f64::from(i) + (1.0 + q.x) * 0.5) * step;
+                    let (p, dp) = match edge.curve() {
+                        EdgeCurve::Circle(c) => (c.evaluate(t), c.tangent(t) * c.radius()),
+                        EdgeCurve::PerpendicularCylinderSection(c) => (c.evaluate(t), c.tangent(t)),
+                        _ => panic!("unexpected wall edge"),
+                    };
+                    let offset = p - Point3::new(0., 0., 0.);
+                    integral -=
+                        sign * q.w * step * 0.5 * offset.dot(axis) * offset.cross(dp).dot(axis);
+                }
+            }
+        }
+        assert_eq!(integral > 0.0, wire == data.outer_wire(), "wrong winding");
+        flux += integral;
+    }
+    flux
+}
+
+fn check_feet(topo: &Topology, built: &Construction, (run, branch): (f64, f64)) {
+    assert_eq!(built.new_feet.len(), if branch > run { 2 } else { 0 });
+    let mut sides = BTreeSet::new();
+    for &foot in &built.new_feet {
+        let data = topo.face(foot).unwrap();
+        assert_eq!(data.effective_plane_normal(), Some(-Z));
+        assert!(data.inner_wires().is_empty());
+        let edges = topo.wire(data.outer_wire()).unwrap().edges();
+        assert_eq!(edges.len(), 2);
+        let chord = topo.edge(edges[0].edge()).unwrap();
+        assert!(matches!(chord.curve(), EdgeCurve::Line));
+        let start = topo.vertex(chord.start()).unwrap().point();
+        assert!((start.y().abs() - run).abs() < 1e-10);
+        assert!(sides.insert(start.y().is_sign_positive()));
+        let arc = topo.edge(edges[1].edge()).unwrap();
+        let EdgeCurve::Circle(circle) = arc.curve() else {
+            panic!("foot rim")
+        };
+        let (a, b) = arc.strict_domain().unwrap();
+        let mid = circle.evaluate((a + b) * 0.5);
+        assert!((mid.y() - branch.copysign(start.y())).abs() < 1e-10);
+        assert!(!edges[1].is_forward());
+        let segment =
+            branch * branch * (run / branch).acos() - run * (branch * branch - run * run).sqrt();
+        let area = crate::measure::face_area(topo, foot, 0.01).unwrap();
+        assert!(
+            (area - segment).abs() < segment * 1e-8,
+            "foot area {area} != {segment}"
+        );
+    }
+}
+
+fn check_material(topo: &Topology, result: SolidId, target: (f64, f64)) {
+    let mut probes = Vec::new();
+    for i in -5..=5 {
+        for j in -5..=5 {
+            for k in -5..=8 {
+                probes.push(Point3::new(
+                    f64::from(i) * 5.1,
+                    f64::from(j) * 4.9,
+                    f64::from(k) * 5.7,
+                ));
+            }
+        }
+    }
+    if target.1 > target.0 {
+        for sign in [-1., 1.] {
+            for z in [-0.5, 0.5] {
+                probes.push(Point3::new(0., sign * (target.0 + target.1) * 0.5, z));
+            }
+        }
+    }
+    probes.retain(|&p| material(target, Some((12., 12.)), p).1 > 0.2);
+    let classes = crate::classify::classify_points(topo, result, &probes, 0.01, 1e-7).unwrap();
+    assert_eq!(probes.len(), classes.len());
+    for (p, class) in probes.into_iter().zip(classes) {
+        let inside = material(target, Some((12., 12.)), p).0;
+        assert_eq!(
+            class,
+            if inside {
+                PointClassification::Inside
+            } else {
+                PointClassification::Outside
+            },
+            "{target:?} {p:?}"
+        );
+    }
+}
+
+#[test]
+fn all_fixture_exterior_patches_construct_exact_sections() {
+    for (label, text) in FIXTURES {
+        let mut source = Topology::new();
+        let solid = remus_io::step::read_step_structure(text, &mut source)
+            .unwrap()
+            .solids[0];
+        let original = remus_io::arena_io::serialize_solid(&source, solid).unwrap();
+        let faces = solid_faces(&source, solid).unwrap();
+        let mut counts = [0; 2];
+        for axis in [X, Z] {
+            let patches = cylinder_faces(&source, solid, 15., axis);
+            assert_eq!(patches.len(), if axis == X { 4 } else { 1 });
+            for patch in patches {
+                for radius in [14., 15.5, 20., 25.] {
+                    let mut topo = source.clone();
+                    let target = if axis == X {
+                        (radius, 15.)
+                    } else {
+                        (15., radius)
+                    };
+                    let case = format!("{label}, {patch:?}, {target:?}");
+                    let built = resize_tee_exterior_with_map(&mut topo, solid, patch, radius)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{case}"));
+                    counts[usize::from(target.1 > target.0)] += 1;
+                    let result = built.solid;
+                    assert_ne!(solid, result);
+                    assert_eq!(
+                        remus_io::arena_io::serialize_solid(&topo, solid).unwrap(),
+                        original
+                    );
+                    assert_eq!(solid_faces(&topo, solid).unwrap(), faces);
+                    assert!(built.old_feet.is_empty());
+                    assert_eq!(built.face_map.len(), faces.len());
+                    let mut walls = Vec::new();
+                    for (dir, r) in [(X, target.0), (Z, target.1)] {
+                        let rebuilt = cylinder_faces(&topo, result, r, dir);
+                        assert_eq!(rebuilt.len(), 1);
+                        for old in cylinder_faces(&source, solid, 15., dir) {
+                            assert_eq!(built.face_map[&old], rebuilt[0]);
+                        }
+                        assert_eq!(
+                            wall_text(&topo, result, 12., dir),
+                            wall_text(&source, solid, 12., dir)
+                        );
+                        walls.push(rebuilt[0]);
+                    }
+                    for &old in &faces {
+                        if let FaceSurface::Plane { .. } = source.face(old).unwrap().surface() {
+                            let copy = topo.face(built.face_map[&old]).unwrap();
+                            assert_eq!(
+                                format!("{:?}", copy.surface()),
+                                format!("{:?}", source.face(old).unwrap().surface())
+                            );
+                            assert_eq!(copy.inner_wires().len(), 1);
+                        }
+                    }
+                    check_boundary(&topo, result, target);
+                    check_feet(&topo, &built, target);
+                    let caps = PI * (2. * RUN_HALF * target.0.powi(2) + TOP * target.1.powi(2));
+                    let volume =
+                        (caps + wall_flux(&topo, walls[0]) + wall_flux(&topo, walls[1])) / 3.;
+                    let oracle = union_volume(target.0, target.1);
+                    assert!(
+                        (volume - oracle).abs() < 1e-9 * oracle,
+                        "{case} {volume} != {oracle}"
+                    );
+                    assert!(
+                        (built.volume_delta + union_volume(15., 15.) - oracle).abs()
+                            < 1e-9 * oracle
+                    );
+                    assert!(
+                        crate::validate::validate_solid(&topo, result)
+                            .unwrap()
+                            .is_valid()
+                    );
+                    check_material(&topo, result, target);
+                    let expected = oracle - union_volume(12., 12.);
+                    let measured = solid_volume(&topo, result, 0.01).unwrap();
+                    assert!(
+                        (measured - expected).abs() < 1e-6 * expected,
+                        "{case} {measured} vs {expected}"
+                    );
+                    for deflection in [0.02, 0.005] {
+                        let quality = welded_mesh_quality(
+                            &tessellate_solid(&topo, result, deflection).unwrap(),
+                        );
+                        assert!(
+                            quality.is_watertight(),
+                            "{case} at {deflection}: {quality:?}"
+                        );
+                        assert_eq!(quality.euler_characteristic, -2, "{case}");
+                    }
+                }
+            }
+        }
+        assert_eq!(counts, [13, 7]);
+    }
+}
+
+#[test]
+fn run_wall_must_clear_the_branch_bore_at_the_foot() {
+    let mut topo = Topology::new();
+    let solid = native_tee(&mut topo, (12., 15.), Some((8., 10.)));
+    let patch = cylinder_faces(&topo, solid, 12., X)[0];
+    let tee = pipe_tee(&topo, solid, patch).unwrap().unwrap();
+    assert!(matches!(tee.foot, BranchFoot::Plane(_)));
+    let tol = Tolerance::new();
+    // Check eligibility separately so a refusal later in the construction
+    // (e.g. a floating rotation missing exact perpendicularity) cannot mask it.
+    let eligible = |r| {
+        tee_faces(
+            &topo,
+            solid,
+            &tee,
+            (tee.run.cylinder.axis(), tee.branch_direction),
+            (r, 15.),
+            (12., 15.),
+            tol,
+        )
+        .unwrap()
+        .is_some()
+    };
+    assert!(eligible(11.));
+    for radius in [9., 10., 10. + 0.5 * tol.linear] {
+        assert!(!eligible(radius));
+        let mut scratch = topo.clone();
+        assert!(
+            resize_tee_exterior(&mut scratch, solid, patch, radius)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn exposed_feet_can_move_but_a_buried_end_cannot_be_guessed() {
+    let mut topo = Topology::new();
+    let solid = remus_io::step::read_step_structure(FIXTURES[0].1, &mut topo)
+        .unwrap()
+        .solids[0];
+    let branch = cylinder_faces(&topo, solid, 15., Z)[0];
+    let exposed = resize_tee_exterior_with_map(&mut topo, solid, branch, 20.)
+        .unwrap()
+        .unwrap();
+    check_feet(&topo, &exposed, (15., 20.));
+    let patch = exposed.face_map[&branch];
+    let again = resize_tee_exterior_with_map(&mut topo, exposed.solid, patch, 18.)
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.old_feet.len(), 2);
+    check_feet(&topo, &again, (15., 18.));
+    let buried = resize_tee_exterior_with_map(&mut topo, exposed.solid, patch, 14.)
+        .unwrap()
+        .unwrap();
+    assert_eq!(buried.old_feet.len(), 2);
+    assert!(buried.new_feet.is_empty());
+    let patch = buried.face_map[&patch];
+    let recognized = pipe_tee(&topo, buried.solid, patch).unwrap().unwrap();
+    assert!(matches!(recognized.foot, BranchFoot::Buried));
+    for radius in [14.5, 15., 16., 12., 0., f64::NAN, f64::INFINITY] {
+        let slots = topo.allocated_slot_count();
+        assert!(
+            resize_tee_exterior(&mut topo, buried.solid, patch, radius)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(topo.allocated_slot_count(), slots);
+    }
+    assert!(
+        resize_tee_exterior(&mut topo, buried.solid, patch, 13.)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn near_equal_is_never_snapped_or_skew_recentered() {
+    let mut topo = Topology::new();
+    let solid = remus_io::step::read_step_structure(FIXTURES[1].1, &mut topo)
+        .unwrap()
+        .solids[0];
+    let patch = cylinder_faces(&topo, solid, 15., Z)[0];
+    for radius in [15.0_f64.next_up(), 15.0_f64.next_down(), 50.] {
+        assert!(
+            resize_tee_exterior(&mut topo, solid, patch, radius)
+                .unwrap()
+                .is_none()
+        );
+    }
+    let origin = Point3::new(0., 0., 0.);
+    let run = CylindricalSurface::with_ref_dir(origin, X, 15., -Z).unwrap();
+    for (base, axis) in [
+        (Point3::new(0., 1e-10, 0.), Z),
+        (origin, Vec3::new(1e-13, 0., 1.)),
+    ] {
+        let branch = CylindricalSurface::with_ref_dir(base, axis, 16., X).unwrap();
+        assert!(
+            unequal_junction(&mut topo, &run, &branch)
+                .unwrap()
+                .is_none()
         );
     }
 }

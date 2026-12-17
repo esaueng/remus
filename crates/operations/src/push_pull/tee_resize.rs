@@ -10,12 +10,9 @@
 //! carriers: new cylinders, their cap circles, and the curves where they
 //! cross.
 //!
-//! The resize is taken only when every curve of the result has an exact
-//! carrier the topology stores and the branch's end at the run is known.
-//! Two perpendicular cylinders of one radius cross in two ellipses
-//! (Steinmetz), which edges store exactly; unequal radii cross in a quartic
-//! that no edge carrier holds yet, so those resizes are declined. The
-//! branch's end is known when the source represents it ([`BranchFoot::Plane`]
+//! Equal radii give two ellipses. Unequal radii give signed quartic
+//! sections, qualified on the original axis lines. The branch's end is
+//! known when the source represents it ([`BranchFoot::Plane`]
 //! or [`BranchFoot::Junctions`], both on the plane through the run's axis); a
 //! buried end is anywhere the run hides it, and a result that would uncover
 //! some such end is ambiguous.
@@ -25,19 +22,19 @@
 //! its radii below the new exterior's by more than the linear tolerance.
 //! Anything else is declined.
 //!
-//! Not yet called by `resize_cylindrical_face`: wiring it in adds about
-//! 21.6 kB gzip to the browser kernel, past its size headroom, and every
-//! exterior resize of the #2456 fixtures needs the unequal-radius carrier.
-//! A declined resize returns `None`, so the caller's other routes keep their
-//! answers.
+//! Test-only. The public single-face resize does not route here.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, SQRT_2, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, SQRT_2, TAU};
 
+use remus_math::analytic_intersection::{
+    PerpendicularCylinderSectionCurve, exact_perpendicular_cylinder_sections,
+};
 use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::quadrature::gauss_legendre_points;
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::tolerance::Tolerance;
+use remus_math::traits::ParametricCurve;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
@@ -45,8 +42,8 @@ use remus_topology::explorer::solid_faces;
 use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::shell::Shell;
 use remus_topology::solid::SolidId;
-use remus_topology::vertex::Vertex;
-use remus_topology::wire::{OrientedEdge, Wire};
+use remus_topology::vertex::{Vertex, VertexId};
+use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
 use super::Concavity;
 use super::connected_wall::{BranchFoot, PipeTee, TeePipe, pipe_tee};
@@ -135,7 +132,10 @@ fn edge_reach(topo: &Topology, edge: EdgeId, centre: Point3, axis: Vec3) -> Opti
         }
         EdgeCurve::Circle(circle) => Some(radial(circle.center()) + circle.radius()),
         EdgeCurve::Ellipse(ellipse) => Some(radial(ellipse.center()) + ellipse.semi_major()),
-        _ => None,
+        EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     }
 }
 
@@ -260,6 +260,9 @@ fn tee_faces(
 
     // What lies inside the exterior: its caps' holes reach no farther than
     // the new walls, and the faces are the bore's.
+    // Both bores must clear both walls. In particular a branch bore
+    // reaching the run radius opens through (or touches) the underside
+    // of the exposed foot, even when each pipe has positive thickness.
     let limit = radii.0.min(radii.1) - tol.linear;
     for (face, axis) in [(low.0, run_axis), (high.0, run_axis), (top.0, branch_axis)] {
         if !inner_wires_within(topo, face, centre, axis, limit)? {
@@ -401,51 +404,183 @@ fn exterior_volume(radii: (f64, f64), run_span: f64, rise: f64) -> f64 {
         - branch_in_run(run, branch)
 }
 
-/// The edge and vertex handles of a rebuilt exterior of equal radii.
-struct EqualExterior {
-    run_face: FaceId,
-    branch_face: FaceId,
-    /// The run's cap circles, lower first.
-    run_circles: [EdgeId; 2],
-    top_circle: EdgeId,
+/// The two boundary walks meet at the same edges with opposite uses.
+/// The branch starts at its +run seam and increases in azimuth.
+struct Junction {
+    apex: VertexId,
+    run_hole: Vec<(EdgeId, bool)>,
+    branch_base: Vec<(EdgeId, bool)>,
+    feet: Vec<FaceId>,
 }
 
-/// Build the exterior walls of a tee of radius `radius` on both pipes: the
-/// run's wall on `run_axis` between `levels` and the branch's on
-/// `branch_axis` up to `top`, crossing in the two Steinmetz half-ellipses.
-///
-/// The run's wall is one face whose outer wire is its two cap circles and a
-/// seam ruling opposite the branch, with the ellipses as its one hole; the
-/// branch's wall is one face whose outer wire runs round the ellipses (one
-/// split at its apex), up a seam ruling from that apex, round the top circle
-/// and back down. Both carriers are framed so their seams lie at `u = 0`.
-#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
-fn build_equal_exterior(
+fn vertex(topo: &mut Topology, point: Point3) -> VertexId {
+    topo.add_vertex(Vertex::new(point, Tolerance::new().linear))
+}
+
+fn trimmed(
+    topo: &mut Topology,
+    from: VertexId,
+    to: VertexId,
+    curve: EdgeCurve,
+    trim: (f64, f64),
+) -> EdgeId {
+    let mut edge = Edge::new(from, to, curve);
+    edge.set_trim(Some(trim));
+    topo.add_edge(edge)
+}
+
+fn wire(topo: &mut Topology, uses: &[(EdgeId, bool)]) -> Result<WireId, crate::OperationsError> {
+    let edges = uses
+        .iter()
+        .map(|&(edge, forward)| OrientedEdge::new(edge, forward))
+        .collect();
+    Ok(topo.add_wire(Wire::new(edges, true)?))
+}
+
+/// Only the positive loop of the smaller branch lies above the run.
+/// Split at the seam, its opposite and the two closest approaches.
+/// Each arc is monotone in run position and branch height, even as
+/// the radii approach equality and the waist becomes sharp.
+fn smaller_branch(
+    topo: &mut Topology,
+    curve: PerpendicularCylinderSectionCurve,
+    (start, end): (f64, f64),
+) -> Junction {
+    let cuts = [start, FRAC_PI_2, PI, 3.0 * FRAC_PI_2, end];
+    let apex = vertex(topo, curve.evaluate(start));
+    let mut from = apex;
+    let mut branch_base = Vec::new();
+    for (i, span) in cuts.windows(2).enumerate() {
+        let to = if i == 3 {
+            apex
+        } else {
+            vertex(topo, curve.evaluate(span[1]))
+        };
+        let section = EdgeCurve::PerpendicularCylinderSection(Box::new(curve.clone()));
+        let edge = trimmed(topo, from, to, section, (span[0], span[1]));
+        branch_base.push((edge, true));
+        from = to;
+    }
+    Junction {
+        apex,
+        run_hole: branch_base
+            .iter()
+            .rev()
+            .map(|&(edge, _)| (edge, false))
+            .collect(),
+        branch_base,
+        feet: Vec::new(),
+    }
+}
+
+/// Both signed sections of the smaller run contribute their front halves.
+/// At each side of the run the branch traces a circular segment on the
+/// axis plane. The run meets its chord and the branch meets its arc.
+fn larger_branch(
+    topo: &mut Topology,
+    positive: PerpendicularCylinderSectionCurve,
+    negative: PerpendicularCylinderSectionCurve,
+    (start, end): (f64, f64),
+) -> Result<Junction, crate::OperationsError> {
+    let data = *positive.data();
+    let apex = vertex(topo, positive.evaluate(0.0));
+    let p0 = vertex(topo, positive.evaluate(start));
+    let p1 = vertex(topo, positive.evaluate(end));
+    let opposite = vertex(topo, negative.evaluate(0.0));
+    let n0 = vertex(topo, negative.evaluate(start));
+    let n1 = vertex(topo, negative.evaluate(end));
+    let pos = EdgeCurve::PerpendicularCylinderSection(Box::new(positive));
+    let neg = EdgeCurve::PerpendicularCylinderSection(Box::new(negative));
+    let before = trimmed(topo, p0, apex, pos.clone(), (start, 0.0));
+    let after = trimmed(topo, apex, p1, pos, (0.0, end));
+    let back_low = trimmed(topo, n0, opposite, neg.clone(), (start, 0.0));
+    let back_high = trimmed(topo, opposite, n1, neg, (0.0, end));
+
+    // In the branch frame (+run, branch × run), the first arc goes
+    // from p0 to n0 and the second from n1 to p1. Traversing the chord
+    // forward and the arc backward gives each foot a downward normal.
+    let circle = Circle3D::new_with_ref(
+        data.center,
+        data.large_axis,
+        data.large_radius,
+        data.small_axis,
+    )?;
+    let alpha = (data.small_radius / data.large_radius).asin();
+    let normal = -data.large_axis;
+    let d = normal.dot(data.center - Point3::new(0.0, 0.0, 0.0));
+    let mut foot = |from, to, domain| -> Result<_, crate::OperationsError> {
+        let chord = trimmed(topo, from, to, EdgeCurve::Line, (0.0, 1.0));
+        let arc = trimmed(topo, from, to, EdgeCurve::Circle(circle.clone()), domain);
+        let boundary = wire(topo, &[(chord, true), (arc, false)])?;
+        let face = topo.add_face(Face::new(
+            boundary,
+            Vec::new(),
+            FaceSurface::Plane { normal, d },
+        ));
+        Ok((chord, arc, face))
+    };
+    let (chord0, arc0, foot0) = foot(p0, n0, (alpha, PI - alpha))?;
+    let (chord1, arc1, foot1) = foot(n1, p1, (PI + alpha, TAU - alpha))?;
+    Ok(Junction {
+        apex,
+        run_hole: vec![
+            (before, true),
+            (after, true),
+            (chord1, false),
+            (back_high, false),
+            (back_low, false),
+            (chord0, false),
+        ],
+        branch_base: vec![
+            (before, false),
+            (arc0, true),
+            (back_low, true),
+            (back_high, true),
+            (arc1, true),
+            (after, false),
+        ],
+        feet: vec![foot0, foot1],
+    })
+}
+
+/// Qualify the original axis lines, including their origins. Recentring
+/// both cylinders first could hide a skew pair accepted by recognition.
+fn unequal_junction(
+    topo: &mut Topology,
+    run: &CylindricalSurface,
+    branch: &CylindricalSurface,
+) -> Result<Option<Junction>, crate::OperationsError> {
+    let Some([positive, negative]) = exact_perpendicular_cylinder_sections(run, branch)? else {
+        return Ok(None);
+    };
+    let convert = |section| {
+        PerpendicularCylinderSectionCurve::from_section(run, branch, section)
+            .ok()
+            .flatten()
+    };
+    let (Some(pos), Some(domain)) = (convert(&positive), positive.upper_domain()) else {
+        return Ok(None);
+    };
+    if run.radius() > branch.radius() {
+        return Ok(Some(smaller_branch(topo, pos, domain)));
+    }
+    let Some(neg) = convert(&negative) else {
+        return Ok(None);
+    };
+    Ok(Some(larger_branch(topo, pos, neg, domain)?))
+}
+
+fn equal_junction(
     topo: &mut Topology,
     centre: Point3,
-    run_axis: Vec3,
-    branch_axis: Vec3,
-    radius: f64,
-    levels: [f64; 2],
-    top: f64,
-) -> Result<EqualExterior, crate::OperationsError> {
-    let tol = Tolerance::new();
-    let (a, b, r) = (run_axis, branch_axis, radius);
+    a: Vec3,
+    b: Vec3,
+    r: f64,
+) -> Result<Junction, crate::OperationsError> {
     let w = a.cross(b);
-    let vertex =
-        |topo: &mut Topology, point: Point3| topo.add_vertex(Vertex::new(point, tol.linear));
-
-    // Junctions across both axes, the upper ellipse's apex, the run's seam
-    // feet opposite the branch and the branch's seam top above the apex.
     let minus = vertex(topo, centre - w * r);
     let plus = vertex(topo, centre + w * r);
     let apex = vertex(topo, centre + (a + b) * r);
-    let run_seam: Vec<_> = levels
-        .iter()
-        .map(|&level| vertex(topo, centre + a * level - b * r))
-        .collect();
-    let top_seam = vertex(topo, centre + b * top + a * r);
-
     // The ellipses: the upper (on the branch side of the run, `(p − c)·a =
     // (p − c)·b`) from `minus` through `apex` to `plus`, and the lower
     // (`(p − c)·a = −(p − c)·b`) from `minus` to `plus`, both on
@@ -465,11 +600,6 @@ fn build_equal_exterior(
         r,
         (b - a) * FRAC_1_SQRT_2,
     )?;
-    let trimmed = |topo: &mut Topology, from, to, curve: EdgeCurve, trim: (f64, f64)| {
-        let mut edge = Edge::new(from, to, curve);
-        edge.set_trim(Some(trim));
-        topo.add_edge(edge)
-    };
     let upper_low = trimmed(
         topo,
         minus,
@@ -492,7 +622,55 @@ fn build_equal_exterior(
         (-FRAC_PI_2, FRAC_PI_2),
     );
 
-    // Full circles starting at their seam vertex.
+    Ok(Junction {
+        apex,
+        run_hole: vec![(upper_low, true), (upper_high, true), (lower, false)],
+        branch_base: vec![(upper_low, false), (lower, true), (upper_high, false)],
+        feet: Vec::new(),
+    })
+}
+
+struct Exterior {
+    run_face: FaceId,
+    branch_face: FaceId,
+    feet: Vec<FaceId>,
+    run_circles: [EdgeId; 2],
+    top_circle: EdgeId,
+}
+
+/// Frame the run seam opposite the branch and the branch seam along
+/// the run. The cap circles and both seam rulings are common to all
+/// three junctions.
+fn build_exterior(
+    topo: &mut Topology,
+    tee: &PipeTee,
+    radii: (f64, f64),
+    levels: [f64; 2],
+    top: f64,
+) -> Result<Option<Exterior>, crate::OperationsError> {
+    let (a, b) = (tee.run.cylinder.axis(), tee.branch_direction);
+    let centre = tee.centre;
+    let (r, branch_radius) = radii;
+    let run_carrier = CylindricalSurface::with_ref_dir(tee.run.cylinder.origin(), a, r, -b)?;
+    let branch_carrier =
+        CylindricalSurface::with_ref_dir(tee.branch.cylinder.origin(), b, branch_radius, a)?;
+    // Changing the radial reference must not perturb either axis.
+    let branch_axis = tee.branch.cylinder.axis();
+    if run_carrier.axis() != a
+        || (branch_carrier.axis() != branch_axis && branch_carrier.axis() != -branch_axis)
+    {
+        return Ok(None);
+    }
+    let mut junction = if r.to_bits() == branch_radius.to_bits() {
+        equal_junction(topo, centre, a, b, r)?
+    } else {
+        let Some(junction) = unequal_junction(topo, &run_carrier, &branch_carrier)? else {
+            return Ok(None);
+        };
+        junction
+    };
+    let run_seam = levels.map(|level| vertex(topo, centre + a * level - b * r));
+    let top_seam = vertex(topo, centre + b * top + a * branch_radius);
     let mut run_circles = Vec::with_capacity(2);
     for (&level, &start) in levels.iter().zip(&run_seam) {
         let circle = Circle3D::new_with_ref(centre + a * level, a, r, -b)?;
@@ -504,7 +682,7 @@ fn build_equal_exterior(
             (0.0, TAU),
         ));
     }
-    let top_circle = Circle3D::new_with_ref(centre + b * top, b, r, a)?;
+    let top_circle = Circle3D::new_with_ref(centre + b * top, b, branch_radius, a)?;
     let top_circle = trimmed(
         topo,
         top_seam,
@@ -512,20 +690,8 @@ fn build_equal_exterior(
         EdgeCurve::Circle(top_circle),
         (0.0, TAU),
     );
-    let run_ruling = topo.add_edge(Edge::new(run_seam[0], run_seam[1], EdgeCurve::Line));
-    let branch_ruling = topo.add_edge(Edge::new(apex, top_seam, EdgeCurve::Line));
-
-    let wire = |topo: &mut Topology, uses: &[(EdgeId, bool)]| {
-        Wire::new(
-            uses.iter()
-                .map(|&(edge, forward)| OrientedEdge::new(edge, forward))
-                .collect(),
-            true,
-        )
-        .map(|wire| topo.add_wire(wire))
-    };
-    // Run: `u` from the seam at `−b` round `a`, so the outer wire runs the
-    // lower circle forward and the hole runs clockwise in `(u, v)`.
+    let run_ruling = trimmed(topo, run_seam[0], run_seam[1], EdgeCurve::Line, (0.0, 1.0));
+    let branch_ruling = trimmed(topo, junction.apex, top_seam, EdgeCurve::Line, (0.0, 1.0));
     let run_outer = wire(
         topo,
         &[
@@ -535,59 +701,79 @@ fn build_equal_exterior(
             (run_ruling, false),
         ],
     )?;
-    let run_hole = wire(
-        topo,
-        &[(upper_low, true), (upper_high, true), (lower, false)],
-    )?;
-    let run_carrier = CylindricalSurface::with_ref_dir(centre, a, r, -b)?;
+    let run_hole = wire(topo, &junction.run_hole)?;
     let run_face = topo.add_face(Face::new(
         run_outer,
         vec![run_hole],
         FaceSurface::Cylinder(run_carrier),
     ));
-    // Branch: `u` from the seam at `a` round `b`, so the foot runs from the
-    // apex through `minus` and `plus` back to the apex.
-    let branch_outer = wire(
-        topo,
-        &[
-            (upper_low, false),
-            (lower, true),
-            (upper_high, false),
-            (branch_ruling, true),
-            (top_circle, false),
-            (branch_ruling, false),
-        ],
-    )?;
-    let branch_carrier = CylindricalSurface::with_ref_dir(centre, b, r, a)?;
+    junction.branch_base.extend([
+        (branch_ruling, true),
+        (top_circle, false),
+        (branch_ruling, false),
+    ]);
+    let branch_outer = wire(topo, &junction.branch_base)?;
     let branch_face = topo.add_face(Face::new(
         branch_outer,
         Vec::new(),
         FaceSurface::Cylinder(branch_carrier),
     ));
-    Ok(EqualExterior {
+    Ok(Some(Exterior {
+        feet: junction.feet,
         run_face,
         branch_face,
         run_circles: [run_circles[0], run_circles[1]],
         top_circle,
-    })
+    }))
 }
 
-/// Resize the exterior wall of the pipe tee `face` belongs to (see the module
-/// documentation), or `None` when the resize is declined. The source is left
-/// as it is; the result is a new solid.
-///
-/// # Errors
-///
-/// Returns an error when the topology cannot be read or written, or when the
-/// rebuilt solid fails its postconditions (validation, a closed shell, the
-/// volume the radii and the source's volume call for).
+/// Each old wall patch maps to
+/// its whole new wall. Kept faces map to their copies. Foot regions
+/// may disappear or be generated, so record those two sets separately.
+struct Construction {
+    solid: SolidId,
+    face_map: BTreeMap<FaceId, FaceId>,
+    old_feet: Vec<FaceId>,
+    new_feet: Vec<FaceId>,
+    volume_delta: f64,
+}
+
+/// Rebuild and validate a whole exterior wall, leaving the source intact.
 pub(super) fn resize_tee_exterior(
     topo: &mut Topology,
     solid: SolidId,
     face: FaceId,
     new_radius: f64,
 ) -> Result<Option<SolidId>, crate::OperationsError> {
+    Ok(resize_tee_exterior_with_map(topo, solid, face, new_radius)?.map(|built| built.solid))
+}
+
+fn resize_tee_exterior_with_map(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    new_radius: f64,
+) -> Result<Option<Construction>, crate::OperationsError> {
+    let Some(built) = construct_tee_exterior(topo, solid, face, new_radius)? else {
+        return Ok(None);
+    };
+    let expected = super::oracle_volume(topo, solid)?.map(|before| before + built.volume_delta);
+    super::validate_moved_solid(topo, &[face], built.solid)?;
+    super::ensure_closed_shell(topo, built.solid, "pipe-tee exterior resize")?;
+    super::ensure_volume(topo, built.solid, expected, "pipe-tee exterior resize")?;
+    Ok(Some(built))
+}
+
+fn construct_tee_exterior(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    new_radius: f64,
+) -> Result<Option<Construction>, crate::OperationsError> {
     let tol = Tolerance::new();
+    if !new_radius.is_finite() || new_radius <= tol.linear {
+        return Ok(None);
+    }
     let Some(tee) = pipe_tee(topo, solid, face)? else {
         return Ok(None);
     };
@@ -603,45 +789,28 @@ pub(super) fn resize_tee_exterior(
     // when the source represents it, else only where every end the source's
     // run could hide stays hidden (`run² − branch²` does not drop).
     let known = match tee.foot {
-        BranchFoot::Plane(_) | BranchFoot::Junctions => true,
-        BranchFoot::Buried => {
-            target.0.mul_add(target.0, -target.1 * target.1)
-                >= source.0.mul_add(source.0, -source.1 * source.1)
-        }
+        BranchFoot::Plane(_) => true,
+        BranchFoot::Junctions => source.0.to_bits() == source.1.to_bits(),
+        // Only one radius changes. Compare it directly to avoid cancellation.
+        BranchFoot::Buried => target.0 >= source.0 && target.1 <= source.1,
     };
-    // Only equal radii cross in curves an edge stores exactly; the other
-    // wall's radius is taken bit for bit so both carriers share them.
-    let other = match tee.selected {
-        TeePipe::Run => source.1,
-        TeePipe::Branch => source.0,
-    };
-    if !known || (new_radius - other).abs() > tol.linear {
+    let equal = target.0.to_bits() == target.1.to_bits();
+    if !known || (!equal && (target.0 - target.1).abs() <= tol.linear) {
         return Ok(None);
     }
-    let radius = other;
-    let Ok(run_axis) = tee.run.cylinder.axis().normalize() else {
-        return Ok(None);
-    };
-    // The branch's axis squared to the run's: R3a held them square within
-    // the tolerance over both walls' spans.
-    let Ok(branch_axis) =
-        (tee.branch_direction - run_axis * tee.branch_direction.dot(run_axis)).normalize()
-    else {
-        return Ok(None);
-    };
-    let reach = (source.0.max(radius), source.1.max(radius));
-    let axes = (run_axis, branch_axis);
-    let Some(faces) = tee_faces(topo, solid, &tee, axes, (radius, radius), reach, tol)? else {
+    let axes = (tee.run.cylinder.axis(), tee.branch_direction);
+    let reach = (source.0.max(target.0), source.1.max(target.1));
+    let Some(faces) = tee_faces(topo, solid, &tee, axes, target, reach, tol)? else {
         return Ok(None);
     };
 
     let levels = [faces.run_caps[0].1, faces.run_caps[1].1];
-    let expected = super::oracle_volume(topo, solid)?.map(|before| {
-        let span = levels[1] - levels[0];
-        before + exterior_volume((radius, radius), span, faces.top.1)
-            - exterior_volume(source, span, faces.top.1)
-    });
-
+    let span = levels[1] - levels[0];
+    let volume_delta =
+        exterior_volume(target, span, faces.top.1) - exterior_volume(source, span, faces.top.1);
+    let Some(walls) = build_exterior(topo, &tee, target, levels, faces.top.1)? else {
+        return Ok(None);
+    };
     let copied = crate::copy::copy_solid_with_entity_map(topo, solid)?;
     let map = |face: FaceId| {
         copied.face_map.get(&face.index()).copied().ok_or_else(|| {
@@ -659,15 +828,6 @@ pub(super) fn resize_tee_exterior(
         .chain(&faces.feet)
         .map(|&face| map(face))
         .collect::<Result<_, _>>()?;
-    let walls = build_equal_exterior(
-        topo,
-        tee.centre,
-        run_axis,
-        branch_axis,
-        radius,
-        levels,
-        faces.top.1,
-    )?;
     // The caps keep their holes; their outer wires become the new circles,
     // run the other way from the walls'.
     for (cap, circle, forward) in [
@@ -676,7 +836,8 @@ pub(super) fn resize_tee_exterior(
         (faces.top.0, walls.top_circle, true),
     ] {
         let cap = map(cap)?;
-        let outer = topo.add_wire(Wire::new(vec![OrientedEdge::new(circle, forward)], true)?);
+        let forward = forward != topo.face(cap)?.is_reversed();
+        let outer = wire(topo, &[(circle, forward)])?;
         let inner = topo.face(cap)?.inner_wires().to_vec();
         topo.set_face_boundary_wires(cap, outer, inner)?;
     }
@@ -689,13 +850,30 @@ pub(super) fn resize_tee_exterior(
         .filter(|face| !removed.contains(face))
         .collect();
     kept.extend([walls.run_face, walls.branch_face]);
+    kept.extend(&walls.feet);
     let shell = topo.add_shell(Shell::new(kept)?);
     topo.solid_mut(copied.solid)?.set_outer_shell(shell);
 
-    super::validate_moved_solid(topo, &[face], copied.solid)?;
-    super::ensure_closed_shell(topo, copied.solid, "pipe-tee exterior resize")?;
-    super::ensure_volume(topo, copied.solid, expected, "pipe-tee exterior resize")?;
-    Ok(Some(copied.solid))
+    let mut face_map = BTreeMap::new();
+    for source in solid_faces(topo, solid)? {
+        let copy = map(source)?;
+        if !removed.contains(&copy) {
+            face_map.insert(source, copy);
+        }
+    }
+    for (patches, wall) in [
+        (&tee.run.faces, walls.run_face),
+        (&tee.branch.faces, walls.branch_face),
+    ] {
+        face_map.extend(patches.iter().map(|&patch| (patch, wall)));
+    }
+    Ok(Some(Construction {
+        solid: copied.solid,
+        face_map,
+        old_feet: faces.feet,
+        new_feet: walls.feet,
+        volume_delta,
+    }))
 }
 
 #[cfg(test)]

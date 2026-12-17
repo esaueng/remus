@@ -89,7 +89,7 @@ fn edge_middle(topo: &Topology, edge: EdgeId) -> Point3 {
     let data = topo.edge(edge).unwrap();
     let start = topo.vertex(data.start()).unwrap().point();
     let end = topo.vertex(data.end()).unwrap().point();
-    let (t0, t1) = data.domain_with_endpoints(start, end);
+    let (t0, t1) = data.strict_domain().unwrap();
     data.curve()
         .evaluate_with_endpoints(0.5 * (t0 + t1), start, end)
 }
