@@ -865,6 +865,7 @@ pub(super) fn tessellate_revolved_with_holes(
     let outer_count = outer_uvs.len();
     let mut all_uvs = outer_uvs;
     let mut pocket_ranges = Vec::new();
+    let mut section_pockets = Vec::new();
     let mut band_ranges = Vec::new();
 
     for &wire_id in face_data.inner_wires() {
@@ -907,11 +908,25 @@ pub(super) fn tessellate_revolved_with_holes(
             all_uvs.extend(uvs);
             band_ranges.push((start, all_uvs.len()));
         } else {
+            let section = matches!(
+                face_data.surface(),
+                remus_topology::face::FaceSurface::Cylinder(_)
+            ) && wire.edges().iter().any(|oe| {
+                topo.edge(oe.edge()).is_ok_and(|edge| {
+                    matches!(
+                        edge.curve(),
+                        remus_topology::edge::EdgeCurve::PerpendicularCylinderSection(_)
+                    )
+                })
+            });
             for (positions, uvs) in cylinder_pocket_pieces(&positions, &uvs, outer_u, cyl) {
                 let start = all_uvs.len();
                 all_positions.extend(positions);
                 all_uvs.extend(uvs);
                 pocket_ranges.push((start, all_uvs.len()));
+                if section {
+                    section_pockets.push(start..all_uvs.len());
+                }
             }
         }
     }
@@ -1052,6 +1067,47 @@ pub(super) fn tessellate_revolved_with_holes(
                     .map_err(crate::OperationsError::Math)?;
             }
         }
+    }
+    // A saddle sample between grid rows can connect diagonally to a
+    // column more than one chord away. Split only overlong, unconstrained
+    // edges incident to the pocket, in the developed chart. Keep the
+    // shared wire untouched, including constraints split during recovery.
+    if !section_pockets.is_empty() {
+        let mut saddle = vec![false; cdt.vertices().len()];
+        for range in section_pockets {
+            for &id in &cdt_indices[range] {
+                saddle[id] = true;
+            }
+        }
+        // Chart x is arc length. Invert sag = 2r sin²(arc / 4r)
+        // without subtracting two nearly equal lengths at fine tolerances.
+        let max_arc = 4.0 * radius * (0.5 * deflection / radius).min(0.5).sqrt().asin();
+        let remaining = MAX_CYLINDER_GRID_POINTS.saturating_sub((nu - 1) * (nv - 1));
+        let mut support = Vec::new();
+        // One bounded pass. Each interior edge occurs in both directions.
+        for (a, b, c) in cdt.triangles() {
+            for (i, j) in [(a, b), (b, c), (c, a)] {
+                if i >= j || !(saddle[i] || saddle[j]) {
+                    continue;
+                }
+                let (p, q) = (cdt.vertices()[i], cdt.vertices()[j]);
+                if (p.x() - q.x()).abs() > max_arc && !cdt.constraint_edges().contains(&(i, j)) {
+                    let mid = Point2::new(p.x().midpoint(q.x()), p.y().midpoint(q.y()));
+                    if !constraints.contains(mid) {
+                        if support.len() == remaining {
+                            return Err(crate::OperationsError::InvalidInput {
+                                reason: format!(
+                                    "cylindrical face tessellation grid exceeds the {MAX_CYLINDER_GRID_POINTS}-point work limit"
+                                ),
+                            });
+                        }
+                        support.push(mid);
+                    }
+                }
+            }
+        }
+        cdt.insert_points_hilbert(&support)
+            .map_err(crate::OperationsError::Math)?;
     }
     let outer_constraints: Vec<(usize, usize)> = (0..outer_count)
         .filter_map(|i| {
