@@ -1,22 +1,34 @@
-//! Prototype, test-only: continuous chart traces of an exact unequal
-//! perpendicular cylinder section on both of its supporting cylinders.
+//! Continuous chart traces of an exact unequal perpendicular cylinder
+//! section on both of its supporting cylinders.
 //!
-//! Nothing here is reachable outside this crate's tests until a curve-on-
-//! surface contract is chosen; no topology, schema or binding uses it.
+//! No `Curve2D` represents these traces and none is stored: each oriented
+//! use of a stored section edge derives its trace on demand from the edge's
+//! defining data, the incident cylinder's own chart and the use's interval
+//! and direction ([`ChartTrace::on_support`], read through the
+//! `cylinder_trace_*` methods of
+//! [`PerpendicularCylinderSectionCurve`]). A chart is a support only when the
+//! exact construction would build this very carrier on it: the stored radius
+//! and axis (either sign) bit for bit, and its axis line crossing the other
+//! support's at the stored centre exactly.
 //!
 //! Let `r < R` be the radii, `S` the smaller cylinder's stored axis, `L` the
 //! larger's, `C` the crossing and `σ = ±1` the loop (`side = σS`). The carrier
 //! is `P(t) = C + r cos t L + r sin t (S×L) + σ h(t) S` with
 //! `h = hypot(g, r cos t)`, `g² = (R − r)(R + r)`.
 //!
-//! * Smaller cylinder, chart `(x, y, S)` at origin `O`: `(L, S×L, S)` is
+//! A chart's axis `A` is its support's axis or its negation, `A = αS` on the
+//! smaller cylinder and `A = αL` on the larger (`α = ±1`, the axial sign).
+//!
+//! * Smaller cylinder, chart `(x, y, A)` at origin `O`: `(L, S×L, S)` is
 //!   right-handed, so the chart angle is `u = φ + εt` (`φ` the chart angle of
-//!   `L`, `ε = ±1` the chart's handedness about `S`) and the height is
-//!   `v = κ + σh(t)`, `κ = (C − O)·S`. The trace winds once per period.
-//! * Larger cylinder, chart `(x, y, L)`: the radial part is
+//!   `L`, `ε = ±1` the chart's handedness about `S`, which counts `α`) and the
+//!   height is `v = κ + ασh(t)`, `κ = (C − O)·A`. The trace winds once per
+//!   period.
+//! * Larger cylinder, chart `(x, y, A)`: the radial part is
 //!   `r sin t (S×L) + σh S = R(cos ψ (S×L) + sin ψ S)` and `(S×L, S, L)` is
 //!   right-handed, so `u = θ + εψ`, `ψ = atan2(σh, r sin t)`, with `θ` the
-//!   chart angle of `S×L`, and `v = λ + r cos t`, `λ = (C − O)·L`. Since
+//!   chart angle of `S×L` and `ε` the chart's handedness about `L`, and
+//!   `v = λ + αr cos t`, `λ = (C − O)·A`. Since
 //!   `h ≥ g > 0`, `ψ` stays in one open half-turn (`σ sin ψ > 0`): the trace
 //!   does not wind, and `R cos ψ = r sin t`. Its extremes are
 //!   `ψ_a = atan2(σg, r)` at `t ≡ π/2` and `ψ_b = atan2(σg, −r)` at
@@ -24,8 +36,8 @@
 //!   `τ = 2 asin √(sin²(δ/2) + (g / 2r) sin δ)` either side of it, a form
 //!   that does not cancel as `δ → 0` (from `cos τ = cos δ − (g/r) sin δ`).
 //!
-//! Derivatives: `dv/dt = σh'`, `h' = −r² sin t cos t / h` on the smaller
-//! chart; `dψ/dt = −σ r cos t / h` (so `|dψ/dt| ≤ 1`) and `dv/dt = −r sin t`
+//! Derivatives: `dv/dt = ασh'`, `h' = −r² sin t cos t / h` on the smaller
+//! chart; `dψ/dt = −σ r cos t / h` (so `|dψ/dt| ≤ 1`) and `dv/dt = −αr sin t`
 //! on the larger. Both give the same speed:
 //! `r² + h'² = R² ψ'² + r² sin² t`.
 //!
@@ -45,7 +57,8 @@
 //! generous and held to the stored chart by the tests, but it is not proved:
 //! the [`EstimatedBox`] and the touch classification of [`SeamEvent`] are
 //! estimates. Use them to size searches and to keep undecided cases undecided,
-//! never to prove that a trace misses a seam, a point or another curve.
+//! never to prove that a trace misses a seam, a point or another curve. The
+//! same holds for any distance measured from sampled trace points.
 //!
 //! # Acceptance
 //!
@@ -57,10 +70,17 @@
 //! of it) and at most a sixteenth of the gap `g`, so the two loops, at least
 //! `2g` apart in either chart, stay many envelopes apart. A chart origin far
 //! along its axis, whose heights cannot tell the loops apart, is refused there
-//! while the other support's chart may still be accepted.
+//! while the other support's chart may still be accepted. A chart frame more
+//! than [`FRAME_SKEW`] off orthonormal is refused too: the closed forms read
+//! its angle and height by projection.
 
-use super::{Carrier, PerpendicularCylinderSection, exact_perpendicular_cylinder_sections};
+use super::edge_carrier::PerpendicularCylinderSectionCurve;
+use super::{Carrier, crossing};
+#[cfg(test)]
+use super::{PerpendicularCylinderSection, exact_perpendicular_cylinder_sections};
+use crate::compact_sort::CompactSort;
 use crate::surfaces::CylindricalSurface;
+use crate::vec::{Point3, Vec3};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 const EPS: f64 = f64::EPSILON;
@@ -82,7 +102,14 @@ const RESOLUTION: f64 = 1.0 / 1_048_576.0;
 /// How many worst chart point envelopes the gap must hold.
 const LOOP_CLEARANCE: f64 = 16.0;
 
+/// How far a chart frame may sit from orthonormal (each axis's length from
+/// one, each pair's dot product from zero): a few rounding units, as
+/// [`crate::frame::Frame3`] builds frames, well inside the angle envelope's
+/// `64 ε`.
+const FRAME_SKEW: f64 = 32.0 * EPS;
+
 /// Which supporting cylinder of the pair a trace lives on.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Support {
     Run,
@@ -106,8 +133,12 @@ pub(super) struct ChartTrace {
     turn: f64,
     /// Chart height of the crossing.
     offset: f64,
-    /// ±1: the loop, `side = σS`.
+    /// ±1: on the smaller chart the height's sign `ασ`; on the larger the
+    /// loop `σ` (`side = σS`).
     sigma: f64,
+    /// ±1: the chart axis's sign `α` against its support's axis. Read on the
+    /// larger chart only; on the smaller it is folded into `sigma`.
+    axial: f64,
     small: f64,
     large: f64,
     gap: f64,
@@ -165,6 +196,19 @@ pub(super) struct TraceUse {
     angle_pad: f64,
 }
 
+/// The defining values a trace reads: the crossing, both unit axes, the
+/// loop sign, the radii `r < R` and the gap `g`.
+struct Frame {
+    center: Point3,
+    small_axis: Vec3,
+    large_axis: Vec3,
+    sigma: f64,
+    small: f64,
+    large: f64,
+    gap: f64,
+}
+
+#[cfg(test)]
 fn same_carrier(a: &Carrier, b: &Carrier) -> bool {
     let bits = |c: &Carrier| match c {
         Carrier::Ellipse(_) => None,
@@ -188,6 +232,7 @@ fn same_carrier(a: &Carrier, b: &Carrier) -> bool {
 }
 
 /// Wrap an angle difference into `(−π, π]`.
+#[cfg(test)]
 pub(super) fn wrap(a: f64) -> f64 {
     let w = a.rem_euclid(TAU);
     if w > PI { w - TAU } else { w }
@@ -225,6 +270,7 @@ impl ChartTrace {
     /// operand order), the chart frame is orthonormal to rounding, every
     /// stored field is finite and the chart resolves the trace (see the
     /// module's acceptance notes).
+    #[cfg(test)]
     pub(super) fn new(
         run: &CylindricalSurface,
         branch: &CylindricalSurface,
@@ -267,45 +313,139 @@ impl ChartTrace {
             (Support::Branch, true) | (Support::Run, false) => (small, Role::Small),
             _ => (large, Role::Large),
         };
-        let reference = match role {
-            Role::Small => large.axis(),
-            Role::Large => small.axis().cross(large.axis()),
-        };
-        let (x, y, axis) = (chart.x_axis(), chart.y_axis(), chart.axis());
-        let o = chart.origin();
-        let stored = center.0.iter().chain(&o.0).chain(&x.0).chain(&y.0);
-        if !stored.chain(&axis.0).all(|c| c.is_finite()) {
-            return None;
-        }
-        let handed = x.cross(y).dot(axis);
-        if handed.is_nan() || handed.abs() < 0.5 {
-            return None;
-        }
-        let scale = center
-            .0
-            .iter()
-            .chain(&o.0)
-            .fold(large.radius(), |s, c| s.max(c.abs()));
-        let rho = chart.radius();
-        let trace = Self {
-            role,
-            phase: reference.dot(y).atan2(reference.dot(x)),
-            turn: handed.signum(),
-            offset: (center - o).dot(axis),
+        let frame = Frame {
+            center,
+            small_axis: small.axis(),
+            large_axis: large.axis(),
             sigma,
             small: radius,
             large: large.radius(),
             gap,
+        };
+        Self::on_chart(&frame, chart, role)
+    }
+
+    /// The trace of a stored section edge's carrier in `chart`, or `None`
+    /// unless `chart` is one of its two supports exactly: its radius is the
+    /// stored small or large radius bit for bit, its axis that support's
+    /// stored axis or its exact negation, and its axis line meets the other
+    /// support's axis line (through the stored centre) where the exact
+    /// construction puts the crossing, the stored centre, bit for bit. An
+    /// origin rounded off the axis line through the centre is refused, not
+    /// snapped. The chart must also be orthonormal to rounding and resolve
+    /// the trace (see the module's acceptance notes).
+    pub(super) fn on_support(
+        curve: &PerpendicularCylinderSectionCurve,
+        chart: &CylindricalSurface,
+    ) -> Option<Self> {
+        let Carrier::Quartic { gap, .. } = curve.section().carrier else {
+            return None;
+        };
+        let d = curve.data();
+        let radius = chart.radius().to_bits();
+        let (role, own, other) = if radius == d.small_radius.to_bits() {
+            (Role::Small, d.small_axis, d.large_axis)
+        } else if radius == d.large_radius.to_bits() {
+            (Role::Large, d.large_axis, d.small_axis)
+        } else {
+            return None;
+        };
+        let bits = |v: Vec3| v.0.map(f64::to_bits);
+        let axis = bits(chart.axis());
+        if axis != bits(own) && axis != bits(-own) {
+            return None;
+        }
+        // The construction's own limit and crossing, with this chart's
+        // origin in place of its support's.
+        let limit = (d.small_radius / EPS.sqrt()).min(f64::MAX / 4.0);
+        let met = crossing(chart.origin(), chart.axis(), d.center, other, limit)?;
+        if met.0.map(f64::to_bits) != d.center.0.map(f64::to_bits) {
+            return None;
+        }
+        let frame = Frame {
+            center: d.center,
+            small_axis: d.small_axis,
+            large_axis: d.large_axis,
+            sigma: d.side.sign(),
+            small: d.small_radius,
+            large: d.large_radius,
+            gap,
+        };
+        Self::on_chart(&frame, chart, role)
+    }
+
+    /// The trace of `frame` in `chart`, a cylinder of the `role` radius
+    /// whose axis is that support's axis or its negation (checked).
+    fn on_chart(frame: &Frame, chart: &CylindricalSurface, role: Role) -> Option<Self> {
+        let (x, y, axis) = (chart.x_axis(), chart.y_axis(), chart.axis());
+        let o = chart.origin();
+        let stored = frame.center.0.iter().chain(&o.0).chain(&x.0).chain(&y.0);
+        if !stored.chain(&axis.0).all(|c| c.is_finite()) {
+            return None;
+        }
+        let skews = [
+            x.length() - 1.0,
+            y.length() - 1.0,
+            axis.length() - 1.0,
+            x.dot(y),
+            x.dot(axis),
+            y.dot(axis),
+        ];
+        if !skews.iter().all(|s| s.abs() <= FRAME_SKEW) {
+            return None;
+        }
+        let (own, reference) = match role {
+            Role::Small => (frame.small_axis, frame.large_axis),
+            Role::Large => (frame.large_axis, frame.small_axis.cross(frame.large_axis)),
+        };
+        let axial = if axis == own {
+            1.0
+        } else if axis == -own {
+            -1.0
+        } else {
+            return None;
+        };
+        let handed = x.cross(y).dot(axis);
+        if handed.is_nan() || handed.abs() < 0.5 {
+            return None;
+        }
+        let scale = frame
+            .center
+            .0
+            .iter()
+            .chain(&o.0)
+            .fold(frame.large, |s, c| s.max(c.abs()));
+        let rho = chart.radius();
+        let trace = Self {
+            role,
+            phase: reference.dot(y).atan2(reference.dot(x)),
+            turn: handed.signum() * axial,
+            offset: (frame.center - o).dot(axis),
+            sigma: match role {
+                Role::Small => frame.sigma * axial,
+                Role::Large => frame.sigma,
+            },
+            axial,
+            small: frame.small,
+            large: frame.large,
+            gap: frame.gap,
             length_pad: 64.0 * EPS * scale,
             angle_pad: 64.0 * EPS * (scale / rho),
         };
         // The worst chart point envelope over every use.
         let worst = 64.0f64.mul_add(EPS * (ANGLE_LIMIT + PARAMETER_LIMIT), trace.angle_pad);
         let reach = rho.mul_add(worst, trace.length_pad);
-        let fields = [trace.phase, trace.offset, trace.large, radius, gap, reach];
+        let fields = [
+            trace.phase,
+            trace.offset,
+            trace.large,
+            frame.small,
+            frame.gap,
+            reach,
+        ];
         (fields.iter().all(|f| f.is_finite())
-            && reach <= RESOLUTION * radius
-            && LOOP_CLEARANCE * reach <= gap)
+            && reach <= RESOLUTION * frame.small
+            && LOOP_CLEARANCE * reach <= frame.gap)
             .then_some(trace)
     }
 
@@ -336,18 +476,22 @@ impl ChartTrace {
     fn height(&self, t: f64) -> f64 {
         match self.role {
             Role::Small => self.sigma.mul_add(self.h(t), self.offset),
-            Role::Large => self.small.mul_add(t.cos(), self.offset),
+            Role::Large => (self.axial * self.small).mul_add(t.cos(), self.offset),
         }
     }
 
     /// `(du/dt, dv/dt)` in the chart, analytically.
+    #[cfg(test)]
     pub(super) fn rates(&self, t: f64) -> (f64, f64) {
         let (s, c) = t.sin_cos();
         let h = self.h(t);
         let x = self.small * c;
         match self.role {
             Role::Small => (self.turn, self.sigma * (-self.small * s * (x / h))),
-            Role::Large => (-self.turn * self.sigma * (x / h), -self.small * s),
+            Role::Large => (
+                -self.turn * self.sigma * (x / h),
+                -self.axial * self.small * s,
+            ),
         }
     }
 
@@ -462,15 +606,13 @@ impl TraceUse {
                     }
                 };
                 let (top, bottom) = (psi_at(FRAC_PI_2, 1.0), psi_at(-FRAC_PI_2, -1.0));
+                let height = |c: f64| (tr.axial * tr.small).mul_add(c, tr.offset);
                 (
                     order(
                         tr.angle_of(top) + self.shift,
                         tr.angle_of(bottom) + self.shift,
                     ),
-                    order(
-                        tr.small.mul_add(c_min, tr.offset),
-                        tr.small.mul_add(c_max, tr.offset),
-                    ),
+                    order(height(c_min), height(c_max)),
                 )
             }
         }
@@ -524,7 +666,7 @@ impl TraceUse {
                 Role::Large => self.large_seam(lift, slack, &mut events),
             }
         }
-        events.sort_by(|p, q| p.parameter().total_cmp(&q.parameter()));
+        events.compact_sort_by(|p, q| p.parameter().total_cmp(&q.parameter()));
         events.dedup();
         if !self.forward() {
             events.reverse();
@@ -569,6 +711,7 @@ impl TraceUse {
     }
 
     /// The parameters of [`Self::seam_events`], a touch counted once.
+    #[cfg(test)]
     pub(super) fn seam_roots(&self) -> Vec<f64> {
         self.seam_events()
             .iter()
@@ -581,12 +724,14 @@ impl TraceUse {
     /// `|Δv| + ρ|Δu|` with `ρ` the chart radius: an upper bound on the
     /// distance to that section point. The parameter is read in closed form
     /// (`t = ε(u − φ)` on the smaller chart, `atan2(R cos ψ, v − λ)` on the
-    /// larger) and, outside the interval, moved to the nearer end. `None`
+    /// larger, `α(v − λ)` there with the axial sign) and, outside the
+    /// interval, moved to the nearer end. `None`
     /// for a non-finite or negative `tol`, a non-finite `v`, a `u` beyond
     /// [`PARAMETER_LIMIT`] (or NaN), a point of the other loop (wrong sign
     /// of `v − κ` on the smaller chart, of `sin ψ` on the larger) or farther
     /// than `tol`. A point at both ends of a whole period reads as the
     /// start.
+    #[cfg(test)]
     pub(super) fn parameter(&self, u: f64, v: f64, tol: f64) -> Option<f64> {
         if !(u.abs() <= PARAMETER_LIMIT && v.is_finite() && (0.0..f64::INFINITY).contains(&tol)) {
             return None;
@@ -605,7 +750,7 @@ impl TraceUse {
                 if tr.sigma * s <= 0.0 {
                     return None;
                 }
-                ((tr.large * c).atan2(v - tr.offset), tr.large)
+                ((tr.large * c).atan2(tr.axial * (v - tr.offset)), tr.large)
             }
         };
         // The first representative of `t0` from `lo`; past `hi`, the nearer
@@ -630,4 +775,78 @@ impl TraceUse {
     }
 }
 
+/// Derived per-use chart traces of a stored section edge on its supports.
+///
+/// Nothing is stored and no `Curve2D` stands in: each call derives the trace
+/// from [`Self::data`], the cylinder's own chart and the oriented use, and
+/// refuses (`None`) whatever it cannot read exactly as the module notes
+/// state. The traces are exact closed forms evaluated in floating point;
+/// their stated rounding envelopes are estimates, never certificates.
+impl PerpendicularCylinderSectionCurve {
+    /// The lifted chart point `(u, v)` of `cylinder` at carrier parameter `t`
+    /// on the oriented use `start → end` of this carrier (reversed when
+    /// `end < start`; at most one period, within `4·2π` of zero).
+    ///
+    /// The lift is continuous over the use and starts in `[0, 2π)`, so the
+    /// chart's seams sit at multiples of `2π` (see
+    /// [`Self::cylinder_trace_seams`]). On the smaller cylinder the angle
+    /// moves at unit rate with `t` and winds once per period; on the larger
+    /// it stays within one open half-turn.
+    ///
+    /// `None` unless `cylinder` is one of the carrier's two supports exactly
+    /// (its radius bit for bit, its axis the support's stored axis or its
+    /// exact negation, and its axis line crossing the other support's at the
+    /// stored centre bit for bit: an origin rounded off that line is
+    /// refused), its frame is orthonormal to rounding, its chart resolves the
+    /// trace to within `2⁻²⁰ r` and a sixteenth of the loops' gap, the use is
+    /// as above, `t` lies in it and the point is finite.
+    #[must_use]
+    pub fn cylinder_trace_point(
+        &self,
+        cylinder: &CylindricalSurface,
+        (start, end): (f64, f64),
+        t: f64,
+    ) -> Option<(f64, f64)> {
+        let used = ChartTrace::on_support(self, cylinder)?.over(start, end)?;
+        let (lo, hi) = used.interval();
+        if !(lo..=hi).contains(&t) {
+            return None;
+        }
+        let (u, v) = used.at(t);
+        (u.is_finite() && v.is_finite()).then_some((u, v))
+    }
+
+    /// Where the oriented use `start → end` meets `cylinder`'s chart seam, in
+    /// the use's direction, as `(parameter, window)`, under the conditions
+    /// of [`Self::cylinder_trace_point`].
+    ///
+    /// `window` is `None` for a crossing: the lift passes a multiple of `2π`
+    /// there (on the smaller cylinder every meeting, even at an end of the
+    /// use). It is `Some((lo, hi))` for a touch on the larger cylinder: the
+    /// seam lies within the trace's rounding envelope of an extreme of its
+    /// angle, at `parameter`, and the stored chart may touch it, miss it or
+    /// cross it twice, but only within `lo..=hi`. A touch is one event, never
+    /// two; the envelope deciding it is an estimate, so a touch is the
+    /// undecided case, not a proof that the trace stays on one side.
+    #[must_use]
+    // A named alias would add a public item for one return type.
+    #[allow(clippy::type_complexity)]
+    pub fn cylinder_trace_seams(
+        &self,
+        cylinder: &CylindricalSurface,
+        (start, end): (f64, f64),
+    ) -> Option<Vec<(f64, Option<(f64, f64)>)>> {
+        let used = ChartTrace::on_support(self, cylinder)?.over(start, end)?;
+        let events = used.seam_events().into_iter().map(|event| match event {
+            SeamEvent::Crossing(t) => (t, None),
+            SeamEvent::Touch { at, window } => (at, Some(window)),
+        });
+        Some(events.collect())
+    }
+}
+
+#[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod support_tests;

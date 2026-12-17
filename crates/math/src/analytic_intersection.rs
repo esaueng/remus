@@ -4767,7 +4767,6 @@ mod perpendicular_cylinders {
     #[cfg(test)]
     mod tests;
 
-    #[cfg(test)]
     mod traces;
 }
 
