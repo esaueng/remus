@@ -437,6 +437,46 @@ impl Model {
         })
     }
 
+    /// Moves a solid by `by`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OperationsError`] for a missing solid or a non-finite
+    /// offset. A refusal leaves the model unchanged.
+    pub fn translate(&mut self, solid: SolidId, by: Vec3) -> Result<(), OperationsError> {
+        if !(by.x().is_finite() && by.y().is_finite() && by.z().is_finite()) {
+            return Err(OperationsError::InvalidInput {
+                reason: "translation must be finite".to_string(),
+            });
+        }
+        self.transform(solid, &Mat4::translation(by.x(), by.y(), by.z()))
+    }
+
+    /// Rotates a solid by `degrees` about the line through `pivot` along
+    /// `axis` (right-hand rule).
+    ///
+    /// The matrix is built by the kernel, so it is an exact rotation and
+    /// every analytic face keeps its exact carrier; quarter turns about a
+    /// coordinate axis are exact bit for bit. Prefer this to
+    /// [`Self::transform`] with a hand-written rotation matrix, whose rounded
+    /// `cos`/`sin` reads as a slight stretch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OperationsError`] for a missing solid, a zero or non-finite
+    /// axis, or a non-finite angle or pivot. A refusal leaves the model
+    /// unchanged.
+    pub fn rotate(
+        &mut self,
+        solid: SolidId,
+        axis: Vec3,
+        degrees: f64,
+        pivot: Point3,
+    ) -> Result<(), OperationsError> {
+        let matrix = remus_operations::transform::rotation_degrees(axis, degrees, pivot)?;
+        self.transform(solid, &matrix)
+    }
+
     /// Returns every unique edge belonging to a solid.
     ///
     /// # Errors
@@ -913,6 +953,79 @@ mod tests {
         assert_eq!(model.context().fallback, FallbackPolicy::ExactOnly);
         assert_eq!(model.topology().num_solids(), 0);
         assert!(model.journal().is_empty());
+    }
+
+    /// The AI CAD demo's failing step: a box filleted on every edge, then
+    /// tilted 20° and moved. Written by hand with `cos`/`sin` rounded to four
+    /// digits the matrix is a slight stretch and the sphere corners refuse;
+    /// built by `rotate` it is exact and the body keeps its volume.
+    #[test]
+    fn rotate_and_translate_carry_a_filleted_box_exactly() {
+        let mut model = Model::new();
+        let solid = model.make_box(80.0, 8.0, 70.0).unwrap();
+        let edges = model.solid_edges(solid).unwrap();
+        let filleted = model.fillet(solid, &edges, 3.0).unwrap().solid;
+        let before = model.volume(filleted, 0.05).unwrap();
+        let bbox = model.bounding_box(filleted).unwrap();
+
+        model
+            .rotate(
+                filleted,
+                Vec3::new(1.0, 0.0, 0.0),
+                20.0,
+                Point3::new(0.0, 0.0, 0.0),
+            )
+            .unwrap();
+        model
+            .translate(filleted, Vec3::new(0.0, 60.0, 4.0))
+            .unwrap();
+        let after = model.volume(filleted, 0.05).unwrap();
+        assert!((after - before).abs() <= 1e-9 * before, "{before} {after}");
+        assert_eq!(model.validate(filleted).unwrap().error_count(), 0);
+
+        // A quarter turn about z then back is the identity on the box's
+        // extent, bit for bit up to the bounding-box reading.
+        model
+            .rotate(
+                filleted,
+                Vec3::new(0.0, 0.0, 1.0),
+                90.0,
+                Point3::new(5.0, 5.0, 0.0),
+            )
+            .unwrap();
+        model
+            .rotate(
+                filleted,
+                Vec3::new(0.0, 0.0, 1.0),
+                -90.0,
+                Point3::new(5.0, 5.0, 0.0),
+            )
+            .unwrap();
+        model
+            .rotate(
+                filleted,
+                Vec3::new(1.0, 0.0, 0.0),
+                -20.0,
+                Point3::new(0.0, 60.0, 4.0),
+            )
+            .unwrap();
+        model
+            .translate(filleted, Vec3::new(0.0, -60.0, -4.0))
+            .unwrap();
+        let back = model.bounding_box(filleted).unwrap();
+        assert!((back.min - bbox.min).length() < 1e-9, "{back:?} {bbox:?}");
+        assert!((back.max - bbox.max).length() < 1e-9, "{back:?} {bbox:?}");
+
+        // The hand-written matrix is refused, and leaves the body as it was.
+        let typed = Mat4([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.9397, -0.342, 60.0],
+            [0.0, 0.342, 0.9397, 4.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]);
+        assert!(remus_operations::transform::near_rotation_defect(&typed).is_some());
+        assert!(model.transform(filleted, &typed).is_err());
+        assert!((model.volume(filleted, 0.05).unwrap() - before).abs() <= 1e-9 * before);
     }
 
     #[test]

@@ -104,6 +104,72 @@ fn transform_detailed_batch_args(
     Ok((solid, elems, exact_only))
 }
 
+/// A required `[x, y, z]` argument.
+fn get_xyz(args: &serde_json::Value, key: &str) -> Result<[f64; 3], StructuredWasmError> {
+    let values = get_f64_array(args, key)?;
+    let [x, y, z] = values[..] else {
+        return Err(StructuredWasmError::invalid_argument(
+            format!(
+                "'{key}' must have 3 numbers [x, y, z], got {}",
+                values.len()
+            ),
+            Some(key),
+        ));
+    };
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+        return Err(StructuredWasmError::invalid_argument(
+            format!("'{key}' must be finite"),
+            Some(key),
+        ));
+    }
+    Ok([x, y, z])
+}
+
+/// The `rotate` op's `axis`: `"x"`, `"y"`, `"z"` (optionally signed, as
+/// `"-z"`) or a direction `[x, y, z]`.
+fn get_rotation_axis(args: &serde_json::Value) -> Result<Vec3, StructuredWasmError> {
+    if let Some(name) = args["axis"].as_str() {
+        let (sign, name) = match name.strip_prefix('-') {
+            Some(rest) => (-1.0, rest),
+            None => (1.0, name.strip_prefix('+').unwrap_or(name)),
+        };
+        return match name.to_ascii_lowercase().as_str() {
+            "x" => Ok(Vec3::new(sign, 0.0, 0.0)),
+            "y" => Ok(Vec3::new(0.0, sign, 0.0)),
+            "z" => Ok(Vec3::new(0.0, 0.0, sign)),
+            _ => Err(StructuredWasmError::invalid_argument(
+                format!("'axis' must be \"x\", \"y\", \"z\" or [x, y, z], got {name:?}"),
+                Some("axis"),
+            )),
+        };
+    }
+    let [x, y, z] = get_xyz(args, "axis")?;
+    Ok(Vec3::new(x, y, z))
+}
+
+/// The matrix of a `rotate` op: `axis`, `degrees`, and an optional pivot
+/// `about` (default the origin).
+fn rotate_batch_matrix(args: &serde_json::Value) -> Result<Mat4, StructuredWasmError> {
+    let axis = get_rotation_axis(args)?;
+    if args.get("degrees").is_none() && args.get("angle").is_some() {
+        return Err(StructuredWasmError::invalid_argument(
+            "rotate takes 'degrees', not 'angle'",
+            Some("degrees"),
+        ));
+    }
+    let degrees = get_f64(args, "degrees")?;
+    let about = match args.get("about") {
+        None | Some(serde_json::Value::Null) => [0.0; 3],
+        Some(_) => get_xyz(args, "about")?,
+    };
+    remus_operations::transform::rotation_degrees(
+        axis,
+        degrees,
+        Point3::new(about[0], about[1], about[2]),
+    )
+    .map_err(StructuredWasmError::from)
+}
+
 /// Optional `u32` argument: absent or `null` reads as `None`; a present
 /// value is parsed as strictly as [`get_u32`].
 fn get_optional_u32(
@@ -334,6 +400,8 @@ fn batch_op_kind(op: &str) -> Option<BatchOpKind> {
         | "fuseAll"
         | "fuseRegions"
         | "transform"
+        | "translate"
+        | "rotate"
         | "transformDetailed"
         | "copySolid"
         | "copyAndTransformSolid"
@@ -1432,6 +1500,29 @@ impl RemusKernel {
                     .collect::<Result<_, _>>()?;
                 let rows = std::array::from_fn(|i| std::array::from_fn(|j| elems[i * 4 + j]));
                 let mat = Mat4(rows);
+                transform_solid(self.topo_mut(), solid_id, &mat).map_err(|error| {
+                    let error = StructuredWasmError::from(error);
+                    match super::transforms::near_rotation_hint(&mat) {
+                        Some(hint) => error.with_hint(hint),
+                        None => error,
+                    }
+                })?;
+                Ok(serde_json::json!(solid_id_to_u32(solid_id)))
+            }
+            // Placement ops for callers that should not write matrices (AI
+            // agents above all): the kernel builds the exact matrix.
+            "translate" => {
+                let s = get_u32(args, "solid")?;
+                let [x, y, z] = get_xyz(args, "by")?;
+                let solid_id = self.resolve_solid(s).map_err(StructuredWasmError::from)?;
+                transform_solid(self.topo_mut(), solid_id, &Mat4::translation(x, y, z))
+                    .map_err(StructuredWasmError::from)?;
+                Ok(serde_json::json!(solid_id_to_u32(solid_id)))
+            }
+            "rotate" => {
+                let s = get_u32(args, "solid")?;
+                let mat = rotate_batch_matrix(args)?;
+                let solid_id = self.resolve_solid(s).map_err(StructuredWasmError::from)?;
                 transform_solid(self.topo_mut(), solid_id, &mat)
                     .map_err(StructuredWasmError::from)?;
                 Ok(serde_json::json!(solid_id_to_u32(solid_id)))
@@ -1701,7 +1792,13 @@ impl RemusKernel {
                     solid_id,
                     &mat,
                 )
-                .map_err(StructuredWasmError::from)?;
+                .map_err(|error| {
+                    let error = StructuredWasmError::from(error);
+                    match super::transforms::near_rotation_hint(&mat) {
+                        Some(hint) => error.with_hint(hint),
+                        None => error,
+                    }
+                })?;
                 Ok(serde_json::json!(solid_id_to_u32(copy)))
             }
             // B74 typed transform twins: the direct `*Detailed` methods'
