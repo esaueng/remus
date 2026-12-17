@@ -6,6 +6,12 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
+* **Editing rounded bosses.** Resizing a cylindrical boss after moving a
+  neighbouring face now keeps both seam curves axial. Moving a shoulder
+  after a boss resize updates the trims of stretched lines on stationary
+  faces, including when the move reaches a rounded cap. Both edits could
+  previously fail validation during history replay.
+
 * **Exact sweeps (#2033).** `volume()` now reads a disc or tube swept
   round a whole circle, and a hollow section swept round an arc, at its
   exact volume. It used to read 0 or close to it. A closed sweep of a

@@ -271,6 +271,31 @@ pub(crate) fn register_fresh_pcurves_where(
                     &wire_points,
                     plane_frame.as_ref(),
                 )?;
+                // Projecting the two ends of one cylinder ruling separately
+                // can put their angles a rounding step apart. A sloping UV
+                // segment describes a helix, not a generator. Keep the first
+                // end's branch and use the exact axial direction only for
+                // roundoff-sized drift, bounded in model space as well.
+                let curve = if let (
+                    FaceSurface::Cylinder(cylinder),
+                    remus_topology::edge::EdgeCurve::Line,
+                    Curve2D::Line(line),
+                ) = (&surface, edge.curve(), &curve)
+                    && line.direction().x() != 0.0
+                    && line.direction().x().abs() * (end - start).length()
+                        <= (16.0 * f64::EPSILON)
+                            .min(remus_math::tolerance::Tolerance::new().linear / cylinder.radius())
+                    && (end - start).cross(cylinder.axis()).length()
+                        <= (16.0 * f64::EPSILON * cylinder.radius())
+                            .min(remus_math::tolerance::Tolerance::new().linear)
+                {
+                    Curve2D::Line(remus_math::curves2d::Line2D::new(
+                        line.origin(),
+                        remus_math::vec::Vec2::new(0.0, line.direction().y()),
+                    )?)
+                } else {
+                    curve
+                };
                 let end_parameter = match &curve {
                     Curve2D::Line(_) => match (&surface, edge.curve()) {
                         (FaceSurface::Cylinder(_), remus_topology::edge::EdgeCurve::Circle(_)) => {

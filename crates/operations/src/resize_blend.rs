@@ -3457,6 +3457,7 @@ fn translated_solid_copy(
     topo: &mut Topology,
     solid: SolidId,
     translation: &BlendTranslation,
+    source_faces: &[FaceId],
 ) -> Result<crate::copy::CopiedSolidEntities, OperationsError> {
     // The result is the copy of the translated solid, written straight from
     // the input with the translated geometry in place of the old: no
@@ -3497,7 +3498,79 @@ fn translated_solid_copy(
             })
             .collect::<Result<_, OperationsError>>()?,
     )?;
+    trim_stretched_uses(topo, source_faces, translation, &copied)?;
     Ok(copied)
+}
+
+/// A stretched edge has exactly one moving end. Its line on a stationary
+/// plane or along a cylinder ruling is parameterized by signed distance.
+/// Keep the line (including its periodic branch) and its fixed parameter,
+/// moving only the other trim on the copied use.
+fn trim_stretched_uses(
+    topo: &mut Topology,
+    faces: &[FaceId],
+    translation: &BlendTranslation,
+    copied: &crate::copy::CopiedSolidEntities,
+) -> Result<(), OperationsError> {
+    use remus_math::curves2d::Curve2D;
+    use remus_topology::pcurve::PCurve;
+    let mut uses = Vec::new();
+    let mut images = Vec::new();
+    for &face in faces {
+        if translation.faces.contains(&face) {
+            continue;
+        }
+        let surface = topo.face(face)?.surface();
+        let cylindrical = matches!(surface, FaceSurface::Cylinder(_));
+        if !cylindrical && !matches!(surface, FaceSurface::Plane { .. }) {
+            continue;
+        }
+        // The copy preserves loop and use order. Match by position, so
+        // even the two branches of a seam keep their own trim and winding.
+        crate::copy::face_coedges_into(topo, face, &mut uses)?;
+        let image_face = copied
+            .face_map
+            .get(&face.index())
+            .copied()
+            .ok_or_else(|| reconstruction("missing face in blend translation copy"))?;
+        crate::copy::face_coedges_into(topo, image_face, &mut images)?;
+        if uses.len() != images.len() {
+            return Err(reconstruction("blend translation changed face use count"));
+        }
+        for (&id, &image) in uses.iter().zip(&images) {
+            let coedge = topo.coedge(id)?;
+            let Some(pc) = coedge.pcurve() else {
+                continue;
+            };
+            let Curve2D::Line(line) = pc.curve() else {
+                continue;
+            };
+            if cylindrical && line.direction().x() != 0.0 {
+                continue;
+            }
+            let edge = topo.edge(coedge.edge())?;
+            let start = translation.vertices.contains(&edge.start());
+            if start == translation.vertices.contains(&edge.end())
+                || !matches!(edge.curve(), EdgeCurve::Line)
+            {
+                continue;
+            }
+            let new_id = topo.coedge(image)?.edge();
+            let new_edge = topo.edge(new_id)?;
+            let length = (topo.vertex(new_edge.end())?.point()
+                - topo.vertex(new_edge.start())?.point())
+            .length();
+            let (mut a, mut b) = (pc.t_start(), pc.t_end());
+            let span = length.copysign(b - a);
+            if start == coedge.is_forward() {
+                a = b - span;
+            } else {
+                b = a + span;
+            }
+            topo.set_coedge_pcurve(image, PCurve::new(Curve2D::Line(line.clone()), a, b))?;
+        }
+    }
+    Ok(())
 }
 
 /// The distance-dependent half of [`move_translation_invariant_blend_region`]
@@ -3530,7 +3603,7 @@ fn execute_translation(
         faces: entities.faces.clone(),
         delta: analysis.direction * distance,
     };
-    let copied = translated_solid_copy(topo, solid, &translation)?;
+    let copied = translated_solid_copy(topo, solid, &translation, source_faces)?;
     let result = copied.solid;
     // A display-only frame (`crate::blend_ops::set_display_only_blends`)
     // keeps the analytic refusals above and the structural checks below (a
