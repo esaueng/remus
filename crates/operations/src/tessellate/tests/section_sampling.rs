@@ -24,6 +24,7 @@ use remus_math::analytic_intersection::{
     PerpendicularCylinderSectionCurve, PerpendicularCylinderSectionData, PerpendicularSectionSide,
     exact_perpendicular_cylinder_sections,
 };
+use remus_math::curves::Circle3D;
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::traits::ParametricCurve;
 use remus_math::vec::{Point3, Vec3};
@@ -873,5 +874,155 @@ fn even_bounds_past_the_bisection_budget_still_sample() {
         let edge = section_edge(&mut topo, &curve, (0.0, TAU));
         let refused = sample_edge(&topo, topo.edge(edge).unwrap(), 1.0e-7, 0.5, false).unwrap_err();
         assert!(refused.to_string().contains("16384"), "{refused}");
+    }
+}
+
+/// The solid inside the small cylinder (`r`, axis `z`), above the large one
+/// (`big`, axis `x`) and below the plane `z = top`: a wall on the small
+/// cylinder from the positive section up to the circle at `top` (seamed at
+/// `seam`), the disc on that plane and the patch of the large cylinder the
+/// section bounds, facing down into it.
+fn capped_band(r: f64, big: f64, top: f64, seam: f64) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let section = carrier(r, big, PerpendicularSectionSide::Positive);
+    let bottom = section_edge(&mut topo, &section, (seam, seam + TAU));
+    let ref_dir = Vec3::new(seam.cos(), seam.sin(), 0.0);
+    let circle = Circle3D::new_with_ref(Point3::new(0.0, 0.0, top), Z, r, ref_dir).unwrap();
+    let top_v = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+    let mut rim = Edge::new(top_v, top_v, EdgeCurve::Circle(circle));
+    rim.set_trim(Some((0.0, TAU)));
+    let rim = topo.add_edge(rim);
+    let bottom_v = topo.edge(bottom).unwrap().start();
+    let mut seam_edge = Edge::new(bottom_v, top_v, EdgeCurve::Line);
+    seam_edge.set_trim(Some((0.0, 1.0)));
+    let seam_edge = topo.add_edge(seam_edge);
+
+    let wall = topo.add_wire(
+        Wire::new(
+            vec![
+                OrientedEdge::new(bottom, true),
+                OrientedEdge::new(seam_edge, true),
+                OrientedEdge::new(rim, false),
+                OrientedEdge::new(seam_edge, false),
+            ],
+            true,
+        )
+        .unwrap(),
+    );
+    let wall = topo.add_face(Face::new(
+        wall,
+        vec![],
+        FaceSurface::Cylinder(CylindricalSurface::with_ref_dir(ORIGIN, Z, r, ref_dir).unwrap()),
+    ));
+    let disc = topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, true)], true).unwrap());
+    let disc = topo.add_face(Face::new(
+        disc,
+        vec![],
+        FaceSurface::Plane { normal: Z, d: top },
+    ));
+    let patch = topo.add_wire(Wire::new(vec![OrientedEdge::new(bottom, false)], true).unwrap());
+    let patch = topo.add_face(Face::new_reversed(
+        patch,
+        vec![],
+        FaceSurface::Cylinder(CylindricalSurface::with_ref_dir(ORIGIN, X, big, -Z).unwrap()),
+    ));
+    let shell = topo.add_shell(Shell::new(vec![wall, disc, patch]).unwrap());
+    let solid = topo.add_solid(Solid::new(shell, vec![]));
+    (topo, solid)
+}
+
+/// The exact volume of [`capped_band`] and the areas of its wall, disc and
+/// patch, with `y = r sin θ` across the small disc.
+fn capped_band_measures(r: f64, big: f64, top: f64) -> (f64, f64, f64, f64) {
+    let g = (big - r).sqrt() * (big + r).sqrt();
+    let volume = simpson(
+        |theta| {
+            let (s, c) = theta.sin_cos();
+            2.0 * r * r * c * c * (top - (big * big - r * r * s * s).sqrt())
+        },
+        -FRAC_PI_2,
+        FRAC_PI_2,
+    );
+    let wall = simpson(|t| r * (top - g.hypot(r * t.cos())), 0.0, TAU);
+    let patch = simpson(
+        |theta| {
+            let (s, c) = theta.sin_cos();
+            2.0 * r * r * c * c * big / (big * big - r * r * s * s).sqrt()
+        },
+        -FRAC_PI_2,
+        FRAC_PI_2,
+    );
+    (volume, wall, PI * r * r, patch)
+}
+
+/// A band of the small cylinder from a section to a level rim is the case
+/// the unrolled chart (a cylinder band at least 8 times wider than tall,
+/// trimmed by a curve that climbs its rulings) exists for, which the solid
+/// inside both cylinders never reaches (its wall is as tall as it is
+/// around). `r = 5`, `R = 10` capped at `z = 11` is 2π·5 = 31.4 around and
+/// at most 11 − √75 = 2.34 tall: from seams on and off the quarter turns
+/// its wall is triangulated in the unrolled chart, and the solid meshes
+/// closed and manifold, every triangle facing out with its centroid within
+/// the deflection of its carrier, each face's area and the signed volume
+/// within the chord slab of their exact values.
+#[test]
+fn section_band_to_a_level_rim_meshes_in_the_unrolled_chart() {
+    let (r, big, top) = (5.0, 10.0, 11.0);
+    let (volume, wall, disc, patch) = capped_band_measures(r, big, top);
+    for (deflection, angular_tol) in [(0.01, 0.3), (0.05, 0.5)] {
+        for seam in [0.0, 0.3, FRAC_PI_2, 2.0] {
+            let case = format!("deflection {deflection}, seam {seam}");
+            let (topo, solid) = capped_band(r, big, top, seam);
+            let before = super::super::nonplanar::UNROLLED_CHARTS.with(std::cell::Cell::get);
+            let (mesh, offsets) =
+                tessellate_solid_grouped_with_tolerance(&topo, solid, deflection, angular_tol)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+            let unrolled =
+                super::super::nonplanar::UNROLLED_CHARTS.with(std::cell::Cell::get) - before;
+            assert_eq!(unrolled, 1, "{case}: the wall takes the unrolled chart");
+            assert_eq!(boundary_edge_count(&mesh), 0, "{case}: open");
+            assert_eq!(non_manifold_edge_count(&mesh), 0, "{case}: non-manifold");
+            for (face, range) in offsets.windows(2).enumerate() {
+                let indices = &mesh.indices[range[0] as usize..range[1] as usize];
+                for tri in indices.chunks_exact(3) {
+                    let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[tri[k] as usize]);
+                    let normal = (b - a).cross(c - a);
+                    assert!(normal.length() > 0.0, "{case}: face {face} degenerate");
+                    let centroid = (a - ORIGIN + (b - ORIGIN) + (c - ORIGIN)) * (1.0 / 3.0);
+                    let (out, sag) = match face {
+                        0 => {
+                            let out = Vec3::new(centroid.x(), centroid.y(), 0.0);
+                            (out, r - out.length())
+                        }
+                        1 => (Z, top - centroid.z()),
+                        _ => {
+                            let radial = Vec3::new(0.0, centroid.y(), centroid.z());
+                            (-radial, radial.length() - big)
+                        }
+                    };
+                    assert!(normal.dot(out) > 0.0, "{case}: face {face} turned inward");
+                    let sag = if face == 2 { -sag } else { sag };
+                    assert!(
+                        (-1e-9..=deflection).contains(&sag),
+                        "{case}: face {face} centroid {sag} off its carrier"
+                    );
+                }
+            }
+            let faces = face_measures(&mesh, &offsets);
+            assert_eq!(faces.len(), 3, "{case}");
+            for (face, exact) in [wall, disc, patch].into_iter().enumerate() {
+                assert!(
+                    (faces[face].0 - exact).abs() <= deflection * exact,
+                    "{case}: face {face} area {} of {exact}",
+                    faces[face].0
+                );
+            }
+            let area: f64 = faces.iter().map(|f| f.0).sum();
+            let meshed: f64 = faces.iter().map(|f| f.1).sum();
+            assert!(
+                (meshed - volume).abs() <= deflection * area,
+                "{case}: volume {meshed} of {volume}"
+            );
+        }
     }
 }

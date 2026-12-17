@@ -4352,6 +4352,10 @@ pub(super) fn tessellate_nonplanar_cdt(
         | FaceSurface::Sphere(_)
         | FaceSurface::Torus(_) => None,
     };
+    #[cfg(test)]
+    if unrolled_radius.is_some() {
+        UNROLLED_CHARTS.with(|charts| charts.set(charts.get() + 1));
+    }
     let v_scale = if let Some(radius) = unrolled_radius {
         1.0 / radius
     } else if du > 1e-15 && dv > 1e-15 {
@@ -5879,6 +5883,12 @@ fn estimate_surface_radius(surface: &FaceSurface) -> f64 {
 /// [`tessellate_nonplanar_cdt`]. Thread lands run about 40:1, ordinary
 /// trimmed walls and cross-drilled bores near 1:1.
 const UNROLLED_BAND_ASPECT: f64 = 8.0;
+
+#[cfg(test)]
+thread_local! {
+    /// Faces this thread triangulated in the unrolled chart (test hook).
+    pub(super) static UNROLLED_CHARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// The smallest chart distance two distinct boundary samples may
 /// have in an unrolled chart: a hundred times the CDT's duplicate-point
