@@ -878,3 +878,6 @@ fn construct_tee_exterior(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod section_trace_tests;
