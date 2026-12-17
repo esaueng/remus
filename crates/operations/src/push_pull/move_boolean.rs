@@ -104,6 +104,7 @@
 //! journaled move reports a one-to-one face map, which a topology change
 //! does not have.
 
+use crate::boundary_evolution::CollectEntityMap;
 use remus_check::classify::{ClassifyOptions, PointClassification, PreparedSolid};
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
@@ -1524,7 +1525,7 @@ impl Finish {
                     descents.get(&from).copied().unwrap_or(Descent::Unknown),
                 )
             })
-            .collect();
+            .collect_entity_map();
         let allow = |group: &[FaceId]| {
             let mut origin = None;
             for face in group {

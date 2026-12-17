@@ -22,6 +22,7 @@
 //! A faces-only entry claims nothing about edges and vertices — absent
 //! claims are gaps, never implicit preservation.
 
+use crate::boundary_evolution::CollectEntityMap;
 use remus_algo::bop::BooleanOp;
 use remus_algo::gfa::{self, EdgeEvent, EntityEvolution, VertexEvent};
 use remus_topology::Topology;
@@ -1696,7 +1697,10 @@ fn compose_healing_history(
     sources: &[EntityKey],
     steps: &[remus_heal::pipeline::process::StepHistory],
 ) -> Result<HealingHistory, OperationsError> {
-    let mut composed: HealingHistory = sources.iter().map(|&key| (key, Some(vec![key]))).collect();
+    let mut composed: HealingHistory = sources
+        .iter()
+        .map(|&key| (key, Some(vec![key])))
+        .collect_entity_map();
     for step in steps {
         let replacements = step.replacements.entity_history()?;
         let live: std::collections::BTreeSet<_> = step.result.iter().copied().collect();
@@ -1750,7 +1754,7 @@ fn record_healing_history(
         .entity_history()?
         .into_iter()
         .map(|(key, targets)| (key, Some(targets)))
-        .collect();
+        .collect_entity_map();
     record_healing_replacements(topo, pending, sources, result, &replacements)
 }
 
