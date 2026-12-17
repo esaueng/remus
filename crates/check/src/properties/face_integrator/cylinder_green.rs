@@ -330,6 +330,7 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
                         start: trim.0,
                         end: trim.1,
                     },
+                    closed: edge.is_closed(),
                     from,
                     to,
                 };

@@ -558,3 +558,57 @@ fn a_section_that_is_not_read_leaves_the_sampled_reading() {
         }
     });
 }
+
+/// Loops stored on a full turn anchored at 1.8 (`[1.8, 1.8 + TAU]`, which
+/// subtracts to an ulp over `TAU`): topology accepts the closed edges, and
+/// every face keeps its converged, certified reading of them, ascending and
+/// descending, at every placement, and the solid its volume. Faces are held
+/// to their closed forms at every placement but the far one, where the
+/// band's area falls back to the sampled reading for seams from 1.7 to 1.9
+/// whatever their span (a guard outside this reading).
+#[test]
+fn a_full_turn_anchored_off_zero_keeps_its_reading() {
+    let seam = 1.8;
+    assert!(
+        (seam + TAU) - seam > TAU,
+        "the anchored turn rounds over TAU"
+    );
+    for (k, (center, axes)) in placements().into_iter().enumerate() {
+        for descending in [false, true] {
+            let spec = Spec {
+                seam,
+                descending,
+                ..Spec::new(center, axes, 12.0, 15.0)
+            };
+            let built = build(&spec);
+            for face in built.faces() {
+                let wire = built.topo.face(face).unwrap().outer_wire();
+                for oriented in built.topo.wire(wire).unwrap().edges() {
+                    let edge = built.topo.edge(oriented.edge()).unwrap();
+                    if edge.is_closed() {
+                        assert!(edge.strict_domain().is_ok(), "{spec:?}");
+                    }
+                }
+                let certificate = integrate_face_fixed_flux_with_boundary_about(
+                    &built.topo,
+                    face,
+                    ORDER,
+                    spec.center,
+                    false,
+                )
+                .unwrap()
+                .fitted_boundary;
+                assert!(
+                    certificate.is_some(),
+                    "{spec:?}: face {face:?} not certified"
+                );
+            }
+            let options = PropertiesOptions::default();
+            let volume = solid_volume(&built.topo, built.solid, &options).unwrap();
+            assert_close("solid volume", volume, spec.expected().0, 1e-10);
+            if k < 3 {
+                check(&spec, 1e-10);
+            }
+        }
+    }
+}

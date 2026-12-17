@@ -47,8 +47,10 @@
 //! piece can no longer be halved in `f64`, the trim is refused
 //! ([`SectionRefusal::Exhausted`]); it is never read again more loosely.
 //! A section that does not lie on the cylinder it is read against (beyond
-//! the rounding of its evaluation), an invalid trim or reference, and any
-//! reading that is not finite are refused too.
+//! the rounding of its evaluation), an invalid trim or reference, a trim
+//! whose parameter `f64` cannot resolve ([`SectionRefusal::Unresolved`]:
+//! seeding is bounded and never loses an end), and any reading that is not
+//! finite are refused too.
 //!
 //! The reading reports itself as numerically integrated
 //! ([`NumericalQuadrature`]): how many pieces it took, its estimated error,
@@ -87,6 +89,16 @@ const MAX_PIECES: usize = 2048;
 const MAX_DEPTH: u32 = 60;
 /// Widest seed piece: an eighth of a half turn of the section's parameter.
 const SEED_WIDTH: f64 = PI / 8.0;
+/// How many units in the last place of `TAU` a closed trim's span may
+/// differ from `TAU`: the roundoff allowance `remus_topology` grants a
+/// closed periodic edge's stored domain.
+const CLOSED_SPAN_ULPS: f64 = 4.0;
+/// Most quarter turns of the section's parameter a trim's seeding visits:
+/// one period plus [`SEED_WIDTH`] either side holds at most six.
+const MAX_QUARTERS: usize = 8;
+/// Largest quarter-turn index seeding counts: below `2^52`, so stepping
+/// the index by one always changes it.
+const MAX_QUARTER_INDEX: f64 = 4_503_599_627_370_496.0;
 /// How many units in the last place a face's cylinder may stand off the
 /// section's defining cylinder (its axis direction, the crossing's distance
 /// from its axis, its radius) and still be that cylinder: the rounding of
@@ -104,8 +116,10 @@ const ON_SUPPORT_ULPS: f64 = 1024.0;
 
 /// One use of a section by a face boundary: it runs from `start` to `end`
 /// in the section's parameter, backwards when `end < start`. A trim is
-/// given unwrapped and may cross the section's period (`start` negative),
-/// but spans at most one period.
+/// given unwrapped and may cross the section's period (`start` negative).
+/// An open trim spans at most one period; a closed one (an edge from a
+/// vertex back to itself) spans one, to the rounding topology allows it
+/// (see [`OrientedTrim::interval`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct OrientedTrim {
     pub(super) start: f64,
@@ -115,7 +129,16 @@ pub(super) struct OrientedTrim {
 impl OrientedTrim {
     /// `(lo, hi, direction)`: the trim's interval in increasing order and
     /// `±1` for the direction it is run in.
-    fn interval(self) -> Result<(f64, f64, f64), SectionRefusal> {
+    ///
+    /// The span is held to the rule the stored edge's domain is held to
+    /// (`remus_topology`'s `Edge::strict_domain`): an open trim spans at
+    /// most one period, exactly; a `closed` one spans one period within
+    /// four units in the last place of `TAU`, because a full turn anchored
+    /// away from zero (`[1.8, 1.8 + TAU]`) subtracts to an ulp over `TAU`.
+    /// That allowance is never lent to an open trim. A closed trim's
+    /// closure is checked where its ends are: both must land on the one
+    /// vertex the edge runs from and back to ([`SectionRefusal::LooseEnd`]).
+    fn interval(self, closed: bool) -> Result<(f64, f64, f64), SectionRefusal> {
         let Self { start, end } = self;
         if !start.is_finite() || !end.is_finite() {
             return Err(SectionRefusal::InvalidTrim);
@@ -127,7 +150,13 @@ impl OrientedTrim {
         } else {
             return Err(SectionRefusal::InvalidTrim);
         };
-        if hi - lo <= TAU {
+        let span = hi - lo;
+        let valid = if closed {
+            (span - TAU).abs() <= CLOSED_SPAN_ULPS * f64::EPSILON * TAU
+        } else {
+            span <= TAU
+        };
+        if valid {
             Ok((lo, hi, direction))
         } else {
             Err(SectionRefusal::InvalidTrim)
@@ -138,8 +167,14 @@ impl OrientedTrim {
 /// Why a trim is not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SectionRefusal {
-    /// The trim is not finite, is empty, or spans more than one period.
+    /// The trim is not finite, is empty, spans more than one period, or is
+    /// closed and spans other than one period.
     InvalidTrim,
+    /// The trim cannot be resolved in `f64`: its parameter is so large that
+    /// its quarter turns cannot be counted one by one, or so narrow that
+    /// its ends fall within the parameter's resolution of each other and
+    /// its seed breaks would lose one.
+    Unresolved,
     /// The support's axis does not normalize.
     InvalidSupport,
     /// The face's cylinder is not one of the two the section is defined by.
@@ -187,10 +222,12 @@ impl NumericalQuadrature {
 
 /// One use of a stored section edge by a face boundary: the carrier, the
 /// trim in the direction the use runs, and the vertices it runs from and
-/// to with their tolerances.
+/// to with their tolerances. `closed` when the edge runs from a vertex
+/// back to itself (`Edge::is_closed`).
 pub(super) struct SectionUse<'a> {
     pub(super) carrier: &'a PerpendicularCylinderSectionCurve,
     pub(super) trim: OrientedTrim,
+    pub(super) closed: bool,
     pub(super) from: (Point3, f64),
     pub(super) to: (Point3, f64),
 }
@@ -216,7 +253,7 @@ pub(super) fn read_section_edge(
     edge: &SectionUse<'_>,
     reference: Point3,
 ) -> Result<SectionEdgeReading, SectionRefusal> {
-    edge.trim.interval()?;
+    edge.trim.interval(edge.closed)?;
     if !supports(edge.carrier, support)? {
         return Err(SectionRefusal::Unsupported);
     }
@@ -235,7 +272,14 @@ pub(super) fn read_section_edge(
             return Err(SectionRefusal::LooseEnd);
         }
     }
-    read_curve(support, section, edge.trim, reference, piece_budget())
+    read_trim(
+        support,
+        section,
+        edge.trim,
+        edge.closed,
+        reference,
+        piece_budget(),
+    )
 }
 
 #[cfg(test)]
@@ -287,9 +331,8 @@ pub(super) fn supports(
         .normalize()
         .map_err(|_| SectionRefusal::InvalidSupport)?;
     let rounding = SUPPORT_ULPS * f64::EPSILON;
-    let offset = data.center - support.origin();
-    let off_axis = (offset - axis * offset.dot(axis)).length();
-    let reach = magnitude(data.center) + magnitude(support.origin()) + data.large_radius;
+    let (off_axis, reach) = axis_distance(data.center, support.origin(), axis);
+    let reach = reach + data.large_radius;
     if !off_axis.is_finite() || !reach.is_finite() || !support.radius().is_finite() {
         return Err(SectionRefusal::NonFinite);
     }
@@ -307,8 +350,8 @@ pub(super) fn supports(
     }))
 }
 
-/// [`read_section_edge`] for any curve with analytic derivatives on
-/// `support`, within `max_pieces`.
+/// [`read_trim`] of an open trim.
+#[cfg(test)]
 fn read_curve<C: ParametricCurve + ?Sized>(
     support: &CylindricalSurface,
     curve: &C,
@@ -316,7 +359,21 @@ fn read_curve<C: ParametricCurve + ?Sized>(
     reference: Point3,
     max_pieces: usize,
 ) -> Result<SectionEdgeReading, SectionRefusal> {
-    let (lo, hi, direction) = trim.interval()?;
+    read_trim(support, curve, trim, false, reference, max_pieces)
+}
+
+/// [`read_section_edge`] for any curve with analytic derivatives on
+/// `support`, within `max_pieces`; `closed` as [`OrientedTrim::interval`]
+/// takes it.
+fn read_trim<C: ParametricCurve + ?Sized>(
+    support: &CylindricalSurface,
+    curve: &C,
+    trim: OrientedTrim,
+    closed: bool,
+    reference: Point3,
+    max_pieces: usize,
+) -> Result<SectionEdgeReading, SectionRefusal> {
+    let (lo, hi, direction) = trim.interval(closed)?;
     if !reference.0.iter().all(|x| x.is_finite()) {
         return Err(SectionRefusal::NonFinite);
     }
@@ -324,7 +381,7 @@ fn read_curve<C: ParametricCurve + ?Sized>(
         .axis()
         .normalize()
         .map_err(|_| SectionRefusal::InvalidSupport)?;
-    let breaks = seed_breaks(curve, lo, hi);
+    let breaks = seed_breaks(curve, lo, hi)?;
     if breaks.len() - 1 > max_pieces {
         return Err(SectionRefusal::Exhausted);
     }
@@ -423,13 +480,34 @@ fn read_curve<C: ParametricCurve + ?Sized>(
 /// units in the last place) is left out: that sliver could not be halved,
 /// and what it holds is at most its width times the integrand, below the
 /// tolerance.
-fn seed_breaks<C: ParametricCurve + ?Sized>(curve: &C, lo: f64, hi: f64) -> Vec<f64> {
+///
+/// The seeding is bounded: at most [`MAX_QUARTERS`] quarter turns, each
+/// counted by an index below [`MAX_QUARTER_INDEX`], so a step of one
+/// always moves it.
+///
+/// # Errors
+///
+/// [`SectionRefusal::Unresolved`] when the trim's quarter turns cannot be
+/// counted (an index past [`MAX_QUARTER_INDEX`], or more quarter turns than
+/// a period holds), when a trim end does not survive as a break (the ends
+/// within the parameter's resolution of each other), or when the breaks do
+/// not strictly increase.
+fn seed_breaks<C: ParametricCurve + ?Sized>(
+    curve: &C,
+    lo: f64,
+    hi: f64,
+) -> Result<Vec<f64>, SectionRefusal> {
     let sliver = |t: f64| 64.0 * f64::EPSILON * t.abs().max(1.0);
     let mut breaks = vec![lo, hi];
     let mut k = ((lo - SEED_WIDTH) / FRAC_PI_2).ceil();
-    loop {
+    if !k.is_finite() || k.abs() > MAX_QUARTER_INDEX {
+        return Err(SectionRefusal::Unresolved);
+    }
+    let mut counted = false;
+    for _ in 0..=MAX_QUARTERS {
         let quarter = k * FRAC_PI_2;
         if quarter > hi + SEED_WIDTH {
+            counted = true;
             break;
         }
         k += 1.0;
@@ -445,6 +523,9 @@ fn seed_breaks<C: ParametricCurve + ?Sized>(curve: &C, lo: f64, hi: f64) -> Vec<
             distance *= 2.0;
         }
     }
+    if !counted {
+        return Err(SectionRefusal::Unresolved);
+    }
     let is_end = |t: f64| t.to_bits() == lo.to_bits() || t.to_bits() == hi.to_bits();
     breaks.retain(|&t| is_end(t) || (t - lo > sliver(t) && hi - t > sliver(t)));
     breaks.compact_sort_by(f64::total_cmp);
@@ -459,6 +540,15 @@ fn seed_breaks<C: ParametricCurve + ?Sized>(curve: &C, lo: f64, hi: f64) -> Vec<
             }
             _ => kept.push(t),
         }
+    }
+    // Both ends must survive: a trim narrower than the parameter's
+    // resolution keeps only `hi`, and reading it as no pieces would read it
+    // as nothing.
+    if kept.len() < 2
+        || kept.first().map(|t| t.to_bits()) != Some(lo.to_bits())
+        || kept.last().map(|t| t.to_bits()) != Some(hi.to_bits())
+    {
+        return Err(SectionRefusal::Unresolved);
     }
     let mut seeds = vec![lo];
     for w in kept.windows(2) {
@@ -476,7 +566,10 @@ fn seed_breaks<C: ParametricCurve + ?Sized>(curve: &C, lo: f64, hi: f64) -> Vec<
         }
         seeds.push(b);
     }
-    seeds
+    if seeds.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(SectionRefusal::Unresolved);
+    }
+    Ok(seeds)
 }
 
 /// The width in the parameter over which the curve turns at `t`:
@@ -578,12 +671,9 @@ impl<C: ParametricCurve + ?Sized> Reader<'_, C> {
             let Some((dp_dt, _)) = self.curve.derivative_pair(t) else {
                 return Err(SectionRefusal::NoDerivative);
             };
-            let offset = point - support.origin();
-            let rho = (offset - self.axis * offset.dot(self.axis)).length();
-            let rounding = ON_SUPPORT_ULPS
-                * f64::EPSILON
-                * (magnitude(point) + magnitude(support.origin()) + support.radius());
-            if !rho.is_finite() || !dp_dt.length().is_finite() {
+            let (rho, reach) = axis_distance(point, support.origin(), self.axis);
+            let rounding = ON_SUPPORT_ULPS * f64::EPSILON * (reach + support.radius());
+            if !rho.is_finite() || !rounding.is_finite() || !dp_dt.length().is_finite() {
                 return Err(SectionRefusal::NonFinite);
             }
             if (rho - support.radius()).abs() > rounding {
@@ -613,6 +703,40 @@ impl<C: ParametricCurve + ?Sized> Reader<'_, C> {
 /// `|p|`, the distance of `p` from the world origin.
 fn magnitude(p: Point3) -> f64 {
     Vec3::new(p.x(), p.y(), p.z()).length()
+}
+
+/// The distance of `point` from the line through `origin` along the unit
+/// `axis`, and the magnitude its rounding scales with: the distance is
+/// within a few units in the last place of that magnitude, the stored
+/// numbers' own rounding included.
+///
+/// Every coordinate is rounded relative to its own size: of `point` and
+/// `origin` as stored, of their difference, of the part along the axis
+/// taken off it (and of the axis's components, over that length). Only the
+/// part of a coordinate's error that lies off the axis moves the distance
+/// (an error along it is projected out, here twice, so what is left of it
+/// counts only to second order), so each coordinate's magnitude is weighted
+/// by its direction's distance from the axis, `hypot` of the axis's other
+/// two components. A chart whose origin lies far along its axis therefore
+/// widens the magnitude only through the coordinates that change off the
+/// axis: not at all along a coordinate axis, where those coordinates are
+/// exact, and by the origin's own rounding across it otherwise.
+fn axis_distance(point: Point3, origin: Point3, axis: Vec3) -> (f64, f64) {
+    let offset = point - origin;
+    let along = offset.dot(axis);
+    let first = offset - axis * along;
+    let perp = first - axis * first.dot(axis);
+    let mut reach = 2.0 * first.length();
+    for i in 0..3 {
+        let off = axis.0[(i + 1) % 3].hypot(axis.0[(i + 2) % 3]);
+        let size = point.0[i].abs()
+            + origin.0[i].abs()
+            + offset.0[i].abs()
+            + 2.0 * (axis.0[i] * along).abs()
+            + first.0[i].abs();
+        reach = size.mul_add(off, reach);
+    }
+    (perp.length(), reach)
 }
 
 /// Every term `acc` carries with the power of a length it scales with.

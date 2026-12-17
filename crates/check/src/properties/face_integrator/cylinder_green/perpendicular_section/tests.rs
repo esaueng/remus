@@ -317,6 +317,7 @@ fn read_use(
     let edge = SectionUse {
         carrier,
         trim,
+        closed: false,
         from: (section.evaluate(trim.start), 0.0),
         to: (section.evaluate(trim.end), 0.0),
     };
@@ -779,7 +780,7 @@ fn fixed_rule(
     trim: OrientedTrim,
     reference: Point3,
 ) -> Accumulator {
-    let (lo, hi, direction) = trim.interval().unwrap();
+    let (lo, hi, direction) = trim.interval(false).unwrap();
     let reader = Reader {
         support,
         axis: support.axis(),
@@ -1018,7 +1019,7 @@ fn invalid_off_support_and_exhausted_readings_are_refused() {
     // its refinement: the trim is refused, never read to a looser
     // tolerance. The near-tangent section converges on its graded seeds.
     let read = read_curve(&pair.branch, s, trim(0.3, 0.3 + TAU), center, MAX_PIECES).unwrap();
-    let seeds = super::seed_breaks(s, 0.3, 0.3 + TAU).len() - 1;
+    let seeds = super::seed_breaks(s, 0.3, 0.3 + TAU).unwrap().len() - 1;
     assert!(seeds <= read.quadrature.pieces && read.quadrature.pieces <= MAX_PIECES);
     assert!(read.quadrature.estimated_error <= SECTION_TOLERANCE);
     assert!(read.quadrature.volume_disagreement.is_finite());
@@ -1040,7 +1041,7 @@ fn invalid_off_support_and_exhausted_readings_are_refused() {
         "{}",
         read.reading.area
     );
-    let seeds = super::seed_breaks(&Kinked, 0.0, 2.0).len() - 1;
+    let seeds = super::seed_breaks(&Kinked, 0.0, 2.0).unwrap().len() - 1;
     let needed = read.quadrature.pieces;
     assert!(seeds < needed, "{seeds} seeds, {needed} pieces");
     for budget in [seeds - 1, seeds, needed - 1] {
@@ -1157,6 +1158,7 @@ fn a_trim_off_its_vertices_is_refused() {
             &SectionUse {
                 carrier: &stored,
                 trim,
+                closed: false,
                 from,
                 to,
             },
@@ -1175,4 +1177,240 @@ fn a_trim_off_its_vertices_is_refused() {
         read((to, 1e-7), (from, 1e-7)).err(),
         Some(SectionRefusal::LooseEnd)
     );
+}
+
+/// A closed use of `carrier` on `support`: from the point `trim.start`
+/// evaluates to and back to it.
+fn read_closed_use(
+    support: &CylindricalSurface,
+    carrier: &PerpendicularCylinderSectionCurve,
+    trim: OrientedTrim,
+    reference: Point3,
+) -> Result<SectionEdgeReading, SectionRefusal> {
+    let vertex = (carrier.section().evaluate(trim.start), 1e-7);
+    read_section_edge(
+        support,
+        &SectionUse {
+            carrier,
+            trim,
+            closed: true,
+            from: vertex,
+            to: vertex,
+        },
+        reference,
+    )
+}
+
+/// A trim whose parameter is too large to count its quarter turns one by
+/// one (`[2^54 + 4, 2^54 + 8]`, where `k + 1 == k`) is refused as
+/// unresolved instead of seeding forever, and so is one narrower than the
+/// parameter's resolution, whose seed breaks would keep only one end and
+/// read it as nothing. Large but resolvable parameters still read, as the
+/// same trim nearer zero reads them.
+#[test]
+fn unresolvable_trims_are_refused_and_seeding_is_bounded() {
+    let pair = pair(12.0, 15.0, Point3::new(0.0, 0.0, 0.0), X, Z);
+    let stored = carrier(&pair, &pair.sections[0]);
+    let s = stored.section();
+    let big = 2.0_f64.powi(54);
+    assert_eq!(
+        (big + 4.0 + 1.0).to_bits(),
+        (big + 4.0).to_bits(),
+        "a step of one is lost here"
+    );
+    let trim = |start: f64, end: f64| OrientedTrim { start, end };
+    for (lo, hi) in [
+        (big + 4.0, big + 8.0),
+        (-(big + 8.0), -(big + 4.0)),
+        // Ends within the parameter's resolution of each other.
+        (1.0, 1.0 + 4.0 * f64::EPSILON),
+        (0.0, 1e-300),
+        (2.0_f64.powi(51), 2.0_f64.powi(51) + 4.0),
+    ] {
+        assert!(
+            lo < hi && hi - lo <= TAU,
+            "[{lo}, {hi}] is a valid open trim"
+        );
+        assert_eq!(
+            super::seed_breaks(s, lo, hi),
+            Err(SectionRefusal::Unresolved),
+            "[{lo}, {hi}]"
+        );
+        for support in [&pair.run, &pair.branch] {
+            for t in [trim(lo, hi), trim(hi, lo)] {
+                assert_eq!(
+                    read_curve(support, s, t, pair.center, MAX_PIECES).err(),
+                    Some(SectionRefusal::Unresolved),
+                    "{t:?}"
+                );
+            }
+        }
+    }
+    // Resolvable: whole periods away, the reading is the one near zero to
+    // the rounding of the shifted parameter.
+    let near = read_use(&pair.branch, &stored, trim(0.2, 1.4), pair.center)
+        .unwrap()
+        .reading;
+    let shifted = |turns: f64| {
+        let shift = TAU * turns;
+        read_curve(
+            &pair.branch,
+            s,
+            trim(0.2 + shift, 1.4 + shift),
+            pair.center,
+            MAX_PIECES,
+        )
+    };
+    let far = shifted(1e3).unwrap().reading;
+    assert!(
+        (far.area - near.area).abs() <= 1e-9 * near.area.abs().max(1.0),
+        "{} vs {}",
+        far.area,
+        near.area
+    );
+    // Further out the shifted parameter no longer names the same phase
+    // (`TAU` is not `2π`) and the section's points jitter with it: the
+    // seeding still ends, and the reading converges or is refused, typed.
+    for turns in [1e9, 1e12] {
+        match shifted(turns) {
+            Ok(read) => assert!(read.reading.area.is_finite()),
+            Err(refusal) => assert!(
+                matches!(
+                    refusal,
+                    SectionRefusal::Exhausted | SectionRefusal::Unresolved
+                ),
+                "{turns} turns: {refusal:?}"
+            ),
+        }
+    }
+}
+
+/// A closed loop stored as `[1.8, 1.8 + TAU]` subtracts to an ulp over
+/// `TAU`, which topology accepts for a closed edge that closes. Its use is
+/// read, in both directions, as the loop anchored at zero; the same span
+/// on an open use is still refused, and a closed use must span one period.
+#[test]
+fn a_closed_trim_spans_one_period_to_topology_rounding() {
+    let pair = pair(
+        12.0,
+        15.0,
+        Point3::new(11.0, -7.0, 9.0),
+        rotated_axes().0,
+        rotated_axes().1,
+    );
+    let reference = pair.center + Vec3::new(1.0, -2.0, 0.5);
+    let anchor = 1.8;
+    let end = anchor + TAU;
+    assert!(end - anchor > TAU, "the anchored turn rounds over TAU");
+    let trim = |start: f64, end: f64| OrientedTrim { start, end };
+    for section in &pair.sections {
+        let stored = carrier(&pair, section);
+        for support in [&pair.run, &pair.branch] {
+            let forward = read_closed_use(support, &stored, trim(anchor, end), reference).unwrap();
+            let backward = read_closed_use(support, &stored, trim(end, anchor), reference).unwrap();
+            let whole = read_closed_use(support, &stored, trim(0.0, TAU), reference).unwrap();
+            let scale = whole.reading.area.abs().max(1.0);
+            // A closed loop reads alike from any anchor.
+            assert!(
+                (forward.reading.area - whole.reading.area).abs() <= 1e-10 * scale,
+                "{} vs {}",
+                forward.reading.area,
+                whole.reading.area
+            );
+            assert!((forward.reading.area + backward.reading.area).abs() <= 1e-12 * scale);
+            assert!(forward.quadrature.estimated_error <= SECTION_TOLERANCE);
+            // Never lent to an open use.
+            assert_eq!(
+                read_use(support, &stored, trim(anchor, end), reference).err(),
+                Some(SectionRefusal::InvalidTrim)
+            );
+            // A closed use spans one period, to topology's rounding only.
+            for bad in [
+                trim(0.0, PI),
+                trim(anchor, end + 1e-9),
+                trim(anchor, anchor + TAU * (1.0 - 1e-14)),
+            ] {
+                assert_eq!(
+                    read_closed_use(support, &stored, bad, reference).err(),
+                    Some(SectionRefusal::InvalidTrim),
+                    "{bad:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A cylinder parallel to the section's but `1e-4` off its axis is not the
+/// section's however far along the axis its chart's origin lies: a far
+/// origin must not widen either the defining-number check or the
+/// quadrature points' own residual. The same cylinder with its origin on
+/// the axis, as far out, reversed or with its seam turned, is the
+/// section's; so are rotated and translated pairs read in charts far along
+/// their axes, where the origin's own rounding is what widens the checks.
+#[test]
+fn a_far_chart_origin_does_not_widen_the_support_checks() {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let trim = OrientedTrim {
+        start: 0.2,
+        end: 1.4,
+    };
+    // The pair at the origin, and moved 1e6 along the radius-4 cylinder's
+    // axis (as far as the section is qualified at these radii).
+    for center in [origin, Point3::new(0.0, 0.0, 1e6)] {
+        // Radius 4 about z, radius 5 about x.
+        let pair = pair(5.0, 4.0, center, X, Z);
+        for s in &pair.sections {
+            let stored = carrier(&pair, s);
+            let cylinders = [
+                (&pair.branch, Z, Vec3::new(1e-4, 0.0, 0.0)),
+                (&pair.run, X, Vec3::new(0.0, 1e-4, 0.0)),
+            ];
+            for (cylinder, axis, off) in cylinders {
+                let radius = cylinder.radius();
+                for far in [1e10, -1e10, 1e6] {
+                    let foot = center + axis * far;
+                    for flip in [false, true] {
+                        let axis = if flip { -axis } else { axis };
+                        let shifted = CylindricalSurface::new(foot + off, axis, radius).unwrap();
+                        assert_eq!(supports(&stored, &shifted), Ok(false), "{foot:?} {flip}");
+                        assert_eq!(
+                            read_use(&shifted, &stored, trim, center).err(),
+                            Some(SectionRefusal::Unsupported)
+                        );
+                        assert_eq!(
+                            read_curve(&shifted, s, trim, center, MAX_PIECES).err(),
+                            Some(SectionRefusal::OffSupport),
+                            "{foot:?} {flip}"
+                        );
+                        // On the axis: the section's cylinder.
+                        let on_axis = CylindricalSurface::new(foot, axis, radius).unwrap();
+                        assert_eq!(supports(&stored, &on_axis), Ok(true));
+                        assert!(read_use(&on_axis, &stored, trim, center).is_ok());
+                        assert!(read_curve(&on_axis, s, trim, center, MAX_PIECES).is_ok());
+                    }
+                }
+            }
+        }
+    }
+    // Rotated and translated pairs, their cylinders in charts slid far along
+    // their axes, reversed and turned.
+    let (a, b) = rotated_axes();
+    for (center, run_axis, branch_axis) in [
+        (Point3::new(11.0, -7.0, 9.0), a, b),
+        (Point3::new(2e4, -3e4, 1e4), a, -b),
+        (Point3::new(0.0, 0.0, 1e6), b, a),
+    ] {
+        let pair = pair(12.0, 15.0, center, run_axis, branch_axis);
+        for s in &pair.sections {
+            let stored = carrier(&pair, s);
+            for cylinder in [&pair.run, &pair.branch] {
+                for (shift, flip) in [(1e10, false), (-1e10, true), (1e6, true)] {
+                    let other = chart(cylinder, shift, flip, turned(cylinder.axis(), 1.1));
+                    assert_eq!(supports(&stored, &other), Ok(true), "{center:?} {shift}");
+                    assert!(read_use(&other, &stored, trim, center).is_ok());
+                    assert!(read_curve(&other, s, trim, center, MAX_PIECES).is_ok());
+                }
+            }
+        }
+    }
 }
