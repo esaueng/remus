@@ -123,10 +123,16 @@ fn read_sense(value: f64) -> Option<bool> {
     }
 }
 
-/// A positive normal double: the only acceptable radius, tolerance, bound
-/// or unit (a subnormal one is below every certifiable scale).
+/// The v1 record requires positive normal radii, tolerance, bound and unit.
 fn positive_normal(value: f64) -> bool {
     value.is_normal() && value > 0.0
+}
+
+/// Round up only the stored bound to v1's minimum. The tolerance is
+/// already at least this large. Keep the tighter calculated error for
+/// disclosure, recovery and all comparisons to the requested tolerance.
+fn record_bound(spline: &CertifiedSpline) -> f64 {
+    spline.certificate.total.max(f64::MIN_POSITIVE)
 }
 
 impl SectionRecord {
@@ -153,7 +159,7 @@ impl SectionRecord {
             edge_sense: senses.2,
             trim: (breaks[0], breaks[breaks.len() - 1]),
             tolerance: spline.certificate.tolerance,
-            bound: spline.certificate.total,
+            bound: record_bound(spline),
             spans: spline.certificate.spans,
         }
     }
@@ -394,7 +400,7 @@ pub fn recover(text: &str, edge: &ImportedEdge<'_>) -> Result<Recovered, Refusal
         return Err(Refusal::AmbiguousSide);
     }
     endpoints(&canonical, edge)?;
-    if record.bound.to_bits() != canonical.certificate.total.to_bits() {
+    if record.bound.to_bits() != record_bound(&canonical).to_bits() {
         return Err(Refusal::BoundMismatch);
     }
 

@@ -251,6 +251,14 @@ pub fn build(
     if breaks.windows(2).any(|pair| !increasing(pair[0], pair[1])) {
         return Err(Refusal::InvalidTrim);
     }
+    // STEP spells both signs of zero as 0. Use that same representation
+    // for the spline, its evaluation and the bit-exact recovery record.
+    let mut breaks = breaks.to_vec();
+    for t in &mut breaks {
+        if *t == 0.0 {
+            *t = 0.0;
+        }
+    }
     let trim = (breaks[0], breaks[breaks.len() - 1]);
     check_trim(trim)?;
     let spans = breaks.len() - 1;
@@ -316,9 +324,9 @@ pub fn build(
         budgets.push(add_upper(&[point_enclosure, decimal]));
         points.push(Point3::new(model[0], model[1], model[2]));
     }
-    let knots = expanded_knots(breaks);
+    let knots = expanded_knots(&breaks);
     for &knot in &knots {
-        if read_back(knot).map(f64::to_bits) != Some(knot.to_bits()) && knot != 0.0 {
+        if read_back(knot).map(f64::to_bits) != Some(knot.to_bits()) {
             return Err(Refusal::NotCertified);
         }
     }
@@ -333,7 +341,7 @@ pub fn build(
     let curve = NurbsCurve::new(3, knots, points, weights).map_err(|_| Refusal::NotCertified)?;
     Ok(CertifiedSpline {
         curve,
-        breaks: breaks.to_vec(),
+        breaks,
         closed,
         budgets,
         unit,
@@ -483,7 +491,17 @@ pub fn format_real(value: f64) -> String {
 /// digits of the bound raised by one percent (the rounding to three digits
 /// moves it by at most half a percent).
 pub fn format_bound(value: f64) -> String {
-    format!("{:.2E}", value * 1.01)
+    if value == 0.0 {
+        return "0.00E0".into();
+    }
+    // Round the padded product outward. At the bottom of the subnormal
+    // range the entire one-percent increment can round away.
+    let padded = (value * 1.01).next_up();
+    if padded.is_infinite() {
+        // The next three-digit decimal above the largest finite double.
+        return "1.80E308".into();
+    }
+    format!("{padded:.2E}")
 }
 
 /// The value a correctly rounded reader recovers from [`format_real`].

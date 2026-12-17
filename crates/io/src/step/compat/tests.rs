@@ -1073,7 +1073,10 @@ proptest! {
         edit in 0u8..3,
         character in prop::char::range(' ', '~'),
     ) {
-        let mut text = export(15.0, 12.0, Side::Positive, None).payload;
+        // Only the edit varies. Build the certified source spline once.
+        static PAYLOAD: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| export(15.0, 12.0, Side::Positive, None).payload);
+        let mut text = PAYLOAD.clone();
         let at = at.index(text.len() + 1);
         match edit {
             0 => text.insert(at, character),
@@ -1248,4 +1251,45 @@ fn uncertifiable_inputs_are_refused() {
         .unwrap_err(),
         Refusal::ToleranceBelowRoundingFloor
     );
+}
+
+#[test]
+fn the_disclosed_decimal_bounds_even_the_smallest_subnormal() {
+    // Parsing 4.94E-324 as f64 rounds it back to the least subnormal,
+    // masking the understatement. Compare the significand instead.
+    assert_eq!(certify::format_bound(0.0), "0.00E0");
+    assert_eq!(certify::format_bound(f64::MAX), "1.80E308");
+    let text = certify::format_bound(f64::from_bits(1));
+    let (digits, exponent) = text.split_once('E').unwrap();
+    assert_eq!(exponent, "-324");
+    assert!(
+        digits.parse::<f64>().unwrap() > 4.940_656_458_412_466,
+        "{text}"
+    );
+}
+
+#[test]
+fn a_subnormal_error_budget_round_trips_through_a_normal_record_bound() {
+    let r = f64::MIN_POSITIVE;
+    let (run, branch) = crossing_at_zero(2.0 * r, r);
+    let exported = export_pair(run, branch, Side::Positive, Some((0.0, 1e-10)), &request(r));
+    let record = decode(&exported.payload).expect("the writer must issue a readable record");
+    assert_eq!(record.bound, r);
+    let recovered = recover(&exported.payload, &exported.edge()).unwrap();
+    assert!(recovered.deviation <= exported.tolerance);
+}
+
+#[test]
+fn signed_zero_trim_ends_recover_from_the_emitted_step_numbers() {
+    for trim in [(-0.0, 0.5), (-0.5, -0.0)] {
+        let exported = export(15.0, 12.0, Side::Positive, Some(trim));
+        let recovered = recover(&exported.payload, &exported.edge()).unwrap();
+        assert_eq!(recovered.trim, trim);
+        let record = decode(&exported.payload).unwrap();
+        assert_eq!(record.trim.0.to_bits(), exported.curve.knots()[0].to_bits());
+        assert_eq!(
+            record.trim.1.to_bits(),
+            exported.curve.knots().last().unwrap().to_bits()
+        );
+    }
 }
