@@ -25,6 +25,7 @@ pub mod limits;
 pub mod naming_io;
 #[cfg(feature = "formats")]
 pub mod obj;
+mod perpendicular_section;
 #[cfg(feature = "formats")]
 pub mod ply;
 #[cfg(feature = "formats")]

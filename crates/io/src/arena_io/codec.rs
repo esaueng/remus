@@ -43,6 +43,7 @@
 
 use serde::de::{DeserializeOwned, DeserializeSeed, SeqAccess, Visitor};
 
+use super::section_codec;
 use super::{
     FORMAT_VERSION, ImportLimits, IoError, LEGACY_MULTI_ROOT_VERSION, LEGACY_SINGLE_SOLID_VERSION,
     ParsedDocument, SHEET_ROOT_FORMAT_VERSION, SerAttributes, SerBodyClass, SerBoundaryAuthority,
@@ -55,6 +56,7 @@ use super::{
 };
 use crate::json::{Content, Error, MAX_DEPTH, Reader, Res, Writer};
 use crate::limits::ensure_input_size;
+use crate::perpendicular_section::{ARENA_SECTION_FORMAT_VERSION, ARENA_SECTION_VARIANT};
 use remus_math::curves::{Circle3D, Ellipse3D, Hyperbola3D, Parabola3D};
 use remus_math::curves2d::Curve2D;
 use remus_math::nurbs::curve::NurbsCurve;
@@ -78,10 +80,21 @@ pub(super) fn parse_document(
     bytes: &[u8],
     limits: ImportLimits,
 ) -> Result<ParsedDocument, IoError> {
+    parse_document_up_to(bytes, limits, WIRE_ROOT_FORMAT_VERSION)
+}
+
+/// [`parse_document`] accepting versions up to `newest`. Production reads
+/// stop at version 5; version 6 (perpendicular cylinder section edges) is
+/// read only by the staged tests until a live edge variant can hold it.
+pub(super) fn parse_document_up_to(
+    bytes: &[u8],
+    limits: ImportLimits,
+    newest: u32,
+) -> Result<ParsedDocument, IoError> {
     ensure_input_size(bytes.len(), limits)?;
     // One reader, so the input's UTF-8 is validated once for all passes.
     let mut reader = Reader::new(bytes);
-    if let Some(version) = leading_version(bytes) {
+    if let Some(version) = leading_version(bytes, newest) {
         let budget = Some(limits.max_model_entities);
         if let Ok(document) = read_document(&mut reader, version, budget)
             && reader.at_end()
@@ -103,10 +116,18 @@ pub(super) fn parse_document(
         FORMAT_VERSION => "arena v3 deserialization failed",
         SHEET_ROOT_FORMAT_VERSION => "arena v4 deserialization failed",
         WIRE_ROOT_FORMAT_VERSION => "arena v5 deserialization failed",
+        ARENA_SECTION_FORMAT_VERSION if newest >= ARENA_SECTION_FORMAT_VERSION => {
+            "arena v6 deserialization failed"
+        }
         _ => {
+            let staged = if newest >= ARENA_SECTION_FORMAT_VERSION {
+                format!(", {ARENA_SECTION_FORMAT_VERSION}")
+            } else {
+                String::new()
+            };
             return Err(IoError::ParseError {
                 reason: format!(
-                    "unsupported arena dump version {version} (supported: {LEGACY_SINGLE_SOLID_VERSION}, {LEGACY_MULTI_ROOT_VERSION}, {FORMAT_VERSION}, {SHEET_ROOT_FORMAT_VERSION}, {WIRE_ROOT_FORMAT_VERSION})"
+                    "unsupported arena dump version {version} (supported: {LEGACY_SINGLE_SOLID_VERSION}, {LEGACY_MULTI_ROOT_VERSION}, {FORMAT_VERSION}, {SHEET_ROOT_FORMAT_VERSION}, {WIRE_ROOT_FORMAT_VERSION}{staged})"
                 ),
             });
         }
@@ -120,8 +141,8 @@ pub(super) fn parse_document(
 
 /// The version of a document that opens with `{"version":<u32>` followed by
 /// `,` or `}`, which is how every writer starts one; `None` when the
-/// document starts any other way or names an unsupported version.
-fn leading_version(bytes: &[u8]) -> Option<u32> {
+/// document starts any other way or names a version past `newest`.
+fn leading_version(bytes: &[u8], newest: u32) -> Option<u32> {
     let mut reader = Reader::new_unvalidated(bytes);
     reader.begin_object().ok()?;
     let rest = bytes.get(reader.pos()..)?;
@@ -138,7 +159,7 @@ fn leading_version(bytes: &[u8]) -> Option<u32> {
     if !matches!(reader.peek(), Some(b',' | b'}')) {
         return None;
     }
-    (LEGACY_SINGLE_SOLID_VERSION..=WIRE_ROOT_FORMAT_VERSION)
+    (LEGACY_SINGLE_SOLID_VERSION..=newest)
         .contains(&version)
         .then_some(version)
 }
@@ -420,6 +441,7 @@ fn read_document(
         LEGACY_MULTI_ROOT_VERSION => V2_FIELDS,
         FORMAT_VERSION => V3_FIELDS,
         SHEET_ROOT_FORMAT_VERSION => V4_FIELDS,
+        // Version 6 has version 5's fields; only its edges may hold more.
         _ => V5_FIELDS,
     };
     // Every version-1 field is required; later versions end with the
@@ -442,7 +464,9 @@ fn read_document(
             match field {
                 DocField::Version => values.version = Some(reader.read_u32()?),
                 DocField::Vertices => values.vertices = Some(reader.read_vec(read_vertex)?),
-                DocField::Edges => values.edges = Some(reader.read_vec(read_edge)?),
+                DocField::Edges => {
+                    values.edges = Some(reader.read_vec(|reader| read_edge(reader, version))?);
+                }
                 DocField::Wires => values.wires = Some(reader.read_vec(read_wire)?),
                 DocField::Faces => values.faces = Some(reader.read_vec(read_face)?),
                 DocField::Shells => values.shells = Some(reader.read_vec(read_shell)?),
@@ -572,7 +596,7 @@ fn read_optional_f64(reader: &mut Reader<'_>) -> Res<Option<f64>> {
 }
 
 #[inline(never)]
-fn read_edge(reader: &mut Reader<'_>) -> Res<SerEdge> {
+fn read_edge(reader: &mut Reader<'_>, version: u32) -> Res<SerEdge> {
     let (mut start, mut end, mut curve, mut tolerance, mut trim) = (None, None, None, None, None);
     reader.read_struct(
         &["start", "end", "curve", "tolerance", "trim"],
@@ -582,7 +606,7 @@ fn read_edge(reader: &mut Reader<'_>) -> Res<SerEdge> {
             match index {
                 0 => start = Some(reader.read_usize()?),
                 1 => end = Some(reader.read_usize()?),
-                2 => curve = Some(read_edge_curve(reader)?),
+                2 => curve = Some(read_edge_curve(reader, version)?),
                 3 => tolerance = Some(read_optional_f64(reader)?),
                 _ => {
                     trim = Some(if reader.null()? {
@@ -597,13 +621,21 @@ fn read_edge(reader: &mut Reader<'_>) -> Res<SerEdge> {
         },
     )?;
     match (start, end, curve) {
-        (Some(start), Some(end), Some(curve)) => Ok(SerEdge {
-            start,
-            end,
-            curve,
-            tolerance: tolerance.flatten(),
-            trim: trim.flatten(),
-        }),
+        (Some(start), Some(end), Some(curve)) => {
+            let trim = trim.flatten();
+            if matches!(curve, SerEdgeCurve::PerpendicularCylinderSection(_))
+                && let Some(defect) = section_codec::trim_defect(trim)
+            {
+                return Err(reader.error(defect));
+            }
+            Ok(SerEdge {
+                start,
+                end,
+                curve,
+                tolerance: tolerance.flatten(),
+                trim,
+            })
+        }
         _ => Err(reader.error("missing field")),
     }
 }
@@ -1325,9 +1357,26 @@ const EDGE_CURVES: &[&str] = &[
     "Parabola",
 ];
 
+/// [`EDGE_CURVES`] and the variant arena format 6 adds.
+const EDGE_CURVES_V6: &[&str] = &[
+    "Line",
+    "NurbsCurve",
+    "Circle",
+    "Ellipse",
+    "Hyperbola",
+    "Parabola",
+    ARENA_SECTION_VARIANT,
+];
+
 #[inline(never)]
-fn read_edge_curve(reader: &mut Reader<'_>) -> Res<SerEdgeCurve> {
-    let (index, object) = reader.read_variant(EDGE_CURVES)?;
+fn read_edge_curve(reader: &mut Reader<'_>, version: u32) -> Res<SerEdgeCurve> {
+    // Older formats refuse the new name as an unknown variant, as before.
+    let names = if section_codec::admits_sections(version) {
+        EDGE_CURVES_V6
+    } else {
+        EDGE_CURVES
+    };
+    let (index, object) = reader.read_variant(names)?;
     if index == 0 {
         reader.unit_variant(object)?;
         return Ok(SerEdgeCurve::Line);
@@ -1338,7 +1387,8 @@ fn read_edge_curve(reader: &mut Reader<'_>) -> Res<SerEdgeCurve> {
         2 => SerEdgeCurve::Circle(read_carrier::<Circle3D>(reader, CIRCLE3)?),
         3 => SerEdgeCurve::Ellipse(read_carrier::<Ellipse3D>(reader, CONIC3)?),
         4 => SerEdgeCurve::Hyperbola(read_carrier::<Hyperbola3D>(reader, CONIC3)?),
-        _ => SerEdgeCurve::Parabola(read_carrier::<Parabola3D>(reader, PARABOLA3)?),
+        5 => SerEdgeCurve::Parabola(read_carrier::<Parabola3D>(reader, PARABOLA3)?),
+        _ => SerEdgeCurve::PerpendicularCylinderSection(section_codec::read_section(reader)?),
     };
     reader.end_variant()?;
     Ok(curve)
@@ -1756,12 +1806,43 @@ pub(super) struct DocumentParts<'v, 'a> {
 /// Encodes a document exactly as `serde_json` encoded the derived views,
 /// refusing once the output would exceed `limit` bytes, and refusing any
 /// non-finite value instead of writing it as `null`.
+///
+/// A document holding a perpendicular cylinder section edge is written as
+/// version 6 (with empty `sheet_roots` and `wire_roots` where the requested
+/// version has none); every other document keeps its requested version and
+/// bytes. A section edge with a malformed record or no explicit trim is
+/// refused.
 pub(super) fn encode_document(
     document: &DocumentParts<'_, '_>,
     limit: Option<usize>,
 ) -> Result<Vec<u8>, IoError> {
+    let mut sections = false;
+    for (index, edge) in document.edges.iter().enumerate() {
+        if let SerEdgeCurveView::PerpendicularCylinderSection(record) = &edge.curve {
+            if let Some(defect) = section_codec::section_edge_defect(record, edge.trim) {
+                return Err(IoError::InvalidTopology {
+                    reason: format!("arena edge {index}: {defect}"),
+                });
+            }
+            sections = true;
+        }
+    }
+    let version = if sections {
+        document.version.max(ARENA_SECTION_FORMAT_VERSION)
+    } else {
+        document.version
+    };
+    let empty: &[usize] = &[];
+    let (sheet_roots, wire_roots) = if sections {
+        (
+            Some(document.sheet_roots.unwrap_or(empty)),
+            Some(document.wire_roots.unwrap_or(empty)),
+        )
+    } else {
+        (document.sheet_roots, document.wire_roots)
+    };
     let mut w = Writer::new(limit);
-    w.key_u64(b"{\"version\":", u64::from(document.version));
+    w.key_u64(b"{\"version\":", u64::from(version));
     w.raw(b",\"vertices\":");
     list(&mut w, document.vertices, write_vertex);
     w.raw(b",\"edges\":");
@@ -1775,10 +1856,10 @@ pub(super) fn encode_document(
     w.raw(b",\"solids\":");
     list(&mut w, document.solids, write_solid);
     w.key_usizes(b",\"solid_roots\":", document.solid_roots);
-    if let Some(sheet_roots) = document.sheet_roots {
+    if let Some(sheet_roots) = sheet_roots {
         w.key_usizes(b",\"sheet_roots\":", sheet_roots);
     }
-    if let Some(wire_roots) = document.wire_roots {
+    if let Some(wire_roots) = wire_roots {
         w.key_usizes(b",\"wire_roots\":", wire_roots);
     }
     w.raw(b",\"compounds\":");
@@ -1911,6 +1992,9 @@ fn write_edge_curve(w: &mut Writer, curve: SerEdgeCurveView<'_>) {
             [hyperbola.semi_major(), hyperbola.semi_minor()],
             [hyperbola.u_axis().0, hyperbola.v_axis().0],
         ),
+        SerEdgeCurveView::PerpendicularCylinderSection(record) => {
+            section_codec::write_section(w, &record);
+        }
         SerEdgeCurveView::Parabola(parabola) => {
             w.key_f64s(b"{\"Parabola\":{\"vertex\":", &parabola.vertex().0);
             w.key_f64s(b",\"axis_dir\":", &parabola.axis_dir().0);
