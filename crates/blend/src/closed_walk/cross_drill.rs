@@ -111,7 +111,8 @@ fn end_clearance(
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Ok(None),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
         }
     }
     Ok((seam.is_none() && clearance.is_finite()).then_some(clearance))

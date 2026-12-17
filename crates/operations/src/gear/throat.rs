@@ -257,7 +257,8 @@ pub(super) fn cut_throat(
                 EdgeCurve::Line
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => {
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {
                     return Err(invalid("unexpected edge on a wheel's tip land"));
                 }
             }

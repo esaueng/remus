@@ -203,7 +203,9 @@ pub(super) fn velocity(curve: &EdgeCurve, t: f64, start: Point3, end: Point3) ->
         // A fitted trim is read on the surface; `integrate` checks it lies
         // there (see the module docs).
         EdgeCurve::NurbsCurve(n) => ParametricCurve::derivative_pair(n, t).map(|(d1, _)| d1),
-        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => None,
+        EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     }
 }
 

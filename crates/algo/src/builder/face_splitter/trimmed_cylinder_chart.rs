@@ -241,7 +241,9 @@ fn parameter_on(piece: &Piece, p: Point3) -> Option<(f64, Point3)> {
             let hit = remus_math::nurbs::projection::project_point_to_curve(n, p, 1e-12).ok()?;
             Some((hit.parameter, hit.point))
         }
-        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => None,
+        EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     }
 }
 

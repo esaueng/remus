@@ -242,7 +242,9 @@ fn trim_key(topo: &Topology, face_id: FaceId, tol: Tolerance) -> Option<Vec<u64>
                 count(&mut key, n.weights().len());
                 key.extend(n.weights().iter().map(|w| w.to_bits()));
             }
-            EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
+            EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         }
     }
     Some(key)

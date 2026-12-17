@@ -6463,7 +6463,8 @@ fn heal_plane_cylinder_band(
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => {
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => {
             return Err(reconstruction("plane contact is not an exact circle"));
         }
     };

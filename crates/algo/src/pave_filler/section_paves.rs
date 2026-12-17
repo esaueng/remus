@@ -112,7 +112,8 @@ impl Trace {
                 | EdgeCurve::Circle(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => None,
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => None,
             },
             curve: edge.curve().clone(),
             domain,
@@ -131,7 +132,10 @@ impl Trace {
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_)) => curve.evaluate_with_endpoints(t, self.ends.0, self.ends.1),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_)) => {
+                curve.evaluate_with_endpoints(t, self.ends.0, self.ends.1)
+            }
         }
     }
 
@@ -165,7 +169,9 @@ impl Trace {
                     .filter(|hit| in_span(hit.parameter))
                     .map(|hit| hit.point)
             }),
-            EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => None,
+            EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         };
         let ends = (p - self.at(t0)).length().min((p - self.at(t1)).length());
         foot.map_or(ends, |q| (p - q).length().min(ends))
@@ -359,7 +365,9 @@ fn project_on_section(
             let proj = remus_math::nurbs::projection::project_point_to_curve(n, p, 1e-12).ok()?;
             (proj.parameter >= t0 && proj.parameter <= t1).then_some((proj.parameter, proj.point))
         }
-        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => None,
+        EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     }
 }
 
@@ -517,7 +525,8 @@ fn section_paves(
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_)) => curve.evaluate_with_endpoints(t, p0, p1),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_)) => curve.evaluate_with_endpoints(t, p0, p1),
     };
     let rides = |t: f64| {
         let p = at(t);
@@ -580,7 +589,10 @@ fn section_ball(
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => curve.evaluate_with_endpoints(m, ends.0, ends.1),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => {
+            curve.evaluate_with_endpoints(m, ends.0, ends.1)
+        }
     };
     let radius = match curve {
         EdgeCurve::Line => (ends.1 - ends.0).length() * 0.5,
@@ -592,7 +604,9 @@ fn section_ball(
             bound_curve_position(n, &constant, range, 1_000_000, &OperationContext::default())
                 .ok()?
         }
-        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
+        EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return None,
     };
     let scale = center
         .0
@@ -629,7 +643,10 @@ fn leaf_off_face(
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => curve.evaluate_with_endpoints(t, start, end),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => {
+            curve.evaluate_with_endpoints(t, start, end)
+        }
     };
     for face in trimmed {
         // Probes may only KEEP. They are a cheap way to avoid certification

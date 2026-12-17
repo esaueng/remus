@@ -361,6 +361,18 @@ impl Screw {
                 h.semi_major(),
                 h.semi_minor(),
             )?),
+            EdgeCurve::PerpendicularCylinderSection(s) => {
+                let d = s.data();
+                EdgeCurve::PerpendicularCylinderSection(Box::new(
+                    s.similarity_image(
+                        self.end_point(d.center),
+                        self.end_vector(d.small_axis),
+                        self.end_vector(d.large_axis),
+                        self.end_vector(d.small_axis.cross(d.large_axis)),
+                    )
+                    .map_err(|e| crate::perpendicular_section_refusal("helical sweep", e))?,
+                ))
+            }
             EdgeCurve::NurbsCurve(n) => EdgeCurve::NurbsCurve(NurbsCurve::new(
                 n.degree(),
                 n.knots().to_vec(),
@@ -517,6 +529,12 @@ pub fn exact_piece(
                 h, lo, hi,
             )?),
         ),
+        EdgeCurve::PerpendicularCylinderSection(_) => {
+            return Err(OperationsError::Unsupported {
+                operation: "helical sweep",
+                reason: "a perpendicular cylinder section has no exact NURBS form".into(),
+            });
+        }
         EdgeCurve::NurbsCurve(n) => {
             let piece = ascending(nurbs_sub_span(n, lo, hi)?);
             let domain = piece.domain();

@@ -605,6 +605,8 @@ fn spline_pair_compatible(
     let a_edge = topo.edge(a)?;
     let b_edge = topo.edge(b)?;
     match (a_edge.curve(), b_edge.curve()) {
+        (EdgeCurve::PerpendicularCylinderSection(_), _)
+        | (_, EdgeCurve::PerpendicularCylinderSection(_)) => Ok(false),
         (EdgeCurve::NurbsCurve(a_curve), EdgeCurve::NurbsCurve(b_curve)) => {
             let a_span =
                 super::helpers::authoritative_edge_domain(a_edge, a, "shared spline seam")?;

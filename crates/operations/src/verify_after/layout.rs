@@ -108,7 +108,9 @@ fn curve_bounds(curve: &EdgeCurve, start: Point3, end: Point3) -> Option<Bounds>
             .iter()
             .all(|&w| w.is_finite() && w > 0.0)
             .then(|| bounds_of(nurbs.control_points().iter().copied())),
-        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => None,
+        EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     }
 }
 
@@ -503,7 +505,8 @@ fn edge_pieces(edge: &Edge, start: Point3, end: Point3) -> Result<Vec<Piece<'_>>
         EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => vec![whole()],
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => vec![whole()],
     })
 }
 

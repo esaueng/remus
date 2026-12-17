@@ -262,7 +262,8 @@ fn build_loop(topo: &Topology, wire_id: WireId, y: Vec3) -> Result<TrimLoop, Che
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_)
-            | EdgeCurve::NurbsCurve(_) => {
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 edges.push(TrimEdge::Refused(Deferred::Distance(
                     "certified planar trim membership requires lines, circles or a complete ellipse",
                 )));
@@ -288,7 +289,8 @@ impl<'a> CompleteConic<'a> {
             EdgeCurve::Line
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_)
-            | EdgeCurve::NurbsCurve(_) => None,
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         }
     }
 

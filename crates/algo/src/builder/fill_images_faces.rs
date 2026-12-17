@@ -1150,7 +1150,10 @@ fn closed_cb_edges_same_direction(topo: &Topology, a: EdgeId, b: EdgeId) -> Opti
             EdgeCurve::Circle(c) => c.tangent(lo),
             EdgeCurve::Ellipse(e) => e.tangent(lo),
             EdgeCurve::NurbsCurve(n) => n.tangent(lo).ok()?,
-            EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
+            EdgeCurve::Line
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         };
         Some(tangent.normalize().ok()? * (hi - lo).signum())
     };
@@ -1839,7 +1842,8 @@ fn complete_lateral_rim_levels(
                 | EdgeCurve::Line
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_),
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_),
                 _,
             ) => return None,
         }
@@ -2283,7 +2287,8 @@ fn cap_disc_circle(topo: &Topology, face_id: FaceId) -> Option<remus_math::curve
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => None,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     }
 }
 
@@ -2922,7 +2927,8 @@ fn circle_inside_face(
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Ok(false),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(false),
     };
     for k in 0..16 {
         #[allow(clippy::cast_precision_loss)]
@@ -2983,7 +2989,8 @@ fn closed_curves_coincide(
             | EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_),
             _,
         ) => false,
     }
@@ -3185,7 +3192,10 @@ pub fn point_on_edge(
         // NURBS sections have no analytic on-curve test here. Hyperbola and
         // parabola edges are unreachable: `gfa::reject_unsupported_curves`
         // refuses them before the pipeline starts.
-        EdgeCurve::NurbsCurve(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
+        EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => false,
     }
 }
 
@@ -3644,7 +3654,8 @@ fn arc_segment_crossings(
         EdgeCurve::Ellipse(_)
         | EdgeCurve::Line
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Vec::new(),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return Vec::new(),
     };
     let hits = circle.intersect_segment(line_start, line_end, tol);
     if hits.is_empty() {
@@ -3749,7 +3760,8 @@ fn segment_between_boundary_arcs(
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         })
         .fold(0.0_f64, f64::max)
         + line_len;
@@ -3866,7 +3878,10 @@ fn wire_boundary(topo: &Topology, wire_id: remus_topology::wire::WireId) -> Opti
             // `boundary_segments` covers them.
             // Hyperbola and parabola are unreachable:
             // `gfa::reject_unsupported_curves` refuses them at the entry point.
-            EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            EdgeCurve::Line
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 boundary_arcs.push(None);
             }
         }
@@ -5196,7 +5211,10 @@ fn orient_planar_outer_wire(
                 ellipse.semi_major() * ellipse.semi_minor(),
             )),
             EdgeCurve::Line => None,
-            EdgeCurve::NurbsCurve(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 every_arc_exact = false;
                 None
             }
@@ -6341,7 +6359,8 @@ mod tests {
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => unreachable!(),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => unreachable!(),
         };
         let mut topo = Topology::new();
         let (edge_id, forward) = instantiate_test_edge(&mut topo, &edge).unwrap();

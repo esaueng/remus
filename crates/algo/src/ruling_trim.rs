@@ -230,7 +230,8 @@ impl RulingTrim {
                     EdgeCurve::NurbsCurve(_)
                     | EdgeCurve::Ellipse(_)
                     | EdgeCurve::Hyperbola(_)
-                    | EdgeCurve::Parabola(_) => return None,
+                    | EdgeCurve::Parabola(_)
+                    | EdgeCurve::PerpendicularCylinderSection(_) => return None,
                 }
             }
         }

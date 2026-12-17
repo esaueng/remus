@@ -2407,6 +2407,23 @@ impl RemusKernel {
                         points.push(pb.evaluate(t));
                     }
                 }
+                EdgeCurve::PerpendicularCylinderSection(section) => {
+                    let t_start = section.angle_of(start);
+                    let end_pt = self.topo.vertex(edge_data.end())?.point();
+                    let mut t_end = section.angle_of(end_pt);
+                    if t_end <= t_start {
+                        t_end += std::f64::consts::TAU;
+                    }
+                    let n_samples = 8;
+                    for i in 1..n_samples {
+                        #[allow(clippy::cast_precision_loss)]
+                        let t = t_start + (t_end - t_start) * (i as f64) / (n_samples as f64);
+                        points.push(remus_math::traits::ParametricCurve::evaluate(
+                            section.as_ref(),
+                            t,
+                        ));
+                    }
+                }
                 EdgeCurve::Line => {}
             }
 

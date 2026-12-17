@@ -285,7 +285,8 @@ fn cross_section(curve: &EdgeCurve) -> Option<(Point3, f64)> {
         EdgeCurve::Line
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => None,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     }
 }
 

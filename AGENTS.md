@@ -192,6 +192,7 @@ Quick reference — find the right file for any task:
 | Line/NURBS reach certificate (a line no knot span's control hull comes within the solver's hit reach of returns no hits without the seed scan or Newton) against the grid and completion passes it skips, bit for bit: random, near-miss and far-origin lines on flat, many-span bicubic and rational surfaces at three scales and far placements; declined, hits kept, on the review's reproducers: coordinates near `f64::MAX`, knots a few ulps decreasing, negative weights through serde, out-of-range lines (tests) | `nurbs/intersection/line/certificate_tests.rs` |
 | Closed-form oracles for the SSI marcher's private branch geometry (tests) | `nurbs/intersection/surface_marching/oracle_tests.rs` |
 | Analytic-analytic intersection | `analytic_intersection.rs` |
+| The exact perpendicular cylinder section as an edge carrier (`PerpendicularCylinderSectionCurve`): lossless defining data (centre, unit small and large axes, radii, side) validated as the exact construction does, conversion from a constructed section checked bit for bit, angle read-back, exact translation, reversal and similarity images (mirrors, non-uniform maps and rotations that round the axes off exact orthogonality refused), whole-loop speed and curvature bounds | `analytic_intersection/perpendicular_cylinders/edge_carrier.rs`, `analytic_intersection/perpendicular_cylinders/edge_carrier/tests.rs` |
 | Bit-exact oracle for the ray-torus quartic solver's Durand–Kerner cycle jump (tests) | `analytic_intersection/quartic_cycle_tests.rs` |
 | General analytic marcher scale invariance: an off-axis sphere–torus pair finds both section loops, its fitted splines on both carriers relative to their size, at scales 1 to 1e-3 in both operand orders; a narrow band of a unit cylinder, a pair finer than the corrector's precision and a small pair 1e5 out each march one closed loop, as on main; two loops closer than ten march steps (a cylinder through a thin torus tube) both survive in both orders, a seed in a loop's closing gap is not marched again, and a sphere through a torus tube (0.001 to 0.3 on a unit torus, 1e-4 on a 0.01 torus) marches each loop once round the tube, by a winding oracle over the fitted curves, while a gentle loop along a 1e-4 to 0.1 tube still closes once round the axis, and twin loops along the top and bottom of tubes 1.25e-3 to 1.25e-5, closer than a step, both come back, while a thin-tube band seeded at grids 32 and 128 marches its loop within 1.25 times the corrections of `51e96110`, as do coincident cylinder bands, and a 0.18 sphere through a 1.9e-4 tube marches each of its two loops once (tests) | `analytic_intersection/marcher_scale_tests.rs` |
 | General analytic marcher loop closure: a tilted r 7 cylinder band through an r 73.5 sphere, whose closing step stopped `9.3e-5` short of its seed (#2374), marches one closed loop whose fitted spline stays within the `1e-9` fit residual of both carriers, with no span under a twentieth of the median (tests) | `analytic_intersection/marcher_closure_tests.rs` |
@@ -1015,6 +1016,8 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Minimal non-generic JSON reader/writer shared by the arena and reference codecs | `json.rs` |
 | Differential tests of the JSON reader/writer against `serde_json`, shared mutation fuzzer (tests) | `json/oracle_tests.rs`, `json/mutation.rs` |
 | Resource limits for untrusted imports | `limits.rs` |
+| Edge carriers the strict exchange formats cannot state exactly: the pre-output scan for perpendicular cylinder section edges and the typed `UnsupportedEdgeCurve` refusal STEP, IGES and the arena writer return | `exact_edges.rs` |
+| Strict exports refuse perpendicular cylinder section edges before any output (STEP bodies, sheets and assemblies, both IGES writers, the arena document, snapshots), and clean bodies in the same arena write byte for byte as alone (tests) | `tests/strict_perpendicular_section_export.rs` |
 | Whole-session snapshot codec: magic, format version (writes 2, reads 1 and 2: format 2 tags a NURBS face surface with a generating record 7 and appends its numbers), build identity, canonical little-endian payload of a topology image (raw `f64` bits), 128-bit digest; all-or-nothing read with limits | `snapshot.rs`, `snapshot/payload.rs` |
 | Snapshot round trip over every carrier, determinism, framing and limit refusals, the pcurve-copy budget on repeated pcurve back-references, re-sealed single-byte edits refused or accepted but never a panic; generating records round trip in format 2 and intern apart from unrecorded twins and from records differing only in a zero's sign, format 1 snapshots read and carry no records, unknown versions refuse `unsupported_format` (tests) | `snapshot/tests.rs` |
 | Persistent-reference JSON codec | `naming_io.rs` |
@@ -1194,7 +1197,9 @@ impl needs the new arm). The files below still use direct match arms.
 ### Adding an `EdgeCurve` variant
 
 `EdgeCurve` is defined in `topology/src/edge.rs`. Current variants: `Line`,
-`NurbsCurve`, `Circle`, `Ellipse`, `Hyperbola`, `Parabola`.
+`NurbsCurve`, `Circle`, `Ellipse`, `Hyperbola`, `Parabola`,
+`PerpendicularCylinderSection` (migration notes:
+`docs/design/perpendicular-cylinder-section-edge.md`).
 
 `EdgeCurve::` is matched in ~150 files. The compiler flags the exhaustive
 direct-match sites, so you do NOT need a hand-maintained list for those — but

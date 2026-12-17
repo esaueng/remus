@@ -8,6 +8,7 @@ use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
 
 use remus_math::tolerance::Tolerance;
+use remus_math::traits::ParametricCurve;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::query::opposing_planar_face_pairs;
 use remus_topology::edge::EdgeCurve;
@@ -279,6 +280,15 @@ impl RemusKernel {
                     EdgeCurve::Hyperbola(_) => "hyperbola",
                     EdgeCurve::Parabola(_) => "parabola",
                     EdgeCurve::NurbsCurve(_) => "nurbs",
+                    EdgeCurve::PerpendicularCylinderSection(_) => {
+                        return Err(WasmError::InvalidInput {
+                            reason: format!(
+                                "toBrepJson cannot state edge {} (perpendicular cylinder section) exactly",
+                                edge_id_to_u32(eid)
+                            ),
+                        }
+                        .into());
+                    }
                 };
                 let curve_params = match e.curve() {
                     EdgeCurve::Line => serde_json::json!(null),
@@ -316,6 +326,8 @@ impl RemusKernel {
                         "weights": n.weights().to_vec(),
                         "knots": n.knots().to_vec(),
                     }),
+                    // Refused above, before any parameters are written.
+                    EdgeCurve::PerpendicularCylinderSection(_) => serde_json::Value::Null,
                 };
                 Ok(serde_json::json!({
                     "id": edge_id_to_u32(eid),
@@ -627,6 +639,7 @@ impl RemusKernel {
             EdgeCurve::Ellipse(_) => "ELLIPSE",
             EdgeCurve::Hyperbola(_) => "HYPERBOLA",
             EdgeCurve::Parabola(_) => "PARABOLA",
+            EdgeCurve::PerpendicularCylinderSection(_) => "PERPENDICULAR_CYLINDER_SECTION",
         }
         .into())
     }
@@ -651,7 +664,9 @@ impl RemusKernel {
                 let (u_start, u_end) = curve.domain();
                 Ok(vec![u_start, u_end])
             }
-            EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => Ok(vec![0.0, std::f64::consts::TAU]),
+            EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => Ok(vec![0.0, std::f64::consts::TAU]),
             // Unbounded branches have no intrinsic domain: the edge's own
             // vertices are the only bound, and `project` recovers their
             // parameters exactly.
@@ -744,6 +759,7 @@ impl RemusKernel {
             EdgeCurve::Ellipse(ellipse) => ellipse.evaluate(t),
             EdgeCurve::Hyperbola(h) => h.evaluate(t),
             EdgeCurve::Parabola(p) => p.evaluate(t),
+            EdgeCurve::PerpendicularCylinderSection(s) => s.evaluate(t),
         };
         Ok(vec![point.x(), point.y(), point.z()])
     }
@@ -838,6 +854,18 @@ impl RemusKernel {
             EdgeCurve::Parabola(pb) => {
                 let point = pb.evaluate(t);
                 let tangent = pb.tangent(t);
+                Ok(vec![
+                    point.x(),
+                    point.y(),
+                    point.z(),
+                    tangent.x(),
+                    tangent.y(),
+                    tangent.z(),
+                ])
+            }
+            EdgeCurve::PerpendicularCylinderSection(section) => {
+                let point = section.evaluate(t);
+                let tangent = section.tangent(t);
                 Ok(vec![
                     point.x(),
                     point.y(),
@@ -988,6 +1016,26 @@ impl RemusKernel {
                 let d1 = pb.tangent(t);
                 let d2 = pb.axis_dir() * (1.0 / (2.0 * pb.focal_length()));
                 Ok(frenet_from_derivatives(pb.curvature(t), d1, d2))
+            }
+            // Closed-form first and second derivatives of the section, so the
+            // curvature |r' x r''| / |r'|^3 is exact up to rounding.
+            EdgeCurve::PerpendicularCylinderSection(section) => {
+                let (d1, d2) =
+                    section
+                        .derivative_pair(t)
+                        .ok_or_else(|| {
+                            WasmError::InvalidInput {
+                    reason: "perpendicular cylinder section has no derivatives at this parameter"
+                        .into(),
+                }
+                        })?;
+                let speed = d1.length();
+                let curvature = if speed > 0.0 {
+                    d1.cross(d2).length() / (speed * speed * speed)
+                } else {
+                    0.0
+                };
+                Ok(frenet_from_derivatives(curvature, d1, d2))
             }
         }
     }
@@ -1352,7 +1400,8 @@ impl RemusKernel {
             | EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => Ok(JsValue::NULL),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => Ok(JsValue::NULL),
             EdgeCurve::NurbsCurve(curve) => {
                 let cp_flat: Vec<f64> = curve
                     .control_points()

@@ -264,6 +264,9 @@ impl RemusKernel {
             EdgeCurve::Hyperbola(curve) => curve.evaluate(parameter),
             EdgeCurve::Parabola(curve) => curve.evaluate(parameter),
             EdgeCurve::NurbsCurve(curve) => curve.evaluate(parameter),
+            EdgeCurve::PerpendicularCylinderSection(curve) => {
+                remus_math::traits::ParametricCurve::evaluate(curve.as_ref(), parameter)
+            }
         }
     }
 
@@ -296,7 +299,9 @@ impl RemusKernel {
         }
 
         match curve {
-            EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => {
+            EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 let span = (t1 - t0).abs();
                 let allowance = 4.0 * f64::EPSILON * std::f64::consts::TAU;
                 if span > std::f64::consts::TAU + allowance
@@ -403,6 +408,9 @@ impl RemusKernel {
         let (t0, raw_end) = match curve {
             EdgeCurve::Circle(curve) => (curve.project(start), curve.project(end)),
             EdgeCurve::Ellipse(curve) => (curve.project(start), curve.project(end)),
+            EdgeCurve::PerpendicularCylinderSection(curve) => {
+                (curve.angle_of(start), curve.angle_of(end))
+            }
             _ => {
                 return Err(WasmError::InvalidInput {
                     reason: "periodic trim reconstruction requires a circle or ellipse".into(),
@@ -1224,7 +1232,9 @@ impl RemusKernel {
                     trim
                 } else {
                     match &curve {
-                        EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => {
+                        EdgeCurve::Circle(_)
+                        | EdgeCurve::Ellipse(_)
+                        | EdgeCurve::PerpendicularCylinderSection(_) => {
                             Self::periodic_trim_from_endpoints(
                                 &curve,
                                 start_point,

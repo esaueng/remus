@@ -16,7 +16,9 @@ fn authoritative_edge(
         EdgeCurve::Line => None,
         EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => Some((0.0, std::f64::consts::TAU)),
         EdgeCurve::NurbsCurve(curve) => Some(curve.domain()),
-        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+        EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => {
             panic!("analytic blend fixture requires an explicit open-conic range")
         }
     };

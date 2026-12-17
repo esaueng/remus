@@ -1188,6 +1188,11 @@ fn io_diagnostic(error: &IoError) -> DiagnosticRecord {
             "unsupported_step_entity",
             error.to_string(),
         ),
+        IoError::UnsupportedEdgeCurve { .. } => DiagnosticRecord::error(
+            FailureCategory::Unsupported,
+            "unsupported_edge_curve",
+            error.to_string(),
+        ),
         IoError::InvalidTopology { .. } | IoError::Topology(_) => DiagnosticRecord::error(
             FailureCategory::InvalidTopology,
             "step_topology_error",

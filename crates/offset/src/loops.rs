@@ -330,7 +330,8 @@ fn full_turn_rim_directions(
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => {
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => {
             return Err(OffsetError::AssemblyFailed {
                 reason: "closed rim is not a native conic".into(),
             });
@@ -389,7 +390,8 @@ fn align_second_rim_to_cylinder(
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => {
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 return Err(OffsetError::AssemblyFailed {
                     reason: "rim is not a closed conic".into(),
                 });
@@ -409,7 +411,8 @@ fn align_second_rim_to_cylinder(
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => {
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 return Err(OffsetError::AssemblyFailed {
                     reason: "rim changed before seam alignment".into(),
                 });

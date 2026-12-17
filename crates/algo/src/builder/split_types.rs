@@ -201,6 +201,9 @@ pub fn sub_trim(
         EdgeCurve::Ellipse(ellipse) => angular(ellipse.project(start), ellipse.project(end)),
         EdgeCurve::Hyperbola(hyperbola) => Some((hyperbola.project(start), hyperbola.project(end))),
         EdgeCurve::Parabola(parabola) => Some((parabola.project(start), parabola.project(end))),
+        EdgeCurve::PerpendicularCylinderSection(section) => {
+            angular(section.angle_of(start), section.angle_of(end))
+        }
         EdgeCurve::NurbsCurve(nurbs) => {
             let project = |point| {
                 remus_math::nurbs::projection::project_point_to_curve(nurbs, point, 1e-9)

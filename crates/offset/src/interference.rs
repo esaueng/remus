@@ -233,7 +233,10 @@ fn edge_support(
                 .hypot(ellipse.semi_minor() * n.dot(ellipse.v_axis()));
             Some((centre - reach, centre + reach))
         }
-        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) | EdgeCurve::NurbsCurve(_) => None,
+        EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     })
 }
 
@@ -273,7 +276,8 @@ fn boundary_about_axis(
             EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_)
-            | EdgeCurve::NurbsCurve(_) => return Ok(None),
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
         }
     }
     Ok(range.map(|(lo, hi)| (lo, hi, reach)))

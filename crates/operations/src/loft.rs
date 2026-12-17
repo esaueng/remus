@@ -850,6 +850,7 @@ fn try_loft_matching_curved_profiles(
         EdgeCurve::NurbsCurve(_) => 3,
         EdgeCurve::Hyperbola(_) => 4,
         EdgeCurve::Parabola(_) => 5,
+        EdgeCurve::PerpendicularCylinderSection(_) => 6,
     };
     for p in &profs {
         if p.len() != n || (0..n).any(|i| kind(&p[i].curve) != kind(&profs[0][i].curve)) {
@@ -1572,7 +1573,8 @@ fn face_full_circle_section(topo: &Topology, face_id: FaceId) -> Option<(Point3,
         EdgeCurve::Line
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return None,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return None,
     }
     .normalize()
     .ok()?;

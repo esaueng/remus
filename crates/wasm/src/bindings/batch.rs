@@ -760,6 +760,11 @@ impl RemusKernel {
                     )?,
                 )
             }
+            // The section is a quartic space curve: no rational B-spline
+            // states it exactly, so it is refused rather than fitted.
+            EdgeCurve::PerpendicularCylinderSection(_) => Err(WasmError::InvalidInput {
+                reason: "a perpendicular cylinder section edge has no exact NURBS form".into(),
+            }),
         }
     }
 

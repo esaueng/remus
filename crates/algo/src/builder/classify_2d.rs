@@ -333,7 +333,8 @@ impl PlanarLoopEdge {
             EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_)
-            | EdgeCurve::NurbsCurve(_) => None,
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         }
     }
 }

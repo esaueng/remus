@@ -269,13 +269,15 @@ fn try_link(
             | EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => false,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => false,
         },
         EdgeCurve::Line
         | EdgeCurve::Circle(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => false,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => false,
     };
     // Equal coefficients AND equal parameter spans prove the whole trace.
     // Endpoints alone cannot identify a spline branch or a co-endpoint lens.
@@ -343,6 +345,7 @@ fn curves_compatible(a: &EdgeCurve, b: &EdgeCurve, tol: Tolerance) -> bool {
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_)
             | EdgeCurve::NurbsCurve(_),
             _,
         ) => false,

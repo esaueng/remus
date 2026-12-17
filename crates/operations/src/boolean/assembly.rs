@@ -940,7 +940,8 @@ fn override_edge(
             | EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => true,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => true,
         }
         && [(t0, a), (t1, b)].into_iter().all(|(t, point)| {
             let error = (candidate.curve.evaluate_with_endpoints(t, a, b) - point).length();
@@ -1860,7 +1861,8 @@ fn split_vertex_on_curve(topo: &Topology, eid: EdgeId, pos: Point3, tol: Toleran
         EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
         | EdgeCurve::Parabola(_)
-        | EdgeCurve::NurbsCurve(_) => true,
+        | EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => true,
     }
 }
 

@@ -278,6 +278,7 @@ fn curves_compatible(a: &EdgeCurve, b: &EdgeCurve, tol: Tolerance) -> bool {
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_)
             | EdgeCurve::NurbsCurve(_),
             _,
         ) => false,

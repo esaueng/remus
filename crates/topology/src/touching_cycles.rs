@@ -631,7 +631,11 @@ fn edge_spans(
             hi,
         ),
         EdgeCurve::NurbsCurve(curve) => nurbs_spans(frame, curve, lo, hi),
-        EdgeCurve::Line | EdgeCurve::Parabola(_) | EdgeCurve::Hyperbola(_) => None,
+        // Not planar: no span in a plane frame.
+        EdgeCurve::Line
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     };
     if t0 > t1
         && let Some(spans) = &mut spans

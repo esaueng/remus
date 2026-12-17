@@ -1405,7 +1405,8 @@ fn trim_at(case: &Case, tol: Tolerance) -> Result<Option<Vec<(f64, f64)>>, AlgoE
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => panic!("a closed section"),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => panic!("a closed section"),
     };
     let raw = RawCurve {
         bbox: Aabb3::from_points([

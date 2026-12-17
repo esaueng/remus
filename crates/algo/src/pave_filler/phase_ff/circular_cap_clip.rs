@@ -138,7 +138,8 @@ pub(super) fn cylinder_limits(
             EdgeCurve::Ellipse(_)
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         }
     }
     if rims.len() != 2 || seams.len() != 2 || seams[0].0 != seams[1].0 || seams[0].1 == seams[1].1 {

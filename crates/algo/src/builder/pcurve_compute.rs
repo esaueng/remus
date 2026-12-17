@@ -183,7 +183,8 @@ fn planar_arc_key(
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return None,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return None,
     };
     let (origin, fu, fv) = (frame.origin(), frame.u_axis(), frame.v_axis());
     let words = [

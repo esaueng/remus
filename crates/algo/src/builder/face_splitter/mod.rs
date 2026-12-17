@@ -353,7 +353,9 @@ fn split_sections_at_t_junctions(
             }
             // Unreachable: `gfa::reject_unsupported_curves` refuses these
             // curve types before the pipeline starts.
-            EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => Vec::new(),
+            EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => Vec::new(),
         };
         if splits.is_empty() {
             // Keep the original source id so an unsplit pair stays paired.
@@ -494,7 +496,8 @@ fn split_plane_boundary_arcs_at_points(
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         };
         if (p - on_curve).length() > tol {
             return None;
@@ -505,7 +508,8 @@ fn split_plane_boundary_arcs_at_points(
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         };
         let span = super::pcurve_compute::shorter_arc_delta(a_end - a0);
         if span.abs() < 1e-12 {
@@ -541,9 +545,10 @@ fn split_plane_boundary_arcs_at_points(
             }
             // Hyperbola and parabola are unreachable:
             // `gfa::reject_unsupported_curves` refuses them at the entry point.
-            EdgeCurve::NurbsCurve(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
-                Vec::new()
-            }
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => Vec::new(),
         };
         splits.compact_sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         splits.dedup_by(|a, b| (*a - *b).abs() < tol);
@@ -639,7 +644,8 @@ fn edge_curve_is_straight(curve: &EdgeCurve) -> bool {
         EdgeCurve::Circle(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => false,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => false,
     }
 }
 
@@ -1029,7 +1035,9 @@ fn split_hole_at_section_ends(
             }
             // Unreachable inside the GFA (`gfa::reject_unsupported_curves`);
             // an unbounded conic has no box, so the hole stays whole.
-            EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return Ok(None),
+            EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
         };
         let reach = Vec3::new(reach, reach, reach);
         corners.extend([center + reach, center + (-reach)]);
@@ -2172,7 +2180,8 @@ fn split_periodic_face_by_rim_chains(
                 EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_),
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_),
                 _,
             ) => return Ok(None),
         }
@@ -2972,6 +2981,7 @@ fn wire_loops_duplicate_cover(loops: &[Vec<OrientedPCurveEdge>], tol: f64) -> bo
             EdgeCurve::NurbsCurve(_) => 3,
             EdgeCurve::Hyperbola(_) => 4,
             EdgeCurve::Parabola(_) => 5,
+            EdgeCurve::PerpendicularCylinderSection(_) => 6,
         };
         if a <= b { (a, b, kind) } else { (b, a, kind) }
     };
@@ -3076,6 +3086,7 @@ fn loops_orphan_boundary_edges(
             EdgeCurve::NurbsCurve(_) => (3, None),
             EdgeCurve::Hyperbola(_) => (4, None),
             EdgeCurve::Parabola(_) => (5, None),
+            EdgeCurve::PerpendicularCylinderSection(_) => (6, None),
         };
         if mid.is_none() && (e.start_3d - e.end_3d).length() <= tol {
             return None;
@@ -4904,7 +4915,8 @@ fn split_cylinder_band_by_arrangement(
             EdgeCurve::Ellipse(_)
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         }
     }
     if sec_pieces.is_empty() {
@@ -6313,7 +6325,10 @@ fn edge_support(topo: &Topology, edge: remus_topology::edge::EdgeId, u: Vec3) ->
                 .map(|&p| dot(p))
                 .fold(f64::NEG_INFINITY, f64::max)
         }
-        EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
+        EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return None,
     };
     bound.is_finite().then_some(bound)
 }
@@ -6383,7 +6398,8 @@ fn section_on_face_boundary(
                     | EdgeCurve::Ellipse(_)
                     | EdgeCurve::NurbsCurve(_)
                     | EdgeCurve::Hyperbola(_)
-                    | EdgeCurve::Parabola(_) => false,
+                    | EdgeCurve::Parabola(_)
+                    | EdgeCurve::PerpendicularCylinderSection(_) => false,
                 },
                 EdgeCurve::Circle(on) => match edge.curve() {
                     EdgeCurve::Circle(rim) => {
@@ -6393,13 +6409,15 @@ fn section_on_face_boundary(
                     | EdgeCurve::Ellipse(_)
                     | EdgeCurve::NurbsCurve(_)
                     | EdgeCurve::Hyperbola(_)
-                    | EdgeCurve::Parabola(_) => false,
+                    | EdgeCurve::Parabola(_)
+                    | EdgeCurve::PerpendicularCylinderSection(_) => false,
                 },
                 // No exact identity proof for these carriers.
                 EdgeCurve::Ellipse(_)
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => false,
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => false,
             }
         })
 }
@@ -6569,7 +6587,9 @@ fn section_clear_of_face(
                     | EdgeCurve::NurbsCurve(_)
                     | EdgeCurve::Ellipse(_)
                     | EdgeCurve::Hyperbola(_)
-                    | EdgeCurve::Parabola(_) => match topo.vertex(edge.start()) {
+                    | EdgeCurve::Parabola(_)
+                    | EdgeCurve::PerpendicularCylinderSection(_) => match topo.vertex(edge.start())
+                    {
                         Ok(v) => v.point(),
                         Err(_) => return false,
                     },
@@ -10315,6 +10335,7 @@ fn split_face_2d_impl(
                     EdgeCurve::NurbsCurve(_) => 3,
                     EdgeCurve::Hyperbola(_) => 4,
                     EdgeCurve::Parabola(_) => 5,
+                    EdgeCurve::PerpendicularCylinderSection(_) => 6,
                 };
                 let midpoint = q(evaluate_edge_at_t(
                     &e.curve_3d,
@@ -10802,6 +10823,8 @@ fn plane_closed_loops_separate(
                 curve
                     .tangent_intersection(curve.project(edge.start_3d), curve.project(edge.end_3d)),
             ]),
+            // A non-planar carrier: no projected box proves separation.
+            EdgeCurve::PerpendicularCylinderSection(_) => None,
         }
     };
 
@@ -10965,7 +10988,9 @@ fn wire_inside_disc(
             EdgeCurve::NurbsCurve(curve) => curve.control_points().iter().all(|&p| inside(p, 0.0)),
             EdgeCurve::Circle(circle) => inside(circle.center(), circle.radius()),
             EdgeCurve::Ellipse(ellipse) => inside(ellipse.center(), ellipse.semi_major()),
-            EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
+            EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => false,
         })
 }
 
@@ -11066,7 +11091,8 @@ fn plane_internal_line_loops(
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => (s.start - s.end).length() > tol_linear,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => (s.start - s.end).length() > tol_linear,
         })
     {
         return None;

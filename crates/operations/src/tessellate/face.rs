@@ -76,7 +76,10 @@ pub(super) fn cylinder_has_non_standard_boundary(
                     all_line = false;
                 }
                 EdgeCurve::Line => {}
-                EdgeCurve::Circle(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+                EdgeCurve::Circle(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {
                     all_line = false;
                 }
             }
@@ -109,7 +112,8 @@ fn torus_has_trimmed_boundary(
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Ok(true),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(true),
         };
         let offset = circle.center() - torus.center();
         let normal = circle.normal();

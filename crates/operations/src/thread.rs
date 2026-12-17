@@ -1817,7 +1817,8 @@ fn glue(
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => false,
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => false,
             })
         };
     // A wire that is one closed coaxial circle of `radius`.
@@ -2020,7 +2021,8 @@ fn glue(
                     | EdgeCurve::NurbsCurve(_)
                     | EdgeCurve::Ellipse(_)
                     | EdgeCurve::Hyperbola(_)
-                    | EdgeCurve::Parabola(_) => None,
+                    | EdgeCurve::Parabola(_)
+                    | EdgeCurve::PerpendicularCylinderSection(_) => None,
                 })
             };
             let (Some(kept_sense), Some(cap_sense)) =
@@ -2199,7 +2201,8 @@ fn flush_end(topo: &mut Topology, end: &FlushEnd<'_>) -> Result<Option<FlushSpli
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         })
     };
     let mut direction = 0.0;
@@ -2722,7 +2725,8 @@ fn seam_direction(
                 EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => false,
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => false,
             };
             if !seam_like {
                 continue;

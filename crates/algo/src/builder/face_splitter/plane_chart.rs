@@ -83,7 +83,8 @@ fn parameter_on(edge: &BoundaryEdge, p: Point3, merge: f64) -> Option<f64> {
         EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return None,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return None,
     };
     let f = (t - ta) / (tb - ta);
     if !(f > 1e-9 && f < 1.0 - 1e-9) {
@@ -175,7 +176,8 @@ fn partition_admitted(
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => edge.strict_domain().ok()?,
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => edge.strict_domain().ok()?,
             };
             let (t_start, t_end, start, end) = if oe.is_forward() {
                 (d0, d1, ns, ne)

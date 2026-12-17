@@ -559,7 +559,8 @@ fn moved_tilted_cylinder_rims_and_near_rim_points_follow_the_analytic_solid() {
                         EdgeCurve::Line
                         | EdgeCurve::NurbsCurve(_)
                         | EdgeCurve::Hyperbola(_)
-                        | EdgeCurve::Parabola(_) => None,
+                        | EdgeCurve::Parabola(_)
+                        | EdgeCurve::PerpendicularCylinderSection(_) => None,
                     }
                 })
                 .collect();

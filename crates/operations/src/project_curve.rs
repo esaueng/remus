@@ -1525,7 +1525,8 @@ fn planar_loop_inside(
                 EdgeCurve::Line
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => {}
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {}
             }
         }
     }
@@ -1591,7 +1592,8 @@ fn full_axial_trim(
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Ok(false),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(false),
         }
     }
     Ok((1..=2).contains(&rims) && lines == 1 && seams.len() == 1)
@@ -1981,7 +1983,8 @@ fn boundary_edges(topo: &Topology, face: FaceId) -> Result<Vec<BoundaryEdge>, Pr
             | EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => data.strict_domain().map_err(|_| {
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => data.strict_domain().map_err(|_| {
                 ProjectCurveError::Operations(OperationsError::InvalidInput {
                     reason: "face boundary edge has no valid parameter range".to_string(),
                 })
@@ -2072,7 +2075,9 @@ fn edge_plane_crossings(
                 .map(|t| (t, hyperbola.evaluate(t)))
                 .collect()
         }
-        curve @ EdgeCurve::NurbsCurve(_) => return Err(uncertified_boundary(curve)),
+        curve @ (EdgeCurve::NurbsCurve(_) | EdgeCurve::PerpendicularCylinderSection(_)) => {
+            return Err(uncertified_boundary(curve));
+        }
     };
     Ok(roots)
 }
@@ -2206,7 +2211,8 @@ fn conic_angular_crossings(
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Ok(None),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
     };
     let mut roots = Vec::new();
     let (mut lo, end) = (edge.trim.0.min(edge.trim.1), edge.trim.0.max(edge.trim.1));
@@ -4336,7 +4342,8 @@ fn planar_prefix_inside_rim(
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Ok(false),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(false),
     };
     let image = std::array::from_fn(|i| {
         points[i]
@@ -5072,6 +5079,12 @@ fn sketch_one(
             )
             .map_err(|error| math_to_ops("sketch parabola image", error))?;
             Ok(PCurve::new(Curve2D::Nurbs(curve), 0.0, 1.0))
+        }
+        EdgeCurve::PerpendicularCylinderSection(_) => {
+            Err(ProjectCurveError::UnsupportedSourceCurve {
+                curve: "perpendicular_cylinder_section",
+                surface: "plane",
+            })
         }
         EdgeCurve::Hyperbola(hyperbola) => {
             let range = edge

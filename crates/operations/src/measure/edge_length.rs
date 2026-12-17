@@ -52,6 +52,30 @@ pub fn edge_length(
             }
             Ok(length)
         }
+        remus_topology::edge::EdgeCurve::PerpendicularCylinderSection(section) => {
+            // No closed form: the same composite Simpson rule as a NURBS
+            // span, on the carrier's exact speed.
+            let intervals = 50;
+            let lo = t0.min(t1);
+            let dt = (t1 - t0).abs() / f64::from(intervals);
+            let speed = |t: f64| -> Result<f64, crate::OperationsError> {
+                remus_math::traits::ParametricCurve::derivative_pair(section.as_ref(), t)
+                    .map(|(first, _)| first.length())
+                    .ok_or_else(|| crate::OperationsError::InvalidInput {
+                        reason: format!(
+                            "edge length: perpendicular section has no derivative at {t}"
+                        ),
+                    })
+            };
+            let mut length = 0.0;
+            for i in 0..intervals {
+                let a = f64::from(i).mul_add(dt, lo);
+                let b = a + dt;
+                let mid = f64::midpoint(a, b);
+                length += (dt / 6.0) * speed(mid)?.mul_add(4.0, speed(a)? + speed(b)?);
+            }
+            Ok(length)
+        }
         remus_topology::edge::EdgeCurve::Circle(circle) => Ok((t1 - t0).abs() * circle.radius()),
         remus_topology::edge::EdgeCurve::Ellipse(ellipse) => {
             if edge.is_closed() {

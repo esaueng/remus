@@ -508,7 +508,8 @@ fn quadrature_sphere_axis(
             | EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => continue,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => continue,
         };
         if (center - sphere.center()).length() <= r * 1e-10
             && (radius - r).abs() <= r * 1e-10
@@ -678,7 +679,10 @@ fn panel_breaks(curve: &EdgeCurve, from: f64, to: f64) -> Vec<f64> {
                 }
             }
         }
-        EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {}
+        EdgeCurve::Line
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => {}
     }
     breaks.push(hi);
     if from > to {
@@ -702,7 +706,9 @@ fn point_and_derivative(
             let ders = n.derivatives(t, 1);
             Some((Point3::new(0.0, 0.0, 0.0) + *ders.first()?, *ders.get(1)?))
         }
-        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => None,
+        EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     }
 }
 

@@ -2127,7 +2127,8 @@ fn is_corner_ledge(
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Ok(false),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(false),
         }
     }
     let [(first, first_ends), (second, second_ends)] = straight[..] else {

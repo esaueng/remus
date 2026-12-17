@@ -233,6 +233,18 @@ impl Rigid {
                 h.semi_major(),
                 h.semi_minor(),
             )?),
+            EdgeCurve::PerpendicularCylinderSection(s) => {
+                let d = s.data();
+                EdgeCurve::PerpendicularCylinderSection(Box::new(
+                    s.similarity_image(
+                        self.point(d.center),
+                        self.vec(d.small_axis),
+                        self.vec(d.large_axis),
+                        self.vec(d.small_axis.cross(d.large_axis)),
+                    )
+                    .map_err(|e| crate::perpendicular_section_refusal("exact sweep", e))?,
+                ))
+            }
             EdgeCurve::NurbsCurve(n) => EdgeCurve::NurbsCurve(self.nurbs(n)?),
         })
     }
@@ -679,6 +691,7 @@ fn read_segment(
         }
         other @ (EdgeCurve::Ellipse(_)
         | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_)
         | EdgeCurve::Hyperbola(_)
         | EdgeCurve::NurbsCurve(_)) => Err(unsupported(format!(
             "exact sweep paths are lines and circular arcs; path edge {index} is a {}",
@@ -1144,6 +1157,7 @@ fn analytic_side(
             _,
             EdgeCurve::Ellipse(_)
             | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::NurbsCurve(_),
         ) => Ok(None),
@@ -1298,7 +1312,8 @@ fn piece_sup(piece: &Piece, g: Vec3) -> f64 {
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => None,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     };
     if let Some((center, u, v, lo, hi)) = conic {
         let base = g.dot(to_vec(center));
@@ -1347,7 +1362,8 @@ fn profile_reach(loops: &[Loop], q: Point3) -> f64 {
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         };
         if let Some((center, radius)) = conic {
             let g = center - q;

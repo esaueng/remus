@@ -1341,6 +1341,19 @@ impl KeyWriter {
                 self.unit(c.u_axis());
                 self.unit(c.v_axis());
             }
+            EdgeCurve::PerpendicularCylinderSection(c) => {
+                let d = c.data();
+                self.word(7);
+                self.point(d.center);
+                self.unit(d.small_axis);
+                self.unit(d.large_axis);
+                self.length(d.small_radius);
+                self.length(d.large_radius);
+                self.word(match d.side {
+                    remus_math::analytic_intersection::PerpendicularSectionSide::Positive => 1,
+                    remus_math::analytic_intersection::PerpendicularSectionSide::Negative => 2,
+                });
+            }
             EdgeCurve::Hyperbola(c) => {
                 self.word(5);
                 self.point(c.center());

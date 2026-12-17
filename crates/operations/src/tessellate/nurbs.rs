@@ -455,6 +455,16 @@ fn compute_projected_range(
                         // Midpoint of the trimmed sub-arc; `project` is an
                         // exact inverse for both, so no wrap correction is
                         // needed as for the periodic conics above.
+                        EdgeCurve::PerpendicularCylinderSection(s) => {
+                            let (ts, te) =
+                                crate::authoritative_edge_domain(edge, "angular range section")?;
+                            let t = f64::midpoint(ts, te);
+                            let (u, _) = project(remus_math::traits::ParametricCurve::evaluate(
+                                s.as_ref(),
+                                t,
+                            ));
+                            angles.push(u);
+                        }
                         EdgeCurve::Hyperbola(h) => {
                             let (ts, te) =
                                 crate::authoritative_edge_domain(edge, "angular range hyperbola")?;

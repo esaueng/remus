@@ -149,7 +149,8 @@ pub fn refuse_trimmed_curved_edges(
             EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => false,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => false,
         };
         if straight || surfaces_same_domain(&offset_a.surface, &offset_b.surface, tolerance) {
             continue;

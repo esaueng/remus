@@ -105,7 +105,9 @@ fn edge_points(edge: &Edge) -> Vec<(f64, f64)> {
         EdgeCurve::Line | EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => {
             knot_pieces(&[], lo, hi, EXACT_PIECES)
         }
-        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => panic!("no wrapped edge is a conic"),
+        EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => panic!("no wrapped edge is a conic"),
     };
     let sense = if t0 <= t1 { 1.0 } else { -1.0 };
     let gauss = gauss_legendre_points(ORDER);
@@ -128,7 +130,9 @@ fn point_velocity(edge: &Edge, start: Point3, end: Point3, t: f64) -> (Point3, V
         EdgeCurve::Circle(c) => ParametricCurve::derivative_pair(c, t).unwrap().0,
         EdgeCurve::Ellipse(e) => ParametricCurve::derivative_pair(e, t).unwrap().0,
         EdgeCurve::NurbsCurve(n) => ParametricCurve::derivative_pair(n, t).unwrap().0,
-        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => panic!("no wrapped edge is a conic"),
+        EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => panic!("no wrapped edge is a conic"),
     };
     (point, velocity)
 }

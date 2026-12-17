@@ -515,6 +515,16 @@ impl KeyBuilder {
                 self.scalar(c.focal_length());
                 self.direction(c.u_axis());
             }
+            EdgeCurve::PerpendicularCylinderSection(c) => {
+                let d = c.data();
+                self.tag(7);
+                self.point(d.center);
+                self.direction(d.small_axis);
+                self.direction(d.large_axis);
+                self.scalar(d.small_radius);
+                self.scalar(d.large_radius);
+                self.scalar(d.side.sign());
+            }
         }
     }
 

@@ -261,6 +261,8 @@ fn build_brep_json(k: &crate::kernel::RemusKernel, solid: u32) -> serde_json::Va
                     "weights": n.weights().to_vec(),
                     "knots": n.knots().to_vec(),
                 }),
+                // `toBrepJson` refuses these edges; the fixtures hold none.
+                EdgeCurve::PerpendicularCylinderSection(_) => serde_json::Value::Null,
             };
             serde_json::json!({
                 "id": eid.index(),

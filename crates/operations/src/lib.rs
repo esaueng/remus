@@ -158,6 +158,19 @@ pub(crate) fn refuse_cavity_shells(
     })
 }
 
+/// The typed refusal for an operation that cannot carry an exact
+/// perpendicular cylinder section edge through `error`'s condition.
+#[cold]
+pub(crate) fn perpendicular_section_refusal(
+    operation: &'static str,
+    error: remus_math::analytic_intersection::PerpendicularSectionError,
+) -> OperationsError {
+    OperationsError::Unsupported {
+        operation,
+        reason: format!("perpendicular cylinder section edge: {error}"),
+    }
+}
+
 /// Resolve an edge's stored parameter authority without reconstructing it
 /// from endpoint projection.
 #[cfg_attr(target_arch = "wasm32", inline(never))]

@@ -412,6 +412,7 @@ pub(super) fn cone_line_follows_edge(
         EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
         | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_)
         | EdgeCurve::NurbsCurve(_) => return None,
     };
     Some(error.is_finite() && error + rounding <= tolerance)

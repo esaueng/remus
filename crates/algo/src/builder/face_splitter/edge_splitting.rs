@@ -152,7 +152,9 @@ fn split_edges_at_3d_points(
             // Unreachable: `gfa::reject_unsupported_curves` refuses these
             // curve types before the pipeline starts. A chord-based fallback
             // here would desync the split against the neighbouring face.
-            EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => Vec::new(),
+            EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => Vec::new(),
         };
 
         if splits.is_empty() {

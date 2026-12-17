@@ -175,7 +175,8 @@ pub fn convert_edges_to_elementary(
             | EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => continue,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => continue,
         };
         let start_vertex = topo.vertex(edge.start())?;
         let end_vertex = topo.vertex(edge.end())?;
@@ -369,7 +370,9 @@ fn mapped_trim(
             EdgeCurve::Ellipse(curve) => Ok(curve.project(point)),
             EdgeCurve::Hyperbola(curve) => Ok(curve.project(point)),
             EdgeCurve::Parabola(curve) => Ok(curve.project(point)),
-            EdgeCurve::Line | EdgeCurve::NurbsCurve(_) => Err(HealError::UpgradeFailed(format!(
+            EdgeCurve::Line
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => Err(HealError::UpgradeFailed(format!(
                 "edge {edge_id:?} has no analytic parameter map"
             ))),
         }
