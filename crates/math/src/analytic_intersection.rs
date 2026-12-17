@@ -21,6 +21,9 @@ use crate::vec::{Point3, Vec3};
 
 mod line_torus;
 pub use line_torus::LineTorusContact;
+pub use perpendicular_cylinders::{
+    PerpendicularCylinderSection, exact_perpendicular_cylinder_sections,
+};
 
 /// Tight arithmetic envelope for identities assembled from normalized carrier
 /// axes. A wider band is left unresolved by qualified callers; it is never
@@ -4350,6 +4353,19 @@ pub fn exact_cylinder_cylinder(
     let sc = (b * delta_vec.dot(a2) - delta_vec.dot(a1)) / (1.0 - b * b);
     let p0 = c1.origin() + a1 * sc;
 
+    let [e1, e2] = perpendicular_ellipses(p0, a1, a2, r1)?;
+    Ok(Some(vec![
+        ExactIntersectionCurve::Ellipse(e1),
+        ExactIntersectionCurve::Ellipse(e2),
+    ]))
+}
+
+fn perpendicular_ellipses(
+    p0: Point3,
+    a1: Vec3,
+    a2: Vec3,
+    r1: f64,
+) -> Result<[Ellipse3D; 2], MathError> {
     // Both ellipses: centre p0, semi-minor r along the common perpendicular,
     // semi-major r√2 along the in-plane diagonal.
     let semi_major = r1 * SQRT_2;
@@ -4360,10 +4376,242 @@ pub fn exact_cylinder_cylinder(
 
     let e1 = Ellipse3D::with_axes(p0, n1, semi_major, r1, u1, n1.cross(u1))?;
     let e2 = Ellipse3D::with_axes(p0, n2, semi_major, r1, u2, n2.cross(u2))?;
-    Ok(Some(vec![
-        ExactIntersectionCurve::Ellipse(e1),
-        ExactIntersectionCurve::Ellipse(e2),
-    ]))
+    Ok([e1, e2])
+}
+
+mod perpendicular_cylinders {
+    //! Closed-form sections of cylinders whose axes meet at a right angle.
+
+    use super::{EXACT_SECTION_IDENTITY_EPS, perpendicular_ellipses};
+    use crate::MathError;
+    use crate::curves::Ellipse3D;
+    use crate::surfaces::CylindricalSurface;
+    use crate::traits::ParametricCurve;
+    use crate::vec::{Point3, Vec3};
+    use std::f64::consts::{FRAC_PI_2, TAU};
+
+    /// One closed carrier of a perpendicular cylinder intersection.
+    ///
+    /// The full period is independent of the optional upper trim. Parameters are
+    /// angles in radians, increasing in the direction of the tangent. Reversing
+    /// a use traverses the same interval backwards, without changing carriers.
+    #[derive(Debug, Clone)]
+    pub struct PerpendicularCylinderSection {
+        carrier: Carrier,
+        upper: Option<(f64, f64)>,
+    }
+
+    #[derive(Debug, Clone)]
+    enum Carrier {
+        Ellipse(Ellipse3D),
+        Quartic {
+            center: Point3,
+            // Right-handed radial frame of the smaller cylinder, scaled by r.
+            u: Vec3,
+            v: Vec3,
+            // Signed smaller-cylinder axis, independent of the radial frame.
+            side: Vec3,
+            radius: f64,
+            gap: f64,
+        },
+    }
+
+    impl PerpendicularCylinderSection {
+        /// Portion on or above the plane through the crossing normal to the
+        /// **second** cylinder's positive axis. This does not infer which end
+        /// of a finite cylinder is exposed. A seam-crossing interval is given
+        /// unwrapped (its start can be negative). No other clipping is applied.
+        #[must_use]
+        pub const fn upper_domain(&self) -> Option<(f64, f64)> {
+            self.upper
+        }
+
+        /// The exact conic for an equal-radius pair, in the section's parameterization.
+        #[must_use]
+        pub const fn ellipse(&self) -> Option<&Ellipse3D> {
+            match &self.carrier {
+                Carrier::Ellipse(e) => Some(e),
+                Carrier::Quartic { .. } => None,
+            }
+        }
+    }
+
+    impl ParametricCurve for PerpendicularCylinderSection {
+        fn domain(&self) -> (f64, f64) {
+            (0.0, TAU)
+        }
+
+        fn evaluate(&self, t: f64) -> Point3 {
+            match &self.carrier {
+                Carrier::Ellipse(e) => e.evaluate(t),
+                Carrier::Quartic {
+                    center,
+                    u,
+                    v,
+                    side,
+                    radius,
+                    gap,
+                } => {
+                    let (s, c) = t.sin_cos();
+                    *center + *u * c + *v * s + *side * gap.hypot(radius * c)
+                }
+            }
+        }
+
+        fn tangent(&self, t: f64) -> Vec3 {
+            match &self.carrier {
+                Carrier::Ellipse(e) => e.tangent(t),
+                Carrier::Quartic {
+                    u,
+                    v,
+                    side,
+                    radius,
+                    gap,
+                    ..
+                } => {
+                    let (s, c) = t.sin_cos();
+                    let x = radius * c;
+                    let dh = -radius * s * (x / gap.hypot(x));
+                    *v * c - *u * s + *side * dh
+                }
+            }
+        }
+
+        fn derivative_pair(&self, t: f64) -> Option<(Vec3, Vec3)> {
+            match &self.carrier {
+                Carrier::Ellipse(e) => e.derivative_pair(t),
+                Carrier::Quartic {
+                    u,
+                    v,
+                    side,
+                    radius,
+                    gap,
+                    ..
+                } => {
+                    let (s, c) = t.sin_cos();
+                    let x = radius * c;
+                    let h = gap.hypot(x);
+                    // h = hypot(gap, x), h'' = (x/h)x'' + (gap/h)^2 x'^2/h.
+                    let transverse = radius * s * (gap / h);
+                    let ddh = transverse * (transverse / h) - x * (x / h);
+                    let dh = -radius * s * (x / h);
+                    Some((*v * c - *u * s + *side * dh, *side * ddh - *u * c - *v * s))
+                }
+            }
+        }
+    }
+
+    // A nonzero component along a coordinate axis is detectable even below the
+    // usual angular envelope. Allow roundoff only where products cancel.
+    fn zero_dot(a: Vec3, b: Vec3) -> bool {
+        let magnitude = (a.x() * b.x()).abs() + (a.y() * b.y()).abs() + (a.z() * b.z()).abs();
+        a.dot(b).abs() <= EXACT_SECTION_IDENTITY_EPS * magnitude
+    }
+
+    /// Returns both exact sections of two infinite cylinders with perpendicular,
+    /// intersecting axes.
+    ///
+    /// Returns `None` outside that family or when the frame
+    /// or scale cannot be resolved. No modeling tolerance is used for equality.
+    ///
+    /// For unequal radii let `r < R`, `a` be the small axis and `b` the large
+    /// axis. In the frame `(b, a × b, a)` at the crossing, the equations are
+    /// `x² + y² = r²` and `y² + z² = R²`. Set `(x,y) = r (cos t, sin t)`.
+    /// The returned sections have `z = ±sqrt((R-r)(R+r) + x²)`, positive first.
+    /// If the branch is smaller, only the first loop is upper. If larger, both
+    /// loops contribute the half with `cos t >= 0`.
+    ///
+    /// Exactly equal radii give the two smooth ellipses in the planes
+    /// `branch_height = ±run_height`, positive slope first. Each upper arc
+    /// connects the two shared pinch points.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MathError`] if construction of the equal-radius ellipses fails.
+    pub fn exact_perpendicular_cylinder_sections(
+        run: &CylindricalSurface,
+        branch: &CylindricalSurface,
+    ) -> Result<Option<[PerpendicularCylinderSection; 2]>, MathError> {
+        let (a, b) = (run.axis(), branch.axis());
+        let (r, big) = (
+            run.radius().min(branch.radius()),
+            run.radius().max(branch.radius()),
+        );
+        if !run.radius().is_finite()
+            || !branch.radius().is_finite()
+            || r < f64::MIN_POSITIVE
+            || big > f64::MAX / 4.0
+            || ![a, b]
+                .iter()
+                .all(|axis| (axis.length() - 1.0).abs() <= EXACT_SECTION_IDENTITY_EPS)
+            || !zero_dot(a, b)
+        {
+            return Ok(None);
+        }
+
+        // Compare the two axis feet at the crossing. Bound residuals by the
+        // smaller radius so remote axis origins cannot mask a skew pair.
+        let d = branch.origin() - run.origin();
+        if !zero_dot(d, a.cross(b)) {
+            return Ok(None);
+        }
+        let center = run.origin() + a * d.dot(a);
+        let other = branch.origin() - b * d.dot(b);
+        if !center.0.iter().all(|x| x.abs() <= f64::MAX / 4.0)
+            || !(center - other)
+                .0
+                .iter()
+                .all(|x| x.abs() <= EXACT_SECTION_IDENTITY_EPS * r)
+        {
+            return Ok(None);
+        }
+
+        let front = (-FRAC_PI_2, FRAC_PI_2);
+        if r.to_bits() == big.to_bits() {
+            let [first, second] = perpendicular_ellipses(center, a, b, r)?;
+            return Ok(Some([
+                PerpendicularCylinderSection {
+                    carrier: Carrier::Ellipse(first),
+                    upper: Some(front),
+                },
+                PerpendicularCylinderSection {
+                    carrier: Carrier::Ellipse(second),
+                    upper: Some((FRAC_PI_2, 3.0 * FRAC_PI_2)),
+                },
+            ]));
+        }
+
+        let branch_smaller = branch.radius() < run.radius();
+        let (small, large) = if branch_smaller { (b, a) } else { (a, b) };
+        // Factor before scaling: preserve even a one-ulp radius difference at
+        // the two closest approaches, without forming either squared radius.
+        let gap = big * (((big - r) / big) * (1.0 + r / big)).sqrt();
+        // At the closest approach the second derivative contains r² / gap.
+        // Refuse an unrepresentable derivative or two indistinguishable sides.
+        if !(r * (r / gap)).is_finite() || center + small * gap == center - small * gap {
+            return Ok(None);
+        }
+        let section = |side, upper| PerpendicularCylinderSection {
+            carrier: Carrier::Quartic {
+                center,
+                u: large * r,
+                v: small.cross(large) * r,
+                side,
+                radius: r,
+                gap,
+            },
+            upper,
+        };
+        let trims = if branch_smaller {
+            [Some((0.0, TAU)), None]
+        } else {
+            [Some(front); 2]
+        };
+        Ok(Some([section(small, trims[0]), section(-small, trims[1])]))
+    }
+
+    #[cfg(test)]
+    mod tests;
 }
 
 #[cfg(test)]

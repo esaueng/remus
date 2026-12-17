@@ -1,0 +1,175 @@
+#![allow(clippy::unwrap_used)]
+
+use super::*;
+use crate::analytic_intersection::{ExactIntersectionCurve, exact_cylinder_cylinder};
+
+const ORIGIN: Point3 = Point3::new(0.0, 0.0, 0.0);
+const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
+const Y: Vec3 = Vec3::new(0.0, 1.0, 0.0);
+const Z: Vec3 = Vec3::new(0.0, 0.0, 1.0);
+
+fn tee(run: f64, branch: f64) -> [PerpendicularCylinderSection; 2] {
+    let run = CylindricalSurface::new(Point3::new(-50.0, 0.0, 0.0), X, run).unwrap();
+    let branch = CylindricalSurface::new(ORIGIN, Z, branch).unwrap();
+    exact_perpendicular_cylinder_sections(&run, &branch)
+        .unwrap()
+        .unwrap()
+}
+
+fn check_carriers(run: &CylindricalSurface, branch: &CylindricalSurface, center: Point3) {
+    let sections = exact_perpendicular_cylinder_sections(run, branch)
+        .unwrap()
+        .unwrap();
+    for section in sections {
+        let (start, end) = section.domain();
+        assert_eq!((start, end), (0.0, TAU));
+        assert!((section.evaluate(start) - section.evaluate(end)).length() < 1e-12);
+        assert!((section.tangent(start) - section.tangent(end)).length() < 1e-12);
+        for i in 0..128 {
+            let t = TAU * f64::from(i) / 128.0;
+            let p = section.evaluate(t);
+            let (velocity, acceleration) = section.derivative_pair(t).unwrap();
+            assert_eq!(velocity, section.tangent(t));
+            assert!(velocity.length() > 0.0);
+            for cylinder in [run, branch] {
+                let axis = cylinder.axis();
+                let radial = |v: Vec3| v - axis * v.dot(axis);
+                let n = radial(p - cylinder.origin());
+                assert!((n.length() - cylinder.radius()).abs() < 1e-12);
+                // Differentiate the cylinder equation twice.
+                assert!(n.dot(velocity).abs() < 1e-10);
+                assert!((n.dot(acceleration) + radial(velocity).length_squared()).abs() < 1e-9);
+                let (u, v) = cylinder.project_point(p);
+                assert!((cylinder.evaluate(u, v) - p).length() < 1e-12);
+            }
+            let height = (p - center).dot(branch.axis());
+            if height.abs() > 1e-12 {
+                let upper = section.upper_domain().is_some_and(|(lo, hi)| {
+                    (lo..=hi).contains(&t) || (lo..=hi).contains(&(t - TAU))
+                });
+                assert_eq!(upper, height > 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn rotated_translated_axes_and_reversed_branch_with_independent_charts() {
+    let center = Point3::new(11.0, -7.0, 9.0);
+    let a = Vec3::new(1.0, 2.0, 2.0).normalize().unwrap();
+    let b = Vec3::new(2.0, 1.0, -2.0).normalize().unwrap();
+    for (r, s) in [(15.0, 12.0), (12.0, 15.0), (15.0, 15.0), (12.0, 12.0)] {
+        let run = CylindricalSurface::with_ref_dir(center - a * 24.0, a, r, Z).unwrap();
+        for direction in [b, -b] {
+            let branch =
+                CylindricalSurface::with_ref_dir(center + b * 15.0, direction, s, Y).unwrap();
+            check_carriers(&run, &branch, center);
+        }
+    }
+}
+
+#[test]
+fn larger_run_has_two_disjoint_loops_and_only_one_upper_loop() {
+    let [top, bottom] = tee(15.0, 12.0);
+    assert_eq!(top.upper_domain(), Some((0.0, TAU)));
+    assert_eq!(bottom.upper_domain(), None);
+    for (curve, sign) in [(top, 1.0), (bottom, -1.0)] {
+        assert!(curve.ellipse().is_none());
+        assert!((curve.evaluate(0.0) - Point3::new(12.0, 0.0, sign * 15.0)).length() < 1e-12);
+        assert!((curve.evaluate(FRAC_PI_2) - Point3::new(0.0, 12.0, sign * 9.0)).length() < 1e-12);
+        assert!((curve.tangent(0.0) - Y * 12.0).length() < 1e-12);
+    }
+}
+
+#[test]
+fn larger_branch_has_four_distinct_foot_endpoints() {
+    for (curve, x) in tee(12.0, 15.0).into_iter().zip([9.0, -9.0]) {
+        assert!(curve.ellipse().is_none());
+        let (start, end) = curve.upper_domain().unwrap();
+        assert_eq!((start, end), (-FRAC_PI_2, FRAC_PI_2));
+        assert!((curve.evaluate(start) - Point3::new(x, 12.0, 0.0)).length() < 1e-12);
+        assert!((curve.evaluate(end) - Point3::new(x, -12.0, 0.0)).length() < 1e-12);
+        assert!((curve.evaluate(0.0).z() - 12.0).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn equal_tee_walls_retain_the_two_legacy_ellipses_and_shared_pinches() {
+    for r in [15.0, 12.0] {
+        let run = CylindricalSurface::new(ORIGIN, X, r).unwrap();
+        let branch = CylindricalSurface::new(ORIGIN, Z, r).unwrap();
+        let legacy = exact_cylinder_cylinder(&run, &branch).unwrap().unwrap();
+        assert_eq!(legacy.len(), 2);
+        for ((curve, old), sign) in tee(r, r).into_iter().zip(legacy).zip([1.0, -1.0]) {
+            let ExactIntersectionCurve::Ellipse(e) = old else {
+                unreachable!()
+            };
+            let (lo, hi) = curve.upper_domain().unwrap();
+            let mid = lo.midpoint(hi);
+            assert!((curve.evaluate(lo) - Point3::new(0.0, -sign * r, 0.0)).length() < 1e-12);
+            assert!((curve.evaluate(hi) - Point3::new(0.0, sign * r, 0.0)).length() < 1e-12);
+            assert!((curve.evaluate(mid) - Point3::new(sign * r, 0.0, r)).length() < 1e-12);
+            assert_eq!(curve.ellipse().unwrap().evaluate(mid), e.evaluate(mid));
+            assert_eq!(curve.tangent(mid), e.tangent(mid));
+        }
+    }
+}
+
+#[test]
+fn one_ulp_difference_keeps_both_sides_at_near_tangency() {
+    let small = 15.0_f64;
+    let large = small.next_up();
+    let run = CylindricalSurface::new(ORIGIN, X, large).unwrap();
+    let branch = CylindricalSurface::new(ORIGIN, Z, small).unwrap();
+    assert!(exact_cylinder_cylinder(&run, &branch).unwrap().is_some());
+    let gap = ((large - small) * (large + small)).sqrt();
+    for (r, s, axis) in [(large, small, Z), (small, large, X)] {
+        for (section, sign) in tee(r, s).into_iter().zip([1.0, -1.0]) {
+            assert!(section.ellipse().is_none());
+            for t in [FRAC_PI_2, 3.0 * FRAC_PI_2] {
+                let height = (section.evaluate(t) - ORIGIN).dot(axis);
+                assert!((height / gap - sign).abs() < 1e-14);
+                let (d1, d2) = section.derivative_pair(t).unwrap();
+                assert!(d1.length().is_finite());
+                assert!((d2.dot(axis) * gap / small.powi(2) - sign).abs() < 1e-14);
+            }
+        }
+    }
+}
+
+#[test]
+fn refuses_unqualified_axes_and_non_finite_input() {
+    let run = CylindricalSurface::new(ORIGIN, X, 15.0).unwrap();
+    for (origin, axis, radius) in [
+        (ORIGIN, X, 12.0),
+        (ORIGIN, Vec3::new(1e-16, 0.0, 1.0), 12.0),
+        (Point3::new(0.0, 4e-15, 0.0), Z, 15.0_f64.next_up()),
+        (ORIGIN, Vec3::new(1e-12, 0.0, 1.0), 12.0),
+        (Point3::new(0.0, 1e-12, 0.0), Z, 15.0),
+        (Point3::new(0.0, f64::NAN, 0.0), Z, 15.0),
+        (ORIGIN, Z, f64::INFINITY),
+        (ORIGIN, Z, f64::NAN),
+    ] {
+        let branch = CylindricalSurface::new(origin, axis, radius).unwrap();
+        assert!(
+            exact_perpendicular_cylinder_sections(&run, &branch)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn near_equal_extreme_scales_do_not_square_the_radii() {
+    for r in [1e-180_f64, 1e180] {
+        let big = r.next_up();
+        let run = CylindricalSurface::new(ORIGIN, X, big).unwrap();
+        let branch = CylindricalSurface::new(ORIGIN, Z, r).unwrap();
+        let [top, bottom] = exact_perpendicular_cylinder_sections(&run, &branch)
+            .unwrap()
+            .unwrap();
+        let gap = (big - r).sqrt() * (big + r).sqrt();
+        assert!((top.evaluate(FRAC_PI_2).z() / gap - 1.0).abs() < 1e-14);
+        assert!((bottom.evaluate(FRAC_PI_2).z() / gap + 1.0).abs() < 1e-14);
+    }
+}
