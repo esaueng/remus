@@ -1,0 +1,530 @@
+//! Adaptive sampling of exact unequal perpendicular cylinder sections
+//! (`EdgeCurve::PerpendicularCylinderSection`).
+//!
+//! A whole-loop speed and curvature bound sized one uniform step for the
+//! entire trim: a full turn of the `r = 12`, `R = 12.01` section at
+//! deflection 0.005 and angular tolerance 0.5 asked for 18 826 points and
+//! was refused past the 16 384-point edge budget. The sections only turn
+//! sharply near their quarter turns (`cos t = 0`, where the loop is closest
+//! to the small cylinder's centre plane); these tests pin that every path
+//! samples one adaptive, bounded sequence instead, that it honours the
+//! deflection and the angular tolerance on the exact curve, and that a real
+//! solid bounded by such edges meshes closed.
+
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::float_cmp,
+    clippy::print_stderr
+)]
+
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+use remus_math::analytic_intersection::{
+    PerpendicularCylinderSectionCurve, PerpendicularCylinderSectionData, PerpendicularSectionSide,
+    exact_perpendicular_cylinder_sections,
+};
+use remus_math::surfaces::CylindricalSurface;
+use remus_math::traits::ParametricCurve;
+use remus_math::vec::{Point3, Vec3};
+use remus_topology::Topology;
+use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
+use remus_topology::face::{Face, FaceSurface};
+use remus_topology::shell::Shell;
+use remus_topology::solid::{Solid, SolidId};
+use remus_topology::vertex::Vertex;
+use remus_topology::wire::{OrientedEdge, Wire};
+
+use crate::tessellate::edge_sampling::{
+    edge_sample_count, sample_edge, sample_edge_with_params, sample_wire_positions,
+};
+use crate::tessellate::{
+    TriangleMesh, boundary_edge_count, non_manifold_edge_count,
+    tessellate_solid_grouped_with_tolerance,
+};
+
+const ORIGIN: Point3 = Point3::new(0.0, 0.0, 0.0);
+const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
+const Z: Vec3 = Vec3::new(0.0, 0.0, 1.0);
+const BUDGET: usize = 16_384;
+
+/// The section of the small cylinder (axis `z`, radius `r`) with the large
+/// one (axis `x`, radius `big`) through the origin: `(r cos t, r sin t,
+/// ±hypot(g, r cos t))`.
+fn carrier(r: f64, big: f64, side: PerpendicularSectionSide) -> PerpendicularCylinderSectionCurve {
+    PerpendicularCylinderSectionCurve::new(PerpendicularCylinderSectionData {
+        center: ORIGIN,
+        small_axis: Z,
+        large_axis: X,
+        small_radius: r,
+        large_radius: big,
+        side,
+    })
+    .unwrap()
+}
+
+/// An edge on `curve` over `trim`, closed (one vertex) for a whole period.
+fn section_edge(
+    topo: &mut Topology,
+    curve: &PerpendicularCylinderSectionCurve,
+    trim: (f64, f64),
+) -> EdgeId {
+    let start = topo.add_vertex(Vertex::new(curve.evaluate(trim.0), 1e-7));
+    let end = if (trim.1 - trim.0).abs() == TAU {
+        start
+    } else {
+        topo.add_vertex(Vertex::new(curve.evaluate(trim.1), 1e-7))
+    };
+    let mut edge = Edge::new(
+        start,
+        end,
+        EdgeCurve::PerpendicularCylinderSection(Box::new(curve.clone())),
+    );
+    edge.set_trim(Some(trim));
+    topo.add_edge(edge)
+}
+
+/// The edge's shared sample sequence: points and their parameters.
+fn samples(
+    topo: &Topology,
+    edge: EdgeId,
+    deflection: f64,
+    angular_tol: f64,
+) -> (Vec<Point3>, Vec<f64>) {
+    let (points, params) = sample_edge_with_params(
+        topo,
+        topo.edge(edge).unwrap(),
+        deflection,
+        angular_tol,
+        false,
+    )
+    .unwrap();
+    let params = params
+        .into_iter()
+        .map(|p| p.expect("every section sample keeps its parameter"))
+        .collect();
+    (points, params)
+}
+
+fn segment_distance(p: Point3, a: Point3, b: Point3) -> f64 {
+    let ab = b - a;
+    let len2 = ab.dot(ab);
+    let s = if len2 > 0.0 {
+        ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p - (a + ab * s)).length()
+}
+
+fn angle(a: Vec3, b: Vec3) -> f64 {
+    let (a, b) = (a.normalize().unwrap(), b.normalize().unwrap());
+    a.cross(b).length().atan2(a.dot(b))
+}
+
+/// The largest chord sag and the largest tangent turn inside any segment,
+/// read densely on the exact curve between consecutive sample parameters.
+fn chord_and_turn(curve: &PerpendicularCylinderSectionCurve, params: &[f64]) -> (f64, f64) {
+    const DENSE: u32 = 64;
+    let mut sag: f64 = 0.0;
+    let mut turn: f64 = 0.0;
+    for pair in params.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let (pa, pb) = (curve.evaluate(a), curve.evaluate(b));
+        let ta = curve.tangent(a);
+        for k in 1..=DENSE {
+            let t = (b - a).mul_add(f64::from(k) / f64::from(DENSE), a);
+            sag = sag.max(segment_distance(curve.evaluate(t), pa, pb));
+            turn = turn.max(angle(ta, curve.tangent(t)));
+        }
+    }
+    (sag, turn)
+}
+
+/// Sampling a trim of the section: the count every caller sees, the shared
+/// sequence's parameters (endpoints exact, monotone, strictly inside the
+/// trim otherwise), its points on the curve and its chord and turn bounds.
+fn check_trim(
+    curve: &PerpendicularCylinderSectionCurve,
+    trim: (f64, f64),
+    deflection: f64,
+    angular_tol: f64,
+) -> usize {
+    let mut topo = Topology::new();
+    let edge = section_edge(&mut topo, curve, trim);
+    let count = edge_sample_count(topo.edge(edge).unwrap(), deflection, angular_tol, false);
+    let (points, params) = samples(&topo, edge, deflection, angular_tol);
+    assert_eq!(count.unwrap(), points.len(), "{trim:?}: one count for all");
+    assert!(points.len() <= BUDGET);
+    assert!(points.len() >= 5, "at least four segments");
+    assert_eq!(params[0].to_bits(), trim.0.to_bits());
+    assert_eq!(params[params.len() - 1].to_bits(), trim.1.to_bits());
+    let rising = trim.1 > trim.0;
+    for pair in params.windows(2) {
+        assert!(
+            (pair[1] > pair[0]) == rising,
+            "{trim:?}: monotone parameters"
+        );
+    }
+    let start = topo
+        .vertex(topo.edge(edge).unwrap().start())
+        .unwrap()
+        .point();
+    let end = topo.vertex(topo.edge(edge).unwrap().end()).unwrap().point();
+    assert_eq!(points[0], start, "first sample is the start vertex");
+    assert_eq!(
+        points[points.len() - 1],
+        end,
+        "last sample is the end vertex"
+    );
+    for (point, &t) in points.iter().zip(&params).skip(1).take(points.len() - 2) {
+        assert_eq!(
+            *point,
+            curve.evaluate(t),
+            "points are the curve at the params"
+        );
+    }
+    let (sag, turn) = chord_and_turn(curve, &params);
+    assert!(
+        sag <= deflection * (1.0 + 1e-9),
+        "{trim:?}: sag {sag} over {deflection}"
+    );
+    assert!(
+        angular_tol <= 0.0 || turn <= angular_tol * (1.0 + 1e-9),
+        "{trim:?}: turn {turn} over {angular_tol}"
+    );
+    points.len()
+}
+
+/// The reported case: a full turn of `r = 12`, `R = 12.01` at 0.005 / 0.5
+/// was sized at 18 826 points (over the budget) and refused.
+#[test]
+fn full_turn_close_radii_section_fits_the_budget() {
+    let curve = carrier(12.0, 12.01, PerpendicularSectionSide::Positive);
+    let mut topo = Topology::new();
+    let edge = section_edge(&mut topo, &curve, (0.0, TAU));
+    let count = edge_sample_count(topo.edge(edge).unwrap(), 0.005, 0.5, false);
+    eprintln!("r 12, R 12.01, full turn, 0.005 / 0.5: {count:?} points");
+    let sampled = sample_edge(&topo, topo.edge(edge).unwrap(), 0.005, 0.5, false);
+    assert!(sampled.is_ok(), "{sampled:?}");
+    let n = check_trim(&curve, (0.0, TAU), 0.005, 0.5);
+    eprintln!("adaptive: {n} points");
+    assert!(n <= 1024, "{n} points");
+}
+
+/// `R = 12.001` was over the budget even for a quarter trim.
+#[test]
+fn quarter_trims_of_nearer_radii_fit_the_budget() {
+    for big in [12.001, 12.0001] {
+        for side in [
+            PerpendicularSectionSide::Positive,
+            PerpendicularSectionSide::Negative,
+        ] {
+            let curve = carrier(12.0, big, side);
+            for trim in [
+                (0.0, FRAC_PI_2),
+                (FRAC_PI_2 - 0.7, PI - 0.7),
+                (1.0, 1.0 + FRAC_PI_2),
+            ] {
+                let mut topo = Topology::new();
+                let edge = section_edge(&mut topo, &curve, trim);
+                let count = edge_sample_count(topo.edge(edge).unwrap(), 0.005, 0.5, false);
+                eprintln!("R {big}, {side:?}, {trim:?}: {count:?} points");
+                let n = check_trim(&curve, trim, 0.005, 0.5);
+                assert!(n <= 512, "R {big}, {trim:?}: {n} points");
+            }
+        }
+    }
+}
+
+/// Whole and partial trims from seams on and off the quarter turns, rising
+/// and falling, of close and regular radius pairs, on both loops.
+#[test]
+fn trims_from_any_start_honour_the_tolerances() {
+    for (r, big) in [(12.0, 12.01), (12.0, 13.0), (5.0, 10.0), (0.5, 40.0)] {
+        for side in [
+            PerpendicularSectionSide::Positive,
+            PerpendicularSectionSide::Negative,
+        ] {
+            let curve = carrier(r, big, side);
+            for start in [0.0, FRAC_PI_2, 0.3, -2.0, 5.0, 3.0 * FRAC_PI_2] {
+                for (deflection, angular_tol) in [(0.005, 0.5), (0.05, 0.0), (0.001, 0.1)] {
+                    check_trim(&curve, (start, start + TAU), deflection, angular_tol);
+                    check_trim(&curve, (start, start + 1.3), deflection, angular_tol);
+                    check_trim(&curve, (start + 1.3, start), deflection, angular_tol);
+                }
+            }
+        }
+    }
+}
+
+/// Regular radii keep a count of the same order as the uniform sizing.
+#[test]
+fn regular_radii_counts_stay_modest() {
+    let curve = carrier(5.0, 10.0, PerpendicularSectionSide::Positive);
+    let n = check_trim(&curve, (0.0, TAU), 0.005, 0.5);
+    eprintln!("r 5, R 10, full turn, 0.005 / 0.5: {n} points");
+    assert!(n <= 260, "{n} points");
+}
+
+/// Radii one unit in the last place apart: the gap is 2e-7, the loop turns
+/// a right angle within a few 1e-8 radians of each quarter turn, and the
+/// count grows only with the logarithm of how close the radii are.
+#[test]
+fn nearly_equal_radii_refine_only_at_the_quarter_turns() {
+    for big in [12.0 * (1.0 + 1e-9), 12.0f64.next_up()] {
+        let curve = carrier(12.0, big, PerpendicularSectionSide::Negative);
+        for trim in [(0.0, TAU), (0.4, 0.4 + TAU), (1.0, 2.0)] {
+            let n = check_trim(&curve, trim, 0.005, 0.5);
+            eprintln!("R {big:e}, {trim:?}: {n} points");
+            assert!(n <= 2048, "R {big}, {trim:?}: {n} points");
+        }
+    }
+}
+
+/// The real #2459 sections, from both operand orders (small cylinder as the
+/// run or as the branch), on both loops.
+#[test]
+fn constructed_sections_from_both_operand_orders() {
+    let small = CylindricalSurface::new(ORIGIN, Z, 12.0).unwrap();
+    let large = CylindricalSurface::new(ORIGIN, X, 12.01).unwrap();
+    for (run, branch) in [(&small, &large), (&large, &small)] {
+        let sections = exact_perpendicular_cylinder_sections(run, branch)
+            .unwrap()
+            .unwrap();
+        for section in &sections {
+            let curve = PerpendicularCylinderSectionCurve::from_section(run, branch, section)
+                .unwrap()
+                .unwrap();
+            let n = check_trim(&curve, (0.0, TAU), 0.005, 0.5);
+            assert!(n <= 1024, "{n} points");
+        }
+    }
+}
+
+/// The carrier traced the other way over the negated trim samples the same
+/// points in reverse; a reversed use in a wire walks the same samples back.
+#[test]
+fn reversal_keeps_the_sequence() {
+    let curve = carrier(12.0, 12.01, PerpendicularSectionSide::Positive);
+    let reversed = curve.reversed().unwrap();
+    for trim in [(0.0, TAU), (0.3, 2.9), (-1.0, 3.5)] {
+        let mut topo = Topology::new();
+        let forward = section_edge(&mut topo, &curve, trim);
+        let backward = section_edge(&mut topo, &reversed, (-trim.1, -trim.0));
+        let (points, params) = samples(&topo, forward, 0.005, 0.5);
+        let (back_points, back_params) = samples(&topo, backward, 0.005, 0.5);
+        assert_eq!(points.len(), back_points.len(), "{trim:?}");
+        for (i, (p, t)) in points.iter().zip(&params).enumerate() {
+            let j = points.len() - 1 - i;
+            assert_eq!(t.to_bits(), (-back_params[j]).to_bits(), "{trim:?} {i}");
+            assert!((*p - back_points[j]).length() <= 1e-12, "{trim:?} {i}");
+        }
+
+        // A reversed use walks the forward use's samples backward, each
+        // half-open in traversal order.
+        let wire_of =
+            |forward_use| Wire::new(vec![OrientedEdge::new(forward, forward_use)], false).unwrap();
+        let (there, back) = (wire_of(true), wire_of(false));
+        let there = sample_wire_positions(&topo, &there, 1e-10, 0.005, 0.5).unwrap();
+        let back = sample_wire_positions(&topo, &back, 1e-10, 0.005, 0.5).unwrap();
+        let n = points.len();
+        let interior =
+            |a: &[Point3], b: &[Point3]| a.iter().zip(b).all(|(p, q)| (*p - *q).length() <= 1e-12);
+        assert!(interior(&there[1..], &points[1..n - 1]), "{trim:?} forward");
+        let mut walked_back: Vec<Point3> = back[1..].to_vec();
+        walked_back.reverse();
+        assert!(
+            interior(&walked_back, &points[1..n - 1]),
+            "{trim:?} reversed"
+        );
+    }
+}
+
+/// A deflection no budget can honour is refused, with the edge budget named.
+#[test]
+fn exhausted_budget_is_refused() {
+    let curve = carrier(12.0, 12.01, PerpendicularSectionSide::Positive);
+    let mut topo = Topology::new();
+    let edge = section_edge(&mut topo, &curve, (0.0, TAU));
+    let refused = sample_edge(&topo, topo.edge(edge).unwrap(), 1e-9, 0.5, false).unwrap_err();
+    assert!(refused.to_string().contains("16384"), "{refused}");
+    let refused = edge_sample_count(topo.edge(edge).unwrap(), 1e-9, 0.5, false).unwrap_err();
+    assert!(refused.to_string().contains("16384"), "{refused}");
+    let wire = Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap();
+    assert!(sample_wire_positions(&topo, &wire, 1e-10, 1e-9, 0.5).is_err());
+}
+
+/// The solid inside both cylinders: the small cylinder's wall between the
+/// two section loops (seamed at `seam`) and the two patches of the large
+/// cylinder the loops bound.
+fn inside_both(r: f64, big: f64, seam: f64) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let upper = carrier(r, big, PerpendicularSectionSide::Positive);
+    let lower = carrier(r, big, PerpendicularSectionSide::Negative);
+    let trim = (seam, seam + TAU);
+    let top = section_edge(&mut topo, &upper, trim);
+    let bottom = section_edge(&mut topo, &lower, trim);
+    let (top_v, bottom_v) = (
+        topo.edge(top).unwrap().start(),
+        topo.edge(bottom).unwrap().start(),
+    );
+    let mut seam_edge = Edge::new(bottom_v, top_v, EdgeCurve::Line);
+    seam_edge.set_trim(Some((0.0, 1.0)));
+    let seam_edge = topo.add_edge(seam_edge);
+
+    let wall = topo.add_wire(
+        Wire::new(
+            vec![
+                OrientedEdge::new(bottom, true),
+                OrientedEdge::new(seam_edge, true),
+                OrientedEdge::new(top, false),
+                OrientedEdge::new(seam_edge, false),
+            ],
+            true,
+        )
+        .unwrap(),
+    );
+    let ref_dir = Vec3::new(seam.cos(), seam.sin(), 0.0);
+    let wall = topo.add_face(Face::new(
+        wall,
+        vec![],
+        FaceSurface::Cylinder(CylindricalSurface::with_ref_dir(ORIGIN, Z, r, ref_dir).unwrap()),
+    ));
+    let cap = |topo: &mut Topology, edge: EdgeId, forward: bool, ref_dir: Vec3| {
+        let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, forward)], true).unwrap());
+        topo.add_face(Face::new(
+            wire,
+            vec![],
+            FaceSurface::Cylinder(
+                CylindricalSurface::with_ref_dir(ORIGIN, X, big, ref_dir).unwrap(),
+            ),
+        ))
+    };
+    // Each patch's chart seam faces away from it.
+    let roof = cap(&mut topo, top, true, -Z);
+    let floor = cap(&mut topo, bottom, false, Z);
+    let shell = topo.add_shell(Shell::new(vec![wall, roof, floor]).unwrap());
+    let solid = topo.add_solid(Solid::new(shell, vec![]));
+    (topo, solid)
+}
+
+/// Composite Simpson over `[a, b]`.
+fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+    let n = 100_000u32;
+    let h = (b - a) / f64::from(n);
+    let mut sum = f(a) + f(b);
+    for i in 1..n {
+        let w = if i % 2 == 1 { 4.0 } else { 2.0 };
+        sum += w * f(f64::from(i).mul_add(h, a));
+    }
+    sum * h / 3.0
+}
+
+/// Exact volume of the solid inside both cylinders, the area of its wall
+/// on the small cylinder and of each patch of the large one, with
+/// `y = r sin θ` across the small disc.
+fn inside_both_measures(r: f64, big: f64) -> (f64, f64, f64) {
+    let g = (big - r).sqrt() * (big + r).sqrt();
+    let volume = simpson(
+        |theta| {
+            let (s, c) = theta.sin_cos();
+            4.0 * r * r * c * c * (big * big - r * r * s * s).sqrt()
+        },
+        -FRAC_PI_2,
+        FRAC_PI_2,
+    );
+    let wall = simpson(|t| 2.0 * r * g.hypot(r * t.cos()), 0.0, TAU);
+    let patch = simpson(
+        |theta| {
+            let (s, c) = theta.sin_cos();
+            2.0 * r * r * c * c * big / (big * big - r * r * s * s).sqrt()
+        },
+        -FRAC_PI_2,
+        FRAC_PI_2,
+    );
+    (volume, wall, patch)
+}
+
+/// Per-face `(area, signed volume)` of a grouped solid mesh, in face order.
+fn face_measures(mesh: &TriangleMesh, offsets: &[u32]) -> Vec<(f64, f64)> {
+    offsets
+        .windows(2)
+        .map(|range| {
+            let (mut area, mut volume) = (0.0, 0.0);
+            let indices = &mesh.indices[range[0] as usize..range[1] as usize];
+            for tri in indices.chunks_exact(3) {
+                let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[tri[k] as usize] - ORIGIN);
+                volume += a.dot(b.cross(c)) / 6.0;
+                area += (b - a).cross(c - a).length() / 2.0;
+            }
+            (area, volume)
+        })
+        .collect()
+}
+
+const SOLID_CASES: [(f64, f64, f64, f64); 3] = [
+    (12.0, 12.01, 0.005, 0.5),
+    (12.0, 13.0, 0.01, 0.5),
+    (5.0, 10.0, 0.01, 0.3),
+];
+
+/// The solid bounded by the reported section meshes closed and manifold
+/// from seams on and off the quarter turns (before, the 12 / 12.01 pair was
+/// refused at its sections), and both patches the sections bound alone
+/// mesh to their exact area within the chord slab.
+#[test]
+fn solid_bounded_by_sections_meshes_watertight() {
+    for (r, big, deflection, angular_tol) in SOLID_CASES {
+        let (_, _, patch) = inside_both_measures(r, big);
+        for seam in [0.0, 0.3, FRAC_PI_2, 2.0] {
+            let case = format!("r {r}, R {big}, seam {seam}");
+            let (topo, solid) = inside_both(r, big, seam);
+            let (mesh, offsets) =
+                tessellate_solid_grouped_with_tolerance(&topo, solid, deflection, angular_tol)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(boundary_edge_count(&mesh), 0, "{case}: open");
+            assert_eq!(non_manifold_edge_count(&mesh), 0, "{case}: non-manifold");
+            let faces = face_measures(&mesh, &offsets);
+            assert_eq!(faces.len(), 3, "{case}");
+            for &(area, _) in &faces[1..] {
+                assert!(
+                    (area - patch).abs() <= deflection * patch,
+                    "{case}: patch area {area} of {patch}"
+                );
+            }
+        }
+    }
+}
+
+/// Ready repro (pre-existing, not edge sampling): the solid's wall on the
+/// small cylinder, between the two section rims, meshes through the chart
+/// CDT about 10 % (R = 13) to 15 % (R = 12.01) over its exact area, and the
+/// solid's volume about 17 % low. The base's uniform section sampling gave
+/// the same wall at R = 13 (area 1572 of 1425), so this is the wall's face
+/// mesher, not the rim samples.
+#[test]
+#[ignore = "ready repro: cylinder wall between section rims meshes over-area"]
+fn solid_bounded_by_sections_meshes_its_volume() {
+    for (r, big, deflection, angular_tol) in SOLID_CASES {
+        let (volume, wall, _) = inside_both_measures(r, big);
+        for seam in [0.0, 0.3] {
+            let (topo, solid) = inside_both(r, big, seam);
+            let (mesh, offsets) =
+                tessellate_solid_grouped_with_tolerance(&topo, solid, deflection, angular_tol)
+                    .unwrap();
+            let faces = face_measures(&mesh, &offsets);
+            let area: f64 = faces.iter().map(|f| f.0).sum();
+            let meshed: f64 = faces.iter().map(|f| f.1).sum();
+            assert!(
+                (faces[0].0 - wall).abs() <= deflection * wall,
+                "r {r}, R {big}, seam {seam}: wall area {} of {wall}",
+                faces[0].0
+            );
+            assert!(
+                (meshed - volume).abs() <= deflection * area,
+                "r {r}, R {big}, seam {seam}: volume {meshed} of {volume}"
+            );
+        }
+    }
+}

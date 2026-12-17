@@ -81,7 +81,7 @@ round the smaller cylinder, with period `2π`.
 | `translated(offset)` | Exact translation, re-validated. Parameters and trims carry over. |
 | `reversed()` | The same loop traced the other way: `S → −S` and `side → −side`, so `reversed().evaluate(−t) == evaluate(t)`. A trim `(t0, t1)` becomes `(−t1, −t0)`. |
 | `similarity_image(center, S', L', N')` | The image under an orientation-preserving similarity, given the images of `S`, `L` and `S × L`. Each image is divided by its own length ratio. Translations, exact axis permutations and sign changes, and power-of-two scales therefore carry the axes over bit for bit. Mirrors are refused (`OrientationReversing`), and so are non-uniform maps (`NotSimilarity`). A general rotation rounds the axes off exact orthogonality and is refused (`AxesNotPerpendicular`), as #2459's construction would refuse that pair. |
-| `speed_bound()`, `curvature_radius_bound()` | Whole-loop bounds `|C'| ≤ hypot(r, r²/g)` and curvature `≤ 1/r + 2/g`, used for chord-error sampling. |
+| `speed_bound()`, `curvature_radius_bound()` | Whole-loop bounds `|C'| ≤ hypot(r, r²/g)` and curvature `≤ 1/r + 2/g`. Tessellation no longer sizes samples by them (see below). |
 
 ### Edge rules
 
@@ -131,7 +131,33 @@ silently.
 - similarity transforms (`transform`, exact sweep, in-place helix end caps);
 - angle-based trims and splits (`blend` trimmer, `split_types::sub_trim`);
 - whole-loop bounds (`remus_geometry::bounds::curve::perpendicular_section_bounds`, chamfer clearance);
-- chord sampling for tessellation and measurement, sized by the bounds above.
+- adaptive chord sampling for tessellation (see below).
+
+### Tessellation sampling
+
+The whole-loop bounds above give one uniform step for the entire trim, and
+near equal radii that step is set by the quarter turns (`cos t = 0`), where
+`|h''| = r²/g`. A full turn of `r = 12`, `R = 12.01` at deflection 0.005 and
+angular tolerance 0.5 asked for 18 826 points and was refused past the
+16 384-point edge budget; `R = 12.001` was refused even for a quarter trim.
+
+`operations/src/tessellate/edge_sampling/section.rs` bisects the stored
+trim instead and accepts each piece once bounds over that piece alone
+certify it: chord sag at most `M₂ w² / 8` and tangent turn at most
+`w M₂ / r`, with `M₂ ≥ max |C''|` from the extremes of `|cos t|` over the
+piece and `|C'| ≥ r`. Only pieces near a quarter turn are refined, so the
+count grows with the logarithm of `1/g`: the reported full turn takes 185
+points, a quarter trim at `R = 12.001` 46, and a full turn with radii one
+unit in the last place apart 249. The sequence has at least four segments,
+keeps the trim's exact ends, and is refused once it would pass the edge
+budget.
+
+Every deflection-driven sampler of the edge shares that sequence: the
+sample count, the shared-boundary plan's points and retained parameters,
+wire outlines and planar outlines (forward and reversed uses). Only
+`sample_edge_fixed`, an explicit fixed-count request, still samples
+uniformly in the parameter. Measurement in `remus-check` samples sections
+at its own fixed counts and is unchanged.
 
 Edge length is a Simpson integral of the exact speed. This is the same
 numerical integration used for the other non-arc carriers.

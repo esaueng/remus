@@ -6,6 +6,8 @@ use remus_topology::Topology;
 
 const MAX_EDGE_SAMPLE_POINTS: usize = 16_384;
 
+mod section;
+
 /// Reject sampling requests that could exhaust memory or CPU on hostile trims.
 pub(super) fn enforce_edge_sample_limit(n: usize) -> Result<(), crate::OperationsError> {
     if n > MAX_EDGE_SAMPLE_POINTS {
@@ -16,6 +18,45 @@ pub(super) fn enforce_edge_sample_limit(n: usize) -> Result<(), crate::Operation
         });
     }
     Ok(())
+}
+
+/// The adaptive sample parameters of a perpendicular cylinder section edge
+/// over its stored trim, start to end: the one sequence every sampler of
+/// the edge evaluates and retains (count, points, boundary-plan parameters,
+/// wire and planar outlines), never rebuilt from a count. See
+/// [`section::section_sample_params`].
+pub(super) fn section_params(
+    edge: &remus_topology::edge::Edge,
+    curve: &remus_math::analytic_intersection::PerpendicularCylinderSectionCurve,
+    deflection: f64,
+    angular_tol: f64,
+    context: &str,
+) -> Result<Vec<f64>, crate::OperationsError> {
+    let trim = crate::authoritative_edge_domain(edge, context)?;
+    section::section_sample_params(curve, trim, deflection, angular_tol, MAX_EDGE_SAMPLE_POINTS)
+}
+
+/// A perpendicular section edge's shared samples with their parameters,
+/// its ends the exact topology vertices as for every curved edge.
+fn sample_section_with_params(
+    topo: &Topology,
+    edge: &remus_topology::edge::Edge,
+    curve: &remus_math::analytic_intersection::PerpendicularCylinderSectionCurve,
+    deflection: f64,
+    angular_tol: f64,
+) -> Result<(Vec<Point3>, Vec<Option<f64>>), crate::OperationsError> {
+    let params = section_params(edge, curve, deflection, angular_tol, "section sampling")?;
+    let mut points: Vec<Point3> = params
+        .iter()
+        .map(|&t| remus_math::traits::ParametricCurve::evaluate(curve, t))
+        .collect();
+    if let Some(first) = points.first_mut() {
+        *first = topo.vertex(edge.start())?.point();
+    }
+    if let Some(last) = points.last_mut() {
+        *last = topo.vertex(edge.end())?.point();
+    }
+    Ok((points, params.into_iter().map(Some).collect()))
 }
 
 /// Combined linear+angular segment count for a circular arc.
@@ -124,13 +165,7 @@ pub fn edge_sample_count(
                 + 1
         }
         EdgeCurve::PerpendicularCylinderSection(s) => {
-            let (t0, t1) = crate::authoritative_edge_domain(edge, "edge sample count")?;
-            open_conic_segments(
-                s.curvature_radius_bound(),
-                s.speed_bound() * (t1 - t0).abs(),
-                deflection,
-                angular_tol,
-            ) + 1
+            section_params(edge, s, deflection, angular_tol, "edge sample count")?.len()
         }
         EdgeCurve::Hyperbola(h) => {
             let (t0, t1) = crate::authoritative_edge_domain(edge, "edge sample count")?;
@@ -535,6 +570,12 @@ pub(super) fn sample_edge_with_params(
 ) -> Result<(Vec<Point3>, Vec<Option<f64>>), crate::OperationsError> {
     use remus_topology::edge::EdgeCurve;
 
+    // Sampled once, adaptively, with the parameters kept: never through
+    // the uniform fixed-count sampler below.
+    if let EdgeCurve::PerpendicularCylinderSection(section) = edge.curve() {
+        return sample_section_with_params(topo, edge, section, deflection, angular_tol);
+    }
+
     let n = edge_sample_count(edge, deflection, angular_tol, circle_floor)?;
     enforce_edge_sample_limit(n)?;
 
@@ -559,9 +600,9 @@ pub(super) fn sample_edge_with_params(
             let (t_start, t_end) = edge_param_span(topo, edge)?;
             uniform_edge_params(t_start, t_end, points.len())
         }
-        EdgeCurve::PerpendicularCylinderSection(_) => {
-            let (t0, t1) = crate::authoritative_edge_domain(edge, "section sampling")?;
-            uniform_edge_params(t0, t1, points.len())
+        // Returned above; kept here so the match stays exhaustive.
+        EdgeCurve::PerpendicularCylinderSection(section) => {
+            return sample_section_with_params(topo, edge, section, deflection, angular_tol);
         }
         EdgeCurve::Hyperbola(_) => {
             let (t0, t1) = crate::authoritative_edge_domain(edge, "hyperbola sampling")?;
@@ -681,6 +722,8 @@ pub(super) fn sample_edge_at_count(
             let (t_start, t_end) = edge_param_span(topo, edge)?;
             sample_ellipse_uniform(ellipse, t_start, t_end, n)
         }
+        // Only a caller's explicit fixed count (`sample_edge_fixed`) reaches
+        // here: deflection-driven sampling shares `section_params`.
         EdgeCurve::PerpendicularCylinderSection(s) => {
             let (t0, t1) = crate::authoritative_edge_domain(edge, "section sampling")?;
             (0..n)
@@ -898,28 +941,22 @@ pub fn sample_wire_positions(
                     &mut positions,
                 );
             }
-            // Unbounded branches: `project` inverts the parameterization
-            // exactly, so the arc is the straight parameter interval between
-            // the two vertices. Density comes from the tightest osculating
-            // circle on that span (see `open_conic_segments`), never a chord.
+            // The edge's shared adaptive sequence (see `section_params`).
             EdgeCurve::PerpendicularCylinderSection(s) => {
-                let (t0, t1) = crate::authoritative_edge_domain(edge, "section wire sampling")?;
-                let n_samples = open_conic_segments(
-                    s.curvature_radius_bound(),
-                    s.speed_bound() * (t1 - t0).abs(),
-                    deflection,
-                    angular_tol,
-                );
-                enforce_edge_sample_limit(n_samples)?;
-                #[allow(clippy::cast_precision_loss)]
+                let params =
+                    section_params(edge, s, deflection, angular_tol, "section wire sampling")?;
                 sample_curve_into(
                     &|t| remus_math::traits::ParametricCurve::evaluate(s.as_ref(), t),
-                    &|i| t0 + (t1 - t0) * (i as f64) / (n_samples as f64),
-                    n_samples,
+                    &|i| params[i],
+                    params.len() - 1,
                     oe.is_forward(),
                     &mut positions,
                 );
             }
+            // Unbounded branches: `project` inverts the parameterization
+            // exactly, so the arc is the straight parameter interval between
+            // the two vertices. Density comes from the tightest osculating
+            // circle on that span (see `open_conic_segments`), never a chord.
             EdgeCurve::Hyperbola(h) => {
                 let (t0, t1) = crate::authoritative_edge_domain(edge, "hyperbola wire sampling")?;
                 let n_samples = open_conic_segments(

@@ -28,6 +28,7 @@ pub(super) mod mesh_passes;
 mod mutation_oracles;
 mod narrow_band;
 mod pool_fallback;
+mod section_sampling;
 mod shared_chord;
 mod sheared_chart;
 mod spliced_attempts;
