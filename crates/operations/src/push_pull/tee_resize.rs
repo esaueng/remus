@@ -11,7 +11,9 @@
 //! cross.
 //!
 //! Equal radii give two ellipses. Unequal radii give signed quartic
-//! sections, qualified on the original axis lines. The branch's end is
+//! sections. Either way the original axis lines are qualified exactly
+//! (exactly square, exactly crossing) and everything is built about their
+//! exact crossing. The branch's end is
 //! known when the source represents it ([`BranchFoot::Plane`]
 //! or [`BranchFoot::Junctions`], both on the plane through the run's axis); a
 //! buried end is anywhere the run hides it, and a result that would uncover
@@ -661,29 +663,71 @@ struct Exterior {
     top_circle: EdgeId,
 }
 
+/// The new walls' carriers on the source's original axis lines, and the
+/// point where those lines cross.
+struct Carriers {
+    run: CylindricalSurface,
+    branch: CylindricalSurface,
+    centre: Point3,
+}
+
+/// The carriers of radii `radii` (run, branch) on `tee`'s stored axis lines,
+/// origins included, qualified exactly whatever the radii: the stored
+/// directions exactly square and the lines exactly coplanar. Their exact
+/// crossing is the centre every new curve is built about. Recognition's
+/// centre is only the projection of one origin onto the other axis, within
+/// the tolerance of a skew pair, and recentring either cylinder first would
+/// hide the skew.
+fn qualified_carriers(
+    tee: &PipeTee,
+    radii: (f64, f64),
+) -> Result<Option<Carriers>, crate::OperationsError> {
+    let (a, b) = (tee.run.cylinder.axis(), tee.branch_direction);
+    let run = CylindricalSurface::with_ref_dir(tee.run.cylinder.origin(), a, radii.0, -b)?;
+    let branch = CylindricalSurface::with_ref_dir(tee.branch.cylinder.origin(), b, radii.1, a)?;
+    // Changing the radial reference must not perturb either axis.
+    let branch_axis = tee.branch.cylinder.axis();
+    if run.axis() != a || (branch.axis() != branch_axis && branch.axis() != -branch_axis) {
+        return Ok(None);
+    }
+    let Some([section, _]) = exact_perpendicular_cylinder_sections(&run, &branch)? else {
+        return Ok(None);
+    };
+    let centre = if let Some(ellipse) = section.ellipse() {
+        ellipse.center()
+    } else {
+        let Some(curve) = PerpendicularCylinderSectionCurve::from_section(&run, &branch, &section)
+            .ok()
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        curve.data().center
+    };
+    Ok(Some(Carriers {
+        run,
+        branch,
+        centre,
+    }))
+}
+
 /// Frame the run seam opposite the branch and the branch seam along
 /// the run. The cap circles and both seam rulings are common to all
-/// three junctions.
+/// three junctions, all about the qualified centre.
 fn build_exterior(
     topo: &mut Topology,
     tee: &PipeTee,
-    radii: (f64, f64),
+    carriers: Carriers,
     levels: [f64; 2],
     top: f64,
 ) -> Result<Option<Exterior>, crate::OperationsError> {
     let (a, b) = (tee.run.cylinder.axis(), tee.branch_direction);
-    let centre = tee.centre;
-    let (r, branch_radius) = radii;
-    let run_carrier = CylindricalSurface::with_ref_dir(tee.run.cylinder.origin(), a, r, -b)?;
-    let branch_carrier =
-        CylindricalSurface::with_ref_dir(tee.branch.cylinder.origin(), b, branch_radius, a)?;
-    // Changing the radial reference must not perturb either axis.
-    let branch_axis = tee.branch.cylinder.axis();
-    if run_carrier.axis() != a
-        || (branch_carrier.axis() != branch_axis && branch_carrier.axis() != -branch_axis)
-    {
-        return Ok(None);
-    }
+    let Carriers {
+        run: run_carrier,
+        branch: branch_carrier,
+        centre,
+    } = carriers;
+    let (r, branch_radius) = (run_carrier.radius(), branch_carrier.radius());
     let mut junction = if r.to_bits() == branch_radius.to_bits() {
         equal_junction(topo, centre, a, b, r)?
     } else {
@@ -890,6 +934,16 @@ fn construct_tee_exterior(
     if !known || (!equal && (target.0 - target.1).abs() <= tol.linear) {
         return Ok(None);
     }
+    // Equal targets too: their ellipses are only exact about the exact
+    // crossing of exactly square stored lines. Every level and curve below
+    // is read and built about that crossing.
+    let Some(carriers) = qualified_carriers(&tee, target)? else {
+        return Ok(None);
+    };
+    let tee = PipeTee {
+        centre: carriers.centre,
+        ..tee
+    };
     let axes = (tee.run.cylinder.axis(), tee.branch_direction);
     let reach = (source.0.max(target.0), source.1.max(target.1));
     let Some(faces) = tee_faces(topo, solid, &tee, axes, target, reach, tol)? else {
@@ -900,7 +954,7 @@ fn construct_tee_exterior(
     let span = levels[1] - levels[0];
     let volume_delta =
         exterior_volume(target, span, faces.top.1) - exterior_volume(source, span, faces.top.1);
-    let Some(walls) = build_exterior(topo, &tee, target, levels, faces.top.1)? else {
+    let Some(walls) = build_exterior(topo, &tee, carriers, levels, faces.top.1)? else {
         return Ok(None);
     };
     let copied = crate::copy::copy_solid_with_entity_map(topo, solid)?;

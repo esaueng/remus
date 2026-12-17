@@ -323,7 +323,8 @@ const FIXTURES: [(&str, &str); 2] = [
 #[test]
 fn almost_perpendicular_native_axes_are_not_squared_for_quartics() {
     // The native setup uses a trigonometric quarter turn, whose cosine
-    // is nonzero. Recognition within tolerance cannot certify a quartic.
+    // is nonzero. Recognition within tolerance cannot certify a quartic,
+    // nor the ellipses of equal radii.
     let mut topo = Topology::new();
     let solid = native_tee(&mut topo, (12.0, 15.0), Some((9.0, 9.0)));
     for (axis, old, radius) in [
@@ -331,6 +332,8 @@ fn almost_perpendicular_native_axes_are_not_squared_for_quartics() {
         (X, 12.0, 18.0),
         (Z, 15.0, 13.0),
         (Z, 15.0, 10.0),
+        (X, 12.0, 15.0),
+        (Z, 15.0, 12.0),
     ] {
         for face in cylinder_faces(&topo, solid, old, axis) {
             let mut scratch = topo.clone();
@@ -1241,6 +1244,159 @@ mod journal {
             assert_eq!(topo.journal().entries(), journal);
             let key = EntityKey::face(wall.index());
             assert_eq!(image(&topo, &refs, key), key);
+        }
+    }
+
+    /// Replace the carrier of `face`, a cylinder, by `change` of it.
+    fn restate(
+        topo: &mut Topology,
+        face: FaceId,
+        change: impl FnOnce(&CylindricalSurface) -> CylindricalSurface,
+    ) {
+        let FaceSurface::Cylinder(cylinder) = topo.face(face).unwrap().surface() else {
+            panic!("not a cylinder")
+        };
+        let surface = FaceSurface::Cylinder(change(cylinder));
+        topo.face_mut(face).unwrap().set_surface(surface);
+    }
+
+    /// Distance from `point` to the axis line of `cylinder`.
+    fn off_axis(cylinder: &CylindricalSurface, point: Point3) -> f64 {
+        let offset = point - cylinder.origin();
+        let axis = cylinder.axis();
+        (offset - axis * offset.dot(axis)).length()
+    }
+
+    /// The independent fixture with its branch grown to 20, then the stored
+    /// carriers restated: equal targets for either pipe are qualified on
+    /// those lines exactly, never on recognition's projected centre.
+    #[test]
+    fn equal_targets_qualify_the_stored_axis_lines() {
+        // (label, branch carrier change, run carrier change, accepted). The
+        // tilt keeps both lines in one plane: only squareness fails.
+        type Change = fn(&CylindricalSurface) -> CylindricalSurface;
+        let cases: [(&str, Change, Change, bool); 6] = [
+            (
+                "skew",
+                |c| c.translated(Vec3::new(0., 5e-8, 0.)),
+                Clone::clone,
+                false,
+            ),
+            (
+                "skew run",
+                Clone::clone,
+                |c| c.translated(Vec3::new(0., 5e-8, 0.)),
+                false,
+            ),
+            // Up the branch's axis the lines still cross, a little higher.
+            (
+                "run raised",
+                Clone::clone,
+                |c| c.translated(Vec3::new(0., 0., 5e-8)),
+                true,
+            ),
+            (
+                "tilt",
+                |c| {
+                    CylindricalSurface::with_ref_dir(
+                        c.origin(),
+                        Vec3::new(1e-12, 0., 1.),
+                        c.radius(),
+                        X,
+                    )
+                    .unwrap()
+                },
+                Clone::clone,
+                false,
+            ),
+            (
+                "along",
+                |c| c.translated(c.axis() * 3.),
+                |c| c.translated(c.axis() * -7.),
+                true,
+            ),
+            ("unchanged", Clone::clone, Clone::clone, true),
+        ];
+        for (label, branch_change, run_change, accepted) in cases {
+            let mut topo = Topology::new();
+            let solid = remus_io::step::read_step_structure(FIXTURES[1].1, &mut topo)
+                .unwrap()
+                .solids[0];
+            let branch = cylinder_faces(&topo, solid, 15., Z)[0];
+            anchor(&mut topo, solid);
+            let grown = edit(&mut topo, solid, branch, 20.);
+            let branch = cylinder_faces(&topo, grown.solid, 20., Z)[0];
+            let run = cylinder_faces(&topo, grown.solid, 15., X)[0];
+            restate(&mut topo, branch, branch_change);
+            restate(&mut topo, run, run_change);
+            // Restating carriers outside an operation is journaled as a
+            // barrier when the next operation begins. Record it now, so an
+            // edit that is refused leaves the journal exactly as it is.
+            drop(topo.journal_begin("restate"));
+            assert!(
+                pipe_tee(&topo, grown.solid, branch).unwrap().is_some(),
+                "{label}: still a tee within tolerance"
+            );
+            // Either selection reaches the same equal target.
+            for (face, radius) in [(branch, 15.), (run, 20.)] {
+                let case = format!("{label}, face {}, {radius}", face.index());
+                if accepted {
+                    let mut scratch = topo.clone();
+                    let result = edit(&mut scratch, grown.solid, face, radius);
+                    let wall = cylinder_faces(&scratch, result.solid, radius, Z)[0];
+                    let tee = pipe_tee(&scratch, result.solid, wall).unwrap().unwrap();
+                    assert_eq!(
+                        tee.order,
+                        crate::push_pull::connected_wall::RadiusOrder::Equal,
+                        "{case}"
+                    );
+                    assert_eq!(tee.junctions.len(), 2, "{case}");
+                    // Every crossing vertex lies on both new carriers.
+                    for chain in &tee.chains {
+                        for oriented in &chain.edges {
+                            let edge = scratch.edge(oriented.edge()).unwrap();
+                            for vertex in [edge.start(), edge.end()] {
+                                let point = scratch.vertex(vertex).unwrap().point();
+                                for wall in [&tee.run.cylinder, &tee.branch.cylinder] {
+                                    assert!(
+                                        (off_axis(wall, point) - radius).abs() < 1e-12,
+                                        "{case}: {point:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let document = remus_io::arena_io::serialize_solid(&topo, grown.solid).unwrap();
+                let journal = topo.journal().entries().to_vec();
+                let live = counts(&topo);
+                let slots = topo.allocated_slot_count();
+                assert!(
+                    resize_tee_exterior(&mut topo, grown.solid, face, radius)
+                        .unwrap()
+                        .is_none(),
+                    "{case}"
+                );
+                assert_eq!(topo.allocated_slot_count(), slots, "{case}");
+                assert!(
+                    resize_cylindrical_face_journaled_routed(&mut topo, grown.solid, face, radius)
+                        .is_err(),
+                    "{case}"
+                );
+                assert!(
+                    crate::push_pull::resize_cylindrical_face(&mut topo, grown.solid, face, radius)
+                        .is_err(),
+                    "{case}"
+                );
+                assert_eq!(counts(&topo), live, "{case}");
+                assert_eq!(topo.journal().entries(), journal, "{case}");
+                assert_eq!(
+                    remus_io::arena_io::serialize_solid(&topo, grown.solid).unwrap(),
+                    document,
+                    "{case}"
+                );
+            }
         }
     }
 
