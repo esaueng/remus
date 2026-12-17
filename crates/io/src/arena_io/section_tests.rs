@@ -1,29 +1,73 @@
-//! Arena format 6 (perpendicular cylinder section edges), staged.
+//! Arena format 6: live perpendicular cylinder section edges.
 //!
-//! No live edge carries a section record yet, so these tests put one into a
-//! gathered document view by hand and drive the codec directly: the writer
-//! must emit version 6 only for a document holding one (legacy documents
-//! keep their version and bytes), the staged reader must return the record
-//! bit for bit with its trim and every root class, the public reader must
-//! keep refusing version 6, formats 1–5 must refuse the variant name, and
-//! malformed records, trims and budgets must be refused on both sides.
+//! A document holding a section edge is written as version 6 and read back
+//! through the public reader with its carriers and trims bit for bit and
+//! every root class; a document without one keeps its version and bytes.
+//! Formats 1–5 refuse the variant name, malformed carriers and trims are
+//! refused on both sides, and replay certifies each trim against its
+//! vertices before anything enters the caller's topology.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::f64::consts::TAU;
+
+use remus_math::analytic_intersection::PerpendicularCylinderSectionData;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_operations::primitives::make_box;
 use remus_operations::sew::make_sheet_body;
+use remus_topology::edge::{Edge, EdgeId};
+use remus_topology::vertex::Vertex;
+use remus_topology::wire::{OrientedEdge, Wire};
 
 use super::*;
-use crate::perpendicular_section::test_support::{tee, tilted};
-use crate::perpendicular_section::{ARENA_SECTION_FORMAT_VERSION, same_bits};
+use crate::perpendicular_section::ARENA_SECTION_FORMAT_VERSION;
+use crate::perpendicular_section::test_support::{edge_curve, tee, tilted};
 
-/// The trim a section edge stores: unwrapped past the seam, as an edge uses
-/// it.
-const TRIM: (f64, f64) = (-0.5, std::f64::consts::TAU - 0.25);
+/// The open trim the tests store.
+const OPEN: (f64, f64) = (0.3125, 2.0625);
 
-/// A topology with a box solid, a one-face NURBS sheet and an open wire.
-fn bodies() -> (Topology, SolidId, ShellId, WireId) {
+/// The closed trim: one whole loop, unwrapped past the seam.
+const CLOSED: (f64, f64) = (-0.5, TAU - 0.5);
+
+/// Adds a section edge on `data` with `trim`, its vertices placed where
+/// the trim's ends evaluate (one vertex for a closed loop).
+fn add_section(
+    topo: &mut Topology,
+    data: PerpendicularCylinderSectionData,
+    trim: (f64, f64),
+) -> EdgeId {
+    let curve = edge_curve(data);
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let start_point = curve.evaluate_with_endpoints(trim.0, origin, origin);
+    let start = topo.add_vertex(Vertex::new(start_point, 1e-7));
+    let closed = (trim.1 - trim.0 - TAU).abs() < 1e-12;
+    let end = if closed {
+        start
+    } else {
+        let end_point = curve.evaluate_with_endpoints(trim.1, origin, origin);
+        topo.add_vertex(Vertex::new(end_point, 1e-7))
+    };
+    let mut edge = Edge::new(start, end, curve);
+    edge.set_trim(Some(trim));
+    topo.add_edge(edge)
+}
+
+/// The roots of one document: a box solid, a one-face NURBS sheet, an open
+/// polygon wire, a closed section loop and an open section arc, and a
+/// compound of the solid.
+struct Bodies {
+    topo: Topology,
+    solid: SolidId,
+    sheet: ShellId,
+    wires: Vec<WireId>,
+    compound: CompoundId,
+    sections: Vec<EdgeId>,
+}
+
+fn bodies(
+    loop_data: PerpendicularCylinderSectionData,
+    arc_data: PerpendicularCylinderSectionData,
+) -> Bodies {
     let mut topo = Topology::new();
     let solid = make_box(&mut topo, 1.0, 2.0, 3.0).unwrap();
     let surface = NurbsSurface::new(
@@ -40,7 +84,7 @@ fn bodies() -> (Topology, SolidId, ShellId, WireId) {
     .unwrap();
     let face = remus_topology::builder::make_nurbs_face(&mut topo, surface, 1e-7).unwrap();
     let sheet = make_sheet_body(&mut topo, &[face]).unwrap();
-    let wire = remus_topology::builder::make_polygon_wire(
+    let polygon = remus_topology::builder::make_polygon_wire(
         &mut topo,
         &[
             Point3::new(-1.0, -0.5, 4.0),
@@ -50,26 +94,49 @@ fn bodies() -> (Topology, SolidId, ShellId, WireId) {
         1e-7,
     )
     .unwrap();
-    (topo, solid, sheet, wire)
+    let loop_edge = add_section(&mut topo, loop_data, CLOSED);
+    let arc_edge = add_section(&mut topo, arc_data, OPEN);
+    let section_loop =
+        topo.add_wire(Wire::new(vec![OrientedEdge::new(loop_edge, true)], true).unwrap());
+    let section_arc =
+        topo.add_wire(Wire::new(vec![OrientedEdge::new(arc_edge, false)], false).unwrap());
+    let compound = topo.add_compound(Compound::new(vec![solid]));
+    Bodies {
+        topo,
+        solid,
+        sheet,
+        wires: vec![polygon, section_loop, section_arc],
+        compound,
+        sections: vec![loop_edge, arc_edge],
+    }
 }
 
-/// Puts `record` on the view's first edge with `trim`.
-fn with_section(
-    edges: &mut [SerEdgeView<'_>],
-    record: PerpendicularSectionRecord,
-    trim: Option<(f64, f64)>,
-) {
-    edges[0].curve = SerEdgeCurveView::PerpendicularCylinderSection(record);
-    edges[0].trim = trim;
+impl Bodies {
+    fn write(&self) -> Result<Vec<u8>, IoError> {
+        serialize_body_document_with_wires(
+            &self.topo,
+            &[self.solid],
+            &[self.sheet],
+            &self.wires,
+            &[self.compound],
+        )
+    }
+
+    fn view(&self) -> SerializedDocumentV5View<'_> {
+        document_v5_view(
+            &self.topo,
+            &[self.solid],
+            &[self.sheet],
+            &self.wires,
+            &[self.compound],
+        )
+        .unwrap()
+    }
 }
 
-fn read_v6(bytes: &[u8]) -> Result<ParsedDocument, IoError> {
-    codec::parse_document_up_to(bytes, ImportLimits::default(), ARENA_SECTION_FORMAT_VERSION)
-}
-
-fn section_of(edge: &SerEdge) -> PerpendicularSectionRecord {
-    match &edge.curve {
-        SerEdgeCurve::PerpendicularCylinderSection(record) => *record,
+fn section_curve_of(topo: &Topology, edge: EdgeId) -> PerpendicularCylinderSectionData {
+    match topo.edge(edge).unwrap().curve() {
+        EdgeCurve::PerpendicularCylinderSection(section) => *section.data(),
         other => panic!("expected a section carrier, got {other:?}"),
     }
 }
@@ -81,138 +148,220 @@ fn parse_reason(result: Result<ParsedDocument, IoError>) -> String {
     }
 }
 
-/// A version 5 document with every root class and one section edge.
-fn mixed_v6(record: PerpendicularSectionRecord, trim: Option<(f64, f64)>) -> Vec<u8> {
-    let (mut topo, solid, sheet, wire) = bodies();
-    let compound = topo.add_compound(Compound::new(vec![solid]));
-    let mut view = document_v5_view(&topo, &[solid], &[sheet], &[wire], &[compound]).unwrap();
-    with_section(&mut view.edges, record, trim);
-    codec::encode_document(&view.parts(), None).unwrap()
+/// Reads `bytes` into a topology already holding a box, and checks that a
+/// refusal leaves that topology exactly as it was.
+fn refused_into_existing(bytes: &[u8]) -> String {
+    let mut topo = Topology::new();
+    make_box(&mut topo, 4.0, 5.0, 6.0).unwrap();
+    let before = format!("{topo:?}");
+    let reason = match deserialize_document(bytes, &mut topo) {
+        Err(error) => error.to_string(),
+        Ok(roots) => panic!("read a malformed section document: {roots:?}"),
+    };
+    assert_eq!(
+        format!("{topo:?}"),
+        before,
+        "a refusal changed the topology"
+    );
+    reason
 }
 
 #[test]
 fn legacy_documents_keep_their_version_and_bytes() {
-    let (topo, solid, sheet, wire) = bodies();
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, 1.0, 2.0, 3.0).unwrap();
     let v3 = serialize_document(&topo, &[solid], &[]).unwrap();
     assert!(v3.starts_with(b"{\"version\":3,"));
-    let v5 = serialize_body_document_with_wires(&topo, &[solid], &[sheet], &[wire], &[]).unwrap();
-    assert!(v5.starts_with(b"{\"version\":5,"));
-    // The same views encoded through the codec are byte-identical: the
-    // section scan never changes a document without a section edge.
-    let view = document_v5_view(&topo, &[solid], &[sheet], &[wire], &[]).unwrap();
-    assert_eq!(codec::encode_document(&view.parts(), None).unwrap(), v5);
+    // The derived `serde_json` encoding is the independent oracle for the
+    // hand-written bytes of a document without a section edge.
     let view = document_v3_view(&topo, &[solid], &[], None).unwrap();
-    assert_eq!(codec::encode_document(&view.parts(), None).unwrap(), v3);
+    assert_eq!(
+        String::from_utf8(v3).unwrap(),
+        serde_json::to_string(&view).unwrap()
+    );
+
+    let with_sections = bodies(tee(1), tilted(-1));
+    let clean = &with_sections.wires[..1];
+    let v5 = serialize_body_document_with_wires(
+        &with_sections.topo,
+        &[with_sections.solid],
+        &[with_sections.sheet],
+        clean,
+        &[],
+    )
+    .unwrap();
+    assert!(v5.starts_with(b"{\"version\":5,"));
+    let view = document_v5_view(
+        &with_sections.topo,
+        &[with_sections.solid],
+        &[with_sections.sheet],
+        clean,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(v5).unwrap(),
+        serde_json::to_string(&view).unwrap()
+    );
 }
 
 #[test]
-fn section_edges_are_written_as_version_6_matching_the_derived_encoding() {
-    let (topo, solid, sheet, wire) = bodies();
-    for record in [tee(1), tee(-1), tilted(1), tilted(-1)] {
-        let mut view = document_v5_view(&topo, &[solid], &[sheet], &[wire], &[]).unwrap();
-        with_section(&mut view.edges, record, Some(TRIM));
-        let bytes = codec::encode_document(&view.parts(), None).unwrap();
+fn section_documents_round_trip_through_the_public_reader() {
+    for (loop_data, arc_data) in [(tee(1), tilted(-1)), (tilted(1), tee(-1))] {
+        let source = bodies(loop_data, arc_data);
+        let bytes = source.write().unwrap();
         assert!(bytes.starts_with(b"{\"version\":6,"));
-        // `serde_json` on the derived view, at version 6, is the oracle for
-        // the hand-written bytes (the record's derive names its fields).
+        // The derived encoding at version 6 is the oracle for the bytes.
+        let mut view = source.view();
         view.version = ARENA_SECTION_FORMAT_VERSION;
         assert_eq!(
-            String::from_utf8(bytes).unwrap(),
+            std::str::from_utf8(&bytes).unwrap(),
             serde_json::to_string(&view).unwrap()
         );
+
+        let mut topo = Topology::new();
+        let roots = deserialize_document(&bytes, &mut topo).unwrap();
+        assert_eq!(
+            (
+                roots.solids.len(),
+                roots.sheets.len(),
+                roots.wires.len(),
+                roots.compounds.len()
+            ),
+            (1, 1, 3, 1)
+        );
+        // Each section wire's one edge keeps its carrier and trim bit for
+        // bit, and evaluates the same.
+        for (wire, &original) in roots.wires[1..].iter().zip(&source.sections) {
+            let restored = topo.wire(*wire).unwrap().edges()[0].edge();
+            assert!(
+                section_curve_of(&topo, restored)
+                    .bits_eq(&section_curve_of(&source.topo, original))
+            );
+            let (before, after) = (
+                source.topo.edge(original).unwrap(),
+                topo.edge(restored).unwrap(),
+            );
+            let (t0, t1) = before.trim().unwrap();
+            let (u0, u1) = after.trim().unwrap();
+            assert_eq!((t0.to_bits(), t1.to_bits()), (u0.to_bits(), u1.to_bits()));
+            assert_eq!(after.is_closed(), before.is_closed());
+            let o = Point3::new(0.0, 0.0, 0.0);
+            for t in [t0, f64::midpoint(t0, t1), t1] {
+                assert_eq!(
+                    before
+                        .curve()
+                        .evaluate_with_endpoints(t, o, o)
+                        .0
+                        .map(f64::to_bits),
+                    after
+                        .curve()
+                        .evaluate_with_endpoints(t, o, o)
+                        .0
+                        .map(f64::to_bits)
+                );
+            }
+        }
+        // Writing the restored roots gives the same document.
+        let again = serialize_body_document_with_wires(
+            &topo,
+            &roots.solids,
+            &roots.sheets,
+            &roots.wires,
+            &roots.compounds,
+        )
+        .unwrap();
+        assert_eq!(again, bytes);
     }
 }
 
 #[test]
-fn version_6_round_trips_records_trims_and_every_root_class() {
-    for record in [tee(1), tee(-1), tilted(1), tilted(-1)] {
-        let bytes = mixed_v6(record, Some(TRIM));
-        let document = read_v6(&bytes).unwrap();
-        let decoded = section_of(&document.edges[0]);
-        assert!(same_bits(&decoded, &record), "{decoded:?} vs {record:?}");
-        let trim = document.edges[0].trim.unwrap();
-        assert_eq!(trim.0.to_bits(), TRIM.0.to_bits());
-        assert_eq!(trim.1.to_bits(), TRIM.1.to_bits());
-        assert_eq!(document.solid_roots.len(), 1);
-        assert_eq!(document.sheet_roots.len(), 1);
-        assert_eq!(document.wire_roots.len(), 1);
-        assert_eq!(document.compounds.len(), 1);
-        // Every other edge is read as written.
-        assert!(
-            document.edges[1..]
-                .iter()
-                .all(|edge| !matches!(edge.curve, SerEdgeCurve::PerpendicularCylinderSection(_)))
-        );
-    }
+fn section_wires_alone_and_compaction_round_trip() {
+    let source = bodies(tilted(-1), tee(1));
+    let bytes = serialize_wires(&source.topo, &source.wires[1..]).unwrap();
+    assert!(bytes.starts_with(b"{\"version\":6,"));
+    let mut topo = Topology::new();
+    let wires = deserialize_wires(&bytes, &mut topo).unwrap();
+    assert_eq!(serialize_wires(&topo, &wires).unwrap(), bytes);
+
+    let compacted = compact_document(
+        &source.topo,
+        CompactionRoots {
+            solids: &[source.solid],
+            sheets: &[source.sheet],
+            wires: &source.wires,
+            compounds: &[source.compound],
+        },
+    )
+    .unwrap();
+    let roots = &compacted.roots;
+    assert_eq!(
+        serialize_body_document_with_wires(
+            &compacted.topology,
+            &roots.solids,
+            &roots.sheets,
+            &roots.wires,
+            &roots.compounds,
+        )
+        .unwrap(),
+        source.write().unwrap()
+    );
 }
 
 /// A version 3 request holding a section edge is promoted to version 6 with
-/// empty sheet and wire roots, and its solid roots read back unchanged.
+/// empty sheet and wire roots; replay then certifies the trim against the
+/// edge's vertices, which a box edge's are not on, and refuses.
 #[test]
-fn a_version_3_view_with_a_section_edge_is_promoted() {
-    let (topo, solid, _, _) = bodies();
+fn a_promoted_document_is_still_certified_on_replay() {
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, 1.0, 2.0, 3.0).unwrap();
+    let section = edge_curve(tilted(-1));
     let mut view = document_v3_view(&topo, &[solid, solid], &[], None).unwrap();
-    with_section(&mut view.edges, tilted(-1), Some(TRIM));
+    let EdgeCurve::PerpendicularCylinderSection(curve) = &section else {
+        unreachable!()
+    };
+    view.edges[0].curve = SerEdgeCurveView::PerpendicularCylinderSection(curve);
+    view.edges[0].trim = Some(OPEN);
     let bytes = codec::encode_document(&view.parts(), None).unwrap();
     let text = std::str::from_utf8(&bytes).unwrap();
     assert!(text.starts_with("{\"version\":6,"));
     assert!(text.contains(",\"sheet_roots\":[],\"wire_roots\":[],"));
-    let document = read_v6(&bytes).unwrap();
+    let document = parse_document(&bytes, ImportLimits::default()).unwrap();
     assert_eq!(document.solid_roots, vec![0, 0]);
-    assert!(document.sheet_roots.is_empty() && document.wire_roots.is_empty());
-    assert!(same_bits(&section_of(&document.edges[0]), &tilted(-1)));
+    let reason = refused_into_existing(&bytes);
+    assert!(reason.contains("residual"), "{reason}");
 }
 
 #[test]
-fn the_public_reader_still_refuses_version_6() {
-    let bytes = mixed_v6(tee(1), Some(TRIM));
-    let reason = parse_reason(parse_document(&bytes, ImportLimits::default()));
+fn version_7_and_older_formats_naming_the_variant_are_refused() {
+    let bytes = bodies(tee(1), tilted(1)).write().unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    let seven = text.replacen("{\"version\":6,", "{\"version\":7,", 1);
     assert_eq!(
-        reason,
-        "unsupported arena dump version 6 (supported: 1, 2, 3, 4, 5)"
-    );
-    let mut topo = Topology::new();
-    assert!(deserialize_document(&bytes, &mut topo).is_err());
-    // A version past 6 is refused by the staged reader too, naming 6.
-    let seven = String::from_utf8(bytes)
-        .unwrap()
-        .replacen("{\"version\":6,", "{\"version\":7,", 1);
-    assert_eq!(
-        parse_reason(read_v6(seven.as_bytes())),
+        parse_reason(parse_document(seven.as_bytes(), ImportLimits::default())),
         "unsupported arena dump version 7 (supported: 1, 2, 3, 4, 5, 6)"
     );
-}
-
-/// Formats 1–5 know no section variant: a version 5 document naming it is
-/// refused, by the public and the staged reader alike.
-#[test]
-fn older_formats_refuse_the_variant_name() {
-    let bytes = mixed_v6(tee(1), Some(TRIM));
-    let v5 = String::from_utf8(bytes)
-        .unwrap()
-        .replacen("{\"version\":6,", "{\"version\":5,", 1);
-    for result in [
-        parse_document(v5.as_bytes(), ImportLimits::default()),
-        read_v6(v5.as_bytes()),
-    ] {
-        let reason = parse_reason(result);
-        assert!(
-            reason.starts_with("arena v5 deserialization failed"),
-            "{reason}"
-        );
-        assert!(reason.contains("unknown variant"), "{reason}");
-    }
+    let five = text.replacen("{\"version\":6,", "{\"version\":5,", 1);
+    let reason = parse_reason(parse_document(five.as_bytes(), ImportLimits::default()));
+    assert!(
+        reason.starts_with("arena v5 deserialization failed") && reason.contains("unknown variant"),
+        "{reason}"
+    );
+    assert!(refused_into_existing(five.as_bytes()).contains("unknown variant"));
 }
 
 #[test]
-fn malformed_records_and_trims_are_refused_on_read() {
-    let text = String::from_utf8(mixed_v6(tee(1), Some(TRIM))).unwrap();
+fn malformed_carriers_and_trims_are_refused_on_read() {
+    let source = bodies(tee(1), tilted(-1));
+    let text = String::from_utf8(source.write().unwrap()).unwrap();
     let record = "{\"PerpendicularCylinderSection\":{\"center\":[0.0,0.0,0.0],\
                   \"small_axis\":[0.0,0.0,1.0],\"large_axis\":[1.0,0.0,0.0],\
                   \"small_radius\":12.0,\"large_radius\":15.0,\"side\":1}}";
     assert!(text.contains(record), "{text}");
-    let trim = format!(",\"trim\":[{:?},{:?}]", TRIM.0, TRIM.1);
+    let trim = format!(",\"trim\":[{:?},{:?}]", CLOSED.0, CLOSED.1);
     assert!(text.contains(&trim), "{text}");
+    let open_trim = format!(",\"trim\":[{:?},{:?}]", OPEN.0, OPEN.1);
+    assert!(text.contains(&open_trim), "{text}");
     let cases: Vec<(String, &str)> = vec![
         (
             text.replacen("\"side\":1}", "\"side\":0}", 1),
@@ -220,11 +369,19 @@ fn malformed_records_and_trims_are_refused_on_read() {
         ),
         (
             text.replacen("\"side\":1}", "\"side\":300}", 1),
-            "invalid value: expected i8",
+            "side is not +1 or -1",
+        ),
+        (
+            text.replacen("\"side\":1}", "\"side\":1.0}", 1),
+            "invalid type",
         ),
         (
             text.replacen("\"large_radius\":15.0", "\"large_radius\":12.0", 1),
-            "equal radii are stored as ellipse edges",
+            "equal radii give elliptic sections",
+        ),
+        (
+            text.replacen("\"large_radius\":15.0", "\"large_radius\":9.0", 1),
+            "small radius is not below large radius",
         ),
         (
             text.replacen(
@@ -232,7 +389,15 @@ fn malformed_records_and_trims_are_refused_on_read() {
                 "\"large_axis\":[1.0,0.0,1e-3]",
                 1,
             ),
-            "large axis is not a finite unit vector",
+            "axis is not unit length",
+        ),
+        (
+            text.replacen(
+                "\"large_axis\":[1.0,0.0,0.0]",
+                "\"large_axis\":[0.6,0.0,0.8]",
+                1,
+            ),
+            "axes are not exactly perpendicular",
         ),
         (text.replacen(",\"side\":1}", "}", 1), "missing field"),
         (
@@ -251,43 +416,74 @@ fn malformed_records_and_trims_are_refused_on_read() {
             text.replacen(&trim, ",\"trim\":[1.0,1.0]", 1),
             "a perpendicular cylinder section edge has an empty trim",
         ),
+        // A closed loop's trim must span exactly one period.
+        (
+            text.replacen(&trim, ",\"trim\":[0.0,3.0]", 1),
+            "trim is no authority on its loop",
+        ),
+        (
+            text.replacen(&open_trim, ",\"trim\":[0.0,7.0]", 1),
+            "trim is no authority on its loop",
+        ),
     ];
     for (document, defect) in cases {
         assert_ne!(document, text, "{defect}: the mutation did not apply");
-        let reason = parse_reason(read_v6(document.as_bytes()));
+        let reason = parse_reason(parse_document(document.as_bytes(), ImportLimits::default()));
         assert!(
             reason.starts_with("arena v6 deserialization failed") && reason.contains(defect),
             "{defect}: {reason}"
         );
+        assert!(refused_into_existing(document.as_bytes()).contains(defect));
     }
 }
 
+/// A trim the parser accepts but whose ends are not where its vertices are
+/// (reversed, or moved along the loop) is refused on replay, before the
+/// caller's topology changes.
 #[test]
-fn the_writer_refuses_what_the_reader_would() {
-    let (topo, solid, _, _) = bodies();
-    let mut equal = tee(1);
-    equal.large_radius = equal.small_radius;
+fn trims_off_their_vertices_are_refused_on_replay() {
+    let source = bodies(tee(1), tilted(-1));
+    let text = String::from_utf8(source.write().unwrap()).unwrap();
+    let open_trim = format!(",\"trim\":[{:?},{:?}]", OPEN.0, OPEN.1);
+    for edited in [
+        format!(",\"trim\":[{:?},{:?}]", OPEN.1, OPEN.0),
+        format!(",\"trim\":[{:?},{:?}]", OPEN.0 + 0.25, OPEN.1),
+        format!(",\"trim\":[{:?},{:?}]", OPEN.0 + TAU, OPEN.1 + TAU + 0.5),
+    ] {
+        let document = text.replacen(&open_trim, &edited, 1);
+        assert_ne!(document, text);
+        assert!(parse_document(document.as_bytes(), ImportLimits::default()).is_ok());
+        let reason = refused_into_existing(document.as_bytes());
+        assert!(reason.contains("residual"), "{edited}: {reason}");
+    }
+    // A whole period later is the same point: read as written.
+    let shifted = text.replacen(
+        &open_trim,
+        &format!(",\"trim\":[{:?},{:?}]", OPEN.0 + TAU, OPEN.1 + TAU),
+        1,
+    );
+    let mut topo = Topology::new();
+    assert!(deserialize_document(shifted.as_bytes(), &mut topo).is_ok());
+}
+
+#[test]
+fn the_writer_refuses_trims_the_reader_would() {
     let cases = [
-        (tee(1), None, "needs an explicit trim"),
-        (tee(1), Some((0.0, f64::NAN)), "non-finite trim"),
-        (tee(1), Some((2.0, 2.0)), "empty trim"),
-        (equal, Some(TRIM), "equal radii are stored as ellipse edges"),
-        (
-            PerpendicularSectionRecord { side: 0, ..tee(1) },
-            Some(TRIM),
-            "side is not +1 or -1",
-        ),
+        (None, "needs an explicit trim"),
+        // `Edge::set_trim` never stores a non-finite trim: it is cleared.
+        (Some((0.0, f64::NAN)), "needs an explicit trim"),
+        (Some((2.0, 2.0)), "empty trim"),
+        (Some((0.0, 7.0)), "no authority on its loop"),
     ];
-    for (record, trim, defect) in cases {
-        let mut view = document_v3_view(&topo, &[solid], &[], None).unwrap();
-        with_section(&mut view.edges, record, trim);
-        match codec::encode_document(&view.parts(), None) {
-            Err(IoError::InvalidTopology { reason }) => {
-                assert!(
-                    reason.starts_with("arena edge 0: ") && reason.contains(defect),
-                    "{reason}"
-                );
-            }
+    for (trim, defect) in cases {
+        let mut source = bodies(tee(1), tilted(-1));
+        let arc = source.sections[1];
+        source.topo.edge_mut(arc).unwrap().set_trim(trim);
+        match source.write() {
+            Err(IoError::InvalidTopology { reason }) => assert!(
+                reason.starts_with("arena edge ") && reason.contains(defect),
+                "{defect}: {reason}"
+            ),
             other => panic!("{defect}: expected a refusal, got {other:?}"),
         }
     }
@@ -295,63 +491,43 @@ fn the_writer_refuses_what_the_reader_would() {
 
 #[test]
 fn version_6_documents_are_held_to_the_import_budgets() {
-    let bytes = mixed_v6(tilted(1), Some(TRIM));
-    let entities = read_v6(&bytes).unwrap();
-    let total = entities.vertices.len() + entities.edges.len() + entities.faces.len();
-    let tight = |limits: ImportLimits| {
-        codec::parse_document_up_to(&bytes, limits, ARENA_SECTION_FORMAT_VERSION)
+    let bytes = bodies(tilted(1), tee(-1)).write().unwrap();
+    let parsed = parse_document(&bytes, ImportLimits::default()).unwrap();
+    let total = parsed.vertices.len() + parsed.edges.len() + parsed.faces.len();
+    let read = |limits: ImportLimits| {
+        let mut topo = Topology::new();
+        deserialize_document_with_limits(&bytes, &mut topo, limits).map(|_| ())
     };
     assert!(matches!(
-        tight(ImportLimits {
+        read(ImportLimits {
             max_input_bytes: bytes.len() - 1,
             ..ImportLimits::default()
         }),
         Err(IoError::LimitExceeded { .. })
     ));
     assert!(matches!(
-        tight(ImportLimits {
+        read(ImportLimits {
             max_model_entities: total / 2,
             ..ImportLimits::default()
         }),
         Err(IoError::LimitExceeded { .. })
     ));
     assert!(
-        tight(ImportLimits {
+        read(ImportLimits {
             max_input_bytes: bytes.len(),
             ..ImportLimits::default()
         })
         .is_ok()
     );
     // The writer's byte limit applies to version 6 output too.
-    let (topo, solid, _, _) = bodies();
-    let mut view = document_v3_view(&topo, &[solid], &[], None).unwrap();
-    with_section(&mut view.edges, tilted(1), Some(TRIM));
-    let full = codec::encode_document(&view.parts(), None).unwrap();
+    let source = bodies(tilted(1), tee(-1));
+    let view = source.view();
     assert!(matches!(
-        codec::encode_document(&view.parts(), Some(full.len() - 1)),
+        codec::encode_document(&view.parts(), Some(bytes.len() - 1)),
         Err(IoError::LimitExceeded { .. })
     ));
     assert_eq!(
-        codec::encode_document(&view.parts(), Some(full.len())).unwrap(),
-        full
+        codec::encode_document(&view.parts(), Some(bytes.len())).unwrap(),
+        bytes
     );
-}
-
-/// The staged reader parses a section edge, but replay never substitutes a
-/// carrier: with no live variant it refuses, leaving the topology unchanged.
-#[test]
-fn replay_refuses_section_edges_without_a_live_variant() {
-    let document = read_v6(&mixed_v6(tee(-1), Some(TRIM))).unwrap();
-    let mut topo = Topology::new();
-    let before = topo.clone();
-    match replay_document(document, &mut topo, ImportLimits::default()) {
-        Err(error) => assert!(
-            error
-                .to_string()
-                .contains("perpendicular cylinder section carriers have no topology variant"),
-            "{error}"
-        ),
-        Ok(restored) => panic!("replayed a section edge: {restored:?}"),
-    }
-    assert_eq!(format!("{topo:?}"), format!("{before:?}"));
 }

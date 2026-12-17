@@ -2,15 +2,14 @@
 //!
 //! An exact perpendicular cylinder section
 //! ([`EdgeCurve::PerpendicularCylinderSection`]) is a quartic space curve.
-//! STEP AP203/AP214, IGES and the current arena and snapshot formats have no
-//! entity that names it exactly, and every ordinary writer refuses it rather
-//! than approximating it. The refusal comes from one scan of the export's
-//! roots, run before any output is produced, so a refused export returns no
-//! partial file.
+//! STEP AP203/AP214 and IGES have no entity that names it exactly, and their
+//! strict writers refuse it rather than approximating it. The refusal comes
+//! from one scan of the export's roots, run before any output is produced,
+//! so a refused export returns no partial file.
 //!
-//! The opt-in compatibility STEP export and the arena and snapshot encodings
-//! that do carry the carrier are separate entry points; this module only
-//! decides whether the strict writers may proceed.
+//! The arena document (format 6) and session snapshots (format 3) carry the
+//! carrier exactly (see `perpendicular_section`); this module only decides
+//! whether the strict exchange writers may proceed.
 
 use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
@@ -78,6 +77,7 @@ pub(crate) fn refuse_perpendicular_section_edges(
 }
 
 /// The typed refusal for a perpendicular cylinder section edge in `format`.
+#[cfg(feature = "formats")]
 pub(crate) const fn perpendicular_section_refusal(format: &'static str, edge: usize) -> IoError {
     IoError::UnsupportedEdgeCurve {
         format,

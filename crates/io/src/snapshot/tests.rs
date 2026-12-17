@@ -350,12 +350,12 @@ fn framing_refusals_are_typed() {
     );
     assert_eq!(read(&[]).unwrap_err(), SnapshotError::NotASnapshot);
 
-    for version in [0, SNAPSHOT_FORMAT_VERSION + 1, u32::MAX] {
+    for version in [0, NEWEST_SNAPSHOT_FORMAT_VERSION + 1, u32::MAX] {
         let mut other = bytes.clone();
         other[8..12].copy_from_slice(&version.to_le_bytes());
         let refused = SnapshotError::UnsupportedFormat {
             found: version,
-            expected: SNAPSHOT_FORMAT_VERSION,
+            expected: NEWEST_SNAPSHOT_FORMAT_VERSION,
         };
         assert_eq!(read(&other).unwrap_err(), refused);
         assert_eq!(read(&other).unwrap_err().code(), "unsupported_format");

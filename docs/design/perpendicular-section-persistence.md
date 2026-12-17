@@ -1,7 +1,8 @@
 # Persisting exact perpendicular cylinder sections (R3d-3)
 
-Status: codec foundations staged in `remus-io`; **not reachable** from any
-public reader or writer until the live `EdgeCurve` variant lands.
+Status: **live.** `EdgeCurve::PerpendicularCylinderSection` edges are written
+and read by the public arena (format 6) and snapshot (format 3) codecs.
+STEP and IGES writers still refuse them (`IoError::UnsupportedEdgeCurve`).
 
 ## What is persisted
 
@@ -14,9 +15,9 @@ C(t) = c + r cos t · L + r sin t · (S × L) + σ · S · sqrt((R − r)(R + r)
 ```
 
 `c` is the crossing of the axes, `S` the smaller cylinder's stored axis, `L`
-the larger one's, `σ = ±1` the side. The persisted record
-(`crates/io/src/perpendicular_section.rs`, `PerpendicularSectionRecord`) keeps
-exactly the constructor's inputs, every `f64` bit for bit:
+the larger one's, `σ = ±1` the side. Both formats persist exactly the
+carrier's defining data, `PerpendicularCylinderSectionData` (the inputs of
+`PerpendicularCylinderSectionCurve::new`), every `f64` bit for bit:
 
 | Field | Meaning |
 |-------|---------|
@@ -27,27 +28,28 @@ exactly the constructor's inputs, every `f64` bit for bit:
 | `large_radius` | `R`, with `r < R` |
 | `side` | `σ`, `+1` or `-1` |
 
-The radial frame `(L r, (S × L) r)` and the factored gap
-`R · sqrt(((R − r) / R)(1 + r / R))` are recomputed from the record by the
-constructor's own expressions, so a carrier rebuilt from a record evaluates
-bit for bit as the one written. A unit test checks this against the math
-constructor for all four axis sign combinations and both radius orders.
+**Validation.** Readers rebuild the carrier only through
+`PerpendicularCylinderSectionCurve::new` (`perpendicular_section::section_curve`),
+the one qualification of the math crate: finite data, unit axes, exactly
+perpendicular axes (its exact predicate), `r < R` in the resolvable range,
+the gap resolved at the placement's scale. A refusal is reported with the
+constructor's static reason (`PerpendicularSectionError::reason`). There is
+no second copy of these gates in `remus-io`. A carrier rebuilt from its data
+evaluates bit for bit as the one written (unit test across axis signs and
+radius orders against `exact_perpendicular_cylinder_sections`).
 
 Equal radii give the two Steinmetz ellipses, which already persist as
-`Ellipse` edges; a record with equal radii is refused.
+`Ellipse` edges; equal radii are refused.
 
-**Trim.** The record holds no trim. A section edge must store its explicit
-trim (finite, nonempty, unwrapped across the seam as the edge uses it), and
-readers never derive one. The math section's optional `upper` interval is
-not persisted.
-
-**Validation** (`record_defect`, shared by both readers and both writers):
-finite centre, unit axes (to `4ε`), exactly perpendicular axes (exact
-expansion of the dot product; undecidable products refused), `MIN_POSITIVE
-≤ r < R ≤ MAX / 4`, placement and `R` within `r / sqrt(ε)`, a gap resolved
-above sixteen units in the last place at that scale, `σ ∈ {+1, −1}`. These
-mirror the constructor's qualification gates at `e5c76a1d`; keep them in
-step if those gates change.
+**Trim.** The carrier holds no trim. A section edge must store its explicit
+trim, and readers never derive one (`section_trim_defect`, shared by both
+writers and both readers): present, finite, nonempty, and an authority on
+the edge's loop by `Edge::strict_domain` (an open edge spans at most one
+period, either way round; a closed edge exactly one period). The arena's
+replay additionally certifies the trim against the edge's vertices: the
+trim's start must evaluate to the start vertex and its end to the end vertex
+within the effective tolerance, so a reversed or shifted trim is refused.
+The math section's optional `upper` interval is not persisted.
 
 ## Arena format 6
 
@@ -59,13 +61,14 @@ step if those gates change.
 * The writer emits 6 **only** when a section edge is present; every other
   document keeps its version and bytes (tested against the legacy writers).
 * Versions 1–5 refuse the variant name as an unknown variant, exactly as
-  before. Import budgets (`max_input_bytes`, `max_model_entities`) and the
-  writer's byte limit apply unchanged.
-* Staging: `codec::parse_document_up_to(bytes, limits, 6)` is the only reader
-  of version 6, used by tests. The public `parse_document` still stops at 5
-  and names `1, 2, 3, 4, 5` as supported. Replay of a parsed section edge
-  refuses (`... have no topology variant in this build`) and never
-  substitutes a carrier.
+  before; versions past 6 are refused as unsupported. Import budgets
+  (`max_input_bytes`, `max_model_entities`) and the writer's byte limit
+  apply unchanged.
+* The public readers (`deserialize_document`, `deserialize_solids`,
+  `deserialize_wires`, ...) read versions 1–6. Every edge is replayed on a
+  clone of the caller's topology and committed only when the whole document
+  is admitted, so a refusal leaves the caller's topology unchanged.
+* Compaction (`compact_document`) copies section edges with their trims.
 
 ## Snapshot format 3
 
@@ -74,42 +77,29 @@ step if those gates change.
   `1` → `-1`): 89 bytes after the tag. Never interned.
 * A session without a section edge writes format 2, byte for byte
   (`required_format(false) == 2`).
-* Formats 1 and 2 refuse tag 7 as `invalid edge curve`, unchanged.
-* Staging: the production `read_edge_curve` has no tag 7 arm in any format,
-  and the frame still refuses format 3 (`UnsupportedFormat`), digest intact.
+* Formats 1 and 2 refuse tag 7 as `invalid edge curve`, unchanged. The
+  frame reads formats 1–3 (`NEWEST_SNAPSHOT_FORMAT_VERSION`); format 4 and
+  later are `UnsupportedFormat`. `SNAPSHOT_FORMAT_VERSION` stays 2: it is
+  the format of a session without a section edge, and the WASM build
+  identity names it.
+* The writer refuses (`InvalidRequest`, naming the edge slot) a section edge
+  whose trim the reader would refuse; the reader refuses the same trims.
 
-## Remaining integration (after the live `EdgeCurve` variant lands)
+## Remaining gaps
 
-1. **Live variant access.** The topology variant must expose the record's
-   inputs (`center`, signed `S` and `L`, `r`, `R`, `σ`) and a constructor
-   from them that reproduces `exact_perpendicular_cylinder_sections`'
-   carrier bit for bit. The math `PerpendicularCylinderSection` keeps only
-   derived fields (`u`, `v`, `side = σS`, `gap`) and no accessors today.
-2. **Arena writer.** In `Builder` (`arena_io.rs`), map the live variant to
-   `SerEdgeCurveView::PerpendicularCylinderSection(record)`; the codec then
-   promotes the document to 6. Refuse an edge without an explicit trim
-   before encoding (the codec already does).
-3. **Arena reader.** Raise the public readers' ceiling from
-   `WIRE_ROOT_FORMAT_VERSION` to `ARENA_SECTION_FORMAT_VERSION`
-   (`codec::parse_document`), and make `SerEdgeCurve::into_curve` build the
-   live variant (drop the `Option`). Add the variant to
-   `curve_carrier_defect`/`analytic_carrier_error` as needed, and to every
-   exhaustive edge-curve match in `arena_io.rs` (`owned_curve`, compaction).
-4. **Snapshot writer.** Add the `write_edge_curve` arm calling
-   `section_codec::write_section`, and choose the frame version with
-   `required_format(has_section)` instead of the constant
-   `SNAPSHOT_FORMAT_VERSION` (format 2 output must stay byte-identical).
-5. **Snapshot reader.** Add the tag 7 arm to `read_edge_curve` calling
-   `section_codec::read_section` (which refuses it under formats 1–2), widen
-   the frame's accepted range to 3, and require the edge's explicit trim.
-   The `In::version` field already carries the frame version.
-6. **Tests to flip.** `the_public_reader_still_refuses_version_6`,
-   `replay_refuses_section_edges_without_a_live_variant`,
-   `the_production_edge_reader_still_refuses_tag_7` and
-   `the_frame_still_refuses_format_3` assert the staged refusals and must be
-   replaced by end-to-end round trips (live topology → bytes → topology,
-   evaluation bit for bit, trims, mixed roots, malformed-input refusals).
-7. **Downstream.** WASM bindings (`serializeSolids`/`deserializeSolids`,
-   snapshots) need no change beyond the format bump; STEP/IGES writers need
-   their own decision (a section edge has no STEP entity; NURBS fit or
-   refusal) and are out of scope here.
+1. **Snapshot endpoint certification.** A snapshot is a verbatim session
+   image: its reader checks each section edge's trim authority but not, as
+   arena replay does, that the trim's ends evaluate to the edge's vertices.
+   Snapshots are only read by the build that wrote them (build identity),
+   and `Topology::from_image` still validates the structure.
+2. **WASM build identity.** `remus-wasm`'s identity still reads
+   `snapshot format 2`; a session holding a section edge writes a format 3
+   payload under it. Identities match exactly, so this is consistent within
+   one build, but the label does not name format 3. Changing it is a
+   package (generated) change, left to the next WASM release.
+3. **STEP and IGES.** Still refuse section edges before writing anything;
+   a STEP representation (NURBS fit with disclosure, or refusal) is a
+   separate decision.
+4. **Producers.** No modeling operation emits section edges yet; the pipe-tee
+   boolean must adopt the carrier before these formats see one outside
+   tests. The WASM `toBrepJson` view refuses them.

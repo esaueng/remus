@@ -10,7 +10,7 @@
 //! handle exactly as the source did, refuses every stale one, and gives the
 //! next allocation in every arena the same index.
 //!
-//! # Format (version 2)
+//! # Format (version 2, and 3 with section edges)
 //!
 //! All integers are little-endian. Every byte before the trailer is
 //! covered by the digest.
@@ -39,7 +39,17 @@
 //! such a surface is tagged 7 instead of 1 and its fields are followed by
 //! the record's flat numbers (a count, then raw `f64` bits). Everything else
 //! is version 1's encoding, so a session without records writes the same
-//! payload as before. This build reads versions 1 and 2 and writes 2.
+//! payload as before.
+//!
+//! Version 3 adds exact perpendicular cylinder section edges
+//! ([`EdgeCurve::PerpendicularCylinderSection`](remus_topology::edge::EdgeCurve::PerpendicularCylinderSection)):
+//! edge-curve tag 7, then the carrier's defining data (centre, small axis,
+//! large axis as raw `f64` bits, the small and large radii, and a side
+//! byte), rebuilt on read through the section constructor's validation.
+//! Such an edge must hold a valid explicit trim, on write and on read. Only
+//! a session holding a section edge is written as version 3; every other
+//! session is still written as version 2, byte for byte. This build reads
+//! versions 1 to 3.
 //! Reading still requires the writing build's identity, so format 1
 //! compatibility is the payload codec's: a consumer that stamps the format
 //! into its build identity (the WASM bindings do) refuses a format 1
@@ -65,10 +75,18 @@ use crate::limits::ImportLimits;
 
 mod payload;
 #[cfg(test)]
+mod section_tests;
+#[cfg(test)]
 mod tests;
 
-/// The snapshot format version this build writes (and the newest it reads).
+/// The snapshot format version this build writes for a session without a
+/// perpendicular cylinder section edge (and names in its WASM build
+/// identity).
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 2;
+/// The newest snapshot format version this build reads, and the version it
+/// writes for a session holding a perpendicular cylinder section edge.
+pub const NEWEST_SNAPSHOT_FORMAT_VERSION: u32 =
+    crate::perpendicular_section::SNAPSHOT_SECTION_FORMAT_VERSION;
 /// The oldest snapshot format version this build reads.
 pub const OLDEST_SNAPSHOT_FORMAT_VERSION: u32 = 1;
 
@@ -182,7 +200,8 @@ pub struct SessionSnapshot {
 /// # Errors
 ///
 /// [`SnapshotError::InvalidRequest`] for an empty or over-long build
-/// identity or more than [`MAX_SESSION_WORDS`] session words, and
+/// identity, more than [`MAX_SESSION_WORDS`] session words, or a
+/// perpendicular cylinder section edge without a valid explicit trim, and
 /// [`SnapshotError::LimitExceeded`] when the topology holds more slots than
 /// `limits.max_model_entities`, or the encoding or the pcurve copies its
 /// decoding makes exceed `limits.max_input_bytes` (a snapshot
@@ -212,11 +231,9 @@ pub fn write_snapshot(
             actual: slots,
         });
     }
-    let (body, pcurve_copies) =
-        payload::encode(&view, session).ok_or_else(|| SnapshotError::InvalidRequest {
-            reason: "this snapshot format cannot store perpendicular cylinder section edges"
-                .to_string(),
-        })?;
+    let encoded = payload::encode(&view, session)
+        .map_err(|reason| SnapshotError::InvalidRequest { reason })?;
+    let (body, pcurve_copies) = (encoded.bytes, encoded.pcurve_copies);
     if pcurve_copies > limits.max_input_bytes {
         return Err(SnapshotError::LimitExceeded {
             resource: "snapshot pcurve copies",
@@ -226,7 +243,7 @@ pub fn write_snapshot(
     }
     let mut bytes = Vec::with_capacity(body.len() + build.len() + 40);
     bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&encoded.format.to_le_bytes());
     // The length fits a byte: checked above.
     bytes.push(u8::try_from(build.len()).unwrap_or(u8::MAX));
     bytes.extend_from_slice(build.as_bytes());
@@ -321,10 +338,10 @@ fn frame(bytes: &[u8], limits: ImportLimits) -> Result<Frame<'_>, SnapshotError>
         .and_then(|word| <[u8; 4]>::try_from(word).ok())
         .map(u32::from_le_bytes)
         .ok_or_else(truncated)?;
-    if !(OLDEST_SNAPSHOT_FORMAT_VERSION..=SNAPSHOT_FORMAT_VERSION).contains(&version) {
+    if !(OLDEST_SNAPSHOT_FORMAT_VERSION..=NEWEST_SNAPSHOT_FORMAT_VERSION).contains(&version) {
         return Err(SnapshotError::UnsupportedFormat {
             found: version,
-            expected: SNAPSHOT_FORMAT_VERSION,
+            expected: NEWEST_SNAPSHOT_FORMAT_VERSION,
         });
     }
     let build_len = usize::from(*bytes.get(12).ok_or_else(truncated)?);

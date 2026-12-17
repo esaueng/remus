@@ -315,7 +315,9 @@ fn malformed_snapshots_are_refused_atomically() {
     refused(&flipped, "corrupt");
 
     let mut version = bytes.clone();
-    version[8] = version[8].wrapping_add(1);
+    // One past the newest format this build reads (format 3 is readable).
+    version[8..12]
+        .copy_from_slice(&(remus_io::snapshot::NEWEST_SNAPSHOT_FORMAT_VERSION + 1).to_le_bytes());
     refused(&version, "unsupported_format");
 
     // Another build: same bytes, different identity, valid digest.
