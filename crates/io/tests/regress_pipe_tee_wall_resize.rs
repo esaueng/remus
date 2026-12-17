@@ -1547,3 +1547,131 @@ fn source_check_holds_face_handles() {
         "the source check passed a copy with other handles"
     );
 }
+
+/// Area hidden by the other outer cylinder. At y = r sin(t) the run
+/// loses a strip of length 2 sqrt(other² - y²) on its upper half, the
+/// branch a strip of half that length around its full circumference.
+/// Both give 4r times the integral of sqrt(other² - y²) dt in the first
+/// quadrant where y <= other. When r > other, set y = other sin(theta)
+/// to remove the square-root endpoint before midpoint quadrature.
+fn hidden_wall(r: f64, other: f64) -> f64 {
+    const PANELS: u32 = 4096;
+    let step = PI / (2.0 * f64::from(PANELS));
+    let mut sum = 0.0;
+    for i in 0..PANELS {
+        let (s, c) = ((f64::from(i) + 0.5) * step).sin_cos();
+        sum += if r <= other {
+            (other * other - (r * s).powi(2)).sqrt()
+        } else {
+            (other * c).powi(2) / (r * r - (other * s).powi(2)).sqrt()
+        };
+    }
+    4.0 * r * step * sum
+}
+
+#[derive(Default)]
+struct WallMesh {
+    area: f64,
+    max_sag: f64,
+}
+
+impl WallMesh {
+    fn add(&mut self, [a, b, c]: [Vec3; 3], pipe: Pipe, radius: f64, label: &str) {
+        let radial = |p: Vec3| match pipe {
+            Pipe::Run => Vec3::new(0.0, p.y(), p.z()),
+            Pipe::Branch => Vec3::new(p.x(), p.y(), 0.0),
+        };
+        let normal = (b - a).cross(c - a);
+        assert!(
+            normal.dot(radial(a + b + c)) > 0.0,
+            "{label} {pipe:?}: inward or degenerate"
+        );
+        self.area += normal.length() / 2.0;
+        // On a cylinder the projected vertices lie on one circle. For
+        // these short arcs the widest chord's midpoint is the deepest
+        // point of the projected triangle, even on a long axial diagonal.
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            assert!(
+                (radial(p).length() - radius).abs() < 1e-9,
+                "{label} {pipe:?}: off wall {p:?}"
+            );
+            self.max_sag = self.max_sag.max(radius - radial((p + q) * 0.5).length());
+        }
+    }
+
+    fn check(&self, expected: f64, radius: f64, d: f64, label: &str) {
+        // Allow the relative area change of moving the cylinder one
+        // deflection radially, including the error at its clipped rim.
+        assert!(
+            (self.area - expected).abs() <= d * expected / radius,
+            "{label}: triangle area {} vs {expected}",
+            self.area
+        );
+        assert!(
+            self.max_sag <= d,
+            "{label}: chord sag {} exceeds {d}",
+            self.max_sag
+        );
+    }
+}
+
+/// The larger branch used to mesh closed with nearly 9% excess branch
+/// area. The smaller branch exposes long diagonals at the run's inner loop.
+#[test]
+fn resized_tee_mesh_tracks_both_exterior_walls_and_volume() {
+    use remus_operations::tessellate::tessellate_solid_grouped_with_tolerance;
+
+    for fixture in FIXTURES {
+        for radius in [25.0, 14.0] {
+            let (mut topo, source) = load(fixture);
+            let patch = patches(&topo, source)
+                .into_iter()
+                .find(|p| p.wall == Wall::Outer && p.place == Place::Branch)
+                .unwrap();
+            let solid = resize_cylindrical_face(&mut topo, source, patch.face, radius).unwrap();
+            let faces = solid_faces(&topo, solid).unwrap();
+            let run_area = 4.0 * PI * RUN_HALF * OUTER - hidden_wall(OUTER, radius);
+            let branch_area = 2.0 * PI * BRANCH_TOP * radius - hidden_wall(radius, OUTER);
+            let volume = Tee::SOURCE.resized(patch, radius).volume();
+            for d in [0.02, 0.005] {
+                let label = format!("{fixture:?} branch {radius} d={d}");
+                let (mesh, offsets) =
+                    tessellate_solid_grouped_with_tolerance(&topo, solid, d, 0.5).unwrap();
+                assert!(welded_mesh_quality(&mesh).is_watertight(), "{label}");
+                assert_eq!(faces.len() + 1, offsets.len());
+                let mut run = WallMesh::default();
+                let mut branch = WallMesh::default();
+                let mut signed = 0.0;
+                for (&face, range) in faces.iter().zip(offsets.windows(2)) {
+                    let surface = topo.face(face).unwrap().surface();
+                    let indices = &mesh.indices[range[0] as usize..range[1] as usize];
+                    for tri in indices.chunks_exact(3) {
+                        let [a, b, c] = [0, 1, 2]
+                            .map(|i| mesh.positions[tri[i] as usize] - Point3::new(0.0, 0.0, 0.0));
+                        signed += a.dot(b.cross(c)) / 6.0;
+                        let FaceSurface::Cylinder(cyl) = surface else {
+                            continue;
+                        };
+                        if (cyl.radius() - BORE).abs() < 1e-9 {
+                            continue;
+                        }
+                        if cyl.axis().x().abs() > 1.0 - 1e-9 {
+                            run.add([a, b, c], Pipe::Run, OUTER, &label);
+                        } else {
+                            assert!(cyl.axis().z().abs() > 1.0 - 1e-9);
+                            branch.add([a, b, c], Pipe::Branch, radius, &label);
+                        }
+                    }
+                }
+                run.check(run_area, OUTER, d, &format!("{label} run"));
+                branch.check(branch_area, radius, d, &format!("{label} branch"));
+                // One deflection over the exposed exterior walls, using
+                // their analytic areas so an inflated mesh cannot relax it.
+                assert!(
+                    (signed - volume).abs() <= d * (run_area + branch_area),
+                    "{label}: signed mesh volume {signed} vs {volume}"
+                );
+            }
+        }
+    }
+}
