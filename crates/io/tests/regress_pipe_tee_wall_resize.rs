@@ -24,10 +24,16 @@
 //! to the Steinmetz closed form at equal radii) and the material at probe
 //! points clear of every primitive's boundary. A result must also be valid,
 //! watertight with the source's Euler characteristic, carry exact cylinders
-//! of the requested radius on the resized wall and no other new radius, keep
-//! the opposite wall (the bore for an outer resize, the outer wall for a bore
-//! resize) as it was, keep the air passage through the run and up the branch
-//! connected, and leave the source untouched.
+//! of the requested radius on the resized wall and no other new radius, carry
+//! planes only where the tee has them (the run's annular end caps at
+//! `x = ±50`, the branch's at `z = 50` and, where one pipe's foot stands
+//! proud of the other, the plane `z = 0`), each of the oracle's area and
+//! facing, keep the opposite wall (the bore for an outer resize, the outer
+//! wall for a bore resize) as it was, keep the air passage along both pipes'
+//! axes clear of the boundary throughout (not only at sample points), and
+//! leave the source untouched: the same content, and the same face handles,
+//! still the source's own and still resolving (the serialization renumbers
+//! handles, so it alone cannot tell).
 //!
 //! What runs in CI holds every case to "correct or refuse": a result passes
 //! the whole bar, a refusal leaves the source unchanged and does not call a
@@ -46,6 +52,7 @@
 
 use std::f64::consts::PI;
 
+use remus_check::classify::surface_point_in_face;
 use remus_io::arena_io::serialize_solid;
 use remus_io::step::read_step_structure;
 use remus_math::vec::{Point3, Vec3};
@@ -140,6 +147,76 @@ impl Tee {
         .fold(f64::INFINITY, f64::min);
         (inside, margin)
     }
+
+    /// The area of the tee's boundary on `plane`.
+    ///
+    /// The end caps are annuli. On `z = 0` the boundary is where the
+    /// material just above (the branch's foot, less both bores) differs from
+    /// the material just below (the run's wall). Within the branch's outer
+    /// disc `D_o` that is, row by row in y: for `rb < |y| ≤ ro`, material
+    /// below and air above over the branch bore's disc `D_b`; for `|y| > ro`,
+    /// air below and material above over `D_o \ D_b`. Each is a difference
+    /// of discs within strips, in closed form.
+    fn plane_area(self, plane: PlaneAt) -> f64 {
+        let annulus = |outer: f64, inner: f64| PI * (outer * outer - inner * inner);
+        let disc_outside_run =
+            |radius: f64| PI * radius * radius - disc_within_strip(self.run_outer, radius);
+        match plane {
+            PlaneAt::RunStart | PlaneAt::RunEnd => annulus(self.run_outer, self.run_bore),
+            PlaneAt::BranchTop => annulus(self.branch_outer, self.branch_bore),
+            PlaneAt::FootFacingUp => {
+                disc_within_strip(self.run_outer, self.branch_bore)
+                    - disc_within_strip(self.run_bore, self.branch_bore)
+            }
+            PlaneAt::FootFacingDown => {
+                disc_outside_run(self.branch_outer) - disc_outside_run(self.branch_bore)
+            }
+        }
+    }
+}
+
+/// The planes the tee's boundary may lie on, the foot split by its facing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaneAt {
+    /// `x = -RUN_HALF`, facing `-x`.
+    RunStart,
+    /// `x = RUN_HALF`, facing `+x`.
+    RunEnd,
+    /// `z = BRANCH_TOP`, facing `+z`.
+    BranchTop,
+    /// `z = 0` facing `+z`: run wall below, branch bore above.
+    FootFacingUp,
+    /// `z = 0` facing `-z`: air below, branch wall above.
+    FootFacingDown,
+}
+
+const PLANES: [PlaneAt; 5] = [
+    PlaneAt::RunStart,
+    PlaneAt::RunEnd,
+    PlaneAt::BranchTop,
+    PlaneAt::FootFacingUp,
+    PlaneAt::FootFacingDown,
+];
+
+impl PlaneAt {
+    /// The outward normal of the tee's boundary on this plane.
+    fn outward(self) -> Vec3 {
+        match self {
+            Self::RunStart => Vec3::new(-1.0, 0.0, 0.0),
+            Self::RunEnd => Vec3::new(1.0, 0.0, 0.0),
+            Self::BranchTop | Self::FootFacingUp => Vec3::new(0.0, 0.0, 1.0),
+            Self::FootFacingDown => Vec3::new(0.0, 0.0, -1.0),
+        }
+    }
+}
+
+/// `A(a, R)`: the area of the disc of radius `R` within the strip `|y| ≤ a`.
+fn disc_within_strip(a: f64, big_r: f64) -> f64 {
+    if a >= big_r {
+        PI * big_r * big_r
+    } else {
+        2.0 * (a * (big_r * big_r - a * a).sqrt() + big_r * big_r * (a / big_r).asin())
+    }
 }
 
 /// Volume of a run of radius `r` unioned with a branch of radius `big_r`.
@@ -159,14 +236,7 @@ fn union_volume(r: f64, big_r: f64) -> f64 {
 /// With `z = r sin θ` the integrand is smooth but at `a = R`, where the
 /// interval is split. Composite Simpson on each piece.
 fn strip_disc_overlap(r: f64, big_r: f64) -> f64 {
-    let area = |a: f64| {
-        if a >= big_r {
-            PI * big_r * big_r
-        } else {
-            2.0 * (a * (big_r * big_r - a * a).sqrt() + big_r * big_r * (a / big_r).asin())
-        }
-    };
-    let integrand = |theta: f64| area(r * theta.cos()) * r * theta.cos();
+    let integrand = |theta: f64| disc_within_strip(r * theta.cos(), big_r) * r * theta.cos();
     let simpson = |from: f64, to: f64| {
         const PANELS: usize = 1 << 14;
         #[allow(clippy::cast_precision_loss)]
@@ -243,6 +313,38 @@ fn oracle_matches_closed_forms() {
     let source = (2.0 * RUN_HALF + BRANCH_TOP) * PI * (OUTER * OUTER - BORE * BORE)
         - 8.0 * (OUTER.powi(3) - BORE.powi(3)) / 3.0;
     assert!((Tee::SOURCE.volume() - source).abs() < 1e-9 * source);
+    // Equal radii leave no foot on z = 0; a wider branch, or a branch bore
+    // wider or narrower than the run's, does.
+    for foot in [PlaneAt::FootFacingUp, PlaneAt::FootFacingDown] {
+        assert!(Tee::SOURCE.plane_area(foot).abs() < 1e-9, "{foot:?}");
+    }
+    let wide_branch = Tee {
+        branch_outer: 20.0,
+        ..Tee::SOURCE
+    };
+    assert!(wide_branch.plane_area(PlaneAt::FootFacingDown) > 1.0);
+    assert!(wide_branch.plane_area(PlaneAt::FootFacingUp).abs() < 1e-9);
+    for run_bore in [10.0, 11.5] {
+        let narrow_run_bore = Tee {
+            run_bore,
+            ..Tee::SOURCE
+        };
+        assert!(narrow_run_bore.plane_area(PlaneAt::FootFacingUp) > 1.0);
+        assert!(narrow_run_bore.plane_area(PlaneAt::FootFacingDown).abs() < 1e-9);
+    }
+    // A branch bore just wider than the run's: the two slivers
+    // `12 < |y| ≤ 13` of its disc, each `∫ 2√(13² − y²) dy` over that range.
+    let wide_branch_bore = Tee {
+        branch_bore: 13.0,
+        ..Tee::SOURCE
+    };
+    let sliver = |y: f64| y * (169.0 - y * y).sqrt() + 169.0 * (y / 13.0).asin();
+    let slivers = 2.0 * (sliver(13.0) - sliver(12.0));
+    let foot = wide_branch_bore.plane_area(PlaneAt::FootFacingUp);
+    assert!(
+        (foot - slivers).abs() < 1e-9 * slivers,
+        "{foot} vs {slivers}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -434,6 +536,121 @@ fn wall_area(cylinders: &[(Pipe, f64, f64)], pipe: Pipe, radius: f64) -> f64 {
         .sum()
 }
 
+/// The planar faces of `solid` must lie on the tee's planes, each wholly on
+/// its plane and facing out of the material, with the oracle's area per
+/// plane: the annular end caps at `x = ±50` and `z = 50` (their vertices on
+/// the pipe's two circles), and on `z = 0` only the foot the oracle has. A
+/// plane anywhere else, a cap moved along its pipe, or a foot where the tee
+/// has none fails.
+fn assert_planes(topo: &Topology, solid: SolidId, tee: Tee, label: &str) {
+    let defects = plane_defects(topo, solid, tee);
+    assert!(defects.is_empty(), "{label}: {defects:#?}");
+}
+
+/// Where the planar faces of `solid` depart from `tee`'s planes.
+fn plane_defects(topo: &Topology, solid: SolidId, tee: Tee) -> Vec<String> {
+    let mut defects = Vec::new();
+    let mut area = [0.0; PLANES.len()];
+    let mut count = [0_usize; PLANES.len()];
+    for face in solid_faces(topo, solid).unwrap() {
+        let data = topo.face(face).unwrap();
+        let &FaceSurface::Plane { normal, d } = data.surface() else {
+            continue;
+        };
+        let unit = normal.normalize().unwrap();
+        let level = d / normal.length();
+        let at = if unit.cross(Vec3::new(1.0, 0.0, 0.0)).length() < 1e-9 {
+            let x = unit.x() * level;
+            if (x + RUN_HALF).abs() < 1e-9 {
+                PlaneAt::RunStart
+            } else if (x - RUN_HALF).abs() < 1e-9 {
+                PlaneAt::RunEnd
+            } else {
+                defects.push(format!("unexpected plane x = {x}"));
+                continue;
+            }
+        } else if unit.cross(Vec3::new(0.0, 0.0, 1.0)).length() < 1e-9 {
+            let z = unit.z() * level;
+            if (z - BRANCH_TOP).abs() < 1e-9 {
+                PlaneAt::BranchTop
+            } else if z.abs() < 1e-9 {
+                if data.effective_plane_normal().unwrap().z() > 0.0 {
+                    PlaneAt::FootFacingUp
+                } else {
+                    PlaneAt::FootFacingDown
+                }
+            } else {
+                defects.push(format!("unexpected plane z = {z}"));
+                continue;
+            }
+        } else {
+            defects.push(format!("unexpected plane with normal {normal:?}"));
+            continue;
+        };
+        let outward = data.effective_plane_normal().unwrap().normalize().unwrap();
+        if outward.dot(at.outward()) < 1.0 - 1e-9 {
+            defects.push(format!("{at:?} face facing {outward:?}"));
+        }
+        for p in face_points(topo, face) {
+            let off = (p - Point3::new(0.0, 0.0, 0.0)).dot(unit) - level;
+            if off.abs() > 1e-7 {
+                defects.push(format!("{at:?} vertex {p:?} lies {off} off its plane"));
+            }
+            // A cap's boundary is its pipe's two circles.
+            let rings = match at {
+                PlaneAt::RunStart | PlaneAt::RunEnd => {
+                    Some((p.y().hypot(p.z()), tee.run_bore, tee.run_outer))
+                }
+                PlaneAt::BranchTop => Some((p.x().hypot(p.y()), tee.branch_bore, tee.branch_outer)),
+                PlaneAt::FootFacingUp | PlaneAt::FootFacingDown => None,
+            };
+            if let Some((radius, inner, outer)) = rings
+                && (radius - inner).abs() > 1e-7
+                && (radius - outer).abs() > 1e-7
+            {
+                defects.push(format!(
+                    "{at:?} vertex {p:?} off both of its pipe's circles"
+                ));
+            }
+        }
+        let slot = PLANES.iter().position(|&plane| plane == at).unwrap();
+        area[slot] += face_area(topo, face, 0.005).unwrap();
+        count[slot] += 1;
+    }
+    for (slot, plane) in PLANES.into_iter().enumerate() {
+        let target = tee.plane_area(plane);
+        if target < 1e-9 {
+            if count[slot] > 0 {
+                defects.push(format!(
+                    "{} {plane:?} face(s), area {}, where the tee has none",
+                    count[slot], area[slot]
+                ));
+            }
+        } else {
+            // Relative to the smallest cap, so a foot a sliver wide may be
+            // there or not.
+            let scale = target.max(PI * (OUTER * OUTER - BORE * BORE));
+            if (area[slot] - target).abs() > 1e-6 * scale {
+                defects.push(format!("{plane:?} area {} vs oracle {target}", area[slot]));
+            }
+        }
+    }
+    defects
+}
+
+/// The vertices of every wire of `face`.
+fn face_points(topo: &Topology, face: FaceId) -> Vec<Point3> {
+    let data = topo.face(face).unwrap();
+    std::iter::once(data.outer_wire())
+        .chain(data.inner_wires().iter().copied())
+        .flat_map(|wire| topo.wire(wire).unwrap().edges().to_vec())
+        .map(|oriented| {
+            let edge = topo.edge(oriented.edge()).unwrap();
+            topo.vertex(edge.start()).unwrap().point()
+        })
+        .collect()
+}
+
 /// Everything a successful resize to `expected` must satisfy.
 fn assert_success(
     topo: &Topology,
@@ -470,6 +687,9 @@ fn assert_success(
             "{label}: no {pipe:?} wall of radius {radius}"
         );
     }
+
+    // Exact planes: the caps and the foot where the tee has them.
+    assert_planes(topo, result, expected, label);
 
     // The opposite wall keeps its carriers and its area.
     let opposite = |tee: Tee| match patch.wall {
@@ -519,6 +739,185 @@ fn assert_success(
 
 /// The material at every probe, and the air along both pipes' axes.
 fn assert_material(topo: &Topology, solid: SolidId, tee: Tee, label: &str) {
+    assert_probes(topo, solid, tee, label);
+    assert_passage_clear(topo, solid, label);
+}
+
+/// The run's passage runs `PASSAGE_DROP` below its axis, so it crosses the
+/// plane `z = 0` (where the tee may have a foot) only where the branch's
+/// passage does, instead of lying in it.
+const PASSAGE_DROP: f64 = 1.0;
+/// Each crossing of a passage with a face's carrier must lie at least this
+/// far outside the face, along the carrier.
+const PASSAGE_MARGIN: f64 = 0.5;
+
+/// The passage through the run and up the branch, proved clear throughout:
+/// the run's passage from cap to cap, `(x, 0, -PASSAGE_DROP)` for
+/// `|x| ≤ RUN_HALF`, and the branch's from there to its top,
+/// `(0, 0, z)` for `-PASSAGE_DROP ≤ z ≤ BRANCH_TOP`, each inside its bore.
+///
+/// Each face lies on a plane or a cylinder (any other carrier fails), whose
+/// crossings with a straight passage are closed form: a passage lying in a
+/// carrier fails, and each crossing point must lie, with its neighbours
+/// `PASSAGE_MARGIN` away on the carrier, outside the face's trim. With no
+/// boundary point on either passage, each lies in one component of the
+/// complement of the boundary; they meet at `(0, 0, -PASSAGE_DROP)`, which is
+/// air, so both are air from end to end, ending in the caps' openings. A
+/// diaphragm however thin, between whatever samples, is crossed.
+fn assert_passage_clear(topo: &Topology, solid: SolidId, label: &str) {
+    if let Some((p, reason)) = passage_obstruction(topo, solid) {
+        panic!("{label}: passage blocked at {p:?}: {reason}");
+    }
+    assert_eq!(
+        classify_point(
+            topo,
+            solid,
+            Point3::new(0.0, 0.0, -PASSAGE_DROP),
+            0.005,
+            1e-7
+        )
+        .unwrap(),
+        PointClassification::Outside,
+        "{label}: the passages' junction is not air"
+    );
+}
+
+/// The first point at which a passage meets, or cannot be shown clear of, a
+/// face of `solid`, with the reason.
+fn passage_obstruction(topo: &Topology, solid: SolidId) -> Option<(Point3, String)> {
+    let passages = [
+        (
+            Point3::new(-RUN_HALF, 0.0, -PASSAGE_DROP),
+            Vec3::new(1.0, 0.0, 0.0),
+            2.0 * RUN_HALF,
+        ),
+        (
+            Point3::new(0.0, 0.0, -PASSAGE_DROP),
+            Vec3::new(0.0, 0.0, 1.0),
+            BRANCH_TOP + PASSAGE_DROP,
+        ),
+    ];
+    for face in solid_faces(topo, solid).unwrap() {
+        let surface = topo.face(face).unwrap().surface();
+        for (start, direction, length) in passages {
+            let crossings = match carrier_crossings(surface, start, direction, length) {
+                Ok(crossings) => crossings,
+                Err(reason) => return Some((start, format!("face {face:?}: {reason}"))),
+            };
+            for q in crossings {
+                for p in std::iter::once(q).chain(carrier_neighbours(surface, q)) {
+                    if surface_point_in_face(topo, face, p).unwrap() {
+                        return Some((q, format!("face {face:?} holds {p:?}")));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Where the passage `start + t·direction`, `0 ≤ t ≤ length` (`direction`
+/// a unit vector), crosses a plane or cylinder carrier; an error if it lies
+/// in the carrier, or the carrier is neither.
+fn carrier_crossings(
+    surface: &FaceSurface,
+    start: Point3,
+    direction: Vec3,
+    length: f64,
+) -> Result<Vec<Point3>, String> {
+    let from_origin = start - Point3::new(0.0, 0.0, 0.0);
+    let ts = match surface {
+        &FaceSurface::Plane { normal, d } => {
+            let along = normal.dot(direction);
+            let off = from_origin.dot(normal) - d;
+            if along.abs() < 1e-12 * normal.length() {
+                if off.abs() < 1e-9 * normal.length() {
+                    return Err("the passage lies in its plane".into());
+                }
+                vec![]
+            } else {
+                vec![-off / along]
+            }
+        }
+        FaceSurface::Cylinder(cylinder) => {
+            let axis = cylinder.axis().normalize().unwrap();
+            let radius = cylinder.radius();
+            let across = |v: Vec3| v - axis * v.dot(axis);
+            let (w, u) = (across(start - cylinder.origin()), across(direction));
+            let a = u.dot(u);
+            let b = 2.0 * w.dot(u);
+            let c = w.dot(w) - radius * radius;
+            if a < 1e-18 {
+                if (w.length() - radius).abs() < 1e-9 {
+                    return Err("the passage lies in its cylinder".into());
+                }
+                vec![]
+            } else {
+                let disc = b.mul_add(b, -4.0 * a * c);
+                if disc < 0.0 {
+                    vec![]
+                } else {
+                    let root = disc.sqrt();
+                    vec![(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)]
+                }
+            }
+        }
+        other => {
+            return Err(format!(
+                "not an exact plane or cylinder: {}",
+                other.type_tag()
+            ));
+        }
+    };
+    Ok(ts
+        .into_iter()
+        .filter(|t| (-1e-9..=length + 1e-9).contains(t))
+        .map(|t| start + direction * t)
+        .collect())
+}
+
+/// Four points `PASSAGE_MARGIN` from `q` on its plane or cylinder carrier:
+/// two each way along two directions in it.
+fn carrier_neighbours(surface: &FaceSurface, q: Point3) -> Vec<Point3> {
+    match surface {
+        &FaceSurface::Plane { normal, .. } => {
+            let n = normal.normalize().unwrap();
+            let seed = if n.x().abs() < 0.9 {
+                Vec3::new(1.0, 0.0, 0.0)
+            } else {
+                Vec3::new(0.0, 1.0, 0.0)
+            };
+            let e1 = n.cross(seed).normalize().unwrap();
+            let e2 = n.cross(e1);
+            [e1, -e1, e2, -e2]
+                .into_iter()
+                .map(|e| q + e * PASSAGE_MARGIN)
+                .collect()
+        }
+        FaceSurface::Cylinder(cylinder) => {
+            let axis = cylinder.axis().normalize().unwrap();
+            let offset = q - cylinder.origin();
+            let foot = cylinder.origin() + axis * offset.dot(axis);
+            let radial = (q - foot).normalize().unwrap();
+            let tangent = axis.cross(radial);
+            let radius = cylinder.radius();
+            let turn = PASSAGE_MARGIN / radius;
+            let around =
+                |angle: f64| foot + (radial * angle.cos() + tangent * angle.sin()) * radius;
+            vec![
+                q + axis * PASSAGE_MARGIN,
+                q - axis * PASSAGE_MARGIN,
+                around(turn),
+                around(-turn),
+            ]
+        }
+        _ => vec![],
+    }
+}
+
+/// The material at every probe, and the air at points 2 apart along both
+/// pipes' axes.
+fn assert_probes(topo: &Topology, solid: SolidId, tee: Tee, label: &str) {
     let classify = |p: Point3| classify_point(topo, solid, p, 0.005, 1e-7).unwrap();
     for (p, inside) in probes(tee) {
         let want = if inside {
@@ -579,6 +978,50 @@ fn refusal_code(error: &OperationsError) -> String {
     }
 }
 
+/// The source as a resize must leave it: its content, which the
+/// serialization holds (renumbering handles as it goes), and its face
+/// handles, in order.
+struct SourceState {
+    bytes: Vec<u8>,
+    faces: Vec<FaceId>,
+}
+
+impl SourceState {
+    fn of(topo: &Topology, source: SolidId) -> Self {
+        Self {
+            bytes: serialize_solid(topo, source).unwrap(),
+            faces: solid_faces(topo, source).unwrap(),
+        }
+    }
+
+    /// `solid` is the recorded source: the same content, and the same faces,
+    /// each still resolving with its wires, in the same order.
+    fn assert_unchanged(&self, topo: &Topology, solid: SolidId, label: &str) {
+        assert_eq!(
+            self.bytes,
+            serialize_solid(topo, solid).unwrap(),
+            "{label}: the source changed"
+        );
+        assert_eq!(
+            self.faces,
+            solid_faces(topo, solid).unwrap(),
+            "{label}: the source's face handles changed"
+        );
+        for &face in &self.faces {
+            let data = topo
+                .face(face)
+                .unwrap_or_else(|error| panic!("{label}: source face {face:?}: {error}"));
+            for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied())
+            {
+                assert!(
+                    topo.wire(wire).is_ok(),
+                    "{label}: source face {face:?} lost wire {wire:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Resize `patch` of a fresh import of `fixture` to `diameter`: a result
 /// must pass the whole bar, a refusal must leave the source unchanged.
 fn run_case(fixture: Fixture, place: Place, wall: Wall, diameter: f64) -> Outcome {
@@ -588,7 +1031,8 @@ fn run_case(fixture: Fixture, place: Place, wall: Wall, diameter: f64) -> Outcom
         .find(|patch| patch.place == place && patch.wall == wall)
         .unwrap();
     let label = format!("{fixture:?} {wall:?} {place:?} to Ø{diameter}");
-    let before = serialize_solid(&topo, source).unwrap();
+    let before = SourceState::of(&topo, source);
+    assert!(before.faces.contains(&patch.face));
     let outcome = match resize_cylindrical_face(&mut topo, source, patch.face, diameter / 2.0) {
         Ok(result) => {
             let expected = Tee::SOURCE.resized(patch, diameter / 2.0);
@@ -597,11 +1041,7 @@ fn run_case(fixture: Fixture, place: Place, wall: Wall, diameter: f64) -> Outcom
         }
         Err(error) => Outcome::Refused(refusal_code(&error)),
     };
-    assert_eq!(
-        before,
-        serialize_solid(&topo, source).unwrap(),
-        "{label}: the source changed"
-    );
+    before.assert_unchanged(&topo, source, &label);
     eprintln!(
         "{label}: {}",
         match &outcome {
@@ -765,17 +1205,16 @@ fn invalid_diameters_are_refused_as_invalid_input() {
         };
         for diameter in [0.0, -10.0, f64::NAN, f64::INFINITY, current] {
             let (mut topo, source) = load(Fixture::Independent);
-            let before = serialize_solid(&topo, source).unwrap();
+            let label = format!("{:?} {:?} to Ø{diameter}", patch.wall, patch.place);
+            let before = SourceState::of(&topo, source);
             let error = resize_cylindrical_face(&mut topo, source, patch.face, diameter / 2.0)
                 .expect_err("an invalid diameter was accepted");
             assert_eq!(
                 error.refusal_kind(),
                 RefusalKind::InvalidInput,
-                "{:?} {:?} to Ø{diameter}: {error}",
-                patch.wall,
-                patch.place
+                "{label}: {error}"
             );
-            assert_eq!(before, serialize_solid(&topo, source).unwrap());
+            before.assert_unchanged(&topo, source, &label);
         }
     }
 }
@@ -794,15 +1233,14 @@ fn vanishing_or_inverted_walls_are_refused() {
             };
             for &diameter in diameters {
                 let (mut topo, source) = load(fixture);
-                let before = serialize_solid(&topo, source).unwrap();
-                let result = resize_cylindrical_face(&mut topo, source, patch.face, diameter / 2.0);
-                assert!(
-                    result.is_err(),
-                    "{fixture:?} {:?} {:?} to Ø{diameter} was accepted",
-                    patch.wall,
-                    patch.place
+                let label = format!(
+                    "{fixture:?} {:?} {:?} to Ø{diameter}",
+                    patch.wall, patch.place
                 );
-                assert_eq!(before, serialize_solid(&topo, source).unwrap());
+                let before = SourceState::of(&topo, source);
+                let result = resize_cylindrical_face(&mut topo, source, patch.face, diameter / 2.0);
+                assert!(result.is_err(), "{label} was accepted");
+                before.assert_unchanged(&topo, source, &label);
             }
         }
     }
@@ -842,27 +1280,73 @@ fn near_degenerate_resizes_are_correct_or_refused() {
 // ---------------------------------------------------------------------------
 // The success bar itself, which no resize reaches while every case refuses.
 
-/// A tee built natively from cylinders by booleans, into `topo`.
-fn native_tee(topo: &mut Topology, tee: Tee) -> SolidId {
+/// A cylinder of `radius` along x over `from..from + length`, its axis
+/// through `(0, y, 0)`.
+fn cylinder_along_x(topo: &mut Topology, radius: f64, from: f64, length: f64, y: f64) -> SolidId {
     use remus_math::mat::Mat4;
-    use remus_operations::boolean::{BooleanOp, boolean};
     use remus_operations::primitives::make_cylinder;
     use remus_operations::transform::transform_solid;
 
-    // A cylinder of `radius` along x over `from..from + length`.
-    let along_x = |topo: &mut Topology, radius: f64, from: f64, length: f64| {
-        let solid = make_cylinder(topo, radius, length).unwrap();
-        let placement = Mat4::translation(from, 0.0, 0.0) * Mat4::rotation_y(PI / 2.0);
-        transform_solid(topo, solid, &placement).unwrap();
-        solid
-    };
-    let run = along_x(topo, tee.run_outer, -RUN_HALF, 2.0 * RUN_HALF);
-    let branch = make_cylinder(topo, tee.branch_outer, BRANCH_TOP).unwrap();
-    let body = boolean(topo, BooleanOp::Fuse, run, branch).unwrap();
-    let run_bore = along_x(topo, tee.run_bore, -RUN_HALF - 2.0, 2.0 * RUN_HALF + 4.0);
-    let body = boolean(topo, BooleanOp::Cut, body, run_bore).unwrap();
-    let branch_bore = make_cylinder(topo, tee.branch_bore, BRANCH_TOP + 2.0).unwrap();
-    boolean(topo, BooleanOp::Cut, body, branch_bore).unwrap()
+    let solid = make_cylinder(topo, radius, length).unwrap();
+    let placement = Mat4::translation(from, y, 0.0) * Mat4::rotation_y(PI / 2.0);
+    transform_solid(topo, solid, &placement).unwrap();
+    solid
+}
+
+fn fuse(topo: &mut Topology, a: SolidId, b: SolidId) -> SolidId {
+    use remus_operations::boolean::{BooleanOp, boolean};
+    boolean(topo, BooleanOp::Fuse, a, b).unwrap()
+}
+
+fn cut(topo: &mut Topology, a: SolidId, b: SolidId) -> SolidId {
+    use remus_operations::boolean::{BooleanOp, boolean};
+    boolean(topo, BooleanOp::Cut, a, b).unwrap()
+}
+
+/// A tee built natively from cylinders by booleans, into `topo`.
+fn native_tee(topo: &mut Topology, tee: Tee) -> SolidId {
+    native_tee_placed(topo, tee, 0.0, 0.0, BRANCH_TOP)
+}
+
+/// [`native_tee`] with the run moved `run_shift` along x and the branch's
+/// outer cylinder standing from `branch_foot` instead of 0 (its bore still
+/// from 0) up to `branch_top`: the negative controls' bodies.
+fn native_tee_placed(
+    topo: &mut Topology,
+    tee: Tee,
+    run_shift: f64,
+    branch_foot: f64,
+    branch_top: f64,
+) -> SolidId {
+    use remus_math::mat::Mat4;
+    use remus_operations::primitives::make_cylinder;
+    use remus_operations::transform::transform_solid;
+
+    let run = cylinder_along_x(
+        topo,
+        tee.run_outer,
+        run_shift - RUN_HALF,
+        2.0 * RUN_HALF,
+        0.0,
+    );
+    let branch = make_cylinder(topo, tee.branch_outer, branch_top - branch_foot).unwrap();
+    transform_solid(topo, branch, &Mat4::translation(0.0, 0.0, branch_foot)).unwrap();
+    let body = fuse(topo, run, branch);
+    let run_bore = cylinder_along_x(
+        topo,
+        tee.run_bore,
+        run_shift - RUN_HALF - 2.0,
+        2.0 * RUN_HALF + 4.0,
+        0.0,
+    );
+    let body = cut(topo, body, run_bore);
+    let branch_bore = make_cylinder(topo, tee.branch_bore, branch_top + 2.0).unwrap();
+    cut(topo, body, branch_bore)
+}
+
+/// Whether `check` fails (panics) on its body.
+fn fails(check: impl FnOnce()) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).is_err()
 }
 
 /// The bar accepts a tee that is what a resize should build (an unchanged
@@ -883,11 +1367,15 @@ fn success_bar_accepts_the_right_tee_and_only_it() {
     let copy = remus_operations::copy::copy_solid(&mut topo, source).unwrap();
     let outer = find(Wall::Outer, Place::RunUpperXNeg);
     assert_success(&topo, source, copy, outer, Tee::SOURCE, "copy");
+    // A wider run, a narrower run bore (a foot facing up on z = 0), a wider
+    // branch (a foot facing down), a narrower and a wider branch bore (a foot
+    // facing up).
     for (patch, diameter) in [
         (outer, 40.0),
         (find(Wall::Bore, Place::RunLowerYPos), 20.0),
         (find(Wall::Outer, Place::Branch), 40.0),
         (find(Wall::Bore, Place::Branch), 23.0),
+        (find(Wall::Bore, Place::Branch), 26.0),
     ] {
         let expected = Tee::SOURCE.resized(patch, diameter / 2.0);
         let native = native_tee(&mut topo, expected);
@@ -895,9 +1383,169 @@ fn success_bar_accepts_the_right_tee_and_only_it() {
         assert_success(&topo, source, native, patch, expected, &label);
 
         // The unresized copy fails the bar for this request.
-        let wrong = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            assert_success(&topo, source, copy, patch, expected, "copy as resized");
-        }));
-        assert!(wrong.is_err(), "{label}: the bar passed an unresized body");
+        assert!(
+            fails(|| assert_success(&topo, source, copy, patch, expected, "copy as resized")),
+            "{label}: the bar passed an unresized body"
+        );
     }
+}
+
+/// A tee whose run is moved 1 along x, its caps at -49 and 51 (or -51 and
+/// 49), has the oracle's volume, walls, probes and passage: only its caps
+/// tell it from the tee, and the bar rejects it for them.
+#[test]
+fn success_bar_rejects_translated_caps() {
+    let (mut topo, source) = load(Fixture::Independent);
+    let outer = *patches(&topo, source)
+        .iter()
+        .find(|patch| patch.wall == Wall::Outer && patch.place == Place::RunUpperXNeg)
+        .unwrap();
+    for shift in [1.0, -1.0] {
+        let label = format!("run moved {shift}");
+        let moved = native_tee_placed(&mut topo, Tee::SOURCE, shift, 0.0, BRANCH_TOP);
+        let volume = solid_volume(&topo, moved, 0.01).unwrap();
+        let target = Tee::SOURCE.volume();
+        assert!(
+            (volume - target).abs() < VOLUME_RELATIVE * target,
+            "{label}: volume {volume} vs oracle {target}"
+        );
+        assert_material(&topo, moved, Tee::SOURCE, &label);
+        let defects = plane_defects(&topo, moved, Tee::SOURCE);
+        for x in [shift - RUN_HALF, shift + RUN_HALF] {
+            assert!(
+                defects.contains(&format!("unexpected plane x = {x}")),
+                "{label}: {defects:#?}"
+            );
+        }
+        assert!(
+            fails(|| assert_success(&topo, source, moved, outer, Tee::SOURCE, &label)),
+            "{label}: the bar passed moved caps"
+        );
+    }
+}
+
+/// Planes the tee does not have are rejected: a branch standing from
+/// `z = -5.6` (inside the run but for a sliver under 1e-6 of the volume,
+/// whose foot is a plane at `z = -5.6`), a foot on `z = 0` checked against a
+/// tee that has none, and a branch top at 51.
+#[test]
+fn success_bar_rejects_unexpected_planes() {
+    let (mut topo, source) = load(Fixture::Independent);
+    let branch_outer = *patches(&topo, source)
+        .iter()
+        .find(|patch| patch.wall == Wall::Outer && patch.place == Place::Branch)
+        .unwrap();
+
+    // The sunken branch: Ø28 within the Ø30 run down to z ≈ -5.39.
+    let tee = Tee::SOURCE.resized(branch_outer, 14.0);
+    let sunk = native_tee_placed(&mut topo, tee, 0.0, -5.6, BRANCH_TOP);
+    let volume = solid_volume(&topo, sunk, 0.01).unwrap();
+    assert!(
+        (volume - tee.volume()).abs() < VOLUME_RELATIVE * tee.volume(),
+        "sunken branch: volume {volume} vs oracle {}",
+        tee.volume()
+    );
+    assert_material(&topo, sunk, tee, "sunken branch");
+    let defects = plane_defects(&topo, sunk, tee);
+    assert!(
+        defects
+            .iter()
+            .all(|defect| defect.starts_with("unexpected plane z = -5.6")),
+        "sunken branch: {defects:#?}"
+    );
+    assert!(
+        !defects.is_empty(),
+        "the plane check passed a plane at z = -5.6"
+    );
+    assert!(
+        fails(|| assert_success(&topo, source, sunk, branch_outer, tee, "sunken branch")),
+        "the bar passed a plane at z = -5.6"
+    );
+
+    // A foot facing up (a run bore narrower than the branch's), and the
+    // same body read against a tee whose bores are equal, which has none.
+    let narrow = Tee {
+        run_bore: 10.0,
+        ..Tee::SOURCE
+    };
+    let footed = native_tee(&mut topo, narrow);
+    assert_planes(&topo, footed, narrow, "narrow run bore");
+    let equal_bores = Tee {
+        branch_bore: 10.0,
+        ..narrow
+    };
+    assert!(equal_bores.plane_area(PlaneAt::FootFacingUp) < 1e-9);
+    let defects = plane_defects(&topo, footed, equal_bores);
+    assert!(
+        defects
+            .iter()
+            .any(|defect| defect.contains("FootFacingUp face(s)")
+                && defect.ends_with("where the tee has none")),
+        "the plane check passed a foot where the tee has none: {defects:#?}"
+    );
+
+    // A branch top moved to 51.
+    let tall = native_tee_placed(&mut topo, Tee::SOURCE, 0.0, 0.0, BRANCH_TOP + 1.0);
+    let defects = plane_defects(&topo, tall, Tee::SOURCE);
+    assert!(
+        defects.contains(&"unexpected plane z = 51".to_owned()),
+        "the plane check passed a branch top at 51: {defects:#?}"
+    );
+}
+
+/// A diaphragm 0.5 thick across the run's bore at x = 23.5, between the
+/// passage samples at 22 and 24, with a vent through it off the axis (so air
+/// still gets past, and a vent elsewhere could make the volume up): every
+/// sample point is air, yet the axial passage is blocked, and the continuous
+/// passage proof says so.
+#[test]
+fn passage_proof_rejects_a_diaphragm_between_samples() {
+    let mut topo = Topology::new();
+    let tee = native_tee(&mut topo, Tee::SOURCE);
+    let diaphragm = cylinder_along_x(&mut topo, 0.5 * (BORE + OUTER), 23.25, 0.5, 0.0);
+    let body = fuse(&mut topo, tee, diaphragm);
+    let vent = cylinder_along_x(&mut topo, 2.0, 22.5, 2.0, 7.0);
+    let body = cut(&mut topo, body, vent);
+    assert_eq!(validate_solid(&topo, body).unwrap().error_count(), 0);
+    assert_eq!(
+        classify_point(&topo, body, Point3::new(23.5, 0.0, 0.0), 0.005, 1e-7).unwrap(),
+        PointClassification::Inside,
+        "the diaphragm is not there"
+    );
+    assert_eq!(
+        classify_point(&topo, body, Point3::new(23.5, 7.0, 0.0), 0.005, 1e-7).unwrap(),
+        PointClassification::Outside,
+        "the vent is not there"
+    );
+    // The sampled checks alone pass it.
+    assert_probes(&topo, body, Tee::SOURCE, "diaphragm");
+    let (p, reason) =
+        passage_obstruction(&topo, body).expect("the passage proof passed a diaphragm");
+    assert!(
+        [23.25, 23.75].iter().any(|x| (p.x() - x).abs() < 1e-9)
+            && p.y().abs() < 1e-9
+            && (p.z() + PASSAGE_DROP).abs() < 1e-9,
+        "blocked at {p:?} ({reason}), not on the diaphragm"
+    );
+    assert!(fails(|| assert_passage_clear(&topo, body, "diaphragm")));
+}
+
+/// The serialization renumbers handles, so a copy of the source serializes
+/// as the source does; the source check also holds the face handles, and
+/// tells them apart.
+#[test]
+fn source_check_holds_face_handles() {
+    let (mut topo, source) = load(Fixture::Independent);
+    let before = SourceState::of(&topo, source);
+    before.assert_unchanged(&topo, source, "source");
+    let copy = remus_operations::copy::copy_solid(&mut topo, source).unwrap();
+    assert_eq!(
+        serialize_solid(&topo, copy).unwrap(),
+        before.bytes,
+        "a copy serializes as the source"
+    );
+    assert!(
+        fails(|| before.assert_unchanged(&topo, copy, "copy")),
+        "the source check passed a copy with other handles"
+    );
 }
