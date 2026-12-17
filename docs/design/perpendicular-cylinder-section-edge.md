@@ -148,6 +148,39 @@ numerical integration used for the other non-arc carriers.
 The GFA boolean front door refuses inputs holding the carrier, so no
 boolean path meets it yet.
 
+## Derived chart traces (staged prototype)
+
+No `Curve2D` represents the carrier on either supporting cylinder, and none
+is stored. Each oriented use derives its trace on demand
+(`cylinder_trace_point`, `cylinder_trace_seams`), and topology validation
+(`validate_solid_section_traces`) checks every use against it. The contract:
+
+- **Support identity.** A chart is a support only when its radius and axis
+  (either sign) are the stored ones bit for bit and its axis line holds the
+  stored centre exactly. Incidence is decided without rounding (each product
+  of `(C − O) × A` kept whole), so an origin slid exactly along the line is
+  the same support and an origin one rounding unit beside it is refused.
+  A rounded crossing with the other support's line is not enough: with both
+  axes in one coordinate plane, a line one unit in the last place beside the
+  support still crosses within rounding of the centre.
+- **Trims.** A use spans at most one period, or a closed turn's rounding
+  over it (`4ε·2π`, the allowance `Edge::strict_domain` gives an anchored
+  whole turn such as `1.8 + 2π − 1.8`), in either direction. Whether a trim
+  that long is a closed turn is the edge's to decide: an open arc over one
+  period is still refused by its strict domain, and the ends are still held
+  to the oriented vertices.
+- **Seam events.** A seam is a crossing of the use when its parameter lies
+  in the trim. One computed outside the trim by no more than its own
+  rounding, charged to the sizes it is computed from, is undecided and read
+  on that end. One beyond that is outside the use, however short the use: a
+  seam at `t = 0` is not a crossing of the use `(1e-15, 2e-15)`.
+- **Distances.** Vertex deviations are measured with `hypot`, never through
+  a squared norm, so a ring at radius `1e-200` with tolerance `1e-210`
+  still reads a `1e-200` displacement.
+- **Estimates.** The traces' rounding envelopes are stated estimates, not
+  certificates; use them to size searches and to keep undecided cases
+  undecided, never to prove that a trace misses anything.
+
 ## Remaining work
 
 - The arena v6 and snapshot v3 codecs, and the opt-in compatibility STEP

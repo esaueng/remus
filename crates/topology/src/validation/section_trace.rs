@@ -20,7 +20,8 @@
 //!   the chart's evaluation there and the oriented vertices are finite;
 //! * the chart's evaluation at each lifted end lies within the effective
 //!   tolerance of the oriented vertex there (measured, as the legacy
-//!   endpoint checks measure: a distance, not a certificate);
+//!   endpoint checks measure: a distance, not a certificate; taken with
+//!   `hypot`, so no square under- or overflows at extreme scales);
 //! * the lift is continuous over the use (it moves at most at unit rate,
 //!   so its ends differ by at most the span) and its seam reading is well
 //!   formed: crossings and touches in the use's direction, inside the use,
@@ -34,6 +35,8 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
+
+use remus_math::vec::Point3;
 
 use super::{CurveUseValidationError, effective_edge_validation_tolerance, orientation_label};
 use crate::Topology;
@@ -92,6 +95,13 @@ fn non_finite(
     }
 }
 
+/// `|a − b|` without forming its square, which underflows to zero below
+/// about `1e-154` and overflows above about `1e154`.
+fn distance(a: Point3, b: Point3) -> f64 {
+    let d = a - b;
+    d.x().hypot(d.y()).hypot(d.z())
+}
+
 impl SectionUses {
     /// Validate `coedge`, a boundary use on `face_id`, if its edge is a
     /// section edge (`Ok(false)` for any other carrier, untouched), and
@@ -147,7 +157,7 @@ impl SectionUses {
                     "section_trace_evaluation",
                 ));
             }
-            let deviation = (on_chart - vertex).length();
+            let deviation = distance(on_chart, vertex);
             if !deviation.is_finite() {
                 return Err(non_finite(edge_id, face_id, forward, "range_deviation"));
             }

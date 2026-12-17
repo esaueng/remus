@@ -10,9 +10,10 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use remus_math::analytic_intersection::{
     PerpendicularCylinderSectionCurve, exact_perpendicular_cylinder_sections,
 };
+use remus_math::curves2d::{Curve2D, Line2D};
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::traits::ParametricCurve;
-use remus_math::vec::{Point3, Vec3};
+use remus_math::vec::{Point2, Point3, Vec2, Vec3};
 
 use super::super::{
     CurveUseValidationError, validate_solid_pcurve_contracts, validate_solid_section_traces,
@@ -21,6 +22,7 @@ use crate::TopologyError;
 use crate::coedge::PeriodicWinding;
 use crate::edge::{Edge, EdgeCurve};
 use crate::face::{Face, FaceId, FaceSurface};
+use crate::pcurve::PCurve;
 use crate::shell::Shell;
 use crate::solid::{Solid, SolidId};
 use crate::topology::Topology;
@@ -71,6 +73,8 @@ struct Ring {
     branch_only: bool,
     /// Replace the run's face surface.
     run_surface: Option<FaceSurface>,
+    /// Every vertex's tolerance and the validation tolerance.
+    tolerance: f64,
 }
 
 impl Ring {
@@ -85,12 +89,14 @@ impl Ring {
             same_way: false,
             branch_only: false,
             run_surface: None,
+            tolerance: TOL,
         }
     }
 
     fn build(&self) -> (Topology, SolidId, [FaceId; 2]) {
         let mut topo = Topology::new();
-        let first = topo.add_vertex(Vertex::new(self.curve.evaluate(self.cuts[0]), TOL));
+        let tol = self.tolerance;
+        let first = topo.add_vertex(Vertex::new(self.curve.evaluate(self.cuts[0]), tol));
         let mut from = first;
         let mut forward = Vec::new();
         let last = self.cuts.len() - 2;
@@ -103,7 +109,7 @@ impl Ring {
             let to = if i == last {
                 first
             } else {
-                topo.add_vertex(Vertex::new(self.curve.evaluate(span[1]), TOL))
+                topo.add_vertex(Vertex::new(self.curve.evaluate(span[1]), tol))
             };
             let section = EdgeCurve::PerpendicularCylinderSection(Box::new(stored.clone()));
             let edge = if self.reversed {
@@ -151,11 +157,11 @@ impl Ring {
 
     fn validate(&self) -> Result<usize, CurveUseValidationError> {
         let (topo, solid, _) = self.build();
-        let count = validate_solid_section_traces(&topo, solid, TOL);
+        let count = validate_solid_section_traces(&topo, solid, self.tolerance);
         // The general gate visits the same uses and agrees.
         match (
             &count,
-            validate_solid_pcurve_contracts(&topo, solid, TOL, 8),
+            validate_solid_pcurve_contracts(&topo, solid, self.tolerance, 8),
         ) {
             (Ok(_), Ok(summary)) => {
                 assert_eq!(summary.stored_pcurves, 0);
@@ -393,6 +399,18 @@ fn inconsistent_uses_are_refused() {
     let error = validate_solid_section_traces(&topo, solid, TOL).unwrap_err();
     assert!(unavailable(&error), "{error}");
 
+    // A stored pcurve on either support's use: the derived trace is the only
+    // authority, so even a line through the right chart points is refused.
+    for face in 0..2 {
+        let (mut topo, solid, faces) = base.build();
+        let first = first_use(&topo, faces[face]);
+        let line = Line2D::new(Point2::new(0.0, 0.0), Vec2::new(1.0, 0.0)).unwrap();
+        topo.set_coedge_pcurve(first, PCurve::new(Curve2D::Line(line), 0.0, FRAC_PI_2))
+            .unwrap();
+        let error = validate_solid_section_traces(&topo, solid, TOL).unwrap_err();
+        assert!(unavailable(&error), "face {face}: {error}");
+    }
+
     // Bad tolerances.
     let (topo, solid, _) = base.build();
     for tolerance in [-1.0, f64::NAN, f64::INFINITY] {
@@ -424,4 +442,85 @@ fn legacy_solids_count_no_derived_uses() {
     let summary = validate_solid_pcurve_contracts(&topo, solid, TOL, 8).unwrap();
     assert_eq!(summary.boundary_uses, 1);
     assert_eq!(summary.stored_pcurves, 0);
+}
+
+/// The start vertex of the first edge `face` uses.
+fn first_vertex(topo: &Topology, face: FaceId) -> crate::vertex::VertexId {
+    let boundary = topo.face(face).unwrap().boundary_loops()[0];
+    let first = topo.face_loop(boundary).unwrap().coedges()[0];
+    let edge = topo.coedge(first).unwrap().edge();
+    topo.edge(edge).unwrap().start()
+}
+
+/// A whole loop stored as one closed edge whose anchored trim subtracts to
+/// one rounding unit over 2π (`1.8 + 2π − 1.8`): the strict domain's closed
+/// turn, accepted on both supports and both ways round, as is the reversed
+/// carrier's mirrored trim. An open arc that long is still refused, and the
+/// closed edge still answers for its vertex.
+#[test]
+fn an_anchored_closed_turn_an_ulp_over_two_pi_validates_both_ways() {
+    let (start, end) = (1.8_f64, 1.8 + TAU);
+    assert!(end - start > TAU, "the trim must overrun by rounding");
+    for (run, branch) in orders() {
+        let (r, b) = pair(Point3::new(0.0, 0.0, 0.0), run, branch);
+        let mut whole = Ring::new(r, b);
+        whole.cuts = vec![start, end];
+        assert_eq!(whole.validate().unwrap(), 2, "{run} {branch}");
+        let mut reversed = whole.clone();
+        reversed.reversed = true;
+        assert_eq!(reversed.validate().unwrap(), 2, "reversed {run} {branch}");
+
+        // The closed edge's vertex moved off the loop: the ends miss it.
+        let (mut topo, solid, faces) = whole.build();
+        let vertex = first_vertex(&topo, faces[0]);
+        let moved = whole.curve.evaluate(start + 1e-3);
+        topo.vertex_mut(vertex).unwrap().set_point(moved);
+        assert!(matches!(
+            validate_solid_section_traces(&topo, solid, TOL),
+            Err(CurveUseValidationError::Topology(
+                TopologyError::SameRangeExceeded { .. }
+            ))
+        ));
+
+        // An open arc of the same overrun is no strict domain.
+        let (mut topo, solid, faces) = Ring::new(whole.run.clone(), whole.branch.clone()).build();
+        let boundary = topo.face(faces[0]).unwrap().boundary_loops()[0];
+        let first = topo.face_loop(boundary).unwrap().coedges()[0];
+        let edge = topo.coedge(first).unwrap().edge();
+        topo.edge_mut(edge).unwrap().set_trim(Some((start, end)));
+        assert!(validate_solid_section_traces(&topo, solid, TOL).is_err());
+    }
+}
+
+/// A ring at radii `1e-200` and `2e-200` with every tolerance `1e-210`:
+/// it validates, and a vertex moved `1e-200` off it is caught, though the
+/// squared distance underflows to zero.
+#[test]
+fn a_tiny_ring_measures_its_vertex_deviation_without_underflow() {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let (big, small, tol) = (2e-200, 1e-200, 1e-210);
+    let run = CylindricalSurface::with_ref_dir(origin, X, big, -Z).unwrap();
+    let branch = CylindricalSurface::with_ref_dir(origin, Z, small, X).unwrap();
+    let mut ring = Ring::new(run, branch);
+    ring.tolerance = tol;
+    assert_eq!(ring.validate().unwrap(), 8);
+
+    let (mut topo, solid, faces) = ring.build();
+    let displacement = Vec3::new(0.0, 0.0, 1e-200);
+    assert!(
+        displacement.length_squared() <= 0.0,
+        "the square must underflow"
+    );
+    let vertex = first_vertex(&topo, faces[0]);
+    let moved = topo.vertex(vertex).unwrap().point() + displacement;
+    topo.vertex_mut(vertex).unwrap().set_point(moved);
+    let result = validate_solid_section_traces(&topo, solid, tol);
+    let Err(CurveUseValidationError::Topology(TopologyError::SameRangeExceeded {
+        max_deviation,
+        ..
+    })) = result
+    else {
+        panic!("{result:?}");
+    };
+    assert!((max_deviation - 1e-200).abs() <= 1e-210, "{max_deviation}");
 }

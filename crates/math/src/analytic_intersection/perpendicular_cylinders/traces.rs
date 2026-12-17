@@ -8,8 +8,11 @@
 //! `cylinder_trace_*` methods of
 //! [`PerpendicularCylinderSectionCurve`]). A chart is a support only when the
 //! exact construction would build this very carrier on it: the stored radius
-//! and axis (either sign) bit for bit, and its axis line crossing the other
-//! support's at the stored centre exactly.
+//! and axis (either sign) bit for bit, and its axis line passing exactly
+//! through the stored centre (decided without rounding, so an origin slid
+//! along the line stays a support and one a rounding unit off it does not,
+//! even where its line would cross the other support's within rounding of
+//! the centre).
 //!
 //! Let `r < R` be the radii, `S` the smaller cylinder's stored axis, `L` the
 //! larger's, `C` the crossing and `σ = ±1` the loop (`side = σS`). The carrier
@@ -43,7 +46,10 @@
 //!
 //! A use is the carrier interval traversed from `start` to `end` (reversed
 //! when `end < start`, unwrapped, at most one period, within
-//! [`PARAMETER_LIMIT`] of zero). Its angle is lifted by one constant shift
+//! [`PARAMETER_LIMIT`] of zero). A whole turn anchored off zero may subtract
+//! to a rounding over the period, as the topology's closed-turn domain
+//! allows ([`TURN_ROUNDOFF`]); deciding that such a trim is a closed turn
+//! is the caller's. Its angle is lifted by one constant shift
 //! (a multiple of 2π, or within rounding of one) so it starts in `[0, 2π)`
 //! and stays continuous, which is where chart seams show up as multiples of
 //! 2π.
@@ -74,8 +80,9 @@
 //! than [`FRAME_SKEW`] off orthonormal is refused too: the closed forms read
 //! its angle and height by projection.
 
+use super::super::AxisExpansion;
+use super::Carrier;
 use super::edge_carrier::PerpendicularCylinderSectionCurve;
-use super::{Carrier, crossing};
 #[cfg(test)]
 use super::{PerpendicularCylinderSection, exact_perpendicular_cylinder_sections};
 use crate::compact_sort::CompactSort;
@@ -91,8 +98,13 @@ const EPS: f64 = f64::EPSILON;
 /// angles passed to [`TraceUse::parameter`] share the limit.
 pub(super) const PARAMETER_LIMIT: f64 = 4.0 * TAU;
 
+/// How far past one period a use's span may round: a whole turn anchored
+/// off zero (`a + 2π − a`) can subtract to a few units over `2π`. The same
+/// allowance as the topology's closed-turn domain, in either direction.
+const TURN_ROUNDOFF: f64 = 4.0 * EPS * TAU;
+
 /// The largest lifted angle magnitude a use reaches: it starts in
-/// `[0, 2π)` and moves at most a period.
+/// `[0, 2π)` and moves at most a period (and its rounding).
 const ANGLE_LIMIT: f64 = 2.0 * TAU;
 
 /// The worst chart point envelope an accepted trace may have, per unit of
@@ -246,6 +258,46 @@ fn reaches(lo: f64, hi: f64, target: f64, slack: f64) -> bool {
         .is_some()
 }
 
+/// `t`, a computed event parameter within `err` of its value, read in the
+/// use `[lo, hi]`: itself when it lies inside, the nearer end when it lies
+/// outside by no more than `err` (undecided, so read on that end), `None`
+/// when it lies definitely outside.
+fn held(t: f64, err: f64, lo: f64, hi: f64) -> Option<f64> {
+    (lo - err <= t && t <= hi + err).then(|| t.clamp(lo, hi))
+}
+
+/// Whether `point` lies exactly on the line through `origin` along `axis`:
+/// every component of `(point − origin) × axis` is exactly zero, each of
+/// its four products kept whole in an expansion. Tried at the stored scale,
+/// then rescaled by a power of two when every coordinate rescales exactly;
+/// `None` (undecided) when a product leaves the exact range at both.
+fn on_axis_line(origin: Point3, axis: Vec3, point: Point3) -> Option<bool> {
+    let exact = |unit: f64| -> Option<bool> {
+        for i in 0..3 {
+            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+            let mut cross = AxisExpansion::default();
+            cross.add_product(point.0[j] / unit, axis.0[k])?;
+            cross.add_product(-origin.0[j] / unit, axis.0[k])?;
+            cross.add_product(-point.0[k] / unit, axis.0[j])?;
+            cross.add_product(origin.0[k] / unit, axis.0[j])?;
+            if !cross.0.is_empty() {
+                return Some(false);
+            }
+        }
+        Some(true)
+    };
+    exact(1.0).or_else(|| {
+        let coords = || origin.0.into_iter().chain(point.0);
+        let largest = coords().fold(0.0, |m: f64, c| m.max(c.abs()));
+        // A normal power of two at or below the largest coordinate.
+        let unit = f64::from_bits(largest.to_bits() & 0x7ff0_0000_0000_0000);
+        let lossless = coords().all(|c| ((c / unit) * unit).to_bits() == c.to_bits());
+        (unit >= f64::MIN_POSITIVE && lossless)
+            .then(|| exact(unit))
+            .flatten()
+    })
+}
+
 /// The parameters in `[lo, hi]` (under two periods wide)
 /// congruent to `base` modulo 2π.
 fn representatives(lo: f64, hi: f64, base: f64) -> impl Iterator<Item = f64> {
@@ -328,11 +380,12 @@ impl ChartTrace {
     /// The trace of a stored section edge's carrier in `chart`, or `None`
     /// unless `chart` is one of its two supports exactly: its radius is the
     /// stored small or large radius bit for bit, its axis that support's
-    /// stored axis or its exact negation, and its axis line meets the other
-    /// support's axis line (through the stored centre) where the exact
-    /// construction puts the crossing, the stored centre, bit for bit. An
-    /// origin rounded off the axis line through the centre is refused, not
-    /// snapped. The chart must also be orthonormal to rounding and resolve
+    /// stored axis or its exact negation, and its axis line passes through
+    /// the stored centre exactly (so it meets the other support's axis line
+    /// there). Incidence is decided without rounding: an origin slid along
+    /// the line is the same support, one rounded off it is refused, not
+    /// snapped, even when the two lines would cross within rounding of the
+    /// centre. The chart must also be orthonormal to rounding and resolve
     /// the trace (see the module's acceptance notes).
     pub(super) fn on_support(
         curve: &PerpendicularCylinderSectionCurve,
@@ -343,10 +396,10 @@ impl ChartTrace {
         };
         let d = curve.data();
         let radius = chart.radius().to_bits();
-        let (role, own, other) = if radius == d.small_radius.to_bits() {
-            (Role::Small, d.small_axis, d.large_axis)
+        let (role, own) = if radius == d.small_radius.to_bits() {
+            (Role::Small, d.small_axis)
         } else if radius == d.large_radius.to_bits() {
-            (Role::Large, d.large_axis, d.small_axis)
+            (Role::Large, d.large_axis)
         } else {
             return None;
         };
@@ -355,11 +408,12 @@ impl ChartTrace {
         if axis != bits(own) && axis != bits(-own) {
             return None;
         }
-        // The construction's own limit and crossing, with this chart's
-        // origin in place of its support's.
-        let limit = (d.small_radius / EPS.sqrt()).min(f64::MAX / 4.0);
-        let met = crossing(chart.origin(), chart.axis(), d.center, other, limit)?;
-        if met.0.map(f64::to_bits) != d.center.0.map(f64::to_bits) {
+        // The other support's line runs through the stored centre, exactly
+        // perpendicular to this axis (validated with the data); this chart's
+        // line must hold the centre exactly too. A rounded crossing would
+        // accept a line a rounding unit beside it whenever the two lines
+        // meet within rounding of the centre.
+        if on_axis_line(chart.origin(), chart.axis(), d.center) != Some(true) {
             return None;
         }
         let frame = Frame {
@@ -497,11 +551,12 @@ impl ChartTrace {
 
     /// The trace over the carrier interval from `start` to `end`: `None`
     /// unless both are within [`PARAMETER_LIMIT`] of zero (so not NaN or
-    /// infinite) and the span is positive and at most a period.
+    /// infinite) and the span is positive and at most a period, or a
+    /// closed turn's rounding ([`TURN_ROUNDOFF`]) over it, either way.
     pub(super) fn over(&self, start: f64, end: f64) -> Option<TraceUse> {
         let span = (end - start).abs();
         let held = start.abs() <= PARAMETER_LIMIT && end.abs() <= PARAMETER_LIMIT;
-        if !held || span <= 0.0 || span > TAU {
+        if !held || span <= 0.0 || span > TAU + TURN_ROUNDOFF {
             return None;
         }
         // The angle is under π + PARAMETER_LIMIT, so the floor is off by at
@@ -644,7 +699,13 @@ impl TraceUse {
     /// into two roots `~√ε` apart); within the envelope either side it is
     /// one [`SeamEvent::Touch`] at the extreme; beyond it outside, nothing.
     /// The envelope is [`ChartTrace::seam_envelope`], the same in every use.
-    /// Events within rounding of an end are clamped to it.
+    /// A crossing is kept when its parameter lies in the use; within its own
+    /// rounding outside an end it is undecided and read on that end; beyond
+    /// that it is outside the use and dropped, however short the use. On the
+    /// smaller chart that rounding is charged to the sizes the seam's lift is
+    /// computed from (none when they cancel exactly, so a seam at `t = 0` is
+    /// no crossing of a use from `1e-15`); on the larger, whose crossings are
+    /// read through closed-form angles, to a period besides.
     pub(super) fn seam_events(&self) -> Vec<SeamEvent> {
         let tr = &self.trace;
         let (lo, hi) = self.interval();
@@ -655,12 +716,18 @@ impl TraceUse {
         let (first, last) = ((a / TAU).floor() - 1.0, (b / TAU).ceil() + 1.0);
         let multiples = (0..6).map(|i| first + f64::from(i));
         for m in multiples.take_while(|&m| m <= last) {
-            // The lift value where the lifted angle is m 2π.
-            let lift = tr.turn * (m.mul_add(TAU, -self.shift) - tr.phase);
+            // The lift value where the lifted angle is m 2π: the fused
+            // difference and the subtraction each round once, by at most half
+            // a unit of their results (an exact cancellation costs nothing).
+            let turned = m.mul_add(TAU, -self.shift);
+            let lift = tr.turn * (turned - tr.phase);
             match tr.role {
                 Role::Small => {
-                    if (lo - slack..=hi + slack).contains(&lift) {
-                        events.push(SeamEvent::Crossing(lift.clamp(lo, hi)));
+                    // Twice those roundings: the lifted angle `at` reads at
+                    // `t` rounds as often.
+                    let err = 2.0 * EPS * (turned.abs() + lift.abs());
+                    if let Some(t) = held(lift, err, lo, hi) {
+                        events.push(SeamEvent::Crossing(t));
                     }
                 }
                 Role::Large => self.large_seam(lift, slack, &mut events),
@@ -705,7 +772,12 @@ impl TraceUse {
         let tau = seam_offset(depth, tr.gap, r);
         for base in [extreme - tau, extreme + tau] {
             for t in representatives(lo - slack, hi + slack, base) {
-                out.push(SeamEvent::Crossing(t.clamp(lo, hi)));
+                // Read through closed-form angles up to a period (the
+                // extreme, the depth, `seam_offset`), not one linear step:
+                // charged a period's rounding besides its own size.
+                if let Some(t) = held(t, 4.0 * EPS * (t.abs() + TAU), lo, hi) {
+                    out.push(SeamEvent::Crossing(t));
+                }
             }
         }
     }
@@ -785,7 +857,9 @@ impl TraceUse {
 impl PerpendicularCylinderSectionCurve {
     /// The lifted chart point `(u, v)` of `cylinder` at carrier parameter `t`
     /// on the oriented use `start → end` of this carrier (reversed when
-    /// `end < start`; at most one period, within `4·2π` of zero).
+    /// `end < start`; at most one period, or a whole turn's rounding past it
+    /// as a closed edge's anchored trim may subtract to; within `4·2π` of
+    /// zero).
     ///
     /// The lift is continuous over the use and starts in `[0, 2π)`, so the
     /// chart's seams sit at multiples of `2π` (see
@@ -795,8 +869,8 @@ impl PerpendicularCylinderSectionCurve {
     ///
     /// `None` unless `cylinder` is one of the carrier's two supports exactly
     /// (its radius bit for bit, its axis the support's stored axis or its
-    /// exact negation, and its axis line crossing the other support's at the
-    /// stored centre bit for bit: an origin rounded off that line is
+    /// exact negation, and its axis line holding the stored centre exactly:
+    /// an origin slid along that line is kept, one rounded off it is
     /// refused), its frame is orthonormal to rounding, its chart resolves the
     /// trace to within `2⁻²⁰ r` and a sixteenth of the loops' gap, the use is
     /// as above, `t` lies in it and the point is finite.

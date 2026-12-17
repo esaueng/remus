@@ -123,7 +123,10 @@ fn check(curve: &PerpendicularCylinderSectionCurve, chart: &CylindricalSurface, 
     let n = 512;
     let mut previous: Option<(f64, f64)> = None;
     for i in 0..=n {
-        let t = (end - start).mul_add(f64::from(i) / f64::from(n), start);
+        // A span a rounding over a period can step an ulp past its end.
+        let t = (end - start)
+            .mul_add(f64::from(i) / f64::from(n), start)
+            .clamp(lo, hi);
         let (u, v) = used.at(t);
         assert_eq!(curve.cylinder_trace_point(chart, use_, t), Some((u, v)));
         let (pu, pv) = raw(t);
@@ -424,5 +427,105 @@ fn seam_crossings_and_touches_survive_the_public_reads() {
     for chart in [&pair.run, &pair.branch] {
         check(upper, chart, (0.0, TAU));
         check(&back, chart, (0.0, -TAU));
+    }
+}
+
+/// Both axes in one coordinate plane, centre `(1.5, 1.5, 0)`: an origin one
+/// unit in the last place off either support's axis line keeps its line in
+/// that plane, and the line still crosses the other support's within
+/// rounding of the stored centre. Only the centre's exact incidence on the
+/// chart's line refuses it. Origins slid exactly along the line are the
+/// same support and still trace.
+#[test]
+fn an_origin_an_ulp_beside_a_diagonal_axis_line_is_refused() {
+    let center = Point3::new(1.5, 1.5, 0.0);
+    let (small_axis, large_axis) = (unit(1.0, 1.0, 0.0), unit(1.0, -1.0, 0.0));
+    let run = CylindricalSurface::with_ref_dir(center, large_axis, 2.0, Z).unwrap();
+    let branch = CylindricalSurface::with_ref_dir(center, small_axis, 1.0, Z).unwrap();
+    let pair = stored(run, branch);
+    assert_eq!(pair.curves.len(), 2);
+    for curve in &pair.curves {
+        assert_eq!(curve.data().center, center);
+        for (support, other) in [(&pair.branch, large_axis), (&pair.run, small_axis)] {
+            let mut beside = support.origin();
+            beside.0[0] = beside.0[0].next_up();
+            let chart =
+                CylindricalSurface::with_ref_dir(beside, support.axis(), support.radius(), Z)
+                    .unwrap();
+            // The rounded crossing alone cannot tell this line apart.
+            let limit = curve.data().small_radius / EPS.sqrt();
+            let met = super::super::crossing(beside, chart.axis(), center, other, limit);
+            assert_eq!(met, Some(center));
+            assert!(ChartTrace::on_support(curve, &chart).is_none());
+            assert_eq!(curve.cylinder_trace_point(&chart, (0.0, 1.0), 0.5), None);
+            assert_eq!(curve.cylinder_trace_seams(&chart, (0.0, 1.0)), None);
+            // Exact slides: either diagonal moves both coordinates by the same
+            // representable amount within one binade.
+            for (negate, shift) in [(false, 0.25), (true, -0.25), (false, 0.0)] {
+                let slid = rechart(support, negate, shift, 0.4);
+                assert!(ChartTrace::on_support(curve, &slid).is_some(), "{shift}");
+                for use_ in uses() {
+                    check(curve, &slid, use_);
+                }
+            }
+        }
+    }
+}
+
+/// A whole turn anchored at `1.8`, as a closed edge stores it, subtracts to
+/// a rounding unit over `2π`: it is one use either way round on both
+/// supports. A use past that rounding is refused.
+#[test]
+fn an_anchored_whole_turn_an_ulp_over_two_pi_is_one_use_either_way() {
+    // The topology's closed-turn allowance.
+    let roundoff = 4.0 * EPS * TAU;
+    assert_eq!(TURN_ROUNDOFF, roundoff);
+    let (start, end) = (1.8_f64, 1.8 + TAU);
+    assert!(end - start > TAU && end - start <= TAU + roundoff);
+    for pair in pairs() {
+        for curve in &pair.curves {
+            for chart in [&pair.run, &pair.branch] {
+                for use_ in [(start, end), (end, start), (-start, -end), (-end, -start)] {
+                    check(curve, chart, use_);
+                    let (lo, hi) = (use_.0.min(use_.1), use_.0.max(use_.1));
+                    let seams = curve.cylinder_trace_seams(chart, use_).unwrap();
+                    assert!(seams.iter().all(|&(t, _)| (lo..=hi).contains(&t)));
+                }
+                let over = TAU + 2.0 * roundoff;
+                for use_ in [(0.5, 0.5 + over), (0.5 + over, 0.5)] {
+                    assert_eq!(curve.cylinder_trace_point(chart, use_, 1.0), None);
+                    assert_eq!(curve.cylinder_trace_seams(chart, use_), None);
+                }
+            }
+        }
+    }
+}
+
+/// The smaller chart's seam at `t = 0` (its reference along the larger
+/// axis) lies outside a use from `1e-15` to `2e-15`, though within the old
+/// period-sized slack of it: no crossing there, either way round. A seam on
+/// an end or inside a use as short is still read, and where it is.
+#[test]
+fn a_seam_just_outside_a_short_use_is_no_crossing() {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let run = CylindricalSurface::with_ref_dir(origin, X, 2.0, Y).unwrap();
+    let branch = CylindricalSurface::with_ref_dir(origin, Z, 1.0, X).unwrap();
+    let pair = stored(run, branch);
+    for curve in &pair.curves {
+        let seams = |span| curve.cylinder_trace_seams(&pair.branch, span).unwrap();
+        for span in [
+            (1e-15, 2e-15),
+            (2e-15, 1e-15),
+            (-2e-15, -1e-15),
+            (-1e-15, -2e-15),
+        ] {
+            assert_eq!(seams(span), vec![], "{span:?}");
+            check(curve, &pair.branch, span);
+        }
+        for span in [(0.0, 1e-15), (1e-15, 0.0), (-1e-15, 1e-15), (1e-15, -1e-15)] {
+            assert_eq!(seams(span), vec![(0.0, None)], "{span:?}");
+            check(curve, &pair.branch, span);
+        }
+        assert_eq!(seams((0.0, TAU)), vec![(0.0, None), (TAU, None)]);
     }
 }
