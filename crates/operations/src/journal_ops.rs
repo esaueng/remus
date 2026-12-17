@@ -1167,30 +1167,166 @@ fn resize_cylindrical_face_local_journaled(
 ) -> Result<JournaledSolidOp, OperationsError> {
     remus_topology::transaction::run_transacted(topo, |topo| {
         let pending = begin_scoped(topo, "resize_cylindrical_face", &[solid])?;
-        let (result, pairs) = crate::push_pull::resize_cylindrical_face_with_entity_evolution(
+        let edit = crate::push_pull::resize_cylindrical_face_with_entity_evolution(
             topo, solid, face, new_radius,
         )?;
-        let additional = crate::push_pull::radius_subdivision_outputs(
-            topo,
-            solid,
-            result.solid,
-            &result.evolution,
-            &pairs,
-        )?;
-        let op = record_entity_evolution_with_outputs(
-            topo,
-            pending,
-            &result.evolution,
-            &[result.solid],
-            &pairs,
-            &additional,
-        )?;
-        Ok(JournaledSolidOp {
-            solid: result.solid,
-            op,
-            map: result.evolution,
-        })
+        record_cylinder_resize(topo, pending, solid, edit)
     })
+}
+
+/// Journals a local cylindrical resize of `source`: the face history, the
+/// identity pairs, the route's explicit construction events and the cap
+/// subdivisions inferred around them
+/// ([`crate::push_pull::radius_subdivision_outputs`]), as one entry.
+///
+/// The explicit events follow the contract on
+/// [`crate::push_pull::BoundaryClaims`] and are checked against the pairs
+/// and the two solids before anything is recorded
+/// ([`cylinder_resize_boundary_outputs`]); an inferred claim never
+/// duplicates or contradicts an explicit one.
+///
+/// # Errors
+///
+/// A typed `EditRefused` when the claims conflict, or a recording error;
+/// the caller's transaction restores topology and journal together.
+pub(crate) fn record_cylinder_resize(
+    topo: &mut Topology,
+    pending: PendingOp,
+    source: SolidId,
+    (result, mut claims): crate::push_pull::DirectEditEvolution,
+) -> Result<JournaledSolidOp, OperationsError> {
+    let outputs = cylinder_resize_boundary_outputs(topo, source, &result, &mut claims)?;
+    let op = record_entity_evolution_with_outputs(
+        topo,
+        pending,
+        &result.evolution,
+        &[result.solid],
+        &claims.pairs,
+        &outputs,
+    )?;
+    Ok(JournaledSolidOp {
+        solid: result.solid,
+        op,
+        map: result.evolution,
+    })
+}
+
+/// The boundary events a cylindrical resize records beside its identity
+/// pairs: the explicit construction events, checked, then the inferred cap
+/// subdivisions ([`crate::push_pull::radius_subdivision_outputs`]).
+///
+/// The two never meet: inference skips every source entity the claims
+/// state (pair sources, identity inputs, deletions) and every result entity
+/// they account for (pair targets, other subjects), so an inferred claim
+/// can neither repeat nor contradict an explicit one or a pair.
+///
+/// Beside explicit events, each identity pair is held to the events'
+/// contract as a `Modified` event on its target. Refused (`EditRefused`,
+/// unproven, naming the first offending key) when a claim's subject is a
+/// face, an event claims a pair's target, a key lies outside the source
+/// (inputs, deleted subjects) or the result (other subjects), an identity
+/// crosses kinds, or a deleted source also continues or is still in the
+/// result. A subject claimed twice is refused by the journal
+/// (`JournalDuplicateEvent`). Either way the caller's transaction restores
+/// topology and journal together.
+fn cylinder_resize_boundary_outputs(
+    topo: &Topology,
+    source: SolidId,
+    result: &crate::push_pull::MoveFacesResult,
+    claims: &mut crate::push_pull::BoundaryClaims,
+) -> Result<Vec<(EntityKey, EventDraft)>, OperationsError> {
+    // No construction events (every route today): the legacy entry, with no
+    // extra walk of either solid.
+    if !claims.events.is_empty() {
+        check_explicit_claims(topo, source, result.solid, claims)?;
+    }
+    let mut outputs = crate::push_pull::radius_subdivision_outputs(
+        topo,
+        source,
+        result.solid,
+        &result.evolution,
+        claims,
+    )?;
+    outputs.append(&mut claims.events);
+    Ok(outputs)
+}
+
+/// Checks a resize's explicit events and the identity pairs beside them
+/// against both solids; see [`cylinder_resize_boundary_outputs`]. The first
+/// violation, in the order below, is the refusal.
+fn check_explicit_claims(
+    topo: &Topology,
+    source: SolidId,
+    result: SolidId,
+    claims: &crate::push_pull::BoundaryClaims,
+) -> Result<(), OperationsError> {
+    use crate::push_pull::{FirstRefusal, has_key, sorted_keys};
+    use remus_topology::journal::EntityKind::Face;
+    let source_keys = sorted_keys(solid_entity_keys(topo, source)?);
+    let result_keys = sorted_keys(solid_entity_keys(topo, result)?);
+    let mut refusal = FirstRefusal::default();
+    // An identity pair reads as a `Modified` event on its target, held to
+    // the same contract: a boundary entity of the result, continuing a key
+    // of the source of its own kind.
+    let mut targets = Vec::new();
+    let mut surviving = Vec::new();
+    for index in 0..claims.len() {
+        let claim = claims.claim(index);
+        if claim.pair {
+            targets.push(claim.subject);
+        }
+        if claim.continues {
+            surviving.extend_from_slice(claim.inputs);
+        }
+    }
+    let targets = sorted_keys(targets);
+    let surviving = sorted_keys(surviving);
+    for index in 0..claims.len() {
+        let claim = claims.claim(index);
+        let subject = claim.subject;
+        refusal.note(subject.kind == Face, "claims a face", subject);
+        if claim.deleted {
+            refusal.note(
+                !has_key(&source_keys, subject),
+                "deletes outside the source",
+                subject,
+            );
+            refusal.note(
+                has_key(&result_keys, subject),
+                "deletes a key still in the result",
+                subject,
+            );
+            refusal.note(
+                has_key(&surviving, subject),
+                "deletes and continues",
+                subject,
+            );
+        } else {
+            refusal.note(
+                !has_key(&result_keys, subject),
+                "claims outside the result",
+                subject,
+            );
+            refusal.note(
+                !claim.pair && has_key(&targets, subject),
+                "claims a pair target",
+                subject,
+            );
+        }
+        for &key in claim.inputs {
+            refusal.note(
+                claim.identity && key.kind != subject.kind,
+                "states an identity across kinds",
+                key,
+            );
+            refusal.note(
+                !has_key(&source_keys, key),
+                "derives from outside the source",
+                key,
+            );
+        }
+    }
+    refusal.into_result()
 }
 
 /// Replaces a support surface with exact face, edge, and vertex history.
@@ -1986,6 +2122,9 @@ pub fn record_barrier_over_solid(
     );
     Ok(topo.journal_record_barrier(pending, affected))
 }
+
+#[cfg(test)]
+mod cylinder_resize_claims_tests;
 
 #[cfg(test)]
 mod healing_history_tests {
