@@ -13,6 +13,11 @@
 mod arc_merge;
 pub(crate) mod blend_support;
 mod companion_sweep;
+// Recognition of a cylindrical wall split into patches and of the pipe tee
+// two such walls form. No edit consumes it yet, so it is compiled for its
+// tests only; the resize that resizes a whole tee wall calls it.
+#[cfg(test)]
+mod connected_wall;
 mod move_boolean;
 mod radial_clearance;
 pub(crate) mod sphere_rim_resize;
