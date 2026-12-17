@@ -173,3 +173,119 @@ fn near_equal_extreme_scales_do_not_square_the_radii() {
         assert!((bottom.evaluate(FRAC_PI_2).z() / gap + 1.0).abs() < 1e-14);
     }
 }
+
+#[test]
+fn cancellation_cannot_hide_skew_or_tilt() {
+    let run = CylindricalSurface::new(ORIGIN, X, 1.0).unwrap();
+    let diagonal = Vec3::new(0.0, 1.0, 1.0);
+    let skew = Point3::new(0.0, 1.0, 1.0 + 4.0 * f64::EPSILON);
+    // The separation is larger than the radius difference. Snapping to
+    // intersecting axes here changes which sides of the section connect.
+    let branch = CylindricalSurface::new(skew, diagonal, 1.0_f64.next_up()).unwrap();
+    let tilted =
+        CylindricalSurface::new(ORIGIN, Vec3::new(0.0, 1.0, -1.0 - 2.0 * f64::EPSILON), 1.0)
+            .unwrap();
+    let crossing = CylindricalSurface::new(ORIGIN + diagonal, diagonal, 1.0_f64.next_up()).unwrap();
+    for (a, b) in [(&run, &branch), (&crossing, &tilted)] {
+        for (first, second) in [(a, b), (b, a)] {
+            assert!(
+                exact_perpendicular_cylinder_sections(first, second)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+    for section in exact_perpendicular_cylinder_sections(&run, &crossing)
+        .unwrap()
+        .unwrap()
+    {
+        assert!(section.ellipse().is_none());
+    }
+}
+
+#[test]
+fn refuses_loops_below_world_coordinate_resolution() {
+    let far = 2.0_f64.powi(60);
+    for (center, radius) in [
+        (ORIGIN, far),
+        (Point3::new(far, -far, far), 2.0),
+        (Point3::new(far, -far, far), 1.0),
+    ] {
+        let run = CylindricalSurface::new(center, Vec3::new(1.0, -1.0, 0.0), radius).unwrap();
+        let branch = CylindricalSurface::new(center, Vec3::new(1.0, 1.0, 1.0), 1.0).unwrap();
+        for (first, second) in [(&run, &branch), (&branch, &run)] {
+            assert!(
+                exact_perpendicular_cylinder_sections(first, second)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn sliding_origins_along_diagonals_preserves_the_crossing() {
+    let a = Vec3::new(1.0, 1.0, 0.0);
+    let b = Vec3::new(1.0, -1.0, 0.0);
+    for slide in [0.0, 4.0, -32.0] {
+        let run = CylindricalSurface::new(ORIGIN - a * slide, a, 1.0).unwrap();
+        let branch = CylindricalSurface::new(ORIGIN + b * slide, b, 2.0).unwrap();
+        check_carriers(&run, &branch, ORIGIN);
+        check_carriers(&branch, &run, ORIGIN);
+    }
+}
+
+#[test]
+fn diagonal_crossing_keeps_both_parts_of_the_origin_difference() {
+    // Both offsets are exactly 3v, even though the subtractions round.
+    let v = 1.0_f64.next_up();
+    let center = Point3::new(0.0, -2.0 * v, -4.0 * v);
+    let run = CylindricalSurface::new(center, X, 1.0).unwrap();
+    let branch = CylindricalSurface::new(Point3::new(0.0, v, -v), Y + Z, 2.0).unwrap();
+    check_carriers(&run, &branch, center);
+    check_carriers(&branch, &run, center);
+}
+
+#[test]
+fn far_axis_origins_do_not_set_the_resolution_at_the_crossing() {
+    let a = X + Y;
+    let b = X - Y;
+    let far = 2.0_f64.powi(60);
+    let sections = |slide| {
+        let run = CylindricalSurface::new(ORIGIN - a * slide, a, 1.0).unwrap();
+        let branch = CylindricalSurface::new(ORIGIN + b * slide, b, 1.0_f64.next_up()).unwrap();
+        exact_perpendicular_cylinder_sections(&run, &branch)
+            .unwrap()
+            .unwrap()
+    };
+    for (local, remote) in sections(0.0).into_iter().zip(sections(far)) {
+        assert!(remote.ellipse().is_none());
+        for i in 0..128 {
+            let t = TAU * f64::from(i) / 128.0;
+            assert_eq!(local.evaluate(t), remote.evaluate(t));
+        }
+    }
+}
+
+#[test]
+fn resolved_translated_loops_keep_their_radial_motion() {
+    let offset = 2.0_f64.powi(22);
+    let center = Point3::new(offset, -offset, offset);
+    for radius in [1.0_f64.next_up(), offset] {
+        let run = CylindricalSurface::new(center, X - Y, radius).unwrap();
+        let branch = CylindricalSurface::new(center, X + Y + Z, 1.0).unwrap();
+        let [top, bottom] = exact_perpendicular_cylinder_sections(&run, &branch)
+            .unwrap()
+            .unwrap();
+        assert_ne!(top.evaluate(FRAC_PI_2), bottom.evaluate(FRAC_PI_2));
+        for section in [top, bottom] {
+            let chord = 2.0 * (TAU / 2048.0).sin();
+            for i in 0..1024 {
+                let at = |k| section.evaluate(TAU * f64::from(k) / 1024.0);
+                let step = at(i + 1) - at(i);
+                let radial = step - branch.axis() * step.dot(branch.axis());
+                assert!((radial.length() - chord).abs() < 1e-8);
+            }
+        }
+    }
+}

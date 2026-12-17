@@ -4382,7 +4382,9 @@ fn perpendicular_ellipses(
 mod perpendicular_cylinders {
     //! Closed-form sections of cylinders whose axes meet at a right angle.
 
-    use super::{EXACT_SECTION_IDENTITY_EPS, perpendicular_ellipses};
+    use super::{
+        AxisExpansion, EXACT_SECTION_IDENTITY_EPS, coplanar_delta, perpendicular_ellipses,
+    };
     use crate::MathError;
     use crate::curves::Ellipse3D;
     use crate::surfaces::CylindricalSurface;
@@ -4501,18 +4503,46 @@ mod perpendicular_cylinders {
         }
     }
 
-    // A nonzero component along a coordinate axis is detectable even below the
-    // usual angular envelope. Allow roundoff only where products cancel.
-    fn zero_dot(a: Vec3, b: Vec3) -> bool {
-        let magnitude = (a.x() * b.x()).abs() + (a.y() * b.y()).abs() + (a.z() * b.z()).abs();
-        a.dot(b).abs() <= EXACT_SECTION_IDENTITY_EPS * magnitude
+    fn crossing(o: Point3, a: Vec3, p: Point3, b: Vec3) -> Option<Point3> {
+        if !o.0.iter().chain(&p.0).all(|x| x.is_finite()) {
+            return None;
+        }
+        let mut dot = AxisExpansion::default();
+        for i in 0..3 {
+            dot.add_product(a.0[i], b.0[i])?;
+        }
+        // Keep the two stored origins separate even when p - o rounds.
+        let delta = std::array::from_fn(|i| [p.0[i], -o.0[i]]);
+        if !dot.0.is_empty() || !coplanar_delta(delta, a, b)? {
+            return None;
+        }
+
+        // The crossing is the foot of p on the first axis. Form the
+        // numerator o(a·a) + a((p - o)·a) exactly before dividing: even a
+        // tiny error in the projection parameter can swamp the entire
+        // section when the stored origin is far along the axis.
+        let norm_sq = a.length_squared();
+        let mut center = o;
+        for i in 0..3 {
+            let mut numerator = AxisExpansion::default();
+            for (j, parts) in delta.iter().enumerate() {
+                numerator.add_triple(a.0[j], a.0[j], o.0[i])?;
+                for &d in parts {
+                    numerator.add_triple(a.0[i], a.0[j], d)?;
+                }
+            }
+            center.0[i] = numerator.0.iter().sum::<f64>() / norm_sq;
+        }
+        Some(center)
     }
 
     /// Returns both exact sections of two infinite cylinders with perpendicular,
     /// intersecting axes.
     ///
-    /// Returns `None` outside that family or when the frame
-    /// or scale cannot be resolved. No modeling tolerance is used for equality.
+    /// Returns `None` unless the stored directions are exactly orthogonal
+    /// and the axis lines exactly coplanar. Also declines unresolved scales,
+    /// including when the larger radius or crossing coordinates exceed the
+    /// smaller radius by a factor greater than 2²⁶.
     ///
     /// For unequal radii let `r < R`, `a` be the small axis and `b` the large
     /// axis. In the frame `(b, a × b, a)` at the crossing, the equations are
@@ -4544,25 +4574,18 @@ mod perpendicular_cylinders {
             || ![a, b]
                 .iter()
                 .all(|axis| (axis.length() - 1.0).abs() <= EXACT_SECTION_IDENTITY_EPS)
-            || !zero_dot(a, b)
         {
             return Ok(None);
         }
 
-        // Compare the two axis feet at the crossing. Bound residuals by the
-        // smaller radius so remote axis origins cannot mask a skew pair.
-        let d = branch.origin() - run.origin();
-        if !zero_dot(d, a.cross(b)) {
+        let Some(center) = crossing(run.origin(), a, branch.origin(), b) else {
             return Ok(None);
-        }
-        let center = run.origin() + a * d.dot(a);
-        let other = branch.origin() - b * d.dot(b);
-        if !center.0.iter().all(|x| x.abs() <= f64::MAX / 4.0)
-            || !(center - other)
-                .0
-                .iter()
-                .all(|x| x.abs() <= EXACT_SECTION_IDENTITY_EPS * r)
-        {
+        };
+        // Both the world translation and the offset along the smaller
+        // axis can erase the loop. Reserve half the significand for its
+        // radial motion: one ulp at either scale must be <= sqrt(eps) r.
+        let scale = center.0.iter().fold(big, |s, x| s.max(x.abs()));
+        if scale * f64::EPSILON > r * f64::EPSILON.sqrt() {
             return Ok(None);
         }
 
@@ -4587,8 +4610,9 @@ mod perpendicular_cylinders {
         // the two closest approaches, without forming either squared radius.
         let gap = big * (((big - r) / big) * (1.0 + r / big)).sqrt();
         // At the closest approach the second derivative contains r² / gap.
-        // Refuse an unrepresentable derivative or two indistinguishable sides.
-        if !(r * (r / gap)).is_finite() || center + small * gap == center - small * gap {
+        // Leave room for rounding the frame products and three vector
+        // additions on both sides: require 16 ulps of clearance at scale.
+        if !(r * (r / gap)).is_finite() || gap <= 16.0 * f64::EPSILON * scale {
             return Ok(None);
         }
         let section = |side, upper| PerpendicularCylinderSection {
@@ -5431,6 +5455,50 @@ fn two_product(a: f64, b: f64) -> [f64; 2] {
     [p, a.mul_add(b, -p)]
 }
 
+/// Nonoverlapping terms for exact axis predicates and projections.
+#[derive(Default)]
+struct AxisExpansion(Vec<f64>);
+
+impl AxisExpansion {
+    // Retain both parts of each product. Outside this range the residual
+    // may underflow or a sum of up to 48 terms may overflow.
+    fn product(a: f64, b: f64) -> Option<[f64; 2]> {
+        let [p, e] = two_product(a, b);
+        let zero = a.abs() <= 0.0 || b.abs() <= 0.0;
+        (zero || (p.abs() >= 2.0_f64.powi(-960) && p.abs() <= 2.0_f64.powi(1000))).then_some([p, e])
+    }
+
+    fn add_product(&mut self, a: f64, b: f64) -> Option<()> {
+        for mut q in Self::product(a, b)? {
+            // Grow the expansion in place, discarding zero residuals.
+            let mut n = 0;
+            for i in 0..self.0.len() {
+                let e = self.0[i];
+                let sum = q + e;
+                let bv = sum - q;
+                let err = (q - (sum - bv)) + (e - bv);
+                q = sum;
+                if err != 0.0 {
+                    self.0[n] = err;
+                    n += 1;
+                }
+            }
+            self.0.truncate(n);
+            if q != 0.0 {
+                self.0.push(q);
+            }
+        }
+        Some(())
+    }
+
+    fn add_triple(&mut self, a: f64, b: f64, c: f64) -> Option<()> {
+        for part in Self::product(a, b)? {
+            self.add_product(part, c)?;
+        }
+        Some(())
+    }
+}
+
 /// Whether the stored axis lines `o₁ + t·a₁` and `o₂ + t·a₂` lie in one
 /// plane: the scalar triple product `(o₂ − o₁)·(a₁ × a₂)` is exactly zero.
 ///
@@ -5461,33 +5529,14 @@ fn axes_coplanarity(o1: Point3, a1: Vec3, o2: Point3, a2: Vec3) -> Option<bool> 
     if delta.iter().flatten().any(|d| !d.is_finite()) {
         return None;
     }
-    // `a·b` exactly, or `None` where its rounding error would underflow or
-    // the product overflow.
-    let (tiny, huge) = (2.0_f64.powi(-960), 2.0_f64.powi(1000));
-    let exact_product = |a: f64, b: f64| {
-        let [p, e] = two_product(a, b);
-        let zero = a.abs() <= 0.0 || b.abs() <= 0.0;
-        (zero || (p.abs() >= tiny && p.abs() <= huge)).then_some([p, e])
-    };
-    let (u, v) = ([a1.x(), a1.y(), a1.z()], [a2.x(), a2.y(), a2.z()]);
-    let mut expansion: Vec<f64> = Vec::with_capacity(49);
-    let mut grow = |b: f64| {
-        let mut q = b;
-        let mut next = Vec::with_capacity(expansion.len() + 1);
-        for &e in &expansion {
-            let sum = q + e;
-            let bv = sum - q;
-            let err = (q - (sum - bv)) + (e - bv);
-            q = sum;
-            if err != 0.0 {
-                next.push(err);
-            }
-        }
-        if q != 0.0 {
-            next.push(q);
-        }
-        expansion = next;
-    };
+    coplanar_delta(delta, a1, a2)
+}
+
+/// Test the scalar triple product with the offset supplied as two addends
+/// per coordinate, so the offset itself never needs rounding.
+fn coplanar_delta(delta: [[f64; 2]; 3], a1: Vec3, a2: Vec3) -> Option<bool> {
+    let (u, v) = (a1.0, a2.0);
+    let mut expansion = AxisExpansion::default();
     for i in 0..3 {
         // A zero origin difference (both parts) makes this term exactly
         // zero, whatever its direction products; skipping it keeps their
@@ -5498,16 +5547,12 @@ fn axes_coplanarity(o1: Point3, a1: Vec3, o2: Point3, a2: Vec3) -> Option<bool> 
         // `(a₁ × a₂)ᵢ = u_j·v_k − u_k·v_j` for the cyclic `(i, j, k)`.
         let (j, k) = ((i + 1) % 3, (i + 2) % 3);
         for (sign, x, y) in [(1.0, u[j], v[k]), (-1.0, u[k], v[j])] {
-            for part in exact_product(x, y)? {
-                for d in delta[i] {
-                    for term in exact_product(d, sign * part)? {
-                        grow(term);
-                    }
-                }
+            for d in delta[i] {
+                expansion.add_triple(x, y, sign * d)?;
             }
         }
     }
-    Some(expansion.is_empty())
+    Some(expansion.0.is_empty())
 }
 
 /// Equal-radius cylinders whose axes cross, at any angle: the section is the
