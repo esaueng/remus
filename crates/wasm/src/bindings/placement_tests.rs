@@ -247,6 +247,7 @@ fn bad_placement_arguments_are_refused_and_change_nothing() {
         zero["error"]["message"].as_str().unwrap().contains("axis"),
         "{zero}"
     );
+    assert_eq!(zero["error"]["details"]["argument"], "axis", "{zero}");
     assert_eq!(bbox(&mut k, block.as_u64().unwrap()), before);
 }
 
@@ -260,6 +261,20 @@ fn transform_refusals_far_from_a_rotation_carry_no_hint() {
         &mut k,
         "transform",
         json!({"solid": plate, "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1.5, 0, 0, 0, 0, 1]}),
+    );
+    if let Some(error) = item.get("error") {
+        assert!(error["details"].get("hint").is_none(), "{item}");
+    }
+    // Nor is a projection whose linear part is the rounded 20° tilt.
+    let item = one(
+        &mut k,
+        "transform",
+        json!({"solid": plate, "matrix": [
+            1, 0, 0, 0,
+            0, 0.9397, -0.342, 60,
+            0, 0.342, 0.9397, 4,
+            0, 0, 0.5, 1,
+        ]}),
     );
     if let Some(error) = item.get("error") {
         assert!(error["details"].get("hint").is_none(), "{item}");

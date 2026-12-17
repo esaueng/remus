@@ -144,6 +144,12 @@ fn get_rotation_axis(args: &serde_json::Value) -> Result<Vec3, StructuredWasmErr
         };
     }
     let [x, y, z] = get_xyz(args, "axis")?;
+    if x == 0.0 && y == 0.0 && z == 0.0 {
+        return Err(StructuredWasmError::invalid_argument(
+            "'axis' must have nonzero length",
+            Some("axis"),
+        ));
+    }
     Ok(Vec3::new(x, y, z))
 }
 

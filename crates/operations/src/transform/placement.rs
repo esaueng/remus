@@ -17,24 +17,25 @@ use crate::OperationsError;
 
 /// `(sin, cos)` of an angle in degrees, exact at every multiple of 90°.
 ///
-/// The angle is first reduced into `[0, 360)`, which is exact in `f64`.
-/// Quarter turns then read their values from a table, so a 90° turn of an
+/// The angle is first reduced into `(-360, 360)` with its sign kept, which
+/// is exact in `f64` (so a tiny negative angle stays tiny). Quarter turns
+/// then read their values from a table, so a 90° turn of an
 /// axis-aligned part keeps its planes and axes axis-aligned bit for bit;
 /// every other angle goes through `to_radians().sin_cos()`.
 fn sin_cos_degrees(degrees: f64) -> (f64, f64) {
-    let reduced = degrees.rem_euclid(360.0);
+    let reduced = degrees % 360.0;
     #[allow(clippy::float_cmp)] // exact table lookup on an exactly reduced angle
     {
         if reduced == 0.0 {
             return (0.0, 1.0);
         }
-        if reduced == 90.0 {
+        if reduced == 90.0 || reduced == -270.0 {
             return (1.0, 0.0);
         }
-        if reduced == 180.0 {
+        if reduced == 180.0 || reduced == -180.0 {
             return (0.0, -1.0);
         }
-        if reduced == 270.0 {
+        if reduced == 270.0 || reduced == -90.0 {
             return (-1.0, 0.0);
         }
     }
@@ -54,7 +55,8 @@ fn sin_cos_degrees(degrees: f64) -> (f64, f64) {
 /// # Errors
 ///
 /// Returns [`OperationsError::InvalidInput`] when the angle, the axis or the
-/// pivot is not finite, or the axis has zero length.
+/// pivot is not finite, the axis has zero length, or the pivot is so far out
+/// that the placement's translation overflows.
 pub fn rotation_degrees(axis: Vec3, degrees: f64, pivot: Point3) -> Result<Mat4, OperationsError> {
     if !degrees.is_finite() {
         return Err(OperationsError::InvalidInput {
@@ -94,14 +96,15 @@ pub fn rotation_degrees(axis: Vec3, degrees: f64, pivot: Point3) -> Result<Mat4,
             });
         }
         _ => {
-            // Scale by the largest component first, so any nonzero finite
-            // axis normalizes however short or long it is.
+            // Divide by the largest component first, so any nonzero finite
+            // axis normalizes however short or long it is (its reciprocal
+            // would overflow for a subnormal axis).
             let largest = ax.abs().max(ay.abs()).max(az.abs());
-            let k = (axis * (1.0 / largest)).normalize().map_err(|_| {
-                OperationsError::InvalidInput {
+            let k = Vec3::new(ax / largest, ay / largest, az / largest)
+                .normalize()
+                .map_err(|_| OperationsError::InvalidInput {
                     reason: "rotation axis must have nonzero length".to_string(),
-                }
-            })?;
+                })?;
             let (x, y, z) = (k.x(), k.y(), k.z());
             let t = 1.0 - c;
             [
@@ -120,6 +123,12 @@ pub fn rotation_degrees(axis: Vec3, degrees: f64, pivot: Point3) -> Result<Mat4,
         rows[i] = [row[0], row[1], row[2], p - moved(*row)];
     }
     rows[3] = [0.0, 0.0, 0.0, 1.0];
+    if rows.iter().flatten().any(|v| !v.is_finite()) {
+        return Err(OperationsError::InvalidInput {
+            reason: "rotation pivot is too far from the origin: the placement overflows"
+                .to_string(),
+        });
+    }
     Ok(Mat4(rows))
 }
 
@@ -129,16 +138,21 @@ pub fn rotation_degrees(axis: Vec3, degrees: f64, pivot: Point3) -> Result<Mat4,
 /// columns are orthogonal and equally long to within `1e-2` (relative) —
 /// but not to the rounding [`super::is_similarity`] allows; `defect` is the
 /// largest relative departure found. Returns `None` for a similarity, and
-/// for a matrix far from any rotation (a deliberate scale or shear). Used to
+/// for a matrix far from any rotation (a deliberate scale or shear) or whose
+/// bottom row is not the affine `[0, 0, 0, 1]` (a projection). Used to
 /// explain a refusal: a hand-written rotation with `cos`/`sin` rounded to a
 /// few digits reads as a slight stretch.
 #[must_use]
 pub fn near_rotation_defect(matrix: &Mat4) -> Option<f64> {
     const NEAR: f64 = 1e-2;
-    if super::is_similarity(matrix) {
+    let m = &matrix.0;
+    let affine = [0.0, 0.0, 0.0, 1.0]
+        .iter()
+        .zip(m[3])
+        .all(|(want, got)| (got - want).abs() <= super::AFFINE_ROW_WOBBLE);
+    if !affine || super::is_similarity(matrix) {
         return None;
     }
-    let m = &matrix.0;
     let col = |j: usize| Vec3::new(m[0][j], m[1][j], m[2][j]);
     let cols = [col(0), col(1), col(2)];
     let norms = cols.map(Vec3::length);
@@ -180,6 +194,8 @@ mod tests {
             (-90.0, -1.0, 0.0),
             (450.0, 1.0, 0.0),
             (180.0, 0.0, -1.0),
+            (-180.0, 0.0, -1.0),
+            (-270.0, 1.0, 0.0),
             (-720.0, 0.0, 1.0),
         ] {
             assert_eq!(sin_cos_degrees(deg), (s, c), "{deg}");
@@ -276,7 +292,23 @@ mod tests {
             )
             .is_err()
         );
-        assert!(rotation_degrees(Vec3::new(1e-300, 1e-300, 0.0), 10.0, o).is_ok());
+        // A subnormal axis is the same direction as any other.
+        let unit = rotation_degrees(Vec3::new(1.0, 1.0, 0.0), 10.0, o).unwrap();
+        let tiny = rotation_degrees(Vec3::new(1e-310, 1e-310, 0.0), 10.0, o).unwrap();
+        assert_eq!(tiny.0, unit.0);
+        assert!(rotation_degrees(Vec3::new(1e300, 1e-300, 0.0), 10.0, o).is_ok());
+        // A pivot whose translation overflows is refused, never infinite.
+        let far = Point3::new(1.5e308, 1.5e308, 0.0);
+        assert!(rotation_degrees(Vec3::new(0.0, 0.0, 1.0), -45.0, far).is_err());
+    }
+
+    #[test]
+    fn tiny_angles_stay_tiny() {
+        for deg in [-1e-15, 1e-15, -1e-300] {
+            let (s, c) = sin_cos_degrees(deg);
+            assert!(s.abs() < 1e-15 && (c - 1.0).abs() < 1e-15, "{deg}: {s} {c}");
+            assert_eq!(s.signum(), deg.signum(), "{deg}");
+        }
     }
 
     #[test]
@@ -303,5 +335,9 @@ mod tests {
         // Nor is a uniform scale or the identity.
         assert!(near_rotation_defect(&Mat4::scale(2.0, 2.0, 2.0)).is_none());
         assert!(near_rotation_defect(&Mat4::identity()).is_none());
+        // Nor is a projection, however rotation-like its linear part.
+        let mut projective = typed;
+        projective.0[3] = [0.0, 0.0, 0.5, 1.0];
+        assert!(near_rotation_defect(&projective).is_none());
     }
 }
