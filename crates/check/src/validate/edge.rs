@@ -51,7 +51,11 @@ pub fn check_edge_range(
     let edge = topo.edge(edge_id)?;
     match edge.curve() {
         EdgeCurve::Line => Ok(vec![]), // Line geometry defined by vertices
-        EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => Ok(vec![]), // Full curves, always valid
+        // Full periodic curves, always valid (a section's radii are
+        // validated positive and unequal at construction).
+        EdgeCurve::Circle(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => Ok(vec![]),
         // Hyperbola and parabola branches are unbounded, so the edge's
         // whole extent comes from its vertices. Compare the chord (a
         // length) against the linear tolerance (a length) rather than the
@@ -119,7 +123,9 @@ pub fn check_edge_degenerate(
 
     // Closed edges (full circles) are not degenerate
     match edge.curve() {
-        EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => return Ok(vec![]),
+        EdgeCurve::Circle(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(vec![]),
         // Unlike circles and ellipses, a hyperbola branch or parabola can
         // never close, so `start == end` always means a zero-extent arc —
         // no length sampling is needed to know that.
@@ -278,6 +284,16 @@ pub fn check_edge_curve_direction(
                     return Ok(vec![]);
                 };
                 (t0, t1, Box::new(|t| e.evaluate(t)))
+            }
+            EdgeCurve::PerpendicularCylinderSection(s) => {
+                let Some((t0, t1)) = edge.trim() else {
+                    return Ok(vec![]);
+                };
+                (
+                    t0,
+                    t1,
+                    Box::new(|t| remus_math::traits::ParametricCurve::evaluate(s.as_ref(), t)),
+                )
             }
         };
 

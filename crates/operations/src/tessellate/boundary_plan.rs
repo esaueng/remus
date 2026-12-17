@@ -284,6 +284,7 @@ impl BoundaryPlan {
                 | remus_topology::edge::EdgeCurve::Ellipse(_)
                 | remus_topology::edge::EdgeCurve::Hyperbola(_)
                 | remus_topology::edge::EdgeCurve::Parabola(_)
+                | remus_topology::edge::EdgeCurve::PerpendicularCylinderSection(_)
                 | remus_topology::edge::EdgeCurve::NurbsCurve(_) => (
                     crate::authoritative_edge_domain(edge_data, "boundary plan authority").ok(),
                     match edge_data.curve() {
@@ -291,6 +292,9 @@ impl BoundaryPlan {
                         remus_topology::edge::EdgeCurve::Ellipse(_) => "ellipse",
                         remus_topology::edge::EdgeCurve::Hyperbola(_) => "hyperbola",
                         remus_topology::edge::EdgeCurve::Parabola(_) => "parabola",
+                        remus_topology::edge::EdgeCurve::PerpendicularCylinderSection(_) => {
+                            "perpendicular_cylinder_section"
+                        }
                         remus_topology::edge::EdgeCurve::NurbsCurve(_) => "nurbs",
                         remus_topology::edge::EdgeCurve::Line => "line",
                     },
@@ -600,6 +604,9 @@ impl BoundaryPlan {
                 remus_topology::edge::EdgeCurve::Ellipse(_) => "ellipse",
                 remus_topology::edge::EdgeCurve::Hyperbola(_) => "hyperbola",
                 remus_topology::edge::EdgeCurve::Parabola(_) => "parabola",
+                remus_topology::edge::EdgeCurve::PerpendicularCylinderSection(_) => {
+                    "perpendicular_cylinder_section"
+                }
                 remus_topology::edge::EdgeCurve::NurbsCurve(_) => "nurbs",
             };
             if authority.curve_tag != expected_tag {

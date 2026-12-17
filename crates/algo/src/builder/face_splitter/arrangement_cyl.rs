@@ -205,7 +205,8 @@ pub(super) fn collect_cylinder_uses(
                 EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_),
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_),
                 true | false,
             ) => return Ok(None),
         }
@@ -393,7 +394,8 @@ pub(super) fn collect_cylinder_uses(
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Ok(None),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
         }
     }
     if lats.is_empty() && ruls.is_empty() {
@@ -470,7 +472,8 @@ pub(super) fn collect_cylinder_uses(
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_),
         )
         | Err(_) => return Ok(None),
     };
@@ -484,7 +487,8 @@ pub(super) fn collect_cylinder_uses(
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_),
         )
         | Err(_) => return Ok(None),
     };
@@ -1308,7 +1312,10 @@ fn emit_cylinder_run(
         EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Err(internal("non-line/circle carrier")),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => {
+            return Err(internal("non-line/circle carrier"));
+        }
     };
     // Pave-block sharing only for full-span sections (subspans drop it, like
     // the established splitter's split pieces).
@@ -1535,7 +1542,8 @@ mod tests {
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => vec![e.start_3d, e.end_3d],
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => vec![e.start_3d, e.end_3d],
         }
     }
 

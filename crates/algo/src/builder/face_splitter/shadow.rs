@@ -533,6 +533,7 @@ const fn kind(curve: &EdgeCurve) -> u8 {
         EdgeCurve::Ellipse(_) => 3,
         EdgeCurve::Hyperbola(_) => 4,
         EdgeCurve::Parabola(_) => 5,
+        EdgeCurve::PerpendicularCylinderSection(_) => 6,
     }
 }
 
@@ -553,7 +554,8 @@ fn span_tolerance(curve: &EdgeCurve, tol: f64) -> f64 {
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => 1e-7,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => 1e-7,
     }
 }
 

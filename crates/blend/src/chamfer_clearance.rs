@@ -24,6 +24,7 @@ fn edge_bound(topo: &Topology, id: EdgeId) -> Result<FiniteBound, BlendError> {
         EdgeCurve::Parabola(c) => curve::parabola_arc_bounds(c, a, b),
         EdgeCurve::Hyperbola(c) => curve::hyperbola_arc_bounds(c, a, b),
         EdgeCurve::NurbsCurve(c) => curve::nurbs_curve_bounds(c, a, b),
+        EdgeCurve::PerpendicularCylinderSection(c) => curve::perpendicular_section_bounds(c),
     })
 }
 

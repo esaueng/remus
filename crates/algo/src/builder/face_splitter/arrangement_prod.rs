@@ -994,7 +994,10 @@ fn emit_wire_run(
         EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Err(internal("non-line/circle carrier")),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => {
+            return Err(internal("non-line/circle carrier"));
+        }
     };
     // Pave-block sharing only for full-span sections: subspans drop it
     // exactly like the established splitter's split pieces, so vertex
@@ -1635,7 +1638,8 @@ impl<'a> Collector<'a> {
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => false,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => false,
         }
     }
 
@@ -2212,7 +2216,8 @@ fn point_on_parent(parent: &CurveUse, info: &ParentInfo, parameter: f64) -> Poin
         EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => info.endpoints_3d[0],
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => info.endpoints_3d[0],
     }
 }
 
@@ -3491,7 +3496,8 @@ mod tests {
                 EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => {
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {
                     if points.is_empty() {
                         points.push(edge.start_uv);
                     }

@@ -1307,7 +1307,9 @@ fn reject_unsupported_curves(topo: &Topology, solid_id: SolidId) -> Result<(), A
                     | EdgeCurve::Circle(_)
                     | EdgeCurve::Ellipse(_)
                     | EdgeCurve::NurbsCurve(_) => {}
-                    EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+                    EdgeCurve::Hyperbola(_)
+                    | EdgeCurve::Parabola(_)
+                    | EdgeCurve::PerpendicularCylinderSection(_) => {
                         return Err(AlgoError::UnsupportedCurve {
                             variant: curve.type_tag(),
                         });

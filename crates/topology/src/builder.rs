@@ -325,7 +325,13 @@ mod winding {
                     (mid - start).length() * (end - start).length() * (4. / 3.),
                 )
             }
-            EdgeCurve::Line | EdgeCurve::NurbsCurve(_) => return Err(refusal()),
+            // A perpendicular cylinder section never lies in a plane, so it
+            // has no planar area correction: the winding is unqualified.
+            EdgeCurve::Line
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
+                return Err(refusal());
+            }
         };
         let mut polygon = Vec3::new(0., 0., 0.);
         let mut magnitude = scale;
@@ -962,6 +968,19 @@ fn sample_wire_for_planarity(
                     &mut points,
                     |t| p.evaluate(t),
                     |q| p.project(q),
+                );
+                ordered.extend_from_slice(&points[before..]);
+            }
+            // Sampled on its exact carrier: the loop is not planar, so the
+            // planarity check refuses it and its winding stays unqualified.
+            EdgeCurve::PerpendicularCylinderSection(s) => {
+                let before = points.len();
+                sample_traced_span(
+                    traced_domain()?,
+                    edge.is_closed(),
+                    oe.is_forward(),
+                    &mut points,
+                    |t| remus_math::traits::ParametricCurve::evaluate(s.as_ref(), t),
                 );
                 ordered.extend_from_slice(&points[before..]);
             }

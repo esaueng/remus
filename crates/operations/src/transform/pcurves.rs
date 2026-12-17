@@ -412,7 +412,8 @@ pub fn reexpress_face_pcurves(
                         EdgeCurve::Line
                         | EdgeCurve::NurbsCurve(_)
                         | EdgeCurve::Hyperbola(_)
-                        | EdgeCurve::Parabola(_) => affine.apply(pcurve),
+                        | EdgeCurve::Parabola(_)
+                        | EdgeCurve::PerpendicularCylinderSection(_) => affine.apply(pcurve),
                     },
                     FaceSurface::Nurbs(_)
                     | FaceSurface::Cylinder(_)

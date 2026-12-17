@@ -1268,7 +1268,8 @@ fn face_boundary_reach(
                 EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => {
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {
                     let bound =
                         remus_check::distance::face_bounds::edge_span_bound(topo, oriented.edge())?;
                     if !bound.is_prunable() {

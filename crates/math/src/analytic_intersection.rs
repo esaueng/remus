@@ -21,6 +21,10 @@ use crate::vec::{Point3, Vec3};
 
 mod line_torus;
 pub use line_torus::LineTorusContact;
+pub use perpendicular_cylinders::edge_carrier::{
+    PerpendicularCylinderSectionCurve, PerpendicularCylinderSectionData, PerpendicularSectionError,
+    PerpendicularSectionSide,
+};
 pub use perpendicular_cylinders::{
     PerpendicularCylinderSection, exact_perpendicular_cylinder_sections,
 };
@@ -4725,6 +4729,8 @@ mod perpendicular_cylinders {
         };
         Ok(Some([section(small, trims[0]), section(-small, trims[1])]))
     }
+
+    pub mod edge_carrier;
 
     #[cfg(test)]
     mod tests;

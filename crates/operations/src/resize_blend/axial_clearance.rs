@@ -292,7 +292,8 @@ fn edge_levels(
         EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => None,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => None,
     })
 }
 
@@ -621,7 +622,8 @@ mod tests {
                 EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => {}
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {}
             }
             // Sideways, a rim circle spans its whole diameter.
             let (low, high) = edge_levels(&topo, edge, Vec3::new(1.0, 0.0, 0.0))

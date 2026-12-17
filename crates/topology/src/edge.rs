@@ -1,6 +1,7 @@
 // Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Edge — a curve bounded by two vertices.
 
+use remus_math::analytic_intersection::PerpendicularCylinderSectionCurve;
 use remus_math::curves::{Circle3D, Ellipse3D, Hyperbola3D, Parabola3D};
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::tolerance::Tolerance;
@@ -94,6 +95,18 @@ pub enum EdgeCurve {
     /// A parabola is unbounded and never closes, so the edge's vertices
     /// always trim it (see [`EdgeCurve::domain_with_endpoints`]).
     Parabola(Parabola3D),
+    /// A closed loop where two cylinders of unequal radii with exactly
+    /// perpendicular, crossing axes meet (a pipe tee's seam).
+    ///
+    /// The carrier is exact (a quartic, not a conic or a fit) and periodic
+    /// on `[0, 2π)`; its parameter is the angle round the smaller cylinder
+    /// (see [`PerpendicularCylinderSectionCurve`]). Equal-radius pairs give
+    /// [`EdgeCurve::Ellipse`] carriers instead. Every stored trim is
+    /// required, as for the other periodic carriers: a closed edge spans one
+    /// period, an open arc at most one.
+    ///
+    /// Boxed: the carrier is several times larger than the other variants.
+    PerpendicularCylinderSection(Box<PerpendicularCylinderSectionCurve>),
 }
 
 impl EdgeCurve {
@@ -111,6 +124,7 @@ impl EdgeCurve {
             Self::Hyperbola(h) => h.evaluate(t),
             Self::Parabola(p) => p.evaluate(t),
             Self::NurbsCurve(n) => ParametricCurve::evaluate(n, t),
+            Self::PerpendicularCylinderSection(s) => ParametricCurve::evaluate(s.as_ref(), t),
         }
     }
 
@@ -130,6 +144,7 @@ impl EdgeCurve {
             Self::Hyperbola(h) => h.tangent(t),
             Self::Parabola(p) => p.tangent(t),
             Self::NurbsCurve(n) => ParametricCurve::tangent(n, t),
+            Self::PerpendicularCylinderSection(s) => ParametricCurve::tangent(s.as_ref(), t),
         }
     }
 
@@ -174,6 +189,18 @@ impl EdgeCurve {
                 } else {
                     let a0 = e.project(start);
                     let delta = (e.project(end) - a0).rem_euclid(TAU);
+                    let delta = if delta < 1e-12 { TAU } else { delta };
+                    (a0, a0 + delta)
+                }
+            }
+            // The same convention as the conics: the angle round the small
+            // cylinder is exact for points on the loop, read forward.
+            Self::PerpendicularCylinderSection(s) => {
+                if (start - end).length() < CLOSED_EPS {
+                    ParametricCurve::domain(s.as_ref())
+                } else {
+                    let a0 = s.angle_of(start);
+                    let delta = (s.angle_of(end) - a0).rem_euclid(TAU);
                     let delta = if delta < 1e-12 { TAU } else { delta };
                     (a0, a0 + delta)
                 }
@@ -246,6 +273,7 @@ impl EdgeCurve {
             Self::Hyperbola(_) => "hyperbola",
             Self::Parabola(_) => "parabola",
             Self::NurbsCurve(_) => "nurbs_curve",
+            Self::PerpendicularCylinderSection(_) => "perpendicular_cylinder_section",
         }
     }
 }
@@ -421,7 +449,9 @@ impl Edge {
             || start.partial_cmp(&end) == Some(std::cmp::Ordering::Equal);
         let invalid_for_curve = match &self.curve {
             EdgeCurve::Line => true,
-            EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => !periodic_curve_domain_is_valid(
+            EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => !periodic_curve_domain_is_valid(
                 &self.curve,
                 start,
                 end,
@@ -563,6 +593,12 @@ pub(crate) fn periodic_curve_domain_is_valid(
             ) && periodic_domain_is_valid(start, end, closed, tolerance, |parameter| {
                 ellipse.evaluate(parameter)
             })
+        }
+        EdgeCurve::PerpendicularCylinderSection(section) => {
+            section.coordinate_bound().is_some()
+                && periodic_domain_is_valid(start, end, closed, tolerance, |parameter| {
+                    section.evaluate(parameter)
+                })
         }
         EdgeCurve::Line
         | EdgeCurve::Hyperbola(_)
@@ -1987,5 +2023,91 @@ mod trim_tests {
         let mut exact = Edge::new(v0, v0, EdgeCurve::Circle(small));
         exact.set_trim(Some((0.0, std::f64::consts::TAU)));
         assert_eq!(exact.strict_domain().unwrap(), (0.0, std::f64::consts::TAU));
+    }
+
+    fn tee_section(side: f64) -> EdgeCurve {
+        use remus_math::analytic_intersection::{
+            PerpendicularCylinderSectionCurve, PerpendicularCylinderSectionData,
+            PerpendicularSectionSide,
+        };
+        let curve = PerpendicularCylinderSectionCurve::new(PerpendicularCylinderSectionData {
+            center: Point3::new(0.0, 0.0, 0.0),
+            small_axis: Vec3::new(0.0, 0.0, 1.0),
+            large_axis: Vec3::new(1.0, 0.0, 0.0),
+            small_radius: 12.0,
+            large_radius: 15.0,
+            side: PerpendicularSectionSide::from_sign(side).unwrap(),
+        })
+        .unwrap();
+        EdgeCurve::PerpendicularCylinderSection(Box::new(curve))
+    }
+
+    #[test]
+    fn perpendicular_cylinder_section_edges_are_periodic_and_need_a_trim() {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        let curve = tee_section(1.0);
+        assert_eq!(curve.type_tag(), "perpendicular_cylinder_section");
+        // Closed form: x² + y² = 12², y² + z² = 15², z = √(81 + x²).
+        let start = Point3::new(12.0, 0.0, 15.0);
+        let quarter = Point3::new(0.0, 12.0, 9.0);
+        assert!((curve.evaluate_with_endpoints(0.0, start, start) - start).length() < 1e-12);
+        assert!(
+            (curve.evaluate_with_endpoints(FRAC_PI_2, start, start) - quarter).length() < 1e-12
+        );
+
+        // A closed loop spans one turn; an arc reads its angles forward.
+        assert_eq!(
+            curve.reconstruct_domain_from_endpoints(start, start),
+            (0.0, TAU)
+        );
+        let (a, b) = curve.reconstruct_domain_from_endpoints(start, quarter);
+        assert!(a.abs() < 1e-12 && (b - FRAC_PI_2).abs() < 1e-12);
+        let (a, b) = curve.reconstruct_domain_from_endpoints(quarter, start);
+        assert!((a - FRAC_PI_2).abs() < 1e-12 && (b - TAU).abs() < 1e-12);
+
+        let (v0, v1) = vertices(start, quarter);
+        // No stored trim: no authority.
+        let bare = Edge::new(v0, v1, curve.clone());
+        assert!(matches!(
+            bare.strict_domain(),
+            Err(EdgeDomainError::Missing {
+                curve_type: "perpendicular_cylinder_section"
+            })
+        ));
+        let mut arc = Edge::new(v0, v1, curve.clone());
+        arc.set_trim(Some((0.0, FRAC_PI_2)));
+        assert_eq!(arc.strict_domain().unwrap(), (0.0, FRAC_PI_2));
+        // More than one period is refused.
+        let mut overrun = Edge::new(v0, v1, curve.clone());
+        overrun.set_trim(Some((0.0, TAU + 1.0)));
+        assert!(matches!(
+            overrun.strict_domain(),
+            Err(EdgeDomainError::Invalid { .. })
+        ));
+        // A closed edge spans exactly one turn.
+        let mut closed = Edge::new(v0, v0, curve.clone());
+        closed.set_trim(Some((0.0, TAU)));
+        assert_eq!(closed.strict_domain().unwrap(), (0.0, TAU));
+        let mut short = Edge::new(v0, v0, curve);
+        short.set_trim(Some((0.0, 1.0)));
+        assert!(matches!(
+            short.strict_domain(),
+            Err(EdgeDomainError::Invalid { .. })
+        ));
+    }
+
+    #[test]
+    fn perpendicular_cylinder_section_sides_are_distinct_loops() {
+        let (top, bottom) = (tee_section(1.0), tee_section(-1.0));
+        for i in 0..=16 {
+            let t = std::f64::consts::TAU * f64::from(i) / 16.0;
+            let o = Point3::new(0.0, 0.0, 0.0);
+            let (p, q) = (
+                top.evaluate_with_endpoints(t, o, o),
+                bottom.evaluate_with_endpoints(t, o, o),
+            );
+            assert!((p.z() + q.z()).abs() < 1e-12 && p.z() > 0.0);
+            assert!(top.tangent_with_endpoints(t, o, o).length() > 0.0);
+        }
     }
 }

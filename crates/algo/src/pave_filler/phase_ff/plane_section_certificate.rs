@@ -1295,13 +1295,15 @@ fn read_loop(
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_),
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_),
             )
             | (
                 EdgeCurve::Ellipse(_)
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_),
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_),
                 _,
             ) => return None,
         }
@@ -2476,7 +2478,9 @@ fn unread_edges(topo: &Topology, wire_id: WireId) -> Option<Vec<UnreadEdge>> {
                 }
             }
             // An unbounded conic has no box.
-            EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
+            EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         });
     }
     Some(edges)
@@ -2504,7 +2508,9 @@ fn loop_bounds(topo: &Topology, wire_id: WireId) -> Option<Aabb3> {
                 continue;
             }
             // An unbounded conic has no box.
-            EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
+            EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         };
         let reach = Vec3::new(reach, reach, reach);
         corners.extend([center + reach, center + (-reach)]);

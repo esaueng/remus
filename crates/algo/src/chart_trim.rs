@@ -102,7 +102,10 @@ fn polyline_error(curve: &EdgeCurve, parameters: &[f64], points: &[Point3]) -> O
             )
             .ok()?
         }
-        EdgeCurve::Circle(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
+        EdgeCurve::Circle(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return None,
     };
     let scale = points
         .iter()
@@ -691,7 +694,9 @@ fn exclusion_key(
                 key.push(n.weights().len() as u64);
                 words(&mut key, n.weights());
             }
-            EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
+            EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         }
     }
     Some(key)

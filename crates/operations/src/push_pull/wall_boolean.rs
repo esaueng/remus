@@ -383,7 +383,8 @@ fn edge_meets(
         EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Ok(true),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(true),
     };
     let corners: Vec<[f64; 3]> = (0..8)
         .map(|corner| {
@@ -521,7 +522,8 @@ fn old_boss_is_solid(
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => {
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 // A box of the faces the edge bounds holds it.
                 let mut meets = false;
                 for &bounded in adjacency.faces_for_edge(edge) {

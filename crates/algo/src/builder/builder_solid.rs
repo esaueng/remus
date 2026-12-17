@@ -868,7 +868,10 @@ fn turn_about_axis(
         // B24: exhaustive over `EdgeCurve` — a spline is followed by its
         // control net above; an open conic has no bound on its speed, and
         // the wire is left unread.
-        EdgeCurve::NurbsCurve(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+        EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => {
             return None;
         }
     };
@@ -1145,7 +1148,10 @@ fn wire_area_key(
                 vector(&mut words, e.u_axis());
                 vector(&mut words, e.v_axis());
             }
-            EdgeCurve::NurbsCurve(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 return None;
             }
         }
@@ -1810,7 +1816,8 @@ fn spherical_hemisphere_flux(topo: &Topology, face: &Face, reference: Point3) ->
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         }
     }
     if points.len() < 3 {
@@ -2579,7 +2586,10 @@ fn wire_vector_area(topo: &Topology, wire: WireId) -> Option<(Vec3, Point3)> {
                         e.u_axis().cross(e.v_axis()),
                     )
             }
-            EdgeCurve::NurbsCurve(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 return None;
             }
         };
@@ -2794,7 +2804,8 @@ fn revolved_wire_path(
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         }
     }
     let reach = path
@@ -4725,7 +4736,8 @@ fn conics_share_support(a: &EdgeCurve, b: &EdgeCurve, tol: f64) -> bool {
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_),
             _,
         )
         | (
@@ -4733,7 +4745,8 @@ fn conics_share_support(a: &EdgeCurve, b: &EdgeCurve, tol: f64) -> bool {
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_),
         )
         | (EdgeCurve::Circle(_), EdgeCurve::Ellipse(_))
         | (EdgeCurve::Ellipse(_), EdgeCurve::Circle(_)) => false,
@@ -5133,7 +5146,7 @@ fn split_arc_edges_at_collinear_vertices(
             // Unreachable: `gfa::reject_unsupported_curves` refuses these
             // curve types before the pipeline starts.
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => continue,
+            | EdgeCurve::Parabola(_) | EdgeCurve::PerpendicularCylinderSection(_) => continue,
         };
         if radius_scale < snap {
             continue;
@@ -5367,7 +5380,8 @@ fn project_angle_on_curve(curve: &remus_topology::edge::EdgeCurve, p: Point3) ->
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => 0.0,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => 0.0,
     }
 }
 
@@ -5427,7 +5441,10 @@ fn closed_pair_traversal_flipped(
                 }
                 n.tangent(proj.parameter).ok()
             }
-            EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => None,
+            EdgeCurve::Line
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         }
     };
     let a = tangent_at_seam(canon_edge)?;
@@ -5547,7 +5564,8 @@ fn point_on_edge_branch(
         EdgeCurve::Circle(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Ok(false),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(false),
     };
     Ok((point - closest).length() <= tol)
 }
@@ -5697,7 +5715,8 @@ fn merge_needs_flip(
                 EdgeCurve::Line
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_),
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_),
                 _,
             )
             | (
@@ -5705,7 +5724,8 @@ fn merge_needs_flip(
                 EdgeCurve::Line
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_),
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_),
             )
             | (EdgeCurve::Circle(_), EdgeCurve::Ellipse(_))
             | (EdgeCurve::Ellipse(_), EdgeCurve::Circle(_)) => {
@@ -5824,7 +5844,8 @@ fn nurbs_is_conic_like(
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return false,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return false,
     };
     conic_fit::nurbs_certified_on_conic(&arc, curve, s0, s1, FIT_BAND)
 }
@@ -6020,7 +6041,8 @@ fn merge_duplicate_edges(
                                         | EdgeCurve::Circle(_)
                                         | EdgeCurve::Ellipse(_)
                                         | EdgeCurve::Hyperbola(_)
-                                        | EdgeCurve::Parabola(_) => {
+                                        | EdgeCurve::Parabola(_)
+                                        | EdgeCurve::PerpendicularCylinderSection(_) => {
                                             return point_on_edge_branch(topo, edge, point, band);
                                         }
                                     };
@@ -7252,7 +7274,10 @@ fn analytic_cap_loop_area(
                 e.semi_major(),
                 e.semi_minor(),
             )),
-            EdgeCurve::NurbsCurve(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 return Ok(None);
             }
         };
@@ -9877,7 +9902,8 @@ mod tests {
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => unreachable!(),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => unreachable!(),
         };
         let mut topo = Topology::new();
         let va = topo.add_vertex(Vertex::new(a, 1e-7));

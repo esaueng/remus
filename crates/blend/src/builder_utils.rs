@@ -1345,7 +1345,9 @@ fn edge_axial_bounds(
             }
             None
         }
-        EdgeCurve::Parabola(_) | EdgeCurve::Hyperbola(_) => return Ok(None),
+        EdgeCurve::Parabola(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
     };
     if let Some((center, u, v)) = conic {
         // s(t) = s(center) + a cos t + b sin t on the curve's own parameter.

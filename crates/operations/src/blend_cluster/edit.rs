@@ -744,7 +744,10 @@ fn cap_on_plane(topo: &Topology, cap: FaceId, n: Vec3, d: f64, reversed: bool) -
                     }
                     points.extend_from_slice(curve.control_points());
                 }
-                EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+                EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {
                     return false;
                 }
             }
@@ -837,7 +840,8 @@ fn rounds_own_cap(topo: &Topology, cluster: &BlendCluster, cap: FaceId) -> bool 
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => true,
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => true,
             };
             if !on_support || !short {
                 return false;
@@ -926,7 +930,8 @@ fn edge_on_support(curve: &EdgeCurve, a: Point3, b: Point3, support: &FaceSurfac
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_),
             FaceSurface::Plane { .. }
             | FaceSurface::Cylinder(_)
             | FaceSurface::Nurbs(_)

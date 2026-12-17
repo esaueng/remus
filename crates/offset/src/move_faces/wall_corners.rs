@@ -312,7 +312,8 @@ fn heights(topo: &Topology, face: FaceId, frame: &Frame) -> Result<Option<[f64; 
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Ok(None),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
         }
     }
     Ok((range[0] <= range[1]).then_some(range))

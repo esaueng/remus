@@ -703,7 +703,8 @@ fn edge_samples(curve: &EdgeCurve) -> u32 {
         EdgeCurve::Circle(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => CURVE_SAMPLES,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => CURVE_SAMPLES,
     }
 }
 
@@ -1723,7 +1724,8 @@ fn axial_rims_have_at_most_two_levels(
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_)
-            | EdgeCurve::NurbsCurve(_) => return false,
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return false,
         };
         if !point.0.into_iter().all(bounded) {
             return false;
@@ -2212,7 +2214,8 @@ fn planar_face_arcs_centered_on_axis(
                 EdgeCurve::Line
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => None,
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => None,
             };
             if let Some(center) = center {
                 // Distance from the arc centre to the axis line must be ~0.
@@ -4036,7 +4039,9 @@ fn line_circle_cylinder_signed_volume(
                     + c * oy * sin_sq;
                 signed_chart_area -= height;
             }
-            EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => {
                 return None;
             }
         }
@@ -4465,7 +4470,10 @@ fn planar_wire_signed_area2(
                 // declines rather than applying a wrong correction.
                 remus_topology::edge::EdgeCurve::Ellipse(_)
                 | remus_topology::edge::EdgeCurve::Hyperbola(_)
-                | remus_topology::edge::EdgeCurve::Parabola(_) => return Ok(None),
+                | remus_topology::edge::EdgeCurve::Parabola(_)
+                | remus_topology::edge::EdgeCurve::PerpendicularCylinderSection(_) => {
+                    return Ok(None);
+                }
                 remus_topology::edge::EdgeCurve::Circle(c) => Some((c.center(), c.radius())),
                 remus_topology::edge::EdgeCurve::NurbsCurve(nc) => {
                     let tol = remus_math::tolerance::Tolerance::default().linear * 100.0;
@@ -4667,7 +4675,8 @@ fn line_circle_cone_signed_volume(
             EdgeCurve::Ellipse(_)
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return None,
         }
     }
     if signed_chart_area.abs() <= tolerance.linear * tolerance.angular {
@@ -5106,7 +5115,8 @@ fn analytic_torus_signed_volume(
                     EdgeCurve::Line
                     | EdgeCurve::Ellipse(_)
                     | EdgeCurve::Hyperbola(_)
-                    | EdgeCurve::Parabola(_) => None,
+                    | EdgeCurve::Parabola(_)
+                    | EdgeCurve::PerpendicularCylinderSection(_) => None,
                 };
                 if let Some(mid) = mid {
                     let (u, v) = tor.project_point(mid);
@@ -5354,7 +5364,8 @@ fn torus_parallel_band_signed_volume(
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => return None,
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => return None,
             };
             let offset = circle.center() - tor.center();
             let height = offset.dot(axis);

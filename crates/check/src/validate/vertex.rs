@@ -46,6 +46,13 @@ pub fn check_vertex_on_curve(
             let t_closest = p.project(pos);
             (pos - p.evaluate(t_closest)).length()
         }
+        // The angle round the small cylinder is exact on the loop; off it
+        // this is the distance to one loop point, an upper bound on the
+        // true distance, so a deviation is never under-reported.
+        EdgeCurve::PerpendicularCylinderSection(s) => {
+            let t = s.angle_of(pos);
+            (pos - remus_math::traits::ParametricCurve::evaluate(s.as_ref(), t)).length()
+        }
         // The edge's ends are its trim ends; the carrier's knot-span ends
         // belong to the edge only when no trim is stored (a shared split
         // curve would otherwise measure the vertex against the sibling's

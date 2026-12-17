@@ -389,7 +389,8 @@ fn boundary_box(topo: &Topology, face: FaceId) -> Result<Option<Aabb3>, crate::O
                 EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
                 | EdgeCurve::Parabola(_)
-                | EdgeCurve::NurbsCurve(_) => return Ok(None),
+                | EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
             }
         }
     }
@@ -567,7 +568,8 @@ fn plane_face_clear_of_cylinder(
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Ok(false),
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(false),
         };
         reach = reach.max(far);
     }
@@ -668,6 +670,7 @@ fn planar(
                 EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
                 | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_)
                 | EdgeCurve::NurbsCurve(_) => {
                     return Ok(Shape::Other);
                 }
@@ -735,6 +738,7 @@ fn band(
                 EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
                 | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_)
                 | EdgeCurve::NurbsCurve(_) => return Ok(PARTIAL),
             }
         }
@@ -883,6 +887,7 @@ fn cap(
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
                 | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_)
                 | EdgeCurve::NurbsCurve(_) => return Ok(Shape::Other),
             }
         }

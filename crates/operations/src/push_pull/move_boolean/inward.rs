@@ -736,6 +736,7 @@ fn read_bosses(
                     EdgeCurve::Ellipse(_)
                     | EdgeCurve::Hyperbola(_)
                     | EdgeCurve::Parabola(_)
+                    | EdgeCurve::PerpendicularCylinderSection(_)
                     | EdgeCurve::NurbsCurve(_) => readable = false,
                 }
                 for vertex in [data.start(), data.end()] {
@@ -988,7 +989,8 @@ fn cap_in_disc(topo: &Topology, face: FaceId, boss: &Boss, on: f64) -> Result<bo
             EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_)
-            | EdgeCurve::NurbsCurve(_) => return Ok(false),
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(false),
         }
         for vertex in [data.start(), data.end()] {
             let offset = topo.vertex(vertex)?.point() - boss.origin;

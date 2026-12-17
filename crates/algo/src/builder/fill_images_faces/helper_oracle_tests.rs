@@ -59,7 +59,8 @@ fn closed_common_block_replacement_preserves_wire_traversal() {
                             EdgeCurve::Line
                             | EdgeCurve::NurbsCurve(_)
                             | EdgeCurve::Hyperbola(_)
-                            | EdgeCurve::Parabola(_) => unreachable!(),
+                            | EdgeCurve::Parabola(_)
+                            | EdgeCurve::PerpendicularCylinderSection(_) => unreachable!(),
                         };
                         let mut cb = Edge::new(v, v, replacement);
                         cb.set_trim(Some((t, t + if descending { -TAU } else { TAU })));

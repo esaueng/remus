@@ -584,7 +584,9 @@ fn same_curve(a: &EdgeCurve, b: &EdgeCurve) -> bool {
                 && a.v_axis() == b.v_axis()
         }
         EdgeCurve::NurbsCurve(a) => matches!(b, EdgeCurve::NurbsCurve(b) if a == b),
-        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
+        EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => false,
     }
 }
 

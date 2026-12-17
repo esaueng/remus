@@ -240,6 +240,9 @@ fn closest_on_edge(edge: &EdgeCurve, start: Point3, end: Point3, point: Point3, 
         EdgeCurve::Hyperbola(hyperbola) => hyperbola.evaluate(hyperbola.project(point)),
         EdgeCurve::Parabola(parabola) => parabola.evaluate(parabola.project(point)),
         EdgeCurve::NurbsCurve(nurbs) => nurbs.evaluate(t),
+        EdgeCurve::PerpendicularCylinderSection(section) => {
+            remus_math::traits::ParametricCurve::evaluate(section.as_ref(), section.angle_of(point))
+        }
     }
 }
 

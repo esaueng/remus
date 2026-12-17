@@ -334,7 +334,9 @@ fn edge_box(
             };
             bounds
         }
-        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return Ok(None),
+        EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return Ok(None),
     };
     Ok(bounds.is_finite().then_some(bounds))
 }
@@ -638,7 +640,8 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                 EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => {
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {
                     return Err(unsupported(
                         selected,
                         UnsupportedMoveCause::WallBoundaryCurve,

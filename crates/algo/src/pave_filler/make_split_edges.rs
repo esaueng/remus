@@ -135,7 +135,8 @@ fn create_split_edge(
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => Some((t_start, t_end)),
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => Some((t_start, t_end)),
     };
     let mut new_edge = Edge::new(start_vertex, end_vertex, curve);
     new_edge.set_trim(trim);

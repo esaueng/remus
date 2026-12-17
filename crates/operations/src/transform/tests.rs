@@ -1684,3 +1684,70 @@ fn several_refusing_edges_report_the_lowest_index_deterministically() {
         }
     }
 }
+
+#[test]
+fn perpendicular_cylinder_sections_move_exactly_under_similarities() {
+    use remus_math::analytic_intersection::{
+        PerpendicularCylinderSectionCurve, PerpendicularCylinderSectionData,
+        PerpendicularSectionSide,
+    };
+    use remus_math::traits::ParametricCurve;
+    use remus_math::vec::Vec3;
+    use remus_topology::edge::EdgeCurve;
+
+    let source = PerpendicularCylinderSectionCurve::new(PerpendicularCylinderSectionData {
+        center: Point3::new(1.0, 2.0, 3.0),
+        small_axis: Vec3::new(1.0, 2.0, 2.0).normalize().unwrap(),
+        large_axis: Vec3::new(2.0, 1.0, -2.0).normalize().unwrap(),
+        small_radius: 12.0,
+        large_radius: 15.0,
+        side: PerpendicularSectionSide::Negative,
+    })
+    .unwrap();
+    let curve = EdgeCurve::PerpendicularCylinderSection(Box::new(source.clone()));
+    let trim = Some((0.25, 2.0));
+    // A cyclic permutation of the coordinates: a rotation that keeps the
+    // stored axes exactly orthogonal.
+    let cycle = Mat4([
+        [0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    let maps = [
+        Mat4::translation(40.0, -3.0, 7.5),
+        Mat4::translation(5.0, 6.0, 7.0).mul(cycle),
+        cycle.mul(Mat4::scale(2.0, 2.0, 2.0)),
+        Mat4::scale(2.5, 2.5, 2.5),
+    ];
+    for matrix in maps {
+        let (image, image_trim) = transform_edge_curve_with_trim(&curve, trim, &matrix).unwrap();
+        assert_eq!(image_trim, trim, "parameters carry over unchanged");
+        let Some(EdgeCurve::PerpendicularCylinderSection(image)) = image else {
+            panic!("the image keeps its exact carrier");
+        };
+        for i in 0..=32 {
+            let t = std::f64::consts::TAU * f64::from(i) / 32.0;
+            let expected = matrix.mul_point(source.evaluate(t));
+            assert!(
+                (image.evaluate(t) - expected).length() < 1e-10,
+                "{matrix:?} at {t}"
+            );
+        }
+    }
+    // A mirror, a non-uniform scale and a general rotation (whose rounded
+    // axes are no longer exactly orthogonal) are refused, never approximated.
+    for matrix in [
+        Mat4::scale(-1.0, 1.0, 1.0),
+        Mat4::scale(1.0, 2.0, 1.0),
+        Mat4::rotation_x(0.7).mul(Mat4::rotation_z(-1.1)),
+    ] {
+        assert!(matches!(
+            transform_edge_curve_with_trim(&curve, trim, &matrix),
+            Err(crate::OperationsError::Unsupported {
+                operation: "transform",
+                ..
+            })
+        ));
+    }
+}

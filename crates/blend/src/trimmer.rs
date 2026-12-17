@@ -637,6 +637,9 @@ fn split_parameter_on_curve(
         EdgeCurve::Ellipse(ellipse) => periodic_split_parameter(ellipse.project(split), t0, t1)?,
         EdgeCurve::Hyperbola(hyperbola) => hyperbola.project(split),
         EdgeCurve::Parabola(parabola) => parabola.project(split),
+        EdgeCurve::PerpendicularCylinderSection(section) => {
+            periodic_split_parameter(section.angle_of(split), t0, t1)?
+        }
         EdgeCurve::NurbsCurve(nurbs) => {
             let projection = remus_math::nurbs::projection::project_point_to_curve(
                 nurbs,

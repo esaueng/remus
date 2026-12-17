@@ -65,6 +65,12 @@ pub fn sample_edge_curve(curve: &EdgeCurve, n: usize) -> Vec<Point3> {
                 e.evaluate(t)
             })
             .collect(),
+        EdgeCurve::PerpendicularCylinderSection(s) => (0..n)
+            .map(|i| {
+                let t = std::f64::consts::TAU * (i as f64) / (n as f64);
+                remus_math::traits::ParametricCurve::evaluate(s.as_ref(), t)
+            })
+            .collect(),
         EdgeCurve::NurbsCurve(nc) => {
             let (u0, u1) = nc.domain();
             let start_pt = nc.evaluate(u0);
@@ -487,7 +493,10 @@ fn walk_polygon_curve_sampled_except(
                 // Unreachable: `is_closed_edge` above only admits Circle,
                 // Ellipse and NurbsCurve. Hyperbola and parabola branches
                 // are unbounded and never satisfy start == end.
-                EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {}
+                EdgeCurve::Line
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::PerpendicularCylinderSection(_) => {}
             }
             prev_end = Some(start_vid);
         } else {
@@ -868,6 +877,13 @@ fn expand_aabb_for_curve(aabb: &mut Aabb3, curve: &EdgeCurve, start: Point3, end
                 aabb_include(aabb, p);
             }
         }
+        // The whole loop's conservative box (a superset for partial arcs).
+        EdgeCurve::PerpendicularCylinderSection(s) => {
+            let bound = remus_geometry::bounds::curve::perpendicular_section_bounds(s);
+            let b = bound.aabb();
+            aabb_include(aabb, b.min);
+            aabb_include(aabb, b.max);
+        }
     }
 }
 
@@ -911,7 +927,8 @@ fn conic_arc_extremes(
         EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return None,
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return None,
     };
     let (t0, t1) = edge.strict_domain().ok()?;
     let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
@@ -1211,6 +1228,15 @@ mod tests {
                             s
                         }
                     }
+                    EdgeCurve::PerpendicularCylinderSection(s) => {
+                        let t0 = s.angle_of(seam_pt);
+                        params(closed_samples, std::f64::consts::TAU)
+                            .into_iter()
+                            .map(|dt| {
+                                remus_math::traits::ParametricCurve::evaluate(s.as_ref(), t0 + dt)
+                            })
+                            .collect()
+                    }
                     EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => vec![],
                 };
                 pts.extend(sampled);
@@ -1275,7 +1301,8 @@ mod tests {
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => None,
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         };
         let mut edge = Edge::new(v, v, curve);
         if let Some(start) = trim {

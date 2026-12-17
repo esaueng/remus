@@ -539,7 +539,9 @@ pub(super) fn conservative_curve_aabb(
             }
             return finite_aabb(nurbs.control_points().iter().copied().chain([start, end]));
         }
-        EdgeCurve::Parabola(_) | EdgeCurve::Hyperbola(_) => return None,
+        EdgeCurve::Parabola(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::PerpendicularCylinderSection(_) => return None,
     };
     if !(a > 0.0 && b > 0.0) {
         return None;
@@ -641,7 +643,9 @@ impl EdgeReach {
                 e.semi_minor(),
             ),
             EdgeCurve::NurbsCurve(_) => conservative_curve_aabb(curve, start, end).map(Self::Hull),
-            EdgeCurve::Parabola(_) | EdgeCurve::Hyperbola(_) => None,
+            EdgeCurve::Parabola(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::PerpendicularCylinderSection(_) => None,
         }
     }
 
