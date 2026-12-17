@@ -289,3 +289,78 @@ fn resolved_translated_loops_keep_their_radial_motion() {
         }
     }
 }
+
+fn check_qualification(a: &CylindricalSurface, b: &CylindricalSurface, expected: bool) {
+    let sections = |x, y| exact_perpendicular_cylinder_sections(x, y).unwrap();
+    let forward = sections(a, b);
+    let reverse = sections(b, a);
+    assert_eq!(
+        [forward.is_some(), reverse.is_some()],
+        [expected; 2],
+        "{a:?} {b:?}"
+    );
+    if let (Some(ab), Some(ba)) = (forward, reverse) {
+        for (left, right) in ab.into_iter().zip(ba) {
+            for t in [0.0, 1.0, FRAC_PI_2] {
+                assert_eq!(left.evaluate(t), right.evaluate(t));
+            }
+        }
+    }
+}
+
+#[test]
+fn tiny_direction_component_does_not_preclude_a_resolved_crossing() {
+    let direction = Vec3::new(0.0, 1.0, 2.0_f64.powi(-500));
+    for slide in [0.0, 1.0, -8.0] {
+        let a = CylindricalSurface::new(ORIGIN + X * slide, X, 1.0).unwrap();
+        let b = CylindricalSurface::new(ORIGIN - direction * slide, direction, 2.0).unwrap();
+        check_qualification(&a, &b, true);
+        check_carriers(&a, &b, ORIGIN);
+        check_carriers(&b, &a, ORIGIN);
+    }
+}
+
+#[test]
+fn crossing_scale_is_inclusive_in_both_orders() {
+    let limit = 2.0_f64.powi(26);
+    for y in [1.0, 3.0] {
+        let direction = Vec3::new(0.0, y, 2.0);
+        for x in [limit.next_down(), limit, limit.next_up()] {
+            for slide in [0.0, 8.0, -32.0] {
+                let center = Point3::new(x, 0.0, 0.0);
+                let a = CylindricalSurface::new(center + X * slide, X, 1.0).unwrap();
+                let b = CylindricalSurface::new(
+                    center - direction.normalize().unwrap() * slide,
+                    direction,
+                    2.0,
+                )
+                .unwrap();
+                check_qualification(&a, &b, x <= limit);
+            }
+        }
+    }
+}
+
+#[test]
+fn shifted_diagonals_check_the_exact_crossing_before_rounding() {
+    let limit = 2.0_f64.powi(26);
+    // The crossing is ±(limit + delta, 0, 0), even when the addition
+    // rounds back to limit. Neither origin alone determines its scale.
+    for sign in [-1.0, 1.0] {
+        for delta in [-1.0, -2.0_f64.powi(-30), 0.0, 2.0_f64.powi(-30), 1.0] {
+            let x = sign * (limit - 1.0);
+            let y = sign * (1.0 + delta);
+            let a = CylindricalSurface::new(Point3::new(x, -y, 0.0), X + Y, 1.0).unwrap();
+            let b = CylindricalSurface::new(Point3::new(x, y, 0.0), X - Y, 2.0).unwrap();
+            check_qualification(&a, &b, delta <= 0.0);
+        }
+    }
+}
+
+#[test]
+fn shared_origin_still_needs_room_for_the_frame_offsets() {
+    let center = Point3::new(f64::MAX, 0.0, 0.0);
+    let a = CylindricalSurface::new(center, X, f64::MAX / 8.0).unwrap();
+    let b = CylindricalSurface::new(center, Y, f64::MAX / 4.0).unwrap();
+    check_qualification(&a, &b, false);
+}

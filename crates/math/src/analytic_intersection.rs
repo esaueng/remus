@@ -4503,7 +4503,12 @@ mod perpendicular_cylinders {
         }
     }
 
-    fn crossing(o: Point3, a: Vec3, p: Point3, b: Vec3) -> Option<Point3> {
+    // Solve in a coordinate plane where the axes have a well-conditioned
+    // minor. At least one has magnitude >= 1/sqrt(3) for orthonormal axes.
+    // Round both products alike (no fused cross product) so swapping the
+    // axes negates the minor exactly. Choose the same positive orientation
+    // for the entire computation, including all expansion range checks.
+    fn crossing(o: Point3, a: Vec3, p: Point3, b: Vec3, limit: f64) -> Option<Point3> {
         if !o.0.iter().chain(&p.0).all(|x| x.is_finite()) {
             return None;
         }
@@ -4511,29 +4516,85 @@ mod perpendicular_cylinders {
         for i in 0..3 {
             dot.add_product(a.0[i], b.0[i])?;
         }
+        if !dot.0.is_empty() {
+            return None;
+        }
+        if o == p {
+            return Some(o);
+        }
+
+        let (i, j, det) = [(0, 1), (1, 2), (2, 0)].into_iter().find_map(|(i, j)| {
+            let det = a.0[i] * b.0[j] - a.0[j] * b.0[i];
+            (det.abs() >= 0.5).then_some((i, j, det))
+        })?;
+        let (o, a, p, b) = if det > 0.0 {
+            (o, a, p, b)
+        } else {
+            (p, b, o, a)
+        };
         // Keep the two stored origins separate even when p - o rounds.
-        let delta = std::array::from_fn(|i| [p.0[i], -o.0[i]]);
-        if !dot.0.is_empty() || !coplanar_delta(delta, a, b)? {
+        let delta = std::array::from_fn(|k| [p.0[k], -o.0[k]]);
+        if !coplanar_delta(delta, a, b)? {
             return None;
         }
 
-        // The crossing is the foot of p on the first axis. Form the
-        // numerator o(a·a) + a((p - o)·a) exactly before dividing: even a
-        // tiny error in the projection parameter can swamp the entire
-        // section when the stored origin is far along the axis.
-        let norm_sq = a.length_squared();
+        // C = o + a * (delta_i b_j - delta_j b_i) / D. Accumulate
+        // C_k D before dividing so distant origins cancel exactly.
+        let mut denominator = AxisExpansion::default();
+        denominator.add_product(a.0[i], b.0[j])?;
+        denominator.add_product(-a.0[j], b.0[i])?;
         let mut center = o;
-        for i in 0..3 {
+        for k in 0..3 {
+            if a.0[k] == 0.0 {
+                continue;
+            }
+            if b.0[k] == 0.0 {
+                center.0[k] = p.0[k];
+                continue;
+            }
             let mut numerator = AxisExpansion::default();
-            for (j, parts) in delta.iter().enumerate() {
-                numerator.add_triple(a.0[j], a.0[j], o.0[i])?;
-                for &d in parts {
-                    numerator.add_triple(a.0[i], a.0[j], d)?;
+            for &term in &denominator.0 {
+                numerator.add_product(term, o.0[k])?;
+            }
+            for (row, factor) in [(i, b.0[j]), (j, -b.0[i])] {
+                for d in delta[row] {
+                    if d != 0.0 {
+                        numerator.add_triple(a.0[k], factor, d)?;
+                    }
                 }
             }
-            center.0[i] = numerator.0.iter().sum::<f64>() / norm_sq;
+            center.0[k] = coordinate(numerator, &denominator, limit)?;
         }
         Some(center)
+    }
+
+    // Correct the rounded quotient with its exact residual. If the result
+    // lands on the inclusive scale limit, compare N against ±limit D before
+    // rounding: a crossing just outside can round onto the boundary.
+    fn coordinate(
+        mut numerator: AxisExpansion,
+        denominator: &AxisExpansion,
+        limit: f64,
+    ) -> Option<f64> {
+        let d = denominator.0.iter().sum::<f64>();
+        let q = numerator.0.iter().sum::<f64>() / d;
+        for &term in &denominator.0 {
+            numerator.add_product(-q, term)?;
+        }
+        let value = q + numerator.0.iter().sum::<f64>() / d;
+        if value.abs().to_bits() == limit.to_bits() {
+            for &term in &denominator.0 {
+                numerator.add_product(q - value, term)?;
+            }
+            if numerator
+                .0
+                .last()
+                .is_some_and(|e| e.is_sign_positive() == value.is_sign_positive())
+            {
+                return None;
+            }
+        }
+        Some(value)
     }
 
     /// Returns both exact sections of two infinite cylinders with perpendicular,
@@ -4578,14 +4639,17 @@ mod perpendicular_cylinders {
             return Ok(None);
         }
 
-        let Some(center) = crossing(run.origin(), a, branch.origin(), b) else {
+        // Leave headroom for the three frame offsets, even for a shared
+        // origin (which needs no expansion products to establish).
+        let limit = (r / f64::EPSILON.sqrt()).min(f64::MAX / 4.0);
+        let Some(center) = crossing(run.origin(), a, branch.origin(), b, limit) else {
             return Ok(None);
         };
         // Both the world translation and the offset along the smaller
         // axis can erase the loop. Reserve half the significand for its
         // radial motion: one ulp at either scale must be <= sqrt(eps) r.
         let scale = center.0.iter().fold(big, |s, x| s.max(x.abs()));
-        if scale * f64::EPSILON > r * f64::EPSILON.sqrt() {
+        if scale > limit {
             return Ok(None);
         }
 
