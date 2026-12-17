@@ -14,7 +14,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use remus_math::vec::Point3;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
@@ -28,7 +28,7 @@ use remus_topology::{FaceId, Topology};
 use super::{begin_scoped, record_cylinder_resize, solid_entity_keys};
 use crate::evolution::EvolutionMap;
 use crate::push_pull::{BoundaryClaims, MoveFacesResult};
-use remus_topology::solid::SolidId;
+use remus_topology::solid::{Solid, SolidId};
 
 /// One junction of the split body: the tangent corner's image `vertex`
 /// (keeping two of its edges), the new `piece` (taking the third edge), the
@@ -251,6 +251,16 @@ impl Fixture {
     /// its tangent preimage, except each junction's two vertices, which
     /// merge into one, and each connector, which is deleted.
     fn reverse(&self) -> (MoveFacesResult, BoundaryClaims) {
+        self.reverse_onto(self.merged, &self.to_merged)
+    }
+
+    /// [`Self::reverse`] onto any copy of the tangent body: `to_merged`
+    /// takes each tangent key to its image in `merged`.
+    fn reverse_onto(
+        &self,
+        merged: SolidId,
+        to_merged: &BTreeMap<EntityKey, EntityKey>,
+    ) -> (MoveFacesResult, BoundaryClaims) {
         let mut pairs = Vec::new();
         let mut events = Vec::new();
         for (&tangent, &split) in &self.to_split {
@@ -262,11 +272,11 @@ impl Fixture {
             {
                 continue;
             }
-            pairs.push((split, self.to_merged[&tangent]));
+            pairs.push((split, to_merged[&tangent]));
         }
         for j in &self.junctions {
             events.push((
-                self.to_merged[&EntityKey::vertex(j.tangent.index())],
+                to_merged[&EntityKey::vertex(j.tangent.index())],
                 EventDraft::Merged {
                     from: vec![
                         EntityKey::vertex(j.vertex.index()),
@@ -279,12 +289,12 @@ impl Fixture {
         let mut evolution = EvolutionMap::exact();
         for (&tangent, &split) in &self.to_split {
             if tangent.kind == EntityKind::Face {
-                evolution.add_modified(split.index, self.to_merged[&tangent].index);
+                evolution.add_modified(split.index, to_merged[&tangent].index);
             }
         }
         (
             MoveFacesResult {
-                solid: self.merged,
+                solid: merged,
                 evolution,
             },
             BoundaryClaims { pairs, events },
@@ -443,7 +453,7 @@ fn reverse_alone_merges_pieces_and_dangles_connectors() {
     let mut fx = fixture();
     let split_refs = fx.anchor(fx.split);
     let reverse = fx.record(fx.split, fx.reverse()).unwrap();
-    let pieces: HashMap<_, _> = fx
+    let pieces: BTreeMap<_, _> = fx
         .junctions
         .iter()
         .flat_map(|j| {
@@ -498,7 +508,7 @@ fn conflicts(fx: &Fixture) -> Vec<(&'static str, SolidId, (MoveFacesResult, Boun
             sources: Vec::new(),
         },
     ));
-    cases.push(("identity target", fx.tangent, edit));
+    cases.push(("pair target", fx.tangent, edit));
     let mut edit = fx.reverse();
     let continuing = edit.1.pairs[0].0;
     edit.1.events.push((continuing, EventDraft::Deleted));
@@ -523,7 +533,7 @@ fn conflicts(fx: &Fixture) -> Vec<(&'static str, SolidId, (MoveFacesResult, Boun
             sources: vec![foreign],
         },
     ));
-    cases.push(("not in the source", fx.tangent, edit));
+    cases.push(("outside the source", fx.tangent, edit));
     let mut edit = fx.forward();
     edit.1.events.retain(|(subject, _)| *subject != piece);
     edit.1.events.push((
@@ -532,12 +542,12 @@ fn conflicts(fx: &Fixture) -> Vec<(&'static str, SolidId, (MoveFacesResult, Boun
             from: EntityKey::vertex(usize::MAX - 1),
         },
     ));
-    cases.push(("not in the source", fx.tangent, edit));
+    cases.push(("outside the source", fx.tangent, edit));
     let mut edit = fx.reverse();
     edit.1
         .events
         .push((EntityKey::edge(usize::MAX - 1), EventDraft::Deleted));
-    cases.push(("not in the source", fx.split, edit));
+    cases.push(("outside the source", fx.split, edit));
     let mut edit = fx.forward();
     edit.1.events.retain(|(subject, _)| *subject != piece);
     let source_edge = *fx
@@ -548,7 +558,7 @@ fn conflicts(fx: &Fixture) -> Vec<(&'static str, SolidId, (MoveFacesResult, Boun
     edit.1
         .events
         .push((piece, EventDraft::Modified { from: source_edge }));
-    cases.push(("as an identity of", fx.tangent, edit));
+    cases.push(("across kinds", fx.tangent, edit));
     let mut edit = fx.forward();
     let face = *fx
         .to_split
@@ -561,7 +571,7 @@ fn conflicts(fx: &Fixture) -> Vec<(&'static str, SolidId, (MoveFacesResult, Boun
             sources: Vec::new(),
         },
     ));
-    cases.push(("as a boundary entity", fx.tangent, edit));
+    cases.push(("claims a face", fx.tangent, edit));
     let mut edit = fx.forward();
     let stale = fx.to_merged[&EntityKey::vertex(j.tangent.index())];
     edit.1.events.push((
@@ -570,17 +580,85 @@ fn conflicts(fx: &Fixture) -> Vec<(&'static str, SolidId, (MoveFacesResult, Boun
             sources: Vec::new(),
         },
     ));
-    cases.push(("not in the result", fx.tangent, edit));
+    cases.push(("claims outside the result", fx.tangent, edit));
+    // Identity pairs beside explicit events are held to the events' contract,
+    // each read as a `Modified` event on its target.
+    let source_face = *fx
+        .to_split
+        .keys()
+        .find(|k| k.kind == EntityKind::Face)
+        .unwrap();
+    let mut edit = fx.forward();
+    edit.1.pairs.push((source_face, fx.to_split[&source_face]));
+    cases.push(("claims a face", fx.tangent, edit));
+    let mut edit = fx.forward();
+    let at = edit
+        .1
+        .pairs
+        .iter()
+        .position(|(s, _)| s.kind == EntityKind::Edge)
+        .unwrap();
+    let vertex_target = *fx
+        .to_split
+        .values()
+        .find(|k| k.kind == EntityKind::Vertex)
+        .unwrap();
+    edit.1.pairs[at].1 = vertex_target;
+    cases.push(("states an identity across kinds", fx.tangent, edit));
+    // A foreign pair source (a merged-body edge) and a stale pair target (a
+    // merged-body edge where the split body is the result).
+    let mut edit = fx.forward();
+    let split_edge = edit.1.pairs[at].1;
+    edit.1.pairs[at].0 = foreign;
+    cases.push(("derives from outside the source", fx.tangent, edit));
+    let mut edit = fx.forward();
+    edit.1.pairs[at].1 = foreign;
+    cases.push(("claims outside the result", fx.tangent, edit));
+    // A source key named as a pair target: the pair is taken from the
+    // result side back into the source.
+    let mut edit = fx.forward();
+    let source_edge_at = edit.1.pairs[at].0;
+    edit.1.pairs.push((source_edge_at, source_edge_at));
+    cases.push(("claims outside the result", fx.tangent, edit));
+    // A pair from the result solid, as if its sides were swapped.
+    let mut edit = fx.forward();
+    edit.1.pairs.push((split_edge, split_edge));
+    cases.push(("derives from outside the source", fx.tangent, edit));
     cases
+}
+
+/// Everything live in `topo`: the journal's entries, the entity counts and
+/// the entity keys of `solids` (each, or its error once rolled back).
+fn live_state(topo: &Topology, solids: &[SolidId]) -> String {
+    format!(
+        "{:?}",
+        (
+            topo.journal().entries(),
+            [
+                topo.num_vertices(),
+                topo.num_edges(),
+                topo.num_wires(),
+                topo.num_faces(),
+                topo.num_shells(),
+                topo.num_solids(),
+            ],
+            solids
+                .iter()
+                .map(|&solid| solid_entity_keys(topo, solid).map_err(|err| format!("{err:?}")))
+                .collect::<Vec<_>>(),
+        )
+    )
 }
 
 #[test]
 fn conflicting_claims_refuse_with_topology_and_journal_unchanged() {
     let mut fx = fixture();
     fx.anchor(fx.tangent);
+    let solids = [fx.tangent, fx.split, fx.merged];
     for (reason, source, edit) in conflicts(&fx) {
         let entries = fx.topo.journal().entries().len();
-        let before = fx.topo.clone();
+        let before = format!("{:?}", fx.topo.to_image());
+        let live = live_state(&fx.topo, &solids);
         match fx.record(source, edit) {
             Err(crate::OperationsError::EditRefused {
                 kind: crate::RefusalKind::Unproven,
@@ -589,14 +667,24 @@ fn conflicting_claims_refuse_with_topology_and_journal_unchanged() {
                 message.starts_with("cylindrical resize history") && message.contains(reason),
                 "{reason}: {message}"
             ),
+            // A subject claimed twice is refused by the journal itself.
+            Err(crate::OperationsError::Topology(
+                remus_topology::TopologyError::JournalDuplicateEvent { .. },
+            )) if reason == "twice" => {}
             other => panic!("{reason}: expected a refusal, got {:?}", other.map(|_| ())),
         }
         assert_eq!(fx.topo.journal().entries().len(), entries, "{reason}");
-        assert_eq!(
-            solid_entity_keys(&fx.topo, fx.split).unwrap(),
-            solid_entity_keys(&before, fx.split).unwrap(),
-            "{reason}"
-        );
+        assert_eq!(live_state(&fx.topo, &solids), live, "{reason}: live state");
+        // The history check refuses before anything is written; the journal's
+        // own duplicate refusal has interned the entry's keys, so only its
+        // ordinal high-water mark moves.
+        if reason != "twice" {
+            assert_eq!(
+                format!("{:?}", fx.topo.to_image()),
+                before,
+                "{reason}: arena and journal"
+            );
+        }
     }
     // The well-formed edits still record afterwards.
     let forward = fx.forward();
@@ -706,13 +794,14 @@ fn copied_route_restates_explicit_event_sources() {
     let (_, claims) = fx.forward();
     // Treat the tangent body as a private copy of itself: restating through
     // the identity maps leaves every claim as it was.
-    let boundary: HashMap<_, _> = fx
+    // The maps' type is the route's own, inferred from the call.
+    let boundary = fx
         .to_split
         .keys()
         .filter(|k| k.kind != EntityKind::Face)
         .map(|&k| (k, k))
         .collect();
-    let faces: HashMap<_, _> = fx
+    let faces = fx
         .to_split
         .keys()
         .filter(|k| k.kind == EntityKind::Face)
@@ -727,4 +816,593 @@ fn copied_route_restates_explicit_event_sources() {
     let mut partial = boundary;
     partial.remove(&EntityKey::vertex(fx.junctions[0].tangent.index()));
     assert!(crate::push_pull::remap_boundary_claim_sources(claims, &partial, &faces).is_err());
+}
+
+/// `claims` with every identity pair stated as an explicit event instead:
+/// one source per target as `Modified`, several as `Merged`.
+fn as_events(claims: BoundaryClaims) -> BoundaryClaims {
+    let mut by_target = BTreeMap::<EntityKey, Vec<EntityKey>>::new();
+    for (source, target) in claims.pairs {
+        by_target.entry(target).or_default().push(source);
+    }
+    let mut events = claims.events;
+    for (target, mut sources) in by_target {
+        sources.sort();
+        sources.dedup();
+        let event = if let [from] = sources.as_slice() {
+            EventDraft::Modified { from: *from }
+        } else {
+            EventDraft::Merged { from: sources }
+        };
+        events.push((target, event));
+    }
+    BoundaryClaims {
+        pairs: Vec::new(),
+        events,
+    }
+}
+
+/// Every key `event` names as an input, taken through `map`.
+fn map_inputs(event: &EventDraft, map: impl Fn(EntityKey) -> EntityKey) -> EventDraft {
+    match event {
+        EventDraft::Deleted => EventDraft::Deleted,
+        EventDraft::Preserved { from } => EventDraft::Preserved { from: map(*from) },
+        EventDraft::Modified { from } => EventDraft::Modified { from: map(*from) },
+        EventDraft::Merged { from } => EventDraft::Merged {
+            from: from.iter().copied().map(&map).collect(),
+        },
+        EventDraft::Generated { sources } => EventDraft::Generated {
+            sources: sources.iter().copied().map(&map).collect(),
+        },
+        EventDraft::Unresolved { candidates } => EventDraft::Unresolved {
+            candidates: candidates.iter().copied().map(&map).collect(),
+        },
+    }
+}
+
+/// How every reference in `refs` resolves.
+fn resolutions(
+    topo: &Topology,
+    refs: &BTreeMap<EntityKey, PersistentRef>,
+) -> BTreeMap<EntityKey, Resolution> {
+    refs.iter()
+        .map(|(&key, reference)| (key, resolve(topo, reference)))
+        .collect()
+}
+
+/// A `Deleted` event names a source entity that is gone: one the result
+/// still holds is refused, even with no identity pair continuing it, and
+/// the same entity stated as kept records.
+#[test]
+fn a_deleted_subject_must_leave_the_result() {
+    let mut fx = fixture();
+    // A result that keeps the source's own shell, so every source entity is
+    // also a result entity. Built before the anchor, so no barrier stands
+    // between the anchor and the edit.
+    let shell = fx.topo.solid(fx.tangent).unwrap().outer_shell();
+    let kept = fx.topo.add_solid(Solid::new(shell, Vec::new()));
+    let refs = fx.anchor(fx.tangent);
+    let source_keys = keys(&fx.topo, fx.tangent);
+    assert_eq!(keys(&fx.topo, kept), source_keys);
+    let edge = *source_keys
+        .iter()
+        .find(|k| k.kind == EntityKind::Edge)
+        .unwrap();
+    let edit = |claim: EventDraft| {
+        let mut evolution = EvolutionMap::exact();
+        for key in &source_keys {
+            if key.kind == EntityKind::Face {
+                evolution.add_modified(key.index, key.index);
+            }
+        }
+        let pairs = source_keys
+            .iter()
+            .filter(|&&k| k.kind != EntityKind::Face && k != edge)
+            .map(|&k| (k, k))
+            .collect();
+        (
+            MoveFacesResult {
+                solid: kept,
+                evolution,
+            },
+            BoundaryClaims {
+                pairs,
+                events: vec![(edge, claim)],
+            },
+        )
+    };
+    let before = format!("{:?}", fx.topo.to_image());
+    match fx.record(fx.tangent, edit(EventDraft::Deleted)) {
+        Err(crate::OperationsError::EditRefused {
+            kind: crate::RefusalKind::Unproven,
+            reason,
+        }) => assert!(reason.contains("still in the result"), "{reason}"),
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+    assert_eq!(format!("{:?}", fx.topo.to_image()), before);
+    let op = fx
+        .record(fx.tangent, edit(EventDraft::Preserved { from: edge }))
+        .unwrap();
+    assert!(outputs(&fx.topo, op).contains_key(&edge));
+    assert_eq!(bound(&fx.topo, &refs[&edge]), edge);
+}
+
+/// The journaled route builds its candidate body inside the transaction
+/// before recording; a refused record takes that body back with the
+/// journal entry, leaving the arena as it was. The same build with
+/// well-formed claims keeps both.
+#[test]
+fn a_refusal_rolls_back_the_candidate_built_in_its_transaction() {
+    let mut fx = fixture();
+    fx.anchor(fx.split);
+    for conflicting in [true, false] {
+        // A rollback keeps the arena's and journal's high-water marks (the
+        // candidate's slots stay allocated, retired); everything live is as
+        // it was.
+        let live = |topo: &Topology| live_state(topo, &[fx.tangent, fx.split, fx.merged]);
+        let before = live(&fx.topo);
+        let entries = fx.topo.journal().entries().len();
+        let solids = fx.topo.num_solids();
+        let faces = fx.topo.num_faces();
+        let mut built = None;
+        let plan = fixture_parts(&fx);
+        let outcome = remus_topology::transaction::run_transacted(&mut fx.topo, |topo| {
+            let pending = begin_scoped(topo, "resize_cylindrical_face", &[plan.split])?;
+            // The candidate: a fresh body allocated as the resize builds one.
+            let copy = crate::copy::copy_solid_with_entity_map(topo, plan.tangent)?;
+            assert_eq!(topo.num_solids(), solids + 1);
+            assert_eq!(topo.num_faces(), faces + 6);
+            built = Some(copy.solid);
+            let (result, mut claims) = plan.reverse_onto(copy.solid, &key_maps(&copy));
+            if conflicting {
+                let continuing = claims.pairs[0].0;
+                claims.events.push((continuing, EventDraft::Deleted));
+            }
+            record_cylinder_resize(topo, pending, plan.split, (result, claims)).map(|op| op.op)
+        });
+        let candidate = built.unwrap();
+        if conflicting {
+            assert!(matches!(
+                outcome,
+                Err(crate::OperationsError::EditRefused { .. })
+            ));
+            assert_eq!(fx.topo.journal().entries().len(), entries);
+            assert_eq!(fx.topo.num_solids(), solids);
+            assert!(solid_entity_keys(&fx.topo, candidate).is_err());
+            assert_eq!(live(&fx.topo), before);
+        } else {
+            let op = outcome.unwrap();
+            assert_eq!(fx.topo.journal().entries().len(), entries + 1);
+            assert_eq!(fx.topo.num_solids(), solids + 1);
+            assert_eq!(
+                outputs(&fx.topo, op)
+                    .keys()
+                    .copied()
+                    .collect::<BTreeSet<_>>(),
+                keys(&fx.topo, candidate)
+            );
+        }
+    }
+}
+
+/// The oblique route makes its claims on a private copy of the source,
+/// numbered apart from it, and restates every source key (pair sources,
+/// identity inputs, generating sources, deleted subjects, unresolved
+/// candidates) over the source while keeping every result key; the
+/// restated claims record. Both directions: the split (pairs, `Modified`,
+/// `Generated`, `Unresolved`) and the merge (pairs, `Merged`, `Deleted`).
+#[test]
+fn copied_route_restates_claims_made_on_a_differently_numbered_copy() {
+    let mut fx = fixture();
+    for forward in [true, false] {
+        let (source, (result, mut claims)) = if forward {
+            (fx.tangent, fx.forward())
+        } else {
+            (fx.split, fx.reverse())
+        };
+        if forward {
+            // One piece stated as unresolved between its junction vertex and
+            // a vertex the copy does not hold (dropped, as the face history
+            // drops it).
+            let j = fx.junctions[1];
+            let piece = EntityKey::vertex(j.piece.index());
+            for (subject, event) in &mut claims.events {
+                if *subject == piece {
+                    *event = EventDraft::Unresolved {
+                        candidates: vec![EntityKey::vertex(j.tangent.index())],
+                    };
+                }
+            }
+        }
+        // The route's private copy of the source.
+        let copy = crate::copy::copy_solid_with_entity_map(&mut fx.topo, source).unwrap();
+        let to_copy = key_maps(&copy);
+        assert_eq!(
+            to_copy.keys().copied().collect::<BTreeSet<_>>(),
+            keys(&fx.topo, source)
+        );
+        assert!(to_copy.iter().all(|(s, c)| s.index != c.index));
+        let outside = EntityKey::vertex(usize::MAX - 1);
+        let local = |key: EntityKey| to_copy[&key];
+        let on_copy = BoundaryClaims {
+            pairs: claims.pairs.iter().map(|&(s, t)| (local(s), t)).collect(),
+            events: claims
+                .events
+                .iter()
+                .map(|(subject, event)| match event {
+                    EventDraft::Deleted => (local(*subject), EventDraft::Deleted),
+                    EventDraft::Unresolved { candidates } => (
+                        *subject,
+                        EventDraft::Unresolved {
+                            candidates: candidates
+                                .iter()
+                                .map(|&k| local(k))
+                                .chain([outside])
+                                .collect(),
+                        },
+                    ),
+                    other => (*subject, map_inputs(other, local)),
+                })
+                .collect(),
+        };
+        assert!(
+            on_copy
+                .events
+                .iter()
+                .any(|(_, e)| *e == EventDraft::Deleted)
+                != forward
+        );
+        let boundary = to_copy
+            .iter()
+            .filter(|(k, _)| k.kind != EntityKind::Face)
+            .map(|(&s, &c)| (c, s))
+            .collect();
+        let faces = to_copy
+            .iter()
+            .filter(|(k, _)| k.kind == EntityKind::Face)
+            .map(|(s, c)| (c.index, s.index))
+            .collect();
+        let restated =
+            crate::push_pull::remap_boundary_claim_sources(on_copy, &boundary, &faces).unwrap();
+        assert_eq!(restated.pairs, claims.pairs);
+        assert_eq!(restated.events, claims.events);
+        let result_keys = keys(&fx.topo, result.solid);
+        assert!(
+            restated
+                .events
+                .iter()
+                .filter(|(_, e)| *e != EventDraft::Deleted)
+                .all(|(subject, _)| result_keys.contains(subject))
+        );
+        fx.record(source, (result, restated))
+            .unwrap_or_else(|error| panic!("forward {forward}: {error}"));
+    }
+}
+
+/// Identities stated only as explicit events complete inference exactly as
+/// the same identities stated as pairs: every reference resolves the same
+/// and every result entity is an output.
+#[test]
+fn event_only_identities_record_as_pairs_do() {
+    for forward in [true, false] {
+        let mut fx = fixture();
+        let source = if forward { fx.tangent } else { fx.split };
+        let refs = fx.anchor(source);
+        let mut events_only = Fixture {
+            topo: fx.topo.clone(),
+            ..fixture_parts(&fx)
+        };
+        let edit = if forward { fx.forward() } else { fx.reverse() };
+        let (result, claims) = if forward { fx.forward() } else { fx.reverse() };
+        let by_pairs = fx.record(source, edit).unwrap();
+        let by_events = events_only
+            .record(source, (result, as_events(claims)))
+            .unwrap();
+        assert_eq!(by_pairs, by_events);
+        assert_eq!(
+            resolutions(&fx.topo, &refs),
+            resolutions(&events_only.topo, &refs),
+            "forward {forward}"
+        );
+        assert_eq!(
+            outputs(&fx.topo, by_pairs).keys().collect::<Vec<_>>(),
+            outputs(&events_only.topo, by_events)
+                .keys()
+                .collect::<Vec<_>>(),
+            "forward {forward}"
+        );
+    }
+}
+
+fn fixture_parts(fx: &Fixture) -> Fixture {
+    Fixture {
+        topo: Topology::new(),
+        tangent: fx.tangent,
+        split: fx.split,
+        merged: fx.merged,
+        to_split: fx.to_split.clone(),
+        to_merged: fx.to_merged.clone(),
+        junctions: fx.junctions,
+    }
+}
+
+/// A cap subdivision: a box (`plain`) and its copy (`split`) whose top face
+/// is cut along a diagonal into two coplanar faces, `top` (the top's image)
+/// and `other`, sharing the `diagonal` edge between two existing corners.
+struct DiagonalCap {
+    topo: Topology,
+    plain: SolidId,
+    split: SolidId,
+    /// Plain key -> split key, for every plain entity.
+    to_split: BTreeMap<EntityKey, EntityKey>,
+    plain_top: EntityKey,
+    other: EntityKey,
+    diagonal: EntityKey,
+}
+
+fn diagonal_cap() -> DiagonalCap {
+    use remus_topology::face::Face;
+    use remus_topology::shell::Shell;
+    let mut topo = Topology::new();
+    let plain = crate::primitives::make_box(&mut topo, 2.0, 3.0, 4.0).unwrap();
+    let copy = crate::copy::copy_solid_with_entity_map(&mut topo, plain).unwrap();
+    let to_split = key_maps(&copy);
+    let top = solid_faces(&topo, copy.solid)
+        .unwrap()
+        .into_iter()
+        .find(|&f| {
+            let wire = topo.face(f).unwrap().outer_wire();
+            topo.wire(wire).unwrap().edges().iter().all(|o| {
+                let edge = topo.edge(o.edge()).unwrap();
+                [edge.start(), edge.end()]
+                    .iter()
+                    .all(|&v| (topo.vertex(v).unwrap().point().z() - 4.0).abs() < 1e-9)
+            })
+        })
+        .unwrap();
+    let wire = topo.face(top).unwrap().outer_wire();
+    let edges = topo.wire(wire).unwrap().edges().to_vec();
+    assert_eq!(edges.len(), 4);
+    let start = |o: &OrientedEdge| {
+        let edge = topo.edge(o.edge()).unwrap();
+        if o.is_forward() {
+            edge.start()
+        } else {
+            edge.end()
+        }
+    };
+    let (s0, s2) = (start(&edges[0]), start(&edges[2]));
+    let diagonal = topo.add_edge(Edge::new(s0, s2, EdgeCurve::Line));
+    let first = topo.add_wire(
+        Wire::new(
+            vec![edges[0], edges[1], OrientedEdge::new(diagonal, false)],
+            true,
+        )
+        .unwrap(),
+    );
+    let second = topo.add_wire(
+        Wire::new(
+            vec![edges[2], edges[3], OrientedEdge::new(diagonal, true)],
+            true,
+        )
+        .unwrap(),
+    );
+    topo.set_face_boundary_wires(top, first, Vec::new())
+        .unwrap();
+    let (surface, reversed) = {
+        let face = topo.face(top).unwrap();
+        (face.surface().clone(), face.is_reversed())
+    };
+    let other = topo.add_face(if reversed {
+        Face::new_reversed(second, Vec::new(), surface)
+    } else {
+        Face::new(second, Vec::new(), surface)
+    });
+    let mut faces = solid_faces(&topo, copy.solid).unwrap();
+    faces.push(other);
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    let split = topo.add_solid(Solid::new(shell, Vec::new()));
+    let plain_top = *to_split
+        .iter()
+        .find(|&(_, &s)| s == EntityKey::face(top.index()))
+        .unwrap()
+        .0;
+    DiagonalCap {
+        topo,
+        plain,
+        split,
+        to_split,
+        plain_top,
+        other: EntityKey::face(other.index()),
+        diagonal: EntityKey::edge(diagonal.index()),
+    }
+}
+
+impl DiagonalCap {
+    /// The subdivision removed (`split` -> `plain`: `other` deleted into
+    /// `top`, the diagonal retired) when `removal`, else introduced (`plain`
+    /// -> `split`: the top modified into both, the diagonal generated). Every
+    /// other boundary entity continues, stated as identity pairs.
+    fn edit(&self, removal: bool) -> (SolidId, (MoveFacesResult, BoundaryClaims)) {
+        let mut evolution = EvolutionMap::exact();
+        let mut pairs = Vec::new();
+        for (&plain, &split) in &self.to_split {
+            let (from, to) = if removal {
+                (split, plain)
+            } else {
+                (plain, split)
+            };
+            if plain.kind == EntityKind::Face {
+                evolution.add_modified(from.index, to.index);
+            } else {
+                pairs.push((from, to));
+            }
+        }
+        if removal {
+            evolution.add_deleted(self.other.index);
+        } else {
+            evolution.add_modified(self.plain_top.index, self.other.index);
+        }
+        let (source, result) = if removal {
+            (self.split, self.plain)
+        } else {
+            (self.plain, self.split)
+        };
+        (
+            source,
+            (
+                MoveFacesResult {
+                    solid: result,
+                    evolution,
+                },
+                BoundaryClaims {
+                    pairs,
+                    events: Vec::new(),
+                },
+            ),
+        )
+    }
+
+    fn inferred(
+        &self,
+        source: SolidId,
+        result: &MoveFacesResult,
+        claims: &BoundaryClaims,
+    ) -> Vec<(EntityKey, EventDraft)> {
+        crate::push_pull::radius_subdivision_outputs(
+            &self.topo,
+            source,
+            result.solid,
+            &result.evolution,
+            claims,
+        )
+        .unwrap()
+    }
+}
+
+/// Identities stated only as explicit events complete the cap subdivision
+/// inference as identity pairs do: removing the subdivision retires its
+/// diagonal, introducing it generates the diagonal from the top it splits.
+/// Claims that leave one identity out, or state none, infer nothing; and
+/// the event-only edit records as the pair edit does.
+#[test]
+fn event_only_identities_complete_cap_subdivision_inference() {
+    for removal in [true, false] {
+        let cap = diagonal_cap();
+        let (source, (result, claims)) = cap.edit(removal);
+        let expected = if removal {
+            (cap.diagonal, EventDraft::Deleted)
+        } else {
+            (
+                cap.diagonal,
+                EventDraft::Generated {
+                    sources: vec![cap.plain_top],
+                },
+            )
+        };
+        assert_eq!(
+            cap.inferred(source, &result, &claims),
+            vec![expected.clone()]
+        );
+        let events_only = as_events(BoundaryClaims {
+            pairs: claims.pairs.clone(),
+            events: Vec::new(),
+        });
+        assert!(events_only.pairs.is_empty());
+        assert_eq!(
+            cap.inferred(source, &result, &events_only),
+            vec![expected],
+            "removal {removal}"
+        );
+        // Incomplete: one boundary identity left unstated. Nothing is
+        // inferred around it, by position or otherwise.
+        let mut incomplete = as_events(BoundaryClaims {
+            pairs: claims.pairs.clone(),
+            events: Vec::new(),
+        });
+        let dropped = incomplete
+            .events
+            .iter()
+            .position(|(subject, _)| subject.kind == EntityKind::Edge)
+            .unwrap();
+        incomplete.events.remove(dropped);
+        assert!(cap.inferred(source, &result, &incomplete).is_empty());
+        // No identity at all: only construction events state nothing to
+        // complete.
+        let no_identity = BoundaryClaims {
+            pairs: Vec::new(),
+            events: vec![(
+                cap.diagonal,
+                if removal {
+                    EventDraft::Deleted
+                } else {
+                    EventDraft::Generated {
+                        sources: Vec::new(),
+                    }
+                },
+            )],
+        };
+        assert!(cap.inferred(source, &result, &no_identity).is_empty());
+
+        // Recorded: the event-only edit binds every reference as the pair
+        // edit does, and the diagonal dangles (removal) or is an output.
+        let mut by_pairs = cap.topo.clone();
+        let mut by_events = cap.topo.clone();
+        let refs = {
+            let pending = begin_scoped(&mut by_pairs, "anchor", &[source]).unwrap();
+            let mut draft = EvolutionDraft::construction();
+            for key in solid_entity_keys(&by_pairs, source).unwrap() {
+                draft.push(
+                    key,
+                    EventDraft::Generated {
+                        sources: Vec::new(),
+                    },
+                );
+            }
+            let op = by_pairs
+                .journal_record_evolution(pending, draft.clone())
+                .unwrap();
+            let pending = begin_scoped(&mut by_events, "anchor", &[source]).unwrap();
+            assert_eq!(
+                by_events.journal_record_evolution(pending, draft).unwrap(),
+                op
+            );
+            outputs(&by_pairs, op)
+        };
+        let record = |topo: &mut Topology, edit: (MoveFacesResult, BoundaryClaims)| {
+            remus_topology::transaction::run_transacted(topo, |topo| {
+                let pending = begin_scoped(topo, "resize_cylindrical_face", &[source])?;
+                record_cylinder_resize(topo, pending, source, edit).map(|op| op.op)
+            })
+            .unwrap()
+        };
+        let pair_op = record(&mut by_pairs, cap.edit(removal).1);
+        let (_, (result, claims)) = cap.edit(removal);
+        let event_op = record(&mut by_events, (result, as_events(claims)));
+        assert_eq!(pair_op, event_op);
+        assert_eq!(
+            resolutions(&by_pairs, &refs),
+            resolutions(&by_events, &refs),
+            "removal {removal}"
+        );
+        let event_outputs = outputs(&by_events, event_op);
+        assert_eq!(
+            outputs(&by_pairs, pair_op).keys().collect::<Vec<_>>(),
+            event_outputs.keys().collect::<Vec<_>>()
+        );
+        if removal {
+            assert_eq!(
+                resolve(&by_events, &refs[&cap.diagonal]),
+                Resolution::Dangling {
+                    deleted_at: event_op
+                }
+            );
+        } else {
+            assert!(event_outputs.contains_key(&cap.diagonal));
+            assert_eq!(
+                event_outputs.keys().copied().collect::<BTreeSet<_>>(),
+                keys(&by_events, cap.split)
+            );
+        }
+    }
 }

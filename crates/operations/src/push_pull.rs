@@ -313,53 +313,150 @@ pub fn move_faces_with_evolution(
 ///   source vertex only when every edge there is deleted (explicitly or as
 ///   a cap subdivision), never by position.
 ///
+/// The identities may be stated as `pairs`, as `Preserved`/`Modified`/
+/// `Merged` events, or both; inference completes either the same way, and
+/// infers nothing from claims that state no identity.
+///
 /// A subject claimed twice, an event subject that is also a pair target, a
 /// `Deleted` source that also continues (as a pair source or an identity
-/// `from`), a key outside the edit's source or result solid, or an identity
-/// across kinds is refused by the resize's journal recording
-/// (`journal_ops::record_cylinder_resize`), atomically.
+/// `from`) or is still in the result, a key outside the edit's source or
+/// result solid, a face subject, or an identity across kinds is refused by
+/// the resize's journal recording (`journal_ops::record_cylinder_resize`),
+/// atomically, whenever events are present; each pair is then held to the
+/// same contract as a `Modified` event on its target. Claims with no events
+/// record as before.
 #[derive(Debug, Default)]
 pub(crate) struct BoundaryClaims {
     pub pairs: Vec<(EntityKey, EntityKey)>,
     pub events: Vec<(EntityKey, remus_topology::journal::EventDraft)>,
 }
 
+/// One claim of [`BoundaryClaims`] as its checks and the inference read it:
+/// an identity pair reads as a `Modified` event on its target.
+#[allow(clippy::struct_excessive_bools)] // Independent facts of one claim, each read on its own.
+pub(crate) struct Claim<'a> {
+    /// The result entity claimed, or the source entity deleted.
+    pub subject: EntityKey,
+    /// The keys the claim derives the subject from.
+    pub inputs: &'a [EntityKey],
+    /// Whether each input is the subject's identity (same kind: pairs,
+    /// `Preserved`, `Modified`, `Merged`, `Unresolved`).
+    pub identity: bool,
+    /// Whether the inputs continue as the subject (pairs, `Preserved`,
+    /// `Modified`, `Merged`).
+    pub continues: bool,
+    /// Whether this is a `Deleted` event.
+    pub deleted: bool,
+    /// Whether this is an identity pair.
+    pub pair: bool,
+}
+
 impl BoundaryClaims {
-    /// Source entities whose fate these claims state: identity pair
-    /// sources, the inputs of explicit identity events (`Preserved`,
-    /// `Modified`, `Merged`) and explicitly deleted subjects.
-    pub(crate) fn claimed_sources(&self) -> HashSet<EntityKey> {
-        use remus_topology::journal::EventDraft;
-        let mut claimed: HashSet<_> = self.pairs.iter().map(|&(source, _)| source).collect();
-        for (subject, event) in &self.events {
-            match event {
-                EventDraft::Preserved { from } | EventDraft::Modified { from } => {
-                    claimed.insert(*from);
-                }
-                EventDraft::Merged { from } => claimed.extend(from.iter().copied()),
-                EventDraft::Deleted => {
-                    claimed.insert(*subject);
-                }
-                EventDraft::Generated { .. } | EventDraft::Unresolved { .. } => {}
-            }
-        }
-        claimed
+    /// The number of claims: pairs, then events.
+    pub(crate) fn len(&self) -> usize {
+        self.pairs.len() + self.events.len()
     }
 
-    /// Result entities these claims account for: identity pair targets and
-    /// every explicit subject that is not a deletion.
-    pub(crate) fn claimed_targets(&self) -> HashSet<EntityKey> {
+    /// Claim `index` (below [`Self::len`]): pairs first, then events.
+    #[inline(never)]
+    pub(crate) fn claim(&self, index: usize) -> Claim<'_> {
         use remus_topology::journal::EventDraft;
-        self.pairs
-            .iter()
-            .map(|&(_, target)| target)
-            .chain(
-                self.events
-                    .iter()
-                    .filter(|(_, event)| *event != EventDraft::Deleted)
-                    .map(|&(subject, _)| subject),
-            )
-            .collect()
+        if let Some((from, to)) = self.pairs.get(index) {
+            return Claim {
+                subject: *to,
+                inputs: std::slice::from_ref(from),
+                identity: true,
+                continues: true,
+                deleted: false,
+                pair: true,
+            };
+        }
+        let (subject, event) = &self.events[index - self.pairs.len()];
+        let (inputs, identity, continues): (&[EntityKey], _, _) = match event {
+            EventDraft::Preserved { from } | EventDraft::Modified { from } => {
+                (std::slice::from_ref(from), true, true)
+            }
+            EventDraft::Merged { from } => (from, true, true),
+            EventDraft::Unresolved { candidates } => (candidates, true, false),
+            EventDraft::Generated { sources } => (sources, false, false),
+            EventDraft::Deleted => (&[], false, false),
+        };
+        Claim {
+            subject: *subject,
+            inputs,
+            identity,
+            continues,
+            deleted: matches!(event, EventDraft::Deleted),
+            pair: false,
+        }
+    }
+
+    /// The entities these claims account for, sorted for [`has_key`]: in
+    /// the result (`targets`), every subject that is not a deletion (pair
+    /// targets included); in the source, every continuing input (pair
+    /// sources and identity `from`s) and every deleted subject.
+    #[inline(never)]
+    pub(crate) fn claimed(&self, targets: bool) -> Vec<EntityKey> {
+        let mut claimed = Vec::new();
+        for index in 0..self.len() {
+            let claim = self.claim(index);
+            if targets != claim.deleted {
+                claimed.push(claim.subject);
+            } else if !targets && claim.continues {
+                claimed.extend_from_slice(claim.inputs);
+            }
+        }
+        sorted_keys(claimed)
+    }
+
+    /// Whether these claims state any identity: a pair, or an explicit
+    /// `Preserved`, `Modified` or `Merged` event.
+    pub(crate) fn states_identities(&self) -> bool {
+        (0..self.len()).any(|index| self.claim(index).continues)
+    }
+}
+
+/// `keys` sorted for [`has_key`]: the sort and search already compiled for
+/// entity keys, rather than new set types.
+pub(crate) fn sorted_keys(mut keys: Vec<EntityKey>) -> Vec<EntityKey> {
+    keys.compact_sort_unstable();
+    keys
+}
+
+/// Whether `sorted` (see [`sorted_keys`]) holds `key`.
+#[inline(never)]
+pub(crate) fn has_key(sorted: &[EntityKey], key: EntityKey) -> bool {
+    sorted.binary_search(&key).is_ok()
+}
+
+/// The first refusal a cylindrical resize's history check notes, naming
+/// the offending key; later violations are not reported.
+#[derive(Default)]
+pub(crate) struct FirstRefusal(Option<(&'static str, EntityKey)>);
+
+impl FirstRefusal {
+    /// Notes `reason` for `key` when `refused` and nothing was noted yet.
+    #[inline(never)]
+    pub(crate) fn note(&mut self, refused: bool, reason: &'static str, key: EntityKey) {
+        if refused && self.0.is_none() {
+            self.0 = Some((reason, key));
+        }
+    }
+
+    /// The noted refusal as an unproven edit refusal, if any.
+    #[inline(never)]
+    pub(crate) fn into_result(self) -> Result<(), crate::OperationsError> {
+        let Some((reason, key)) = self.0 else {
+            return Ok(());
+        };
+        Err(crate::OperationsError::EditRefused {
+            kind: crate::RefusalKind::Unproven,
+            reason: format!(
+                "cylindrical resize history {reason}: {} {}",
+                key.kind.as_str(),
+                key.index
+            ),
+        })
     }
 }
 
@@ -2287,71 +2384,57 @@ pub(crate) fn resize_cylindrical_face_with_entity_evolution(
 /// outside the copy is refused, except an unresolved event's candidate,
 /// which is dropped as the face history drops it.
 pub(crate) fn remap_boundary_claim_sources(
-    claims: BoundaryClaims,
+    mut claims: BoundaryClaims,
     boundary_sources: &HashMap<EntityKey, EntityKey>,
     face_sources: &HashMap<usize, usize>,
 ) -> Result<BoundaryClaims, crate::OperationsError> {
-    use remus_topology::journal::{EntityKind, EventDraft};
-    let lookup = |local: EntityKey| match local.kind {
+    use remus_topology::journal::EventDraft;
+    let source = |key: EntityKey| copied_source(key, boundary_sources, face_sources);
+    let mut outside = FirstRefusal::default();
+    let mut restate = |key: &mut EntityKey| match source(*key) {
+        Some(found) => *key = found,
+        None => outside.note(true, "names a key outside its copied source", *key),
+    };
+    for (local, _) in &mut claims.pairs {
+        restate(local);
+    }
+    for (subject, event) in &mut claims.events {
+        match event {
+            EventDraft::Deleted => restate(subject),
+            EventDraft::Unresolved { candidates } => {
+                let mut kept = 0;
+                for index in 0..candidates.len() {
+                    if let Some(found) = source(candidates[index]) {
+                        candidates[kept] = found;
+                        kept += 1;
+                    }
+                }
+                candidates.truncate(kept);
+            }
+            EventDraft::Preserved { from } | EventDraft::Modified { from } => restate(from),
+            EventDraft::Merged { from: keys } | EventDraft::Generated { sources: keys } => {
+                keys.iter_mut().for_each(&mut restate);
+            }
+        }
+    }
+    outside.into_result()?;
+    Ok(claims)
+}
+
+/// The source key a key of the private copy stands for, if any.
+#[inline(never)]
+fn copied_source(
+    local: EntityKey,
+    boundary_sources: &HashMap<EntityKey, EntityKey>,
+    face_sources: &HashMap<usize, usize>,
+) -> Option<EntityKey> {
+    use remus_topology::journal::EntityKind;
+    match local.kind {
         EntityKind::Face => face_sources
             .get(&local.index)
             .map(|&source| EntityKey::face(source)),
         EntityKind::Edge | EntityKind::Vertex => boundary_sources.get(&local).copied(),
-    };
-    let original = |local: EntityKey| {
-        lookup(local).ok_or_else(|| crate::OperationsError::EditRefused {
-            kind: crate::RefusalKind::Unproven,
-            reason: "cylindrical resize history names a boundary outside its copied source".into(),
-        })
-    };
-    let pairs = claims
-        .pairs
-        .into_iter()
-        .map(|(local, target)| Ok((original(local)?, target)))
-        .collect::<Result<Vec<_>, crate::OperationsError>>()?;
-    let events = claims
-        .events
-        .into_iter()
-        .map(|(subject, event)| {
-            Ok(match event {
-                EventDraft::Deleted => (original(subject)?, EventDraft::Deleted),
-                EventDraft::Preserved { from } => (
-                    subject,
-                    EventDraft::Preserved {
-                        from: original(from)?,
-                    },
-                ),
-                EventDraft::Modified { from } => (
-                    subject,
-                    EventDraft::Modified {
-                        from: original(from)?,
-                    },
-                ),
-                EventDraft::Merged { from } => (
-                    subject,
-                    EventDraft::Merged {
-                        from: from.into_iter().map(original).collect::<Result<_, _>>()?,
-                    },
-                ),
-                EventDraft::Generated { sources } => (
-                    subject,
-                    EventDraft::Generated {
-                        sources: sources
-                            .into_iter()
-                            .map(original)
-                            .collect::<Result<_, _>>()?,
-                    },
-                ),
-                EventDraft::Unresolved { candidates } => (
-                    subject,
-                    EventDraft::Unresolved {
-                        candidates: candidates.into_iter().filter_map(lookup).collect(),
-                    },
-                ),
-            })
-        })
-        .collect::<Result<Vec<_>, crate::OperationsError>>()?;
-    Ok(BoundaryClaims { pairs, events })
+    }
 }
 
 fn remap_radius_history_sources(
@@ -3140,11 +3223,14 @@ pub(crate) fn radius_subdivision_outputs(
 ) -> Result<Vec<(EntityKey, remus_topology::journal::EventDraft)>, crate::OperationsError> {
     use remus_topology::explorer::{edge_to_face_map, solid_edges, solid_vertices};
     use remus_topology::journal::EventDraft;
-    let mapped_sources = claims.claimed_sources();
+    let mapped_sources = claims.claimed(false);
     let Some(supports) = radius_support_groups(topo, source, history)? else {
         return Ok(Vec::new());
     };
-    if claims.pairs.is_empty() {
+    // Inference needs a stated correspondence to complete: identity pairs or
+    // explicit identity events (a route may state every continuation as
+    // events). Claims stating no identity at all prove nothing.
+    if !claims.states_identities() {
         return Ok(Vec::new());
     }
     let source_adjacency = edge_to_face_map(topo, source)?;
@@ -3154,7 +3240,7 @@ pub(crate) fn radius_subdivision_outputs(
         .iter()
         .filter(|(subject, event)| {
             subject.kind == remus_topology::journal::EntityKind::Edge
-                && *event == EventDraft::Deleted
+                && matches!(event, EventDraft::Deleted)
         })
         .map(|(subject, _)| subject.index)
         .collect();
@@ -3167,7 +3253,7 @@ pub(crate) fn radius_subdivision_outputs(
                 .or_default()
                 .push(edge.index());
         }
-        if mapped_sources.contains(&EntityKey::edge(edge.index())) {
+        if has_key(&mapped_sources, EntityKey::edge(edge.index())) {
             continue;
         }
         let faces: HashSet<_> = source_adjacency[&edge.index()]
@@ -3185,7 +3271,7 @@ pub(crate) fn radius_subdivision_outputs(
         retired.push((EntityKey::edge(edge.index()), EventDraft::Deleted));
     }
     for vertex in solid_vertices(topo, source)? {
-        if mapped_sources.contains(&EntityKey::vertex(vertex.index())) {
+        if has_key(&mapped_sources, EntityKey::vertex(vertex.index())) {
             continue;
         }
         if !source_vertex_edges
@@ -3204,7 +3290,7 @@ pub(crate) fn radius_subdivision_outputs(
             }
         }
     }
-    let mapped_targets = claims.claimed_targets();
+    let mapped_targets = claims.claimed(true);
     let adjacency = edge_to_face_map(topo, result)?;
     let mut generated_edges = BTreeMap::new();
     let mut vertex_edges = BTreeMap::<usize, Vec<usize>>::new();
@@ -3216,7 +3302,7 @@ pub(crate) fn radius_subdivision_outputs(
                 .or_default()
                 .push(edge.index());
         }
-        if mapped_targets.contains(&EntityKey::edge(edge.index())) {
+        if has_key(&mapped_targets, EntityKey::edge(edge.index())) {
             continue;
         }
         let faces: HashSet<_> = adjacency[&edge.index()]
@@ -3249,7 +3335,7 @@ pub(crate) fn radius_subdivision_outputs(
         })
         .collect();
     for (vertex, edges) in vertex_edges {
-        if mapped_targets.contains(&EntityKey::vertex(vertex)) {
+        if has_key(&mapped_targets, EntityKey::vertex(vertex)) {
             continue;
         }
         if edges.iter().all(|edge| generated_edges.contains_key(edge)) {
