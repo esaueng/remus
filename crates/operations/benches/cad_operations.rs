@@ -21,7 +21,10 @@ use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 
-use remus_check::properties::face_integrator::{integrate_face, integrate_face_area};
+use remus_check::properties::PropertiesOptions;
+use remus_check::properties::face_integrator::{
+    integrate_face, integrate_face_area, integrate_face_with_options,
+};
 use remus_math::mat::Mat4;
 use remus_math::vec::Vec3;
 use remus_operations::blend_ops;
@@ -321,6 +324,47 @@ fn bench_bounding_box_x100(c: &mut Criterion) {
             }
         });
     });
+}
+
+/// Two circular rims without a seam exercise the rectangular adaptive sampler.
+/// A wall with a seam in its outline can take the sliced integration path.
+fn bench_adaptive_cylinder_wall(c: &mut Criterion) {
+    use remus_math::{curves::Circle3D, surfaces::CylindricalSurface, vec::Point3};
+    use remus_topology::{
+        edge::{Edge, EdgeCurve},
+        face::Face,
+        vertex::Vertex,
+        wire::{OrientedEdge, Wire},
+    };
+    use std::f64::consts::TAU;
+
+    let mut topo = Topology::new();
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    let radius = 5.0;
+    let mut rim = |z, forward| {
+        let circle = Circle3D::new(Point3::new(0.0, 0.0, z), axis, radius).unwrap();
+        let vertex = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+        let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(circle));
+        edge.set_trim(Some((0.0, TAU)));
+        let edge = topo.add_edge(edge);
+        topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, forward)], true).unwrap())
+    };
+    let bottom = rim(0.0, true);
+    let top = rim(10.0, false);
+    let surface = CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), axis, radius).unwrap();
+    let wall = topo.add_face(Face::new(bottom, vec![top], FaceSurface::Cylinder(surface)));
+    let mut group = c.benchmark_group("adaptive cylinder wall");
+    for gauss_order in [5, 10] {
+        let options = PropertiesOptions {
+            gauss_order,
+            adaptive_eps: 1e-6,
+            max_depth: 4,
+        };
+        group.bench_function(BenchmarkId::from_parameter(gauss_order), |b| {
+            b.iter(|| integrate_face_with_options(black_box(&topo), wall, &options).unwrap());
+        });
+    }
+    group.finish();
 }
 
 /// Pair the fixed-order area path with the former full-moment path on the
@@ -733,6 +777,7 @@ criterion_group! {
     targets =
         bench_volume_x100,
         bench_bounding_box_x100,
+        bench_adaptive_cylinder_wall,
         bench_fillet_face_area_paths,
 }
 

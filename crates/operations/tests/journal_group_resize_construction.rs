@@ -90,8 +90,8 @@ fn sharp(topo: &mut Topology) -> SolidId {
 }
 
 /// The boss's seam with the block and the two block-top edges meeting it.
-fn seam(topo: &Topology, solid: SolidId) -> Vec<EdgeId> {
-    let top = |face| is_plane(topo, face, [0.0, 0.0, 1.0], BLOCK_TOP);
+fn seam(topo: &Topology, solid: SolidId, height: f64) -> Vec<EdgeId> {
+    let top = |face| is_plane(topo, face, [0.0, 0.0, 1.0], height);
     let side = |face| {
         is_plane(topo, face, [-1.0, 0.0, 0.0], 0.0) || is_plane(topo, face, [0.0, -1.0, 0.0], 0.0)
     };
@@ -105,8 +105,12 @@ fn seam(topo: &Topology, solid: SolidId) -> Vec<EdgeId> {
 /// The part with its seam and its boss rim rounded.
 fn rounded(topo: &mut Topology) -> SolidId {
     let sharp = sharp(topo);
-    let seam = seam(topo, sharp);
+    let seam = seam(topo, sharp, BLOCK_TOP);
     let seamed = fillet_cascade(topo, sharp, &seam, ROUND).unwrap().solid;
+    round_rim(topo, seamed)
+}
+
+fn round_rim(topo: &mut Topology, seamed: SolidId) -> SolidId {
     let rim = edges_between(
         topo,
         seamed,
@@ -141,7 +145,7 @@ fn a_stepwise_fillet_reports_the_composed_record_of_its_steps() {
         .into_iter()
         .map(remus_topology::arena::Id::index)
         .collect();
-    let seam = seam(&topo, sharp);
+    let seam = seam(&topo, sharp, BLOCK_TOP);
     let result = fillet_cascade(&mut topo, sharp, &seam, ROUND).unwrap();
     let origins = result
         .face_origins
@@ -262,4 +266,251 @@ fn a_wall_with_no_blend_group_reports_the_local_route() {
         resize_cylindrical_face_journaled_routed(&mut topo, solid, wall, 4.75).unwrap();
     assert_eq!(route, ResizeRoute::Local);
     assert!(resized.map.origin.is_exact());
+}
+
+/// OpenZCAD #3313. The consumer unifies the fuse before picking the five edges.
+fn unified_junction(topo: &mut Topology, height: f64, cap: f64) -> SolidId {
+    let block = make_box(topo, 30.0, 18.0, height).unwrap();
+    let boss = make_cylinder(topo, BOSS, cap).unwrap();
+    let sharp = fuse_solids(topo, &[boss, block]).unwrap();
+    remus_operations::heal::unify_faces_checked(topo, sharp).unwrap();
+    let edges = seam(topo, sharp, height);
+    fillet_cascade(topo, sharp, &edges, ROUND).unwrap().solid
+}
+
+fn resize_wall(topo: &mut Topology, solid: SolidId, radius: f64) -> SolidId {
+    let wall = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&f| is_wall(topo, f, BOSS))
+        .unwrap();
+    let resized =
+        remus_operations::push_pull::resize_cylindrical_face(topo, solid, wall, radius).unwrap();
+    assert!(
+        solid_faces(topo, resized)
+            .unwrap()
+            .into_iter()
+            .any(|f| is_wall(topo, f, radius))
+    );
+    resized
+}
+
+fn assert_plane(topo: &Topology, solid: SolidId, normal: [f64; 3], d: f64) -> FaceId {
+    let report = remus_operations::validate::validate_solid(topo, solid).unwrap();
+    assert!(report.is_valid(), "{:?}", report.issues);
+    solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&f| is_plane(topo, f, normal, d))
+        .expect("expected support plane")
+}
+
+/// A rebuilt seam at R9 used to drift one rounding step in U over its height,
+/// leaving both directions of the generator without a SameParameter proof.
+#[test]
+fn replay_resize_after_front_move() {
+    let topo = &mut Topology::new();
+    let solid = unified_junction(topo, 24.0, 42.0);
+    let normal = [0.0, -1.0, 0.0];
+    let front = assert_plane(topo, solid, normal, 0.0);
+    let moved = remus_operations::push_pull::move_faces(topo, solid, &[front], 3.0).unwrap();
+    let before = remus_io::arena_io::serialize_solid(topo, moved).unwrap();
+    let resized = resize_wall(topo, moved, 9.0);
+    let wall = solid_faces(topo, resized)
+        .unwrap()
+        .into_iter()
+        .find(|&f| is_wall(topo, f, 9.0))
+        .unwrap();
+    let uses = topo.pcurves_for_face(wall);
+    assert!(uses.iter().any(|(edge, forward, _)| *forward
+        && matches!(
+            topo.edge(*edge).unwrap().curve(),
+            remus_topology::edge::EdgeCurve::Line
+        )
+        && topo.pcurve_oriented(*edge, wall, false).is_some()));
+    assert_plane(topo, resized, normal, 3.0);
+    assert_eq!(
+        before,
+        remus_io::arena_io::serialize_solid(topo, moved).unwrap()
+    );
+}
+
+/// The opposite vertical edge retains a line on each stationary plane.
+/// Both uses must end at the new top even on the sampled cap-join route.
+#[test]
+fn replay_top_move_after_rimmed_boss_resize() {
+    use remus_operations::face_move_quality::{
+        FaceMoveApproximation, FaceMoveQuality, move_faces_with_quality,
+    };
+    let topo = &mut Topology::new();
+    let solid = unified_junction(topo, BLOCK_TOP, BOSS_TOP);
+    let rounded = round_rim(topo, solid);
+    let resized = resize_wall(topo, rounded, 4.75);
+    let normal = [0.0, 0.0, 1.0];
+    let top = assert_plane(topo, resized, normal, BLOCK_TOP);
+    let before = remus_io::arena_io::serialize_solid(topo, resized).unwrap();
+    for (offset, expected) in [
+        (-3.0, FaceMoveQuality::Exact),
+        (2.0, FaceMoveQuality::Exact),
+        (8.0, FaceMoveQuality::SampledCapJoin { stations: 256 }),
+    ] {
+        let moved = move_faces_with_quality(
+            topo,
+            resized,
+            &[top],
+            offset,
+            Some(FaceMoveApproximation { stations: 256 }),
+        )
+        .unwrap();
+        assert_eq!(moved.quality, expected);
+        let image = moved.result.solid;
+        assert_plane(topo, image, normal, BLOCK_TOP + offset);
+        let uses = topo.pcurves_for_edge(far_edge(topo, image));
+        assert_eq!(uses.len(), 2);
+        assert_ne!(uses[0].1, uses[1].1);
+        for (_, _, pc) in uses {
+            assert!(((pc.t_end() - pc.t_start()).abs() - (BLOCK_TOP + offset)).abs() < 1e-9);
+        }
+        assert_eq!(
+            before,
+            remus_io::arena_io::serialize_solid(topo, resized).unwrap()
+        );
+    }
+}
+
+fn far_edge(topo: &Topology, solid: SolidId) -> EdgeId {
+    let far = edges_between(
+        topo,
+        solid,
+        |f| is_plane(topo, f, [1., 0., 0.], 30.),
+        |f| is_plane(topo, f, [0., 1., 0.], 18.),
+    );
+    assert_eq!(far.len(), 1);
+    far[0]
+}
+
+fn check_far_uses(topo: &Topology, solid: SolidId, edge: EdgeId) {
+    use remus_topology::validation::{validate_same_parameter_strict, validate_same_range_strict};
+    remus_io::step::write_step(topo, &[solid]).unwrap();
+    let uses = topo.pcurves_for_edge(edge);
+    assert_eq!(uses.len(), 2);
+    for (face, forward, _) in uses {
+        validate_same_parameter_strict(topo, edge, face, forward, 1e-7, 32).unwrap();
+        validate_same_range_strict(topo, edge, face, forward, 1e-7).unwrap();
+    }
+}
+
+fn move_saved_shoulder(scaled: bool) {
+    use remus_math::curves2d::{Curve2D, Line2D};
+    use remus_math::vec::Vec2;
+    use remus_topology::pcurve::PCurve;
+    let topo = &mut Topology::new();
+    let solid = unified_junction(topo, BLOCK_TOP, BOSS_TOP);
+    let rounded = round_rim(topo, solid);
+    let resized = resize_wall(topo, rounded, 4.75);
+    let edge = far_edge(topo, resized);
+    let start_moves = topo
+        .vertex(topo.edge(edge).unwrap().start())
+        .unwrap()
+        .point()
+        .z()
+        > 0.0;
+    let uses: Vec<_> = topo
+        .pcurves_for_edge(edge)
+        .into_iter()
+        .map(|(f, forward, p)| (f, forward, p.clone()))
+        .collect();
+    assert_eq!(uses.len(), 2);
+    for (face, forward, pc) in uses {
+        let Curve2D::Line(line) = pc.curve() else {
+            panic!("expected line")
+        };
+        let (a, b) = (pc.t_start(), pc.t_end());
+        let d = line.direction();
+        let replacement = if scaled {
+            // Saved lines can have a non-unit parameter speed. The normal
+            // constructor would normalize it, so load the stored form.
+            let mut data = serde_json::to_value(line).unwrap();
+            data["direction"] = serde_json::to_value(d * 2.).unwrap();
+            let loaded: Line2D = serde_json::from_value(data).unwrap();
+            assert_eq!(loaded.direction(), d * 2.);
+            PCurve::new(Curve2D::Line(loaded), a / 2., b / 2.)
+        } else {
+            let fixed = if start_moves == forward { b } else { a };
+            let tilted = d + Vec2::new(-d.y(), d.x()) * 3.7e-9;
+            let line = Line2D::new(line.evaluate(fixed) - tilted * fixed, tilted).unwrap();
+            PCurve::new(Curve2D::Line(line), a, b)
+        };
+        topo.set_pcurve_oriented(edge, face, forward, replacement)
+            .unwrap();
+        if !scaled {
+            break;
+        }
+    }
+    let before = remus_io::arena_io::serialize_solid(topo, resized).unwrap();
+    let topo = &mut Topology::new();
+    let saved = remus_io::arena_io::deserialize_solid(&before, topo).unwrap();
+    check_far_uses(topo, saved, far_edge(topo, saved));
+    let original = remus_io::arena_io::serialize_solid(topo, saved).unwrap();
+    let normal = [0., 0., 1.];
+    let top = assert_plane(topo, saved, normal, BLOCK_TOP);
+    let moved = remus_operations::push_pull::move_faces(topo, saved, &[top], 2.).unwrap();
+    assert_plane(topo, moved, normal, BLOCK_TOP + 2.);
+    check_far_uses(topo, moved, far_edge(topo, moved));
+    assert_eq!(
+        original,
+        remus_io::arena_io::serialize_solid(topo, saved).unwrap()
+    );
+}
+
+#[test]
+fn replay_saved_scaled_line_parameters() {
+    move_saved_shoulder(true);
+}
+
+#[test]
+fn replay_saved_line_within_tolerance_at_the_old_top() {
+    move_saved_shoulder(false);
+}
+
+#[test]
+fn replay_oblique_planes_with_scaled_equations() {
+    use remus_math::mat::Mat4;
+    use remus_operations::transform::transform_solid;
+    const SCALE: f64 = 32_768.;
+    let topo = &mut Topology::new();
+    let solid = unified_junction(topo, BLOCK_TOP, BOSS_TOP);
+    let rounded = round_rim(topo, solid);
+    let resized = resize_wall(topo, rounded, 4.75);
+    let edge = far_edge(topo, resized);
+    transform_solid(topo, resized, &Mat4::rotation_z(0.31)).unwrap();
+
+    // Rescaling both sides of n · x = d leaves the plane unchanged.
+    let faces = edge_to_face_map(topo, resized).unwrap();
+    let sides = &faces[&edge.index()];
+    assert_eq!(sides.len(), 2);
+    for &face in sides {
+        let &FaceSurface::Plane { normal, d } = topo.face(face).unwrap().surface() else {
+            panic!("expected planar side")
+        };
+        topo.face_mut(face)
+            .unwrap()
+            .set_surface(FaceSurface::Plane {
+                normal: normal * SCALE,
+                d: d * SCALE,
+            });
+    }
+    let normal = [0., 0., 1.];
+    let top = assert_plane(topo, resized, normal, BLOCK_TOP);
+    check_far_uses(topo, resized, edge);
+    let moved = remus_operations::push_pull::move_faces(topo, resized, &[top], 2.).unwrap();
+    assert_plane(topo, moved, normal, BLOCK_TOP + 2.);
+    let side = |face: FaceId, distance: f64| {
+        matches!(topo.face(face).unwrap().surface(),
+        FaceSurface::Plane { d, .. } if (d.abs() / SCALE - distance).abs() < 1e-9)
+    };
+    let image = edges_between(topo, moved, |f| side(f, 30.), |f| side(f, 18.));
+    assert_eq!(image.len(), 1);
+    check_far_uses(topo, moved, image[0]);
+    check_far_uses(topo, resized, edge);
 }

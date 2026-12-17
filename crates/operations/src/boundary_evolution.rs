@@ -42,6 +42,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use remus_math::det_hash::{DetLookupHashMap, DetLookupHashSet};
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::arena::Id;
@@ -566,17 +567,41 @@ impl SourceIncidence {
     }
 }
 
-type IncidenceMaps = (BTreeMap<usize, Vec<usize>>, BTreeMap<usize, Vec<usize>>);
+// Both source maps already yield unique indices in ascending order. Their
+// consumers only iterate, so do not reinsert those rows into another tree.
+type IncidenceRows = Vec<(usize, Vec<usize>)>;
+
+/// Build cold construction-history maps without compiling the standard
+/// library's bulk stable sort for every iterator in the browser. These keys
+/// are indices, typed handles or entity keys: ordering equality means the
+/// same identity. Extend preserves sorted iteration and last-value wins.
+pub(crate) trait CollectEntityMap<K: Ord, V>: Iterator<Item = (K, V)> + Sized {
+    fn collect_entity_map(self) -> BTreeMap<K, V> {
+        #[cfg(any(test, target_arch = "wasm32"))]
+        {
+            let mut map = BTreeMap::new();
+            map.extend(self);
+            map
+        }
+        #[cfg(not(any(test, target_arch = "wasm32")))]
+        self.collect()
+    }
+}
+
+impl<K: Ord, V, I: Iterator<Item = (K, V)>> CollectEntityMap<K, V> for I {}
 
 /// Edge index to its sorted face-use multiset, and vertex index to its
 /// sorted face set, over every shell of `solid`.
-fn incidence(topo: &Topology, solid: SolidId) -> Result<IncidenceMaps, OperationsError> {
-    let mut edges: BTreeMap<usize, Vec<usize>> = edge_to_face_map(topo, solid)?
+fn incidence(
+    topo: &Topology,
+    solid: SolidId,
+) -> Result<(IncidenceRows, IncidenceRows), OperationsError> {
+    let mut edges: IncidenceRows = edge_to_face_map(topo, solid)?
         .into_iter()
         .map(|(edge, faces)| (edge, faces.iter().map(|face| face.index()).collect()))
         .collect();
-    let mut vertices: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for (&edge, faces) in &edges {
+    let mut vertices: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &(edge, ref faces) in &edges {
         let Some(edge_id) = topo.edge_id_from_index(edge) else {
             return Err(OperationsError::InvalidInput {
                 reason: format!("edge index {edge} is not live"),
@@ -587,49 +612,52 @@ fn incidence(topo: &Topology, solid: SolidId) -> Result<IncidenceMaps, Operation
             vertices
                 .entry(vertex.index())
                 .or_default()
-                .extend(faces.iter().copied());
+                .extend_from_slice(faces);
         }
     }
-    for faces in edges.values_mut() {
+    for (_, faces) in &mut edges {
         faces.compact_sort_unstable();
     }
     Ok((
         edges,
         vertices
             .into_iter()
-            .map(|(vertex, faces)| (vertex, faces.into_iter().collect()))
+            .map(|(vertex, mut faces)| {
+                faces.compact_sort_unstable();
+                faces.dedup();
+                (vertex, faces)
+            })
             .collect(),
     ))
 }
 
 /// Result face to its single `modified` source, for every result face the
 /// map carries forward from exactly one input; everything else is absent.
-fn identity_sources(map: &EvolutionMap) -> BTreeMap<usize, usize> {
-    let mut sources: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (&input, outputs) in &map.modified {
-        for &output in outputs {
-            sources.entry(output).or_default().push(input);
-        }
-    }
-    let generated_or_unresolved: BTreeSet<usize> = map
+fn identity_sources(map: &EvolutionMap) -> DetLookupHashMap<usize, usize> {
+    // Only unique, unambiguous identities are ever looked up. Exclude an
+    // output permanently on the second claim, independent of input order.
+    let mut excluded: DetLookupHashSet<usize> = map
         .generated
         .values()
         .flatten()
         .copied()
         .chain(map.unresolved.keys().copied())
         .collect();
-    sources
-        .into_iter()
-        .filter_map(|(output, inputs)| match inputs.as_slice() {
-            [single] if !generated_or_unresolved.contains(&output) => Some((output, *single)),
-            _ => None,
-        })
-        .collect()
+    let mut identity = DetLookupHashMap::default();
+    for (&input, outputs) in &map.modified {
+        for &output in outputs {
+            if !excluded.contains(&output) && identity.insert(output, input).is_some() {
+                identity.remove(&output);
+                excluded.insert(output);
+            }
+        }
+    }
+    identity
 }
 
 fn induced_event(
     result_faces: &[usize],
-    identity: &BTreeMap<usize, usize>,
+    identity: &DetLookupHashMap<usize, usize>,
     source: &BTreeMap<Vec<usize>, Vec<usize>>,
     dedup: bool,
 ) -> BoundaryEvent {
@@ -678,24 +706,15 @@ pub fn induce_boundary_evolution(
 ) -> Result<BoundaryEvolution, OperationsError> {
     let identity = identity_sources(faces);
     let (result_edges, result_vertices) = incidence(topo, result)?;
-    let edges = result_edges
-        .iter()
-        .map(|(&edge, incident)| {
-            (
-                edge,
-                induced_event(incident, &identity, &source.edges, false),
-            )
-        })
-        .collect();
-    let vertices = result_vertices
-        .iter()
-        .map(|(&vertex, incident)| {
-            (
-                vertex,
-                induced_event(incident, &identity, &source.vertices, true),
-            )
-        })
-        .collect();
+    let events = |rows: &IncidenceRows, candidates: &BTreeMap<Vec<usize>, Vec<usize>>, dedup| {
+        rows.iter()
+            .map(|&(index, ref incident)| {
+                (index, induced_event(incident, &identity, candidates, dedup))
+            })
+            .collect_entity_map()
+    };
+    let edges = events(&result_edges, &source.edges, false);
+    let vertices = events(&result_vertices, &source.vertices, true);
     Ok(BoundaryEvolution { edges, vertices })
 }
 
@@ -740,8 +759,64 @@ mod tests {
     }
 
     #[test]
+    fn browser_entity_map_keeps_sorted_keys_and_last_values() {
+        for count in [0, 1, 17, 256, 2048] {
+            let rows = (0..count).map(|i| ((i * 79) % 131, i));
+            let expected: BTreeMap<_, _> = rows.clone().collect();
+            assert_eq!(rows.collect_entity_map(), expected);
+        }
+    }
+
+    #[test]
+    fn browser_entity_map_keeps_distinct_kinds_and_last_history() {
+        let edge = EntityKey::edge(7);
+        let vertex = EntityKey::vertex(7);
+        let rows = [
+            (vertex, Some(vec![vertex])),
+            (edge, Some(vec![edge])),
+            (vertex, None),
+            (edge, Some(vec![EntityKey::edge(12), EntityKey::edge(13)])),
+        ];
+        let expected: BTreeMap<_, _> = rows.iter().cloned().collect();
+        let actual = rows.into_iter().collect_entity_map();
+        assert_eq!(actual.len(), 2);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn ordered_incidence_rows_keep_each_identity_once() {
+        use remus_topology::{shell::Shell, solid::Solid};
+
+        let mut topo = Topology::new();
+        let mut faces = Vec::new();
+        let mut identity = EvolutionMap::exact();
+        for _ in 0..32 {
+            let body = crate::primitives::make_box(&mut topo, 1.0, 2.0, 3.0).unwrap();
+            faces.extend(solid_faces(&topo, body).unwrap());
+        }
+        faces.reverse();
+        for face in &faces {
+            identity.add_modified(face.index(), face.index());
+        }
+        let shell = topo.add_shell(Shell::new(faces).unwrap());
+        let body = topo.add_solid(Solid::new(shell, vec![]));
+        let (edges, vertices) = incidence(&topo, body).unwrap();
+        for rows in [&edges, &vertices] {
+            assert!(rows.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        }
+        let source = SourceIncidence::capture(&topo, body).unwrap();
+        let events = induce_boundary_evolution(&topo, &source, &identity, body).unwrap();
+        assert_eq!(events.edges.len(), 32 * 12);
+        assert_eq!(events.vertices.len(), 32 * 8);
+        for (&index, event) in events.edges.iter().chain(&events.vertices) {
+            assert_eq!(*event, BoundaryEvent::Modified { from: index });
+        }
+    }
+
+    #[test]
     fn induced_events_follow_the_incidence_rules() {
-        let identity: BTreeMap<usize, usize> = [(10, 0), (11, 1), (12, 2)].into_iter().collect();
+        let identity: DetLookupHashMap<usize, usize> =
+            [(10, 0), (11, 1), (12, 2)].into_iter().collect();
         let source: BTreeMap<Vec<usize>, Vec<usize>> = [
             (vec![0, 1], vec![5]),
             (vec![1, 1], vec![6, 7]),
@@ -788,6 +863,9 @@ mod tests {
         map.add_generated(3, 12);
         map.add_modified(3, 12); // contradictory: generated wins, no identity
         map.add_unresolved(13, vec![4]);
+        map.add_modified(5, 14);
+        map.add_modified(6, 14);
+        map.add_modified(7, 14); // the third claim cannot restore an identity
         let identity = identity_sources(&map);
         assert_eq!(identity, std::iter::once((10, 0)).collect());
     }

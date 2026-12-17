@@ -42,6 +42,7 @@ use remus_topology::wire::{OrientedEdge, Wire};
 use crate::analytic::edge_material_frames_at;
 use crate::body_edit::EditScope;
 use crate::builder_utils::add_certified_curve_edge;
+use crate::seam_slit::{self, Stretch};
 use crate::trimmer::{self, CutPiece};
 use crate::{BlendError, BlendFaceOrigins, BlendResult};
 use remus_math::compact_sort::CompactSort;
@@ -1452,13 +1453,112 @@ fn seam_rulings(
     face: FaceId,
 ) -> Result<Vec<(f64, f64, f64)>, BlendError> {
     let uses = topo.wire(topo.face(face)?.outer_wire())?.edges().to_vec();
+    rulings_used_twice(topo, rail, &uses)
+}
+
+/// [`seam_rulings`] over every wire of the face: a unified boss's seam slit
+/// is an inner wire touching its outer one.
+fn all_seam_rulings(
+    topo: &Topology,
+    rail: &Rail,
+    face: FaceId,
+) -> Result<Vec<(f64, f64, f64)>, BlendError> {
+    let data = topo.face(face)?;
+    let mut uses = topo.wire(data.outer_wire())?.edges().to_vec();
+    for &wire in data.inner_wires() {
+        uses.extend_from_slice(topo.wire(wire)?.edges());
+    }
+    rulings_used_twice(topo, rail, &uses)
+}
+
+/// The stretches of the rail round its axis a band covers: from each ruling
+/// run's chain edge to its rail contact, and over each run round the axis
+/// from one rail contact end to the other, with the ends of every contact.
+fn clear_stretches(topo: &Topology, plan: &Plan) -> Result<Vec<Stretch>, BlendError> {
+    let rail = &plan.rail;
+    let n = plan.runs.len();
+    let mut stretches = Vec::new();
+    for (i, run) in plan.runs.iter().enumerate() {
+        match run.family {
+            Family::Ruling => stretches.push(Stretch::between(
+                rail.angle(topo.vertex(run.from)?.point()),
+                rail.angle(run.eval(rail, run.s_from, 0.0)),
+            )),
+            Family::Cap => {
+                let s0 = if i == 0 {
+                    plan.ends[0].rail_s
+                } else {
+                    plan.mitres[i - 1].rail_s[1]
+                };
+                let s1 = if i == n - 1 {
+                    plan.ends[1].rail_s
+                } else {
+                    plan.mitres[i].rail_s[0]
+                };
+                let (lo, hi) = (
+                    s0.min(s1).min(run.s_from.min(run.s_to)),
+                    s0.max(s1).max(run.s_from.max(run.s_to)),
+                );
+                stretches.push(Stretch {
+                    from: lo,
+                    sweep: (hi - lo).min(TAU),
+                });
+            }
+        }
+    }
+    for mitre in &plan.mitres {
+        let angle = rail.angle(mitre.p);
+        stretches.push(Stretch::between(angle, angle));
+    }
+    for end in &plan.ends {
+        let angle = rail.angle(end.x);
+        stretches.push(Stretch::between(angle, angle));
+    }
+    Ok(stretches)
+}
+
+/// Whether a seam ruling of the rail face `face` lies within `margin` of a
+/// stretch a ruling run's band covers, along the run's height.
+#[allow(clippy::too_many_arguments)]
+fn seam_conflicts(
+    topo: &Topology,
+    rail: &Rail,
+    face: FaceId,
+    runs: &[Run],
+    stretches: &[Stretch],
+    margin: f64,
+    touch: f64,
+) -> Result<bool, BlendError> {
+    let seams = all_seam_rulings(topo, rail, face)?;
+    for (run, stretch) in runs.iter().zip(stretches) {
+        if !matches!(run.family, Family::Ruling) {
+            continue;
+        }
+        let (s_lo, s_hi) = (run.s_from.min(run.s_to), run.s_from.max(run.s_to));
+        if seams.iter().any(|&(angle, h_lo, h_hi)| {
+            stretch.holds(angle, margin) && h_lo < s_hi - touch && h_hi > s_lo + touch
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn rulings_used_twice(
+    topo: &Topology,
+    rail: &Rail,
+    uses: &[OrientedEdge],
+) -> Result<Vec<(f64, f64, f64)>, BlendError> {
     let mut seams = Vec::new();
     for (index, oriented) in uses.iter().enumerate() {
-        if uses[..index]
-            .iter()
-            .any(|seen| seen.edge() == oriented.edge())
-            || uses.iter().filter(|o| o.edge() == oriented.edge()).count() != 2
-        {
+        let (mut seen, mut count) = (false, 0_usize);
+        for (other_index, other) in uses.iter().enumerate() {
+            if other.edge() == oriented.edge() {
+                count += 1;
+                seen |= other_index < index;
+            }
+        }
+        if seen || count != 2 {
             continue;
         }
         let edge = topo.edge(oriented.edge())?;
@@ -1505,20 +1605,93 @@ fn build(
     let touch = 1e-6 * rail.radius.max(1.0);
     let failure = |face: FaceId| BlendError::TrimmingFailure { face };
 
+    // A ruling run must not have a seam of the rail under its band or within
+    // `touch` of its rail contact: the band would cover that seam, or leave
+    // a sliver of the rail between the seam and its contact. (The contact's
+    // ends were once welded onto such a seam's foot, leaning the contact off
+    // its ruling; #2408.) A boss's seam slit carries no geometry, so it is
+    // moved clear first (`seam_slit`); any other such seam refuses the build,
+    // before anything changes. The slit is moved too when it stands within
+    // a band's own width round the axis of the band (the widest stretch a
+    // ruling run covers): it would leave a rim arc beside the band shorter
+    // than the band is wide, which nothing but the slit's placement put
+    // there. Where it cannot move, such a slit stays.
+    let stretches = clear_stretches(topo, plan)?;
+    let margin = touch / rail.radius;
+    let mut width = margin;
+    for (run, stretch) in runs.iter().zip(&stretches) {
+        if matches!(run.family, Family::Ruling) {
+            width = width.max(stretch.sweep);
+        }
+    }
+    let mut keep: Vec<VertexId> = Vec::new();
+    for &edge in &plan.chain {
+        let data = topo.edge(edge)?;
+        for vertex in [data.start(), data.end()] {
+            if !keep.contains(&vertex) {
+                keep.push(vertex);
+            }
+        }
+    }
+    let conflicts = seam_conflicts(topo, rail, rail.face, runs, &stretches, margin, touch)?;
+    if conflicts || seam_conflicts(topo, rail, rail.face, runs, &stretches, width, touch)? {
+        let mut edit = scope.edit(&mut replacements);
+        match seam_slit::move_slit(
+            topo,
+            &mut edit,
+            rail.face,
+            &stretches,
+            width,
+            &keep,
+            &plan.chain,
+        )? {
+            Some(moved) => {
+                if seam_conflicts(topo, rail, moved, runs, &stretches, margin, touch)? {
+                    return Err(failure(rail.face));
+                }
+            }
+            None if conflicts => return Err(failure(rail.face)),
+            None => {}
+        }
+    }
+
     // --- 1. Every boundary vertex, split into the body before any cut. ---
+    // A point within `touch` of the boundary joins it there; it takes over
+    // an existing vertex only within `reuse` of it (or that vertex's own
+    // tolerance). The rail contact's ends pass `VERTEX_TOL`: one welded onto
+    // a vertex farther off (a boss's seam foot a hair beside the contact)
+    // would lean the contact off its ruling (#2408). A vertex nothing but
+    // the rim's cutting put there (two arcs of one circle meeting) that such
+    // an end would land beside, closer than `touch`, is joined away first,
+    // so the end splits the arc exactly where it lies and leaves no arc a
+    // hair long beside it.
     let mut split = |topo: &mut Topology,
                      replacements: &mut remus_math::det_hash::DetHashMap<FaceId, FaceId>,
                      face: FaceId,
-                     point: Point3|
+                     point: Point3,
+                     reuse: f64|
      -> Result<Option<VertexId>, BlendError> {
+        if reuse < touch {
+            let at = current(replacements, face);
+            let mut edit = scope.edit(replacements);
+            seam_slit::join_rim_split_beside(
+                topo,
+                &mut edit,
+                at,
+                point,
+                touch,
+                &keep,
+                &plan.chain,
+            )?;
+        }
         let at = current(replacements, face);
         let mut edit = scope.edit(replacements);
-        trimmer::split_body_boundary_at(topo, &mut edit, at, point, touch)
+        trimmer::split_body_boundary_at_reusing(topo, &mut edit, at, point, reuse, touch)
     };
     // Mitre corners: `k` on the sharp edge.
     let mut corner_k = Vec::with_capacity(plan.mitres.len());
     for (index, mitre) in plan.mitres.iter().enumerate() {
-        let k = split(topo, &mut replacements, runs[index].support, mitre.k)?
+        let k = split(topo, &mut replacements, runs[index].support, mitre.k, touch)?
             .ok_or_else(|| failure(runs[index].support))?;
         corner_k.push(k);
     }
@@ -1526,10 +1699,10 @@ fn build(
     // or on another rail edge (a seam), or inside the rail.
     let mut end_vertices: Vec<EndVertices> = Vec::with_capacity(2);
     for end in &plan.ends {
-        let k =
-            split(topo, &mut replacements, end.face, end.k)?.ok_or_else(|| failure(end.face))?;
+        let k = split(topo, &mut replacements, end.face, end.k, touch)?
+            .ok_or_else(|| failure(end.face))?;
         // On the end face's own rail edge: the face is notched.
-        let on_face = split(topo, &mut replacements, end.rail_side, end.x)?;
+        let on_face = split(topo, &mut replacements, end.rail_side, end.x, VERTEX_TOL)?;
         if end.rail_side != end.face && on_face.is_none() {
             return Err(failure(end.rail_side));
         }
@@ -1538,7 +1711,7 @@ fn build(
                 return Err(failure(end.face));
             }
             (x, None, false)
-        } else if let Some(x) = split(topo, &mut replacements, rail.face, end.x)? {
+        } else if let Some(x) = split(topo, &mut replacements, rail.face, end.x, VERTEX_TOL)? {
             // On another rail boundary edge through the vertex: a seam ruling
             // the boss's parameter seam put there. Its piece below `x` is the
             // closure.
@@ -1607,7 +1780,7 @@ fn build(
                 let a = (turn as f64).mul_add(TAU, first);
                 if a > lo + 1e-9 && a < hi - 1e-9 {
                     let point = run.eval(rail, a, 0.0);
-                    let vertex = split(topo, &mut replacements, rail.face, point)?
+                    let vertex = split(topo, &mut replacements, rail.face, point, touch)?
                         .ok_or_else(|| failure(rail.face))?;
                     crossings[i].push((a, vertex));
                 }
@@ -1760,6 +1933,8 @@ fn build(
             log::warn!("seam blend: cutting {face:?} failed: {e}");
             failure(face)
         })?;
+        // The uses the cut leaves keep their p-curves and windings.
+        crate::body_edit::carry_unchanged_uses(topo, at, trimmed)?;
         replacements.insert(face, trimmed);
         Ok(())
     };

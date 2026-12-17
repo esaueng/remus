@@ -1802,7 +1802,12 @@ pub fn fillet_rolling_ball_with_origins(
     radius: f64,
     close_runouts: bool,
 ) -> Result<(SolidId, BlendFaceOrigins), crate::OperationsError> {
-    crate::blend_ops::preview_checks::transaction(topo, |topo| {
+    // Band-fit refusals that hold unless the stripe ends on a wall whose
+    // boundary split was the obstacle (see `wall_runout`). They live outside
+    // the transaction so that a failure before the runout verdict still
+    // returns the refusal that Phase 2b would otherwise have returned first.
+    let mut wall_split_cliffs: Vec<((usize, usize), crate::OperationsError)> = Vec::new();
+    let result = crate::blend_ops::preview_checks::transaction(topo, |topo| {
         let tol = Tolerance::new();
 
         if !radius.is_finite() || radius <= tol.linear {
@@ -2538,10 +2543,6 @@ pub fn fillet_rolling_ball_with_origins(
             }
             splits
         };
-        // Band-fit refusals that hold unless the stripe ends on a wall whose
-        // boundary split was the obstacle (see `wall_runout`).
-        let mut wall_split_cliffs: Vec<((usize, usize), crate::OperationsError)> = Vec::new();
-
         // Phase 2b: Validate that the fillet band fits within adjacent face geometry.
         // On each planar support face the band's contact line runs one setback
         // from the target edge: `radius · tan(θ/2)` between planes
@@ -3847,7 +3848,9 @@ pub fn fillet_rolling_ball_with_origins(
                 }
             }
         }
-        for (end, cliff) in wall_split_cliffs {
+        // The verdict: every held refusal is either returned or resolved
+        // here, so a later failure is no longer answered with one.
+        for (end, cliff) in std::mem::take(&mut wall_split_cliffs) {
             if !wall_runouts.contains_key(&end) {
                 return Err(cliff);
             }
@@ -6482,7 +6485,15 @@ pub fn fillet_rolling_ball_with_origins(
         };
 
         Ok((solid_id, face_origins))
-    })
+    });
+    // A failure before the verdict (a curvature or overlap check between
+    // Phase 2b and the runouts) would have come after the held refusal
+    // without the hold: answer it with that refusal, so the cascade sees the
+    // same typed limit it saw before runouts onto walls existed.
+    match (result, wall_split_cliffs.into_iter().next()) {
+        (Err(_), Some((_, cliff))) => Err(cliff),
+        (result, _) => result,
+    }
 }
 
 /// Whether a corner vertex is concave (rolling-ball sphere centre on the

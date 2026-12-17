@@ -16,6 +16,7 @@ use super::helpers::{collect_solid_vertex_points, compute_angular_range};
 mod long_prism;
 mod perforated_plate;
 mod planar_outline;
+mod torus_meridian_band;
 
 /// Volume of a solid that contains a bored quadric — a sphere (or torus) face
 /// carrying a full-revolution latitude-circle hole (a drilled tunnel rim) — via
@@ -5135,6 +5136,14 @@ fn analytic_torus_signed_volume(
     if whole {
         u_vals = vec![0.0, std::f64::consts::TAU];
         v_vals = vec![0.0, std::f64::consts::TAU];
+    }
+
+    // A whole-tube band between two meridians (a circle swept round an arc,
+    // #2033): every vertex lies on one parallel, so the window below would
+    // have no `v` extent and read nothing. Its window is the rail's own span.
+    if !whole && let Some(u_range) = torus_meridian_band::meridian_band_window(topo, face, tor) {
+        let vol = torus_window_volume(tor, u_range, (0.0, std::f64::consts::TAU), reference);
+        return Ok(if face.is_reversed() { -vol } else { vol });
     }
 
     // A latitude band of a split closed torus (two full-turn rims joined by

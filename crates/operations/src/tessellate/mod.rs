@@ -55,6 +55,8 @@ use remus_topology::face::FaceId;
 
 // Re-export all public items.
 pub use edge_sampling::edge_param_span;
+#[cfg(test)]
+pub(crate) use nonplanar::LADDERS as NARROW_BAND_LADDERS;
 pub(crate) use planar::with_triangle_allowance;
 pub use planar::{MAX_EAR_CLIP_POINT_TESTS, triangulate_polygon};
 

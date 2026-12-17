@@ -24,9 +24,9 @@ use super::mesh_ops::fill_sub_deflection_triangular_gaps;
 use super::nonplanar::{
     BandOutcome, StalledRims, revolution_band_shared, tessellate_cone_apex_fan_shared,
     tessellate_converted_wall_band_shared, tessellate_latitude_band_shared,
-    tessellate_nonplanar_cdt, tessellate_nonplanar_snap, tessellate_nurbs_blend_band_shared,
-    tessellate_nurbs_pole_cap_shared, tessellate_sphere_cap_shared, tessellate_torus_notch_band,
-    tessellate_torus_two_rim_band,
+    tessellate_narrow_ruled_band_shared, tessellate_nonplanar_cdt, tessellate_nonplanar_snap,
+    tessellate_nurbs_blend_band_shared, tessellate_nurbs_pole_cap_shared,
+    tessellate_sphere_cap_shared, tessellate_torus_notch_band, tessellate_torus_two_rim_band,
 };
 use super::nurbs::{compute_angular_range, compute_v_param_range};
 use super::planar::{
@@ -1826,6 +1826,7 @@ fn build_boundary_plan(
             }
         }
 
+        let circle_owners = CircleOwners::new(topo, edge_indices, &plan)?;
         // Built on first use: a body without circle edges never pays for it.
         let mut pool_index: Option<Option<super::pool_index::PoolIndex>> = None;
         for &edge_idx in edge_indices {
@@ -1929,6 +1930,8 @@ fn build_boundary_plan(
             let candidates: Vec<u32> =
                 candidates.unwrap_or_else(|| (0..plan.merged.positions.len() as u32).collect());
             let mut insertions: Vec<(f64, u32)> = Vec::new();
+            #[cfg(test)]
+            SCAN_VISITS.with(|visits| visits.set(visits.get() + candidates.len()));
             for gid32 in candidates {
                 let pos = &plan.merged.positions[gid32 as usize];
                 if existing_gids.contains(&gid32) {
@@ -1953,7 +1956,7 @@ fn build_boundary_plan(
                 } else {
                     t >= t_min - 1e-8 || t <= t_max + 1e-8
                 };
-                if in_range {
+                if in_range && !circle_owners.apart(edge_idx, gid32, dist, tol_linear) {
                     insertions.push((t, gid32));
                 }
             }
@@ -1984,6 +1987,171 @@ fn build_boundary_plan(
     }
 
     Ok(plan)
+}
+
+/// The circle edges each pool sample was sampled on, so the contact
+/// refinement can tell a sample of a circle running alongside the one it
+/// refines from a contact.
+///
+/// Two circles in parallel planes more than the linear tolerance apart share
+/// no point. Where one bounds a band with the other (the rims of a run 2e-7
+/// long swept between two rounds, #2423), every sample of one lies within
+/// the refinement's reach of the other; merged into its chain they zigzag
+/// both rims across the band, and the faces either side are stitched to rims
+/// they do not bound (open and non-manifold meshes). So a candidate sampled
+/// on such a circle is left out, but only when it lies off the circle being
+/// refined by more than every tolerance stated at it (the linear tolerance,
+/// the refined edge's, and each owner circle's edge and, where the sample
+/// ends that edge, vertex tolerance): a vertex pinned onto the other circle
+/// within its tolerance is a contact and stays, whatever any other circle
+/// through it states (#2423 rechecks: a seam vertex on a circle 3e-7 above
+/// the other's plane, stated to 1e-6, beside a third circle through it
+/// stated to 1e-7). Circles in one plane can cross and are left to the
+/// refinement.
+///
+/// Each candidate is read against the few circles it was sampled on, never
+/// circle against circle, so the work is linear in the samples however many
+/// arcs a circle is split into. The tolerances stated at a sample are read
+/// once for all its owners; a candidate within them is a contact without
+/// reading an owner, and one past them reads its owners only until one runs
+/// alongside (#2423 sixth recheck: a seam sample owned by 64 parallel
+/// circles and queried by 64 tangent ones read every owner per query).
+struct CircleOwners {
+    /// Pool sample to the circle edges whose chains hold it.
+    owners: DetHashMap<u32, Vec<usize>>,
+    /// Pool sample to the largest tolerance its owner circles state there
+    /// (each edge's, and its vertex's where the sample ends it), read once.
+    stated: DetHashMap<u32, f64>,
+    /// Circle edge to its carrier, stated tolerance and chain ends.
+    circles: DetHashMap<usize, OwnerCircle>,
+}
+
+/// One circle edge as [`CircleOwners`] reads it.
+struct OwnerCircle {
+    centre: Point3,
+    normal: Vec3,
+    radius: f64,
+    /// The edge's stated tolerance (zero when it inherits its vertices').
+    tolerance: f64,
+    /// The chain's first and last samples with their vertices' tolerances.
+    ends: [(u32, f64); 2],
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Owner circles read by [`CircleOwners::apart`] on this thread (a work
+    /// count for the tests).
+    pub(super) static OWNER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Owner circles read once per sample by [`CircleOwners::new`] for the
+    /// tolerances stated there (a work count for the tests, apart from the
+    /// reads per query).
+    pub(super) static STATED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Pool candidates the circle contact refinement visited on this thread,
+    /// from the spatial index or its full-scan fallback (a work count for the
+    /// tests, apart from the owner reads).
+    pub(super) static SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl CircleOwners {
+    fn new(
+        topo: &Topology,
+        edge_indices: &[usize],
+        plan: &BoundaryPlan,
+    ) -> Result<Self, crate::OperationsError> {
+        let mut owners: DetHashMap<u32, Vec<usize>> = DetHashMap::default();
+        let mut circles = DetHashMap::default();
+        for &edge_idx in edge_indices {
+            let Some(edge_id) = topo.edge_id_from_index(edge_idx) else {
+                continue;
+            };
+            let edge = topo.edge(edge_id)?;
+            let EdgeCurve::Circle(circle) = edge.curve() else {
+                continue;
+            };
+            let Some(chain) = plan.edge_chains.get(&edge_idx) else {
+                continue;
+            };
+            let (Some(&first), Some(&last)) = (chain.first(), chain.last()) else {
+                continue;
+            };
+            let ends = [
+                (first, topo.vertex(edge.start())?.tolerance()),
+                (last, topo.vertex(edge.end())?.tolerance()),
+            ];
+            circles.insert(
+                edge_idx,
+                OwnerCircle {
+                    centre: circle.center(),
+                    normal: circle.normal(),
+                    radius: circle.radius(),
+                    tolerance: edge.tolerance().unwrap_or(0.0),
+                    ends,
+                },
+            );
+            for &gid in chain {
+                let list = owners.entry(gid).or_default();
+                if list.last() != Some(&edge_idx) {
+                    list.push(edge_idx);
+                }
+            }
+        }
+        let stated = owners
+            .iter()
+            .map(|(&gid, list)| {
+                let most = list.iter().fold(0.0_f64, |most, other| {
+                    #[cfg(test)]
+                    STATED_READS.with(|reads| reads.set(reads.get() + 1));
+                    circles.get(other).map_or(most, |circle: &OwnerCircle| {
+                        circle
+                            .ends
+                            .iter()
+                            .filter(|end| end.0 == gid)
+                            .fold(most.max(circle.tolerance), |m, end| m.max(end.1))
+                    })
+                });
+                (gid, most)
+            })
+            .collect();
+        Ok(Self {
+            owners,
+            stated,
+            circles,
+        })
+    }
+
+    /// Whether `gid`, `distance` off the circle of edge `edge_idx`, was
+    /// sampled on a circle in a parallel plane more than `linear` from its
+    /// own and lies off it past every tolerance stated there: the linear
+    /// tolerance, the refined edge's, and those of every circle the sample
+    /// was taken on (each edge's, and its vertex's where the sample ends
+    /// it). One owner stating a tolerance that reaches the circle makes the
+    /// sample a contact whatever the others state (#2423 fifth recheck: a
+    /// seam vertex pinned within 1e-6 was dropped once a second circle
+    /// through it stated 1e-7).
+    fn apart(&self, edge_idx: usize, gid: u32, distance: f64, linear: f64) -> bool {
+        let (Some(owners), Some(own)) = (self.owners.get(&gid), self.circles.get(&edge_idx)) else {
+            return false;
+        };
+        let stated = linear
+            .max(own.tolerance)
+            .max(self.stated.get(&gid).copied().unwrap_or(0.0));
+        // Within a stated tolerance, or not a number.
+        if distance.partial_cmp(&stated) != Some(std::cmp::Ordering::Greater) {
+            return false;
+        }
+        owners.iter().any(|&other| {
+            #[cfg(test)]
+            OWNER_READS.with(|reads| reads.set(reads.get() + 1));
+            if other == edge_idx {
+                return false;
+            }
+            self.circles.get(&other).is_some_and(|circle| {
+                let tilt = own.normal.cross(circle.normal).length() * own.radius.max(circle.radius);
+                let gap = (circle.centre - own.centre).dot(own.normal).abs();
+                tilt <= linear && gap > linear
+            })
+        })
+    }
 }
 
 /// The boundary-only mesher takes one cylindrical wire with two circular rims
@@ -3471,6 +3639,13 @@ pub(super) fn tessellate_face_with_shared_edges(
     } else if matches!(face_data.surface(), FaceSurface::Nurbs(_)) {
         let handled =
             tessellate_converted_wall_band_shared(topo, face_data, edge_global_indices, merged)?
+                || tessellate_narrow_ruled_band_shared(
+                    topo,
+                    face_data,
+                    deflection,
+                    edge_global_indices,
+                    merged,
+                )?
                 || tessellate_nurbs_pole_cap_shared(
                     topo,
                     face_data,

@@ -28,6 +28,7 @@
 //! caller permits it, and the result names the approximated faces and both
 //! measured envelope deviations.
 
+use crate::boundary_evolution::CollectEntityMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 
@@ -877,7 +878,11 @@ pub(super) fn heal_cylinder_sphere_band(
         .into_iter()
         .collect();
     let mut boundary_history = Vec::new();
-    let edge_sources: BTreeMap<_, _> = copied.edge_map.iter().map(|(&s, &c)| (s, c)).collect();
+    let edge_sources: BTreeMap<_, _> = copied
+        .edge_map
+        .iter()
+        .map(|(&s, &c)| (s, c))
+        .collect_entity_map();
     for (source, copied_edge) in edge_sources {
         if copied_edge == wall_contact || copied_edge == sphere_contact {
             // The contact is replaced by every edge of the sharp seam.
@@ -899,8 +904,11 @@ pub(super) fn heal_cylinder_sphere_band(
                 .then_some(EntityKey::edge(target.index())),
         ));
     }
-    let vertex_sources: BTreeMap<usize, VertexId> =
-        copied.vertex_map.iter().map(|(&s, &c)| (s, c)).collect();
+    let vertex_sources: BTreeMap<usize, VertexId> = copied
+        .vertex_map
+        .iter()
+        .map(|(&s, &c)| (s, c))
+        .collect_entity_map();
     for (source, copied_vertex) in vertex_sources {
         let target = if copied_vertex == wall_vertex || copied_vertex == sphere_vertex {
             sharp_vertex

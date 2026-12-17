@@ -6,6 +6,55 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
+* **Box and sphere cuts (#2305).** When a sphere cuts through the sides
+  of a box just below its top, the exact cut now keeps the four small
+  corner pieces as separate solids alongside the lower piece. Earlier
+  versions could omit those corners or refuse the cut. Point classification
+  on reversed spherical patches now agrees with the shell orientation.
+
+* **Editing rounded bosses.** Resizing a cylindrical boss after moving a
+  neighbouring face now keeps both seam curves axial. Moving a shoulder
+  after a boss resize updates the trims of stretched lines on stationary
+  faces, including when the move reaches a rounded cap. Both edits could
+  previously fail validation during history replay.
+
+* **Exact sweeps (#2033).** `volume()` now reads a disc or tube swept
+  round a whole circle, and a hollow section swept round an arc, at its
+  exact volume. It used to read 0 or close to it. A closed sweep of a
+  holed profile now keeps each hole as a cavity, an inner shell of the
+  solid, so STEP writes it as `BREP_WITH_VOIDS`. Code that reads only a
+  solid's outer shell no longer sees the bore walls. Path edges now join
+  within 10 linear tolerances plus an allowance for placement rounding
+  that grows with each coordinate's magnitude (16 × `f64::EPSILON` ×
+  |coordinate|, per coordinate), so the join distance is the same along
+  every axis only near the origin. Gaps that used to be bridged far from
+  the origin now stay open or are refused, so close them when you mean
+  to. A closed path whose edges run past each other at a joint, even
+  within the join distance, is refused, and so is an open path that
+  turns past a whole turn about one axis, however its arcs are cut. Arcs
+  are read on their curves between their trims, so a vertex a little off
+  its arc no longer changes the sweep. A straight run must cross the
+  profile's plane both as a motion and where its two sections are
+  placed; a run along a tilted profile's plane far from the origin is
+  refused. Round corners can now use up the straight between two rounds
+  exactly, and a short straight they leave is kept wherever the path
+  lies, for a profile square to it or tilted. Its display mesh is now
+  closed and manifold: the two rims of a short straight no longer take
+  each other's samples (a circle's sample is left out of a parallel
+  circle's chain only when it lies off that circle past every tolerance
+  stated there, so a vertex pinned onto it within any of its circles'
+  tolerances still joins it), and a ruled band narrower than 1e-5 (an
+  ellipse or spline edge along a short straight) is meshed as one strip
+  between its rims, with every boundary sample, however the rims are
+  sampled and wherever the trim lies on the band. The strip is used only
+  when both rims run one way along the band, every triangle faces within
+  60° of the band's normal at the triangle, and its measured distance from
+  the band, rim chords included, is within the deflection; any other face
+  keeps its usual mesh. Far
+  from the origin,
+  `solid_volume` can read a tilted profile's fitted faces about 3.5e-4
+  low; `mass_properties` reads the tested bodies to within 3e-9 of their
+  closed form (1e-8 for an ellipse along a run of 1e-6 or less).
 * **STEP keeps boss-corner records.** STEP export now writes the
   generating record of an equal-radius boss corner's smooth carrier as a
   Remus property of its `B_SPLINE_SURFACE` (a shape aspect and a property

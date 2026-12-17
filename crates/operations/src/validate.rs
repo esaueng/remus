@@ -1434,7 +1434,7 @@ pub(crate) fn orientation_error_count(
     solid: SolidId,
 ) -> Result<usize, crate::OperationsError> {
     let check = ValidationOptions::default().orientation;
-    Ok(shell_orientation_issues(topo, solid, check, &[], &mut |_| {})?.len())
+    Ok(shell_orientation_issues(topo, solid, check, &[], &mut discard_shell_probe)?.len())
 }
 
 /// Validate a solid, returning a report of all issues found.
@@ -1716,7 +1716,7 @@ pub fn validate_solid_with_options(
     solid: SolidId,
     options: &ValidationOptions,
 ) -> Result<ValidationReport, crate::OperationsError> {
-    validate_solid_observed(topo, solid, options, &[], &mut |_| {})
+    validate_solid_observed(topo, solid, options, &[], &mut discard_shell_probe)
 }
 
 /// [`validate_solid`] for a solid that stores cavity faces in its outer shell.
@@ -1749,9 +1749,13 @@ pub(crate) fn validate_solid_with_cavity_faces(
         solid,
         &ValidationOptions::default(),
         cavity_faces,
-        &mut |_| {},
+        &mut discard_shell_probe,
     )
 }
+
+// Both non-recording entry points share the same observer type, so the
+// validator is compiled once for them even when the cavity list differs.
+fn discard_shell_probe(_: ShellOrientationProbe) {}
 
 #[allow(clippy::too_many_lines)]
 fn validate_solid_observed(

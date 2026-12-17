@@ -3457,6 +3457,7 @@ fn translated_solid_copy(
     topo: &mut Topology,
     solid: SolidId,
     translation: &BlendTranslation,
+    source_faces: &[FaceId],
 ) -> Result<crate::copy::CopiedSolidEntities, OperationsError> {
     // The result is the copy of the translated solid, written straight from
     // the input with the translated geometry in place of the old: no
@@ -3497,7 +3498,104 @@ fn translated_solid_copy(
             })
             .collect::<Result<_, OperationsError>>()?,
     )?;
+    trim_stretched_uses(topo, source_faces, translation, &copied)?;
     Ok(copied)
+}
+
+/// A stretched line has exactly one moving end. Rebuild its UV segment
+/// from the copied endpoints: an imported line need not have unit speed,
+/// and extrapolating even a small angular error can exceed the tolerance.
+fn trim_stretched_uses(
+    topo: &mut Topology,
+    faces: &[FaceId],
+    translation: &BlendTranslation,
+    copied: &crate::copy::CopiedSolidEntities,
+) -> Result<(), OperationsError> {
+    use remus_math::curves2d::{Curve2D, Line2D};
+    use remus_math::vec::Point2;
+    use remus_topology::pcurve::PCurve;
+    let mut uses = Vec::new();
+    let mut images = Vec::new();
+    for &face in faces {
+        if translation.faces.contains(&face) {
+            continue;
+        }
+        if !matches!(
+            topo.face(face)?.surface(),
+            FaceSurface::Plane { .. } | FaceSurface::Cylinder(_)
+        ) {
+            continue;
+        }
+        // The copy preserves loop and use order. Match by position, so
+        // even the two branches of a seam keep their own trim and winding.
+        crate::copy::face_coedges_into(topo, face, &mut uses)?;
+        let image_face = copied
+            .face_map
+            .get(&face.index())
+            .copied()
+            .ok_or_else(|| reconstruction("missing face in blend translation copy"))?;
+        crate::copy::face_coedges_into(topo, image_face, &mut images)?;
+        if uses.len() != images.len() {
+            return Err(reconstruction("blend translation changed face use count"));
+        }
+        for (&id, &image) in uses.iter().zip(&images) {
+            let coedge = topo.coedge(id)?;
+            let Some(pc) = coedge.pcurve() else {
+                continue;
+            };
+            let Curve2D::Line(line) = pc.curve() else {
+                continue;
+            };
+            let edge = topo.edge(coedge.edge())?;
+            let start = translation.vertices.contains(&edge.start());
+            if start == translation.vertices.contains(&edge.end())
+                || !matches!(edge.curve(), EdgeCurve::Line)
+            {
+                continue;
+            }
+            let new_id = topo.coedge(image)?.edge();
+            let new_edge = topo.edge(new_id)?;
+            let first = topo.vertex(new_edge.start())?.point();
+            let last = topo.vertex(new_edge.end())?.point();
+            let (a, b) = match topo.face(image_face)?.surface() {
+                FaceSurface::Plane { normal, d } => {
+                    // Match the plane chart used by SameParameter and STEP.
+                    // The stored equation need not have a unit normal.
+                    let square = normal.dot(*normal);
+                    let origin = Point3::new(
+                        normal.x() * d / square,
+                        normal.y() * d / square,
+                        normal.z() * d / square,
+                    );
+                    if !square.is_finite() || !origin.0.iter().all(|v| v.is_finite()) {
+                        return Err(reconstruction("invalid plane in blend translation"));
+                    }
+                    let frame = remus_algo::PlaneFrame::from_normal_and_point(*normal, origin);
+                    (frame.project(first), frame.project(last))
+                }
+                FaceSurface::Cylinder(c) if line.direction().x() == 0.0 => {
+                    // Project only along the axis. The stored angle distinguishes
+                    // the two periodic uses of the same generator.
+                    let project = |p| Point2::new(line.origin().x(), c.axis().dot(p - c.origin()));
+                    (project(first), project(last))
+                }
+                FaceSurface::Cylinder(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_)
+                | FaceSurface::Nurbs(_) => continue,
+            };
+            let span = (b - a).length();
+            let curve = Curve2D::Line(Line2D::new(a, b - a)?);
+            let (u, v) = if coedge.is_forward() {
+                (0., span)
+            } else {
+                (span, 0.)
+            };
+            topo.set_coedge_pcurve(image, PCurve::new(curve, u, v))?;
+        }
+    }
+    Ok(())
 }
 
 /// The distance-dependent half of [`move_translation_invariant_blend_region`]
@@ -3530,7 +3628,7 @@ fn execute_translation(
         faces: entities.faces.clone(),
         delta: analysis.direction * distance,
     };
-    let copied = translated_solid_copy(topo, solid, &translation)?;
+    let copied = translated_solid_copy(topo, solid, &translation, source_faces)?;
     let result = copied.solid;
     // A display-only frame (`crate::blend_ops::set_display_only_blends`)
     // keeps the analytic refusals above and the structural checks below (a

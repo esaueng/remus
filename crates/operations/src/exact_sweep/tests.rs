@@ -623,6 +623,19 @@ fn open_mesh_edges(mesh: &crate::tessellate::TriangleMesh) -> usize {
     uses.values().filter(|&&c| c == 1).count()
 }
 
+/// Mesh edges used by more than two triangles; 0 means manifold.
+fn non_manifold_mesh_edges(mesh: &crate::tessellate::TriangleMesh) -> usize {
+    use std::collections::HashMap;
+    let mut uses: HashMap<(u32, u32), i32> = HashMap::new();
+    for t in mesh.indices.chunks(3) {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            *uses.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+        }
+    }
+    uses.values().filter(|&&c| c > 2).count()
+}
+
 fn mesh_volume(mesh: &crate::tessellate::TriangleMesh) -> f64 {
     let o = p(0.0, 0.0, 0.0);
     let mut six = 0.0;
@@ -1131,6 +1144,144 @@ fn oblique_profiles_into_a_turn_build_exactly() {
                 (p(5.0 * s, 0.0, 1.5 * s), false),
             ] {
                 assert_probe(&topo, solid, point, inside, s, &label);
+            }
+        }
+    }
+}
+
+/// Review of #2423 (scoped recheck): a run square to the profile is held to
+/// the rounding of the coordinates its two sections are placed at, not only
+/// to its own ends'. An R1 disc centred 1e11 out along x, square to x, swept
+/// along a 2.5e-6 run at the origin places both sections on one plane (the
+/// run is below the rounding of x there): it was built as a zero-volume body
+/// with an open mesh, and is refused with the topology unchanged, swept
+/// either way along x, 1e11 out on either side. At the origin the same disc
+/// builds the 2.5e-6 slab: valid, closed at both deflections, `π × 2.5e-6`.
+#[test]
+fn a_run_whose_sections_round_onto_one_plane_is_refused() {
+    let run = 2.5e-6;
+    for x in [1e11, -1e11, 0.0] {
+        for sense in [1.0, -1.0] {
+            let label = format!("disc at x = {x}, run {}", sense * run);
+            let mut topo = Topology::new();
+            let face = circle_face(&mut topo, p(x, 0.0, 0.0), X, 1.0);
+            let path = [line(&mut topo, p(0.0, 0.0, 0.0), p(sense * run, 0.0, 0.0))];
+            let slots = topo.allocated_slot_count();
+            let swept = sweep_exact(&mut topo, face, &path);
+            if x != 0.0 {
+                assert!(
+                    matches!(&swept, Err(OperationsError::InvalidInput { reason })
+                        if reason.contains("does not cross the sweep profile's plane")),
+                    "{label}: {swept:?}"
+                );
+                assert_eq!(topo.allocated_slot_count(), slots, "{label}");
+                continue;
+            }
+            let solid = swept.unwrap();
+            assert_valid(&topo, solid, &label);
+            for deflection in [0.05, 0.01] {
+                let mesh = crate::tessellate::tessellate_solid(&topo, solid, deflection).unwrap();
+                assert_eq!(open_mesh_edges(&mesh), 0, "{label} at {deflection}");
+            }
+            let exact = PI * run;
+            assert!(rel(volume(&topo, solid), exact) < 1e-9, "{label}");
+            let read = crate::measure::solid_volume(&topo, solid, 0.05).unwrap();
+            assert!(rel(read, exact) < 1e-9, "{label}: {read} vs {exact}");
+        }
+    }
+}
+
+/// Fourth recheck of #2423: a run must cross the profile's plane both as a
+/// motion and where its sections are placed. An R1 disc centred 1e11 out
+/// along x (or −x) on the normal `(1, 1, 0) / √2`, swept along the run
+/// `(d, −d, 0)` with `d = 0.9 · 2⁻¹⁶`, moves along its own plane, but the
+/// placed sections, their x rounded to a whole step there, stood `1.1e-6`
+/// apart across it: the body was built (a volume of about `4.5e9` with an
+/// open, non-manifold mesh). Refused with the topology unchanged, the run
+/// either way. The single-step and eight-step runs along x, and the
+/// half-step one rounded onto one plane, are held by
+/// [`a_far_run_is_held_to_its_sections_own_distance`].
+#[test]
+fn a_far_run_along_a_tilted_profile_is_refused() {
+    let d = 0.9 * 2.0_f64.powi(-16);
+    let normal = Vec3::new(1.0, 1.0, 0.0).normalize().unwrap();
+    for x in [1e11, -1e11] {
+        for sense in [1.0, -1.0] {
+            let label = format!("disc at x = {x}, run {}", sense * d);
+            let mut topo = Topology::new();
+            let face = circle_face(&mut topo, p(x, 0.0, 0.0), normal, 1.0);
+            let path = [line(
+                &mut topo,
+                p(0.0, 0.0, 0.0),
+                p(sense * d, -sense * d, 0.0),
+            )];
+            let slots = topo.allocated_slot_count();
+            let swept = sweep_exact(&mut topo, face, &path);
+            assert!(
+                matches!(&swept, Err(OperationsError::InvalidInput { reason })
+                    if reason.contains("does not cross the sweep profile's plane")),
+                "{label}: {swept:?}"
+            );
+            assert_eq!(topo.allocated_slot_count(), slots, "{label}");
+        }
+    }
+}
+
+/// Third recheck of #2423: a run's crossing is read where its two sections
+/// are placed, so it is held to their own distance apart, not to a rounding
+/// allowance on the coordinates. 1e11 out along x the coordinates step by
+/// `2⁻¹⁶`, and a 1/8192 run is eight such steps: its sections stand exactly
+/// 1/8192 apart, and it was built before the allowance (at `5dd9cb09`) and
+/// refused after it. The disc centred 1e11 out on either side, swept either
+/// way, along runs of one, two, eight and twenty-four steps is valid, closed
+/// and manifold at deflections 0.05 and 0.01, and read at `π × run` by
+/// `mass_properties` and `solid_volume` to 1e-9; along half a step, and the
+/// 2.5e-6 run above, both sections round onto one plane and it is refused
+/// with the topology unchanged. At the origin a 1/8192 run is the same slab.
+#[test]
+fn a_far_run_is_held_to_its_sections_own_distance() {
+    let step = 2.0_f64.powi(-16);
+    assert_eq!(
+        (1e11_f64 + step - 1e11).to_bits(),
+        step.to_bits(),
+        "one unit in the last place at 1e11"
+    );
+    for x in [1e11, -1e11, 0.0] {
+        for (run, kept) in [
+            (0.5 * step, x == 0.0),
+            (step, true),
+            (2.0 * step, true),
+            (1.0 / 8192.0, true),
+            (3.0 / 8192.0, true),
+        ] {
+            for sense in [1.0, -1.0] {
+                let label = format!("disc at x = {x}, run {}", sense * run);
+                let mut topo = Topology::new();
+                let face = circle_face(&mut topo, p(x, 0.0, 0.0), X, 1.0);
+                let path = [line(&mut topo, p(0.0, 0.0, 0.0), p(sense * run, 0.0, 0.0))];
+                let slots = topo.allocated_slot_count();
+                let swept = sweep_exact(&mut topo, face, &path);
+                if !kept {
+                    assert!(
+                        matches!(&swept, Err(OperationsError::InvalidInput { reason })
+                            if reason.contains("does not cross the sweep profile's plane")),
+                        "{label}: {swept:?}"
+                    );
+                    assert_eq!(topo.allocated_slot_count(), slots, "{label}");
+                    continue;
+                }
+                let solid = swept.unwrap();
+                assert_valid(&topo, solid, &label);
+                for deflection in [0.05, 0.01] {
+                    let mesh =
+                        crate::tessellate::tessellate_solid(&topo, solid, deflection).unwrap();
+                    assert_eq!(open_mesh_edges(&mesh), 0, "{label} at {deflection}");
+                    assert_eq!(non_manifold_mesh_edges(&mesh), 0, "{label} at {deflection}");
+                }
+                let exact = PI * run;
+                assert!(rel(volume(&topo, solid), exact) < 1e-9, "{label}");
+                let read = crate::measure::solid_volume(&topo, solid, 0.05).unwrap();
+                assert!(rel(read, exact) < 1e-9, "{label}: {read} vs {exact}");
             }
         }
     }

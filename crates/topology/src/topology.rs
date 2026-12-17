@@ -445,8 +445,23 @@ macro_rules! arena_get {
         /// # Errors
         ///
         /// Returns a not-found error if the ID is invalid.
+        // On wasm32 share the bounds and liveness checks, but let callers
+        // consume the nullable pointer directly. Returning a full Result
+        // across the call boundary otherwise materializes a TopologyError
+        // slot even for callers that discard the error.
+        #[cfg_attr(target_arch = "wasm32", inline)]
         pub fn $method(&self, id: $Id) -> Result<&$T, TopologyError> {
-            self.$field.get(id).ok_or(TopologyError::$err(id))
+            #[cfg_attr(target_arch = "wasm32", inline(never))]
+            fn lookup(topo: &Topology, id: $Id) -> Option<&$T> {
+                topo.$field.get(id)
+            }
+
+            // Construct only the missing-ID variant on failure. Eager
+            // ok_or also emits drop glue on successful lookups in WASM.
+            let Some(entity) = lookup(self, id) else {
+                return Err(TopologyError::$err(id));
+            };
+            Ok(entity)
         }
     };
 }

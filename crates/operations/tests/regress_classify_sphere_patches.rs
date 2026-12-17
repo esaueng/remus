@@ -160,3 +160,36 @@ fn box_intersect_sphere_octant_classifies_by_closed_form() {
     );
     assert_classifies(&topo, solid, &points);
 }
+
+/// A sphere cut from above out of a prism leaves one reversed spherical face
+/// round the sphere's lower pole, bounded by an arc of each wall's circle,
+/// beside unreversed walls. The arc trim read its side flipped, so every
+/// point in the cut-away ball whose ray met the sphere read as material
+/// (remus#2305): `(0, 0, 47.2)`, two above the prism, read `Inside`, and
+/// the material witness of an exact boolean refused on it.
+#[test]
+fn prism_minus_overhead_sphere_classifies_by_closed_form() {
+    let mut topo = Topology::new();
+    let prism = make_box(&mut topo, 10.0, 10.0, 45.0).unwrap();
+    transform_solid(&mut topo, prism, &Mat4::translation(-5.0, -5.0, 0.0)).unwrap();
+    let ball = make_sphere(&mut topo, 10.0, 32).unwrap();
+    transform_solid(&mut topo, ball, &Mat4::translation(0.0, 0.0, 40.0)).unwrap();
+    let solid = boolean(&mut topo, BooleanOp::Cut, prism, ball).unwrap();
+    let centre = Point3::new(0.0, 0.0, 40.0);
+    let (lo, hi) = (Point3::new(-5.0, -5.0, 0.0), Point3::new(5.0, 5.0, 45.0));
+    let mut points = closed_form(
+        |p| in_box(p, lo, hi).min((p - centre).length() - 10.0),
+        Point3::new(-6.0, -6.0, 25.0),
+        Point3::new(6.0, 6.0, 51.0),
+    );
+    points.push((Point3::new(0.0, 0.0, 47.2), false));
+    assert!(points.iter().any(|&(_, inside)| inside));
+    assert!(
+        points
+            .iter()
+            .filter(|&&(p, _)| (p - centre).length() < 10.0)
+            .count()
+            > 100
+    );
+    assert_classifies(&topo, solid, &points);
+}

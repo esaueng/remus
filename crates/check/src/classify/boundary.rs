@@ -74,8 +74,16 @@ fn build_uv_boundary<F>(
 where
     F: Fn(Point3) -> (f64, f64),
 {
-    let mut uv: Vec<(f64, f64)> = verts.iter().map(|&p| project(p)).collect();
+    let uv = verts.iter().map(|&p| project(p)).collect();
+    unwrap_uv_boundary(uv, u_period, v_period, u_pole)
+}
 
+fn unwrap_uv_boundary(
+    mut uv: Vec<(f64, f64)>,
+    u_period: Option<f64>,
+    v_period: Option<f64>,
+    u_pole: Option<f64>,
+) -> Vec<(f64, f64)> {
     if let Some(pole_v) = u_pole
         && let Some(with_poles) = insert_pole_segments(&uv, pole_v, u_period)
     {
@@ -632,16 +640,18 @@ pub struct FaceCache {
     sphere_stereo_trim: OnceLock<sphere_stereo::StereoReading>,
 }
 
+type UvLoop = Vec<(f64, f64)>;
+
 /// UV images of a cylinder, cone or torus face's trim polygons, as
 /// [`count_analytic_crossings_with_trim`] builds them.
 #[derive(Debug, Clone)]
 struct AnalyticUvTrim {
     /// The outer loop in UV, or `None` for a full-surface face.
-    uv_boundary: Option<Vec<(f64, f64)>>,
+    uv_boundary: Option<UvLoop>,
     /// [`uv_loop_center`] of `uv_boundary`.
     boundary_center: Option<(f64, f64)>,
     /// Hole loops in UV.
-    holes: Vec<Vec<(f64, f64)>>,
+    holes: Vec<UvLoop>,
     /// [`uv_loop_center`] of each hole.
     hole_centers: Vec<(f64, f64)>,
     /// Whether some loop wraps a period of a doubly periodic surface, so
@@ -659,6 +669,25 @@ impl AnalyticUvTrim {
     where
         F: Fn(Point3) -> (f64, f64),
     {
+        // Every analytic surface here parameterizes u as an angle with period
+        // 2pi; v is angular only for the torus.
+        let u_period = Some(std::f64::consts::TAU);
+        let v_period = v_periodic.then_some(std::f64::consts::TAU);
+        Self::build_loops(
+            trim_data,
+            &|verts| build_uv_boundary(verts, project, u_period, v_period, u_pole),
+            v_period,
+        )
+    }
+
+    // Share the trim builder in the browser, dispatching once per loop.
+    // The projection of each vertex stays statically dispatched.
+    fn build_loops(
+        trim_data: &FaceTrimData,
+        #[cfg(target_arch = "wasm32")] boundary: &dyn Fn(&[Point3]) -> UvLoop,
+        #[cfg(not(target_arch = "wasm32"))] boundary: &impl Fn(&[Point3]) -> UvLoop,
+        v_period: Option<f64>,
+    ) -> Self {
         let verts = &trim_data.outer;
 
         // Detect degenerate boundary: a "full-surface" face whose wire has
@@ -670,25 +699,19 @@ impl AnalyticUvTrim {
                 .iter()
                 .all(|v| (*v - ref_pt).length_squared() < COINCIDENT_SQ)
         };
-        // Every analytic surface here parameterizes u as an angle with period
-        // 2pi; v is angular only for the torus.
-        let u_period = Some(std::f64::consts::TAU);
-        let v_period = v_periodic.then_some(std::f64::consts::TAU);
-        let uv_boundary = (!is_full_surface)
-            .then(|| build_uv_boundary(verts, project, u_period, v_period, u_pole));
-        let holes =
-            hole_uv_boundaries_from_cached(&trim_data.holes, project, u_period, v_period, u_pole);
+        let uv_boundary = (!is_full_surface).then(|| boundary(verts));
+        let holes: Vec<_> = trim_data.holes.iter().map(|hole| boundary(hole)).collect();
 
         // A loop that wraps a period bounds no polygon: decide by orientation.
         // Only on the torus. Booleans bound cylinder and cone walls with
         // doubled seams, whose loops close in `(u, v)`, so parity stays exact
         // there; a seamless two-ring wall (outer rim, inner rim) still reads
         // as empty.
-        let wraps = v_periodic
+        let wraps = v_period.is_some()
             && uv_boundary
                 .iter()
                 .chain(&holes)
-                .any(|uv_loop| uv_loop_wraps(uv_loop, u_period, v_period));
+                .any(|uv_loop| uv_loop_wraps(uv_loop, Some(std::f64::consts::TAU), v_period));
         Self {
             boundary_center: uv_boundary.as_deref().map(uv_loop_center),
             hole_centers: holes.iter().map(|hole| uv_loop_center(hole)).collect(),
