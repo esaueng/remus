@@ -57,19 +57,20 @@ Each job fails on any `wrong` case or crash, on a lost baseline pass, or on
 any non-passing class (timeouts included) above
 `tools/blend-qualify/baseline/<family>.json`.
 
-Baseline, 2026-12-16, `ci-test` profile on Linux (the nightly runner's
-platform), kernel main at `0cf328e4`.
+Baseline, `ci-test` profile on Linux (the nightly runner's platform):
+block-boss regenerated 2026-12-17 at kernel main `62028648`; pipe tee
+generated at `0cf328e4` and reproduced case for case at `62028648`.
 
 | Verdict | Block-boss | Pipe tee |
 | --- | ---: | ---: |
-| `pass` | 1,763 | 356 |
+| `pass` | 1,765 | 356 |
 | `limit` | 113 | 125 |
-| `gap` | 3,280 | 737 |
-| `wrong` | 33 | 0 |
-| `inconclusive` | 811 | 522 |
+| `gap` | 3,287 | 737 |
+| `wrong` | 12 | 0 |
+| `inconclusive` | 823 | 522 |
 | `skipped` | 0 | 60 |
 
-The gap rate is 63.2 % on block-boss and 60.5 % on the tee (gaps over pass,
+The gap rate is 63.5 % on block-boss and 60.5 % on the tee (gaps over pass,
 limit, gap and wrong). 616 block-boss passes are held to the box-edge closed
 form and 75 tee passes to the circular-rim form. The blend takes 117 ms at
 the median and 1.5 s at p95 on block-boss, and 708 ms and 3.0 s on the tee.
@@ -79,7 +80,7 @@ case for case.
 The oracle abstains wherever it cannot certify a reading, so `inconclusive`
 is large:
 
-- 418 block-boss and 28 tee cases have an edge whose exact cross-section no
+- 430 block-boss and 28 tee cases have an edge whose exact cross-section no
   station could probe: every station lies within 1.5 setbacks of another
   edge (short boss-foot arcs where the boss straddles a block side, large
   rungs on short edges). Their volume alone cannot tell a chamfer from a
@@ -112,24 +113,29 @@ Top gap classes:
 | Cases | Family | Op | Kind | Code / cause |
 | ---: | --- | --- | --- | --- |
 | 907 | block-boss | `fillet` | `unsupported` | `unsupported-vertex-blend`: # stripes meet |
-| 846 | block-boss | `chamfer` | `unproven` | `trimming-failure` |
-| 791 | block-boss | `fillet` | `unproven` | `trimming-failure` |
+| 855 | block-boss | `chamfer` | `unproven` | `trimming-failure` |
+| 794 | block-boss | `fillet` | `unproven` | `trimming-failure` |
 | 451 | pipe-tee | `chamfer` | `unproven` | `partial-result` |
 | 268 | block-boss | `fillet` | `unproven` | `postcondition-failed`: free boundary edges |
 | 148 | pipe-tee | `fillet` | `unproven` | `trimming-failure` |
 
-**P0: 33 `wrong` cases on block-boss, none on the tee.** They were not
+**P0: 12 `wrong` cases on block-boss, none on the tee.** They were not
 fixed in phase 1. Every one is proven: by validation, by the material
 probes, by a closed form, or by exact surface readings.
 
-- **An invalid body returned (21 cases, #2442).** The result fails
-  `validate_solid` with an Euler characteristic off by one:
+- **An invalid body returned (21 cases at `0cf328e4`, #2442; none at
+  `62028648`).** The result failed `validate_solid` with an Euler
+  characteristic off by one:
   - chamfers of the boss-foot seams: seeds 35, 153, 259, 364 and 686, in 13 cases;
   - fillets of the boss-foot seams: seeds 468, 658, 689, 713 and 844, in 8 cases.
 
   The smallest is seed 35, rung 3: a 78.5 × 77 × 24.5 block at (33, −6)
   with an r17.5 boss of height 48.5 at (30.25, −9), its foot seams chamfered
-  at d = 5.25. The result has V − E + F = 3 where 2 + L = 4.
+  at d = 5.25. The result had V − E + F = 3 where 2 + L = 4.
+
+  Main's kernel changes up to `62028648` no longer return these bodies:
+  12 of the 21 are now `inconclusive` (`profile_unsampled`), 7 refuse
+  (`trimming-failure`) and 2 pass (364/2, 689/3).
 - **A chamfer that spreads along a tangent run (9 cases, #2443).** Seeds
   89, 232, 534 and 882 chamfer one block edge, and the result also chamfers
   the edges that continue it tangentially: a collinear segment, or a boss
@@ -156,7 +162,7 @@ deflections from a boss wall the exact query and the boundary test put the
 points on. Mesh readings no longer decide a difference. 432/5 is now
 `inconclusive` (`profile_unsampled`).
 
-The 33 cases are in the committed baseline's ledger, but the gate does not
+The 12 cases are in the committed baseline's ledger, but the gate does not
 allow any `wrong`. The block-boss job fails nightly until they are fixed,
 and the tee job gates normally.
 

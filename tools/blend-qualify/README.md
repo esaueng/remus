@@ -337,12 +337,15 @@ classes below baseline.
 
 The phase 1 baseline's findings are in the
 [program's phase 1 results](../../docs/roadmap/blend-capability-program.md#phase-1-results).
-In short, 33 block-boss cases are `wrong`, in three groups:
+In short, 12 block-boss cases are `wrong` at kernel main `62028648`, in two
+groups:
 
-- invalid bodies from boss-foot seam chamfers and fillets (Euler
-  characteristic off by one), #2442;
 - chamfers that spread silently along a G1 run of the selected edge, #2443;
 - a chamfer that bevels a boss rim tangent to its edge's line, #2444.
+
+A third group found at `0cf328e4`, 21 invalid bodies from boss-foot seam
+chamfers and fillets (Euler characteristic off by one, #2442), no longer
+reproduces at `62028648`.
 
 18 more block-boss cases show the last two defects but stay
 `inconclusive`: each result has an ellipse edge, and the exact distance
