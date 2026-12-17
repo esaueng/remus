@@ -309,8 +309,9 @@ fn section_wires_alone_and_compaction_round_trip() {
 }
 
 /// A version 3 request holding a section edge is promoted to version 6 with
-/// empty sheet and wire roots; replay then certifies the trim against the
-/// edge's vertices, which a box edge's are not on, and refuses.
+/// empty sheet and wire roots. The writer certifies the trim against the
+/// edge's vertices first (a box edge's are not on it), and replay certifies
+/// it again: a trim edited off its vertices afterwards is refused.
 #[test]
 fn a_promoted_document_is_still_certified_on_replay() {
     let mut topo = Topology::new();
@@ -322,13 +323,31 @@ fn a_promoted_document_is_still_certified_on_replay() {
     };
     view.edges[0].curve = SerEdgeCurveView::PerpendicularCylinderSection(curve);
     view.edges[0].trim = Some(OPEN);
+    match codec::encode_document(&view.parts(), None) {
+        Err(IoError::InvalidTopology { reason }) => assert!(
+            reason.starts_with("arena edge 0: ") && reason.contains("trim start lies"),
+            "{reason}"
+        ),
+        other => panic!("wrote a section edge off its vertices: {other:?}"),
+    }
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let (start, end) = (view.edges[0].start, view.edges[0].end);
+    view.vertices[start].point = section.evaluate_with_endpoints(OPEN.0, origin, origin);
+    view.vertices[end].point = section.evaluate_with_endpoints(OPEN.1, origin, origin);
     let bytes = codec::encode_document(&view.parts(), None).unwrap();
     let text = std::str::from_utf8(&bytes).unwrap();
     assert!(text.starts_with("{\"version\":6,"));
     assert!(text.contains(",\"sheet_roots\":[],\"wire_roots\":[],"));
     let document = parse_document(&bytes, ImportLimits::default()).unwrap();
     assert_eq!(document.solid_roots, vec![0, 0]);
-    let reason = refused_into_existing(&bytes);
+    let open_trim = format!(",\"trim\":[{:?},{:?}]", OPEN.0, OPEN.1);
+    let shifted = text.replacen(
+        &open_trim,
+        &format!(",\"trim\":[{:?},{:?}]", OPEN.0 + 0.25, OPEN.1 + 0.25),
+        1,
+    );
+    assert_ne!(shifted, text);
+    let reason = refused_into_existing(shifted.as_bytes());
     assert!(reason.contains("residual"), "{reason}");
 }
 
@@ -530,4 +549,110 @@ fn version_6_documents_are_held_to_the_import_budgets() {
         codec::encode_document(&view.parts(), Some(bytes.len())).unwrap(),
         bytes
     );
+}
+
+/// The writer refuses a section edge whose trim no longer runs between its
+/// vertices (shifted along an open arc or a closed loop, reversed, on the
+/// other side's carrier, or at a moved vertex) or whose tolerances replay
+/// would refuse, naming the edge, before writing anything.
+#[test]
+fn the_writer_refuses_section_ends_replay_would() {
+    type Edit = fn(&mut Bodies);
+    let cases: [(&str, Edit); 5] = [
+        ("trim start lies", |b| {
+            let arc = b.sections[1];
+            b.topo
+                .edge_mut(arc)
+                .unwrap()
+                .set_trim(Some((OPEN.0 + 0.25, OPEN.1 + 0.25)));
+        }),
+        ("trim start lies", |b| {
+            let lap = b.sections[0];
+            b.topo
+                .edge_mut(lap)
+                .unwrap()
+                .set_trim(Some((CLOSED.0 + 0.25, CLOSED.1 + 0.25)));
+        }),
+        ("trim start lies", |b| {
+            let arc = b.sections[1];
+            b.topo
+                .edge_mut(arc)
+                .unwrap()
+                .set_trim(Some((OPEN.1, OPEN.0)));
+        }),
+        ("trim start lies", |b| {
+            let arc = b.sections[1];
+            let edge = b.topo.edge_mut(arc).unwrap();
+            edge.set_curve(edge_curve(tilted(1)));
+            edge.set_trim(Some(OPEN));
+        }),
+        ("trim end lies", |b| {
+            let arc = b.sections[1];
+            let end = b.topo.edge(arc).unwrap().end();
+            b.topo
+                .vertex_mut(end)
+                .unwrap()
+                .set_point(Point3::new(0.0, 0.0, 0.0));
+        }),
+    ];
+    for (defect, change) in cases {
+        let mut source = bodies(tee(1), tilted(-1));
+        change(&mut source);
+        match source.write() {
+            Err(IoError::InvalidTopology { reason }) => assert!(
+                reason.starts_with("arena edge ") && reason.contains(defect),
+                "{defect}: {reason}"
+            ),
+            other => panic!("{defect}: expected a refusal, got {other:?}"),
+        }
+    }
+    // A tolerance past the entity bound is refused by the writer's check of
+    // every vertex, before the section edge's own certificate reads it.
+    let mut source = bodies(tee(1), tilted(-1));
+    let start = source.topo.edge(source.sections[1]).unwrap().start();
+    source
+        .topo
+        .vertex_mut(start)
+        .unwrap()
+        .set_tolerance(1.0)
+        .unwrap();
+    match source.write() {
+        Err(IoError::ParseError { reason }) => {
+            assert!(reason.contains("invalid tolerance"), "{reason}");
+        }
+        other => panic!("wrote a section edge with an unbounded tolerance: {other:?}"),
+    }
+}
+
+/// Section edges either way round between their own vertices, open and
+/// closed, round-trip through the writer and replay bit for bit.
+#[test]
+fn descending_section_trims_round_trip() {
+    let mut topo = Topology::new();
+    let lap = add_section(&mut topo, tee(-1), CLOSED);
+    topo.edge_mut(lap)
+        .unwrap()
+        .set_trim(Some((CLOSED.1, CLOSED.0)));
+    let arc = add_section(&mut topo, tilted(1), (OPEN.1, OPEN.0));
+    let wires = [
+        topo.add_wire(Wire::new(vec![OrientedEdge::new(lap, false)], true).unwrap()),
+        topo.add_wire(Wire::new(vec![OrientedEdge::new(arc, true)], false).unwrap()),
+    ];
+    let bytes = serialize_body_document_with_wires(&topo, &[], &[], &wires, &[]).unwrap();
+    assert!(bytes.starts_with(b"{\"version\":6,"));
+    let mut restored = Topology::new();
+    let roots = deserialize_document(&bytes, &mut restored).unwrap();
+    for (wire, original) in roots.wires.iter().zip([lap, arc]) {
+        let edge = restored.wire(*wire).unwrap().edges()[0].edge();
+        let (a, b) = (
+            topo.edge(original).unwrap().trim().unwrap(),
+            restored.edge(edge).unwrap().trim().unwrap(),
+        );
+        assert_eq!(
+            (a.0.to_bits(), a.1.to_bits()),
+            (b.0.to_bits(), b.1.to_bits())
+        );
+    }
+    let again = serialize_body_document_with_wires(&restored, &[], &[], &roots.wires, &[]).unwrap();
+    assert_eq!(again, bytes);
 }

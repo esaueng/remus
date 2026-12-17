@@ -30,7 +30,7 @@ new variant is only ever unequal-radius.
 | `remus_topology::edge::EdgeCurve` | New variant `PerpendicularCylinderSection` | Add an arm to every exhaustive `match`. Do not add it to a `_ =>` arm without deciding the case: see the audit rule in `CLAUDE.md` ("Wildcard match arms"). |
 | `remus_io::IoError` | New variant `UnsupportedEdgeCurve { format, curve, edge }` | Exhaustive matches on `IoError` need an arm (the gauntlet tool maps it to `FailureCategory::Unsupported`, code `unsupported_edge_curve`). |
 | Arena documents | Format 6: a document holding a section edge is written as version 6; the public readers read versions 1–6 | A reader of an older build refuses a version 6 document as unsupported. Documents without the carrier keep their version and bytes. |
-| Session snapshots | Format 3: a session holding a section edge is written as format 3; the reader accepts 1–3. New `remus_io::snapshot::NEWEST_SNAPSHOT_FORMAT_VERSION` (3); `SNAPSHOT_FORMAT_VERSION` stays 2 (the format of a session without the carrier, named by the WASM build identity) | Code that treated `SNAPSHOT_FORMAT_VERSION` as the newest readable format should use `NEWEST_SNAPSHOT_FORMAT_VERSION`. `write_snapshot` refuses a section edge without a valid explicit trim (`InvalidRequest`). |
+| Session snapshots | Format 3: a session holding a section edge is written as format 3; the reader accepts 1–3. New `remus_io::snapshot::NEWEST_SNAPSHOT_FORMAT_VERSION` (3); `SNAPSHOT_FORMAT_VERSION` stays 2 (the frame format of a session without the carrier) | Code that treated `SNAPSHOT_FORMAT_VERSION` as the newest readable format should use `NEWEST_SNAPSHOT_FORMAT_VERSION`. `write_snapshot` refuses a section edge without a valid explicit trim, or a live one whose trim misses its vertices (`InvalidRequest`); `Topology::from_image` refuses the latter on read. The WASM build identity now names format 3 (`NEWEST_SNAPSHOT_FORMAT_VERSION`), invalidating snapshots cached by earlier WASM builds (`build_mismatch`, replay). |
 | `PerpendicularSectionError` | Two new variants, `NotSimilarity` and `OrientationReversing`, and `reason()`, a static description of each refusal | Only callers of `similarity_image` see the new variants. |
 
 No existing variant, field or default changed. Bodies that do not hold the
@@ -155,7 +155,7 @@ boolean path meets it yet.
 
 - The opt-in compatibility STEP export (sibling work, separate files).
 - The persistence gaps listed in `perpendicular-section-persistence.md`
-  (snapshot endpoint certification, the WASM build identity's format label).
+  (STEP and IGES, producers).
 - Booleans that emit the carrier, and the pipe-tee production path.
   Production stays off, and no budget changes.
 - Mirrors and general rotations of tee bodies are refused. Supporting them

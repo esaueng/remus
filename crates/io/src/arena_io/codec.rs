@@ -57,7 +57,7 @@ use super::{
 use crate::json::{Content, Error, MAX_DEPTH, Reader, Res, Writer};
 use crate::limits::ensure_input_size;
 use crate::perpendicular_section::{
-    ARENA_SECTION_FORMAT_VERSION, ARENA_SECTION_VARIANT, section_trim_defect,
+    ARENA_SECTION_FORMAT_VERSION, ARENA_SECTION_VARIANT, section_edge_defect, section_trim_defect,
 };
 use remus_math::curves::{Circle3D, Ellipse3D, Hyperbola3D, Parabola3D};
 use remus_math::curves2d::Curve2D;
@@ -1796,8 +1796,10 @@ pub(super) struct DocumentParts<'v, 'a> {
 /// A document holding a perpendicular cylinder section edge is written as
 /// version 6 (with empty `sheet_roots` and `wire_roots` where the requested
 /// version has none); every other document keeps its requested version and
-/// bytes. A section edge whose trim the reader would refuse (missing,
-/// non-finite, empty, or past one loop) is refused.
+/// bytes. A section edge the reader would refuse is refused: a trim that is
+/// missing, non-finite, empty or past one loop, or whose ends do not
+/// evaluate to the edge's vertices within its effective tolerance (the
+/// certificate replay applies).
 pub(super) fn encode_document(
     document: &DocumentParts<'_, '_>,
     limit: Option<usize>,
@@ -1805,9 +1807,20 @@ pub(super) fn encode_document(
     let mut sections = false;
     for (index, edge) in document.edges.iter().enumerate() {
         if let SerEdgeCurveView::PerpendicularCylinderSection(section) = &edge.curve {
-            if let Some(defect) =
-                section_trim_defect(section, edge.trim, edge.start == edge.end, edge.tolerance)
-            {
+            let vertex = |index: usize| {
+                document.vertices.get(index).map_or(
+                    (Point3::new(f64::NAN, f64::NAN, f64::NAN), f64::NAN),
+                    |vertex| (vertex.point, vertex.tolerance),
+                )
+            };
+            if let Some(defect) = section_edge_defect(
+                section,
+                edge.trim,
+                edge.start == edge.end,
+                edge.tolerance,
+                vertex(edge.start),
+                vertex(edge.end),
+            ) {
                 return Err(IoError::InvalidTopology {
                     reason: format!("arena edge {index}: {defect}"),
                 });

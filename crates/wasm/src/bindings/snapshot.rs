@@ -29,22 +29,34 @@ use crate::kernel::RemusKernel;
 use crate::state::{CheckpointStore, HandleStore};
 
 /// The build identity stamped into snapshots: the kernel crate, its version
-/// and the snapshot format. A snapshot is restored only by the identical
+/// and the snapshot format generation this build supports, which is the
+/// newest frame format it reads
+/// ([`NEWEST_SNAPSHOT_FORMAT_VERSION`](remus_io::snapshot::NEWEST_SNAPSHOT_FORMAT_VERSION),
+/// 3).
+///
+/// The identity names a build, not a frame: one identity is stamped into
+/// every snapshot this build writes, whatever its frame format (2 for a
+/// session without a perpendicular cylinder section edge, byte for byte the
+/// earlier payload, and 3 for one holding a section edge; the frame's own
+/// version field says which). A snapshot is restored only by the identical
 /// identity, so this API refuses a snapshot from any other build as
-/// `build_mismatch` before decoding it: a format 1 snapshot from an earlier
-/// build included (the io crate still decodes format 1 payloads, for the
-/// build that wrote them). The consumer rebuilds on `build_mismatch`, and
-/// additionally keys stored snapshots by its package version.
+/// `build_mismatch` before decoding it: a snapshot stamped by an earlier
+/// build (`/ snapshot format 2` or `/ snapshot format 1`) included, even
+/// where the io crate could still decode its payload. Raising the generation
+/// to 3 therefore invalidated every snapshot cached by an earlier WASM
+/// build; the consumer rebuilds on `build_mismatch` (see
+/// `docs/kernel-snapshots.md`), and additionally keys stored snapshots by
+/// its package version.
 #[must_use]
 pub fn build_identity() -> String {
     format!(
         "remus-wasm {} / snapshot format {}",
         env!("CARGO_PKG_VERSION"),
-        remus_io::snapshot::SNAPSHOT_FORMAT_VERSION
+        remus_io::snapshot::NEWEST_SNAPSHOT_FORMAT_VERSION
     )
 }
 
-/// Session words in snapshot formats 1 and 2, in order.
+/// Session words in every snapshot format (1 to 3), in order.
 const SESSION_WORDS: usize = 4;
 
 /// Why a snapshot was refused. The message starts `snapshot:<code>:`.

@@ -338,26 +338,165 @@ fn malformed_snapshots_are_refused_atomically() {
     assert_eq!(snapshot(&original), before);
 }
 
-/// A genuine format 1 snapshot from the previous build carries that build's
-/// identity (`/ snapshot format 1`): the public API refuses it as another
-/// build's, before decoding anything, and consumers rebuild. Format 1
-/// payloads still decode through the io crate for the build that wrote
-/// them; the build check is not loosened for them here.
+/// The build identity names the snapshot generation this build supports
+/// (the newest frame format it reads, 3), never the frame of one snapshot:
+/// both frames this build writes carry it.
 #[test]
-fn a_format_1_snapshot_from_the_previous_build_is_another_builds() {
-    let (original, _) = session();
-    let bytes = snapshot(&original);
+fn the_build_identity_names_the_supported_generation() {
     let build = super::snapshot::build_identity();
-    assert!(build.ends_with("/ snapshot format 2"), "{build}");
-    let previous = build.replace("snapshot format 2", "snapshot format 1");
-    let mut old = bytes;
-    old[8..12].copy_from_slice(&1u32.to_le_bytes());
-    old.splice(13..13 + build.len(), previous.bytes());
-    let content = old.len() - 16;
-    reseal(&mut old, content);
-    assert_eq!(remus_io::snapshot::snapshot_build(&old).unwrap(), previous);
-    assert!(RemusKernel::snapshot_digest(&old).is_ok());
-    refused(&old, "build_mismatch");
+    assert_eq!(
+        build,
+        format!(
+            "remus-wasm {} / snapshot format 3",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert_eq!(remus_io::snapshot::NEWEST_SNAPSHOT_FORMAT_VERSION, 3);
+    assert_eq!(RemusKernel::snapshot_build_id(), build);
+}
+
+fn frame_version(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes(bytes[8..12].try_into().unwrap())
+}
+
+/// The open trim of the section edge `with_section` adds.
+const SECTION_TRIM: (f64, f64) = (0.3125, 2.0625);
+
+/// Adds a free perpendicular cylinder section edge (the pipe tee's: run
+/// R15 along x, branch R12 along z) with `SECTION_TRIM`, its vertices where
+/// the trim's ends evaluate, as a producer of section edges would.
+fn with_section(k: &mut RemusKernel) -> remus_topology::edge::EdgeId {
+    use remus_math::analytic_intersection::{
+        PerpendicularCylinderSectionCurve, PerpendicularCylinderSectionData,
+        PerpendicularSectionSide,
+    };
+    use remus_math::traits::ParametricCurve;
+    use remus_math::vec::{Point3, Vec3};
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::vertex::Vertex;
+
+    let curve = PerpendicularCylinderSectionCurve::new(PerpendicularCylinderSectionData {
+        center: Point3::new(0.0, 0.0, 0.0),
+        small_axis: Vec3::new(0.0, 0.0, 1.0),
+        large_axis: Vec3::new(1.0, 0.0, 0.0),
+        small_radius: 12.0,
+        large_radius: 15.0,
+        side: PerpendicularSectionSide::Positive,
+    })
+    .unwrap();
+    let topo = k.topo_mut();
+    let start = topo.add_vertex(Vertex::new(curve.evaluate(SECTION_TRIM.0), 1e-7));
+    let end = topo.add_vertex(Vertex::new(curve.evaluate(SECTION_TRIM.1), 1e-7));
+    let mut edge = Edge::new(
+        start,
+        end,
+        EdgeCurve::PerpendicularCylinderSection(Box::new(curve)),
+    );
+    edge.set_trim(Some(SECTION_TRIM));
+    topo.add_edge(edge)
+}
+
+/// A session without a section edge is written as frame format 2 (the
+/// earlier payload) and one holding a section edge as frame format 3, both
+/// under the one build identity, and both restore through the public API
+/// to kernels that snapshot to the same bytes.
+#[test]
+fn sessions_with_and_without_a_section_round_trip_under_one_identity() {
+    let build = super::snapshot::build_identity();
+    let (mut original, state) = session();
+    let plain = snapshot(&original);
+    assert_eq!(frame_version(&plain), 2);
+    assert_eq!(remus_io::snapshot::snapshot_build(&plain).unwrap(), build);
+    let restored = restore(&plain);
+    assert_eq!(snapshot(&restored), plain);
+    assert!(restored.resolve_solid(handle(&state["solid"])).is_ok());
+
+    let edge = with_section(&mut original);
+    let sectioned = snapshot(&original);
+    assert_eq!(frame_version(&sectioned), 3);
+    assert_eq!(
+        remus_io::snapshot::snapshot_build(&sectioned).unwrap(),
+        build
+    );
+    let restored = restore(&sectioned);
+    assert_eq!(snapshot(&restored), sectioned);
+    assert!(restored.resolve_solid(handle(&state["solid"])).is_ok());
+    let (before, after) = (
+        original.topo().edge(edge).unwrap(),
+        restored.topo().edge(edge).unwrap(),
+    );
+    assert_eq!(after.curve().type_tag(), "perpendicular_cylinder_section");
+    assert_eq!(
+        after.trim().map(|(a, b)| (a.to_bits(), b.to_bits())),
+        before.trim().map(|(a, b)| (a.to_bits(), b.to_bits()))
+    );
+    assert_eq!(after.start(), before.start());
+    assert_eq!(after.end(), before.end());
+}
+
+/// A section edge whose trim no longer runs between its vertices (shifted
+/// along its loop, still within one period) is refused as `invalid` with no
+/// kernel built, and the source keeps snapshotting the same bytes.
+#[test]
+fn a_shifted_section_trim_is_refused_atomically() {
+    let (mut original, _) = session();
+    with_section(&mut original);
+    let bytes = snapshot(&original);
+    let at = bytes
+        .windows(16)
+        .position(|window| {
+            window[..8] == SECTION_TRIM.0.to_le_bytes()
+                && window[8..] == SECTION_TRIM.1.to_le_bytes()
+        })
+        .expect("the section trim in the payload");
+    let mut shifted = bytes.clone();
+    shifted[at..at + 8].copy_from_slice(&(SECTION_TRIM.0 + 0.25).to_le_bytes());
+    shifted[at + 8..at + 16].copy_from_slice(&(SECTION_TRIM.1 + 0.25).to_le_bytes());
+    let content = shifted.len() - 16;
+    reseal(&mut shifted, content);
+    match RemusKernel::from_snapshot_impl(&shifted) {
+        Err(error) => {
+            let message = error.to_string();
+            assert!(message.starts_with("snapshot:invalid:"), "{message}");
+            assert!(message.contains("start vertex"), "{message}");
+        }
+        Ok(_) => panic!("a shifted section trim was restored"),
+    }
+    assert_eq!(snapshot(&original), bytes);
+}
+
+/// Snapshots cached by an earlier build carry its identity (`/ snapshot
+/// format 2`, or `/ snapshot format 1` before that): the public API refuses
+/// each as another build's, before decoding anything, whatever its frame,
+/// and the consumer replays its history (docs/kernel-snapshots.md). This
+/// holds even for a format 1 or format 2 payload the io crate still decodes
+/// for the build that wrote it; the build check is not loosened for them.
+#[test]
+fn snapshots_stamped_by_an_earlier_build_are_another_builds() {
+    let (mut original, _) = session();
+    let plain = snapshot(&original);
+    with_section(&mut original);
+    let sectioned = snapshot(&original);
+    let build = super::snapshot::build_identity();
+    assert!(build.ends_with("/ snapshot format 3"), "{build}");
+    for (frame, bytes, old) in [
+        (1_u32, &plain, "snapshot format 1"),
+        (2, &plain, "snapshot format 2"),
+        (3, &sectioned, "snapshot format 2"),
+    ] {
+        let previous = build.replace("snapshot format 3", old);
+        let mut stale = bytes.clone();
+        stale[8..12].copy_from_slice(&frame.to_le_bytes());
+        stale.splice(13..13 + build.len(), previous.bytes());
+        let content = stale.len() - 16;
+        reseal(&mut stale, content);
+        assert_eq!(
+            remus_io::snapshot::snapshot_build(&stale).unwrap(),
+            previous
+        );
+        assert!(RemusKernel::snapshot_digest(&stale).is_ok());
+        refused(&stale, "build_mismatch");
+    }
 }
 
 /// Recomputes the trailer the way the writer does, through a fresh write of

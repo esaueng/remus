@@ -46,15 +46,24 @@
 //! edge-curve tag 7, then the carrier's defining data (centre, small axis,
 //! large axis as raw `f64` bits, the small and large radii, and a side
 //! byte), rebuilt on read through the section constructor's validation.
-//! Such an edge must hold a valid explicit trim, on write and on read. Only
-//! a session holding a section edge is written as version 3; every other
+//! Such an edge must hold a valid explicit trim, on write and on read, and
+//! a live one's trim must run from its start vertex to its end vertex within
+//! its effective tolerance (the arena replay's certificate,
+//! [`remus_topology::edge::section_endpoint_defect`]): the writer refuses
+//! one that does not, and [`Topology::from_image`] refuses it on read.
+//! Retired tombstones are not certified against their vertices. Only a
+//! session holding a section edge is written as version 3; every other
 //! session is still written as version 2, byte for byte. This build reads
 //! versions 1 to 3.
-//! Reading still requires the writing build's identity, so format 1
-//! compatibility is the payload codec's: a consumer that stamps the format
-//! into its build identity (the WASM bindings do) refuses a format 1
+//!
+//! The frame's format version and the build identity are separate: the
+//! identity is the caller's, stamped unchanged into every snapshot it
+//! writes, whatever its frame. Reading still requires the writing build's
+//! identity, so format 1 and 2 compatibility is the payload codec's: a
+//! consumer that stamps a format generation into its build identity (the
+//! WASM bindings stamp [`NEWEST_SNAPSHOT_FORMAT_VERSION`]) refuses a
 //! snapshot from an earlier build as [`SnapshotError::BuildMismatch`]
-//! before decoding it.
+//! before decoding it, whatever its frame.
 //!
 //! # Reading
 //!
@@ -79,12 +88,17 @@ mod section_tests;
 #[cfg(test)]
 mod tests;
 
-/// The snapshot format version this build writes for a session without a
-/// perpendicular cylinder section edge (and names in its WASM build
-/// identity).
+/// The snapshot frame format version this build writes for a session
+/// without a perpendicular cylinder section edge.
+///
+/// That frame is byte for byte the earlier encoding. Not a build identity:
+/// the WASM bindings name [`NEWEST_SNAPSHOT_FORMAT_VERSION`] in theirs.
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 2;
-/// The newest snapshot format version this build reads, and the version it
-/// writes for a session holding a perpendicular cylinder section edge.
+/// The newest snapshot format version this build reads.
+///
+/// It is also the version written for a session holding a perpendicular
+/// cylinder section edge. The WASM build identity names it as the snapshot
+/// generation that build supports.
 pub const NEWEST_SNAPSHOT_FORMAT_VERSION: u32 =
     crate::perpendicular_section::SNAPSHOT_SECTION_FORMAT_VERSION;
 /// The oldest snapshot format version this build reads.
@@ -201,7 +215,8 @@ pub struct SessionSnapshot {
 ///
 /// [`SnapshotError::InvalidRequest`] for an empty or over-long build
 /// identity, more than [`MAX_SESSION_WORDS`] session words, or a
-/// perpendicular cylinder section edge without a valid explicit trim, and
+/// perpendicular cylinder section edge without a valid explicit trim (or,
+/// live, whose trim does not run between its vertices), and
 /// [`SnapshotError::LimitExceeded`] when the topology holds more slots than
 /// `limits.max_model_entities`, or the encoding or the pcurve copies its
 /// decoding makes exceed `limits.max_input_bytes` (a snapshot

@@ -52,7 +52,46 @@ use crate::limits::ImportLimits;
 
 mod section_codec;
 
-use crate::perpendicular_section::{SNAPSHOT_SECTION_EDGE_TAG, section_trim_defect};
+use crate::perpendicular_section::{
+    SNAPSHOT_SECTION_EDGE_TAG, section_edge_defect as live_section_defect, section_trim_defect,
+};
+
+/// The first perpendicular cylinder section edge the reader would refuse,
+/// named by its slot: any slot whose trim is no authority on its loop
+/// ([`section_trim_defect`], read for tombstones too, as the reader does),
+/// or a live edge whose trim does not run between its vertices
+/// ([`live_section_defect`], which [`Topology::from_image`] applies on
+/// read). Retired tombstones' ends are not certified: no live entity
+/// reaches them.
+///
+/// [`Topology::from_image`]: remus_topology::Topology::from_image
+fn section_edge_defect(view: &TopologyView<'_>) -> Option<String> {
+    let vertex = |index: usize| {
+        view.vertices.items.get(index).map_or(
+            (Point3::new(f64::NAN, f64::NAN, f64::NAN), f64::NAN),
+            |vertex| (vertex.point(), vertex.tolerance()),
+        )
+    };
+    view.edges.iter().find_map(|(slot, edge, live)| {
+        let EdgeCurve::PerpendicularCylinderSection(section) = edge.curve() else {
+            return None;
+        };
+        let defect = if live {
+            live_section_defect(
+                section,
+                edge.trim(),
+                edge.is_closed(),
+                edge.tolerance(),
+                vertex(edge.start().index()),
+                vertex(edge.end().index()),
+            )
+        } else {
+            section_trim_defect(section, edge.trim(), edge.is_closed(), edge.tolerance())
+                .map(str::to_owned)
+        };
+        defect.map(|defect| format!("edge slot {slot}: {defect}"))
+    })
+}
 
 /// Every arena slot in the view, live or retired.
 pub(super) fn slot_count(view: &TopologyView<'_>) -> usize {
@@ -239,11 +278,6 @@ struct Out<'a> {
     pcurve_copies: usize,
     /// A perpendicular cylinder section edge was written (format 3).
     sections: bool,
-    /// The first section edge whose trim the reader would refuse, if any;
-    /// the encoding is then discarded and the snapshot refused.
-    section_defect: Option<String>,
-    /// The arena index of the next edge slot written.
-    edge_slot: usize,
 }
 
 /// An encoded payload and what the frame needs to know about it.
@@ -372,9 +406,13 @@ const fn kind_tag(kind: EntityKind) -> u8 {
 #[allow(clippy::too_many_lines)]
 /// Encodes the payload, and reports the bytes its pcurve back-references
 /// will take once decoded (see the module docs).
-/// Refuses (with the reason) a perpendicular cylinder section edge whose
-/// trim the reader would refuse.
+/// Refuses (with the reason) a perpendicular cylinder section edge the
+/// reader would refuse: a trim that is no authority on its loop, or, on a
+/// live edge, a trim whose ends miss its vertices.
 pub(super) fn encode(view: &TopologyView<'_>, session: &[u64]) -> Result<Encoded, String> {
+    if let Some(defect) = section_edge_defect(view) {
+        return Err(defect);
+    }
     let mut out = Out {
         bytes: Vec::new(),
         curves: Table::default(),
@@ -382,8 +420,6 @@ pub(super) fn encode(view: &TopologyView<'_>, session: &[u64]) -> Result<Encoded
         pcurves: Table::default(),
         pcurve_copies: 0,
         sections: false,
-        section_defect: None,
-        edge_slot: 0,
     };
     out.ordinals(session);
     out.varint(view.mutation_ticks);
@@ -392,15 +428,6 @@ pub(super) fn encode(view: &TopologyView<'_>, session: &[u64]) -> Result<Encoded
         out.real(vertex.tolerance());
     });
     out.arena(view.edges, |out, edge| {
-        let slot = out.edge_slot;
-        out.edge_slot += 1;
-        if let EdgeCurve::PerpendicularCylinderSection(section) = edge.curve()
-            && out.section_defect.is_none()
-            && let Some(defect) =
-                section_trim_defect(section, edge.trim(), edge.is_closed(), edge.tolerance())
-        {
-            out.section_defect = Some(format!("edge slot {slot}: {defect}"));
-        }
         out.index(edge.start().index());
         out.index(edge.end().index());
         write_edge_curve(out, edge.curve());
@@ -527,9 +554,6 @@ pub(super) fn encode(view: &TopologyView<'_>, session: &[u64]) -> Result<Encoded
         out.text(&entry.kind);
         out.varint(recorded.ticks_after());
         write_payload(&mut out, &entry.payload);
-    }
-    if let Some(defect) = out.section_defect {
-        return Err(defect);
     }
     Ok(Encoded {
         format: section_codec::required_format(out.sections),

@@ -33,7 +33,8 @@ const OPEN: (f64, f64) = (0.3125, 2.0625);
 const CLOSED: (f64, f64) = (-0.5, TAU - 0.5);
 
 /// Adds a section edge on `data` with `trim`, its vertices placed where
-/// the trim's ends evaluate (one vertex for a closed loop).
+/// the trim's ends evaluate (one vertex for a closed loop, either way
+/// round).
 fn add_section(
     topo: &mut Topology,
     data: PerpendicularCylinderSectionData,
@@ -43,7 +44,7 @@ fn add_section(
     let origin = Point3::new(0.0, 0.0, 0.0);
     let start_point = curve.evaluate_with_endpoints(trim.0, origin, origin);
     let start = topo.add_vertex(Vertex::new(start_point, 1e-7));
-    let closed = (trim.1 - trim.0 - TAU).abs() < 1e-12;
+    let closed = ((trim.1 - trim.0).abs() - TAU).abs() < 1e-12;
     let end = if closed {
         start
     } else {
@@ -337,4 +338,233 @@ fn section_snapshots_are_held_to_the_budgets() {
         read(&reseal(truncated)),
         Err(SnapshotError::Corrupt { .. })
     ));
+}
+
+/// A session with one closed section loop on the tilted carrier.
+fn one_loop() -> Topology {
+    let mut topo = Topology::new();
+    add_section(&mut topo, tilted(1), CLOSED);
+    topo
+}
+
+fn invalid(bytes: Vec<u8>) -> String {
+    match read(&reseal(bytes)) {
+        Err(SnapshotError::Invalid { reason }) => reason,
+        other => panic!("expected an invalid snapshot, got {other:?}"),
+    }
+}
+
+fn set_real(bytes: &mut [u8], at: usize, value: f64) {
+    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// A re-sealed snapshot whose section trim is still a valid trim on its
+/// loop (finite, nonempty, within one period) but no longer runs between
+/// the edge's vertices is refused before anything is built: shifted along
+/// an open arc or a closed loop, reversed on an open arc, read on the other
+/// side's carrier, or between swapped or other vertices.
+#[test]
+fn section_trims_off_their_vertices_are_refused_on_read() {
+    let mut topo = one_section();
+    topo.add_vertex(Vertex::new(Point3::new(100.0, 0.0, 0.0), 1e-7));
+    let bytes = write(&topo).unwrap();
+    assert!(read(&bytes).is_ok());
+    let tag = section_tag(&bytes);
+    assert_eq!(&bytes[tag - 2..tag], &[0, 1], "start and end vertex slots");
+
+    let mut shifted = bytes.clone();
+    set_real(&mut shifted, tag + TRIM_START, OPEN.0 + 0.25);
+    set_real(&mut shifted, tag + TRIM_END, OPEN.1 + 0.25);
+    let mut reversed = bytes.clone();
+    set_real(&mut reversed, tag + TRIM_START, OPEN.1);
+    set_real(&mut reversed, tag + TRIM_END, OPEN.0);
+    let mut flipped = bytes.clone();
+    assert_eq!(flipped[tag + SIDE], 1, "side -1");
+    flipped[tag + SIDE] = 0;
+    let mut swapped = bytes.clone();
+    swapped[tag - 2..tag].copy_from_slice(&[1, 0]);
+    let mut other = bytes;
+    other[tag - 1] = 2;
+    for (edited, defect) in [
+        (shifted, "trim start lies"),
+        (reversed, "trim start lies"),
+        (flipped, "trim start lies"),
+        (swapped, "trim start lies"),
+        (other, "trim end lies"),
+    ] {
+        let reason = invalid(edited);
+        assert!(
+            reason.starts_with("live edge 0: ") && reason.contains(defect),
+            "{defect}: {reason}"
+        );
+    }
+
+    // A closed loop shifted by a quarter, still exactly one period.
+    let bytes = write(&one_loop()).unwrap();
+    assert!(read(&bytes).is_ok());
+    let tag = section_tag(&bytes);
+    let mut shifted = bytes;
+    set_real(&mut shifted, tag + TRIM_START, CLOSED.0 + 0.25);
+    set_real(&mut shifted, tag + TRIM_END, CLOSED.1 + 0.25);
+    assert!(invalid(shifted).contains("trim start lies"));
+}
+
+/// The vertex and edge tolerances a section edge is certified with are
+/// finite, non-negative and within the arena's entity bound, on read.
+#[test]
+fn section_tolerances_are_bounded_on_read() {
+    let mut topo = Topology::new();
+    let edge = add_section(&mut topo, tilted(-1), OPEN);
+    topo.edge_mut(edge)
+        .unwrap()
+        .set_tolerance(Some(1e-6))
+        .unwrap();
+    let bytes = write(&topo).unwrap();
+    assert!(read(&bytes).is_ok());
+    let tag = section_tag(&bytes);
+    // With an edge tolerance the trim moves eight bytes on.
+    assert_eq!(bytes[tag + SIDE + 1], 1, "an edge tolerance");
+    assert_eq!(
+        bytes[tag + SIDE + 2..tag + SIDE + 10],
+        1e-6_f64.to_le_bytes()
+    );
+    let start = topo.edge(edge).unwrap().start();
+    let point = topo.vertex(start).unwrap().point();
+    let mut needle: Vec<u8> = point.0.iter().flat_map(|v| v.to_le_bytes()).collect();
+    needle.extend_from_slice(&1e-7_f64.to_le_bytes());
+    let vertex = bytes
+        .windows(needle.len())
+        .position(|window| window == needle.as_slice())
+        .expect("the start vertex in the payload");
+    for value in [f64::NAN, f64::INFINITY, -1e-7, 1.0] {
+        let mut edited = bytes.clone();
+        set_real(&mut edited, vertex + 24, value);
+        assert!(
+            invalid(edited).contains("start vertex tolerance"),
+            "{value}"
+        );
+        let mut edited = bytes.clone();
+        set_real(&mut edited, tag + SIDE + 2, value);
+        assert!(invalid(edited).contains("own tolerance"), "{value}");
+    }
+}
+
+/// The writer refuses a live section edge whose trim no longer runs
+/// between its vertices, or whose tolerances the reader would refuse,
+/// naming the edge slot: the reader never sees what it would refuse.
+#[test]
+fn the_writer_refuses_section_ends_the_reader_would() {
+    type Edit = fn(&mut Topology, EdgeId);
+    let cases: [(&str, Edit); 5] = [
+        ("trim start lies", |topo, edge| {
+            let start = topo.edge(edge).unwrap().start();
+            topo.vertex_mut(start)
+                .unwrap()
+                .set_point(Point3::new(0.0, 0.0, 0.0));
+        }),
+        ("trim end lies", |topo, edge| {
+            let edge = topo.edge_mut(edge).unwrap();
+            edge.set_trim(Some((OPEN.0, OPEN.1 + 0.25)));
+        }),
+        ("trim start lies", |topo, edge| {
+            topo.edge_mut(edge)
+                .unwrap()
+                .set_trim(Some((OPEN.1, OPEN.0)));
+        }),
+        ("start vertex tolerance", |topo, edge| {
+            let start = topo.edge(edge).unwrap().start();
+            topo.vertex_mut(start).unwrap().set_tolerance(1.0).unwrap();
+        }),
+        ("own tolerance", |topo, edge| {
+            topo.edge_mut(edge)
+                .unwrap()
+                .set_tolerance(Some(1.0))
+                .unwrap();
+        }),
+    ];
+    for (defect, change) in cases {
+        let mut topo = Topology::new();
+        make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+        let edge = add_section(&mut topo, tee(1), OPEN);
+        change(&mut topo, edge);
+        let slot = edge.index();
+        match write(&topo) {
+            Err(SnapshotError::InvalidRequest { reason }) => assert!(
+                reason.starts_with(&format!("edge slot {slot}: ")) && reason.contains(defect),
+                "{defect}: {reason}"
+            ),
+            other => panic!("{defect}: expected a refusal, got {other:?}"),
+        }
+    }
+}
+
+/// Section edges either way round between their own vertices, open and
+/// closed, one used reversed by a wire, round-trip bit for bit.
+#[test]
+fn genuinely_reversed_sections_round_trip() {
+    let mut topo = Topology::new();
+    let mut edges = Vec::new();
+    for data in [tee(1), tilted(-1)] {
+        edges.push(add_section(&mut topo, data, (OPEN.1, OPEN.0)));
+        edges.push(add_section(&mut topo, data, (CLOSED.1, CLOSED.0)));
+    }
+    for &edge in &[edges[1], edges[3]] {
+        assert!(topo.edge(edge).unwrap().is_closed(), "a closed loop");
+    }
+    topo.add_wire(Wire::new(vec![OrientedEdge::new(edges[0], false)], false).unwrap());
+    let bytes = write(&topo).unwrap();
+    assert_eq!(version_of(&bytes), 3);
+    let restored = read(&bytes).unwrap();
+    assert_eq!(write(&restored.topology).unwrap(), bytes);
+    for edge in edges {
+        let (a, b) = (
+            topo.edge(edge).unwrap().trim().unwrap(),
+            restored.topology.edge(edge).unwrap().trim().unwrap(),
+        );
+        assert_eq!(
+            (a.0.to_bits(), a.1.to_bits()),
+            (b.0.to_bits(), b.1.to_bits())
+        );
+    }
+}
+
+/// A retired section edge (a tombstone) is written and read without
+/// certifying its ends, which a vertex it shared moved away from after it
+/// was retired, and it stays retired: its handle is still refused.
+#[test]
+fn section_tombstones_round_trip_without_reviving() {
+    let mut topo = Topology::new();
+    make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+    let curve = edge_curve(tee(1));
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let start = topo.add_vertex(Vertex::new(
+        curve.evaluate_with_endpoints(OPEN.0, origin, origin),
+        1e-7,
+    ));
+    let end = topo.add_vertex(Vertex::new(
+        curve.evaluate_with_endpoints(OPEN.1, origin, origin),
+        1e-7,
+    ));
+    let checkpoint = topo.clone();
+    let mut edge = Edge::new(start, end, curve);
+    edge.set_trim(Some(OPEN));
+    let edge = topo.add_edge(edge);
+    topo.restore_preserving_handle_slots(&checkpoint);
+    topo.vertex_mut(start)
+        .unwrap()
+        .set_point(Point3::new(-50.0, 0.0, 0.0));
+    assert!(topo.edge(edge).is_err());
+
+    let bytes = write(&topo).unwrap();
+    assert_eq!(version_of(&bytes), 3, "the tombstone's carrier is written");
+    let restored = read(&bytes).unwrap();
+    assert!(restored.topology.edge(edge).is_err(), "still retired");
+    assert!(
+        restored
+            .topology
+            .edges()
+            .id_from_index(edge.index())
+            .is_none()
+    );
+    assert_eq!(write(&restored.topology).unwrap(), bytes);
 }

@@ -42,13 +42,41 @@ Equal radii give the two Steinmetz ellipses, which already persist as
 `Ellipse` edges; equal radii are refused.
 
 **Trim.** The carrier holds no trim. A section edge must store its explicit
-trim, and readers never derive one (`section_trim_defect`, shared by both
-writers and both readers): present, finite, nonempty, and an authority on
-the edge's loop by `Edge::strict_domain` (an open edge spans at most one
-period, either way round; a closed edge exactly one period). The arena's
-replay additionally certifies the trim against the edge's vertices: the
-trim's start must evaluate to the start vertex and its end to the end vertex
-within the effective tolerance, so a reversed or shifted trim is refused.
+trim, and readers never derive one (`remus_topology::edge::section_trim_defect`,
+shared by both writers and both readers): present, finite, nonempty, and an
+authority on the edge's loop by `Edge::strict_domain` (an open edge spans at
+most one period, either way round; a closed edge exactly one period). It is
+read off the carrier and the trim alone, without building a scratch
+topology.
+
+**Endpoints.** A live section edge's trim must also run between its actual
+vertices (`remus_topology::edge::section_endpoint_defect`): the trim's start
+evaluates to the start vertex and its end to the end vertex within the
+effective tolerance (the edge's own, else the larger vertex tolerance), and
+the carrier evaluates finitely, with a finite tangent, at the trim's
+midpoint. Every tolerance it reads (both vertices', and the edge's when set)
+must be finite, non-negative and at most `DEFAULT_MAX_ENTITY_TOLERANCE`, the
+bound arena replay holds every entity to. This is the arena replay's
+certificate (`certify_arena_edge_authority`), now applied by every path that
+emits or admits a live section edge:
+
+| Path | Trim authority | Endpoints |
+|------|----------------|-----------|
+| Arena writer (`encode_document`) | every section edge | every section edge (a document holds live edges only) |
+| Arena replay | every section edge | every section edge |
+| Snapshot writer | every slot, tombstones included | live edges |
+| Snapshot reader (payload) | every slot, tombstones included | — |
+| `Topology::from_image` (snapshot admission and direct image import) | live edges | live edges |
+
+So a trim that is still a valid trim on its loop but no longer meets its
+vertices (shifted along an open arc or a closed loop, reversed on an open
+arc, read on the other side's carrier, or pointed at other vertices) is
+refused on write and on read, and a trim either way round between its own
+vertices (a genuinely reversed edge, or a wire using the edge reversed) is
+admitted. Retired tombstones are not certified against their vertices: no
+live entity reaches them, a vertex they shared may have moved since they
+were retired, and restoring keeps them retired. Edges on every other carrier
+keep their unchecked ends; nothing new is checked on legacy geometry.
 The math section's optional `upper` interval is not persisted.
 
 ## Arena format 6
@@ -80,26 +108,37 @@ The math section's optional `upper` interval is not persisted.
 * Formats 1 and 2 refuse tag 7 as `invalid edge curve`, unchanged. The
   frame reads formats 1–3 (`NEWEST_SNAPSHOT_FORMAT_VERSION`); format 4 and
   later are `UnsupportedFormat`. `SNAPSHOT_FORMAT_VERSION` stays 2: it is
-  the format of a session without a section edge, and the WASM build
-  identity names it.
+  the frame format of a session without a section edge. The WASM build
+  identity names `NEWEST_SNAPSHOT_FORMAT_VERSION` instead (below).
 * The writer refuses (`InvalidRequest`, naming the edge slot) a section edge
-  whose trim the reader would refuse; the reader refuses the same trims.
+  the reader would refuse: a trim with no authority on its loop, or a live
+  edge whose trim misses its vertices. The reader refuses the same snapshots
+  (`Invalid`, from `Topology::from_image`) before building anything.
+
+## WASM build identity
+
+`remus-wasm` stamps one build identity into every snapshot it writes:
+`remus-wasm <crate version> / snapshot format 3`, where 3 is
+`NEWEST_SNAPSHOT_FORMAT_VERSION`, the snapshot generation the build supports
+(the newest frame it reads). The identity names the build, not the frame:
+a session without a section edge is still written as a format 2 frame
+(byte for byte the earlier payload) and one holding a section edge as a
+format 3 frame, both under that identity. `remus-io` callers keep their own
+identities: the io writer's bytes for a session without a section edge are
+unchanged for the same caller identity.
+
+Earlier WASM builds stamped `/ snapshot format 2` (or `/ snapshot format 1`).
+Restore requires the identical identity, so every snapshot cached by an
+earlier WASM build is refused as `build_mismatch` before decoding, and the
+consumer replays its history as documented in `docs/kernel-snapshots.md`;
+the build check is not loosened for payloads the io crate could still
+decode.
 
 ## Remaining gaps
 
-1. **Snapshot endpoint certification.** A snapshot is a verbatim session
-   image: its reader checks each section edge's trim authority but not, as
-   arena replay does, that the trim's ends evaluate to the edge's vertices.
-   Snapshots are only read by the build that wrote them (build identity),
-   and `Topology::from_image` still validates the structure.
-2. **WASM build identity.** `remus-wasm`'s identity still reads
-   `snapshot format 2`; a session holding a section edge writes a format 3
-   payload under it. Identities match exactly, so this is consistent within
-   one build, but the label does not name format 3. Changing it is a
-   package (generated) change, left to the next WASM release.
-3. **STEP and IGES.** Still refuse section edges before writing anything;
+1. **STEP and IGES.** Still refuse section edges before writing anything;
    a STEP representation (NURBS fit with disclosure, or refusal) is a
    separate decision.
-4. **Producers.** No modeling operation emits section edges yet; the pipe-tee
+2. **Producers.** No modeling operation emits section edges yet; the pipe-tee
    boolean must adopt the carrier before these formats see one outside
    tests. The WASM `toBrepJson` view refuses them.

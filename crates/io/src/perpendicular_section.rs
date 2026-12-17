@@ -15,7 +15,8 @@
 //! The record holds no trim. A section edge stores its explicit trim (the
 //! parameter at its start vertex, then at its end vertex), and readers never
 //! derive one: a missing, non-finite, empty or over-long trim is refused on
-//! write and on read.
+//! write and on read, and so is a live edge whose trim's ends do not
+//! evaluate to its vertices within its effective tolerance.
 //!
 //! Documents and sessions without a section edge keep their legacy version
 //! and bytes. See `docs/design/perpendicular-section-persistence.md`.
@@ -23,9 +24,7 @@
 use remus_math::analytic_intersection::{
     PerpendicularCylinderSectionCurve, PerpendicularCylinderSectionData, PerpendicularSectionSide,
 };
-use remus_topology::Topology;
-use remus_topology::edge::{Edge, EdgeCurve};
-use remus_topology::vertex::Vertex;
+use remus_math::vec::Point3;
 
 /// The arena document version that introduces section edges. Documents
 /// without one keep their legacy version (3, 4 or 5), byte for byte.
@@ -70,43 +69,41 @@ pub const fn side_integer(side: PerpendicularSectionSide) -> i64 {
 
 /// What keeps a section edge's stored trim from being its parameter
 /// authority, if anything: it must be stored, finite and nonempty, and
-/// [`Edge::strict_domain`] must accept it for an edge of this carrier (an
-/// open arc spans at most one period, a closed loop exactly one and closes
-/// within the edge's tolerance). Readers apply this before admitting an
-/// edge, and writers before emitting one, so both refuse the same trims.
+/// [`Edge::strict_domain`](remus_topology::edge::Edge::strict_domain) must
+/// accept it for an edge of this carrier (an open arc spans at most one
+/// period, a closed loop exactly one and closes within the edge's
+/// tolerance). Readers apply this to every edge slot before admitting it,
+/// and writers before emitting one, so both refuse the same trims. It reads
+/// no vertex: see [`section_edge_defect`].
 pub fn section_trim_defect(
     curve: &PerpendicularCylinderSectionCurve,
     trim: Option<(f64, f64)>,
     closed: bool,
     tolerance: Option<f64>,
 ) -> Option<&'static str> {
-    let (start, end) = match trim {
-        None => return Some("a perpendicular cylinder section edge needs an explicit trim"),
-        Some(trim) => trim,
-    };
-    if !(start.is_finite() && end.is_finite()) {
-        return Some("a perpendicular cylinder section edge has a non-finite trim");
+    remus_topology::edge::section_trim_defect(curve, trim, closed, tolerance)
+}
+
+/// What keeps a live section edge from being the edge its vertices bound,
+/// if anything: [`section_trim_defect`], then the trim's ends against the
+/// vertices' points (`(point, tolerance)`) within the effective tolerance
+/// ([`remus_topology::edge::section_endpoint_defect`], the certificate
+/// arena replay and [`Topology::from_image`](remus_topology::Topology::from_image)
+/// apply). The writers check every live section edge with this, so they
+/// never emit an edge a reader refuses.
+pub fn section_edge_defect(
+    curve: &PerpendicularCylinderSectionCurve,
+    trim: Option<(f64, f64)>,
+    closed: bool,
+    tolerance: Option<f64>,
+    start: (Point3, f64),
+    end: (Point3, f64),
+) -> Option<String> {
+    if let Some(defect) = section_trim_defect(curve, trim, closed, tolerance) {
+        return Some(defect.to_owned());
     }
-    if start.partial_cmp(&end) == Some(std::cmp::Ordering::Equal) {
-        return Some("a perpendicular cylinder section edge has an empty trim");
-    }
-    let mut scratch = Topology::new();
-    let first = scratch.add_vertex(Vertex::new(curve.data().center, 0.0));
-    let last = if closed {
-        first
-    } else {
-        scratch.add_vertex(Vertex::new(curve.data().center, 0.0))
-    };
-    let mut edge = Edge::with_tolerance(
-        first,
-        last,
-        EdgeCurve::PerpendicularCylinderSection(Box::new(curve.clone())),
-        tolerance,
-    );
-    edge.set_trim(Some((start, end)));
-    edge.strict_domain()
-        .err()
-        .map(|_| "a perpendicular cylinder section edge trim is no authority on its loop")
+    let trim = trim?;
+    remus_topology::edge::section_endpoint_defect(curve, trim, start, end, tolerance)
 }
 
 #[cfg(test)]

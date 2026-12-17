@@ -143,36 +143,55 @@ fn iges_refuses_before_writing_anything() {
 }
 
 /// Remus's own formats carry the carrier: the arena writes version 6 and
-/// the snapshot format 3. The arena reader certifies every trim against its
-/// edge's vertices, which this deliberately broken body's are not on, so it
-/// refuses the document with the caller's topology unchanged; the snapshot
-/// is a verbatim session image and reads back as written.
+/// the snapshot format 3. Both writers, like their readers, certify a live
+/// section edge's trim against its vertices, which this deliberately broken
+/// body's are not on, so they refuse it, naming the edge, before writing
+/// anything. With the edge's vertices moved onto its trim's ends, the arena
+/// document and the snapshot are written and read back as written.
 #[test]
 fn the_arena_and_snapshot_formats_carry_the_carrier() {
-    let (topo, clean, tainted, _) = arena_with_a_section_edge();
+    let (mut topo, clean, tainted, edge) = arena_with_a_section_edge();
+    let limits = remus_io::ImportLimits::default();
+    match remus_io::arena_io::serialize_solids(&topo, &[clean, tainted]) {
+        Err(IoError::InvalidTopology { reason }) => {
+            assert!(reason.contains("trim start lies"), "{reason}");
+        }
+        other => panic!("wrote a section edge off its vertices: {other:?}"),
+    }
+    match write_snapshot(&topo, "test-build", &[], limits) {
+        Err(remus_io::snapshot::SnapshotError::InvalidRequest { reason }) => assert!(
+            reason.starts_with(&format!("edge slot {}: ", edge.index()))
+                && reason.contains("trim start lies"),
+            "{reason}"
+        ),
+        other => panic!("snapshotted a section edge off its vertices: {other:?}"),
+    }
+
+    let (start, end) = {
+        let data = topo.edge(edge).unwrap();
+        (data.start(), data.end())
+    };
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    for (vertex, parameter) in [(start, 0.0), (end, FRAC_PI_2)] {
+        let point = section().evaluate_with_endpoints(parameter, origin, origin);
+        topo.vertex_mut(vertex).unwrap().set_point(point);
+    }
     let bytes = remus_io::arena_io::serialize_solids(&topo, &[clean, tainted]).unwrap();
     assert!(bytes.starts_with(b"{\"version\":6,"));
     let mut target = Topology::new();
-    make_box(&mut target, 1.0, 1.0, 1.0).unwrap();
-    let before = format!("{target:?}");
-    let error = remus_io::arena_io::deserialize_solids(&bytes, &mut target).unwrap_err();
-    assert!(error.to_string().contains("residual"), "{error}");
-    assert_eq!(format!("{target:?}"), before);
+    let solids = remus_io::arena_io::deserialize_solids(&bytes, &mut target).unwrap();
+    assert_eq!(
+        remus_io::arena_io::serialize_solids(&target, &solids).unwrap(),
+        bytes
+    );
 
-    let snapshot =
-        write_snapshot(&topo, "test-build", &[], remus_io::ImportLimits::default()).unwrap();
+    let snapshot = write_snapshot(&topo, "test-build", &[], limits).unwrap();
     assert_eq!(u32::from_le_bytes(snapshot[8..12].try_into().unwrap()), 3);
-    let restored = read_snapshot(&snapshot, "test-build", remus_io::ImportLimits::default())
+    let restored = read_snapshot(&snapshot, "test-build", limits)
         .unwrap()
         .topology;
     assert_eq!(
-        write_snapshot(
-            &restored,
-            "test-build",
-            &[],
-            remus_io::ImportLimits::default()
-        )
-        .unwrap(),
+        write_snapshot(&restored, "test-build", &[], limits).unwrap(),
         snapshot
     );
 }

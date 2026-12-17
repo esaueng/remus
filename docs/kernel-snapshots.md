@@ -30,7 +30,7 @@ lazy module cannot own.
 | `kernel.snapshot()` | `Uint8Array` | Read-only. Deterministic: the same session gives the same bytes. |
 | `RemusKernel.fromSnapshot(bytes)` | new `RemusKernel` | All or nothing. Runs the same module set-up as `new RemusKernel()`. |
 | `RemusKernel.snapshotDigest(bytes)` | 32 hex characters | The verified content digest, from any build. |
-| `RemusKernel.snapshotBuildId()` | string | The identity stamped into snapshots and required by `fromSnapshot`, e.g. `remus-wasm 2026.1.0 / snapshot format 1`. |
+| `RemusKernel.snapshotBuildId()` | string | The identity stamped into snapshots and required by `fromSnapshot`, e.g. `remus-wasm 2026.3.3 / snapshot format 3`. |
 
 Every refusal throws an `Error` whose message starts `snapshot:<code>:`.
 
@@ -43,7 +43,7 @@ Every refusal throws an `Error` whose message starts `snapshot:<code>:`.
 | `unsupported_format` | `fromSnapshot` | Another snapshot format version. |
 | `corrupt` | `fromSnapshot`, `snapshotDigest` | Truncated, extended, digest mismatch, or undecodable. |
 | `build_mismatch` | `fromSnapshot` | Written by another build identity. |
-| `invalid` | `fromSnapshot` | Decodes, but the topology is inconsistent (dangling or out-of-range references, loops or coedges disagreeing with their owners, malformed NURBS, an invalid journal). |
+| `invalid` | `fromSnapshot` | Decodes, but the topology is inconsistent (dangling or out-of-range references, loops or coedges disagreeing with their owners, malformed NURBS, a perpendicular cylinder section edge whose trim does not run between its vertices, an invalid journal). |
 
 ## When to snapshot
 
@@ -71,11 +71,23 @@ Store, next to the project:
    history.
 
 The build identity is the kernel crate version plus the snapshot format
-version. It changes when the format or the crate version changes, but two
-package builds of the same crate version share it, so key stored snapshots by
-the package version as well and discard a snapshot written by a different
-package version: a newer kernel must rebuild the history to give that
-history's newer results.
+generation the build supports: the newest snapshot frame format it reads
+(currently 3). It names the build, not one snapshot's frame. Every snapshot a
+build writes carries the same identity, while the frame's own version field
+records which layout that snapshot uses: a session without a perpendicular
+cylinder section edge is still written as a format 2 frame, and one holding
+such an edge as a format 3 frame. The identity changes when the supported
+generation or the crate version changes, but two package builds of the same
+crate version share it, so key stored snapshots by the package version as
+well and discard a snapshot written by a different package version: a newer
+kernel must rebuild the history to give that history's newer results.
+
+Raising the generation to 3 invalidated every snapshot cached by an earlier
+WASM build. Those carry `/ snapshot format 2` (or `/ snapshot format 1`) in
+their identity, so `fromSnapshot` refuses them as `build_mismatch` before
+decoding anything, even when the frame itself is one this build could
+decode. Treat that like any other refusal: replay the history (see the
+restore flow below) and store a fresh snapshot.
 
 ## Restore flow
 

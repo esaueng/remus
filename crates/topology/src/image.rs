@@ -20,9 +20,13 @@
 //! reference of every slot names a slot of its arena, live entities hang
 //! off live entities along the boundary chain (solid, shell, face, wire or
 //! loop, coedge, edge, vertex), loops and coedges agree with their owners,
-//! NURBS carriers are structurally sound, and the journal satisfies
+//! NURBS carriers are structurally sound, every live perpendicular cylinder
+//! section edge holds a trim that is its parameter authority and runs from
+//! its start vertex to its end vertex within its effective tolerance
+//! ([`crate::edge::section_endpoint_defect`]), and the journal satisfies
 //! [`Journal::from_snapshot`]. A refused image builds nothing.
 
+use remus_math::analytic_intersection::PerpendicularCylinderSectionCurve;
 use remus_math::curves2d::Curve2D;
 
 use remus_math::compact_sort::CompactSort;
@@ -33,7 +37,7 @@ use crate::attributes::{AttributeStore, EntityAttributes};
 use crate::coedge::{Coedge, PeriodicWinding};
 use crate::compound::Compound;
 use crate::compsolid::CompSolid;
-use crate::edge::{Edge, EdgeCurve};
+use crate::edge::{Edge, EdgeCurve, section_endpoint_defect, section_trim_defect};
 use crate::face::{Face, FaceSurface};
 use crate::face_loop::Loop;
 use crate::journal::{EntityKey, EntityKind, Journal, JournalSnapshot};
@@ -597,6 +601,11 @@ fn validate_image(image: &TopologyImage) -> Result<(), TopologyImageError> {
                 TopologyImageError::new(format!("{at} has an invalid NURBS curve: {error}"))
             })?;
         }
+        if live && let EdgeCurve::PerpendicularCylinderSection(section) = &edge.curve {
+            section_edge_defect(image, edge, section).map_or(Ok(()), |defect| {
+                Err(TopologyImageError::new(format!("live {at}: {defect}")))
+            })?;
+        }
     }
     for (index, wire, live) in slots(&image.wires) {
         let at = subject("wire", index);
@@ -707,6 +716,38 @@ fn validate_image(image: &TopologyImage) -> Result<(), TopologyImageError> {
         )));
     }
     Ok(())
+}
+
+/// What keeps a live perpendicular cylinder section edge from being the
+/// edge its vertices bound, if anything: its trim must be its parameter
+/// authority ([`section_trim_defect`]) and run from its start vertex to its
+/// end vertex ([`section_endpoint_defect`]). Its vertex slots are in range
+/// and live (checked before this). Retired tombstones are never read here:
+/// no live entity reaches them.
+fn section_edge_defect(
+    image: &TopologyImage,
+    edge: &EdgeImage,
+    section: &PerpendicularCylinderSectionCurve,
+) -> Option<String> {
+    if let Some(defect) =
+        section_trim_defect(section, edge.trim, edge.start == edge.end, edge.tolerance)
+    {
+        return Some(defect.to_owned());
+    }
+    let (Some(trim), Some(start), Some(end)) = (
+        edge.trim,
+        image.vertices.items.get(edge.start),
+        image.vertices.items.get(edge.end),
+    ) else {
+        return Some("a perpendicular cylinder section edge has no trim or vertices".to_owned());
+    };
+    section_endpoint_defect(
+        section,
+        trim,
+        (start.point(), start.tolerance()),
+        (end.point(), end.tolerance()),
+        edge.tolerance,
+    )
 }
 
 /// The use index is canonical (strictly increasing keys), in range, and
@@ -989,3 +1030,7 @@ fn build(image: TopologyImage) -> Result<Topology, TopologyImageError> {
 #[cfg(test)]
 #[path = "image/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "image/section_tests.rs"]
+mod section_tests;

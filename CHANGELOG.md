@@ -62,6 +62,14 @@ historical predecessor-line records, retained for provenance. The
   readers ignore it. The structure and assembly readers skip a record's
   surface link whose assignment metadata cleanup removed, instead of
   failing; any other link whose definition is missing still refuses.
+* **Session snapshots.** The WASM build identity now names snapshot
+  format 3, the newest format the kernel reads
+  (`remus-wasm <version> / snapshot format 3`). Sessions without a
+  perpendicular cylinder section edge are still written as format 2
+  frames. Snapshots cached by earlier WASM builds are refused with
+  `build_mismatch`: rebuild from modeling history and save a fresh
+  snapshot. Snapshot and arena writers and readers now refuse a section
+  edge whose trim does not run between its vertices.
 
 ## 2026.3.3 (release candidate)
 

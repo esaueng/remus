@@ -2,6 +2,7 @@
 //! Edge — a curve bounded by two vertices.
 
 use remus_math::analytic_intersection::PerpendicularCylinderSectionCurve;
+use remus_math::context::DEFAULT_MAX_ENTITY_TOLERANCE;
 use remus_math::curves::{Circle3D, Ellipse3D, Hyperbola3D, Parabola3D};
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::tolerance::Tolerance;
@@ -595,16 +596,137 @@ pub(crate) fn periodic_curve_domain_is_valid(
             })
         }
         EdgeCurve::PerpendicularCylinderSection(section) => {
-            section.coordinate_bound().is_some()
-                && periodic_domain_is_valid(start, end, closed, tolerance, |parameter| {
-                    section.evaluate(parameter)
-                })
+            section_domain_is_valid(section, start, end, closed, tolerance)
         }
         EdgeCurve::Line
         | EdgeCurve::Hyperbola(_)
         | EdgeCurve::Parabola(_)
         | EdgeCurve::NurbsCurve(_) => false,
     }
+}
+
+fn section_domain_is_valid(
+    section: &PerpendicularCylinderSectionCurve,
+    start: f64,
+    end: f64,
+    closed: bool,
+    tolerance: f64,
+) -> bool {
+    section.coordinate_bound().is_some()
+        && periodic_domain_is_valid(start, end, closed, tolerance, |parameter| {
+            section.evaluate(parameter)
+        })
+}
+
+/// What keeps a perpendicular cylinder section edge's stored trim from
+/// being its parameter authority, if anything.
+///
+/// The trim must be stored, finite and nonempty, and
+/// [`Edge::strict_domain`] must accept it for an edge of this carrier (an
+/// open arc spans at most one period, either way round; a closed loop
+/// exactly one, closing within the edge's tolerance).
+///
+/// This is `strict_domain`'s verdict on a section edge, without building
+/// one. It reads only the carrier and the trim, never the vertices: see
+/// [`section_endpoint_defect`] for the trim's ends.
+#[must_use]
+pub fn section_trim_defect(
+    curve: &PerpendicularCylinderSectionCurve,
+    trim: Option<(f64, f64)>,
+    closed: bool,
+    tolerance: Option<f64>,
+) -> Option<&'static str> {
+    let Some((start, end)) = trim else {
+        return Some("a perpendicular cylinder section edge needs an explicit trim");
+    };
+    if !(start.is_finite() && end.is_finite()) {
+        return Some("a perpendicular cylinder section edge has a non-finite trim");
+    }
+    if start.partial_cmp(&end) == Some(std::cmp::Ordering::Equal) {
+        return Some("a perpendicular cylinder section edge has an empty trim");
+    }
+    let tolerance = tolerance.unwrap_or(Tolerance::new().linear);
+    (!section_domain_is_valid(curve, start, end, closed, tolerance))
+        .then_some("a perpendicular cylinder section edge trim is no authority on its loop")
+}
+
+/// What keeps a perpendicular cylinder section edge's trim from running
+/// between its actual vertices, if anything.
+///
+/// Each vertex is given as its point and tolerance (`(point, tolerance)`),
+/// with the edge's own tolerance if it has one. This is the arena reader's
+/// certificate, shared so that every path admitting or emitting a live
+/// section edge applies the same one:
+///
+/// * the vertex tolerances, and the edge's when it has one, are finite,
+///   non-negative and at most [`DEFAULT_MAX_ENTITY_TOLERANCE`] (the bound
+///   every arena entity is held to);
+/// * the effective tolerance is the edge's, else the larger vertex
+///   tolerance;
+/// * the trim's start evaluates to the start vertex and its end to the end
+///   vertex, each within the effective tolerance; and
+/// * the carrier evaluates finitely, with a finite tangent, at the trim's
+///   midpoint.
+///
+/// So a trim shifted along the carrier, reversed on an open arc, read on
+/// the other side's carrier or run between other vertices is refused, while
+/// a trim either way round between its own vertices is accepted. Callers
+/// check [`section_trim_defect`] first; this assumes a finite trim.
+#[must_use]
+pub fn section_endpoint_defect(
+    curve: &PerpendicularCylinderSectionCurve,
+    trim: (f64, f64),
+    start: (Point3, f64),
+    end: (Point3, f64),
+    tolerance: Option<f64>,
+) -> Option<String> {
+    let bounded = |value: f64| {
+        value.is_finite() && !value.is_sign_negative() && value <= DEFAULT_MAX_ENTITY_TOLERANCE
+    };
+    for (label, value) in [
+        ("start vertex", Some(start.1)),
+        ("end vertex", Some(end.1)),
+        ("own", tolerance),
+    ] {
+        if let Some(value) = value
+            && !bounded(value)
+        {
+            return Some(format!(
+                "a perpendicular cylinder section edge's {label} tolerance {value} is not \
+                 finite, non-negative and at most {DEFAULT_MAX_ENTITY_TOLERANCE}"
+            ));
+        }
+    }
+    let effective = tolerance.unwrap_or_else(|| start.1.max(end.1));
+    for (label, parameter, (point, _)) in [("start", trim.0, start), ("end", trim.1, end)] {
+        let residual = (curve.evaluate(parameter) - point).length();
+        // Anything but `Less` or `Equal` refuses, a NaN residual (a
+        // non-finite vertex point) included.
+        if !matches!(
+            residual.partial_cmp(&effective),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        ) {
+            return Some(format!(
+                "a perpendicular cylinder section edge's trim {label} lies {residual} from its \
+                 {label} vertex, beyond the effective tolerance {effective}"
+            ));
+        }
+    }
+    let midpoint = f64::midpoint(trim.0, trim.1);
+    let finite = curve
+        .evaluate(midpoint)
+        .0
+        .iter()
+        .all(|value| value.is_finite())
+        && curve
+            .tangent(midpoint)
+            .0
+            .iter()
+            .all(|value| value.is_finite());
+    (!finite).then(|| {
+        "a perpendicular cylinder section edge evaluates to non-finite geometry inside its trim"
+            .to_owned()
+    })
 }
 
 fn periodic_curve_is_finite(

@@ -102,8 +102,6 @@ mod tests {
             pcurves: Table::default(),
             pcurve_copies: 0,
             sections: false,
-            section_defect: None,
-            edge_slot: 0,
         };
         write_section(&mut out, &curve(data));
         out.bytes
