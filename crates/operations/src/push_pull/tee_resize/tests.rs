@@ -1197,6 +1197,150 @@ mod journal {
         }
     }
 
+    /// The vertices of `tee`'s crossing edges.
+    fn crossing_vertices(topo: &Topology, tee: &PipeTee) -> BTreeSet<VertexId> {
+        let mut vertices = BTreeSet::new();
+        for oriented in tee.chains.iter().flat_map(|chain| &chain.edges) {
+            let edge = topo.edge(oriented.edge()).unwrap();
+            vertices.extend([edge.start(), edge.end()]);
+        }
+        vertices
+    }
+
+    /// The source's two tangent junctions, anchored before a branch shrink
+    /// to 14 and another to 13, bind the smaller branch's closest approach
+    /// on their own side after each: the same signed extremum, carried from
+    /// cut to cut by the section's trims, not by position.
+    #[test]
+    fn repeated_shrinks_carry_both_signed_closest_approaches() {
+        for (label, text) in FIXTURES {
+            let mut topo = Topology::new();
+            let solid = remus_io::step::read_step_structure(text, &mut topo)
+                .unwrap()
+                .solids[0];
+            let mut wall = cylinder_faces(&topo, solid, 15., Z)[0];
+            let tee = pipe_tee(&topo, solid, wall).unwrap().unwrap();
+            let refs = anchor(&mut topo, solid);
+            let across = tee.run.cylinder.axis().cross(tee.branch_direction);
+            let junctions = [tee.junctions[0], tee.junctions[1]];
+            for (junction, sign) in junctions.into_iter().zip([1., -1.]) {
+                let offset = topo.vertex(junction).unwrap().point() - tee.centre;
+                assert!((offset.dot(across) - sign * 15.).abs() < 1e-9, "{label}");
+            }
+            let mut current = solid;
+            for radius in [14., 13.] {
+                let case = format!("{label} to {radius}");
+                let result = edit(&mut topo, current, wall, radius);
+                outputs(&topo, result.solid, result.op);
+                wall = cylinder_faces(&topo, result.solid, radius, Z)[0];
+                let shrunk = pipe_tee(&topo, result.solid, wall).unwrap().unwrap();
+                assert!(matches!(shrunk.foot, BranchFoot::Buried), "{case}");
+                let crossing = crossing_vertices(&topo, &shrunk);
+                let proven = history::closest_approaches(&topo, &shrunk).unwrap();
+                let rise = (15_f64 * 15. - radius * radius).sqrt();
+                for ((junction, sign), ends) in junctions.into_iter().zip([1., -1.]).zip(proven) {
+                    let key = image(&topo, &refs, EntityKey::vertex(junction.index()));
+                    let vertex = topo.vertex_id_from_index(key.index).unwrap();
+                    assert!(crossing.contains(&vertex), "{case}");
+                    assert_eq!(ends.unwrap().vertices(), [vertex; 2], "{case}");
+                    let offset = topo.vertex(vertex).unwrap().point() - shrunk.centre;
+                    assert!((offset.dot(across) - sign * radius).abs() < 1e-9, "{case}");
+                    assert!(offset.dot(tee.run.cylinder.axis()).abs() < 1e-9, "{case}");
+                    assert!(
+                        (offset.dot(tee.branch_direction) - rise).abs() < 1e-9,
+                        "{case}"
+                    );
+                }
+                current = result.solid;
+            }
+        }
+    }
+
+    /// Unwrapped trims prove no quarter turn on that side, so it carries
+    /// nothing and its source vertex retires. A vertex read at the other
+    /// side's quarter turn is a refusal that leaves everything as it was.
+    #[test]
+    fn unproven_closest_approaches_retire_and_contradictions_refuse() {
+        let mut topo = Topology::new();
+        let solid = remus_io::step::read_step_structure(FIXTURES[1].1, &mut topo)
+            .unwrap()
+            .solids[0];
+        let wall = cylinder_faces(&topo, solid, 15., Z)[0];
+        anchor(&mut topo, solid);
+        let shrunk = edit(&mut topo, solid, wall, 14.);
+        let wall = cylinder_faces(&topo, shrunk.solid, 14., Z)[0];
+        let tee = pipe_tee(&topo, shrunk.solid, wall).unwrap().unwrap();
+        let [Some(plus), Some(minus)] = history::closest_approaches(&topo, &tee).unwrap() else {
+            panic!("both closest approaches")
+        };
+        let (plus, minus) = (plus.vertices()[0], minus.vertices()[0]);
+        // The two section edges through the positive quarter, t = 3π/2.
+        let three_quarters = 3.0 * FRAC_PI_2;
+        let mut into = None;
+        let mut out_of = None;
+        for oriented in tee.chains.iter().flat_map(|chain| &chain.edges) {
+            let edge = topo.edge(oriented.edge()).unwrap();
+            let (from, to) = edge.trim().unwrap();
+            if to.to_bits() == three_quarters.to_bits() {
+                assert_eq!(edge.end(), plus);
+                into = Some((oriented.edge(), (from, to)));
+            }
+            if from.to_bits() == three_quarters.to_bits() {
+                assert_eq!(edge.start(), plus);
+                out_of = Some((oriented.edge(), (from, to)));
+            }
+        }
+        let (into, into_trim) = into.unwrap();
+        let (out_of, out_of_trim) = out_of.unwrap();
+
+        // Contradiction: the edge into the positive quarter claims to end at
+        // the negative one.
+        let mut contradicted = topo.clone();
+        contradicted
+            .edge_mut(into)
+            .unwrap()
+            .set_trim(Some((into_trim.0, FRAC_PI_2)));
+        assert!(history::closest_approaches(&contradicted, &tee).is_err());
+        let journal = contradicted.journal().entries().to_vec();
+        let live = counts(&contradicted);
+        assert!(
+            resize_cylindrical_face_journaled_routed(&mut contradicted, shrunk.solid, wall, 13.)
+                .is_err()
+        );
+        assert_eq!(counts(&contradicted), live);
+        assert_eq!(contradicted.journal().entries(), journal);
+
+        // The same points on unwrapped trims: no quarter turn is proven on
+        // the positive side.
+        for (edge, (from, to)) in [(into, into_trim), (out_of, out_of_trim)] {
+            topo.edge_mut(edge)
+                .unwrap()
+                .set_trim(Some((from - TAU, to - TAU)));
+        }
+        let [None, Some(other)] = history::closest_approaches(&topo, &tee).unwrap() else {
+            panic!("only the negative side is proven")
+        };
+        assert_eq!(other.vertices(), [minus; 2]);
+        // Restating trims outside an operation severs history at a barrier:
+        // anchor the restated body anew.
+        let refs = anchor(&mut topo, shrunk.solid);
+        let next = edit(&mut topo, shrunk.solid, wall, 13.);
+        outputs(&topo, next.solid, next.op);
+        assert_eq!(
+            resolve(&topo, &refs[&EntityKey::vertex(plus.index())]),
+            Resolution::Dangling {
+                deleted_at: next.op
+            }
+        );
+        let carried = image(&topo, &refs, EntityKey::vertex(minus.index()));
+        let wall = cylinder_faces(&topo, next.solid, 13., Z)[0];
+        let result = pipe_tee(&topo, next.solid, wall).unwrap().unwrap();
+        let [_, Some(expected)] = history::closest_approaches(&topo, &result).unwrap() else {
+            panic!("the negative side continues")
+        };
+        assert_eq!(EntityKey::vertex(expected.vertices()[0].index()), carried);
+    }
+
     fn counts(topo: &Topology) -> [usize; 8] {
         [
             topo.num_vertices(),

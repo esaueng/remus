@@ -1042,8 +1042,9 @@ mod history {
     use super::super::connected_wall::{ConnectedWall, RadiusOrder};
     use super::super::{BoundaryClaims, DirectEditEvolution, EvolutionMap, MoveFacesResult};
     use super::{
-        BTreeMap, BTreeSet, BranchFoot, Construction, EdgeCurve, FaceId, PipeTee, SolidId, TeePipe,
-        Tolerance, Topology, VertexId, wire_edges,
+        BTreeMap, BTreeSet, BranchFoot, Construction, EdgeCurve, FRAC_PI_2, FaceId,
+        ParametricCurve, PerpendicularCylinderSectionCurve, PipeTee, SolidId, TeePipe, Tolerance,
+        Topology, VertexId, exact_perpendicular_cylinder_sections, wire_edges,
     };
     use crate::OperationsError;
     use crate::evolution::solid_entity_keys;
@@ -1071,6 +1072,11 @@ mod history {
                 foot: Some(foot),
             }
         }
+
+        #[cfg(test)]
+        pub(super) const fn vertices(&self) -> [VertexId; 2] {
+            self.vertices
+        }
     }
 
     fn ambiguous() -> OperationsError {
@@ -1080,17 +1086,88 @@ mod history {
         }
     }
 
+    /// A smaller branch's two closest approaches to the run's sides, in
+    /// ±(run × branch) order: the vertices where a crossing edge on this
+    /// tee's exact upper section, rebuilt from the source's own carriers
+    /// and equal to the edge's bit for bit, has its trim end at a quarter
+    /// turn. The side is the sign of that quarter turn in the carrier's
+    /// frame, never a vertex's position. A side no such edge ends on (an
+    /// import on other carriers or cuts) carries nothing; no end is
+    /// invented. A vertex away from the trim end it is claimed at, read at
+    /// two quarters, or one quarter read at two vertices is a refusal.
+    pub(super) fn closest_approaches(
+        topo: &Topology,
+        tee: &PipeTee,
+    ) -> Result<[Option<Ends>; 2], OperationsError> {
+        let mut found = [None; 2];
+        let (run, branch) = (&tee.run.cylinder, &tee.branch.cylinder);
+        let Some([upper, _]) = exact_perpendicular_cylinder_sections(run, branch)? else {
+            return Ok([None; 2]);
+        };
+        let Some(expected) = PerpendicularCylinderSectionCurve::from_section(run, branch, &upper)
+            .ok()
+            .flatten()
+        else {
+            return Ok([None; 2]);
+        };
+        let data = expected.data();
+        // At t = π/2 the loop is displaced by r (small × large).
+        let quarter = data
+            .small_axis
+            .cross(data.large_axis)
+            .dot(run.axis().cross(tee.branch_direction));
+        if quarter.abs() < 0.5 {
+            return Err(ambiguous());
+        }
+        let mut read: BTreeMap<VertexId, usize> = BTreeMap::new();
+        for oriented in tee.chains.iter().flat_map(|chain| &chain.edges) {
+            let edge = topo.edge(oriented.edge())?;
+            let EdgeCurve::PerpendicularCylinderSection(curve) = edge.curve() else {
+                continue;
+            };
+            let Some((from, to)) = edge.trim() else {
+                continue;
+            };
+            if !curve.data().bits_eq(data) {
+                continue;
+            }
+            for (vertex, t) in [(edge.start(), from), (edge.end(), to)] {
+                let sine = if t.to_bits() == FRAC_PI_2.to_bits() {
+                    1.0
+                } else if t.to_bits() == (3.0 * FRAC_PI_2).to_bits() {
+                    -1.0
+                } else {
+                    continue;
+                };
+                let side = usize::from(sine * quarter < 0.0);
+                let stored = topo.vertex(vertex)?;
+                let within = stored.tolerance().max(Tolerance::new().linear);
+                if (stored.point() - curve.evaluate(t)).length() > within
+                    || read.insert(vertex, side).is_some_and(|other| other != side)
+                    || found[side]
+                        .replace(vertex)
+                        .is_some_and(|other| other != vertex)
+                {
+                    return Err(ambiguous());
+                }
+            }
+        }
+        Ok(found.map(|vertex| vertex.map(Ends::single)))
+    }
+
     /// In the same ±(run × branch) order as the builder. A buried end has no
-    /// physical corner to carry. At an exposed foot use the incidence of the
-    /// two chain ends with that cap, never the nearest vertex to a new cut.
-    fn source_ends(topo: &Topology, tee: &PipeTee) -> Result<Option<[Ends; 2]>, OperationsError> {
+    /// physical corner to carry, but a smaller branch's closest approaches
+    /// do (see [`closest_approaches`]). At an exposed foot use the incidence
+    /// of the two chain ends with that cap, never the nearest vertex to a
+    /// new cut.
+    fn source_ends(topo: &Topology, tee: &PipeTee) -> Result<[Option<Ends>; 2], OperationsError> {
         match tee.order {
-            RadiusOrder::RunLarger => return Ok(None),
+            RadiusOrder::RunLarger => return closest_approaches(topo, tee),
             RadiusOrder::Equal => {
                 let [plus, minus] = tee.junctions[..] else {
                     return Err(ambiguous());
                 };
-                return Ok(Some([Ends::single(plus), Ends::single(minus)]));
+                return Ok([Some(Ends::single(plus)), Some(Ends::single(minus))]);
             }
             RadiusOrder::BranchLarger => {}
         }
@@ -1142,7 +1219,7 @@ mod history {
         if !ends.is_empty() {
             return Err(ambiguous());
         }
-        Ok(Some([plus, minus]))
+        Ok([Some(plus), Some(minus)])
     }
 
     impl Construction {
@@ -1152,18 +1229,22 @@ mod history {
             map: &mut EvolutionMap,
             claims: &mut BoundaryClaims,
         ) -> Result<(), OperationsError> {
-            let Some(old) = source_ends(topo, &self.tee)? else {
-                return Ok(());
-            };
+            let old = source_ends(topo, &self.tee)?;
             for (before, after) in old.into_iter().zip(self.ends) {
+                let Some(before) = before else {
+                    continue;
+                };
                 // The journal groups many inputs to one output as Merged. A
-                // repeated input going to two outputs is a split.
+                // repeated input going to two outputs is a split. A single
+                // end to a single end states its one pair once.
+                let mut pairs = BTreeSet::new();
                 for (from, to) in before.vertices.into_iter().zip(after.vertices) {
-                    claims.pairs.push((
+                    pairs.insert((
                         EntityKey::vertex(from.index()),
                         EntityKey::vertex(to.index()),
                     ));
                 }
+                claims.pairs.extend(pairs);
                 if let (Some(input), Some(output)) = (before.foot, after.foot) {
                     map.add_modified(input.index(), output.index());
                     // The chord and arc continue separately. A source may
