@@ -38,6 +38,8 @@ mod rim_chain_oracle_tests;
 mod sampling;
 #[cfg(test)]
 mod section_clearance_tests;
+#[cfg(test)]
+mod sphere_loops_separation_tests;
 // Shadow differential of the legacy emitters against the arrangement
 // adapters (O2.3d step 0). Measures only; absent from normal builds.
 #[cfg(any(test, feature = "perf-counters"))]
@@ -2718,6 +2720,198 @@ fn winding_section_chains(
         chains.push(chain);
     }
     (!chains.is_empty()).then_some(chains)
+}
+
+/// The closed chains the sections form among themselves (see
+/// [`sections_form_closed_chains`]): the connected groups of sections that
+/// share endpoints, as section indices. `None` when they do not all close,
+/// and when an end lies where its key at `tol` is not exact: past `2⁵⁰`
+/// tolerances from the origin a coordinate's quotient loses its units, and
+/// past `i64::MAX` the cast saturates, so two ends 4 apart near x = 1e12
+/// share a key at a tolerance of 1e-7 (re-check of remus#2322).
+fn closed_section_chains(sections: &[SectionEdge], tol: f64) -> Option<Vec<Vec<usize>>> {
+    // Union-find over the sections, joined through their shared endpoints.
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let limit = tol.max(1e-12) * 2.0_f64.powi(50);
+    if !sections.iter().all(|s| {
+        [s.start, s.end]
+            .into_iter()
+            .all(|p| p.x().abs() < limit && p.y().abs() < limit && p.z().abs() < limit)
+    }) {
+        return None;
+    }
+    if !sections_form_closed_chains(sections, tol) {
+        return None;
+    }
+    let qscale = 1.0 / tol.max(1e-12);
+    let q3 = |p: Point3| -> (i64, i64, i64) {
+        (
+            (p.x() * qscale).round() as i64,
+            (p.y() * qscale).round() as i64,
+            (p.z() * qscale).round() as i64,
+        )
+    };
+    let mut parent: Vec<usize> = (0..sections.len()).collect();
+    let mut owner: DetHashMap<(i64, i64, i64), usize> = DetHashMap::default();
+    for (i, s) in sections.iter().enumerate() {
+        for key in [q3(s.start), q3(s.end)] {
+            if let Some(&j) = owner.get(&key) {
+                let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                parent[a] = b;
+            } else {
+                owner.insert(key, i);
+            }
+        }
+    }
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for i in 0..sections.len() {
+        let r = root(&mut parent, i);
+        match groups.iter_mut().find(|(root, _)| *root == r) {
+            Some((_, members)) => members.push(i),
+            None => groups.push((r, vec![i])),
+        }
+    }
+    Some(groups.into_iter().map(|(_, members)| members).collect())
+}
+
+/// Whether the closed loops `loops` (section indices) on a sphere face lie in
+/// pairwise disjoint caps, each under a quarter turn across, so that each
+/// bounds a cap of its own and none lies inside another.
+///
+/// Conservative and exact for circle arcs: a loop's cap is centred on the
+/// mean direction of its arc ends and reaches the farthest of its arc ends
+/// and, on each arc, the arc's farthest point from that direction (where
+/// `(p − o) · a` is least: `t = atan2(v·a, u·a) + π` for `p(t) = c + ρ(u cos
+/// t + v sin t)`), if the arc holds it. A loop whose arcs all lie on one
+/// circle reaches at least that rim's own angular radius. Angles are read as
+/// `atan2(|a × b|, a · b)`: `acos` of a dot product near 1 resolves nothing
+/// under about 1.5e-8, so two coaxial rims 0.003 and 0.005 across on a
+/// sphere of radius 1e6 read as caps of no reach 1.5e-8 apart (re-check of
+/// remus#2322). Each cap is also charged a bound on the rounding of the
+/// directions it is read from, which grows with the coordinates' size over
+/// the radius, and two caps must stand apart by their reaches and both
+/// bounds. Any other section kind, a cap a quarter turn across or more, or
+/// two caps nearer than that, answer `false`. Two loops one inside the
+/// other (the two rims of a tube through the sphere, review of remus#2322)
+/// must not take the disc-per-loop split: it would carve both discs and put
+/// both holes on the remainder.
+fn sphere_loops_separate(
+    surface: &FaceSurface,
+    sections: &[SectionEdge],
+    loops: &[Vec<usize>],
+) -> bool {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let FaceSurface::Sphere(sphere) = surface else {
+        return false;
+    };
+    let origin = sphere.center();
+    let radius = sphere.radius();
+    let eps = f64::EPSILON;
+    let angle = |a: Vec3, b: Vec3| a.cross(b).length().atan2(a.dot(b));
+    let magnitude = |p: Point3| p.x().abs().max(p.y().abs()).max(p.z().abs());
+    let origin_size = magnitude(origin);
+    let mut caps: Vec<(Vec3, f64, f64)> = Vec::with_capacity(loops.len());
+    for members in loops {
+        let mut sum = Vec3::new(0.0, 0.0, 0.0);
+        for &i in members {
+            for p in [sections[i].start, sections[i].end] {
+                let Ok(d) = (p - origin).normalize() else {
+                    return false;
+                };
+                sum += d;
+            }
+        }
+        let Ok(axis) = sum.normalize() else {
+            return false;
+        };
+        let mut reach = 0.0_f64;
+        // The largest coordinate an arc point is computed from.
+        let mut size = origin_size + radius;
+        let mut one_circle: Option<&remus_math::curves::Circle3D> = None;
+        let mut same_circle = true;
+        for &i in members {
+            let EdgeCurve::Circle(circle) = &sections[i].curve_3d else {
+                return false;
+            };
+            match one_circle {
+                None => one_circle = Some(circle),
+                Some(first) => {
+                    same_circle &= first.center() == circle.center()
+                        && first.normal() == circle.normal()
+                        && first.radius().to_bits() == circle.radius().to_bits();
+                }
+            }
+            let (t0, t1) = sections[i].domain();
+            let (lo, hi) = (t0.min(t1), t0.max(t1));
+            let span = hi - lo;
+            if !lo.is_finite() || !hi.is_finite() || span > TAU + 1e-12 {
+                return false;
+            }
+            size = size.max(magnitude(circle.center()) + circle.radius() * (1.0 + hi.abs()));
+            let farthest = circle.v_axis().dot(axis).atan2(circle.u_axis().dot(axis)) + PI;
+            let mut points = vec![circle.evaluate(lo), circle.evaluate(hi)];
+            if (farthest - lo).rem_euclid(TAU) <= span {
+                points.push(circle.evaluate(farthest));
+            }
+            for p in points {
+                let Ok(d) = (p - origin).normalize() else {
+                    return false;
+                };
+                reach = reach.max(angle(d, axis));
+            }
+        }
+        if same_circle && let Some(rim) = one_circle {
+            // The rim's own angular radius about its axis: no cap holding
+            // the whole rim reaches less.
+            reach = reach.max(rim.radius().atan2((rim.center() - origin).length()));
+        }
+        // A computed point is off by a few roundings of its largest
+        // coordinate, and its direction by that over the radius; the axis
+        // and the angles add a few more.
+        let rounding = 64.0 * eps * (size + origin_size) / radius + 64.0 * eps;
+        if reach.is_nan() || reach + rounding >= FRAC_PI_2 - 1e-6 {
+            return false;
+        }
+        caps.push((axis, reach, rounding));
+    }
+    caps.iter().enumerate().all(|(i, &(a, ra, ea))| {
+        caps[i + 1..]
+            .iter()
+            .all(|&(b, rb, eb)| angle(a, b) > ra + rb + ea + eb)
+    })
+}
+
+/// Whether `split_face_with_internal_loops`, which chains section ends
+/// within `100 · tol` of each other, can only trace the chains
+/// [`closed_section_chains`] certified at `tol`: every two section ends
+/// within twice that chaining reach of each other are one end, by distance
+/// (two tolerances) as well as by key, which never decides alone. A rim with
+/// an arc whose ends stand 5e-6 apart, at `tol` 1e-7, closes that arc on its
+/// own in the emitter and splits the rim into two wires the gate never saw
+/// (re-check of remus#2322).
+fn emitter_chains_agree(sections: &[SectionEdge], tol: f64) -> bool {
+    let reach = 2.0 * 100.0 * tol;
+    let qscale = 1.0 / tol.max(1e-12);
+    let q3 = |p: Point3| -> (i64, i64, i64) {
+        (
+            (p.x() * qscale).round() as i64,
+            (p.y() * qscale).round() as i64,
+            (p.z() * qscale).round() as i64,
+        )
+    };
+    let ends: Vec<Point3> = sections.iter().flat_map(|s| [s.start, s.end]).collect();
+    ends.iter().enumerate().all(|(i, &p)| {
+        ends[i + 1..].iter().all(|&q| {
+            let gap = (p - q).length();
+            gap > reach || (gap <= 2.0 * tol && q3(p) == q3(q))
+        })
+    })
 }
 
 /// Whether every section endpoint is shared by exactly two sections — the
@@ -7625,7 +7819,30 @@ fn split_face_2d_impl(
         .any(|s| (s.start - s.end).length() > tol.linear);
     let exact_sphere_equator = original_inner_wires.is_empty()
         && special_cases::is_sphere_equator_partition(&surface, &boundary_edges, tol.linear);
-    if (all_boundary_line || exact_sphere_equator) && !is_plane && has_open_section {
+    // So do open arcs that close among themselves into SEVERAL loops, every
+    // end clear of the equator: `split_noseam_face_direct` chains its arcs
+    // into one loop or builds on their boundary crossings, and these have
+    // neither. A box minus a sphere whose corner edges leave the sphere under
+    // the top face cuts four three-arc triangles into the upper hemisphere
+    // (remus#2305); the shortcut kept the hemisphere whole and the corner
+    // slivers came back as open shells. The internal-loops path carves each
+    // loop as its own cap.
+    let separate_interior_loops = exact_sphere_equator
+        && closed_section_chains(sections, tol.linear).is_some_and(|loops| {
+            loops.len() > 1
+                && sphere_loops_separate(&surface, sections, &loops)
+                && emitter_chains_agree(sections, tol.linear)
+        })
+        && sections.iter().all(|s| {
+            [s.start, s.end]
+                .into_iter()
+                .all(|p| !is_point_on_boundary_uv(p, &surface, &boundary_edges, 0.01))
+        });
+    if (all_boundary_line || exact_sphere_equator)
+        && !is_plane
+        && has_open_section
+        && !separate_interior_loops
+    {
         return split_noseam_face_direct(
             &surface,
             &boundary_edges,

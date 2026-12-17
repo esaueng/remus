@@ -6,6 +6,12 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
+* **Box and sphere cuts (#2305).** When a sphere cuts through the sides
+  of a box just below its top, the exact cut now keeps the four small
+  corner pieces as separate solids alongside the lower piece. Earlier
+  versions could omit those corners or refuse the cut. Point classification
+  on reversed spherical patches now agrees with the shell orientation.
+
 * **Editing rounded bosses.** Resizing a cylindrical boss after moving a
   neighbouring face now keeps both seam curves axial. Moving a shoulder
   after a boss resize updates the trims of stretched lines on stationary
