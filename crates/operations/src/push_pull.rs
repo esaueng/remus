@@ -305,10 +305,74 @@ pub fn move_faces_with_evolution(
 /// pairs it proves, and the claims of result entities that have none
 /// (generated, or unresolved with their candidates), so a route that
 /// accounts for every result entity can record each one.
+///
+/// `events` are explicit construction claims over edge and vertex keys
+/// only. A `Deleted` subject is a source entity; every other subject is a
+/// result entity. For a journaled cylindrical resize
+/// ([`crate::journal_ops::resize_cylindrical_face_journaled`]) the events
+/// are recorded beside `pairs` and the inferred cap subdivisions
+/// ([`radius_subdivision_outputs`], which leaves every entity named here
+/// alone). A construction that re-joins surviving wall patches states:
+///
+/// - a connector edge it builds between two surviving patches as
+///   `Generated { sources }` naming the source faces (or edges, vertices)
+///   it was built from, and a connector it removes as `Deleted`;
+/// - a tangent vertex split at a junction as one `Modified { from }` per
+///   piece (or identity pairs), and tangent vertices merged into one as
+///   `Merged { from }` on the result vertex;
+/// - the endpoints of every connector it generates: inference never claims
+///   a result vertex at an explicitly claimed edge. It retires an unclaimed
+///   source vertex only when every edge there is deleted (explicitly or as
+///   a cap subdivision), never by position.
+///
+/// A subject claimed twice, an event subject that is also a pair target, a
+/// `Deleted` source that also continues (as a pair source or an identity
+/// `from`), a key outside the edit's source or result solid, or an identity
+/// across kinds is refused by the resize's journal recording
+/// (`journal_ops::record_cylinder_resize`), atomically.
 #[derive(Debug, Default)]
 pub(crate) struct BoundaryClaims {
     pub pairs: Vec<(EntityKey, EntityKey)>,
     pub events: Vec<(EntityKey, remus_topology::journal::EventDraft)>,
+}
+
+impl BoundaryClaims {
+    /// Source entities whose fate these claims state: identity pair
+    /// sources, the inputs of explicit identity events (`Preserved`,
+    /// `Modified`, `Merged`) and explicitly deleted subjects.
+    pub(crate) fn claimed_sources(&self) -> HashSet<EntityKey> {
+        use remus_topology::journal::EventDraft;
+        let mut claimed: HashSet<_> = self.pairs.iter().map(|&(source, _)| source).collect();
+        for (subject, event) in &self.events {
+            match event {
+                EventDraft::Preserved { from } | EventDraft::Modified { from } => {
+                    claimed.insert(*from);
+                }
+                EventDraft::Merged { from } => claimed.extend(from.iter().copied()),
+                EventDraft::Deleted => {
+                    claimed.insert(*subject);
+                }
+                EventDraft::Generated { .. } | EventDraft::Unresolved { .. } => {}
+            }
+        }
+        claimed
+    }
+
+    /// Result entities these claims account for: identity pair targets and
+    /// every explicit subject that is not a deletion.
+    pub(crate) fn claimed_targets(&self) -> HashSet<EntityKey> {
+        use remus_topology::journal::EventDraft;
+        self.pairs
+            .iter()
+            .map(|&(_, target)| target)
+            .chain(
+                self.events
+                    .iter()
+                    .filter(|(_, event)| *event != EventDraft::Deleted)
+                    .map(|&(subject, _)| subject),
+            )
+            .collect()
+    }
 }
 
 impl From<Vec<(EntityKey, EntityKey)>> for BoundaryClaims {
@@ -2224,22 +2288,82 @@ pub(crate) fn resize_cylindrical_face_with_entity_evolution(
                 (EntityKey::vertex(local.index()), EntityKey::vertex(source))
             }))
             .collect();
-    let pairs = pairs
+    let claims = remap_boundary_claim_sources(pairs, &boundary_sources, &face_sources)?;
+    Ok((result, claims))
+}
+
+/// `claims` made on a private copy of the source, restated over the source
+/// itself: every source key (a pair source, a deleted subject, an identity
+/// input, a generating source) taken through `boundary_sources` (edges and
+/// vertices) or `face_sources` (faces); result keys are kept. A source key
+/// outside the copy is refused, except an unresolved event's candidate,
+/// which is dropped as the face history drops it.
+pub(crate) fn remap_boundary_claim_sources(
+    claims: BoundaryClaims,
+    boundary_sources: &HashMap<EntityKey, EntityKey>,
+    face_sources: &HashMap<usize, usize>,
+) -> Result<BoundaryClaims, crate::OperationsError> {
+    use remus_topology::journal::{EntityKind, EventDraft};
+    let lookup = |local: EntityKey| match local.kind {
+        EntityKind::Face => face_sources
+            .get(&local.index)
+            .map(|&source| EntityKey::face(source)),
+        EntityKind::Edge | EntityKind::Vertex => boundary_sources.get(&local).copied(),
+    };
+    let original = |local: EntityKey| {
+        lookup(local).ok_or_else(|| crate::OperationsError::EditRefused {
+            kind: crate::RefusalKind::Unproven,
+            reason: "cylindrical resize history names a boundary outside its copied source".into(),
+        })
+    };
+    let pairs = claims
         .pairs
         .into_iter()
-        .map(|(local, target)| {
-            boundary_sources
-                .get(&local)
-                .copied()
-                .map(|source| (source, target))
-                .ok_or_else(|| crate::OperationsError::EditRefused {
-                    kind: crate::RefusalKind::Unproven,
-                    reason: "cylindrical resize history names a boundary outside its copied source"
-                        .into(),
-                })
+        .map(|(local, target)| Ok((original(local)?, target)))
+        .collect::<Result<Vec<_>, crate::OperationsError>>()?;
+    let events = claims
+        .events
+        .into_iter()
+        .map(|(subject, event)| {
+            Ok(match event {
+                EventDraft::Deleted => (original(subject)?, EventDraft::Deleted),
+                EventDraft::Preserved { from } => (
+                    subject,
+                    EventDraft::Preserved {
+                        from: original(from)?,
+                    },
+                ),
+                EventDraft::Modified { from } => (
+                    subject,
+                    EventDraft::Modified {
+                        from: original(from)?,
+                    },
+                ),
+                EventDraft::Merged { from } => (
+                    subject,
+                    EventDraft::Merged {
+                        from: from.into_iter().map(original).collect::<Result<_, _>>()?,
+                    },
+                ),
+                EventDraft::Generated { sources } => (
+                    subject,
+                    EventDraft::Generated {
+                        sources: sources
+                            .into_iter()
+                            .map(original)
+                            .collect::<Result<_, _>>()?,
+                    },
+                ),
+                EventDraft::Unresolved { candidates } => (
+                    subject,
+                    EventDraft::Unresolved {
+                        candidates: candidates.into_iter().filter_map(lookup).collect(),
+                    },
+                ),
+            })
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((result, pairs.into()))
+        .collect::<Result<Vec<_>, crate::OperationsError>>()?;
+    Ok(BoundaryClaims { pairs, events })
 }
 
 fn remap_radius_history_sources(
@@ -3017,25 +3141,36 @@ fn resize_cylindrical_face_aligned(
 
 // A complete boundary correspondence proves that unmatched internal cap
 // boundaries were introduced by subdivision, rather than replacing old edges.
+// Entities `claims` already states (identity pairs and explicit construction
+// events) are never claimed again; an explicitly deleted edge counts as gone
+// when deciding whether a vertex retires with its edges.
 pub(crate) fn radius_subdivision_outputs(
     topo: &Topology,
     source: SolidId,
     result: SolidId,
     history: &EvolutionMap,
-    pairs: &[(EntityKey, EntityKey)],
+    claims: &BoundaryClaims,
 ) -> Result<Vec<(EntityKey, remus_topology::journal::EventDraft)>, crate::OperationsError> {
     use remus_topology::explorer::{edge_to_face_map, solid_edges, solid_vertices};
     use remus_topology::journal::EventDraft;
-    let mapped_sources: HashSet<_> = pairs.iter().map(|&(source, _)| source).collect();
+    let mapped_sources = claims.claimed_sources();
     let Some(supports) = radius_support_groups(topo, source, history)? else {
         return Ok(Vec::new());
     };
-    if pairs.is_empty() {
+    if claims.pairs.is_empty() {
         return Ok(Vec::new());
     }
     let source_adjacency = edge_to_face_map(topo, source)?;
     let mut retired = Vec::new();
-    let mut retired_edges = HashSet::new();
+    let mut retired_edges: HashSet<_> = claims
+        .events
+        .iter()
+        .filter(|(subject, event)| {
+            subject.kind == remus_topology::journal::EntityKind::Edge
+                && *event == EventDraft::Deleted
+        })
+        .map(|(subject, _)| subject.index)
+        .collect();
     let mut source_vertex_edges = BTreeMap::<usize, Vec<usize>>::new();
     for edge in solid_edges(topo, source)? {
         let data = topo.edge(edge)?;
@@ -3082,7 +3217,7 @@ pub(crate) fn radius_subdivision_outputs(
             }
         }
     }
-    let mapped_targets: HashSet<_> = pairs.iter().map(|&(_, target)| target).collect();
+    let mapped_targets = claims.claimed_targets();
     let adjacency = edge_to_face_map(topo, result)?;
     let mut generated_edges = BTreeMap::new();
     let mut vertex_edges = BTreeMap::<usize, Vec<usize>>::new();

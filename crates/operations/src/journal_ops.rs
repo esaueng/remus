@@ -1166,30 +1166,199 @@ fn resize_cylindrical_face_local_journaled(
 ) -> Result<JournaledSolidOp, OperationsError> {
     remus_topology::transaction::run_transacted(topo, |topo| {
         let pending = begin_scoped(topo, "resize_cylindrical_face", &[solid])?;
-        let (result, pairs) = crate::push_pull::resize_cylindrical_face_with_entity_evolution(
+        let edit = crate::push_pull::resize_cylindrical_face_with_entity_evolution(
             topo, solid, face, new_radius,
         )?;
-        let additional = crate::push_pull::radius_subdivision_outputs(
+        record_cylinder_resize(topo, pending, solid, edit)
+    })
+}
+
+/// Journals a local cylindrical resize of `source`: the face history, the
+/// identity pairs, the route's explicit construction events and the cap
+/// subdivisions inferred around them
+/// ([`crate::push_pull::radius_subdivision_outputs`]), as one entry.
+///
+/// The explicit events follow the contract on
+/// [`crate::push_pull::BoundaryClaims`] and are checked against the pairs
+/// and the two solids before anything is recorded
+/// ([`cylinder_resize_boundary_outputs`]); an inferred claim never
+/// duplicates or contradicts an explicit one.
+///
+/// # Errors
+///
+/// A typed `EditRefused` when the claims conflict, or a recording error;
+/// the caller's transaction restores topology and journal together.
+pub(crate) fn record_cylinder_resize(
+    topo: &mut Topology,
+    pending: PendingOp,
+    source: SolidId,
+    (result, claims): crate::push_pull::DirectEditEvolution,
+) -> Result<JournaledSolidOp, OperationsError> {
+    let outputs = cylinder_resize_boundary_outputs(topo, source, &result, &claims)?;
+    let op = record_entity_evolution_with_outputs(
+        topo,
+        pending,
+        &result.evolution,
+        &[result.solid],
+        &claims.pairs,
+        &outputs,
+    )?;
+    Ok(JournaledSolidOp {
+        solid: result.solid,
+        op,
+        map: result.evolution,
+    })
+}
+
+/// The boundary events a cylindrical resize records beside its identity
+/// pairs: the explicit construction events, checked, then the inferred cap
+/// subdivisions that neither repeat nor contradict them.
+///
+/// Refused (`EditRefused`, unproven) when an explicit event claims a face,
+/// claims a subject twice or claims a pair's target, names a key outside
+/// the source (inputs, deleted subjects) or the result (other subjects),
+/// states an identity across kinds, or deletes a source that also
+/// continues; or when an inferred claim contradicts any of those. An
+/// inferred claim identical to an explicit one is recorded once.
+fn cylinder_resize_boundary_outputs(
+    topo: &Topology,
+    source: SolidId,
+    result: &crate::push_pull::MoveFacesResult,
+    claims: &crate::push_pull::BoundaryClaims,
+) -> Result<Vec<(EntityKey, EventDraft)>, OperationsError> {
+    use remus_topology::journal::EntityKind;
+    use std::collections::{BTreeMap, BTreeSet};
+    let inferred = || {
+        crate::push_pull::radius_subdivision_outputs(
             topo,
-            solid,
+            source,
             result.solid,
             &result.evolution,
-            &pairs,
-        )?;
-        let op = record_entity_evolution_with_outputs(
-            topo,
-            pending,
-            &result.evolution,
-            &[result.solid],
-            &pairs,
-            &additional,
-        )?;
-        Ok(JournaledSolidOp {
-            solid: result.solid,
-            op,
-            map: result.evolution,
-        })
-    })
+            claims,
+        )
+    };
+    // No construction events (every route today): the legacy entry, with no
+    // extra walk of either solid. Inference never claims a pair's entities.
+    if claims.events.is_empty() {
+        return inferred();
+    }
+    let conflict = |reason: String| OperationsError::EditRefused {
+        kind: crate::RefusalKind::Unproven,
+        reason: format!("cylindrical resize history {reason}"),
+    };
+    let name = |key: EntityKey| format!("{} {}", key.kind.as_str(), key.index);
+    let source_keys: BTreeSet<_> = solid_entity_keys(topo, source)?.into_iter().collect();
+    let result_keys: BTreeSet<_> = solid_entity_keys(topo, result.solid)?.into_iter().collect();
+    let pair_targets: BTreeSet<_> = claims.pairs.iter().map(|&(_, target)| target).collect();
+    let mut surviving: BTreeSet<_> = claims.pairs.iter().map(|&(source, _)| source).collect();
+    let input = |subject: EntityKey, key: EntityKey, same_kind: bool| {
+        if same_kind && key.kind != subject.kind {
+            return Err(conflict(format!(
+                "states {} as an identity of {}",
+                name(subject),
+                name(key)
+            )));
+        }
+        if !source_keys.contains(&key) {
+            return Err(conflict(format!(
+                "derives {} from {}, which is not in the source",
+                name(subject),
+                name(key)
+            )));
+        }
+        Ok(())
+    };
+    let mut explicit = BTreeMap::new();
+    for (subject, event) in &claims.events {
+        let subject = *subject;
+        if subject.kind == EntityKind::Face {
+            return Err(conflict(format!(
+                "claims {} as a boundary entity",
+                name(subject)
+            )));
+        }
+        if explicit.insert(subject, event).is_some() {
+            return Err(conflict(format!("claims {} twice", name(subject))));
+        }
+        if *event == EventDraft::Deleted {
+            if !source_keys.contains(&subject) {
+                return Err(conflict(format!(
+                    "deletes {}, which is not in the source",
+                    name(subject)
+                )));
+            }
+            continue;
+        }
+        if !result_keys.contains(&subject) {
+            return Err(conflict(format!(
+                "claims {}, which is not in the result",
+                name(subject)
+            )));
+        }
+        if pair_targets.contains(&subject) {
+            return Err(conflict(format!(
+                "claims the identity target {} again",
+                name(subject)
+            )));
+        }
+        match event {
+            EventDraft::Preserved { from } | EventDraft::Modified { from } => {
+                input(subject, *from, true)?;
+                surviving.insert(*from);
+            }
+            EventDraft::Merged { from } => {
+                for &key in from {
+                    input(subject, key, true)?;
+                }
+                surviving.extend(from.iter().copied());
+            }
+            EventDraft::Generated { sources } => {
+                for &key in sources {
+                    input(subject, key, false)?;
+                }
+            }
+            EventDraft::Unresolved { candidates } => {
+                for &key in candidates {
+                    input(subject, key, true)?;
+                }
+            }
+            EventDraft::Deleted => {}
+        }
+    }
+    if let Some((&subject, _)) = explicit
+        .iter()
+        .find(|(subject, event)| ***event == EventDraft::Deleted && surviving.contains(*subject))
+    {
+        return Err(conflict(format!(
+            "both deletes and continues {}",
+            name(subject)
+        )));
+    }
+    let mut outputs = claims.events.clone();
+    for (subject, event) in inferred()? {
+        if let Some(&stated) = explicit.get(&subject) {
+            if *stated == event {
+                continue;
+            }
+            return Err(conflict(format!(
+                "infers a claim on {} that its construction contradicts",
+                name(subject)
+            )));
+        }
+        let contradicts = if event == EventDraft::Deleted {
+            surviving.contains(&subject)
+        } else {
+            pair_targets.contains(&subject)
+        };
+        if contradicts {
+            return Err(conflict(format!(
+                "infers a claim on {} that its identity pairs contradict",
+                name(subject)
+            )));
+        }
+        outputs.push((subject, event));
+    }
+    Ok(outputs)
 }
 
 /// Replaces a support surface with exact face, edge, and vertex history.
@@ -1982,6 +2151,9 @@ pub fn record_barrier_over_solid(
     );
     Ok(topo.journal_record_barrier(pending, affected))
 }
+
+#[cfg(test)]
+mod cylinder_resize_claims_tests;
 
 #[cfg(test)]
 mod healing_history_tests {
