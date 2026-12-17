@@ -53,7 +53,7 @@ pub fn move_with_cap_reblend(
     let source_volume = crate::performance::timed("move_faces.cap_join.source_volume", || {
         crate::measure::solid_volume(topo, solid, 0.05)
     })?;
-    let mut copied = translated_solid_copy(topo, solid, &translation)?;
+    let mut copied = translated_solid_copy(topo, solid, &translation, &plan.source_faces)?;
     let image = |face: FaceId| {
         copied
             .face_map
