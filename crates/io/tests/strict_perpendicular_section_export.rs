@@ -1,19 +1,19 @@
 //! Strict exports refuse exact perpendicular cylinder section edges.
 //!
 //! A pipe tee's seam between cylinders of unequal radii is a quartic space
-//! curve (`EdgeCurve::PerpendicularCylinderSection`). STEP AP203/AP214,
-//! IGES and the current arena and snapshot formats have no entity that
-//! states it exactly, so every ordinary writer refuses a body holding one,
-//! naming the edge, before producing any output, rather than approximating
-//! it. A body without such an edge writes exactly as before, even when a
-//! refused body shares its arena.
+//! curve (`EdgeCurve::PerpendicularCylinderSection`). STEP AP203/AP214 and
+//! IGES have no entity that states it exactly, so their writers refuse a
+//! body holding one, naming the edge, before producing any output, rather
+//! than approximating it. Remus's own formats state it exactly (arena
+//! format 6, snapshot format 3). A body without such an edge writes exactly
+//! as before, even when a refused body shares its arena.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::f64::consts::FRAC_PI_2;
 
 use remus_io::IoError;
 use remus_io::exact_edges::first_perpendicular_section_edge;
-use remus_io::snapshot::{SnapshotError, write_snapshot};
+use remus_io::snapshot::{read_snapshot, write_snapshot};
 use remus_math::analytic_intersection::{
     PerpendicularCylinderSectionCurve, PerpendicularCylinderSectionData, PerpendicularSectionSide,
 };
@@ -142,33 +142,39 @@ fn iges_refuses_before_writing_anything() {
     );
 }
 
+/// Remus's own formats carry the carrier: the arena writes version 6 and
+/// the snapshot format 3. The arena reader certifies every trim against its
+/// edge's vertices, which this deliberately broken body's are not on, so it
+/// refuses the document with the caller's topology unchanged; the snapshot
+/// is a verbatim session image and reads back as written.
 #[test]
-fn the_arena_and_snapshot_formats_refuse_with_typed_errors() {
-    let (topo, clean, tainted, edge) = arena_with_a_section_edge();
-    match remus_io::arena_io::serialize_solids(&topo, &[clean, tainted]) {
-        Err(IoError::UnsupportedEdgeCurve {
-            format,
-            curve,
-            edge: e,
-        }) => {
-            assert_eq!(
-                (format, curve, e),
-                ("arena", "perpendicular_cylinder_section", edge.index())
-            );
-        }
-        Err(other) => panic!("arena: wrong refusal {other}"),
-        Ok(bytes) => panic!("arena: wrote {} bytes", bytes.len()),
-    }
-    match write_snapshot(&topo, "test-build", &[], remus_io::ImportLimits::default()) {
-        Err(SnapshotError::InvalidRequest { reason }) => {
-            assert!(
-                reason.contains("perpendicular cylinder section"),
-                "{reason}"
-            );
-        }
-        Err(other) => panic!("snapshot: wrong refusal {other}"),
-        Ok(bytes) => panic!("snapshot: wrote {} bytes", bytes.len()),
-    }
+fn the_arena_and_snapshot_formats_carry_the_carrier() {
+    let (topo, clean, tainted, _) = arena_with_a_section_edge();
+    let bytes = remus_io::arena_io::serialize_solids(&topo, &[clean, tainted]).unwrap();
+    assert!(bytes.starts_with(b"{\"version\":6,"));
+    let mut target = Topology::new();
+    make_box(&mut target, 1.0, 1.0, 1.0).unwrap();
+    let before = format!("{target:?}");
+    let error = remus_io::arena_io::deserialize_solids(&bytes, &mut target).unwrap_err();
+    assert!(error.to_string().contains("residual"), "{error}");
+    assert_eq!(format!("{target:?}"), before);
+
+    let snapshot =
+        write_snapshot(&topo, "test-build", &[], remus_io::ImportLimits::default()).unwrap();
+    assert_eq!(u32::from_le_bytes(snapshot[8..12].try_into().unwrap()), 3);
+    let restored = read_snapshot(&snapshot, "test-build", remus_io::ImportLimits::default())
+        .unwrap()
+        .topology;
+    assert_eq!(
+        write_snapshot(
+            &restored,
+            "test-build",
+            &[],
+            remus_io::ImportLimits::default()
+        )
+        .unwrap(),
+        snapshot
+    );
 }
 
 #[test]

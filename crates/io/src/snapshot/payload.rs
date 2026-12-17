@@ -52,6 +52,8 @@ use crate::limits::ImportLimits;
 
 mod section_codec;
 
+use crate::perpendicular_section::{SNAPSHOT_SECTION_EDGE_TAG, section_trim_defect};
+
 /// Every arena slot in the view, live or retired.
 pub(super) fn slot_count(view: &TopologyView<'_>) -> usize {
     [
@@ -235,9 +237,24 @@ struct Out<'a> {
     pcurves: Table<'a, NurbsCurve2D>,
     /// Bytes the reader will spend copying pcurve back-references.
     pcurve_copies: usize,
-    /// An edge carrier this format version has no encoding for was met;
-    /// the encoding is discarded and the snapshot refused.
-    unencodable_curve: bool,
+    /// A perpendicular cylinder section edge was written (format 3).
+    sections: bool,
+    /// The first section edge whose trim the reader would refuse, if any;
+    /// the encoding is then discarded and the snapshot refused.
+    section_defect: Option<String>,
+    /// The arena index of the next edge slot written.
+    edge_slot: usize,
+}
+
+/// An encoded payload and what the frame needs to know about it.
+pub(super) struct Encoded {
+    /// The payload bytes.
+    pub(super) bytes: Vec<u8>,
+    /// Bytes the reader will spend copying pcurve back-references.
+    pub(super) pcurve_copies: usize,
+    /// The frame's format version: 3 when a section edge was written, else
+    /// 2 (byte for byte the earlier encoding).
+    pub(super) format: u32,
 }
 
 impl<'a> Out<'a> {
@@ -355,16 +372,18 @@ const fn kind_tag(kind: EntityKind) -> u8 {
 #[allow(clippy::too_many_lines)]
 /// Encodes the payload, and reports the bytes its pcurve back-references
 /// will take once decoded (see the module docs).
-/// `None` when an edge carrier has no encoding in this format version (a
-/// perpendicular cylinder section), so no snapshot is written.
-pub(super) fn encode(view: &TopologyView<'_>, session: &[u64]) -> Option<(Vec<u8>, usize)> {
+/// Refuses (with the reason) a perpendicular cylinder section edge whose
+/// trim the reader would refuse.
+pub(super) fn encode(view: &TopologyView<'_>, session: &[u64]) -> Result<Encoded, String> {
     let mut out = Out {
         bytes: Vec::new(),
         curves: Table::default(),
         surfaces: Table::default(),
         pcurves: Table::default(),
         pcurve_copies: 0,
-        unencodable_curve: false,
+        sections: false,
+        section_defect: None,
+        edge_slot: 0,
     };
     out.ordinals(session);
     out.varint(view.mutation_ticks);
@@ -373,6 +392,15 @@ pub(super) fn encode(view: &TopologyView<'_>, session: &[u64]) -> Option<(Vec<u8
         out.real(vertex.tolerance());
     });
     out.arena(view.edges, |out, edge| {
+        let slot = out.edge_slot;
+        out.edge_slot += 1;
+        if let EdgeCurve::PerpendicularCylinderSection(section) = edge.curve()
+            && out.section_defect.is_none()
+            && let Some(defect) =
+                section_trim_defect(section, edge.trim(), edge.is_closed(), edge.tolerance())
+        {
+            out.section_defect = Some(format!("edge slot {slot}: {defect}"));
+        }
         out.index(edge.start().index());
         out.index(edge.end().index());
         write_edge_curve(out, edge.curve());
@@ -500,7 +528,14 @@ pub(super) fn encode(view: &TopologyView<'_>, session: &[u64]) -> Option<(Vec<u8
         out.varint(recorded.ticks_after());
         write_payload(&mut out, &entry.payload);
     }
-    (!out.unencodable_curve).then_some((out.bytes, out.pcurve_copies))
+    if let Some(defect) = out.section_defect {
+        return Err(defect);
+    }
+    Ok(Encoded {
+        format: section_codec::required_format(out.sections),
+        bytes: out.bytes,
+        pcurve_copies: out.pcurve_copies,
+    })
 }
 
 #[inline(never)]
@@ -564,8 +599,11 @@ fn write_payload(out: &mut Out<'_>, payload: &PayloadSnapshot) {
 #[inline(never)]
 fn write_edge_curve<'a>(out: &mut Out<'a>, curve: &'a EdgeCurve) {
     match curve {
-        // No encoding in this format version: `encode` refuses the snapshot.
-        EdgeCurve::PerpendicularCylinderSection(_) => out.unencodable_curve = true,
+        // Format 3 only: `encode` stamps the frame with it.
+        EdgeCurve::PerpendicularCylinderSection(section) => {
+            out.sections = true;
+            section_codec::write_section(out, section);
+        }
         EdgeCurve::Line => out.byte(0),
         EdgeCurve::NurbsCurve(curve) => {
             if let Some(index) = out.curves.intern(curve, curve_hash(curve), same_curve) {
@@ -1041,6 +1079,11 @@ fn read_payload(input: &mut In<'_>) -> Res<(TopologyImage, Vec<u64>)> {
         } else {
             None
         };
+        if let EdgeCurve::PerpendicularCylinderSection(section) = &curve
+            && let Some(defect) = section_trim_defect(section, trim, start == end, tolerance)
+        {
+            return input.fail(defect);
+        }
         Ok(EdgeImage {
             start,
             end,
@@ -1274,6 +1317,9 @@ fn read_edge_curve(input: &mut In<'_>) -> Res<EdgeCurve> {
                 Some(curve) => EdgeCurve::NurbsCurve(curve.clone()),
                 None => return input.fail("unknown NURBS curve reference"),
             }
+        }
+        SNAPSHOT_SECTION_EDGE_TAG => {
+            EdgeCurve::PerpendicularCylinderSection(section_codec::read_section(input)?)
         }
         _ => return input.fail("invalid edge curve"),
     })

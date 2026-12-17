@@ -26,6 +26,7 @@ use remus_math::nurbs::generator::{BossCornerBall, SurfaceGenerator};
 
 use super::*;
 use crate::json::mutation::{apply, mutation};
+use crate::perpendicular_section::ARENA_SECTION_FORMAT_VERSION;
 
 // ===========================================================================
 // Comparison helpers
@@ -550,6 +551,7 @@ fn edge_cases() -> Vec<String> {
         "{}".to_owned(),
         r#"{"version":1}"#.to_owned(),
         r#"{"version":6}"#.to_owned(),
+        r#"{"version":7}"#.to_owned(),
         r#"{"version":0}"#.to_owned(),
         r#"{"version":-1}"#.to_owned(),
         r#"{"version":2.0}"#.to_owned(),
@@ -1190,10 +1192,11 @@ fn oracle_parse_document(bytes: &[u8], limits: ImportLimits) -> Result<ParsedDoc
                 attributes: dump.attributes,
             }
         }
-        WIRE_ROOT_FORMAT_VERSION => {
+        // Version 6 has version 5's fields; only its edges may hold more.
+        version @ (WIRE_ROOT_FORMAT_VERSION | ARENA_SECTION_FORMAT_VERSION) => {
             let dump: SerializedDocumentV5 =
                 serde_json::from_slice(bytes).map_err(|e| IoError::ParseError {
-                    reason: format!("arena v5 deserialization failed: {e}"),
+                    reason: format!("arena v{version} deserialization failed: {e}"),
                 })?;
             ParsedDocument {
                 vertices: dump.vertices,
@@ -1215,7 +1218,7 @@ fn oracle_parse_document(bytes: &[u8], limits: ImportLimits) -> Result<ParsedDoc
         version => {
             return Err(IoError::ParseError {
                 reason: format!(
-                    "unsupported arena dump version {version} (supported: {LEGACY_SINGLE_SOLID_VERSION}, {LEGACY_MULTI_ROOT_VERSION}, {FORMAT_VERSION}, {SHEET_ROOT_FORMAT_VERSION}, {WIRE_ROOT_FORMAT_VERSION})"
+                    "unsupported arena dump version {version} (supported: {LEGACY_SINGLE_SOLID_VERSION}, {LEGACY_MULTI_ROOT_VERSION}, {FORMAT_VERSION}, {SHEET_ROOT_FORMAT_VERSION}, {WIRE_ROOT_FORMAT_VERSION}, {ARENA_SECTION_FORMAT_VERSION})"
                 ),
             });
         }

@@ -1,10 +1,10 @@
 # Exact perpendicular cylinder section edges: Rust migration notes
 
 Status: foundation (R3d). The carrier, topology variant, exhaustive
-migration and strict-export refusal are in place. Booleans do not yet emit
-these edges, the pipe-tee production path stays off, and the arena v6 /
-snapshot v3 codecs and the opt-in compatibility STEP export are separate
-work that builds on the interface below.
+migration, strict STEP/IGES refusal and exact persistence (arena format 6,
+snapshot format 3; see `perpendicular-section-persistence.md`) are in
+place. Booleans do not yet emit these edges, the pipe-tee production path
+stays off, and the opt-in compatibility STEP export is separate work.
 
 ## What changed
 
@@ -29,12 +29,13 @@ new variant is only ever unequal-radius.
 |------|--------|------------|
 | `remus_topology::edge::EdgeCurve` | New variant `PerpendicularCylinderSection` | Add an arm to every exhaustive `match`. Do not add it to a `_ =>` arm without deciding the case: see the audit rule in `CLAUDE.md` ("Wildcard match arms"). |
 | `remus_io::IoError` | New variant `UnsupportedEdgeCurve { format, curve, edge }` | Exhaustive matches on `IoError` need an arm (the gauntlet tool maps it to `FailureCategory::Unsupported`, code `unsupported_edge_curve`). |
-| `remus_io` snapshot payload encoder (crate-private) | Returns `None` for a topology holding the new carrier; `write_snapshot` turns that into `SnapshotError::InvalidRequest` | No public signature change. |
-| `PerpendicularSectionError` | Two new variants, `NotSimilarity` and `OrientationReversing` | Only callers of `similarity_image` see them. |
+| Arena documents | Format 6: a document holding a section edge is written as version 6; the public readers read versions 1–6 | A reader of an older build refuses a version 6 document as unsupported. Documents without the carrier keep their version and bytes. |
+| Session snapshots | Format 3: a session holding a section edge is written as format 3; the reader accepts 1–3. New `remus_io::snapshot::NEWEST_SNAPSHOT_FORMAT_VERSION` (3); `SNAPSHOT_FORMAT_VERSION` stays 2 (the format of a session without the carrier, named by the WASM build identity) | Code that treated `SNAPSHOT_FORMAT_VERSION` as the newest readable format should use `NEWEST_SNAPSHOT_FORMAT_VERSION`. `write_snapshot` refuses a section edge without a valid explicit trim (`InvalidRequest`). |
+| `PerpendicularSectionError` | Two new variants, `NotSimilarity` and `OrientationReversing`, and `reason()`, a static description of each refusal | Only callers of `similarity_image` see the new variants. |
 
-No existing variant, field, file format or default changed. Bodies that do
-not hold the new carrier write byte for byte as before; a test checks this
-for a clean body in the same arena as a refused one.
+No existing variant, field or default changed. Bodies that do not hold the
+new carrier write byte for byte as before in every format; a test checks
+this for a clean body in the same arena as a refused one.
 
 ## The carrier: `PerpendicularCylinderSectionCurve`
 
@@ -92,27 +93,29 @@ round the smaller cylinder, with period `2π`.
   both ends, forward, as for the conics.
 - **Type tag.** `"perpendicular_cylinder_section"`.
 
-### Sibling persistence (arena v6, snapshot v3, compatibility STEP)
+### Persistence (arena v6, snapshot v3)
 
-Persist exactly the six fields of `PerpendicularCylinderSectionData`: three
-coordinates, two unit vectors, two radii and the side as `±1.0`. Store them
-as raw `f64` bits, together with the edge's trim. On read, call
-`PerpendicularCylinderSectionCurve::new`. Never rebuild the curve from
-#2459's evaluator fields. Check the round trip with `bits_eq`. A document
-whose data `new` refuses must be refused, not repaired.
+Both formats persist exactly the six fields of
+`PerpendicularCylinderSectionData`: the centre, the two signed unit axes,
+the two radii (the arena as `serde_json` numbers, the snapshot as raw `f64`
+bits) and the side (`±1` in the arena, one byte in the snapshot), together
+with the edge's explicit trim. Readers call
+`PerpendicularCylinderSectionCurve::new` and nothing else: the curve is
+never rebuilt from #2459's evaluator fields, and data `new` refuses is
+refused, not repaired. Round trips are checked with `bits_eq`. Details,
+trim rules and the remaining gaps: `perpendicular-section-persistence.md`.
 
 ## Strict exports
 
-STEP AP203/AP214, IGES, the arena document and session snapshots have no
-entity for this quartic. Every ordinary writer refuses a body holding one:
+STEP AP203/AP214 and IGES have no entity for this quartic. Their writers
+refuse a body holding one (Remus's own arena and snapshot formats carry it
+exactly; see above):
 
 - `write_step*`, `write_step_assembly`: these scan the roots
   (`remus_io::exact_edges::first_perpendicular_section_edge`) before seam
   relocation or any output. They return
   `IoError::UnsupportedEdgeCurve { format: "STEP", curve: "perpendicular_cylinder_section", edge }`.
 - `write_iges` and `write_iges_brep`: same scan, `format: "IGES"`.
-- The arena serializer: `format: "arena"`.
-- `write_snapshot`: `SnapshotError::InvalidRequest`.
 - The WASM `toBREP` (the STEP writer) and `toBrepJson`: an invalid-input refusal naming the edge.
 
 No writer emits a partial file. The writers' inner `match` arms also refuse
@@ -150,8 +153,9 @@ boolean path meets it yet.
 
 ## Remaining work
 
-- The arena v6 and snapshot v3 codecs, and the opt-in compatibility STEP
-  export (sibling work, separate files).
+- The opt-in compatibility STEP export (sibling work, separate files).
+- The persistence gaps listed in `perpendicular-section-persistence.md`
+  (snapshot endpoint certification, the WASM build identity's format label).
 - Booleans that emit the carrier, and the pipe-tee production path.
   Production stays off, and no budget changes.
 - Mirrors and general rotations of tee bodies are refused. Supporting them

@@ -1,49 +1,51 @@
 //! Snapshot format 3: the binary form of a perpendicular cylinder section
-//! edge carrier ([`PerpendicularSectionRecord`]), staged.
+//! edge carrier ([`PerpendicularCylinderSectionCurve`]).
 //!
 //! The carrier is edge-curve tag 7 ([`SNAPSHOT_SECTION_EDGE_TAG`]; tags 0–5
 //! are the analytic and NURBS carriers, 6 a NURBS curve back-reference),
-//! followed by the record's fields in schema order as raw `f64` bits —
-//! center, small axis, large axis (three each), small radius, large radius —
-//! and one side byte (0 for `+1`, 1 for `-1`): 89 bytes after the tag. The
-//! record is small and is never interned. The edge's explicit trim follows
-//! in the edge's own encoding and must be present.
+//! followed by its defining data in schema order as raw `f64` bits — centre,
+//! small axis, large axis (three each), small radius, large radius — and one
+//! side byte (0 for `+1`, 1 for `-1`): 89 bytes after the tag. The carrier is
+//! small and is never interned. The edge's explicit trim follows in the
+//! edge's own encoding and must be valid (see
+//! [`crate::perpendicular_section::section_trim_defect`]).
 //!
 //! Formats 1 and 2 refuse tag 7 with the same `invalid edge curve` error as
-//! before it existed. Nothing here is reachable from [`super::decode`] or
-//! [`super::encode`] yet: the live edge has no variant to hold the record,
-//! and the frame still refuses format 3. See
-//! `docs/design/perpendicular-section-persistence.md`.
+//! before it existed. Data the section constructor refuses is refused.
 
-#![cfg_attr(not(test), allow(dead_code))]
-
+use remus_math::analytic_intersection::{
+    PerpendicularCylinderSectionCurve, PerpendicularCylinderSectionData, PerpendicularSectionSide,
+};
 use remus_math::vec::{Position, Vector};
 
 use super::{In, Out, Res};
 use crate::perpendicular_section::{
-    PerpendicularSectionRecord, SNAPSHOT_SECTION_EDGE_TAG, SNAPSHOT_SECTION_FORMAT_VERSION,
-    record_defect,
+    SNAPSHOT_SECTION_EDGE_TAG, SNAPSHOT_SECTION_FORMAT_VERSION, section_curve,
 };
 
 /// Bytes a section carrier takes after its tag.
+#[cfg(test)]
 pub(super) const SECTION_BYTES: usize = 11 * 8 + 1;
 
-/// Writes the tag and the record. The caller has refused a malformed record
-/// and a missing trim (the writer must refuse what the reader would).
-pub(super) fn write_section(out: &mut Out<'_>, record: &PerpendicularSectionRecord) {
+/// Writes the tag and the carrier's defining data.
+pub(super) fn write_section(out: &mut Out<'_>, section: &PerpendicularCylinderSectionCurve) {
+    let data = section.data();
     out.byte(SNAPSHOT_SECTION_EDGE_TAG);
-    out.coords(record.center.0);
-    out.coords(record.small_axis.0);
-    out.coords(record.large_axis.0);
-    out.real(record.small_radius);
-    out.real(record.large_radius);
-    out.byte(u8::from(record.side < 0));
+    out.coords(data.center.0);
+    out.coords(data.small_axis.0);
+    out.coords(data.large_axis.0);
+    out.real(data.small_radius);
+    out.real(data.large_radius);
+    out.byte(match data.side {
+        PerpendicularSectionSide::Positive => 0,
+        PerpendicularSectionSide::Negative => 1,
+    });
 }
 
 /// Reads a section carrier whose tag 7 has been read, refusing it under
-/// formats 1 and 2 (as `invalid edge curve`, unchanged) and refusing a
-/// malformed record.
-pub(super) fn read_section(input: &mut In<'_>) -> Res<PerpendicularSectionRecord> {
+/// formats 1 and 2 (as `invalid edge curve`, unchanged) and refusing data
+/// the section constructor refuses.
+pub(super) fn read_section(input: &mut In<'_>) -> Res<Box<PerpendicularCylinderSectionCurve>> {
     if input.version < SNAPSHOT_SECTION_FORMAT_VERSION {
         return input.fail("invalid edge curve");
     }
@@ -53,23 +55,22 @@ pub(super) fn read_section(input: &mut In<'_>) -> Res<PerpendicularSectionRecord
     let small_radius = input.real()?;
     let large_radius = input.real()?;
     let side = match input.byte()? {
-        0 => 1,
-        1 => -1,
+        0 => PerpendicularSectionSide::Positive,
+        1 => PerpendicularSectionSide::Negative,
         _ => return input.fail("invalid section side"),
     };
-    let record = PerpendicularSectionRecord {
+    match section_curve(PerpendicularCylinderSectionData {
         center,
         small_axis,
         large_axis,
         small_radius,
         large_radius,
         side,
-    };
-    match record_defect(&record) {
-        Some(defect) => input.fail(&format!(
-            "invalid perpendicular cylinder section ({defect})"
+    }) {
+        Ok(section) => Ok(Box::new(section)),
+        Err(reason) => input.fail(&format!(
+            "invalid perpendicular cylinder section ({reason})"
         )),
-        None => Ok(record),
     }
 }
 
@@ -87,25 +88,43 @@ pub(super) const fn required_format(has_section: bool) -> u32 {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use super::super::super::{
-        SNAPSHOT_FORMAT_VERSION, SnapshotError, digest_of, read_snapshot, write_snapshot,
-    };
+    use super::super::super::SnapshotError;
     use super::super::{Table, read_edge_curve};
     use super::*;
-    use crate::limits::ImportLimits;
-    use crate::perpendicular_section::same_bits;
-    use crate::perpendicular_section::test_support::{tee, tilted};
+    use crate::perpendicular_section::test_support::{curve, tee, tilted};
+    use remus_topology::edge::EdgeCurve;
 
-    fn encoded(record: &PerpendicularSectionRecord) -> Vec<u8> {
+    fn encoded(data: PerpendicularCylinderSectionData) -> Vec<u8> {
         let mut out = Out {
             bytes: Vec::new(),
             curves: Table::default(),
             surfaces: Table::default(),
             pcurves: Table::default(),
             pcurve_copies: 0,
+            sections: false,
+            section_defect: None,
+            edge_slot: 0,
         };
-        write_section(&mut out, record);
+        write_section(&mut out, &curve(data));
         out.bytes
+    }
+
+    /// Bytes for `data` without validating it (the writer only ever sees
+    /// validated carriers).
+    fn raw(data: PerpendicularCylinderSectionData, side: u8) -> Vec<u8> {
+        let mut bytes = vec![SNAPSHOT_SECTION_EDGE_TAG];
+        for value in data
+            .center
+            .0
+            .iter()
+            .chain(&data.small_axis.0)
+            .chain(&data.large_axis.0)
+            .chain([&data.small_radius, &data.large_radius])
+        {
+            bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+        }
+        bytes.push(side);
+        bytes
     }
 
     fn input(bytes: &[u8], version: u32) -> In<'_> {
@@ -122,7 +141,7 @@ mod tests {
         }
     }
 
-    fn corrupt(result: Res<PerpendicularSectionRecord>) -> String {
+    fn corrupt<T: std::fmt::Debug>(result: Res<T>) -> String {
         match result {
             Err(SnapshotError::Corrupt { reason }) => reason,
             other => panic!("expected a corrupt payload, got {other:?}"),
@@ -130,116 +149,87 @@ mod tests {
     }
 
     #[test]
-    fn records_round_trip_bit_for_bit_under_format_3() {
-        for record in [tilted(1), tilted(-1), tee(1), tee(-1)] {
-            let bytes = encoded(&record);
+    fn carriers_round_trip_bit_for_bit_through_the_edge_reader() {
+        for data in [tilted(1), tilted(-1), tee(1), tee(-1)] {
+            let bytes = encoded(data);
             assert_eq!(bytes.len(), 1 + SECTION_BYTES);
-            assert_eq!(bytes[0], SNAPSHOT_SECTION_EDGE_TAG);
+            assert_eq!(bytes, raw(data, u8::from(data.side.sign() < 0.0)));
             let mut input = input(&bytes, SNAPSHOT_SECTION_FORMAT_VERSION);
-            assert_eq!(input.byte().unwrap(), SNAPSHOT_SECTION_EDGE_TAG);
-            let decoded = read_section(&mut input).unwrap();
-            assert!(same_bits(&decoded, &record), "{decoded:?} vs {record:?}");
+            match read_edge_curve(&mut input).unwrap() {
+                EdgeCurve::PerpendicularCylinderSection(decoded) => {
+                    assert!(decoded.data().bits_eq(&data), "{decoded:?} vs {data:?}");
+                }
+                other => panic!("expected a section, got {other:?}"),
+            }
             assert_eq!(input.remaining(), 0);
         }
     }
 
     #[test]
     fn formats_1_and_2_refuse_the_tag_as_before() {
-        let bytes = encoded(&tee(1));
+        let bytes = encoded(tee(1));
         for version in [1, 2] {
             let mut input = input(&bytes, version);
-            input.byte().unwrap();
             assert_eq!(
-                corrupt(read_section(&mut input)),
+                corrupt(read_edge_curve(&mut input)),
                 "invalid edge curve at payload offset 1"
             );
         }
     }
 
-    /// Until the live edge variant lands, the production edge reader knows
-    /// no tag 7 in any format, so no payload can reach a section record.
     #[test]
-    fn the_production_edge_reader_still_refuses_tag_7() {
-        let bytes = encoded(&tee(1));
-        for version in [1, 2, SNAPSHOT_SECTION_FORMAT_VERSION] {
-            let mut input = input(&bytes, version);
-            match read_edge_curve(&mut input) {
-                Err(SnapshotError::Corrupt { reason }) => {
-                    assert_eq!(reason, "invalid edge curve at payload offset 1");
-                }
-                other => panic!("format {version}: {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn malformed_records_are_refused() {
+    fn malformed_carriers_are_refused() {
         // A side byte other than 0 or 1.
-        let mut bytes = encoded(&tee(1));
+        let mut bytes = encoded(tee(1));
         *bytes.last_mut().unwrap() = 2;
         let mut reader = input(&bytes, SNAPSHOT_SECTION_FORMAT_VERSION);
-        reader.byte().unwrap();
-        assert!(corrupt(read_section(&mut reader)).starts_with("invalid section side"));
+        assert!(corrupt(read_edge_curve(&mut reader)).starts_with("invalid section side"));
 
-        // Equal radii belong to ellipse edges; a non-unit axis; NaN center.
+        // Equal radii belong to ellipse edges; axes off exact
+        // orthogonality; a non-unit axis; NaN centre.
         let mut equal = tee(1);
         equal.large_radius = equal.small_radius;
-        let mut skewed = tee(1);
-        skewed.small_axis = remus_math::vec::Vec3::new(0.0, 1e-3, 1.0);
+        let mut skew = tee(1);
+        skew.large_axis = remus_math::vec::Vec3::new(1.0, 0.0, f64::EPSILON);
+        let mut long = tee(1);
+        long.small_axis = remus_math::vec::Vec3::new(0.0, 0.0, 1.5);
         let mut nan = tee(-1);
         nan.center = remus_math::vec::Point3::new(0.0, f64::NAN, 0.0);
-        for (record, defect) in [
-            (equal, "equal radii are stored as ellipse edges"),
-            (skewed, "small axis is not a finite unit vector"),
-            (nan, "center is not finite"),
+        for (data, reason) in [
+            (
+                equal,
+                "equal radii give elliptic sections; store them as ellipses",
+            ),
+            (skew, "axes are not exactly perpendicular"),
+            (long, "axis is not unit length"),
+            (nan, "perpendicular section data has a non-finite value"),
         ] {
-            let bytes = encoded(&record);
+            let bytes = raw(data, 0);
             let mut reader = input(&bytes, SNAPSHOT_SECTION_FORMAT_VERSION);
-            reader.byte().unwrap();
             assert_eq!(
-                corrupt(read_section(&mut reader)),
+                corrupt(read_edge_curve(&mut reader)),
                 format!(
-                    "invalid perpendicular cylinder section ({defect}) at payload offset {}",
+                    "invalid perpendicular cylinder section ({reason}) at payload offset {}",
                     1 + SECTION_BYTES
                 )
             );
         }
 
         // Every truncation is refused, never read past the payload.
-        let bytes = encoded(&tilted(-1));
+        let bytes = encoded(tilted(-1));
         for end in 1..bytes.len() {
             let mut reader = input(&bytes[..end], SNAPSHOT_SECTION_FORMAT_VERSION);
-            reader.byte().unwrap();
-            assert!(corrupt(read_section(&mut reader)).starts_with("truncated value"));
+            assert!(corrupt(read_edge_curve(&mut reader)).starts_with("truncated value"));
         }
     }
 
     #[test]
     fn sessions_without_sections_keep_format_2() {
-        assert_eq!(required_format(false), SNAPSHOT_FORMAT_VERSION);
-        assert_eq!(SNAPSHOT_FORMAT_VERSION, 2);
-        assert_eq!(required_format(true), SNAPSHOT_SECTION_FORMAT_VERSION);
-    }
-
-    /// The public reader still refuses format 3, digest intact, before any
-    /// payload is decoded.
-    #[test]
-    fn the_frame_still_refuses_format_3() {
-        let mut topo = remus_topology::Topology::new();
-        remus_operations::primitives::make_box(&mut topo, 1.0, 2.0, 3.0).unwrap();
-        let limits = ImportLimits::default();
-        let mut bytes = write_snapshot(&topo, "build", &[7], limits).unwrap();
-        bytes[8..12].copy_from_slice(&SNAPSHOT_SECTION_FORMAT_VERSION.to_le_bytes());
-        let content = bytes.len() - 16;
-        let digest = digest_of(&bytes[..content]);
-        bytes[content..content + 8].copy_from_slice(&digest.0[0].to_le_bytes());
-        bytes[content + 8..].copy_from_slice(&digest.0[1].to_le_bytes());
         assert_eq!(
-            read_snapshot(&bytes, "build", limits).unwrap_err(),
-            SnapshotError::UnsupportedFormat {
-                found: SNAPSHOT_SECTION_FORMAT_VERSION,
-                expected: SNAPSHOT_FORMAT_VERSION,
-            }
+            required_format(false),
+            super::super::super::SNAPSHOT_FORMAT_VERSION
         );
+        assert_eq!(required_format(false), 2);
+        assert_eq!(required_format(true), SNAPSHOT_SECTION_FORMAT_VERSION);
     }
 }

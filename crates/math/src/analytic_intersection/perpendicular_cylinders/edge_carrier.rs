@@ -165,6 +165,28 @@ pub enum PerpendicularSectionError {
     OrientationReversing,
 }
 
+impl PerpendicularSectionError {
+    /// The refusal without its measured values, for codecs whose error
+    /// messages are static text.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::NonFinite => "perpendicular section data has a non-finite value",
+            Self::EqualRadii { .. } => "equal radii give elliptic sections; store them as ellipses",
+            Self::RadiusOrder { .. } => "small radius is not below large radius",
+            Self::RadiusOutOfRange { .. } => "radius is outside the resolvable range",
+            Self::AxisNotUnit { .. } => "axis is not unit length",
+            Self::AxesNotPerpendicular => "axes are not exactly perpendicular",
+            Self::Unresolved => "perpendicular section is unresolved at this scale",
+            Self::Mismatch => "section does not match the cylinders it was built from",
+            Self::NotSimilarity => "the map is not a similarity of the section's axes",
+            Self::OrientationReversing => {
+                "orientation-reversing maps of a perpendicular section are refused"
+            }
+        }
+    }
+}
+
 /// How far, relative to the lengths involved, the image of the normal
 /// `small × large` may stray from orthogonal to the images of the two axes
 /// in [`PerpendicularCylinderSectionCurve::similarity_image`]: rounding of

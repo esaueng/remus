@@ -442,6 +442,35 @@ fn speed_and_curvature_bounds_hold_over_the_loop() {
     }
 }
 
+/// Each refusal has a static reason, distinct from every other, for codecs
+/// that cannot format the measured values.
+#[test]
+fn refusal_reasons_are_static_and_distinct() {
+    let errors = [
+        PerpendicularSectionError::NonFinite,
+        PerpendicularSectionError::EqualRadii { radius: 1.0 },
+        PerpendicularSectionError::RadiusOrder {
+            small: 2.0,
+            large: 1.0,
+        },
+        PerpendicularSectionError::RadiusOutOfRange { value: 0.0 },
+        PerpendicularSectionError::AxisNotUnit { length: 2.0 },
+        PerpendicularSectionError::AxesNotPerpendicular,
+        PerpendicularSectionError::Unresolved,
+        PerpendicularSectionError::Mismatch,
+        PerpendicularSectionError::NotSimilarity,
+        PerpendicularSectionError::OrientationReversing,
+    ];
+    let reasons: Vec<&str> = errors
+        .iter()
+        .map(PerpendicularSectionError::reason)
+        .collect();
+    for (i, a) in reasons.iter().enumerate() {
+        assert!(!a.is_empty());
+        assert!(reasons[i + 1..].iter().all(|b| a != b), "{a} repeated");
+    }
+}
+
 /// A shear can keep all three image lengths and a positive determinant: the
 /// small and large axes map to themselves while the normal tilts to
 /// `(0.6, 0, 0.8)`. Every point at `t = π/2` then moves `0.6 r` along the
@@ -467,9 +496,7 @@ fn a_shear_of_the_normal_is_not_a_similarity() {
     let normal_part = (point - ORIGIN).dot(Z);
     assert!((normal_part - 12.0).abs() < 1e-12);
     assert_eq!(
-        curve
-            .similarity_image(ORIGIN, X, Y, sheared)
-            .unwrap_err(),
+        curve.similarity_image(ORIGIN, X, Y, sheared).unwrap_err(),
         PerpendicularSectionError::NotSimilarity
     );
     // Shears toward the other axis, and a hair past rounding, too.
