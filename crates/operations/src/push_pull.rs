@@ -21,6 +21,13 @@ mod connected_wall;
 mod move_boolean;
 mod radial_clearance;
 pub(crate) mod sphere_rim_resize;
+// The whole-wall resize of a pipe tee's exterior, built on the recognition
+// above. Compiled for its tests only: wiring it into
+// `resize_cylindrical_face` adds about 21.6 kB gzip to the browser kernel,
+// past its size headroom, and every resize of the #2456 fixtures still needs
+// an exact edge carrier for unequal-radius crossings.
+#[cfg(test)]
+mod tee_resize;
 #[cfg(test)]
 mod verify_after_tests;
 mod wall_boolean;
