@@ -353,10 +353,10 @@ pub(super) fn qualify_bore_resize(
         BoreRefusal::Unchanged
     );
     let margin = CONTACT_FACTOR * loosest_tolerance(topo, &faces, tol)?;
-    require!(new_radius > margin, BoreRefusal::InvalidRadius);
-    let gap = (new_radius - other).abs();
-    let snapped = if gap <= tol.linear { other } else { new_radius };
-    require!(gap <= tol.linear || gap > margin, BoreRefusal::NearEqual);
+    let snapped = match effective_radius(new_radius, other, tol.linear, margin) {
+        Ok(radius) => radius,
+        Err(reason) => return Ok(Err(reason)),
+    };
     let target = match bore.selected {
         TeePipe::Run => (snapped, source.1),
         TeePipe::Branch => (source.0, snapped),
@@ -410,7 +410,7 @@ pub(super) fn qualify_bore_resize(
     };
     let span = caps.run[1].level - caps.run[0].level;
     let rise = caps.top.level;
-    let volume_change = bore_volume(source, span, rise) - bore_volume(target, span, rise);
+    let volume_change = bore_volume_change(source, target, span, rise);
     let Ok(across) = run_axis.cross(branch_axis).normalize() else {
         return Ok(Err(BoreRefusal::DisplacedAxes));
     };
@@ -772,6 +772,32 @@ pub(super) fn half_overlap(run: f64, branch: f64) -> f64 {
     let k_integral = PI / (2.0 * a);
     let squares = small.mul_add(small, large * large);
     4.0 * large / 3.0 * k_integral * 2.0f64.mul_add(small * small, -squares * sum)
+}
+
+fn effective_radius(
+    request: f64,
+    other: f64,
+    linear: f64,
+    margin: f64,
+) -> Result<f64, BoreRefusal> {
+    let gap = (request - other).abs();
+    let snapped = if gap <= linear { other } else { request };
+    if request <= margin || snapped <= margin {
+        return Err(BoreRefusal::InvalidRadius);
+    }
+    if gap > linear && gap <= margin {
+        return Err(BoreRefusal::NearEqual);
+    }
+    Ok(snapped)
+}
+
+fn bore_volume_change(source: (f64, f64), target: (f64, f64), span: f64, rise: f64) -> f64 {
+    // Subtract the squared radii before scaling by length. The unchanged
+    // pipe then contributes exactly zero, even on a very long tee.
+    let run = (source.0 - target.0) * (source.0 + target.0) * span;
+    let branch = (source.1 - target.1) * (source.1 + target.1) * rise;
+    let overlap_change = half_overlap(target.0, target.1) - half_overlap(source.0, source.1);
+    PI.mul_add(run + branch, overlap_change)
 }
 
 /// The volume of a bore tee of radii (run, branch) whose run spans `span`

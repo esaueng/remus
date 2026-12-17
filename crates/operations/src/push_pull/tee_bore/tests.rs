@@ -1,6 +1,6 @@
-//! Bore resize qualification on both #2456 fixtures (every bore patch at five
-//! target diameters, held to the analytic clearance, the cap wires, the
-//! frame and an independent volume), the clearance formula against sampled
+//! Bore resize qualification on both #2456 fixtures. Check the regression
+//! diameters and clearance cases on every patch against the cap wires,
+//! frame, analytic clearance and independent volume. Also check sampled
 //! containment, the branch bore wider than the run's exterior that would open
 //! an outlet on the run's axis plane, near-contact targets, buried ends,
 //! floored and upside-down bores, and the refusals: displaced axes, blends,
@@ -300,7 +300,7 @@ fn wire_points(topo: &Topology, wire: WireId) -> Vec<Point3> {
         let data = topo.edge(oriented.edge()).unwrap();
         let start = topo.vertex(data.start()).unwrap().point();
         let end = topo.vertex(data.end()).unwrap().point();
-        let (t0, t1) = data.domain_with_endpoints(start, end);
+        let (t0, t1) = data.strict_domain().unwrap();
         for i in 0..96 {
             let f = f64::from(i) / 96.0;
             let t = if oriented.is_forward() {
@@ -412,6 +412,16 @@ fn fixture_expectation(target: (f64, f64)) -> Result<(f64, TargetFoot), BoreRefu
 
 #[test]
 fn fixture_bore_patches_qualify_by_analytic_clearance() {
+    check_fixture_diameters(DIAMETERS, 40);
+}
+
+#[test]
+fn original_bore_resize_matrix_qualifies() {
+    // Keep in step with BORE_DIAMETERS in regress_pipe_tee_wall_resize.
+    check_fixture_diameters([10.0, 20.0, 23.0, 25.0, 26.0], 50);
+}
+
+fn check_fixture_diameters(diameters: [f64; 5], expected_plans: usize) {
     let mut cases = 0;
     let mut qualified = 0;
     for (label, text) in FIXTURES {
@@ -433,7 +443,7 @@ fn fixture_bore_patches_qualify_by_analytic_clearance() {
             .map(|p| (p, TeePipe::Run))
             .chain(branch.iter().map(|p| (p, TeePipe::Branch)))
         {
-            for diameter in DIAMETERS {
+            for diameter in diameters {
                 cases += 1;
                 let radius = diameter / 2.0;
                 let case = format!("{label} face {} to {diameter}", patch.index());
@@ -541,7 +551,7 @@ fn fixture_bore_patches_qualify_by_analytic_clearance() {
     }
     assert_eq!(
         (cases, qualified),
-        (50, 40),
+        (50, expected_plans),
         "five patches, five diameters, two fixtures"
     );
 }
@@ -924,5 +934,67 @@ fn radii_that_are_no_resize_are_refused() {
             ),
             "{radius}"
         );
+    }
+}
+
+#[test]
+fn effective_radius_stays_above_contact_margin_after_snapping() {
+    let margin = 6.4e-6;
+    for other in [6.35e-6, margin] {
+        assert_eq!(
+            effective_radius(6.425e-6, other, 1e-7, margin),
+            Err(BoreRefusal::InvalidRadius)
+        );
+    }
+    assert_eq!(
+        effective_radius(6.425e-6, 6.45e-6, 1e-7, margin),
+        Ok(6.45e-6)
+    );
+}
+
+#[test]
+fn bore_change_is_independent_of_unchanged_pipe_length() {
+    // Integrate the overlap separately, keeping the long unchanged pipe
+    // out of the reference calculation.
+    let old = 10.0;
+    let new = 10.000_000_2;
+    let expected = PI * (old - new) * (old + new) * 100.0
+        + (overlap_by_slices(new, 9.0) - overlap_by_slices(old, 9.0));
+    for length in [100.0, 1e12] {
+        for (src, dst, span, rise) in [
+            ((old, 9.0), (new, 9.0), 100.0, length),
+            ((9.0, old), (9.0, new), length, 100.0),
+        ] {
+            let growth = bore_volume_change(src, dst, span, rise);
+            let shrink = bore_volume_change(dst, src, span, rise);
+            assert!((growth - expected).abs() < 1e-10, "{growth} vs {expected}");
+            assert!(
+                (shrink + expected).abs() < 1e-10,
+                "{shrink} vs {}",
+                -expected
+            );
+        }
+    }
+}
+
+#[test]
+fn run_larger_exterior_preserves_caps_when_branch_bore_shrinks() {
+    let mut topo = Topology::new();
+    let solid = native_tee(&mut topo, (20.0, 15.0), (12.0, 12.0), ON_AXIS);
+    let (run, branch) = bore_patches(&topo, solid, (12.0, 12.0));
+    let removed: BTreeSet<_> = run.iter().chain(&branch).copied().collect();
+    for &patch in &branch {
+        let label = "run larger, branch bore shrink";
+        let p = plan(&topo, solid, patch, 11.0, label);
+        assert_eq!(p.exterior.order, RadiusOrder::RunLarger);
+        assert_eq!(p.foot, TargetFoot::Buried);
+        assert_eq!(p.target, (12.0, 11.0));
+        assert_eq!(p.removed.iter().copied().collect::<BTreeSet<_>>(), removed);
+        for cap in &p.run_caps {
+            assert_cap(&topo, &p, cap, p.run_axis, (20.0, 12.0), label);
+            assert_eq!(topo.face(cap.face).unwrap().outer_wire(), cap.outer);
+        }
+        assert_cap(&topo, &p, &p.top, p.branch_axis, (15.0, 12.0), label);
+        assert_eq!(topo.face(p.top.face).unwrap().outer_wire(), p.top.outer);
     }
 }
