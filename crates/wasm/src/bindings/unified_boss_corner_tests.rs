@@ -128,6 +128,37 @@ fn round(seam_deg: f64, unify: bool, radius: f64) -> Rounded {
 
     let solid = kernel.resolve_solid(filleted).unwrap();
     let topo = kernel.topo();
+    if unify && (radius - 1.0).abs() < f64::EPSILON {
+        // Near the cylinder wall (#2446) a mesh chord can pass inside
+        // the query. Robust classification must follow the solid. The
+        // winding-only binding must still measure its mesh.
+        let wall = (BOSS * BOSS - 0.96_f64.powi(2)).sqrt();
+        for (x, expected) in [
+            (11.96, "inside"),
+            (wall - 5e-5, "inside"),
+            (wall, "boundary"),
+            (wall + 5e-5, "outside"),
+        ] {
+            let robust = kernel
+                .classify_point_robust(filleted, x, -0.96, 23.68, 1e-6)
+                .unwrap();
+            assert_eq!(robust, expected, "{label}: robust at {x}");
+            let winding = kernel
+                .classify_point_winding(filleted, x, -0.96, 23.68, 1e-6)
+                .unwrap();
+            let point = Point3::new(x, -0.96, 23.68);
+            let mesh_side = if expected == "boundary" {
+                "boundary"
+            } else if remus_operations::classify::winding_number(topo, solid, point, 0.1).unwrap()
+                > 0.5
+            {
+                "inside"
+            } else {
+                "outside"
+            };
+            assert_eq!(winding, mesh_side, "{label}: winding at {x}");
+        }
+    }
     let mut census = BTreeMap::new();
     for face in solid_faces(topo, solid).unwrap() {
         let key = match topo.face(face).unwrap().surface() {

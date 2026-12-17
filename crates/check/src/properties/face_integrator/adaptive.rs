@@ -40,6 +40,28 @@ impl Sample {
         }
     }
 
+    // Keep one copy of the moment arithmetic in the browser kernel.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[allow(clippy::inline_always)]
+    fn add_node(
+        &mut self,
+        (point, du, dv): (Point3, remus_math::vec::Vec3, remus_math::vec::Vec3),
+        weight: f64,
+        reference: Point3,
+        cone_apex: Option<Point3>,
+    ) {
+        let mut acc = Accumulator::default();
+        acc.add_sample::<false>(point, du, dv, weight, reference);
+        stable_cone_volume(&mut acc, cone_apex, reference);
+        for (i, x) in values(&acc).into_iter().enumerate() {
+            self.value[i] += x;
+            self.magnitude[i] += x.abs();
+        }
+    }
+
+    // Both refinement paths combine the same 14 pairs of components.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn add(&mut self, other: &Self) {
         for i in 0..14 {
             self.value[i] += other.value[i];
@@ -183,73 +205,79 @@ impl<S: ParametricSurface + ?Sized> Integrator<'_, S> {
         let mut result = Sample::zero();
         for gu in gauss_legendre_points(self.options.gauss_order) {
             for gv in gauss_legendre_points(self.options.gauss_order) {
-                let mut a = Accumulator::default();
-                a.add::<_, false>(
-                    self.surface,
+                let (p, du, dv, _, _) = self.surface.span_hinted_point_and_partials_with_scratch(
                     uh.mul_add(gu.x, f64::midpoint(u.0, u.1)),
                     vh.mul_add(gv.x, f64::midpoint(v.0, v.1)),
-                    gu.w * gv.w * uh * vh,
-                    self.reference,
                     &mut self.scratch,
                 );
-                stable_cone_volume(&mut a, self.cone_apex, self.reference);
-                for (i, x) in values(&a).into_iter().enumerate() {
-                    result.value[i] += x;
-                    result.magnitude[i] += x.abs();
-                }
+                result.add_node(
+                    (p, du, dv),
+                    gu.w * gv.w * uh * vh,
+                    self.reference,
+                    self.cone_apex,
+                );
             }
         }
         result.ensure_finite()?;
         Ok(result)
     }
-
-    fn refine(
-        &mut self,
-        rect: Rect,
-        coarse: &Sample,
-        depth: usize,
-        budget: Option<Components>,
-    ) -> Result<Sample, CheckError> {
-        let rects = quadrants(rect)?;
-        let mut children = Vec::with_capacity(4);
-        let mut fine = Sample::zero();
-        for r in rects {
-            let sample = self.sample(r)?;
-            fine.add(&sample);
-            children.push(sample);
-        }
-        fine.ensure_finite()?;
-        let budget = budget.unwrap_or_else(|| fine.budgets(self.options.adaptive_eps));
-        if fine
-            .value
-            .iter()
-            .zip(coarse.value)
-            .zip(budget)
-            .all(|((&f, c), b)| (f - c).abs() <= b)
-        {
-            return Ok(fine);
-        }
-        if depth >= self.options.max_depth.min(32) {
-            return Err(CheckError::IntegrationFailed(
-                "adaptive max_depth (or safety depth 32) exhausted before convergence".into(),
-            ));
-        }
-        let child_budget = budget.map(|b| b * 0.25);
-        let mut refined = Sample::zero();
-        for (r, sample) in rects.into_iter().zip(children) {
-            refined.add(&self.refine(r, &sample, depth + 1, Some(child_budget))?);
-        }
-        refined.ensure_finite()?;
-        Ok(refined)
-    }
 }
 
-// Share the refinement tree across carriers in the WASM kernel. Keep the
-// concrete surface on native targets so the inner Gauss loop can inline it.
-#[allow(clippy::cast_precision_loss)]
-pub(super) fn integrate(
-    #[cfg(target_arch = "wasm32")] surface: &dyn ParametricSurface,
-    #[cfg(not(target_arch = "wasm32"))] surface: &impl ParametricSurface,
+// On WASM share the recursion, dispatching once per rectangle. A concrete
+// sampler can still inline the surface evaluations inside the Gauss loop.
+fn refine(
+    #[cfg(target_arch = "wasm32")] sample_rect: &mut dyn FnMut(Rect) -> Result<Sample, CheckError>,
+    #[cfg(not(target_arch = "wasm32"))] sample_rect: &mut impl FnMut(Rect) -> Result<Sample, CheckError>,
+    options: &PropertiesOptions,
+    rect: Rect,
+    coarse: &Sample,
+    depth: usize,
+    budget: Option<Components>,
+) -> Result<Sample, CheckError> {
+    let rects = quadrants(rect)?;
+    let mut children = Vec::with_capacity(4);
+    let mut fine = Sample::zero();
+    for r in rects {
+        let sample = sample_rect(r)?;
+        fine.add(&sample);
+        children.push(sample);
+    }
+    fine.ensure_finite()?;
+    let budget = budget.unwrap_or_else(|| fine.budgets(options.adaptive_eps));
+    if fine
+        .value
+        .iter()
+        .zip(coarse.value)
+        .zip(budget)
+        .all(|((&f, c), b)| (f - c).abs() <= b)
+    {
+        return Ok(fine);
+    }
+    if depth >= options.max_depth.min(32) {
+        return Err(CheckError::IntegrationFailed(
+            "adaptive max_depth (or safety depth 32) exhausted before convergence".into(),
+        ));
+    }
+    let child_budget = budget.map(|b| b * 0.25);
+    let mut refined = Sample::zero();
+    for (r, sample) in rects.into_iter().zip(children) {
+        refined.add(&refine(
+            sample_rect,
+            options,
+            r,
+            &sample,
+            depth + 1,
+            Some(child_budget),
+        )?);
+    }
+    refined.ensure_finite()?;
+    Ok(refined)
+}
+
+// Callers can share this integrator across carriers through a trait
+// object or keep a concrete surface in the inner quadrature loop.
+pub(super) fn integrate<S: ParametricSurface + ?Sized>(
+    surface: &S,
     (u, v): Rect,
     sign: f64,
     scale: PatchScale,
@@ -257,13 +285,6 @@ pub(super) fn integrate(
     reference: Point3,
     cone_apex: Option<Point3>,
 ) -> Result<FaceContribution, CheckError> {
-    if ![u.0, u.1, v.0, v.1].iter().all(|x| x.is_finite()) || u.0 >= u.1 || v.0 >= v.1 {
-        return Err(CheckError::IntegrationFailed(
-            "invalid adaptive parameter domain".into(),
-        ));
-    }
-    let nu = patch_count(u.1 - u.0, scale.u);
-    let nv = patch_count(v.1 - v.0, scale.v);
     let mut integrator = Integrator {
         surface,
         options,
@@ -272,6 +293,25 @@ pub(super) fn integrate(
         scratch: DerivativeScratch::new(),
         work: Work::new(options.gauss_order),
     };
+    rectangles(&mut |r| integrator.sample(r), (u, v), sign, scale, options)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn rectangles(
+    #[cfg(target_arch = "wasm32")] sample_rect: &mut dyn FnMut(Rect) -> Result<Sample, CheckError>,
+    #[cfg(not(target_arch = "wasm32"))] sample_rect: &mut impl FnMut(Rect) -> Result<Sample, CheckError>,
+    (u, v): Rect,
+    sign: f64,
+    scale: PatchScale,
+    options: &PropertiesOptions,
+) -> Result<FaceContribution, CheckError> {
+    if ![u.0, u.1, v.0, v.1].iter().all(|x| x.is_finite()) || u.0 >= u.1 || v.0 >= v.1 {
+        return Err(CheckError::IntegrationFailed(
+            "invalid adaptive parameter domain".into(),
+        ));
+    }
+    let nu = patch_count(u.1 - u.0, scale.u);
+    let nv = patch_count(v.1 - v.0, scale.v);
     let mut total = Sample::zero();
     for iu in 0..nu {
         for iv in 0..nv {
@@ -285,8 +325,8 @@ pub(super) fn integrate(
                     v.0 + (v.1 - v.0) * (iv + 1) as f64 / nv as f64,
                 ),
             );
-            let coarse = integrator.sample(rect)?;
-            total.add(&integrator.refine(rect, &coarse, 0, None)?);
+            let coarse = sample_rect(rect)?;
+            total.add(&refine(sample_rect, options, rect, &coarse, 0, None)?);
         }
     }
     total.ensure_finite()?;
@@ -460,20 +500,15 @@ impl SlicedIntegrator<'_> {
                         } else {
                             (outer, inner)
                         };
-                        let mut acc = Accumulator::default();
-                        acc.add::<_, false>(
-                            self.surface,
-                            u,
-                            v,
+                        let (p, du, dv, _, _) = self
+                            .surface
+                            .span_hinted_point_and_partials_with_scratch(u, v, &mut self.scratch);
+                        result.add_node(
+                            (p, du, dv),
                             g.w * h.w * half.abs() * step * 0.5,
                             self.reference,
-                            &mut self.scratch,
+                            self.cone_apex,
                         );
-                        stable_cone_volume(&mut acc, self.cone_apex, self.reference);
-                        for (i, x) in values(&acc).into_iter().enumerate() {
-                            result.value[i] += x;
-                            result.magnitude[i] += x.abs();
-                        }
                     }
                 }
             }
