@@ -93,7 +93,12 @@ fn sections(
                 EdgeCurve::PerpendicularCylinderSection(curve) => {
                     Some(((**curve).clone(), edge.strict_domain().unwrap()))
                 }
-                _ => None,
+                EdgeCurve::Line
+                | EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::Circle(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_) => None,
             }
         })
         .collect()

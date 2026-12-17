@@ -2,10 +2,10 @@
 //! compatibility spline with the exact perpendicular cylinder section.
 //!
 //! The payload follows the generating-record precedent
-//! ([`crate::step::generator_record`]): the version word `v1`, then every
+//! ([`crate::step::generator_record`]): the version word `v2`, then every
 //! number of the record's flat form as its IEEE-754 bit pattern in sixteen
 //! lowercase hexadecimal digits, separated by single spaces. Its fields, in
-//! order (35 numbers):
+//! order (37 numbers):
 //!
 //! | # | field |
 //! |---|-------|
@@ -16,10 +16,11 @@
 //! | 7–9, 10–12 | oriented smaller axis `S`, oriented larger axis `L` |
 //! | 13–19 | run support: radius, origin, axis |
 //! | 20–26 | branch support: radius, origin, axis |
-//! | 27, 28, 29 | run face, branch face and edge senses, `±1` |
+//! | 27, 28, 29 | run and branch bound traversal and edge senses, `±1` |
 //! | 30, 31 | trim on the section angle |
 //! | 32, 33 | tolerance, certified bound |
 //! | 34 | span count |
+//! | 35, 36 | run and branch `ADVANCED_FACE.same_sense`, `±1` |
 //!
 //! Every length is in the file's length unit, before any conversion a
 //! reader applies to millimetres; recovery works on the file's own values.
@@ -52,12 +53,12 @@ use super::{CompatibilityRequest, LengthUnit, Refusal, Side};
 /// The name of the property that carries a record.
 pub const PROPERTY_NAME: &str = "remus perpendicular cylinder section";
 /// The payload's version word.
-const VERSION: &str = "v1";
+const VERSION: &str = "v2";
 /// Hexadecimal digits of one number.
 const WORD: usize = 16;
-/// Numbers in a `v1` record.
-const FIELDS: usize = 35;
-/// The exact length of a canonical `v1` payload.
+/// Numbers in a `v2` record.
+const FIELDS: usize = 37;
+/// The exact length of a canonical `v2` payload.
 const PAYLOAD_LENGTH: usize = VERSION.len() + FIELDS * (WORD + 1);
 
 /// A support cylinder as recorded.
@@ -104,6 +105,7 @@ pub struct SectionRecord {
     pub branch: Support,
     pub run_sense: bool,
     pub branch_sense: bool,
+    pub face_senses: [bool; 2],
     pub edge_sense: bool,
     pub trim: (f64, f64),
     pub tolerance: f64,
@@ -123,12 +125,12 @@ fn read_sense(value: f64) -> Option<bool> {
     }
 }
 
-/// The v1 record requires positive normal radii, tolerance, bound and unit.
+/// The v2 record requires positive normal radii, tolerance, bound and unit.
 fn positive_normal(value: f64) -> bool {
     value.is_normal() && value > 0.0
 }
 
-/// Round up only the stored bound to v1's minimum. The tolerance is
+/// Round up only the stored bound to v2's minimum. The tolerance is
 /// already at least this large. Keep the tighter calculated error for
 /// disclosure, recovery and all comparisons to the requested tolerance.
 fn record_bound(spline: &CertifiedSpline) -> f64 {
@@ -142,6 +144,7 @@ impl SectionRecord {
         spline: &CertifiedSpline,
         supports: (&CylindricalSurface, &CylindricalSurface),
         senses: (bool, bool, bool),
+        face_senses: [bool; 2],
     ) -> Self {
         let breaks = &spline.breaks;
         Self {
@@ -157,6 +160,7 @@ impl SectionRecord {
             run_sense: senses.0,
             branch_sense: senses.1,
             edge_sense: senses.2,
+            face_senses,
             trim: (breaks[0], breaks[breaks.len() - 1]),
             tolerance: spline.certificate.tolerance,
             bound: record_bound(spline),
@@ -182,6 +186,7 @@ impl SectionRecord {
         ]);
         values.extend([self.trim.0, self.trim.1, self.tolerance, self.bound]);
         values.push(self.spans as f64);
+        values.extend(self.face_senses.map(sense));
         values
     }
 
@@ -227,6 +232,7 @@ impl SectionRecord {
             tolerance: values[32],
             bound: values[33],
             spans: spans as usize,
+            face_senses: [read_sense(values[35])?, read_sense(values[36])?],
         };
         let sound = [
             record.length_scale_to_mm,
@@ -306,6 +312,7 @@ pub struct ImportedEdge<'a> {
     pub branch: &'a CylindricalSurface,
     pub run_sense: bool,
     pub branch_sense: bool,
+    pub face_senses: [bool; 2],
     pub edge_sense: bool,
     pub curve: &'a NurbsCurve,
     pub start: Point3,
@@ -333,7 +340,7 @@ pub struct Recovered {
 /// # Errors
 ///
 /// [`Refusal::MalformedRecord`] for text that is not a canonical,
-/// well-formed `v1` payload; [`Refusal::UnitMismatch`],
+/// well-formed `v2` payload; [`Refusal::UnitMismatch`],
 /// [`Refusal::SupportMismatch`] and [`Refusal::RecordMismatch`] when the
 /// record disagrees with the file or with what the imported supports
 /// rederive; [`Refusal::SplineMismatch`] when the imported spline is not the
@@ -351,7 +358,8 @@ pub fn recover(text: &str, edge: &ImportedEdge<'_>) -> Result<Recovered, Refusal
     }
     let senses_agree = record.run_sense == edge.run_sense
         && record.branch_sense == edge.branch_sense
-        && record.edge_sense == edge.edge_sense;
+        && record.edge_sense == edge.edge_sense
+        && record.face_senses == edge.face_senses;
     if !senses_agree
         || !same_support(&record.run, edge.run)
         || !same_support(&record.branch, edge.branch)

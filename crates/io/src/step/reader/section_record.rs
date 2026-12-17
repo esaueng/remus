@@ -33,6 +33,7 @@ use remus_math::tolerance::Tolerance;
 use remus_math::traits::ParametricCurve as _;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::edge::{Edge, EdgeCurve};
+use remus_topology::face::FaceSurface;
 use remus_topology::vertex::VertexId;
 
 use super::generator_record::declared_payloads;
@@ -68,6 +69,7 @@ struct Use {
     face: u64,
     surface: u64,
     sense: bool,
+    face_same_sense: bool,
 }
 
 /// The edge read in the file's own unit.
@@ -183,6 +185,7 @@ impl StepBuilder<'_> {
             run_sense: uses[run].sense,
             branch_sense: uses[branch].sense,
             edge_sense: raw.same_sense,
+            face_senses: [uses[run].face_same_sense, uses[branch].face_same_sense],
             curve: &raw.curve,
             start: raw.start,
             end: raw.end,
@@ -199,8 +202,15 @@ impl StepBuilder<'_> {
 
         // The exact section on the supports the faces are built on.
         let cylinder_mm = |surface: u64| match self.build_surface(surface) {
-            Ok(remus_topology::face::FaceSurface::Cylinder(cylinder)) => Some(cylinder),
-            _ => None,
+            Ok(FaceSurface::Cylinder(cylinder)) => Some(cylinder),
+            Ok(
+                FaceSurface::Plane { .. }
+                | FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_)
+                | FaceSurface::Nurbs(_),
+            )
+            | Err(_) => None,
         };
         let (Some(run_mm), Some(branch_mm)) = (
             cylinder_mm(uses[run].surface),
@@ -401,16 +411,18 @@ impl StepBuilder<'_> {
             let [face] = faces.as_slice() else {
                 return Err(Failure::Unreadable);
             };
-            let surface = entities
-                .get(face)
-                .filter(|entity| !entity.is_complex())
-                .map(|entity| split_attr_slots(&entity.attrs))
-                .and_then(|slots| slots.get(2).and_then(AttrSlot::as_ref_id))
+            let entity = self
+                .simple(*face, EntityKind::AdvancedFace)
                 .ok_or(Failure::Unreadable)?;
+            let slots = split_attr_slots(&entity.attrs);
+            let [_, _, AttrSlot::Ref(surface), face_sense] = slots.as_slice() else {
+                return Err(Failure::Unreadable);
+            };
             uses.push(Use {
                 face: *face,
-                surface,
+                surface: *surface,
                 sense: edge_orientation == bound_orientation,
+                face_same_sense: logical(face_sense).ok_or(Failure::Unreadable)?,
             });
         }
         match uses.as_slice() {
@@ -508,7 +520,11 @@ fn logical_slot(
     if slots.get(reference).and_then(AttrSlot::as_ref_id) != Some(expected) {
         return None;
     }
-    match slots.get(index)? {
+    logical(slots.get(index)?)
+}
+
+fn logical(slot: &AttrSlot<'_>) -> Option<bool> {
+    match slot {
         AttrSlot::Enum(".T." | ".TRUE.") => Some(true),
         AttrSlot::Enum(".F." | ".FALSE.") => Some(false),
         _ => None,

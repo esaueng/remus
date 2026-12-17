@@ -28,7 +28,7 @@ global option or writer default changes.
    or `file length units (1 unit = <s> mm)` otherwise. The bound holds over
    the whole trimmed interval (below).
 2. **A versioned Remus record** (`remus perpendicular cylinder section`,
-   payload `v1`). A Remus reader uses it to replace the spline with the exact
+   payload `v2`). A Remus reader uses it to replace the spline with the exact
    section after verifying it. The record uses the same payload form as the
    surface-generator record (`step/generator_record.rs`): IEEE-754 bit
    patterns in lowercase hex, and only the canonical spelling reads.
@@ -128,20 +128,25 @@ Anything outside this scope is refused, never certified.
 
 ## Record fields and verification
 
-The record has 35 numbers:
+The v2 record adds the two face orientation flags to the original 35
+numbers. The prototype v1 records cannot establish the face orientations,
+so readers keep their disclosed splines and report a malformed record.
+
+The 37 numbers are
 
 - the file's length unit and the side `σ`
 - the radii `r < R`, the axis crossing, and the oriented smaller and larger
   stored axes
 - both face supports (radius, origin, axis)
-- the face and edge senses
+- the two bound traversal senses and the edge sense
 - the trim, the tolerance, the certified bound and the span count
+- each face’s `ADVANCED_FACE.same_sense` flag in run, branch order
 
 Recovery (`record::recover`) trusts none of these numbers, and neither the
 recorded tolerance nor the recorded bound ever serves as an acceptance
 threshold:
 
-1. The payload decodes only in its canonical `v1` spelling, at its exact
+1. The payload decodes only in its canonical `v2` spelling, at its exact
    length (checked before anything is split or allocated), and only when it
    is well formed: finite numbers, positive normal unit, radii, tolerance
    and bound, a bound no larger than the tolerance, a valid trim, and a whole
@@ -169,7 +174,7 @@ threshold:
    the edge's orientation, within the same budget.
 9. The recorded bound must match the rebuilt bound bit for bit. Both
    writer and reader round a subnormal total up to the smallest positive
-   normal double for the v1 record only. The actual error calculation and
+   normal double for the v2 record only. The actual error calculation and
    disclosure retain the tighter bound. Every accepted tolerance is at
    least this large.
 
@@ -197,7 +202,9 @@ holds the tolerance, the span budget (`DEFAULT_MAX_SPANS = 1024`, at most
   carrier must be the carrier the math crate qualifies for those supports,
   in their own chart or in the reversed chart (whose trim is negated), bit
   for bit; anything else is refused with a typed `SectionRefusal` naming
-  the edge, and no partial text is returned. A face sense accounts for the
+  the edge, and no partial text is returned. Each emitted face counts,
+  including repeated roots and faces shared by multiple roots.
+  A face sense accounts for the
   face's reversal and for inner shells, which the writer writes flipped.
 - **Supports as written.** The writer prints `-0.0` as `0.`, so the
   supports are certified and recorded with negative zeros made positive:
@@ -233,7 +240,8 @@ happens in the file's unit, before the reader's conversion to millimetres.
 2. Its uses are found independently: exactly two `ORIENTED_EDGE`s, each in
    one `EDGE_LOOP` of one bound of one `ADVANCED_FACE`, on two distinct
    faces whose `CYLINDRICAL_SURFACE`s are read strictly in the file's unit.
-   The senses come from the oriented edges and bounds.
+   Check the traversal given by the oriented edge and its bound separately
+   from the face orientation relative to its cylindrical surface.
 3. `record::recover` then checks the record against those supports, senses,
    the file's unit, the spline and the vertices (above).
 4. The exact edge is rebuilt from the imported supports converted to
@@ -268,7 +276,7 @@ and without the disclosure prefix is an ordinary spline and reports nothing.
   (renumbered, `SURFACE_CURVE`-wrapped, rational or re-knotted splines,
   re-normalized axes, edited supports or vertices) keeps its splines; the
   record never verifies against anything but the canonical spline.
-- **Construction versioning**: recovery reproduces the `v1` construction bit
+- **Construction versioning**: recovery reproduces the `v2` construction bit
   for bit. Any change to the construction, its constants or its interval
   arithmetic needs a new version word.
 

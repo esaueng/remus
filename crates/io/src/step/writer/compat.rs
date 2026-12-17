@@ -14,7 +14,7 @@
 //! spline's ends, which must lie within each vertex's own tolerance of it; a
 //! vertex two section edges end on must get the same point from both.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use remus_math::analytic_intersection::{
     PerpendicularCylinderSectionCurve, exact_perpendicular_cylinder_sections,
@@ -52,6 +52,7 @@ pub(super) struct Plan {
 struct Use {
     face: FaceId,
     sense: bool,
+    face_same_sense: bool,
 }
 
 /// The exported faces with the flip each is written with: an inner shell's
@@ -62,24 +63,21 @@ fn exported_faces(
     sheets: &[ShellId],
 ) -> Result<Vec<(FaceId, bool)>, StepCompatibilityError> {
     let mut faces = Vec::new();
-    let mut seen = HashSet::new();
+    // write_shell_as emits fresh faces and loops for each occurrence,
+    // even when two roots share topology. Count every emitted use.
     for &solid_id in solids {
         let solid = topo.solid(solid_id).map_err(topo_err)?;
         let mut shells = vec![(solid.outer_shell(), false)];
         shells.extend(solid.inner_shells().iter().map(|&shell| (shell, true)));
         for (shell, flip) in shells {
             for &face in topo.shell(shell).map_err(topo_err)?.faces() {
-                if seen.insert((face, flip)) {
-                    faces.push((face, flip));
-                }
+                faces.push((face, flip));
             }
         }
     }
     for &sheet in sheets {
         for &face in topo.shell(sheet).map_err(topo_err)?.faces() {
-            if seen.insert((face, false)) {
-                faces.push((face, false));
-            }
+            faces.push((face, false));
         }
     }
     Ok(faces)
@@ -108,6 +106,7 @@ pub(super) fn plan(
                     uses.entry(edge).or_default().push(Use {
                         face: face_id,
                         sense: coedge.is_forward() != step_face_reversed,
+                        face_same_sense: !step_face_reversed,
                     });
                 }
             }
@@ -181,15 +180,22 @@ fn plan_edge(
     let cylinder = |face: FaceId| -> Result<&CylindricalSurface, SectionRefusal> {
         match topo.face(face).map(remus_topology::face::Face::surface) {
             Ok(FaceSurface::Cylinder(cylinder)) => Ok(cylinder),
-            _ => Err(SectionRefusal::NotOnCylinders),
+            Ok(
+                FaceSurface::Plane { .. }
+                | FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_)
+                | FaceSurface::Nurbs(_),
+            )
+            | Err(_) => Err(SectionRefusal::NotOnCylinders),
         }
     };
     let (a, b) = (cylinder(first.face)?, cylinder(second.face)?);
     // The run is the larger cylinder, as the reader reads it.
-    let ((run, run_sense), (branch, branch_sense)) = if a.radius() > b.radius() {
-        ((a, first.sense), (b, second.sense))
+    let ((run, run_use), (branch, branch_use)) = if a.radius() > b.radius() {
+        ((a, first), (b, second))
     } else if b.radius() > a.radius() {
-        ((b, second.sense), (a, first.sense))
+        ((b, second), (a, first))
     } else {
         // Equal radii: the section is an exact ellipse, never this carrier.
         return Err(SectionRefusal::NotSupportSection);
@@ -218,7 +224,8 @@ fn plan_edge(
         &approximation.carrier,
         &approximation.spline,
         (run, branch),
-        (run_sense, branch_sense, edge_sense),
+        (run_use.sense, branch_use.sense, edge_sense),
+        [run_use.face_same_sense, branch_use.face_same_sense],
     );
     Ok(PlannedSection {
         spline: approximation.spline,

@@ -574,6 +574,7 @@ fn export_pair(
         &approximation.spline,
         (&run, &branch),
         (true, false, true),
+        [true, false],
     );
     let (text, _) = certify::step_instances(&approximation.spline, 1);
     Exported {
@@ -604,6 +605,7 @@ impl Exported {
             branch: &self.branch,
             run_sense: true,
             branch_sense: false,
+            face_senses: [true, false],
             edge_sense: true,
             curve,
             start: points[0],
@@ -660,6 +662,10 @@ fn tampered_records_and_edges_are_refused() {
         Refusal::UnitMismatch
     );
     assert_eq!(tampered(&|r| r.run_sense = false), Refusal::SupportMismatch);
+    assert_eq!(
+        tampered(&|r| r.face_senses.swap(0, 1)),
+        Refusal::SupportMismatch
+    );
     assert_eq!(
         tampered(&|r| r.edge_sense = false),
         Refusal::SupportMismatch
@@ -1029,9 +1035,9 @@ fn record_payloads_round_trip_and_malformed_ones_are_refused() {
     let subnormal = f64::MIN_POSITIVE / 4.0;
     for bad in [
         String::new(),
-        "v1".to_string(),
-        good.replacen("v1", "v2", 1),
-        good.replacen("v1 ", "v1  ", 1),
+        "v2".to_string(),
+        good.replacen("v2", "v1", 1),
+        good.replacen("v2 ", "v2  ", 1),
         format!(" {good}"),
         format!("{good} "),
         good.to_uppercase(),
@@ -1054,6 +1060,8 @@ fn record_payloads_round_trip_and_malformed_ones_are_refused() {
         with(35, &hex(0.0)),
         with(35, &hex((MAX_SPANS + 1) as f64)),
         with(35, &hex(1e300)),
+        with(36, &hex(0.0)),
+        with(37, &hex(2.0)),
         with(1, &hex(subnormal)),
         with(3, &hex(subnormal)),
         with(33, &hex(subnormal)),

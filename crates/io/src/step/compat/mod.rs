@@ -180,7 +180,7 @@ pub enum Refusal {
     BudgetExceeded,
     /// The certificate does not cover the tolerance.
     NotCertified,
-    /// A record that is not a canonical, well-formed `v1` payload.
+    /// A record that is not a canonical, well-formed `v2` payload.
     MalformedRecord,
     /// The record was written in another length unit.
     UnitMismatch,

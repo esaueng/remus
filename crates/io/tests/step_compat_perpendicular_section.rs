@@ -287,7 +287,7 @@ fn the_aligned_bicylinder_round_trips_exactly() {
         "{text}"
     );
     assert_eq!(
-        text.matches("PROPERTY_DEFINITION('remus perpendicular cylinder section', 'v1 ")
+        text.matches("PROPERTY_DEFINITION('remus perpendicular cylinder section', 'v2 ")
             .count(),
         2
     );
@@ -684,7 +684,7 @@ fn edited_files_never_build_exact_sections() {
             .replace(payloads[1], &payloads[1].replacen(from, to, 1))
     };
     // The last hexadecimal digit of the record's fourth number.
-    let digit = payloads[0].find("'v1 ").unwrap() + 4 + 3 * 17 + 15;
+    let digit = payloads[0].find("'v2 ").unwrap() + 4 + 3 * 17 + 15;
     let original = &payloads[0][digit..=digit];
     let swapped = if original == "0" { "1" } else { "0" };
     let tampered = text.replace(
@@ -703,7 +703,21 @@ fn edited_files_never_build_exact_sections() {
         &payloads[0][digit - 8..digit + 8]
     );
     only(
-        &tamper("'v1 ", "'v2 "),
+        &tamper("'v2 ", "'v3 "),
+        &[SectionRecoveryFailure::Record(Refusal::MalformedRecord)],
+    );
+
+    // A prototype v1 record had the same first 35 fields but no face flags.
+    let mut prototype = text.clone();
+    for payload in &payloads {
+        let (_, rest) = payload.split_once("'v2 ").unwrap();
+        let (fields, _) = rest.split_once('\'').unwrap();
+        let legacy = fields.split(' ').take(35).collect::<Vec<_>>().join(" ");
+        let old = payload.replace(fields, &legacy).replace("'v2 ", "'v1 ");
+        prototype = prototype.replace(payload, &old);
+    }
+    only(
+        &prototype,
         &[SectionRecoveryFailure::Record(Refusal::MalformedRecord)],
     );
 
@@ -803,4 +817,72 @@ fn edited_files_never_build_exact_sections() {
         &inch_file,
         &[SectionRecoveryFailure::Record(Refusal::UnitMismatch)],
     );
+}
+
+#[test]
+fn repeated_section_roots_are_refused_before_writing() {
+    let (mut topo, solid, [upper, _]) = build(&aligned());
+    let shell = topo.solid(solid).unwrap().outer_shell();
+    let twin = topo.add_solid(Solid::new(shell, vec![]));
+    let faces = topo.shell(shell).unwrap().faces().to_vec();
+    let sheet = remus_operations::sew::make_sheet_body(&mut topo, &faces).unwrap();
+    for (solids, sheets) in [
+        (vec![solid, solid], vec![]),
+        (vec![solid, twin], vec![]),
+        (vec![solid], vec![sheet]),
+        (vec![], vec![sheet, sheet]),
+    ] {
+        let result = write_step_bodies_compatible(
+            &topo,
+            &solids,
+            &sheets,
+            &StepWriteOptions::default(),
+            &StepCompatibilityOptions::millimetres(TOLERANCE),
+        );
+        match result.unwrap_err() {
+            StepCompatibilityError::Section {
+                edge,
+                reason: SectionRefusal::Uses { count: 4 },
+            } => assert_eq!(edge, upper.index()),
+            other => panic!("{solids:?} {sheets:?} {other:?}"),
+        }
+    }
+    let boxed = make_box(&mut topo, 10.0, 20.0, 30.0).unwrap();
+    assert_eq!(
+        compatible(&topo, &[boxed, boxed]).unwrap(),
+        write_step(&topo, &[boxed, boxed]).unwrap()
+    );
+}
+
+#[test]
+fn section_recovery_checks_advanced_face_sense() {
+    let (mut topo, solid, _) = build(&aligned());
+    for reversed in [false, true] {
+        for face in solid_faces(&topo, solid).unwrap() {
+            topo.face_mut(face).unwrap().set_reversed(reversed);
+        }
+        let text = compatible(&topo, &[solid]).unwrap();
+        assert_eq!(read_tampered(&text), Some((vec![], 2)));
+        let (before, after) = if reversed {
+            (".F.);", ".T.);")
+        } else {
+            (".T.);", ".F.);")
+        };
+        let faces: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("ADVANCED_FACE("))
+            .collect();
+        assert_eq!(faces.len(), 3);
+        // The band bounds both sections. Each cap bounds only its own section.
+        for (face, affected) in faces.into_iter().zip([2, 1, 1]) {
+            assert!(face.ends_with(before));
+            let edited = text.replace(face, &face.replace(before, after));
+            let (reasons, exact) = read_tampered(&edited).expect("edited file should still read");
+            assert_eq!(exact, 2 - affected);
+            assert_eq!(
+                reasons,
+                vec![SectionRecoveryFailure::Record(Refusal::SupportMismatch); affected]
+            );
+        }
+    }
 }
