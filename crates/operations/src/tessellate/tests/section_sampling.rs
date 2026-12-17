@@ -497,14 +497,14 @@ fn solid_bounded_by_sections_meshes_watertight() {
     }
 }
 
-/// Ready repro (pre-existing, not edge sampling): the solid's wall on the
-/// small cylinder, between the two section rims, meshes through the chart
-/// CDT about 10 % (R = 13) to 15 % (R = 12.01) over its exact area, and the
-/// solid's volume about 17 % low. The base's uniform section sampling gave
-/// the same wall at R = 13 (area 1572 of 1425), so this is the wall's face
-/// mesher, not the rim samples.
+/// The solid's wall on the small cylinder, between the two section rims,
+/// meshed through the chart CDT about 10 % (R = 13) to 15 % (R = 12.01) over
+/// its exact area and the solid's volume about 17 % low: the section edges
+/// climb the wall's whole height, but the chart did not read them as trims
+/// across the rulings, so the wall kept the two-row grid of a band between
+/// two rims and bridged the rims with chords spanning up to 120 degrees of
+/// the wall, 5 mm off it.
 #[test]
-#[ignore = "ready repro: cylinder wall between section rims meshes over-area"]
 fn solid_bounded_by_sections_meshes_its_volume() {
     for (r, big, deflection, angular_tol) in SOLID_CASES {
         let (volume, wall, _) = inside_both_measures(r, big);
@@ -525,6 +525,77 @@ fn solid_bounded_by_sections_meshes_its_volume() {
                 (meshed - volume).abs() <= deflection * area,
                 "r {r}, R {big}, seam {seam}: volume {meshed} of {volume}"
             );
+        }
+    }
+}
+
+/// The same solid from four seams (on and off a quarter turn, where the wall
+/// is narrowest), for the nearly equal and ordinary radius pairs, at each
+/// case's resolution and ten times coarser: closed and manifold, no repeated
+/// or degenerate triangle, every triangle facing out of the solid with its
+/// centroid within the deflection of its carrier (before, the wall's chords
+/// passed 5 mm inside it), the wall and both patches at their exact areas and
+/// the signed volume at the exact volume, each within the chord slab.
+#[test]
+fn solid_bounded_by_sections_meshes_exactly_from_any_seam() {
+    for (r, big, deflection, angular_tol) in SOLID_CASES {
+        let (volume, wall, patch) = inside_both_measures(r, big);
+        for deflection in [deflection, 10.0 * deflection] {
+            for seam in [0.0, 0.3, FRAC_PI_2, 2.0] {
+                let case = format!("r {r}, R {big}, deflection {deflection}, seam {seam}");
+                let (topo, solid) = inside_both(r, big, seam);
+                let (mesh, offsets) =
+                    tessellate_solid_grouped_with_tolerance(&topo, solid, deflection, angular_tol)
+                        .unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert_eq!(boundary_edge_count(&mesh), 0, "{case}: open");
+                assert_eq!(non_manifold_edge_count(&mesh), 0, "{case}: non-manifold");
+
+                let mut seen = std::collections::HashSet::new();
+                for (face, range) in offsets.windows(2).enumerate() {
+                    let indices = &mesh.indices[range[0] as usize..range[1] as usize];
+                    for tri in indices.chunks_exact(3) {
+                        let mut key = [tri[0], tri[1], tri[2]];
+                        key.sort_unstable();
+                        assert!(seen.insert(key), "{case}: face {face} repeats {key:?}");
+                        let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[tri[k] as usize]);
+                        let normal = (b - a).cross(c - a);
+                        assert!(normal.length() > 0.0, "{case}: face {face} degenerate");
+                        let centroid = (a - ORIGIN + (b - ORIGIN) + (c - ORIGIN)) * (1.0 / 3.0);
+                        // Outward from the wall's axis (z) or the patches' (x).
+                        let (out, radius) = if face == 0 {
+                            (Vec3::new(centroid.x(), centroid.y(), 0.0), r)
+                        } else {
+                            (Vec3::new(0.0, centroid.y(), centroid.z()), big)
+                        };
+                        assert!(normal.dot(out) > 0.0, "{case}: face {face} turned inward");
+                        let sag = radius - out.length();
+                        assert!(
+                            (-1e-9..=deflection).contains(&sag),
+                            "{case}: face {face} centroid {sag} off its carrier"
+                        );
+                    }
+                }
+
+                let faces = face_measures(&mesh, &offsets);
+                assert_eq!(faces.len(), 3, "{case}");
+                assert!(
+                    (faces[0].0 - wall).abs() <= deflection * wall,
+                    "{case}: wall area {} of {wall}",
+                    faces[0].0
+                );
+                for &(area, _) in &faces[1..] {
+                    assert!(
+                        (area - patch).abs() <= deflection * patch,
+                        "{case}: patch area {area} of {patch}"
+                    );
+                }
+                let area: f64 = faces.iter().map(|f| f.0).sum();
+                let meshed: f64 = faces.iter().map(|f| f.1).sum();
+                assert!(
+                    (meshed - volume).abs() <= deflection * area,
+                    "{case}: volume {meshed} of {volume}"
+                );
+            }
         }
     }
 }
