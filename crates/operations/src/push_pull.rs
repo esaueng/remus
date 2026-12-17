@@ -28,6 +28,11 @@ pub(crate) mod sphere_rim_resize;
 // an exact edge carrier for unequal-radius crossings.
 #[cfg(test)]
 mod tee_resize;
+// Whether a pipe tee's bore can be resized as a whole, and the plan the
+// shared tee builder takes. Compiled for its tests only, like `tee_resize`,
+// until that builder and the resize route consume it.
+#[cfg(test)]
+mod tee_bore;
 #[cfg(test)]
 mod verify_after_tests;
 mod wall_boolean;
