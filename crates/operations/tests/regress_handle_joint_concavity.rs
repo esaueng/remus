@@ -99,9 +99,18 @@ fn relation(topo: &Topology, solid: SolidId, edges: &[EdgeId]) -> Vec<EdgeConcav
         .collect()
 }
 
-/// Every post wall (a cylinder face on a post's axis) uses a ruling twice:
-/// a full-turn band always carries its seam.
-fn post_walls_carry_seams(topo: &Topology, solid: SolidId) {
+/// One post wall (a cylinder face on a post's axis): which post, and whether
+/// it is a whole turn with its seam, one wire using a ruling once each way.
+struct PostWall {
+    right: bool,
+    seamed_turn: bool,
+}
+
+/// The post walls of `solid`. None of them is a full-turn band without a
+/// seam: no wire of a post wall is made of arcs alone (a ring round the
+/// axis).
+fn post_walls(topo: &Topology, solid: SolidId) -> Vec<PostWall> {
+    let mut walls = Vec::new();
     for face in remus_topology::explorer::solid_faces(topo, solid).unwrap() {
         let data = topo.face(face).unwrap();
         let FaceSurface::Cylinder(cylinder) = data.surface() else {
@@ -110,29 +119,34 @@ fn post_walls_carry_seams(topo: &Topology, solid: SolidId) {
         if cylinder.axis().z().abs() < 0.5 {
             continue;
         }
-        let mut uses = std::collections::BTreeMap::<usize, usize>::new();
-        let mut winding_loops = 0;
         for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
-            let edges = topo.wire(wire).unwrap().edges();
-            for oe in edges {
-                *uses.entry(oe.edge().index()).or_default() += 1;
-            }
-            // A wire of circle arcs about the post's axis alone is a ring
-            // round the axis.
-            if edges
-                .iter()
-                .all(|oe| matches!(topo.edge(oe.edge()).unwrap().curve(), EdgeCurve::Circle(_)))
-            {
-                winding_loops += 1;
-            }
+            assert!(
+                !topo.wire(wire).unwrap().edges().iter().all(|oe| matches!(
+                    topo.edge(oe.edge()).unwrap().curve(),
+                    EdgeCurve::Circle(_)
+                )),
+                "post wall {face:?} at x = {} keeps a ring as a wire",
+                cylinder.origin().x()
+            );
         }
-        let seam = uses.values().any(|&count| count == 2);
-        assert!(
-            winding_loops == 0 || seam,
-            "post wall {face:?} at x = {} is a full-turn band without a seam",
-            cylinder.origin().x()
-        );
+        let outer = topo.wire(data.outer_wire()).unwrap().edges();
+        let seamed_turn = data.inner_wires().is_empty()
+            && outer.iter().any(|oe| {
+                let uses: Vec<bool> = outer
+                    .iter()
+                    .filter(|other| other.edge() == oe.edge())
+                    .map(remus_topology::OrientedEdge::is_forward)
+                    .collect();
+                matches!(topo.edge(oe.edge()).unwrap().curve(), EdgeCurve::Line)
+                    && uses.len() == 2
+                    && uses[0] != uses[1]
+            });
+        walls.push(PostWall {
+            right: cylinder.origin().x() > 0.0,
+            seamed_turn,
+        });
     }
+    walls
 }
 
 fn classify(prepared: &PreparedSolid<'_>, point: [f64; 3]) -> PointClassification {
@@ -178,7 +192,7 @@ fn rounding_one_post_keeps_the_other_post_joint_concave() {
             vec![EdgeConcavity::Concave; right.len()],
             "bar {bar}: the untouched joint stays concave"
         );
-        post_walls_carry_seams(&topo, rounded);
+        post_walls(&topo, rounded);
 
         // The post above its joint is material, the air beside it is not.
         let prepared = PreparedSolid::prepare(&topo, rounded).unwrap();
@@ -233,8 +247,19 @@ fn unifying_a_split_post_wall_keeps_its_seam() {
     let mut topo = Topology::new();
     let part = handle_box(&mut topo, true);
     let before = solid_volume(&topo, part, 0.01).unwrap();
-    unify_faces_checked(&mut topo, part).unwrap();
-    post_walls_carry_seams(&topo, part);
+    let report = unify_faces_checked(&mut topo, part).unwrap();
+    assert!(report.faces_merged > 0, "the post walls merged");
+    // Each post wall is one face now, a full turn round its axis with its
+    // seam: the merge happened, and kept the seam.
+    let walls = post_walls(&topo, part);
+    for right in [false, true] {
+        let post: Vec<_> = walls.iter().filter(|wall| wall.right == right).collect();
+        assert_eq!(post.len(), 1, "post at right = {right} is one wall face");
+        assert!(
+            post[0].seamed_turn,
+            "post at right = {right} keeps its seam"
+        );
+    }
     let prepared = PreparedSolid::prepare(&topo, part).unwrap();
     for x in [-20.0, 20.0] {
         assert_eq!(
