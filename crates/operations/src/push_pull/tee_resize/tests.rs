@@ -54,6 +54,33 @@ fn native_tee(topo: &mut Topology, outer: (f64, f64), bore: Option<(f64, f64)>) 
     boolean(topo, BooleanOp::Cut, body, branch_bore).unwrap()
 }
 
+/// [`native_tee`] with the run turned onto x by an exact quarter turn (a
+/// permutation, not a rounded cosine), so the two stored axes are exactly
+/// square and meet exactly.
+fn square_tee(topo: &mut Topology, outer: (f64, f64), bore: Option<(f64, f64)>) -> SolidId {
+    let along_x = |topo: &mut Topology, radius: f64, from: f64, length: f64| {
+        let solid = make_cylinder(topo, radius, length).unwrap();
+        let quarter = Mat4([
+            [0.0, 0.0, 1.0, from],
+            [0.0, 1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]);
+        transform_solid(topo, solid, &quarter).unwrap();
+        solid
+    };
+    let run = along_x(topo, outer.0, -RUN_HALF, 2.0 * RUN_HALF);
+    let branch = along_z(topo, outer.1, 0.0, TOP);
+    let body = boolean(topo, BooleanOp::Fuse, run, branch).unwrap();
+    let Some(bore) = bore else {
+        return body;
+    };
+    let run_bore = along_x(topo, bore.0, -RUN_HALF - 2.0, 2.0 * RUN_HALF + 4.0);
+    let body = boolean(topo, BooleanOp::Cut, body, run_bore).unwrap();
+    let branch_bore = along_z(topo, bore.1, 0.0, TOP + 2.0);
+    boolean(topo, BooleanOp::Cut, body, branch_bore).unwrap()
+}
+
 /// The area of the disc of radius `big_r` within `|y| ≤ a`.
 fn disc_within_strip(a: f64, big_r: f64) -> f64 {
     if a >= big_r {
@@ -248,7 +275,7 @@ fn branch_larger_tees_resize_to_equal_radii() {
         ("larger bore run", (12.0, 15.0), Some((10.0, 8.0)), X, 15.0),
     ] {
         let mut topo = Topology::new();
-        let source = native_tee(&mut topo, outer, bore);
+        let source = square_tee(&mut topo, outer, bore);
         let source_surfaces = surfaces(&topo, source);
         let old = if pipe == X { outer.0 } else { outer.1 };
         let target = if pipe == X {
