@@ -18,7 +18,11 @@
 //!   right-handed, so `u = θ + εψ`, `ψ = atan2(σh, r sin t)`, with `θ` the
 //!   chart angle of `S×L`, and `v = λ + r cos t`, `λ = (C − O)·L`. Since
 //!   `h ≥ g > 0`, `ψ` stays in one open half-turn (`σ sin ψ > 0`): the trace
-//!   does not wind, and `R cos ψ = r sin t`.
+//!   does not wind, and `R cos ψ = r sin t`. Its extremes are
+//!   `ψ_a = atan2(σg, r)` at `t ≡ π/2` and `ψ_b = atan2(σg, −r)` at
+//!   `t ≡ −π/2`; a seam a depth `δ` inside the range past either is met at
+//!   `τ = 2 asin √(sin²(δ/2) + (g / 2r) sin δ)` either side of it, a form
+//!   that does not cancel as `δ → 0` (from `cos τ = cos δ − (g/r) sin δ`).
 //!
 //! Derivatives: `dv/dt = σh'`, `h' = −r² sin t cos t / h` on the smaller
 //! chart; `dψ/dt = −σ r cos t / h` (so `|dψ/dt| ≤ 1`) and `dv/dt = −r sin t`
@@ -26,15 +30,57 @@
 //! `r² + h'² = R² ψ'² + r² sin² t`.
 //!
 //! A use is the carrier interval traversed from `start` to `end` (reversed
-//! when `end < start`, unwrapped, at most one period). Its angle is lifted
-//! by a multiple of 2π so it starts in `[0, 2π)` and stays continuous, which
-//! is where chart seams show up as multiples of 2π.
+//! when `end < start`, unwrapped, at most one period, within
+//! [`PARAMETER_LIMIT`] of zero). Its angle is lifted by one constant shift
+//! (a multiple of 2π, or within rounding of one) so it starts in `[0, 2π)`
+//! and stays continuous, which is where chart seams show up as multiples of
+//! 2π.
+//!
+//! # Envelopes are estimates
+//!
+//! Every pad here (`64 ε` of the chart's scale for a height; that over the
+//! chart radius plus `64 ε` of the angle's size, and on the smaller chart of
+//! the parameter's, for an angle) is a stated rounding model of how far the
+//! closed forms in the stored fields can sit from the stored chart. It is
+//! generous and held to the stored chart by the tests, but it is not proved:
+//! the [`EstimatedBox`] and the touch classification of [`SeamEvent`] are
+//! estimates. Use them to size searches and to keep undecided cases undecided,
+//! never to prove that a trace misses a seam, a point or another curve.
+//!
+//! # Acceptance
+//!
+//! A trace is refused (`None`), not degraded, unless its chart resolves it: the
+//! worst chart point envelope (height pad plus the chart radius times the angle
+//! pad at the largest angle and parameter a use reaches) must be at most
+//! `2⁻²⁰ r` (so the chart's scale, its origin counted, may reach about half the
+//! qualification's limit `r / √ε`: the height and the angle each charge `64 ε`
+//! of it) and at most a sixteenth of the gap `g`, so the two loops, at least
+//! `2g` apart in either chart, stay many envelopes apart. A chart origin far
+//! along its axis, whose heights cannot tell the loops apart, is refused there
+//! while the other support's chart may still be accepted.
 
 use super::{Carrier, PerpendicularCylinderSection, exact_perpendicular_cylinder_sections};
 use crate::surfaces::CylindricalSurface;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 const EPS: f64 = f64::EPSILON;
+
+/// The largest carrier parameter magnitude a use may hold: its own period
+/// and three more either way. Beyond it a parameter's ulp, and the size of
+/// the shift lifting it, would cost the lift more than its envelope; chart
+/// angles passed to [`TraceUse::parameter`] share the limit.
+pub(super) const PARAMETER_LIMIT: f64 = 4.0 * TAU;
+
+/// The largest lifted angle magnitude a use reaches: it starts in
+/// `[0, 2π)` and moves at most a period.
+const ANGLE_LIMIT: f64 = 2.0 * TAU;
+
+/// The worst chart point envelope an accepted trace may have, per unit of
+/// the smaller radius: `2⁻²⁰ = 64 √ε`.
+const RESOLUTION: f64 = 1.0 / 1_048_576.0;
+
+/// How many worst chart point envelopes the gap must hold.
+const LOOP_CLEARANCE: f64 = 16.0;
 
 /// Which supporting cylinder of the pair a trace lives on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,27 +112,57 @@ pub(super) struct ChartTrace {
     large: f64,
     gap: f64,
     /// Rounding envelope of a height, and the angle envelope before the
-    /// angle's own magnitude is charged.
+    /// angle's own magnitude is charged (estimates, see the module notes).
     pub(super) length_pad: f64,
     angle_pad: f64,
 }
 
-/// A conservative chart box: lifted angle and height ranges.
+/// A conservative *estimate* of a chart box: lifted angle and height
+/// ranges, widened by the stated rounding envelope. Not a certified bound:
+/// never use it to prove that the trace misses anything.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct ChartBox {
+pub(super) struct EstimatedBox {
     pub(super) angle: (f64, f64),
     pub(super) height: (f64, f64),
 }
 
+/// Where a use meets its chart's seam, at a lifted angle that is a multiple
+/// of 2π.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum SeamEvent {
+    /// The lift passes the seam here: on the smaller chart always (its angle
+    /// moves at unit rate), on the larger when the seam lies more than the
+    /// envelope inside the trace's angle range.
+    Crossing(f64),
+    /// The larger chart's lift comes within its envelope of the seam at an
+    /// extreme of the angle (`at`, clamped to the use): a tangency, or a
+    /// near tangency the envelope cannot decide. One event, never two: the
+    /// stored chart may touch, miss, or cross twice, but only inside
+    /// `window` (clipped to the use), over which the lift stays within the
+    /// envelope's reach of the seam.
+    Touch { at: f64, window: (f64, f64) },
+}
+
+impl SeamEvent {
+    /// The event's carrier parameter.
+    pub(super) const fn parameter(&self) -> f64 {
+        match *self {
+            Self::Crossing(t) | Self::Touch { at: t, .. } => t,
+        }
+    }
+}
+
 /// A trace over one oriented carrier interval, with its continuous lift:
-/// the angle starts in `[0, 2π)`, except that a start within rounding below
-/// a seam may read a rounding below 0 (no multiple of 2π lands it inside).
+/// the angle starts in `[0, 2π)`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct TraceUse {
     pub(super) trace: ChartTrace,
     pub(super) start: f64,
     pub(super) end: f64,
     shift: f64,
+    /// The trace's angle pad with, on the smaller chart, the parameters' own
+    /// size charged.
+    angle_pad: f64,
 }
 
 fn same_carrier(a: &Carrier, b: &Carrier) -> bool {
@@ -120,16 +196,35 @@ pub(super) fn wrap(a: f64) -> f64 {
 /// Whether `[lo, hi]`, widened by `slack`, holds a parameter congruent to
 /// `target` modulo 2π. Errs towards yes.
 fn reaches(lo: f64, hi: f64, target: f64, slack: f64) -> bool {
-    let k = ((lo - slack - target) / TAU).ceil();
-    [k - 1.0, k, k + 1.0]
+    representatives(lo - slack, hi + slack, target)
+        .next()
+        .is_some()
+}
+
+/// The parameters in `[lo, hi]` (under two periods wide)
+/// congruent to `base` modulo 2π.
+fn representatives(lo: f64, hi: f64, base: f64) -> impl Iterator<Item = f64> {
+    let k = ((lo - base) / TAU).ceil();
+    [k - 1.0, k, k + 1.0, k + 2.0]
         .into_iter()
-        .any(|k| (lo - slack..=hi + slack).contains(&k.mul_add(TAU, target)))
+        .map(move |k| k.mul_add(TAU, base))
+        .filter(move |t| (lo..=hi).contains(t))
+}
+
+/// The offset from an extreme of the larger chart's angle at which a seam
+/// a depth `delta ≥ 0` inside the angle range is met.
+fn seam_offset(delta: f64, gap: f64, small: f64) -> f64 {
+    let half = (0.5 * delta).sin();
+    let x = half.mul_add(half, (0.5 * gap / small) * delta.sin());
+    2.0 * x.clamp(0.0, 1.0).sqrt().asin()
 }
 
 impl ChartTrace {
     /// The trace of `section` on `support`, or `None` unless `section` is an
     /// unequal-radius carrier of exactly this `(run, branch)` pair (in either
-    /// operand order) and the chart frame is orthonormal to rounding.
+    /// operand order), the chart frame is orthonormal to rounding, every
+    /// stored field is finite and the chart resolves the trace (see the
+    /// module's acceptance notes).
     pub(super) fn new(
         run: &CylindricalSurface,
         branch: &CylindricalSurface,
@@ -177,17 +272,22 @@ impl ChartTrace {
             Role::Large => small.axis().cross(large.axis()),
         };
         let (x, y, axis) = (chart.x_axis(), chart.y_axis(), chart.axis());
+        let o = chart.origin();
+        let stored = center.0.iter().chain(&o.0).chain(&x.0).chain(&y.0);
+        if !stored.chain(&axis.0).all(|c| c.is_finite()) {
+            return None;
+        }
         let handed = x.cross(y).dot(axis);
         if handed.is_nan() || handed.abs() < 0.5 {
             return None;
         }
-        let o = chart.origin();
         let scale = center
             .0
             .iter()
             .chain(&o.0)
             .fold(large.radius(), |s, c| s.max(c.abs()));
-        Some(Self {
+        let rho = chart.radius();
+        let trace = Self {
             role,
             phase: reference.dot(y).atan2(reference.dot(x)),
             turn: handed.signum(),
@@ -197,8 +297,23 @@ impl ChartTrace {
             large: large.radius(),
             gap,
             length_pad: 64.0 * EPS * scale,
-            angle_pad: 64.0 * EPS * (scale / chart.radius()),
-        })
+            angle_pad: 64.0 * EPS * (scale / rho),
+        };
+        // The worst chart point envelope over every use.
+        let worst = 64.0f64.mul_add(EPS * (ANGLE_LIMIT + PARAMETER_LIMIT), trace.angle_pad);
+        let reach = rho.mul_add(worst, trace.length_pad);
+        let fields = [trace.phase, trace.offset, trace.large, radius, gap, reach];
+        (fields.iter().all(|f| f.is_finite())
+            && reach <= RESOLUTION * radius
+            && LOOP_CLEARANCE * reach <= gap)
+            .then_some(trace)
+    }
+
+    /// The larger chart's touch threshold: the angle envelope at the
+    /// largest lifted angle, so every use of the trace classifies a seam
+    /// near an extreme alike, whichever multiple of 2π it lifts it to.
+    pub(super) fn seam_envelope(&self) -> f64 {
+        64.0f64.mul_add(EPS * ANGLE_LIMIT, self.angle_pad)
     }
 
     fn h(&self, t: f64) -> f64 {
@@ -236,26 +351,47 @@ impl ChartTrace {
         }
     }
 
-    /// The trace over the carrier interval from `start` to `end`.
+    /// The trace over the carrier interval from `start` to `end`: `None`
+    /// unless both are within [`PARAMETER_LIMIT`] of zero (so not NaN or
+    /// infinite) and the span is positive and at most a period.
     pub(super) fn over(&self, start: f64, end: f64) -> Option<TraceUse> {
         let span = (end - start).abs();
-        if !start.is_finite() || !end.is_finite() || span <= 0.0 || span > TAU {
+        let held = start.abs() <= PARAMETER_LIMIT && end.abs() <= PARAMETER_LIMIT;
+        if !held || span <= 0.0 || span > TAU {
             return None;
         }
-        // The floor is off by at most one either way.
+        // The angle is under π + PARAMETER_LIMIT, so the floor is off by at
+        // most one either way, and the trial sums are exact to rounding.
         let raw = self.angle_of(self.lift(start));
-        let mut k = -(raw / TAU).floor();
-        if raw + k * TAU < 0.0 {
-            k += 1.0;
-        } else if raw + k * TAU >= TAU {
-            k -= 1.0;
-        }
-        Some(TraceUse {
+        let k = -(raw / TAU).floor();
+        // Within rounding below a seam no multiple lands the start in
+        // [0, 2π): the sum rounds up to 2π, or one multiple less leaves it a
+        // rounding below 0 (a tiny `raw` also floors as −0). Read that start
+        // on the seam: `−raw` is within rounding of a multiple of 2π and
+        // lands it on exactly 0. Either way the one constant shift keeps the
+        // lift continuous over the use.
+        let shift = [k, k + 1.0, k - 1.0]
+            .into_iter()
+            .map(|k| k * TAU)
+            .find(|&s| (0.0..TAU).contains(&(raw + s)))
+            .unwrap_or(-raw);
+        // The smaller chart's angle is the parameter itself, so the
+        // parameter's size is charged there; the larger chart's reads the
+        // parameter only through its sine and cosine.
+        let size = match self.role {
+            Role::Small => start.abs().max(end.abs()),
+            Role::Large => 0.0,
+        };
+        let used = TraceUse {
             trace: *self,
             start,
             end,
-            shift: k * TAU,
-        })
+            shift,
+            angle_pad: 64.0f64.mul_add(EPS * size, self.angle_pad),
+        };
+        let b = used.estimated_box();
+        let corners = [b.angle.0, b.angle.1, b.height.0, b.height.1];
+        corners.iter().all(|c| c.is_finite()).then_some(used)
     }
 }
 
@@ -275,22 +411,24 @@ impl TraceUse {
         (tr.angle_of(tr.lift(t)) + self.shift, tr.height(t))
     }
 
-    /// A box holding the trace over the interval: the exact range of each
-    /// coordinate over the interval in the stored fields, read off its
-    /// endpoints and the critical parameters it holds, widened by the
-    /// rounding of the evaluation and of the carrier's distance from the
-    /// chart's axis (`64 ε` of the larger of the crossing, the chart origin
-    /// and `R`; angles also by that over the chart radius and the angle's
-    /// own size). Critical parameters within rounding of an end count as
-    /// held, which only widens the box.
-    pub(super) fn bounds(&self) -> ChartBox {
+    /// The estimated angle envelope at a lifted angle `u`: the trace's own,
+    /// the use's parameter size (smaller chart) and `u`'s size charged.
+    pub(super) fn angle_envelope(&self, u: f64) -> f64 {
+        64.0f64.mul_add(EPS * u.abs(), self.angle_pad)
+    }
+
+    /// The range of each coordinate over the interval in the stored fields,
+    /// read off its endpoints and the critical parameters it holds, with no
+    /// envelope. Critical parameters within rounding of an end count as
+    /// held, which only widens it.
+    fn range(&self) -> ((f64, f64), (f64, f64)) {
         let tr = &self.trace;
         let (lo, hi) = self.interval();
         let slack = 4.0 * EPS * (lo.abs() + hi.abs() + TAU);
         let hits = |target| reaches(lo, hi, target, slack);
         let order = |a: f64, b: f64| (a.min(b), a.max(b));
         let (ca, cb) = (lo.cos(), hi.cos());
-        let (angle, height) = match tr.role {
+        match tr.role {
             Role::Small => {
                 let c_max = if hits(0.0) || hits(PI) {
                     1.0
@@ -335,61 +473,107 @@ impl TraceUse {
                     ),
                 )
             }
-        };
-        let angle_pad = 64.0f64.mul_add(EPS * angle.0.abs().max(angle.1.abs()), tr.angle_pad);
-        ChartBox {
-            angle: (angle.0 - angle_pad, angle.1 + angle_pad),
-            height: (height.0 - tr.length_pad, height.1 + tr.length_pad),
         }
     }
 
-    /// Carrier parameters in the interval where the lifted angle is a
-    /// multiple of 2π (the chart seam), in the use's direction. On the
-    /// larger chart a seam the trace only touches is one root; a touch
-    /// within rounding of the seam is reported, never dropped.
-    pub(super) fn seam_roots(&self) -> Vec<f64> {
+    /// An estimated box holding the trace over the interval: [`Self::range`]
+    /// widened by the stated envelope (heights by `64 ε` of the larger of
+    /// the crossing, the chart origin and `R`; angles by that over the chart
+    /// radius and `64 ε` of the angle's size, and on the smaller chart of the
+    /// parameters'). An
+    /// estimate, not a certified bound: see the module notes.
+    pub(super) fn estimated_box(&self) -> EstimatedBox {
+        let (angle, height) = self.range();
+        let angle_pad = self.angle_envelope(angle.0.abs().max(angle.1.abs()));
+        let length_pad = self.trace.length_pad;
+        EstimatedBox {
+            angle: (angle.0 - angle_pad, angle.1 + angle_pad),
+            height: (height.0 - length_pad, height.1 + length_pad),
+        }
+    }
+
+    /// Where the use meets its chart's seam, in the use's direction. Every
+    /// multiple of 2π within a period of the unwidened angle range is tried
+    /// (the estimated box sizes nothing here). On the smaller chart each is
+    /// a crossing. On the larger chart the seam's depth inside the trace's
+    /// angle range is measured from the nearer extreme of the range: beyond
+    /// the envelope inside it is two crossings, read from the extreme with
+    /// [`seam_offset`] (never from `asin` of a cosine, which splits a touch
+    /// into two roots `~√ε` apart); within the envelope either side it is
+    /// one [`SeamEvent::Touch`] at the extreme; beyond it outside, nothing.
+    /// The envelope is [`ChartTrace::seam_envelope`], the same in every use.
+    /// Events within rounding of an end are clamped to it.
+    pub(super) fn seam_events(&self) -> Vec<SeamEvent> {
         let tr = &self.trace;
         let (lo, hi) = self.interval();
         let slack = 4.0 * EPS * (lo.abs() + hi.abs() + TAU);
-        let b = self.bounds();
-        let mut roots = Vec::new();
-        // The box spans at most a period and its envelope: three multiples.
-        let (first, last) = ((b.angle.0 / TAU).ceil(), (b.angle.1 / TAU).floor());
-        for m in [first, first + 1.0, first + 2.0] {
-            if m > last {
-                break;
-            }
-            let lift = tr.turn * (m * TAU - self.shift - tr.phase);
-            let candidates = match tr.role {
-                Role::Small => [Some(lift), None],
-                Role::Large => {
-                    if tr.sigma * lift.sin() <= 0.0 {
-                        continue;
-                    }
-                    let s = tr.large * lift.cos() / tr.small;
-                    if s.abs() > 1.0 + 4.0 * EPS {
-                        continue;
-                    }
-                    let a = s.clamp(-1.0, 1.0).asin();
-                    [Some(a), Some(PI - a)]
-                }
-            };
-            for base in candidates.into_iter().flatten() {
-                let k = ((lo - slack - base) / TAU).ceil();
-                for k in [k - 1.0, k, k + 1.0] {
-                    let t = k.mul_add(TAU, base);
-                    if (lo - slack..=hi + slack).contains(&t) {
-                        roots.push(t.clamp(lo, hi));
+        let ((a, b), _) = self.range();
+        let mut events = Vec::new();
+        // The range is at most a period wide: five multiples at most.
+        let (first, last) = ((a / TAU).floor() - 1.0, (b / TAU).ceil() + 1.0);
+        let multiples = (0..6).map(|i| first + f64::from(i));
+        for m in multiples.take_while(|&m| m <= last) {
+            // The lift value where the lifted angle is m 2π.
+            let lift = tr.turn * (m.mul_add(TAU, -self.shift) - tr.phase);
+            match tr.role {
+                Role::Small => {
+                    if (lo - slack..=hi + slack).contains(&lift) {
+                        events.push(SeamEvent::Crossing(lift.clamp(lo, hi)));
                     }
                 }
+                Role::Large => self.large_seam(lift, slack, &mut events),
             }
         }
-        roots.sort_by(f64::total_cmp);
-        roots.dedup_by(|a, b| (*a - *b).abs() <= slack);
+        events.sort_by(|p, q| p.parameter().total_cmp(&q.parameter()));
+        events.dedup();
         if !self.forward() {
-            roots.reverse();
+            events.reverse();
         }
-        roots
+        events
+    }
+
+    /// The larger chart's events at the seam `ψ = psi`.
+    fn large_seam(&self, psi: f64, slack: f64, out: &mut Vec<SeamEvent>) {
+        let tr = &self.trace;
+        let pad = tr.seam_envelope();
+        let (lo, hi) = self.interval();
+        let (sg, r) = (tr.sigma * tr.gap, tr.small);
+        // Depths inside the range past ψ_a (t ≡ π/2) and ψ_b (t ≡ −π/2).
+        let depth_a = tr.sigma * (psi - sg.atan2(r));
+        let depth_b = tr.sigma * (sg.atan2(-r) - psi);
+        let (extreme, depth) = if depth_a <= depth_b {
+            (FRAC_PI_2, depth_a)
+        } else {
+            (-FRAC_PI_2, depth_b)
+        };
+        if depth < -pad {
+            return;
+        }
+        if depth <= pad {
+            let w = seam_offset(depth + pad, tr.gap, r);
+            for t in representatives(lo - slack - w, hi + slack + w, extreme) {
+                // Clamped, the window still holds `at` (a touch found only
+                // within the slack past an end).
+                let at = t.clamp(lo, hi);
+                let window = ((t - w).max(lo).min(at), (t + w).min(hi).max(at));
+                out.push(SeamEvent::Touch { at, window });
+            }
+            return;
+        }
+        let tau = seam_offset(depth, tr.gap, r);
+        for base in [extreme - tau, extreme + tau] {
+            for t in representatives(lo - slack, hi + slack, base) {
+                out.push(SeamEvent::Crossing(t.clamp(lo, hi)));
+            }
+        }
+    }
+
+    /// The parameters of [`Self::seam_events`], a touch counted once.
+    pub(super) fn seam_roots(&self) -> Vec<f64> {
+        self.seam_events()
+            .iter()
+            .map(SeamEvent::parameter)
+            .collect()
     }
 
     /// The carrier parameter in the interval whose trace point lies within
@@ -398,10 +582,15 @@ impl TraceUse {
     /// distance to that section point. The parameter is read in closed form
     /// (`t = ε(u − φ)` on the smaller chart, `atan2(R cos ψ, v − λ)` on the
     /// larger) and, outside the interval, moved to the nearer end. `None`
-    /// for a point of the other loop (wrong sign of `v − κ` on the smaller
-    /// chart, of `sin ψ` on the larger) or farther than `tol`. A point at
-    /// both ends of a whole period reads as the start.
+    /// for a non-finite or negative `tol`, a non-finite `v`, a `u` beyond
+    /// [`PARAMETER_LIMIT`] (or NaN), a point of the other loop (wrong sign
+    /// of `v − κ` on the smaller chart, of `sin ψ` on the larger) or farther
+    /// than `tol`. A point at both ends of a whole period reads as the
+    /// start.
     pub(super) fn parameter(&self, u: f64, v: f64, tol: f64) -> Option<f64> {
+        if !(u.abs() <= PARAMETER_LIMIT && v.is_finite() && (0.0..f64::INFINITY).contains(&tol)) {
+            return None;
+        }
         let tr = &self.trace;
         let lift = tr.turn * (u - self.shift - tr.phase);
         let (t0, rho) = match tr.role {

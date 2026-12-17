@@ -166,12 +166,9 @@ fn check_use(pair: &Pair, section: usize, support: Support, (start, end): (f64, 
     );
 
     let (u0, _) = used.at(start);
-    assert!(
-        u0 < TAU && u0 >= -angle_pad(&tr, 0.0),
-        "{ctx}: start angle {u0}"
-    );
+    assert!((0.0..TAU).contains(&u0), "{ctx}: start angle {u0}");
 
-    let b = used.bounds();
+    let b = used.estimated_box();
     let roots = used.seam_roots();
     let len_pad = tr.length_pad;
     let mut extremes = [
@@ -187,7 +184,7 @@ fn check_use(pair: &Pair, section: usize, support: Support, (start, end): (f64, 
         let (u, v) = used.at(t);
         let p = curve.evaluate(t);
         let (pu, pv) = chart.project_point(p);
-        let apad = angle_pad(&tr, u);
+        let apad = used.angle_envelope(u);
         assert!(
             wrap(u - pu).abs() <= apad,
             "{ctx}: angle at {t}: {u} vs {pu}"
@@ -220,7 +217,7 @@ fn check_use(pair: &Pair, section: usize, support: Support, (start, end): (f64, 
         // Continuity between neighbouring samples; the raw angle wraps
         // exactly where the lift passes a multiple of 2π (unless a sample
         // lies on a seam to rounding, where either reading is right).
-        let on_seam = |w: f64| (w - (w / TAU).round() * TAU).abs() <= 2.0 * angle_pad(&tr, w);
+        let on_seam = |w: f64| (w - (w / TAU).round() * TAU).abs() <= 2.0 * used.angle_envelope(w);
         if let Some((tp, up, pup)) = previous {
             if (t - tp).abs() <= 1.5 * step {
                 assert!(
@@ -244,7 +241,7 @@ fn check_use(pair: &Pair, section: usize, support: Support, (start, end): (f64, 
         previous = Some((t, u, pu));
     }
     // Tight: each side within twice its envelope of an attained value.
-    let apad = angle_pad(&tr, extremes[0].abs().max(extremes[1].abs()));
+    let apad = used.angle_envelope(extremes[0].abs().max(extremes[1].abs()));
     assert!(
         extremes[0] - b.angle.0 <= 2.0 * apad,
         "{ctx}: loose {b:?} {extremes:?}"
@@ -382,6 +379,71 @@ fn check_rates(pair: &Pair, section: usize, differences: bool) {
     }
 }
 
+/// The stored chart's raw angle, in `[0, 2π)`, of the section point at `t`.
+fn stored_angle(pair: &Pair, section: usize, support: Support, t: f64) -> f64 {
+    let p = pair.sections[section].evaluate(t);
+    pair.chart(support).project_point(p).0
+}
+
+/// Whether the stored chart's raw angle wraps between `a` and `b`.
+fn stored_wraps(pair: &Pair, section: usize, support: Support, a: f64, b: f64) -> bool {
+    let angle = |t| stored_angle(pair, section, support, t);
+    (angle(a) - angle(b)).abs() > PI
+}
+
+/// Each seam event agrees with the stored chart, not only with the closed
+/// form: across a crossing the stored raw angle changes side of its seam;
+/// at a touch the stored trace is within the envelope of the seam, and is
+/// on one side of it just past the touch's window.
+fn check_events(pair: &Pair, section: usize, support: Support, (start, end): (f64, f64)) {
+    let tr = pair.trace(section, support);
+    let used = tr.over(start, end).unwrap();
+    let (lo, hi) = used.interval();
+    let events = used.seam_events();
+    let ctx = format!(
+        "section {section} {support:?} {:?} use {start}..{end}: {events:?}",
+        tr.role
+    );
+    assert_eq!(
+        used.seam_roots(),
+        events.iter().map(SeamEvent::parameter).collect::<Vec<_>>()
+    );
+    let params: Vec<f64> = events.iter().map(SeamEvent::parameter).collect();
+    for (i, event) in events.iter().enumerate() {
+        // Half the distance to the nearest other event (at most 1e-3).
+        let room = |t: f64| {
+            let others = params.iter().enumerate().filter(|&(j, _)| j != i);
+            0.5 * others.fold(2e-3_f64, |d, (_, &p)| d.min((p - t).abs()))
+        };
+        match *event {
+            SeamEvent::Crossing(c) => {
+                let d = room(c);
+                if c - d >= lo && c + d <= hi {
+                    assert!(
+                        stored_wraps(pair, section, support, c - d, c + d),
+                        "{ctx}: no stored crossing at {c}"
+                    );
+                }
+            }
+            SeamEvent::Touch { at, window } => {
+                assert_eq!(tr.role, Role::Large, "{ctx}");
+                assert!(window.0 <= at && at <= window.1, "{ctx}");
+                assert!(lo <= window.0 && window.1 <= hi, "{ctx}");
+                let pad = tr.seam_envelope();
+                let off = wrap(stored_angle(pair, section, support, at)).abs();
+                assert!(off <= 2.0 * pad, "{ctx}: touch {off} off the seam");
+                let w = (at - window.0).max(window.1 - at);
+                if at - 2.0 * w >= lo && at + 2.0 * w <= hi {
+                    assert!(
+                        !stored_wraps(pair, section, support, at - 2.0 * w, at + 2.0 * w),
+                        "{ctx}: the stored chart crosses past the window"
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn check_pairs(pairs: &[Pair], differences: bool) {
     for pair in pairs {
         for section in 0..2 {
@@ -389,6 +451,7 @@ fn check_pairs(pairs: &[Pair], differences: bool) {
                 for interval in uses(&pair.sections[section]) {
                     check_use(pair, section, support, interval);
                     check_inverse(pair, section, support, interval);
+                    check_events(pair, section, support, interval);
                 }
             }
             check_rates(pair, section, differences);
@@ -501,7 +564,7 @@ fn reversed_uses_share_points_bounds_and_roots() {
                 for (a, b) in forward.seam_roots().iter().zip(&roots) {
                     assert!((a - b).abs() <= 1e-12);
                 }
-                let (fb, bb) = (forward.bounds(), backward.bounds());
+                let (fb, bb) = (forward.estimated_box(), backward.estimated_box());
                 let shift = (fb.angle.0 - bb.angle.0) / TAU;
                 assert!((shift - shift.round()).abs() <= 1e-12);
                 assert_eq!(fb.height, bb.height);
@@ -605,6 +668,368 @@ fn refuses_equal_foreign_and_unqualified_inputs() {
         for du in [0.3, -0.3, PI] {
             for v in [-1.0, 0.0, 1.0] {
                 assert!(used.parameter(u + du, v, 1e-6).is_none(), "{du} {v}");
+            }
+        }
+    }
+}
+
+/// A chart whose rounding cannot tell the loops apart is refused, not
+/// degraded; the other support's chart is kept. Before, `r = 1` along `Z`
+/// from `(0, 0, 2⁶⁰)` beside `R = 2` along `X` was accepted on the smaller
+/// chart with a `16384` height pad: both loops read `v = −2⁶⁰` at `t = 0`
+/// and no chart point mapped back to a parameter.
+#[test]
+fn charts_too_coarse_for_the_loops_are_refused_and_the_other_kept() {
+    let big = |o: Point3| CylindricalSurface::with_ref_dir(o, X, 2.0, Y).unwrap();
+    let thin = |o: Point3| CylindricalSurface::with_ref_dir(o, Z, 1.0, X).unwrap();
+    let far = |e: i32| 2f64.powi(e);
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    // (run, branch, smaller chart kept, larger chart kept)
+    let cases = [
+        (
+            big(origin),
+            thin(Point3::new(0.0, 0.0, far(60))),
+            false,
+            true,
+        ),
+        (
+            big(origin),
+            thin(Point3::new(0.0, 0.0, -far(26))),
+            false,
+            true,
+        ),
+        (
+            big(origin),
+            thin(Point3::new(0.0, 0.0, far(24))),
+            true,
+            true,
+        ),
+        (big(origin), thin(Point3::new(0.0, 0.0, 1.0)), true, true),
+        (
+            big(Point3::new(far(60), 0.0, 0.0)),
+            thin(origin),
+            true,
+            false,
+        ),
+        (
+            big(Point3::new(-far(26), 0.0, 0.0)),
+            thin(origin),
+            true,
+            false,
+        ),
+        (
+            big(Point3::new(far(24), 0.0, 0.0)),
+            thin(origin),
+            true,
+            true,
+        ),
+    ];
+    for (run, branch, small_kept, large_kept) in cases {
+        for swap in [false, true] {
+            let pair = if swap {
+                Pair::new(branch.clone(), run.clone())
+            } else {
+                Pair::new(run.clone(), branch.clone())
+            };
+            let (small, large) = if swap {
+                (Support::Run, Support::Branch)
+            } else {
+                (Support::Branch, Support::Run)
+            };
+            for (support, kept) in [(small, small_kept), (large, large_kept)] {
+                for section in 0..2 {
+                    let tr =
+                        ChartTrace::new(&pair.run, &pair.branch, &pair.sections[section], support);
+                    assert_eq!(tr.is_some(), kept, "{support:?} {section} swap {swap}");
+                    if !kept {
+                        continue;
+                    }
+                    for interval in uses(&pair.sections[section]) {
+                        check_use(&pair, section, support, interval);
+                        check_inverse(&pair, section, support, interval);
+                        check_events(&pair, section, support, interval);
+                    }
+                }
+                if kept {
+                    // The loops' points at t = 0 stay apart, and each maps
+                    // back to its own loop only.
+                    let used = [0, 1].map(|s| pair.trace(s, support).over(0.0, TAU).unwrap());
+                    let (p, q) = (used[0].at(0.0), used[1].at(0.0));
+                    assert!(p != q, "{support:?}: {p:?} {q:?}");
+                    let tol = 1e-9;
+                    let start = |t: Option<f64>| t.is_some_and(|t| t.min(TAU - t) <= 1e-12);
+                    assert!(start(used[0].parameter(p.0, p.1, tol)));
+                    assert!(start(used[1].parameter(q.0, q.1, tol)));
+                    assert_eq!(used[0].parameter(q.0, q.1, tol), None);
+                    assert_eq!(used[1].parameter(p.0, p.1, tol), None);
+                }
+            }
+        }
+    }
+}
+
+/// A larger run along `±X` whose chart's seam lies `alpha` from the extreme
+/// at `t ≡ extreme` (±π/2) of `section`'s trace on it, about a smaller
+/// branch along `±Z`, both through the origin.
+fn seam_at_extreme(
+    (big, small): (f64, f64),
+    (run_sign, branch_sign): (f64, f64),
+    section: usize,
+    extreme: f64,
+    alpha: f64,
+) -> Pair {
+    let (l, s) = (X * run_sign, Z * branch_sign);
+    let sigma = if section == 0 { 1.0 } else { -1.0 };
+    let gap = ((big - small) * (big + small)).sqrt();
+    let e = (s.cross(l) * (small * extreme.sin()) + s * (sigma * gap))
+        .normalize()
+        .unwrap();
+    let ref_dir = e * alpha.cos() + l.cross(e) * alpha.sin();
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let run = CylindricalSurface::with_ref_dir(origin, l, big, ref_dir).unwrap();
+    let branch = CylindricalSurface::with_ref_dir(origin, s, small, X).unwrap();
+    Pair::new(run, branch)
+}
+
+/// The exact touch: `R = 29` along `X` with its chart's `x` axis toward
+/// `(0, 20, 21)`, `r = 20` along `Z`, so the upper loop's extreme at
+/// `t = π/2` (radial `20 Y + 21 Z`) lies on the seam. Before, `asin` of a
+/// rounded cosine split it into two roots `4.2e-8` apart (`1.5707963057`,
+/// `1.5707963479`), where the stored chart's angle never wraps.
+#[test]
+fn an_exact_seam_touch_is_one_event_in_every_use() {
+    let run = CylindricalSurface::with_ref_dir(
+        Point3::new(0.0, 0.0, 0.0),
+        X,
+        29.0,
+        Vec3::new(0.0, 20.0, 21.0),
+    )
+    .unwrap();
+    let branch = CylindricalSurface::with_ref_dir(Point3::new(0.0, 0.0, 0.0), Z, 20.0, X).unwrap();
+    let pair = Pair::new(run, branch);
+    let q = FRAC_PI_2;
+    for (start, end) in [
+        (0.0, TAU),
+        (TAU, 0.0),
+        (-1.0, TAU - 1.0),
+        (TAU - 1.0, -1.0),
+        (q, q + 2.0),
+        (q + 2.0, q),
+        (q - 2.0, q),
+    ] {
+        let used = pair.trace(0, Support::Run).over(start, end).unwrap();
+        let events = used.seam_events();
+        let [SeamEvent::Touch { at, window }] = events[..] else {
+            panic!("{start}..{end}: {events:?}");
+        };
+        assert_eq!(at, q, "{start}..{end}");
+        assert!(window.1 - window.0 <= 2e-6, "{window:?}");
+        check_use(&pair, 0, Support::Run, (start, end));
+        check_events(&pair, 0, Support::Run, (start, end));
+        // The lower loop stays a half-turn of the chart away.
+        let lower = pair.trace(1, Support::Run).over(start, end).unwrap();
+        assert!(lower.seam_events().is_empty());
+    }
+}
+
+/// Seams near either extreme of either loop's trace on the larger chart,
+/// for every axis sign and both use directions: within a quarter of the
+/// envelope of the extreme, one touch at it; four envelopes or more inside
+/// the range (as the stored chart reads it), two crossings either side of
+/// it, however close; as far outside, nothing. Every event is held to the
+/// stored chart.
+#[test]
+fn near_tangent_seams_read_as_the_stored_chart_reads_them() {
+    let mut seen = [0_usize; 3];
+    for radii in [
+        (29.0, 20.0),
+        (15.0, 12.0),
+        (15.0, 1.5),
+        (7.0 * (1.0 + 1e-9), 7.0),
+    ] {
+        for signs in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+            for section in 0..2 {
+                for extreme in [FRAC_PI_2, -FRAC_PI_2] {
+                    let at = if extreme > 0.0 {
+                        extreme
+                    } else {
+                        extreme + TAU
+                    };
+                    let reference = seam_at_extreme(radii, signs, section, extreme, 0.0);
+                    let tr = reference.trace(section, Support::Run);
+                    let pad = tr.seam_envelope();
+                    let mut alphas = vec![0.0];
+                    for a in [pad / 4.0, 4.0 * pad, 64.0 * pad, 1e-9, 1e-6, 1e-3] {
+                        alphas.extend([a, -a]);
+                    }
+                    for alpha in alphas {
+                        let pair = seam_at_extreme(radii, signs, section, extreme, alpha);
+                        let stored = |t| stored_angle(&pair, section, Support::Run, t) < PI;
+                        let inside = stored(at) != stored(at + 1.0);
+                        for (start, end) in [
+                            (0.0, TAU),
+                            (TAU, 0.0),
+                            (at - 2.0, at + 2.0),
+                            (at + 2.0, at - 2.0),
+                        ] {
+                            let used = pair.trace(section, Support::Run).over(start, end).unwrap();
+                            let near: Vec<_> = used
+                                .seam_events()
+                                .into_iter()
+                                .filter(|e| (e.parameter() - at).abs() < 0.5)
+                                .collect();
+                            let ctx = format!(
+                                "{radii:?} {signs:?} {section} {extreme} {alpha:e} \
+                                 {start}..{end}: {near:?}"
+                            );
+                            if alpha.abs() <= pad / 4.0 {
+                                let [SeamEvent::Touch { at: t, window }] = near[..] else {
+                                    panic!("{ctx}");
+                                };
+                                assert_eq!(t, at, "{ctx}");
+                                assert!(window.1 - window.0 <= 1e-4, "{ctx}");
+                                seen[0] += 1;
+                            } else if inside {
+                                let [SeamEvent::Crossing(a), SeamEvent::Crossing(b)] = near[..]
+                                else {
+                                    panic!("{ctx}");
+                                };
+                                assert!((a + b - 2.0 * at).abs() <= 1e-12, "{ctx}");
+                                assert!((a < b) == (end > start), "{ctx}");
+                                seen[1] += 1;
+                            } else {
+                                assert!(near.is_empty(), "{ctx}");
+                                seen[2] += 1;
+                            }
+                            check_use(&pair, section, Support::Run, (start, end));
+                            check_events(&pair, section, Support::Run, (start, end));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
+}
+
+/// A start a rounding below a seam, where no multiple of 2π lands it in
+/// `[0, 2π)`, reads exactly 0 and its lift stays continuous, with the seam
+/// event at the start. Before, a start of `−5e-324` on a chart of phase 0
+/// read `2π`, and a start an ulp below read a rounding below 0.
+#[test]
+fn starts_a_rounding_below_a_seam_read_zero_with_a_continuous_lift() {
+    let mut found = [0_usize; 2];
+    let fails = |raw: f64| {
+        let k = -(raw / TAU).floor();
+        ![k - 1.0, k, k + 1.0]
+            .iter()
+            .any(|&k| (0.0..TAU).contains(&(raw + k * TAU)))
+    };
+    for pair in pairs(&ORDERS).iter().step_by(2) {
+        for section in 0..2 {
+            for support in SUPPORTS {
+                let tr = pair.trace(section, support);
+                let bases: Vec<f64> = match tr.role {
+                    Role::Small => vec![-tr.turn * tr.phase, 0.0],
+                    Role::Large => tr.over(0.0, TAU).unwrap().seam_roots(),
+                };
+                for base in bases {
+                    let (mut down, mut up) = (base, base);
+                    let mut starts = Vec::new();
+                    for _ in 0..512 {
+                        down = down.next_down();
+                        up = up.next_up();
+                        starts.extend([down, up]);
+                    }
+                    // A few per base: the failing starts come in runs.
+                    let failing = starts
+                        .into_iter()
+                        .filter(|&s| fails(tr.angle_of(tr.lift(s))));
+                    for start in failing.take(3) {
+                        found[usize::from(tr.role == Role::Large)] += 1;
+                        for end in [start + 1.0, start - 1.0] {
+                            let used = tr.over(start, end).unwrap();
+                            let (u0, _) = used.at(start);
+                            assert_eq!(u0, 0.0, "{start}");
+                            let step = 1e-9 * (end - start);
+                            let (u1, _) = used.at(start + step);
+                            assert!((u1 - u0).abs() <= 2e-9, "{start}: {u0} {u1}");
+                            let first = used.seam_roots()[0];
+                            assert!((first - start).abs() <= 1e-12, "{start}: {first}");
+                            check_use(pair, section, support, (start, end));
+                            check_events(pair, section, support, (start, end));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The aligned charts' phase-0 start `−5e-324`.
+    let pair = Pair::new(
+        CylindricalSurface::with_ref_dir(Point3::new(0.0, 0.0, 0.0), X, 15.0, Y).unwrap(),
+        CylindricalSurface::with_ref_dir(Point3::new(0.0, 0.0, 0.0), Z, 12.0, X).unwrap(),
+    );
+    let tr = pair.trace(0, Support::Branch);
+    assert_eq!(tr.phase, 0.0);
+    let tiny = -f64::from_bits(1);
+    assert_eq!(tr.over(tiny, 1.0).unwrap().at(tiny).0, 0.0);
+    assert!(found.iter().all(|&n| n > 0), "{found:?}");
+}
+
+/// Uses beyond `PARAMETER_LIMIT`, non-finite or far chart points and
+/// non-finite or negative tolerances are refused; uses at the limit keep
+/// their precision. Before, a use at `2⁴⁰` read its angle `1.7e-5` off the
+/// stored chart's with a seam root where it has none, one at `10¹⁵` was
+/// `0.015` off, and `parameter(u, +∞, +∞)` returned a parameter.
+#[test]
+fn extreme_parameters_points_and_tolerances_are_refused() {
+    let big = 2f64.powi(40);
+    for pair in pairs(&ORDERS).iter().step_by(7) {
+        for section in 0..2 {
+            for support in SUPPORTS {
+                let tr = pair.trace(section, support);
+                for (start, end) in [
+                    (big, big + 3.0),
+                    (1e15, 1e15 + 2.0),
+                    (-1e300, -1e300 - 1e285),
+                    (f64::MAX, f64::MAX - 1e292),
+                    (PARAMETER_LIMIT.next_up(), PARAMETER_LIMIT - 1.0),
+                    (-PARAMETER_LIMIT, (-PARAMETER_LIMIT).next_down()),
+                    (f64::NEG_INFINITY, 0.0),
+                    (0.0, f64::NAN),
+                ] {
+                    assert!(tr.over(start, end).is_none(), "{start}..{end}");
+                }
+                for interval in [
+                    (PARAMETER_LIMIT - 6.0, PARAMETER_LIMIT),
+                    (PARAMETER_LIMIT, PARAMETER_LIMIT - 2.0),
+                    (-PARAMETER_LIMIT, 1.0 - PARAMETER_LIMIT),
+                ] {
+                    let b = tr.over(interval.0, interval.1).unwrap().estimated_box();
+                    let corners = [b.angle.0, b.angle.1, b.height.0, b.height.1];
+                    assert!(corners.iter().all(|c| c.is_finite()), "{b:?}");
+                    check_use(pair, section, support, interval);
+                    check_inverse(pair, section, support, interval);
+                    check_events(pair, section, support, interval);
+                }
+                let used = tr.over(0.0, TAU).unwrap();
+                let (u, v) = used.at(1.0);
+                let back = used.parameter(u, v, 1e-9).unwrap();
+                assert!((back - 1.0).abs() <= 1e-12, "{back}");
+                for (pu, pv, tol) in [
+                    (u, f64::INFINITY, f64::INFINITY),
+                    (u, v, f64::INFINITY),
+                    (u, v, f64::NAN),
+                    (u, v, -1e-9),
+                    (u, f64::NAN, 1e-9),
+                    (u, f64::INFINITY, 1e-9),
+                    (f64::NAN, v, 1e-9),
+                    (f64::INFINITY, v, 1e-9),
+                    (u + 1e17, v, 1e-3),
+                    (PARAMETER_LIMIT.next_up(), v, 1e3),
+                ] {
+                    assert_eq!(used.parameter(pu, pv, tol), None, "{pu} {pv} {tol}");
+                }
             }
         }
     }
