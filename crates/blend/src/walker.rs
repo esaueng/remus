@@ -1107,6 +1107,34 @@ mod tests {
     }
 
     #[test]
+    fn the_law_reads_the_station_locate_puts_on_a_moved_spine() {
+        // A closed unit square, its origin moved to the start of its last
+        // side: walk station 1 + 4 ulp counted from there lies just past the
+        // unmoved spine's start, where `locate` puts it, so a law along the
+        // spine is read near its start, never at its end.
+        let (p1, p2) = make_perpendicular_planes();
+        let mut topo = Topology::new();
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            .map(|(x, y)| topo.add_vertex(Vertex::new(Point3::new(x, y, 0.0), 1e-7)));
+        let edges = [0, 1, 2, 3]
+            .map(|i| topo.add_edge(Edge::new(corners[i], corners[(i + 1) % 4], EdgeCurve::Line)));
+        let unmoved = Spine::from_chain(&topo, edges.to_vec()).unwrap();
+        let moved = unmoved.clone().with_origin(3.0);
+        let blend = ConstRadBlend { radius: 0.1 };
+        let s = 1.0 + 4.0 * f64::EPSILON;
+
+        let walker = Walker::new(&blend, &p1, &p2, &moved, &topo, WalkerConfig::default());
+        let ctx = walker.make_context(s).unwrap();
+        assert_eq!(ctx.t.to_bits(), (s / 4.0).to_bits());
+        assert!(ctx.law_t > 0.0 && ctx.law_t < 1e-12, "{}", ctx.law_t);
+        assert_eq!(moved.locate(s).0, 0);
+
+        let walker = Walker::new(&blend, &p1, &p2, &unmoved, &topo, WalkerConfig::default());
+        let ctx = walker.make_context(s).unwrap();
+        assert_eq!(ctx.law_t.to_bits(), ctx.t.to_bits());
+    }
+
+    #[test]
     fn walk_respects_max_steps() {
         let (p1, p2) = make_perpendicular_planes();
         let mut topo = Topology::new();
