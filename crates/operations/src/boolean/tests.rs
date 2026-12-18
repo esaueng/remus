@@ -2281,36 +2281,40 @@ fn cut_torus_by_box_notch_is_analytic_watertight() {
     );
 }
 
-/// Characterization of the H-9b orientation defect (no gate — see the
-/// CALIBRATION comment in `validate_boolean_result_with_tolerance`).
+/// Orientation of the H-9b torus×box fuse, read with signals that hold on
+/// curved faces (no gate: see the CALIBRATION comment in
+/// `validate_boolean_result_with_tolerance`).
 ///
-/// A torus×box Fuse comes back Exact with 7 faces, correct volume, closed
-/// 2-manifold — and faces whose stored winding disagrees with the surface
-/// normal (the torus band at dot=-26.6 plus one planar notch wall at
-/// dot=-157.4) plus same-sense shared edges. Every acceptance gate passes
-/// it: edge counts, Euler, manifold, operand representation, bounds, and
-/// result validation are all blind to orientation sense.
+/// A torus (R 10, r 3) fused with an 8-unit box at (6, −4, −4) is accepted
+/// Exact with 7 faces (the six box planes, two y walls and the x = 6 wall
+/// notched by the tube, and one torus band), the closed-form volume and a
+/// closed 2-manifold. The H-9b probe read it as misoriented on two counts,
+/// and neither holds:
 ///
-/// Three gate shapes were tried and all misfire (57 / 45 / 28 healthy
-/// booleans rejected — same-sense pairs fire on the assembler's
-/// `reversed`-face pairing convention, and winding-vs-normal fires on
-/// healthy tray AND torus-notch results whose chord-sampled Newell polygons
-/// misread curved windings). This test pins the shape's CURRENT observable
-/// contract — Exact, 7 faces, volume ≈2049, closed manifold — plus the
-/// defect signature itself, so the day a ground truth that separates the
-/// two cases lands (UV-space winding, signed-volume orientation probes),
-/// the test tells its author exactly which assertion to flip from
-/// characterization to refusal.
+/// - A planar notch wall read dot = −157.4 because the Newell sum ran over
+///   consecutive pairs and left out the closing segment. That reading
+///   depends on placement (the same wall read +1442.6 moved by
+///   (−100, −100, −100)); the cyclic sum reads +66.6 in both. Here every
+///   planar face's cyclic Newell normal is checked against its stored plane
+///   normal (the winding convention: stored winding follows the stored
+///   normal, the `reversed` flag mirrors both), unchanged under translation,
+///   and each face's effective normal points out of the box at its own
+///   plane.
+/// - The torus band's cyclic polygon still disagrees with the normal at its
+///   centroid (dot ≈ −26.4), as `validate_solid`'s winding warning reports.
+///   One polygon normal against one surface normal does not read a curved
+///   band's sense. Local analytic probes do: at grid points of the torus
+///   clear of the box, the band's effective normal follows the torus's
+///   outward normal and points just inside and outside classify as
+///   material and air.
 ///
-/// NOTE on the dots: the torus band reads dot=-26.6 here while the H-9b
-/// probe reported dot=-0.430 for the same configuration — the Newell dot
-/// scales with polygon area (unchanged by normalization), so its magnitude
-/// is sampling-dependent and only the SIGN carries meaning. Both agree on
-/// the sign. The planar notch wall at dot=-157.4 is the same class of
-/// chord-sampling artifact on a healthy face, which is exactly why no gate
-/// consumes this signal today.
+/// Shared edges are checked by their effective sense
+/// (`is_forward != is_reversed`), which must alternate; raw wire sense need
+/// not (the reversed-face convention). The probes are local: they say
+/// nothing about the trim near the box, its seams or the complete boundary,
+/// which the volume and manifold checks cover only in aggregate.
 #[test]
-fn torus_box_fuse_orientation_defect_characterization() {
+fn torus_box_fuse_orientation_characterization() {
     let mut topo = Topology::new();
     let tor = crate::primitives::make_torus(&mut topo, 10.0, 3.0, 32).unwrap();
     let bx = crate::primitives::make_box(&mut topo, 8.0, 8.0, 8.0).unwrap();
@@ -2337,74 +2341,193 @@ fn torus_box_fuse_orientation_defect_characterization() {
     );
     assert!(is_closed_manifold(&topo, result).unwrap());
 
-    // Defect signature: the torus band plus one planar notch wall whose
-    // stored windings disagree with their surface normals. (The torus band
-    // read dot=-0.430 in the H-9b probe vs dot=-26.6 here — magnitude is
-    // sampling-dependent, sign is the signal. The planar wall is the same
-    // chord-sampling artifact class on a healthy face, which is why no gate
-    // consumes this signal today.)
-    let mut miswound_faces = 0usize;
-    for fid in &faces {
-        let Ok(polygon) = remus_check::util::face_polygon(&topo, *fid) else {
-            continue;
-        };
-        if polygon.len() < 3 {
-            continue;
+    // Newell normal of a closed polygon: the pair from the last point back
+    // to the first is part of the sum, so the result does not depend on
+    // where the polygon lies.
+    let newell = |polygon: &[Point3], shift: Vec3| -> Vec3 {
+        let mut normal = Vec3::new(0.0, 0.0, 0.0);
+        for (i, &a) in polygon.iter().enumerate() {
+            let a = a + shift;
+            let b = polygon[(i + 1) % polygon.len()] + shift;
+            normal += Vec3::new(
+                (a.y() - b.y()) * (a.z() + b.z()),
+                (a.z() - b.z()) * (a.x() + b.x()),
+                (a.x() - b.x()) * (a.y() + b.y()),
+            );
         }
-        let mut nx = 0.0;
-        let mut ny = 0.0;
-        let mut nz = 0.0;
-        for pair in polygon.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            nx += (a.y() - b.y()) * (a.z() + b.z());
-            ny += (a.z() - b.z()) * (a.x() + b.x());
-            nz += (a.x() - b.x()) * (a.y() + b.y());
+        normal
+    };
+
+    // Face identity and planar winding. Each box plane: (axis, outward
+    // sign, coordinate of the plane along that axis).
+    let box_planes: [(usize, f64, f64); 6] = [
+        (0, 1.0, 14.0),
+        (0, -1.0, 6.0),
+        (1, 1.0, 4.0),
+        (1, -1.0, -4.0),
+        (2, 1.0, 4.0),
+        (2, -1.0, -4.0),
+    ];
+    let mut planes_seen = [false; 6];
+    let mut torus_faces = Vec::new();
+    for &fid in &faces {
+        let face = topo.face(fid).unwrap();
+        match face.surface() {
+            FaceSurface::Torus(_) => {
+                torus_faces.push(fid);
+                continue;
+            }
+            FaceSurface::Plane { .. } => {}
+            other => panic!("H-9b face {fid:?} is a {}", other.type_tag()),
         }
-        let wire_normal = remus_math::vec::Vec3::new(nx, ny, nz);
-        if wire_normal.length() < 1e-15 {
-            continue;
-        }
-        let face = topo.face(*fid).unwrap();
-        let mut cx = 0.0;
-        let mut cy = 0.0;
-        let mut cz = 0.0;
+        let polygon = remus_check::util::face_polygon(&topo, fid).unwrap();
+        assert!(polygon.len() >= 3, "planar face {fid:?} has no polygon");
+        let at_origin = newell(polygon.as_slice(), Vec3::new(0.0, 0.0, 0.0));
+        let moved = newell(polygon.as_slice(), Vec3::new(-100.0, -100.0, -100.0));
+        assert!(
+            (at_origin - moved).length() <= 1e-8 * (1.0 + at_origin.length()),
+            "planar face {fid:?}: Newell normal {at_origin:?} changes to {moved:?} under translation"
+        );
+        let winding = at_origin.normalize().unwrap();
+        let stored = face.surface().normal(0.0, 0.0);
+        assert!(
+            winding.dot(stored) > 1.0 - 1e-9,
+            "planar face {fid:?}: winding {winding:?} disagrees with stored normal {stored:?}"
+        );
+
+        let outward = face.effective_plane_normal().unwrap();
+        let components = [outward.x(), outward.y(), outward.z()];
+        let index = box_planes
+            .iter()
+            .position(|&(axis, sign, _)| (components[axis] - sign).abs() < 1e-9)
+            .unwrap_or_else(|| {
+                panic!("planar face {fid:?}: outward normal {outward:?} is no box direction")
+            });
+        assert!(
+            !planes_seen[index],
+            "two planar faces point out along {outward:?}"
+        );
+        planes_seen[index] = true;
+        let (axis, _, level) = box_planes[index];
         for p in &polygon {
-            cx += p.x();
-            cy += p.y();
-            cz += p.z();
-        }
-        #[allow(clippy::cast_precision_loss)]
-        let n = polygon.len() as f64;
-        let centroid = Point3::new(cx / n, cy / n, cz / n);
-        let surface_normal = if let Some((u, v)) = face.surface().project_point(centroid) {
-            face.surface().normal(u, v)
-        } else {
-            face.surface().normal(0.0, 0.0)
-        };
-        if wire_normal.dot(surface_normal) < -0.1 {
-            miswound_faces += 1;
+            let coordinate = [p.x(), p.y(), p.z()][axis];
+            assert!(
+                (coordinate - level).abs() < 1e-9,
+                "planar face {fid:?} pointing along {outward:?} has a point at {p:?}, off its plane at {level}"
+            );
         }
     }
-    assert_eq!(
-        miswound_faces, 2,
-        "H-9b signature must stay exactly the torus band + one notch wall, got {miswound_faces}"
+    assert!(
+        planes_seen.iter().all(|&seen| seen),
+        "every box plane must be one result face"
     );
+    assert_eq!(torus_faces.len(), 1, "H-9b shape must keep one torus band");
+    let band = torus_faces[0];
 
-    // Post-hoc validators DO see it (Warning, not Error — which is why the
-    // gates pass): pin that visibility so a future refusal has a signal.
+    // Analytic torus probes clear of the box. The grid is offset half a
+    // step from u = 0 and v = 0, where the primitive's seams lie. The box
+    // spans |z| ≤ 4 and the tube |z| ≤ 3, so only x and y set the clearance.
+    let (major, minor, step, clearance) = (10.0_f64, 3.0_f64, 1e-3, 0.5);
+    let mut samples = Vec::new();
+    for i in 0..48_u32 {
+        for j in 0..16_u32 {
+            let u = std::f64::consts::TAU * (f64::from(i) + 0.5) / 48.0;
+            let v = std::f64::consts::TAU * (f64::from(j) + 0.5) / 16.0;
+            let rho = minor.mul_add(v.cos(), major);
+            let point = Point3::new(rho * u.cos(), rho * u.sin(), minor * v.sin());
+            let dx = (6.0 - point.x()).max(point.x() - 14.0).max(0.0);
+            let dy = (point.y().abs() - 4.0).max(0.0);
+            if dx.hypot(dy) <= clearance {
+                continue;
+            }
+            let outward = Vec3::new(v.cos() * u.cos(), v.cos() * u.sin(), v.sin());
+            samples.push((point, outward));
+        }
+    }
+    assert!(
+        samples.len() >= 400,
+        "too few torus samples clear of the box: {}",
+        samples.len()
+    );
+    let mut probes = Vec::with_capacity(2 * samples.len());
+    for &(point, outward) in &samples {
+        let normal = crate::query::effective_face_normal(&topo, band, point)
+            .unwrap_or_else(|| panic!("no effective normal on the torus band at {point:?}"));
+        assert!(
+            normal.dot(outward) > 0.99,
+            "torus band normal {normal:?} at {point:?} disagrees with the outward {outward:?}"
+        );
+        probes.push(point - outward * step);
+        probes.push(point + outward * step);
+    }
+    let classes = crate::classify::classify_points(&topo, result, &probes, 0.01, 1e-7).unwrap();
+    assert_eq!(classes.len(), probes.len());
+    for (pair, &(point, _)) in classes.chunks(2).zip(&samples) {
+        assert_eq!(
+            pair,
+            [
+                crate::classify::PointClassification::Inside,
+                crate::classify::PointClassification::Outside,
+            ],
+            "material probes across the torus band at {point:?}"
+        );
+    }
+
+    // Shared edges: effective senses alternate.
+    let mut edge_uses: std::collections::HashMap<EdgeId, Vec<bool>> =
+        std::collections::HashMap::new();
+    for &fid in &faces {
+        let face = topo.face(fid).unwrap();
+        let wires = std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied());
+        for wid in wires {
+            for oe in topo.wire(wid).unwrap().edges() {
+                edge_uses
+                    .entry(oe.edge())
+                    .or_default()
+                    .push(oe.is_forward() != face.is_reversed());
+            }
+        }
+    }
+    for (edge, uses) in &edge_uses {
+        assert!(
+            uses.len() == 2 && uses[0] != uses[1],
+            "edge {edge:?} must be used once each way, effective senses {uses:?}"
+        );
+    }
+
+    // The validator's winding warning, which compares one polygon normal
+    // with one surface normal, still flags the torus band and only the band;
+    // its shell check, which reads effective edge senses, finds nothing.
     let report = remus_check::validate::validate_solid(
         &topo,
         result,
         &remus_check::validate::ValidateOptions::default(),
     )
     .unwrap();
+    let flagged: Vec<FaceId> = report
+        .issues
+        .iter()
+        .filter(|issue| issue.check == remus_check::validate::CheckId::FaceOrientationConsistency)
+        .filter_map(|issue| match issue.entity {
+            remus_check::validate::EntityRef::Face(fid) => Some(fid),
+            _ => None,
+        })
+        .collect();
     assert!(
+        !flagged.is_empty() && flagged.iter().all(|&fid| fid == band),
+        "winding warnings must name the torus band and nothing else: {:?}",
         report
             .issues
             .iter()
-            .any(|i| i.description.contains("winding")
-                || format!("{:?}", i.check).contains("Orientation")),
-        "validators must keep seeing the winding defect: {:?}",
+            .map(|i| &i.description)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !report
+            .issues
+            .iter()
+            .any(|issue| issue.check == remus_check::validate::CheckId::ShellOrientationConsistent),
+        "shell orientation must be consistent: {:?}",
         report
             .issues
             .iter()
