@@ -219,6 +219,7 @@ pub(super) fn build(
             supports: Vec::new(),
             radial: true,
             plane: None,
+            reach: None,
         });
     }
     log::debug!(

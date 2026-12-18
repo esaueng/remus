@@ -719,7 +719,8 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Chamfer, Fillet | `chamfer.rs`, `fillet/` (mod, rolling_ball, g1_chain, geometry, radius_law, helpers, notch_torus, tests) |
 | Retained support-crown regression: exact rational ellipse, non-unit curve domain, unchanged source and closed-form volume at three scales | `fillet/retained_support_tests.rs` |
 | Exact clipping of a complete orthogonal corner after earlier blends | `chamfer/curved_corner.rs` |
-| Exact analytic chamfer cutters for ridges the boundary rebuild refuses | `chamfer/analytic_tools.rs` |
+| Exact analytic chamfer cutters for ridges the boundary rebuild refuses; a straight ridge's prism extended past the body kept only when its bevel plane carries one face, behind each end's lone planar end face (an end running on into a round is left to the one-face test), else the prism over exactly the edge under the same test and with none of its other faces left in the body, else refused | `chamfer/analytic_tools.rs` |
+| A block edge whose line runs on to a boss rim tangent to it 7.75 past the edge's end (#2444, blend qualification seed 376): fitting chamfers remove exactly `½ d² L` with the rim untouched, chamfers past the 2.34 end face keep the typed `setback does not fit` refusal with the input unchanged, and the opposite edge, clear of the boss, keeps its closed form, as built and moved 1e3 out (tests) | `tests/regress_issue_2444_chamfer_beyond_edge.rs` |
 | Exact complete chamfers of trivalent orthogonal shells, including inner boundaries | `chamfer/orthogonal.rs` |
 | Exact piecewise-analytic sweep tools joined across identical end sections | `chamfer/analytic_tools/joined_sweeps.rs` |
 | Rolling-ball arc stripe between a plane and a coaxial cylinder as an exact torus, or a sphere triangle at the band's own radius (a fillet riding an earlier band's end) | `fillet/arc_torus.rs` |
