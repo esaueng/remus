@@ -458,15 +458,40 @@ fn a_growing_chamfered_boss_that_swallows_a_block_corner_still_refuses() {
     );
 }
 
-/// Seed 766, rungs 1 and 2: an r5.75 boss on the block's `x_max` side with
-/// chamfered seams and a rounded top edge, shrunk to r5 and r5.5. Once the
-/// round is cleared, the rebuild finds the crossing of the block's `y_min`
-/// side with a seam chamfer's plane coming out of the wall: a limit only
-/// while the chamfer keeps its plane. A part with the chamfer re-solved at
-/// the new radius has no such corner, so the refusal is `unproven`, with
-/// the source unchanged.
+/// The unit normal and offset of each source plane tilted to both block
+/// sides: the seam chamfers, which a boss resize keeps on their planes.
+fn seam_chamfer_planes(topo: &Topology, solid: SolidId) -> Vec<[f64; 3]> {
+    solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter_map(|face| {
+            let FaceSurface::Plane { normal, d } = topo.face(face).unwrap().surface() else {
+                return None;
+            };
+            let length = normal.length();
+            let [x, y, z] = [normal.x(), normal.y(), normal.z()].map(|c| c / length);
+            (x.abs() > 1e-6 && y.abs() > 1e-6 && z.abs() < 1e-12).then_some([x, y, d / length])
+        })
+        .collect()
+}
+
+/// Seed 766, rungs 1 and 2 (esaueng/remus#2448): an r5.75 boss over the
+/// block's `(x_max, y_min)` corner, with chamfered seams and a rounded top
+/// edge, shrunk to r5 and r5.5. The block corner stays inside the boss.
+/// The plane of the `x_max` seam's chamfer crosses the block's `y_min`
+/// plane past that corner, inside the wall; the shrinking wall uncovers the
+/// crossing, which the hidden-corner certificate read as a block corner
+/// crossing the wall and refused (`unproven`, retyped from a limit on a
+/// blend plane). The `y_min` plane bounds no material past the block
+/// corner, so the crossing is no corner. The resize builds as the growing
+/// rungs 3 and 4 do: every face kept, the seam chamfers re-limited on their
+/// planes against the new wall.
+///
+/// Checked against that reading in closed form: up to the block top the
+/// section is the block's rectangle, each chamfer's triangle out to the
+/// circle and the boss's arc between them; above it the boss's disc.
 #[test]
-fn a_corner_on_a_seam_chamfer_plane_is_unproven() {
+fn a_crossing_on_a_seam_chamfer_plane_past_the_block_corner_is_no_corner() {
     let part = Part {
         min: [20.5, -27.5],
         size: [36.0, 80.0, 28.0],
@@ -478,12 +503,89 @@ fn a_corner_on_a_seam_chamfer_plane_is_unproven() {
             Blend::Fillet(Target::Top(Side::XMin), 1.0),
         ],
     };
+    let [x0, y0] = part.min;
+    let (x1, y1) = (x0 + part.size[0], y0 + part.size[1]);
+    let [cx, cy] = part.centre;
     for radius in [5.0, 5.5] {
-        assert_refuses_unchanged(
-            part,
-            radius,
-            RefusalKind::Unproven,
-            "a block corner hidden in a cylinder wall would cross it",
+        let label = format!("{part:?} -> r{radius}");
+        let mut topo = Topology::new();
+        let body = build(&mut topo, part);
+        let boss = wall(&topo, body, part);
+        let chamfers = seam_chamfer_planes(&topo, body);
+        assert_eq!(chamfers.len(), 2, "{label}");
+        let before = solid_volume(&topo, body, 1e-3).unwrap();
+        let resized = resize_cylindrical_face(&mut topo, body, boss, radius)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_sound(&topo, resized, &label);
+        assert_eq!(census(&topo, resized), census(&topo, body), "{label}");
+        let kept = seam_chamfer_planes(&topo, resized);
+        for plane in &chamfers {
+            assert!(
+                kept.iter()
+                    .any(|other| other.iter().zip(plane).all(|(a, b)| (a - b).abs() < 1e-12)),
+                "{label}: a seam chamfer left its plane"
+            );
+        }
+
+        // The section below the block top at wall radius `r`: the polygon
+        // (x0, y0), E_y, W_y, W_x, E_x, (x1, y1), (x0, y1), where `E` is a
+        // chamfer's edge on its block side and `W` its line's crossing with
+        // the circle nearer `E`, with the circular segment over `W_y W_x`.
+        let section = |r: f64| {
+            let mut ends = [[0.0; 4]; 2];
+            for &[nx, ny, d] in &chamfers {
+                // The chamfer meets the block's `y = y0` side or its
+                // `x = x1` side, whichever its line crosses on the block.
+                let on_y = [(d - ny * y0) / nx, y0];
+                let on_x = [x1, (d - nx * x1) / ny];
+                let (edge, slot) = if (x0..=x1).contains(&on_y[0]) {
+                    (on_y, 0)
+                } else {
+                    assert!((y0..=y1).contains(&on_x[1]), "{label}");
+                    (on_x, 1)
+                };
+                // `edge + t (−ny, nx)` on the circle: `t² + 2 b t + c = 0`.
+                let (fx, fy) = (edge[0] - cx, edge[1] - cy);
+                let b = -ny * fx + nx * fy;
+                let c = fx.mul_add(fx, fy * fy) - r * r;
+                let root = b.mul_add(b, -c).sqrt();
+                let t = if (-b - root).abs() < (-b + root).abs() {
+                    -b - root
+                } else {
+                    -b + root
+                };
+                ends[slot] = [edge[0], edge[1], edge[0] - t * ny, edge[1] + t * nx];
+            }
+            let [[ey0, ey1, wy0, wy1], [ex0, ex1, wx0, wx1]] = ends;
+            let polygon = [
+                [x0, y0],
+                [ey0, ey1],
+                [wy0, wy1],
+                [wx0, wx1],
+                [ex0, ex1],
+                [x1, y1],
+                [x0, y1],
+            ];
+            let shoelace: f64 = (0..polygon.len())
+                .map(|i| {
+                    let [a, b] = polygon[i];
+                    let [c, d] = polygon[(i + 1) % polygon.len()];
+                    a * d - c * b
+                })
+                .sum::<f64>()
+                / 2.0;
+            let turn = ((wx1 - cy).atan2(wx0 - cx) - (wy1 - cy).atan2(wy0 - cx))
+                .rem_euclid(std::f64::consts::TAU);
+            shoelace + 0.5 * r * r * (turn - turn.sin())
+        };
+        let (low, high) = (part.size[2], part.height - part.size[2]);
+        let expected = before
+            + low * (section(radius) - section(part.radius))
+            + high * std::f64::consts::PI * (radius * radius - part.radius * part.radius);
+        let volume = solid_volume(&topo, resized, 1e-3).unwrap();
+        assert!(
+            (volume - expected).abs() <= 1e-9 * expected,
+            "{label}: volume {volume}, the chamfers re-limited {expected}"
         );
     }
 }
