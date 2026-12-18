@@ -40,6 +40,8 @@ pub enum BuildFailure {
     Selection(String),
     /// A kernel operation refused.
     Kernel(OperationsError),
+    /// The finished part did not go through STEP (written or read back).
+    Import(String),
 }
 
 impl From<OperationsError> for BuildFailure {
@@ -52,6 +54,31 @@ impl From<remus_topology::TopologyError> for BuildFailure {
     fn from(error: remus_topology::TopologyError) -> Self {
         Self::Kernel(error.into())
     }
+}
+
+/// Write `body` to STEP and read it back into a fresh arena that replaces
+/// `topo`, as an import from another system arrives: no construction
+/// history, no journal, new handles.
+///
+/// # Errors
+///
+/// [`BuildFailure::Import`] when the writer or the reader refuses, or the
+/// file holds other than one solid.
+pub fn step_round_trip(topo: &mut Topology, body: &mut Body) -> Result<(), BuildFailure> {
+    let text = remus_io::step::writer::write_step(topo, &[body.solid])
+        .map_err(|error| BuildFailure::Import(format!("write_step: {error}")))?;
+    let mut fresh = Topology::new();
+    let solids = remus_io::step::reader::read_step(&text, &mut fresh)
+        .map_err(|error| BuildFailure::Import(format!("read_step: {error}")))?;
+    let [solid] = solids[..] else {
+        return Err(BuildFailure::Import(format!(
+            "read_step: {} solids, expected 1",
+            solids.len()
+        )));
+    };
+    *topo = fresh;
+    body.solid = solid;
+    Ok(())
 }
 
 /// Block and boss, fused and unified: the construction both sides start

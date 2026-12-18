@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       seeds:
-        description: Seed range A..B for both families (the gate only applies to each baseline's range)
+        description: Seed range A..B for every family (the gate only applies to each baseline's range)
         required: false
         default: ""
         type: string
@@ -37,6 +37,11 @@ jobs:
           - family: block-boss
             nightly_seeds: "0..1000"
           - family: pipe-tee
+            nightly_seeds: "0..300"
+          # The same recipes, the part read back from STEP before the blend.
+          - family: block-boss-step
+            nightly_seeds: "0..1000"
+          - family: pipe-tee-step
             nightly_seeds: "0..300"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

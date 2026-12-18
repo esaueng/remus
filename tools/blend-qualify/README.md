@@ -55,6 +55,16 @@ seam; on the bore seam it is the smaller of 2.5 walls and the branch bore's
 radius. The tee is not face-unified after its booleans, as in the regression
 tests (see *Findings* below).
 
+**`block-boss-step`** and **`pipe-tee-step`** draw their base family's
+recipes for a seed, then write the built part to STEP and read it back before
+it is measured, selected and blended. The blend then meets an imported body
+with no construction history, as a part from another CAD system would arrive
+(the first phase of
+[imported feature editing](../../docs/roadmap/imported-feature-editing.md)).
+A part that does not come back from STEP sound (written, read back, valid and
+watertight) is a `gap` with refusal kind `import` (code `step_round_trip` or
+`step_import_unverified`); the blend never runs.
+
 Operations: `fillet` (65 % of tees, 60 % of block-boss parts) and `chamfer`
 with equal setbacks.
 

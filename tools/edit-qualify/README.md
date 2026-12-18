@@ -57,6 +57,18 @@ index (0–5) picks the rung of that edit's ladder (radius ×0.6…×1.5, move
 ±2…30 % of the block side, blend radius ×0.5…×2). Every case reproduces from
 `(family, seed, case index)`.
 
+**`block-boss-step`** draws the same recipes as `block-boss` for a seed.
+After the prior features, and before the edit under test, it writes the part
+to STEP and reads it back into a fresh arena. The edit then meets an imported
+body with no construction history, no journal and new handles, as a part
+from another CAD system would arrive (the first phase of
+[imported feature editing](../../docs/roadmap/imported-feature-editing.md)).
+The twin is still built natively. A part that does not come back from STEP is
+a `gap` at the pseudo-step `step-round-trip`, with refusal kind `import`; its
+repro's `body.arena` is the part handed to the writer. Run it with
+`--family block-boss-step` and gate it against
+`baseline/block-boss-step.json`.
+
 The edited side and the twin share only the construction code (box,
 cylinder, fuse, unify) and the blend routes (filletable-edge filter and
 `fillet_cascade`; planar bevel then `chamfer_v2`). The twin never calls a

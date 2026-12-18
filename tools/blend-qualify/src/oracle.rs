@@ -1216,6 +1216,34 @@ fn diagonal_of(soup: &Soup) -> f64 {
     })
 }
 
+/// Write the built part to STEP and read it back into a fresh arena, as an
+/// import from another system arrives: no history, new handles.
+fn step_round_trip(topo: &Topology, solid: SolidId) -> Result<(Topology, SolidId), String> {
+    let text = remus_io::step::writer::write_step(topo, &[solid])
+        .map_err(|error| format!("write_step: {error}"))?;
+    let mut imported = Topology::new();
+    let solids = remus_io::step::reader::read_step(&text, &mut imported)
+        .map_err(|error| format!("read_step: {error}"))?;
+    match solids[..] {
+        [solid] => Ok((imported, solid)),
+        _ => Err(format!("read_step: {} solids, expected 1", solids.len())),
+    }
+}
+
+/// A part of a `-step` family that does not come back from STEP sound: the
+/// blend never runs, and the case is a gap of the import, kind `import`.
+fn import_gap(mut row: CaseRow, code: &str, message: String) -> CaseRow {
+    row.verdict = Verdict::Gap;
+    row.reason = Some(format!("{code}_failed"));
+    row.refusal = Some(Refusal {
+        kind: "import".to_owned(),
+        code: code.to_owned(),
+        cause: normalize_reason(&message),
+        message,
+    });
+    row
+}
+
 /// Evaluate one recipe end to end.
 #[must_use]
 pub fn evaluate(recipe: &Recipe, seed: Option<u64>, case: Option<usize>) -> CaseRow {
@@ -1251,7 +1279,7 @@ pub fn evaluate_with(
 
     crate::phase("construct");
     let mut topo = Topology::new();
-    let input = match construct(&mut topo, &recipe.part) {
+    let mut input = match construct(&mut topo, &recipe.part) {
         Ok(solid) => solid,
         Err(error) => {
             row.reason = Some(format!(
@@ -1261,6 +1289,16 @@ pub fn evaluate_with(
             return finish(row);
         }
     };
+    if recipe.through_step() {
+        crate::phase("step round trip");
+        match step_round_trip(&topo, input) {
+            Ok((imported, solid)) => {
+                topo = imported;
+                input = solid;
+            }
+            Err(message) => return finish(import_gap(row, "step_round_trip", message)),
+        }
+    }
     // A first mesh to size the deflection, then the verified reading.
     let rough = match tessellate_solid(&topo, input, 0.05) {
         Ok(mesh) => Soup::from_mesh(&mesh),
@@ -1277,6 +1315,14 @@ pub fn evaluate_with(
     crate::phase("measure input");
     let measured_input = match measure(&topo, input, deflection) {
         Ok(m) if m.validation_errors == 0 && m.watertight => m,
+        // A part that builds sound and reads back unsound is an import gap.
+        Ok(m) if recipe.through_step() => {
+            let message = format!(
+                "imported part: {} validation errors, watertight {}",
+                m.validation_errors, m.watertight
+            );
+            return finish(import_gap(row, "step_import_unverified", message));
+        }
         Ok(m) => {
             row.reason = Some(format!(
                 "construction_unverified: {} validation errors, watertight {}",

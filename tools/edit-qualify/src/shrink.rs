@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 
 use crate::build::{
     Body, apply_step, build_twin, construct, select_blend_faces, select_block_faces,
+    step_round_trip,
 };
 use crate::oracle::{CaseRow, Verdict};
 use crate::recipe::{BlockFace, Edit, Feature, Recipe, Step, Target, same};
@@ -271,6 +272,11 @@ pub fn emit(row: &CaseRow, dir: &Path) -> Result<(), String> {
             radii.insert(feature, (target, value));
         }
     }
+    // The decisive step meets the part as read back from STEP; a part that
+    // does not go through keeps the body the writer was handed.
+    if recipe.through_step() && decisive == steps.len() - 1 {
+        let _ = step_round_trip(&mut topo, &mut body);
+    }
     let bytes = serialize_solid(&topo, body.solid).map_err(|error| error.to_string())?;
     write("body.arena", &bytes)?;
     // Select on the body as `replay_edit` and the skeleton load it, so the
@@ -489,10 +495,11 @@ impl Skeleton<'_> {
             .reason
             .as_deref()
             .is_some_and(|reason| reason.starts_with("edit_built_impossible_geometry"));
+        // An import failure is no refusal of the edit, which never ran.
         let refused = row
             .refusal
             .as_ref()
-            .filter(|_| row.verdict != Verdict::Wrong);
+            .filter(|refusal| row.verdict != Verdict::Wrong && refusal.kind != "import");
         let mut out = String::new();
         let _ = writeln!(
             out,

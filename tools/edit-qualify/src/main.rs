@@ -9,16 +9,17 @@ use std::time::{Duration, Instant};
 
 use remus_edit_qualify::ledger::{Baseline, Ledger, SeedRange, aggregate, gate, markdown};
 use remus_edit_qualify::oracle::{CaseRow, Verdict, evaluate};
-use remus_edit_qualify::recipe::{BLOCK_BOSS, LADDER_LEN, Recipe, generate};
+use remus_edit_qualify::recipe::{BLOCK_BOSS, FAMILIES, LADDER_LEN, Recipe, generate_in};
 use remus_edit_qualify::runner::{CaseSpec, run_all};
 use remus_edit_qualify::shrink::{emit, shrink};
 
 const USAGE: &str = "Usage:
-  remus-edit-qualify run --seeds A..B --output DIR [--family block-boss] [--cases N]
+  remus-edit-qualify run --seeds A..B --output DIR [--family block-boss|block-boss-step]
+      [--cases N]
       [--timeout-ms N] [--jobs N] [--shrink-per-class N] [--shrink-evaluations N]
       [--shrink-budget-s N] [--baseline FILE]
-  remus-edit-qualify case (--seed S --case I | --recipe FILE)
-  remus-edit-qualify recipe --seed S --case I
+  remus-edit-qualify case ([--family F] --seed S --case I | --recipe FILE)
+  remus-edit-qualify recipe [--family F] --seed S --case I
   remus-edit-qualify gate --ledger FILE --baseline FILE
   remus-edit-qualify baseline --ledger FILE --output FILE
 
@@ -26,7 +27,8 @@ run evaluates every (seed, rung) in its own subprocess under the time budget and
 writes cases.jsonl, ledger.json and ledger.md, shrinks failing cases into
 repros/, and with --baseline applies the gate (exit 1 on wrong > 0 or a gap
 class above its baseline). case evaluates one recipe in-process; recipe prints a
-generated recipe.
+generated recipe. block-boss-step draws the block-boss recipes and writes the
+finished part to STEP and reads it back before the edit under test.
 ";
 
 type Result<T> = std::result::Result<T, String>;
@@ -100,7 +102,11 @@ fn dispatch() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         "recipe" => {
-            let recipe = generate(args.number("seed", 0)?, args.number("case", 0)?);
+            let recipe = generate_in(
+                family(&args)?,
+                args.number("seed", 0)?,
+                args.number("case", 0)?,
+            )?;
             print_json(&recipe, true)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -153,11 +159,25 @@ fn worker(args: &Args, pretty: bool) -> Result<ExitCode> {
     } else {
         let seed = args.number("seed", 0_u64)?;
         let case = args.number("case", 0_usize)?;
-        (generate(seed, case), Some(seed), Some(case))
+        (
+            generate_in(family(args)?, seed, case)?,
+            Some(seed),
+            Some(case),
+        )
     };
     let row = evaluate(&recipe, seed, case);
     print_json(&row, pretty)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// The `--family` argument, `block-boss` by default.
+fn family(args: &Args) -> Result<&'static str> {
+    let name = args.get("family").unwrap_or(BLOCK_BOSS);
+    FAMILIES
+        .iter()
+        .copied()
+        .find(|&known| known == name)
+        .ok_or_else(|| format!("unknown family {name}"))
 }
 
 fn parse_seeds(text: &str) -> Result<SeedRange> {
@@ -198,10 +218,7 @@ fn shrink_group(row: &CaseRow) -> Option<String> {
 #[allow(clippy::too_many_lines)]
 fn run(args: &Args) -> Result<ExitCode> {
     let started = Instant::now();
-    let family = args.get("family").unwrap_or(BLOCK_BOSS);
-    if family != BLOCK_BOSS {
-        return Err(format!("unknown family {family}"));
-    }
+    let family = family(args)?;
     let seeds = parse_seeds(args.require("seeds")?)?;
     let cases = args.number("cases", LADDER_LEN)?.clamp(1, LADDER_LEN);
     let output = PathBuf::from(args.require("output")?);
@@ -214,7 +231,7 @@ fn run(args: &Args) -> Result<ExitCode> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
 
     let specs: Vec<CaseSpec> = (seeds.start..seeds.end)
-        .flat_map(|seed| (0..cases).map(move |case| CaseSpec::Generated { seed, case }))
+        .flat_map(|seed| (0..cases).map(move |case| CaseSpec::Generated { family, seed, case }))
         .collect();
     let total = specs.len();
     let progress = |index: usize, row: &CaseRow| {

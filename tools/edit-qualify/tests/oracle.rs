@@ -6,14 +6,15 @@
 
 use std::time::Instant;
 
-use remus_edit_qualify::build::{apply_blend, build_twin, construct};
+use remus_edit_qualify::build::{Body, apply_blend, build_twin, construct, step_round_trip};
 use remus_edit_qualify::ledger::{Baseline, SeedRange, aggregate, gate};
 use remus_edit_qualify::oracle::{
     Allowances, CaseRow, MESH_DEFLECTION_REL, Verdict, adjacency_signature, compare_solids,
     evaluate,
 };
 use remus_edit_qualify::recipe::{
-    BLOCK_BOSS, Block, BlockFace, Boss, Edit, Feature, Params, Recipe, Target, generate,
+    BLOCK_BOSS, BLOCK_BOSS_STEP, Block, BlockFace, Boss, Edit, Feature, Params, Recipe, Target,
+    generate, generate_in,
 };
 use remus_topology::Topology;
 
@@ -164,6 +165,46 @@ fn generated_cases_run_end_to_end() {
     let baseline = Baseline::from_ledger(&ledger);
     assert!(gate(&ledger, &baseline).failures.is_empty());
     assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+}
+
+/// The STEP round trip alone is no difference the oracle reports: the part
+/// read back from STEP passes against the part as built, so a
+/// `block-boss-step` verdict speaks of the edit on an imported body. A few
+/// generated cases of the family run end to end.
+#[test]
+fn the_step_round_trip_alone_passes_and_its_cases_run() {
+    let p = params();
+    let mut native = Topology::new();
+    let solid = construct(&mut native, &p).unwrap();
+    let mut imported = Topology::new();
+    let built = construct(&mut imported, &p).unwrap();
+    let mut body = Body {
+        solid: built,
+        params: p,
+    };
+    step_round_trip(&mut imported, &mut body).unwrap();
+    let (verdict, reason, comparison) = compare_solids(
+        &imported,
+        body.solid,
+        &native,
+        solid,
+        p.diagonal() * MESH_DEFLECTION_REL,
+        1,
+        &Allowances::default(),
+    );
+    assert_eq!(verdict, Verdict::Pass, "{reason:?} {comparison:?}");
+
+    for (seed, case) in [(0, 0), (1, 2), (4, 5)] {
+        let recipe = generate_in(BLOCK_BOSS_STEP, seed, case).unwrap();
+        let row = evaluate(&recipe, Some(seed), Some(case));
+        assert_eq!(row.family, BLOCK_BOSS_STEP);
+        assert_ne!(row.verdict, Verdict::Wrong, "{row:?}");
+        assert_ne!(
+            row.step_op.as_deref(),
+            Some("step-round-trip"),
+            "the part did not go through STEP: {row:?}"
+        );
+    }
 }
 
 /// The narrowest sliver the generator can open: a block corner just
