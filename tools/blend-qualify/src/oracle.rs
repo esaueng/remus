@@ -1244,6 +1244,24 @@ fn import_gap(mut row: CaseRow, code: &str, message: String) -> CaseRow {
     row
 }
 
+/// A built part that cannot be meshed or measured. Read back from STEP, the
+/// import is what failed: an `import` gap. Built natively, the case is
+/// skipped as `construction_unmeasured`.
+fn unmeasured(mut row: CaseRow, recipe: &Recipe, error: &str) -> CaseRow {
+    if recipe.through_step() {
+        return import_gap(
+            row,
+            "step_import_unmeasured",
+            format!("imported part: {error}"),
+        );
+    }
+    row.reason = Some(format!(
+        "construction_unmeasured: {}",
+        normalize_reason(error)
+    ));
+    row
+}
+
 /// Evaluate one recipe end to end.
 #[must_use]
 pub fn evaluate(recipe: &Recipe, seed: Option<u64>, case: Option<usize>) -> CaseRow {
@@ -1302,13 +1320,7 @@ pub fn evaluate_with(
     // A first mesh to size the deflection, then the verified reading.
     let rough = match tessellate_solid(&topo, input, 0.05) {
         Ok(mesh) => Soup::from_mesh(&mesh),
-        Err(error) => {
-            row.reason = Some(format!(
-                "construction_unmeasured: {}",
-                normalize_reason(&error.to_string())
-            ));
-            return finish(row);
-        }
+        Err(error) => return finish(unmeasured(row, recipe, &error.to_string())),
     };
     let diagonal = diagonal_of(&rough);
     let deflection = diagonal * MESH_DEFLECTION_REL;
@@ -1330,13 +1342,7 @@ pub fn evaluate_with(
             ));
             return finish(row);
         }
-        Err(error) => {
-            row.reason = Some(format!(
-                "construction_unmeasured: {}",
-                normalize_reason(&error.to_string())
-            ));
-            return finish(row);
-        }
+        Err(error) => return finish(unmeasured(row, recipe, &error.to_string())),
     };
 
     crate::phase("select");
@@ -2691,6 +2697,37 @@ fn surface_gap(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn a_part_unmeasurable_after_step_is_an_import_gap() {
+        // A part read back from STEP that cannot be meshed or measured is a
+        // gap of the import, never a skipped case; built natively it stays
+        // skipped as unmeasured.
+        for (base, step) in [
+            (crate::recipe::BLOCK_BOSS, crate::recipe::BLOCK_BOSS_STEP),
+            (crate::recipe::PIPE_TEE, crate::recipe::PIPE_TEE_STEP),
+        ] {
+            let native = crate::recipe::generate(base, 3, 0).unwrap();
+            let row = unmeasured(CaseRow::new(&native, Some(3), Some(0)), &native, "no mesh");
+            assert_eq!(row.verdict, Verdict::Skipped);
+            assert!(row.refusal.is_none());
+            assert_eq!(
+                row.reason.as_deref(),
+                Some("construction_unmeasured: no mesh")
+            );
+
+            let imported = crate::recipe::generate(step, 3, 0).unwrap();
+            let row = unmeasured(
+                CaseRow::new(&imported, Some(3), Some(0)),
+                &imported,
+                "no mesh",
+            );
+            assert_eq!(row.verdict, Verdict::Gap);
+            let refusal = row.refusal.unwrap();
+            assert_eq!(refusal.kind, "import");
+            assert_eq!(refusal.code, "step_import_unmeasured");
+        }
+    }
 
     #[test]
     fn a_continuation_past_a_selected_edge_is_not_along_it() {

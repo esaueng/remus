@@ -272,10 +272,13 @@ pub fn emit(row: &CaseRow, dir: &Path) -> Result<(), String> {
             radii.insert(feature, (target, value));
         }
     }
-    // The decisive step meets the part as read back from STEP; a part that
-    // does not go through keeps the body the writer was handed.
+    // The decisive step meets the part as read back from STEP. A part that
+    // does not come back stops the bundle at `recipe.json` and `row.json`,
+    // which reproduce the round trip: a body and edit written for the part
+    // before STEP would replay an edit the qualifier never reached.
     if recipe.through_step() && decisive == steps.len() - 1 {
-        let _ = step_round_trip(&mut topo, &mut body);
+        step_round_trip(&mut topo, &mut body)
+            .map_err(|failure| format!("step round trip: {failure:?}"))?;
     }
     let bytes = serialize_solid(&topo, body.solid).map_err(|error| error.to_string())?;
     write("body.arena", &bytes)?;
