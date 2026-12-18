@@ -18,6 +18,10 @@
 //! evaluated here by Simpson's rule on a smooth substitution. Validation, a
 //! closed manifold mesh, the face census and ray-cast probes complete the
 //! check.
+//!
+//! Two nested loops on one torus face (a slab whose planes both cut the tube)
+//! bound an annulus, which the splitter does not build on a curved face: that
+//! case stays a typed refusal.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::f64::consts::PI;
@@ -234,6 +238,52 @@ fn ring_handle_dipping_into_a_box_top() {
                 (Point3::new(0.0, 6.0, top + 1.0), false),
             ],
         );
+    }
+}
+
+/// A slab between two planes that both cut the tube near its outer equator
+/// leaves two nested loops on the torus face: the piece inside the slab is
+/// an annulus between them. The splitter builds one disc per loop, never an
+/// annulus, on any curved face, so this case is refused (on `main` too).
+/// Held here so it stays a typed refusal with both operands unchanged,
+/// never a wrong solid.
+#[test]
+fn nested_section_loops_are_refused() {
+    for (lo, hi) in [(5.3, 5.7), (5.99, 5.995)] {
+        for op in [BooleanOp::Fuse, BooleanOp::Cut, BooleanOp::Intersect] {
+            for swap in [false, true] {
+                let what = format!("slab {lo}..{hi} {op:?} swapped {swap}");
+                let mut topo = Topology::new();
+                let torus = make_torus(&mut topo, 5.0, 1.0, 16).unwrap();
+                let slab = make_box(&mut topo, hi - lo, 8.0, 4.0).unwrap();
+                transform_solid(&mut topo, slab, &Mat4::translation(lo, -4.0, -2.0)).unwrap();
+                let (a, b) = if swap { (slab, torus) } else { (torus, slab) };
+                let faces = (
+                    solid_faces(&topo, a).unwrap(),
+                    solid_faces(&topo, b).unwrap(),
+                );
+                let result = boolean(&mut topo, op, a, b);
+                assert!(result.is_err(), "{what}: built {result:?}");
+                assert_eq!(
+                    (
+                        solid_faces(&topo, a).unwrap(),
+                        solid_faces(&topo, b).unwrap()
+                    ),
+                    faces,
+                    "{what}: operands changed"
+                );
+                let torus_mass = mass_properties(&topo, torus).unwrap().mass;
+                let slab_mass = mass_properties(&topo, slab).unwrap().mass;
+                assert!(
+                    (torus_mass - torus_volume(5.0, 1.0)).abs() <= 1e-9 * torus_mass,
+                    "{what}: torus {torus_mass}"
+                );
+                assert!(
+                    (slab_mass - (hi - lo) * 32.0).abs() <= 1e-9 * slab_mass,
+                    "{what}: slab {slab_mass}"
+                );
+            }
+        }
     }
 }
 
