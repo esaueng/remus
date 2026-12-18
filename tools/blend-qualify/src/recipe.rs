@@ -13,8 +13,19 @@ use crate::rng::SplitMix64;
 pub const BLOCK_BOSS: &str = "block-boss";
 /// A run pipe with a branch pipe standing on it, optionally bored through.
 pub const PIPE_TEE: &str = "pipe-tee";
+/// The `block-boss` recipes, read back from STEP before the blend.
+pub const BLOCK_BOSS_STEP: &str = "block-boss-step";
+/// The `pipe-tee` recipes, read back from STEP before the blend.
+pub const PIPE_TEE_STEP: &str = "pipe-tee-step";
 /// Every family, in ledger order.
-pub const FAMILIES: [&str; 2] = [BLOCK_BOSS, PIPE_TEE];
+///
+/// A `-step` family draws its base family's recipes for a seed, and writes the built part to STEP and reads it back
+/// before the blend, so the blend meets an imported body with no
+/// construction history, as a part from another CAD system arrives.
+pub const FAMILIES: [&str; 4] = [BLOCK_BOSS, PIPE_TEE, BLOCK_BOSS_STEP, PIPE_TEE_STEP];
+
+/// Suffix of the families whose part goes through STEP.
+const STEP_SUFFIX: &str = "-step";
 
 /// Rungs on every size ladder; the case index selects one.
 pub const LADDER_LEN: usize = 6;
@@ -26,7 +37,7 @@ pub const LADDER: [f64; LADDER_LEN] = [0.04, 0.08, 0.15, 0.3, 0.5, 0.8];
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
-    /// Part family (`block-boss` or `pipe-tee`).
+    /// Part family (`block-boss`, `pipe-tee`, or either with `-step`).
     pub family: String,
     /// The part.
     pub part: Part,
@@ -221,7 +232,7 @@ impl Recipe {
         if !positive(self.value) {
             return Some(format!("blend size {} is not positive", self.value));
         }
-        match (&self.part, self.family.as_str()) {
+        match (&self.part, self.base_family()) {
             (Part::BlockBoss { block, boss }, BLOCK_BOSS) => {
                 if !block.size.iter().all(|&s| positive(s))
                     || !positive(boss.radius)
@@ -274,6 +285,21 @@ impl Recipe {
         None
     }
 
+    /// Whether the built part goes through STEP before the blend.
+    #[must_use]
+    pub fn through_step(&self) -> bool {
+        self.family.ends_with(STEP_SUFFIX)
+    }
+
+    /// The family whose part and selection rules this recipe follows: its
+    /// own, less any `-step`.
+    #[must_use]
+    pub fn base_family(&self) -> &str {
+        self.family
+            .strip_suffix(STEP_SUFFIX)
+            .unwrap_or(&self.family)
+    }
+
     /// The length the size ladder scales: the boss radius or the block's or
     /// boss's height, whichever is least, on a block and boss; on a tee the
     /// branch radius for its outer walls, and for its bores two and a half
@@ -313,11 +339,15 @@ pub fn rung_value(scale: f64, case: usize) -> f64 {
 ///
 /// An unknown family.
 pub fn generate(family: &str, seed: u64, case: usize) -> Result<Recipe, String> {
-    match family {
-        BLOCK_BOSS => Ok(block_boss(seed, case)),
-        PIPE_TEE => Ok(pipe_tee(seed, case)),
-        other => Err(format!("unknown family {other}")),
+    let mut recipe = match family.strip_suffix(STEP_SUFFIX).unwrap_or(family) {
+        BLOCK_BOSS => block_boss(seed, case),
+        PIPE_TEE => pipe_tee(seed, case),
+        _ => return Err(format!("unknown family {family}")),
+    };
+    if family.ends_with(STEP_SUFFIX) {
+        family.clone_into(&mut recipe.family);
     }
+    Ok(recipe)
 }
 
 /// The block-and-corner-boss part: the same construction space as
@@ -496,6 +526,30 @@ mod tests {
     }
 
     #[test]
+    fn a_step_family_draws_its_base_family_s_recipes() {
+        for (step, base) in [(BLOCK_BOSS_STEP, BLOCK_BOSS), (PIPE_TEE_STEP, PIPE_TEE)] {
+            for seed in 0..50 {
+                for case in 0..LADDER_LEN {
+                    let plain = generate(base, seed, case).unwrap();
+                    assert!(!plain.through_step());
+                    let recipe = generate(step, seed, case).unwrap();
+                    assert!(recipe.through_step());
+                    assert_eq!(recipe.base_family(), base);
+                    assert_eq!(
+                        Recipe {
+                            family: base.to_owned(),
+                            ..recipe
+                        },
+                        plain
+                    );
+                }
+            }
+        }
+        assert!(generate("pipe-tee-iges", 0, 0).is_err());
+        assert!(generate("step", 0, 0).is_err());
+    }
+
+    #[test]
     fn the_ladder_grows_and_only_the_rung_changes() {
         for family in FAMILIES {
             for seed in 0..50 {
@@ -517,7 +571,8 @@ mod tests {
     fn every_kind_region_and_layout_appears() {
         let mut seen = std::collections::BTreeSet::new();
         let (mut equal, mut unequal, mut bored, mut solid, mut chamfers) = (0, 0, 0, 0, 0);
-        for family in FAMILIES {
+        // The `-step` families draw these families' recipes.
+        for family in [BLOCK_BOSS, PIPE_TEE] {
             for seed in 0..300 {
                 let recipe = generate(family, seed, 0).unwrap();
                 seen.insert((family, recipe.selection.label()));

@@ -13,8 +13,8 @@ use remus_blend_qualify::recipe::{BLOCK_BOSS, FAMILIES, LADDER_LEN, Recipe, gene
 use remus_blend_qualify::runner::{CaseSpec, run_all};
 
 const USAGE: &str = "Usage:
-  remus-blend-qualify run --seeds A..B --output DIR [--family block-boss|pipe-tee]
-      [--cases N] [--timeout-ms N] [--jobs N] [--repros N] [--baseline FILE]
+  remus-blend-qualify run --seeds A..B --output DIR
+      [--family block-boss|pipe-tee|block-boss-step|pipe-tee-step] [--cases N] [--timeout-ms N] [--jobs N] [--repros N] [--baseline FILE]
   remus-blend-qualify case (--family F --seed S --case I | --recipe FILE)
   remus-blend-qualify recipe [--family F] --seed S --case I
   remus-blend-qualify gate --ledger FILE --baseline FILE
@@ -26,7 +26,8 @@ row.json bundle under repros/ for the first case of each wrong and gap class
 (at most --repros, default 40), and with --baseline applies the gate (exit 1
 on any wrong or crash, a missing row, a baseline pass that no longer passes,
 or a class above its baseline count). case evaluates one recipe in-process;
-recipe prints a generated recipe.
+recipe prints a generated recipe. A -step family draws its base family's
+recipes and writes the part to STEP and reads it back before the blend.
 ";
 
 type Result<T> = std::result::Result<T, String>;

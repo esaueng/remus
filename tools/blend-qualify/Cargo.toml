@@ -11,6 +11,7 @@ version = "0.1.0"
 [dependencies]
 remus-blend.workspace = true
 remus-check.workspace = true
+remus-io.workspace = true
 remus-math.workspace = true
 remus-operations.workspace = true
 remus-topology.workspace = true

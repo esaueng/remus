@@ -8,13 +8,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::oracle::{CaseRow, TwinStatus, Verdict};
-use crate::recipe::{Recipe, generate};
+use crate::recipe::{Recipe, generate_in};
 
 /// What one worker evaluates.
 #[derive(Debug, Clone)]
 pub enum CaseSpec {
     /// A generated case.
     Generated {
+        /// Part family.
+        family: &'static str,
         /// Generator seed.
         seed: u64,
         /// Ladder rung.
@@ -27,8 +29,10 @@ pub enum CaseSpec {
 impl CaseSpec {
     fn args(&self, command: &mut Command) {
         match self {
-            Self::Generated { seed, case } => {
+            Self::Generated { family, seed, case } => {
                 command
+                    .arg("--family")
+                    .arg(family)
                     .arg("--seed")
                     .arg(seed.to_string())
                     .arg("--case")
@@ -42,7 +46,7 @@ impl CaseSpec {
 
     fn recipe(&self) -> Option<Recipe> {
         match self {
-            Self::Generated { seed, case } => Some(generate(*seed, *case)),
+            Self::Generated { family, seed, case } => generate_in(family, *seed, *case).ok(),
             Self::Recipe(path) => std::fs::read(path)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
@@ -53,7 +57,7 @@ impl CaseSpec {
 fn failure_row(spec: &CaseSpec, started: Instant, reason: String) -> Option<CaseRow> {
     let recipe = spec.recipe()?;
     let (seed, case) = match spec {
-        CaseSpec::Generated { seed, case } => (Some(*seed), Some(*case)),
+        CaseSpec::Generated { seed, case, .. } => (Some(*seed), Some(*case)),
         CaseSpec::Recipe(_) => (None, None),
     };
     Some(CaseRow {

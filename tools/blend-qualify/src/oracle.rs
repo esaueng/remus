@@ -1216,6 +1216,185 @@ fn diagonal_of(soup: &Soup) -> f64 {
     })
 }
 
+/// Write the built part to STEP and read it back into a fresh arena, as an
+/// import from another system arrives: no history, new handles.
+fn step_round_trip(topo: &Topology, solid: SolidId) -> Result<(Topology, SolidId), String> {
+    let text = remus_io::step::writer::write_step(topo, &[solid])
+        .map_err(|error| format!("write_step: {error}"))?;
+    let mut imported = Topology::new();
+    let solids = remus_io::step::reader::read_step(&text, &mut imported)
+        .map_err(|error| format!("read_step: {error}"))?;
+    match solids[..] {
+        [solid] => Ok((imported, solid)),
+        _ => Err(format!("read_step: {} solids, expected 1", solids.len())),
+    }
+}
+
+/// A part of a `-step` family that does not come back from STEP sound: the
+/// blend never runs, and the case is a gap of the import, kind `import`.
+fn import_gap(mut row: CaseRow, code: &str, message: String) -> CaseRow {
+    row.verdict = Verdict::Gap;
+    row.reason = Some(format!("{code}_failed"));
+    row.refusal = Some(Refusal {
+        kind: "import".to_owned(),
+        code: code.to_owned(),
+        cause: normalize_reason(&message),
+        message,
+    });
+    row
+}
+
+/// What a case reads off its input before the blend.
+struct Prepared {
+    measured_input: Measured,
+    diagonal: f64,
+    deflection: f64,
+    selected: Selected,
+    analysis: Analysis,
+}
+
+/// What stopped a case before the blend.
+#[derive(Debug, Clone, PartialEq)]
+enum PreBlend {
+    /// The part could not be meshed or measured.
+    Unmeasured(String),
+    /// The part measured unsound.
+    Unverified {
+        validation_errors: usize,
+        watertight: bool,
+    },
+    /// The selector found nothing to act on.
+    Selection(String),
+    /// The kernel refused while selecting.
+    SelectionFailed(String),
+    /// The zone, continuations or analysis of the selected edges could not
+    /// be read.
+    Analysis { edges: usize, error: String },
+}
+
+/// Measure the input, select the edges and read the zone the blend is
+/// judged on.
+fn prepare(topo: &Topology, input: SolidId, recipe: &Recipe) -> Result<Prepared, PreBlend> {
+    // A first mesh to size the deflection, then the verified reading.
+    let rough = tessellate_solid(topo, input, 0.05)
+        .map_err(|error| PreBlend::Unmeasured(error.to_string()))?;
+    let rough = Soup::from_mesh(&rough);
+    let diagonal = diagonal_of(&rough);
+    let deflection = diagonal * MESH_DEFLECTION_REL;
+    crate::phase("measure input");
+    let measured_input = measure(topo, input, deflection)
+        .map_err(|error| PreBlend::Unmeasured(error.to_string()))?;
+    if measured_input.validation_errors != 0 || !measured_input.watertight {
+        return Err(PreBlend::Unverified {
+            validation_errors: measured_input.validation_errors,
+            watertight: measured_input.watertight,
+        });
+    }
+
+    crate::phase("select");
+    let selected = select(topo, input, recipe).map_err(|failure| match failure {
+        BuildFailure::Selection(reason) => PreBlend::Selection(reason),
+        BuildFailure::Kernel(error) => PreBlend::SelectionFailed(error.to_string()),
+    })?;
+    // Judge against what the route rounds: the fillet carries a seed along
+    // its G1 ridgeline, so the zone and the sharp-edge check cover the chain.
+    let edges = selected.edges.len();
+    let analysis_failed = |error: OperationsError| PreBlend::Analysis {
+        edges,
+        error: error.to_string(),
+    };
+    let zone = blended_edges(topo, input, &selected, recipe.op).map_err(analysis_failed)?;
+    let continuations =
+        unselected_continuations(topo, input, &selected, recipe.op).map_err(analysis_failed)?;
+    let analysis = analyse(topo, input, &zone, &continuations, recipe.op, recipe.value)
+        .map_err(analysis_failed)?;
+    Ok(Prepared {
+        measured_input,
+        diagonal,
+        deflection,
+        selected,
+        analysis,
+    })
+}
+
+/// Where the part built natively, not through STEP, stops before the
+/// blend: `None` when it gets to the blend.
+fn native_stops(recipe: &Recipe) -> Option<PreBlend> {
+    let mut topo = Topology::new();
+    match construct(&mut topo, &recipe.part) {
+        Ok(input) => prepare(&topo, input, recipe).err(),
+        Err(error) => Some(PreBlend::Unmeasured(format!(
+            "native construction: {error}"
+        ))),
+    }
+}
+
+/// The row of a case stopped before the blend. A native part is skipped
+/// with the reason it stopped. A part read back from STEP that stops where
+/// the native part goes on lost something in the import: a gap of kind
+/// `import`, never a skipped case. One whose native part also stops is
+/// skipped with the native part's reason.
+fn pre_blend(
+    mut row: CaseRow,
+    recipe: &Recipe,
+    failure: PreBlend,
+    native_stops: impl FnOnce() -> Option<PreBlend>,
+) -> CaseRow {
+    let failure = if recipe.through_step() {
+        match native_stops() {
+            Some(native) => native,
+            None => return step_import_gap(row, &failure),
+        }
+    } else {
+        failure
+    };
+    if let PreBlend::Analysis { edges, .. } = failure {
+        row.edges = Some(edges);
+    }
+    row.reason = Some(match failure {
+        PreBlend::Unmeasured(error) => {
+            format!("construction_unmeasured: {}", normalize_reason(&error))
+        }
+        PreBlend::Unverified {
+            validation_errors,
+            watertight,
+        } => format!(
+            "construction_unverified: {validation_errors} validation errors, watertight {watertight}"
+        ),
+        PreBlend::Selection(reason) => format!("selection: {reason}"),
+        PreBlend::SelectionFailed(error) => {
+            format!("selection_failed: {}", normalize_reason(&error))
+        }
+        PreBlend::Analysis { error, .. } => {
+            format!("analysis_failed: {}", normalize_reason(&error))
+        }
+    });
+    row
+}
+
+/// The import gap of a part read back from STEP that stops before the blend
+/// where the native part goes on, coded by the stage it stopped at.
+fn step_import_gap(mut row: CaseRow, failure: &PreBlend) -> CaseRow {
+    if let PreBlend::Analysis { edges, .. } = *failure {
+        row.edges = Some(edges);
+    }
+    let (code, message) = match failure {
+        PreBlend::Unmeasured(error) => ("step_import_unmeasured", error.clone()),
+        PreBlend::Unverified {
+            validation_errors,
+            watertight,
+        } => (
+            "step_import_unverified",
+            format!("{validation_errors} validation errors, watertight {watertight}"),
+        ),
+        PreBlend::Selection(reason) | PreBlend::SelectionFailed(reason) => {
+            ("step_import_selection", reason.clone())
+        }
+        PreBlend::Analysis { error, .. } => ("step_import_analysis", error.clone()),
+    };
+    import_gap(row, code, format!("imported part: {message}"))
+}
+
 /// Evaluate one recipe end to end.
 #[must_use]
 pub fn evaluate(recipe: &Recipe, seed: Option<u64>, case: Option<usize>) -> CaseRow {
@@ -1251,7 +1430,7 @@ pub fn evaluate_with(
 
     crate::phase("construct");
     let mut topo = Topology::new();
-    let input = match construct(&mut topo, &recipe.part) {
+    let mut input = match construct(&mut topo, &recipe.part) {
         Ok(solid) => solid,
         Err(error) => {
             row.reason = Some(format!(
@@ -1261,86 +1440,29 @@ pub fn evaluate_with(
             return finish(row);
         }
     };
-    // A first mesh to size the deflection, then the verified reading.
-    let rough = match tessellate_solid(&topo, input, 0.05) {
-        Ok(mesh) => Soup::from_mesh(&mesh),
-        Err(error) => {
-            row.reason = Some(format!(
-                "construction_unmeasured: {}",
-                normalize_reason(&error.to_string())
-            ));
-            return finish(row);
+    if recipe.through_step() {
+        crate::phase("step round trip");
+        match step_round_trip(&topo, input) {
+            Ok((imported, solid)) => {
+                topo = imported;
+                input = solid;
+            }
+            Err(message) => return finish(import_gap(row, "step_round_trip", message)),
         }
-    };
-    let diagonal = diagonal_of(&rough);
-    let deflection = diagonal * MESH_DEFLECTION_REL;
-    crate::phase("measure input");
-    let measured_input = match measure(&topo, input, deflection) {
-        Ok(m) if m.validation_errors == 0 && m.watertight => m,
-        Ok(m) => {
-            row.reason = Some(format!(
-                "construction_unverified: {} validation errors, watertight {}",
-                m.validation_errors, m.watertight
-            ));
-            return finish(row);
-        }
-        Err(error) => {
-            row.reason = Some(format!(
-                "construction_unmeasured: {}",
-                normalize_reason(&error.to_string())
-            ));
-            return finish(row);
-        }
-    };
-
-    crate::phase("select");
-    let selected = match select(&topo, input, recipe) {
-        Ok(selected) => selected,
-        Err(BuildFailure::Selection(reason)) => {
-            row.reason = Some(format!("selection: {reason}"));
-            return finish(row);
-        }
-        Err(BuildFailure::Kernel(error)) => {
-            row.reason = Some(format!(
-                "selection_failed: {}",
-                normalize_reason(&error.to_string())
-            ));
-            return finish(row);
+    }
+    let Prepared {
+        measured_input,
+        diagonal,
+        deflection,
+        selected,
+        analysis,
+    } = match prepare(&topo, input, recipe) {
+        Ok(prepared) => prepared,
+        Err(failure) => {
+            return finish(pre_blend(row, recipe, failure, || native_stops(recipe)));
         }
     };
     row.edges = Some(selected.edges.len());
-    // Judge against what the route rounds: the fillet carries a seed along
-    // its G1 ridgeline, so the zone and the sharp-edge check cover the chain.
-    let zone = match blended_edges(&topo, input, &selected, recipe.op) {
-        Ok(zone) => zone,
-        Err(error) => {
-            row.reason = Some(format!(
-                "analysis_failed: {}",
-                normalize_reason(&error.to_string())
-            ));
-            return finish(row);
-        }
-    };
-    let continuations = match unselected_continuations(&topo, input, &selected, recipe.op) {
-        Ok(continuations) => continuations,
-        Err(error) => {
-            row.reason = Some(format!(
-                "analysis_failed: {}",
-                normalize_reason(&error.to_string())
-            ));
-            return finish(row);
-        }
-    };
-    let analysis = match analyse(&topo, input, &zone, &continuations, recipe.op, recipe.value) {
-        Ok(analysis) => analysis,
-        Err(error) => {
-            row.reason = Some(format!(
-                "analysis_failed: {}",
-                normalize_reason(&error.to_string())
-            ));
-            return finish(row);
-        }
-    };
     row.convexity = Some(analysis.convexity);
 
     // The blend may edit shared entities in place: keep an untouched copy
@@ -2645,6 +2767,97 @@ fn surface_gap(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn a_part_that_stops_after_step_where_the_native_part_goes_on_is_an_import_gap() {
+        // Every way a case stops before the blend: a native part is skipped
+        // with its reason, never asking how a native build fares; a part read
+        // back from STEP is an import gap where the native part gets to the
+        // blend, and skipped with the native part's reason where it stops
+        // too. A stop after selection keeps the count of selected edges.
+        let analysis = |error: &str| PreBlend::Analysis {
+            edges: 3,
+            error: error.into(),
+        };
+        let failures = [
+            (
+                PreBlend::Unmeasured("no mesh".into()),
+                "construction_unmeasured: no mesh",
+                "step_import_unmeasured",
+            ),
+            (
+                PreBlend::Unverified {
+                    validation_errors: 2,
+                    watertight: false,
+                },
+                "construction_unverified: 2 validation errors, watertight false",
+                "step_import_unverified",
+            ),
+            (
+                PreBlend::Selection("no seam".into()),
+                "selection: no seam",
+                "step_import_selection",
+            ),
+            (
+                PreBlend::SelectionFailed("refused".into()),
+                "selection_failed: refused",
+                "step_import_selection",
+            ),
+            (
+                analysis("no zone"),
+                "analysis_failed: no zone",
+                "step_import_analysis",
+            ),
+        ];
+        let edges_of = |failure: &PreBlend| match failure {
+            PreBlend::Analysis { edges, .. } => Some(*edges),
+            _ => None,
+        };
+        for (base, step) in [
+            (crate::recipe::BLOCK_BOSS, crate::recipe::BLOCK_BOSS_STEP),
+            (crate::recipe::PIPE_TEE, crate::recipe::PIPE_TEE_STEP),
+        ] {
+            let native = crate::recipe::generate(base, 3, 0).unwrap();
+            let imported = crate::recipe::generate(step, 3, 0).unwrap();
+            for (failure, reason, code) in &failures {
+                let row = pre_blend(
+                    CaseRow::new(&native, Some(3), Some(0)),
+                    &native,
+                    failure.clone(),
+                    || panic!("a native case asked how a native build fares"),
+                );
+                assert_eq!(row.verdict, Verdict::Skipped);
+                assert!(row.refusal.is_none());
+                assert_eq!(row.reason.as_deref(), Some(*reason));
+                assert_eq!(row.edges, edges_of(failure));
+
+                let row = pre_blend(
+                    CaseRow::new(&imported, Some(3), Some(0)),
+                    &imported,
+                    failure.clone(),
+                    || None,
+                );
+                assert_eq!(row.verdict, Verdict::Gap, "{failure:?}");
+                assert_eq!(row.edges, edges_of(failure));
+                let refusal = row.refusal.unwrap();
+                assert_eq!(refusal.kind, "import");
+                assert_eq!(refusal.code, *code);
+
+                // The native part stops too, at its own stage: skipped with
+                // the native reason, not the imported one.
+                let row = pre_blend(
+                    CaseRow::new(&imported, Some(3), Some(0)),
+                    &imported,
+                    failure.clone(),
+                    || Some(analysis("native zone")),
+                );
+                assert_eq!(row.verdict, Verdict::Skipped);
+                assert!(row.refusal.is_none());
+                assert_eq!(row.reason.as_deref(), Some("analysis_failed: native zone"));
+                assert_eq!(row.edges, Some(3));
+            }
+        }
+    }
 
     #[test]
     fn a_continuation_past_a_selected_edge_is_not_along_it() {

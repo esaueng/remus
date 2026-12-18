@@ -10,8 +10,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::rng::SplitMix64;
 
-/// The only family so far: a block with a vertical boss at or near a corner.
+/// A block with a vertical boss at or near a corner.
 pub const BLOCK_BOSS: &str = "block-boss";
+
+/// The `block-boss` recipes, read back from STEP before the edit.
+///
+/// The finished part is written to STEP and read back before the edit under
+/// test, so the edit meets an imported body with no construction history or
+/// journal, as a part from another CAD system would arrive.
+pub const BLOCK_BOSS_STEP: &str = "block-boss-step";
+
+/// Every family the generator knows.
+pub const FAMILIES: [&str; 2] = [BLOCK_BOSS, BLOCK_BOSS_STEP];
 
 /// Rungs on every edit ladder; the case index selects one.
 pub const LADDER_LEN: usize = 6;
@@ -20,7 +30,7 @@ pub const LADDER_LEN: usize = 6;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
-    /// Part family (`block-boss`).
+    /// Part family (`block-boss` or `block-boss-step`).
     pub family: String,
     /// The block: `min` is its `(x, y)` corner, it stands on `z = 0`.
     pub block: Block,
@@ -479,11 +489,17 @@ impl Recipe {
         (params, blends)
     }
 
+    /// Whether the finished part goes through STEP before the edit.
+    #[must_use]
+    pub fn through_step(&self) -> bool {
+        self.family == BLOCK_BOSS_STEP
+    }
+
     /// Structural problems that make the recipe unusable as written (not a
     /// geometric verdict): a blend-radius edit that names no fillet.
     #[must_use]
     pub fn structural_error(&self) -> Option<String> {
-        if self.family != BLOCK_BOSS {
+        if !FAMILIES.contains(&self.family.as_str()) {
             return Some(format!("unknown family {}", self.family));
         }
         if let Edit::BlendRadius { feature, .. } = self.edit
@@ -518,6 +534,24 @@ fn seams_exist(ox: f64, oy: f64, radius: f64, span: [f64; 2]) -> bool {
         }
     };
     crosses(ox, oy, span[1]) || crosses(oy, ox, span[0])
+}
+
+/// Generate the recipe for `(seed, case)` of `family`.
+///
+/// Every family draws the same parts, features and edits as `block-boss`
+/// for a seed, so the families differ only in what their name says.
+///
+/// # Errors
+///
+/// An unknown family.
+pub fn generate_in(family: &str, seed: u64, case: usize) -> Result<Recipe, String> {
+    let name = FAMILIES
+        .iter()
+        .find(|&&known| known == family)
+        .ok_or_else(|| format!("unknown family {family}"))?;
+    let mut recipe = generate(seed, case);
+    (*name).clone_into(&mut recipe.family);
+    Ok(recipe)
 }
 
 /// Generate the recipe for `(seed, case)` of the block-and-corner-boss family.
@@ -760,6 +794,31 @@ mod tests {
                 assert_eq!(back, recipe);
             }
         }
+    }
+
+    #[test]
+    fn the_step_family_draws_the_block_boss_recipes() {
+        for seed in 0..50 {
+            for case in 0..LADDER_LEN {
+                let plain = generate_in(BLOCK_BOSS, seed, case).unwrap();
+                assert_eq!(plain, generate(seed, case));
+                assert!(!plain.through_step());
+                let step = generate_in(BLOCK_BOSS_STEP, seed, case).unwrap();
+                assert!(step.through_step());
+                assert!(step.structural_error().is_none(), "{seed}/{case}");
+                assert_eq!(
+                    Recipe {
+                        family: BLOCK_BOSS.to_owned(),
+                        ..step
+                    },
+                    plain
+                );
+            }
+        }
+        assert!(generate_in("block-boss-iges", 0, 0).is_err());
+        let mut unknown = generate(0, 0);
+        unknown.family = "block-boss-iges".to_owned();
+        assert!(unknown.structural_error().is_some());
     }
 
     #[test]
