@@ -766,7 +766,9 @@ fn perform_seeded(
             let band_b = &bands_b[idx_b];
             let v_range_a = band_a.range;
             let v_range_b = band_b.range;
-            if torus_cylinder_faces_have_only_point_contact(topo, fa, fb, tol)? {
+            if torus_cylinder_faces_have_only_point_contact(topo, fa, fb, tol)?
+                || torus_cylinder_faces_meet_on_their_meridian_plane(topo, fa, fb, tol)?
+            {
                 continue;
             }
             // A NURBS carrier whose control net is coplanar IS a plane, and
@@ -8945,6 +8947,121 @@ fn torus_cylinder_faces_have_only_point_contact(
     ))
 }
 
+/// A cylinder whose axis is tangent to a torus's core circle (a straight
+/// pipe leg running into a bend) and a torus face that lie on opposite sides
+/// of the meridian plane through the tangent point meet only in that plane:
+/// on the meridian circle there and the cylinder face's rim, the same circle
+/// when the radii agree (the leg meets the bend tangentially along it) and no
+/// point otherwise. That circle is already an edge of both faces, so the
+/// pair has no section to add; marched, the tangency along the whole circle
+/// stalls the marcher and fails the boolean.
+///
+/// The torus face's side is read from its certified `u` window
+/// (`torus_extent::torus_u_gap`: a disc's outer hull or a band between two
+/// meridian loops), the cylinder face's from its axial range, exact only when
+/// its boundary holds nothing but lines and circles square to its axis.
+fn torus_cylinder_faces_meet_on_their_meridian_plane(
+    topo: &Topology,
+    fa: FaceId,
+    fb: FaceId,
+    tol: Tolerance,
+) -> Result<bool, AlgoError> {
+    use std::f64::consts::{PI, TAU};
+    let (tf, cf, torus, cylinder) = match (topo.face(fa)?.surface(), topo.face(fb)?.surface()) {
+        (FaceSurface::Torus(t), FaceSurface::Cylinder(c)) => (fa, fb, t, c),
+        (FaceSurface::Cylinder(c), FaceSurface::Torus(t)) => (fb, fa, t, c),
+        // B24: exhaustive over the `FaceSurface` pair — only a
+        // torus×cylinder pair has a meridian plane to share.
+        (
+            FaceSurface::Plane { .. }
+            | FaceSurface::Nurbs(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_),
+            _,
+        )
+        | (
+            FaceSurface::Cylinder(_),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Nurbs(_)
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_),
+        )
+        | (
+            FaceSurface::Torus(_),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Nurbs(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_),
+        ) => return Ok(false),
+    };
+    let (major, minor) = (torus.major_radius(), torus.minor_radius());
+    let axis = cylinder.axis();
+    if major <= minor || axis.dot(torus.z_axis()).abs() * (major + minor) > tol.linear {
+        return Ok(false);
+    }
+    // The axis's closest point to the torus centre must lie on the core
+    // circle: there the axis is the circle's tangent.
+    let centre = torus.center();
+    let station = (centre - cylinder.origin()).dot(axis);
+    let touch = cylinder.origin() + axis * station;
+    let radial = touch - centre;
+    if radial.dot(torus.z_axis()).abs() > tol.linear || (radial.length() - major).abs() > tol.linear
+    {
+        return Ok(false);
+    }
+    let u_touch = radial.dot(torus.y_axis()).atan2(radial.dot(torus.x_axis()));
+    // The torus's +u direction at the touch point, against the axis.
+    let tangent = torus.y_axis() * u_touch.cos() - torus.x_axis() * u_touch.sin();
+    let sigma = tangent.dot(axis).signum();
+
+    // The cylinder face's axial range, exact from its boundary.
+    let face = topo.face(cf)?;
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oe in topo.wire(wire)?.edges() {
+            match topo.edge(oe.edge())?.curve() {
+                EdgeCurve::Line => {}
+                EdgeCurve::Circle(c)
+                    if c.normal().cross(axis).length() * c.radius() <= tol.linear => {}
+                // B24: exhaustive over `EdgeCurve` — any other boundary
+                // leaves the axial range unproven.
+                EdgeCurve::Circle(_)
+                | EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_) => return Ok(false),
+            }
+        }
+    }
+    let Some((v0, v1)) = face_v_range(topo, cf, face.surface(), tol)? else {
+        return Ok(false);
+    };
+    // +1 when the cylinder face lies on the axis's far side of the plane.
+    let cylinder_side = if v0 >= station - tol.linear {
+        1.0
+    } else if v1 <= station + tol.linear {
+        -1.0
+    } else {
+        return Ok(false);
+    };
+
+    // The torus face's certified `u` window, which must lie on the other
+    // side: `σ sin(u − u_touch)` of the opposite sign throughout.
+    let Some((gap_lo, gap_hi)) = torus_extent::torus_u_gap(topo, tf, torus)? else {
+        return Ok(false);
+    };
+    let (lo, hi) = (gap_hi - TAU, gap_lo);
+    let start = if -cylinder_side * sigma > 0.0 {
+        u_touch
+    } else {
+        u_touch - PI
+    };
+    let slack = tol.linear / (major - minor);
+    let shift = TAU * ((start - slack - lo) / TAU).ceil();
+    Ok(hi + shift <= start + PI + slack)
+}
+
 fn torus_cylinder_opposed_end_planes(
     torus: &remus_math::surfaces::ToroidalSurface,
     u: (f64, f64),
@@ -10007,9 +10124,17 @@ fn find_plane_plane_point(na: Vec3, da: f64, nb: Vec3, db: f64, dir: Vec3) -> Po
     )
 }
 
-/// The exact section of a complete torus face by a plane normal to its axis:
-/// two concentric latitude circles (constant tube angle) when the plane
-/// crosses the tube transversally.
+/// The exact section of a complete torus face by a plane normal to its axis
+/// (two concentric latitude circles, constant tube angle) or through its axis
+/// (two meridian circles, constant ring angle), when the plane crosses the
+/// tube transversally.
+///
+/// A meridian circle winds the tube, so it cuts the whole torus across rather
+/// than bounding a disc on it; the band splitter for such loops
+/// (`split_torus_meridian_bands`) cuts the face along them. Sampled, the
+/// meridian came back as a spline weaving round the true circle, and a pipe
+/// leg's exact rim circle against the bend's end read as dozens of edge
+/// crossings.
 ///
 /// The generic plane-analytic path samples every plane × torus section into
 /// point chains that are refit as NURBS. A latitude circle is exactly the
@@ -10022,7 +10147,7 @@ fn find_plane_plane_point(na: Vec3, da: f64, nb: Vec3, db: f64, dir: Vec3) -> Po
 /// path. A trimmed torus patch (a fillet) keeps the sampled path its
 /// trimming was built on: an exact circle there split a coplanar neighbour
 /// it used to leave whole. `None` also keeps the sampled path for oblique
-/// and meridian planes, tangency and misses.
+/// planes, meridian planes off the centre, tangency and misses.
 fn closed_torus_axis_normal_section(
     topo: &Topology,
     fa: FaceId,
@@ -10070,7 +10195,10 @@ fn axis_normal_torus_section_circles(
         ContactKind, CurveGeometry, IntersectionElement, PlaneOperand, SurfaceOperand,
         intersect_surfaces,
     };
-    if normal.cross(torus.z_axis()).length() > 4.0 * f64::EPSILON * normal.length() {
+    // A plane normal to the axis (latitudes), or one along it (meridians,
+    // when it holds the centre; `intersect_surfaces` decides that).
+    let slack = 4.0 * f64::EPSILON * normal.length();
+    if normal.cross(torus.z_axis()).length() > slack && normal.dot(torus.z_axis()).abs() > slack {
         return Ok(None);
     }
     let section = intersect_surfaces(
