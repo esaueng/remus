@@ -1969,7 +1969,7 @@ pub(super) fn sphere_closed_loop_interior(
 /// of the one before, and the probe is the chart point inside it farthest in
 /// space from the loop. A loop whose lift does not close winds round a period
 /// and bounds no disc: `None`.
-pub(super) fn torus_closed_loop_interior(
+fn torus_closed_loop_interior(
     surface: &FaceSurface,
     edges: &[OrientedPCurveEdge],
 ) -> Option<Point3> {
