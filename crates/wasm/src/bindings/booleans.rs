@@ -2432,3 +2432,7 @@ mod tangent_cross_drill_tests;
 #[cfg(test)]
 #[path = "shelled_wall_notch_tests.rs"]
 mod shelled_wall_notch_tests;
+
+#[cfg(test)]
+#[path = "post_into_bar_end_tests.rs"]
+mod post_into_bar_end_tests;

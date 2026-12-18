@@ -561,6 +561,28 @@ pub(super) fn curve_pieces(
             Point2::new(x, y)
         };
         let last = poly.len() - 1;
+        // A section's own ends are its vertices, not its curve evaluated at
+        // the trim: a fitted section can end a few tenths of a micron beside
+        // the vertex it shares with a ruling, and the node keeps the
+        // vertex. Chart those ends from the vertex, so the node's chart
+        // point and its 3D point are one point of the carrier.
+        let charted = |p3: Point3, near: Point2| -> Point2 {
+            let (u, v) = carrier.project(p3);
+            let unwrap = |x: f64, n: f64| x + TAU * ((n - x) / TAU).round();
+            let v = if matches!(carrier, ChartCarrier::Torus(_)) {
+                unwrap(v, near.y())
+            } else {
+                v
+            };
+            let q = Point2::new(unwrap(u, near.x()), v);
+            if (q - near).length() <= 1e-4 { q } else { near }
+        };
+        if k == 0 {
+            poly[0] = charted(p3_a, poly[0]);
+        }
+        if last_piece {
+            poly[last] = charted(p3_b, poly[last]);
+        }
         poly[0] = snap(poly[0], if k == 0 { end_snap[0] } else { [1e-6; 2] });
         poly[last] = snap(poly[last], if last_piece { end_snap[1] } else { [1e-6; 2] });
         if !poly.iter().all(|&p| chart.contains(p, 1e-9)) {
