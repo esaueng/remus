@@ -71,11 +71,18 @@
 //!   runs on inside the boss), so it refuses as [`RefusalKind::Unproven`].
 //! - A face's plane runs on into the wall only until it meets the next: a
 //!   crossing it reaches only past a proven corner with a third plane (one
-//!   proven as above, and itself the first crossing along both its lines
-//!   from their faces) bounds no material and is not read, before and
-//!   after the edit. The plane of a seam chamfer beside the wall on the
-//!   block's far side crosses a moved block face there, beyond the block's
-//!   hidden corner (esaueng/remus#2448).
+//!   proven as above, present at every height the crossing is read, and
+//!   itself the first crossing along both its lines from their faces)
+//!   bounds no material and is not read, before and after the edit. The
+//!   plane of a seam chamfer beside the wall on the block's far side
+//!   crosses a moved block face there, beyond the block's hidden corner
+//!   (esaueng/remus#2448). "First" is proven over the whole edit: no other
+//!   plane's line may meet either line between the corner and the wall on
+//!   the face's side at either end or at any instant between (each
+//!   crossing moves along a straight path, so that is decided exactly),
+//!   and a plane read only within its bounds (drafted, turned, or too
+//!   nearly parallel to tell apart) proves nothing, so the crossing is
+//!   read.
 //! - A corner outside the wall bounds material only where its two faces
 //!   meet: the crossing of two seam chamfers' planes beyond the wall is no
 //!   corner and is not read. A real edge reaching into the wall may be a
@@ -583,93 +590,199 @@ fn corner_event(
     ))
 }
 
-/// How far a third line's crossing with `line` is read as lying between a
-/// point on `line` and `line`'s face.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Where a third line's crossing with `line` lies against the hidden part
+/// of `line` between a crossing on it and the wall, over the whole edit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Between {
-    /// Clear of the point, of the face and of the wall by every bound,
-    /// before and after.
-    Surely,
-    /// Within the bounds of lying there, before or after.
+    /// Proven to lie there at no instant of the edit: at every instant it
+    /// is beyond the crossing or outside the wall, each by every bound.
+    Never,
+    /// Not proven either way: it may lie there at some instant, or a
+    /// reading it needs cannot be taken.
     Possibly,
+    /// Proven to lie there throughout the edit, clear of the crossing and
+    /// of the wall by every bound.
+    Surely,
 }
 
-/// Whether `other`'s line meets `line`'s hidden part between `at` (a
-/// crossing on `line`) and `line`'s face, inside the wall, before and after
-/// the edit.
+/// The part of `[0, 1]` where `a + (b − a)·t > c`, as `[lo, hi]`.
+fn above(a: f64, b: f64, c: f64) -> Option<[f64; 2]> {
+    match (a > c, b > c) {
+        (true, true) => Some([0.0, 1.0]),
+        (false, false) => None,
+        (start, _) => {
+            let t = ((c - a) / (b - a)).clamp(0.0, 1.0);
+            Some(if start { [0.0, t] } else { [t, 1.0] })
+        }
+    }
+}
+
+/// Where `other`'s line meets the hidden part of `line` that runs from
+/// `at` (a crossing on `line`) towards `line`'s face, inside the wall, at
+/// any instant of the edit (see [`Between`]).
 ///
-/// `line`'s face lies on one side of `at` along the line; its boundary
-/// nearest `at` is where the hidden part starts. A crossing on that boundary
-/// (a seam chamfer sharing the face's edge) is the face's own edge, never a
-/// hidden one: the face side is always read strictly. Only planes moved by
-/// a translation (or not at all) and parallel to the axis are read, so the
-/// face's extent along its line is the same before and after.
+/// `line`'s face lies outside the wall on one side of `at`, so going from
+/// `at` towards it the line runs inside the wall (a chord) until it leaves
+/// the wall, and only after that reaches the face: a point of the line on
+/// the face's side of `at` and inside the wall is between the two. A
+/// crossing on the face's own boundary (a seam chamfer sharing its edge)
+/// lies outside the wall, so it is never read there.
+///
+/// Only planes moved by a translation (or not at all) and parallel to the
+/// axis are read: every crossing then moves along a straight path as the
+/// edit runs, its distance along `line` from `at` changes linearly, and so
+/// does the wall's radius under a resize (which moves no plane). Whether
+/// the crossing is on the face's side of `at` is then decided on the part
+/// of the edit where it is, and its distance from the axis (convex along a
+/// straight path) on that part: it is `Never` only when no instant has it
+/// both on that side and inside the wall within the bounds. Anything else
+/// that cannot be read is `Possibly`.
 fn crosses_between(
     line: &SectionPlane,
     at: &Crossing,
     other: &SectionPlane,
     radii: Radii,
     tolerance: Tolerance,
-) -> Option<Between> {
-    // Exact comparisons: only an unchanged direction keeps the face's
-    // extent along its line.
+) -> Between {
+    // Exact comparisons: only an unchanged direction keeps every crossing
+    // on a straight path and the face on one side.
     #[allow(clippy::float_cmp)]
     let translated =
         |plane: &SectionPlane| plane.drift == 0.0 && plane.before.normal == plane.after.normal;
     if !(translated(line) && translated(other) && at.drift == 0.0) {
-        return None;
+        return Between::Possibly;
     }
-    let crossing = Crossing::of(line, other, radii, tolerance)?;
+    let ray = 10.0 * tolerance.linear;
+    let (Some(along), Some(along_after)) =
+        (ray_from(line, at.from, ray), ray_from(line, at.to, ray))
+    else {
+        return Between::Possibly;
+    };
+    // Exact comparison: both are `±` the same unit direction.
+    #[allow(clippy::float_cmp)]
+    if along != along_after {
+        return Between::Possibly;
+    }
     let margin = 4.0 * tolerance.linear;
-    let mut surely = true;
-    for (point, cut, radius) in [
-        (at.from, crossing.from, radii.before),
-        (at.to, crossing.to, radii.after),
-    ] {
-        let along = ray_from(line, point, 10.0 * tolerance.linear)?;
-        let distance =
-            |q: [f64; 2]| (q[0] - point[0]).mul_add(along[0], (q[1] - point[1]) * along[1]);
-        let face = line
-            .points
-            .iter()
-            .map(|&q| distance(q))
-            .fold(f64::INFINITY, f64::min);
-        let s = distance(cut);
-        let slack = margin + at.error + crossing.error;
-        // Strictly before the face's boundary, before and after.
-        if face - s <= margin + crossing.error {
-            return None;
-        }
-        let inside = radius - cut[0].hypot(cut[1]);
-        if s <= -slack || inside <= -(margin + crossing.error) {
-            return None;
-        }
-        surely &= s > slack && inside > margin + crossing.error;
+    let radius = radii.before.max(radii.after);
+    let Some(cut) = Crossing::of(line, other, radii, tolerance) else {
+        return parallel(line, other, radius, tolerance);
+    };
+    let distance = |point: [f64; 2], q: [f64; 2]| {
+        (q[0] - point[0]).mul_add(along[0], (q[1] - point[1]) * along[1])
+    };
+    let s = [distance(at.from, cut.from), distance(at.to, cut.to)];
+    let inside = [
+        radii.before - cut.from[0].hypot(cut.from[1]),
+        radii.after - cut.to[0].hypot(cut.to[1]),
+    ];
+    let near = margin + at.error + cut.error;
+    let edge = margin + cut.error;
+    // A reading that is not finite proves nothing either way.
+    if !s
+        .iter()
+        .chain(&inside)
+        .chain(&[near, edge])
+        .all(|value| value.is_finite())
+    {
+        return Between::Possibly;
     }
-    Some(if surely {
-        Between::Surely
+    if s.iter().all(|&s| s > near) && inside.iter().all(|&inside| inside > edge) {
+        return Between::Surely;
+    }
+    // The instants at which the crossing may be on the face's side of `at`.
+    let Some([lo, hi]) = above(s[0], s[1], -near) else {
+        return Between::Never;
+    };
+    // Widened past the rounding in the instants.
+    let (lo, hi) = ((lo - 1e-9).max(0.0), (hi + 1e-9).min(1.0));
+    let point = |t: f64| {
+        [
+            t.mul_add(cut.to[0] - cut.from[0], cut.from[0]),
+            t.mul_add(cut.to[1] - cut.from[1], cut.from[1]),
+        ]
+    };
+    // Nearest the axis over those instants, against the wider wall (a
+    // resize moves no crossing; a translation keeps the radius).
+    if radius - segment_reach(point(lo), point(hi)) > -edge {
+        Between::Possibly
+    } else {
+        Between::Never
+    }
+}
+
+/// [`crosses_between`] for an `other` too nearly parallel to `line` for
+/// their crossing to be read: `Never` only when the two lines stay apart by
+/// every bound over the whole wall section, before and after (both
+/// translate, so the gap changes linearly between), else `Possibly`.
+fn parallel(
+    line: &SectionPlane,
+    other: &SectionPlane,
+    radius: f64,
+    tolerance: Tolerance,
+) -> Between {
+    let margin = 4.0 * tolerance.linear;
+    // Bounds on both readings, over every height.
+    let turn = line.turn + other.turn;
+    let error = margin + line.error + other.error;
+    let apart = [(line.before, other.before), (line.after, other.after)].map(|(first, second)| {
+        // `second`'s reading at the foot of the axis on `first`; along the
+        // line within the wall it changes by at most `sine · radius`.
+        let foot = [
+            first.normal[0] * first.offset,
+            first.normal[1] * first.offset,
+        ];
+        let gap = second.normal[0].mul_add(foot[0], second.normal[1] * foot[1]) - second.offset;
+        let sine = first.normal[0]
+            .mul_add(second.normal[1], -(first.normal[1] * second.normal[0]))
+            .abs();
+        let reach = first.offset.abs() + radius;
+        let slack =
+            (turn + sine).mul_add(reach, error) + gamma(16.0) * (second.offset.abs() + reach);
+        if gap > slack {
+            1.0
+        } else if gap < -slack {
+            -1.0
+        } else {
+            0.0
+        }
+    });
+    // Exact comparison: the signs are exactly ±1 or 0.
+    #[allow(clippy::float_cmp)]
+    let never = apart[0] != 0.0 && apart[0] == apart[1];
+    if never {
+        Between::Never
     } else {
         Between::Possibly
-    })
+    }
 }
 
 /// Whether the crossing of `first`'s and `second`'s lines lies beyond a
-/// proven hidden corner on one of them, before and after the edit.
+/// proven hidden corner on one of them, before and after the edit and at
+/// every instant between.
 ///
 /// The module reads each face's plane as running on into the wall until it
 /// meets the next. A crossing that one line only reaches after it has met
-/// another line at a proven block corner (a convex corner, sharing a cap
-/// with the wall, and itself the first crossing along both its lines) lies
-/// on no hidden face: past that corner the plane bounds no material. The
-/// crossing of a block face with the plane of a seam chamfer standing
-/// beside the wall on the block's far side is such a point, beyond the
-/// block's hidden corner. The proven corner is read as its own pair.
+/// another line at a proven block corner lies on no hidden face: past that
+/// corner the plane bounds no material. The proven corner is a convex
+/// corner sharing a cap with the wall, surely between the crossing and the
+/// face throughout the edit, present at every height `span` the crossing
+/// is read over, and proven the first crossing along both its lines from
+/// their faces: every other plane's line is proven to meet neither line
+/// between the corner and its face, inside the wall, at any instant of the
+/// edit ([`Between::Never`]), so a nearer competitor at either end or
+/// anywhere along the path, or one that cannot be read, keeps the crossing
+/// read. The crossing of a block face with the plane of a seam chamfer
+/// standing beside the wall on the block's far side is such a point,
+/// beyond the block's hidden corner. The proven corner is read as its own
+/// pair.
 ///
 /// `first` and `second` index `planes`.
 fn beyond_hidden_corner(
     planes: &[SectionPlane],
     first: usize,
     second: usize,
+    span: [f64; 2],
     radii: Radii,
     bond_of: &impl Fn(&SectionPlane, &SectionPlane) -> Bond,
     tolerance: Tolerance,
@@ -686,9 +799,13 @@ fn beyond_hidden_corner(
                     third == along
                         || third == partner
                         || crosses_between(&planes[along], corner, &planes[third], radii, tolerance)
-                            .is_none()
+                            == Between::Never
                 })
             })
+    };
+    let covers = |plane: &SectionPlane| {
+        plane.heights[0] <= span[0] + tolerance.linear
+            && plane.heights[1] >= span[1] - tolerance.linear
     };
     [(first, second), (second, first)]
         .iter()
@@ -698,7 +815,9 @@ fn beyond_hidden_corner(
                     return false;
                 }
                 let (along, other) = (&planes[line], &planes[third]);
-                if crosses_between(along, &at, other, radii, tolerance) != Some(Between::Surely) {
+                if !covers(other)
+                    || crosses_between(along, &at, other, radii, tolerance) != Between::Surely
+                {
                     return false;
                 }
                 let Some(corner) = Crossing::of(along, other, radii, tolerance) else {
@@ -932,7 +1051,8 @@ pub(super) fn certify<V: std::ops::Deref<Target = [FaceId]>>(
                 "a face beside a cylinder wall cannot be read against it within the rounding bounds",
             ));
         }
-        let shared = |planes: &[&SectionPlane]| {
+        // The heights the wall and the planes all share, as `[lo, hi]`.
+        let span = |planes: &[&SectionPlane]| {
             let lo = planes
                 .iter()
                 .map(|plane| plane.heights[0])
@@ -941,6 +1061,10 @@ pub(super) fn certify<V: std::ops::Deref<Target = [FaceId]>>(
                 .iter()
                 .map(|plane| plane.heights[1])
                 .fold(wall_heights[1], f64::min);
+            [lo, hi]
+        };
+        let shared = |planes: &[&SectionPlane]| {
+            let [lo, hi] = span(planes);
             hi - lo
         };
         // A plane that stops cutting the wall, starts to, or only touches.
@@ -1043,6 +1167,7 @@ pub(super) fn certify<V: std::ops::Deref<Target = [FaceId]>>(
                         &planes,
                         index,
                         second_index,
+                        span(&[first, second]),
                         walls,
                         &bond_of,
                         tolerance,
@@ -1218,20 +1343,20 @@ mod tests {
         assert!(corner_event(&y_min, &x_min, radii, capped(&y_min, &x_min), tolerance).is_none());
         let planes = [y_min, x_min, chamfer];
         assert!(beyond_hidden_corner(
-            &planes, 0, 2, radii, &capped, tolerance
+            &planes, 0, 2, SPAN, radii, &capped, tolerance
         ));
         assert!(beyond_hidden_corner(
-            &planes, 2, 0, radii, &capped, tolerance
+            &planes, 2, 0, SPAN, radii, &capped, tolerance
         ));
         // The proven corner itself is no crossing past another.
         assert!(!beyond_hidden_corner(
-            &planes, 0, 1, radii, &capped, tolerance
+            &planes, 0, 1, SPAN, radii, &capped, tolerance
         ));
 
         // Without the block face there is no nearer corner to prove it.
         let alone = [planes[0].clone_for_test(), planes[2].clone_for_test()];
         assert!(!beyond_hidden_corner(
-            &alone, 0, 1, radii, &capped, tolerance
+            &alone, 0, 1, SPAN, radii, &capped, tolerance
         ));
         // Nor when the nearer crossing is not proven a block corner.
         let apart = |_: &SectionPlane, _: &SectionPlane| Bond {
@@ -1239,7 +1364,7 @@ mod tests {
             cap: false,
         };
         assert!(!beyond_hidden_corner(
-            &planes, 0, 2, radii, &apart, tolerance
+            &planes, 0, 2, SPAN, radii, &apart, tolerance
         ));
         // Nor when the nearer corner leaves the wall too: moving `y_min` out
         // by 10 carries the block corner (1, 3) to (−9, 3), past r9.
@@ -1253,7 +1378,7 @@ mod tests {
         );
         let planes = [far, planes[1].clone_for_test(), planes[2].clone_for_test()];
         assert!(!beyond_hidden_corner(
-            &planes, 0, 2, radii, &capped, tolerance
+            &planes, 0, 2, SPAN, radii, &capped, tolerance
         ));
         assert_eq!(
             corner_event(
@@ -1266,6 +1391,156 @@ mod tests {
             .map(|(kind, _)| kind),
             Some(RefusalKind::Limit)
         );
+    }
+
+    /// The heights every fixture plane spans.
+    const SPAN: [f64; 2] = [0.0, 10.0];
+
+    /// The seed 69 section of [`a_crossing_beyond_the_hidden_corner_is_no_corner`]
+    /// with `y_min` moving from `u = from` to `u = to`: `y_min`, `x_min` and
+    /// the `x_min` seam's chamfer.
+    fn seed_69(from: f64, to: f64) -> Vec<SectionPlane> {
+        let mut y_min = plane(
+            [-1.0, 0.0],
+            -from,
+            &[[from, -29.0], [from, -10.944_271_909_999_16]],
+        );
+        y_min.after.offset = -to;
+        y_min.moved = true;
+        let x_min = plane(
+            [0.0, 1.0],
+            3.0,
+            &[[10.485_281_374_238_57, 3.0], [45.0, 3.0]],
+        );
+        let mut chamfer = plane(
+            [-0.530_575_177_716_834_9, -0.847_637_883_055_464_3],
+            -8.106_143_677_714_04,
+            &[
+                [7.615_435_799_431_166, 4.796_367_123_640_786_5],
+                [10.485_281_374_238_571, 3.0],
+            ],
+        );
+        chamfer.outward = -1.0;
+        vec![y_min, x_min, chamfer]
+    }
+
+    /// A stationary face on the line through `(1, a)` and `(0, a + k)`
+    /// (`v = a + k·(1 − u)`), its boundary outside the r9 wall.
+    fn competitor(a: f64, k: f64, points: &[[f64; 2]]) -> SectionPlane {
+        let length = k.hypot(1.0);
+        plane([k / length, 1.0 / length], (a + k) / length, points)
+    }
+
+    /// Review of #2486: the exemption must prove the hidden corner the
+    /// nearest crossing along both its lines at every instant of the edit.
+    /// A stationary fourth plane `v = 20·(1 − u)` cuts `y_min` at (1, 0) in
+    /// the source, between the visible face and the corner (1, 3), and at
+    /// (0.75, 5) after the move, past the corner (0.75, 3); it cuts `x_min`
+    /// at `u = 0.85`, behind the corner before the move and in front of it
+    /// after. The certificate read a crossing that left the hidden part at
+    /// either end as clear, so it proved the corner first and dropped the
+    /// limit. Each case is checked with the move run both ways, and a
+    /// competitor that is between only in the middle of the move, or that
+    /// cannot be read, keeps the crossing read too. Competitors proven
+    /// clear (far away, parallel and apart) keep the exemption.
+    #[test]
+    fn a_nearer_crossing_at_any_instant_keeps_the_crossing_read() {
+        let tolerance = Tolerance::new();
+        let radii = Radii {
+            before: 9.0,
+            after: 9.0,
+        };
+        let capped = |_: &SectionPlane, _: &SectionPlane| Bond {
+            meet: false,
+            cap: true,
+        };
+        let fourth = || competitor(0.0, 20.0, &[[1.45, -9.0], [2.0, -20.0]]);
+        // A competitor between only mid-move: `v = 4 − 80·(1 − u)` cuts
+        // `y_min` at (1, 4), past the corner, and at (0.75, −16), outside
+        // the wall, but at (0.875, −6) halfway, inside it and between.
+        let middle = || competitor(4.0, -80.0, &[[0.7, -20.0], [0.74, -16.8]]);
+        for (from, to) in [(1.0, 0.75), (0.75, 1.0)] {
+            let planes = seed_69(from, to);
+            // Without a competitor the exemption stands either way round.
+            assert!(beyond_hidden_corner(
+                &planes, 0, 2, SPAN, radii, &capped, tolerance
+            ));
+            assert!(beyond_hidden_corner(
+                &planes, 2, 0, SPAN, radii, &capped, tolerance
+            ));
+            let corner = Crossing::of(&planes[0], &planes[1], radii, tolerance).unwrap();
+            for (name, extra) in [("fourth", fourth()), ("middle", middle())] {
+                // Between the face and the corner along `y_min` at some
+                // instant: not proven clear.
+                assert_eq!(
+                    crosses_between(&planes[0], &corner, &extra, radii, tolerance),
+                    Between::Possibly,
+                    "{name} along y_min, {from} → {to}"
+                );
+                let mut with = seed_69(from, to);
+                with.push(extra);
+                assert!(
+                    !beyond_hidden_corner(&with, 0, 2, SPAN, radii, &capped, tolerance),
+                    "{name}, {from} → {to}"
+                );
+                assert!(
+                    !beyond_hidden_corner(&with, 2, 0, SPAN, radii, &capped, tolerance),
+                    "{name}, {from} → {to}"
+                );
+            }
+            // Along `x_min` the fourth plane's crossing at `u = 0.85` lies
+            // behind the corner at one end and in front of it at the other.
+            assert_eq!(
+                crosses_between(&planes[1], &corner, &fourth(), radii, tolerance),
+                Between::Possibly,
+                "fourth along x_min, {from} → {to}"
+            );
+        }
+
+        let planes = seed_69(1.0, 0.75);
+        let corner = Crossing::of(&planes[0], &planes[1], radii, tolerance).unwrap();
+        // Clear competitors keep the exemption: a far face across the
+        // section, and a face parallel to `y_min` beside it, past the
+        // corner along `x_min` (one 0.5 on the other side would cut
+        // `x_min` at (1.5, 3), nearer its face, and keep the crossing read).
+        let far = plane([0.0, 1.0], -50.0, &[[0.0, -50.0], [10.0, -50.0]]);
+        let beside = plane([-1.0, 0.0], -0.5, &[[0.5, -29.0], [0.5, -12.0]]);
+        for clear in [far, beside] {
+            assert_eq!(
+                crosses_between(&planes[0], &corner, &clear, radii, tolerance),
+                Between::Never
+            );
+            let mut with = seed_69(1.0, 0.75);
+            with.push(clear);
+            assert!(beyond_hidden_corner(
+                &with, 0, 2, SPAN, radii, &capped, tolerance
+            ));
+        }
+        // Ambiguous readings are no proof: the far face drafted, or a face
+        // on `y_min`'s own plane.
+        let mut drafted = plane([0.0, 1.0], -50.0, &[[0.0, -50.0], [10.0, -50.0]]);
+        drafted.drift = 0.1;
+        let mut coplanar = plane([-1.0, 0.0], -1.0, &[[1.0, 12.0], [1.0, 29.0]]);
+        coplanar.after.offset = -0.75;
+        coplanar.moved = true;
+        for unread in [drafted, coplanar] {
+            assert_eq!(
+                crosses_between(&planes[0], &corner, &unread, radii, tolerance),
+                Between::Possibly
+            );
+            let mut with = seed_69(1.0, 0.75);
+            with.push(unread);
+            assert!(!beyond_hidden_corner(
+                &with, 0, 2, SPAN, radii, &capped, tolerance
+            ));
+        }
+        // A proven corner only at some of the crossing's heights proves
+        // nothing at the others.
+        let mut short = seed_69(1.0, 0.75);
+        short[1].heights = [0.0, 5.0];
+        assert!(!beyond_hidden_corner(
+            &short, 0, 2, SPAN, radii, &capped, tolerance
+        ));
     }
 
     impl SectionPlane {
