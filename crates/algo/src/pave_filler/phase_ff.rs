@@ -33,6 +33,7 @@ mod cone_plane;
 mod cylinder_section_fit;
 mod disc_cap;
 mod plane_section_certificate;
+mod revolved_rims;
 mod torus_extent;
 
 /// Default number of samples for NURBS intersection.
@@ -8877,10 +8878,12 @@ enum BandProof {
     Bounded,
     /// Torus only: the face provably meets every minor angle.
     WholeTube,
-    /// Torus only: a [`Self::Bounded`] band that is the whole band between
-    /// two rims, each a whole turn (see `torus_extent::TorusBandKind::Rims`).
-    /// Membership reads it as [`Self::Bounded`]; only the marcher's band
-    /// exits read the difference.
+    /// A [`Self::Bounded`] band that is the whole band between two rims,
+    /// each a whole turn: a torus band (see
+    /// `torus_extent::TorusBandKind::Rims`), or a cylinder or cone band
+    /// bounded only by its two end parallels and a seam (see
+    /// [`revolved_rims::full_turn_rims`]). Membership reads it as
+    /// [`Self::Bounded`]; only the marcher's band exits read the difference.
     Rims,
     /// Torus only: nothing about the face's `v` extent is certified. Its
     /// band is the whole tube as a bound, never as a proof of coverage, and
@@ -8978,7 +8981,18 @@ fn face_v_band(
             },
         });
     }
-    Ok(FaceBand::bounded(sampled_v_range(topo, face_id, surface)?))
+    let range = sampled_v_range(topo, face_id, surface)?;
+    if let Some(band) = range
+        && matches!(surface, FaceSurface::Cylinder(_) | FaceSurface::Cone(_))
+        && revolved_rims::full_turn_rims(topo, face_id, surface, band, tol)?
+    {
+        return Ok(FaceBand {
+            range,
+            extent: range,
+            proof: BandProof::Rims,
+        });
+    }
+    Ok(FaceBand::bounded(range))
 }
 
 /// The sampled `v` range of a non-torus face's outer wire.
