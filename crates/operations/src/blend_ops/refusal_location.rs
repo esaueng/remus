@@ -93,10 +93,14 @@ pub fn locate_blend_refusal(
     let solid_face_list = solid_faces(topo, solid)?;
 
     let mut sites = Vec::new();
-    for edge in edges {
-        if solid_edge_list.contains(&edge) {
-            sites.push(edge_site(topo, edge)?);
-        }
+    // The input solid's edges first, then the limit: an edge of another
+    // solid never crowds out one this solid holds.
+    for edge in edges
+        .into_iter()
+        .filter(|edge| solid_edge_list.contains(edge))
+        .take(MAX_EDGES)
+    {
+        sites.push(edge_site(topo, edge)?);
     }
     for face in faces {
         if solid_face_list.contains(&face) {
@@ -127,11 +131,7 @@ fn named_entities(error: &BlendError) -> (Vec<VertexId>, Vec<EdgeId>, Vec<FaceId
         BlendError::TrimmingFailure { face } | BlendError::UnsupportedSurface { face, .. } => {
             (vec![], vec![], vec![*face])
         }
-        BlendError::EdgesNotBlended { edges, .. } => (
-            vec![],
-            edges.iter().copied().take(MAX_EDGES).collect(),
-            vec![],
-        ),
+        BlendError::EdgesNotBlended { edges, .. } => (vec![], edges.clone(), vec![]),
         BlendError::InvalidInput { .. }
         | BlendError::TwistedSurface { .. }
         | BlendError::UnsupportedFaceFaceBlend { .. }
@@ -315,6 +315,20 @@ mod tests {
             let sites = locate_blend_refusal(&topo, solid, &OperationsError::Blend(error)).unwrap();
             assert!(sites.is_empty(), "{sites:?}");
         }
+        // Edges of another solid ahead of the limit leave this solid's edge
+        // located.
+        let mut named = solid_edges(&topo, other).unwrap()[..MAX_EDGES].to_vec();
+        let own = solid_edges(&topo, solid).unwrap()[0];
+        named.push(own);
+        let error = OperationsError::Blend(BlendError::EdgesNotBlended {
+            edges: named,
+            reason: String::new(),
+        });
+        let sites = locate_blend_refusal(&topo, solid, &error).unwrap();
+        assert!(
+            matches!(sites.as_slice(), [RefusalSite::Edge { edge, .. }] if *edge == own),
+            "{sites:?}"
+        );
         let unnamed = OperationsError::Blend(BlendError::TwistedSurface { stripe_idx: 0 });
         assert!(
             locate_blend_refusal(&topo, solid, &unnamed)

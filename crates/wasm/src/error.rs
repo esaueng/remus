@@ -1483,8 +1483,16 @@ pub fn validate_face_pair_count(value: u32) -> Result<usize, WasmError> {
 }
 
 /// A coordinate for a refusal message: six decimals at most, trailing zeros
-/// and a negative zero dropped, so `-5.000000000000001` reads `-5`.
+/// and a negative zero dropped, so `-5.000000000000001` reads `-5`. A nonzero
+/// value six decimals would round to zero keeps six significant digits in
+/// exponent form (`4e-7`), so it never reads as the origin.
 fn short_coordinate(value: f64) -> String {
+    if value != 0.0 && value.abs() < 5e-7 {
+        let text = format!("{value:.5e}");
+        let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        return format!("{mantissa}e{exponent}");
+    }
     let text = format!("{value:.6}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
     if text == "-0" {
@@ -1953,5 +1961,21 @@ mod work_limit_tests {
         );
         assert!(validate_work_product(101, 100, "grid copies").is_err());
         assert!(validate_work_product(u32::MAX, u32::MAX, "grid copies").is_err());
+    }
+}
+
+#[cfg(test)]
+mod short_coordinate_tests {
+    use super::short_coordinate;
+
+    #[test]
+    fn coordinates_read_short_and_never_round_to_the_origin() {
+        assert_eq!(short_coordinate(-5.000_000_000_000_001), "-5");
+        assert_eq!(short_coordinate(-0.0), "0");
+        assert_eq!(short_coordinate(0.0), "0");
+        assert_eq!(short_coordinate(12.5), "12.5");
+        assert_eq!(short_coordinate(1e-6), "0.000001");
+        assert_eq!(short_coordinate(4e-7), "4e-7");
+        assert_eq!(short_coordinate(-1.234_567e-9), "-1.23457e-9");
     }
 }
