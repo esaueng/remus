@@ -2491,9 +2491,10 @@ fn read_op(scale: f64, x: f64, dy: f64, op: BooleanOp, swap: bool, route: usize)
 /// the region routes (one-member compounds too), reads at a hundredth of the
 /// scale as at full scale: the same regions with the same B-rep census
 /// (faces, loops, edges, vertices, `V − E + 2F − L`, section loops), valid,
-/// of the full-scale volumes scaled; where full scale refuses (the slot's
-/// intersection, which keeps only a sliver of wall), the small scale
-/// refuses alike with the arena and operands unchanged. Before, at the small
+/// of the full-scale volumes scaled (the slot's intersection, which keeps
+/// only a sliver of the bar's wall, a closed two-face shell); where full
+/// scale refuses, the small scale refuses alike with the arena and operands
+/// unchanged. Before, at the small
 /// scale the bridge's cut was a slot, its union read one section loop or two
 /// by operand order, and its intersection was refused in one order only.
 #[test]

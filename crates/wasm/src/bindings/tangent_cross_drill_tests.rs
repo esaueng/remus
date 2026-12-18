@@ -441,10 +441,13 @@ fn batch_at(scale: f64, x: f64, dy: f64, v2: bool, ops: &[Value]) -> (RemusKerne
 /// #2375 review: at a hundredth of the scale, moved 2000 and 5000 along the
 /// bar after scaling, the cut keeps the bridge (or opens the slot), through
 /// `cut` and `booleanRegions` in both batches, valid and of the closed-form
-/// volume; the bridge's intersection is exact in both orders, of the shared
-/// volume, and the slot's is refused in both orders, as where the pair lies.
-/// Before, 2000 out every bridge was cut as a slot, and 5000 out the slot's
-/// intersection with the drill first was accepted with two section loops.
+/// volume; the intersection is exact in both orders, of the shared volume:
+/// the bridge's with two section loops, the slot's (the drill's wall and the
+/// sliver of the bar's wall it pokes through, one closed two-face shell)
+/// with one, as where the pair lies. Before, 2000 out every bridge was cut
+/// as a slot, and 5000 out the slot's intersection with the drill first was
+/// accepted with two section loops; the slot's intersection was refused in
+/// every placement only for having two faces.
 #[test]
 fn far_placed_cuts_and_intersections_read_as_where_they_lie() {
     let scale = 0.01;
@@ -489,15 +492,8 @@ fn far_placed_cuts_and_intersections_read_as_where_they_lie() {
                 assert_eq!(solids.len(), 1, "{label}: {solids:?}");
                 check(solids[0], census, cut, "booleanRegions");
                 for (cell, what) in [(6, "intersect"), (7, "intersect, drill first")] {
-                    if bridge {
-                        let solid = u32::try_from(cells[cell]["ok"].as_u64().unwrap()).unwrap();
-                        check(solid, (2, 2), common, what);
-                    } else {
-                        assert!(
-                            cells[cell].get("error").is_some(),
-                            "{label}, {what}: {cells:?}"
-                        );
-                    }
+                    let solid = u32::try_from(cells[cell]["ok"].as_u64().unwrap()).unwrap();
+                    check(solid, (2, if bridge { 2 } else { 1 }), common, what);
                 }
             }
         }

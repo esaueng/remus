@@ -2284,7 +2284,11 @@ fn is_closed_two_face_shell(
         topo.vertex(edge.start())?.point(),
         topo.vertex(edge.end())?.point(),
     );
-    let (t0, t1) = edge.domain_with_endpoints(start, end);
+    // The edge's stored parameter range; one with no trim (never a boolean's
+    // own edge) is not admitted.
+    let Ok((t0, t1)) = edge.strict_domain() else {
+        return Ok(false);
+    };
     let middle = edge
         .curve()
         .evaluate_with_endpoints(0.5 * (t0 + t1), start, end);
