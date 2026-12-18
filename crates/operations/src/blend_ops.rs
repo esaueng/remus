@@ -20,6 +20,7 @@ use crate::evolution::EvolutionMap;
 
 pub(crate) mod preview_checks;
 mod refusal_location;
+pub(crate) mod ridge_continuation;
 mod runout_clearance;
 
 pub use refusal_location::{RefusalSite, locate_blend_refusal};
@@ -3609,9 +3610,16 @@ pub fn chamfer_v2(
         Ok(result) => return Ok(result),
         Err(refusal) => refusal,
     };
-    // Size verdicts and malformed requests stand; so does a selection that
-    // is already its whole tangent chain.
-    if chamfer_refusal_stands(&refusal) || edges.is_empty() {
+    // The planar fit check can reject a setback at an artificial split
+    // even though it fits on the full straight ridge. Only probe this
+    // refusal for one valid seed. The probe must still build the chain.
+    let check_split = matches!(refusal, OperationsError::InvalidInput { .. })
+        && d1.is_finite()
+        && d2.is_finite()
+        && d1 > 0.0
+        && d2 > 0.0
+        && dedup_seed_edges(edges).len() == 1;
+    if edges.is_empty() || (chamfer_refusal_stands(&refusal) && !check_split) {
         return Err(refusal);
     }
     let tolerance = remus_math::tolerance::Tolerance::new();
@@ -3626,6 +3634,27 @@ pub fn chamfer_v2(
     }
     if chain.len() <= dedup_seed_edges(edges).len() || edges.iter().any(|e| !chain.contains(e)) {
         return Err(refusal);
+    }
+    if check_split {
+        let Ok(adjacency) = topo.build_adjacency(solid) else {
+            return Err(refusal);
+        };
+        let [a, b] = adjacency.faces_for_edge(edges[0]) else {
+            return Err(refusal);
+        };
+        if a == b
+            || !chain.iter().all(|&id| {
+                let faces = adjacency.faces_for_edge(id);
+                faces.len() == 2
+                    && faces.contains(a)
+                    && faces.contains(b)
+                    && topo
+                        .edge(id)
+                        .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Line))
+            })
+        {
+            return Err(refusal);
+        }
     }
     // Name the chain only when its chamfer builds: probed, then rolled back.
     let snapshot = remus_topology::transaction::RollbackSnapshot::capture(topo);
@@ -3671,7 +3700,18 @@ fn chamfer_v2_selection(
     // can tell they were not chamfered without the result being partial.
     let selection = crate::query::normalize_chamfer_selection_with_skips(topo, solid, edges)?;
     let normalized = dedup_seed_edges(&selection.kept);
+    // A selection that ends inside a ridge must not come back bevelled along
+    // the rest of it (#2443).
+    let continuations = ridge_continuation::RidgeContinuations::capture(topo, solid, &normalized)?;
+    let snapshot = (!continuations.is_empty())
+        .then(|| remus_topology::transaction::RollbackSnapshot::capture(topo));
     let mut result = chamfer_v2_normalized(topo, solid, &normalized, d1, d2)?;
+    if let Some(snapshot) = snapshot
+        && let Err(refusal) = continuations.require_kept(topo, result.solid, &normalized)
+    {
+        snapshot.restore(topo);
+        return Err(refusal);
+    }
     result.skipped = selection.skipped;
     Ok(result)
 }

@@ -560,7 +560,7 @@ pub(super) fn clip(
 /// This compares complete analytic geometry and authoritative trim domains,
 /// not samples. The result's face identity already comes from construction;
 /// this predicate only certifies that an unrelated patch stayed unchanged.
-fn same_curve(a: &EdgeCurve, b: &EdgeCurve) -> bool {
+pub fn same_curve(a: &EdgeCurve, b: &EdgeCurve) -> bool {
     match a {
         EdgeCurve::Line => matches!(b, EdgeCurve::Line),
         EdgeCurve::Circle(a) => {
