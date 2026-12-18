@@ -2299,24 +2299,17 @@ fn is_closed_two_face_shell(
     Ok(na.dot(nb) > -1.0 + 1e-9)
 }
 
-/// Whether the closed two-face shell `shell` of `solid` is not turned inside
-/// out: the face-pair test reads edge senses only, which agree as well for
-/// the shell with both faces reversed. Its signed volume is measured at the
-/// strict orientation order (two analytic faces, so a few hundred
-/// microseconds) and the shell refused when that is negative past the
-/// model's negligible volume. Like the orientation check, it says nothing
-/// when the volume does not integrate (a cap a few tolerances deep).
-fn two_face_shell_faces_outward(
-    topo: &Topology,
-    solid: SolidId,
-    shell: remus_topology::shell::ShellId,
-) -> bool {
+/// Whether the closed two-face shell `shell` is not turned inside out: the
+/// face-pair test reads edge senses only, which agree as well for the shell
+/// with both faces reversed. Its signed volume is measured at the strict
+/// orientation order (two analytic faces, so a few hundred microseconds) and
+/// must be positive. No floor scaled by the shell's extent applies: a thin
+/// shell (a fine torus split into two halves) encloses far less than its
+/// extent cubed, and a floor of that size would admit it inside out. Like
+/// the orientation check, it says nothing when the volume does not integrate.
+fn two_face_shell_faces_outward(topo: &Topology, shell: remus_topology::shell::ShellId) -> bool {
     let order = remus_check::properties::PropertiesOptions::default().gauss_order;
-    let Some(signed) = crate::measure::shell_signed_volume(topo, shell, order) else {
-        return true;
-    };
-    let floor = crate::measure::negligible_volume(topo, solid).unwrap_or(0.0);
-    signed >= -floor
+    crate::measure::shell_signed_volume(topo, shell, order).is_none_or(|signed| signed > 0.0)
 }
 
 /// Whether `face` is a whole ring torus as `make_torus` builds it: a face on
@@ -2374,7 +2367,7 @@ fn validate_boolean_result_lenient_with_tolerance(
     // refused.
     let curved_pair = face_count == 2
         && is_closed_two_face_shell(topo, shell.faces())?
-        && two_face_shell_faces_outward(topo, solid, s.outer_shell());
+        && two_face_shell_faces_outward(topo, s.outer_shell());
     // A whole torus is one face and a closed surface on its own (a ring
     // intersected with a box about it is the ring).
     let whole_torus = matches!(shell.faces(), [face] if is_whole_torus_face(topo, *face)?);

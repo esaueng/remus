@@ -11944,6 +11944,33 @@ fn two_face_gate_admits_a_ball_and_refuses_it_inside_out() {
     }
 }
 
+/// A thin two-face shell turned inside out encloses far less than its
+/// extent cubed: a cone of radius 0.001 and height 2000 (its lateral face
+/// and base disc) holds `2.1e-3` against an extent of 2000, whose
+/// negligible volume (`8`) once admitted it inside out. The sign alone
+/// decides.
+#[test]
+fn two_face_gate_refuses_a_thin_shell_inside_out() {
+    let mut topo = Topology::new();
+    let needle = crate::primitives::make_cone(&mut topo, 0.001, 0.0, 2000.0).unwrap();
+    let shell = topo.solid(needle).unwrap().outer_shell();
+    let faces = topo.shell(shell).unwrap().faces().to_vec();
+    assert_eq!(faces.len(), 2, "a pointed cone is its side and its base");
+    validate_boolean_result(&topo, needle).unwrap_or_else(|e| panic!("the needle is refused: {e}"));
+    for face in faces {
+        let reversed = topo.face(face).unwrap().is_reversed();
+        topo.face_mut(face).unwrap().set_reversed(!reversed);
+    }
+    let floor = crate::measure::negligible_volume(&topo, needle).unwrap();
+    let signed = crate::measure::shell_signed_volume(&topo, shell, 5).unwrap();
+    assert!(signed < 0.0 && -signed < floor, "{signed} within {floor}");
+    let error = validate_boolean_result(&topo, needle).unwrap_err();
+    assert!(
+        error.to_string().contains("only 2 faces"),
+        "the inside-out needle must be refused: {error}"
+    );
+}
+
 /// A spherical cap closed by its disc (a sphere intersected with a box
 /// above a plane, #1790) stays admitted however flat it is: a planar face
 /// and an analytic curved one cannot fold back onto each other, so the cap
