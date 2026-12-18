@@ -4591,9 +4591,6 @@ fn clip_line_to_face_extent(
     // truly-inside window, so one crossing suffices there. The non-plane /
     // holed fallback still selects an outermost crossing PAIR, so it keeps
     // requiring two.
-    let single_crossing_ok = crossings.len() == 1
-        && face.inner_wires().is_empty()
-        && matches!(face.surface(), FaceSurface::Plane { .. });
     let t_eps = tol / line_len;
     // The section's LINE may cross the outer wire's chords far beyond the
     // section's own ends: a chord crossing is kept wherever along the line it
@@ -4607,6 +4604,17 @@ fn clip_line_to_face_extent(
     // only where the face's own lines and arcs certify it whole.
     let one_sided =
         crossings.iter().all(|&t| t <= t_eps) || crossings.iter().all(|&t| t >= 1.0 - t_eps);
+    // A holed plane face admits a single crossing too when it lies inside the
+    // section: the window is then read against the outer wire alone (below),
+    // so the section reaches the hole weave whole relative to the holes, as
+    // an uncrossed section does (`PlaneMaterial::holds_uncrossed_segment`).
+    // A box corner standing on an annular cap (a clamp ear fused flush with
+    // a bored ring) runs its bottom edges from the corner out across the rim
+    // once. A crossing at or beyond an end bounds nothing and keeps the
+    // certified reading below.
+    let single_crossing_ok = crossings.len() == 1
+        && matches!(face.surface(), FaceSurface::Plane { .. })
+        && (face.inner_wires().is_empty() || !one_sided);
     if crossings.len() < 2 && !single_crossing_ok {
         // A curved face's section that crosses the boundary at most at its
         // own endpoints can still lie in the face — see
@@ -4707,7 +4715,11 @@ fn clip_line_to_face_extent(
     // sections — pre-splitting them here breaks its bookkeeping (the groove
     // chain regressed). Hole-free faces have no weave; their concave bites
     // live on the OUTER wire where the outermost-pair heuristic overshoots.
-    let t_intervals: Vec<(f64, f64)> = if face.inner_wires().is_empty()
+    // The one exception is a single outer crossing (see `single_crossing_ok`):
+    // there is no outermost pair, and the outer wire alone decides which side
+    // of the crossing is in the face; holes are not read, so nothing is
+    // pre-split against them.
+    let t_intervals: Vec<(f64, f64)> = if (face.inner_wires().is_empty() || single_crossing_ok)
         && let (Some(frame), Some(poly)) = (plane_frame.as_ref(), poly.as_ref())
     {
         // Every in-face sub-interval, not just one: a section can cross the

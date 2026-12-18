@@ -2422,6 +2422,10 @@ mod tests {
 mod box_torus_cut_tests;
 
 #[cfg(test)]
+#[path = "ear_flush_on_bored_ring_tests.rs"]
+mod ear_flush_on_bored_ring_tests;
+
+#[cfg(test)]
 #[path = "steinmetz_measurement_tests.rs"]
 mod steinmetz_measurement_tests;
 
