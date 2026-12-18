@@ -107,7 +107,10 @@ fn arch_handles_on_a_lid() {
             let mut steps = lid_and_ring(z);
             steps.extend([
                 ("makeBox", json!({"width": 60, "height": 20, "depth": 25})),
-                ("translate", json!({"solid": "$4", "by": [-30, -10, z - 25.0]})),
+                (
+                    "translate",
+                    json!({"solid": "$4", "by": [-30, -10, z - 25.0]}),
+                ),
                 ("cut", json!({"solidA": "$1", "solidB": "$4"})),
                 ("fuse", json!({"solidA": "$0", "solidB": "$6"})),
             ]);

@@ -407,8 +407,9 @@ pub struct TorusBandTrim {
 }
 
 impl TorusBandTrim {
-    /// Whether `(u, v)` lies on the face, and its `u` distance to the nearest
-    /// loop crossing on its parallel.
+    /// Whether `(u, v)` lies on the face, and its chart distance to the
+    /// nearest loop segment (every segment, those running along a parallel
+    /// included, read at the copy of the point nearest it).
     pub fn contains(&self, u: f64, v: f64) -> (bool, f64) {
         use std::f64::consts::TAU;
         let u = u + TAU * ((self.window_start - u) / TAU).ceil();
@@ -423,6 +424,7 @@ impl TorusBandTrim {
                 } else {
                     remus_math::vec::Point2::new(samples[0].x(), samples[0].y() + v_turn)
                 };
+                nearest = nearest.min(segment_distance(a, b, u, v));
                 let (lo, hi) = if a.y() <= b.y() {
                     (a.y(), b.y())
                 } else {
@@ -436,7 +438,6 @@ impl TorusBandTrim {
                     continue;
                 }
                 let c = ((target - a.y()) / (b.y() - a.y())).mul_add(b.x() - a.x(), a.x());
-                nearest = nearest.min((c - u).abs());
                 if c < u {
                     crossings += 1;
                 }
@@ -444,6 +445,27 @@ impl TorusBandTrim {
         }
         (crossings % 2 == 1, nearest)
     }
+}
+
+/// Chart distance from `(u, v)` to the segment `a → b`, the point moved by
+/// whole turns in each parameter to the copy nearest the segment's middle
+/// (a segment spans far less than half a turn, so no other copy is nearer
+/// within any distance the callers compare).
+fn segment_distance(a: remus_math::vec::Point2, b: remus_math::vec::Point2, u: f64, v: f64) -> f64 {
+    use std::f64::consts::TAU;
+    let near = |x: f64, middle: f64| x + TAU * ((middle - x) / TAU).round();
+    let (pu, pv) = (
+        near(u, f64::midpoint(a.x(), b.x())),
+        near(v, f64::midpoint(a.y(), b.y())),
+    );
+    let (du, dv) = (b.x() - a.x(), b.y() - a.y());
+    let length2 = du.mul_add(du, dv * dv);
+    let t = if length2 > 0.0 {
+        ((pu - a.x()).mul_add(du, (pv - a.y()) * dv) / length2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (pu - t.mul_add(du, a.x())).hypot(pv - t.mul_add(dv, a.y()))
 }
 
 /// Recognize a [`TorusBandTrim`]: a ring torus face with exactly one inner
@@ -1743,5 +1765,42 @@ mod tests {
         let p = evaluate(mid, a + (b - a) * 0.5)?;
         reference_sample_trim_segment(evaluate, lo, mid, a, p, margin, depth + 1, polygon)?;
         reference_sample_trim_segment(evaluate, mid, hi, p, b, margin, depth + 1, polygon)
+    }
+
+    /// A loop that steps along a parallel (a meridian to the outer equator,
+    /// along the equator, then another meridian): a hit on the equatorial
+    /// step lies on the trim, so its distance is zero, not the distance to
+    /// the meridian crossing its parallel (#2502 review).
+    #[test]
+    fn a_hit_on_a_step_along_a_parallel_is_on_the_trim() {
+        use remus_math::vec::Point2;
+        use std::f64::consts::{PI, TAU};
+        let samples = vec![
+            Point2::new(0.1, -PI),
+            Point2::new(0.1, -1.0),
+            Point2::new(0.1, 0.0),
+            Point2::new(0.3, 0.0),
+            Point2::new(0.5, 0.0),
+            Point2::new(0.5, 1.0),
+            Point2::new(0.5, PI),
+        ];
+        let trim = TorusBandTrim {
+            loops: vec![(samples, TAU)],
+            window_start: -1.0,
+            margin: 1e-9,
+        };
+        for u in [0.1, 0.2, 0.3, 0.45, 0.5] {
+            let (_, distance) = trim.contains(u, 0.0);
+            assert!(distance <= trim.margin, "u {u}: distance {distance}");
+            // The same point a whole turn away in either parameter.
+            assert!(trim.contains(u + TAU, -TAU).1 <= trim.margin);
+        }
+        // Clear of the loop the distance is the chart distance to it.
+        let (_, distance) = trim.contains(0.3, 0.5);
+        assert!((distance - 0.2).abs() < 1e-12, "{distance}");
+        let (_, distance) = trim.contains(0.3, -0.25);
+        assert!((distance - 0.2).abs() < 1e-12, "{distance}");
+        let (_, distance) = trim.contains(0.3, 0.1);
+        assert!((distance - 0.1).abs() < 1e-12, "{distance}");
     }
 }

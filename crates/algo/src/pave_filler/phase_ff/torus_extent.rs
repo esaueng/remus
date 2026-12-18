@@ -404,6 +404,45 @@ pub(super) fn torus_u_gap(
     Ok(window.and_then(|(lo, hi)| (hi - lo <= TAU - MIN_U_GAP).then_some((hi, lo + TAU))))
 }
 
+/// Margin the `u` gap test keeps from the gap's ends, the one
+/// [`crate::classifier::u_in_gap`] keeps.
+const GAP_MARGIN: f64 = 1e-6;
+
+/// Whether every point of `curve` over `t_range` is proved off a torus face
+/// whose extent is the `u` gap `u_gap` (a face reaches no `u` in it) and the
+/// minor-angle band `v_band` (read periodically, as `super::torus_v_in_band`
+/// reads it): each piece of the curve, by its proved `(u, v)` ranges (see
+/// [`lift`]), lies wholly inside the gap, more than [`GAP_MARGIN`] from its
+/// ends, or wholly outside the band. A curve on the face, near its extent's
+/// edge, or on a carrier the lift does not read is never proved off.
+pub(super) fn section_proved_off_face(
+    torus: &ToroidalSurface,
+    curve: &EdgeCurve,
+    t_range: (f64, f64),
+    u_gap: Option<(f64, f64)>,
+    (band_lo, band_hi): (f64, f64),
+) -> bool {
+    let Some(carrier) = Carrier::new(torus) else {
+        return false;
+    };
+    let band_span = band_hi - band_lo;
+    let in_gap = |(lo, hi): (f64, f64)| {
+        u_gap.is_some_and(|(g0, g1)| {
+            let (start, end) = (g0 + GAP_MARGIN, g1 - GAP_MARGIN);
+            let shifted = start + (lo - start).rem_euclid(TAU);
+            hi >= lo && shifted + (hi - lo) < end
+        })
+    };
+    let off_band = |(lo, hi): (f64, f64)| {
+        if !(band_span.is_finite() && (0.0..TAU).contains(&band_span)) || !(hi >= lo) {
+            return false;
+        }
+        let shifted = band_hi + (lo - band_hi).rem_euclid(TAU);
+        shifted > band_hi && shifted + (hi - lo) < band_lo + TAU
+    };
+    lift::curve_proved(curve, t_range, &carrier, &|u, v| in_gap(u) || off_band(v))
+}
+
 /// The lifted `u` window `(lo, hi)` holding a torus face that is a band
 /// round the tube between two loops: exactly two boundary loops, each
 /// winding once round the tube (`v`) and not round the axis (`u`), the two

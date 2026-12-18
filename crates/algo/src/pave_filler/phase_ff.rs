@@ -3680,20 +3680,19 @@ fn circle_meets_both_boxes(
     }
 }
 
-/// Whether `raw`, a section of a torus face's carrier, has no sample on the
-/// torus face's extent (`samples + 1` points evenly over its range). `false`
-/// for a pair with no torus face. The extent is a superset of the face (its
-/// `u` gap certified, its `v` band a bound; see `torus_extent`), so a curve
-/// every sample of which lies off it misses the face, up to the sampling:
-/// a curve that dips onto the face between samples is a sliver this test
-/// cannot see, as the sample clip below cannot either.
+/// Whether `raw`, a section of a torus face's carrier, is proved to miss the
+/// torus face: every piece of the curve lies in the face's certified `u` gap
+/// or outside its `v` band (see `torus_extent::section_proved_off_face`).
+/// `false` for a pair with no torus face, a torus extent with no bounds of
+/// its own, and any curve the proof does not settle, which keeps the paths
+/// below. Samples decide nothing: a curve that reaches the face between any
+/// two of its sample points is kept.
 fn torus_section_misses_torus_face(
     surf_a: &FaceSurface,
     surf_b: &FaceSurface,
     ext_a: &FaceExtent,
     ext_b: &FaceExtent,
     raw: &RawCurve,
-    samples: usize,
 ) -> bool {
     let torus_extent = if matches!(surf_a, FaceSurface::Torus(_)) {
         ext_a
@@ -3702,12 +3701,24 @@ fn torus_section_misses_torus_face(
     } else {
         return false;
     };
-    let (t0, t1) = raw.t_range;
-    !(0..=samples).any(|i| {
-        #[allow(clippy::cast_precision_loss)]
-        let f = i as f64 / samples as f64;
-        torus_extent.contains(raw_point_at(raw, (t1 - t0).mul_add(f, t0)))
-    })
+    let FaceExtent::Analytic {
+        surface: FaceSurface::Torus(torus),
+        v0,
+        v1,
+        margin,
+        u_gap,
+        ..
+    } = torus_extent
+    else {
+        return false;
+    };
+    torus_extent::section_proved_off_face(
+        torus,
+        &raw.curve,
+        raw.t_range,
+        *u_gap,
+        (*v0 - *margin, *v1 + *margin),
+    )
 }
 
 /// Restrict surface-surface intersection curves to the region inside BOTH
@@ -3828,10 +3839,10 @@ fn restrict_curves_to_faces(
             // altogether (a lid's bottom plane crossing the lower half of a
             // ring whose upper half alone is the face, a handle arching over
             // the lid) would be kept whole on a disc cap and split both
-            // faces along a curve neither holds. Drop it when no sample lies
-            // on the torus face's extent; one that reaches the face keeps
+            // faces along a curve neither holds. Drop it when the whole
+            // curve is proved off the torus face's extent; any other keeps
             // the paths below.
-            if torus_section_misses_torus_face(surf_a, surf_b, ext_a, ext_b, &raw, N) {
+            if torus_section_misses_torus_face(surf_a, surf_b, ext_a, ext_b, &raw) {
                 log::debug!(
                     "restrict_curves_to_faces: faces {fa:?} × {fb:?} — dropping a torus \
                      section off the torus face"
