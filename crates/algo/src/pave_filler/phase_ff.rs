@@ -3680,6 +3680,36 @@ fn circle_meets_both_boxes(
     }
 }
 
+/// Whether `raw`, a section of a torus face's carrier, has no sample on the
+/// torus face's extent (`samples + 1` points evenly over its range). `false`
+/// for a pair with no torus face. The extent is a superset of the face (its
+/// `u` gap certified, its `v` band a bound; see `torus_extent`), so a curve
+/// every sample of which lies off it misses the face, up to the sampling:
+/// a curve that dips onto the face between samples is a sliver this test
+/// cannot see, as the sample clip below cannot either.
+fn torus_section_misses_torus_face(
+    surf_a: &FaceSurface,
+    surf_b: &FaceSurface,
+    ext_a: &FaceExtent,
+    ext_b: &FaceExtent,
+    raw: &RawCurve,
+    samples: usize,
+) -> bool {
+    let torus_extent = if matches!(surf_a, FaceSurface::Torus(_)) {
+        ext_a
+    } else if matches!(surf_b, FaceSurface::Torus(_)) {
+        ext_b
+    } else {
+        return false;
+    };
+    let (t0, t1) = raw.t_range;
+    !(0..=samples).any(|i| {
+        #[allow(clippy::cast_precision_loss)]
+        let f = i as f64 / samples as f64;
+        torus_extent.contains(raw_point_at(raw, (t1 - t0).mul_add(f, t0)))
+    })
+}
+
 /// Restrict surface-surface intersection curves to the region inside BOTH
 /// faces. `compute_raw_curves` works on the unbounded surfaces, so a
 /// plane-analytic or algebraic curve (e.g. a cylinder/tilted-plane ellipse)
@@ -3793,6 +3823,21 @@ fn restrict_curves_to_faces(
                 continue;
             }
         } else {
+            // The oval trim below reads only the planar face's boundary: a
+            // section of the torus carrier that misses the torus FACE
+            // altogether (a lid's bottom plane crossing the lower half of a
+            // ring whose upper half alone is the face, a handle arching over
+            // the lid) would be kept whole on a disc cap and split both
+            // faces along a curve neither holds. Drop it when no sample lies
+            // on the torus face's extent; one that reaches the face keeps
+            // the paths below.
+            if torus_section_misses_torus_face(surf_a, surf_b, ext_a, ext_b, &raw, N) {
+                log::debug!(
+                    "restrict_curves_to_faces: faces {fa:?} × {fb:?} — dropping a torus \
+                     section off the torus face"
+                );
+                continue;
+            }
             // Torus × box-plane: a plane×torus oval is clipped to its EXACT
             // in-box arc at the box-edge∩torus crossings (shared with the
             // adjacent box wall, so the notch is watertight). Gated to a closed

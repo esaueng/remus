@@ -90,6 +90,56 @@ fn ring_handle_on_a_lid() {
     }
 }
 
+/// `join-handle-loop-0` and `-1`: the ring's lower half cut away by a box
+/// (an arch standing on its two meridian ends), resting on the lid top or
+/// sunk 1 into it, then fused, and the lip fused below.
+#[test]
+fn arch_handles_on_a_lid() {
+    for v2 in [false, true] {
+        for (z, sunk) in [
+            (6.0, 0.0),
+            (
+                5.0,
+                tube_beyond_plane(15.0, 4.0, 0.0) - tube_beyond_plane(15.0, 4.0, 1.0),
+            ),
+        ] {
+            let mut plan = Plan::new(v2);
+            let mut steps = lid_and_ring(z);
+            steps.extend([
+                ("makeBox", json!({"width": 60, "height": 20, "depth": 25})),
+                ("translate", json!({"solid": "$4", "by": [-30, -10, z - 25.0]})),
+                ("cut", json!({"solidA": "$1", "solidB": "$4"})),
+                ("fuse", json!({"solidA": "$0", "solidB": "$6"})),
+            ]);
+            let top = plan.run(&steps);
+            let volume = LID + TORUS / 2.0 - sunk;
+            plan.check(
+                &format!("arch at {z}"),
+                &top,
+                volume,
+                5e-5,
+                &[
+                    ([0.0, 0.0, z + 15.0], true),
+                    ([15.0, 0.0, 6.5], true),
+                    ([0.0, 0.0, 7.0], false),
+                ],
+            );
+            let part = plan.run(&[
+                ("makeCylinder", json!({"radius": 36, "height": 4})),
+                ("translate", json!({"solid": "$8", "by": [0, 0, -4]})),
+                ("fuse", json!({"solidA": "$7", "solidB": "$8"})),
+            ]);
+            plan.check(
+                "with lip",
+                &part,
+                volume + LIP,
+                5e-5,
+                &[([0.0, 0.0, -2.0], true)],
+            );
+        }
+    }
+}
+
 /// `join-box-handle-1`: a box with every edge rounded (R4) and a ring
 /// handle dipping 6 into its top (the demo then rounds the joint, which the
 /// fillet engine refuses; not covered here).

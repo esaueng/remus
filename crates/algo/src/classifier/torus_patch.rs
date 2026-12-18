@@ -386,6 +386,204 @@ pub(super) fn trimmed_torus_polygon(
     })
 }
 
+/// The trim of a torus face that is a band along the ring: two boundary loops
+/// that each wind once round the tube and not round the axis (a half-ring
+/// handle cut through the torus's axis, its outer and inner wires the end
+/// meridians, or such a band cut across by a plane beside the axis).
+///
+/// Each loop is lifted continuously in `(u, v)` and placed, by whole turns in
+/// `u`, inside one window `[window_start, window_start + 2π)` that holds the
+/// whole face; the window's start lies off the face. A point lies on the face
+/// exactly when its parallel (constant `v`) crosses the loops an odd number of
+/// times between the window's start and the point.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TorusBandTrim {
+    /// Each loop's lifted samples and the turn in `v` (`±2π`) that closes it.
+    pub loops: Vec<(Vec<remus_math::vec::Point2>, f64)>,
+    /// Start of the `u` window, off the face.
+    pub window_start: f64,
+    /// Angular uncertainty of the sampled loops.
+    pub margin: f64,
+}
+
+impl TorusBandTrim {
+    /// Whether `(u, v)` lies on the face, and its `u` distance to the nearest
+    /// loop crossing on its parallel.
+    pub fn contains(&self, u: f64, v: f64) -> (bool, f64) {
+        use std::f64::consts::TAU;
+        let u = u + TAU * ((self.window_start - u) / TAU).ceil();
+        let mut crossings = 0_usize;
+        let mut nearest = f64::INFINITY;
+        for (samples, v_turn) in &self.loops {
+            let n = samples.len();
+            for i in 0..n {
+                let a = samples[i];
+                let b = if i + 1 < n {
+                    samples[i + 1]
+                } else {
+                    remus_math::vec::Point2::new(samples[0].x(), samples[0].y() + v_turn)
+                };
+                let (lo, hi) = if a.y() <= b.y() {
+                    (a.y(), b.y())
+                } else {
+                    (b.y(), a.y())
+                };
+                if hi <= lo {
+                    continue;
+                }
+                let target = v + TAU * ((lo - v) / TAU).ceil();
+                if target >= hi {
+                    continue;
+                }
+                let c = ((target - a.y()) / (b.y() - a.y())).mul_add(b.x() - a.x(), a.x());
+                nearest = nearest.min((c - u).abs());
+                if c < u {
+                    crossings += 1;
+                }
+            }
+        }
+        (crossings % 2 == 1, nearest)
+    }
+}
+
+/// Recognize a [`TorusBandTrim`]: a ring torus face with exactly one inner
+/// wire, both loops winding once round the tube and not round the axis, one
+/// bounding the face from each side along the ring (loops keep the face on
+/// their left looking down the stored normal), the two clear of each other in
+/// `u` and together less than a turn. Anything else is `None`.
+pub(super) fn meridian_band_trim(
+    topo: &Topology,
+    face_id: FaceId,
+    tol: Tolerance,
+) -> Option<TorusBandTrim> {
+    use remus_math::vec::Point2;
+    use remus_topology::face::FaceSurface;
+    use std::f64::consts::{PI, TAU};
+    const SAMPLES_PER_EDGE: u32 = 64;
+    /// A boundary loop lifted continuously into the `(u, v)` chart.
+    struct Loop {
+        samples: Vec<Point2>,
+        v_turn: f64,
+        u_lo: f64,
+        u_hi: f64,
+        deviation: f64,
+    }
+
+    let face = topo.face(face_id).ok()?;
+    let FaceSurface::Torus(torus) = face.surface() else {
+        return None;
+    };
+    let [inner] = face.inner_wires() else {
+        return None;
+    };
+    if torus.major_radius() <= torus.minor_radius() {
+        return None;
+    }
+    let metric = torus
+        .minor_radius()
+        .min(torus.major_radius() - torus.minor_radius());
+    let wrap = |d: f64| (d + PI).rem_euclid(TAU) - PI;
+
+    let lift = |wire| -> Option<Loop> {
+        let mut samples: Vec<Point2> = Vec::new();
+        let mut deviation = 0.0_f64;
+        let project = |p, anchor: Option<Point2>| -> Option<Point2> {
+            let (u, v) = torus.project_point(p);
+            if !(u.is_finite() && v.is_finite()) {
+                return None;
+            }
+            Some(match anchor {
+                Some(a) => Point2::new(a.x() + wrap(u - a.x()), a.y() + wrap(v - a.y())),
+                None => Point2::new(u, v),
+            })
+        };
+        for oe in topo.wire(wire).ok()?.edges() {
+            let edge = topo.edge(oe.edge()).ok()?;
+            let (mut t0, mut t1) = edge.strict_domain().ok()?;
+            if !oe.is_forward() {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            let a = topo.vertex(edge.start()).ok()?.point();
+            let b = topo.vertex(edge.end()).ok()?.point();
+            let at = |k: f64| {
+                edge.curve().evaluate_with_endpoints(
+                    (t1 - t0).mul_add(k / f64::from(SAMPLES_PER_EDGE), t0),
+                    a,
+                    b,
+                )
+            };
+            for k in 0..SAMPLES_PER_EDGE {
+                let here = project(at(f64::from(k)), samples.last().copied())?;
+                // The chord's sag: the curve's middle against the chord's.
+                let next = project(at(f64::from(k + 1)), Some(here))?;
+                let middle = project(at(f64::from(k) + 0.5), Some(here))?;
+                deviation = deviation.max(
+                    (middle
+                        - Point2::new(
+                            f64::midpoint(here.x(), next.x()),
+                            f64::midpoint(here.y(), next.y()),
+                        ))
+                    .length(),
+                );
+                samples.push(here);
+            }
+        }
+        let (first, last) = (*samples.first()?, *samples.last()?);
+        let turn_u = last.x() + wrap(first.x() - last.x()) - first.x();
+        let turn_v = last.y() + wrap(first.y() - last.y()) - first.y();
+        if turn_u.abs() > PI / 2.0 || (turn_v.abs() - TAU).abs() > PI / 2.0 {
+            return None;
+        }
+        let (u_lo, u_hi) = samples
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p.x()), hi.max(p.x()))
+            });
+        (u_hi - u_lo < PI).then_some(Loop {
+            samples,
+            v_turn: TAU.copysign(turn_v),
+            u_lo,
+            u_hi,
+            deviation,
+        })
+    };
+    let outer = lift(face.outer_wire())?;
+    let inner = lift(*inner)?;
+
+    // The chart's orientation against the stored normal, which every loop
+    // keeps on its left.
+    let p0 = outer.samples[0];
+    let h = 1e-6;
+    let du = torus.evaluate(p0.x() + h, p0.y()) - torus.evaluate(p0.x() - h, p0.y());
+    let dv = torus.evaluate(p0.x(), p0.y() + h) - torus.evaluate(p0.x(), p0.y() - h);
+    let sense = torus.normal(p0.x(), p0.y()).dot(du.cross(dv));
+    if sense.is_nan() || sense.abs() <= 0.0 {
+        return None;
+    }
+    // A loop running round the tube against `sense` has the face on its +u side.
+    let from_below = |l: &Loop| -l.v_turn * sense > 0.0;
+    let (lower, mut upper) = match (from_below(&outer), from_below(&inner)) {
+        (true, false) => (outer, inner),
+        (false, true) => (inner, outer),
+        _ => return None,
+    };
+    // The fewest whole turns that put the upper loop past the lower one.
+    let shift = TAU.mul_add(((lower.u_hi - upper.u_lo) / TAU).floor(), TAU);
+    for p in &mut upper.samples {
+        *p = Point2::new(p.x() + shift, p.y());
+    }
+    let (upper_lo, upper_hi) = (upper.u_lo + shift, upper.u_hi + shift);
+    if upper_lo <= lower.u_hi || upper_hi - lower.u_lo >= TAU {
+        return None;
+    }
+    let margin = tol.angular.max(tol.linear / metric) + lower.deviation.max(upper.deviation);
+    Some(TorusBandTrim {
+        window_start: f64::midpoint(lower.u_lo, upper_hi) - PI,
+        loops: vec![(lower.samples, lower.v_turn), (upper.samples, upper.v_turn)],
+        margin,
+    })
+}
+
 fn unwrap_uv(
     p: remus_math::vec::Point2,
     anchor: remus_math::vec::Point2,
