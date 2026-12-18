@@ -2426,6 +2426,10 @@ mod box_torus_cut_tests;
 mod steinmetz_measurement_tests;
 
 #[cfg(test)]
+#[path = "bore_across_coplanar_strip_tests.rs"]
+mod bore_across_coplanar_strip_tests;
+
+#[cfg(test)]
 #[path = "tangent_cross_drill_tests.rs"]
 mod tangent_cross_drill_tests;
 

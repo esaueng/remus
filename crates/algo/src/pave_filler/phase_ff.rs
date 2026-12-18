@@ -11822,8 +11822,16 @@ fn closed_circle_boundary_crossings(
         // distributed around the full turn. A bare `len > 4` count misses a
         // 4-segment inscribed polygon (square equator → exactly 4 hits), so
         // test even angular distribution instead of relying on the count.
+        //
+        // Even spacing alone is not that: two parallel chords of the circle
+        // (a bore through a strip between two straight edges) cross it at
+        // four nearly even angles, and those are genuine crossings. The
+        // hits of an inscribed polygon are its corners, so every hit must
+        // also be a vertex of the face's boundary.
         let fh_plain: Vec<(f64, Point3)> = fh.iter().map(|&(t, p, _)| (t, p)).collect();
-        if hits_are_inscribed_polygon(&fh_plain) {
+        if hits_are_inscribed_polygon(&fh_plain)
+            && hits_are_boundary_vertices(topo, fid, &fh_plain, tol.linear * 100.0)?
+        {
             log::debug!(
                 "closed_circle_boundary_crossings: {fid:?} has {} hits evenly distributed on \
                  the circle — boundary coincident with circle, excluding its hits",
@@ -12004,6 +12012,29 @@ fn sphere_seam_plane_crossings(
         }
     }
     out
+}
+
+/// Whether every hit lies within `reach` of a vertex of `fid`'s boundary
+/// wires: the corners of a boundary polygon inscribed in the section circle,
+/// as opposed to crossings through the interior of its edges.
+fn hits_are_boundary_vertices(
+    topo: &Topology,
+    fid: FaceId,
+    hits: &[(f64, Point3)],
+    reach: f64,
+) -> Result<bool, AlgoError> {
+    let face = topo.face(fid)?;
+    let mut corners: Vec<Point3> = Vec::new();
+    for &wid in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+        for oe in topo.wire(wid)?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            corners.push(topo.vertex(edge.start())?.point());
+            corners.push(topo.vertex(edge.end())?.point());
+        }
+    }
+    Ok(hits
+        .iter()
+        .all(|(_, p)| corners.iter().any(|c| (*c - *p).length() <= reach)))
 }
 
 /// Whether boundary/circle hits describe an inscribed polygon (the boundary
