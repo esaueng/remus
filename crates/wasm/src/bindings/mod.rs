@@ -122,6 +122,8 @@ mod store_local_switch_tests;
 #[cfg(test)]
 mod sweep_transaction_tests;
 #[cfg(test)]
+mod torus_plan_tests;
+#[cfg(test)]
 mod unified_boss_corner_tests;
 #[cfg(test)]
 mod wrap_tests;
