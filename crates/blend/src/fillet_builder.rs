@@ -3217,7 +3217,7 @@ fn compute_stripe_for_spine(
         let walker = Walker::new(&blend, ps1, ps2, &spine, topo, config);
         walked_band(&walker, [(ps1, &surf1), (ps2, &surf2)], topo, radius)?
     } else {
-        let evol = BorrowedEvolRadBlend { law };
+        let evol = BorrowedEvolRadBlend { law, phase: 0.0 };
         let origin = {
             let walker = Walker::new(&evol, ps1, ps2, &spine, topo, config);
             support_seam_origin(&walker, topo, &spine, [face1, face2], [ps1, ps2])?
@@ -3225,6 +3225,16 @@ fn compute_stripe_for_spine(
         if let Some(origin) = origin {
             spine = spine.with_origin(origin);
         }
+        // The walk counts its stations from the moved origin; the law is
+        // still read where each station lies on the spine.
+        let evol = BorrowedEvolRadBlend {
+            law,
+            phase: if spine.length() > 0.0 {
+                spine.origin() / spine.length()
+            } else {
+                0.0
+            },
+        };
         let walker = Walker::new(&evol, ps1, ps2, &spine, topo, config);
         walked_band(&walker, [(ps1, &surf1), (ps2, &surf2)], topo, radius)?
     };
