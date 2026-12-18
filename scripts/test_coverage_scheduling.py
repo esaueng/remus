@@ -87,7 +87,7 @@ def coverage_priorities(config):
             continue
         clauses = [clause.strip() for clause in override["filter"].split("|")]
         for clause in clauses:
-            match = re.fullmatch(r"test\(=([A-Za-z_][A-Za-z0-9_]*)\)", clause)
+            match = re.fullmatch(r"test\(=([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\)", clause)
             assert match, f"coverage priority filters name exact tests: {clause}"
             assert match.group(1) not in names, f"{match.group(1)} listed twice"
             names[match.group(1)] = override["priority"]
@@ -101,6 +101,25 @@ def without_coverage_priorities(text):
     return stripped
 
 
+# Unit tests have module-qualified names in the nightly nextest inventory.
+# Keep the paths observed in run 50073002699 independent of the override
+# filters. A bare function name must not pass by creating a top-level test.
+MODULE_TESTS = """
+mod analytic_intersection { mod bounded_cylinder_tests {
+    #[test] fn far_bounded_readings_add_no_reading_off_the_section() {}
+    #[test] fn far_readings_in_face_bands_add_no_reading_off_the_section() {}
+    #[test] fn transverse_readings_in_face_bands_do_not_depend_on_where_the_origins_lie() {}
+}}
+mod exact_sweep { mod round_corner_tests {
+    #[test] fn a_tilted_profile_keeps_short_runs_between_rounds() {}
+}}
+mod gear { mod cylinder { mod tests {
+    #[test] fn internal_teeth_over_part_of_a_bore_open_only_the_span() {}
+    #[test] fn the_glued_ring_is_the_fused_ring() {}
+}}}
+"""
+
+
 def check_coverage_order():
     original = (ROOT / ".config/nextest.toml").read_text()
     priorities = coverage_priorities(tomllib.loads(original))
@@ -109,7 +128,7 @@ def check_coverage_order():
     for crate in ("crates", "tools"):
         for path in (ROOT / crate).rglob("*.rs"):
             defined.update(re.findall(r"\bfn ([A-Za-z0-9_]+)\(", path.read_text(errors="replace")))
-    missing = sorted(set(priorities) - defined)
+    missing = sorted(name for name in priorities if name.split("::")[-1] not in defined)
     assert not missing, f"coverage priorities name tests the workspace does not define: {missing}"
     stripped = without_coverage_priorities(original)
     assert coverage_priorities(tomllib.loads(stripped)) == {}
@@ -122,7 +141,10 @@ def check_coverage_order():
         (root / ".config").mkdir()
         (root / "Cargo.toml").write_text('[package]\nname = "coverage-order-fixture"\nversion = "0.0.0"\nedition = "2021"\n[workspace]\n')
         # The replay reservation names binary op_seq_81, which nextest requires to exist.
-        (root / "tests/op_seq_81.rs").write_text("".join(f"#[test]\nfn {name}() {{}}\n" for name in expected))
+        nested = set(re.findall(r"\bfn (\w+)\(", MODULE_TESTS))
+        top_level = "".join(f"#[test]\nfn {name}() {{}}\n" for name in expected
+                            if "::" not in name and name not in nested)
+        (root / "tests/op_seq_81.rs").write_text(MODULE_TESTS + top_level)
         config = root / ".config/nextest.toml"
 
         def order(profile, text):
@@ -132,7 +154,7 @@ def check_coverage_order():
                                      "--status-level", "pass", "--final-status-level", "none"],
                                     cwd=root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             assert result.returncode == 0, result.stdout
-            ran = re.findall(r"^ +PASS \[[^]]*\] +(?:\([^)]*\) +)?\S+ (\w+)$", result.stdout, re.MULTILINE)
+            ran = re.findall(r"^ +PASS \[[^]]*\] +(?:\([^)]*\) +)?\S+ ([\w:]+)$", result.stdout, re.MULTILINE)
             assert sorted(ran) == sorted(expected), result.stdout
             return ran
 
