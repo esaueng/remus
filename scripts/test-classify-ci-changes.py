@@ -112,6 +112,25 @@ class ClassifyCiChangesTests(unittest.TestCase):
                 self.assertTrue(result["wasm"])
         self.assertTrue(self.classify(PR_618_PATHS)["wasm"])
 
+    def test_native_integration_tests_skip_packaging_only_on_prs(self):
+        test = "crates/operations/tests/regress_cut.rs"
+        for event, mode in (("pull_request", "pr"), ("push", "main")):
+            for paths in ([test], [test, "README.md"]):
+                self.assertSelection(self.classify(paths, event), mode,
+                                     heavy=True, docs=True, wasm=event == "push")
+            for other in ("crates/operations/src/lib.rs", "crates/io/tests/data/a.step",
+                          "crates/wasm/tests/api.rs", "crates/new/tests/test.rs",
+                          "crates/math/tests/data/helper.rs", "Cargo.lock"):
+                self.assertTrue(self.classify([test, other], event)["wasm"], other)
+        self.assertTrue(self.classify([test], force_full=True)["wasm"])
+
+    def test_performance_contracts_track_the_comparator_fixture(self):
+        fixture = "docs/performance/evidence/parameter-rebuild-2026-10-20/runs.json"
+        workflow = (CHECKS.parent / "kernel-performance-contracts.yml").read_text()
+        pr = workflow.split("  pull_request:\n    paths:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("      - " + fixture, pr.splitlines())
+        self.assertTrue((ROOT / fixture).is_file())
+
     def test_wasm_affecting_paths_select_the_package_build(self) -> None:
         for path in ("xtask/src/wasm.rs", "tools/vs-bench/workflows/w9-preflight.mjs",
                      "scripts/test-wasm-smoke.mjs", "scripts/test-w9-preflight.sh", "Cargo.lock",
