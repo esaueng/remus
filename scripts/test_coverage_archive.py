@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import tomllib
@@ -13,7 +14,15 @@ import ci_coverage
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def partitions():
+    """The partition count the nightly workflow uses, so the fixture proves that split."""
+    workflow = (ROOT / ".github/workflows/coverage-sharded.yml").read_text()
+    (total,) = re.findall(r"^  COVERAGE_PARTITIONS: (\d+)$", workflow, re.MULTILINE)
+    return int(total)
+
+
 def main():
+    total = partitions()
     source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     toolchain = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
     with tempfile.TemporaryDirectory(prefix="coverage-archive-proof-") as tmp:
@@ -63,15 +72,15 @@ mod tests {
         run("llvm-cov", "report", "--nextest-archive-file", str(archive), "--lcov", "--output-path", str(baseline_lcov), target=baseline)
         artifacts = root / "artifacts"
         artifacts.mkdir()
-        for shard in range(1, 5):
+        for shard in range(1, total + 1):
             worker = root / f"worker-{shard}"
-            run("llvm-cov", "nextest", "--archive-file", str(archive), "--workspace-remap", str(root), "--no-report", "--partition", f"hash:{shard}/4", target=worker)
-            inventory = json.loads(run("nextest", "list", "--archive-file", str(archive), "--workspace-remap", str(root), "--partition", f"hash:{shard}/4", "--message-format", "json").stdout)
-            ci_coverage.record(artifacts / f"shard-{shard}", worker, inventory, source, archive, shard, 4)
+            run("llvm-cov", "nextest", "--archive-file", str(archive), "--workspace-remap", str(root), "--no-report", "--partition", f"hash:{shard}/{total}", target=worker)
+            inventory = json.loads(run("nextest", "list", "--archive-file", str(archive), "--workspace-remap", str(root), "--partition", f"hash:{shard}/{total}", "--message-format", "json").stdout)
+            ci_coverage.record(artifacts / f"shard-{shard}", worker, inventory, source, archive, shard, total)
         merged = root / "merged"
         merged.mkdir()
         inventory = json.loads(run("nextest", "list", "--archive-file", str(archive), "--workspace-remap", str(root), "--extract-to", str(merged), "--message-format", "json").stdout)
-        ci_coverage.merge(merged, artifacts, inventory, source, archive, 4, root.name)
+        ci_coverage.merge(merged, artifacts, inventory, source, archive, total, root.name)
         assert not list(merged.glob("*.profraw")), "report must read the indexed profile directly"
         assert {p.name for p in merged.glob("*.profdata")} == {f"{root.name}.profdata"}
         merged_report = root / "merged.json"
@@ -85,16 +94,16 @@ mod tests {
         assert after["covered"] < after["count"], "fixture must have uncovered lines to exercise threshold failure"
         rejected = run("llvm-cov", "report", "--nextest-archive-file", str(archive), "--lcov", "--output-path", str(root / "rejected.info"), "--fail-under-lines", "100", target=merged, expected=1)
         assert "coverage" in rejected.stderr.lower(), rejected.stderr
-        profile = artifacts / "shard-4" / ci_coverage.PARTITION_PROFILE
+        profile = artifacts / f"shard-{total}" / ci_coverage.PARTITION_PROFILE
         with profile.open("ab") as stream:
             stream.write(b"corruption")
         try:
-            ci_coverage.merge(root / "corrupt", artifacts, inventory, source, archive, 4, root.name)
+            ci_coverage.merge(root / "corrupt", artifacts, inventory, source, archive, total, root.name)
         except ValueError as error:
             assert str(error) == "Invalid coverage profile content"
         else:
             raise AssertionError("merge accepted an altered partition profile")
-        print(f"PASS: four isolated archive partitions reproduce the single-run line totals: {after}")
+        print(f"PASS: {total} isolated archive partitions reproduce the single-run line totals: {after}")
         print("PASS: incomplete coverage fails the configured floor during LCOV export")
 
 
