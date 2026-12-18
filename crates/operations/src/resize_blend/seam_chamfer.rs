@@ -260,9 +260,19 @@ fn read_band(
     if !(along > angular && along < 1.0 - angular) {
         return Ok(None);
     }
+    // The seam runs along the line where the band's plane and the move's
+    // normal are both square to the wall's axis.
+    let Ok(seam) = face_normal.cross(direction).normalize() else {
+        return Ok(None);
+    };
+    let along_seam = |[start, end]: [Point3; 2]| {
+        let Ok(along) = (end - start).normalize() else {
+            return false;
+        };
+        along.cross(seam).length() <= angular.max(1e-9)
+    };
     let mut cap_edges: Vec<(EdgeId, FaceId)> = Vec::new();
-    let mut wall: Option<FaceId> = None;
-    let mut wall_edges: Vec<EdgeId> = Vec::new();
+    let mut others: Vec<(FaceId, EdgeId)> = Vec::new();
     for edge in super::face_edges(topo, face)? {
         for other in super::distinct_faces(adjacency.faces_for_edge(edge)) {
             if other == face {
@@ -288,14 +298,34 @@ fn read_band(
                 // An end on a wall the move slides along.
                 continue;
             }
-            match wall {
-                None => wall = Some(other),
-                Some(before) if before == other => {}
-                // Two faces besides the cap and the walls: not one seam.
-                Some(_) => return Ok(None),
-            }
-            wall_edges.push(edge);
+            others.push((other, edge));
         }
+    }
+    // A face the band meets only across the seam, never along it, is an end
+    // of the band too, whatever its surface (a round on the boss's foot
+    // ring, standing where the band reaches the block top): the band still
+    // runs between the cap and the wall from end to end.
+    others.compact_sort_unstable_by_key(|&(other, edge)| (other.index(), edge.index()));
+    let mut wall: Option<FaceId> = None;
+    let mut wall_edges: Vec<EdgeId> = Vec::new();
+    for run in others.chunk_by(|a, b| a.0 == b.0) {
+        let other = run[0].0;
+        let mut across_only = true;
+        for &(_, edge) in run {
+            if along_seam(edge_ends(topo, edge)?) {
+                across_only = false;
+            }
+        }
+        if across_only {
+            continue;
+        }
+        if wall.is_some() {
+            // Two faces besides the cap and the ends along the seam: not
+            // one seam.
+            return Ok(None);
+        }
+        wall = Some(other);
+        wall_edges.extend(run.iter().map(|&(_, edge)| edge));
     }
     let (Some(&(cap_edge, cap)), Some(wall)) = (cap_edges.first(), wall) else {
         return Ok(None);
