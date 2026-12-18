@@ -69,6 +69,14 @@ repro's `body.arena` is the part handed to the writer. Run it with
 `--family block-boss-step` and gate it against
 `baseline/block-boss-step.json`.
 
+Its first run over seeds 0..1000 (6000 cases) found no wrong case and no
+part that failed to come back from STEP. Only 35 cases read differently from
+`block-boss`, and none of them lost a pass. Two boss-wall resizes (547/3, 547/4)
+pass on the imported body where the native one refuses, three gaps became
+`inconclusive`, and the rest kept their verdict with another refusal cause on
+the imported wall (`wall_boundary_curve` read as `partial_wall_side_tangency`
+or `wall_support_surface`).
+
 The edited side and the twin share only the construction code (box,
 cylinder, fuse, unify) and the blend routes (filletable-edge filter and
 `fillet_cascade`; planar bevel then `chamfer_v2`). The twin never calls a

@@ -65,6 +65,18 @@ A part that does not come back from STEP sound (written, read back, valid and
 watertight) is a `gap` with refusal kind `import` (code `step_round_trip` or
 `step_import_unverified`); the blend never runs.
 
+Their first runs (block-boss-step seeds 0..1000, pipe-tee-step 0..300) brought
+every part back from STEP sound. On the imported tee, three bore-seam fillets
+were `wrong`: the reader reverses the seam's NURBS edges, the closed walk
+started at the other split vertex, and the bore's rebuilt seam line cut
+across it (fixed in #2506; the baselines are written with that fix). On the
+block-and-boss part, imported and native bodies pass about as often (1670
+and 1769 of 6000), but 724 cases change verdict. Of the 337 that flip
+between `pass` and `gap` (194 one way, 143 the other), 269 are a `trimming
+failure` the blend meets on one body and not the other: the trimmer depends
+on the order and orientation of the edges it is handed, which a STEP round
+trip changes.
+
 Operations: `fillet` (65 % of tees, 60 % of block-boss parts) and `chamfer`
 with equal setbacks.
 
