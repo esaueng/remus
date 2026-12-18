@@ -2473,7 +2473,14 @@ impl RemusKernel {
                     try_chamfer(self.topo_mut(), solid_id, &edge_ids, dist)
                 }));
                 let result = match chamfer_result {
-                    Ok(inner) => inner.map_err(StructuredWasmError::blend_failure)?,
+                    Ok(inner) => inner.map_err(|error| {
+                        StructuredWasmError::blend_failure_at(
+                            error,
+                            self.topo(),
+                            solid_id,
+                            &edge_ids,
+                        )
+                    })?,
                     Err(panic_info) => {
                         self.poisoned = true;
                         return Err(StructuredWasmError::operation_failed(panic_message(
@@ -2506,7 +2513,14 @@ impl RemusKernel {
                     )
                 }));
                 let result = match fillet_result {
-                    Ok(inner) => inner.map_err(StructuredWasmError::blend_failure)?,
+                    Ok(inner) => inner.map_err(|error| {
+                        StructuredWasmError::blend_failure_at(
+                            error,
+                            self.topo(),
+                            solid_id,
+                            &edge_ids,
+                        )
+                    })?,
                     Err(panic_info) => {
                         self.poisoned = true;
                         return Err(StructuredWasmError::operation_failed(panic_message(
@@ -2532,7 +2546,10 @@ impl RemusKernel {
                     &edge_specs,
                     corners,
                 )
-                .map_err(StructuredWasmError::blend_failure)?;
+                .map_err(|error| {
+                    let edges: Vec<_> = edge_specs.iter().map(|spec| spec.edge).collect();
+                    StructuredWasmError::blend_failure_at(error, self.topo(), solid_id, &edges)
+                })?;
                 Ok(serde_json::json!(solid_id_to_u32(result)))
             }
             "filletV2" => {
@@ -2550,7 +2567,9 @@ impl RemusKernel {
                     &edge_ids,
                     radius,
                 )
-                .map_err(StructuredWasmError::blend_failure)?;
+                .map_err(|error| {
+                    StructuredWasmError::blend_failure_at(error, self.topo(), solid_id, &edge_ids)
+                })?;
                 Ok(serde_json::json!(solid_id_to_u32(result.solid)))
             }
             "faceFaceBlend" => {
@@ -2626,7 +2645,9 @@ impl RemusKernel {
                     d1,
                     d2,
                 )
-                .map_err(StructuredWasmError::blend_failure)?;
+                .map_err(|error| {
+                    StructuredWasmError::blend_failure_at(error, self.topo(), solid_id, &edge_ids)
+                })?;
                 Ok(serde_json::json!(solid_id_to_u32(result.solid)))
             }
             "chamferDistanceAngle" => {
@@ -2649,7 +2670,9 @@ impl RemusKernel {
                     distance,
                     angle,
                 )
-                .map_err(StructuredWasmError::blend_failure)?;
+                .map_err(|error| {
+                    StructuredWasmError::blend_failure_at(error, self.topo(), solid_id, &edge_ids)
+                })?;
                 Ok(serde_json::json!(solid_id_to_u32(result.solid)))
             }
             "shell" => {

@@ -92,8 +92,13 @@ When a step fails, send the model the step number, the operation, the error's
 `code` and `message`, and the plan it wrote, and ask for a corrected plan. The
 `category` (`invalid_input`, `unsupported`, `internal`, …) tells it whether to
 change an argument or the approach; `details.argument` names a bad argument,
-and `details.hint` says what to use instead when the kernel knows. Allow two
-or three repair rounds before giving up.
+and `details.hint` says what to use instead when the kernel knows. A fillet
+or chamfer refusal that stops at a corner, an edge or a face says where: its
+message ends with the place (`vertex 25 is at (-20, -5, 45), where selected
+edges 36 and 37 meet`; `face 56 is a plane facing (0, 0, 1) spanning
+(-36, -21, 30) to (36, 21, 30)`), and `details.sites` lists the same entities
+with their handles, so the model can drop or change the edges at that corner.
+Allow two or three repair rounds before giving up.
 
 See the [failure taxonomy](kernel-maturity/failure-taxonomy.md) for every
 category and code.

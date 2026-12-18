@@ -646,7 +646,9 @@ impl RemusKernel {
                 &edge_ids,
                 radius,
             )
-            .map_err(StructuredWasmError::blend_failure)?;
+            .map_err(|error| {
+                StructuredWasmError::blend_failure_at(error, kernel.topo(), solid_id, &edge_ids)
+            })?;
             blend_outcome(
                 kernel.topo(),
                 "fillet",
@@ -679,7 +681,9 @@ impl RemusKernel {
                 &edge_ids,
                 distance,
             )
-            .map_err(StructuredWasmError::blend_failure)?;
+            .map_err(|error| {
+                StructuredWasmError::blend_failure_at(error, kernel.topo(), solid_id, &edge_ids)
+            })?;
             blend_outcome(
                 kernel.topo(),
                 "chamfer",
@@ -867,7 +871,10 @@ impl RemusKernel {
                 &edge_specs,
                 corners,
             )
-            .map_err(StructuredWasmError::blend_failure)?;
+            .map_err(|error| {
+                let edges: Vec<_> = edge_specs.iter().map(|spec| spec.edge).collect();
+                StructuredWasmError::blend_failure_at(error, kernel.topo(), solid_id, &edges)
+            })?;
             blend_outcome(
                 kernel.topo(),
                 "variable fillet",
@@ -1005,8 +1012,9 @@ impl RemusKernel {
                 .map(|&handle| kernel.resolve_edge(handle))
                 .collect::<Result<Vec<_>, _>>()?;
             let input_faces = face_set(kernel.topo(), solid_id)?;
-            let result = engine(kernel.topo_mut(), solid_id, &edge_ids)
-                .map_err(StructuredWasmError::blend_failure)?;
+            let result = engine(kernel.topo_mut(), solid_id, &edge_ids).map_err(|error| {
+                StructuredWasmError::blend_failure_at(error, kernel.topo(), solid_id, &edge_ids)
+            })?;
             let (handle, mut details) = blend_outcome(
                 kernel.topo(),
                 operation,

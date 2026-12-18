@@ -54,6 +54,8 @@ mod batch_optional_args_tests;
 #[cfg(test)]
 mod blend_edge_coherence_tests;
 #[cfg(test)]
+mod blend_refusal_location_tests;
+#[cfg(test)]
 mod chamfer_freeform_tests;
 #[cfg(test)]
 mod curved_split_tests;

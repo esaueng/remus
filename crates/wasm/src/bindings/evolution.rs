@@ -344,7 +344,9 @@ impl RemusKernel {
             .collect::<Result<Vec<_>, _>>()
             .map_err(StructuredWasmError::from)?;
         let journaled = journal_ops::fillet_journaled(self.topo_mut(), solid_id, &edge_ids, radius)
-            .map_err(StructuredWasmError::blend_failure)?;
+            .map_err(|error| {
+                StructuredWasmError::blend_failure_at(error, self.topo(), solid_id, &edge_ids)
+            })?;
         Ok(Self::blend_json(&journaled))
     }
 
@@ -364,8 +366,11 @@ impl RemusKernel {
             .collect::<Result<Vec<_>, _>>()
             .map_err(StructuredWasmError::from)?;
         let journaled =
-            journal_ops::chamfer_journaled(self.topo_mut(), solid_id, &edge_ids, d1, d2)
-                .map_err(StructuredWasmError::blend_failure)?;
+            journal_ops::chamfer_journaled(self.topo_mut(), solid_id, &edge_ids, d1, d2).map_err(
+                |error| {
+                    StructuredWasmError::blend_failure_at(error, self.topo(), solid_id, &edge_ids)
+                },
+            )?;
         Ok(Self::blend_json(&journaled))
     }
 
