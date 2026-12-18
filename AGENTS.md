@@ -1214,6 +1214,17 @@ New capabilities pick a module first: see [WASM module tiers](#wasm-module-tiers
 | Ledger (verdicts by operation and selection, classes, wrong cases, closed-form passes, timing, gap rate), Markdown, the committed baseline and the gate | `blend-qualify/src/ledger.rs` |
 | Oracle qualification: box-edge fillet and chamfer pass against their closed forms; a far notch, a lump, an unblended edge and a doubled radius are `wrong`; a refusal is a limit or gap by its kind; the #2429 tee passes; a one-edge fillet is judged over its ridgeline; a small `run` gates against its own baseline (tests) | `blend-qualify/tests/oracle.rs`, `blend-qualify/tests/run.rs` |
 
+### Native tool: import-qualify (`tools/import-qualify/src/`)
+| Task | File(s) |
+|------|---------|
+| Imported feature editing ledger CLI: `run` (every job in a bounded worker, ledger, `--baseline` gate), `job`, `list`, `gate`, `baseline`, and the `worker` entry point | `import-qualify/src/main.rs` |
+| Ledger rows (key, step, status `pass`/`built`/`refused`/`wrong`/`invalid`/`inconclusive`, reason, detail, time) and the shared judge of a built result (the operations validator and the check crate's) | `import-qualify/src/row.rs`, `import-qualify/src/lib.rs` |
+| Corpus job: one STEP fixture read with no history; strict validation of the import, blend recognition seeded from every face, each recognized group removed and resized, NURBS faces read as elementary surfaces, heuristic features deleted by `defeature` | `import-qualify/src/corpus.rs` |
+| Feature matrix: holes, bosses, pockets, pads, slots, fillets, chamfers, a dimple and the pipe-tee run-out fillets built natively, round-tripped through STEP, deleted by every route and edited at one dimension, each judged against a fresh build's volume | `import-qualify/src/features.rs` |
+| Jobs, the worker subprocess per job and the parallel driver | `import-qualify/src/runner.rs` |
+| Ledger, Markdown summary (steps, corpus per file, matrix, refusal classes, latency), committed baseline and the gate (missing keys, lost successes, new defects) | `import-qualify/src/ledger.rs` |
+| Jobs in-process (through hole against its twin, a box with nothing to edit) and the baseline's keys against the job list (tests) | `import-qualify/tests/jobs.rs` |
+
 ## Ripple-Effect Checklists
 
 **These enums appear in `match` arms across many files. Adding a variant requires updating
