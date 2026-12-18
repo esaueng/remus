@@ -24,6 +24,7 @@ use remus_topology::{
     explorer::solid_faces,
     face::{Face, FaceId, FaceSurface},
     solid::SolidId,
+    vertex::VertexId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,6 +43,37 @@ struct Tool {
     supports: Vec<FaceId>,
     radial: bool,
     plane: Option<(Point3, Vec3)>,
+    /// For a prism extended past its edge's ends: what it may remove.
+    reach: Option<Reach>,
+}
+
+/// The material an extended prism cutter may take: the chip of its own edge.
+///
+/// The extension lets the cutter's caps and other sides clear the body, so
+/// only its bevel plane meets it. Its certificate (`supporting_pair`) proves
+/// the body lies in the quarter space of the two supports, not that the
+/// bevel meets nothing past the edge's ends: a boss rim tangent to the
+/// edge's line beyond its end is bevelled too (#2444). A cut is kept only
+/// when the bevel plane carries one new face and that face stays inside the
+/// half-spaces of both ends of the edge; otherwise the unextended cutter is
+/// tried.
+///
+/// Every end is bounded (`end_half_spaces`), however its end faces are
+/// split or shaped: an end read as unbounded would let one continuous bevel
+/// run on past it into distant material, which the one-face test alone
+/// cannot tell from the edge's own chip. An edge running on tangentially
+/// into a round may bevel onto the round, no farther than its extent.
+#[derive(Clone)]
+struct Reach {
+    edge: EdgeId,
+    /// A point of the bevel plane and its unit normal.
+    bevel: (Point3, Vec3),
+    /// Per end of the edge, the half-spaces `(point, outward normal)` the
+    /// chip stays behind (`end_half_spaces`); never empty.
+    ends: [Vec<(Point3, Vec3)>; 2],
+    /// The prism over exactly the edge, tried when the extended one reaches
+    /// past it.
+    local: SolidId,
 }
 
 /// Try qualified analytic cutters after the primary chamfer engines refuse.
@@ -85,7 +117,16 @@ fn build(
     let mut tools = Vec::new();
     for (edge, distances) in work {
         let pair = adjacency.faces_for_edge(edge);
-        let Some(tool) = make_tool(topo, solid, edge, [pair[0], pair[1]], distances, true)? else {
+        let Some(tool) = make_tool(
+            topo,
+            solid,
+            edge,
+            [pair[0], pair[1]],
+            distances,
+            true,
+            seeds,
+        )?
+        else {
             return Ok(None);
         };
         tools.push(tool);
@@ -167,81 +208,12 @@ fn apply_tools(
             current = result;
             continue;
         }
-        let op = if tool.concave {
-            BooleanOp::Fuse
-        } else {
-            BooleanOp::Cut
+        let cut = match &tool.reach {
+            None => cut_with(topo, current, tool, tool.solid, &origins)?,
+            Some(reach) => reached_cut(topo, current, tool, reach, &origins)?,
         };
-        let algo_op = if tool.concave {
-            remus_algo::bop::BooleanOp::Fuse
-        } else {
-            remus_algo::bop::BooleanOp::Cut
-        };
-        let tool_origins: BTreeMap<usize, Origin> = solid_faces(topo, tool.solid)?
-            .into_iter()
-            .map(|face| {
-                if tool.supports.is_empty() {
-                    return (face.index(), Origin::Unresolved);
-                }
-                let source = tool
-                    .supports
-                    .iter()
-                    .copied()
-                    .find(|&s| same_carrier(topo, face, s));
-                (
-                    face.index(),
-                    source.map_or_else(|| Origin::Bevel(tool.supports.clone()), Origin::Input),
-                )
-            })
-            .collect_entity_map();
-        let faithful = remus_topology::transaction::run_transacted(topo, |t| {
-            let drops = remus_algo::gfa::SectionDropScope::enter();
-            let (result, sources) =
-                remus_algo::gfa::boolean_with_face_origins(t, algo_op, current, tool.solid)?;
-            crate::heal::remove_degenerate_edges(t, result, Tolerance::new().linear)?;
-            crate::heal::remove_wire_spurs(t, result)?;
-            normalize_new_planar_wires(t, current, result)?;
-            orient_new_faces(t, current, result, &sources)?;
-            require_exact_boolean_result(t, op, current, tool.solid, result, &drops)?;
-            Ok::<_, OperationsError>((result, sources))
-        });
-        let (result, sources) = match faithful {
-            Ok(result) => result,
-            Err(error) => {
-                log::debug!("analytic cutter provenance route refused: {error}");
-                // The regular exact boolean also handles coincident planar
-                // caps. If that route rebuilds faces without origins, keep
-                // the absence explicit rather than inventing ancestry.
-                let result = crate::boolean::boolean(topo, op, current, tool.solid)?;
-                let sources = solid_faces(topo, result)?
-                    .into_iter()
-                    .map(|face| {
-                        let index = face.index();
-                        let source = (origins.contains_key(&index)
-                            || tool_origins.contains_key(&index))
-                        .then_some(index);
-                        (index, source)
-                    })
-                    .collect();
-                (result, sources)
-            }
-        };
-        let mut next = BTreeMap::new();
-        for (out, source) in sources {
-            let origin = match source {
-                None => Origin::Unresolved,
-                Some(source) => origins
-                    .get(&source)
-                    .or_else(|| tool_origins.get(&source))
-                    .ok_or_else(|| {
-                        super::unsupported("the analytic chamfer cut has an unknown face origin")
-                    })?
-                    .clone(),
-            };
-            next.insert(out, origin);
-        }
-        origins = next;
-        current = result;
+        origins = cut.origins;
+        current = cut.solid;
     }
     let mut history = BlendFaceOrigins::default();
     let mut survived = BTreeSet::new();
@@ -274,6 +246,287 @@ fn apply_tools(
         face_origins: Some(history),
         engine: BlendEngine::AnalyticCut,
     })
+}
+
+/// One cutter applied to the body: the result, every result face's origin,
+/// and which result faces the cutter's own faces left.
+struct Cut {
+    solid: SolidId,
+    origins: BTreeMap<usize, Origin>,
+    /// Result faces with a face of the cutter as their exact source.
+    from_tool: BTreeSet<usize>,
+    /// Result faces no source was recorded for (the plain boolean route).
+    unsourced: BTreeSet<usize>,
+    /// Whether the exact-provenance route built it.
+    faithful: bool,
+}
+
+/// Cut (or, for a concave ridge, fuse) `tool_solid` into `current`.
+fn cut_with(
+    topo: &mut Topology,
+    current: SolidId,
+    tool: &Tool,
+    tool_solid: SolidId,
+    origins: &BTreeMap<usize, Origin>,
+) -> Result<Cut, OperationsError> {
+    let op = if tool.concave {
+        BooleanOp::Fuse
+    } else {
+        BooleanOp::Cut
+    };
+    let algo_op = if tool.concave {
+        remus_algo::bop::BooleanOp::Fuse
+    } else {
+        remus_algo::bop::BooleanOp::Cut
+    };
+    let tool_origins: BTreeMap<usize, Origin> = solid_faces(topo, tool_solid)?
+        .into_iter()
+        .map(|face| {
+            if tool.supports.is_empty() {
+                return (face.index(), Origin::Unresolved);
+            }
+            let source = tool
+                .supports
+                .iter()
+                .copied()
+                .find(|&s| same_carrier(topo, face, s));
+            (
+                face.index(),
+                source.map_or_else(|| Origin::Bevel(tool.supports.clone()), Origin::Input),
+            )
+        })
+        .collect_entity_map();
+    let faithful = remus_topology::transaction::run_transacted(topo, |t| {
+        let drops = remus_algo::gfa::SectionDropScope::enter();
+        let (result, sources) =
+            remus_algo::gfa::boolean_with_face_origins(t, algo_op, current, tool_solid)?;
+        crate::heal::remove_degenerate_edges(t, result, Tolerance::new().linear)?;
+        crate::heal::remove_wire_spurs(t, result)?;
+        normalize_new_planar_wires(t, current, result)?;
+        orient_new_faces(t, current, result, &sources)?;
+        require_exact_boolean_result(t, op, current, tool_solid, result, &drops)?;
+        Ok::<_, OperationsError>((result, sources))
+    });
+    let (result, sources, faithful) = match faithful {
+        Ok((result, sources)) => (result, sources, true),
+        Err(error) => {
+            log::debug!("analytic cutter provenance route refused: {error}");
+            // The regular exact boolean also handles coincident planar
+            // caps. If that route rebuilds faces without origins, keep
+            // the absence explicit rather than inventing ancestry.
+            let result = crate::boolean::boolean(topo, op, current, tool_solid)?;
+            let sources = solid_faces(topo, result)?
+                .into_iter()
+                .map(|face| {
+                    let index = face.index();
+                    let source = (origins.contains_key(&index)
+                        || tool_origins.contains_key(&index))
+                    .then_some(index);
+                    (index, source)
+                })
+                .collect();
+            (result, sources, false)
+        }
+    };
+    let mut next = BTreeMap::new();
+    let mut from_tool = BTreeSet::new();
+    let mut unsourced = BTreeSet::new();
+    for (out, source) in sources {
+        let origin = match source {
+            None => {
+                unsourced.insert(out);
+                Origin::Unresolved
+            }
+            Some(source) => {
+                if tool_origins.contains_key(&source) {
+                    from_tool.insert(out);
+                }
+                origins
+                    .get(&source)
+                    .or_else(|| tool_origins.get(&source))
+                    .ok_or_else(|| {
+                        super::unsupported("the analytic chamfer cut has an unknown face origin")
+                    })?
+                    .clone()
+            }
+        };
+        next.insert(out, origin);
+    }
+    Ok(Cut {
+        solid: result,
+        origins: next,
+        from_tool,
+        unsourced,
+        faithful,
+    })
+}
+
+/// Why a cut was not kept: it reached past its edge, or it failed.
+enum Attempt {
+    Beyond(String),
+    Failed(OperationsError),
+}
+
+/// Apply an extended prism cutter, kept only when it takes nothing but its
+/// own edge's chip; otherwise the prism over exactly the edge, under the same
+/// test. Refuses when neither stays on the edge.
+fn reached_cut(
+    topo: &mut Topology,
+    current: SolidId,
+    tool: &Tool,
+    reach: &Reach,
+    origins: &BTreeMap<usize, Origin>,
+) -> Result<Cut, OperationsError> {
+    let attempt = |topo: &mut Topology, tool_solid: SolidId, extended: bool| {
+        remus_topology::transaction::run_transacted(topo, |t| {
+            let cut = cut_with(t, current, tool, tool_solid, origins).map_err(Attempt::Failed)?;
+            match stays_on_edge(t, &cut, reach, extended).map_err(Attempt::Failed)? {
+                None => Ok(cut),
+                Some(why) => Err(Attempt::Beyond(why)),
+            }
+        })
+    };
+    let beyond = match attempt(topo, tool.solid, true) {
+        Ok(cut) => return Ok(cut),
+        Err(Attempt::Failed(error)) => return Err(error),
+        Err(Attempt::Beyond(why)) => why,
+    };
+    log::debug!(
+        "extended analytic cutter of edge {} {beyond}; trying the cutter over the edge alone",
+        reach.edge.index()
+    );
+    match attempt(topo, reach.local, false) {
+        Ok(cut) => Ok(cut),
+        Err(Attempt::Failed(error)) => Err(error),
+        Err(Attempt::Beyond(why)) => Err(super::unsupported(format!(
+            "the chamfer cutter of edge {} would remove material past the edge's \
+             ends: extended, it {beyond}; over the edge alone, it {why}",
+            reach.edge.index()
+        ))),
+    }
+}
+
+/// `None` when `cut` removed only its edge's chip, else what it did instead.
+///
+/// The chip's bevel is one face on the cutter's bevel plane, inside each
+/// end's half-spaces. Its boundary is read conservatively: vertices exactly,
+/// each curved edge through its certified box (an uncertified box counts as
+/// reaching past the end). A prism over exactly the edge must, besides,
+/// leave no other face of its own in the result (its cap standing in
+/// material past an end face narrower than the setback), which only the
+/// exact-provenance route can show.
+fn stays_on_edge(
+    topo: &Topology,
+    cut: &Cut,
+    reach: &Reach,
+    extended: bool,
+) -> Result<Option<String>, OperationsError> {
+    use remus_geometry::bounds::curve::{
+        circle_arc_bounds, ellipse_arc_bounds, hyperbola_arc_bounds, nurbs_curve_bounds,
+        parabola_arc_bounds,
+    };
+    if !extended && !cut.faithful {
+        return Ok(Some(
+            "was built without face provenance, so its caps cannot be shown \
+             to have left the body"
+                .into(),
+        ));
+    }
+    let tol = Tolerance::new();
+    let (point, normal) = reach.bevel;
+    let scale = [point.x(), point.y(), point.z()]
+        .into_iter()
+        .fold(0.0f64, |m, c| m.max(c.abs()));
+    let eps = tol.linear.max(scale * tol.relative);
+    let mut pieces = Vec::new();
+    for face in solid_faces(topo, cut.solid)? {
+        let index = face.index();
+        if !cut.from_tool.contains(&index) && !cut.unsourced.contains(&index) {
+            continue;
+        }
+        let data = topo.face(face)?;
+        let on_bevel = match data.surface() {
+            FaceSurface::Plane { normal: n, d } => {
+                let along = n.dot(normal);
+                along.abs() > 1.0 - tol.angular
+                    && (n.dot(point - Point3::new(0.0, 0.0, 0.0)) - d).abs() <= eps
+            }
+            FaceSurface::Nurbs(_)
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => false,
+        };
+        if on_bevel {
+            pieces.push(face);
+        } else if !extended
+            && cut.from_tool.contains(&index)
+            && !matches!(cut.origins.get(&index), Some(Origin::Input(_)))
+        {
+            return Ok(Some(format!(
+                "leaves face {index} of the cutter standing in the body"
+            )));
+        }
+    }
+    let [piece] = pieces.as_slice() else {
+        return Ok(Some(format!(
+            "bevels {} separate faces, not one",
+            pieces.len()
+        )));
+    };
+    let data = topo.face(*piece)?;
+    for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
+        for oriented in topo.wire(wire)?.edges() {
+            let edge = topo.edge(oriented.edge())?;
+            let mut boxes = Vec::new();
+            for vertex in [edge.start(), edge.end()] {
+                let p = topo.vertex(vertex)?.point();
+                boxes.push((p, p));
+            }
+            let (t0, t1) = crate::authoritative_edge_domain(edge, "analytic chamfer reach")?;
+            let bound = match edge.curve() {
+                EdgeCurve::Line => None,
+                EdgeCurve::Circle(c) => Some(circle_arc_bounds(c, t0, t1)),
+                EdgeCurve::Ellipse(e) => Some(ellipse_arc_bounds(e, t0, t1)),
+                EdgeCurve::Parabola(p) => Some(parabola_arc_bounds(p, t0, t1)),
+                EdgeCurve::Hyperbola(h) => Some(hyperbola_arc_bounds(h, t0, t1)),
+                EdgeCurve::NurbsCurve(n) => Some(nurbs_curve_bounds(n, t0, t1)),
+            };
+            if let Some(bound) = bound {
+                if !bound.is_prunable() {
+                    return Ok(Some(format!(
+                        "bevels a face whose edge {} has no certified extent",
+                        oriented.edge().index()
+                    )));
+                }
+                let aabb = bound.aabb();
+                boxes.push((aabb.min, aabb.max));
+            }
+            for (end, bounds) in reach.ends.iter().enumerate() {
+                for (&(at, outward), &(lo, hi)) in bounds
+                    .iter()
+                    .flat_map(|bound| boxes.iter().map(move |b| (bound, b)))
+                {
+                    let reach_past = [
+                        (outward.x(), lo.x() - at.x(), hi.x() - at.x()),
+                        (outward.y(), lo.y() - at.y(), hi.y() - at.y()),
+                        (outward.z(), lo.z() - at.z(), hi.z() - at.z()),
+                    ]
+                    .into_iter()
+                    .map(|(n, lo, hi)| (n * lo).max(n * hi))
+                    .sum::<f64>();
+                    if reach_past > eps {
+                        return Ok(Some(format!(
+                            "bevels edge {} {reach_past:.3e} past the edge's {}",
+                            oriented.edge().index(),
+                            if end == 0 { "start" } else { "end" }
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn normalize_new_planar_wires(
@@ -450,6 +703,7 @@ fn make_tool(
     supports: [FaceId; 2],
     distances: [f64; 2],
     extend: bool,
+    seeds: &[EdgeId],
 ) -> Result<Option<Tool>, OperationsError> {
     let Some(frames) = edge_material_frames_at(topo, edge, supports[0], supports[1])? else {
         return Ok(None);
@@ -505,10 +759,10 @@ fn make_tool(
             }
         }
     }
-    let solid = match data.curve() {
+    let mut reach = None;
+    let tool_solid = match data.curve() {
         EdgeCurve::Line if surfaces.iter().all(FaceSurface::is_planar) => {
             let direction = (b - a).normalize()?;
-            let bounds = crate::measure::conservative_solid_bounding_box(topo, solid)?;
             let global = extend
                 && supporting_pair(
                     topo,
@@ -518,35 +772,67 @@ fn make_tool(
                     frames.outward2,
                     direction,
                 )?;
-            let extension = if global {
-                (bounds.max - bounds.min).length()
-            } else {
-                0.0
-            };
-            let shift = a - middle - direction * extension;
-            let first = contact[0] + shift;
-            let second = contact[1] + shift;
-            let (apex, first, second) = if global {
-                // The other two profile sides and both prism caps stay
-                // strictly outside the complete body bounds. Only the bevel
-                // plane can intersect it; its contacts are inside tool edges,
-                // avoiding coincident tool vertices at earlier chamfers.
-                let reach = 2.0 * extension;
-                let factor = reach / distances[0].min(distances[1]);
-                (
-                    a - direction * extension - frames.into1 * reach - frames.into2 * reach,
-                    first + (first - second) * factor,
-                    second + (second - first) * factor,
+            let prism = |topo: &mut Topology, global: bool| {
+                let bounds = crate::measure::conservative_solid_bounding_box(topo, solid)?;
+                let extension = if global {
+                    (bounds.max - bounds.min).length()
+                } else {
+                    0.0
+                };
+                let shift = a - middle - direction * extension;
+                let first = contact[0] + shift;
+                let second = contact[1] + shift;
+                let (apex, first, second) = if global {
+                    // The other two profile sides and both prism caps stay
+                    // strictly outside the complete body bounds. Only the
+                    // bevel plane can intersect it; its contacts are inside
+                    // tool edges, avoiding coincident tool vertices at
+                    // earlier chamfers.
+                    let reach = 2.0 * extension;
+                    let factor = reach / distances[0].min(distances[1]);
+                    (
+                        a - direction * extension - frames.into1 * reach - frames.into2 * reach,
+                        first + (first - second) * factor,
+                        second + (second - first) * factor,
+                    )
+                } else {
+                    (
+                        a - frames.into1 * distances[0] - frames.into2 * distances[1],
+                        first,
+                        second,
+                    )
+                };
+                let profile = triangle_along(topo, apex, first, second, direction)?;
+                crate::extrude::extrude(
+                    topo,
+                    profile,
+                    direction,
+                    (b - a).length() + 2.0 * extension,
                 )
-            } else {
-                (
-                    a - frames.into1 * distances[0] - frames.into2 * distances[1],
-                    first,
-                    second,
-                )
             };
-            let profile = triangle_along(topo, apex, first, second, direction)?;
-            crate::extrude::extrude(topo, profile, direction, (b - a).length() + 2.0 * extension)?
+            if global {
+                reach = Some(Reach {
+                    edge,
+                    bevel: (
+                        contact[0],
+                        (contact[1] - contact[0]).cross(direction).normalize()?,
+                    ),
+                    ends: [
+                        end_half_spaces(
+                            topo,
+                            solid,
+                            edge,
+                            data.start(),
+                            supports,
+                            -direction,
+                            seeds,
+                        )?,
+                        end_half_spaces(topo, solid, edge, data.end(), supports, direction, seeds)?,
+                    ],
+                    local: prism(topo, false)?,
+                });
+            }
+            prism(topo, global)?
         }
         EdgeCurve::Circle(circle) if analytic_rim(&surfaces, circle.normal()) => {
             let axis = circle.normal();
@@ -575,11 +861,12 @@ fn make_tool(
         | EdgeCurve::Parabola(_) => return Ok(None),
     };
     Ok(Some(Tool {
-        solid,
+        solid: tool_solid,
         concave,
         supports: supports.to_vec(),
         radial: matches!(data.curve(), EdgeCurve::Circle(_)),
         plane: None,
+        reach,
     }))
 }
 
@@ -705,9 +992,127 @@ fn corner_tools_with_distances(
             supports: faces,
             radial: false,
             plane: Some((points[1], normal)),
+            reach: None,
         });
     }
     Ok(result)
+}
+
+/// The half-spaces a chamfer's chip stays inside at one end of its edge
+/// (`along` points out of the edge there). Never empty: an end the cutter
+/// cannot read is bounded at the end vertex itself.
+///
+/// - Every planar end face that faces away from the edge bounds the chip
+///   behind its plane; a face split into coplanar pieces gives one plane
+///   however many pieces meet the vertex.
+/// - A planar end face that does not face away has material past the end
+///   along the edge's line, which no chip of this edge reaches: the chip
+///   stays behind the vertex.
+/// - Curved end faces (an edge running on tangentially into a round) let the
+///   chip run onto them, no farther along the edge than their conservative
+///   extent; an unknown extent stays behind the vertex.
+/// - A ridge can continue between the supports even where a curved face
+///   touches its split vertex. Follow only selected collinear pieces,
+///   retaining incident face bounds. Stop at any unselected continuation.
+fn end_half_spaces(
+    topo: &Topology,
+    solid: SolidId,
+    edge: EdgeId,
+    vertex: VertexId,
+    supports: [FaceId; 2],
+    along: Vec3,
+    seeds: &[EdgeId],
+) -> Result<Vec<(Point3, Vec3)>, OperationsError> {
+    let tol = Tolerance::new();
+    let faces = solid_faces(topo, solid)?;
+    let adjacency = topo.build_adjacency(solid)?;
+    let mut visited = BTreeSet::from([edge]);
+    let mut bounds = Vec::new();
+    let mut vertex = vertex;
+    loop {
+        let at = topo.vertex(vertex)?.point();
+        let mut ends = Vec::new();
+        for &face in &faces {
+            if supports.contains(&face) {
+                continue;
+            }
+            let data = topo.face(face)?;
+            let mut touches = false;
+            for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied())
+            {
+                for oriented in topo.wire(wire)?.edges() {
+                    let edge = topo.edge(oriented.edge())?;
+                    touches |= edge.start() == vertex || edge.end() == vertex;
+                }
+            }
+            if touches {
+                ends.push(face);
+            }
+        }
+        let mut curved = Vec::new();
+        for &face in &ends {
+            let data = topo.face(face)?;
+            match data.effective_plane_normal() {
+                Some(normal) if normal.dot(along) > tol.angular => bounds.push((at, normal)),
+                Some(_) => {
+                    bounds.push((at, along));
+                    return Ok(bounds);
+                }
+                None => curved.push(face),
+            }
+        }
+        if !curved.is_empty() {
+            let extent = crate::measure::conservative_face_set_bounding_box(topo, &curved)?;
+            let reach = [
+                (along.x(), extent.min.x() - at.x(), extent.max.x() - at.x()),
+                (along.y(), extent.min.y() - at.y(), extent.max.y() - at.y()),
+                (along.z(), extent.min.z() - at.z(), extent.max.z() - at.z()),
+            ]
+            .into_iter()
+            .map(|(n, lo, hi)| (n * lo).max(n * hi))
+            .sum::<f64>();
+            if !reach.is_finite() {
+                bounds.push((at, along));
+                return Ok(bounds);
+            }
+            bounds.push((at + along * reach.max(0.0), along));
+        }
+        // A face touching just the vertex does not give us permission
+        // to cut through a different edge on the same two supports.
+        let mut next = Vec::new();
+        for (candidate, pair) in adjacency.edge_faces_iter() {
+            if visited.contains(&candidate)
+                || pair.len() != 2
+                || !pair.contains(&supports[0])
+                || !pair.contains(&supports[1])
+            {
+                continue;
+            }
+            let data = topo.edge(candidate)?;
+            if data.start() == vertex || data.end() == vertex {
+                next.push(candidate);
+            }
+        }
+        if next.is_empty() && !ends.is_empty() {
+            return Ok(bounds);
+        }
+        if let [following] = next.as_slice()
+            && seeds.contains(following)
+        {
+            let data = topo.edge(*following)?;
+            if matches!(data.curve(), EdgeCurve::Line) {
+                visited.insert(*following);
+                vertex = if data.start() == vertex {
+                    data.end()
+                } else {
+                    data.start()
+                };
+                continue;
+            }
+        }
+        bounds.push((at, along));
+        return Ok(bounds);
+    }
 }
 
 fn triangle(
@@ -831,5 +1236,73 @@ fn same_carrier(topo: &Topology, first: FaceId, second: FaceId) -> bool {
             }
         }
         FaceSurface::Nurbs(_) | FaceSurface::Sphere(_) | FaceSurface::Torus(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod end_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::compound_ops::fuse_solids;
+    use crate::heal::unify_faces_checked;
+    use crate::primitives::{make_box, make_cylinder};
+    use crate::transform::transform_solid;
+
+    #[test]
+    fn a_tangent_boss_cannot_mask_the_unselected_straight_continuation() {
+        let mut topo = Topology::new();
+        let block = make_box(&mut topo, 53.0, 69.0, 26.0).unwrap();
+        transform_solid(&mut topo, block, &Mat4::translation(-7.0, -3.0, 0.0)).unwrap();
+        let boss = make_cylinder(&mut topo, 6.0, 39.0).unwrap();
+        transform_solid(&mut topo, boss, &Mat4::translation(22.0, 60.0, 0.0)).unwrap();
+        let solid = fuse_solids(&mut topo, &[block, boss]).unwrap();
+        unify_faces_checked(&mut topo, solid).unwrap();
+        assert!(
+            crate::validate::validate_solid(&topo, solid)
+                .unwrap()
+                .is_valid()
+        );
+
+        // The cylinder touches the split at (22, 66, 26). Its extent
+        // reaches six units past the split in either direction.
+        let split = Point3::new(22.0, 66.0, 26.0);
+        let mut pieces = Vec::new();
+        for id in remus_topology::explorer::solid_edges(&topo, solid).unwrap() {
+            let edge = topo.edge(id).unwrap();
+            if !matches!(edge.curve(), EdgeCurve::Line) {
+                continue;
+            }
+            for (v, far) in [(edge.start(), edge.end()), (edge.end(), edge.start())] {
+                let at = topo.vertex(v).unwrap().point();
+                let dir = (at - topo.vertex(far).unwrap().point())
+                    .normalize()
+                    .unwrap();
+                if (at - split).length() < 1e-8 && dir.x().abs() > 0.999 {
+                    pieces.push((id, v, dir));
+                }
+            }
+        }
+        assert_eq!(pieces.len(), 2);
+        let adjacency = topo.build_adjacency(solid).unwrap();
+        let both = [pieces[0].0, pieces[1].0];
+        for (id, v, dir) in pieces {
+            let supports = adjacency.faces_for_edge(id).try_into().unwrap();
+            let allows = |seeds: &[EdgeId]| {
+                let bounds = end_half_spaces(&topo, solid, id, v, supports, dir, seeds).unwrap();
+                bounds
+                    .iter()
+                    .all(|(p, n)| (split + dir - *p).dot(*n) <= Tolerance::new().linear)
+            };
+            // The boss extent alone also admits this point. Require the
+            // far block face to bound the selected chain in each direction.
+            let terminal_x = if dir.x() > 0.0 { 46.0 } else { -7.0 };
+            let bounds = end_half_spaces(&topo, solid, id, v, supports, dir, &both).unwrap();
+            assert!(bounds.iter().any(|(p, n)| {
+                (p.x() - terminal_x).abs() <= Tolerance::new().linear
+                    && n.dot(dir) > 1.0 - Tolerance::new().angular
+            }));
+            assert!(allows(&both));
+            assert!(!allows(&[id]));
+        }
     }
 }
