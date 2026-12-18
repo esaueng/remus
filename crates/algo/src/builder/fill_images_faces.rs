@@ -4719,6 +4719,16 @@ fn clip_line_to_face_extent(
     // there is no outermost pair, and the outer wire alone decides which side
     // of the crossing is in the face; holes are not read, so nothing is
     // pre-split against them.
+    // On a holed face the single-crossing window is read on the outer wire's
+    // own lines and arcs where they decide: the chord polygon lies inside a
+    // convex rim by its sagitta (6.5e-4 on a radius-19.5 rim), so a window
+    // ending at the rim from a point between the rim and a chord would read
+    // as outside and the section be dropped.
+    let exact_outer = if single_crossing_ok && !face.inner_wires().is_empty() {
+        PlaneMaterial::new(topo, face, tol)
+    } else {
+        None
+    };
     let t_intervals: Vec<(f64, f64)> = if (face.inner_wires().is_empty() || single_crossing_ok)
         && let (Some(frame), Some(poly)) = (plane_frame.as_ref(), poly.as_ref())
     {
@@ -4739,7 +4749,14 @@ fn clip_line_to_face_extent(
         borders
             .windows(2)
             .filter_map(|w| {
-                let mid_uv = frame.project(line_start + line_dir * f64::midpoint(w[0], w[1]));
+                let mid = line_start + line_dir * f64::midpoint(w[0], w[1]);
+                if let Some(inside) = exact_outer
+                    .as_ref()
+                    .and_then(|m| m.outer.exact_side(m.frame.project(mid)))
+                {
+                    return inside.then_some((w[0], w[1]));
+                }
+                let mid_uv = frame.project(mid);
                 // Boundary-coincident midpoints count as in-face: a section
                 // that re-traces a boundary edge (the load-bearing
                 // whole-edge duplicate of the shelled-cup lip fuses) has
@@ -6199,6 +6216,62 @@ mod clip_tests {
             let out = clip_line_to_face_boundary(&topo, face, s, e, 1e-7);
             assert_eq!(out, Some(vec![(s, e)]), "{s:?}..{e:?}");
         }
+    }
+
+    /// One closed circle of radius `r` about the origin in `z = 0`, its seam
+    /// at `(r, 0, 0)`: counter-clockwise, or clockwise for a hole.
+    fn closed_circle_wire(topo: &mut Topology, r: f64, hole: bool) -> remus_topology::wire::WireId {
+        let circle =
+            Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), r).unwrap();
+        let seam = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+        let mut edge = Edge::new(seam, seam, EdgeCurve::Circle(circle));
+        edge.set_trim(Some((0.0, std::f64::consts::TAU)));
+        let e = topo.add_edge(edge);
+        topo.add_wire(Wire::new(vec![OrientedEdge::new(e, !hole)], true).unwrap())
+    }
+
+    #[test]
+    fn single_crossing_window_between_the_rim_and_its_chord_is_kept() {
+        // A holed cap whose rim is one closed r 19.5 circle, sampled as 96
+        // chords standing 19.4896 from the centre halfway between samples. A
+        // radial section there from r 19.495 out to r 20 crosses the outline
+        // once, at the rim; the window inside it lies between the rim and
+        // the chord, so the chord polygon read it as off the face and the
+        // section was dropped. The rim's own circle keeps it.
+        let mut topo = Topology::new();
+        let outer = closed_circle_wire(&mut topo, 19.5, false);
+        let hole = closed_circle_wire(&mut topo, 12.0, true);
+        let face = topo.add_face(Face::new(
+            outer,
+            vec![hole],
+            FaceSurface::Plane {
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                d: 0.0,
+            },
+        ));
+        let angle = std::f64::consts::PI / 96.0;
+        let at = |r: f64| Point3::new(r * angle.cos(), r * angle.sin(), 0.0);
+        let (inner, rim, outside) = (at(19.495), at(19.5), at(20.0));
+        for (s, e) in [(inner, outside), (outside, inner)] {
+            let out = clip_line_to_face_boundary(&topo, face, s, e, 1e-7);
+            assert!(out.is_some(), "{s:?}..{e:?} dropped");
+            let out = out.unwrap();
+            assert_eq!(out.len(), 1, "{s:?}..{e:?}: {out:?}");
+            let (cs, ce) = out[0];
+            let (want_s, want_e) = if s == inner {
+                (inner, rim)
+            } else {
+                (rim, inner)
+            };
+            assert!(
+                (cs - want_s).length() < 1e-9 && (ce - want_e).length() < 1e-9,
+                "{s:?}..{e:?} clipped to {cs:?}..{ce:?}"
+            );
+        }
+        // The control: the same section moved out past the rim lies off the
+        // face (no crossing within it, the line's only crossing behind it).
+        let (s, e) = (at(19.6), at(20.0));
+        assert_eq!(clip_line_to_face_boundary(&topo, face, s, e, 1e-7), None);
     }
 
     /// A closed wire of straight edges through `points`.
