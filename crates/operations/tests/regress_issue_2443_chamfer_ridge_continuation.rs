@@ -328,15 +328,54 @@ fn an_unsplit_ridge_on_the_same_part_still_chamfers() {
     }
 }
 
+// At this placement the cutter can refuse before producing a candidate.
+// The translated-box unit test exercises the guard on a built bevel.
+// Compare live geometry here: rollback deliberately retains retired slots.
 #[test]
-fn a_large_axial_translation_cannot_hide_a_small_bevel() {
+fn a_far_offset_refusal_preserves_live_geometry() {
+    let live_geometry = |topo: &Topology| {
+        let image = topo.image_view();
+        format!(
+            "{:?}{:?}{:?}",
+            image
+                .vertices
+                .iter()
+                .filter(|item| item.2)
+                .collect::<Vec<_>>(),
+            image.edges.iter().filter(|item| item.2).collect::<Vec<_>>(),
+            image.faces.iter().filter(|item| item.2).collect::<Vec<_>>(),
+        )
+    };
     for x in [-1.0e12, 1.0e12] {
         let mut topo = Topology::new();
         let body = build(&mut topo, &SEED_89);
         let (short, _) = split_ridge(&topo, body, &SEED_89);
         transform_solid(&mut topo, body, &Mat4::translation(x, 0.0, 0.0)).unwrap();
         let before = solid_edges(&topo, body).unwrap();
-        assert!(chamfer_v2(&mut topo, body, &[short], 0.01, 0.01).is_err());
+        let geometry = live_geometry(&topo);
+        assert!(matches!(
+            chamfer_v2(&mut topo, body, &[short], 0.01, 0.01),
+            Err(OperationsError::Unsupported {
+                operation: "chamfer",
+                ..
+            })
+        ));
         assert_eq!(solid_edges(&topo, body).unwrap(), before);
+        assert_eq!(live_geometry(&topo), geometry);
+    }
+}
+
+#[test]
+fn split_ridge_diagnosis_requires_a_buildable_chain() {
+    let mut topo = Topology::new();
+    let body = build(&mut topo, &SEED_89);
+    let (short, _) = split_ridge(&topo, body, &SEED_89);
+    let before = fingerprint(&topo, body);
+    for distance in [0.0, -1.0, f64::NAN, f64::INFINITY, 100.0] {
+        assert!(matches!(
+            chamfer_v2(&mut topo, body, &[short], distance, distance),
+            Err(OperationsError::InvalidInput { .. })
+        ));
+        assert_eq!(fingerprint(&topo, body), before);
     }
 }
