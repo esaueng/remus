@@ -202,7 +202,11 @@ fn split_sections_at_t_junctions(
                 (-1..=1).any(|dy| {
                     (-1..=1).any(|dz| {
                         fine_grid
-                            .get(&(cx + dx, cy + dy, cz + dz))
+                            .get(&(
+                                cx.saturating_add(dx),
+                                cy.saturating_add(dy),
+                                cz.saturating_add(dz),
+                            ))
                             .is_some_and(|pts| pts.iter().any(|q| (*q - p).length() < tol))
                     })
                 })
@@ -9001,6 +9005,9 @@ fn split_face_2d_impl(
                 (p.z() * inv).floor() as i64,
             )
         };
+        // A far placement can saturate a cell coordinate at either i64
+        // limit. Saturate neighbor probes too. A repeated end bucket is
+        // harmless because points must still pass the distance test.
         let mut ep_grid: DetHashMap<(i64, i64, i64), Vec<Point3>> = DetHashMap::default();
         let mut section_endpoints: Vec<Point3> = Vec::new();
         for e in &all_edges[n_boundary_edges..] {
@@ -9010,7 +9017,11 @@ fn split_face_2d_impl(
                     (-1..=1).any(|dy| {
                         (-1..=1).any(|dz| {
                             ep_grid
-                                .get(&(cx + dx, cy + dy, cz + dz))
+                                .get(&(
+                                    cx.saturating_add(dx),
+                                    cy.saturating_add(dy),
+                                    cz.saturating_add(dz),
+                                ))
                                 .is_some_and(|pts| {
                                     pts.iter().any(|q| (*q - p).length() < tol.linear)
                                 })

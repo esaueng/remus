@@ -3674,8 +3674,7 @@ fn chamfer_v2_selection(
     let normalized = dedup_seed_edges(&selection.kept);
     // A selection that ends inside a ridge must not come back bevelled along
     // the rest of it (#2443).
-    let continuations =
-        ridge_continuation::RidgeContinuations::sample(topo, solid, &normalized, d1.max(d2))?;
+    let continuations = ridge_continuation::RidgeContinuations::capture(topo, solid, &normalized)?;
     let snapshot = (!continuations.is_empty())
         .then(|| remus_topology::transaction::RollbackSnapshot::capture(topo));
     let mut result = chamfer_v2_normalized(topo, solid, &normalized, d1, d2)?;

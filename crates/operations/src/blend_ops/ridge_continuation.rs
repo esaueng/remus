@@ -8,74 +8,90 @@
 //! analytic prism cutter extended across the body) bevels the whole ridge,
 //! edges nobody selected among them, and still returns a valid solid.
 //!
-//! [`RidgeContinuations`] names, before the chamfer runs, the unselected
-//! edges of the selection's tangent chains that lie between the same two
-//! faces as a selected edge, and samples points along each, densely near its
-//! ends, where a bevel that runs past the selection's end shows first. A
-//! chamfer that leaves those edges sharp leaves every sample on its result's
-//! boundary; [`RidgeContinuations::require_kept`] refuses a result that moved
-//! any of them, so the caller restores its input and the request is answered
-//! with a refusal instead of a bevel along edges it did not name.
-//!
-//! A tangent continuation onto other faces, such as a straight edge running
-//! into an earlier round's arc, is where the ridge ends; how a bevel runs out
-//! there is its engine's own construction and is not judged here.
+//! Capture entire unselected edges before construction. Probes can miss
+//! a short overrun, and world-coordinate distance allowances can hide an
+//! entire bevel. Require endpoints, carrier and trim to survive together
+//! on a result edge. A continuation onto other faces (a previous round,
+//! #1517) is left to its engine.
 
 use std::collections::BTreeSet;
 
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::Point3;
 use remus_topology::Topology;
-use remus_topology::edge::{EdgeCurve, EdgeId};
-use remus_topology::explorer::solid_faces;
+use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
+use remus_topology::explorer::solid_edges;
 use remus_topology::face::FaceId;
 use remus_topology::solid::SolidId;
 
 use crate::OperationsError;
 
-/// Fractions of an edge's length sampled away from its ends.
-const INTERIOR: [f64; 3] = [0.25, 0.5, 0.75];
-
-/// Multiples of the chamfer distance, measured from each end of an edge,
-/// sampled where they fall inside its first half.
-const NEAR_END: [f64; 4] = [0.25, 0.5, 1.0, 2.0];
-
-/// Points on the unselected continuations of a chamfer selection's ridges.
-#[derive(Debug, Default)]
-pub struct RidgeContinuations {
-    /// Each sample with the input edge it lies on.
-    samples: Vec<(EdgeId, Point3)>,
+#[derive(Debug)]
+struct Ridge {
+    id: EdgeId,
+    edge: Edge,
+    start: Point3,
+    end: Point3,
 }
 
+impl Ridge {
+    fn preserved_by(&self, edge: &Edge, start: Point3, end: Point3) -> bool {
+        let (Ok((a, b)), Ok((c, d))) = (self.edge.strict_domain(), edge.strict_domain()) else {
+            return false;
+        };
+        let forward = self.start == start && self.end == end;
+        let reverse = self.start == end && self.end == start;
+        if !forward && !reverse {
+            return false;
+        }
+        // The corner rebuild only handles bounded conics. Compare open
+        // conics here without changing what the rebuild itself accepts.
+        let same = match (self.edge.curve(), edge.curve()) {
+            (EdgeCurve::Line, EdgeCurve::Line) => return true,
+            (EdgeCurve::Parabola(x), EdgeCurve::Parabola(y)) => {
+                x.vertex() == y.vertex()
+                    && x.axis_dir() == y.axis_dir()
+                    && x.u_axis() == y.u_axis()
+                    && x.focal_length().to_bits() == y.focal_length().to_bits()
+            }
+            (EdgeCurve::Hyperbola(x), EdgeCurve::Hyperbola(y)) => {
+                x.center() == y.center()
+                    && x.normal() == y.normal()
+                    && x.u_axis() == y.u_axis()
+                    && x.v_axis() == y.v_axis()
+                    && x.semi_major().to_bits() == y.semi_major().to_bits()
+                    && x.semi_minor().to_bits() == y.semi_minor().to_bits()
+            }
+            (x, y) => crate::chamfer::same_curve(x, y),
+        };
+        if !same {
+            return false;
+        }
+        (forward && a.to_bits() == c.to_bits() && b.to_bits() == d.to_bits())
+            || (reverse && a.to_bits() == d.to_bits() && b.to_bits() == c.to_bits())
+    }
+}
+
+/// Unselected continuations of the selected ridges.
+#[derive(Debug, Default)]
+pub struct RidgeContinuations(Vec<Ridge>);
+
 impl RidgeContinuations {
-    /// Sample the unselected edges of `edges`' tangent chains that lie
-    /// between the same two faces as a selected edge of that chain.
-    ///
-    /// Empty (and so never refusing) when there is no such edge, when the
-    /// chain expansion is refused, or when `distance` is not a positive
-    /// number.
+    /// Capture continuations between the same two faces as a selected edge.
     ///
     /// # Errors
     ///
-    /// Topology lookups on the input.
-    pub fn sample(
+    /// Topology and chain lookups on the input.
+    pub fn capture(
         topo: &Topology,
         solid: SolidId,
         edges: &[EdgeId],
-        distance: f64,
     ) -> Result<Self, OperationsError> {
         let mut out = Self::default();
-        if edges.is_empty() || !distance.is_finite() || distance <= 0.0 {
+        if edges.is_empty() {
             return Ok(out);
         }
-        let tolerance = Tolerance::new();
-        let chains = match remus_blend::g1_chain::g1_chains(topo, solid, edges, tolerance) {
-            Ok(chains) => chains,
-            Err(error) => {
-                log::debug!("ridge continuation check skipped, no tangent chains: {error}");
-                return Ok(out);
-            }
-        };
+        let chains = remus_blend::g1_chain::g1_chains(topo, solid, edges, Tolerance::new())?;
         let adjacency = topo.build_adjacency(solid)?;
         let pair = |edge: EdgeId| -> Option<[FaceId; 2]> {
             match adjacency.faces_for_edge(edge) {
@@ -100,7 +116,13 @@ impl RidgeContinuations {
                     continue;
                 }
                 if pair(edge).is_some_and(|faces| ridges.contains(&faces)) {
-                    out.sample_edge(topo, edge, distance)?;
+                    let original = topo.edge(edge)?;
+                    out.0.push(Ridge {
+                        id: edge,
+                        edge: original.clone(),
+                        start: topo.vertex(original.start())?.point(),
+                        end: topo.vertex(original.end())?.point(),
+                    });
                 }
             }
         }
@@ -109,90 +131,146 @@ impl RidgeContinuations {
 
     /// Whether there is nothing to check.
     pub const fn is_empty(&self) -> bool {
-        self.samples.is_empty()
+        self.0.is_empty()
     }
 
-    fn sample_edge(
-        &mut self,
-        topo: &Topology,
-        edge_id: EdgeId,
-        distance: f64,
-    ) -> Result<(), OperationsError> {
-        let edge = topo.edge(edge_id)?;
-        let start = topo.vertex(edge.start())?.point();
-        let end = topo.vertex(edge.end())?.point();
-        let (lo, hi) = edge.curve().domain_with_endpoints(start, end);
-        // Lines and circles run at constant speed, so a fraction of the
-        // domain is that fraction of the length. Other curves are sampled at
-        // the interior fractions only.
-        let uniform = matches!(edge.curve(), EdgeCurve::Line | EdgeCurve::Circle(_));
-        let length = crate::measure::edge_length(topo, edge_id)?;
-        let mut fractions: Vec<f64> = INTERIOR.to_vec();
-        if uniform && length.is_finite() && length > 0.0 {
-            for multiple in NEAR_END {
-                let fraction = multiple * distance / length;
-                if fraction < 0.5 {
-                    fractions.push(fraction);
-                    fractions.push(1.0 - fraction);
-                }
-            }
-        }
-        for fraction in fractions {
-            let point = edge
-                .curve()
-                .evaluate_with_endpoints(lo + (hi - lo) * fraction, start, end);
-            self.samples.push((edge_id, point));
-        }
-        Ok(())
-    }
-
-    /// Refuse `result` unless every sample still lies on its boundary.
-    ///
-    /// A sharp continuation keeps its points on the faces either side of it;
-    /// a bevelled one leaves them in the air (a convex ridge) or buried in
-    /// added material (a concave one), a chamfer's setback-scale distance
-    /// from the result's boundary. A sample whose distance no face of the
-    /// result can certify counts as moved.
+    /// Refuse any continuation whose whole span cannot be accounted for.
     ///
     /// # Errors
     ///
-    /// [`OperationsError::Unsupported`] naming the selection and the first
-    /// continuation the result moved, or a topology lookup on the result.
+    /// Unsupported when a continuation is missing, or a topology error.
     pub fn require_kept(
         &self,
         topo: &Topology,
         result: SolidId,
         selected: &[EdgeId],
     ) -> Result<(), OperationsError> {
-        if self.samples.is_empty() {
-            return Ok(());
-        }
-        let faces = solid_faces(topo, result)?;
-        let linear = Tolerance::new().linear;
-        for &(edge, point) in &self.samples {
-            // A kept point lies on its faces up to the rounding of its own
-            // coordinates, which far from the origin passes the tolerance.
-            let magnitude = point.x().abs().max(point.y().abs()).max(point.z().abs());
-            let on = linear.max(64.0 * f64::EPSILON * magnitude);
-            let kept = faces.iter().any(|&face| {
-                matches!(
-                    remus_check::distance::point_to_face(topo, point, face),
-                    Ok(Some((distance, _))) if distance <= on
-                )
-            });
+        let edges = solid_edges(topo, result)?;
+        for ridge in &self.0 {
+            let mut kept = false;
+            for &id in &edges {
+                let edge = topo.edge(id)?;
+                if ridge.preserved_by(
+                    edge,
+                    topo.vertex(edge.start())?.point(),
+                    topo.vertex(edge.end())?.point(),
+                ) {
+                    kept = true;
+                    break;
+                }
+            }
             if !kept {
                 return Err(OperationsError::Unsupported {
                     operation: "chamfer",
                     reason: format!(
-                        "the chamfer of edges {:?} also bevelled edge {}, which continues \
+                        "the chamfer of edges {:?} did not preserve edge {}, which continues \
                          their ridge between the same faces past the selection's end; \
                          select the whole tangent chain",
                         selected.iter().map(|e| e.index()).collect::<Vec<_>>(),
-                        edge.index()
+                        ridge.id.index()
                     ),
                 });
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use remus_math::curves::{Hyperbola3D, Parabola3D};
+    use remus_math::vec::Vec3;
+    use remus_topology::vertex::Vertex;
+
+    #[test]
+    fn an_overrun_before_the_first_probe_does_not_preserve_a_ridge() {
+        let mut topo = Topology::new();
+        let start = Point3::new(0.0, 0.0, 0.0);
+        let end = Point3::new(100.0, 0.0, 0.0);
+        let a = topo.add_vertex(Vertex::new(start, 1e-7));
+        let b = topo.add_vertex(Vertex::new(end, 1e-7));
+        let edge = Edge::new(a, b, EdgeCurve::Line);
+        let id = topo.add_edge(edge.clone());
+        let ridge = Ridge {
+            id,
+            edge: edge.clone(),
+            start,
+            end,
+        };
+        assert!(ridge.preserved_by(&edge, end, start));
+        // A 1-unit chamfer used to probe first at 0.25, missing a 0.1 overrun.
+        assert!(!ridge.preserved_by(&edge, Point3::new(0.1, 0.0, 0.0), end));
+        let mut malformed = edge;
+        malformed.set_trim(Some((0.1, 1.0)));
+        assert!(!ridge.preserved_by(&malformed, start, end));
+    }
+
+    #[test]
+    fn an_unchanged_open_conic_keeps_its_authoritative_trim() {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        for curve in [
+            EdgeCurve::Parabola(Parabola3D::new(origin, z, 2.0).unwrap()),
+            EdgeCurve::Hyperbola(Hyperbola3D::new(origin, z, 2.0, 1.0).unwrap()),
+        ] {
+            let mut topo = Topology::new();
+            let start = curve.evaluate_with_endpoints(0.0, origin, origin);
+            let end = curve.evaluate_with_endpoints(1.0, origin, origin);
+            let a = topo.add_vertex(Vertex::new(start, 1e-7));
+            let b = topo.add_vertex(Vertex::new(end, 1e-7));
+            let mut edge = Edge::new(a, b, curve);
+            edge.set_trim(Some((0.0, 1.0)));
+            let id = topo.add_edge(edge.clone());
+            let ridge = Ridge {
+                id,
+                edge: edge.clone(),
+                start,
+                end,
+            };
+            assert!(ridge.preserved_by(&edge, start, end));
+            edge.set_trim(Some((0.1, 1.0)));
+            assert!(!ridge.preserved_by(&edge, start, end));
+        }
+    }
+
+    #[test]
+    fn a_translated_box_bevel_is_not_the_original_ridge() {
+        use crate::{primitives::make_box, transform::transform_solid};
+        use remus_math::mat::Mat4;
+        let mut topo = Topology::new();
+        let body = make_box(&mut topo, 100.0, 10.0, 10.0).unwrap();
+        let id = solid_edges(&topo, body)
+            .unwrap()
+            .into_iter()
+            .find(|&id| {
+                let edge = topo.edge(id).unwrap();
+                let x = topo.vertex(edge.start()).unwrap().point().x();
+                let y = topo.vertex(edge.end()).unwrap().point().x();
+                (x - y).abs() > 99.0
+            })
+            .unwrap();
+        let edge = topo.edge(id).unwrap().clone();
+        let result = crate::chamfer::chamfer(&mut topo, body, &[id], 0.01).unwrap();
+        // Build at the origin so unrelated cutter refusals at large
+        // translations cannot satisfy this test.
+        let shift = Mat4::translation(1.0e12, 0.0, 0.0);
+        let mut original = topo.clone();
+        transform_solid(&mut original, body, &shift).unwrap();
+        transform_solid(&mut topo, result, &shift).unwrap();
+        let start = original.vertex(edge.start()).unwrap().point();
+        let end = original.vertex(edge.end()).unwrap().point();
+        let protected = RidgeContinuations(vec![Ridge {
+            id,
+            edge,
+            start,
+            end,
+        }]);
+        protected.require_kept(&original, body, &[]).unwrap();
+        assert!(matches!(
+            protected.require_kept(&topo, result, &[]),
+            Err(OperationsError::Unsupported { .. })
+        ));
     }
 }

@@ -38,6 +38,7 @@ use crate::dot_normal_point;
 
 pub(crate) mod analytic_tools;
 mod curved_corner;
+pub(crate) use curved_corner::same_curve;
 mod orthogonal;
 
 /// Operation name carried by [`OperationsError::Unsupported`] refusals.
@@ -140,7 +141,7 @@ pub(crate) fn chamfer_with_origins(
             reason: "no edges specified for chamfer".into(),
         });
     }
-    keeping_ridge_continuations(topo, solid, edges, distance, |topo| {
+    keeping_ridge_continuations(topo, solid, edges, |topo| {
         let planar = remus_topology::transaction::run_transacted(topo, |t| {
             chamfer_core(t, solid, edges, ChamferDistances::Symmetric(distance))
         });
@@ -191,7 +192,7 @@ pub(crate) fn chamfer_asymmetric_with_origins(
             reason: "no edges specified for chamfer".into(),
         });
     }
-    keeping_ridge_continuations(topo, solid, edges, d1.max(d2), |topo| {
+    keeping_ridge_continuations(topo, solid, edges, |topo| {
         let planar = remus_topology::transaction::run_transacted(topo, |t| {
             chamfer_core(t, solid, edges, ChamferDistances::Asymmetric { d1, d2 })
         });
@@ -210,12 +211,10 @@ fn keeping_ridge_continuations(
     topo: &mut Topology,
     solid: SolidId,
     edges: &[EdgeId],
-    distance: f64,
     chamfer: impl FnOnce(&mut Topology) -> Result<(SolidId, BlendFaceOrigins), OperationsError>,
 ) -> Result<(SolidId, BlendFaceOrigins), OperationsError> {
-    let continuations = crate::blend_ops::ridge_continuation::RidgeContinuations::sample(
-        topo, solid, edges, distance,
-    )?;
+    let continuations =
+        crate::blend_ops::ridge_continuation::RidgeContinuations::capture(topo, solid, edges)?;
     if continuations.is_empty() {
         return chamfer(topo);
     }

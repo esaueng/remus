@@ -327,3 +327,16 @@ fn an_unsplit_ridge_on_the_same_part_still_chamfers() {
         );
     }
 }
+
+#[test]
+fn a_large_axial_translation_cannot_hide_a_small_bevel() {
+    for x in [-1.0e12, 1.0e12] {
+        let mut topo = Topology::new();
+        let body = build(&mut topo, &SEED_89);
+        let (short, _) = split_ridge(&topo, body, &SEED_89);
+        transform_solid(&mut topo, body, &Mat4::translation(x, 0.0, 0.0)).unwrap();
+        let before = solid_edges(&topo, body).unwrap();
+        assert!(chamfer_v2(&mut topo, body, &[short], 0.01, 0.01).is_err());
+        assert_eq!(solid_edges(&topo, body).unwrap(), before);
+    }
+}
