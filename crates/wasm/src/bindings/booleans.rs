@@ -2418,6 +2418,10 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "pin_through_split_end_face_tests.rs"]
+mod pin_through_split_end_face_tests;
+
+#[cfg(test)]
 #[path = "box_torus_cut_tests.rs"]
 mod box_torus_cut_tests;
 
