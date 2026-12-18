@@ -5063,12 +5063,23 @@ fn analytic_torus_signed_volume(
     let wire = topo.wire(face.outer_wire())?;
     let mut u_vals = Vec::new();
     let mut v_vals = Vec::new();
+    // A horn torus (major radius equal to the minor) touches its own axis,
+    // where every `u` meets: a foot-corner patch's apex lies there. Its
+    // projected `u` is whatever the rounding of its position makes it, so it
+    // marks no edge of the window and is left out of the `u` samples (its
+    // `v`, the inner equator, still counts).
+    let axis_tolerance = remus_math::tolerance::Tolerance::new().linear;
+    let pole = crate::tessellate::horn_torus_pole(tor);
+    let on_axis =
+        |point: Point3| pole.is_some_and(|pole| (point - pole).length() <= axis_tolerance);
     for oe in wire.edges() {
         if let Ok(edge) = topo.edge(oe.edge()) {
             for &vid in &[edge.start(), edge.end()] {
                 if let Ok(vtx) = topo.vertex(vid) {
                     let (u, v) = tor.project_point(vtx.point());
-                    u_vals.push(u);
+                    if !on_axis(vtx.point()) {
+                        u_vals.push(u);
+                    }
                     v_vals.push(v);
                 }
             }
