@@ -2216,10 +2216,13 @@ pub(super) fn validate_boolean_result_with_tolerance(
 /// A curved face must be analytic, not merely non-`Plane`: a NURBS patch can
 /// be geometrically flat, and a flat patch coincident with the planar face
 /// would close on it as a zero-volume double sheet. None of the analytic
-/// curved surfaces can lie in a plane. Nor may the faces fold back onto each
-/// other: at a joining edge their outward normals must not be opposite, as
-/// they are for a curved piece and its own reversed copy (another double
-/// sheet) and for no solid of positive thickness there.
+/// curved surfaces can lie in a plane, so a planar face and a curved one
+/// cannot fold back onto each other. Two curved faces can (a curved piece
+/// and its own reversed copy, another double sheet), so for them the outward
+/// normals at a joining edge must not be opposite.
+///
+/// This reads the shell's topology and folds only: whether it faces outward
+/// is the caller's question (`two_face_shell_faces_outward`).
 fn is_closed_two_face_shell(
     topo: &Topology,
     faces: &[remus_topology::face::FaceId],
@@ -2272,6 +2275,9 @@ fn is_closed_two_face_shell(
     let Some(join) = join else {
         return Ok(false);
     };
+    if a.surface().is_planar() || b.surface().is_planar() {
+        return Ok(true);
+    }
     // The faces' outward normals at the middle of one joining edge.
     let edge = topo.edge(join)?;
     let (start, end) = (
@@ -2283,9 +2289,6 @@ fn is_closed_two_face_shell(
         .curve()
         .evaluate_with_endpoints(0.5 * (t0 + t1), start, end);
     let outward = |face: &remus_topology::face::Face| {
-        if let Some(normal) = face.effective_plane_normal() {
-            return normal.normalize().ok();
-        }
         let (u, v) = face.surface().project_point(middle)?;
         let normal = face.surface().normal(u, v).normalize().ok()?;
         Some(if face.is_reversed() { -normal } else { normal })
@@ -2294,6 +2297,26 @@ fn is_closed_two_face_shell(
         return Ok(false);
     };
     Ok(na.dot(nb) > -1.0 + 1e-9)
+}
+
+/// Whether the closed two-face shell `shell` of `solid` is not turned inside
+/// out: the face-pair test reads edge senses only, which agree as well for
+/// the shell with both faces reversed. Its signed volume is measured at the
+/// strict orientation order (two analytic faces, so a few hundred
+/// microseconds) and the shell refused when that is negative past the
+/// model's negligible volume. Like the orientation check, it says nothing
+/// when the volume does not integrate (a cap a few tolerances deep).
+fn two_face_shell_faces_outward(
+    topo: &Topology,
+    solid: SolidId,
+    shell: remus_topology::shell::ShellId,
+) -> bool {
+    let order = remus_check::properties::PropertiesOptions::default().gauss_order;
+    let Some(signed) = crate::measure::shell_signed_volume(topo, shell, order) else {
+        return true;
+    };
+    let floor = crate::measure::negligible_volume(topo, solid).unwrap_or(0.0);
+    signed >= -floor
 }
 
 /// Whether `face` is a whole ring torus as `make_torus` builds it: a face on
@@ -2346,9 +2369,12 @@ fn validate_boolean_result_lenient_with_tolerance(
     // two-face solid is legitimate, though, when its faces close on each
     // other with consistent orientation and one of them is an analytic curved
     // face: the spherical cap and disc a plane cuts from a sphere (#1790), or
-    // a whole sphere's two hemispheres (a concentric ball cut from a ball).
-    // Any other two-face result is still refused.
-    let curved_pair = face_count == 2 && is_closed_two_face_shell(topo, shell.faces())?;
+    // a whole sphere's two hemispheres (a concentric ball cut from a ball),
+    // and when they face out of the body. Any other two-face result is still
+    // refused.
+    let curved_pair = face_count == 2
+        && is_closed_two_face_shell(topo, shell.faces())?
+        && two_face_shell_faces_outward(topo, solid, s.outer_shell());
     // A whole torus is one face and a closed surface on its own (a ring
     // intersected with a box about it is the ring).
     let whole_torus = matches!(shell.faces(), [face] if is_whole_torus_face(topo, *face)?);

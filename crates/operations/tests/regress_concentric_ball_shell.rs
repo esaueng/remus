@@ -1,16 +1,17 @@
 //! Regression: a ball cut from a concentric ball (the hollow ball the AI CAD
 //! demo's turned bowl, `turned-bowl-0`, starts from).
 //!
-//! The cut leaves the inner sphere as a cavity: an inner shell of the
-//! sphere's two hemispheres, reversed. The boolean's lenient validation
-//! admitted a two-face shell only as a curved face closed by a planar one
-//! (a spherical cap and its disc), so the cavity shell was refused and the
-//! exact cut with it. Two analytic faces closing on each other, edge for
-//! edge in opposite senses and not folded back onto each other, now pass.
+//! The cut leaves the inner sphere as a cavity, and the result's outer
+//! shell is the outer sphere's two hemispheres. The boolean's lenient
+//! validation reads the outer shell and admitted a two-face shell only as a
+//! curved face closed by a planar one (a spherical cap and its disc), so the
+//! exact cut was refused. Two analytic faces closing on each other, edge for
+//! edge in opposite senses, not folded back onto each other and not inside
+//! out, now pass.
 //!
-//! Every result is held to its closed form (sphere volumes), validation, a closed manifold mesh, the face census, the
-//! cavity shell and ray-cast probes, at three scales and two placements,
-//! off-centre cavities included.
+//! Every result is held to its closed form (sphere volumes), validation, a
+//! closed manifold mesh, the face census, the cavity shell and ray-cast
+//! probes, at three scales and two placements, off-centre cavities included.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::f64::consts::PI;
