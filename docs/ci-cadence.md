@@ -45,12 +45,15 @@ metadata runs the light gates plus Documentation when docs changed. An empty
 diff (a tree identical to its base) runs the light gates only.
 
 Instrumented coverage is not a CI tier: `coverage.yml` runs it nightly on
-`main` and on dispatch from protected `main`. Four partitions each have a
-150-minute runner budget and merge their raw counters into one indexed profile
-before uploading. The report verifies that the four receipts cover the full
-test inventory, merges the indexed profiles, checks the 60% line floor and
-exports LCOV. Its log records starting and ending disk space and the peak
-sampled use.
+`main` and on dispatch from protected `main`. Eight hash partitions
+(`COVERAGE_PARTITIONS` in `coverage-sharded.yml`) each have a 150-minute
+runner budget and merge their raw counters into one indexed profile before
+uploading. The `coverage` nextest profile starts the tests that run longest
+under instrumentation first, so none of them starts late and sets the length of
+its partition; it leaves the order of every other profile alone. The report
+verifies that the eight receipts cover the full test inventory, merges the
+indexed profiles, checks the 60% line floor and exports LCOV. Its log records
+starting and ending disk space and the peak sampled use.
 
 `CI Pass` (`scripts/ci_gate.py`) fails unless every selected job succeeded.
 A job may be skipped only when its tier was not selected; a failure,
@@ -73,7 +76,8 @@ cancellation or missing result fails the gate.
 
 A PR that changes the coverage tooling (`scripts/ci_coverage.py`, its tests,
 `.config/nextest.toml` or the coverage workflows) also runs
-`coverage-tooling.yml`: the archive and scheduler fixtures and the
+`coverage-tooling.yml`: the archive and scheduler fixtures (the partition
+count's wiring and the coverage profile's test order among them) and the
 budget-sensitive instrumented replay.
 
 ## Labels

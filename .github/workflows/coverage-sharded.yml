@@ -7,6 +7,9 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -Dwarnings
   CARGO_INCREMENTAL: "0"
+  # Hash partitions of the instrumented suite. The partitions matrix below
+  # lists exactly 1..COVERAGE_PARTITIONS (scripts/test_coverage_scheduling.py).
+  COVERAGE_PARTITIONS: 8
 jobs:
   archive:
     runs-on: ubuntu-24.04
@@ -45,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,9 +66,9 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           mkdir -p "$CARGO_LLVM_COV_TARGET_DIR"
-          cargo llvm-cov nextest --archive-file "$RUNNER_TEMP/coverage-tests.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --no-report --partition "hash:$SHARD/4" --test-threads "${RUST_TEST_THREADS:-num-cpus}"
-          LLVM_PROFILE_FILE="$RUNNER_TEMP/inventory-%p-%m.profraw" cargo nextest list --archive-file "$RUNNER_TEMP/coverage-tests.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --partition "hash:$SHARD/4" --message-format json > "$RUNNER_TEMP/partition.json"
-          python3 scripts/ci_coverage.py record --inventory "$RUNNER_TEMP/partition.json" --archive "$RUNNER_TEMP/coverage-tests.tar.zst" --profiles "$CARGO_LLVM_COV_TARGET_DIR" --artifacts "$RUNNER_TEMP/profiles" --shard "$SHARD" --total 4
+          cargo llvm-cov nextest --archive-file "$RUNNER_TEMP/coverage-tests.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --no-report --partition "hash:$SHARD/$COVERAGE_PARTITIONS" --test-threads "${RUST_TEST_THREADS:-num-cpus}"
+          LLVM_PROFILE_FILE="$RUNNER_TEMP/inventory-%p-%m.profraw" cargo nextest list --archive-file "$RUNNER_TEMP/coverage-tests.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --partition "hash:$SHARD/$COVERAGE_PARTITIONS" --message-format json > "$RUNNER_TEMP/partition.json"
+          python3 scripts/ci_coverage.py record --inventory "$RUNNER_TEMP/partition.json" --archive "$RUNNER_TEMP/coverage-tests.tar.zst" --profiles "$CARGO_LLVM_COV_TARGET_DIR" --artifacts "$RUNNER_TEMP/profiles" --shard "$SHARD" --total "$COVERAGE_PARTITIONS"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-profiles-${{ matrix.shard }}
@@ -115,7 +118,7 @@ jobs:
           mkdir -p "$CARGO_LLVM_COV_TARGET_DIR"
           LLVM_PROFILE_FILE="$RUNNER_TEMP/inventory-%p-%m.profraw" cargo nextest list --archive-file "$RUNNER_TEMP/coverage-tests.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --extract-to "$CARGO_LLVM_COV_TARGET_DIR" --message-format json > "$RUNNER_TEMP/complete.json"
           du -sh "$CARGO_LLVM_COV_TARGET_DIR" "$RUNNER_TEMP/profiles" "$RUNNER_TEMP/coverage-tests.tar.zst"
-          python3 scripts/ci_coverage.py merge --inventory "$RUNNER_TEMP/complete.json" --archive "$RUNNER_TEMP/coverage-tests.tar.zst" --profiles "$CARGO_LLVM_COV_TARGET_DIR" --artifacts "$RUNNER_TEMP/profiles" --total 4
+          python3 scripts/ci_coverage.py merge --inventory "$RUNNER_TEMP/complete.json" --archive "$RUNNER_TEMP/coverage-tests.tar.zst" --profiles "$CARGO_LLVM_COV_TARGET_DIR" --artifacts "$RUNNER_TEMP/profiles" --total "$COVERAGE_PARTITIONS"
       - name: Export complete coverage and enforce the existing minimum
         run: cargo llvm-cov report --profile ci-test --nextest-archive-file "$RUNNER_TEMP/coverage-tests.tar.zst" --lcov --output-path "$RUNNER_TEMP/lcov.info" --fail-under-lines 60
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
