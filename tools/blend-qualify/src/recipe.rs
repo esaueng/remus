@@ -571,7 +571,8 @@ mod tests {
     fn every_kind_region_and_layout_appears() {
         let mut seen = std::collections::BTreeSet::new();
         let (mut equal, mut unequal, mut bored, mut solid, mut chamfers) = (0, 0, 0, 0, 0);
-        for family in FAMILIES {
+        // The `-step` families draw these families' recipes.
+        for family in [BLOCK_BOSS, PIPE_TEE] {
             for seed in 0..300 {
                 let recipe = generate(family, seed, 0).unwrap();
                 seen.insert((family, recipe.selection.label()));
