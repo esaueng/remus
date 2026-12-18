@@ -11553,8 +11553,90 @@ fn plane_internal_line_loops(
                 }
             }
         }
+        // A hole bounded by curves (a drilled hole's circle) is crossed the
+        // same way: a spoke footprint spanning a round opening runs its two
+        // long sides straight across it. Carved as an inner wire, the loop
+        // would bound material over the opening.
+        if inner_wires.iter().any(|wire| {
+            wire.iter()
+                .filter(|edge| !matches!(edge.curve_3d, EdgeCurve::Line))
+                .any(|edge| {
+                    deduped.iter().any(|section| {
+                        segment_crosses_curved_hole_edge(
+                            section.start,
+                            section.end,
+                            edge,
+                            frame,
+                            tol_linear,
+                        )
+                    })
+                })
+        }) {
+            return None;
+        }
     }
     Some(deduped)
+}
+
+/// Whether the straight segment `start`→`end` crosses a curved hole edge
+/// of a planar face transversally. A circle is solved exactly (the crossing
+/// kept only inside the edge's arc and clear of the segment's ends by more
+/// than `tol_linear`, and a touch within `tol_linear` of tangency is no
+/// crossing); other curves are read on a fine chord polygon of the edge.
+fn segment_crosses_curved_hole_edge(
+    start: Point3,
+    end: Point3,
+    edge: &OrientedPCurveEdge,
+    frame: &PlaneFrame,
+    tol_linear: f64,
+) -> bool {
+    const SAMPLES: usize = 64;
+    let (lo, hi) = edge.native_domain();
+    if let EdgeCurve::Circle(circle) = &edge.curve_3d {
+        let d = end - start;
+        let len = d.length();
+        if len <= tol_linear {
+            return false;
+        }
+        let dir = d * (1.0 / len);
+        let f = start - circle.center();
+        // |f + s·dir|² = r², s the distance along the segment.
+        let b = f.dot(dir);
+        let c = f.dot(f) - circle.radius() * circle.radius();
+        let disc = b * b - c;
+        // The chord half-length; below the tolerance the line only grazes.
+        if disc <= tol_linear * tol_linear {
+            return false;
+        }
+        let half = disc.sqrt();
+        return [-b - half, -b + half].into_iter().any(|s| {
+            if s <= tol_linear || s >= len - tol_linear {
+                return false;
+            }
+            let raw = circle.project(start + dir * s);
+            let lifted = lo + (raw - lo).rem_euclid(std::f64::consts::TAU);
+            lifted <= hi
+        });
+    }
+    let a = frame.project(start);
+    let b = frame.project(end);
+    let mut prev = frame.project(edge.curve_3d.evaluate_with_endpoints(
+        lo,
+        edge.start_3d,
+        edge.end_3d,
+    ));
+    (1..=SAMPLES).any(|i| {
+        #[allow(clippy::cast_precision_loss)]
+        let t = lo + (hi - lo) * (i as f64) / (SAMPLES as f64);
+        let next = frame.project(edge.curve_3d.evaluate_with_endpoints(
+            t,
+            edge.start_3d,
+            edge.end_3d,
+        ));
+        let crosses = plane_segments_cross(a, b, prev, next);
+        prev = next;
+        crosses
+    })
 }
 
 #[cfg(test)]
