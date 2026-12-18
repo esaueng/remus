@@ -1818,6 +1818,11 @@ fn export_with_edge_events(
         .collect();
     vertices.compact_sort_by_key(|(index, _)| *index);
 
+    #[cfg(test)]
+    if let Some(error) = export_failpoint::fire(topo, result) {
+        return Err(error);
+    }
+
     Ok((
         result,
         EntityEvolution {
@@ -1826,6 +1831,66 @@ fn export_with_edge_events(
             vertices,
         },
     ))
+}
+
+/// Test-only failpoint at the last step of [`export_with_edge_events`]: the
+/// result is already copied into the caller's arena when it fires, so a
+/// rollback test reaches the latest allocation its transaction must undo.
+/// Inert unless a test holds an [`export_failpoint::Armed`] guard on its own
+/// thread.
+#[cfg(test)]
+mod export_failpoint {
+    use std::cell::RefCell;
+
+    use remus_topology::Topology;
+    use remus_topology::solid::SolidId;
+
+    use crate::error::AlgoError;
+
+    /// One record per firing: the exported solid and the caller arena's live
+    /// solid count when the refusal was raised.
+    pub(super) type Firing = (SolidId, usize);
+
+    thread_local! {
+        static ARMED: RefCell<Option<Vec<Firing>>> = const { RefCell::new(None) };
+    }
+
+    /// Arms the failpoint on this thread until dropped.
+    pub(super) struct Armed {
+        _not_send: std::marker::PhantomData<*const ()>,
+    }
+
+    impl Armed {
+        pub(super) fn arm() -> Self {
+            ARMED.with(|armed| *armed.borrow_mut() = Some(Vec::new()));
+            Self {
+                _not_send: std::marker::PhantomData,
+            }
+        }
+
+        pub(super) fn firings(self) -> Vec<Firing> {
+            let recorded = ARMED.take().unwrap_or_default();
+            drop(self);
+            recorded
+        }
+    }
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            ARMED.with(|armed| *armed.borrow_mut() = None);
+        }
+    }
+
+    pub(super) fn fire(topo: &Topology, result: SolidId) -> Option<AlgoError> {
+        ARMED.with(|armed| {
+            let mut armed = armed.borrow_mut();
+            let firings = armed.as_mut()?;
+            firings.push((result, topo.num_solids()));
+            Some(AlgoError::AssemblyFailed(
+                "test failpoint: refused after the export".into(),
+            ))
+        })
+    }
 }
 
 /// Run a GFA boolean, returning construction-derived vertex, edge, and face
@@ -2516,6 +2581,126 @@ mod entity_evolution_tests {
             after_delete,
             "refused evolution boolean must not allocate"
         );
+    }
+
+    use remus_topology::topology::live_state;
+
+    /// A refusal raised after the export has copied the result into the
+    /// caller's arena (the latest mutation the boolean makes) must roll back
+    /// everything: every live entity, the journal, the undo scopes, and the
+    /// handles the attempt allocated, while every handle issued before it
+    /// keeps resolving. The deleted-operand test above stops before any
+    /// allocation, so it cannot see a leak from this phase.
+    #[test]
+    fn evolution_boolean_refused_after_export_rolls_back_the_arena() {
+        use remus_topology::journal::EntityKey;
+
+        let mut topo = Topology::new();
+        let a = make_unit_cube_manifold_at(&mut topo, 0.0, 0.0, 0.0);
+        let b = make_unit_cube_manifold_at(&mut topo, 0.5, 0.5, 0.5);
+        // A non-empty journal, so a refusal that appended to it or dropped
+        // an entry would show.
+        let faces_a: Vec<FaceId> = remus_topology::explorer::solid_faces(&topo, a).unwrap();
+        let pending = topo.journal_begin("seed");
+        topo.journal_record_barrier(
+            pending,
+            faces_a.iter().map(|f| EntityKey::face(f.index())).collect(),
+        );
+        assert!(!topo.journal().is_empty());
+
+        let state_before = live_state(&topo);
+        let journal_before = topo.journal().snapshot();
+        let solids_before = topo.num_solids();
+        assert_eq!(topo.undo_record_count(), 0, "no scope open before the call");
+
+        let firings = {
+            let armed = export_failpoint::Armed::arm();
+            let err = boolean_with_entity_evolution(&mut topo, BooleanOp::Fuse, a, b).unwrap_err();
+            assert!(
+                matches!(&err, AlgoError::AssemblyFailed(reason) if reason.contains("test failpoint")),
+                "expected the failpoint's refusal, got {err:?}"
+            );
+            armed.firings()
+        };
+
+        // The refusal really came after allocation: the exported result
+        // was live in the caller's arena when it was raised.
+        assert_eq!(firings.len(), 1, "the export runs once: {firings:?}");
+        let (exported, live_solids_at_failure) = firings[0];
+        assert!(
+            live_solids_at_failure > solids_before,
+            "the failpoint must fire after the export allocated the result \
+             ({live_solids_at_failure} live solids, {solids_before} before)"
+        );
+
+        assert_eq!(
+            live_state(&topo),
+            state_before,
+            "a refusal after the export must leave every live entity as it was"
+        );
+        assert_eq!(
+            topo.journal().snapshot(),
+            journal_before,
+            "a refusal after the export must not touch the journal"
+        );
+        assert_eq!(topo.num_solids(), solids_before);
+        assert_eq!(
+            topo.undo_record_count(),
+            0,
+            "the boolean's transaction scope must be closed"
+        );
+        // Handles: the attempt's result is stale for good; the operands and
+        // their faces still resolve.
+        assert!(
+            topo.solid(exported).is_err(),
+            "the rolled-back result handle must not resolve"
+        );
+        assert!(topo.solid(a).is_ok() && topo.solid(b).is_ok());
+        for face in &faces_a {
+            assert!(topo.face(*face).is_ok());
+        }
+
+        // The arena is still usable, and the failpoint is disarmed: the same
+        // boolean now succeeds, on slots past the rolled-back ones.
+        let (result, _) = boolean_with_entity_evolution(&mut topo, BooleanOp::Fuse, a, b).unwrap();
+        assert_ne!(
+            result, exported,
+            "a later result never aliases a rolled-back handle"
+        );
+        assert!(result.index() > exported.index());
+    }
+
+    /// The same late refusal inside a caller's open transaction leaves that
+    /// outer scope open and intact: restoring it afterwards lands on the
+    /// state before both.
+    #[test]
+    fn evolution_boolean_refused_after_export_keeps_an_outer_scope_open() {
+        use remus_topology::transaction::RollbackSnapshot;
+
+        let mut topo = Topology::new();
+        let a = make_unit_cube_manifold_at(&mut topo, 0.0, 0.0, 0.0);
+        let b = make_unit_cube_manifold_at(&mut topo, 0.5, 0.5, 0.5);
+        let state_before = live_state(&topo);
+
+        let outer = RollbackSnapshot::capture(&mut topo);
+        let inside = make_unit_cube_manifold_at(&mut topo, 5.0, 0.0, 0.0);
+        let state_inside = live_state(&topo);
+        {
+            let armed = export_failpoint::Armed::arm();
+            assert!(boolean_with_entity_evolution(&mut topo, BooleanOp::Fuse, a, b).is_err());
+            assert_eq!(armed.firings().len(), 1);
+        }
+        assert!(
+            outer.is_open_in(&topo),
+            "the refused boolean must not close the caller's scope"
+        );
+        assert_eq!(live_state(&topo), state_inside);
+        assert!(topo.solid(inside).is_ok());
+
+        outer.restore(&mut topo);
+        assert_eq!(live_state(&topo), state_before);
+        assert!(topo.solid(inside).is_err());
+        assert_eq!(topo.undo_record_count(), 0);
     }
 }
 

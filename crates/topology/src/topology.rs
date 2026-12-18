@@ -207,6 +207,30 @@ pub struct Topology {
     cache_poisoned: bool,
 }
 
+/// Snapshot for rollback tests, including unreachable live entities.
+/// Retired slots and cache invalidation counters intentionally survive rollback.
+#[cfg(feature = "test-utils")]
+#[must_use]
+pub fn live_state(topo: &Topology) -> String {
+    [
+        format!("{:?}", topo.vertices.iter().collect::<Vec<_>>()),
+        format!("{:?}", topo.edges.iter().collect::<Vec<_>>()),
+        format!("{:?}", topo.wires.iter().collect::<Vec<_>>()),
+        format!("{:?}", topo.faces.iter().collect::<Vec<_>>()),
+        format!("{:?}", topo.shells.iter().collect::<Vec<_>>()),
+        format!("{:?}", topo.solids.iter().collect::<Vec<_>>()),
+        format!("{:?}", topo.compounds.iter().collect::<Vec<_>>()),
+        format!("{:?}", topo.compsolids.iter().collect::<Vec<_>>()),
+        format!("{:?}", topo.loops.iter().collect::<Vec<_>>()),
+        format!("{:?}", topo.coedges.iter().collect::<Vec<_>>()),
+        format!("{:?}", topo.pcurves),
+        format!("{:?}", topo.attributes),
+        format!("{:?}", topo.journal.snapshot()),
+        topo.mutation_ticks.to_string(),
+    ]
+    .join("\n")
+}
+
 /// Allocates a fresh non-zero cache lineage.
 ///
 /// Zero is reserved as "never cacheable". Wrapping the 64-bit counter is

@@ -1129,6 +1129,11 @@ fn conserve(
     mut built: Vec<(SolidId, f64, EvolutionMap)>,
     tol: Tolerance,
 ) -> Result<(SplitResult, SplitEvolution), OperationsError> {
+    #[cfg(test)]
+    if let Some(error) = conserve_failpoint::fire(topo, &built) {
+        return Err(error);
+    }
+
     let input_volume = crate::measure::solid_volume(topo, solid, VOLUME_DEFLECTION)?;
     let sum: f64 = built.iter().map(|(_, v, _)| v).sum();
     let slack = (input_volume.abs() * VOLUME_SUM_RELATIVE_SLACK).max(tol.linear);
@@ -1154,6 +1159,80 @@ fn conserve(
             negative: neg_evo,
         },
     ))
+}
+
+/// Test-only failpoint at the start of [`conserve`]: both halves are already
+/// assembled, gated and live in the arena when it fires, on the trimmer's
+/// route and on the half-space fallback's alike, so a rollback test reaches
+/// the latest allocation a split makes. Inert unless a test holds an
+/// [`conserve_failpoint::Armed`] guard on its own thread.
+#[cfg(test)]
+mod conserve_failpoint {
+    use std::cell::RefCell;
+
+    use remus_topology::Topology;
+    use remus_topology::solid::SolidId;
+
+    use crate::OperationsError;
+    use crate::evolution::EvolutionMap;
+
+    /// One record per firing: the halves built so far and the arena's live
+    /// solid count when the refusal was raised.
+    pub(super) type Firing = (Vec<SolidId>, usize);
+
+    thread_local! {
+        static ARMED: RefCell<Option<Vec<Firing>>> = const { RefCell::new(None) };
+    }
+
+    /// Arms the failpoint on this thread until dropped.
+    pub(super) struct Armed {
+        _not_send: std::marker::PhantomData<*const ()>,
+    }
+
+    impl Armed {
+        pub(super) fn arm() -> Self {
+            ARMED.with(|armed| *armed.borrow_mut() = Some(Vec::new()));
+            Self {
+                _not_send: std::marker::PhantomData,
+            }
+        }
+
+        pub(super) fn firings(self) -> Vec<Firing> {
+            let recorded = ARMED.take().unwrap_or_default();
+            drop(self);
+            recorded
+        }
+    }
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            ARMED.with(|armed| *armed.borrow_mut() = None);
+        }
+    }
+
+    pub(super) fn fire(
+        topo: &Topology,
+        built: &[(SolidId, f64, EvolutionMap)],
+    ) -> Option<OperationsError> {
+        ARMED.with(|armed| {
+            let mut armed = armed.borrow_mut();
+            let firings = armed.as_mut()?;
+            if let Some((previous, _)) = firings.last() {
+                assert!(
+                    previous.iter().all(|&half| topo.solid(half).is_err()),
+                    "the fallback must not see the trimmer's discarded halves"
+                );
+            }
+            assert!(built.iter().all(|(half, _, _)| topo.solid(*half).is_ok()));
+            firings.push((
+                built.iter().map(|(half, _, _)| *half).collect(),
+                topo.num_solids(),
+            ));
+            Some(super::unsupported(
+                "test failpoint: refused after both halves were built",
+            ))
+        })
+    }
 }
 
 /// The native topology trimmer: carry, trim and cap the outer shell's faces,
@@ -2302,5 +2381,205 @@ mod tests {
             journal_before,
             "refused split must not advance the journal"
         );
+    }
+
+    use remus_topology::topology::live_state;
+
+    /// A unit box with a journal entry over its faces, so a refusal that
+    /// appended to the journal or dropped an entry would show.
+    fn journaled_box(topo: &mut Topology) -> (SolidId, Vec<FaceId>) {
+        use remus_topology::journal::EntityKey;
+        let cube = crate::primitives::make_box(topo, 1.0, 1.0, 1.0).unwrap();
+        let faces = remus_topology::explorer::solid_faces(topo, cube).unwrap();
+        let pending = topo.journal_begin("seed");
+        topo.journal_record_barrier(
+            pending,
+            faces.iter().map(|f| EntityKey::face(f.index())).collect(),
+        );
+        assert!(!topo.journal().is_empty());
+        (cube, faces)
+    }
+
+    /// Asserts the arena is back at `state_before` after a late refusal:
+    /// live entities, journal, closed undo scopes, every half the attempt
+    /// built stale, and the source and its faces still resolving.
+    fn assert_rolled_back(
+        topo: &Topology,
+        state_before: &str,
+        journal_before: &remus_topology::journal::JournalSnapshot,
+        cube: SolidId,
+        faces: &[FaceId],
+        firings: &[(Vec<SolidId>, usize)],
+    ) {
+        assert_eq!(
+            live_state(topo),
+            state_before,
+            "a refusal after the halves were built must leave every live entity as it was"
+        );
+        assert_eq!(
+            &topo.journal().snapshot(),
+            journal_before,
+            "a refusal after the halves were built must not touch the journal"
+        );
+        assert_eq!(
+            topo.undo_record_count(),
+            0,
+            "every transaction scope the split opened must be closed"
+        );
+        for (halves, _) in firings {
+            for half in halves {
+                assert!(
+                    topo.solid(*half).is_err(),
+                    "a rolled-back half ({half:?}) must not resolve"
+                );
+            }
+        }
+        assert!(topo.solid(cube).is_ok());
+        for face in faces {
+            assert!(topo.face(*face).is_ok());
+        }
+    }
+
+    /// A refusal raised after both halves are assembled and gated (the
+    /// latest mutation a split makes) must roll the whole arena back. The
+    /// public `split` reaches it twice: the trimmer's halves are refused and
+    /// rolled back, then the half-space fallback builds its own halves (two
+    /// booleans, two scaffolding boxes) and is refused too. The plane-misses
+    /// test above stops before any allocation, so it cannot see a leak from
+    /// either route.
+    #[test]
+    fn split_refused_after_building_both_halves_rolls_back_the_arena() {
+        let mut topo = Topology::new();
+        let (cube, faces) = journaled_box(&mut topo);
+        let state_before = live_state(&topo);
+        let journal_before = topo.journal().snapshot();
+        let solids_before = topo.num_solids();
+        assert_eq!(topo.undo_record_count(), 0, "no scope open before the call");
+
+        let (err, firings) = {
+            let armed = conserve_failpoint::Armed::arm();
+            let err = split(
+                &mut topo,
+                cube,
+                Point3::new(0.0, 0.0, 0.5),
+                Vec3::new(0.0, 0.0, 1.0),
+            )
+            .unwrap_err();
+            (err, armed.firings())
+        };
+        assert!(
+            matches!(&err, OperationsError::Unsupported { reason, .. }
+                if reason.matches("test failpoint").count() == 2),
+            "expected the trimmer's and the fallback's failpoint refusals, got {err:?}"
+        );
+        assert_eq!(
+            firings.len(),
+            2,
+            "the trimmer and the half-space fallback each reach the closing check: {firings:?}"
+        );
+        for (halves, live_solids) in &firings {
+            assert_eq!(halves.len(), 2, "both halves are built before the check");
+            assert!(
+                *live_solids >= solids_before + 2,
+                "the failpoint must fire with both halves live \
+                 ({live_solids} live solids, {solids_before} before)"
+            );
+        }
+
+        assert_rolled_back(
+            &topo,
+            &state_before,
+            &journal_before,
+            cube,
+            &faces,
+            &firings,
+        );
+
+        // The arena is still usable, and the failpoint is disarmed: the same
+        // split now succeeds, on slots past the rolled-back ones.
+        let result = split(
+            &mut topo,
+            cube,
+            Point3::new(0.0, 0.0, 0.5),
+            Vec3::new(0.0, 0.0, 1.0),
+        )
+        .unwrap();
+        let newest = firings
+            .iter()
+            .flat_map(|(halves, _)| halves.iter().copied().map(remus_topology::arena::Id::index))
+            .max()
+            .unwrap();
+        assert!(result.positive.index() > newest && result.negative.index() > newest);
+    }
+
+    /// The trimmer-only entry point reaches the same late refusal once, with
+    /// no fallback to retry, and rolls back alike; inside a caller's open
+    /// transaction it leaves that scope open, and restoring it lands on the
+    /// state before both.
+    #[test]
+    fn planar_split_refused_after_building_both_halves_rolls_back_the_arena() {
+        use remus_topology::transaction::RollbackSnapshot;
+
+        let mut topo = Topology::new();
+        let (cube, faces) = journaled_box(&mut topo);
+        let state_before = live_state(&topo);
+        let journal_before = topo.journal().snapshot();
+
+        let firings = {
+            let armed = conserve_failpoint::Armed::arm();
+            let err = split_planar_with_evolution(
+                &mut topo,
+                cube,
+                Point3::new(0.0, 0.0, 0.5),
+                Vec3::new(0.0, 0.0, 1.0),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&err, OperationsError::Unsupported { reason, .. }
+                    if reason.contains("test failpoint")),
+                "expected the failpoint's refusal, got {err:?}"
+            );
+            armed.firings()
+        };
+        assert_eq!(firings.len(), 1, "no fallback on the trimmer-only route");
+        assert_eq!(firings[0].0.len(), 2);
+        assert_rolled_back(
+            &topo,
+            &state_before,
+            &journal_before,
+            cube,
+            &faces,
+            &firings,
+        );
+
+        // Inside a caller's transaction.
+        let outer = RollbackSnapshot::capture(&mut topo);
+        let inside = crate::primitives::make_box(&mut topo, 2.0, 2.0, 2.0).unwrap();
+        let state_inside = live_state(&topo);
+        {
+            let armed = conserve_failpoint::Armed::arm();
+            assert!(
+                split_planar_with_evolution(
+                    &mut topo,
+                    cube,
+                    Point3::new(0.0, 0.0, 0.5),
+                    Vec3::new(0.0, 0.0, 1.0),
+                )
+                .is_err()
+            );
+            assert_eq!(armed.firings().len(), 1);
+        }
+        assert!(
+            outer.is_open_in(&topo),
+            "the refused split must not close the caller's scope"
+        );
+        assert_eq!(live_state(&topo), state_inside);
+        assert!(topo.solid(inside).is_ok());
+
+        outer.restore(&mut topo);
+        assert_eq!(live_state(&topo), state_before);
+        assert_eq!(topo.journal().snapshot(), journal_before);
+        assert!(topo.solid(inside).is_err());
+        assert_eq!(topo.undo_record_count(), 0);
     }
 }
