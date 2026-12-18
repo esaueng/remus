@@ -3398,7 +3398,8 @@ fn walked_band<F: crate::blend_func::BlendFunction>(
 /// than the seam vertex it started from, and the rebuilt seam line would
 /// leave the cylinder. Solve for the station whose wall contact lies on the
 /// seam's azimuth instead. `None` when no support is such a cylinder, the
-/// spine is open, or the spine already starts on the seam azimuth.
+/// spine is open, or the spine already starts at the seam vertex with its
+/// contact there on the seam.
 fn support_seam_origin<F: crate::blend_func::BlendFunction>(
     walker: &Walker<'_, F>,
     topo: &Topology,
@@ -3541,7 +3542,15 @@ fn support_seam_origin_with(
         };
         let at_vertex = mismatch(station)?;
         if (at_vertex * scale).abs() <= remus_math::tolerance::Tolerance::new().linear {
-            return Ok(None);
+            // The contact at the seam vertex already lies on the seam: start
+            // the walk there. The spine need not start at that vertex: a rim
+            // split in two (a bore meeting a bore) starts at whichever split
+            // vertex its edges' orientation puts first, and a STEP import
+            // reverses curves stored with descending trims. Left at the other
+            // vertex, the closed contact's one vertex lands off the seam and
+            // the rebuilt seam line cuts across the bore.
+            let station = station.rem_euclid(length);
+            return Ok((station > 0.0).then_some(station));
         }
         // Bracket the root next to the seam vertex, then bisect.
         let step = length / 512.0;
