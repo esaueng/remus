@@ -275,6 +275,39 @@ impl StructuredWasmError {
         })
     }
 
+    /// [`Self::blend_failure`], with the entities the refusal names located
+    /// on the input solid: `details.sites` lists each one's handle and
+    /// position (a vertex with the edges meeting there and which of them were
+    /// selected, an edge's ends and middle, a face's surface kind, box and a
+    /// plane's outward normal), and the message ends with where they are, so a
+    /// caller that reads only the message (an AI agent) can tell which corner
+    /// or face stopped the blend. Entities no longer in `solid` are left out.
+    pub(crate) fn blend_failure_at(
+        error: OperationsError,
+        topo: &remus_topology::Topology,
+        solid: remus_topology::solid::SolidId,
+        selected: &[remus_topology::edge::EdgeId],
+    ) -> Self {
+        let sites = remus_operations::blend_ops::locate_blend_refusal(topo, solid, &error)
+            .unwrap_or_default();
+        let mut structured = Self::blend_failure(error);
+        if sites.is_empty() {
+            return structured;
+        }
+        let mut described = Vec::with_capacity(sites.len());
+        let mut json = Vec::with_capacity(sites.len());
+        for site in &sites {
+            let (text, value) = describe_blend_site(site, selected);
+            described.push(text);
+            json.push(value);
+        }
+        structured.message = format!("{} ({})", structured.message, described.join("; "));
+        structured
+            .details
+            .insert("sites".to_string(), Value::Array(json));
+        structured
+    }
+
     /// Classify the declared linked-sketch boundary before adding reference
     /// resolution details. Malformed or unavailable references follow the
     /// existing naming taxonomy; splits and missing evolution support remain
@@ -1449,6 +1482,153 @@ pub fn validate_face_pair_count(value: u32) -> Result<usize, WasmError> {
     Ok(value as usize)
 }
 
+/// A coordinate for a refusal message: six decimals at most, trailing zeros
+/// and a negative zero dropped, so `-5.000000000000001` reads `-5`. A nonzero
+/// value six decimals would round to zero keeps six significant digits in
+/// exponent form (`4e-7`), so it never reads as the origin.
+fn short_coordinate(value: f64) -> String {
+    if value != 0.0 && value.abs() < 5e-7 {
+        let text = format!("{value:.5e}");
+        let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        return format!("{mantissa}e{exponent}");
+    }
+    let text = format!("{value:.6}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" {
+        "0".to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+fn short_point(x: f64, y: f64, z: f64) -> String {
+    format!(
+        "({}, {}, {})",
+        short_coordinate(x),
+        short_coordinate(y),
+        short_coordinate(z)
+    )
+}
+
+fn point_json(point: remus_math::vec::Point3) -> Value {
+    serde_json::json!([point.x(), point.y(), point.z()])
+}
+
+fn handle_list(handles: &[u32]) -> String {
+    match handles {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!(
+            "{} and {last}",
+            rest.iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// One located refusal site: its sentence for the message and its
+/// `details.sites` entry.
+fn describe_blend_site(
+    site: &remus_operations::blend_ops::RefusalSite,
+    selected: &[remus_topology::edge::EdgeId],
+) -> (String, Value) {
+    use crate::handles::{edge_id_to_u32, face_id_to_u32, vertex_id_to_u32};
+    use remus_operations::blend_ops::RefusalSite;
+    match site {
+        RefusalSite::Vertex {
+            vertex,
+            position,
+            edges,
+        } => {
+            let handle = vertex_id_to_u32(*vertex);
+            let all: Vec<u32> = edges.iter().map(|&e| edge_id_to_u32(e)).collect();
+            let chosen: Vec<u32> = edges
+                .iter()
+                .filter(|e| selected.contains(e))
+                .map(|&e| edge_id_to_u32(e))
+                .collect();
+            let meeting = if chosen.is_empty() {
+                String::new()
+            } else {
+                format!(", where selected edges {} meet", handle_list(&chosen))
+            };
+            let text = format!(
+                "vertex {handle} is at {}{meeting}",
+                short_point(position.x(), position.y(), position.z())
+            );
+            let value = serde_json::json!({
+                "kind": "vertex",
+                "vertex": handle,
+                "position": point_json(*position),
+                "edges": all,
+                "selectedEdges": chosen,
+            });
+            (text, value)
+        }
+        RefusalSite::Edge {
+            edge,
+            curve,
+            start,
+            end,
+            middle,
+        } => {
+            let handle = edge_id_to_u32(*edge);
+            let through = middle.map_or_else(String::new, |middle| {
+                format!(
+                    " through {}",
+                    short_point(middle.x(), middle.y(), middle.z())
+                )
+            });
+            let text = format!(
+                "edge {handle} is a {curve} from {} to {}{through}",
+                short_point(start.x(), start.y(), start.z()),
+                short_point(end.x(), end.y(), end.z()),
+            );
+            let value = serde_json::json!({
+                "kind": "edge",
+                "edge": handle,
+                "curve": curve,
+                "start": point_json(*start),
+                "end": point_json(*end),
+                "middle": middle.map(point_json),
+            });
+            (text, value)
+        }
+        RefusalSite::Face {
+            face,
+            surface,
+            min,
+            max,
+            normal,
+        } => {
+            let handle = face_id_to_u32(*face);
+            let facing = normal.map_or_else(String::new, |normal| {
+                format!(
+                    " facing {}",
+                    short_point(normal.x(), normal.y(), normal.z())
+                )
+            });
+            let text = format!(
+                "face {handle} is a {surface}{facing} spanning {} to {}",
+                short_point(min.x(), min.y(), min.z()),
+                short_point(max.x(), max.y(), max.z())
+            );
+            let value = serde_json::json!({
+                "kind": "face",
+                "face": handle,
+                "surface": surface,
+                "min": point_json(*min),
+                "max": point_json(*max),
+                "normal": normal.map(|n| serde_json::json!([n.x(), n.y(), n.z()])),
+            });
+            (text, value)
+        }
+    }
+}
+
 #[cfg(test)]
 mod work_limit_tests {
     #![allow(clippy::unwrap_used)]
@@ -1786,5 +1966,21 @@ mod work_limit_tests {
         );
         assert!(validate_work_product(101, 100, "grid copies").is_err());
         assert!(validate_work_product(u32::MAX, u32::MAX, "grid copies").is_err());
+    }
+}
+
+#[cfg(test)]
+mod short_coordinate_tests {
+    use super::short_coordinate;
+
+    #[test]
+    fn coordinates_read_short_and_never_round_to_the_origin() {
+        assert_eq!(short_coordinate(-5.000_000_000_000_001), "-5");
+        assert_eq!(short_coordinate(-0.0), "0");
+        assert_eq!(short_coordinate(0.0), "0");
+        assert_eq!(short_coordinate(12.5), "12.5");
+        assert_eq!(short_coordinate(1e-6), "0.000001");
+        assert_eq!(short_coordinate(4e-7), "4e-7");
+        assert_eq!(short_coordinate(-1.234_567e-9), "-1.23457e-9");
     }
 }

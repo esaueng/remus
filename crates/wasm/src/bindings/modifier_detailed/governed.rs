@@ -144,7 +144,9 @@ impl RemusKernel {
                     &context,
                 )
             }
-            .map_err(StructuredWasmError::blend_failure)?;
+            .map_err(|error| {
+                StructuredWasmError::blend_failure_at(error, kernel.topo(), solid_id, &edge_ids)
+            })?;
             let (value, mut details) = blend_outcome(
                 kernel.topo(),
                 operation,
