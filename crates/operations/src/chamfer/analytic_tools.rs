@@ -21,7 +21,7 @@ use remus_topology::{
     Topology,
     builder::make_polygon_wire,
     edge::{EdgeCurve, EdgeId},
-    explorer::solid_faces,
+    explorer::{solid_edges, solid_faces},
     face::{Face, FaceId, FaceSurface},
     solid::SolidId,
     vertex::VertexId,
@@ -54,21 +54,23 @@ struct Tool {
 /// the body lies in the quarter space of the two supports, not that the
 /// bevel meets nothing past the edge's ends: a boss rim tangent to the
 /// edge's line beyond its end is bevelled too (#2444). A cut is kept only
-/// when the bevel plane carries one new face and that face stays behind the
-/// planar end faces of the edge; otherwise the unextended cutter is tried.
+/// when the bevel plane carries one new face and that face stays inside the
+/// half-spaces of both ends of the edge; otherwise the unextended cutter is
+/// tried.
 ///
-/// An end with no single planar end face (an edge running on tangentially
-/// into a round, whose chip continues onto it) is bounded only by the
-/// one-face test: what a chamfer owes a tangent continuation is the
-/// selection's question (#2443), not this cutter's.
+/// Every end is bounded (`end_half_spaces`), however its end faces are
+/// split or shaped: an end read as unbounded would let one continuous bevel
+/// run on past it into distant material, which the one-face test alone
+/// cannot tell from the edge's own chip. An edge running on tangentially
+/// into a round may bevel onto the round, no farther than its extent.
 #[derive(Clone)]
 struct Reach {
     edge: EdgeId,
     /// A point of the bevel plane and its unit normal.
     bevel: (Point3, Vec3),
-    /// Per end of the edge, the half-space `(point, outward normal)` behind
-    /// its one planar end face, when it has exactly one.
-    ends: [Option<(Point3, Vec3)>; 2],
+    /// Per end of the edge, the half-spaces `(point, outward normal)` the
+    /// chip stays behind (`end_half_spaces`); never empty.
+    ends: [Vec<(Point3, Vec3)>; 2],
     /// The prism over exactly the edge, tried when the extended one reaches
     /// past it.
     local: SolidId,
@@ -115,7 +117,16 @@ fn build(
     let mut tools = Vec::new();
     for (edge, distances) in work {
         let pair = adjacency.faces_for_edge(edge);
-        let Some(tool) = make_tool(topo, solid, edge, [pair[0], pair[1]], distances, true)? else {
+        let Some(tool) = make_tool(
+            topo,
+            solid,
+            edge,
+            [pair[0], pair[1]],
+            distances,
+            true,
+            seeds,
+        )?
+        else {
             return Ok(None);
         };
         tools.push(tool);
@@ -397,8 +408,8 @@ fn reached_cut(
 
 /// `None` when `cut` removed only its edge's chip, else what it did instead.
 ///
-/// The chip's bevel is one face on the cutter's bevel plane, behind each
-/// planar end face. Its boundary is read conservatively: vertices exactly,
+/// The chip's bevel is one face on the cutter's bevel plane, inside each
+/// end's half-spaces. Its boundary is read conservatively: vertices exactly,
 /// each curved edge through its certified box (an uncertified box counts as
 /// reaching past the end). A prism over exactly the edge must, besides,
 /// leave no other face of its own in the result (its cap standing in
@@ -491,11 +502,11 @@ fn stays_on_edge(
                 let aabb = bound.aabb();
                 boxes.push((aabb.min, aabb.max));
             }
-            for (end, bound) in reach.ends.iter().enumerate() {
-                let Some((at, outward)) = bound else {
-                    continue;
-                };
-                for &(lo, hi) in &boxes {
+            for (end, bounds) in reach.ends.iter().enumerate() {
+                for (&(at, outward), &(lo, hi)) in bounds
+                    .iter()
+                    .flat_map(|bound| boxes.iter().map(move |b| (bound, b)))
+                {
                     let reach_past = [
                         (outward.x(), lo.x() - at.x(), hi.x() - at.x()),
                         (outward.y(), lo.y() - at.y(), hi.y() - at.y()),
@@ -692,6 +703,7 @@ fn make_tool(
     supports: [FaceId; 2],
     distances: [f64; 2],
     extend: bool,
+    seeds: &[EdgeId],
 ) -> Result<Option<Tool>, OperationsError> {
     let Some(frames) = edge_material_frames_at(topo, edge, supports[0], supports[1])? else {
         return Ok(None);
@@ -806,8 +818,16 @@ fn make_tool(
                         (contact[1] - contact[0]).cross(direction).normalize()?,
                     ),
                     ends: [
-                        end_half_space(topo, solid, data.start(), supports, -direction)?,
-                        end_half_space(topo, solid, data.end(), supports, direction)?,
+                        end_half_spaces(
+                            topo,
+                            solid,
+                            edge,
+                            data.start(),
+                            supports,
+                            -direction,
+                            seeds,
+                        )?,
+                        end_half_spaces(topo, solid, edge, data.end(), supports, direction, seeds)?,
                     ],
                     local: prism(topo, false)?,
                 });
@@ -978,41 +998,119 @@ fn corner_tools_with_distances(
     Ok(result)
 }
 
-/// The half-space a chamfer's chip stays inside at one end of its edge:
-/// behind the edge's one end face there, when that face is planar and faces
-/// away from the edge (`along` points out of the edge). `None` otherwise.
-fn end_half_space(
+/// The half-spaces a chamfer's chip stays inside at one end of its edge
+/// (`along` points out of the edge there). Never empty: an end the cutter
+/// cannot read is bounded at the end vertex itself.
+///
+/// - Every planar end face that faces away from the edge bounds the chip
+///   behind its plane; a face split into coplanar pieces gives one plane
+///   however many pieces meet the vertex.
+/// - A planar end face that does not face away has material past the end
+///   along the edge's line, which no chip of this edge reaches: the chip
+///   stays behind the vertex.
+/// - Curved end faces (an edge running on tangentially into a round) let the
+///   chip run onto them, no farther along the edge than their conservative
+///   extent; an unknown extent stays behind the vertex.
+/// - No end face means the ridge continues between the same two supports.
+///   The bound is read at the far end of the selected collinear pieces
+///   (`seeds`); an unselected continuation, or one that is not a single
+///   edge, stops the chip at the vertex.
+fn end_half_spaces(
     topo: &Topology,
     solid: SolidId,
+    edge: EdgeId,
     vertex: VertexId,
     supports: [FaceId; 2],
     along: Vec3,
-) -> Result<Option<(Point3, Vec3)>, OperationsError> {
-    let at = topo.vertex(vertex)?.point();
-    let mut ends = Vec::new();
-    for face in solid_faces(topo, solid)? {
-        if supports.contains(&face) {
-            continue;
-        }
-        let data = topo.face(face)?;
-        let mut touches = false;
-        for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
-            for oriented in topo.wire(wire)?.edges() {
-                let edge = topo.edge(oriented.edge())?;
-                touches |= edge.start() == vertex || edge.end() == vertex;
+    seeds: &[EdgeId],
+) -> Result<Vec<(Point3, Vec3)>, OperationsError> {
+    let tol = Tolerance::new();
+    let faces = solid_faces(topo, solid)?;
+    let adjacency = topo.build_adjacency(solid)?;
+    let mut visited = BTreeSet::from([edge]);
+    let mut vertex = vertex;
+    loop {
+        let at = topo.vertex(vertex)?.point();
+        let mut ends = Vec::new();
+        for &face in &faces {
+            if supports.contains(&face) {
+                continue;
+            }
+            let data = topo.face(face)?;
+            let mut touches = false;
+            for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied())
+            {
+                for oriented in topo.wire(wire)?.edges() {
+                    let edge = topo.edge(oriented.edge())?;
+                    touches |= edge.start() == vertex || edge.end() == vertex;
+                }
+            }
+            if touches {
+                ends.push(face);
             }
         }
-        if touches {
-            ends.push(face);
+        if ends.is_empty() {
+            // The ridge runs on through the vertex: follow it only along the
+            // selection, whose chip the cutter may take.
+            let mut next = Vec::new();
+            for candidate in solid_edges(topo, solid)? {
+                if visited.contains(&candidate) {
+                    continue;
+                }
+                let data = topo.edge(candidate)?;
+                if data.start() != vertex && data.end() != vertex {
+                    continue;
+                }
+                let pair = adjacency.faces_for_edge(candidate);
+                if pair.len() == 2 && supports.contains(&pair[0]) && supports.contains(&pair[1]) {
+                    next.push(candidate);
+                }
+            }
+            let [following] = next.as_slice() else {
+                return Ok(vec![(at, along)]);
+            };
+            if !seeds.contains(following) {
+                return Ok(vec![(at, along)]);
+            }
+            let data = topo.edge(*following)?;
+            if !matches!(data.curve(), EdgeCurve::Line) {
+                return Ok(vec![(at, along)]);
+            }
+            visited.insert(*following);
+            vertex = if data.start() == vertex {
+                data.end()
+            } else {
+                data.start()
+            };
+            continue;
         }
+        let mut bounds = Vec::new();
+        let mut curved = Vec::new();
+        for &face in &ends {
+            let data = topo.face(face)?;
+            match data.effective_plane_normal() {
+                Some(normal) if normal.dot(along) > tol.angular => bounds.push((at, normal)),
+                Some(_) => return Ok(vec![(at, along)]),
+                None => curved.push(face),
+            }
+        }
+        if !curved.is_empty() {
+            let extent = crate::measure::conservative_face_set_bounding_box(topo, &curved)?;
+            let reach = [
+                (along.x(), extent.min.x() - at.x(), extent.max.x() - at.x()),
+                (along.y(), extent.min.y() - at.y(), extent.max.y() - at.y()),
+                (along.z(), extent.min.z() - at.z(), extent.max.z() - at.z()),
+            ]
+            .into_iter()
+            .map(|(n, lo, hi)| (n * lo).max(n * hi))
+            .sum::<f64>();
+            if !reach.is_finite() {
+                return Ok(vec![(at, along)]);
+            }
+            bounds.push((at + along * reach.max(0.0), along));
+        }
+        return Ok(bounds);
     }
-    if let [end] = ends.as_slice()
-        && let Some(normal) = topo.face(*end)?.effective_plane_normal()
-        && normal.dot(along) > 0.0
-    {
-        return Ok(Some((at, normal)));
-    }
-    Ok(None)
 }
 
 fn triangle(

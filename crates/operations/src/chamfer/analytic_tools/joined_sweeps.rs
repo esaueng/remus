@@ -86,6 +86,7 @@ pub(super) fn build(
             [pair[0], pair[1]],
             distances[&seed],
             false,
+            seeds,
         )?
         .ok_or_else(|| {
             crate::chamfer::unsupported("analytic chain contains an unsupported sweep")
@@ -186,6 +187,7 @@ pub(super) fn build(
                     [pair[0], pair[1]],
                     distances[&seed],
                     true,
+                    seeds,
                 )?
                 .ok_or_else(|| crate::chamfer::unsupported("missing standalone sweep"))?,
             );
