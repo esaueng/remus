@@ -2,6 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The step of the one row a job's worker leaves when it crashes, runs out
+/// of time or prints no ledger rows.
+pub const WORKER_STEP: &str = "worker";
+
 /// What an attempted step did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -17,7 +21,8 @@ pub enum Status {
     Wrong,
     /// Built and failed strict validation.
     Invalid,
-    /// The worker timed out, crashed or wrote nothing readable.
+    /// The worker timed out, crashed or wrote nothing readable, or a built
+    /// matrix result had no twin to check its volume against.
     Inconclusive,
 }
 

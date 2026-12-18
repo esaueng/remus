@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::row::{Row, Status};
+use crate::row::{Row, Status, WORKER_STEP};
 use crate::{corpus, features};
 
 /// One unit of work: a corpus file or a feature case.
@@ -27,6 +27,18 @@ impl Job {
         match self {
             Self::Corpus(file) => format!("corpus:{file}"),
             Self::Feature(slug) => format!("feature:{slug}"),
+        }
+    }
+
+    /// The job a ledger key belongs to.
+    #[must_use]
+    pub fn of_key(key: &str) -> Option<Self> {
+        let (family, rest) = key.split_once('/')?;
+        let (name, _) = rest.split_once('/')?;
+        match family {
+            "corpus" => Some(Self::Corpus(name.to_owned())),
+            "feature" => Some(Self::Feature(name.to_owned())),
+            _ => None,
         }
     }
 
@@ -107,7 +119,7 @@ fn reader<R: Read + Send + 'static>(mut pipe: R) -> thread::JoinHandle<Vec<u8>> 
 fn inconclusive(job: &Job, reason: String, started: Instant) -> Vec<Row> {
     vec![
         Row::new(
-            format!("{}/worker", job.prefix()),
+            format!("{}/{WORKER_STEP}", job.prefix()),
             Status::Inconclusive,
             started.elapsed().as_secs_f64() * 1000.0,
         )

@@ -168,6 +168,9 @@ fn run(args: &Args, data: &Path) -> Result<ExitCode> {
     let mut selected = all_jobs(data)?;
     if let Some(only) = args.get("only") {
         selected.retain(|job| job.name().contains(only));
+        if selected.is_empty() {
+            return Err(format!("--only {only} selects no job"));
+        }
     }
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     let progress = |job: &Job, rows: &[Row], took: Duration| {
@@ -187,10 +190,9 @@ fn run(args: &Args, data: &Path) -> Result<ExitCode> {
         Some(path) => {
             let mut baseline: Baseline = read_json(path)?;
             if let Some(only) = args.get("only") {
-                baseline.rows.retain(|key, _| {
-                    let job = key.replacen('/', ":", 1);
-                    job.contains(only)
-                });
+                baseline
+                    .rows
+                    .retain(|key, _| Job::of_key(key).is_some_and(|job| job.name().contains(only)));
             }
             Some(gate(&ledger, &baseline))
         }

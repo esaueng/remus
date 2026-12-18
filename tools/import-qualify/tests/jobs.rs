@@ -66,3 +66,25 @@ fn every_baseline_key_belongs_to_a_job() {
         );
     }
 }
+
+#[test]
+fn a_key_names_its_own_job() {
+    let job = |key: &str| Job::of_key(key).map(|job| job.name());
+    assert_eq!(
+        job("corpus/a.step/s0/g1/resize").as_deref(),
+        Some("corpus:a.step")
+    );
+    assert_eq!(
+        job("feature/through-hole/delete/defeature").as_deref(),
+        Some("feature:through-hole")
+    );
+    assert_eq!(job("corpus/a.step"), None);
+    assert_eq!(job("other/a/b"), None);
+    // A step name is no part of the job's name, so `--only resize` selects
+    // the same keys of the baseline as jobs: none.
+    assert!(
+        !job("corpus/a.step/s0/g1/resize")
+            .unwrap()
+            .contains("resize")
+    );
+}

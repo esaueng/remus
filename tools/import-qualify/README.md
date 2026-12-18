@@ -23,8 +23,9 @@ $Q gate --ledger /tmp/iq/ledger.json --baseline tools/import-qualify/baseline/le
 `run` writes `ledger.json` (every row) and `ledger.md` (summary tables, the
 feature matrix, corpus refusal classes, and the latency of every edit that
 built). Each job runs in its own worker subprocess under `--timeout-ms`
-(default 600 s). `--only SUBSTRING` keeps the jobs whose name contains it,
-and gates only their keys.
+(default 600 s). `--only SUBSTRING` keeps the jobs whose name contains it
+(`corpus:<file>` or `feature:<case>`, never a step), and gates only those
+jobs' keys; a filter that selects no job is an error.
 
 ## Jobs
 
@@ -50,16 +51,20 @@ back, its faces selected by region, then deleted by `defeature`,
 (`resize_cylindrical_face`, `move_faces` or `resize_blend`). Each result is
 compared with the volume of the same part built fresh: without the feature
 for a delete, at the new dimension for an edit. Within `1e-6` relative it is
-`pass`; off it, with a valid body, `wrong`. The two pipe-tee cases fillet the
+`pass`; off it, with a valid body, `wrong`. A valid result whose fresh
+twin fails to build is `inconclusive`, since its volume went unchecked. The two pipe-tee cases fillet the
 outer seam of `pipe-tee.step`; the R10 case reads
 `pipe-tee-10-mm-fillet.step`, a tee filleted at R10 in an OpenZCAD session
 and exported through Remus.
 
 ## Gate
 
-The gate fails on a baseline key missing from the run (a timeout or a crash
-loses a whole job's keys), a key that succeeded and no longer does, and a
-`wrong` or `invalid` result where the baseline had none. Keys that now
+The gate fails on a run with no rows, a baseline key missing from the run
+(a timeout or a crash loses a whole job's keys), any `worker` row (a worker
+that crashed or timed out, also on a job the baseline does not know), a key
+that succeeded and no longer does (a `pass` that is now only `built` or
+`inconclusive` counts), and a `wrong` or `invalid` result where the baseline
+had none. Keys that now
 succeed are listed as improvements; refresh the baseline with `baseline`
 when a change makes them.
 

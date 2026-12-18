@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::row::{Row, Status};
+use crate::row::{Row, Status, WORKER_STEP};
 
 /// Every row of a run, sorted by key.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -63,14 +63,21 @@ impl GateReport {
 
 /// Hold `ledger` to `baseline`.
 ///
-/// A run fails when a baseline key is missing,
-/// a key that succeeded no longer does, or a key is wrong or invalid where
-/// the baseline was not (a defect the baseline already holds is tolerated
-/// until it is fixed, so the gate can be committed before the fix). New keys
-/// pass unless they are defects.
+/// A run fails when it has no rows,
+/// a baseline key is missing, a key that succeeded no longer does (a `pass`
+/// that is now only `built` lost its volume check, so it counts), a key is
+/// wrong or invalid where the baseline was not (a defect the baseline already
+/// holds is tolerated until it is fixed, so the gate can be committed before
+/// the fix), or a worker crashed or ran out of time. New keys pass unless
+/// they are defects.
 #[must_use]
 pub fn gate(ledger: &Ledger, baseline: &Baseline) -> GateReport {
     let mut report = GateReport::default();
+    if ledger.rows.is_empty() {
+        report
+            .failures
+            .push("empty: the ledger has no rows".to_owned());
+    }
     let current: BTreeMap<&str, &Row> = ledger.rows.iter().map(|r| (r.key.as_str(), r)).collect();
     for (key, &was) in &baseline.rows {
         let Some(row) = current.get(key.as_str()) else {
@@ -80,7 +87,7 @@ pub fn gate(ledger: &Ledger, baseline: &Baseline) -> GateReport {
             continue;
         };
         let now = row.status;
-        if was.ok() && !now.ok() {
+        if (was.ok() && !now.ok()) || (was == Status::Pass && now != Status::Pass) {
             report.failures.push(format!(
                 "regressed: {key}: {} -> {}{}",
                 was.name(),
@@ -106,7 +113,16 @@ pub fn gate(ledger: &Ledger, baseline: &Baseline) -> GateReport {
         }
     }
     for row in &ledger.rows {
-        if !baseline.rows.contains_key(&row.key) && row.status.defect() {
+        if row.step == WORKER_STEP {
+            report.failures.push(format!(
+                "worker: {} is {}{}",
+                row.key,
+                row.status.name(),
+                row.reason
+                    .as_ref()
+                    .map_or_else(String::new, |r| format!(" ({r})"))
+            ));
+        } else if !baseline.rows.contains_key(&row.key) && row.status.defect() {
             report.failures.push(format!(
                 "defect: {} is {} (new key)",
                 row.key,
@@ -329,6 +345,41 @@ mod tests {
         ]);
         let report = gate(&run, &baseline);
         assert_eq!(report.failures.len(), 3, "{:?}", report.failures);
+    }
+
+    #[test]
+    fn gate_fails_a_crashed_worker_on_a_new_job() {
+        let baseline = Baseline::from_ledger(&Ledger::new(vec![row(
+            "corpus/a.step/import",
+            Status::Built,
+        )]));
+        let run = Ledger::new(vec![
+            row("corpus/a.step/import", Status::Built),
+            row("corpus/new.step/worker", Status::Inconclusive),
+        ]);
+        let report = gate(&run, &baseline);
+        assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+        assert!(report.failures[0].starts_with("worker: corpus/new.step/worker"));
+    }
+
+    #[test]
+    fn gate_fails_an_empty_ledger() {
+        let empty = Ledger::new(Vec::new());
+        let report = gate(&empty, &Baseline::from_ledger(&empty));
+        assert!(!report.passed());
+        assert!(report.failures[0].starts_with("empty"));
+    }
+
+    #[test]
+    fn gate_fails_a_pass_that_lost_its_volume_check() {
+        let baseline =
+            Baseline::from_ledger(&Ledger::new(vec![row("feature/hole/edit", Status::Pass)]));
+        for now in [Status::Built, Status::Inconclusive] {
+            let run = Ledger::new(vec![row("feature/hole/edit", now)]);
+            let report = gate(&run, &baseline);
+            assert_eq!(report.failures.len(), 1, "{now:?}: {:?}", report.failures);
+            assert!(report.failures[0].starts_with("regressed: feature/hole/edit"));
+        }
     }
 
     #[test]

@@ -528,8 +528,10 @@ fn judge(key: String, got: R<SolidId>, t: &Topology, twin: &Result<f64, String>,
                     };
                     Row::new(key, status, ms).detail(detail)
                 }
-                Err(error) => Row::new(key, Status::Built, ms)
-                    .detail(format!("volume {v:.6}, no twin: {error}")),
+                // Without a twin the volume goes unchecked: no success.
+                Err(error) => Row::new(key, Status::Inconclusive, ms)
+                    .reason(Some(format!("no twin: {error}")))
+                    .detail(format!("volume {v:.6}")),
             }
         }
     }
