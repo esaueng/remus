@@ -288,10 +288,18 @@ impl<'a, F: BlendFunction> Walker<'a, F> {
         } else {
             0.0
         };
+        // The law reads the station where `locate` puts it on the unmoved
+        // spine (the same wrap, so the two never straddle the seam).
+        let law_t = if self.spine.origin() > 0.0 && self.spine.length() > f64::EPSILON {
+            self.spine.unrotated(s) / self.spine.length()
+        } else {
+            t
+        };
         Ok(BlendContext {
             guide_point,
             nplan,
             t,
+            law_t,
         })
     }
 

@@ -45,6 +45,13 @@ pub struct BlendContext {
     pub nplan: Vec3,
     /// Spine parameter (arc-length fraction in \[0, 1\]).
     pub t: f64,
+    /// Where a radius law is read: the station's own arc-length fraction
+    /// along the spine. `t` counts from the walk's origin, which the seam
+    /// search can move round a closed spine
+    /// ([`crate::spine::Spine::with_origin`]); this does not, so moving the
+    /// walk's start never moves the radius profile. Equal to `t` when the
+    /// origin did not move.
+    pub law_t: f64,
 }
 
 /// Trait for blend constraint function systems.
@@ -360,7 +367,7 @@ pub struct EvolRadBlend {
 impl BlendFunction for EvolRadBlend {
     fn validate_context(&self, ctx: &BlendContext) -> Result<(), crate::BlendError> {
         self.law
-            .validate_at(ctx.t, remus_math::tolerance::Tolerance::new().linear)
+            .validate_at(ctx.law_t, remus_math::tolerance::Tolerance::new().linear)
             .map(|_| ())
     }
 
@@ -371,7 +378,7 @@ impl BlendFunction for EvolRadBlend {
         params: &BlendParams,
         ctx: &BlendContext,
     ) -> [f64; 4] {
-        let r = self.law.evaluate(ctx.t);
+        let r = self.law.evaluate(ctx.law_t);
         ConstRadBlend::value_with_radius(r, surf1, surf2, params, ctx)
     }
 
@@ -382,7 +389,7 @@ impl BlendFunction for EvolRadBlend {
         params: &BlendParams,
         ctx: &BlendContext,
     ) -> [[f64; 4]; 4] {
-        let r = self.law.evaluate(ctx.t);
+        let r = self.law.evaluate(ctx.law_t);
         ConstRadBlend::jacobian_with_radius(r, surf1, surf2, params, ctx)
     }
 
@@ -393,7 +400,7 @@ impl BlendFunction for EvolRadBlend {
         params: &BlendParams,
         ctx: &BlendContext,
     ) -> CircSection {
-        let r = self.law.evaluate(ctx.t);
+        let r = self.law.evaluate(ctx.law_t);
         ConstRadBlend::section_with_radius(r, surf1, surf2, params, ctx)
     }
 }
@@ -404,48 +411,15 @@ impl BlendFunction for EvolRadBlend {
 /// The fillet builder uses this borrowed form so an opaque custom callback is
 /// evaluated at every walker station instead of being silently replaced by a
 /// straight interpolation between its endpoints.
-///
-/// On a closed spine whose parameter origin was moved
-/// ([`crate::spine::Spine::with_origin`]), the walker's `ctx.t` counts from
-/// the new origin; `phase` is that origin as a fraction of the spine, so the
-/// law is still read at the station's own place on the spine
-/// ([`Self::law_t`]) and moving the walk's start never moves the profile.
 #[derive(Debug)]
 pub struct BorrowedEvolRadBlend<'a> {
     pub law: &'a RadiusLaw,
-    /// The walk's origin as a fraction of the spine, in `[0, 1)`; `0` for a
-    /// spine whose origin was not moved.
-    pub phase: f64,
-}
-
-impl BorrowedEvolRadBlend<'_> {
-    /// Where on the spine the law is read for the walk's fraction `t`: `t`
-    /// itself when the origin did not move, else `t + phase` wrapped once.
-    fn law_t(&self, t: f64) -> f64 {
-        if self.phase > 0.0 {
-            let shifted = t + self.phase;
-            if shifted > 1.0 {
-                shifted - 1.0
-            } else {
-                shifted
-            }
-        } else {
-            t
-        }
-    }
-
-    fn radius(&self, ctx: &BlendContext) -> f64 {
-        self.law.evaluate(self.law_t(ctx.t))
-    }
 }
 
 impl BlendFunction for BorrowedEvolRadBlend<'_> {
     fn validate_context(&self, ctx: &BlendContext) -> Result<(), crate::BlendError> {
         self.law
-            .validate_at(
-                self.law_t(ctx.t),
-                remus_math::tolerance::Tolerance::new().linear,
-            )
+            .validate_at(ctx.law_t, remus_math::tolerance::Tolerance::new().linear)
             .map(|_| ())
     }
 
@@ -456,7 +430,7 @@ impl BlendFunction for BorrowedEvolRadBlend<'_> {
         params: &BlendParams,
         ctx: &BlendContext,
     ) -> [f64; 4] {
-        ConstRadBlend::value_with_radius(self.radius(ctx), surf1, surf2, params, ctx)
+        ConstRadBlend::value_with_radius(self.law.evaluate(ctx.law_t), surf1, surf2, params, ctx)
     }
 
     fn jacobian(
@@ -466,7 +440,7 @@ impl BlendFunction for BorrowedEvolRadBlend<'_> {
         params: &BlendParams,
         ctx: &BlendContext,
     ) -> [[f64; 4]; 4] {
-        ConstRadBlend::jacobian_with_radius(self.radius(ctx), surf1, surf2, params, ctx)
+        ConstRadBlend::jacobian_with_radius(self.law.evaluate(ctx.law_t), surf1, surf2, params, ctx)
     }
 
     fn section(
@@ -476,7 +450,7 @@ impl BlendFunction for BorrowedEvolRadBlend<'_> {
         params: &BlendParams,
         ctx: &BlendContext,
     ) -> CircSection {
-        ConstRadBlend::section_with_radius(self.radius(ctx), surf1, surf2, params, ctx)
+        ConstRadBlend::section_with_radius(self.law.evaluate(ctx.law_t), surf1, surf2, params, ctx)
     }
 }
 
@@ -746,6 +720,7 @@ mod tests {
             guide_point: Point3::new(0.0, y, 0.0),
             nplan: Vec3::new(0.0, 1.0, 0.0),
             t: 0.5,
+            law_t: 0.5,
         }
     }
 
@@ -947,7 +922,7 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_evol_rad_reads_the_law_at_the_unrotated_station() {
+    fn variable_radius_reads_the_law_at_the_spine_station() {
         let (p1, p2) = make_test_planes();
         let law = RadiusLaw::Linear {
             start: 2.0,
@@ -959,37 +934,37 @@ mod tests {
             u2: 5.0,
             v2: 3.0,
         };
-        let at = |t: f64| BlendContext {
-            t,
+        // A walk whose origin moved: its fraction `t` and the spine's own
+        // `law_t` differ. The radius follows `law_t`; the section keeps `t`.
+        let ctx = BlendContext {
+            t: 0.5,
+            law_t: 0.75,
             ..make_test_context(5.0)
         };
-        let unmoved = BorrowedEvolRadBlend {
-            law: &law,
-            phase: 0.0,
+        let radius = law.evaluate(0.75);
+        let expected_value = ConstRadBlend { radius }.value(&p1, &p2, &params, &ctx);
+        let expected_section = ConstRadBlend { radius }.section(&p1, &p2, &params, &ctx);
+        let owned = EvolRadBlend {
+            law: RadiusLaw::Linear {
+                start: 2.0,
+                end: 4.0,
+            },
         };
-        let moved = BorrowedEvolRadBlend {
-            law: &law,
-            phase: 0.25,
-        };
-        // Unmoved: the walk's fraction is the law's, both ends included.
-        for t in [0.0, 0.3, 1.0] {
-            let section = unmoved.section(&p1, &p2, &params, &at(t));
-            assert_eq!(section.radius.to_bits(), law.evaluate(t).to_bits());
-        }
-        // Moved a quarter round: the walk's 0.5 is the spine's 0.75, its
-        // end (1) the spine's 0.25; the section keeps the walk's own `t`.
-        for (t, spine_t) in [(0.0, 0.25), (0.5, 0.75), (0.75, 1.0), (1.0, 0.25)] {
-            let section = moved.section(&p1, &p2, &params, &at(t));
-            assert!((section.radius - law.evaluate(spine_t)).abs() < 1e-12);
-            assert_eq!(section.t.to_bits(), t.to_bits());
-            let residual = moved.value(&p1, &p2, &params, &at(t));
-            let expected = ConstRadBlend {
-                radius: law.evaluate(spine_t),
-            }
-            .value(&p1, &p2, &params, &at(t));
-            for (a, b) in residual.iter().zip(expected) {
-                assert!((a - b).abs() < 1e-12);
-            }
+        let borrowed = BorrowedEvolRadBlend { law: &law };
+        for (value, section) in [
+            (
+                owned.value(&p1, &p2, &params, &ctx),
+                owned.section(&p1, &p2, &params, &ctx),
+            ),
+            (
+                borrowed.value(&p1, &p2, &params, &ctx),
+                borrowed.section(&p1, &p2, &params, &ctx),
+            ),
+        ] {
+            assert_eq!(value.map(f64::to_bits), expected_value.map(f64::to_bits));
+            assert_eq!(section.radius.to_bits(), radius.to_bits());
+            assert_eq!(section.t.to_bits(), 0.5f64.to_bits());
+            assert_eq!(section.radius.to_bits(), expected_section.radius.to_bits());
         }
     }
 
