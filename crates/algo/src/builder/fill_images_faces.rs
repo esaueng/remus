@@ -4185,6 +4185,53 @@ impl PlaneMaterial {
             .into_iter()
             .any(|t| !self.in_hole(self.frame.project(start + (end - start) * t)))
     }
+
+    /// [`PlaneMaterial::holds_uncrossed_segment`] with the midpoint read on
+    /// the outer wire's own lines and arcs ([`MaterialLoop::exact_side`]).
+    /// `None` when that reading does not decide: the wire holds another
+    /// curve, or the midpoint lies in a boundary band.
+    fn holds_uncrossed_segment_exactly(&self, start: Point3, end: Point3) -> Option<bool> {
+        let inside = self
+            .outer
+            .exact_side(self.frame.project(start + (end - start) * 0.5))?;
+        Some(
+            inside
+                && [0.25, 0.5, 0.75]
+                    .into_iter()
+                    .any(|t| !self.in_hole(self.frame.project(start + (end - start) * t))),
+        )
+    }
+}
+
+/// Whether a straight section of a plane face, whose line crosses the face's
+/// outer wire nowhere strictly between its ends, lies in the face's material:
+/// `Some(true)` only when that is certain.
+///
+/// Its crossings are certain only on an outline of lines and trimmed circular
+/// arcs: the caller intersects those exactly, while an untrimmed arc, an
+/// ellipse or a NURBS edge is read by its chord or by samples, and a section
+/// could cross it unseen. On such an outline the segment lies wholly inside or
+/// wholly outside the outer wire, and its midpoint, read on the wire's own
+/// lines and arcs, decides which.
+fn uncrossed_section_in_exact_outline(
+    topo: &Topology,
+    face: &remus_topology::face::Face,
+    boundary_arcs: &[Option<BoundaryArc>],
+    start: Point3,
+    end: Point3,
+    tol: f64,
+) -> Option<bool> {
+    if !matches!(face.surface(), FaceSurface::Plane { .. }) {
+        return None;
+    }
+    let exact_crossings = boundary_arcs
+        .iter()
+        .flatten()
+        .all(|(curve, .., trim, _)| matches!(curve, EdgeCurve::Circle(_)) && trim.is_some());
+    if !exact_crossings {
+        return None;
+    }
+    PlaneMaterial::new(topo, face, tol)?.holds_uncrossed_segment_exactly(start, end)
 }
 
 fn clip_line_to_face_extent(
@@ -4335,12 +4382,22 @@ fn clip_line_to_face_extent(
     let single_crossing_ok = crossings.len() == 1
         && face.inner_wires().is_empty()
         && matches!(face.surface(), FaceSurface::Plane { .. });
+    let t_eps = tol / line_len;
+    // The section's LINE may cross the outer wire's chords far beyond the
+    // section's own ends: a chord crossing is kept wherever along the line it
+    // falls. When every crossing lies at or beyond ONE end, the section
+    // itself crosses the outer wire nowhere, and the crossings bound nothing:
+    // a 1 × 1 square on an annular cap at 45°, whose sides' lines cross the
+    // chords of the cap's four quarter arcs only behind the square (#2452),
+    // clamped to an empty window and was dropped, and the cut came back with
+    // the cap whole under a separate patch over its opening.
+    let one_sided =
+        crossings.iter().all(|&t| t <= t_eps) || crossings.iter().all(|&t| t >= 1.0 - t_eps);
     if crossings.len() < 2 && !single_crossing_ok {
         // A curved face's section that crosses the boundary at most at its
         // own endpoints can still lie in the face — see
         // `segment_between_boundary_arcs`. It is then a complete in-face
         // interval on its own.
-        let t_eps = tol / line_len;
         let only_endpoint_crossings = crossings
             .iter()
             .all(|t| t.abs() <= t_eps || (t - 1.0).abs() <= t_eps);
@@ -4365,6 +4422,20 @@ fn clip_line_to_face_extent(
         if only_endpoint_crossings
             && PlaneMaterial::new(topo, face, tol)
                 .is_some_and(|material| material.holds_uncrossed_segment(line_start, line_end))
+        {
+            return Some(vec![(line_start, line_end)]);
+        }
+        // So does one whose only crossing lies beyond one of its ends, where
+        // that is certain (see `uncrossed_section_in_exact_outline`).
+        if one_sided
+            && uncrossed_section_in_exact_outline(
+                topo,
+                face,
+                &boundary_arcs,
+                line_start,
+                line_end,
+                tol,
+            ) == Some(true)
         {
             return Some(vec![(line_start, line_end)]);
         }
@@ -4454,6 +4525,14 @@ fn clip_line_to_face_extent(
                 inside.then_some((w[0], w[1]))
             })
             .collect()
+    } else if one_sided
+        && uncrossed_section_in_exact_outline(topo, face, &boundary_arcs, line_start, line_end, tol)
+            == Some(true)
+    {
+        // Crossings all on one side clamp the outermost pair below to an
+        // empty window; a holed plane face whose section lies in its
+        // material takes it whole, as with no crossing at all.
+        vec![(0.0, 1.0)]
     } else {
         // Non-plane fallback: the historical outermost pair.
         vec![(
@@ -5739,6 +5818,104 @@ mod clip_tests {
                 || (eq(e, Point3::new(5.0, 5.0, 0.0)) && eq(s, Point3::new(rim, 5.0, 0.0))),
             "clipped to interior→rim, got {s:?}..{e:?}"
         );
+    }
+
+    /// Four quarter arcs of an r circle about the origin in z = 0, trimmed,
+    /// as one wire: counter-clockwise, or clockwise for a hole.
+    fn quarter_arc_wire(topo: &mut Topology, r: f64, hole: bool) -> remus_topology::wire::WireId {
+        use std::f64::consts::FRAC_PI_2;
+        let circle =
+            Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), r).unwrap();
+        let vertices: Vec<_> = (0..4)
+            .map(|k| {
+                let p = circle.evaluate(f64::from(k) * FRAC_PI_2);
+                topo.add_vertex(Vertex::new(p, 1e-7))
+            })
+            .collect();
+        let mut edges: Vec<OrientedEdge> = (0..4)
+            .map(|k| {
+                let mut edge = Edge::new(
+                    vertices[k],
+                    vertices[(k + 1) % 4],
+                    EdgeCurve::Circle(circle.clone()),
+                );
+                let t0 = f64::from(u32::try_from(k).unwrap()) * FRAC_PI_2;
+                edge.set_trim(Some((t0, t0 + FRAC_PI_2)));
+                OrientedEdge::new(topo.add_edge(edge), true)
+            })
+            .collect();
+        if hole {
+            edges.reverse();
+            for oe in &mut edges {
+                *oe = OrientedEdge::new(oe.edge(), false);
+            }
+        }
+        topo.add_wire(Wire::new(edges, true).unwrap())
+    }
+
+    /// The annular cap of a bored tee run (#2452): an r15 outline and an
+    /// r12 bore, each four quarter arcs.
+    fn annulus_face(topo: &mut Topology) -> FaceId {
+        let outer = quarter_arc_wire(topo, 15.0, false);
+        let hole = quarter_arc_wire(topo, 12.0, true);
+        topo.add_face(Face::new(
+            outer,
+            vec![hole],
+            FaceSurface::Plane {
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                d: 0.0,
+            },
+        ))
+    }
+
+    #[test]
+    fn section_whose_line_crosses_the_chords_behind_it_is_kept_whole() {
+        // #2452: the sides of a 1 × 1 square at 45° in the annulus. Each
+        // side's line crosses the quarter arcs' chords only behind the side
+        // (the side along y = 9 meets them at x = 6 and x = −6), and the true
+        // rim not at all within it. The outermost chord pair clamped to an
+        // empty window and dropped every side, so the cap was never split.
+        let mut topo = Topology::new();
+        let face = annulus_face(&mut topo);
+        let corners = [
+            Point3::new(9.0, 9.0, 0.0),
+            Point3::new(10.0, 9.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+            Point3::new(9.0, 10.0, 0.0),
+        ];
+        for i in 0..4 {
+            let (a, b) = (corners[i], corners[(i + 1) % 4]);
+            for (s, e) in [(a, b), (b, a)] {
+                let out = clip_line_to_face_boundary(&topo, face, s, e, 1e-7);
+                assert!(out.is_some(), "side {s:?}..{e:?} dropped");
+                let segs = out.unwrap();
+                assert_eq!(segs.len(), 1, "{s:?}..{e:?}: {segs:?}");
+                let (cs, ce) = segs[0];
+                assert!(
+                    (cs - s).length() < 1e-12 && (ce - e).length() < 1e-12,
+                    "{s:?}..{e:?} clipped to {cs:?}..{ce:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn section_whose_line_crosses_the_chords_behind_it_off_the_material_is_dropped() {
+        // The same reading must not keep a section that lies off the face,
+        // its lines' chord crossings again all behind it: past the outline
+        // at 45° (r from 15.6 to 16.3), or in the bore outside the outline's
+        // chords (r from 10.7 to 11.1).
+        let mut topo = Topology::new();
+        let face = annulus_face(&mut topo);
+        for (s, e) in [
+            (Point3::new(11.0, 11.0, 0.0), Point3::new(11.5, 11.0, 0.0)),
+            (Point3::new(11.0, 11.0, 0.0), Point3::new(11.0, 11.5, 0.0)),
+            (Point3::new(7.6, 7.6, 0.0), Point3::new(8.1, 7.6, 0.0)),
+            (Point3::new(7.6, 7.6, 0.0), Point3::new(7.6, 8.1, 0.0)),
+        ] {
+            let out = clip_line_to_face_boundary(&topo, face, s, e, 1e-7);
+            assert!(out.is_none(), "{s:?}..{e:?} kept as {out:?}");
+        }
     }
 
     #[test]
