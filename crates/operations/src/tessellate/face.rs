@@ -442,7 +442,10 @@ pub(super) fn tessellate_with_uvs_floor(
                 tessellate_analytic(sphere, u_range, v_range, nu, nv, kind)
             }
         }
-        FaceSurface::Torus(torus) if torus_has_trimmed_boundary(topo, face_data)? => {
+        FaceSurface::Torus(torus)
+            if torus_has_trimmed_boundary(topo, face_data)?
+                || super::horn_torus_pole(torus).is_some() =>
+        {
             // The analytic sweep below covers the boundary's whole UV box. A
             // torus trimmed by curves that are not its iso-circles (a corner
             // blend cut by a neighbouring round) is not that box, so the

@@ -28,6 +28,7 @@
 //! giving mathematically exact G1 continuity with both adjacent faces.
 
 pub(crate) mod arc_torus;
+mod foot_torus;
 mod geometry;
 mod helpers;
 mod mitre;

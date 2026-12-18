@@ -3941,6 +3941,32 @@ pub(super) fn tessellate_nonplanar_cdt(
             );
         }
     }
+    // A horn torus (a foot-corner fillet's patch) closes on its own axis at
+    // its centre, where `u` is undefined: a boundary sample there charts at
+    // whatever `u` the rounding of its position gives, which can fold the
+    // chart polygon over the whole face. In `(u, v)` that pole is a segment
+    // along the inner equator; give each pole sample the `u` of the sample
+    // before it, so the polygon runs straight on from that side's meridian
+    // and the next step crosses the equator to the other side.
+    if let FaceSurface::Torus(torus) = face_data.surface()
+        && let Some(pole) = super::horn_torus_pole(torus)
+    {
+        let tol = remus_math::tolerance::Tolerance::default().linear;
+        let at_pole: Vec<bool> = boundary_3d
+            .iter()
+            .map(|sample| (sample.0 - pole).length() <= tol)
+            .collect();
+        if let Some(start) = at_pole.iter().position(|&pole| !pole) {
+            let n = boundary_uv.len();
+            for k in 1..n {
+                let i = (start + k) % n;
+                if at_pole[i] {
+                    boundary_uv[i].0 = boundary_uv[(i + n - 1) % n].0;
+                }
+            }
+        }
+    }
+
     // Step 2a: Unwrap periodic u across the seam for polyline boundaries.
     //
     // Analytic revolution surfaces have period TAU; a NURBS surface that is

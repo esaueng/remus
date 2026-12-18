@@ -109,6 +109,15 @@ pub(crate) use solid::{
     tessellate_solid_for_boolean_with_faces, tessellate_solid_for_measurement,
 };
 
+/// The pole of a horn torus (major radius equal to the minor, as a
+/// foot-corner fillet builds): its centre, where the inner equator closes on
+/// the axis and `u` is undefined. `None` for any other torus, however near:
+/// a ring torus's inner equator is a real circle (see
+/// [`remus_check::classify::torus_pole`]).
+pub(crate) fn horn_torus_pole(torus: &remus_math::surfaces::ToroidalSurface) -> Option<Point3> {
+    remus_check::classify::torus_pole(torus).map(|_| torus.center())
+}
+
 /// The tessellation merge map from a [`point_merge_key`] cell to its global
 /// vertex id. It is only ever looked up, inserted into and filtered, never
 /// iterated for order, so it uses the faster word-wise lookup hasher (see

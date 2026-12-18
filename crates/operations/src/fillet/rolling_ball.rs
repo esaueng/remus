@@ -2355,6 +2355,33 @@ pub fn fillet_rolling_ball_with_origins(
             }
         }
 
+        // Foot corners: two concave stripes along a base under a post's
+        // square, sharp, convex edge (see `foot_torus`). The stripes run to
+        // the vertex and a horn torus about the sharp edge closes the
+        // corner; anything outside the cell keeps the paths below.
+        let mut foot_corners: HashMap<usize, super::foot_torus::FootCorner> = HashMap::default();
+        for (&vertex_index, incident_edges) in &vertex_fillet_edges {
+            if incident_edges.len() != 2
+                || exact_corner_balls.contains_key(&vertex_index)
+                || torus_corners.contains_key(&vertex_index)
+            {
+                continue;
+            }
+            if let Some(corner) = super::foot_torus::foot_corner(
+                topo,
+                solid,
+                vertex_index,
+                incident_edges,
+                &edge_to_faces,
+                &vertex_faces,
+                &planar_edge_sides,
+                radius,
+                tol,
+            )? {
+                foot_corners.insert(vertex_index, corner);
+            }
+        }
+
         // Cap-tangency split points per torus vertex, computed now so
         // Phase 3 inserts them into cap polygons (emission reuses the same
         // source; both are pure and deterministic).
@@ -3196,6 +3223,12 @@ pub fn fillet_rolling_ball_with_origins(
         for key in &mitre_runouts {
             setback_map.remove(key);
         }
+        // A foot corner's stripes run all the way to its vertex.
+        for (&vertex_index, corner) in &foot_corners {
+            for edge_id in corner.edges {
+                setback_map.remove(&(edge_id.index(), vertex_index));
+            }
+        }
 
         for &edge_id in &filtered_edges {
             let edge = topo.edge(edge_id)?;
@@ -3693,6 +3726,14 @@ pub fn fillet_rolling_ball_with_origins(
                 if !target_set.contains(&ei) {
                     continue;
                 }
+                fillet_contact_map.insert((vi, ei, fi), pt);
+            }
+        }
+
+        // Foot corners pin their stripes' end contacts to the exact apex and
+        // base contacts the corner patch is bounded by.
+        for (&vi, corner) in &foot_corners {
+            for ((ei, fi), pt) in corner.contacts() {
                 fillet_contact_map.insert((vi, ei, fi), pt);
             }
         }
@@ -4977,8 +5018,8 @@ pub fn fillet_rolling_ball_with_origins(
             // pre-pass contacts that were intersected with that plane; the edge
             // between them is recorded as an analytic ellipse below.
             for (row, vertex) in [(0, edge.start()), (n_v - 1, edge.end())] {
-                let runs_out = planar_runout_planes
-                    .contains_key(&(edge_id.index(), vertex.index()))
+                let runs_out = foot_corners.contains_key(&vertex.index())
+                    || planar_runout_planes.contains_key(&(edge_id.index(), vertex.index()))
                     || wall_runouts.contains_key(&(edge_id.index(), vertex.index()))
                     || split_runouts
                         .get(&vertex.index())
@@ -5574,6 +5615,55 @@ pub fn fillet_rolling_ball_with_origins(
         for (&vi, contacts) in &vertex_contacts {
             let fillet_count = vertex_fillet_edges.get(&vi).map_or(0, Vec::len);
             if fillet_count < 2 {
+                continue;
+            }
+            // A foot corner closes with its horn torus, bounded by the two
+            // stripes' end sections and the base arc; it never falls through
+            // to the ball paths below.
+            if let Some(corner) = foot_corners.get(&vi) {
+                let geometry = &corner.geometry;
+                let Some((loop_points, arcs)) = geometry.boundary(tol) else {
+                    let vertex = topo.edge(corner.edges[0]).ok().and_then(|edge| {
+                        [edge.start(), edge.end()]
+                            .into_iter()
+                            .find(|candidate| candidate.index() == vi)
+                    });
+                    return Err(vertex.map_or_else(
+                        || crate::OperationsError::Unsupported {
+                            operation: "fillet",
+                            reason: "foot torus corner failed to emit".to_owned(),
+                        },
+                        |vertex| {
+                            crate::OperationsError::Blend(
+                                remus_blend::BlendError::UnsupportedVertexBlend {
+                                    vertex,
+                                    stripes: fillet_count,
+                                },
+                            )
+                        },
+                    ));
+                };
+                push_face_spec(
+                    &mut all_specs,
+                    &mut all_spec_origins,
+                    FaceSpec::Surface {
+                        vertices: loop_points,
+                        surface: FaceSurface::Torus(geometry.torus.clone()),
+                        // The torus's own normal points into the added
+                        // material, away from the ball.
+                        reversed: true,
+                        inner_wires: vec![],
+                    },
+                    FaceSpecOrigin::Generated(vec![corner.cap, corner.walls[0], corner.walls[1]]),
+                );
+                for (circle, trim, start, end) in arcs {
+                    analytic_boundary_curves.push(crate::boolean::BoundaryCurveOverride {
+                        start,
+                        end,
+                        curve: EdgeCurve::Circle(circle),
+                        trim,
+                    });
+                }
                 continue;
             }
 

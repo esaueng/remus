@@ -1545,20 +1545,43 @@ fn integrate_face_impl(
                 return Ok(band);
             }
             let full = ((0.0, std::f64::consts::TAU), (0.0, std::f64::consts::TAU));
-            let ((u_range, v_range), outline) =
-                face_uv_bounds(topo, face_id, &|p| s.project_point(p), true, true, full)?;
+            let project = |p| crate::classify::boundary::torus_uv(s, p);
+            let ((mut u_range, mut v_range), outline) =
+                face_uv_bounds(topo, face_id, &project, true, true, full)?;
             // A torus is periodic in `v` as well, so the trimming boundary has
             // to be unwrapped on that axis too or a seam-crossing band lands in
             // a different branch than the range above.
-            let mut uv = build_face_uv(
-                topo,
-                face_id,
-                |p| s.project_point(p),
-                outline,
-                true,
-                true,
-                false,
-            )?;
+            let mut uv = build_face_uv(topo, face_id, project, outline.clone(), true, true, false)?;
+            // A horn torus's patch that closes on its pole (a foot-corner
+            // fillet's apex, where `u` is undefined) runs along the inner
+            // equator there, as a pointed cone's trim runs along its apex.
+            if let Some(pole_v) = crate::classify::boundary::torus_pole(s)
+                && let Some(polar) = outline.and_then(|outline| {
+                    crate::classify::boundary::insert_pole_segments(
+                        &outline.points,
+                        pole_v,
+                        Some(std::f64::consts::TAU),
+                    )
+                })
+            {
+                uv.boundary = UvLoop::new(
+                    polar.into_iter().map(|(u, v)| Point2::new(u, v)).collect(),
+                    false,
+                    true,
+                );
+                uv.u_periodic = false;
+                let bounds = |axis: fn(Point2) -> f64| {
+                    uv.boundary
+                        .points
+                        .iter()
+                        .map(|&point| axis(point))
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                            (lo.min(x), hi.max(x))
+                        })
+                };
+                u_range = bounds(Point2::x);
+                v_range = bounds(Point2::y);
+            }
             align_torus_pockets(&mut uv, (u_range, v_range), face.inner_wires().len())?;
             by_area_mode!(
                 area_only,

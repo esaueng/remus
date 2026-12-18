@@ -85,8 +85,15 @@ fn unwrap_uv_boundary(
     u_pole: Option<f64>,
 ) -> Vec<(f64, f64)> {
     if let Some(pole_v) = u_pole
-        && let Some(with_poles) = insert_pole_segments(&uv, pole_v, u_period)
+        && let Some(mut with_poles) = insert_pole_segments(&uv, pole_v, u_period)
     {
+        // A pole on a surface closed in `v` too (a horn torus's inner
+        // equator) still needs its `v` unwrapped; on a cone there is none.
+        if let Some(period) = v_period {
+            for i in 1..with_poles.len() {
+                with_poles[i].1 = unwrap_periodic(with_poles[i - 1].1, with_poles[i].1, period);
+            }
+        }
         return with_poles;
     }
 
@@ -105,6 +112,33 @@ fn unwrap_uv_boundary(
 /// `ConicalSurface::project_point` measures `v` along the generator from the
 /// apex, so the apex — where `u` is undefined — sits at `v = 0`.
 const CONE_APEX_V: f64 = 0.0;
+
+/// A horn torus (major radius equal to the minor, a foot-corner fillet's
+/// patch) touches its own axis along its inner equator, `v = π`, where `u` is
+/// undefined: that equator is a pole as a cone's apex is.
+///
+/// The radii must be exactly equal, as the fillet builds them (both from its
+/// radius, and a rigid or scaling transform keeps them so). Any other torus,
+/// however near, has a real inner equator, a circle of radius
+/// `major − minor`: on a torus of major radius `1e6` a relative slack of
+/// `1e-12` would read a circle ten linear tolerances across as a pole.
+#[must_use]
+pub fn torus_pole(torus: &remus_math::surfaces::ToroidalSurface) -> Option<f64> {
+    (torus.major_radius().to_bits() == torus.minor_radius().to_bits())
+        .then_some(std::f64::consts::PI)
+}
+
+/// A torus point's `(u, v)`. On a horn torus `v` is read in `[0, 2π)`, so
+/// the pole's samples, which `atan2` puts at `π` or `−π` as the rounding of
+/// their height falls, all land on the pole.
+pub fn torus_uv(torus: &remus_math::surfaces::ToroidalSurface, point: Point3) -> (f64, f64) {
+    let (u, v) = torus.project_point(point);
+    if torus_pole(torus).is_some() {
+        (u, v.rem_euclid(std::f64::consts::TAU))
+    } else {
+        (u, v)
+    }
+}
 
 /// Samples within this fraction of the loop's `v` extent of the pole are the
 /// pole itself; relative so it holds at any model scale.
@@ -2470,9 +2504,9 @@ pub fn count_face_ray_crossings_cached(
                     trim,
                     cache,
                     points,
-                    |p| tor.project_point(p),
+                    |p| torus_uv(tor, p),
                     true,
-                    None,
+                    torus_pole(tor),
                 )
             })
         }
@@ -2553,9 +2587,9 @@ pub fn analytic_uv_trim_contains(
             Some(trim),
             cache,
             &hits,
-            |p| tor.project_point(p),
+            |p| torus_uv(tor, p),
             true,
-            None,
+            torus_pole(tor),
         )?,
         FaceSurface::Plane { .. } | FaceSurface::Sphere(_) | FaceSurface::Nurbs(_) => {
             return Ok(None);
@@ -3140,9 +3174,9 @@ fn surface_point_in_face_with(
             trim,
             cache,
             &hits,
-            |p| surface.project_point(p),
+            |p| torus_uv(surface, p),
             true,
-            None,
+            torus_pole(surface),
         )?,
         FaceSurface::Sphere(surface) => {
             if let Some(count) =
@@ -3187,6 +3221,34 @@ mod sphere_recheck_tests;
 
 #[cfg(test)]
 mod pinched_seam_tests;
+
+#[cfg(test)]
+mod torus_pole_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::torus_pole;
+    use remus_math::surfaces::ToroidalSurface;
+    use remus_math::vec::Point3;
+
+    /// Only a torus whose radii are exactly equal has a pole. A ring torus a
+    /// hair from horn keeps its inner equator: at major radius `1e6` and a
+    /// relative gap of `1e-12` that circle is `1e-6` across, ten linear
+    /// tolerances, and must not be read as one point.
+    #[test]
+    fn only_an_exact_horn_torus_has_a_pole() {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        for major in [1e-3, 1.0, 2.0, 1e6] {
+            let horn = ToroidalSurface::new(origin, major, major).unwrap();
+            assert_eq!(torus_pole(&horn), Some(std::f64::consts::PI), "R = {major}");
+            for gap in [5e-13, 1e-12, 1e-9] {
+                let ring = ToroidalSurface::new(origin, major, major * (1.0 - gap)).unwrap();
+                assert_eq!(torus_pole(&ring), None, "R = {major}, gap {gap}");
+            }
+        }
+        let ordinary = ToroidalSurface::new(origin, 5.0, 1.0).unwrap();
+        assert_eq!(torus_pole(&ordinary), None);
+    }
+}
 
 #[cfg(test)]
 mod uv_loop_center_tests {
