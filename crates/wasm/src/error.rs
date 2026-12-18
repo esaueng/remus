@@ -1576,11 +1576,16 @@ fn describe_blend_site(
             middle,
         } => {
             let handle = edge_id_to_u32(*edge);
+            let through = middle.map_or_else(String::new, |middle| {
+                format!(
+                    " through {}",
+                    short_point(middle.x(), middle.y(), middle.z())
+                )
+            });
             let text = format!(
-                "edge {handle} is a {curve} from {} to {} through {}",
+                "edge {handle} is a {curve} from {} to {}{through}",
                 short_point(start.x(), start.y(), start.z()),
                 short_point(end.x(), end.y(), end.z()),
-                short_point(middle.x(), middle.y(), middle.z())
             );
             let value = serde_json::json!({
                 "kind": "edge",
@@ -1588,7 +1593,7 @@ fn describe_blend_site(
                 "curve": curve,
                 "start": point_json(*start),
                 "end": point_json(*end),
-                "middle": point_json(*middle),
+                "middle": middle.map(point_json),
             });
             (text, value)
         }

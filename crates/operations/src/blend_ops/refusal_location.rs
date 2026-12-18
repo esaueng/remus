@@ -49,8 +49,9 @@ pub enum RefusalSite {
         start: Point3,
         /// Its end vertex's position.
         end: Point3,
-        /// The point halfway along its parameter range.
-        middle: Point3,
+        /// The point halfway along its stored parameter range; `None` for an
+        /// edge other than a line that stores no trim.
+        middle: Option<Point3>,
     },
     /// A face: the support the blend could not trim or run on.
     Face {
@@ -165,10 +166,10 @@ fn edge_site(topo: &Topology, edge: EdgeId) -> Result<RefusalSite, OperationsErr
     let data = topo.edge(edge)?;
     let start = topo.vertex(data.start())?.point();
     let end = topo.vertex(data.end())?.point();
-    let (t0, t1) = data.domain_with_endpoints(start, end);
-    let middle = data
-        .curve()
-        .evaluate_with_endpoints(0.5 * (t0 + t1), start, end);
+    let middle = data.strict_domain().ok().map(|(t0, t1)| {
+        data.curve()
+            .evaluate_with_endpoints(0.5 * (t0 + t1), start, end)
+    });
     Ok(RefusalSite::Edge {
         edge,
         curve: data.curve().type_tag(),
@@ -208,6 +209,9 @@ mod tests {
 
     use super::*;
     use crate::primitives::make_box;
+    use remus_math::curves::Circle3D;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::vertex::Vertex;
 
     #[test]
     fn locates_a_vertex_with_the_edges_meeting_there() {
@@ -298,7 +302,32 @@ mod tests {
             0.5 * (start.y() + end.y()),
             0.5 * (start.z() + end.z()),
         );
-        assert!((*middle - mid).length() < 1e-12);
+        let middle = middle.expect("a line has a middle");
+        assert!((middle - mid).length() < 1e-12);
+    }
+
+    #[test]
+    fn an_edge_without_a_stored_range_has_no_middle() {
+        let mut topo = Topology::new();
+        let circle =
+            Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 2.0).unwrap();
+        let start = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1.0e-7));
+        let end = topo.add_vertex(Vertex::new(circle.evaluate(1.0), 1.0e-7));
+        let mut arc = Edge::new(start, end, EdgeCurve::Circle(circle.clone()));
+        let untrimmed = topo.add_edge(arc.clone());
+        let RefusalSite::Edge { curve, middle, .. } = edge_site(&topo, untrimmed).unwrap() else {
+            panic!("an edge site");
+        };
+        assert_eq!(curve, "circle");
+        assert!(middle.is_none());
+
+        arc.set_trim(Some((0.0, 1.0)));
+        let trimmed = topo.add_edge(arc);
+        let RefusalSite::Edge { middle, .. } = edge_site(&topo, trimmed).unwrap() else {
+            panic!("an edge site");
+        };
+        let middle = middle.expect("a trimmed arc has a middle");
+        assert!((middle - circle.evaluate(0.5)).length() < 1e-12);
     }
 
     #[test]
