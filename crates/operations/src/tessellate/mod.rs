@@ -111,10 +111,11 @@ pub(crate) use solid::{
 
 /// The pole of a horn torus (major radius equal to the minor, as a
 /// foot-corner fillet builds): its centre, where the inner equator closes on
-/// the axis and `u` is undefined. `None` for any other torus.
+/// the axis and `u` is undefined. `None` for any other torus, however near:
+/// a ring torus's inner equator is a real circle (see
+/// [`remus_check::classify::torus_pole`]).
 pub(crate) fn horn_torus_pole(torus: &remus_math::surfaces::ToroidalSurface) -> Option<Point3> {
-    let major = torus.major_radius();
-    ((major - torus.minor_radius()).abs() <= 1e-12 * major).then(|| torus.center())
+    remus_check::classify::torus_pole(torus).map(|_| torus.center())
 }
 
 /// The tessellation merge map from a [`point_merge_key`] cell to its global

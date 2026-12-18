@@ -116,9 +116,16 @@ const CONE_APEX_V: f64 = 0.0;
 /// A horn torus (major radius equal to the minor, a foot-corner fillet's
 /// patch) touches its own axis along its inner equator, `v = π`, where `u` is
 /// undefined: that equator is a pole as a cone's apex is.
+///
+/// The radii must be exactly equal, as the fillet builds them (both from its
+/// radius, and a rigid or scaling transform keeps them so). Any other torus,
+/// however near, has a real inner equator, a circle of radius
+/// `major − minor`: on a torus of major radius `1e6` a relative slack of
+/// `1e-12` would read a circle ten linear tolerances across as a pole.
+#[must_use]
 pub fn torus_pole(torus: &remus_math::surfaces::ToroidalSurface) -> Option<f64> {
-    let major = torus.major_radius();
-    ((major - torus.minor_radius()).abs() <= 1e-12 * major).then_some(std::f64::consts::PI)
+    (torus.major_radius().to_bits() == torus.minor_radius().to_bits())
+        .then_some(std::f64::consts::PI)
 }
 
 /// A torus point's `(u, v)`. On a horn torus `v` is read in `[0, 2π)`, so
@@ -3214,6 +3221,34 @@ mod sphere_recheck_tests;
 
 #[cfg(test)]
 mod pinched_seam_tests;
+
+#[cfg(test)]
+mod torus_pole_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::torus_pole;
+    use remus_math::surfaces::ToroidalSurface;
+    use remus_math::vec::Point3;
+
+    /// Only a torus whose radii are exactly equal has a pole. A ring torus a
+    /// hair from horn keeps its inner equator: at major radius `1e6` and a
+    /// relative gap of `1e-12` that circle is `1e-6` across, ten linear
+    /// tolerances, and must not be read as one point.
+    #[test]
+    fn only_an_exact_horn_torus_has_a_pole() {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        for major in [1e-3, 1.0, 2.0, 1e6] {
+            let horn = ToroidalSurface::new(origin, major, major).unwrap();
+            assert_eq!(torus_pole(&horn), Some(std::f64::consts::PI), "R = {major}");
+            for gap in [5e-13, 1e-12, 1e-9] {
+                let ring = ToroidalSurface::new(origin, major, major * (1.0 - gap)).unwrap();
+                assert_eq!(torus_pole(&ring), None, "R = {major}, gap {gap}");
+            }
+        }
+        let ordinary = ToroidalSurface::new(origin, 5.0, 1.0).unwrap();
+        assert_eq!(torus_pole(&ordinary), None);
+    }
+}
 
 #[cfg(test)]
 mod uv_loop_center_tests {
