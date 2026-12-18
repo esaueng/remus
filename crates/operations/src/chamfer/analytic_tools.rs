@@ -21,7 +21,7 @@ use remus_topology::{
     Topology,
     builder::make_polygon_wire,
     edge::{EdgeCurve, EdgeId},
-    explorer::{solid_edges, solid_faces},
+    explorer::solid_faces,
     face::{Face, FaceId, FaceSurface},
     solid::SolidId,
     vertex::VertexId,
@@ -1011,10 +1011,9 @@ fn corner_tools_with_distances(
 /// - Curved end faces (an edge running on tangentially into a round) let the
 ///   chip run onto them, no farther along the edge than their conservative
 ///   extent; an unknown extent stays behind the vertex.
-/// - No end face means the ridge continues between the same two supports.
-///   The bound is read at the far end of the selected collinear pieces
-///   (`seeds`); an unselected continuation, or one that is not a single
-///   edge, stops the chip at the vertex.
+/// - A ridge can continue between the supports even where a curved face
+///   touches its split vertex. Follow only selected collinear pieces,
+///   retaining incident face bounds. Stop at any unselected continuation.
 fn end_half_spaces(
     topo: &Topology,
     solid: SolidId,
@@ -1028,6 +1027,7 @@ fn end_half_spaces(
     let faces = solid_faces(topo, solid)?;
     let adjacency = topo.build_adjacency(solid)?;
     let mut visited = BTreeSet::from([edge]);
+    let mut bounds = Vec::new();
     let mut vertex = vertex;
     loop {
         let at = topo.vertex(vertex)?.point();
@@ -1049,48 +1049,15 @@ fn end_half_spaces(
                 ends.push(face);
             }
         }
-        if ends.is_empty() {
-            // The ridge runs on through the vertex: follow it only along the
-            // selection, whose chip the cutter may take.
-            let mut next = Vec::new();
-            for candidate in solid_edges(topo, solid)? {
-                if visited.contains(&candidate) {
-                    continue;
-                }
-                let data = topo.edge(candidate)?;
-                if data.start() != vertex && data.end() != vertex {
-                    continue;
-                }
-                let pair = adjacency.faces_for_edge(candidate);
-                if pair.len() == 2 && supports.contains(&pair[0]) && supports.contains(&pair[1]) {
-                    next.push(candidate);
-                }
-            }
-            let [following] = next.as_slice() else {
-                return Ok(vec![(at, along)]);
-            };
-            if !seeds.contains(following) {
-                return Ok(vec![(at, along)]);
-            }
-            let data = topo.edge(*following)?;
-            if !matches!(data.curve(), EdgeCurve::Line) {
-                return Ok(vec![(at, along)]);
-            }
-            visited.insert(*following);
-            vertex = if data.start() == vertex {
-                data.end()
-            } else {
-                data.start()
-            };
-            continue;
-        }
-        let mut bounds = Vec::new();
         let mut curved = Vec::new();
         for &face in &ends {
             let data = topo.face(face)?;
             match data.effective_plane_normal() {
                 Some(normal) if normal.dot(along) > tol.angular => bounds.push((at, normal)),
-                Some(_) => return Ok(vec![(at, along)]),
+                Some(_) => {
+                    bounds.push((at, along));
+                    return Ok(bounds);
+                }
                 None => curved.push(face),
             }
         }
@@ -1105,10 +1072,45 @@ fn end_half_spaces(
             .map(|(n, lo, hi)| (n * lo).max(n * hi))
             .sum::<f64>();
             if !reach.is_finite() {
-                return Ok(vec![(at, along)]);
+                bounds.push((at, along));
+                return Ok(bounds);
             }
             bounds.push((at + along * reach.max(0.0), along));
         }
+        // A face touching just the vertex does not give us permission
+        // to cut through a different edge on the same two supports.
+        let mut next = Vec::new();
+        for (candidate, pair) in adjacency.edge_faces_iter() {
+            if visited.contains(&candidate)
+                || pair.len() != 2
+                || !pair.contains(&supports[0])
+                || !pair.contains(&supports[1])
+            {
+                continue;
+            }
+            let data = topo.edge(candidate)?;
+            if data.start() == vertex || data.end() == vertex {
+                next.push(candidate);
+            }
+        }
+        if next.is_empty() && !ends.is_empty() {
+            return Ok(bounds);
+        }
+        if let [following] = next.as_slice()
+            && seeds.contains(following)
+        {
+            let data = topo.edge(*following)?;
+            if matches!(data.curve(), EdgeCurve::Line) {
+                visited.insert(*following);
+                vertex = if data.start() == vertex {
+                    data.end()
+                } else {
+                    data.start()
+                };
+                continue;
+            }
+        }
+        bounds.push((at, along));
         return Ok(bounds);
     }
 }
@@ -1234,5 +1236,73 @@ fn same_carrier(topo: &Topology, first: FaceId, second: FaceId) -> bool {
             }
         }
         FaceSurface::Nurbs(_) | FaceSurface::Sphere(_) | FaceSurface::Torus(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod end_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::compound_ops::fuse_solids;
+    use crate::heal::unify_faces_checked;
+    use crate::primitives::{make_box, make_cylinder};
+    use crate::transform::transform_solid;
+
+    #[test]
+    fn a_tangent_boss_cannot_mask_the_unselected_straight_continuation() {
+        let mut topo = Topology::new();
+        let block = make_box(&mut topo, 53.0, 69.0, 26.0).unwrap();
+        transform_solid(&mut topo, block, &Mat4::translation(-7.0, -3.0, 0.0)).unwrap();
+        let boss = make_cylinder(&mut topo, 6.0, 39.0).unwrap();
+        transform_solid(&mut topo, boss, &Mat4::translation(22.0, 60.0, 0.0)).unwrap();
+        let solid = fuse_solids(&mut topo, &[block, boss]).unwrap();
+        unify_faces_checked(&mut topo, solid).unwrap();
+        assert!(
+            crate::validate::validate_solid(&topo, solid)
+                .unwrap()
+                .is_valid()
+        );
+
+        // The cylinder touches the split at (22, 66, 26). Its extent
+        // reaches six units past the split in either direction.
+        let split = Point3::new(22.0, 66.0, 26.0);
+        let mut pieces = Vec::new();
+        for id in remus_topology::explorer::solid_edges(&topo, solid).unwrap() {
+            let edge = topo.edge(id).unwrap();
+            if !matches!(edge.curve(), EdgeCurve::Line) {
+                continue;
+            }
+            for (v, far) in [(edge.start(), edge.end()), (edge.end(), edge.start())] {
+                let at = topo.vertex(v).unwrap().point();
+                let dir = (at - topo.vertex(far).unwrap().point())
+                    .normalize()
+                    .unwrap();
+                if (at - split).length() < 1e-8 && dir.x().abs() > 0.999 {
+                    pieces.push((id, v, dir));
+                }
+            }
+        }
+        assert_eq!(pieces.len(), 2);
+        let adjacency = topo.build_adjacency(solid).unwrap();
+        let both = [pieces[0].0, pieces[1].0];
+        for (id, v, dir) in pieces {
+            let supports = adjacency.faces_for_edge(id).try_into().unwrap();
+            let allows = |seeds: &[EdgeId]| {
+                let bounds = end_half_spaces(&topo, solid, id, v, supports, dir, seeds).unwrap();
+                bounds
+                    .iter()
+                    .all(|(p, n)| (split + dir - *p).dot(*n) <= Tolerance::new().linear)
+            };
+            // The boss extent alone also admits this point. Require the
+            // far block face to bound the selected chain in each direction.
+            let terminal_x = if dir.x() > 0.0 { 46.0 } else { -7.0 };
+            let bounds = end_half_spaces(&topo, solid, id, v, supports, dir, &both).unwrap();
+            assert!(bounds.iter().any(|(p, n)| {
+                (p.x() - terminal_x).abs() <= Tolerance::new().linear
+                    && n.dot(dir) > 1.0 - Tolerance::new().angular
+            }));
+            assert!(allows(&both));
+            assert!(!allows(&[id]));
+        }
     }
 }
