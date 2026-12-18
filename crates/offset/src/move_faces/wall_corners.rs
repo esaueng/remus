@@ -173,7 +173,10 @@ struct SectionPlane {
     turn: f64,
     /// The edit moves or replaces the face's plane.
     moved: bool,
+    /// Outer bounds for possible overlap, including untrimmed circle extrema.
     heights: [f64; 2],
+    /// Heights witnessed by vertices on the connected face.
+    vertex_heights: [f64; 2],
     /// `-1` when the face's material lies on the side `normal` points to.
     outward: f64,
     /// The face's boundary vertices in the section.
@@ -332,18 +335,22 @@ fn heights(topo: &Topology, face: FaceId, frame: &Frame) -> Result<Option<[f64; 
     Ok((range[0] <= range[1]).then_some(range))
 }
 
-/// The 2D coordinates of a face's boundary vertices.
+/// Record the section coordinates and return the vertex height span.
 fn section_points(
     topo: &Topology,
     face: FaceId,
     frame: &Frame,
     points: &mut Vec<[f64; 2]>,
-) -> Result<(), OffsetError> {
+) -> Result<[f64; 2], OffsetError> {
+    let mut range = [f64::INFINITY, f64::NEG_INFINITY];
     for vertex in remus_topology::explorer::face_vertices(topo, face)? {
         let delta = topo.vertex(vertex)?.point() - frame.origin;
         points.push([delta.dot(frame.u), delta.dot(frame.v)]);
+        let height = delta.dot(frame.w);
+        range[0] = range[0].min(height);
+        range[1] = range[1].max(height);
     }
-    Ok(())
+    Ok(range)
 }
 
 /// The crossing of two lines, if they are not parallel, with the sine of
@@ -804,8 +811,13 @@ fn beyond_hidden_corner(
             })
     };
     let covers = |plane: &SectionPlane| {
-        plane.heights[0] <= span[0] + tolerance.linear
+        // Unknown reach and the full circle of a trimmed arc can both
+        // widen the overlap scan. Neither proves the face reaches that far.
+        plane.heights.iter().all(|h| h.is_finite())
+            && plane.heights[0] <= span[0] + tolerance.linear
             && plane.heights[1] >= span[1] - tolerance.linear
+            && plane.vertex_heights[0] <= span[0] + tolerance.linear
+            && plane.vertex_heights[1] >= span[1] - tolerance.linear
     };
     [(first, second), (second, first)]
         .iter()
@@ -1021,7 +1033,7 @@ pub(super) fn certify<V: std::ops::Deref<Target = [FaceId]>>(
                 }
             };
             let mut points = Vec::new();
-            section_points(topo, face, &frame, &mut points)?;
+            let vertex_heights = section_points(topo, face, &frame, &mut points)?;
             span_points.extend_from_slice(&points);
             planes.push(SectionPlane {
                 face,
@@ -1032,6 +1044,7 @@ pub(super) fn certify<V: std::ops::Deref<Target = [FaceId]>>(
                 turn: before.turn.max(after.turn),
                 moved: moves,
                 heights: face_heights,
+                vertex_heights,
                 outward,
                 points,
             });
@@ -1211,6 +1224,7 @@ mod tests {
             turn: 0.0,
             moved: false,
             heights: [0.0, 10.0],
+            vertex_heights: [0.0, 10.0],
             outward: 1.0,
             points: points.to_vec(),
         }
@@ -1543,6 +1557,32 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn unknown_corner_heights_cannot_prove_coverage() {
+        let radii = Radii {
+            before: 9.0,
+            after: 9.0,
+        };
+        let capped = |_: &SectionPlane, _: &SectionPlane| Bond {
+            meet: false,
+            cap: true,
+        };
+        for (from, to) in [(1.0, 0.75), (0.75, 1.0)] {
+            let mut planes = seed_69(from, to);
+            let exempt = |planes: &[SectionPlane]| {
+                beyond_hidden_corner(planes, 0, 2, SPAN, radii, &capped, Tolerance::new())
+            };
+            assert!(exempt(&planes));
+            // The overlap scan uses an unbounded interval for an unreadable edge.
+            planes[1].heights = [f64::NEG_INFINITY, f64::INFINITY];
+            assert!(!exempt(&planes));
+            // A short arc may have its entire carrier circle in the scan.
+            planes[1].heights = [-5.0, 15.0];
+            planes[1].vertex_heights = [0.0, 5.0];
+            assert!(!exempt(&planes));
+        }
+    }
+
     impl SectionPlane {
         fn clone_for_test(&self) -> Self {
             Self {
@@ -1554,6 +1594,7 @@ mod tests {
                 turn: self.turn,
                 moved: self.moved,
                 heights: self.heights,
+                vertex_heights: self.vertex_heights,
                 outward: self.outward,
                 points: self.points.clone(),
             }
