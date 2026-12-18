@@ -217,9 +217,13 @@ impl Spine {
         &self.edges
     }
 
-    /// Map a global spine parameter `s in [0, length]` to `(edge_index, local_t in [0,1])`.
+    /// The station `s` of the walk (counted from the origin
+    /// [`Spine::with_origin`] moved to) as a station of the unrotated spine,
+    /// clamped to `[0, length]`: where [`Spine::locate`] and everything
+    /// evaluated through it put `s`. `s` itself, clamped, when the origin did
+    /// not move.
     #[must_use]
-    pub fn locate(&self, s: f64) -> (usize, f64) {
+    pub fn unrotated(&self, s: f64) -> f64 {
         let mut s_clamped = s.clamp(0.0, self.length);
         if self.origin > 0.0 {
             s_clamped += self.origin;
@@ -227,6 +231,13 @@ impl Spine {
                 s_clamped -= self.length;
             }
         }
+        s_clamped
+    }
+
+    /// Map a global spine parameter `s in [0, length]` to `(edge_index, local_t in [0,1])`.
+    #[must_use]
+    pub fn locate(&self, s: f64) -> (usize, f64) {
+        let s_clamped = self.unrotated(s);
         for i in 0..self.edges.len() {
             let s0 = self.params[i];
             let s1 = self.params[i + 1];
@@ -362,6 +373,29 @@ mod tests {
             spine.evaluate(&topo, spine.length()).unwrap(),
             topo.vertex(v0).unwrap().point()
         );
+    }
+
+    #[test]
+    fn unrotated_wraps_where_locate_does() {
+        let mut topo = Topology::new();
+        let v0 = topo.add_vertex(Vertex::new(Point3::new(0.0, 0.0, 0.0), 1e-7));
+        let v1 = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, 0.0), 1e-7));
+        let v2 = topo.add_vertex(Vertex::new(Point3::new(1.0, 1.0, 0.0), 1e-7));
+        let v3 = topo.add_vertex(Vertex::new(Point3::new(0.0, 1.0, 0.0), 1e-7));
+        let edges = [(v0, v1), (v1, v2), (v2, v3), (v3, v0)]
+            .map(|(a, b)| topo.add_edge(Edge::new(a, b, EdgeCurve::Line)));
+        let unmoved = Spine::from_chain(&topo, edges.to_vec()).unwrap();
+        assert_eq!(unmoved.length().to_bits(), 4.0f64.to_bits());
+        assert_eq!(unmoved.unrotated(1.5).to_bits(), 1.5f64.to_bits());
+        let moved = unmoved.with_origin(3.0);
+        // Station 1 + 4 ulp counted from 3 lies just past the spine's start,
+        // where `locate` puts it (the first edge), never at its end.
+        let s = 1.0 + 4.0 * f64::EPSILON;
+        let station = moved.unrotated(s);
+        assert!(station > 0.0 && station < 1e-12, "{station}");
+        assert_eq!(moved.locate(s).0, 0);
+        assert_eq!(moved.unrotated(0.0).to_bits(), 3.0f64.to_bits());
+        assert_eq!(moved.unrotated(4.0).to_bits(), 3.0f64.to_bits());
     }
 
     #[test]
