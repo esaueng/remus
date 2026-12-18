@@ -371,6 +371,7 @@ export const remuskernel_reverseShape: (a: number, b: number) => [number, number
 export const remuskernel_revolve: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
 export const remuskernel_revolveDetailed: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
 export const remuskernel_revolveJournaled: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
+export const remuskernel_rotateSolid: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
 export const remuskernel_runHealPipeline: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const remuskernel_runHealPipelineJournaled: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const remuskernel_sampleEdge: (a: number, b: number, c: number) => [number, number, number, number];
@@ -441,6 +442,7 @@ export const remuskernel_transformDetailed: (a: number, b: number, c: number, d:
 export const remuskernel_transformFace: (a: number, b: number, c: number, d: number) => [number, number];
 export const remuskernel_transformSolid: (a: number, b: number, c: number, d: number) => [number, number];
 export const remuskernel_transformWire: (a: number, b: number, c: number, d: number) => [number, number];
+export const remuskernel_translateSolid: (a: number, b: number, c: number, d: number, e: number) => [number, number];
 export const remuskernel_trimSheetBySheet: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const remuskernel_trimSheetBySolid: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const remuskernel_unifyFaces: (a: number, b: number) => [number, number, number];

@@ -2149,49 +2149,56 @@ pub(super) fn validate_boolean_result_with_tolerance(
     }
 
     // Orientation sense (H-9b): every edge shared by exactly two faces must
-    // be used once forward and once reversed (RAW wire sense, ignoring the
-    // face's `reversed` flag). Edge-use COUNTS cannot see this — a face
-    // wound the wrong way still uses each edge exactly twice — so a
-    // misoriented result passes every structural gate above with the correct
-    // volume and face count.
+    // be used once each way in EFFECTIVE sense (`is_forward != is_reversed`;
+    // the stored winding follows the stored surface normal, and the face's
+    // `reversed` flag mirrors both). Edge-use COUNTS cannot see this: a face
+    // wound the wrong way still uses each edge exactly twice, so a
+    // misoriented result could pass every structural gate above with the
+    // correct volume and face count.
     //
-    // CALIBRATION — READ BEFORE TOUCHING. Three gate shapes were tried
+    // CALIBRATION: READ BEFORE TOUCHING. Three gate shapes were tried
     // against the boolean suite, and all three misfire:
     //
     // 1. Raw same-sense edge pairs (zero threshold): fires on HEALTHY
-    //    results. The correct tray-cut GFA result carries 4 on ordinary
-    //    planar faces (the assembler's `reversed`-face pairing convention);
-    //    57 failures.
-    // 2. Winding-vs-normal disagreement per face: ALSO fires on healthy
-    //    results. The tray-cut target build itself (outer-minus-inner box
-    //    cut, no tool) trips it, and so does the CORRECT torus-notch cut
-    //    below (its kept toroidal band reads dot=-26.6: the chord-sampled
-    //    Newell polygon of a 128-point partial-torus loop disagrees with
-    //    the analytic normal at the centroid — a measurement artifact of
-    //    sampling a curved loop with straight chords, not a misoriented
-    //    face). 45 failures.
+    //    results. RAW wire sense ignores the `reversed` flag, so a correctly
+    //    emitted reversed face pairs same-sense with its neighbours; the
+    //    correct tray-cut GFA result carries 4 on ordinary planar faces.
+    //    57 failures. Only the effective sense is meaningful.
+    // 2. Winding-vs-normal disagreement per face (polygon Newell normal of
+    //    the outer wire against the surface normal at its centroid): ALSO
+    //    fires on healthy results. One polygon normal against one surface
+    //    normal does not read the sense of a curved patch: the CORRECT
+    //    torus-notch cut keeps a toroidal band whose polygon disagrees with
+    //    the normal at its centroid. 45 failures.
     // 3. The conjunction (pair AND miswound face, torus-scoped): still
-    //    fires on the correct torus-notch cut (8/8 pairs touch the
-    //    dot=-26.6 band). The Newell-vs-normal signal cannot separate the
-    //    H-9b fuse defect (dot=-0.430) from a healthy partial-torus band
-    //    (dot=-26.6) — same sign, larger magnitude on the HEALTHY face.
+    //    fires on the correct torus-notch cut, whose pairs touch that band.
     //
-    // The defect class is real (H-9b: torus×box fuse, 7 faces, correct
-    // volume, closed 2-manifold, 4 same-sense shared edges, one face with
-    // dot=-0.430) but this site cannot separate it from the assembler's own
-    // conventions and the Newell-sampling artifact without a per-face
-    // ground truth the validator does not currently provide. So there is
-    // NO orientation gate here by design — not an omission. The H-9b shape
-    // is pinned as a characterization test below (`torus_box_fuse_...`),
-    // and a future ground truth (e.g. UV-space winding, or the signed-volume
-    // orientation probes in `validate.rs`, which integrate rather than
-    // sample chords) should gate here once it separates the two cases.
+    // The H-9b torus×box fuse (7 faces, correct volume, closed 2-manifold)
+    // was read as misoriented through signals 1 and 2, and neither shows a
+    // defect. Its planar notch wall read dot = -157.4 only because the
+    // Newell sum there ran over consecutive pairs without the closing
+    // segment, which makes the reading depend on placement; summed over
+    // the closed polygon every planar face agrees with its plane. Its
+    // torus band reads negative for the curved-patch reason in item 2,
+    // while local analytic probes (effective normal against the torus's
+    // outward normal, points just inside and outside classified) agree on
+    // the band away from the box. The test
+    // `torus_box_fuse_orientation_characterization` pins those readings and
+    // the effective edge senses. It does not certify the trim near the
+    // box, its seams or the whole boundary, so it is no proof of
+    // correctness either, and no defect has been shown on this shape.
     //
-    // What DOES catch orientation problems today: `validate_solid` (winding
-    // Warning + Euler Warning fire on the H-9b shape post-hoc; on this path
-    // only while a Warn listener is live) and the signed-volume orientation
-    // probes. Neither refuses — that refusal is
-    // the missing piece, tracked by H-9b rather than implemented here.
+    // There is NO orientation gate here by design, not by omission: no
+    // signal tried separates a misoriented result from these healthy
+    // readings at this site. A future gate needs effective edge senses plus
+    // a per-face ground truth that holds on curved faces (UV-space winding,
+    // or local material probes), not a chord-sampled polygon normal.
+    //
+    // What reports orientation today, post-hoc and without refusing:
+    // `validate_solid`'s shell orientation check (effective edge senses, an
+    // Error) and its face winding check (the polygon heuristic of item 2, a
+    // Warning, which flags the H-9b torus band). On this path they are read
+    // only while a Warn listener is live.
 
     Ok(())
 }

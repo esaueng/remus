@@ -8463,6 +8463,35 @@ class RemusKernel {
         }
     }
     /**
+     * Rotate a solid (in place) by `degrees` about the line through
+     * `(pivotX, pivotY, pivotZ)` along `(axisX, axisY, axisZ)`, by the
+     * right-hand rule.
+     *
+     * The kernel builds the rotation, so it is exact: every analytic face
+     * keeps its exact carrier, and quarter turns about a coordinate axis are
+     * exact bit for bit. Prefer this to `transformSolid` with a hand-written
+     * matrix, whose rounded `cos`/`sin` reads as a slight stretch.
+     *
+     * # Errors
+     *
+     * Returns an error if the solid handle is invalid, the axis has zero
+     * length, or any value is not finite.
+     * @param {number} solid
+     * @param {number} axis_x
+     * @param {number} axis_y
+     * @param {number} axis_z
+     * @param {number} degrees
+     * @param {number} pivot_x
+     * @param {number} pivot_y
+     * @param {number} pivot_z
+     */
+    rotateSolid(solid, axis_x, axis_y, axis_z, degrees, pivot_x, pivot_y, pivot_z) {
+        const ret = wasm.remuskernel_rotateSolid(this.__wbg_ptr, solid, axis_x, axis_y, axis_z, degrees, pivot_x, pivot_y, pivot_z);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Run a custom sequence of healing operators on a solid.
      *
      * `steps` names built-in operators, executed in order: `fix_shape`,
@@ -10005,6 +10034,24 @@ class RemusKernel {
         const ptr0 = passArrayF64ToWasm0(matrix, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.remuskernel_transformWire(this.__wbg_ptr, wire, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Move a solid (in place) by `(dx, dy, dz)`.
+     *
+     * # Errors
+     *
+     * Returns an error if the solid handle is invalid or an offset is not
+     * finite.
+     * @param {number} solid
+     * @param {number} dx
+     * @param {number} dy
+     * @param {number} dz
+     */
+    translateSolid(solid, dx, dy, dz) {
+        const ret = wasm.remuskernel_translateSolid(this.__wbg_ptr, solid, dx, dy, dz);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }

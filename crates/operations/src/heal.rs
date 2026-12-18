@@ -1862,19 +1862,14 @@ pub fn unify_faces_checked(
 /// Which merges a scoped unification ([`unify_faces_checked_scoped`])
 /// carries out.
 pub(crate) struct UnifyScope<'a> {
-    /// Keep one shared ruling as the seam of a cylinder or cone group whose
-    /// merge would otherwise leave a full-turn band with no seam (two
-    /// boss-wall pieces split along two rulings by a boolean).
-    pub(crate) keep_band_seam: bool,
     /// Merge only groups of planar faces: curved faces keep their pieces.
     pub(crate) planar_only: bool,
     /// Merge a group only when this accepts its faces.
     pub(crate) allow: &'a dyn Fn(&[FaceId]) -> bool,
 }
 
-/// [`unify_faces_checked`] restricted to the groups `scope` allows, and
-/// optionally keeping a full-turn band's seam. Every merge it carries out is
-/// the same as [`unify_faces_checked`]'s.
+/// [`unify_faces_checked`] restricted to the groups `scope` allows. Every
+/// merge it carries out is the same as [`unify_faces_checked`]'s.
 ///
 /// # Errors
 /// Returns an error if a topology lookup fails.
@@ -1885,7 +1880,6 @@ pub(crate) fn unify_faces_checked_scoped(
 ) -> Result<UnifyFacesReport, crate::OperationsError> {
     let input_errors = crate::validate::validate_solid(topo, solid)?.error_count();
     let mut plan = plan_unify(topo, solid)?;
-    plan.keep_band_seam = scope.keep_band_seam;
     let mut kept = Vec::with_capacity(plan.merge_groups.len());
     for group in std::mem::take(&mut plan.merge_groups) {
         let faces: Vec<FaceId> = group.iter().map(|&at| plan.all_face_ids[at]).collect();
@@ -2127,11 +2121,6 @@ struct UnifyPlan<V> {
     /// group's first face, so a caller choosing that carrier
     /// ([`unify_faces_with_history_where`]) moves its face to the front.
     merge_groups: Vec<Vec<usize>>,
-    /// Keep one shared ruling of a cylinder or cone group as the merged
-    /// face's seam when dropping every shared edge would leave a full-turn
-    /// band with no seam (see [`band_seam_ruling`]). Off for every public
-    /// entry point, which keep their merges byte for byte.
-    keep_band_seam: bool,
 }
 
 impl<V> UnifyPlan<V> {
@@ -2172,7 +2161,6 @@ fn plan_unify(
             all_face_ids,
             edge_face_map: std::collections::BTreeMap::new(),
             merge_groups: Vec::new(),
-            keep_band_seam: false,
         });
     }
 
@@ -2402,7 +2390,6 @@ fn plan_unify(
         all_face_ids,
         edge_face_map,
         merge_groups,
-        keep_band_seam: false,
     })
 }
 
@@ -2526,7 +2513,13 @@ fn apply_unify<V: std::ops::Deref<Target = [FaceId]>>(
                 internal_edges.insert(edge_idx);
             }
         }
-        let kept_seam = if plan.keep_band_seam && seam_u.is_none() {
+        // A group whose shared edges include every ruling between its
+        // pieces would merge into a full-turn band with no seam: one loop
+        // round the axis the outer wire and the other an inner wire, which
+        // the periodic tessellator cannot close and the ray classifier reads
+        // as a hole in the outer loop (every crossing of the wall dropped).
+        // One shared ruling stays as the merged face's seam.
+        let kept_seam = if seam_u.is_none() {
             band_seam_ruling(
                 topo,
                 &group_face_ids,

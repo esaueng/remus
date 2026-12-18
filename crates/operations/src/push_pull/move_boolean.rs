@@ -1510,9 +1510,9 @@ impl Finish {
     ) -> Result<(Topology, SolidId), Disagreement> {
         let mut topo = Topology::new();
         let copied = crate::copy::copy_solid_between_with_entity_map(fused_topo, &mut topo, fused)?;
-        let (keep_band_seam, planar_only) = match self {
-            Self::Unified => (true, false),
-            Self::PlanesUnified => (false, true),
+        let planar_only = match self {
+            Self::Unified => false,
+            Self::PlanesUnified => true,
             Self::Fused => return Ok((topo, copied.solid)),
         };
         // The copy's faces, keyed by index, to the fused body's descents.
@@ -1543,7 +1543,6 @@ impl Finish {
             true
         };
         let scope = crate::heal::UnifyScope {
-            keep_band_seam,
             planar_only,
             allow: &allow,
         };

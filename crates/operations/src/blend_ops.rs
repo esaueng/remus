@@ -19,7 +19,10 @@ use crate::OperationsError;
 use crate::evolution::EvolutionMap;
 
 pub(crate) mod preview_checks;
+mod refusal_location;
 mod runout_clearance;
+
+pub use refusal_location::{RefusalSite, locate_blend_refusal};
 
 thread_local! {
     static DISPLAY_ONLY_BLENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
