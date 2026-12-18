@@ -140,10 +140,12 @@ pub(crate) fn chamfer_with_origins(
             reason: "no edges specified for chamfer".into(),
         });
     }
-    let planar = remus_topology::transaction::run_transacted(topo, |t| {
-        chamfer_core(t, solid, edges, ChamferDistances::Symmetric(distance))
-    });
-    finish_with_curved_corner(topo, solid, edges, distance, planar)
+    keeping_ridge_continuations(topo, solid, edges, distance, |topo| {
+        let planar = remus_topology::transaction::run_transacted(topo, |t| {
+            chamfer_core(t, solid, edges, ChamferDistances::Symmetric(distance))
+        });
+        finish_with_curved_corner(topo, solid, edges, distance, planar)
+    })
 }
 
 /// Asymmetric chamfer: `d1` on the first adjacent face, `d2` on the second.
@@ -189,14 +191,41 @@ pub(crate) fn chamfer_asymmetric_with_origins(
             reason: "no edges specified for chamfer".into(),
         });
     }
-    let planar = remus_topology::transaction::run_transacted(topo, |t| {
-        chamfer_core(t, solid, edges, ChamferDistances::Asymmetric { d1, d2 })
-    });
-    if d1.to_bits() == d2.to_bits() {
-        finish_with_curved_corner(topo, solid, edges, d1, planar)
-    } else {
-        planar
+    keeping_ridge_continuations(topo, solid, edges, d1.max(d2), |topo| {
+        let planar = remus_topology::transaction::run_transacted(topo, |t| {
+            chamfer_core(t, solid, edges, ChamferDistances::Asymmetric { d1, d2 })
+        });
+        if d1.to_bits() == d2.to_bits() {
+            finish_with_curved_corner(topo, solid, edges, d1, planar)
+        } else {
+            planar
+        }
+    })
+}
+
+/// Run `chamfer`, then refuse its result, with the arena restored, when it
+/// bevelled an unselected edge continuing a selected edge's ridge between
+/// the same two faces (#2443).
+fn keeping_ridge_continuations(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    distance: f64,
+    chamfer: impl FnOnce(&mut Topology) -> Result<(SolidId, BlendFaceOrigins), OperationsError>,
+) -> Result<(SolidId, BlendFaceOrigins), OperationsError> {
+    let continuations = crate::blend_ops::ridge_continuation::RidgeContinuations::sample(
+        topo, solid, edges, distance,
+    )?;
+    if continuations.is_empty() {
+        return chamfer(topo);
     }
+    let snapshot = remus_topology::transaction::RollbackSnapshot::capture(topo);
+    let (result, origins) = chamfer(topo)?;
+    if let Err(refusal) = continuations.require_kept(topo, result, edges) {
+        snapshot.restore(topo);
+        return Err(refusal);
+    }
+    Ok((result, origins))
 }
 
 fn finish_with_curved_corner(
