@@ -1,0 +1,405 @@
+# Editing features of imported solids
+
+Status: approved 2026-12-18. Phase 0 in progress.
+
+Goal: a user imports a STEP file into OpenZCAD, selects any face, and gets
+the feature it belongs to with its dimensions. They can then delete that
+feature or change its dimensions. "Any" is the target: fillets, chamfers,
+holes, bosses, pockets, slots, pads and faces that belong to no named
+feature, whichever CAD system wrote the file. Whatever cannot be edited
+says why.
+
+This plan builds on
+[direct-blend-editing-research.md](../design/direct-blend-editing-research.md)
+(recognition, resize and unfillet of blends on dumb solids) and the
+[edit-capability program](edit-capability-program.md) (verify-after ladder,
+independent oracle, nightly qualification). It changes their scope in three
+ways:
+
+- **Delete works on any set of faces, not only on recognized blends.**
+  Removing a set of faces and closing the gap is the primitive. Recognition
+  only proposes which faces form a feature and what its dimensions are.
+- **Every blend and chamfer edit is delete plus rebuild.** A fillet radius or
+  chamfer distance edit removes the feature to its sharp edge and blends
+  again. Holes, bosses and pockets keep their exact direct edits.
+- **Imported geometry is often approximate.** Other CAD systems store
+  fillets as B-spline fits, and Remus's own walked fillets are fits. The plan
+  adopts a measured-tolerance policy for those, reported to the user,
+  instead of refusing them (see [Exactness policy](#exactness-policy)).
+
+## Where it stands
+
+Measured on main at `deb8cc1d8` with two throwaway probes (phase 0 turns
+them into a committed ledger). Each part was built natively, written to
+STEP and read back, so no history survives.
+
+### Feature matrix
+
+Every result that built was checked against the volume of the same part
+built fresh at the edited dimension (relative error under `1e-6`).
+
+| Feature | Delete | Dimension edit |
+| --- | --- | --- |
+| Through hole | `defeature` | radius: `resize_cylindrical_face` |
+| Blind hole | `defeature` | depth: `move_faces` on the floor |
+| Counterbore | `defeature` | bore radius: `resize_cylindrical_face` |
+| Round boss | `defeature` | height: `move_faces`; radius: `resize_cylindrical_face` |
+| Rectangular pocket | `defeature` | depth: `move_faces` |
+| Rectangular pad | `defeature` | height: `move_faces` |
+| Through slot | **refused**: the split top faces would have to be merged | width: `move_faces` |
+| Spherical dimple | `defeature` | no resize route |
+| Fillet, straight edge | all three routes | radius: `resize_blend` |
+| Fillet, three edges at a corner (sphere corner) | blend group only | radius: `resize_blend` |
+| Fillet, hole rim (torus) | all three routes | radius: `resize_blend` |
+| Fillet, boss foot (concave torus) | all three routes | radius: `resize_blend` |
+| Chamfer, straight edge | `defeature`, blend group | distance: **refused** (`resize_blend` reads the plane as a non-blend) |
+| Chamfer, hole rim | not tested: `chamfer` refuses to create one on an inner wire | — |
+| Pipe-tee seam fillet (runs out at both ends) | **refused** by every route | **refused** |
+
+The three delete routes are `defeature`, `remove_blends`, and
+`recognize_blend_cluster` followed by `remove_blend_cluster`.
+
+### Pipe-tee fillet
+
+The pipe tee comes from an OpenZCAD session (`pipe-tee-10-mm-fillet.step`,
+R10 on the outer seam of an equal Ø30 tee). It fails on four independent
+counts, each of which recurs elsewhere:
+
+1. **Recognition.** The band narrows to a point where the two pipes are
+   tangent. Within about 1.8 mm of each tip no section centre can be
+   measured, so its rails fail the rolling-ball contact test. The recognizer
+   then reads the band as a walked transition, which it accepts only beside
+   an exact band.
+2. **Sharp form.** `SharpCarrier` is a line or a circle. This sharp seam is
+   two half ellipses (`exact_cylinder_cylinder`). Unequal radii give a
+   quartic with no closed form.
+3. **Delete.** `defeature` extends only planar neighbours, and these
+   neighbours are cylinders.
+4. **Fit accuracy.** The R10 band is up to 0.053 mm off a true R10 rolling
+   ball, measured as distance from the ball-centre curve, worst in the
+   middle of a section. A fresh Remus fillet of the sharp tee shows the same
+   error: 5.7e-4 mm at R2, 4.2e-3 mm at R4 and 5.3e-2 mm at R10. The
+   recognizer accepts at most `1e-3 · R`, which is 0.01 mm at R10. The cause
+   is not established. Measured section centres sit about 0.1 mm off the
+   closed form near the seam's quarter points.
+
+### Fixture corpus
+
+All 46 STEP fixtures in `crates/io/tests/data` were read, and
+`recognize_blend_cluster` was run seeded from every face. The table lists
+the files where editing stops. `mambo_b1_untrimmed_nurbs.step` does not
+import.
+
+| File | Faces | What blocks editing |
+| --- | ---: | --- |
+| `shapr3d_hammer_holder.step` | 160 | 115 seeds refused. 77 meet a freeform face outside the circular-section family; 38 meet a tangent edge that is neither a rolling contact nor a continuation. None of its 42 NURBS faces is an elementary surface at `1e-6` (21 of degree (2, 1), 13 of degree (3, 1), 8 of degree (3, 3)). |
+| `multicavity_cavity_{0,1}`, `scoop_cavity_{0,1}` | 9 each | 14 NURBS faces that are exact planes, degree (1, 3), refused as freeform. |
+| `openzcad_e_nurbs_fillet_plate.step` | 10 | 4 NURBS fillets, degree (2, 1), unproven. |
+| `openzcad_e_analytic_fillet_plate.step` | 10 | 4 cylinder fillets recognized in 4 groups, none removable (reason not yet read). |
+| `oring_nested_holes.step` | 47 | 8 fillets recognized, none removable: "the band rolls on 4 non-blend supports". |
+| `lipfuse_*_lip.step` | 49 each | 37 seeds without a sharp form: 21 corners where no band ends, 16 supports with no closed-form carrier (cones). |
+| `complex_rational_half_cylinder.step` | 4 | An exact rational half cylinder that `recognize_surface` does not read as a cylinder at `1e-6`. |
+
+Files that edit well: the lip-fuse and wall-cut bodies, the bin boxes (all
+groups recognized and removable) and `Gentle-Gecko-W-Fillet.step` (one group
+of 7 members, including two walked transitions).
+
+### What the evidence says
+
+The gap is not the list of feature types: most kinds edit today. It is:
+
+1. Faces stored as splines, by the exporting CAD system or by Remus's own
+   walked blends.
+2. Fail-closed recognition that refuses a whole group when it reaches one
+   face it cannot prove.
+3. A delete that closes the gap only with planar neighbours.
+4. A few missing operations: chamfer resize, merging split faces after a
+   delete, chamfers on inner wires, and sharp edges that are neither lines
+   nor circles.
+
+## Exactness policy
+
+The kernel's rule is exact or refuse. That rule cannot reach "everything":
+the hammer holder's fillets are B-spline fits, and so are Remus's walked
+and run-out bands. The policy, approved by the owner on 2026-12-18:
+
+- **Recognize against a bounded tolerance, in two tiers.** A face is read
+  as a blend or chamfer when a whole-face bound on its deviation from that
+  form (see [layer 3](#3-blend-recognition-from-any-source); sampled
+  residuals alone never qualify) is within:
+  - **recognized:** up to `t₁ = max(0.01 mm, 1e-3 · R)` (the model's
+    length unit, with `R` the blend radius). Every edit is allowed.
+  - **approximate:** above `t₁`, up to `t₂ = max(t₁, 1e-2 · R)`. Below
+    R1 mm, `t₂ = t₁` and the tier is empty, so the tiers never overlap.
+    The face is offered for edits that replace it whole: delete, and blend
+    resize as delete plus rebuild. The measured radius and the bound are
+    shown to the user before the edit runs. No edit keeps the old surface
+    and builds on it.
+
+  Past `t₂` the face is not a blend; it can still be deleted as a face
+  set (layer 2), which needs no recognition. Elementary normalization uses
+  `max(1e-6, 1e-5 · size)` and the conditions in
+  [layer 1](#1-elementary-normalization).
+- **Report quality.** Every edit result carries a quality value,
+  `exact` or `approximate { max_deviation, sources }`, the way face moves
+  already carry `face_move_quality`. OpenZCAD shows it, as it already shows
+  the "approximate fillet" warning.
+- **Exact stays exact.** An edit whose inputs and intersections are exact
+  produces an exact result. Approximation enters only from approximate
+  inputs or a sampled intersection, and the reported deviation is bounded,
+  not estimated.
+- **No silent mesh fallback.** Every edit uses `FallbackPolicy::Refuse`. An
+  approximate result is still a B-rep that passes strict validation.
+
+## Architecture
+
+Six layers. Each is useful on its own and can ship alone.
+
+### 1. Elementary normalization
+
+Rewrite NURBS faces and edges that are planes, cylinders, cones, spheres or
+tori, within the normalization tolerance, as exact carriers. It exists as
+`heal::custom::convert_to_elementary` and as the `convertToElementary`
+binding, but no import or edit path runs it.
+
+- **Rebuild the trims, not only the carrier.** Today the converter calls
+  `set_surface` and leaves every pcurve as it was
+  (`crates/heal/src/custom/convert_to_elementary.rs`). A NURBS face's pcurves
+  are in its `[0, 1]`-style parameter space; after the carrier becomes a
+  cylinder or sphere the same numbers mean other points. A conversion
+  therefore re-derives every pcurve of the face on the new carrier (or drops
+  it where the edge's 3D curve is authoritative), keeps the face's
+  orientation against the new carrier's natural normal, and runs the strict
+  SameParameter check on every edge use. Any failure rolls the whole
+  conversion back; zero carrier deviation alone never certifies it.
+- Run it in the STEP reader behind an option that is on by default for
+  editable imports and off for plain viewing imports (translator,
+  `lazy:io`). Also offer it as a journaled
+  core edit for bodies already in the session.
+- Fix what it misses: the rational half cylinder; NURBS planes of degree
+  (1, 3).
+- Record the measured deviation per converted face, which feeds the quality
+  report.
+
+### 2. Face-set delete (general defeature)
+
+`delete_faces(solid, faces)` removes any connected set of faces and closes
+the gap from the faces kept around it. It generalizes `defeature`, which
+handles planar neighbours, three-plane corners and analytic bands. Following
+SM'02 (predict, then heal, as in §4 of the research design):
+
+1. **Wound.** Find the loops between deleted and kept faces.
+2. **Extend.** Extend every kept face that borders the wound over its own
+   carrier. This is exact for analytic carriers, which are whole surfaces. A
+   NURBS carrier is extended only inside its untrimmed domain. Beyond that
+   domain the delete refuses, or, under the policy, extends by a measured
+   construction marked approximate.
+3. **Predict edges.** Each pair of kept faces that become neighbours meets
+   along the intersection of their carriers. Use the exact pairs in
+   `analytic_intersection` (`exact_cylinder_cylinder` for the tee). Otherwise
+   use the boolean's section curve, marked approximate. Pick the branch that
+   lies in the wound's region.
+4. **Predict vertices.** Triple intersections of kept carriers. A vertex
+   where two neighbours are tangent (a run-out tip) stays as it is.
+5. **Rewrite topology.** Replace each wound chain in a kept face's wire with
+   the predicted edges. Merge kept faces that end up on one carrier and
+   share an edge; this covers the slot, whose top faces are split. Remove
+   inner wires the deleted faces closed (a hole's rim on a plane).
+6. **Check.** Run strict validation and a closed manifold mesh. A global
+   intrusion test makes sure no new edge or extended face passes through a
+   face outside the wound. The volume change must have the sign the
+   feature's material sense demands.
+7. **Branches are decided once, unambiguously, or refused.** For every
+   predicted edge, enumerate all branches of the carriers' intersection
+   that reach the wound's region (exact pairs list them all; a sampled
+   section is used only when its branch count is certified). Exactly one
+   branch may connect the predicted vertices inside the region bounded by
+   the deleted faces; zero or several is a typed refusal
+   (`ambiguous_closure`), never a choice.
+8. **Independent witness.** The verify-after rung's witness may not reuse
+   the predicted edges or patches (`verify_after.rs` requires a second,
+   independent construction). It is built from the source and the kept
+   carriers alone, inside a region `B` around the deleted faces. `B` is a
+   union of small convex cells covering the deleted faces, each grown by its
+   own extent so it holds the closure of its piece of the gap, and split
+   until each cell meets only the deleted faces and their kept neighbours. A
+   single box would not do: around the tee's outer band it reaches the bore.
+   When the split budget runs out, the rung declines. Each kept neighbour's
+   carrier, extended across `B`, bounds a material side. Inside `B` the
+   material `M` is the intersection of those sides where the sharp edges the delete restores
+   are convex, and their union where they are concave, read from the
+   neighbours' convexity at the wound; a wound that needs both declines. The
+   witness is `(S ∖ B) ∪ (M ∩ B)`, built with the exact boolean from the
+   solids each side bounds within `B`, so the boolean engine, not the
+   prediction, decides which branch closes the gap. Beyond `bodies_agree`,
+   points sampled in `B` on both sides of each predicted edge must classify
+   as the kept carriers' material sides say. A wrong branch closes a
+   different region, which fails the comparison or the probes.
+
+Faces a blend consumed whole cannot be recreated (Parasolid documents the
+same limit), so such a delete refuses with a typed reason.
+
+Tier: core (edits live handles and the journal).
+
+### 3. Blend recognition from any source
+
+Extend `blend_cluster` recognition beyond exact bands and Remus's stored
+sampled carriers:
+
+- **Measure any NURBS face as a rolling-ball candidate.** Fit circles to
+  sections across the face, both parameter directions, with the residual
+  measured. Find the supports by tangency, and check every section centre
+  against both supports' closed forms.
+- **Bound the whole face, not samples.** Section residuals find the
+  candidate form; they do not qualify it. A face qualifies only with a
+  conservative bound over its whole parameter domain: the face's NURBS split
+  into Bézier patches and each patch's control hull bounded against the
+  candidate's closed form (a canal surface's distance from its centre curve,
+  a plane, a cone), using the rounding-inclusive Bernstein bounds the kernel
+  already has (`crates/geometry/src/bounds/`). Patches the bound cannot
+  decide are split, within a work budget; what is left undecided makes the
+  face unproven.
+- **Run-out bands.** Sections that collapse at a vertex where the supports
+  are tangent are accepted, but only through that whole-face bound. In
+  particular the stretch between the last section that resolves and the tip
+  is bounded like any other patch, so a bulge there disqualifies the face.
+- **Variable radius, setbacks and vertex blends** are accepted as corner
+  patches only when every boundary edge is a cross edge of a recognized band
+  and the patch's interior is bounded against a corner form (a sphere for an
+  equal-radius three-way corner, otherwise the patch stays unproven for
+  edits that keep it; it can still be deleted with its group).
+- **Fail closed per face, not per neighbourhood.** A face that cannot be
+  proven is reported as an unrecognized face. Groups that do not need it are
+  still recognized.
+- **Fix the run-out fillet fit.** Find out why the R10 band is 0.053 mm off,
+  and bring it within the recognized tier, so Remus can read back what it
+  builds. This changes newly built fillets only. Files already written, such
+  as the R10 tee in this plan, keep their 0.053 mm (`5.3e-3 · R`) band and
+  land in the approximate tier.
+
+Tier: core (reads live handles; `blend_cluster` declares core).
+
+### 4. Feature model
+
+One read-only entry point, `feature_at(solid, face)`, returns the feature
+the face belongs to:
+
+- `Blend`: fillet (constant or variable) or chamfer, with radius or
+  distances, supports, convexity and sharp edges.
+- `Axial`: hole, counterbore, countersink, round boss, with stages, radii,
+  depths and through or blind.
+- `Prismatic`: pocket, slot, pad, rib, with profile, extent and floor.
+- `Pattern`: repeated instances of one of the above.
+- `Faces`: anything else. The face or its smooth-connected region has no
+  parameters but can still be deleted, moved, offset or replaced.
+
+Each feature lists its editable parameters and whether it can be deleted.
+Recognition follows §5 of the research design, the certificate model:
+recognized parameters are re-derived immediately before an edit, and a
+stale certificate refuses. It replaces the heuristic `Feature` list in
+`feature_recognition.rs` as the edit input, which stays as a UI hint.
+
+Tier: core.
+
+### 5. Edits
+
+| Edit | Route |
+| --- | --- |
+| Delete any feature or face set | layer 2 |
+| Blend radius, chamfer distance | delete to sharp (layer 2), blend again (`fillet_cascade` or `chamfer`), through the blend-group route so dependent blends are rebuilt |
+| Hole or boss radius | `resize_cylindrical_face` (exists) |
+| Depth, height, width, offset | `move_faces` / multi-face moves (exist) |
+| Countersink angle, cone radii | new: rebuild the stage's cone (research design §5.3) |
+| Move a feature | delete (layer 2), then apply the moved feature volume `V` with the exact boolean |
+| Copy or pattern a feature | keep the original; apply each new instance of `V` with the exact boolean (never through the delete) |
+| Draft angle | `draft` through blend groups (exists for planar walls) |
+
+The blend-group route needs sharp edges of any kind, not only lines and
+circles. Layer 2's predicted edges supply them, so `SharpCarrier` gains
+ellipses and general section curves.
+
+Every edit runs the verify-after ladder of the edit-capability program when
+its certificate refuses `unproven`.
+
+Tier: core.
+
+### 6. API and OpenZCAD
+
+Core bindings, direct and in `executeBatch`:
+
+- `featureAt(faceId)`: kind, faces, parameters, editable parameters,
+  deletable, quality.
+- `deleteFaces(faceIds, options)`: journaled, typed refusals, face, edge and
+  vertex evolution.
+- `editFeature(spec)`: one entry that dispatches to the edits above.
+
+OpenZCAD, which lives in its own repository, shows a feature panel for any
+selected face of an imported body. It records each edit as a history
+feature against persistent face references, shows the quality value, and
+shows a refusal's reason on the face it names (`locate_blend_refusal`
+already locates blend refusals).
+
+## Phases
+
+Each phase ends with its measures green in CI.
+
+| Phase | Work | Exit |
+| --- | --- | --- |
+| 0. Baseline | Commit the probes as a corpus ledger tool: per file and face, the recognition outcome, delete outcome and edit outcome, with volume against a fresh build where one exists. Add a STEP round-trip family to `edit-qualify` and `blend-qualify`. Diagnose the unread refusals: the analytic fillet plate, the O-ring bands, chamfer resize, chamfer on an inner wire. | Ledger and baselines committed and gated in CI. |
+| 1. Normalization | Layer 1, with the exactness policy's tolerance and deviation report. | The 14 NURBS planes and the rational half cylinder read as elementary. No exact fixture changes. |
+| 2. Delete, analytic neighbours | Layer 2 for analytic kept faces, exact intersections, branch disambiguation, face merging, run-out vertices, the independent witness rung. | Through slot and both pipe-tee fillets (the existing fixture and a fresh one) delete to the sharp tee. Every feature in the matrix deletes by face set. A wound whose neighbours meet along two branches near it (two crossing cylinders) refuses `ambiguous_closure`. |
+| 3. Delete, NURBS neighbours | Layer 2 with NURBS kept faces and sampled intersections under the policy. | A delete on each corpus file's recognized groups. |
+| 4. Recognition | Layer 3, and the run-out fit fix. | A tee filleted fresh after the fix and round-tripped through STEP is recognized at R2, R4 and R10. The existing R10 fixture (0.053 mm) is recognized in the approximate tier with its bound reported. Hammer holder fillets that meet the bound are recognized; the rest stay unproven, each with a typed reason. |
+| 5. Edits | Layers 4 and 5: chamfer resize, blend resize on any recognized blend, feature move, copy and pattern. | Every row of the matrix edits. The existing R10 tee fixture resizes to R8 and R12 by delete plus rebuild, against a tee filleted fresh at that radius. Copy and pattern leave the original in place (material checked at the original and at every instance). |
+| 6. API | Layer 6 bindings and contract tests; hand-off to OpenZCAD. | Bindings in the WASM package with contract tests through both batch envelopes. |
+
+Phases 1 and 2 are independent and can run in parallel. Phase 5 needs
+phases 2 and 4.
+
+## Measures
+
+- Zero `wrong` results in the qualifiers and the corpus ledger: a result
+  that builds and differs from its twin is P0.
+- The corpus ledger's editable-face rate, per file and overall, cannot fall
+  in CI.
+- Every refusal is typed with a reason that names the face or edge.
+- Interactive budget: a delete or edit on a part of up to 200 faces
+  previews in under 200 ms at the median (to be measured in phase 0, not
+  assumed).
+
+## WASM size
+
+Layers 2 to 5 are core and add code to the kernel. Each PR states its growth
+in a `WASM-Size:` line, as the size gate requires. Normalization at import
+runs in the translator (`lazy:io`); a recognizer that only reads documents
+could move to a lazy module later.
+
+## Risks
+
+- **Tangent and near-tangent re-intersection.** A run-out tip is tangent
+  contact, where intersection branches are ill-conditioned. The tip vertex
+  is kept as it is, never recomputed.
+- **Branch selection.** A pair of carriers can meet along several curves.
+  An ambiguous closure refuses instead of choosing, and the witness is built
+  without the prediction, so a wrong branch cannot confirm itself.
+- **Normalization corrupting trims.** A carrier swap that keeps stale
+  pcurves builds faces that look right and evaluate wrong. Conversion
+  rebuilds and checks trims, all or nothing.
+- **Extending NURBS faces** is never exact. Phase 3 is gated on the policy.
+- **Destroyed supports.** A blend that consumed a whole face cannot be
+  undone. This is a typed refusal, as in Parasolid.
+- **Blend-on-blend ordering** without history can be cyclic. Refuse such
+  groups rather than guess an order.
+- **Tolerance creep.** The policy bounds and reports deviation. The
+  qualifiers' oracle keeps its own tight bands, so a looser recognizer
+  cannot hide a wrong result.
+
+## Decisions
+
+Approved by the owner on 2026-12-18:
+
+1. The [exactness policy](#exactness-policy): recognize features bounded
+   within `t₁ = max(0.01 mm, 1e-3 · R)`, and offer delete-and-rebuild edits
+   on ones bounded within `t₂ = max(t₁, 1e-2 · R)`, with the bound reported.
+2. Normalization at import is on by default for editable imports and off
+   for plain viewing imports.
