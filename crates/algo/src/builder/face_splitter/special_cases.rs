@@ -1958,6 +1958,100 @@ pub(super) fn sphere_closed_loop_interior(
     Some(sphere.center() + radial * sphere.radius())
 }
 
+/// Interior point on the torus sub-face that one closed section loop bounds
+/// (a box top crossing a handle's tube: the dipped part of the tube).
+///
+/// The loop's 3D centroid is no probe here: a plane section's centroid lies
+/// on the cutting plane, on the other solid's boundary and off the torus, so
+/// the disc would be classified by a point that is on neither (the handle
+/// dipping into a lid kept its sunken piece). Instead the loop is lifted into
+/// the torus's `(u, v)` chart continuously, each sample within half a period
+/// of the one before, and the probe is the chart point inside it farthest in
+/// space from the loop. A loop whose lift does not close winds round a period
+/// and bounds no disc: `None`.
+fn torus_closed_loop_interior(
+    surface: &FaceSurface,
+    edges: &[OrientedPCurveEdge],
+) -> Option<Point3> {
+    use std::f64::consts::{PI, TAU};
+    const SAMPLES_PER_EDGE: u32 = 48;
+
+    let FaceSurface::Torus(torus) = surface else {
+        return None;
+    };
+    if edges.is_empty() {
+        return None;
+    }
+    let wrap = |delta: f64| (delta + PI).rem_euclid(TAU) - PI;
+    let mut points = Vec::new();
+    let mut polygon: Vec<remus_math::vec::Point2> = Vec::new();
+    for edge in edges {
+        for sample in 0..SAMPLES_PER_EDGE {
+            let fraction = f64::from(sample) / f64::from(SAMPLES_PER_EDGE);
+            let point = super::super::pcurve_compute::evaluate_edge_at_t(
+                &edge.curve_3d,
+                edge.start_3d,
+                edge.end_3d,
+                edge.traversal_domain(),
+                fraction,
+            );
+            let (u, v) = torus.project_point(point);
+            let (u, v) = match polygon.last() {
+                Some(prev) => (prev.x() + wrap(u - prev.x()), prev.y() + wrap(v - prev.y())),
+                None => (u, v),
+            };
+            points.push(point);
+            polygon.push(remus_math::vec::Point2::new(u, v));
+        }
+    }
+    // The lift must come back to where it started: a loop round the tube or
+    // round the axis ends a whole period away.
+    let (first, last) = (*polygon.first()?, *polygon.last()?);
+    let closing_u = last.x() + wrap(first.x() - last.x());
+    let closing_v = last.y() + wrap(first.y() - last.y());
+    if (closing_u - first.x()).abs() > PI || (closing_v - first.y()).abs() > PI {
+        return None;
+    }
+    let (mut u_lo, mut u_hi, mut v_lo, mut v_hi) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for p in &polygon {
+        u_lo = u_lo.min(p.x());
+        u_hi = u_hi.max(p.x());
+        v_lo = v_lo.min(p.y());
+        v_hi = v_hi.max(p.y());
+    }
+    if !(u_hi - u_lo > 0.0 && v_hi - v_lo > 0.0) || u_hi - u_lo >= TAU || v_hi - v_lo >= TAU {
+        return None;
+    }
+    let search = |n: u32| -> Option<Point3> {
+        let mut best: Option<(f64, Point3)> = None;
+        for iu in 1..n {
+            let u = (u_hi - u_lo).mul_add(f64::from(iu) / f64::from(n), u_lo);
+            for iv in 1..n {
+                let v = (v_hi - v_lo).mul_add(f64::from(iv) / f64::from(n), v_lo);
+                let uv = remus_math::vec::Point2::new(u, v);
+                if !super::super::classify_2d::point_in_polygon_2d(uv, &polygon) {
+                    continue;
+                }
+                let p = torus.evaluate(u, v);
+                let clearance = points
+                    .iter()
+                    .map(|q| (*q - p).length())
+                    .fold(f64::INFINITY, f64::min);
+                if best.is_none_or(|(b, _)| clearance > b) {
+                    best = Some((clearance, p));
+                }
+            }
+        }
+        best.map(|(_, p)| p)
+    };
+    search(16).or_else(|| search(128))
+}
+
 // ---------------------------------------------------------------------------
 // Periodic faces take `split_periodic_face_into_bands` below; the disc-loop
 // interpretation in `split_face_with_internal_loops` applies to plane faces
@@ -3872,6 +3966,7 @@ pub(super) fn split_face_with_internal_loops(
             let centroid = nested_interior_by_loop[li]
                 .or_else(|| cylinder_cone_loop_interior(surface, loop_edges))
                 .or_else(|| sphere_closed_loop_interior(surface, loop_edges))
+                .or_else(|| torus_closed_loop_interior(surface, loop_edges))
                 .unwrap_or(centroid);
             // Offset along the face normal by a small amount to ensure
             // the point is clearly inside the opposing solid (not on the
