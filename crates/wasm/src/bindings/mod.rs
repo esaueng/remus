@@ -52,6 +52,8 @@ mod ambiguous_rim_move_tests;
 #[cfg(test)]
 mod batch_optional_args_tests;
 #[cfg(test)]
+mod batch_plan_support;
+#[cfg(test)]
 mod blend_edge_coherence_tests;
 #[cfg(test)]
 mod blend_refusal_location_tests;
@@ -111,6 +113,8 @@ mod sketch_validation_tests;
 mod snapshot_tests;
 #[cfg(test)]
 mod sphere_boss_seam_fillet_tests;
+#[cfg(test)]
+mod sphere_plan_tests;
 #[cfg(test)]
 mod sphere_torus_orientation_tests;
 #[cfg(test)]

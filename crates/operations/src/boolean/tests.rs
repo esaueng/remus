@@ -11919,6 +11919,110 @@ fn two_face_gate_refuses_a_flat_nurbs_double_sheet() {
     );
 }
 
+/// The two-face exception admits a whole sphere as its two hemispheres (a
+/// concentric ball cut from a ball leaves one as its outer shell), but not
+/// the same shell turned inside out: both faces reversed keep their edge
+/// senses opposite, so only the enclosed volume's sign tells them apart.
+#[test]
+fn two_face_gate_admits_a_ball_and_refuses_it_inside_out() {
+    for radius in [0.01, 1.0, 100.0] {
+        let mut topo = Topology::new();
+        let ball = crate::primitives::make_sphere(&mut topo, radius, 16).unwrap();
+        let shell = topo.solid(ball).unwrap().outer_shell();
+        let faces = topo.shell(shell).unwrap().faces().to_vec();
+        assert_eq!(faces.len(), 2, "a ball is two hemispheres");
+        validate_boolean_result(&topo, ball)
+            .unwrap_or_else(|e| panic!("radius {radius}: the ball is refused: {e}"));
+        for face in faces {
+            topo.face_mut(face).unwrap().set_reversed(true);
+        }
+        let error = validate_boolean_result(&topo, ball).unwrap_err();
+        assert!(
+            error.to_string().contains("only 2 faces"),
+            "radius {radius}: the inside-out ball must be refused: {error}"
+        );
+    }
+}
+
+/// A thin two-face shell turned inside out encloses far less than its
+/// extent cubed: a cone of radius 0.001 and height 2000 (its lateral face
+/// and base disc) holds `2.1e-3` against an extent of 2000, whose
+/// negligible volume (`8`) once admitted it inside out. The sign alone
+/// decides.
+#[test]
+fn two_face_gate_refuses_a_thin_shell_inside_out() {
+    let mut topo = Topology::new();
+    let needle = crate::primitives::make_cone(&mut topo, 0.001, 0.0, 2000.0).unwrap();
+    let shell = topo.solid(needle).unwrap().outer_shell();
+    let faces = topo.shell(shell).unwrap().faces().to_vec();
+    assert_eq!(faces.len(), 2, "a pointed cone is its side and its base");
+    validate_boolean_result(&topo, needle).unwrap_or_else(|e| panic!("the needle is refused: {e}"));
+    for face in faces {
+        let reversed = topo.face(face).unwrap().is_reversed();
+        topo.face_mut(face).unwrap().set_reversed(!reversed);
+    }
+    let floor = crate::measure::negligible_volume(&topo, needle).unwrap();
+    let signed = crate::measure::shell_signed_volume(&topo, shell, 5).unwrap();
+    assert!(signed < 0.0 && -signed < floor, "{signed} within {floor}");
+    let error = validate_boolean_result(&topo, needle).unwrap_err();
+    assert!(
+        error.to_string().contains("only 2 faces"),
+        "the inside-out needle must be refused: {error}"
+    );
+}
+
+/// A spherical cap closed by its disc (a sphere intersected with a box
+/// above a plane, #1790) stays admitted however flat it is: a planar face
+/// and an analytic curved one cannot fold back onto each other, so the cap
+/// is not held to the curved pair's normal test, whose normals at the rim of
+/// a cap `5e-7` deep on a sphere of radius 1000 are within `5e-10` of
+/// opposite. Turned inside out, it is refused.
+#[test]
+fn two_face_gate_admits_a_nearly_flat_cap() {
+    for (radius, depth) in [(1000.0_f64, 5e-7), (1000.0, 1e-3), (1.0, 0.25)] {
+        let what = format!("radius {radius} depth {depth}");
+        let mut topo = Topology::new();
+        let ball = crate::primitives::make_sphere(&mut topo, radius, 16).unwrap();
+        let side = 2.5 * radius;
+        let lid = crate::primitives::make_box(&mut topo, side, side, side).unwrap();
+        crate::transform::transform_solid(
+            &mut topo,
+            lid,
+            &remus_math::mat::Mat4::translation(-0.5 * side, -0.5 * side, radius - depth),
+        )
+        .unwrap();
+        let cap = boolean_with_policy(
+            &mut topo,
+            BooleanOp::Intersect,
+            ball,
+            lid,
+            remus_math::context::FallbackPolicy::ExactOnly,
+            &mut false,
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let shell = topo.solid(cap).unwrap().outer_shell();
+        let faces = topo.shell(shell).unwrap().faces().to_vec();
+        assert_eq!(faces.len(), 2, "{what}: a cap and its disc");
+        let signed = crate::measure::shell_signed_volume(&topo, shell, 5).unwrap();
+        let closed_form = std::f64::consts::PI * depth * depth * (3.0 * radius - depth) / 3.0;
+        assert!(
+            (signed - closed_form).abs() <= 1e-6 * closed_form,
+            "{what}: volume {signed} vs {closed_form}"
+        );
+        validate_boolean_result(&topo, cap)
+            .unwrap_or_else(|e| panic!("{what}: the cap is refused: {e}"));
+        for face in faces {
+            let reversed = topo.face(face).unwrap().is_reversed();
+            topo.face_mut(face).unwrap().set_reversed(!reversed);
+        }
+        let error = validate_boolean_result(&topo, cap).unwrap_err();
+        assert!(
+            error.to_string().contains("only 2 faces"),
+            "{what}: the inside-out cap must be refused: {error}"
+        );
+    }
+}
+
 #[test]
 fn sphere_box_octant_arcs_stay_inside_each_reflection() {
     use remus_check::validate::{ValidateOptions, validate_solid};
