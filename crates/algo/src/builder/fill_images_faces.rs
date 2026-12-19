@@ -4720,12 +4720,15 @@ fn clip_line_to_face_extent(
     // of the crossing is in the face; holes are not read, so nothing is
     // pre-split against them.
     // On a holed face the single-crossing window is read on the outer wire's
-    // own lines and arcs where they decide: the chord polygon lies inside a
-    // convex rim by its sagitta (6.5e-4 on a radius-19.5 rim), so a window
-    // ending at the rim from a point between the rim and a chord would read
-    // as outside and the section be dropped.
+    // own lines and arcs where every edge is one: the chord polygon lies
+    // inside a convex rim by its sagitta (0.0104 on a closed radius-19.5 rim
+    // of 96 chords), so a window ending at the rim from a point between the
+    // rim and a chord would read as outside and the section be dropped. A
+    // midpoint the exact reading leaves undecided lies within its band of
+    // the outline, and counts as in the face, as a boundary-coincident
+    // midpoint does on the polygon below.
     let exact_outer = if single_crossing_ok && !face.inner_wires().is_empty() {
-        PlaneMaterial::new(topo, face, tol)
+        PlaneMaterial::new(topo, face, tol).filter(|m| m.outer.exact.is_some())
     } else {
         None
     };
@@ -4750,10 +4753,8 @@ fn clip_line_to_face_extent(
             .windows(2)
             .filter_map(|w| {
                 let mid = line_start + line_dir * f64::midpoint(w[0], w[1]);
-                if let Some(inside) = exact_outer
-                    .as_ref()
-                    .and_then(|m| m.outer.exact_side(m.frame.project(mid)))
-                {
+                if let Some(m) = exact_outer.as_ref() {
+                    let inside = m.outer.exact_side(m.frame.project(mid)).unwrap_or(true);
                     return inside.then_some((w[0], w[1]));
                 }
                 let mid_uv = frame.project(mid);
@@ -6251,22 +6252,26 @@ mod clip_tests {
         ));
         let angle = std::f64::consts::PI / 96.0;
         let at = |r: f64| Point3::new(r * angle.cos(), r * angle.sin(), 0.0);
-        let (inner, rim, outside) = (at(19.495), at(19.5), at(20.0));
-        for (s, e) in [(inner, outside), (outside, inner)] {
-            let out = clip_line_to_face_boundary(&topo, face, s, e, 1e-7);
-            assert!(out.is_some(), "{s:?}..{e:?} dropped");
-            let out = out.unwrap();
-            assert_eq!(out.len(), 1, "{s:?}..{e:?}: {out:?}");
-            let (cs, ce) = out[0];
-            let (want_s, want_e) = if s == inner {
-                (inner, rim)
-            } else {
-                (rim, inner)
-            };
-            assert!(
-                (cs - want_s).length() < 1e-9 && (ce - want_e).length() < 1e-9,
-                "{s:?}..{e:?} clipped to {cs:?}..{ce:?}"
-            );
+        // A start 1e-6 inside the rim leaves a window whose midpoint lies
+        // within the arc band, where the exact reading defers.
+        for start in [19.495, 19.499_999] {
+            let (inner, rim, outside) = (at(start), at(19.5), at(20.0));
+            for (s, e) in [(inner, outside), (outside, inner)] {
+                let out = clip_line_to_face_boundary(&topo, face, s, e, 1e-7);
+                assert!(out.is_some(), "{s:?}..{e:?} dropped");
+                let out = out.unwrap();
+                assert_eq!(out.len(), 1, "{s:?}..{e:?}: {out:?}");
+                let (cs, ce) = out[0];
+                let (want_s, want_e) = if s == inner {
+                    (inner, rim)
+                } else {
+                    (rim, inner)
+                };
+                assert!(
+                    (cs - want_s).length() < 1e-9 && (ce - want_e).length() < 1e-9,
+                    "{s:?}..{e:?} clipped to {cs:?}..{ce:?}"
+                );
+            }
         }
         // The control: the same section moved out past the rim lies off the
         // face (no crossing within it, the line's only crossing behind it).
