@@ -1069,6 +1069,26 @@ fn boolean_options_from_context(context: &remus_math::context::OperationContext)
     }
 }
 
+type WireSense = (remus_topology::wire::WireId, bool);
+
+/// Only an edge with exactly two uses can decide a hole's winding.
+/// Keep that pair inline, including both senses of a seam.
+#[derive(Clone, Copy)]
+enum WindingUses {
+    One(WireSense),
+    Pair(WireSense, WireSense),
+    Many,
+}
+
+impl WindingUses {
+    fn push(&mut self, usage: WireSense) {
+        *self = match *self {
+            Self::One(first) => Self::Pair(first, usage),
+            Self::Pair(..) | Self::Many => Self::Many,
+        };
+    }
+}
+
 /// Rewind plane-face hole wires that the shell itself shows are the wrong
 /// way round.
 ///
@@ -1105,7 +1125,7 @@ fn normalize_hole_windings(
     if operands.contains(&solid) {
         return Ok(());
     }
-    let mut protected: HashSet<remus_topology::wire::WireId> = HashSet::default();
+    let mut protected = remus_math::det_hash::DetLookupHashSet::default();
     // An operand the operation consumed has no wires left to protect.
     for &operand in operands {
         let Ok(operand_faces) = remus_topology::explorer::solid_faces(topo, operand) else {
@@ -1120,14 +1140,17 @@ fn normalize_hole_windings(
     let faces = remus_topology::explorer::solid_faces(topo, solid)?;
     // Each edge's uses: the wire using it and its sense about that face's
     // outward normal (wire direction, turned over on a reversed face).
-    let mut uses: HashMap<usize, Vec<(remus_topology::wire::WireId, bool)>> = HashMap::default();
+    let mut uses = remus_math::det_hash::DetLookupHashMap::<usize, WindingUses>::default();
+    // Capacity hint only: six uses per face, two per edge in a closed shell.
+    uses.reserve(faces.len().saturating_mul(3));
     for &fid in &faces {
         let face = topo.face(fid)?;
         for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
             for oe in topo.wire(wid)?.edges() {
+                let usage = (wid, oe.is_forward() != face.is_reversed());
                 uses.entry(oe.edge().index())
-                    .or_default()
-                    .push((wid, oe.is_forward() != face.is_reversed()));
+                    .and_modify(|entry| entry.push(usage))
+                    .or_insert(WindingUses::One(usage));
             }
         }
     }
@@ -1141,8 +1164,7 @@ fn normalize_hole_windings(
             continue;
         }
         let reversed = face.is_reversed();
-        let inners = face.inner_wires().to_vec();
-        for wid in inners {
+        for &wid in face.inner_wires() {
             if protected.contains(&wid) {
                 continue;
             }
@@ -1152,10 +1174,10 @@ fn normalize_hole_windings(
             let mut contradicted = Some(false);
             for oe in topo.wire(wid)?.edges() {
                 let sense = oe.is_forward() != reversed;
-                match uses.get(&oe.edge().index()).map(Vec::as_slice) {
-                    Some([first, second])
+                match uses.get(&oe.edge().index()) {
+                    Some(WindingUses::Pair(first, second))
                         if first.0 == wid && second.0 == wid && first.1 != second.1 => {}
-                    Some([first, second])
+                    Some(WindingUses::Pair(first, second))
                         if (first.0 == wid) != (second.0 == wid)
                             && first.1 == sense
                             && second.1 == sense =>
