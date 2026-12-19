@@ -468,8 +468,6 @@ fn batch_op_kind(op: &str) -> Option<BatchOpKind> {
         | "unifyFaces"
         | "convertToBspline"
         | "convertToElementary"
-        | "normalizeToElementary"
-        | "normalizeToElementaryJournaled"
         | "healSolid"
         | "healSolidDetailed"
         | "repairSolid"
@@ -2871,16 +2869,6 @@ impl RemusKernel {
                     "solid": solid_id_to_u32(solid_id),
                     "converted": count,
                 }))
-            }
-            "normalizeToElementary" => {
-                let s = get_u32(args, "solid")?;
-                let tolerance = get_optional_f64(args, "tolerance")?;
-                self.normalize_to_elementary_json(s, tolerance, false)
-            }
-            "normalizeToElementaryJournaled" => {
-                let s = get_u32(args, "solid")?;
-                let tolerance = get_optional_f64(args, "tolerance")?;
-                self.normalize_to_elementary_json(s, tolerance, true)
             }
             "healSolid" => {
                 let s = get_u32(args, "solid")?;

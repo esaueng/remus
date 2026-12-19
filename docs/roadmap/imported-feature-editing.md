@@ -175,7 +175,10 @@ binding, but no import or edit path runs it.
 - Run it in the STEP reader behind an option that is on by default for
   editable imports and off for plain viewing imports (translator,
   `lazy:io`). Also offer it as a journaled
-  core edit for bodies already in the session.
+  core edit for bodies already in the session. That kernel command is
+  deferred: the kernel sits at its 6 MiB gzip limit, so Layer 1 ships
+  native and in the import path first, and the command lands once size
+  work frees room for it.
 - Fix what it misses: the rational half cylinder; NURBS planes of degree
   (1, 3).
 - Record the measured deviation per converted face, which feeds the quality

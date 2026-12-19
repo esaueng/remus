@@ -104,16 +104,6 @@ fn cases(
             &["tolerance"],
         ),
         (
-            "normalizeToElementary",
-            serde_json::json!({"solid": solid}),
-            &["tolerance"],
-        ),
-        (
-            "normalizeToElementaryJournaled",
-            serde_json::json!({"solid": solid}),
-            &["tolerance"],
-        ),
-        (
             "healSolid",
             serde_json::json!({"solid": solid}),
             &["tolerance"],
@@ -212,8 +202,8 @@ fn malformed_optional_arguments_are_refused_not_defaulted() {
             }
         }
     }
-    // 56 numeric defaults plus the six boolean ones.
-    assert_eq!(checked, 2 * 62);
+    // 54 numeric defaults plus the six boolean ones.
+    assert_eq!(checked, 2 * 60);
 }
 
 /// Naming and journaled dispatch have the same strict optional-argument

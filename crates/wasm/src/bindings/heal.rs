@@ -8,7 +8,7 @@ use wasm_bindgen::prelude::*;
 use remus_topology::face::Face;
 
 use crate::error::validate_finite;
-use crate::handles::{edge_id_to_u32, face_id_to_u32, solid_id_to_u32};
+use crate::handles::{face_id_to_u32, solid_id_to_u32};
 use crate::helpers::{TOL, serialize_feature};
 use crate::kernel::RemusKernel;
 
@@ -201,51 +201,6 @@ impl RemusKernel {
         Ok(count as u32)
     }
 
-    /// Rewrite the NURBS faces and edges of a solid that are planes,
-    /// cylinders, cones, spheres, tori, lines or conics as those exact
-    /// carriers, all or nothing, with each face's measured deviation.
-    ///
-    /// `tolerance` defaults to `max(1e-6, 1e-5 · size)` of the solid. Every
-    /// handle is kept. Returns JSON `{"solid", "tolerance", "size", "faces":
-    /// [{"face", "carrier", "maxDeviation", "bound", "samples", "flipped"}],
-    /// "edges", "declinedFaces", "pcurvesRebuilt", "pcurvesDropped"}`;
-    /// `bound` is `"controlNet"` (a bound over the whole face) or `"sampled"`
-    /// (the largest of `samples` measurements on every knot span).
-    ///
-    /// # Errors
-    ///
-    /// Refuses a tolerance that is negative or not finite, and a rebuilt
-    /// pcurve that fails its SameParameter check; nothing changes then.
-    #[wasm_bindgen(js_name = "normalizeToElementary")]
-    pub fn normalize_to_elementary(
-        &mut self,
-        solid: u32,
-        tolerance: Option<f64>,
-    ) -> Result<String, JsError> {
-        self.normalize_to_elementary_json(solid, tolerance, false)
-            .map(|value| value.to_string())
-            .map_err(|error| JsError::new(error.message()))
-    }
-
-    /// [`Self::normalize_to_elementary`] with construction history: the
-    /// report plus `op`, the journal entry (kind `normalize_to_elementary`)
-    /// that records every face, edge and vertex as modified into itself, so
-    /// persistent references resolve across it.
-    ///
-    /// # Errors
-    ///
-    /// As `normalizeToElementary`; topology and journal roll back together.
-    #[wasm_bindgen(js_name = "normalizeToElementaryJournaled")]
-    pub fn normalize_to_elementary_journaled(
-        &mut self,
-        solid: u32,
-        tolerance: Option<f64>,
-    ) -> Result<String, JsError> {
-        self.normalize_to_elementary_json(solid, tolerance, true)
-            .map(|value| value.to_string())
-            .map_err(|error| JsError::new(error.message()))
-    }
-
     /// Heal a solid topology.
     ///
     /// Returns the number of issues fixed.
@@ -380,83 +335,6 @@ impl RemusKernel {
     }
 }
 
-impl RemusKernel {
-    /// The normalization report as JSON, journaled or not.
-    pub(crate) fn normalize_to_elementary_json(
-        &mut self,
-        solid: u32,
-        tolerance: Option<f64>,
-        journaled: bool,
-    ) -> Result<serde_json::Value, crate::error::StructuredWasmError> {
-        use crate::error::StructuredWasmError;
-        use remus_heal::custom::normalize::{DeviationBound, NormalizeOptions};
-
-        if let Some(value) = tolerance
-            && !(value.is_finite() && value >= 0.0)
-        {
-            return Err(StructuredWasmError::invalid_argument(
-                "'tolerance' must be finite and not negative",
-                Some("tolerance"),
-            ));
-        }
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
-        let options = NormalizeOptions { tolerance };
-        let (report, op) = if journaled {
-            let result = remus_operations::journal_ops::normalize_to_elementary_journaled(
-                self.topo_mut(),
-                solid_id,
-                options,
-            )
-            .map_err(StructuredWasmError::from)?;
-            (result.report, Some(result.op))
-        } else {
-            let report =
-                remus_operations::heal::normalize_to_elementary(self.topo_mut(), solid_id, options)
-                    .map_err(StructuredWasmError::from)?;
-            (report, None)
-        };
-        let faces: Vec<serde_json::Value> = report
-            .faces
-            .iter()
-            .map(|face| {
-                let (bound, samples) = match face.bound {
-                    DeviationBound::ControlNet => ("controlNet", None),
-                    DeviationBound::Sampled(samples) => ("sampled", Some(samples)),
-                };
-                serde_json::json!({
-                    "face": face_id_to_u32(face.face),
-                    "carrier": face.carrier,
-                    "maxDeviation": face.max_deviation,
-                    "bound": bound,
-                    "samples": samples,
-                    "flipped": face.flipped,
-                })
-            })
-            .collect();
-        let mut value = serde_json::json!({
-            "solid": solid_id_to_u32(solid_id),
-            "tolerance": report.tolerance,
-            "size": report.size,
-            "faces": faces,
-            "edges": report.edges.iter().map(|edge| edge_id_to_u32(*edge)).collect::<Vec<_>>(),
-            "declinedFaces": report
-                .declined_faces
-                .iter()
-                .map(|face| face_id_to_u32(*face))
-                .collect::<Vec<_>>(),
-            "pcurvesRebuilt": report.pcurves_rebuilt,
-            "pcurvesDropped": report.pcurves_dropped,
-            "tolerancesRaised": report.tolerances_raised,
-        });
-        if let Some(op) = op {
-            value["op"] = serde_json::json!(op.value());
-        }
-        Ok(value)
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -567,80 +445,6 @@ mod tests {
             converted > 0,
             "expected >=1 recognition (the cylinder lateral face at minimum), got {converted}"
         );
-    }
-
-    #[test]
-    fn normalize_to_elementary_via_batch_reports_every_face() {
-        for (op, journaled) in [
-            ("normalizeToElementary", false),
-            ("normalizeToElementaryJournaled", true),
-        ] {
-            let mut k = RemusKernel::new();
-            let r = k.execute_batch(&format!(
-                r#"[
-                    {{"op": "makeCylinder", "args": {{"radius": 1.5, "height": 4}}}},
-                    {{"op": "convertToBspline", "args": {{"solid": 0}}}},
-                    {{"op": "{op}", "args": {{"solid": 0}}}},
-                    {{"op": "volume", "args": {{"solid": 0}}}}
-                ]"#
-            ));
-            let parsed: serde_json::Value = serde_json::from_str(&r).unwrap();
-            let ok = &parsed[2]["ok"];
-            assert!(ok["faces"].is_array(), "{op}: {parsed}");
-            let faces = ok["faces"].as_array().unwrap();
-            let mut carriers: Vec<_> = faces
-                .iter()
-                .map(|face| face["carrier"].as_str().unwrap())
-                .collect();
-            remus_math::compact_sort::CompactSort::compact_sort_unstable(&mut carriers[..]);
-            assert_eq!(carriers, ["cylinder", "plane", "plane"], "{op}");
-            for face in faces {
-                assert!(
-                    face["maxDeviation"].as_f64().unwrap() <= ok["tolerance"].as_f64().unwrap()
-                );
-                assert!(matches!(
-                    face["bound"].as_str(),
-                    Some("controlNet" | "sampled")
-                ));
-                assert!(face["flipped"].is_boolean());
-            }
-            assert!(!ok["edges"].as_array().unwrap().is_empty(), "{op}");
-            assert!(ok["declinedFaces"].as_array().unwrap().is_empty(), "{op}");
-            assert_eq!(ok["op"].is_u64(), journaled, "{op}: {ok}");
-            let volume = parsed[3]["ok"].as_f64().unwrap();
-            let exact = std::f64::consts::PI * 1.5 * 1.5 * 4.0;
-            assert!((volume - exact).abs() < 1e-9 * exact, "{op}: {volume}");
-        }
-    }
-
-    #[test]
-    fn normalize_to_elementary_refusals_leave_the_session_unchanged() {
-        for op in ["normalizeToElementary", "normalizeToElementaryJournaled"] {
-            for (args, field) in [
-                (r#"{"solid": 0, "tolerance": -1}"#, "tolerance"),
-                (r#"{"solid": 0, "tolerance": -0.5}"#, "tolerance"),
-                (r#"{"solid": 999}"#, "solid"),
-            ] {
-                let mut k = RemusKernel::new();
-                let r = k.execute_batch(&format!(
-                    r#"[
-                        {{"op": "makeBox", "args": {{"width": 1, "height": 2, "depth": 3}}}},
-                        {{"op": "convertToBspline", "args": {{"solid": 0}}}},
-                        {{"op": "{op}", "args": {args}}},
-                        {{"op": "convertToBspline", "args": {{"solid": 0}}}}
-                    ]"#
-                ));
-                let parsed: serde_json::Value = serde_json::from_str(&r).unwrap();
-                assert!(parsed[2]["error"].is_string(), "{op} {field}: {parsed}");
-                // Nothing was converted back, so there is nothing left to
-                // turn into B-splines.
-                assert_eq!(
-                    parsed[3]["ok"]["converted"].as_u64(),
-                    Some(0),
-                    "{op} {field}"
-                );
-            }
-        }
     }
 
     #[test]

@@ -1110,7 +1110,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Tessellation & wireframe | `bindings/tessellate.rs` |
 | Exact arena document bindings (`serializeSolids`, always compiled) | `bindings/arena.rs` |
 | File I/O import/export (`#[cfg(feature = "io")]`; off in the shipped kernel package) | `bindings/io.rs` |
-| Shape healing, validation, feature recognition; `normalizeToElementary` and `normalizeToElementaryJournaled` (direct and batch) report every rewritten face's carrier, deviation and how it was measured | `bindings/heal.rs` |
+| Shape healing, validation, feature recognition | `bindings/heal.rs` |
 | Checkpoint / restore | `bindings/checkpoint.rs` |
 | Whole-session snapshots (`snapshot`, `fromSnapshot`, `snapshotDigest`, `snapshotBuildId`): the topology verbatim plus the session handle counters, `snapshot:<code>` refusals; the build identity names the snapshot format, so only the writing build reads a snapshot (format 1 compatibility is the io codec's) | `bindings/snapshot.rs` |
 | Snapshot contracts: handle and counter parity, stale-handle refusals, journaled edits byte-identical after a restore (primitives and the Gentle-Gecko STEP), refusals of transient, poisoned, truncated, corrupt, foreign-format and foreign-build input, a format-1 snapshot of the previous build refused `build_mismatch` before decoding (tests) | `bindings/snapshot_tests.rs` |
