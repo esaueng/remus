@@ -8,7 +8,8 @@
 //!
 //! [`helical_sweep_in_place`] is the exact alternative: it screws the profile
 //! about an axis from where it sits, with round rational side faces instead
-//! of path-sweep facets.
+//! of path-sweep facets. For a radial profile and an explicit absolute
+//! construction tolerance use [`radial_screw`].
 
 use std::f64::consts::PI;
 
@@ -22,7 +23,7 @@ use crate::OperationsError;
 
 pub(crate) mod in_place;
 
-pub use in_place::helical_sweep_in_place;
+pub use in_place::{helical_sweep_in_place, radial_screw};
 
 /// Upper bound on the NURBS segments generated for one helix.
 ///

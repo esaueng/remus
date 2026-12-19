@@ -64,6 +64,7 @@ use super::MAX_HELIX_SEGMENTS;
 use crate::OperationsError;
 
 mod clearance;
+mod radial;
 
 /// Target for the rise deviation, relative to `|pitch|`.
 const RISE_RELATIVE_TOLERANCE: f64 = 1e-6;
@@ -898,7 +899,56 @@ pub fn helical_sweep_in_place(
     })
 }
 
-#[allow(clippy::too_many_lines)]
+/// Sweep a planar region in the positive radial half-plane by a screw motion.
+///
+/// The profile must be valid and the radial and axis directions perpendicular.
+/// Positive `turns` rotates right-handed about `axis_dir` through `axis_origin`.
+/// Signed `pitch` is the axial displacement per turn.
+///
+/// `accuracy` is an absolute distance in model units. The rational side
+/// faces and rails approximate the screw motion within this budget at
+/// corresponding profile points and angles, including an allowance for
+/// arithmetic and profile conversion. See [`helical_sweep_in_place`] for
+/// the span construction. Its default tolerance does not apply here.
+///
+/// # Errors
+///
+/// Refuses nonfinite or degenerate inputs, unsupported boundaries (only
+/// lines and explicitly trimmed circles are qualified), unresolved plane
+/// or radius, a profile taller than `|pitch|` even for a partial
+/// turn, and coil contact. Conservative control hulls can refuse valid
+/// arcs. A single polygon with coordinate-aligned axes can touch the axis
+/// at one vertex if pitch clears its full height with room for rounding.
+/// Insufficient precision returns a numerical convergence error before
+/// refinement. Unattainable accuracy and work above the in-place sweep limits
+/// also fail. An error preserves the source and all other live topology.
+/// Rolled-back allocations can advance the IDs returned by later calls.
+#[allow(clippy::too_many_arguments)]
+pub fn radial_screw(
+    topo: &mut Topology,
+    profile: FaceId,
+    axis_origin: Point3,
+    axis_dir: Vec3,
+    radial_dir: Vec3,
+    pitch: f64,
+    turns: f64,
+    accuracy: f64,
+) -> Result<SolidId, OperationsError> {
+    remus_topology::transaction::run_transacted(topo, |topo| {
+        let (loops, screw, normal) = radial::plan(
+            topo,
+            profile,
+            axis_origin,
+            axis_dir,
+            radial_dir,
+            pitch,
+            turns,
+            accuracy,
+        )?;
+        build_sweep(topo, &loops, &screw, normal, pitch)
+    })
+}
+
 fn helical_sweep_in_place_impl(
     topo: &mut Topology,
     profile: FaceId,
@@ -956,8 +1006,20 @@ fn helical_sweep_in_place_impl(
     let screw = Screw::new(axis_origin, axis, pitch, turns, segments);
     check_profile(&loops, &screw, normal, pitch, turns, segments)?;
 
+    build_sweep(topo, &loops, &screw, normal, pitch)
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_sweep(
+    topo: &mut Topology,
+    loops: &[Loop],
+    screw: &Screw,
+    normal: Vec3,
+    pitch: f64,
+) -> Result<SolidId, OperationsError> {
+    let (axis_origin, axis) = (screw.origin, screw.axis);
     // Which way the motion leaves the profile plane: σ = sign(V · n), uniform
-    // over the profile once `check_profile` passed.
+    // over the profile after either qualification path.
     let sigma = {
         let (p, _) = loops[0].points[0];
         let speed =
@@ -974,7 +1036,7 @@ fn helical_sweep_in_place_impl(
     let mut start_point = None;
     let mut end_point = None;
 
-    for lp in &loops {
+    for lp in loops {
         let m = lp.pieces.len();
         let ccw = is_ccw(&lp.samples(), normal);
         let starts: Vec<VertexId> = lp

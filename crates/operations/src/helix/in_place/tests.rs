@@ -1121,3 +1121,4 @@ fn multi_turn_coil_side_reports_each_ray_crossing_once() {
 }
 
 mod clearance;
+mod radial;
