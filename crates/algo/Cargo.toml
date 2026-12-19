@@ -1,6 +1,6 @@
 [package]
 categories.workspace = true
-description = "GFA boolean algorithm engine for remus"
+description = "GFA boolean algorithm engine for Remus"
 edition.workspace = true
 include = [
   "/src/**/*.rs",

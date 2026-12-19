@@ -1,7 +1,9 @@
 # Changelog
 
-Remus numbering starts at `2026.1.0`. Earlier `2.130.x` entries below are
-historical predecessor-line records, retained for provenance. The
+Remus numbering starts at `2026.1.0`. Entries numbered below it (the
+`2.130.x`, `3.0.x` and earlier `2.x` series) are historical records from the
+predecessor line, kept for provenance. They do not describe code in this
+repository. The
 [versioning policy](docs/VERSIONING.md) defines future Remus numbers.
 
 ## Unreleased

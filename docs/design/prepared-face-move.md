@@ -77,7 +77,7 @@ box ~70% of the move is the fillet postcondition's whole-body mesh volume of
 the rebuilt body. A boundary reduction of the analytic volume terms (as the
 face areas now have) is the next lever for both.
 
-## Adoption (OpenZCAD)
+## Adoption (ZCAD)
 
 At drag start, after the checkpoint: `prepareMoveFaces(source, faces)`.
 Per frame: `restore(checkpoint)`, then

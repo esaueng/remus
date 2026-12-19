@@ -1,6 +1,6 @@
 [package]
 categories.workspace = true
-description = "Solid offset engine for remus"
+description = "Solid offset engine for Remus"
 edition.workspace = true
 include = [
   "/src/**/*.rs",

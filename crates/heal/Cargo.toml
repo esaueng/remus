@@ -1,6 +1,6 @@
 [package]
 categories.workspace = true
-description = "Shape healing (analysis, fixing, upgrading) for remus B-Rep models"
+description = "Shape healing (analysis, fixing, upgrading) for Remus B-Rep models"
 edition.workspace = true
 include = [
   "/src/**/*.rs",

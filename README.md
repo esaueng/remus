@@ -144,14 +144,14 @@ See [kernel snapshots](docs/kernel-snapshots.md), the
 
 ## Why a CAD kernel?
 
-Remus is a B-Rep solid modeling kernel written from scratch in Rust. It targets
+Remus is a B-Rep solid modeling kernel written in Rust. It targets
 WebAssembly, so the same kernel runs in the browser and on the desktop.
 The workspace denies `unsafe` by lint. Fallible operations in the Rust
 facade return `Result`.
 
 Parametric CAD in the browser has long meant choosing between proprietary
 kernels and large C++ codebases compiled to WASM. Remus exists to be the third
-option: a from-scratch Rust kernel with exact geometry and a permanent
+option: a pure-Rust kernel with exact geometry and a permanent
 Apache-2.0 license. It is maintained by Esau Engineering as the Apache-2.0
 continuation of an upstream kernel that relicensed at v3 — see
 [Provenance](#provenance) for how that boundary is enforced.
@@ -383,7 +383,7 @@ not establish browser responsiveness or a reference-kernel face-edit speed ratio
 
 See the [full qualification and stage results](docs/performance/perf-face-edit-responsiveness.md)
 and [reproducible WASM harness](scripts/perf/filleted-face-edit/README.md).
-The companion [OpenZCAD preview change](https://github.com/esaueng/OpenZCAD/pull/624)
+The companion [ZCAD preview change](https://github.com/esaueng/OpenZCAD/pull/624)
 publishes validated drag geometry before completion analysis and requires full
 analysis before committing; target-device frame timing remains to be measured.
 
@@ -544,7 +544,7 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md). Contributions are inbound under
 Apache-2.0 and require a Developer Certificate of Origin sign-off. Commits are
 conventional commits, enforced by commitlint; the pre-commit hook runs
 `cargo fmt` and clippy, and CI gates the full test suite, the layer-boundary
-check, and the license-lineage check on every push.
+check, and the license-lineage check on pull requests and pushes to `main`.
 
 New regressions should land as [reproduction bundles](crates/wasm/src/repro.rs)
 where the failure is expressible through the batch API — every discovered
