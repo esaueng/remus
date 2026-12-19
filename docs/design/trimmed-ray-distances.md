@@ -1,4 +1,4 @@
-# Batch ray distances on analytic solids
+# Batch ray distances on trimmed solids
 
 Tier: native
 
@@ -14,12 +14,31 @@ for the supplied line. Reuse the qualified root solvers and prepared trim
 predicates where applicable. Refuse unsupported surfaces, ambiguous contacts
 and unreadable trims for the batch so a partial answer cannot look complete.
 
-The query excludes the origin. Planes use algebraic line, arc and complete
-ellipse tests. Spherical caps use the rim plane and the existing hole test.
-Cylinders, cones and ring tori use prepared UV loops for coordinate curves,
-with separate handling for qualified elliptical cylinder bands and whole
-ring tori. The BVH covers faces with conservative bounds. Every other face
-is visited for every ray.
+The query excludes the origin. The BVH covers faces with conservative
+bounds. Every other face is visited for every ray.
+
+The planar reader first tries the existing algebraic winding test, rotating
+the in-plane casting direction when a circular endpoint is ambiguous. For
+partial conics and rational spline trims it bounds each projected span
+against its chord and subdivides if that bound reaches the query. A
+chord cannot serve as a boundary witness. The native spherical reader also
+uses great-circle, two-plane, qualified arc and stereographic predicates.
+Near a cut plane it tests the sign at the appropriate quadratic root with
+floating-point expansions, declining arithmetic outside their range.
+
+Cylinder and cone walls with fitted cuts use rational Bézier spans along a
+ruling. Complete meridian or parallel circles on a ring torus can define a
+band by their traversal directions. A ray may cross both faces incident to
+a rim. A plane-side test on the rim circle distinguishes actual incidences
+from uncertain near misses.
+
+A ruled surface needs all four trim sides, with either a bilinear net or
+complete degree-two Bézier spans across the rulings. Interval Newton
+isolates projected determinant roots and bounds each forward distance.
+A shared ruling at a span join has one owner. A split requires a certified
+nonzero determinant or strict separation from the ruling, so a split cannot
+drop or duplicate a crossing. Unresolved contacts, partial patches and
+other freeform carriers still refuse the batch.
 
 A certified single torus root is usable even at shallow incidence. An
 unresolved window can contain several crossings, so it fails the query.

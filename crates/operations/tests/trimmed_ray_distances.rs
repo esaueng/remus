@@ -3,16 +3,25 @@
 #![allow(clippy::unwrap_used)]
 
 use remus_check::classify::solid_ray_distances;
+use remus_math::curves::{Ellipse3D, Hyperbola3D, Parabola3D};
 use remus_math::mat::Mat4;
+use remus_math::nurbs::NurbsCurve;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, boolean};
+use remus_operations::extrude::extrude_preserving_curves;
+use remus_operations::fillet::{FilletRadiusLaw, FilletStationBlend, fillet_variable};
 use remus_operations::primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
 use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
-use remus_topology::explorer::solid_faces;
-use remus_topology::face::FaceSurface;
-use remus_topology::solid::Solid;
+use remus_topology::builder::make_polygon_wire;
+use remus_topology::edge::{Edge, EdgeCurve};
+use remus_topology::explorer::{solid_edges, solid_faces};
+use remus_topology::face::{Face, FaceSurface};
+use remus_topology::shell::Shell;
+use remus_topology::solid::{Solid, SolidId};
+use remus_topology::vertex::Vertex;
+use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
 const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
 const Z: Vec3 = Vec3::new(0.0, 0.0, 1.0);
@@ -283,5 +292,843 @@ fn shifted_distant_oblique_ray_does_not_double_count() {
         let p = Point3::new(5.0 + 3.0 * k, 0.0, 4.0 * k + dz);
         let hits = solid_ray_distances(&topo, sphere, &[(p, Vec3::new(-3., 0., -4.))]).unwrap();
         assert_eq!(hits[0].len(), 2, "{dz}: {hits:?}");
+    }
+}
+
+// Isolate native planar faces without rebuilding their trims. The curved
+// walls and blend bands have separate intersection and trim contracts.
+fn planar_faces(topo: &mut Topology, solid: SolidId) -> SolidId {
+    let faces = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&id| topo.face(id).unwrap().surface().is_planar())
+        .collect();
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    topo.add_solid(Solid::new(shell, vec![]))
+}
+
+#[test]
+fn tilted_cone_cuts_are_trimmed_on_every_box_plane() {
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 6., 5., 4.).unwrap();
+    transform_solid(&mut topo, block, &Mat4::translation(-3., -2.5, -2.)).unwrap();
+    let cone = make_cone(&mut topo, 4., 0., 12.).unwrap();
+    let base = Point3::new(3., 2., -5.);
+    let tilt = -0.3_f64;
+    let axis = Vec3::new(tilt.sin(), 0., tilt.cos());
+    transform_solid(
+        &mut topo,
+        cone,
+        &(Mat4::translation(3., 2., -5.) * Mat4::rotation_y(tilt)),
+    )
+    .unwrap();
+    for op in [BooleanOp::Cut, BooleanOp::Intersect] {
+        let result = boolean(&mut topo, op, block, cone).unwrap();
+        let planes = planar_faces(&mut topo, result);
+        // The base and apex lie beyond the block. Each line can only
+        // meet its two opposing planar faces. Test their points against
+        // the cone's height-dependent radius independently of the SSI.
+        for (direction, half, cross) in [
+            (Z, 2., Vec3::new(1.7, 0.9, 0.)),
+            (X, 3., Vec3::new(0., 1.7, 0.5)),
+            (Vec3::new(0., 1., 0.), 2.5, Vec3::new(1.4, 0., 1.2)),
+        ] {
+            let rays: Vec<_> = (-10..=10)
+                .map(|i| {
+                    let point = xy(0., 0.) + cross * (f64::from(i) / 10.0);
+                    (point - direction * 5., direction)
+                })
+                .collect();
+            let hits = solid_ray_distances(&topo, planes, &rays).unwrap();
+            for (&(origin, dir), actual) in rays.iter().zip(&hits) {
+                let expected: Vec<_> = [5. - half, 5. + half]
+                    .into_iter()
+                    .filter(|&t| {
+                        let delta = origin + dir * t - base;
+                        let h = delta.dot(axis);
+                        let inside = (delta - axis * h).length() < (12. - h) / 3.;
+                        inside == matches!(op, BooleanOp::Intersect)
+                    })
+                    .collect();
+                check(actual, &expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn variable_blend_rails_and_end_arcs_follow_the_radius_law() {
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 10., 10., 10.).unwrap();
+    let edge = solid_edges(&topo, block)
+        .unwrap()
+        .into_iter()
+        .find(|&id| {
+            let edge = topo.edge(id).unwrap();
+            [edge.start(), edge.end()].into_iter().all(|id| {
+                let p = topo.vertex(id).unwrap().point();
+                p.y() == 0. && p.z() == 0.
+            })
+        })
+        .unwrap();
+    let law = FilletRadiusLaw::Stations {
+        blend: FilletStationBlend::SCurve,
+        stations: vec![(0., 1.), (0.5, 3.), (1., 1.)],
+    };
+    let rounded = fillet_variable(&mut topo, block, &[(edge, law)]).unwrap();
+    let planes = planar_faces(&mut topo, rounded);
+    // At x=1.25 the cubic easing fraction is 3/16 - 2/64.
+    let r = 1.3125;
+    let corner = 1. - std::f64::consts::FRAC_1_SQRT_2;
+    let rays = [
+        (Point3::new(1.25, r - 1e-9, -2.), Z),
+        (Point3::new(1.25, r + 1e-9, -2.), Z),
+        (Point3::new(5., 3., -2.), Z),
+        (Point3::new(-2., corner - 1e-9, corner), X),
+        (Point3::new(-2., corner + 1e-9, corner), X),
+    ];
+    let hits = solid_ray_distances(&topo, planes, &rays).unwrap();
+    check(&hits[0], &[12.]);
+    check(&hits[1], &[2., 12.]);
+    check(&hits[2], &[2., 12.]);
+    check(&hits[3], &[]);
+    check(&hits[4], &[2., 12.]);
+}
+
+fn xy(x: f64, y: f64) -> Point3 {
+    Point3::new(x, y, 0.)
+}
+
+// A curved segment closed by its chord. Reverse both uses as a pair
+// independently of the stored parameter order.
+fn segment_wire(topo: &mut Topology, curve: EdgeCurve, trim: (f64, f64), reverse: bool) -> WireId {
+    let at = |t| curve.evaluate_with_endpoints(t, xy(0., 0.), xy(0., 0.));
+    let a = topo.add_vertex(Vertex::new(at(trim.0), 1e-7));
+    let b = topo.add_vertex(Vertex::new(at(trim.1), 1e-7));
+    let mut edge = Edge::new(a, b, curve);
+    edge.set_trim(Some(trim));
+    let arc = topo.add_edge(edge);
+    let chord = topo.add_edge(Edge::new(b, a, EdgeCurve::Line));
+    topo.add_wire(
+        Wire::new(
+            vec![
+                OrientedEdge::new(arc, !reverse),
+                OrientedEdge::new(chord, !reverse),
+            ],
+            true,
+        )
+        .unwrap(),
+    )
+}
+
+fn flat_patch(topo: &mut Topology, outer: WireId) -> SolidId {
+    let face = topo.add_face(Face::new(
+        outer,
+        vec![],
+        FaceSurface::Plane { normal: Z, d: 0. },
+    ));
+    let shell = topo.add_shell(Shell::new(vec![face]).unwrap());
+    topo.add_solid(Solid::new(shell, vec![]))
+}
+
+#[test]
+fn partial_ellipse_does_not_admit_the_missing_quadrant() {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    for trim in [(FRAC_PI_2, TAU), (TAU, FRAC_PI_2)] {
+        for reverse in [false, true] {
+            let mut topo = Topology::new();
+            let e = Ellipse3D::new_with_ref(xy(0., 0.), Z, 2., 1., X).unwrap();
+            let wire = segment_wire(&mut topo, EdgeCurve::Ellipse(e), trim, reverse);
+            let patch = flat_patch(&mut topo, wire);
+            let rays = [1.2, -1.2, -1.2 + 1e-9, -1.2 - 1e-9].map(|x| (xy(x, 0.8) - Z, Z));
+            let hits = solid_ray_distances(&topo, patch, &rays).unwrap();
+            check(&hits[0], &[]);
+            check(&hits[1], &[1.]);
+            check(&hits[2], &[1.]);
+            check(&hits[3], &[]);
+            for (x, count) in [(-1.2 - 1e-9, 0), (-1.2, 1), (-1.2 + 1e-9, 1)] {
+                let distant =
+                    solid_ray_distances(&topo, patch, &[(xy(x, 0.8) - Z * 1e8, Z)]).unwrap();
+                assert_eq!(distant[0].len(), count, "x = {x}: {distant:?}");
+            }
+            let id = topo.wire(wire).unwrap().edges()[0].edge();
+            topo.edge_mut(id).unwrap().set_trim(None);
+            assert!(solid_ray_distances(&topo, patch, &rays).is_err());
+        }
+    }
+}
+
+#[test]
+fn open_conic_segments_resolve_both_sides_of_the_vertex() {
+    for (curve, x) in [
+        (
+            EdgeCurve::Parabola(
+                Parabola3D::with_axes(xy(0., 0.), X, Vec3::new(0., 1., 0.), 0.25).unwrap(),
+            ),
+            0.25,
+        ),
+        (
+            EdgeCurve::Hyperbola(Hyperbola3D::with_axes(xy(0., 0.), Z, X, 1., 1.).unwrap()),
+            1.25_f64.sqrt(),
+        ),
+    ] {
+        let mut topo = Topology::new();
+        let wire = segment_wire(&mut topo, curve, (1., -1.), true);
+        let patch = flat_patch(&mut topo, wire);
+        for y in [-0.5, 0.5] {
+            let rays = [x - 1e-9, x, x + 1e-9].map(|x| (xy(x, y) - Z, Z));
+            let hits = solid_ray_distances(&topo, patch, &rays).unwrap();
+            check(&hits[0], &[]);
+            check(&hits[1], &[1.]);
+            check(&hits[2], &[1.]);
+        }
+    }
+}
+
+#[test]
+fn extrusion_caps_keep_a_trimmed_rational_hole() {
+    let mut topo = Topology::new();
+    let outer = make_polygon_wire(
+        &mut topo,
+        &[xy(-2., -2.), xy(2., -2.), xy(2., 2.), xy(-2., 2.)],
+        1e-7,
+    )
+    .unwrap();
+    // Trim both ends off a rational unit quarter circle. Its chord
+    // meets the diagonal strictly above (0.5,0.5).
+    let quarter = NurbsCurve::new(
+        2,
+        vec![0., 0., 0., 1., 1., 1.],
+        vec![xy(1., 0.), xy(1., 1.), xy(0., 1.)],
+        vec![1., std::f64::consts::FRAC_1_SQRT_2, 1.],
+    )
+    .unwrap();
+    let hole = segment_wire(&mut topo, EdgeCurve::NurbsCurve(quarter), (0.8, 0.2), false);
+    let face = topo.add_face(Face::new(
+        outer,
+        vec![hole],
+        FaceSurface::Plane { normal: Z, d: 0. },
+    ));
+    let solid = extrude_preserving_curves(&mut topo, face, Z, 3.).unwrap();
+    let caps = planar_faces(&mut topo, solid);
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let rays = [0.55, h - 1e-9, h, h + 1e-9].map(|x| (xy(x, x) - Z, Z));
+    let hits = solid_ray_distances(&topo, caps, &rays).unwrap();
+    check(&hits[0], &[1., 4.]);
+    check(&hits[1], &[]);
+    check(&hits[2], &[1., 4.]);
+    check(&hits[3], &[1., 4.]);
+}
+
+#[test]
+fn a_narrow_knot_span_is_never_replaced_by_an_unqualified_chord() {
+    let mut topo = Topology::new();
+    let knot = 0.4_f64;
+    let points = vec![
+        xy(-1., 0.),
+        xy(-0.1, 0.1),
+        xy(0., 1.),
+        xy(0.1, 0.1),
+        xy(1., 0.),
+    ];
+    let knots = vec![0., 0., knot.next_down(), knot, knot.next_up(), 1., 1.];
+    let curve = NurbsCurve::new(1, knots.clone(), points.clone(), vec![1.; 5]).unwrap();
+    let wire = segment_wire(&mut topo, EdgeCurve::NurbsCurve(curve), (1., 0.), false);
+    let patch = flat_patch(&mut topo, wire);
+    // No representable parameter between these knots. The continuous
+    // curve still crosses x=0.05 at y=0.55 on the descending segment.
+    let rays = [0.55 - 1e-9, 0.55 + 1e-9].map(|y| (xy(0.05, y) - Z, Z));
+    let hits = solid_ray_distances(&topo, patch, &rays).unwrap();
+    check(&hits[0], &[1.]);
+    check(&hits[1], &[]);
+    // Even with both endpoints on the plane, an off-plane pole cannot
+    // certify a planar trim by projection.
+    let mut lifted = points;
+    lifted[2] = lifted[2] + Z;
+    let curve = NurbsCurve::new(1, knots, lifted, vec![1.; 5]).unwrap();
+    let id = topo.wire(wire).unwrap().edges()[0].edge();
+    let edge = topo.edge_mut(id).unwrap();
+    edge.set_curve(EdgeCurve::NurbsCurve(curve));
+    edge.set_trim(Some((1., 0.)));
+    assert!(solid_ray_distances(&topo, patch, &rays).is_err());
+}
+
+#[test]
+fn intersecting_balls_clip_both_sides_of_the_lens() {
+    let mut topo = Topology::new();
+    let a = make_sphere(&mut topo, 5., 8).unwrap();
+    let b = make_sphere(&mut topo, 5., 8).unwrap();
+    transform_solid(&mut topo, b, &Mat4::translation(6., 0., 0.)).unwrap();
+    let lens = boolean(&mut topo, BooleanOp::Intersect, a, b).unwrap();
+    let rays = [
+        (Point3::new(-8., 0., 1.), X),
+        (Point3::new(-8., 3., 1.), X),
+        (Point3::new(-8., 4.5, 1.), X),
+        (Point3::new(2., 0., -8.), Z),
+        (Point3::new(4., 0., -8.), Z),
+    ];
+    let hits = solid_ray_distances(&topo, lens, &rays).unwrap();
+    for (i, h) in [24_f64.sqrt(), 15_f64.sqrt()].into_iter().enumerate() {
+        check(&hits[i], &[14. - h, 8. + h]);
+    }
+    check(&hits[2], &[]);
+    check(&hits[3], &[5., 11.]);
+    // The two roots round to the same distance near the radical
+    // plane. Each sphere contributes one root, not both.
+    for (y, expected) in [(4_f64.next_down(), 2), (4_f64.next_up(), 0)] {
+        let hits = solid_ray_distances(&topo, lens, &[(Point3::new(-8., y, 1e-16), X)]).unwrap();
+        assert_eq!(hits[0].len(), expected, "{y:?}: {hits:?}");
+    }
+    check(&hits[4], &[5., 11.]);
+}
+
+#[test]
+fn sphere_cut_by_three_walls_includes_only_the_surviving_octant() {
+    let mut topo = Topology::new();
+    let ball = make_sphere(&mut topo, 5., 8).unwrap();
+    let cutter = make_box(&mut topo, 6., 6., 6.).unwrap();
+    let piece = boolean(&mut topo, BooleanOp::Intersect, ball, cutter).unwrap();
+    let rays = [
+        (Point3::new(-7., 1., 2.), X),
+        (Point3::new(-7., -1., 2.), X),
+        (Point3::new(-7., 1., -2.), X),
+        (Point3::new(2., 1., 7.), -Z),
+    ];
+    let hits = solid_ray_distances(&topo, piece, &rays).unwrap();
+    let h = 20_f64.sqrt();
+    check(&hits[0], &[7., 7. + h]);
+    check(&hits[1], &[]);
+    check(&hits[2], &[]);
+    check(&hits[3], &[7. - h, 7.]);
+    let outside = solid_ray_distances(&topo, piece, &[(Point3::new(-7., -1e-15, 2.), X)]).unwrap();
+    // At the sector vertex both coordinate-aligned containment rays
+    // run through arc endpoints. Test all four adjacent quadrants.
+    for (y, z) in [
+        (-1e-15, -1e-15),
+        (-1e-15, 1e-15),
+        (1e-15, -1e-15),
+        (1e-15, 1e-15),
+    ] {
+        let hits = solid_ray_distances(&topo, piece, &[(Point3::new(-7., y, z), X)]).unwrap();
+        if y > 0. && z > 0. {
+            check(&hits[0], &[7., 12.]);
+        } else {
+            check(&hits[0], &[]);
+        }
+    }
+    check(&outside[0], &[]);
+}
+
+#[test]
+fn ellipse_with_out_of_plane_interior_is_not_a_planar_trim() {
+    for (minor, valid) in [(1e7, false), (1e4, true)] {
+        let mut topo = Topology::new();
+        let tilted = Vec3::new(0., 5e-13, 1.);
+        let ellipse = Ellipse3D::new_with_ref(xy(0., 0.), tilted, 2e7, minor, X).unwrap();
+        let wire = segment_wire(
+            &mut topo,
+            EdgeCurve::Ellipse(ellipse),
+            (0., std::f64::consts::PI),
+            false,
+        );
+        let patch = flat_patch(&mut topo, wire);
+        let result = solid_ray_distances(&topo, patch, &[(xy(0., 1.) - Z, Z)]);
+        if valid {
+            check(&result.unwrap()[0], &[1.]);
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+fn cross_drill(
+    topo: &mut Topology,
+    op: BooleanOp,
+    radius: f64,
+    offset: f64,
+) -> remus_topology::solid::SolidId {
+    let body = make_cylinder(topo, 3.0, 12.0).unwrap();
+    let tool = make_cylinder(topo, radius, 12.0).unwrap();
+    // The tool runs from (-6, offset, 6) to (6, offset, 6).
+    let frame = Mat4([
+        [0., 0., 1., -6.],
+        [1., 0., 0., offset],
+        [0., 1., 0., 6.],
+        [0., 0., 0., 1.],
+    ]);
+    transform_solid(topo, tool, &frame).unwrap();
+    boolean(topo, op, body, tool).unwrap()
+}
+
+#[test]
+fn partial_ellipses_clip_crossed_cylinders_at_the_ruling() {
+    let mut topo = Topology::new();
+    let solid = cross_drill(&mut topo, BooleanOp::Intersect, 3., 0.);
+    // At y = 1.8 the intersection is the square |x|, |z-6| <= 2.4.
+    let hits = solid_ray_distances(
+        &topo,
+        solid,
+        &[
+            (Point3::new(-6., 1.8, 8.4 - 1e-8), X),
+            (Point3::new(-6., 1.8, 8.4 + 1e-8), X),
+            (Point3::new(-2.4 + 1e-8, 1.8, 1.), Z),
+            (Point3::new(-2.4 - 1e-8, 1.8, 1.), Z),
+            (Point3::new(-6., 0., 6.), X),
+        ],
+    )
+    .unwrap();
+    check(&hits[0], &[3.6, 8.4]);
+    check(&hits[1], &[]);
+    check(&hits[2], &[2.6, 7.4]);
+    check(&hits[3], &[]);
+    // One generator is shared by two patches.
+    check(&hits[4], &[3., 9., 9.]);
+}
+
+#[test]
+fn fitted_bore_holes_exclude_both_sides_and_keep_the_inner_wall() {
+    let mut topo = Topology::new();
+    let solid = cross_drill(&mut topo, BooleanOp::Cut, 1., 0.);
+    let y = Vec3::new(0., 1., 0.);
+    let hits = solid_ray_distances(
+        &topo,
+        solid,
+        &[
+            (Point3::new(0., -6., 6.), y),
+            (Point3::new(-6., 0., 6.), X),
+            (Point3::new(-6., 0.6, 6.8 - 1e-5), X),
+            (Point3::new(-6., 0.6, 6.8 + 1e-5), X),
+            (Point3::new(0., 0., -1.), Z),
+        ],
+    )
+    .unwrap();
+    check(&hits[0], &[3., 5., 7., 9.]);
+    check(&hits[1], &[]);
+    check(&hits[2], &[]);
+    let dx = (9.0_f64 - 0.36).sqrt();
+    check(&hits[3], &[6. - dx, 6. + dx]);
+    check(&hits[4], &[1., 6., 8., 13.]);
+    // A transversal root within the fitted edge's tolerance must not be
+    // assigned to a side by its nearest chord.
+    let contact = (Point3::new(-6., 0.6, 6.8 + 1e-9), X);
+    let err = solid_ray_distances(&topo, solid, &[contact]).unwrap_err();
+    assert!(err.to_string().contains("curved ray trim contact"), "{err}");
+}
+
+#[test]
+fn offset_equal_cylinders_keep_a_closed_fitted_section() {
+    let mut topo = Topology::new();
+    let solid = cross_drill(&mut topo, BooleanOp::Intersect, 3., 0.1);
+    let y = Vec3::new(0., 1., 0.);
+    let hits = solid_ray_distances(
+        &topo,
+        solid,
+        &[
+            (Point3::new(1.8, -6., 6.), y),
+            (Point3::new(0., -6., 7.8), y),
+            (Point3::new(0., -6., 6.), y),
+        ],
+    )
+    .unwrap();
+    check(&hits[0], &[3.6, 8.4]);
+    check(&hits[1], &[3.7, 8.5]);
+    check(&hits[2], &[3.1, 9.]);
+}
+
+#[test]
+fn oblique_cone_section_uses_both_halves_of_the_ellipse() {
+    let mut topo = Topology::new();
+    let cone = make_cone(&mut topo, 3., 1., 6.).unwrap();
+    let block = make_box(&mut topo, 10., 20., 20.).unwrap();
+    // Keep z <= 3 + 3x/4.
+    let frame = Mat4([
+        [0.6, 0., 0.8, -8.],
+        [0., 1., 0., -10.],
+        [-0.8, 0., 0.6, -3.],
+        [0., 0., 0., 1.],
+    ]);
+    transform_solid(&mut topo, block, &frame).unwrap();
+    let solid = boolean(&mut topo, BooleanOp::Intersect, cone, block).unwrap();
+    let hits = solid_ray_distances(
+        &topo,
+        solid,
+        &[
+            (Point3::new(-5., 0., 3.), X),
+            (Point3::new(-5., 0., 4.5), X),
+            (Point3::new(-5., 0., 0.5), X),
+            (Point3::new(1.5, 0., -1.), Z),
+        ],
+    )
+    .unwrap();
+    check(&hits[0], &[5., 7.]);
+    check(&hits[1], &[]);
+    check(&hits[2], &[5. - 17. / 6., 5. + 17. / 6.]);
+    check(&hits[3], &[1., 5.125]);
+}
+
+#[test]
+fn meridian_loops_choose_complementary_torus_bands_across_the_seam() {
+    for op in [BooleanOp::Intersect, BooleanOp::Cut] {
+        let mut topo = Topology::new();
+        let torus = make_torus(&mut topo, 4., 1., 8).unwrap();
+        let block = make_box(&mut topo, 10., 20., 20.).unwrap();
+        transform_solid(&mut topo, block, &Mat4::translation(0., -10., -10.)).unwrap();
+        let solid = boolean(&mut topo, op, torus, block).unwrap();
+        let side = if op == BooleanOp::Intersect { 1. } else { -1. };
+        let hits = solid_ray_distances(
+            &topo,
+            solid,
+            &[
+                (Point3::new(-6. * side, 0., 0.), X * side),
+                (Point3::new(-6. * side, 4., 0.), X * side),
+                (Point3::new(1e-8 * side, -4., -2.), Z),
+                (Point3::new(-1e-8 * side, -4., -2.), Z),
+                (Point3::new(4. * side, 0., -2.), Z),
+            ],
+        )
+        .unwrap();
+        check(&hits[0], &[9., 11.]);
+        check(&hits[1], &[6., 9.]);
+        check(&hits[2], &[1., 3.]);
+        check(&hits[3], &[]);
+        check(&hits[4], &[1., 3.]);
+        let rim = solid_ray_distances(
+            &topo,
+            solid,
+            &[(
+                Point3::new(-4. * side, 2., 0.),
+                Vec3::new(4. * side, 3., 0.),
+            )],
+        )
+        .unwrap();
+        check(&rim[0], &[5., 5.]);
+        assert!(solid_ray_distances(&topo, solid, &[(Point3::new(-6., 5., 0.), X)]).is_err());
+    }
+}
+
+#[test]
+fn parallel_rims_bound_a_torus_half_and_must_wind_oppositely() {
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    let mut topo = Topology::new();
+    let torus = make_torus(&mut topo, 4., 1., 8).unwrap();
+    let block = make_box(&mut topo, 20., 20., 10.).unwrap();
+    transform_solid(&mut topo, block, &Mat4::translation(-10., -10., -10.)).unwrap();
+    let solid = boolean(&mut topo, BooleanOp::Intersect, torus, block).unwrap();
+    let id = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|id| matches!(topo.face(*id).unwrap().surface(), FaceSurface::Torus(_)))
+        .unwrap();
+    // Express the lower half as two complete parallels without the
+    // doubled meridian joining them in the constructor's chart.
+    let wire = topo.wire(topo.face(id).unwrap().outer_wire()).unwrap();
+    let rims: Vec<_> = wire
+        .edges()
+        .iter()
+        .copied()
+        .filter(|oe| topo.edge(oe.edge()).unwrap().is_closed())
+        .collect();
+    assert_eq!(rims.len(), 2);
+    let a = topo.add_wire(Wire::new(vec![rims[0]], true).unwrap());
+    let b = topo.add_wire(Wire::new(vec![rims[1]], true).unwrap());
+    topo.set_face_boundary_wires(id, a, vec![b]).unwrap();
+    let rays = [
+        (Point3::new(4., 0., -2.), Z),
+        (Point3::new(-6., 0., 0.6), X),
+        (Point3::new(-6., 0., -0.6), X),
+    ];
+    let hits = solid_ray_distances(&topo, solid, &rays).unwrap();
+    check(&hits[0], &[1., 2.]);
+    check(&hits[1], &[]);
+    check(&hits[2], &[1.2, 2.8, 9.2, 10.8]);
+
+    let reversed = OrientedEdge::new(rims[1].edge(), !rims[1].is_forward());
+    let invalid = topo.add_wire(Wire::new(vec![reversed], true).unwrap());
+    topo.set_face_boundary_wires(id, a, vec![invalid]).unwrap();
+    let err = solid_ray_distances(&topo, solid, &rays).unwrap_err();
+    assert!(err.to_string().contains("torus band orientation"), "{err}");
+}
+
+#[test]
+fn drilled_cone_keeps_the_tip_beyond_the_holes_but_not_the_other_nappe() {
+    let mut topo = Topology::new();
+    let cone = make_cone(&mut topo, 4., 0., 8.).unwrap();
+    let bore = make_cylinder(&mut topo, 0.5, 12.).unwrap();
+    let frame = Mat4([
+        [0., 0., 1., -6.],
+        [1., 0., 0., 0.],
+        [0., 1., 0., 4.],
+        [0., 0., 0., 1.],
+    ]);
+    transform_solid(&mut topo, bore, &frame).unwrap();
+    let solid = boolean(&mut topo, BooleanOp::Cut, cone, bore).unwrap();
+    let hits = solid_ray_distances(
+        &topo,
+        solid,
+        &[
+            (Point3::new(-6., 0., 7.), X),
+            (Point3::new(-6., 0., 9.), X),
+            (Point3::new(0., 0., -1.), Z),
+        ],
+    )
+    .unwrap();
+    check(&hits[0], &[5.5, 6.5]);
+    check(&hits[1], &[]);
+    check(&hits[2], &[1., 4.5, 5.5, 9.]);
+}
+
+#[test]
+fn distant_cylinder_rims_still_bound_the_transformed_wall() {
+    use remus_topology::edge::EdgeCurve;
+
+    let mut topo = Topology::new();
+    let solid = make_cylinder(&mut topo, 3., 10.).unwrap();
+    let frame = Mat4::translation(200_000., -300_000., 400_000.)
+        * Mat4::rotation_y(0.67)
+        * Mat4::rotation_x(0.3);
+    transform_solid(&mut topo, solid, &frame).unwrap();
+    let direction = Vec3::new(frame.0[0][0], frame.0[1][0], frame.0[2][0]);
+    let ray = |h| (frame.mul_point(Point3::new(-6., 0., h)), direction);
+    let hits = solid_ray_distances(&topo, solid, &[ray(5.), ray(10.001), ray(-0.001)]).unwrap();
+    assert_eq!(hits[0].len(), 2);
+    assert!((hits[0][0] - 3.).abs() < 1e-9 && (hits[0][1] - 9.).abs() < 1e-9);
+    check(&hits[1], &[]);
+    check(&hits[2], &[]);
+
+    // A genuine tilt is outside the positional allowance. Keep the
+    // stored span so the refusal is about the rim, not missing authority.
+    let face = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .map(|id| topo.face(id).unwrap())
+        .find(|f| matches!(f.surface(), FaceSurface::Cylinder(_)))
+        .unwrap();
+    let (edge_id, circle) = topo
+        .wire(face.outer_wire())
+        .unwrap()
+        .edges()
+        .iter()
+        .find_map(|oe| {
+            let EdgeCurve::Circle(circle) = topo.edge(oe.edge()).unwrap().curve() else {
+                return None;
+            };
+            Some((oe.edge(), circle))
+        })
+        .unwrap();
+    let tilted = remus_math::curves::Circle3D::new(
+        circle.center(),
+        circle.normal() + direction * 0.01,
+        circle.radius(),
+    )
+    .unwrap();
+    let edge = topo.edge_mut(edge_id).unwrap();
+    let trim = edge.trim();
+    edge.set_curve(EdgeCurve::Circle(tilted));
+    edge.set_trim(trim);
+    let error = solid_ray_distances(&topo, solid, &[ray(5.)]).unwrap_err();
+    assert!(
+        error.to_string().contains("unresolved cylinder rim"),
+        "{error}"
+    );
+}
+
+// Isolate the native swept wall so these checks do not depend on the
+// planar cap's ability to classify a rational trim.
+fn conic_wall(
+    topo: &mut Topology,
+    weight: f64,
+) -> (remus_topology::solid::SolidId, remus_topology::edge::EdgeId) {
+    use remus_math::nurbs::NurbsCurve;
+    use remus_operations::extrude::extrude_preserving_curves;
+    use remus_topology::{
+        edge::{Edge, EdgeCurve},
+        face::Face,
+        shell::Shell,
+        vertex::Vertex,
+        wire::{OrientedEdge, Wire},
+    };
+    let p = Point3::new(-2., 2., 0.);
+    let q = Point3::new(2., 2., 0.);
+    let a = topo.add_vertex(Vertex::new(p, 1e-9));
+    let b = topo.add_vertex(Vertex::new(q, 1e-9));
+    let c = NurbsCurve::new(
+        2,
+        vec![2., 2., 2., 5., 5., 5.],
+        vec![p, Point3::new(0., -2., 0.), q],
+        vec![1., weight, 1.],
+    )
+    .unwrap();
+    let mut edge = Edge::new(a, b, EdgeCurve::NurbsCurve(c));
+    edge.set_trim(Some((2., 5.)));
+    let rim = topo.add_edge(edge);
+    let line = topo.add_edge(Edge::new(b, a, EdgeCurve::Line));
+    let wire = topo.add_wire(
+        Wire::new(
+            vec![OrientedEdge::new(rim, true), OrientedEdge::new(line, true)],
+            true,
+        )
+        .unwrap(),
+    );
+    let profile = topo.add_face(Face::new(
+        wire,
+        vec![],
+        FaceSurface::Plane { normal: Z, d: 0. },
+    ));
+    let solid = extrude_preserving_curves(topo, profile, Z, 4.).unwrap();
+    let wall = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&id| matches!(topo.face(id).unwrap().surface(), FaceSurface::Nurbs(_)))
+        .unwrap();
+    let shell = topo.add_shell(Shell::new(vec![wall]).unwrap());
+    (topo.add_solid(Solid::new(shell, vec![])), rim)
+}
+
+#[test]
+fn preserved_quadratic_wall_keeps_both_roots_and_clips_the_ruling() {
+    for w in [1., 2.] {
+        let mut topo = Topology::new();
+        let (wall, _) = conic_wall(&mut topo, w);
+        // At y=1, (2v-1)^2 = (3w-1)/(3w+1) on the normalized span.
+        let r = (9. * w * w - 1.).sqrt() / (2. * w);
+        let p = Point3::new(-3., 1., 2.);
+        let hits = solid_ray_distances(
+            &topo,
+            wall,
+            &[
+                (p, X * 13.),
+                (Point3::new(0., 1., 2.), -X),
+                (p, -X),
+                (Point3::new(-3., 1., -1.), X + Z),
+                (Point3::new(-3., 1., -1e-12), X),
+                (Point3::new(-3., 1., 4. + 1e-12), X),
+                (Point3::new(-3., -1., 1.), X),
+                (Point3::new(0., 1., -1.), Z),
+            ],
+        )
+        .unwrap();
+        check(&hits[0], &[3. - r, 3. + r]);
+        check(&hits[1], &[r]);
+        check(&hits[2], &[]);
+        let d = 2_f64.sqrt();
+        check(&hits[3], &[(3. - r) * d, (3. + r) * d]);
+        for misses in &hits[4..] {
+            check(misses, &[]);
+        }
+    }
+}
+
+#[test]
+fn ruled_wall_refuses_tangency_overlap_and_shortened_rim() {
+    let mut topo = Topology::new();
+    let (wall, rim) = conic_wall(&mut topo, 1.);
+    let chord = (Point3::new(-3., 1., 2.), X);
+    for ambiguous in [
+        (Point3::new(-3., 0., 2.), X),
+        (Point3::new(0., 0., -1.), Z),
+        (Point3::new(-3., 1., 0.), X),
+    ] {
+        assert!(solid_ray_distances(&topo, wall, &[chord, ambiguous]).is_err());
+    }
+    topo.edge_mut(rim)
+        .unwrap()
+        .set_trim(Some((2., 5_f64.next_down())));
+    assert!(solid_ray_distances(&topo, wall, &[chord]).is_err());
+}
+
+#[test]
+fn twisted_loft_intersects_its_bilinear_sides() {
+    use remus_topology::builder::make_planar_face;
+    let mut topo = Topology::new();
+    let mut profile = |z, points: [(f64, f64); 4]| {
+        make_planar_face(&mut topo, &points.map(|(x, y)| Point3::new(x, y, z)), 1e-9).unwrap()
+    };
+    let a = profile(0., [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)]);
+    let b = profile(4., [(-1., -2.), (2., 0.), (1., 2.), (-2., 0.)]);
+    let solid = remus_operations::loft::loft(&mut topo, &[a, b]).unwrap();
+    assert!(
+        solid_faces(&topo, solid)
+            .unwrap()
+            .iter()
+            .any(|&id| matches!(topo.face(id).unwrap().surface(), FaceSurface::Nurbs(_)))
+    );
+    // The halfway section's right edge joins (1.5,-0.5) to (1,1.5).
+    let hits = solid_ray_distances(
+        &topo,
+        solid,
+        &[(Point3::new(-3., 0., 2.), X), (Point3::new(0., 0., -1.), Z)],
+    )
+    .unwrap();
+    check(&hits[0], &[3. - 1.375, 3. + 1.375]);
+    check(&hits[1], &[1., 5.]);
+}
+
+#[test]
+fn offset_circle_loft_keeps_crossings_in_different_spans() {
+    use remus_topology::builder::{make_circle_edge, make_planar_face_from_wire};
+    use remus_topology::wire::{OrientedEdge, Wire};
+    let mut topo = Topology::new();
+    let profiles =
+        [(Point3::new(0., 0., 0.), 3.), (Point3::new(2., 0., 4.), 1.)].map(|(center, r)| {
+            let rim = make_circle_edge(&mut topo, center, Z, r, 1e-9).unwrap();
+            let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, true)], true).unwrap());
+            make_planar_face_from_wire(&mut topo, wire).unwrap()
+        });
+    let solid = remus_operations::loft::loft(&mut topo, &profiles).unwrap();
+    assert!(
+        solid_faces(&topo, solid)
+            .unwrap()
+            .iter()
+            .any(|&id| matches!(topo.face(id).unwrap().surface(), FaceSurface::Nurbs(_)))
+    );
+    // At half height the centre is (1,0,2) and the radius is 2.
+    let hits = solid_ray_distances(
+        &topo,
+        solid,
+        &[
+            (Point3::new(-4., 1., 2.), X),
+            (Point3::new(1., 0., 2.), Vec3::new(3., -4., 0.)),
+            (Point3::new(-4., 2.001, 2.), X),
+        ],
+    )
+    .unwrap();
+    let dx = 3_f64.sqrt();
+    check(&hits[0], &[5. - dx, 5. + dx]);
+    check(&hits[1], &[2.]);
+    check(&hits[2], &[]);
+}
+
+#[test]
+fn oblique_rays_recover_known_quadratic_wall_points() {
+    for w in [1., 2.] {
+        let mut topo = Topology::new();
+        let (wall, _) = conic_wall(&mut topo, w);
+        // Aim at points derived directly from the rational Bernstein
+        // formula. A second crossing may precede or follow the target.
+        let rays: Vec<_> = (1..=400)
+            .map(|i| {
+                let t = f64::from(i) / 401.;
+                let den = (1. - t).powi(2) + 2. * w * t * (1. - t) + t * t;
+                let p = Point3::new(
+                    2. * (2. * t - 1.) / den,
+                    2. - 8. * w * t * (1. - t) / den,
+                    2.,
+                );
+                let d = Vec3::new((t * 392.).sin(), (t * 757.).cos(), (t * 318.).sin())
+                    .normalize()
+                    .unwrap();
+                (p - d * 23., d)
+            })
+            .collect();
+        let hits = solid_ray_distances(&topo, wall, &rays).unwrap();
+        assert_eq!(hits.len(), rays.len());
+        for (i, distances) in hits.iter().enumerate() {
+            assert!(distances.len() <= 2);
+            assert!(
+                distances.iter().any(|t| (t - 23.).abs() < 1e-7),
+                "{w} {i} {distances:?}"
+            );
+        }
     }
 }

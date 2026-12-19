@@ -1,15 +1,21 @@
 //! Native all-hit queries. A parity vote can discard an even pair or
 //! replace a difficult ray. Neither operation preserves distances.
 
+use std::cell::OnceCell;
+
 use remus_math::analytic_intersection::intersect_line_torus_contacts;
 use remus_math::bvh::Bvh;
 use remus_math::compact_sort::CompactSort;
+use remus_math::context::OperationContext;
 use remus_math::intersect::ContactKind;
+use remus_math::nurbs::{NurbsCurve, reuse::bound_curve_position};
+use remus_math::predicates::orient2d;
 use remus_math::ray::RayHit;
+use remus_math::surfaces::ToroidalSurface;
 use remus_math::tolerance::Tolerance;
-use remus_math::vec::{Point3, Vec3};
+use remus_math::vec::{Point2, Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::edge::EdgeCurve;
+use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
 use remus_topology::explorer::solid_faces;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
@@ -29,14 +35,15 @@ fn refused(message: &str) -> CheckError {
 /// excluding the origin. Shared edges and vertices can
 /// contribute once per incident face. Isolated touches may be omitted.
 ///
-/// Supports planar faces, spherical caps, cylindrical and conical patches
-/// and ring tori with supported trims. Includes all cavity shells.
+/// Supports planar faces, qualified spherical trims, cylindrical and conical patches
+/// and ring tori with supported trims, plus whole bilinear and ruled
+/// quadratic Bézier patches. Includes all cavity shells.
 ///
 /// # Errors
 ///
 /// Refuses the batch on invalid topology, non-finite or zero directions,
-/// non-finite origins, unsupported surfaces or trims (including freeform
-/// faces), overlaps and unresolved root or trim decisions.
+/// non-finite origins, unsupported surfaces or trims,
+/// overlaps and unresolved root or trim decisions.
 pub fn solid_ray_distances(
     topo: &Topology,
     solid: SolidId,
@@ -235,7 +242,7 @@ impl Ray {
                 ray_surface::ray_cone(o, d, c)
             }
             FaceSurface::Sphere(s) => ray_surface::ray_sphere(o, d, s),
-            FaceSurface::Nurbs(_) => return Err(refused("freeform ray intersection")),
+            FaceSurface::Nurbs(s) => return ruled::intersect(self, s, accept),
         };
         for &hit in roots.iter() {
             if hit.kind == ContactKind::Transversal {
@@ -320,6 +327,35 @@ impl Ray {
         Ok(lo <= hi && (height + margin < lo || height - margin > hi))
     }
 
+    fn on_cap_side(
+        &self,
+        point: Point3,
+        distance: f64,
+        s: &remus_math::surfaces::SphericalSurface,
+        p: Point3,
+        n: Vec3,
+        sign: f64,
+    ) -> Result<bool, CheckError> {
+        // Only recompute near the rim, where a distant root can
+        // round onto the wrong side of the cap plane.
+        let side = (point - p).dot(n) * sign;
+        let scale = distance + s.radius() + (point - p).length();
+        // For an axis-normal rim crossed at constant height the
+        // sign is just an ordered comparison of stored values.
+        // No sphere root, however distant, affects that sign.
+        let fixed_axis = n.0.iter().filter(|&&x| x != 0.0).count() == 1
+            && (0..3).all(|i| n.0[i] == 0.0 || self.scaled.0[i] == 0.0);
+        if !fixed_axis && side.abs() <= 128.0 * f64::EPSILON * scale {
+            let local = self.local_sphere_hit(distance, s.center(), s.radius())?;
+            let result = sphere_side(self, s.center(), s.radius(), p, n, local.dot(self.unit))
+                .ok_or_else(|| refused("unresolved sphere rim side"))?;
+            return Ok(result * sign >= 0.);
+        } else if side < 0.0 {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn can_omit(&self, surface: &FaceSurface, hit: RayHit) -> bool {
         if hit.t + hit.spread < 0.0 {
             return true;
@@ -355,34 +391,233 @@ impl Ray {
     }
 }
 
+// Exact signs are only needed when an individual crossing is within
+// rounding distance of a support plane. Grow a nonoverlapping expansion
+// by TwoSum, keeping both parts of a product. Decline products whose
+// low part may underflow. No rounding band can decide rim ownership.
+#[derive(Default)]
+struct Terms(Vec<f64>);
+
+impl Terms {
+    fn add(&mut self, mut x: f64) -> Option<()> {
+        let mut kept = 0;
+        for i in 0..self.0.len() {
+            let y = self.0[i];
+            let sum = x + y;
+            if !sum.is_finite() {
+                return None;
+            }
+            let v = sum - x;
+            let e = (x - (sum - v)) + (y - v);
+            if e != 0. {
+                self.0[kept] = e;
+                kept += 1;
+            }
+            x = sum;
+        }
+        self.0.truncate(kept);
+        if x != 0. {
+            self.0.push(x);
+        }
+        Some(())
+    }
+
+    fn product(&mut self, a: f64, b: f64) -> Option<()> {
+        if a == 0. || b == 0. {
+            return Some(());
+        }
+        let high = a * b;
+        if !high.is_finite() || high.abs() < 2_f64.powi(-960) {
+            return None;
+        }
+        self.add(high)?;
+        self.add(a.mul_add(b, -high))
+    }
+
+    fn accumulate(&mut self, a: &Self, b: &Self, sign: f64) -> Option<()> {
+        for &x in &a.0 {
+            for &y in &b.0 {
+                self.product(sign * x, y)?;
+            }
+        }
+        Some(())
+    }
+
+    fn sign(&self) -> f64 {
+        self.0.last().map_or(0., |x| x.signum())
+    }
+}
+
+// For t = (-B ± sqrt(B²-AC))/A, the plane value at the root
+// has the sign of (A*H-B*G) ± G*sqrt(B²-AC), where H and G
+// are the plane value at the origin and its derivative along the ray.
+// Square only when the two terms have opposite signs.
+fn sphere_side(
+    ray: &Ray,
+    center: Point3,
+    radius: f64,
+    plane: Point3,
+    normal: Vec3,
+    slope: f64,
+) -> Option<f64> {
+    let (mut a, mut b, mut c, mut h, mut g) = (
+        Terms::default(),
+        Terms::default(),
+        Terms::default(),
+        Terms::default(),
+        Terms::default(),
+    );
+    c.product(-radius, radius)?;
+    for i in 0..3 {
+        let (o, d, n) = (ray.origin.0[i], ray.scaled.0[i], normal.0[i]);
+        let mut delta = Terms::default();
+        delta.add(o)?;
+        delta.add(-center.0[i])?;
+        a.product(d, d)?;
+        for &term in &delta.0 {
+            b.product(term, d)?;
+        }
+        c.accumulate(&delta, &delta, 1.)?;
+        h.product(o, n)?;
+        h.product(-plane.0[i], n)?;
+        g.product(d, n)?;
+    }
+    let mut left = Terms::default();
+    left.accumulate(&a, &h, 1.)?;
+    left.accumulate(&b, &g, -1.)?;
+    let right = slope.signum() * g.sign();
+    if right == 0. || left.sign() * right > 0. {
+        return Some(left.sign());
+    }
+    let mut disc = Terms::default();
+    disc.accumulate(&b, &b, 1.)?;
+    disc.accumulate(&a, &c, -1.)?;
+    if disc.sign() <= 0. {
+        return None;
+    }
+    if left.sign() == 0. {
+        return Some(right);
+    }
+    let mut square = Terms::default();
+    square.accumulate(&g, &g, 1.)?;
+    let mut diff = Terms::default();
+    diff.accumulate(&left, &left, 1.)?;
+    diff.accumulate(&square, &disc, -1.)?;
+    Some(left.sign() * diff.sign())
+}
+
+// A simple triangle of three minor great-circle arcs contained in
+// an open hemisphere is convex. Its opposite vertex fixes the interior
+// side of each support. This lets exact root signs settle even rays
+// closer to a side than the uncertainty of a projected winding test.
+// Only call after GreatCircleTrim has certified the loop and hemisphere.
+fn triangle_planes(
+    topo: &Topology,
+    id: FaceId,
+    center: Point3,
+    radius: f64,
+) -> Result<Option<Vec<(Point3, Vec3)>>, CheckError> {
+    let edges = topo.wire(topo.face(id)?.outer_wire())?.edges();
+    if edges.len() != 3 {
+        return Ok(None);
+    }
+    let mut planes = Vec::with_capacity(3);
+    for oe in edges {
+        let edge = topo.edge(oe.edge())?;
+        let EdgeCurve::Circle(c) = edge.curve() else {
+            return Ok(None);
+        };
+        let (a, b) = edge
+            .strict_domain()
+            .map_err(crate::error::edge_domain_validation)?;
+        if c.center() != center || (b - a).abs() >= std::f64::consts::PI {
+            return Ok(None);
+        }
+        let mut side = None;
+        for other in edges {
+            let v = topo.edge(other.edge())?;
+            for vertex in [v.start(), v.end()] {
+                if vertex != edge.start() && vertex != edge.end() {
+                    let gap = (topo.vertex(vertex)?.point() - center).dot(c.normal());
+                    if gap.abs() <= (128. * f64::EPSILON * radius).max(Tolerance::new().linear) {
+                        return Ok(None);
+                    }
+                    side = Some(gap.signum());
+                }
+            }
+        }
+        let Some(sign) = side else {
+            return Ok(None);
+        };
+        planes.push((center, c.normal() * sign));
+    }
+    Ok(Some(planes))
+}
+
 enum Trim<'a> {
     Plane(Box<PlanarTrim>),
+    BoundedPlane(Box<BoundedPlane<'a>>),
     Cap(Point3, Vec3, f64),
+    GreatCircles(Box<super::GreatCircleTrim>),
+    HalfSpaces(Vec<(Point3, Vec3)>),
+    CircularArcs(Box<super::sphere_arcs::SphereArcTrim>),
+    Stereographic(Box<super::sphere_stereo::StereoTrim>),
     Band(CylinderCapBand),
     Chart(Box<PreparedFaceTrim<'a>>),
+    Wall(Box<WallTrim>),
+    TorusBand(Box<TorusBand>),
     WholeTorus,
+    WholeRuled,
 }
 
 impl<'a> Trim<'a> {
     fn prepare(topo: &'a Topology, id: FaceId, surface: &FaceSurface) -> Result<Self, CheckError> {
         match surface {
-            FaceSurface::Nurbs(_) => return Err(refused("unsupported freeform ray intersection")),
-            FaceSurface::Plane { normal, .. } => {
+            FaceSurface::Nurbs(s) => {
+                ruled::qualify(topo, id, s)?;
+                return Ok(Self::WholeRuled);
+            }
+            FaceSurface::Plane { normal, d } => {
                 let trim = PlanarTrim::build(topo, id, *normal)?;
                 if !trim.supports_cylinder_cap() {
-                    return Err(refused("unsupported planar ray trim"));
+                    return BoundedPlane::build(topo, id, *normal, *d)
+                        .map(|plane| Self::BoundedPlane(Box::new(plane)));
                 }
                 return Ok(Self::Plane(Box::new(trim)));
             }
             FaceSurface::Sphere(s) => {
                 let trim = super::FaceTrimData::build(topo, id)?;
-                let (p, n, sign) = super::sphere_cap_plane(topo, id, &trim, s)?
-                    .ok_or_else(|| refused("unsupported spherical ray trim"))?;
-                return Ok(Self::Cap(p, n, sign));
+                if let Some((p, n, sign)) = super::sphere_cap_plane(topo, id, &trim, s)? {
+                    return Ok(Self::Cap(p, n, sign));
+                }
+                // Use the same qualified spherical domains as the boundary
+                // classifier. Parity voting and an unbounded chord polygon
+                // cannot certify individual ray hits.
+                if let Some(trim) = super::GreatCircleTrim::build(topo, id, s)? {
+                    if let Some(planes) = triangle_planes(topo, id, s.center(), s.radius())? {
+                        return Ok(Self::HalfSpaces(planes));
+                    }
+                    return Ok(Self::GreatCircles(Box::new(trim)));
+                }
+                if let Some(planes) = super::sphere_circle_patch_constraints(topo, id, s)? {
+                    return Ok(Self::HalfSpaces(planes));
+                }
+                if let Some(arcs) = super::sphere_arcs::SphereArcTrim::build(topo, id, s)? {
+                    return Ok(Self::CircularArcs(Box::new(arcs)));
+                }
+                if let super::sphere_stereo::StereoReading::Chart(chart) =
+                    super::sphere_stereo::StereoTrim::build(topo, id, s)?
+                {
+                    return Ok(Self::Stereographic(Box::new(chart)));
+                }
+                return Err(refused("unsupported spherical ray trim"));
             }
             FaceSurface::Cylinder(c) => {
                 if let Some(band) = CylinderCapBand::read(topo, id, c) {
                     return Ok(Self::Band(band));
+                }
+                if let Some(wall) = WallTrim::read(topo, id, c.origin(), c.axis())? {
+                    return Ok(Self::Wall(Box::new(wall)));
                 }
             }
             FaceSurface::Torus(t) => {
@@ -392,8 +627,15 @@ impl<'a> Trim<'a> {
                 if whole_torus(topo, id)? {
                     return Ok(Self::WholeTorus);
                 }
+                if let Some(band) = TorusBand::read(topo, id, t)? {
+                    return Ok(Self::TorusBand(Box::new(band)));
+                }
             }
-            FaceSurface::Cone(_) => {}
+            FaceSurface::Cone(c) => {
+                if let Some(wall) = WallTrim::read(topo, id, c.apex(), c.axis())? {
+                    return Ok(Self::Wall(Box::new(wall)));
+                }
+            }
         }
         let trim = PreparedFaceTrim::new(topo, id)?;
         prepare_chart(&trim, surface)?;
@@ -409,31 +651,54 @@ impl<'a> Trim<'a> {
         ray: &Ray,
     ) -> Result<bool, CheckError> {
         let inside = match self {
-            Self::Plane(trim) => trim.contains_cylinder_cap(point),
+            Self::Plane(trim) => match trim.contains_cylinder_cap(point) {
+                Err(CheckError::DistanceFailed(_)) => trim.retry_cap_contains(topo, id, point),
+                result => result,
+            },
+            // This path tests the actual interval, including its boundary.
+            // The common edge fallback below assumes complete ellipses.
+            Self::BoundedPlane(trim) => return trim.contains(point, distance, ray),
             Self::Band(band) => Ok(band.contains(point)),
             Self::Chart(trim) => trim.contains(point),
-            Self::WholeTorus => return Ok(true),
+            Self::Wall(wall) => return wall.contains(topo, point, distance, ray.unit),
+            Self::TorusBand(band) => {
+                let FaceSurface::Torus(t) = topo.face(id)?.surface() else {
+                    return Err(refused("invalid torus band"));
+                };
+                return band.contains(t, point, distance, ray);
+            }
+            Self::WholeTorus | Self::WholeRuled => return Ok(true),
+            Self::GreatCircles(trim) => {
+                let FaceSurface::Sphere(s) = topo.face(id)?.surface() else {
+                    return Err(refused("invalid spherical trim"));
+                };
+                // Let the winding decide arbitrarily close misses. The
+                // common closed-edge path below handles exact incidences.
+                trim.contains(point, s, f64::MIN_POSITIVE * s.radius())
+                    .ok_or_else(|| refused("unresolved great-circle ray trim"))
+            }
+            Self::HalfSpaces(planes) => {
+                let FaceSurface::Sphere(s) = topo.face(id)?.surface() else {
+                    return Err(refused("invalid spherical trim"));
+                };
+                for &(p, n) in planes {
+                    if !ray.on_cap_side(point, distance, s, p, n, 1.)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Self::CircularArcs(trim) => trim
+                .contains(point)
+                .ok_or_else(|| refused("unresolved spherical arc ray trim")),
+            Self::Stereographic(trim) => trim
+                .contains(point)
+                .ok_or_else(|| refused("unresolved stereographic ray trim")),
             Self::Cap(p, n, sign) => {
                 let FaceSurface::Sphere(s) = topo.face(id)?.surface() else {
                     return Err(refused("invalid spherical cap"));
                 };
-                // Only recompute near the rim, where a distant root can
-                // round onto the wrong side of the cap plane.
-                let side = (point - *p).dot(*n) * *sign;
-                let scale = distance + s.radius() + (point - *p).length();
-                // For an axis-normal rim crossed at constant height the
-                // sign is just an ordered comparison of stored values.
-                // No sphere root, however distant, affects that sign.
-                let fixed_axis = n.0.iter().filter(|&&x| x != 0.0).count() == 1
-                    && (0..3).all(|i| n.0[i] == 0.0 || ray.scaled.0[i] == 0.0);
-                if !fixed_axis && side.abs() <= 128.0 * f64::EPSILON * scale {
-                    let local = ray.local_sphere_hit(distance, s.center(), s.radius())?;
-                    let v = local - (*p - s.center());
-                    let error = 32.0 * f64::EPSILON * s.radius();
-                    if v.dot(*n) * *sign < -error {
-                        return Ok(false);
-                    }
-                } else if side < 0.0 {
+                if !ray.on_cap_side(point, distance, s, *p, *n, *sign)? {
                     return Ok(false);
                 }
                 super::sphere_cap_contains(
@@ -458,7 +723,19 @@ impl<'a> Trim<'a> {
         for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
             for oe in topo.wire(wire)?.edges() {
                 let edge_id = oe.edge();
-                let on_edge = match topo.edge(edge_id)?.curve() {
+                let edge = topo.edge(edge_id)?;
+                if matches!(edge.curve(), EdgeCurve::Line) {
+                    let a = topo.vertex(edge.start())?.point();
+                    let b = topo.vertex(edge.end())?.point();
+                    if (0..3).any(|i| {
+                        ray.scaled.0[i] == 0.
+                            && (a.0[i] - b.0[i]).abs() <= 0.
+                            && (point.0[i] - a.0[i]).abs() > 0.
+                    }) {
+                        continue;
+                    }
+                }
+                let on_edge = match edge.curve() {
                     // Only complete ellipses reach the planar and band predicates.
                     EdgeCurve::Ellipse(e) => {
                         (e.evaluate(e.project(point)) - point).length() <= rounding
@@ -472,11 +749,330 @@ impl<'a> Trim<'a> {
                     }
                 };
                 if on_edge {
+                    if let (FaceSurface::Sphere(s), EdgeCurve::Circle(circle)) =
+                        (face.surface(), edge.curve())
+                    {
+                        let p = circle.center();
+                        let n = circle.normal();
+                        if !ray.on_cap_side(point, distance, s, p, n, 1.)?
+                            || !ray.on_cap_side(point, distance, s, p, n, -1.)?
+                        {
+                            continue;
+                        }
+                    }
                     return Ok(true);
                 }
             }
         }
         inside
+    }
+}
+
+/// Native ray-only extension for loops outside the cap predicate. Project
+/// by dropping the largest normal component. This is one-to-one on the
+/// plane, never magnifies distances and keeps shared vertices bit-identical.
+struct BoundedPlane<'a> {
+    axes: [usize; 2],
+    loops: Vec<Vec<PlanarSpan<'a>>>,
+}
+
+impl<'a> BoundedPlane<'a> {
+    fn build(topo: &'a Topology, id: FaceId, normal: Vec3, d: f64) -> Result<Self, CheckError> {
+        let offset = d / normal.length();
+        let normal = normal.normalize()?;
+        let drop = (0..3).fold(0, |i, j| {
+            if normal.0[i].abs() >= normal.0[j].abs() {
+                i
+            } else {
+                j
+            }
+        });
+        let face = topo.face(id)?;
+        let mut loops = Vec::new();
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            let wire = topo.wire(wire)?;
+            let edges = wire.edges();
+            if !wire.is_closed() || edges.is_empty() {
+                return Err(refused("open planar ray trim"));
+            }
+            let mut spans = Vec::with_capacity(edges.len());
+            let last = edges[edges.len() - 1];
+            let mut previous = last.oriented_end(topo.edge(last.edge())?);
+            for &oe in edges {
+                let edge = topo.edge(oe.edge())?;
+                if previous != oe.oriented_start(edge) {
+                    return Err(refused("disconnected planar ray trim"));
+                }
+                previous = oe.oriented_end(edge);
+                spans.push(PlanarSpan::from_edge(topo, edge, normal, offset)?);
+            }
+            if spans.len() < 3 && spans.iter().all(|span| edge::is_linear_curve(span.curve)) {
+                return Err(refused("degenerate planar ray trim"));
+            }
+            loops.push(spans);
+        }
+        Ok(Self {
+            axes: [(drop + 1) % 3, (drop + 2) % 3],
+            loops,
+        })
+    }
+
+    fn contains(&self, point: Point3, distance: f64, ray: &Ray) -> Result<bool, CheckError> {
+        // Only the two projected coordinates can affect planar winding.
+        // In particular, moving the ray origin far along a dropped axis
+        // cannot widen the rim in the other two coordinates.
+        let scale = self
+            .axes
+            .into_iter()
+            .map(|i| point.0[i].abs() + distance * ray.unit.0[i].abs())
+            .fold(0., f64::max);
+        let rounding = (64.0 * f64::EPSILON * scale).min(Tolerance::new().linear);
+        let mut material = false;
+        for (i, boundary) in self.loops.iter().enumerate() {
+            let mut inside = false;
+            for span in boundary {
+                let mut budget = 1024;
+                match span.crossing(point, self.axes, rounding, 0, &mut budget)? {
+                    PlanarCrossing::Boundary => return Ok(true),
+                    PlanarCrossing::Parity(odd) => inside ^= odd,
+                }
+            }
+            if i == 0 && !inside {
+                return Ok(false);
+            }
+            material ^= inside;
+        }
+        Ok(material)
+    }
+}
+
+enum PlanarCrossing {
+    Boundary,
+    Parity(bool),
+}
+
+/// A chord and a bound on the distance of the *whole* trimmed curve
+/// from it. Children are shared between the rays of this batch.
+struct PlanarSpan<'a> {
+    curve: &'a EdgeCurve,
+    lo: f64,
+    hi: f64,
+    a: Point3,
+    b: Point3,
+    radius: f64,
+    halves: OnceCell<Option<Box<[Self; 2]>>>,
+}
+
+impl<'a> PlanarSpan<'a> {
+    fn from_edge(
+        topo: &Topology,
+        edge: &'a Edge,
+        normal: Vec3,
+        offset: f64,
+    ) -> Result<Self, CheckError> {
+        let (u, v) = edge
+            .strict_domain()
+            .map_err(crate::error::edge_domain_validation)?;
+        let start = topo.vertex(edge.start())?;
+        let end = topo.vertex(edge.end())?;
+        let tol = edge.effective_tolerance(start.tolerance().max(end.tolerance()));
+        let (a, b) = (start.point(), end.point());
+        let curve = edge.curve();
+        // A stored trim follows the edge's own sense. Parity is
+        // independent of both that sense and the coedge orientation.
+        let (lo, hi, mut p, mut q) = if u < v { (u, v, a, b) } else { (v, u, b, a) };
+        if edge.is_closed() && matches!(curve, EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_)) {
+            // The arbitrary seam vertex need not be at parameter lo.
+            p = curve.evaluate_with_endpoints(lo, a, b);
+            q = p;
+        }
+        let on_plane =
+            |p: Point3| (Vec3::new(p.x(), p.y(), p.z()).dot(normal) - offset).abs() <= tol;
+        // A small angle alone can still carry a long conic well
+        // outside the face tolerance. Bound the residual over the whole
+        // interval by the carrier offset plus the amplitude along the
+        // face normal. On an eccentric ellipse only one of the axes
+        // might project onto the normal.
+        let conic = |center: Point3, n: Vec3, excursion: f64| {
+            let shift = (Vec3::new(center.x(), center.y(), center.z()).dot(normal) - offset).abs();
+            n.cross(normal).length() <= Tolerance::new().angular && shift + excursion <= tol
+        };
+        let t = lo.abs().max(hi.abs());
+        let planar = match curve {
+            EdgeCurve::Line => true,
+            EdgeCurve::Circle(c) => conic(
+                c.center(),
+                c.normal(),
+                c.radius() * c.normal().cross(normal).length(),
+            ),
+            EdgeCurve::Ellipse(e) => {
+                let u = e.semi_major() * e.u_axis().dot(normal);
+                let v = e.semi_minor() * e.v_axis().dot(normal);
+                conic(e.center(), e.normal(), u.hypot(v))
+            }
+            EdgeCurve::Hyperbola(h) => conic(
+                h.center(),
+                h.normal(),
+                h.semi_major() * h.u_axis().dot(normal).abs() * t.cosh()
+                    + h.semi_minor() * h.v_axis().dot(normal).abs() * t.sinh(),
+            ),
+            EdgeCurve::Parabola(p) => conic(
+                p.vertex(),
+                p.normal(),
+                t * p.u_axis().dot(normal).abs()
+                    + t * t * p.axis_dir().dot(normal).abs() / (4. * p.focal_length()),
+            ),
+            // Positive weights keep the spline inside the control hull.
+            EdgeCurve::NurbsCurve(n) => n.control_points().iter().copied().all(on_plane),
+        };
+        if !(tol.is_finite()
+            && planar
+            && on_plane(p)
+            && on_plane(q)
+            && (curve.evaluate_with_endpoints(lo, p, q) - p).length() <= tol
+            && (curve.evaluate_with_endpoints(hi, p, q) - q).length() <= tol)
+        {
+            return Err(refused("unresolved planar trim placement"));
+        }
+        Self::new(curve, lo, hi, p, q).ok_or_else(|| refused("unbounded planar ray trim"))
+    }
+
+    fn new(curve: &'a EdgeCurve, lo: f64, hi: f64, a: Point3, b: Point3) -> Option<Self> {
+        let t = lo.abs().max(hi.abs());
+        // Linear interpolation error <= max |C''| (hi-lo)^2 / 8.
+        // Include the displacement to the shared topology vertices, so
+        // the chords form a closed loop even across sewn endpoints.
+        let conic = |second: f64, scale: f64| {
+            let gap = (curve.evaluate_with_endpoints(lo, a, b) - a)
+                .length()
+                .max((curve.evaluate_with_endpoints(hi, a, b) - b).length());
+            let deviation = (hi - lo).powi(2) * (second / 8.0);
+            let magnitude =
+                a.0.into_iter()
+                    .chain(b.0)
+                    .map(f64::abs)
+                    .fold(scale, f64::max);
+            let error = 64.0 * f64::EPSILON * (magnitude + deviation);
+            deviation + gap + error
+        };
+        let radius = match curve {
+            EdgeCurve::Line => 0.0,
+            EdgeCurve::Circle(c) => conic(c.radius(), c.radius()),
+            EdgeCurve::Ellipse(e) => conic(e.semi_major() + e.semi_minor(), e.semi_major()),
+            EdgeCurve::Hyperbola(h) => {
+                let reach = (h.semi_major() + h.semi_minor()) * t.cosh();
+                conic(reach, reach)
+            }
+            EdgeCurve::Parabola(p) => {
+                conic(0.5 / p.focal_length(), t + t * t / (4.0 * p.focal_length()))
+            }
+            EdgeCurve::NurbsCurve(n) => {
+                // The rational Bernstein comparison encloses every native
+                // knot span, including partial first and last spans.
+                let chord =
+                    NurbsCurve::new(1, vec![lo, lo, hi, hi], vec![a, b], vec![1.0; 2]).ok()?;
+                bound_curve_position(n, &chord, (lo, hi), 1_000_000, &OperationContext::new())
+                    .ok()?
+            }
+        };
+        (radius.is_finite() && radius >= 0.0).then(|| Self {
+            curve,
+            lo,
+            hi,
+            a,
+            b,
+            radius,
+            halves: OnceCell::new(),
+        })
+    }
+
+    fn split(&self) -> Option<Box<[Self; 2]>> {
+        // Split at a native knot first. Even a span only a few parameter
+        // spacings wide can carry an entire feature in model space.
+        let mut mid = self.lo.midpoint(self.hi);
+        if let EdgeCurve::NurbsCurve(n) = self.curve {
+            let knots = n.knots();
+            let start = knots.partition_point(|&u| u <= self.lo);
+            let end = knots.partition_point(|&u| u < self.hi);
+            if start < end {
+                mid = knots[start.midpoint(end)];
+            }
+        }
+        if mid <= self.lo || mid >= self.hi {
+            return None;
+        }
+        let p = self.curve.evaluate_with_endpoints(mid, self.a, self.b);
+        Some(Box::new([
+            Self::new(self.curve, self.lo, mid, self.a, p)?,
+            Self::new(self.curve, mid, self.hi, p, self.b)?,
+        ]))
+    }
+
+    fn crossing(
+        &self,
+        point: Point3,
+        [x, y]: [usize; 2],
+        rounding: f64,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Result<PlanarCrossing, CheckError> {
+        let project = |p: Point3| Point2::new(p.0[x], p.0[y]);
+        let (p, a, b) = (project(point), project(self.a), project(self.b));
+        let chord = b - a;
+        let len2 = chord.length_squared();
+        if !len2.is_finite() || (len2 < f64::MIN_POSITIVE && a != b) {
+            return Err(refused("unresolved planar chord length"));
+        }
+        let s = if len2 == 0.0 {
+            0.0
+        } else {
+            ((p - a).dot(chord) / len2).clamp(0.0, 1.0)
+        };
+        let distance = ((p - a) - chord * s).length();
+        if !distance.is_finite() {
+            return Err(refused("unresolved planar chord distance"));
+        }
+        let error = 64.0 * f64::EPSILON * ((p - a).length() + len2.sqrt());
+        // The straight-line homotopy to the chord misses the query.
+        // Hence replacing this span preserves the winding of the loop.
+        if distance > self.radius + error + rounding {
+            if (a.y() > p.y()) == (b.y() > p.y()) {
+                return Ok(PlanarCrossing::Parity(false));
+            }
+            let side = orient2d(a, b, p);
+            if !side.is_finite() || side == 0.0 {
+                return Err(refused("unresolved planar chord side"));
+            }
+            return Ok(PlanarCrossing::Parity((b.y() > a.y()) == (side > 0.0)));
+        }
+        // A chord is never a boundary witness. Test a point of the actual
+        // interval, also retaining sewn vertices on the closed rim.
+        let t = (self.hi - self.lo)
+            .mul_add(s, self.lo)
+            .clamp(self.lo, self.hi);
+        if (point - self.a).length() <= rounding
+            || (point - self.b).length() <= rounding
+            || (point - self.curve.evaluate_with_endpoints(t, self.a, self.b)).length() <= rounding
+        {
+            return Ok(PlanarCrossing::Boundary);
+        }
+        if depth >= 48 || *budget == 0 || matches!(self.curve, EdgeCurve::Line) {
+            return Err(refused("unresolved planar ray crossing"));
+        }
+        *budget -= 1;
+        let halves = self
+            .halves
+            .get_or_init(|| self.split())
+            .as_ref()
+            .ok_or_else(|| refused("unresolved planar ray subdivision"))?;
+        let mut odd = false;
+        for half in halves.iter() {
+            match half.crossing(point, [x, y], rounding, depth + 1, budget)? {
+                PlanarCrossing::Boundary => return Ok(PlanarCrossing::Boundary),
+                PlanarCrossing::Parity(parity) => odd ^= parity,
+            }
+        }
+        Ok(PlanarCrossing::Parity(odd))
     }
 }
 
@@ -560,6 +1156,1077 @@ fn prepare_chart(trim: &PreparedFaceTrim<'_>, surface: &FaceSurface) -> Result<(
         })
     {
         return Err(refused("unresolved periodic ray trim"));
+    }
+    Ok(())
+}
+
+/// A positive-weight rational Bézier in coordinates relative to the axis
+/// origin. Keeping Euclidean points lets adjacent spans share *identical*
+/// ends even when their homogeneous scales differ.
+#[derive(Clone, Copy)]
+struct Control {
+    point: Vec3,
+    weight: f64,
+}
+
+impl Control {
+    fn blend(self, other: Self, left: f64, t: f64) -> Self {
+        let a = left * self.weight;
+        let b = t * other.weight;
+        Self {
+            point: self.point * (a / (a + b)) + other.point * (b / (a + b)),
+            weight: a + b,
+        }
+    }
+}
+
+/// One clipped knot span at a time, as in the loop nesting proof. The
+/// blossom at a repeated p-i times and b repeated i times gives control i.
+/// Reading just the active window avoids whole-curve knot insertion for
+/// each span of a long fitted section.
+fn wall_spline(
+    curve: &NurbsCurve,
+    origin: Point3,
+    lo: f64,
+    hi: f64,
+) -> Result<Vec<Vec<Control>>, CheckError> {
+    curve.validate()?;
+    let p = curve.degree();
+    let knots = curve.knots();
+    if p == 0
+        || p > 32
+        || knots.windows(2).any(|k| k[0] > k[1])
+        || !(knots[knots.len() - 1] - knots[0]).is_finite()
+    {
+        return Err(refused("unsupported ray trim spline"));
+    }
+    let mut pieces = Vec::new();
+    for k in p..curve.control_points().len() {
+        let (a, b) = (knots[k].max(lo), knots[k + 1].min(hi));
+        if a >= b {
+            continue;
+        }
+        let scale = curve.weights()[k - p..=k]
+            .iter()
+            .copied()
+            .fold(0., f64::max);
+        let window: Vec<_> = (k - p..=k)
+            .map(|i| Control {
+                point: curve.control_points()[i] - origin,
+                weight: curve.weights()[i] / scale,
+            })
+            .collect();
+        if window
+            .iter()
+            .any(|c| !c.weight.is_normal() || c.weight <= 0.0)
+        {
+            return Err(refused("unresolved ray trim weights"));
+        }
+        let mut piece = Vec::with_capacity(p + 1);
+        let mut work = window.clone();
+        for i in 0..=p {
+            work.copy_from_slice(&window);
+            for level in 1..=p {
+                let t = if level <= p - i { a } else { b };
+                for j in (level..=p).rev() {
+                    let g = k - p + j;
+                    // Computing one coefficient as 1 minus the other
+                    // loses an endpoint term that a large weight amplifies.
+                    let upper = knots[g + p + 1 - level];
+                    let width = upper - knots[g];
+                    let alpha = (t - knots[g]) / width;
+                    let beta = (upper - t) / width;
+                    if !(0.0..=1.0).contains(&alpha) || !(0.0..=1.0).contains(&beta) {
+                        return Err(refused("unresolved ray trim knot"));
+                    }
+                    work[j] = work[j - 1].blend(work[j], beta, alpha);
+                }
+            }
+            piece.push(work[p]);
+        }
+        pieces.push(piece);
+    }
+    Ok(pieces)
+}
+
+/// The circular/elliptical arc's middle control is the intersection of
+/// its end tangents, with weight cos(half sweep). Split before a half turn
+/// so all weights are positive. A hyperbola uses cosh in place of cos.
+fn wall_pieces(
+    curve: &EdgeCurve,
+    origin: Point3,
+    start: Point3,
+    end: Point3,
+    lo: f64,
+    hi: f64,
+) -> Result<Vec<Vec<Control>>, CheckError> {
+    let unit = |p| Control {
+        point: p - origin,
+        weight: 1.0,
+    };
+    let count = match curve {
+        EdgeCurve::Line => return Ok(vec![vec![unit(start), unit(end)]]),
+        EdgeCurve::NurbsCurve(n) => return wall_spline(n, origin, lo, hi),
+        EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => 4,
+        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => 1,
+    };
+    let mut pieces = Vec::new();
+    let mut a = lo;
+    for i in 1..=count {
+        let b = if i == count {
+            hi
+        } else {
+            (hi - lo).mul_add(f64::from(i) / f64::from(count), lo)
+        };
+        if b <= a {
+            return Err(refused("unresolved ray trim interval"));
+        }
+        let half = (b - a) * 0.5;
+        let at = |t| unit(curve.evaluate_with_endpoints(t, start, end));
+        let first = at(a);
+        // Start tangent avoids rounding the middle parameter onto an end
+        // of an arc stored many turns from zero.
+        let elliptic = |derivative: Vec3| Control {
+            point: first.point + derivative * half.tan(),
+            weight: half.cos(),
+        };
+        let control = match curve {
+            EdgeCurve::Circle(c) => elliptic(c.tangent(a) * c.radius()),
+            EdgeCurve::Ellipse(e) => elliptic(e.tangent(a)),
+            EdgeCurve::Hyperbola(h) => Control {
+                point: h.tangent_intersection(a, b) - origin,
+                weight: half.cosh(),
+            },
+            EdgeCurve::Parabola(p) => unit(p.tangent_intersection(a, b)),
+            EdgeCurve::Line | EdgeCurve::NurbsCurve(_) => {
+                return Err(refused("invalid ray trim conic"));
+            }
+        };
+        pieces.push(vec![first, control, at(b)]);
+        a = b;
+    }
+    Ok(pieces)
+}
+
+struct WallPiece {
+    control: Vec<Control>,
+    edge: EdgeId,
+    error: f64,
+}
+
+struct WallTrim {
+    origin: Point3,
+    axis: Vec3,
+    cylinder_radius: Option<f64>,
+    pieces: Vec<WallPiece>,
+}
+
+impl WallTrim {
+    fn read(
+        topo: &Topology,
+        id: FaceId,
+        origin: Point3,
+        axis: Vec3,
+    ) -> Result<Option<Self>, CheckError> {
+        let face = topo.face(id)?;
+        let wires = std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied());
+        let mut curved = false;
+        for wire in wires.clone() {
+            for oe in topo.wire(wire)?.edges() {
+                let edge = topo.edge(oe.edge())?;
+                curved |= match edge.curve() {
+                    EdgeCurve::Line => false,
+                    EdgeCurve::Circle(c) => {
+                        c.normal().cross(axis).length() > Tolerance::new().angular
+                    }
+                    EdgeCurve::Ellipse(_)
+                    | EdgeCurve::Hyperbola(_)
+                    | EdgeCurve::Parabola(_)
+                    | EdgeCurve::NurbsCurve(_) => true,
+                };
+            }
+        }
+        if !curved {
+            return Ok(None);
+        }
+        let mut wall = Self {
+            origin,
+            axis,
+            cylinder_radius: if let FaceSurface::Cylinder(c) = face.surface() {
+                Some(c.radius())
+            } else {
+                None
+            },
+            pieces: Vec::new(),
+        };
+        for wire in wires {
+            let wire = topo.wire(wire)?;
+            let Some(last) = wire.edges().last() else {
+                return Err(refused("empty ray trim wire"));
+            };
+            let mut previous = last.oriented_end(topo.edge(last.edge())?);
+            for oe in wire.edges() {
+                let edge = topo.edge(oe.edge())?;
+                if !wire.is_closed() || oe.oriented_start(edge) != previous {
+                    return Err(refused("open ray trim wire"));
+                }
+                previous = oe.oriented_end(edge);
+                let (a, b) = edge
+                    .strict_domain()
+                    .map_err(crate::error::edge_domain_validation)?;
+                // The two traversals of a seam cancel, including for a hit
+                // on the seam itself. A seam is not a physical trim.
+                if wire
+                    .edges()
+                    .iter()
+                    .any(|other| other.edge() == oe.edge() && other.is_forward() != oe.is_forward())
+                {
+                    continue;
+                }
+                wall.add_edge(topo, oe.edge(), a, b)?;
+            }
+        }
+        if wall.pieces.is_empty() {
+            return Err(refused("empty curved ray trim"));
+        }
+        Ok(Some(wall))
+    }
+
+    fn add_edge(&mut self, topo: &Topology, id: EdgeId, a: f64, b: f64) -> Result<(), CheckError> {
+        let edge = topo.edge(id)?;
+        let (start, end) = (topo.vertex(edge.start())?, topo.vertex(edge.end())?);
+        let tol = edge.effective_tolerance(start.tolerance().max(end.tolerance()));
+        let fit = match edge.curve() {
+            EdgeCurve::NurbsCurve(_) => tol,
+            EdgeCurve::Circle(c)
+                if c.normal().cross(self.axis).length() > Tolerance::new().angular =>
+            {
+                // A far rigid placement can tilt a rim past the angular
+                // threshold. Bound the whole circle's radial displacement
+                // by the centre offset, radius mismatch and maximal tilt.
+                let Some(radius) = self.cylinder_radius else {
+                    return Err(refused("non-isoparametric conical ray trim"));
+                };
+                let deviation = (c.center() - self.origin).cross(self.axis).length()
+                    + (radius - c.radius()).abs()
+                    + c.radius() * c.normal().cross(self.axis).length();
+                if !deviation.is_finite() || deviation > tol {
+                    return Err(refused("unresolved cylinder rim"));
+                }
+                deviation
+            }
+            EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::Line => 0.0,
+        };
+        let (first, last) = if a < b {
+            (start.point(), end.point())
+        } else {
+            (end.point(), start.point())
+        };
+        let pieces = wall_pieces(edge.curve(), self.origin, first, last, a.min(b), a.max(b))?;
+        let count = pieces.len();
+        if count == 0 || !tol.is_finite() || tol < 0.0 {
+            return Err(refused("invalid curved ray trim"));
+        }
+        let mut joint = first - self.origin;
+        for (i, mut control) in pieces.into_iter().enumerate() {
+            let n = control.len() - 1;
+            let next = if i + 1 == count {
+                last - self.origin
+            } else {
+                control[n].point
+            };
+            let gap = (joint - control[0].point)
+                .length()
+                .max((next - control[n].point).length());
+            let mut scale = self.origin.0.into_iter().map(f64::abs).fold(0., f64::max);
+            for c in &control {
+                if !c.point.length().is_finite() || !c.weight.is_normal() || c.weight <= 0.0 {
+                    return Err(refused("invalid ray trim control"));
+                }
+                scale = scale.max(c.point.length());
+            }
+            // The same topological vertex supplies the half-open sign on
+            // both sides of a join. Moving either end by at most gap moves
+            // the rational curve by at most gap, by positivity.
+            // Allow for the blossom and up to MAX_BISECTIONS de Casteljau
+            // triangles, each of degree n in convex combinations.
+            let levels =
+                (MAX_BISECTIONS + 1) * u32::try_from(n).map_err(|_| refused("ray trim degree"))?;
+            let rounding = (128.0 + 8.0 * f64::from(levels)) * f64::EPSILON * scale;
+            if gap > tol.max(start.tolerance()).max(end.tolerance()) + rounding {
+                return Err(refused("disconnected curved ray trim"));
+            }
+            control[0].point = joint;
+            control[n].point = next;
+            joint = next;
+            self.pieces.push(WallPiece {
+                control,
+                edge: id,
+                error: rounding + gap + fit,
+            });
+        }
+        Ok(())
+    }
+
+    fn contains(
+        &self,
+        topo: &Topology,
+        point: Point3,
+        distance: f64,
+        direction: Vec3,
+    ) -> Result<bool, CheckError> {
+        let q = point - self.origin;
+        // Walk *away* from the apex. A drilled cone can have a doubled
+        // seam to its tip, with every physical boundary farther down the
+        // cone than the hit. Casting across the apex would switch nappes.
+        let axis = if self.axis.dot(q) < 0.0 {
+            -self.axis
+        } else {
+            self.axis
+        };
+        let height = axis.dot(q);
+        let tangent = axis.cross(q);
+        let radius = tangent.length();
+        let base = 64.0
+            * f64::EPSILON
+            * (distance + q.length() + point.0.into_iter().map(f64::abs).fold(0., f64::max));
+        let (normal, rounding, angular) = if self.cylinder_radius.is_none() && point == self.origin
+        {
+            // The exact axial apex hit has no preferred azimuth. Any
+            // ruling works unless the boundary reaches the apex itself.
+            (
+                remus_math::frame::Frame3::from_normal(self.origin, axis)?.x,
+                base,
+                0.0,
+            )
+        } else {
+            let normal = tangent.normalize()?;
+            let radial = normal.cross(axis);
+            let surface_normal = if self.cylinder_radius.is_none() {
+                (radial * height - axis * radius).normalize()?
+            } else {
+                radial
+            };
+            // Grazing roots amplify position error along the ray.
+            let rounding = base / surface_normal.dot(direction).abs();
+            if !rounding.is_finite()
+                || radius <= rounding
+                || (self.cylinder_radius.is_none() && height <= rounding)
+            {
+                return Err(refused("unresolved ray trim at axis"));
+            }
+            (normal, rounding, rounding / radius)
+        };
+        let cut = Ruling {
+            axis,
+            normal,
+            radial: normal.cross(axis),
+            height,
+        };
+        let mut inside = false;
+        for piece in &self.pieces {
+            let error = piece.error + rounding;
+            let Some(crosses) = cut.crosses(&piece.control, error, angular, 0) else {
+                // Only an actual boundary witness can resolve an ambiguous
+                // ruling. In particular a fitted section has no exact side
+                // inside its fit band.
+                let edge = topo.edge(piece.edge)?;
+                if matches!(edge.curve(), EdgeCurve::Line | EdgeCurve::Circle(_))
+                    && edge::point_to_edge(topo, point, piece.edge)?.0 == 0.0
+                {
+                    return Ok(true);
+                }
+                return Err(refused("unresolved curved ray trim contact"));
+            };
+            inside ^= crosses;
+        }
+        Ok(inside)
+    }
+}
+
+/// Cast from the hit along its ruling toward +infinity. On either wall
+/// this is a vertical ray in (azimuth, height), but no angle is unwrapped.
+/// A crossing is a zero of normal.p with radial.p > 0 and axis.p > height.
+/// These three affine tests bound the *whole* positive control hull. When
+/// both inequalities hold throughout, endpoint signs alone give parity,
+/// even for tangencies and multiple roots. Otherwise bisect or abstain.
+struct Ruling {
+    axis: Vec3,
+    normal: Vec3,
+    radial: Vec3,
+    height: f64,
+}
+
+const MAX_BISECTIONS: u32 = 48;
+
+impl Ruling {
+    fn crosses(&self, control: &[Control], error: f64, angular: f64, depth: u32) -> Option<bool> {
+        let mut positive = true;
+        let mut negative = true;
+        let mut behind = true;
+        let mut below = true;
+        let mut eligible = true;
+        for c in control {
+            let side = self.normal.dot(c.point);
+            let radial = self.radial.dot(c.point);
+            let height = self.axis.dot(c.point) - self.height;
+            let margin = error + angular * c.point.length();
+            positive &= side > margin;
+            negative &= side < -margin;
+            behind &= radial < -margin;
+            below &= height < -error;
+            eligible &= radial > margin && height > error;
+        }
+        if positive || negative || behind || below {
+            return Some(false);
+        }
+        if eligible {
+            let sign = |c: &Control| self.normal.dot(c.point) > 0.0;
+            return Some(sign(control.first()?) != sign(control.last()?));
+        }
+        if depth >= MAX_BISECTIONS {
+            return None;
+        }
+        let mut work = control.to_vec();
+        let mut left = vec![*control.first()?];
+        let mut right = vec![*control.last()?];
+        for n in (1..control.len()).rev() {
+            for j in 0..n {
+                work[j] = work[j].blend(work[j + 1], 0.5, 0.5);
+            }
+            left.push(work[0]);
+            right.push(work[n - 1]);
+        }
+        // Traversal direction is immaterial to parity.
+        Some(
+            self.crosses(&left, error, angular, depth + 1)?
+                ^ self.crosses(&right, error, angular, depth + 1)?,
+        )
+    }
+}
+
+/// Two complete meridians (or two complete parallels) bound two possible
+/// bands. The surface's own (u, v) frame keeps the material to the left
+/// of each traversal, even on a face whose normal flag was reversed.
+struct TorusBand {
+    circles: Vec<remus_math::curves::Circle3D>,
+    meridians: bool,
+    start: Vec3,
+    end: Vec3,
+    error: f64,
+}
+
+impl TorusBand {
+    fn read(topo: &Topology, id: FaceId, t: &ToroidalSurface) -> Result<Option<Self>, CheckError> {
+        use crate::distance::plane_trim::{CompleteConic, complete_conic_cycle};
+        let face = topo.face(id)?;
+        let [inner] = face.inner_wires() else {
+            return Ok(None);
+        };
+        let z = t.z_axis();
+        let major = t.major_radius();
+        let minor = t.minor_radius();
+        let error = 128.0
+            * f64::EPSILON
+            * (major + t.center().0.into_iter().map(f64::abs).fold(0., f64::max));
+        let mut rims = Vec::new();
+        let mut circles = Vec::with_capacity(2);
+        for wire in [face.outer_wire(), *inner] {
+            let wire = topo.wire(wire)?;
+            let Some(CompleteConic::Circle(c)) =
+                complete_conic_cycle(topo, wire.edges().iter().copied(), true)?
+            else {
+                return Ok(None);
+            };
+            circles.push(c.clone());
+            let first = wire.edges()[0];
+            let (a, b) = topo
+                .edge(first.edge())?
+                .strict_domain()
+                .map_err(crate::error::edge_domain_validation)?;
+            let normal = if (b > a) == first.is_forward() {
+                c.normal()
+            } else {
+                -c.normal()
+            };
+            let d = c.center() - t.center();
+            let height = d.dot(z);
+            let radial = d - z * height;
+            if !wire.is_closed() || !error.is_finite() {
+                return Err(refused("invalid torus trim"));
+            }
+            if normal.cross(z).length() * c.radius() <= error
+                && radial.length() <= error
+                && ((c.radius() - major).hypot(height) - minor).abs() <= error
+            {
+                // +u has the band on its +v side.
+                rims.push((
+                    false,
+                    normal.dot(z) > 0.0,
+                    Vec3::new(c.radius() - major, height, 0.0),
+                ));
+            } else if normal.cross(z.cross(radial)).length() <= error
+                && height.abs() <= error
+                && (radial.length() - major).abs() <= error
+                && (c.radius() - minor).abs() <= error
+            {
+                // -v has the band on its +u side.
+                rims.push((true, normal.dot(z.cross(radial)) > 0.0, radial));
+            } else {
+                return Err(refused("unresolved torus trim circle"));
+            }
+        }
+        let (meridians, forward, a) = rims[0];
+        let (other, backward, b) = rims[1];
+        if meridians != other || forward == backward || (b - a).length() <= 2.0 * error {
+            return Err(refused("unresolved torus band orientation"));
+        }
+        let (start, end) = if forward { (a, b) } else { (b, a) };
+        Ok(Some(Self {
+            circles,
+            meridians,
+            start,
+            end,
+            error,
+        }))
+    }
+
+    fn contains(
+        &self,
+        t: &ToroidalSurface,
+        point: Point3,
+        distance: f64,
+        ray: &Ray,
+    ) -> Result<bool, CheckError> {
+        let d = point - t.center();
+        let height = d.dot(t.z_axis());
+        let radial = d - t.z_axis() * height;
+        let (axis, p) = if self.meridians {
+            (t.z_axis(), radial)
+        } else {
+            (
+                Vec3::new(0., 0., 1.),
+                Vec3::new(radial.length() - t.major_radius(), height, 0.),
+            )
+        };
+        let angle = |a: Vec3, b: Vec3| axis.dot(a.cross(b)).atan2(a.dot(b));
+        let span = angle(self.start, self.end).rem_euclid(std::f64::consts::TAU);
+        let from_start = angle(self.start, p);
+        let to_end = angle(p, self.end);
+        let clearance = from_start.abs().min(to_end.abs()) * p.length().min(self.start.length());
+        let surface_normal = (d - radial.normalize()? * t.major_radius()).normalize()?;
+        let margin =
+            (self.error + 64.0 * f64::EPSILON * distance) / surface_normal.dot(ray.unit).abs();
+        if !clearance.is_finite() || !margin.is_finite() {
+            return Err(refused("unresolved torus band contact"));
+        }
+        if clearance <= margin {
+            // A complete circular rim is the section of the sphere
+            // about its center by its own plane. The exact plane sign
+            // at the corresponding sphere root must vanish. Proximity
+            // alone is insufficient, even for a resolved torus hit.
+            for c in &self.circles {
+                let delta = point - c.center();
+                let slope = delta.dot(ray.unit);
+                if (delta.length() - c.radius()).abs() <= margin
+                    && delta.dot(c.normal()).abs() <= margin
+                    && slope.abs() > margin
+                    && sphere_side(ray, c.center(), c.radius(), c.center(), c.normal(), slope)
+                        .is_some_and(|sign| sign == 0.)
+                {
+                    return Ok(true);
+                }
+            }
+            return Err(refused("unresolved torus band contact"));
+        }
+        Ok(from_start.rem_euclid(std::f64::consts::TAU) < span)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rational_wall_keeps_the_short_endpoint_factor() -> Result<(), CheckError> {
+    let curve = NurbsCurve::new(
+        1,
+        vec![-1., -1., 1., 1.],
+        vec![Point3::new(1., 0., 0.), Point3::new(1., 0., 1.)],
+        vec![2_f64.powi(54), 1.],
+    )?;
+    let pieces = wall_spline(&curve, Point3::new(0., 0., 0.), 1_f64.next_down(), 1.)?;
+    assert_eq!(pieces.len(), 1);
+    assert!((pieces[0][0].point.z() - 0.5).abs() <= f64::EPSILON);
+    assert!((pieces[0][1].point.z() - 1.).abs() <= f64::EPSILON);
+    Ok(())
+}
+
+/// Whole degree-(1,1) loft quads and degree-(1,2) bands. Each quadratic
+/// span is a Bézier patch (double interior knots). No surface projection
+/// or sampled trim is used to decide membership.
+mod ruled {
+    use super::super::spherical_trim_math::{I, difference, dot, vector};
+    use super::{CheckError, EdgeCurve, FaceId, Ray, Tolerance, Topology, refused};
+    use remus_geometry::convert::circle_to_nurbs_with_segments;
+    use remus_math::curves2d::Curve2D;
+    use remus_math::nurbs::{NurbsCurve, NurbsSurface};
+    use remus_math::vec::Point2;
+
+    // A row represented by the actual edge, in increasing surface v.
+    // A shorter stored trim is not a whole row even on the same carrier.
+    fn row_matches(
+        s: &NurbsSurface,
+        row: usize,
+        edge: &remus_topology::edge::Edge,
+        forward: bool,
+    ) -> bool {
+        let Ok((a, b)) = edge.strict_domain() else {
+            return false;
+        };
+        let matches = |c: &NurbsCurve| {
+            c.degree() == 2
+                && c.knots() == s.knots_v()
+                && c.control_points() == s.control_points()[row]
+                && c.weights() == s.weights()[row]
+        };
+        match edge.curve() {
+            EdgeCurve::Circle(circle) => {
+                let (start, end) = if forward { (a, b) } else { (b, a) };
+                let spans = (s.control_points()[row].len() - 1) / 2;
+                circle_to_nurbs_with_segments(circle, start, end, spans).is_ok_and(|c| matches(&c))
+            }
+            EdgeCurve::NurbsCurve(c) if c.validate().is_ok() => {
+                let (lo, hi) = c.domain();
+                if !((a, b) == (lo, hi) || (a, b) == (hi, lo)) {
+                    return false;
+                }
+                if forward == (a < b) {
+                    matches(c)
+                } else {
+                    matches(&c.reversed())
+                }
+            }
+            EdgeCurve::Line
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::NurbsCurve(_) => false,
+        }
+    }
+
+    #[allow(clippy::float_cmp)] // Knot multiplicities must be exact.
+    pub(super) fn qualify(topo: &Topology, id: FaceId, s: &NurbsSurface) -> Result<(), CheckError> {
+        let face = topo.face(id)?;
+        let wire = topo.wire(face.outer_wire())?;
+        let fail = || refused("unsupported ruled ray patch or trim");
+        if !face.inner_wires().is_empty()
+            || !wire.is_closed()
+            || wire.edges().len() != 4
+            || s.validate().is_err()
+            || s.degree_u() != 1
+            || s.knots_u() != [0., 0., 1., 1.]
+        {
+            return Err(fail());
+        }
+        let last = s.control_points()[0].len() - 1;
+        let knots = s.knots_v();
+        let linear = s.degree_v() == 1;
+        if linear {
+            if knots != [0., 0., 1., 1.] {
+                return Err(fail());
+            }
+        } else if s.degree_v() != 2
+            || !last.is_multiple_of(2)
+            || knots[0] != knots[1]
+            || knots[last + 2] != knots[last + 3]
+            || (1..=last + 1)
+                .step_by(2)
+                .any(|i| knots[i] != knots[i + 1] || (i > 1 && knots[i] <= knots[i - 2]))
+        {
+            return Err(fail());
+        }
+
+        // Follow the wire around all four sides in either winding, starting
+        // at any corner. Bilinear lofts author the unit-square pcurves.
+        // Curved bands instead carry their exact 3D profile edges.
+        let corners = [(0, 0), (1, 0), (1, last), (0, last)];
+        let uv = |(u, v): (usize, usize)| Point2::new(u as f64, v as f64);
+        for start in 0..4 {
+            'winding: for step in [1, 3] {
+                for (i, oe) in wire.edges().iter().enumerate() {
+                    let edge = topo.edge(oe.edge())?;
+                    let next = wire.edges()[(i + 1) % 4];
+                    if oe.oriented_end(edge) != next.oriented_start(topo.edge(next.edge())?)
+                        || edge.strict_domain().is_err()
+                    {
+                        return Err(fail());
+                    }
+                    let from = corners[(start + i * step) % 4];
+                    let to = corners[(start + (i + 1) * step) % 4];
+                    let vertex = topo.vertex(oe.oriented_start(edge))?.point();
+                    let pole = s.control_points()[from.0][from.1];
+                    if vertex != pole {
+                        // Circular arcs can differ from the shared junction
+                        // by trig rounding. Still require the entire row net.
+                        let scale = vertex.0.into_iter().map(f64::abs).fold(1., f64::max);
+                        let error = (vertex - pole).length();
+                        let previous = wire.edges()[(i + 3) % 4];
+                        if !(matches!(edge.curve(), EdgeCurve::Circle(_))
+                            || matches!(topo.edge(previous.edge())?.curve(), EdgeCurve::Circle(_)))
+                            || !error.is_finite()
+                            || error > (64. * f64::EPSILON * scale).min(Tolerance::new().linear)
+                        {
+                            continue 'winding;
+                        }
+                    }
+                    if linear || from.0 != to.0 {
+                        if !matches!(edge.curve(), EdgeCurve::Line) {
+                            continue 'winding;
+                        }
+                    } else if !row_matches(s, from.0, edge, oe.is_forward() == (from.1 < to.1)) {
+                        continue 'winding;
+                    }
+                    if let Some(pc) = topo.pcurve_oriented(oe.edge(), id, oe.is_forward()) {
+                        let Curve2D::Line(line) = pc.curve() else {
+                            continue 'winding;
+                        };
+                        if !linear
+                            || (pc.t_start(), pc.t_end()) != (0., 1.)
+                            || line.origin() != uv(from)
+                            || line.direction() != uv(to) - uv(from)
+                        {
+                            continue 'winding;
+                        }
+                    } else if linear {
+                        continue 'winding;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        Err(fail())
+    }
+
+    // Homogeneous coordinates in two planes through the ray, signed
+    // travel along it, and weight. Each row is at most quadratic in v.
+    type H = [I; 4];
+    struct Row {
+        constant: H,
+        linear: H,
+        quadratic: H,
+    }
+    impl Row {
+        fn at(&self, v: I) -> H {
+            std::array::from_fn(|i| {
+                self.constant[i].add(v.mul(self.linear[i].add(v.mul(self.quadratic[i]))))
+            })
+        }
+        fn derivative(&self, v: I) -> H {
+            std::array::from_fn(|i| self.linear[i].add(v.mul(I::point(2.)).mul(self.quadratic[i])))
+        }
+    }
+
+    fn away(x: I) -> bool {
+        x.lo > 0. || x.hi < 0.
+    }
+    fn divide(x: I, y: I) -> I {
+        debug_assert!(away(y));
+        x.mul(I {
+            lo: (1. / y.hi).next_down(),
+            hi: (1. / y.lo).next_up(),
+        })
+    }
+    fn det(a: H, b: H) -> I {
+        a[0].mul(b[1]).sub(a[1].mul(b[0]))
+    }
+
+    // An endpoint root cannot satisfy strict interval Newton inclusion.
+    // Test the triple product of the input ray and the two vectors to
+    // the endpoint poles exactly. Positive weights do not affect its
+    // sign. The interval test still has to prove transversality, actual
+    // straddling on the ruling and a resolved forward distance.
+    fn on_ruling(ray: &Ray, surface: &NurbsSurface, column: usize) -> Option<bool> {
+        use super::Terms;
+        let delta = |row: usize, i: usize| {
+            let mut v = Terms::default();
+            v.add(surface.control_points()[row][column].0[i])?;
+            v.add(-ray.origin.0[i])?;
+            Some(v)
+        };
+        let mut determinant = Terms::default();
+        for k in 0..3 {
+            let i = (k + 1) % 3;
+            let j = (k + 2) % 3;
+            let mut cross = Terms::default();
+            cross.accumulate(&delta(0, i)?, &delta(1, j)?, 1.)?;
+            cross.accumulate(&delta(0, j)?, &delta(1, i)?, -1.)?;
+            for term in cross.0 {
+                determinant.product(term, ray.scaled.0[k])?;
+            }
+        }
+        Some(determinant.sign() == 0.)
+    }
+
+    // With positive weights a ruling meets the line precisely when its
+    // projected endpoints are collinear with zero and straddle it. The
+    // determinant is at most quartic. Interval Newton bounds *all* its
+    // roots in each cell. Strict inclusion proves one simple root. A
+    // split on an unresolved root can only cause refusal, never two hits.
+    fn span(
+        rows: &[Row; 2],
+        travel: I,
+        endpoint: impl Fn(bool) -> bool,
+        last_span: bool,
+        accept: &mut impl FnMut(f64) -> Result<(), CheckError>,
+    ) -> Result<(), CheckError> {
+        let [a, b] = rows;
+        let mut cells = vec![I { lo: 0., hi: 1. }];
+        let fail = || refused("unresolved ruled ray contact");
+        // Bound the work on singular and coincident configurations.
+        let mut budget = 1024;
+        'cell: while let Some(mut v) = cells.pop() {
+            let mut unique = false;
+            loop {
+                if budget == 0 {
+                    return Err(fail());
+                }
+                budget -= 1;
+                let (p, q) = (a.at(v), b.at(v));
+                if (0..2).any(|j| p[j].lo.min(q[j].lo) > 0. || p[j].hi.max(q[j].hi) < 0.)
+                    || [p, q].iter().all(|h| h[2].add(travel.mul(h[3])).hi < 0.)
+                    || away(det(p, q))
+                {
+                    continue 'cell;
+                }
+                let mut distance = None;
+                if unique {
+                    // At the root the coefficients q_j and -p_j cancel
+                    // both transverse coordinates. Take their homogeneous
+                    // combination for distance, without a UV tolerance.
+                    for j in 0..2 {
+                        if !(p[j].lo > 0. && q[j].hi < 0. || q[j].lo > 0. && p[j].hi < 0.) {
+                            continue;
+                        }
+                        let combine = |i: usize| q[j].mul(p[i]).sub(p[j].mul(q[i]));
+                        let w = combine(3);
+                        if !away(w) {
+                            continue;
+                        }
+                        let t = travel.add(divide(combine(2), w));
+                        if t.hi < 0. {
+                            continue 'cell;
+                        }
+                        if t.lo > 0. && t.hi - t.lo <= Tolerance::new().linear {
+                            distance = Some(t.lo.midpoint(t.hi));
+                            if t.hi - t.lo <= Tolerance::tight().linear {
+                                accept(t.lo.midpoint(t.hi))?;
+                                continue 'cell;
+                            }
+                        }
+                    }
+                }
+                let mid = v.lo.midpoint(v.hi);
+                let m = I::point(mid);
+                let value = det(a.at(m), b.at(m));
+                let slope = det(a.derivative(v), q).add(det(p, b.derivative(v)));
+                if away(slope) {
+                    // At most one root in this cell. Adjacent spans own
+                    // their common ruling on the following span only.
+                    if !unique
+                        && v.lo == 0.
+                        && !away(det(a.constant, b.constant))
+                        && endpoint(false)
+                    {
+                        unique = true;
+                        v = I::point(0.);
+                        continue;
+                    }
+                    if !unique
+                        && v.hi >= 1.
+                        && !away(det(a.at(I::point(1.)), b.at(I::point(1.))))
+                        && endpoint(true)
+                    {
+                        if !last_span {
+                            continue 'cell;
+                        }
+                        unique = true;
+                        v = I::point(1.);
+                        continue;
+                    }
+                    let n = m.sub(divide(value, slope));
+                    if n.hi < v.lo || n.lo > v.hi {
+                        continue 'cell;
+                    }
+                    unique |= n.lo > v.lo && n.hi < v.hi;
+                    let clipped = I {
+                        lo: v.lo.max(n.lo),
+                        hi: v.hi.min(n.hi),
+                    };
+                    if clipped.hi - clipped.lo < 0.9 * (v.hi - v.lo) {
+                        v = clipped;
+                        continue;
+                    }
+                }
+                if unique {
+                    // Contraction stalled. The root must be strictly
+                    // forward, inside the patch and resolved at model
+                    // precision even when tight precision is unreachable.
+                    accept(distance.ok_or_else(fail)?)?;
+                    continue 'cell;
+                }
+                // Never strand another simple root on the fallback
+                // subdivision boundary. A quartic has at most four
+                // distinct isolated roots. Refuse if no cut is certified.
+                let cut = if away(value) {
+                    mid
+                } else {
+                    [0.25, 0.75, 0.375, 0.625, 0.125, 0.875]
+                        .into_iter()
+                        .map(|f| (v.hi - v.lo).mul_add(f, v.lo))
+                        .find(|&x| {
+                            let at = I::point(x);
+                            // A line parallel to every ruling has
+                            // identically zero determinant. A strict
+                            // separating coordinate also proves that
+                            // no hit is lost at this subdivision.
+                            let (p, q) = (a.at(at), b.at(at));
+                            x > v.lo
+                                && x < v.hi
+                                && (away(det(p, q))
+                                    || (0..2).any(|j| {
+                                        p[j].lo.min(q[j].lo) > 0. || p[j].hi.max(q[j].hi) < 0.
+                                    }))
+                        })
+                        .ok_or_else(fail)?
+                };
+                if cut <= v.lo || cut >= v.hi {
+                    return Err(fail());
+                }
+                cells.push(I { lo: cut, hi: v.hi });
+                v.hi = cut;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn intersect(
+        ray: &Ray,
+        s: &NurbsSurface,
+        mut accept: impl FnMut(f64) -> Result<(), CheckError>,
+    ) -> Result<(), CheckError> {
+        let d = vector(ray.scaled);
+        if ray.scaled.0.iter().any(|x| x.is_subnormal()) {
+            return Err(refused("unresolved ruled ray direction"));
+        }
+        let norm2 = dot(d, d);
+        let norm = I {
+            lo: norm2.lo.sqrt().next_down(),
+            hi: norm2.hi.sqrt().next_up(),
+        };
+        let mut k = 0;
+        for i in 1..3 {
+            if ray.scaled.0[i].abs() > ray.scaled.0[k].abs() {
+                k = i;
+            }
+        }
+        // Measure travel locally so the width of the ruling parameter
+        // does not multiply the entire distance from a remote origin.
+        let anchor = s.control_points()[0][0];
+        let travel = divide(dot(difference(anchor, ray.origin), d), norm);
+        let project = |r: usize, c: usize| {
+            let q = difference(s.control_points()[r][c], ray.origin);
+            let w = I::point(s.weights()[r][c]);
+            let transverse = |i: usize| q[i].mul(d[k]).sub(q[k].mul(d[i])).mul(w);
+            [
+                transverse((k + 1) % 3),
+                transverse((k + 2) % 3),
+                divide(dot(difference(s.control_points()[r][c], anchor), d), norm).mul(w),
+                w,
+            ]
+        };
+        let degree = s.degree_v();
+        for j in (0..s.control_points()[0].len() - 1).step_by(degree) {
+            let rows = [0, 1].map(|r| {
+                let p = project(r, j);
+                let q = project(r, j + 1);
+                let end = project(r, j + degree);
+                let linear = std::array::from_fn(|i| q[i].sub(p[i]).mul(I::point(degree as f64)));
+                let quadratic = if degree == 1 {
+                    [I::point(0.); 4]
+                } else {
+                    std::array::from_fn(|i| end[i].sub(q[i]).sub(q[i].sub(p[i])))
+                };
+                Row {
+                    constant: p,
+                    linear,
+                    quadratic,
+                }
+            });
+            let endpoint =
+                |end: bool| on_ruling(ray, s, if end { j + degree } else { j }) == Some(true);
+            let last_span = j + degree + 1 == s.control_points()[0].len();
+            span(&rows, travel, endpoint, last_span, &mut accept)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ruled_internal_knot_is_one_crossing() -> Result<(), CheckError> {
+    let rows = [0., 1.].map(|z| {
+        vec![
+            Point3::new(0., 0., z),
+            Point3::new(0.25, 0., z),
+            Point3::new(0.5, 0.25, z),
+            Point3::new(0.75, 0.5, z),
+            Point3::new(1., 1., z),
+        ]
+    });
+    let s = remus_math::nurbs::NurbsSurface::new(
+        1,
+        2,
+        vec![0., 0., 1., 1.],
+        vec![0., 0., 0., 0.5, 0.5, 1., 1., 1.],
+        rows.into(),
+        vec![vec![1.; 5]; 2],
+    )?;
+    let ray = Ray::new(Point3::new(-1., 0.25, 0.5), Vec3::new(1., 0., 0.))?;
+    let mut hits = Vec::new();
+    ruled::intersect(&ray, &s, |t| {
+        hits.push(t);
+        Ok(())
+    })?;
+    assert_eq!(hits.len(), 1);
+    assert!((hits[0] - 1.5).abs() < 1e-10);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn ruled_subdivision_preserves_both_interior_roots() -> Result<(), CheckError> {
+    let rows = [0., 1.].map(|x| vec![Point3::new(x, 0., 0.), Point3::new(x, 1., x)]);
+    let s = remus_math::nurbs::NurbsSurface::new(
+        1,
+        1,
+        vec![0., 0., 1., 1.],
+        vec![0., 0., 1., 1.],
+        rows.into(),
+        vec![vec![1.; 2]; 2],
+    )?;
+    let d = Vec3::new(1., 1., 0.75);
+    let ray = Ray::new(Point3::new(0., 0., -0.125), d)?;
+    let mut hits = Vec::new();
+    ruled::intersect(&ray, &s, |t| {
+        hits.push(t);
+        Ok(())
+    })?;
+    hits.compact_sort_unstable_by(f64::total_cmp);
+    assert_eq!(hits.len(), 2);
+    for (t, x) in hits.into_iter().zip([0.25, 0.5]) {
+        assert!((t - d.length() * x).abs() < 1e-10);
     }
     Ok(())
 }
