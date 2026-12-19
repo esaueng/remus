@@ -2415,8 +2415,17 @@ fn build_section_edges(
                 // re-traces that boundary: a plane through a torus's axis
                 // meets a half ring in the meridians that already bound it,
                 // fitted as splines. On this face it bounds nothing; the
-                // partner face still receives the section.
-                if matches!(curve_ds.curve, EdgeCurve::NurbsCurve(_))
+                // partner face still receives the section. Read only for a
+                // section of a torus face: elsewhere a spline section sharing
+                // a common block with a boundary edge (a gear flank glued
+                // onto a bore's teeth) can still be the cut that splits the
+                // face, and dropping it lost material.
+                let of_torus = [curve_ds.face_a, curve_ds.face_b].into_iter().any(|f| {
+                    topo.face(f)
+                        .is_ok_and(|f| matches!(f.surface(), FaceSurface::Torus(_)))
+                });
+                if of_torus
+                    && matches!(curve_ds.curve, EdgeCurve::NurbsCurve(_))
                     && spline_section_retraces_own_boundary(topo, arena, face_id, curve_ds)
                 {
                     continue;
