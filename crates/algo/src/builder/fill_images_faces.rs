@@ -4161,6 +4161,79 @@ impl MaterialLoop {
         )
     }
 
+    /// Whether the line through `a` and `b` truly crosses the loop at `q`:
+    /// `q` lies within the arc band of exactly one of the loop's edges, that
+    /// edge is an arc or a circle, `q` is farther than the band from its
+    /// ends, and the line passes inside its circle by more than the band, so
+    /// it is no tangent. The line's two sides of `q` then lie on opposite
+    /// sides of the loop there. `false` when the loop is not read exactly.
+    fn crossed_on_one_arc(
+        &self,
+        q: remus_math::vec::Point2,
+        a: remus_math::vec::Point2,
+        b: remus_math::vec::Point2,
+    ) -> bool {
+        use crate::builder::classify_2d::{PlanarLoopEdge, distance_to_polygon_boundary};
+        let band = EXACT_ARC_BAND_FACTOR * self.line_band;
+        let Some(edges) = self.exact.as_ref() else {
+            return false;
+        };
+        let cross =
+            |u: remus_math::vec::Vec2, v: remus_math::vec::Vec2| u.x() * v.y() - u.y() * v.x();
+        let mut near = edges.iter().filter(|edge| match **edge {
+            PlanarLoopEdge::Segment(s, e) => distance_to_polygon_boundary(q, &[s, e]) <= band,
+            PlanarLoopEdge::Circle { center, radius, .. } => {
+                ((q - center).length() - radius).abs() <= band
+            }
+            PlanarLoopEdge::Arc {
+                center,
+                radius,
+                start,
+                mid,
+                end,
+            } => {
+                let d = q - center;
+                let length = d.length();
+                if (length - radius).abs() > band {
+                    return false;
+                }
+                if (q - start).length() <= band || (q - end).length() <= band {
+                    return true;
+                }
+                // On the circle, the chord from start to end parts the arc
+                // through `mid` from the rest of the circle.
+                let on = center + d * (radius / length.max(f64::MIN_POSITIVE));
+                let chord = end - start;
+                cross(chord, on - start).signum() == cross(chord, mid - start).signum()
+            }
+        });
+        let (Some(edge), None) = (near.next(), near.next()) else {
+            return false;
+        };
+        let (center, radius) = match *edge {
+            PlanarLoopEdge::Segment(..) => return false,
+            PlanarLoopEdge::Circle { center, radius, .. } => (center, radius),
+            PlanarLoopEdge::Arc {
+                center,
+                radius,
+                start,
+                end,
+                ..
+            } => {
+                if (q - start).length() <= band || (q - end).length() <= band {
+                    return false;
+                }
+                (center, radius)
+            }
+        };
+        let dir = b - a;
+        let span = dir.length();
+        if span <= f64::MIN_POSITIVE {
+            return false;
+        }
+        cross(dir, center - a).abs() / span < radius - band
+    }
+
     /// [`MaterialLoop::strictly_in`], on the arcs themselves where
     /// [`MaterialLoop::exact_side`] decides.
     fn strictly_in_true(&self, p: remus_math::vec::Point2) -> bool {
@@ -4725,13 +4798,15 @@ fn clip_line_to_face_extent(
     // of 96 chords), so a window ending at the rim from a point between the
     // rim and a chord would read as outside and the section be dropped. A
     // midpoint the exact reading leaves undecided lies within its band of
-    // the outline. The one crossing then decides it: the windows either side
-    // of it lie on opposite sides of the outline, so an undecided window
-    // takes the side opposite its decided neighbour (a section from 1e-6
-    // inside an r 19.5 rim out to r 20 keeps its piece inside; one from
-    // r 19.495 to 1e-6 past the rim drops its piece outside). With no
-    // decided neighbour it counts as in the face, as a boundary-coincident
-    // midpoint does on the polygon below.
+    // the outline. Where the one crossing is a true crossing of an arc of the
+    // outline (no tangency, no vertex), the windows either side of it lie on
+    // opposite sides of the outline, so an undecided window takes the side
+    // opposite its decided neighbour (a section from 1e-6 inside an r 19.5
+    // rim out to r 20 keeps its piece inside; one from r 19.495 to 1e-6 past
+    // the rim drops its piece outside). Otherwise, and with no decided
+    // neighbour, it counts as in the face, as a boundary-coincident midpoint
+    // does on the polygon below (a section touching a notch's circle keeps
+    // the short window beside the touch).
     let exact_outer = if single_crossing_ok && !face.inner_wires().is_empty() {
         PlaneMaterial::new(topo, face, tol).filter(|m| m.outer.exact.is_some())
     } else {
@@ -4762,12 +4837,20 @@ fn clip_line_to_face_extent(
                     m.outer.exact_side(m.frame.project(mid))
                 })
                 .collect();
+            // With one crossing, an undecided window takes the side opposite
+            // its decided neighbour only where the line truly crosses an arc
+            // of the outline there: at a tangency or a vertex both may lie in
+            // the face.
+            let crossed = borders.len() == 3 && {
+                let at = |t: f64| m.frame.project(line_start + line_dir * t);
+                m.outer.crossed_on_one_arc(at(borders[1]), at(0.0), at(1.0))
+            };
             borders
                 .windows(2)
                 .enumerate()
                 .filter_map(|(i, w)| {
                     let inside = sides[i].unwrap_or(match sides.as_slice() {
-                        [None, Some(other)] | [Some(other), None] => !*other,
+                        [None, Some(other)] | [Some(other), None] if crossed => !*other,
                         _ => true,
                     });
                     inside.then_some((w[0], w[1]))
@@ -6319,6 +6402,71 @@ mod clip_tests {
         // face (no crossing within it, the line's only crossing behind it).
         let (s, e) = (at(19.6), at(20.0));
         assert_eq!(clip_line_to_face_boundary(&topo, face, s, e, 1e-7), None);
+    }
+
+    /// An arc of `circle` from `a` to `b`, counter-clockwise about +z.
+    fn ccw_arc(topo: &mut Topology, circle: &Circle3D, a: Point3, b: Point3) -> Edge {
+        let (va, vb) = (
+            topo.add_vertex(Vertex::new(a, 1e-7)),
+            topo.add_vertex(Vertex::new(b, 1e-7)),
+        );
+        let t0 = circle.project(a);
+        let t1 = t0 + (circle.project(b) - t0).rem_euclid(std::f64::consts::TAU);
+        let mut edge = Edge::new(va, vb, EdgeCurve::Circle(circle.clone()));
+        edge.set_trim(Some((t0, t1)));
+        edge
+    }
+
+    #[test]
+    fn single_tangent_touch_keeps_both_windows() {
+        // An r 5 disc with an r 1 notch about (0, 5) bitten out of its rim
+        // and a small hole at its centre. A section along y = 4 from
+        // x = −1/1024 to 1/8 touches the notch's circle at (0, 4) and lies
+        // in material on both sides of the touch; the short window beside
+        // it lies within the arc band of the notch. One touch is no
+        // crossing, so the window keeps its in-face reading.
+        let mut topo = Topology::new();
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let rim = Circle3D::new(Point3::new(0.0, 0.0, 0.0), z, 5.0).unwrap();
+        let notch = Circle3D::new(Point3::new(0.0, 5.0, 0.0), z, 1.0).unwrap();
+        let x = 0.99_f64.sqrt();
+        let (p1, p2) = (Point3::new(x, 4.9, 0.0), Point3::new(-x, 4.9, 0.0));
+        let rim_edge = ccw_arc(&mut topo, &rim, p2, p1);
+        let mut notch_edge = ccw_arc(&mut topo, &notch, p2, p1);
+        // Both arcs share their vertices.
+        notch_edge.set_start(rim_edge.start());
+        notch_edge.set_end(rim_edge.end());
+        let (rim_id, notch_id) = (topo.add_edge(rim_edge), topo.add_edge(notch_edge));
+        let outer = topo.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(rim_id, true),
+                    OrientedEdge::new(notch_id, false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+        let hole = closed_circle_wire(&mut topo, 0.5, true);
+        let face = topo.add_face(Face::new(
+            outer,
+            vec![hole],
+            FaceSurface::Plane { normal: z, d: 0.0 },
+        ));
+        let (s, e) = (
+            Point3::new(-1.0 / 1024.0, 4.0, 0.0),
+            Point3::new(0.125, 4.0, 0.0),
+        );
+        for (s, e) in [(s, e), (e, s)] {
+            let out = clip_line_to_face_boundary(&topo, face, s, e, 1e-7);
+            assert!(out.is_some(), "{s:?}..{e:?} dropped");
+            let kept: f64 = out.unwrap().iter().map(|(a, b)| (*b - *a).length()).sum();
+            assert!(
+                ((s - e).length() - kept).abs() < 1e-12,
+                "{s:?}..{e:?} kept {kept} of {}",
+                (s - e).length()
+            );
+        }
     }
 
     /// A closed wire of straight edges through `points`.
