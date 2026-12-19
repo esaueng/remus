@@ -490,6 +490,37 @@ export class RemusIo {
         return StepImportResult.__wrap(ret[0]);
     }
     /**
+     * Read a STEP file's solids for editing: `importStepStructure`'s solids,
+     * product structure and presentation, with every solid's NURBS faces
+     * and edges that are planes, cylinders, cones, spheres or tori (within
+     * `max(1e-6, 1e-5 · size)` of the solid) rewritten as those carriers,
+     * so recognition and direct edits read exact geometry.
+     *
+     * `options` is JSON `{"normalize": bool}` (default `true`; `false`
+     * reads as `importStepStructure`). Each solid is normalized all or
+     * nothing: `report.diagnostics` carries one
+     * `step_elementary_normalized` entry per solid that changed (faces,
+     * sampled faces, edges, the largest measured deviation and the
+     * tolerance, in millimetres) and one
+     * `step_elementary_normalization_refused` per solid left as read.
+     * @param {Uint8Array} data
+     * @param {string | null} [options]
+     * @param {number | null} [max_input_bytes]
+     * @param {number | null} [max_entities]
+     * @returns {StepImportResult}
+     */
+    importStepForEditing(data, options, max_input_bytes, max_entities) {
+        const ptr0 = passArray8ToWasm0(data, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        var ptr1 = isLikeNone(options) ? 0 : passStringToWasm0(options, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len1 = WASM_VECTOR_LEN;
+        const ret = wasm.remusio_importStepForEditing(this.__wbg_ptr, ptr0, len0, ptr1, len1, !isLikeNone(max_input_bytes), isLikeNone(max_input_bytes) ? 0 : max_input_bytes, !isLikeNone(max_entities), isLikeNone(max_entities) ? 0 : max_entities);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return StepImportResult.__wrap(ret[0]);
+    }
+    /**
      * Read a STEP file's solids with their product structure.
      *
      * Every product occurrence is a node of `report.structure.nodes`
