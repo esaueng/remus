@@ -8661,7 +8661,8 @@ thread_local! {
 /// [`sphere_region_axis`] for their sphere faces while the scope is open: a
 /// sphere face's hemisphere is the side its solid winds its stored loops,
 /// which one loop cannot tell. A sphere face of a solid whose winding is
-/// not measured (no planar loop, or two that disagree) is absent.
+/// not measured (no planar loop, or two that disagree) is absent, and is
+/// read on the left.
 struct SphereWindingScope;
 
 impl SphereWindingScope {
@@ -8694,11 +8695,13 @@ fn scoped_sphere_winding(face_id: FaceId) -> Option<bool> {
 /// sphere normal, as the classifiers read it since remus#2305), and away
 /// from it when the solid winds them on the right. The winding is the one
 /// the open [`SphereWindingScope`] measured for the face's solid; a face
-/// without one keeps the earlier reading (negated for a reversed face).
-/// Reading a measured left-wound reversed face that way picked the opposite
-/// hemisphere for a ball cut out of a block (a dimple, a cavity), so a plane
-/// through it was never sectioned against it. Returns `None` when the wire is degenerate
-/// or near-planar through the center, so the side is ambiguous. Shared by the
+/// without one (a ball or a hollow ball has no planar face to measure it) is
+/// read on the left, the side every boolean result and primitive keeps.
+/// Negating the axis for every reversed face picked the opposite hemisphere
+/// for a ball cut out of a block or out of a larger ball (a dimple, a
+/// cavity), so a plane through it was never sectioned against it. Returns
+/// `None` when the wire is degenerate or near-planar through the center, so
+/// the side is ambiguous. Shared by the
 /// broad-phase AABB and the section in-both filter so the two stay
 /// consistent.
 fn sphere_region_axis(
@@ -8763,7 +8766,7 @@ fn sphere_region_axis(
     if scale < tol.linear * tol.linear || len < scale * tol.linear {
         return Ok(None);
     }
-    let left = scoped_sphere_winding(face_id).unwrap_or_else(|| !face.is_reversed());
+    let left = scoped_sphere_winding(face_id).unwrap_or(true);
     Ok(Some(axis * (if left { 1.0 } else { -1.0 } / len)))
 }
 
@@ -15358,6 +15361,58 @@ mod tests {
         // The equatorial circle's plane normal is ±z; sampling recovers it.
         assert!(axis.z().abs() > 0.99, "axis not aligned with z: {axis:?}");
         assert!(axis.x().abs() < 0.05 && axis.y().abs() < 0.05);
+    }
+
+    /// The pole axis of a sphere cap above `z = 3`, its rim wound
+    /// counterclockwise about `+z`, follows its solid's measured winding:
+    /// north when the solid winds its faces on the left of their stored
+    /// loops, south on the right, reversed or not. A face whose solid's
+    /// winding is not measured (no planar face) is read on the left; reading
+    /// a reversed one as south lost a hollow ball's cavity (#2511 re-check).
+    #[test]
+    fn sphere_region_axis_follows_its_solids_winding() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::SphericalSurface;
+        use remus_topology::face::Face;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        let centre = Point3::new(0.0, 0.0, 0.0);
+        for reversed in [false, true] {
+            for (winding, north) in [(None, true), (Some(true), true), (Some(false), false)] {
+                let mut topo = Topology::default();
+                let rim = Circle3D::new(
+                    Point3::new(0.0, 0.0, 3.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    27f64.sqrt(),
+                )
+                .unwrap();
+                let v0 = topo.add_vertex(Vertex::new(rim.evaluate(0.0), 1e-7));
+                let mut edge = Edge::new(v0, v0, EdgeCurve::Circle(rim));
+                edge.set_trim(Some((0.0, std::f64::consts::TAU)));
+                let edge = topo.add_edge(edge);
+                let wire =
+                    topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+                let sphere = SphericalSurface::new(centre, 6.0).unwrap();
+                let mut face = Face::new(wire, vec![], FaceSurface::Sphere(sphere));
+                face.set_reversed(reversed);
+                let face = topo.add_face(face);
+                let mut windings = DetHashMap::default();
+                if let Some(left) = winding {
+                    windings.insert(face, left);
+                }
+                let axis = {
+                    let _scope = SphereWindingScope::enter(windings);
+                    sphere_region_axis(&topo, face, centre, Tolerance::default())
+                        .unwrap()
+                        .unwrap()
+                };
+                assert!(
+                    (axis.z() - if north { 1.0 } else { -1.0 }).abs() < 1e-9,
+                    "reversed {reversed}, winding {winding:?}: axis {axis:?}"
+                );
+                // The scope closes with its guard.
+                assert_eq!(scoped_sphere_winding(face), None);
+            }
+        }
     }
 
     #[test]
