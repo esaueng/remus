@@ -409,12 +409,7 @@ fn intrusion(topo: &Topology, solid: SolidId, margin: f64) -> Result<(), String>
             if own.contains(edge) || !overlaps(lo, hi, *elo, *ehi, margin) {
                 continue;
             }
-            for pair in points.windows(2) {
-                let (da, db) = (side(pair[0]), side(pair[1]));
-                if !((da > margin && db < -margin) || (da < -margin && db > margin)) {
-                    continue;
-                }
-                let crossing = crossing(pair[0], pair[1], da, &side);
+            for crossing in crossings(&carrier, points, margin, &side) {
                 if near_boundary(&boundary, crossing, margin) {
                     continue;
                 }
@@ -431,6 +426,54 @@ fn intrusion(topo: &Topology, solid: SolidId, margin: f64) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// Where the edge sampled at `points` crosses `carrier` from one side to the
+/// other by more than `margin`. A straight edge (two points) against a
+/// curved carrier is met exactly, at the roots of the line and the carrier:
+/// a chord whose ends both lie outside a cylinder, sphere, cone or torus can
+/// still pass through it twice. Every other edge is read sample by sample.
+pub(super) fn crossings(
+    carrier: &super::carrier::Carrier,
+    points: &[Point3],
+    margin: f64,
+    side: &impl Fn(Point3) -> f64,
+) -> Vec<Point3> {
+    let mut out = Vec::new();
+    let opposite =
+        |da: f64, db: f64| (da > margin && db < -margin) || (da < -margin && db > margin);
+    if let ([a, b], super::carrier::Carrier::Curved { .. }) = (points, carrier) {
+        let length = (*b - *a).length();
+        let Ok(direction) = (*b - *a).normalize() else {
+            return out;
+        };
+        let Some(hits) = super::carrier::line_hits(carrier, *a, direction, margin) else {
+            // The line lies on the carrier: it crosses nothing.
+            return out;
+        };
+        // A hit counts only where the line passes through the carrier: read
+        // either side of it, a step clear of the margin band, and clamped to
+        // the segment.
+        let step = 4.0 * margin;
+        for t in hits {
+            if t <= margin || t >= length - margin {
+                continue;
+            }
+            let before = *a + direction * (t - step).max(0.0);
+            let after = *a + direction * (t + step).min(length);
+            if opposite(side(before), side(after)) {
+                out.push(*a + direction * t);
+            }
+        }
+        return out;
+    }
+    for pair in points.windows(2) {
+        let (da, db) = (side(pair[0]), side(pair[1]));
+        if opposite(da, db) {
+            out.push(crossing(pair[0], pair[1], da, side));
+        }
+    }
+    out
 }
 
 /// Where the segment from `a` to `b` crosses the zero of `side`, which has
