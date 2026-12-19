@@ -189,3 +189,126 @@ fn a_step_import_restores_the_same_roof_and_consumes_only_the_pocket() {
     let volume = solid_volume(&topo, result.solid, 0.01).unwrap();
     assert!((volume - 16_325.).abs() < 0.1, "volume {volume}");
 }
+
+/// Use an affine NURBS here so strict SameParameter can prove all four
+/// stored line pcurves on the surviving inner wire.
+fn install_roof_traces(
+    topo: &mut Topology,
+    roof: FaceId,
+    kept: &[remus_topology::wire::OrientedEdge],
+) {
+    use remus_math::{
+        curves2d::{Curve2D, Line2D},
+        vec::Point2,
+    };
+    use remus_topology::pcurve::PCurve;
+
+    let knots = vec![0., 0., 40., 40.];
+    let net = [0., 40.]
+        .into_iter()
+        .map(|x| vec![Point3::new(x, 0., 10.), Point3::new(x, 40., 10.)])
+        .collect();
+    let surface = NurbsSurface::new(1, 1, knots.clone(), knots, net, vec![vec![1.; 2]; 2]).unwrap();
+    for e in face_edges(topo, roof).unwrap() {
+        topo.remove_pcurve(e, roof).unwrap();
+    }
+    topo.face_mut(roof)
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(surface));
+    for oe in kept {
+        let edge = topo.edge(oe.edge()).unwrap();
+        let uv = |v| {
+            let p = topo.vertex(v).unwrap().point();
+            Point2::new(p.x(), p.y())
+        };
+        let a = uv(oe.oriented_start(edge));
+        let dir = uv(oe.oriented_end(edge)) - a;
+        let pc = PCurve::new(
+            Curve2D::Line(Line2D::new(a, dir).unwrap()),
+            0.,
+            dir.length(),
+        );
+        topo.set_pcurve_oriented(oe.edge(), roof, oe.is_forward(), pc)
+            .unwrap();
+    }
+}
+
+#[test]
+fn deleting_the_second_pocket_preserves_the_first_rim_and_its_pcurves() {
+    let mut topo = Topology::new();
+    let mut solid = make_box(&mut topo, 40., 40., 10.).unwrap();
+    for x in [4., 24.] {
+        let tool = make_box(&mut topo, 8., 8., 8.).unwrap();
+        transform_solid(&mut topo, tool, &Mat4::translation(x, 16., 5.)).unwrap();
+        solid = boolean(&mut topo, BooleanOp::Cut, solid, tool).unwrap();
+    }
+    let faces = solid_faces(&topo, solid).unwrap();
+    let roof = *faces
+        .iter()
+        .find(|&&f| topo.face(f).unwrap().inner_wires().len() == 2)
+        .unwrap();
+    let rims = topo.face(roof).unwrap().inner_wires().to_vec();
+    let kept = topo.wire(rims[0]).unwrap().edges().to_vec();
+    let second = topo.wire(rims[1]).unwrap().edges()[0].edge();
+    let right = topo
+        .vertex(topo.edge(second).unwrap().start())
+        .unwrap()
+        .point()
+        .x()
+        > 20.;
+    let selected = faces
+        .into_iter()
+        .filter(|&f| {
+            face_vertices(&topo, f).unwrap().iter().all(|&v| {
+                let p = topo.vertex(v).unwrap().point();
+                (p.x() > 20.) == right && (15.9..24.1).contains(&p.y())
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(selected.len(), 5);
+    install_roof_traces(&mut topo, roof, &kept);
+    let bytes = serialize_solid(&topo, solid).unwrap();
+    let result = delete_faces(&mut topo, solid, &selected).unwrap();
+    assert_eq!(result.route, DeleteRoute::Closure);
+    assert_eq!(bytes, serialize_solid(&topo, solid).unwrap());
+    let out = solid_faces(&topo, result.solid)
+        .unwrap()
+        .into_iter()
+        .find(|f| matches!(topo.face(*f).unwrap().surface(), FaceSurface::Nurbs(_)))
+        .unwrap();
+    assert_eq!(result.evolution.modified[&roof.index()], vec![out.index()]);
+    let remaining = topo.face(out).unwrap().inner_wires();
+    assert_eq!(remaining.len(), 1);
+    let after = topo.wire(remaining[0]).unwrap().edges();
+    assert_eq!(after.len(), 4);
+    let history = result
+        .boundary_history
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(history[&EntityKey::edge(second.index())], None);
+    for (a, b) in kept.iter().zip(after) {
+        assert_eq!(a.is_forward(), b.is_forward());
+        assert_eq!(
+            history[&EntityKey::edge(a.edge().index())],
+            Some(EntityKey::edge(b.edge().index()))
+        );
+        let start = a.oriented_start(topo.edge(a.edge()).unwrap());
+        let target = b.oriented_start(topo.edge(b.edge()).unwrap());
+        assert_eq!(
+            history[&EntityKey::vertex(start.index())],
+            Some(EntityKey::vertex(target.index()))
+        );
+        let before = topo
+            .pcurve_oriented(a.edge(), roof, a.is_forward())
+            .unwrap();
+        let copied = topo.pcurve_oriented(b.edge(), out, b.is_forward()).unwrap();
+        assert_eq!(before.t_start().to_bits(), copied.t_start().to_bits());
+        assert_eq!(before.t_end().to_bits(), copied.t_end().to_bits());
+        for t in [0., 4., 8.] {
+            assert_eq!(before.evaluate(t), copied.evaluate(t));
+        }
+    }
+    let volume = solid_volume(&topo, result.solid, 0.01).unwrap();
+    assert!((volume - 15_680.).abs() < 0.01, "volume {volume}");
+}

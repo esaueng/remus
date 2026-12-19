@@ -92,7 +92,12 @@ pub(super) fn analyse(
                 FaceSurface::Plane { .. } => rim,
                 FaceSurface::Nurbs(surface) => patch_box(surface, rim)
                     .ok_or_else(|| refuse("the rim is not strictly inside a proven NURBS graph"))?,
-                _ => return Err(refuse("a NURBS untrim requires planar or graph neighbours")),
+                FaceSurface::Cylinder(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_) => {
+                    return Err(refuse("a NURBS untrim requires planar or graph neighbours"));
+                }
             };
             let reach = patch.expanded(Tolerance::new().linear);
             for &other in &outer_faces {
