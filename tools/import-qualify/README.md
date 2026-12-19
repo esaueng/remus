@@ -41,13 +41,18 @@ with no history. Rows, keyed `corpus/<file>/...`:
 | `s<i>/g<k>/remove` | the blend group whose smallest member face is `k` is removed to its sharp form and the result validates |
 | `s<i>/g<k>/resize` | the group's first band is resized to 0.8 of its radius and the result validates |
 | `s<i>/x<k>/delete` | the heuristic feature (hole, pocket, chamfer of `recognize_features`) whose smallest face is `k` is deleted by `defeature` and the result validates |
+| `s<i>/x<k>/delete_faces`, `s<i>/g<k>/delete_faces` | the same feature, or the recognized blend group, is deleted by `delete_faces` on a copy normalized to elementary carriers where the normalization accepts it, and the result validates; the detail names the copy, the route that built the result and, on the closure route, the independent witness's verdict |
 
 A corpus file has no twin, so a corpus result is `built` (valid), `invalid`
-or `refused`, never `pass`.
+or `refused`. The one exception is a `delete_faces` result built by the
+closure whose independent witness agreed: the witness is that row's twin,
+so the row is `pass`.
 
 **`feature:<case>`**: a feature built natively, written to STEP and read
 back, its faces selected by region, then deleted by `defeature`,
-`remove_blends` and blend-group removal, and edited at one dimension
+`remove_blends`, blend-group removal and `delete_faces` (whose detail names
+the route that built the result and, on the closure route, the independent
+witness's verdict), and edited at one dimension
 (`resize_cylindrical_face`, `move_faces` or `resize_blend`). Each result is
 compared with the volume of the same part built fresh: without the feature
 for a delete, at the new dimension for an edit. Within `1e-6` relative it is

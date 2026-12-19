@@ -45,6 +45,7 @@ mod checks;
 mod closure;
 #[cfg(test)]
 mod tests;
+mod witness;
 
 use std::collections::BTreeSet;
 
@@ -57,6 +58,7 @@ use remus_topology::transaction::run_transacted;
 use crate::OperationsError;
 pub use crate::error_payloads::DeleteFacesError;
 use crate::evolution::EvolutionMap;
+pub use witness::WitnessVerdict;
 
 /// The route that built a face-set delete's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +102,9 @@ pub struct DeleteFacesResult {
     pub boundary_history: Vec<(EntityKey, Option<EntityKey>)>,
     /// The route that built the result.
     pub route: DeleteRoute,
+    /// What the independent witness made of a closure result
+    /// ([`WitnessVerdict::NotRun`] on the other routes).
+    pub witness: WitnessVerdict,
 }
 
 /// What the closure hands back before its checks.
@@ -132,17 +137,26 @@ pub fn delete_faces(
     let expected = checks::expected_change(topo, solid, &selected);
 
     let closure = run_transacted(topo, |topo| {
-        let closed = closure::close(topo, solid, &selected)?;
+        let closed = close(topo, solid, &selected)?;
         checks::check(topo, solid, closed.solid, expected, "closure")?;
-        Ok::<_, OperationsError>(closed)
+        let verdict = witness::judge(
+            topo,
+            solid,
+            &selected,
+            closed.solid,
+            &closed.boundary_history,
+            expected,
+        )?;
+        Ok::<_, OperationsError>((closed, verdict))
     });
     let closure_error = match closure {
-        Ok(closed) => {
+        Ok((closed, witness)) => {
             return Ok(DeleteFacesResult {
                 solid: closed.solid,
                 evolution: closed.evolution,
                 boundary_history: closed.boundary_history,
                 route: DeleteRoute::Closure,
+                witness,
             });
         }
         Err(error) => error,
@@ -165,6 +179,35 @@ pub fn delete_faces(
         }
     }
     Err(with_fallbacks(closure_error, &declined))
+}
+
+/// A test's stand-in for the closure: builds a body from the source.
+#[cfg(test)]
+type Substitute = Box<dyn Fn(&mut Topology, SolidId) -> Result<SolidId, OperationsError>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: a body standing in for the closure's result, built from
+    /// the source, as a closure that took a wrong branch would build it.
+    static SUBSTITUTE: std::cell::RefCell<Option<Substitute>> = std::cell::RefCell::new(None);
+}
+
+/// The closure, or under the test seam its stand-in.
+fn close(
+    topo: &mut Topology,
+    solid: SolidId,
+    selected: &BTreeSet<FaceId>,
+) -> Result<Closed, OperationsError> {
+    let closed = closure::close(topo, solid, selected)?;
+    #[cfg(test)]
+    {
+        let substitute = SUBSTITUTE.with(|s| s.borrow_mut().take());
+        if let Some(build) = substitute {
+            let solid = build(topo, solid)?;
+            return Ok(Closed { solid, ..closed });
+        }
+    }
+    Ok(closed)
 }
 
 /// Add the other routes' reasons to a refusal that names an unsupported
@@ -297,6 +340,7 @@ fn run_route(
                 evolution: restoration.evolution,
                 boundary_history: restoration.boundary_history,
                 route,
+                witness: WitnessVerdict::NotRun,
             })
         }
         DeleteRoute::RemoveBlends => {
@@ -313,6 +357,7 @@ fn run_route(
                 evolution: removed.evolution,
                 boundary_history: removed.boundary_history,
                 route,
+                witness: WitnessVerdict::NotRun,
             })
         }
         DeleteRoute::Defeature => {
@@ -330,6 +375,7 @@ fn run_route(
                 evolution,
                 boundary_history: outcome.boundary_history.unwrap_or_default(),
                 route,
+                witness: WitnessVerdict::NotRun,
             })
         }
     }

@@ -603,17 +603,25 @@ pub fn run_case(case: &Case, data: &Path) -> Vec<Row> {
     let base = twin_volume(case.base, data, case.base_p.unwrap_or(case.p));
     let deletes: [(&str, DeleteRoute); 4] = [
         ("defeature", |t, s, f| {
-            remus_operations::defeature::defeature(t, s, f)
+            remus_operations::defeature::defeature(t, s, f).map(|s| (s, String::new()))
         }),
         ("remove_blends", |t, s, f| {
-            remus_operations::remove_blends::remove_blends(t, s, f).map(|r| r.solid)
+            remus_operations::remove_blends::remove_blends(t, s, f)
+                .map(|r| (r.solid, String::new()))
         }),
         ("blend_cluster", |t, s, f| {
             let cluster = recognize_blend_cluster(t, s, f[0])?;
-            remove_blend_cluster(t, s, &cluster).map(|r| r.solid)
+            remove_blend_cluster(t, s, &cluster).map(|r| (r.solid, String::new()))
         }),
         ("delete_faces", |t, s, f| {
-            remus_operations::delete_faces::delete_faces(t, s, f).map(|r| r.solid)
+            remus_operations::delete_faces::delete_faces(t, s, f).map(|r| {
+                let detail = format!(
+                    "by {}{}",
+                    r.route.as_str(),
+                    crate::witness_detail(&r.witness)
+                );
+                (r.solid, detail)
+            })
         }),
     ];
     for (route, delete) in deletes {
@@ -621,13 +629,22 @@ pub fn run_case(case: &Case, data: &Path) -> Vec<Row> {
         let started = Instant::now();
         let got = delete(&mut t, solid, &faces);
         let ms = started.elapsed().as_secs_f64() * 1000.0;
-        rows.push(judge(
+        let note = got
+            .as_ref()
+            .map(|(_, note)| note.clone())
+            .unwrap_or_default();
+        let row = judge(
             format!("{prefix}/delete/{route}"),
-            got,
+            got.map(|(solid, _)| solid),
             &t,
             &base,
             ms,
-        ));
+        );
+        rows.push(if note.is_empty() {
+            row
+        } else {
+            row.detail_suffix(&note)
+        });
     }
     if matches!(case.edit, Edit::None) {
         return rows;
@@ -644,7 +661,7 @@ pub fn run_case(case: &Case, data: &Path) -> Vec<Row> {
     rows
 }
 
-type DeleteRoute = fn(&mut Topology, SolidId, &[FaceId]) -> R<SolidId>;
+type DeleteRoute = fn(&mut Topology, SolidId, &[FaceId]) -> R<(SolidId, String)>;
 
 fn edit(t: &mut Topology, solid: SolidId, faces: &[FaceId], case: &Case) -> R<SolidId> {
     match case.edit {
@@ -674,6 +691,14 @@ fn edit(t: &mut Topology, solid: SolidId, faces: &[FaceId], case: &Case) -> R<So
 }
 
 impl Row {
+    fn detail_suffix(mut self, suffix: &str) -> Self {
+        self.detail = Some(match self.detail.take() {
+            Some(detail) => format!("{detail}, {suffix}"),
+            None => suffix.to_owned(),
+        });
+        self
+    }
+
     fn detail_prefix(mut self, prefix: &str) -> Self {
         self.detail = Some(match self.detail.take() {
             Some(detail) => format!("{prefix}: {detail}"),

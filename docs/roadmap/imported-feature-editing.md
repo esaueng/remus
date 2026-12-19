@@ -282,7 +282,27 @@ Phase 2 lands in slices:
   still refuse: the imported run bore is split into patches whose shared
   edges end on the deleted seam, which the closure would have to merge
   across the hole.
-- **2c:** the independent witness rung (step 8).
+- **2c (done):** the independent witness rung (step 8),
+  `delete_faces/witness/`. After the closure's checks pass, in the same
+  transaction, a scratch arena builds `W = (S ∖ B) ∪ (M ∩ B)` from the
+  source and the kept faces' carriers alone: `B` is a union of kd cells
+  over the deleted faces, split until each meets only deleted faces and
+  neighbours; `M` is the intersection of the neighbours' sides where the
+  restored edges are convex and their union where they are concave. `R` is
+  compared with `W` as `bodies_agree` compares bodies, or piece by piece
+  (`R ∖ B` against `S ∖ B`, `R ∩ B` against `M ∩ B`) when the witness's own
+  fuse or face unify is not trusted, then points beside every new edge are
+  classified in `R`. A difference as solids refuses
+  `delete_faces:witness_disagrees`, once the witness's own pieces pass an
+  audit; anything the witness cannot build or decide (more than 48 cells, a
+  NURBS neighbour, mixed convexity, a boolean refusal) declines and the
+  result stands with `WitnessVerdict::Declined(reason)`. The witness agrees
+  on every planar case, the post's foot, the hole's rim and the cylinder's
+  chamfer at the origin, 1e5 out turned and at a second scale. It declines
+  on the pipe tee, whose material through the equal walls' tangent
+  crossing is past the exact booleans. In the corpus it agrees on 12
+  closure deletes (now `pass`) and declines on 41 (28 with mixed convexity,
+  13 past the cell depth), disagreeing on none.
 - WASM bindings follow with Phase 6.
 
 ### 3. Blend recognition from any source

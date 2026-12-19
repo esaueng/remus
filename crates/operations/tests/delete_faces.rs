@@ -17,7 +17,7 @@ use remus_math::vec::Point3;
 use remus_operations::OperationsError;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::delete_faces::{
-    DeleteFacesError, DeleteFacesResult, DeleteRoute, delete_faces,
+    DeleteFacesError, DeleteFacesResult, DeleteRoute, WitnessVerdict, delete_faces,
 };
 use remus_operations::measure::solid_volume;
 use remus_operations::primitives::{make_box, make_cylinder};
@@ -102,6 +102,7 @@ fn assert_block(
 ) {
     let solid = result.solid;
     assert_eq!(result.route, DeleteRoute::Closure, "{label}: route");
+    assert_eq!(result.witness, WitnessVerdict::Agreed, "{label}: witness");
     let report = remus_operations::validate::validate_solid(topo, solid).unwrap();
     assert!(report.is_valid(), "{label}: {:?}", report.issues);
     let strict = remus_check::validate::validate_solid(

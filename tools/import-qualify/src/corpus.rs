@@ -20,7 +20,10 @@
 //!   feature, or the recognized blend group, deleted with `delete_faces` on
 //!   a copy first normalized to elementary carriers (`normalize_to_elementary`
 //!   at its default tolerance, all or nothing; when it refuses, the copy is
-//!   read as imported). The row's detail says which.
+//!   read as imported). The row's detail says which, the route that built
+//!   the result and the independent witness's verdict on a closure result.
+//!   A closure result the witness agrees with is `pass`; any other valid
+//!   result is `built`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -33,7 +36,7 @@ use remus_operations::blend_cluster::{
     BlendCluster, BlendClusterError, BlendMemberKind, recognize_blend_cluster, remove_blend_cluster,
 };
 use remus_operations::defeature::defeature;
-use remus_operations::delete_faces::delete_faces;
+use remus_operations::delete_faces::{DeleteRoute, WitnessVerdict, delete_faces};
 use remus_operations::feature_recognition::{Feature, recognize_features};
 use remus_operations::heal::{NormalizeOptions, normalize_to_elementary};
 use remus_operations::resize_blend::resize_blend;
@@ -43,7 +46,7 @@ use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
 use crate::row::{Row, Status};
-use crate::{DEFLECTION, judge_built};
+use crate::{DEFLECTION, judge_built, witness_detail};
 
 /// Tolerance for reading a NURBS face as an elementary surface.
 pub const ELEMENTARY_TOLERANCE: f64 = 1e-6;
@@ -336,8 +339,22 @@ fn delete_faces_row(
     match result {
         Ok(result) => {
             let (status, reason) = judge_built(&scratch, result.solid);
+            // A closure result its independent witness agrees with is
+            // checked against a second construction: a pass.
+            let status = if status == Status::Built
+                && result.route == DeleteRoute::Closure
+                && result.witness == WitnessVerdict::Agreed
+            {
+                Status::Pass
+            } else {
+                status
+            };
             Row::new(key.to_owned(), status, ms)
-                .detail(format!("{detail}, by {}", result.route.as_str()))
+                .detail(format!(
+                    "{detail}, by {}{}",
+                    result.route.as_str(),
+                    witness_detail(&result.witness)
+                ))
                 .reason(reason)
         }
         Err(error) => Row::new(key.to_owned(), Status::Refused, ms)
