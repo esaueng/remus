@@ -449,81 +449,63 @@ pub(super) fn crossings(
         let Ok(direction) = (*b - *a).normalize() else {
             return out;
         };
-        let Some(hits) = super::carrier::line_hits(carrier, *a, direction, margin) else {
-            // The line lies on the carrier: it crosses nothing.
-            return out;
-        };
-        // The hits cut the segment into stretches, each wholly on one side
-        // of the carrier (the hits are every root). A stretch counts as on a
-        // side only where it reaches past the margin, and a hit is a
-        // crossing when the nearest counted stretches either side of it lie
-        // on opposite sides. Where a stretch reaches past the margin is read
-        // exactly: the implicit is a signed distance, so it passes `±margin`
-        // only where the line meets the carrier's offset surfaces, and
-        // between those hits and the carrier's own its class (past
-        // `+margin`, past `−margin`, or within) is constant, read at each
-        // piece's middle. No step or sample decides it: a shallow chord, or
-        // a stretch through a torus whose deepest point is far from its
-        // middle, is read alike.
         let Carrier::Curved { surface, .. } = carrier else {
             return out;
         };
-        let inside = |t: f64| t > 0.0 && t < length;
-        let mut cuts: Vec<f64> = hits
+        // The implicit is a signed distance, so along the line it passes
+        // `±margin` only where the line meets the carrier offset by the
+        // margin. Cut at those roots (and the carrier's own, and the ends),
+        // each piece lies wholly past `+margin`, wholly past `−margin`, or
+        // wholly within, and is read once at its middle. A crossing is where
+        // the pieces past the margin change side; it lies in the gap between
+        // them, at the carrier's root there. Nothing is sampled or stepped,
+        // so a shallow chord or a torus tube whose deepest point is far from
+        // any middle is read alike, and nothing asks whether the line lies
+        // on the carrier: one that does reads within the margin throughout.
+        // Every root is taken unfiltered: a spurious one only splits a piece
+        // in two, while a missed one could hide a change of side.
+        let inside = |t: f64| t.is_finite() && t > 0.0 && t < length;
+        let own: Vec<f64> = super::carrier::line_roots(carrier, *a, direction, margin)
             .into_iter()
-            .filter(|&t| t > margin && t < length - margin)
+            .filter(|&t| inside(t))
             .collect();
-        cuts.compact_sort_by(f64::total_cmp);
-        cuts.dedup();
         let mut breaks: Vec<f64> = vec![0.0, length];
-        breaks.extend(cuts.iter().copied());
+        breaks.extend(own.iter().copied());
         for level in [margin, -margin] {
-            // Every root of the offset surface, unfiltered: a spurious one
-            // only splits a piece in two, while a missed one could hide a
-            // change of class.
             if let Some(offset) = surface.level_set(level) {
                 breaks.extend(
                     super::carrier::line_roots(&offset, *a, direction, margin)
                         .into_iter()
-                        .filter(|&t| t.is_finite() && inside(t)),
+                        .filter(|&t| inside(t)),
                 );
             }
         }
         breaks.compact_sort_by(f64::total_cmp);
         breaks.dedup();
         let at = |t: f64| *a + direction * t;
-        // Per stretch: whether some piece of it lies past `+margin`, and
-        // whether some piece lies past `−margin`.
-        let mut reach = vec![(false, false); cuts.len() + 1];
+        // The last piece past the margin: its side and where it ended.
+        let mut last: Option<(bool, f64)> = None;
         for pair in breaks.windows(2) {
-            let middle = 0.5 * (pair[0] + pair[1]);
-            let stretch = cuts.partition_point(|&c| c <= middle);
-            let reading = side(at(middle));
-            if reading > margin {
-                reach[stretch].0 = true;
+            let reading = side(at(0.5 * (pair[0] + pair[1])));
+            let outside = if reading > margin {
+                true
             } else if reading < -margin {
-                reach[stretch].1 = true;
-            }
-        }
-        // 1 outside, -1 inside, 0 within the margin, 2 both (only rounding
-        // can do that to one stretch; it is read as a crossing).
-        let signs: Vec<i8> = reach
-            .into_iter()
-            .map(|reach| match reach {
-                (true, false) => 1,
-                (false, true) => -1,
-                (true, true) => 2,
-                (false, false) => 0,
-            })
-            .collect();
-        for (k, &t) in cuts.iter().enumerate() {
-            let left = signs[..=k].iter().rev().find(|&&s| s != 0);
-            let right = signs[k + 1..].iter().find(|&&s| s != 0);
-            if let (Some(&l), Some(&r)) = (left, right)
-                && (l != r || l == 2)
+                false
+            } else {
+                continue;
+            };
+            if let Some((was, from)) = last
+                && was != outside
             {
-                out.push(at(t));
+                let to = pair[0];
+                let root = own
+                    .iter()
+                    .copied()
+                    .find(|&t| t >= from && t <= to)
+                    .unwrap_or(0.5 * (from + to));
+                out.push(at(root));
             }
+            last = Some((outside, pair[1]));
         }
         return out;
     }

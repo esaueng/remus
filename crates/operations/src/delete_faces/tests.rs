@@ -296,4 +296,12 @@ fn a_straight_edge_through_a_torus_tube_crosses_it_where_it_runs_deep() {
     for (x, want) in xs.iter().zip([-outer, -inner, inner, outer]) {
         assert!((x - want).abs() < 1e-9, "{xs:?}");
     }
+    // Starting at `x = −2.3`, where the chord and the point a unit along it
+    // both read within a margin of 0.49 of the tube, the chord is not taken
+    // to lie on the torus: it runs 0.5 deep through the right tube and ends
+    // 1.77 outside, so it crosses outward at `x = √4.0299`, and only there.
+    let from_inside = [Point3::new(-2.3, 1.49, 0.0), Point3::new(4.0, 1.49, 0.0)];
+    let found = crossings(&carrier, &from_inside, 0.49, &side);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!((found[0].x() - outer).abs() < 1e-9, "{found:?}");
 }
