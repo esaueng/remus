@@ -2832,11 +2832,18 @@ impl FaceExtent {
                 let covered = u_gap.map(|(g0, g1)| {
                     std::f64::consts::TAU - (g1 - g0).rem_euclid(std::f64::consts::TAU)
                 });
-                // `u_gap` is only recorded for cylinders and cones.
+                // `u_gap` is recorded for cylinders, cones and tori. A torus
+                // window (a disc's hull, a band between meridian loops) is
+                // narrowest on the tube's inner equator, `R − r` from the
+                // axis: sampled any coarser, a section crossing a narrow
+                // band can fall between the samples and be dropped.
                 let width = match (surface, covered) {
                     (FaceSurface::Cylinder(c), Some(covered)) => c.radius() * covered,
                     (FaceSurface::Cone(c), Some(covered)) => {
                         c.radius_at(*v0).abs().min(c.radius_at(*v1).abs()) * covered
+                    }
+                    (FaceSurface::Torus(t), Some(covered)) => {
+                        (t.major_radius() - t.minor_radius()).max(0.0) * covered
                     }
                     (
                         FaceSurface::Plane { .. }
@@ -13712,6 +13719,123 @@ mod tests {
             p_start: start,
             p_end: end,
         }
+    }
+
+    /// A torus face 0.01 wide round the ring (a band between two meridian
+    /// circles, the whole tube) crossed by a holed round plate in `z = 0` along
+    /// the tube's outer equator: the crossing is shorter than both sample
+    /// grids' spacing unless the fine grid is sized by the band's width, and
+    /// the section was dropped (#2502 re-check).
+    #[test]
+    fn a_plane_section_crossing_a_narrow_torus_band_is_kept() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::ToroidalSurface;
+        use remus_topology::face::Face;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        use std::f64::consts::{PI, TAU};
+
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let torus = ToroidalSurface::with_axis_and_ref_dir(origin, 5.0, 1.0, z, x).unwrap();
+        let meridian = |u: f64| {
+            let radial = x * u.cos() + y * u.sin();
+            let c = Circle3D::new_with_ref(origin + radial * 5.0, radial.cross(z), 1.0, radial)
+                .unwrap();
+            assert!((c.evaluate(1.3) - torus.evaluate(u, 1.3)).length() < 1e-12);
+            c
+        };
+        let (u0, u1) = (PI / 24.0 - 0.005, PI / 24.0 + 0.005);
+        let section = Circle3D::new_with_ref(origin, z, 6.0, x).unwrap();
+        let raw = RawCurve {
+            curve: EdgeCurve::Circle(section.clone()),
+            bbox: Aabb3::from_points([Point3::new(-6.0, -6.0, 0.0), Point3::new(6.0, 6.0, 0.0)]),
+            t_range: (0.0, TAU),
+            p_start: section.evaluate(0.0),
+            p_end: section.evaluate(TAU),
+        };
+
+        // Either sense of the loops gives one of the two bands; the narrow
+        // one is the face whose extent leaves the rest of the ring out.
+        let mut narrow = 0;
+        for forward in [true, false] {
+            let mut topo = Topology::new();
+            // A holed round plate: a square plate or a whole disc takes the
+            // exact box-oval trim, an annulus leaves the section to the
+            // sampler.
+            let plane = {
+                let mut ring = |radius: f64, forward: bool| {
+                    let rim = Circle3D::new_with_ref(origin, z, radius, x).unwrap();
+                    let v = topo.add_vertex(Vertex::new(rim.evaluate(0.0), 1e-7));
+                    let mut edge = Edge::new(v, v, EdgeCurve::Circle(rim));
+                    edge.set_trim(Some((0.0, TAU)));
+                    let e = topo.add_edge(edge);
+                    topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap())
+                };
+                let outer = ring(10.0, true);
+                let hole = ring(2.0, false);
+                topo.add_face(Face::new(
+                    outer,
+                    vec![hole],
+                    FaceSurface::Plane { normal: z, d: 0.0 },
+                ))
+            };
+            let mut loop_at = |u: f64, forward: bool| {
+                let c = meridian(u);
+                let v = topo.add_vertex(Vertex::new(c.evaluate(0.0), 1e-7));
+                let mut edge = Edge::new(v, v, EdgeCurve::Circle(c));
+                edge.set_trim(Some((0.0, TAU)));
+                let e = topo.add_edge(edge);
+                topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap())
+            };
+            let outer = loop_at(u0, forward);
+            let inner = loop_at(u1, !forward);
+            let band = topo.add_face(Face::new(
+                outer,
+                vec![inner],
+                FaceSurface::Torus(torus.clone()),
+            ));
+            let Some((g0, g1)) = super::torus_extent::torus_u_gap(&topo, band, &torus).unwrap()
+            else {
+                continue;
+            };
+            if (g1 - g0) < TAU - 0.1 {
+                continue;
+            }
+            narrow += 1;
+            let surf_plane = topo.face(plane).unwrap().surface().clone();
+            let surf_band = topo.face(band).unwrap().surface().clone();
+            let tol = Tolerance::default();
+            for (fa, fb, sa, sb) in [
+                (plane, band, &surf_plane, &surf_band),
+                (band, plane, &surf_band, &surf_plane),
+            ] {
+                // Each face's own band, as phase FF builds it.
+                let band_a = face_v_band(&topo, fa, sa, tol).unwrap();
+                let band_b = face_v_band(&topo, fb, sb, tol).unwrap();
+                let kept = restrict_curves_to_faces(
+                    &topo,
+                    fa,
+                    fb,
+                    sa,
+                    sb,
+                    &band_a,
+                    &band_b,
+                    vec![raw.clone()],
+                    tol,
+                    &mut JunctionRegistry::default(),
+                    &mut FaceExtents::default(),
+                )
+                .unwrap();
+                // A closed circle the fine grid keeps is passed on whole, as
+                // every circle is; the face splitter trims it.
+                assert!(!kept.is_empty(), "the crossing at u = π/24 was dropped");
+            }
+        }
+        assert_eq!(narrow, 1, "one sense of the loops is the narrow band");
     }
 
     #[test]
