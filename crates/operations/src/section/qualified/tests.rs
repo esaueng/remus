@@ -1141,3 +1141,410 @@ fn trimmed_cylinder_transverse_fitted_knots() {
         check(&t, s, O + y * h, y, area);
     }
 }
+
+fn cone_and_inclined_slab(op: BooleanOp, low: f64, high: f64) -> (Topology, SolidId) {
+    // r = z for 1 <= z <= 5. The slab bounds low <= z + x/4 <= high.
+    let mut topo = Topology::new();
+    let cone = make_cone(&mut topo, 1., 5., 4.).unwrap();
+    transform_solid(&mut topo, cone, &Mat4::translation(0., 0., 1.)).unwrap();
+    let depth = (high - low) / (Z + X * 0.25).length();
+    let block = make_box(&mut topo, 20., 20., depth).unwrap();
+    let placement = Mat4::translation(0., 0., low)
+        * Mat4::rotation_y(0.25_f64.atan())
+        * Mat4::translation(-10., -10., 0.);
+    transform_solid(&mut topo, block, &placement).unwrap();
+    let body = boolean(&mut topo, op, cone, block).unwrap();
+    (topo, body)
+}
+
+#[test]
+fn section_across_a_bevelled_cone() {
+    let (topo, body) = cone_and_inclined_slab(BooleanOp::Cut, 3., 12.);
+    check(&topo, body, O + Z * 2., Z, 4. * PI);
+    check(&topo, body, O + Z * 3., Z, 4.5 * PI);
+    check(&topo, body, O + Z * 4.5, Z, 0.);
+}
+
+#[test]
+fn two_oblique_trims_keep_both_circular_arcs() {
+    let (topo, body) = cone_and_inclined_slab(BooleanOp::Intersect, 2.8, 3.2);
+    // At z=3 the retained strip is |x| <= 0.8 inside a radius-three disk.
+    let x = 0.8_f64;
+    let expected = 2. * (x * (9. - x * x).sqrt() + 9. * (x / 3.).asin());
+    check(&topo, body, O + Z * 3., Z, expected);
+    let pieces = solid_section_curves(&topo, body, O + Z * 3., Z, 1e-4).unwrap();
+    assert_eq!(pieces.iter().filter(|p| p.len() > 2).count(), 2);
+}
+
+#[test]
+fn oblique_half_ellipse_and_deflection_on_a_bevel() {
+    let (topo, body) = cone_and_inclined_slab(BooleanOp::Cut, 3., 12.);
+    // Completing the square in x²+y²=(h-bx)² gives the ellipse
+    // centre at x=-hb/(1-b²). Choose h to put it on the bevel.
+    let b = -0.125;
+    let k: f64 = 1. - b * b;
+    let h = 3. * k / (1. - b / 4.);
+    let normal = X * b + Z;
+    let origin = O + Z * h;
+    let major = h * normal.length() / k;
+    let minor = h / k.sqrt();
+    check(&topo, body, origin, normal, 0.5 * PI * major * minor);
+    let tolerance = 1e-5;
+    let pieces = solid_section_curves(&topo, body, origin, normal, tolerance).unwrap();
+    let center = origin - (X - Z * b) * (h * b / k);
+    let along = (X - Z * b).normalize().unwrap();
+    let mut arcs = 0;
+    for piece in pieces.iter().filter(|p| p.len() > 2) {
+        arcs += 1;
+        for &p in piece {
+            assert!((p.x().hypot(p.y()) - p.z()).abs() < 1e-10);
+            assert!(p.z() + p.x() / 4. <= 3. + 1e-10);
+        }
+        for pair in piece.windows(2) {
+            // In the unit disk the midpoint lifts radially to the
+            // arc's parameter midpoint.
+            let d = (pair[0] - center) * 0.5 + (pair[1] - center) * 0.5;
+            let r = (d.dot(along) / major).hypot(d.y() / minor);
+            assert!(d.length() * (1. / r - 1.).abs() <= tolerance);
+        }
+    }
+    assert!(arcs > 0);
+    assert!(solid_section_curves(&topo, body, origin, normal, 1e-12).is_err());
+}
+
+#[test]
+fn bevel_rejects_ambiguous_traces_and_off_cone_trims() {
+    let (mut topo, body) = cone_and_inclined_slab(BooleanOp::Cut, 3., 12.);
+    let reject = |t: &Topology, p, n| {
+        assert!(solid_section_area(t, body, p, n).is_err());
+        assert!(solid_section_curves(t, body, p, n, 0.001).is_err());
+    };
+    reject(&topo, O + Z * 3., Z + X * 0.25); // coincident bevel
+    reject(&topo, O + Z * 2.4, Z); // tangent to the bevel
+    reject(&topo, O + X, X); // open conic
+    let shell = topo.solid(body).unwrap().outer_shell();
+    let wall = *topo
+        .shell(shell)
+        .unwrap()
+        .faces()
+        .iter()
+        .find(|&&id| matches!(topo.face(id).unwrap().surface(), FaceSurface::Cone(_)))
+        .unwrap();
+    let wrong = remus_math::surfaces::ConicalSurface::new(O, Z, 0.7).unwrap();
+    topo.face_mut(wall)
+        .unwrap()
+        .set_surface(FaceSurface::Cone(wrong));
+    reject(&topo, O + Z * 2., Z);
+}
+
+#[test]
+fn open_conic_clear_of_a_coaxial_shoulder() {
+    let mut topo = Topology::new();
+    let cone = make_cone(&mut topo, 2., 1., 4.).unwrap();
+    let base = make_cylinder(&mut topo, 3., 3.).unwrap();
+    transform_solid(&mut topo, base, &Mat4::translation(0., 0., -2.)).unwrap();
+    let body = boolean(&mut topo, BooleanOp::Fuse, cone, base).unwrap();
+    // Above the shoulder the largest radius is 1.75. Only the
+    // cylinder contributes to this rectangle of height three.
+    check(&topo, body, O + X * 2., X, 6. * 5_f64.sqrt());
+    for x in [1., 1.75, 1.75 + 1e-9] {
+        assert!(solid_section_area(&topo, body, O + X * x, X).is_err());
+        assert!(solid_section_curves(&topo, body, O + X * x, X, 0.001).is_err());
+    }
+}
+
+// A remote piece of the same shell can intersect the plane, so the
+// shell-wide range test alone must not be needed to skip this face.
+fn check_cone_miss(topo: &Topology, body: SolidId, p: Point3, n: Vec3) {
+    let shell = topo.shell(topo.solid(body).unwrap().outer_shell()).unwrap();
+    let cut = Cut::new(p, n).unwrap();
+    let mut limits = Limits::default();
+    let mut checked = false;
+    for &id in shell.faces() {
+        let face = topo.face(id).unwrap();
+        if let FaceSurface::Cone(cone) = face.surface() {
+            cut.cone(topo, face, cone, &mut limits).unwrap();
+            checked = true;
+        }
+    }
+    assert!(checked && limits.spans.is_empty());
+}
+
+#[test]
+fn trimmed_cone_excludes_the_opposite_nappe() {
+    let (topo, body) = cone_and_inclined_slab(BooleanOp::Cut, 3., 12.);
+    for n in [Z, -Z, Z + X * 0.25, -Z - X * 0.25] {
+        let p = O - Z;
+        check_cone_miss(&topo, body, p, n);
+        assert_eq!(
+            solid_section_area(&topo, body, p, n).unwrap().to_bits(),
+            0_f64.to_bits()
+        );
+        assert!(
+            solid_section_curves(&topo, body, p, n, 0.001)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn oblique_open_conic_misses_both_projected_rims() {
+    let mut t = Topology::new();
+    let s = make_cone(&mut t, 1., 5., 4.).unwrap();
+    transform_solid(&mut t, s, &Mat4::translation(0., 0., 1.)).unwrap();
+    // x + z/2 <= 7.5 throughout the frustum. The larger rim's
+    // circumscribed ball extends beyond that plane.
+    for n in [X + Z * 0.5, -X - Z * 0.5] {
+        let p = O + X * 7.75;
+        check_cone_miss(&t, s, p, n);
+        assert_eq!(
+            solid_section_area(&t, s, p, n).unwrap().to_bits(),
+            0_f64.to_bits()
+        );
+        assert!(solid_section_curves(&t, s, p, n, 0.001).unwrap().is_empty());
+        // Immediately inside the support the open branch cannot be discarded.
+        let p = O + X * 7.49;
+        assert!(solid_section_area(&t, s, p, n).is_err());
+        assert!(solid_section_curves(&t, s, p, n, 0.001).is_err());
+    }
+}
+
+fn capped_ring(topo: &mut Topology, axis: usize, op: BooleanOp) -> SolidId {
+    capped_ring_at(topo, axis, op, 0.)
+}
+
+fn capped_ring_at(topo: &mut Topology, axis: usize, op: BooleanOp, offset: f64) -> SolidId {
+    let ring = make_torus(topo, 6., 2., 8).unwrap();
+    let mut size = [24.; 3];
+    let mut base = [-12.; 3];
+    size[axis] = 12.;
+    base[axis] = offset;
+    let tool = make_box(topo, size[0], size[1], size[2]).unwrap();
+    transform_solid(topo, tool, &Mat4::translation(base[0], base[1], base[2])).unwrap();
+    boolean(topo, op, ring, tool).unwrap()
+}
+
+#[test]
+fn half_ring_discs_annuli_and_seam_sides() {
+    let y = Z.cross(X);
+    for op in [BooleanOp::Intersect, BooleanOp::Cut] {
+        let keep = if matches!(op, BooleanOp::Intersect) {
+            1.
+        } else {
+            -1.
+        };
+        for (axis, normal) in [(0, X), (1, y), (2, Z)] {
+            let mut topo = Topology::new();
+            let body = capped_ring(&mut topo, axis, op);
+            if axis == 2 {
+                check(&topo, body, O, Z, 48. * PI);
+                check(&topo, body, O + Z * keep, Z, 24. * PI * 3_f64.sqrt());
+                check(&topo, body, O - Z * keep, Z, 0.);
+                check(&topo, body, O, X, 4. * PI);
+            } else {
+                check(&topo, body, O, normal, 8. * PI);
+                check(&topo, body, O, Z.cross(normal), 4. * PI);
+                check(&topo, body, O + Z, Z, 12. * PI * 3_f64.sqrt());
+                let arcs = solid_section_curves(&topo, body, O, Z, 1e-4).unwrap();
+                for piece in arcs {
+                    for pair in piece.windows(2) {
+                        let mid = pair[0] + (pair[1] - pair[0]) * 0.5;
+                        assert!((mid - O).dot(normal) * keep >= -1e-12);
+                        if piece.len() > 2 {
+                            assert!(((pair[0] - O).length() - (mid - O).length()).abs() <= 1e-4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn oblique_half_ring_area_and_deflection() {
+    // In a central cut tilted by asin(s), a radial ray at angle a
+    // has roots R sqrt(1-k²) ± sqrt(r²-R²k²), k=s cos(a).
+    // Integrate the polar annulus independently. Central inversion
+    // bisects its area for every cap orientation.
+    let s = 0.2;
+    let n = (X * 0.6 + Z.cross(X) * 0.8) * s + Z * (1. - s * s).sqrt();
+    let count = 1024;
+    let expected = (0..count)
+        .map(|i| {
+            let k = s * (PI * f64::from(i) / f64::from(count)).cos();
+            12. * (1. - k * k).sqrt() * (4. - 36. * k * k).sqrt()
+        })
+        .sum::<f64>()
+        * PI
+        / f64::from(count);
+    for axis in 0..3 {
+        let mut topo = Topology::new();
+        let body = capped_ring(&mut topo, axis, BooleanOp::Intersect);
+        check(&topo, body, O, n, expected);
+        // With the in-plane y axis normal to the cap, each branch
+        // endpoint is also a cap crossing.
+        if axis == 1 {
+            check(&topo, body, O, X * s + Z * (1. - s * s).sqrt(), expected);
+        }
+        let budget = 2e-5;
+        let curves = solid_section_curves(&topo, body, O, n, budget).unwrap();
+        for piece in curves {
+            if piece.len() == 2 {
+                assert!(piece.iter().all(|p| p.0[axis].abs() < 1e-12));
+                continue;
+            }
+            for pair in piece.windows(2) {
+                let mid = pair[0] + (pair[1] - pair[0]) * 0.5;
+                // Intersect the ray through each chord midpoint with
+                // the two exact polar roots in this tilted plane.
+                let len = (mid - O).length();
+                let k = mid.z() / len;
+                let root = 6. * (1. - k * k).sqrt();
+                let half = (4. - 36. * k * k).sqrt();
+                assert!(((len - root).abs() - half).abs() <= budget);
+                assert!(mid.0[axis] >= -1e-12);
+            }
+        }
+        let movement = Mat4::translation(12., -5., 0.25) * Mat4::rotation_y(0.61);
+        transform_solid(&mut topo, body, &movement).unwrap();
+        let center = movement.mul_point(O);
+        check(
+            &topo,
+            body,
+            center,
+            movement.mul_point(O + n) - center,
+            expected,
+        );
+    }
+}
+
+#[test]
+fn half_ring_rejects_nodes_and_false_caps() {
+    let mut topo = Topology::new();
+    let body = capped_ring(&mut topo, 0, BooleanOp::Intersect);
+    let reject = |t: &Topology, p, n| {
+        assert!(solid_section_area(t, body, p, n).is_err());
+        assert!(solid_section_curves(t, body, p, n, 0.01).is_err());
+    };
+    reject(&topo, O + X * 4., X);
+    reject(&topo, O, X + Z * 2e-15);
+    assert!(solid_section_curves(&topo, body, O, X + Z, 1e-20).is_err());
+    let faces = topo
+        .shell(topo.solid(body).unwrap().outer_shell())
+        .unwrap()
+        .faces();
+    let cap = faces
+        .iter()
+        .copied()
+        .find(|&id| matches!(topo.face(id).unwrap().surface(), FaceSurface::Plane { .. }))
+        .unwrap();
+    topo.face_mut(cap).unwrap().set_reversed(true);
+    reject(&topo, O, Z);
+    topo.face_mut(cap).unwrap().set_reversed(false);
+    let rim = topo
+        .wire(topo.face(cap).unwrap().outer_wire())
+        .unwrap()
+        .edges()[0]
+        .edge();
+    topo.edge_mut(rim).unwrap().set_trim(None);
+    reject(&topo, O, X + Z);
+}
+
+#[test]
+fn parallel_cut_distinguishes_the_two_sides_of_the_disc_caps() {
+    // x=1. Integrate the heights of the two lobes by radial shells,
+    // y=sqrt(rho²-1), rho=6+2 cos(t).
+    let mut topo = Topology::new();
+    let body = capped_ring(&mut topo, 0, BooleanOp::Intersect);
+    let area = (0..512)
+        .map(|i| {
+            let t = f64::from(i) * PI / 512.;
+            let rho = 6. + 2. * t.cos();
+            16. * t.sin().powi(2) * rho / (rho * rho - 1.).sqrt()
+        })
+        .sum::<f64>()
+        * PI
+        / 512.;
+    check(&topo, body, O + X, X, area);
+    check(&topo, body, O - X, X, 0.);
+}
+
+#[test]
+fn equatorial_cap_requires_its_actual_meridian_seam() {
+    let mut topo = Topology::new();
+    let body = capped_ring(&mut topo, 2, BooleanOp::Intersect);
+    let faces = topo
+        .shell(topo.solid(body).unwrap().outer_shell())
+        .unwrap()
+        .faces();
+    let wall = faces
+        .iter()
+        .map(|&id| topo.face(id).unwrap())
+        .find(|face| matches!(face.surface(), FaceSurface::Torus(_)))
+        .unwrap();
+    let seam = topo
+        .wire(wall.outer_wire())
+        .unwrap()
+        .edges()
+        .iter()
+        .find(|oe| !topo.edge(oe.edge()).unwrap().is_closed())
+        .unwrap()
+        .edge();
+    let edge = topo.edge_mut(seam).unwrap();
+    let (a, b) = edge.trim().unwrap();
+    // Same endpoints but the complementary arc through the wrong half.
+    edge.set_trim(Some((a, b - TAU)));
+    assert!(solid_section_area(&topo, body, O, Z).is_err());
+    assert!(solid_section_curves(&topo, body, O, X + Z, 0.01).is_err());
+}
+
+#[test]
+fn half_ring_offset_cap_does_not_fill_the_equator() {
+    let mut topo = Topology::new();
+    let body = capped_ring_at(&mut topo, 2, BooleanOp::Intersect, 1e-14);
+    // The boolean retains z >= 1e-14. The support plane misses the
+    // material even though the offset is inside the rim fitting error.
+    for n in [Z, -Z] {
+        assert!(matches!(
+            solid_section_area(&topo, body, O, n),
+            Err(OperationsError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            solid_section_curves(&topo, body, O, n, 0.01),
+            Err(OperationsError::Unsupported { .. })
+        ));
+    }
+    check(&topo, body, O + Z, Z, 24. * PI * 3_f64.sqrt());
+    check(&topo, body, O - Z, Z, 0.);
+}
+
+#[test]
+fn half_ring_regular_folds_meet_tight_deflection() {
+    let mut topo = Topology::new();
+    let body = capped_ring(&mut topo, 1, BooleanOp::Intersect);
+    let n = X * 0.2 + Z * 0.96_f64.sqrt();
+    let budget = 1e-7;
+    for normal in [n, -n] {
+        let curves = solid_section_curves(&topo, body, O, normal, budget).unwrap();
+        assert_eq!(curves.len(), 4);
+        assert_eq!(curves.iter().filter(|p| p.len() == 2).count(), 2);
+        for piece in curves.iter().filter(|p| p.len() > 2) {
+            assert!(piece.len() <= MAX_CHORD_SEGMENTS + 1);
+            assert!(piece[0].y().abs() < 1e-12);
+            assert!(piece.last().unwrap().y().abs() < 1e-12);
+            for pair in piece.windows(2) {
+                for t in [0., 0.25, 0.5, 0.75, 1.] {
+                    let p = pair[0] + (pair[1] - pair[0]) * t;
+                    assert!(p.y() >= -1e-12 && (p - O).dot(n).abs() < 1e-12);
+                    // Independent polar roots along the ray through this point.
+                    let len = (p - O).length();
+                    let k = p.z() / len;
+                    let center = 6. * (1. - k * k).sqrt();
+                    let half = (4. - 36. * k * k).sqrt();
+                    assert!(((len - center).abs() - half).abs() <= budget);
+                }
+            }
+        }
+    }
+}
