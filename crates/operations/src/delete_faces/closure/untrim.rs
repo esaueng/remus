@@ -14,15 +14,14 @@ use remus_topology::{
     edge::EdgeId,
     face::{FaceId, FaceSurface},
     solid::SolidId,
-    vertex::VertexId,
     wire::WireId,
 };
 
-use super::{Analysis, WoundEdge, unsupported};
+use super::{Analysis, TrimEdit, WoundEdge, unsupported};
 use crate::{OperationsError, delete_faces::checks};
 
 /// A fallback must never silently expose an unqualified spline patch.
-pub(in crate::delete_faces) fn removes_nurbs_trim(
+pub(in crate::delete_faces) fn requires_certified_trim(
     topo: &Topology,
     solid: SolidId,
     selected: &BTreeSet<FaceId>,
@@ -31,9 +30,21 @@ pub(in crate::delete_faces) fn removes_nurbs_trim(
     for &face in selected {
         cut.extend(remus_topology::explorer::face_edges(topo, face)?);
     }
+    let mut outer = Vec::new();
     for &face in topo.shell(topo.solid(solid)?.outer_shell())?.faces() {
         let data = topo.face(face)?;
-        if selected.contains(&face) || !matches!(data.surface(), FaceSurface::Nurbs(_)) {
+        if selected.contains(&face) {
+            continue;
+        }
+        if topo
+            .wire(data.outer_wire())?
+            .edges()
+            .iter()
+            .any(|oe| cut.contains(&oe.edge()))
+        {
+            outer.push(data);
+        }
+        if !matches!(data.surface(), FaceSurface::Nurbs(_)) {
             continue;
         }
         for &wire in data.inner_wires() {
@@ -47,7 +58,32 @@ pub(in crate::delete_faces) fn removes_nurbs_trim(
             }
         }
     }
-    Ok(false)
+    // A notch interrupts an existing seam. Do not block specialised
+    // routes on unrelated selections merely because they touch a spline.
+    let [a, b] = outer.as_slice() else {
+        return Ok(false);
+    };
+    if !matches!(
+        (a.surface(), b.surface()),
+        (FaceSurface::Nurbs(_), FaceSurface::Plane { .. })
+            | (FaceSurface::Plane { .. }, FaceSurface::Nurbs(_))
+    ) {
+        return Ok(false);
+    }
+    let kept: BTreeSet<_> = topo
+        .wire(a.outer_wire())?
+        .edges()
+        .iter()
+        .map(remus_topology::OrientedEdge::edge)
+        .filter(|e| !cut.contains(e))
+        .collect();
+    Ok(topo
+        .wire(b.outer_wire())?
+        .edges()
+        .iter()
+        .filter(|oe| kept.contains(&oe.edge()))
+        .count()
+        >= 2)
 }
 
 pub(super) fn analyse(
@@ -55,21 +91,9 @@ pub(super) fn analyse(
     outer_faces: Vec<FaceId>,
     selected: &BTreeSet<FaceId>,
     wounds: &[WoundEdge],
-    kept_at: &BTreeMap<VertexId, Vec<EdgeId>>,
-    support: FaceId,
 ) -> Result<Analysis, OperationsError> {
     let mut rims: BTreeMap<FaceId, BTreeSet<EdgeId>> = BTreeMap::new();
     for wound in wounds {
-        if kept_at.contains_key(&wound.from) || kept_at.contains_key(&wound.to) {
-            return Err(unsupported(
-                support,
-                "nurbs",
-                format!(
-                    "a kept edge reaches the rim at edge {}; a NURBS intersection is unproven",
-                    wound.edge.index()
-                ),
-            ));
-        }
         rims.entry(wound.kept).or_default().insert(wound.edge);
     }
     let mut untrim = BTreeMap::new();
@@ -117,7 +141,7 @@ pub(super) fn analyse(
                 "the selection would change an outer wire beside a NURBS face",
             ));
         }
-        untrim.insert(face, omit);
+        untrim.insert(face, TrimEdit::RemoveInner(omit));
     }
     // No kept edge, vertex or outer wire changes. The ordinary builder
     // copies the survivors and records their exact source identities.
@@ -163,7 +187,7 @@ fn continuous(knots: &[f64], degree: usize) -> bool {
 /// strictly monotone function of u alone (its derivative control values
 /// all have the same strict sign). Likewise for columns and v. This proves
 /// injectivity even over the part of the surface hidden by the trim.
-fn patch_box(surface: &NurbsSurface, mut rim: Aabb3) -> Option<Aabb3> {
+pub(super) fn graph(surface: &NurbsSurface) -> Option<([usize; 3], Aabb3)> {
     let hull = remus_geometry::bounds::surface::nurbs_surface_bounds(surface, None, None);
     if !hull.is_prunable() {
         return None;
@@ -199,13 +223,18 @@ fn patch_box(surface: &NurbsSurface, mut rim: Aabb3) -> Option<Aabb3> {
         })
     };
     let (u, v) = (axis(true)?, axis(false)?);
+    let height = (0..3).find(|&a| a != u && a != v)?;
+    Some(([u, v, height], bounds))
+}
+
+fn patch_box(surface: &NurbsSurface, mut rim: Aabb3) -> Option<Aabb3> {
+    let ([u, v, height], bounds) = graph(surface)?;
     let expanded = rim.expanded(Tolerance::new().linear);
     for a in [u, v] {
         if expanded.min.0[a] <= bounds.min.0[a] || expanded.max.0[a] >= bounds.max.0[a] {
             return None;
         }
     }
-    let height = (0..3).find(|&a| a != u && a != v)?;
     rim.min.0[height] = bounds.min.0[height];
     rim.max.0[height] = bounds.max.0[height];
     Some(rim)

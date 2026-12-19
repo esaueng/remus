@@ -325,9 +325,21 @@ validation, mesh and volume checks still apply. The independent boolean
 witness declines on a spline neighbour. A fallback cannot override refusal
 of a whole NURBS rim.
 
-Partial rims, general rational or rotated supports outside this graph
-test, and sampled section curves with certified branch counts and error
-bounds remain open. Tier: core (face and boundary history).
+#### Phase 3b. Restoring an open notch at a spline boundary
+
+Tier: core (rewrites the two face boundaries and records their shared edge).
+
+When a pocket breaks through a planar side, a run of each outer wire
+can disappear. Restore one common straight edge between the two surviving
+endpoints if the graph proof above shows the plane cuts exactly one
+clamped boundary of the surface and the entire boundary lies on that
+line. Check the exposed patches against other kept faces. Keep the
+original spline, unaffected edge uses and inner wires. Refuse a fold,
+a curved section, an ambiguous rim or a possible collision.
+
+Other partial rims, general rational or rotated supports outside this graph
+test, and sampled sections with certified branch counts and error bounds
+remain open.
 
 ### 3. Blend recognition from any source
 

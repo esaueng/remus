@@ -10,6 +10,76 @@ use remus_math::surfaces::ConicalSurface;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::face::FaceSurface;
+use remus_topology::{FaceId, Topology};
+
+use crate::OperationsError;
+
+/// The carriers faces are charted on for normal queries, decided at most
+/// once per face over the life of the value.
+///
+/// A cone wall below its carrier's apex is charted, as the tessellator
+/// charts it, on the reversed-axis carrier, where projection and evaluation
+/// agree; its normal there points off the axis as the face's parametric
+/// normal does (below the apex the stored carrier's projection answers the
+/// point's own longitude while its chart puts that longitude half a turn
+/// away). Deciding the chart samples the face's boundary, so it is read
+/// only for a point behind the apex: a point on
+/// the upper nappe reads the stored carrier directly, which is that face's
+/// chart unless the face is charted below the apex and the point is off its
+/// nappe.
+#[derive(Default)]
+pub struct FaceCharts {
+    /// Per cone face read below its apex: the charted carrier when it
+    /// differs from the stored one.
+    charted: std::cell::RefCell<remus_math::det_hash::DetHashMap<FaceId, Option<FaceSurface>>>,
+}
+
+impl FaceCharts {
+    /// [`crate::query::effective_face_normal`], with `face`'s chart decided at most once
+    /// for this value.
+    #[must_use]
+    pub fn normal(&self, topo: &Topology, face: FaceId, point: Point3) -> Option<Vec3> {
+        let face_data = topo.face(face).ok()?;
+        let normal = if let Some(normal) = face_data.effective_plane_normal() {
+            // `effective_plane_normal` has already applied the reversed flag.
+            normal
+        } else {
+            let stored = face_data.surface();
+            let mut charted = None;
+            if let FaceSurface::Cone(cone) = stored
+                && cone_point_below_apex(cone, point)
+            {
+                charted = self.charted_surface(topo, face).ok()?;
+            }
+            let surface = charted.as_ref().unwrap_or(stored);
+            let (u, v) = surface.project_point(point)?;
+            let normal = surface.normal(u, v);
+            if face_data.is_reversed() {
+                -normal
+            } else {
+                normal
+            }
+        };
+        normal.normalize().ok()
+    }
+
+    /// `face`'s charted carrier when it is not the stored one, decided once.
+    fn charted_surface(
+        &self,
+        topo: &Topology,
+        face: FaceId,
+    ) -> Result<Option<FaceSurface>, OperationsError> {
+        if let Some(known) = self.charted.borrow().get(&face) {
+            return Ok(known.clone());
+        }
+        let charted = match super::chart_face(topo, face)? {
+            std::borrow::Cow::Owned(charted) => Some(charted.surface().clone()),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        self.charted.borrow_mut().insert(face, charted.clone());
+        Ok(charted)
+    }
+}
 
 /// Compute the outward surface normal of a `FaceSurface` at a given 3D point.
 ///

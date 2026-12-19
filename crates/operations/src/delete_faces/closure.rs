@@ -2,8 +2,9 @@
 //!
 //! The gap the deleted faces leave is closed from the kept faces around it,
 //! each grown within its own carrier: a plane, cylinder, cone, sphere or
-//! torus. For a NURBS neighbour, the separate exact case in `untrim`
-//! removes whole inner wires without moving a vertex or fitting a curve.
+//! torus. For a NURBS neighbour, the exact cases in `untrim` and
+//! `notch` recover whole inner wires or a straight domain boundary without
+//! moving a vertex or fitting a curve.
 //!
 //! 1. **Wound.** The edges between deleted and kept faces, chained into
 //!    loops in the direction their kept faces use them. Where several wound
@@ -66,13 +67,14 @@
 //!    same two faces in a line are joined. The result is built on a private
 //!    arena and copied into the caller's.
 //!
-//! Anything outside this (a partial NURBS rim, a pair of carriers with no
+//! Anything outside this (another partial NURBS rim, a pair of carriers with no
 //! closed-form intersection here, a closure the classes do not agree on)
 //! is refused with a typed reason; nothing is written to the caller's arena
 //! before the result is complete. New and re-cut edges carry no pcurves.
 
+mod notch;
 mod untrim;
-pub(super) use untrim::removes_nurbs_trim;
+pub(super) use untrim::requires_certified_trim;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
@@ -285,8 +287,18 @@ struct Analysis {
     wound_edge: BTreeMap<EdgeId, Option<usize>>,
     /// Result faces: representative source face, members, cycles (outer first).
     groups: Vec<Group>,
-    /// Inner wires to omit by index on copies whose other trims stay intact.
-    untrim: BTreeMap<FaceId, BTreeSet<usize>>,
+    /// Local changes that leave the remaining trims intact.
+    untrim: BTreeMap<FaceId, TrimEdit>,
+}
+
+enum TrimEdit {
+    RemoveInner(BTreeSet<usize>),
+    /// The open outer wire, in stored order, followed by a shared line.
+    Bridge {
+        kept: Vec<OrientedEdge>,
+        edge: usize,
+        forward: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -431,7 +443,13 @@ fn analyse(
     // disappear without needing any carrier-carrier intersection.
     for wound in &wounds {
         if matches!(topo.face(wound.kept)?.surface(), FaceSurface::Nurbs(_)) {
-            return untrim::analyse(topo, outer_faces, selected, &wounds, &kept_at, wound.kept);
+            if wounds
+                .iter()
+                .any(|w| kept_at.contains_key(&w.from) || kept_at.contains_key(&w.to))
+            {
+                return notch::analyse(topo, outer_faces, selected, &wounds, &kept_at, wound.kept);
+            }
+            return untrim::analyse(topo, outer_faces, selected, &wounds);
         }
     }
 
@@ -2229,16 +2247,36 @@ fn build(
         });
     }
     let mut result_face_of: BTreeMap<FaceId, FaceId> = BTreeMap::new();
-    for (&source, omit) in &analysis.untrim {
+    for (&source, edit) in &analysis.untrim {
         let face = copy_face(source)?;
         let data = work.face(face)?;
-        let inner = data
-            .inner_wires()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &wire)| (!omit.contains(&i)).then_some(wire))
-            .collect();
-        work.set_face_boundary_wires(face, data.outer_wire(), inner)?;
+        let mut outer = data.outer_wire();
+        let mut inner = data.inner_wires().to_vec();
+        match edit {
+            TrimEdit::RemoveInner(omit) => {
+                inner = inner
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, wire)| (!omit.contains(&i)).then_some(wire))
+                    .collect();
+            }
+            TrimEdit::Bridge {
+                kept,
+                edge,
+                forward,
+            } => {
+                let mut uses = Vec::with_capacity(kept.len() + 1);
+                for oe in kept {
+                    uses.push(OrientedEdge::new(copy_edge(oe.edge())?, oe.is_forward()));
+                }
+                uses.push(OrientedEdge::new(
+                    edge_work[*edge].ok_or_else(lost)?,
+                    *forward,
+                ));
+                outer = work.add_wire(Wire::new(uses, true)?);
+            }
+        }
+        work.set_face_boundary_wires(face, outer, inner)?;
     }
     for group in &analysis.groups {
         // Cycles run the way the face's material turns; a reversed face
