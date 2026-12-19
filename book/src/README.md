@@ -1,7 +1,7 @@
 # Remus
 
-An exact B-Rep solid modeling kernel, written from scratch in Rust and
-compiled to WebAssembly. It handles NURBS and analytic geometry, boolean
+An exact B-Rep solid modeling kernel, written in Rust and compiled to
+WebAssembly. It handles NURBS and analytic geometry, boolean
 operations, blends, tessellation, and data exchange.
 
 Remus emits exact geometry and tessellated meshes. It is a library, not an
@@ -11,11 +11,13 @@ it is the caller's job.
 ## Why Remus?
 
 - **Exact geometry** — booleans run on analytic and NURBS surfaces and keep
-  them, so a cylinder stays a cylinder instead of becoming a bag of triangles
+  them, so a cylinder stays a cylinder instead of becoming a bag of triangles;
+  a few hard configurations fall back to a bounded mesh approximation, and
+  the result reports when that happens
 - **Pure Rust** — no C/C++ dependencies, no complex build systems
 - **WASM-first** — the same kernel runs in the browser and on the desktop
 - **Memory-safe** — `unsafe`, `unwrap`, and `panic!` are denied by lint;
-  every public operation returns a `Result`
+  fallible operations return a `Result`
 - **Layered architecture** — enforced separation of math, topology,
   operations, and I/O
 - **Contract-driven** — feature labels rest on a capability matrix and an

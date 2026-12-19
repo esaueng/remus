@@ -1,6 +1,6 @@
 [package]
 categories.workspace = true
-description = "CAD modeling operations (booleans, fillets, extrusions) for remus"
+description = "CAD modeling operations (booleans, fillets, extrusions) for Remus"
 edition.workspace = true
 include = [
   "/src/**/*.rs",

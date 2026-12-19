@@ -1,6 +1,6 @@
 [package]
 categories.workspace = true
-description = "2D parametric constraint solver (GCS) for remus sketch mode"
+description = "2D parametric constraint solver (GCS) for Remus sketch mode"
 edition.workspace = true
 include = [
   "/src/**/*.rs",

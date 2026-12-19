@@ -1,6 +1,6 @@
 [package]
 categories.workspace = true
-description = "Offscreen GPU renderer for remus B-Rep solids"
+description = "Offscreen GPU renderer for Remus B-Rep solids"
 edition.workspace = true
 include = [
   "/src/**/*.rs",

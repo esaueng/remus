@@ -33,11 +33,10 @@ full-workspace builds require Rust 1.93. Development uses the toolchain pinned i
 The JS surface is the WASM package built from `crates/wasm`. It ships its own
 TypeScript declarations.
 
-**This repository publishes no packages.** There is no npm release and no
-crates.io release; a `remus-wasm` package on npm belongs to the historical
-upstream line, not to this repository. See
-`docs/production-readiness/fork-maintenance.md` for the release-ownership gate.
-Build the package from a checkout instead:
+**No registry release yet.** Nothing is on npm or crates.io. Install the
+prebuilt packages committed in `crates/wasm/pkg` and `crates/wasm-io/pkg`
+from Git, as the README's Getting Started shows, or build them from a
+checkout:
 
 ```bash
 cargo xtask wasm-build          # dual-target build, merge, and validation
@@ -48,9 +47,8 @@ That writes `crates/wasm/pkg`, which you can consume with `npm install
 ./crates/wasm/pkg` or a workspace link.
 
 ```typescript
-import init, { RemusKernel } from 'remus-wasm';
+import { RemusKernel } from 'remus-wasm';
 
-await init();
 const kernel = new RemusKernel();
 const solid = kernel.makeBox(10, 20, 30);
 ```

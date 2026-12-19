@@ -1,6 +1,6 @@
 [package]
 categories.workspace = true
-description = "Walking-based fillet and chamfer engine for remus"
+description = "Walking-based fillet and chamfer engine for Remus"
 edition.workspace = true
 include = [
   "/src/**/*.rs",

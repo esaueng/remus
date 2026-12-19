@@ -1,6 +1,6 @@
 [package]
 categories.workspace = true
-description = "Vector math, transforms, NURBS, and geometric predicates for remus"
+description = "Vector math, transforms, NURBS, and geometric predicates for Remus"
 edition.workspace = true
 include = [
   "/src/**/*.rs",
