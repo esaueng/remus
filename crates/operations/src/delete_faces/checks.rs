@@ -285,7 +285,8 @@ pub(super) fn sure_box(topo: &Topology, face: FaceId) -> Result<Option<Aabb3>, O
             if !bound.is_prunable() {
                 return Ok(None);
             }
-            edges = Some(edges.map_or(bound.aabb(), |e| e.union(bound.aabb())));
+            let aabb = bound.aabb();
+            edges = Some(edges.map_or(aabb, |e| e.union(aabb)));
         }
     }
     let Some(edges) = edges else {
