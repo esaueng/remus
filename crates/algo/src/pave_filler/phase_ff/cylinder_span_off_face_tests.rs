@@ -79,11 +79,12 @@ fn a_span_across_the_notch_is_off_the_wall() {
             let mut topo = Topology::new();
             let (face, surface) = notched_wall(&mut topo, centre);
             let circle = section(&surface, 8.0, with_u, R);
-            // Across the notch, the floor's joint at its middle included.
+            // Across the notch from side to side, the floor's joint at its
+            // middle included.
             assert!(off(&topo, face, &circle, span(with_u, 2.0, 3.0)));
-            assert!(off(&topo, face, &circle, span(with_u, 2.2, 2.9)));
-            // Off the wall's partial turn, past its ends.
-            assert!(off(&topo, face, &circle, span(with_u, 6.0, 6.2)));
+            // Off the wall's partial turn, from its last ruling round to its
+            // first.
+            assert!(off(&topo, face, &circle, span(with_u, 6.0, 0.5 + TAU)));
         }
     }
 }
@@ -159,5 +160,24 @@ fn a_sliver_of_wall_beside_an_end_keeps_the_span_on() {
             assert!(off(&topo, face, &circle, span(with_u, 2.0 - 1e-13, 3.0)));
             assert!(off(&topo, face, &circle, span(with_u, 2.0, 3.0 + 1e-13)));
         }
+    }
+}
+
+/// A span off the wall that ends inside the notch, or past the wall's
+/// partial turn, on no ruling or arc end, ends on some other curve there (a
+/// tool's wall crossing the level, #2533's blend-qualify notch), which the
+/// reading says nothing of: it is not read as off, so dropping it never
+/// leaves that curve hanging.
+#[test]
+fn a_span_ending_off_the_wall_on_no_boundary_is_not_read() {
+    for with_u in [true, false] {
+        let mut topo = Topology::new();
+        let (face, surface) = notched_wall(&mut topo, Point3::new(0.0, 0.0, 0.0));
+        let circle = section(&surface, 8.0, with_u, R);
+        assert!(!off(&topo, face, &circle, span(with_u, 2.0, 2.4)));
+        assert!(!off(&topo, face, &circle, span(with_u, 2.6, 3.0)));
+        assert!(!off(&topo, face, &circle, span(with_u, 2.2, 2.8)));
+        assert!(!off(&topo, face, &circle, span(with_u, 6.0, 6.2)));
+        assert!(!off(&topo, face, &circle, span(with_u, 6.1, 0.5 + TAU)));
     }
 }

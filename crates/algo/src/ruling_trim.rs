@@ -323,22 +323,29 @@ impl RulingTrim {
     }
 
     /// Whether the stretch of level `v` running from chart angle `from` with
-    /// `u` through `sweep` lies off the face.
+    /// `u` through `sweep`, from one boundary of the face to another, lies
+    /// off the face.
     ///
     /// Along a level the reading only changes at a ruling edge or an arc
     /// end (the stops), so it is constant across each gap between them. The
-    /// stretch is off when the middle of every gap is decided off by
-    /// [`Self::contains`]. Only stops within the margin (the face's stated
-    /// tolerances and the reading's rounding, as an angle, the chord it
-    /// spans) of each other, or of the stretch's ends, are one point: a
-    /// wider gap is read whatever its width, so a sliver of the face narrower
-    /// than `band` beside an end or between two stops, which
+    /// stretch is off when each of its ends lies on a stop and the middle of
+    /// every gap is decided off by [`Self::contains`]. Only stops within the
+    /// margin (the face's stated tolerances and the reading's rounding, as
+    /// an angle, the chord it spans) of each other, or of the stretch's
+    /// ends, are one point, and only while their whole chain lies within the
+    /// margin: a wider gap is read whatever its width, so a sliver of the
+    /// face narrower than `band` beside an end or between two stops, which
     /// [`Self::contains`] cannot decide, makes the stretch undecided rather
     /// than off. A stop between two gaps off the face carries no material at
     /// this level either: a ruling used once has the face on one side, one
     /// used once each way on both, and an arc's end lies off the level.
+    /// A stretch ending off the face but on no stop ends on some other
+    /// curve there (another section crossing the level), which this reading
+    /// says nothing of; it is left undecided, so a caller dropping the
+    /// stretch never leaves that curve hanging.
     /// `false` when the stretch is no wider than twice `band` plus the margin
-    /// (as an angle) or makes a whole turn, or a gap is not decided off.
+    /// (as an angle) or makes a whole turn, an end lies on no stop, or a gap
+    /// is not decided off.
     #[must_use]
     pub fn level_stretch_off(&self, from: f64, sweep: f64, v: f64, band: f64) -> bool {
         let chord_angle = |length: f64| 2.0 * (length / (2.0 * self.radius)).min(1.0).asin();
@@ -352,22 +359,48 @@ impl RulingTrim {
             .iter()
             .filter(|arc| arc.sweep < TAU)
             .flat_map(|arc| [arc.start, arc.end]);
-        // Each stop's angle along the stretch; those past its end (before
-        // its start) are left out.
-        let mut stops: Vec<f64> = self
+        // Each stop's angle along the stretch.
+        let along: Vec<f64> = self
             .rulings
             .iter()
             .copied()
             .chain(arc_ends)
             .map(|stop| wrap(stop - from))
-            .filter(|&along| along <= sweep)
+            .collect();
+        // Both ends on a stop: one just before the start reads close to a
+        // whole turn along.
+        let starts_on_stop = along.iter().any(|&a| a <= merge || a >= TAU - merge);
+        let ends_on_stop = along.iter().any(|&a| (a - sweep).abs() <= merge);
+        if !(starts_on_stop && ends_on_stop) {
+            return false;
+        }
+        // Those past its end (before its start) are left out.
+        let mut stops: Vec<f64> = along
+            .into_iter()
+            .filter(|&a| a <= sweep)
             .chain([0.0, sweep])
             .collect();
         stops.compact_sort_unstable_by(f64::total_cmp);
-        stops.windows(2).all(|pair| {
-            pair[1] - pair[0] <= merge
-                || self.contains((wrap(from + 0.5 * (pair[0] + pair[1])), v), band) == Some(false)
-        })
+        // Stops chained within `merge` of each other are one point only
+        // while the whole chain is: a longer chain (stops staggered across
+        // the stretch, from boundaries at other levels) hides what lies
+        // between them, so it leaves the stretch undecided.
+        let mut chain_start = 0.0;
+        let mut read = 0usize;
+        for pair in stops.windows(2) {
+            if pair[1] - pair[0] <= merge {
+                if pair[1] - chain_start > merge {
+                    return false;
+                }
+                continue;
+            }
+            if self.contains((wrap(from + 0.5 * (pair[0] + pair[1])), v), band) != Some(false) {
+                return false;
+            }
+            read += 1;
+            chain_start = pair[1];
+        }
+        read > 0
     }
 
     /// A point on the face, decided by [`Self::contains`] at `band`: on the
@@ -815,5 +848,30 @@ pub mod tests {
         assert_eq!(slit.contains((1.0, 6.0), 1e-9), Some(true));
         assert_eq!(slit.contains((1.0, 4.0), 1e-9), None);
         assert_eq!(slit.contains((0.5, 6.0), 1e-9), None);
+    }
+
+    /// Stops staggered across a stretch, each within the margin of the next
+    /// (slits at another level, every end a stop) but the chain far wider
+    /// than it: no gap is wide enough to read, and the wall the stretch runs
+    /// along is not read as off it (#2533 re-check).
+    #[test]
+    fn stops_staggered_across_a_stretch_leave_it_undecided() {
+        let step = 2.5e-7;
+        let mut arcs = vec![(0.0, TAU, 0.0), (0.0, TAU, 10.0)];
+        for k in 0..8 {
+            let start = 2.0 + 2.0 * step * f64::from(k);
+            arcs.push((start, step, 2.0));
+            arcs.push((start, step, 2.0));
+        }
+        let mut wall = trim(&arcs, &[]);
+        wall.margin = 1e-6;
+        let merge = 2.0 * (wall.margin / (2.0 * wall.radius)).asin();
+        assert!(step < merge);
+        // The level the stretch runs along is the wall's (read clear of the
+        // stops, which it cannot be within their band).
+        assert_eq!(wall.contains((3.0, 8.0), 1e-9), Some(true));
+        assert_eq!(wall.contains((2.0 + 8.0 * step, 8.0), 1e-9), None);
+        assert!(!wall.level_stretch_off(2.0, 16.0 * step, 8.0, 1e-9));
+        assert!(!wall.level_stretch_off(2.0 - 4.0 * step, 24.0 * step, 8.0, 1e-9));
     }
 }
