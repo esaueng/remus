@@ -340,7 +340,9 @@ pub fn solid_surface_area(
     Ok(total)
 }
 
-/// Integrate ruled walls and whole polynomial bicubic patches.
+/// Integrate ruled walls and whole polynomial bicubic patches. Native
+/// builds also integrate complete circular screw bands by Gauss quadrature
+/// on the stored surface, including its fitted rise.
 ///
 /// Include the planar sides under a curved roof. Use surface quadrature for the
 /// complete solid in these cases, so the side integrals use the same roof
@@ -359,6 +361,10 @@ pub fn solid_area_with_ruled_walls(
         match topo.face(id)?.surface() {
             FaceSurface::Plane { .. } | FaceSurface::Cylinder(_) => {}
             FaceSurface::Nurbs(s) if s.degree_u() == 1 && s.knots_u().len() == 4 => {
+                quadrature = true;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            FaceSurface::Nurbs(s) if circular_sweep_band(topo, id, s)? => {
                 quadrature = true;
             }
             FaceSurface::Nurbs(s) if whole_bicubic_patch(topo, id, s) => {
@@ -391,6 +397,199 @@ pub fn solid_area_with_ruled_walls(
     } else {
         solid_surface_area(topo, solid, deflection)
     }
+}
+
+// A circle swept through even a fraction of a turn is closed in the
+// profile direction. Require both entire rims and the common seam. A
+// periodic carrier alone says nothing about the part left after trimming.
+#[cfg(not(target_arch = "wasm32"))]
+fn circular_sweep_band(
+    topo: &Topology,
+    id: FaceId,
+    surface: &remus_math::nurbs::surface::NurbsSurface,
+) -> Result<bool, crate::OperationsError> {
+    use remus_check::properties::face_integrator::nurbs_face_is_full_turn_band;
+    use remus_topology::edge::EdgeCurve;
+
+    if surface.degree_u() != 2
+        || surface.degree_v() != 2
+        || !surface.is_periodic_u()
+        || !rotating_profile(surface)
+        || !nurbs_face_is_full_turn_band(topo, id)?
+    {
+        return Ok(false);
+    }
+    // The band witness also accepts spline rims. A screw moves a circle
+    // rigidly, copying its radius unchanged onto the other cap.
+    let mut radius = None;
+    for oe in topo.wire(topo.face(id)?.outer_wire())?.edges() {
+        if let EdgeCurve::Circle(circle) = topo.edge(oe.edge())?.curve() {
+            let bits = circle.radius().to_bits();
+            if let Some(first) = radius {
+                return Ok(first == bits);
+            }
+            radius = Some(bits);
+        }
+    }
+    Ok(false)
+}
+
+// For each quadratic span (a,m,b) the screw construction has
+// m-a = velocity(a) and b-m = velocity(b), with one common field
+// velocity(p) = translation + omega × (p-origin) on the entire net.
+// |omega| = tan(half the span angle). Fit it at three noncollinear
+// profile poles, then check BOTH arms of EVERY span. Rim positions
+// alone cannot exclude a quadratic translation or a bowed middle row.
+#[cfg(not(target_arch = "wasm32"))]
+fn rotating_profile(surface: &remus_math::nurbs::NurbsSurface) -> bool {
+    let points = surface.control_points();
+    let weights = surface.weights();
+    let count = weights[0].len();
+    if count < 3 || count.is_multiple_of(2) || points.len() < 4 {
+        return false;
+    }
+    let w = weights[0][1] / weights[0][0];
+    if !(w > 0.
+        && w < 1.
+        && weights.iter().all(|row| {
+            (row[1] / row[0] - w).abs() <= 4. * f64::EPSILON
+                && row
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &x)| x.to_bits() == row[i % 2].to_bits())
+        }))
+    {
+        return false;
+    }
+    // The join of successive quadratic Bezier spans is a double knot.
+    let knots = surface.knots_v();
+    if (3..count).step_by(2).any(|i| {
+        knots[i].to_bits() != knots[i + 1].to_bits()
+            || knots[i] <= knots[i - 1]
+            || knots[i] >= knots[i + 2]
+    }) {
+        return false;
+    }
+
+    let origin = points[0][0];
+    let velocity = points[0][1] - origin;
+    let sample = |i: usize| {
+        let row = &points[i];
+        (row[0] - origin, (row[1] - row[0]) - velocity)
+    };
+    let (u, du) = sample((points.len() - 1) / 2);
+    let (v, dv) = sample((points.len() - 1) / 4);
+    let normal = u.cross(v);
+    if u.length_squared() <= 0. || normal.length_squared() <= 0. {
+        return false;
+    }
+    // u × (omega × u) determines the component perpendicular to u.
+    // Resolve the remaining component with v.
+    let perp = u.cross(du) * u.length_squared().recip();
+    let omega = perp + u * ((dv - perp.cross(v)).dot(normal) / normal.length_squared());
+    let scale = points
+        .iter()
+        .flatten()
+        .flat_map(|p| p.0)
+        .map(f64::abs)
+        .fold(0., f64::max);
+    let error = 128. * f64::EPSILON * scale;
+    let baseline = u.length().min(normal.length() / u.length());
+    let angular = error / baseline;
+    if !(angular.is_finite()
+        && angular < 1e-7
+        && omega.length() > angular
+        && ((1. + omega.length_squared()) * w * w - 1.).abs() <= 8. * angular)
+    {
+        return false;
+    }
+    let agrees = |p: Point3, step: remus_math::vec::Vec3| {
+        let offset = p - origin;
+        let predicted = velocity + omega.cross(offset);
+        (step - predicted).length() <= error + angular * offset.length()
+    };
+    points.iter().all(|row| {
+        row.windows(3)
+            .step_by(2)
+            .all(|q| agrees(q[0], q[1] - q[0]) && agrees(q[2], q[2] - q[1]))
+    })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn translating_a_circle_along_a_quadratic_is_not_a_screw() -> Result<(), crate::OperationsError> {
+    use remus_math::nurbs::NurbsSurface;
+    use remus_math::vec::Vec3;
+    let quarter = std::f64::consts::FRAC_1_SQRT_2;
+    let circle = [
+        (1., 0.),
+        (1., 1.),
+        (0., 1.),
+        (-1., 1.),
+        (-1., 0.),
+        (-1., -1.),
+        (0., -1.),
+        (1., -1.),
+        (1., 0.),
+    ];
+    let profile: Vec<_> = circle
+        .iter()
+        .map(|&(x, y)| {
+            let p = Point3::new(x, y, 0.);
+            vec![p, p + Vec3::new(1., 0., 1.), p + Vec3::new(0., 0., 2.)]
+        })
+        .collect();
+    // Also exercise a rational translation with the alternating weights
+    // of a turn. Only the pole differences distinguish it.
+    for w in [1., 0.875] {
+        let weights = (0..circle.len())
+            .map(|i| {
+                let r = if i % 2 == 0 { 1. } else { quarter };
+                vec![r, r * w, r]
+            })
+            .collect();
+        let surface = NurbsSurface::new(
+            2,
+            2,
+            vec![0., 0., 0., 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1., 1., 1.],
+            vec![0., 0., 0., 1., 1., 1.],
+            profile.clone(),
+            weights,
+        )?;
+        assert!(surface.is_periodic_u());
+        assert!(!rotating_profile(&surface));
+    }
+    // Two equal horizontal rims, with the same twist and seam topology.
+    // A common shift of the middle column preserves both end profiles
+    // and every relative displacement within that column.
+    for bow in [0., 0.25] {
+        let net = circle
+            .iter()
+            .map(|&(x, y)| {
+                vec![
+                    Point3::new(x, y, 0.),
+                    Point3::new(x - y + bow, y + x, 1.),
+                    Point3::new(-y, x, 2.),
+                ]
+            })
+            .collect();
+        let weights = (0..circle.len())
+            .map(|i| {
+                let r = if i % 2 == 0 { 1. } else { quarter };
+                vec![r, r * quarter, r]
+            })
+            .collect();
+        let band = NurbsSurface::new(
+            2,
+            2,
+            vec![0., 0., 0., 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1., 1., 1.],
+            vec![0., 0., 0., 1., 1., 1.],
+            net,
+            weights,
+        )?;
+        assert_eq!(rotating_profile(&band), bow == 0.);
+    }
+    Ok(())
 }
 
 /// Only switch rules on a full polynomial patch. A cubic support alone
