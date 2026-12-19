@@ -320,22 +320,37 @@ impl Cut {
             return Ok(limits);
         }
         crate::preflight_face_edge_domains(topo, faces, "solid section")?;
+        // A sphere split across several faces has one section circle. Collect
+        // its rims once and continue through all adjoining planar faces.
+        let sphere = faces
+            .iter()
+            .find_map(|&id| match topo.face(id).ok()?.surface() {
+                FaceSurface::Sphere(s) => Some(s),
+                FaceSurface::Plane { .. }
+                | FaceSurface::Cylinder(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Torus(_)
+                | FaceSurface::Nurbs(_) => None,
+            });
+        if let Some(sphere) = sphere {
+            self.sphere(topo, faces, sphere, &mut limits)?;
+        }
         let support = self.planar_support(topo, faces)?;
         let mut on_plane = BTreeMap::new();
         for &id in faces {
             let face = topo.face(id)?;
             match face.surface() {
                 FaceSurface::Plane { normal, .. } => {
+                    if sphere.is_some() && self.sphere_disk(topo, face, &mut limits)? {
+                        continue;
+                    }
                     self.planar(topo, face, *normal, &mut limits, &mut on_plane, &support)?;
                 }
                 FaceSurface::Cylinder(cylinder) => {
                     self.cylinder(topo, face, cylinder, &mut limits)?;
                 }
                 FaceSurface::Cone(cone) => self.cone(topo, face, cone, &mut limits)?,
-                FaceSurface::Sphere(sphere) => {
-                    self.sphere(topo, faces, sphere, &mut limits)?;
-                    break;
-                }
+                FaceSurface::Sphere(_) => {}
                 FaceSurface::Torus(torus) if faces.len() == 1 => {
                     self.torus(topo, face, torus, &mut limits)?;
                 }

@@ -661,3 +661,483 @@ fn loft_rejects_incomplete_nets_and_trims() {
     edge.set_trim(Some((0.0, 1.0)));
     reject(&t, Z);
 }
+
+fn clip_ball(topo: &mut Topology, op: BooleanOp, flip: bool, axis: Vec3, height: f64) -> SolidId {
+    let ball = make_sphere(topo, 5., 16).unwrap();
+    let block = make_box(topo, 20., 20., 20.).unwrap();
+    let p = Point3::new(-10., -10., -10.) + axis * (height + 10.);
+    transform_solid(topo, block, &Mat4::translation(p.x(), p.y(), p.z())).unwrap();
+    let (a, b) = if flip { (block, ball) } else { (ball, block) };
+    boolean(topo, op, a, b).unwrap()
+}
+
+#[test]
+fn spherical_cap_and_its_complement_keep_their_own_side() {
+    let segment = 25. * 0.6_f64.acos() - 12.;
+    for (op, upper) in [(BooleanOp::Intersect, true), (BooleanOp::Cut, false)] {
+        let mut topo = Topology::new();
+        let body = clip_ball(&mut topo, op, false, Z, 3.);
+        for z in [0., 3_f64.next_down(), 3., 3_f64.next_up(), 4., 5.] {
+            let expected = if (z >= 3. && upper) || (z <= 3. && !upper) {
+                PI * (25. - z * z)
+            } else {
+                0.
+            };
+            check(&topo, body, O + Z * z, Z, expected);
+        }
+        check(
+            &topo,
+            body,
+            O,
+            X,
+            if upper { segment } else { 25. * PI - segment },
+        );
+        // In this plane z reaches 4 on the radius-5 great circle.
+        let sector = 25. * (0.75_f64.acos() - 0.75 * (1. - 0.75_f64.powi(2)).sqrt());
+        check(
+            &topo,
+            body,
+            O,
+            X * 4. + Z * 3.,
+            if upper { sector } else { 25. * PI - sector },
+        );
+        for n in [X, -X] {
+            let pieces = solid_section_curves(&topo, body, O, n, 1e-5).unwrap();
+            assert_eq!(pieces.len(), 2);
+            let arc = pieces.iter().find(|p| p.len() > 2).unwrap();
+            for pair in arc.windows(2) {
+                let mid = pair[0] + (pair[1] - pair[0]) * 0.5;
+                assert!((5. - (mid - O).length()).abs() <= 1e-5);
+                assert_eq!(mid.z() > 3., upper);
+            }
+        }
+    }
+}
+
+#[test]
+fn spherical_recess_and_bulge_at_the_planar_hole() {
+    let segment = 25. * 0.6_f64.acos() - 12.;
+    for (op, cut) in [(BooleanOp::Cut, true), (BooleanOp::Fuse, false)] {
+        let mut topo = Topology::new();
+        let body = clip_ball(&mut topo, op, true, Z, 3.);
+        let opening = 400. - 16. * PI;
+        check(&topo, body, O + Z * 3., Z, if cut { opening } else { 400. });
+        check(
+            &topo,
+            body,
+            O + Z * 3_f64.next_up(),
+            Z,
+            if cut { opening } else { 400. },
+        );
+        check(
+            &topo,
+            body,
+            O + Z * 3_f64.next_down(),
+            Z,
+            if cut { 0. } else { 16. * PI },
+        );
+        check(
+            &topo,
+            body,
+            O,
+            X,
+            if cut {
+                400. - segment
+            } else {
+                400. + 25. * PI - segment
+            },
+        );
+    }
+}
+
+#[test]
+fn split_sphere_rim_and_rotated_cap() {
+    let mut topo = Topology::new();
+    let body = clip_ball(&mut topo, BooleanOp::Intersect, false, X, 3.);
+    check(&topo, body, O, Z, 25. * 0.6_f64.acos() - 12.);
+    check(&topo, body, O + X * 3., X, 16. * PI);
+    let turn = Mat4::translation(7., -9., 12.) * Mat4::rotation_y(0.72);
+    transform_solid(&mut topo, body, &turn).unwrap();
+    let normal = turn.mul_point(O + X) - turn.mul_point(O);
+    for z in [3. - 1e-10, 3., 3. + 1e-10] {
+        check(
+            &topo,
+            body,
+            turn.mul_point(O + X * z),
+            normal,
+            if z < 3. { 0. } else { PI * (25. - z * z) },
+        );
+    }
+}
+
+#[test]
+fn spherical_cap_cavity_and_malformed_rim() {
+    let mut topo = Topology::new();
+    let cap = clip_ball(&mut topo, BooleanOp::Intersect, false, Z, 3.);
+    let big = make_sphere(&mut topo, 8., 16).unwrap();
+    let shell = topo.solid(cap).unwrap().outer_shell();
+    let body = topo.add_solid(Solid::new(
+        topo.solid(big).unwrap().outer_shell(),
+        vec![shell],
+    ));
+    check(&topo, body, O + Z * 3., Z, 55. * PI);
+    check(&topo, body, O + Z * 3_f64.next_up(), Z, 39. * PI);
+    let id = topo.shell(shell).unwrap().faces()[0];
+    let rim = topo
+        .wire(topo.face(id).unwrap().outer_wire())
+        .unwrap()
+        .edges()[0]
+        .edge();
+    topo.edge_mut(rim).unwrap().set_trim(Some((0., 2. * TAU)));
+    assert!(solid_section_area(&topo, cap, O + Z * 4., Z).is_err());
+    assert!(solid_section_curves(&topo, cap, O + Z * 4., Z, 0.01).is_err());
+}
+
+#[test]
+fn sphere_clipped_by_four_planes_and_a_hole_in_the_upper_patch() {
+    let within = 2. * 21_f64.sqrt() + 25. * 0.4_f64.asin() - 4.;
+    for (op, expected) in [
+        (BooleanOp::Intersect, within),
+        (BooleanOp::Cut, 25. * PI - within),
+        (BooleanOp::Fuse, 25. * PI + 32. - within),
+    ] {
+        let mut topo = Topology::new();
+        let ball = make_sphere(&mut topo, 5., 16).unwrap();
+        let post = make_box(&mut topo, 4., 4., 8.).unwrap();
+        transform_solid(&mut topo, post, &Mat4::translation(-2., -2., 1.)).unwrap();
+        let body = boolean(&mut topo, op, ball, post).unwrap();
+        check(&topo, body, O, X, expected);
+        check(
+            &topo,
+            body,
+            O,
+            Z,
+            if op == BooleanOp::Intersect {
+                0.
+            } else {
+                25. * PI
+            },
+        );
+    }
+}
+
+#[test]
+fn sphere_octant_follows_the_plane_loops_winding() {
+    let mut topo = Topology::new();
+    let ball = make_sphere(&mut topo, 5., 16).unwrap();
+    let block = make_box(&mut topo, 10., 10., 10.).unwrap();
+    let body = boolean(&mut topo, BooleanOp::Intersect, block, ball).unwrap();
+    check(&topo, body, O + Z * 3., Z, 4. * PI);
+    // The coplanar quarter arc and the two radii all belong to the
+    // same one-sided limit. Check the actual quadrant and joins too.
+    for axis in [X, Vec3::new(0., 1., 0.), Z] {
+        check(&topo, body, O, axis, 25. * PI / 4.);
+        for n in [axis, -axis] {
+            let pieces = solid_section_curves(&topo, body, O, n, 1e-3).unwrap();
+            assert_eq!(pieces.len(), 3);
+            assert_eq!(pieces.iter().filter(|p| p.len() == 2).count(), 2);
+            let arc = pieces.iter().find(|p| p.len() > 2).unwrap();
+            for p in arc {
+                assert!(((*p - O).length() - 5.).abs() < 1e-9);
+                assert!(p.0.iter().all(|&x| x >= -1e-9));
+            }
+        }
+    }
+    for n in [Z + X * 1e-16, -Z - X * 1e-16] {
+        assert!(solid_section_area(&topo, body, O, n).is_err());
+        assert!(solid_section_curves(&topo, body, O, n, 1e-3).is_err());
+    }
+}
+
+#[test]
+fn hemisphere_partition_and_nearly_parallel_rim() {
+    let mut topo = Topology::new();
+    let body = clip_ball(&mut topo, BooleanOp::Intersect, false, Z, 0.);
+    check(&topo, body, O, X, 12.5 * PI);
+    check(&topo, body, O, Vec3::new(0., 1., 0.), 12.5 * PI);
+    check(&topo, body, O, Z, 25. * PI);
+    let tilted = Z + X * 1e-13;
+    check(&topo, body, O + Z * 2., tilted, 21. * PI);
+    check(&topo, body, O - Z * 2., tilted, 0.);
+    for n in [tilted, -tilted] {
+        let pieces = solid_section_curves(&topo, body, O + Z * 2., n, 1e-3).unwrap();
+        assert_eq!(pieces.len(), 1);
+        let circle = &pieces[0];
+        assert_eq!(circle.first(), circle.last());
+        for p in circle {
+            assert!(((*p - O).length() - 5.).abs() < 1e-9);
+            assert!((*p - (O + Z * 2.)).dot(n).abs() < 1e-14);
+        }
+    }
+    // A tilt through the centre of the rim divides the disk in half,
+    // however small the angle. Neither tilt can certify a miss here.
+    for n in [tilted, -tilted, Z + X * 1e-16, -Z - X * 1e-16] {
+        assert!(solid_section_area(&topo, body, O, n).is_err());
+        assert!(solid_section_curves(&topo, body, O, n, 1e-3).is_err());
+    }
+}
+
+#[test]
+fn octant_quarter_turns_keep_single_vertex_events() {
+    use remus_topology::explorer::solid_edges;
+    let mut topo = Topology::new();
+    let ball = make_sphere(&mut topo, 5., 16).unwrap();
+    let block = make_box(&mut topo, 10., 10., 10.).unwrap();
+    let body = boolean(&mut topo, BooleanOp::Intersect, block, ball).unwrap();
+    let arcs: Vec<_> = solid_edges(&topo, body)
+        .unwrap()
+        .into_iter()
+        .filter_map(|id| {
+            let edge = topo.edge(id).unwrap();
+            matches!(edge.curve(), EdgeCurve::Circle(_))
+                .then(|| (id, edge.strict_domain().unwrap()))
+        })
+        .collect();
+    assert_eq!(arcs.len(), 3);
+    for shift in [TAU, -TAU, 2. * TAU] {
+        for &(id, (a, b)) in &arcs {
+            topo.edge_mut(id)
+                .unwrap()
+                .set_trim(Some((a + shift, b + shift)));
+        }
+        for n in [X, Vec3::new(0., 1., 0.), Z] {
+            check(&topo, body, O, n, 25. * PI / 4.);
+        }
+    }
+}
+
+fn crossed_rods(t: &mut Topology, radius: f64, offset: f64) -> SolidId {
+    let a = make_cylinder(t, 2., 10.).unwrap();
+    let b = make_cylinder(t, radius, 10.).unwrap();
+    transform_solid(t, a, &Mat4::translation(0., 0., -5.)).unwrap();
+    transform_solid(t, b, &Mat4::rotation_y(PI / 2.)).unwrap();
+    transform_solid(t, b, &Mat4::translation(-5., offset, 0.)).unwrap();
+    boolean(t, BooleanOp::Intersect, a, b).unwrap()
+}
+
+#[test]
+fn trimmed_cylinder_ellipse_edges_across_seams() {
+    let mut t = Topology::new();
+    let s = crossed_rods(&mut t, 2., 0.);
+    // Project onto x,z. In the wedge |x|>=|z| put z=t*x, y=-(a+b*t)*x.
+    // Integrating |x| up to the cylinder gives 4/(1+(a+b*t)^2).
+    // The other wedge exchanges x and z.
+    let n = Vec3::new(0.31, 0.57, 0.76);
+    let (a, b) = (n.x() / n.y(), n.z() / n.y());
+    let wedge = |a: f64, b: f64| 4. * ((a + b).atan() - (a - b).atan()) / b;
+    let area = (wedge(a, b) + wedge(b, a)) * n.length() / n.y();
+    check(&t, s, O, n, area);
+    let turn = Mat4::rotation_y(0.41) * Mat4::rotation_z(-0.73);
+    transform_solid(&mut t, s, &turn).unwrap();
+    let shift = Vec3::new(31., -55., 7.);
+    transform_solid(
+        &mut t,
+        s,
+        &Mat4::translation(shift.x(), shift.y(), shift.z()),
+    )
+    .unwrap();
+    check(&t, s, O + shift, turn.mul_point(O + n) - O, area);
+}
+
+#[test]
+fn trimmed_cylinder_crossed_rulings() {
+    let y = Vec3::new(0., 1., 0.);
+    for (r, d, h) in [(2., 0., 0.6), (1.5, 0., 0.55), (2., 3.999, 1.9995)] {
+        let mut t = Topology::new();
+        let s = crossed_rods(&mut t, r, d);
+        let area = 4. * ((4. - h * h) * (r * r - (d - h) * (d - h))).sqrt();
+        check(&t, s, O + y * h, y, area);
+    }
+}
+
+fn parallel_lens(t: &mut Topology, d: f64) -> SolidId {
+    let a = make_cylinder(t, 2., 6.).unwrap();
+    let b = make_cylinder(t, 2., 6.).unwrap();
+    transform_solid(t, b, &Mat4::translation(d, 0., 0.)).unwrap();
+    boolean(t, BooleanOp::Intersect, a, b).unwrap()
+}
+
+#[test]
+fn trimmed_cylinder_lens_and_chord_budget() {
+    for d in [2., 3.9999] {
+        let mut t = Topology::new();
+        let s = parallel_lens(&mut t, d);
+        let theta = (d / 4.).acos();
+        let area = 8. * (theta - theta.sin() * theta.cos());
+        let mid = O + Z * 3. + X * (d / 2.);
+        check(&t, s, mid, Z, area);
+        check(&t, s, mid, Z + X * 0.5, area * 1.25_f64.sqrt());
+        for n in [Z, -Z] {
+            let budget = 1e-5;
+            let pieces = solid_section_curves(&t, s, mid, n, budget).unwrap();
+            for pair in pieces.iter().flat_map(|p| p.windows(2)) {
+                let p = pair[0] + (pair[1] - pair[0]) * 0.5;
+                let r = p.x().hypot(p.y()).max((p.x() - d).hypot(p.y()));
+                assert!((r - 2.).abs() <= budget);
+            }
+            assert!(solid_section_curves(&t, s, mid, n, 1e-20).is_err());
+        }
+    }
+}
+
+#[test]
+fn trimmed_cylinder_refuses_off_carrier_and_unresolved_contact() {
+    let mut t = Topology::new();
+    let s = parallel_lens(&mut t, 2.);
+    let contact = O + X * 2.;
+    // A cut just inside the tangent that cannot separate the two
+    // generators must fail closed, never certify a miss.
+    for n in [X, -X] {
+        let p = contact - X * f64::EPSILON;
+        assert!(solid_section_area(&t, s, p, n).is_err());
+        assert!(solid_section_curves(&t, s, p, n, 0.01).is_err());
+    }
+
+    let shell = t.shell(t.solid(s).unwrap().outer_shell()).unwrap();
+    let wall = shell
+        .faces()
+        .iter()
+        .map(|&id| t.face(id).unwrap())
+        .find(|f| matches!(f.surface(), FaceSurface::Cylinder(_)))
+        .unwrap();
+    let id = t
+        .wire(wall.outer_wire())
+        .unwrap()
+        .edges()
+        .iter()
+        .find(|oe| matches!(t.edge(oe.edge()).unwrap().curve(), EdgeCurve::Circle(_)))
+        .unwrap()
+        .edge();
+    let edge = t.edge_mut(id).unwrap();
+    let original = edge.trim();
+    let EdgeCurve::Circle(c) = edge.curve() else {
+        unreachable!()
+    };
+    let bad = Circle3D::new(c.center(), c.normal(), c.radius() + 0.1).unwrap();
+    edge.set_curve(EdgeCurve::Circle(bad));
+    edge.set_trim(original);
+    assert!(solid_section_area(&t, s, O + Z, Z).is_err());
+    assert!(solid_section_curves(&t, s, O + Z, Z, 0.01).is_err());
+}
+
+#[test]
+fn trimmed_cylinder_oblique_fitted_boundary_and_hidden_bulge() {
+    let mut t = Topology::new();
+    let s = crossed_rods(&mut t, 1.5, 0.);
+    // At z=-k*x the two upper bounds for y cross at x=u.
+    // Integrate the smaller one on each side of u in the first quadrant.
+    let k = 0.45_f64;
+    let u = ((4. - 2.25) / (1. - k * k)).sqrt();
+    let integral = |r: f64, x: f64| 0.5 * (x * (r * r - x * x).sqrt() + r * r * (x / r).asin());
+    let area = 4. * (integral(1.5, k * u) / k + PI - integral(2., u)) * (1. + k * k).sqrt();
+    check(&t, s, O, Z + X * k, area);
+
+    let shell = t.shell(t.solid(s).unwrap().outer_shell()).unwrap();
+    let id = shell
+        .faces()
+        .iter()
+        .flat_map(|&id| t.face_oriented_edges(id).unwrap())
+        .find(|oe| matches!(t.edge(oe.edge()).unwrap().curve(), EdgeCurve::NurbsCurve(_)))
+        .unwrap()
+        .edge();
+    let edge = t.edge_mut(id).unwrap();
+    let original = edge.trim();
+    let EdgeCurve::NurbsCurve(c) = edge.curve() else {
+        unreachable!()
+    };
+    // Endpoints and domain still agree. A span away from the ends
+    // leaves one or both carriers and must invalidate the trim.
+    let mut poles = c.control_points().to_vec();
+    let i = poles.len() / 2;
+    poles[i] = poles[i] + Vec3::new(0.1, 0.1, 0.1);
+    let bad = remus_math::nurbs::NurbsCurve::new(
+        c.degree(),
+        c.knots().to_vec(),
+        poles,
+        c.weights().to_vec(),
+    )
+    .unwrap();
+    edge.set_curve(EdgeCurve::NurbsCurve(bad));
+    edge.set_trim(original);
+    for n in [Z + X * k, -Z - X * k] {
+        assert!(solid_section_area(&t, s, O, n).is_err());
+        assert!(solid_section_curves(&t, s, O, n, 0.01).is_err());
+    }
+}
+
+#[test]
+fn trimmed_cylinder_lens_caps() {
+    let mut t = Topology::new();
+    let s = parallel_lens(&mut t, 2.);
+    for p in [O, O + Z * 6.] {
+        check(&t, s, p, Z, 8. * PI / 3. - 2. * 3_f64.sqrt());
+        for n in [Z, -Z] {
+            assert_eq!(solid_section_curves(&t, s, p, n, 0.001).unwrap().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn trimmed_cylinder_lens_interior_arc_split() {
+    let mut t = Topology::new();
+    let s = parallel_lens(&mut t, 2.);
+    // The 120-degree left rim of the translated cylinder crosses at
+    // its midpoint O. The other rim cuts this radial line at radius 2.
+    check(&t, s, O, Vec3::new(0.25, 1., 0.), 12.);
+    // This chord goes through the same split and the midpoint of the
+    // next 60-degree piece, introduced by recursive root isolation.
+    let a = PI / 12.;
+    check(&t, s, O, Vec3::new(1., a.tan(), 0.), 24. * a.sin());
+    // At O the plane x=0 merely touches the arc. The two slopes
+    // disagree and must not be counted as a transverse crossing.
+    for n in [X, -X] {
+        assert!(solid_section_area(&t, s, O, n).is_err());
+        assert!(solid_section_curves(&t, s, O, n, 0.001).is_err());
+    }
+}
+
+#[test]
+fn trimmed_cylinder_fitted_near_tangent() {
+    let mut t = Topology::new();
+    let s = crossed_rods(&mut t, 1.5, 0.);
+    // The smaller cylinder cuts a strip |y| <= sqrt(1.5² - z²)
+    // out of the radius-2 disk. The fit falls about 8e-8 short at
+    // the extrema. Its hull alone would certify an empty section.
+    for z in [1.5 - 5e-8, -1.5 + 5e-8] {
+        for n in [Z, -Z] {
+            let p = O + Z * z;
+            assert!(solid_section_area(&t, s, p, n).is_err());
+            assert!(solid_section_curves(&t, s, p, n, 0.001).is_err());
+        }
+    }
+}
+
+#[test]
+fn trimmed_cylinder_transverse_fitted_knots() {
+    let mut t = Topology::new();
+    let s = crossed_rods(&mut t, 1.5, 0.);
+    let y = Vec3::new(0., 1., 0.);
+    let mut cuts = Vec::new();
+    for id in remus_topology::explorer::solid_edges(&t, s).unwrap() {
+        let edge = t.edge(id).unwrap();
+        let EdgeCurve::NurbsCurve(c) = edge.curve() else {
+            continue;
+        };
+        let (a, b) = edge.strict_domain().unwrap();
+        for &k in c.knots() {
+            if a.min(b) < k && k < a.max(b) {
+                let h = c.evaluate(k).y();
+                if (0.02..1.4).contains(&h.abs()) && !cuts.contains(&h) {
+                    cuts.push(h);
+                }
+            }
+        }
+    }
+    assert!(!cuts.is_empty());
+    for h in cuts {
+        let area = 4. * ((4. - h * h) * (2.25 - h * h)).sqrt();
+        let result = solid_section_area(&t, s, O + y * h, y);
+        assert!(result.is_ok(), "knot plane h={h:?} {result:?}");
+        check(&t, s, O + y * h, y, area);
+    }
+}
