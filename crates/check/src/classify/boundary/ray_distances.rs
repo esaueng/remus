@@ -311,7 +311,10 @@ impl Ray {
                     c.radius() * (axis.cross(c.normal()).length() + 64.0 * f64::EPSILON),
                 ),
                 EdgeCurve::Line => {}
-                _ => return Ok(false),
+                EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_) => return Ok(false),
             }
         }
         Ok(lo <= hi && (height + margin < lo || height - margin > hi))
@@ -329,7 +332,10 @@ impl Ray {
         let (center, radius, axis) = match surface {
             FaceSurface::Sphere(s) => (s.center(), s.radius(), None),
             FaceSurface::Cylinder(c) => (c.origin(), c.radius(), Some(c.axis())),
-            _ => return false,
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cone(_)
+            | FaceSurface::Nurbs(_)
+            | FaceSurface::Torus(_) => return false,
         };
         (0..3).any(|i| {
             if self.unit.0[i] != 0.0 || axis.is_some_and(|a| a.0[i] != 0.0) {
@@ -457,7 +463,13 @@ impl<'a> Trim<'a> {
                     EdgeCurve::Ellipse(e) => {
                         (e.evaluate(e.project(point)) - point).length() <= rounding
                     }
-                    _ => edge::point_to_edge(topo, point, edge_id)?.0 <= rounding,
+                    EdgeCurve::Line
+                    | EdgeCurve::Circle(_)
+                    | EdgeCurve::NurbsCurve(_)
+                    | EdgeCurve::Hyperbola(_)
+                    | EdgeCurve::Parabola(_) => {
+                        edge::point_to_edge(topo, point, edge_id)?.0 <= rounding
+                    }
                 };
                 if on_edge {
                     return Ok(true);
@@ -510,7 +522,9 @@ fn prepare_chart(trim: &PreparedFaceTrim<'_>, surface: &FaceSurface) -> Result<(
                         FaceSurface::Cylinder(c) => c.axis(),
                         FaceSurface::Cone(c) => c.axis(),
                         FaceSurface::Torus(t) => t.z_axis(),
-                        _ => return Err(refused("invalid ray trim chart")),
+                        FaceSurface::Plane { .. }
+                        | FaceSurface::Sphere(_)
+                        | FaceSurface::Nurbs(_) => return Err(refused("invalid ray trim chart")),
                     };
                     let normal = circle.normal();
                     let angular = Tolerance::new().angular;
@@ -520,7 +534,11 @@ fn prepare_chart(trim: &PreparedFaceTrim<'_>, surface: &FaceSurface) -> Result<(
                         return Err(refused("non-isoparametric circular ray trim"));
                     }
                 }
-                _ => return Err(refused("unsupported ray trim curve")),
+                EdgeCurve::Line
+                | EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_) => return Err(refused("unsupported ray trim curve")),
             }
         }
     }
