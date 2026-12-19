@@ -4130,18 +4130,29 @@ impl MaterialLoop {
     /// seam vertex) had every sample there and was dropped as missing the
     /// cap's material (B288).
     fn exact_side(&self, p: remus_math::vec::Point2) -> Option<bool> {
+        self.exact_side_within(p, 0.0)
+    }
+
+    /// [`MaterialLoop::exact_side`] for a point the caller's arithmetic may
+    /// have moved by up to `slack`: every band is widened by it, so a point
+    /// that may lie across an edge is left undecided. `None` too for a
+    /// `slack` that is not finite.
+    fn exact_side_within(&self, p: remus_math::vec::Point2, slack: f64) -> Option<bool> {
         use crate::builder::classify_2d::{distance_to_polygon_boundary, point_in_planar_loop};
+        if !(slack.is_finite() && slack >= 0.0) {
+            return None;
+        }
         let edges = self.exact.as_ref()?;
         let n = self.poly.len();
         let clear_of_lines = (0..n).all(|i| {
             !self.straight[i]
                 || distance_to_polygon_boundary(p, &[self.poly[i], self.poly[(i + 1) % n]])
-                    > self.line_band
+                    > self.line_band + slack
         });
         if !clear_of_lines {
             return None;
         }
-        point_in_planar_loop(p, edges, EXACT_ARC_BAND_FACTOR * self.line_band)
+        point_in_planar_loop(p, edges, EXACT_ARC_BAND_FACTOR * self.line_band + slack)
     }
 
     /// Whether the projected segment `a..b` keeps farther than the arc band
@@ -4901,17 +4912,23 @@ fn clip_line_to_face_extent(
                 .map(|w| {
                     let mid = line_start + line_dir * f64::midpoint(w[0], w[1]);
                     // The midpoint is formed in model coordinates: its
-                    // rounding there (and in the projection) can carry it
-                    // across an arc the exact reading leaves it beside.
+                    // rounding there, and in the projection (the offset from
+                    // the frame's origin and its dot products), can carry
+                    // it across an edge, so every reading of it widens its
+                    // bands by that rounding (2³⁵ out, coordinates spaced
+                    // 7.6e-6 apart round a midpoint 2e-6 inside a rim to
+                    // 1.8e-6 outside, past the arc band).
                     let norm = |x: f64, y: f64, z: f64| x.abs() + y.abs() + z.abs();
+                    let from_origin = mid - m.frame.origin();
                     let rounding = 32.0
                         * f64::EPSILON
                         * (norm(line_start.x(), line_start.y(), line_start.z())
                             + norm(line_dir.x(), line_dir.y(), line_dir.z())
-                            + norm(mid.x(), mid.y(), mid.z()));
+                            + norm(mid.x(), mid.y(), mid.z())
+                            + norm(from_origin.x(), from_origin.y(), from_origin.z()));
                     let mid = m.frame.project(mid);
                     m.outer
-                        .exact_side(mid)
+                        .exact_side_within(mid, rounding)
                         .or_else(|| m.outer.side_beside_one_arc(mid, rounding))
                 })
                 .collect();
@@ -6601,39 +6618,47 @@ mod clip_tests {
         // section from just inside its r 5 rim out past it crosses the rim
         // 1.4e-6 from its start. Its first window's midpoint lies 2.5e-7
         // inside the rim, but formed in model coordinates it rounds 2.3e-7
-        // outside, which must not drop the window as air.
-        let mut topo = Topology::new();
-        let far = 2f64.powi(32);
-        let center = Point3::new(far, far, 0.0);
-        let outer = closed_circle_wire_at(&mut topo, center, 5.0, false);
-        let hole = closed_circle_wire_at(&mut topo, center, 0.5, true);
-        let face = topo.add_face(Face::new(
-            outer,
-            vec![hole],
-            FaceSurface::Plane {
-                normal: Vec3::new(0.0, 0.0, 1.0),
-                d: 0.0,
-            },
-        ));
-        let unit = 2f64.powi(-20);
-        let (s, e) = ((218_145.0, 5_238_339.0), (137_822.0, 5_325_643.0));
-        let at = |(x, y): (f64, f64)| Point3::new(far + x * unit, far + y * unit, 0.0);
-        // The material along the section, read about the centre.
-        let (sx, sy) = (s.0 * unit, s.1 * unit);
-        let (dx, dy) = ((e.0 - s.0) * unit, (e.1 - s.1) * unit);
-        let (qa, qb, qc) = (
-            dx.mul_add(dx, dy * dy),
-            sx.mul_add(dx, sy * dy),
-            sx.mul_add(sx, sy * sy) - 25.0,
-        );
-        let t = (-qb + qb.mul_add(qb, -qa * qc).sqrt()) / qa;
-        let material = t * qa.sqrt();
-        assert!(material > 1e-6 && material < 2e-6, "material {material}");
-        for kept in kept_both_ways(&topo, face, at(s), at(e)) {
-            assert!(
-                kept > 0.0 && kept < material + 4e-6,
-                "kept {kept}, material {material}"
+        // outside, which must not drop the window as air. Scaled by eight
+        // (2³⁵ out, r 40), the midpoint lies 2e-6 inside and rounds 1.8e-6
+        // outside, past the arc band, which must not decide it either.
+        for k in [0, 3] {
+            let scale = 2f64.powi(k);
+            let mut topo = Topology::new();
+            let far = 2f64.powi(32 + k);
+            let center = Point3::new(far, far, 0.0);
+            let outer = closed_circle_wire_at(&mut topo, center, 5.0 * scale, false);
+            let hole = closed_circle_wire_at(&mut topo, center, 0.5 * scale, true);
+            let face = topo.add_face(Face::new(
+                outer,
+                vec![hole],
+                FaceSurface::Plane {
+                    normal: Vec3::new(0.0, 0.0, 1.0),
+                    d: 0.0,
+                },
+            ));
+            let unit = 2f64.powi(-20 + k);
+            let (s, e) = ((218_145.0, 5_238_339.0), (137_822.0, 5_325_643.0));
+            let at = |(x, y): (f64, f64)| Point3::new(far + x * unit, far + y * unit, 0.0);
+            // The material along the section, read about the centre.
+            let (sx, sy) = (s.0 * unit, s.1 * unit);
+            let (dx, dy) = ((e.0 - s.0) * unit, (e.1 - s.1) * unit);
+            let (qa, qb, qc) = (
+                dx.mul_add(dx, dy * dy),
+                sx.mul_add(dx, sy * dy),
+                sx.mul_add(sx, sy * sy) - 25.0 * scale * scale,
             );
+            let t = (-qb + qb.mul_add(qb, -qa * qc).sqrt()) / qa;
+            let material = t * qa.sqrt();
+            assert!(
+                material > 1e-6 * scale && material < 2e-6 * scale,
+                "material {material} at 2^{k}"
+            );
+            for kept in kept_both_ways(&topo, face, at(s), at(e)) {
+                assert!(
+                    kept > 0.0 && kept < material + 4e-6 * scale,
+                    "kept {kept}, material {material} at 2^{k}"
+                );
+            }
         }
     }
 
