@@ -11713,12 +11713,18 @@ fn conic_crossings(
     // Gram matrix, so the conic is the unit circle and `atan2(y, x)` its own
     // parameter whatever the stored axes' lengths and angle (curves built
     // with explicit axes are not checked for an orthonormal frame). Axes
-    // closer than 60° apart, or sizes that are not finite and positive, are
-    // not read.
+    // closer than 60° apart, sizes that are not finite and positive, or a
+    // frame whose scales (`u·u`, `v·v`, the determinant and its products
+    // with the radii) are not normal numbers (axes `2²⁵⁵` long overflow
+    // `det a` and collapse the chart), are not read.
     let (uu, uv, vv) = (u.dot(u), u.dot(v), v.dot(v));
     let det = uu.mul_add(vv, -(uv * uv));
     let sizes_ok = a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0;
     if !sizes_ok || !det.is_finite() || det <= 0.75 * uu * vv {
+        return None;
+    }
+    let (det_a, det_b) = (det * a, det * b);
+    if ![uu, vv, det, det_a, det_b].iter().all(|x| x.is_normal()) {
         return None;
     }
     // An end's chart point, and a bound on how far the rounding of its
@@ -11729,19 +11735,22 @@ fn conic_crossings(
     let scaled = |p: Point3| {
         let d = p - conic.center;
         let (du, dv) = (d.dot(u), d.dot(v));
-        let offset = 8.0 * f64::EPSILON * (d.x().abs() + d.y().abs() + d.z().abs()) * longest;
+        // Relative to the offset's length, with an absolute floor for
+        // offsets and dot products in the subnormal range.
+        let offset = (8.0 * f64::EPSILON * (d.x().abs() + d.y().abs() + d.z().abs()))
+            .mul_add(longest, 8.0 * f64::MIN_POSITIVE);
         let chart = (
-            vv.mul_add(du, -(uv * dv)) / (det * a),
-            uu.mul_add(dv, -(uv * du)) / (det * b),
+            vv.mul_add(du, -(uv * dv)) / det_a,
+            uu.mul_add(dv, -(uv * du)) / det_b,
         );
         let moved = (vv + uv.abs()).mul_add(
             offset,
             4.0 * f64::EPSILON * vv.mul_add(du.abs(), uv.abs() * dv.abs()),
-        ) / (det * a)
+        ) / det_a
             + (uu + uv.abs()).mul_add(
                 offset,
                 4.0 * f64::EPSILON * uu.mul_add(dv.abs(), uv.abs() * du.abs()),
-            ) / (det * b);
+            ) / det_b;
         (chart, moved)
     };
     let ((s, s_moved), (e, e_moved)) = (scaled(start), scaled(end));
@@ -13273,6 +13282,26 @@ mod tests {
         let (a, b) = (Point3::new(-3.0, -2.0, 0.0), Point3::new(3.0, 2.0, 0.0));
         assert_eq!(
             crosses(EdgeCurve::Circle(skew), (0.7, 0.9), a, b, 1.2),
+            [true; 2]
+        );
+        // Axes `2²⁵⁵` and `2²⁵⁶` long: their Gram determinant is finite, its
+        // product with the radius is not. The segment crosses at
+        // `acos(0.75)`.
+        let huge = Ellipse3D::with_axes(
+            o,
+            z,
+            4.0,
+            1.0,
+            Vec3::new(2f64.powi(255), 0.0, 0.0),
+            Vec3::new(0.0, 2f64.powi(256), 0.0),
+        )
+        .unwrap();
+        let (a, b) = (
+            Point3::new(3.0 * 2f64.powi(255), 0.5 * 2f64.powi(256), 0.0),
+            Point3::new(3.0 * 2f64.powi(255), 0.75 * 2f64.powi(256), 0.0),
+        );
+        assert_eq!(
+            crosses(EdgeCurve::Ellipse(huge), (0.7, 0.8), a, b, 1e-9),
             [true; 2]
         );
     }
