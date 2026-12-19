@@ -11656,9 +11656,13 @@ struct Conic {
 /// it transversally: read in the conic's frame scaled to a unit circle,
 /// with the half chord taken from the line's distance to the centre as
 /// `(1 − h)(1 + h)`, so a crossing near tangency is not lost to the
-/// cancellation of `b² − c` on a long segment. A half chord within
-/// `tol_linear` (at the larger radius) is a touch; crossings within
-/// `tol_linear` of either end are left out.
+/// cancellation of `b² − c` on a long segment. The distance carries the
+/// rounding of the scaled ends (about `1e-11` of the radius on a segment
+/// 2e6 long about a unit circle, enough to read a half chord of `1e-6` as
+/// a miss): a line within that bound of tangency crosses at its foot unless
+/// even the largest half chord the bound allows is within `tol_linear` (at
+/// the larger radius), a touch. Crossings within `tol_linear` of either end
+/// are left out.
 fn conic_crossings(start: Point3, end: Point3, conic: &Conic, tol_linear: f64) -> Vec<Point3> {
     let len = (end - start).length();
     if len <= tol_linear {
@@ -11679,16 +11683,23 @@ fn conic_crossings(start: Point3, end: Point3, conic: &Conic, tol_linear: f64) -
     let (ux, uy) = (dx / span, dy / span);
     // The line's distance from the centre, and the foot's place along it.
     let h = s.0.mul_add(uy, -(s.1 * ux)).abs();
-    if h >= 1.0 {
+    let reach = s.0.abs() + s.1.abs() + e.0.abs() + e.1.abs();
+    let err_h = 8.0 * f64::EPSILON * (reach + 1.0) * (1.0 + reach / span);
+    if h - err_h >= 1.0 {
+        return Vec::new();
+    }
+    let half_bound = ((1.0 - (h - err_h)).max(0.0) * (1.0 + h)).sqrt();
+    if half_bound * a.max(b) <= tol_linear {
         return Vec::new();
     }
     let along = -s.0.mul_add(ux, s.1 * uy);
-    let half = ((1.0 - h) * (1.0 + h)).sqrt();
-    if half * a.max(b) <= tol_linear {
-        return Vec::new();
-    }
-    [along - half, along + half]
-        .into_iter()
+    let at: Vec<f64> = if h + err_h >= 1.0 {
+        vec![along]
+    } else {
+        let half = ((1.0 - h) * (1.0 + h)).sqrt();
+        vec![along - half, along + half]
+    };
+    at.into_iter()
         .filter_map(|at| {
             let lambda = at / span;
             let from_start = lambda * len;
@@ -12857,9 +12868,12 @@ mod tests {
         .unwrap();
         let edge = hole_edge(EdgeCurve::Circle(circle), (0.0, std::f64::consts::TAU));
         let frame = z_frame();
+        // A line tangent to the hole is taken to cross it: the rounding of
+        // its distance allows a half chord past the tolerance, and the
+        // shortcut is only ever declined by it.
         for (y, crosses) in [
             (17.999_999, true),
-            (18.0, false),
+            (18.0, true),
             (18.001, false),
             (0.0, true),
         ] {
@@ -12872,6 +12886,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_long_section_near_tangency_crosses_a_small_hole() {
+        // The line `y = x + 1` crosses a circle of radius `1/√2 + 1e-12`
+        // with a half chord of 1.19e-6; a segment 2e6 long along it rounded
+        // the line's distance past the radius.
+        let circle = remus_math::curves::Circle3D::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            0.707_106_781_187_547_4,
+        )
+        .unwrap();
+        let edge = hole_edge(EdgeCurve::Circle(circle), (0.0, std::f64::consts::TAU));
+        let crosses = |c: f64| {
+            let (a, b) = (
+                Point3::new(-1e6, c - 1e6, 0.0),
+                Point3::new(1e6, c + 1e6, 0.0),
+            );
+            segment_crosses_curved_hole_edge(a, b, &edge, &z_frame(), 1e-7)
+        };
+        assert!(crosses(1.0));
+        // Clear of the circle by 1e-3, the same line misses it.
+        assert!(!crosses(1.001_414_213_563_787_3));
     }
 
     #[test]
