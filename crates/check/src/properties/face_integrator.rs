@@ -1225,19 +1225,21 @@ fn integrate_face_impl(
                 )
             );
             #[cfg(not(target_arch = "wasm32"))]
-            let sampled = by_area_mode!(
-                area_only,
-                AREA_ONLY,
-                integrate_with_trimming::<_, AREA_ONLY>(
-                    s,
-                    u_range,
-                    v_range,
-                    rule,
-                    sign,
-                    &uv,
-                    PatchScale::ANGULAR,
+            let sample = || {
+                by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    integrate_with_trimming::<_, AREA_ONLY>(
+                        s,
+                        u_range,
+                        v_range,
+                        rule,
+                        sign,
+                        &uv,
+                        PatchScale::ANGULAR,
+                    )
                 )
-            );
+            };
             // A face trimmed only by exact curves integrates exactly on its
             // own boundary (see `cylinder_green`). The sampled reading stays
             // the guard: the exact one replaces it only where both agree to
@@ -1246,6 +1248,7 @@ fn integrate_face_impl(
             //
             // Explicit refinement controls keep the quadrature they asked for
             // (their accuracy is part of the options contract).
+            #[cfg(target_arch = "wasm32")]
             let sampled = sampled?;
             if rule.requested_refinement().is_none()
                 && let Some(reading) = by_area_mode!(
@@ -1254,6 +1257,38 @@ fn integrate_face_impl(
                     cylinder_green::integrate::<AREA_ONLY>(topo, face, s, &rule, sign)
                 )?
             {
+                // Only the sampled area and volume guard a full boundary
+                // reading. For native properties calls defer the remaining
+                // moments until disagreement. Keep the fixed probes and
+                // explicit refinement on their original sampler.
+                #[cfg(not(target_arch = "wasm32"))]
+                let guard_only = !area_only
+                    && rule.adaptive.is_some()
+                    // Only these branches always split the domain. A rectangular
+                    // adaptive solve already computes every moment, even when
+                    // the caller requested only the two guard values.
+                    && matches!(
+                        trimmed_branch(&uv, false),
+                        TrimmedBranch::Boundary | TrimmedBranch::Strands | TrimmedBranch::WiderThanOneTurn(_)
+                    );
+                #[cfg(not(target_arch = "wasm32"))]
+                let sampled = if guard_only {
+                    integrate_cylinder_with_trimming::<_, false>(
+                        s,
+                        u_range,
+                        v_range,
+                        IntegrationRule {
+                            moments: MomentRequest::VolumeAreaAndFlux,
+                            ..rule
+                        },
+                        sign,
+                        &uv,
+                        PatchScale::ANGULAR,
+                        None,
+                    )?
+                } else {
+                    sample()?
+                };
                 let exact = reading.contribution;
                 let scale = sampled.area.max(f64::MIN_POSITIVE);
                 let agrees = (exact.area - sampled.area).abs() <= 1e-3 * scale
@@ -1266,7 +1301,13 @@ fn integrate_face_impl(
                     }
                     return Ok(exact);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if !guard_only {
+                    return Ok(sampled);
+                }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            let sampled = sample()?;
             Ok(sampled)
         }
         FaceSurface::Cone(carrier) => {
@@ -5550,13 +5591,11 @@ fn integrate_planar_face_exact(
 }
 
 /// Exact normal of the latest fixed-u run in one cylindrical integration.
-#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Default)]
 struct CylinderRowNormal {
     cached: Option<(u64, Vec3, f64)>,
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
 impl CylinderRowNormal {
     #[inline]
     fn normal(&mut self, u: f64, du: Vec3, dv: Vec3) -> (Vec3, f64) {
@@ -5572,7 +5611,6 @@ impl CylinderRowNormal {
     }
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
 impl CylinderRowNormal {
     /// Accumulate a trimmed cylinder row if all its abscissae have the
     /// same rounded density. Area and normal depend only on u. Higher
@@ -5661,12 +5699,12 @@ impl CylinderRowNormal {
 
 #[cfg(test)]
 std::thread_local! {
+    static ADAPTIVE_RECTANGLES: Cell<usize> = const { Cell::new(0) };
     static NORMAL_EVALUATIONS: Cell<usize> = const { Cell::new(0) };
     static REUSED_AXIAL_SPANS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Original unnormalized cross product and Jacobian length, without regrouping.
-#[cfg(any(target_arch = "wasm32", test))]
 #[inline]
 fn sample_normal(du: Vec3, dv: Vec3) -> (Vec3, f64) {
     #[cfg(test)]
@@ -6285,6 +6323,8 @@ fn $name<S: ParametricSurface, const AREA_ONLY: bool>(
     if !trim.splits_domain()
         && let Some(options) = rule.adaptive
     {
+        #[cfg(test)]
+        ADAPTIVE_RECTANGLES.with(|count| count.set(count.get() + 1));
         return adaptive::integrate(
             quadrature_sample!($sampler; adaptive surface),
             (u_range, v_range),
@@ -6445,7 +6485,6 @@ fn $name<S: ParametricSurface, const AREA_ONLY: bool>(
 }
 
 define_parametric_integrator!(integrate_parametric, fresh);
-#[cfg(any(target_arch = "wasm32", test))]
 define_parametric_integrator!(integrate_cylinder_parametric, cylinder);
 
 /// How many distinct v windows [`NurbsRows`] keeps tables for.
@@ -8024,7 +8063,6 @@ fn wider_than_one_turn(uv: &FaceUv, u_min: f64) -> Option<f64> {
 }
 
 define_trimmed_integrator!(integrate_with_trimming_to_pole, integrate_parametric);
-#[cfg(target_arch = "wasm32")]
 define_trimmed_integrator!(
     integrate_cylinder_with_trimming,
     integrate_cylinder_parametric
@@ -8945,6 +8983,85 @@ mod tests {
                             assert_eq!(NORMAL_EVALUATIONS.with(Cell::get), full_normals);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Full-wrap rims on a different radius give a positive Green reading
+    /// outside the guard. The adaptive rectangle already has all moments.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cylinder_boundary_guard_reuses_adaptive_rectangle() {
+        use remus_math::{curves::Circle3D, surfaces::CylindricalSurface};
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let top = Point3::new(0.0, 0.0, 3.0);
+        let mut topo = Topology::new();
+        let face = rim_face(
+            &mut topo,
+            Circle3D::new(origin, z, 2.25).unwrap(),
+            0.0,
+            &[(Circle3D::new(top, -z, 2.25).unwrap(), 0.0)],
+            FaceSurface::Cylinder(CylindricalSurface::new(origin, z, 2.0).unwrap()),
+        );
+        ADAPTIVE_RECTANGLES.set(0);
+        let measured =
+            integrate_face_about(&topo, face, &PropertiesOptions::default(), origin).unwrap();
+        assert_eq!(ADAPTIVE_RECTANGLES.get(), 1);
+        let area = 12.0 * std::f64::consts::PI;
+        assert!((measured.area - area).abs() < 1e-10);
+        assert!((measured.volume - area * 2.0 / 3.0).abs() < 1e-10);
+    }
+
+    /// A quarter cylinder with either circular rims or deliberately chorded
+    /// ones. The latter give a positive boundary reading, but its area fails
+    /// the guard, so all of the sampled moments must be returned.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cylinder_boundary_guard_defers_only_unused_moments() {
+        use remus_math::{curves::Circle3D, surfaces::CylindricalSurface};
+
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let top = Point3::new(0.0, 0.0, 3.0);
+        let reference = Point3::new(-1.25, 7.5, 2.0);
+        for chorded in [false, true] {
+            let mut topo = Topology::new();
+            let face = patch_face(
+                &mut topo,
+                &[
+                    Point3::new(2.0, 0.0, 0.0),
+                    Point3::new(0.0, 2.0, 0.0),
+                    Point3::new(0.0, 2.0, 3.0),
+                    Point3::new(2.0, 0.0, 3.0),
+                ],
+                &[
+                    (!chorded).then(|| Circle3D::new(origin, z, 2.0).unwrap()),
+                    None,
+                    (!chorded).then(|| Circle3D::new(top, -z, 2.0).unwrap()),
+                    None,
+                ],
+                FaceSurface::Cylinder(CylindricalSurface::new(origin, z, 2.0).unwrap()),
+            );
+            for order in [1, 5, 8] {
+                let options = PropertiesOptions {
+                    gauss_order: order,
+                    ..PropertiesOptions::default()
+                };
+                NORMAL_EVALUATIONS.set(0);
+                let full = integrate_face_fixed_about(&topo, face, order, reference).unwrap();
+                let full_work = NORMAL_EVALUATIONS.replace(0);
+                let guarded = integrate_face_about(&topo, face, &options, reference).unwrap();
+                let guarded_work = NORMAL_EVALUATIONS.get();
+                assert_eq!(
+                    fields(&full).map(f64::to_bits),
+                    fields(&guarded).map(f64::to_bits)
+                );
+                if chorded {
+                    assert!(guarded_work > full_work);
+                } else {
+                    assert!(guarded_work < full_work);
                 }
             }
         }
