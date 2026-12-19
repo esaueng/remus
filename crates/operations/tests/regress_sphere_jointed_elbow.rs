@@ -214,3 +214,71 @@ fn sphere_jointed_elbow_is_bored_whatever_the_fuse_order() {
         }
     }
 }
+
+/// A block `20 × 20 × 10` (`z` from 0 to 10) dimpled by a ball of radius 6
+/// centred on its top, then cut by the half-space `x ≥ 2`. The dimple is a
+/// reversed sphere face bounded by one circle on the top; the cut's plane
+/// meets it in an arc of a circle the split-circle writer reads on the
+/// dimple's own trim, which must be read on its stored side (a reversed face
+/// lies left of its stored loops down its stored normal, as every face does).
+/// The kept part is `12 × 20 × 10` less the ball's part below the top with
+/// `x < 2`: half of the ball less its cap past `x = 2` (height 4).
+#[test]
+fn reversed_sphere_dimple_is_cut_across() {
+    use remus_operations::primitives::make_box;
+    let cap = PI * 16.0 * 14.0 / 3.0;
+    let dimple = (288.0 * PI - cap) / 2.0;
+    let volume = 2400.0 - dimple;
+    for scale in [0.1, 1.0, 10.0] {
+        for offset in [Vec3::new(0.0, 0.0, 0.0), Vec3::new(-400.0, 250.0, 90.0)] {
+            for swap in [false, true] {
+                let what = format!("dimple cut scale {scale} at {offset:?} swapped {swap}");
+                let mut topo = Topology::new();
+                let block = make_box(&mut topo, 20.0, 20.0, 10.0).unwrap();
+                shift(&mut topo, block, Vec3::new(-10.0, -10.0, 0.0));
+                let ball = make_sphere(&mut topo, 6.0, 16).unwrap();
+                shift(&mut topo, ball, Vec3::new(0.0, 0.0, 10.0));
+                let dimpled = boolean(&mut topo, BooleanOp::Cut, block, ball)
+                    .unwrap_or_else(|e| panic!("{what}: dimple: {e}"));
+                let tool = make_box(&mut topo, 20.0, 30.0, 30.0).unwrap();
+                shift(&mut topo, tool, Vec3::new(2.0, -15.0, -10.0));
+                let offset = offset * scale;
+                place(&mut topo, dimpled, scale, offset);
+                place(&mut topo, tool, scale, offset);
+                let body = if swap {
+                    // The same part as the intersection with the half-space's
+                    // complement, read from the other operand order.
+                    let keep = make_box(&mut topo, 12.0, 30.0, 30.0).unwrap();
+                    shift(&mut topo, keep, Vec3::new(-10.0, -15.0, -10.0));
+                    place(&mut topo, keep, scale, offset);
+                    boolean(&mut topo, BooleanOp::Intersect, keep, dimpled)
+                } else {
+                    boolean(&mut topo, BooleanOp::Cut, dimpled, tool)
+                }
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let at = |x: f64, y: f64, z: f64| {
+                    Point3::new(
+                        x.mul_add(scale, offset.x()),
+                        y.mul_add(scale, offset.y()),
+                        z.mul_add(scale, offset.z()),
+                    )
+                };
+                check(
+                    &what,
+                    &topo,
+                    body,
+                    [6, 0, 1, 0],
+                    volume * scale.powi(3),
+                    &[
+                        (at(-8.0, 0.0, 5.0), true), // the block
+                        (at(0.0, 0.0, 6.0), false), // the dimple
+                        (at(1.0, 0.0, 3.0), true),  // under it, by the cut
+                        (at(1.9, 0.0, 9.0), false), // the dimple at the cut
+                        (at(3.0, 0.0, 3.0), false), // cut away
+                        (at(-7.0, 0.0, 9.5), true), // beside the dimple
+                    ],
+                );
+            }
+        }
+    }
+}

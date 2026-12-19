@@ -8638,10 +8638,15 @@ fn conic_arc_axis_extrema(curve: &EdgeCurve, t0: f64, t1: f64) -> Vec<Point3> {
 
 /// Pole-side axis of a spherical face, from its boundary winding: the summed
 /// `(midpoint − center) × chord` over the outer wire points from the sphere
-/// center into the face's hemisphere (negated for a reversed face). Returns
-/// `None` when the wire is degenerate or near-planar through the center, so the
-/// side is ambiguous. Shared by the broad-phase AABB and the section in-both
-/// filter so the two stay consistent.
+/// center into the face's hemisphere, reversed or not: a reversed face keeps
+/// its stored loops, and the side they wind is read against the stored
+/// (outward) sphere normal, as the classifiers read it since remus#2305.
+/// Negating it for a reversed face picked the opposite hemisphere for a ball
+/// cut out of another (a hollow ball's cavity), so a plane through the cavity
+/// was never sectioned against it. Returns `None` when the wire is degenerate
+/// or near-planar through the center, so the side is ambiguous. Shared by the
+/// broad-phase AABB and the section in-both filter so the two stay
+/// consistent.
 fn sphere_region_axis(
     topo: &Topology,
     face_id: FaceId,
@@ -8683,11 +8688,11 @@ fn sphere_region_axis(
         return Ok(None);
     }
     // Summed (midpoint − center) × chord around the closed loop ≈ 2·(area
-    // vector): its direction is the face's outward pole axis (negated for a
-    // reversed face). The cross products have units of length^2, so the
-    // degeneracy threshold is derived from the input magnitudes: `scale` sums
-    // each term's bound (|mid − center| · |chord|); a near-planar-through-center
-    // loop (ambiguous side) leaves `axis` small relative to it.
+    // vector): its direction is the face's outward pole axis. The cross
+    // products have units of length^2, so the degeneracy threshold is derived
+    // from the input magnitudes: `scale` sums each term's bound
+    // (|mid − center| · |chord|); a near-planar-through-center loop
+    // (ambiguous side) leaves `axis` small relative to it.
     let mut axis = Vec3::new(0.0, 0.0, 0.0);
     let mut scale = 0.0;
     let count = pts.len();
@@ -8699,9 +8704,6 @@ fn sphere_region_axis(
         let chord = b - a;
         scale += radial.length() * chord.length();
         axis += radial.cross(chord);
-    }
-    if face.is_reversed() {
-        axis = axis * -1.0;
     }
     let len = axis.length();
     if scale < tol.linear * tol.linear || len < scale * tol.linear {
