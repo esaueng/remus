@@ -565,8 +565,11 @@ pub(super) fn curve_pieces(
         // the trim: a fitted section can end a few tenths of a micron beside
         // the vertex it shares with a ruling, and the node keeps the
         // vertex. Chart those ends from the vertex, so the node's chart
-        // point and its 3D point are one point of the carrier.
-        let charted = |p3: Point3, near: Point2| -> Point2 {
+        // point and its 3D point are one point of the carrier, wherever that
+        // point, snapped, lies in the chart: a vertex a hair past a seam
+        // line it shares with the curve (2e-6 in angle on a radius-0.01
+        // wall, 2e-8 in length) keeps the curve's own end on the line.
+        let charted = |p3: Point3, near: Point2, within: [f64; 2]| -> Point2 {
             let (u, v) = carrier.project(p3);
             let unwrap = |x: f64, n: f64| x + TAU * ((n - x) / TAU).round();
             let v = if matches!(carrier, ChartCarrier::Torus(_)) {
@@ -574,17 +577,28 @@ pub(super) fn curve_pieces(
             } else {
                 v
             };
-            let q = Point2::new(unwrap(u, near.x()), v);
-            if (q - near).length() <= 1e-4 { q } else { near }
+            let q = snap(Point2::new(unwrap(u, near.x()), v), within);
+            let near = snap(near, within);
+            if (q - near).length() <= 1e-4 && chart.contains(q, 1e-9) {
+                q
+            } else {
+                near
+            }
         };
-        if k == 0 {
-            poly[0] = charted(p3_a, poly[0]);
-        }
-        if last_piece {
-            poly[last] = charted(p3_b, poly[last]);
-        }
-        poly[0] = snap(poly[0], if k == 0 { end_snap[0] } else { [1e-6; 2] });
-        poly[last] = snap(poly[last], if last_piece { end_snap[1] } else { [1e-6; 2] });
+        let (within_a, within_b) = (
+            if k == 0 { end_snap[0] } else { [1e-6; 2] },
+            if last_piece { end_snap[1] } else { [1e-6; 2] },
+        );
+        poly[0] = if k == 0 {
+            charted(p3_a, poly[0], within_a)
+        } else {
+            snap(poly[0], within_a)
+        };
+        poly[last] = if last_piece {
+            charted(p3_b, poly[last], within_b)
+        } else {
+            snap(poly[last], within_b)
+        };
         if !poly.iter().all(|&p| chart.contains(p, 1e-9)) {
             decline!();
         }
@@ -1304,6 +1318,71 @@ mod tests {
             1e-7,
         )
         .unwrap()
+    }
+
+    /// A section on a radius-0.01 wall from the `u = 0` seam ruling into
+    /// positive `u`, whose start vertex lies 2e-6 back across the seam in
+    /// angle (2e-8 in length): charted from the vertex its end would leave
+    /// the chart, so it keeps the curve's own end on the seam line.
+    #[test]
+    fn a_vertex_a_hair_past_the_seam_keeps_the_end_on_it() {
+        let r = 0.01_f64;
+        let carrier = ChartCarrier::Cylinder(
+            CylindricalSurface::with_ref_dir(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                r,
+                Vec3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let chart = PeriodicChart {
+            u_lo: 0.0,
+            u_hi: TAU,
+            v_lo: -20.0,
+            v_hi: 20.0,
+            periodic_u: true,
+            periodic_v: false,
+            v_angular: false,
+        };
+        // The ellipse `P(u) = r cos u x + r sin u y + r sin u z` at
+        // `t = u − π/2`, from `u = 0` to `u = 0.4`.
+        let major = Vec3::new(0.0, r, r);
+        let a = major.length();
+        let along = major * (1.0 / a);
+        let normal = along.cross(Vec3::new(-1.0, 0.0, 0.0));
+        let ellipse = remus_math::curves::Ellipse3D::new_with_ref(
+            Point3::new(0.0, 0.0, 0.0),
+            normal,
+            a,
+            r,
+            along,
+        )
+        .unwrap();
+        let curve = EdgeCurve::Ellipse(ellipse);
+        let (t0, t1) = (-FRAC_PI_2, 0.4 - FRAC_PI_2);
+        let on = |u: f64| Point3::new(r * u.cos(), r * u.sin(), r * u.sin());
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let end = curve.evaluate_with_endpoints(t1, o, o);
+        let pieces = curve_pieces(
+            &carrier,
+            &chart,
+            &CurveSpan {
+                curve: &curve,
+                t0,
+                t1,
+                start: on(-2e-6),
+                end,
+                pave_block_id: None,
+            },
+            1e-7,
+        );
+        assert!(pieces.is_some(), "the section is charted");
+        let first = pieces.unwrap()[0].poly[0];
+        assert!(
+            chart.contains(first, 1e-9) && first.x().min(TAU - first.x()) < 1e-6,
+            "the start stays on the seam line: {first:?}"
+        );
     }
 
     /// An end within tolerance of the seam is exempt from a cut only when
