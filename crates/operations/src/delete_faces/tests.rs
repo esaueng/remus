@@ -304,4 +304,19 @@ fn a_straight_edge_through_a_torus_tube_crosses_it_where_it_runs_deep() {
     let found = crossings(&carrier, &from_inside, 0.49, &side);
     assert_eq!(found.len(), 1, "{found:?}");
     assert!((found[0].x() - outer).abs() < 1e-9, "{found:?}");
+    // A chord rising at 0.15 from `x = −4` (1.9 outside the tube) through
+    // the left tube, which it enters less than the margin, to the core
+    // circle of the right one (0.5 inside) crosses the torus three times
+    // between its last stretch past the margin outside and its first past
+    // it inside, and every one of the three is a crossing.
+    let q = (4.0_f64 - 1.49 * 1.49).sqrt();
+    let rising = [
+        Point3::new(-4.0, 1.49, 0.15 * (-4.0 - q)),
+        Point3::new(q, 1.49, 0.0),
+    ];
+    let found = crossings(&carrier, &rising, 0.49, &side);
+    assert_eq!(found.len(), 3, "{found:?}");
+    for p in &found {
+        assert!(side(*p).abs() < 1e-9, "{p:?} off the torus");
+    }
 }

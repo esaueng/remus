@@ -458,7 +458,7 @@ pub(super) fn crossings(
         // each piece lies wholly past `+margin`, wholly past `−margin`, or
         // wholly within, and is read once at its middle. A crossing is where
         // the pieces past the margin change side; it lies in the gap between
-        // them, at the carrier's root there. Nothing is sampled or stepped,
+        // them, at every one of the carrier's roots there. Nothing is sampled or stepped,
         // so a shallow chord or a torus tube whose deepest point is far from
         // any middle is read alike, and nothing asks whether the line lies
         // on the carrier: one that does reads within the margin throughout.
@@ -497,13 +497,20 @@ pub(super) fn crossings(
             if let Some((was, from)) = last
                 && was != outside
             {
+                // Every root of the carrier in the gap: the line may cross
+                // it there more than once (in and out of a tube on the way),
+                // and a face's trim may hold any of them.
                 let to = pair[0];
-                let root = own
-                    .iter()
-                    .copied()
-                    .find(|&t| t >= from && t <= to)
-                    .unwrap_or(0.5 * (from + to));
-                out.push(at(root));
+                let before = out.len();
+                out.extend(
+                    own.iter()
+                        .copied()
+                        .filter(|&t| t >= from && t <= to)
+                        .map(at),
+                );
+                if out.len() == before {
+                    out.push(at(0.5 * (from + to)));
+                }
             }
             last = Some((outside, pair[1]));
         }
