@@ -336,9 +336,11 @@ fn extruded_hollow_box_is_valid() {
     );
     let face_id = topo.add_face(face);
 
-    // Extrude → genus-0 (V-E+F=2) with inner walls.
+    // A through-hole has genus one despite a raw V-E+F of two.
     let solid = crate::extrude::extrude(&mut topo, face_id, Vec3::new(0.0, 0.0, 1.0), 1.0).unwrap();
 
+    assert_eq!(euler_characteristic(&topo, solid).unwrap(), 2);
+    assert_eq!(solid_betti_numbers(&topo, solid).unwrap(), [1, 1, 0]);
     let report = validate_solid(&topo, solid).unwrap();
     assert!(
         report.is_valid(),
@@ -3117,4 +3119,83 @@ fn overlap_veto_reads_lidded_box_cut_caps() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn betti_periodic_edges_empty_and_cavity() {
+    use crate::primitives::{make_box, make_sphere, make_torus};
+    use crate::transform::transform_solid;
+    use remus_math::mat::Mat4;
+    let mut t = Topology::new();
+    let empty = t.add_empty_solid();
+    let ball = make_sphere(&mut t, 1., 8).unwrap();
+    let ring = make_torus(&mut t, 4., 1., 8).unwrap();
+    let body = make_box(&mut t, 12., 12., 12.).unwrap();
+    assert_eq!(solid_betti_numbers(&t, empty).unwrap(), [0, 0, 0]);
+    assert_eq!(solid_betti_numbers(&t, ball).unwrap(), [1, 0, 0]);
+    assert_eq!(solid_betti_numbers(&t, ring).unwrap(), [1, 1, 0]);
+    assert_eq!(solid_betti_numbers(&t, body).unwrap(), [1, 0, 0]);
+    transform_solid(&mut t, ring, &Mat4::translation(6., 6., 6.)).unwrap();
+    let cavity = t.solid(ring).unwrap().outer_shell();
+    for fid in t.shell(cavity).unwrap().faces().to_vec() {
+        let face = t.face_mut(fid).unwrap();
+        face.set_reversed(!face.is_reversed());
+    }
+    t.solid_mut(body).unwrap().add_inner_shell(cavity);
+    // A toroidal void contributes both one tunnel and one void.
+    assert_eq!(solid_betti_numbers(&t, body).unwrap(), [1, 1, 1]);
+}
+
+#[test]
+fn betti_disjoint_components_and_isolated_vertex_contacts() {
+    use crate::primitives::make_box;
+    use crate::transform::transform_solid;
+    use remus_math::mat::Mat4;
+    use remus_topology::{shell::Shell, solid::Solid};
+    let read = |origins: &[[f64; 3]]| {
+        let mut t = Topology::new();
+        let mut faces = Vec::new();
+        for &[x, y, z] in origins {
+            let cube = make_box(&mut t, 1., 1., 1.).unwrap();
+            transform_solid(&mut t, cube, &Mat4::translation(x, y, z)).unwrap();
+            faces.extend(explorer::solid_faces(&t, cube).unwrap());
+        }
+        let sh = t.add_shell(Shell::new(faces).unwrap());
+        let id = t.add_solid(Solid::new(sh, vec![]));
+        solid_betti_numbers(&t, id)
+    };
+    let a = [0.; 3];
+    let b = [1.; 3];
+    let c = [2., 0., 0.];
+    let d = [1., -1., -1.];
+    assert_eq!(read(&[a, c]).unwrap(), [2, 0, 0]);
+    assert_eq!(read(&[a, b]).unwrap(), [1, 0, 0]);
+    assert_eq!(read(&[a, [1., 1., 1.0_f64.next_up()]]).unwrap(), [2, 0, 0]);
+    assert_eq!(read(&[a, b, c, d]).unwrap(), [1, 1, 0]);
+    assert_eq!(read(&[c, d, b, a]).unwrap(), [1, 1, 0]);
+    // Edge contacts require an additional geometric proof.
+    assert!(matches!(
+        read(&[a, [1., 1., 0.]]),
+        Err(crate::OperationsError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn betti_rejects_reversed_and_repeated_faces() {
+    let mut t = Topology::new();
+    let body = crate::primitives::make_box(&mut t, 1., 2., 3.).unwrap();
+    let shell = t.solid(body).unwrap().outer_shell();
+    let f = t.shell(shell).unwrap().faces()[0];
+    let rev = t.face(f).unwrap().is_reversed();
+    t.face_mut(f).unwrap().set_reversed(!rev);
+    assert!(matches!(
+        solid_betti_numbers(&t, body),
+        Err(crate::OperationsError::Unsupported { .. })
+    ));
+    t.face_mut(f).unwrap().set_reversed(rev);
+    t.shell_mut(shell).unwrap().faces_mut()[1] = f;
+    assert!(matches!(
+        solid_betti_numbers(&t, body),
+        Err(crate::OperationsError::Unsupported { .. })
+    ));
 }
