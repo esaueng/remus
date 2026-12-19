@@ -21,13 +21,16 @@
 //!    could leave one outside or poking through. A cavity was disjoint from
 //!    every source outer face, so it is still disjoint from a result outer
 //!    face with the same exact content (`face_content_digest`); every other
-//!    result outer face must have a conservative box clear of the cavity's.
+//!    result outer face must have a box clear of the cavity's, each box read
+//!    from the face's carrier and its edges' conservative bounds, never from
+//!    a sampled trim (`sure_box`).
 //!    The cavity then meets no outer face, so one point of it classified
 //!    inside the outer shell alone places all of it inside. A cavity near a
 //!    changed face is refused even when it lies inside.
 
 use std::collections::BTreeSet;
 
+use remus_math::aabb::Aabb3;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -38,7 +41,7 @@ use remus_topology::solid::{Solid, SolidId};
 use crate::OperationsError;
 use crate::copy::copy_solid_between_with_entity_map;
 use crate::error_payloads::DeleteFacesError;
-use crate::measure::{conservative_face_set_bounding_box, face_content_digest};
+use crate::measure::face_content_digest;
 
 /// Deflection of the check mesh, relative to the part's diagonal.
 const MESH_DEFLECTION: f64 = 2e-3;
@@ -187,6 +190,7 @@ fn cavities_inside(
         return Ok(());
     }
     let tolerance = Tolerance::new().linear;
+    let unbounded = || "a face of the result has no certain bounds".to_string();
     let outer_faces = topo
         .shell(solid.outer_shell())
         .map_err(|e| read(&e))?
@@ -202,13 +206,24 @@ fn cavities_inside(
     let mut changed = Vec::new();
     for &face in &outer_faces {
         if !unchanged.contains(&face_content_digest(topo, face).map_err(|e| read(&e))?.0) {
-            changed.push(conservative_face_set_bounding_box(topo, &[face]).map_err(|e| read(&e))?);
+            changed.push(
+                sure_box(topo, face)
+                    .map_err(|e| read(&e))?
+                    .ok_or_else(unbounded)?,
+            );
         }
     }
     for &shell in &inner {
         let faces = topo.shell(shell).map_err(|e| read(&e))?.faces().to_vec();
-        let reach = conservative_face_set_bounding_box(topo, &faces)
-            .map_err(|e| read(&e))?
+        let mut reach: Option<Aabb3> = None;
+        for &face in &faces {
+            let bounds = sure_box(topo, face)
+                .map_err(|e| read(&e))?
+                .ok_or_else(unbounded)?;
+            reach = Some(reach.map_or(bounds, |r| r.union(bounds)));
+        }
+        let reach = reach
+            .ok_or_else(|| "the result has an empty cavity shell".to_string())?
             .expanded(tolerance);
         if changed.iter().any(|&bounds| bounds.intersects(reach)) {
             return Err("a cavity of the result comes near a face the delete changed".into());
@@ -252,6 +267,78 @@ fn cavities_inside(
         }
     }
     Ok(())
+}
+
+/// A box certainly holding `face`, from its carrier and its boundary's
+/// conservative edge bounds, never from sampled trims: a plane face lies in
+/// the hull of its edges; a sphere or torus face in its whole carrier; a
+/// cylinder or cone face in its carrier's whole circles over the axial range
+/// of its boundary (the axial coordinate has no extreme inside a face, and a
+/// cone's apex is added in case the face holds it); a NURBS face in its
+/// control hull. `None` when an edge or a NURBS hull has no certain bound.
+pub(super) fn sure_box(topo: &Topology, face: FaceId) -> Result<Option<Aabb3>, OperationsError> {
+    let data = topo.face(face)?;
+    let mut edges: Option<Aabb3> = None;
+    for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
+        for oriented in topo.wire(wire)?.edges() {
+            let bound = remus_check::distance::face_bounds::edge_span_bound(topo, oriented.edge())?;
+            if !bound.is_prunable() {
+                return Ok(None);
+            }
+            edges = Some(edges.map_or(bound.aabb(), |e| e.union(bound.aabb())));
+        }
+    }
+    let Some(edges) = edges else {
+        return Ok(None);
+    };
+    let corners = |b: Aabb3| {
+        (0..8).map(move |i| {
+            Point3::new(
+                if i & 1 == 0 { b.min.x() } else { b.max.x() },
+                if i & 2 == 0 { b.min.y() } else { b.max.y() },
+                if i & 4 == 0 { b.min.z() } else { b.max.z() },
+            )
+        })
+    };
+    let cube = |centre: Point3, half: f64| {
+        Aabb3::from_points([
+            centre + Vec3::new(-half, -half, -half),
+            centre + Vec3::new(half, half, half),
+        ])
+    };
+    // The range of `(p − origin) · axis` over the boundary's box.
+    let axial = |origin: Point3, axis: Vec3| {
+        corners(edges).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            let h = (p - origin).dot(axis);
+            (lo.min(h), hi.max(h))
+        })
+    };
+    let bounds = match data.surface() {
+        FaceSurface::Plane { .. } => edges,
+        FaceSurface::Sphere(s) => cube(s.center(), s.radius()),
+        FaceSurface::Torus(t) => cube(t.center(), t.major_radius() + t.minor_radius()),
+        FaceSurface::Cylinder(c) => {
+            let axis = c.axis();
+            let (lo, hi) = axial(c.origin(), axis);
+            cube(c.origin() + axis * lo, c.radius()).union(cube(c.origin() + axis * hi, c.radius()))
+        }
+        FaceSurface::Cone(c) => {
+            let axis = c.axis();
+            let (lo, hi) = axial(c.apex(), axis);
+            let radius = lo.abs().max(hi.abs()) * c.half_angle().tan().abs();
+            cube(c.apex() + axis * lo, radius)
+                .union(cube(c.apex() + axis * hi, radius))
+                .union(cube(c.apex(), 0.0))
+        }
+        FaceSurface::Nurbs(surface) => {
+            let hull = remus_geometry::bounds::surface::nurbs_surface_bounds(surface, None, None);
+            if !hull.is_prunable() {
+                return Ok(None);
+            }
+            hull.aabb()
+        }
+    };
+    Ok(Some(bounds.union(edges)))
 }
 
 /// An edge of `solid` crossing the interior of a planar face it does not

@@ -8,7 +8,7 @@ use remus_topology::Topology;
 use remus_topology::explorer::{face_vertices, solid_faces};
 use remus_topology::face::FaceId;
 
-use super::checks::{Expected, expected_change};
+use super::checks::{Expected, expected_change, sure_box};
 use super::{DeleteFacesError, DeleteRoute, delete_faces};
 use crate::OperationsError;
 use crate::primitives::make_box;
@@ -106,4 +106,65 @@ fn error_codes_and_kinds() {
         let wrapped: OperationsError = error.into();
         assert!(wrapped.to_string().starts_with("delete faces: "));
     }
+}
+
+#[test]
+fn a_trimmed_sphere_face_is_bounded_by_its_whole_carrier() {
+    // A radius-2 ball with a side cap cut off at x = -1.7, turned so the cut
+    // faces down and the polar axis lies along x, then moved out. Every point
+    // of the ball above the cut plane lies on its sphere face and must lie in
+    // that face's box, the top of the ball included; a box read from the
+    // face's sampled trim need not hold them.
+    use remus_math::mat::Mat4;
+    use remus_math::vec::{Point3, Vec3};
+    use remus_topology::face::FaceSurface;
+
+    let mut topo = Topology::new();
+    let ball = crate::primitives::make_sphere(&mut topo, 2.0, 8).unwrap();
+    let keep = make_box(&mut topo, 6.7, 10.0, 10.0).unwrap();
+    crate::transform::transform_solid(&mut topo, keep, &Mat4::translation(-1.7, -5.0, -5.0))
+        .unwrap();
+    let capped =
+        crate::boolean::boolean(&mut topo, crate::boolean::BooleanOp::Intersect, ball, keep)
+            .unwrap();
+    let place =
+        Mat4::translation(50.0, 30.0, 20.3) * Mat4::rotation_y(-std::f64::consts::FRAC_PI_2);
+    crate::transform::transform_solid(&mut topo, capped, &place).unwrap();
+    let centre = Point3::new(50.0, 30.0, 20.3);
+    let cut = 20.3 - 1.7;
+    let mut union: Option<remus_math::aabb::Aabb3> = None;
+    for face in solid_faces(&topo, capped).unwrap() {
+        let bounds = sure_box(&topo, face).unwrap().expect("bounded");
+        union = Some(union.map_or(bounds, |u| u.union(bounds)));
+    }
+    let union = union.unwrap().expanded(1e-9);
+    for i in 0..=32 {
+        for j in 0..64 {
+            let theta = std::f64::consts::PI * f64::from(i) / 32.0;
+            let phi = std::f64::consts::TAU * f64::from(j) / 64.0;
+            let p = centre
+                + Vec3::new(
+                    theta.sin() * phi.cos(),
+                    theta.sin() * phi.sin(),
+                    theta.cos(),
+                ) * 2.0;
+            if p.z() >= cut + 1e-6 {
+                assert!(union.contains_point(p), "{p:?} outside the faces' boxes");
+            }
+        }
+    }
+    // Each sphere face alone holds the top of the ball: the whole carrier is
+    // in its box.
+    let mut spheres = 0;
+    for face in solid_faces(&topo, capped).unwrap() {
+        if let FaceSurface::Sphere(_) = topo.face(face).unwrap().surface() {
+            spheres += 1;
+            let bounds = sure_box(&topo, face)
+                .unwrap()
+                .expect("bounded")
+                .expanded(1e-9);
+            assert!(bounds.contains_point(Point3::new(50.0, 30.0, 22.3)));
+        }
+    }
+    assert!(spheres > 0, "the ball keeps a sphere face");
 }
