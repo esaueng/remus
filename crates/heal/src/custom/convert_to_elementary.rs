@@ -469,9 +469,10 @@ fn mapped_trim(
 
 /// Whether the trimmed source is the segment from `start` to `end`: every
 /// pole of the spans its trim meets within `tolerance` of the line (so the
-/// whole trimmed curve is, by the convex hull), and the curve running along
-/// it from one end to the other without turning back, read at every knot
-/// and between.
+/// whole trimmed curve is, by the convex hull) and between its ends (so
+/// the curve never overshoots one), and the curve running along it from
+/// one end to the other without turning back, read at every knot and
+/// between.
 fn validate_line_conversion(
     edge_id: EdgeId,
     source: &remus_math::nurbs::curve::NurbsCurve,
@@ -496,17 +497,23 @@ fn validate_line_conversion(
             "edge {edge_id:?} has a weight that is not positive"
         )));
     };
+    // Within the tolerance of the segment, not only of its line: no pole
+    // past either end, so the curve cannot overshoot an end and come back.
+    let slack = tolerance / length_squared.sqrt();
     for pole in poles {
-        let (residual, _) = off_line(pole);
+        let (residual, fraction) = off_line(pole);
         if !residual.is_finite() || residual > tolerance {
             return Err(HealError::UpgradeFailed(format!(
                 "edge {edge_id:?} line conversion pole residual {residual} exceeds tolerance {tolerance}"
             )));
         }
+        if !fraction.is_finite() || fraction < -slack || fraction > 1.0 + slack {
+            return Err(HealError::UpgradeFailed(format!(
+                "edge {edge_id:?} line conversion pole lies past an end of the segment"
+            )));
+        }
     }
-    // Along the line: from 0 to 1 and never back by more than the
-    // tolerance.
-    let slack = tolerance / length_squared.sqrt();
+    // Along the line: never back by more than the tolerance.
     let mut previous = f64::NEG_INFINITY;
     for t in trim_parameters(&EdgeCurve::NurbsCurve(source.clone()), (t0, t1)) {
         let (_, fraction) = off_line(source.evaluate(t));
@@ -1032,5 +1039,38 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("pole residual"), "{error}");
+    }
+
+    #[test]
+    fn a_line_that_overshoots_its_end_between_samples_is_not_converted() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        // A quadratic Bézier along x with poles at 0, 1.001 and 1: it runs
+        // past x = 1 by about 1e-6 near its end and comes back, between the
+        // samples.
+        let nurbs = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.001, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+            ],
+            vec![1.0; 3],
+        )
+        .unwrap();
+        let mut topo = Topology::new();
+        let v0 = topo.add_vertex(Vertex::new(Point3::new(0.0, 0.0, 0.0), 1e-7));
+        let v1 = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, 0.0), 1e-7));
+        let edge = topo.add_edge(Edge::new(v0, v1, EdgeCurve::Line));
+        let error = validate_line_conversion(
+            edge,
+            &nurbs,
+            (0.0, 1.0),
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            1e-7,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("past an end"), "{error}");
     }
 }

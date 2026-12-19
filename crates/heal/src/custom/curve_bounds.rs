@@ -2,11 +2,10 @@
 //! carrier, for the elementary conversions.
 //!
 //! Where it can, a reading is a bound: a positive-weight NURBS curve lies
-//! in the convex hull of the poles of the knot spans its trim meets, and an
-//! analytic edge's distance from a plane has a closed form (a sinusoid for
-//! circles and ellipses, a quadratic for parabolas, `cosh`/`sinh` terms for
-//! hyperbolas) whose largest value over the trim lies at an end or at a
-//! critical point. Elsewhere the curve is sampled at every knot inside its
+//! in the convex hull of the poles of the knot spans its trim meets, and a
+//! line's, circle's or ellipse's distance from a plane has a closed form (a
+//! sinusoid for the conics) whose largest value over the trim lies at an
+//! end or at a critical point. Elsewhere the curve is sampled at every knot inside its
 //! trim and between them, and each sampled local peak is refined by a
 //! golden-section search between its neighbours, so a narrow bump between
 //! samples is not missed as long as some sample sees its slope.
@@ -35,17 +34,19 @@ pub(super) fn trim_poles(curve: &NurbsCurve, (t0, t1): (f64, f64)) -> Option<Vec
         return None;
     }
     let (low, high) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-    // First span: the last one starting at or before `low`.
-    let mut first = degree;
-    for span in degree..=last {
-        if knots[span] <= low {
+    // Every span that can hold a point of the trim, either side of a knot
+    // an end lands on (the evaluator takes the right-hand span there, a
+    // discontinuity at a repeated knot included): the first span ending at
+    // or after `low`, through the last one starting at or before `high`.
+    let mut first = last;
+    for span in (degree..=last).rev() {
+        if knots[span + 1] >= low {
             first = span;
         }
     }
-    // Last span: the first one ending at or after `high`.
-    let mut final_span = last;
-    for span in (degree..=last).rev() {
-        if knots[span + 1] >= high {
+    let mut final_span = degree;
+    for span in degree..=last {
+        if knots[span] <= high {
             final_span = span;
         }
     }
@@ -81,7 +82,10 @@ pub(super) fn trim_parameters(curve: &EdgeCurve, (t0, t1): (f64, f64)) -> Vec<f6
                 .filter(|knot| *knot > low && *knot < high),
         );
     }
-    remus_math::compact_sort::CompactSort::compact_sort_unstable_by(&mut breaks[..], f64::total_cmp);
+    remus_math::compact_sort::CompactSort::compact_sort_unstable_by(
+        &mut breaks[..],
+        f64::total_cmp,
+    );
     breaks.dedup();
     let mut values: Vec<f64> = Vec::with_capacity(breaks.len() * SPAN_SAMPLES + 1);
     for pair in breaks.windows(2) {
@@ -143,8 +147,8 @@ pub(super) fn refined_peak(parameters: &[f64], f: impl Fn(f64) -> f64) -> f64 {
 }
 
 /// An upper bound on the distance of a trimmed edge from the plane
-/// `normal · p = d`, or `None` when it has no closed form (a NURBS curve
-/// with a weight that is not positive).
+/// `normal · p = d`, or `None` when it has no closed form here (a NURBS
+/// curve with a weight that is not positive, a parabola or a hyperbola).
 pub(super) fn plane_offset_bound(
     curve: &EdgeCurve,
     domain: (f64, f64),
@@ -157,7 +161,8 @@ pub(super) fn plane_offset_bound(
     if !length.is_finite() || length == 0.0 {
         return None;
     }
-    let signed = |point: Point3| (normal.dot(Vec3::new(point.x(), point.y(), point.z())) - d) / length;
+    let signed =
+        |point: Point3| (normal.dot(Vec3::new(point.x(), point.y(), point.z())) - d) / length;
     let at = |t: f64| signed(curve.evaluate_with_endpoints(t, start, end));
     let (t0, t1) = domain;
     let (low, high) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
@@ -179,7 +184,11 @@ pub(super) fn plane_offset_bound(
         }
         EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => {
             // f(t) = c + A cos t + B sin t.
-            let (f0, f1, f2) = (at(0.0), at(std::f64::consts::FRAC_PI_2), at(std::f64::consts::PI));
+            let (f0, f1, f2) = (
+                at(0.0),
+                at(std::f64::consts::FRAC_PI_2),
+                at(std::f64::consts::PI),
+            );
             let c = 0.5 * (f0 + f2);
             let a = 0.5 * (f0 - f2);
             let b = f1 - c;
@@ -199,40 +208,10 @@ pub(super) fn plane_offset_bound(
             }
             largest + rounding(c.abs() + a.abs() + b.abs())
         }
-        EdgeCurve::Parabola(_) => {
-            // f(t) = c + p t + q t².
-            let (fm, f0, fp) = (at(-1.0), at(0.0), at(1.0));
-            let c = f0;
-            let p = 0.5 * (fp - fm);
-            let q = 0.5 * (fp + fm) - f0;
-            let value = |t: f64| (c + p * t + q * t * t).abs();
-            let mut largest = value(low).max(value(high));
-            if q != 0.0 {
-                let critical = -p / (2.0 * q);
-                if critical > low && critical < high {
-                    largest = largest.max(value(critical));
-                }
-            }
-            let reach = low.abs().max(high.abs());
-            largest + rounding(c.abs() + p.abs() * reach + q.abs() * reach * reach)
-        }
-        EdgeCurve::Hyperbola(_) => {
-            // f(t) = c + A cosh t + B sinh t.
-            let (fm, f0, fp) = (at(-1.0), at(0.0), at(1.0));
-            let a = (0.5 * (fp + fm) - f0) / (1.0_f64.cosh() - 1.0);
-            let c = f0 - a;
-            let b = 0.5 * (fp - fm) / 1.0_f64.sinh();
-            let value = |t: f64| (c + a * t.cosh() + b * t.sinh()).abs();
-            let mut largest = value(low).max(value(high));
-            if a != 0.0 && (b / a).abs() < 1.0 {
-                let critical = (-b / a).atanh();
-                if critical > low && critical < high {
-                    largest = largest.max(value(critical));
-                }
-            }
-            let reach = low.abs().max(high.abs()).cosh();
-            largest + rounding(c.abs() + (a.abs() + b.abs()) * reach)
-        }
+        // A parabola's or hyperbola's distance from a plane has at most
+        // one critical point, which the refined samples find; rebuilt from
+        // three readings its curvature can round away far from the origin.
+        EdgeCurve::Parabola(_) | EdgeCurve::Hyperbola(_) => return None,
     };
     bound.is_finite().then_some(bound)
 }
@@ -357,5 +336,70 @@ mod tests {
         .unwrap();
         // Height 0.5 + 0.6 sin t: largest 1.1.
         assert!((bound - 1.1).abs() < 1e-12, "{bound}");
+    }
+
+    #[test]
+    fn a_trim_ending_on_a_repeated_knot_reads_the_span_the_evaluator_takes() {
+        // Degree one, discontinuous at a full interior knot: height 0 on
+        // [0, 0.5), 1 from 0.5 on, and the evaluator at 0.5 reads 1.
+        let curve = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 0.5, 0.5, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.5, 0.0, 0.0),
+                Point3::new(0.5, 0.0, 1.0),
+                Point3::new(1.0, 0.0, 1.0),
+            ],
+            vec![1.0; 4],
+        )
+        .unwrap();
+        let end = curve.evaluate(0.5);
+        let edge = EdgeCurve::NurbsCurve(curve);
+        let bound = plane_offset_bound(
+            &edge,
+            (0.0, 0.5),
+            Point3::new(0.0, 0.0, 0.0),
+            end,
+            Vec3::new(0.0, 0.0, 1.0),
+            0.0,
+        )
+        .unwrap();
+        assert!(bound >= end.z(), "{bound} < {}", end.z());
+        // And from the left of the knot at the start.
+        let bound = plane_offset_bound(
+            &edge,
+            (0.5, 1.0),
+            end,
+            Point3::new(1.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        assert!(bound >= 1.0, "{bound}");
+    }
+
+    #[test]
+    fn a_far_parabola_is_sampled_not_rebuilt_from_rounded_readings() {
+        use remus_math::curves::Parabola3D;
+        // z = 1e16 + t² over [0, 1e8]: three readings about t = 0 all
+        // round to 1e16, but the trim's end stands at 2e16.
+        let parabola = Parabola3D::with_axes(
+            Point3::new(0.0, 0.0, 1e16),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            0.25,
+        )
+        .unwrap();
+        let edge = EdgeCurve::Parabola(parabola.clone());
+        let (start, end) = (parabola.evaluate(0.0), parabola.evaluate(1e8));
+        assert!(
+            plane_offset_bound(&edge, (0.0, 1e8), start, end, Vec3::new(0.0, 0.0, 1.0), 0.0)
+                .is_none()
+        );
+        let peak = refined_peak(&trim_parameters(&edge, (0.0, 1e8)), |t| {
+            edge.evaluate_with_endpoints(t, start, end).z().abs()
+        });
+        assert!((peak - 2e16).abs() <= 1e16 * 1e-12, "{peak}");
     }
 }

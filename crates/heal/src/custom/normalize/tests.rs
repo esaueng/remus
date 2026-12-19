@@ -375,8 +375,8 @@ fn an_edge_another_body_uses_is_left_as_it_is() {
         let data = topo.edge(edge).unwrap();
         let start = topo.vertex(data.start()).unwrap().point();
         let end = topo.vertex(data.end()).unwrap().point();
-        let line = NurbsCurve::new(1, vec![0.0, 0.0, 1.0, 1.0], vec![start, end], vec![1.0; 2])
-            .unwrap();
+        let line =
+            NurbsCurve::new(1, vec![0.0, 0.0, 1.0, 1.0], vec![start, end], vec![1.0; 2]).unwrap();
         let data = topo.edge_mut(edge).unwrap();
         data.set_curve(EdgeCurve::NurbsCurve(line));
         data.set_trim(Some((0.0, 1.0)));
@@ -416,3 +416,17 @@ fn a_zero_tolerance_reads_only_exact_carriers() {
     assert_eq!(report.converted(), 0);
 }
 
+#[test]
+fn a_gap_is_recorded_unless_the_source_already_had_it() {
+    use super::widened;
+    // Met its tolerance before, past it after: recorded.
+    assert!(widened(1.5e-6, 0.8e-6, 1e-6));
+    assert!(widened(1.5e-6, 0.0, 1e-6));
+    // Within its tolerance after: nothing to record.
+    assert!(!widened(0.9e-6, 0.0, 1e-6));
+    // A gap the source already had (an exact rim on a faceted wall), read
+    // again within the edge's own movement: left for validation to report.
+    assert!(!widened(9.11e-3 + 1e-9, 9.11e-3, 1e-7));
+    // Widened past that movement: recorded.
+    assert!(widened(9.11e-3 + 1e-6, 9.11e-3, 1e-7));
+}

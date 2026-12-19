@@ -90,7 +90,11 @@ pub fn recognize_surface(surface: &NurbsSurface, tolerance: f64) -> RecognizedSu
     // exchanged, so each fit runs once more on the exchanged surface. The
     // recognized carriers are point sets, independent of the parameters.
     let exchanged = std::cell::OnceCell::new();
-    let exchanged = || exchanged.get_or_init(|| exchange_parameters(surface)).as_ref();
+    let exchanged = || {
+        exchanged
+            .get_or_init(|| exchange_parameters(surface))
+            .as_ref()
+    };
     if let Some((origin, axis, radius)) = try_recognize_cylinder(surface, tolerance)
         .or_else(|| exchanged().and_then(|swapped| try_recognize_cylinder(swapped, tolerance)))
     {
@@ -1061,7 +1065,10 @@ mod tests {
             } => {
                 assert!((apex - base).length() < 1e-8, "apex {apex:?}");
                 assert!(found.dot(axis).abs() > 1.0 - 1e-12, "axis {found:?}");
-                assert!((found_angle - half_angle).abs() < 1e-9, "angle {found_angle}");
+                assert!(
+                    (found_angle - half_angle).abs() < 1e-9,
+                    "angle {found_angle}"
+                );
             }
             other => panic!("expected Cone, got {other:?}"),
         }

@@ -382,7 +382,11 @@ fn distance_to(surface: &FaceSurface, point: Point3) -> f64 {
             let length = normal.length();
             ((normal.dot(Vec3::new(point.x(), point.y(), point.z())) - d) / length).abs()
         }
-        _ => surface
+        FaceSurface::Nurbs(_)
+        | FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => surface
             .project_point(point)
             .and_then(|(u, v)| surface.evaluate(u, v))
             .map_or(f64::INFINITY, |foot| (foot - point).length()),
@@ -587,16 +591,25 @@ fn rebuild_pcurves(
     let (mut rebuilt, mut dropped) = (0, 0);
     for &(edge, face, forward) in uses {
         topo.remove_pcurve_oriented(edge, face, forward)?;
-        let exact = match topo.face(face)?.surface() {
-            FaceSurface::Plane { normal, d }
-                if matches!(
-                    topo.edge(edge)?.curve(),
-                    EdgeCurve::Line | EdgeCurve::Circle(_)
-                ) =>
-            {
-                crate::fix::edge::exact_plane_pcurve(topo, edge, forward, *normal, *d, tolerance)?
+        // Only a line or circle on a plane has an exact chart; every other
+        // use keeps its 3D edge as the authority.
+        let plane = match topo.face(face)?.surface() {
+            FaceSurface::Plane { normal, d } => Some((*normal, *d)),
+            FaceSurface::Nurbs(_)
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => None,
+        };
+        let charted = matches!(
+            topo.edge(edge)?.curve(),
+            EdgeCurve::Line | EdgeCurve::Circle(_)
+        );
+        let exact = match plane {
+            Some((normal, d)) if charted => {
+                crate::fix::edge::exact_plane_pcurve(topo, edge, forward, normal, d, tolerance)?
             }
-            _ => None,
+            Some(_) | None => None,
         };
         if let Some(pcurve) = exact {
             topo.set_pcurve_oriented(edge, face, forward, pcurve)?;
@@ -628,7 +641,10 @@ fn edges_used_elsewhere(topo: &Topology, solid: SolidId) -> Result<Vec<EdgeId>, 
     own.compact_sort_unstable_by_key(|face| face.index());
     let mut shared: Vec<EdgeId> = Vec::new();
     for (face_id, face) in topo.faces().iter() {
-        if own.binary_search_by_key(&face_id.index(), |face| face.index()).is_ok() {
+        if own
+            .binary_search_by_key(&face_id.index(), |face| face.index())
+            .is_ok()
+        {
             continue;
         }
         for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
@@ -695,8 +711,7 @@ fn edge_faces(
     // Ties only between identical handles, which `dedup` then removes.
     touched.compact_sort_unstable_by_key(|edge| edge.index());
     touched.dedup();
-    let mut incidence: Incidence =
-        touched.iter().map(|&edge| (edge, Vec::new())).collect();
+    let mut incidence: Incidence = touched.iter().map(|&edge| (edge, Vec::new())).collect();
     for face in solid_faces(topo, solid)? {
         let data = topo.face(face)?;
         for &wire in std::iter::once(&data.outer_wire()).chain(data.inner_wires()) {
@@ -749,16 +764,14 @@ fn raise_boundary_tolerances(
                     after.along
                 )));
             }
-            // Within the edge's own tolerance of where it was is where it
-            // was: the edge conversion moves it no farther.
-            if after.along > own.max(was + own) {
+            if widened(after.along, was, own) {
                 gap = gap.max(after.along);
             }
             for (now, then, slot, vertex_tolerance) in [
                 (after.start, before.start, &mut start_gap, start_tolerance),
                 (after.end, before.end, &mut end_gap, end_tolerance),
             ] {
-                if now.is_finite() && now > vertex_tolerance.max(prior(then) + vertex_tolerance) {
+                if now.is_finite() && widened(now, prior(then), vertex_tolerance) {
                     *slot = slot.max(now);
                 }
             }
@@ -775,6 +788,15 @@ fn raise_boundary_tolerances(
         }
     }
     Ok(raised)
+}
+
+/// Whether a gap `now` must be recorded in a tolerance `own`: past it, and
+/// either the entity met its tolerance before (`then <= own`) or the
+/// conversion widened a gap the source already had by more than the edge
+/// conversion's own movement (`own`). A gap the source had, unwidened, is
+/// left for validation to report, not hidden.
+fn widened(now: f64, then: f64, own: f64) -> bool {
+    now > own && (then <= own || now > then + own)
 }
 
 /// The size the default tolerance is read from: the diagonal of the box of
