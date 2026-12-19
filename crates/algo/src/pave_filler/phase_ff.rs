@@ -12300,6 +12300,176 @@ fn hits_are_boundary_vertices(
         .all(|(_, p)| corners.iter().any(|c| (*c - *p).length() <= reach)))
 }
 
+/// Whether the span `(t0, t1)` of `circle` lies certainly off plane face
+/// `fid`: its midpoint outside the face's outer wire, read exactly as lines
+/// and circular arcs, and no line or circle carrying an edge of that wire
+/// meeting the circle inside the span. A span whose midpoint lies outside
+/// but which dips into the face between crossings the collector merged
+/// meets an outline carrier inside it and is not read as off. `false` for a
+/// face that is not a plane, a circle off its plane, a wire with any other
+/// curve, a midpoint near the wire, any tangency or coincidence within ten
+/// linear tolerances, and a meet whose rounding bound reaches into the span
+/// past them.
+fn plane_span_off_outline(
+    topo: &Topology,
+    fid: FaceId,
+    circle: &remus_math::curves::Circle3D,
+    (t0, t1): (f64, f64),
+    tol: Tolerance,
+) -> Result<bool, AlgoError> {
+    use crate::builder::classify_2d::{PlanarLoopEdge, point_in_planar_loop};
+    use remus_math::vec::Point2;
+    let band = tol.linear * 10.0;
+    let face = topo.face(fid)?;
+    let FaceSurface::Plane { normal, .. } = face.surface() else {
+        return Ok(false);
+    };
+    if circle.normal().cross(*normal).length() > 1e-9 {
+        return Ok(false);
+    }
+    let (c, r) = (circle.center(), circle.radius());
+    let frame = crate::builder::plane_frame::PlaneFrame::from_normal_and_point(*normal, c);
+    let mut edges = Vec::new();
+    // Each outline carrier in the circle's own plane frame (centre at the
+    // origin): a line through two points, or a circle.
+    let mut lines: Vec<(Point2, Point2)> = Vec::new();
+    let mut circles: Vec<(Point2, f64)> = Vec::new();
+    // The largest coordinate or radius read: projected points carry
+    // rounding in proportion to it.
+    let magnitude = |p: Point3| p.x().abs().max(p.y().abs()).max(p.z().abs());
+    let mut scale = magnitude(c).max(r);
+    for oe in topo.wire(face.outer_wire())?.edges() {
+        let edge = topo.edge(oe.edge())?;
+        let (s3, e3) = (
+            topo.vertex(edge.start())?.point(),
+            topo.vertex(edge.end())?.point(),
+        );
+        scale = scale.max(magnitude(s3)).max(magnitude(e3));
+        if (s3 - c).dot(*normal).abs() > band || (e3 - c).dot(*normal).abs() > band {
+            return Ok(false);
+        }
+        match edge.curve() {
+            EdgeCurve::Line => lines.push((frame.project(s3), frame.project(e3))),
+            EdgeCurve::Circle(carrier) => {
+                if carrier.normal().cross(*normal).length() > 1e-9 {
+                    return Ok(false);
+                }
+                scale = scale.max(magnitude(carrier.center())).max(carrier.radius());
+                circles.push((frame.project(carrier.center()), carrier.radius()));
+            }
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return Ok(false),
+        }
+        // Only an edge with authoritative parameters is read: a circle's
+        // branch is not recoverable from its end points.
+        let Ok((u0, u1)) = edge.strict_domain() else {
+            return Ok(false);
+        };
+        let forward = oe.is_forward();
+        let at = |t: f64| {
+            let t = if forward { t } else { 1.0 - t };
+            edge.curve()
+                .evaluate_with_endpoints((u1 - u0).mul_add(t, u0), s3, e3)
+        };
+        let closed = edge.start() == edge.end();
+        let Some(projected) =
+            PlanarLoopEdge::project(edge.curve(), at, closed, &frame, tol.angular)
+        else {
+            return Ok(false);
+        };
+        edges.push(projected);
+    }
+    let mid = circle.evaluate((t0 + t1) * 0.5);
+    if edges.is_empty() || point_in_planar_loop(frame.project(mid), &edges, band) != Some(false) {
+        return Ok(false);
+    }
+    // Where the outline's carriers meet the section circle, each with a
+    // bound on its position's rounding; a tangency or coincidence the band
+    // cannot resolve declines.
+    //
+    // `delta` bounds the rounding of a projected coordinate, a distance
+    // between two of them and a radius. Each meet's bound carries it through
+    // the closed form: a meet of two circles of radius 1e8 whose centres lie
+    // 1.1 apart moves by units for a rounding of the centres, so such a span
+    // is never certified.
+    let eps = f64::EPSILON;
+    let delta = 16.0 * eps * scale;
+    let mut meets: Vec<(Point2, f64)> = Vec::new();
+    for (a, b) in lines {
+        let (dx, dy) = (b.x() - a.x(), b.y() - a.y());
+        let len = dx.hypot(dy);
+        if len <= band {
+            return Ok(false);
+        }
+        let (ux, uy) = (dx / len, dy / len);
+        let along = a.x().mul_add(ux, a.y() * uy);
+        let (fx, fy) = (along.mul_add(-ux, a.x()), along.mul_add(-uy, a.y()));
+        let dist = fx.hypot(fy);
+        if (dist - r).abs() <= band {
+            return Ok(false);
+        }
+        if dist < r {
+            let h = ((r - dist) * (r + dist)).sqrt();
+            // The foot moves by the points' rounding and by the direction's
+            // turn over `along`; the half chord by `dist / h` times the
+            // foot's distance error.
+            let err = delta * (3.0 + dist / h + (along.abs() + h) / len) + 4.0 * eps * r;
+            meets.push((Point2::new(h.mul_add(ux, fx), h.mul_add(uy, fy)), err));
+            meets.push((Point2::new(h.mul_add(-ux, fx), h.mul_add(-uy, fy)), err));
+        }
+    }
+    for (e, re) in circles {
+        let dist = e.x().hypot(e.y());
+        if dist <= band {
+            if (re - r).abs() <= band {
+                return Ok(false);
+            }
+            continue;
+        }
+        let (outer, inner) = (r + re, (r - re).abs());
+        if (dist - outer).abs() <= band || (dist - inner).abs() <= band {
+            return Ok(false);
+        }
+        if dist > outer || dist < inner {
+            continue;
+        }
+        // `r² − re²` as a product, so equal radii cancel exactly.
+        let squares = (r - re) * (r + re);
+        let a = dist.mul_add(dist, squares) / (2.0 * dist);
+        let h = ((r - a) * (r + a)).max(0.0).sqrt();
+        if h <= band {
+            return Ok(false);
+        }
+        // `a` moves by `|½ − (r² − re²) / 2d²|` times the centres' distance
+        // error and by `re / d` times the radius's; the half chord by
+        // `|a| / h` times that; the direction's turn by `(|a| + h) / d`.
+        let err_a = delta * ((0.5 - squares / (2.0 * dist * dist)).abs() + re / dist + 1.0)
+            + 4.0 * eps * dist.mul_add(dist, squares.abs()) / dist;
+        let err_h = err_a * a.abs() / h + 4.0 * eps * r;
+        let err = err_a + err_h + (a.abs() + h) * delta / dist;
+        let (ux, uy) = (e.x() / dist, e.y() / dist);
+        let (fx, fy) = (a * ux, a * uy);
+        meets.push((Point2::new(h.mul_add(-uy, fx), h.mul_add(ux, fy)), err));
+        meets.push((Point2::new(h.mul_add(uy, fx), h.mul_add(-ux, fy)), err));
+    }
+    let margin = band / r;
+    let width = t1 - t0;
+    // A meet is at an end when its whole uncertainty (its rounding bound,
+    // and the rounding of its angle) lies within the band of an end or off
+    // the span, read round the circle: no true meet then lies inside.
+    let (lo, hi) = (margin, width - margin);
+    Ok(meets.into_iter().all(|(q, err)| {
+        let reach = err / r + 4.0 * eps * std::f64::consts::TAU;
+        let t = circle.project(frame.evaluate(q.x(), q.y()));
+        let s = (t - t0).rem_euclid(std::f64::consts::TAU);
+        [s - std::f64::consts::TAU, s, s + std::f64::consts::TAU]
+            .into_iter()
+            .all(|x| x + reach <= lo || x - reach >= hi)
+    }))
+}
+
 /// Whether boundary/circle hits describe an inscribed polygon (the boundary
 /// is coincident with the section circle) rather than a small set of
 /// entry/exit crossings.
@@ -12491,6 +12661,16 @@ fn emit_split_circle_arcs(
     let disc_cap = contacts
         .face
         .and_then(|plane| disc_cap::DiscCap::read(topo, plane, circle, tol));
+    // A plane face's box is only a necessary condition too: the box of an
+    // end face split into a disc part and a rectangle part along a line
+    // holds both halves of a bore circle centred on that line, so the half
+    // on the rectangle would go to the disc part (and then be skipped as a
+    // duplicate for the rectangle). A plane face whose outline is lines and
+    // circular arcs proves a span off it when the span's midpoint lies
+    // outside and no outline carrier meets the circle within the span.
+    let span_off_outline = |fid: FaceId, span: (f64, f64)| {
+        plane_span_off_outline(topo, fid, circle, span, tol).unwrap_or(false)
+    };
 
     // Pass 1: determine which arcs survive the AABB filter, *before*
     // allocating any topology vertices. Otherwise dropping an arc could
@@ -12537,8 +12717,10 @@ fn emit_split_circle_arcs(
 
         let t_mid = (t0 + t1) * 0.5;
         let mid_3d = circle.evaluate(t_mid);
-        let on_pair =
-            in_both(mid_3d) && !disc_cap.as_ref().is_some_and(|cap| cap.span_off((t0, t1)));
+        let on_pair = in_both(mid_3d)
+            && !disc_cap.as_ref().is_some_and(|cap| cap.span_off((t0, t1)))
+            && !span_off_outline(face_a, (t0, t1))
+            && !span_off_outline(face_b, (t0, t1));
         let kept = match &plan {
             Some(plan) => {
                 let elsewhere = plane_section_certificate::Elsewhere::of(on_pair);
@@ -16545,3 +16727,6 @@ mod plane_hole_tests;
 
 #[cfg(test)]
 mod plane_section_oracle_tests;
+
+#[cfg(test)]
+mod span_off_outline_tests;
