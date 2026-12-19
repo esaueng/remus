@@ -46,7 +46,7 @@ built fresh at the edited dimension (relative error under `1e-6`).
 | Round boss | `defeature` | height: `move_faces`; radius: `resize_cylindrical_face` |
 | Rectangular pocket | `defeature` | depth: `move_faces` |
 | Rectangular pad | `defeature` | height: `move_faces` |
-| Through slot | **refused**: the split top faces would have to be merged | width: `move_faces` |
+| Through slot | **refused**: the split top faces would have to be merged (`delete_faces` since Phase 2a) | width: `move_faces` |
 | Spherical dimple | `defeature` | no resize route |
 | Fillet, straight edge | all three routes | radius: `resize_blend` |
 | Fillet, three edges at a corner (sphere corner) | blend group only | radius: `resize_blend` |
@@ -244,6 +244,25 @@ Faces a blend consumed whole cannot be recreated (Parasolid documents the
 same limit), so such a delete refuses with a typed reason.
 
 Tier: core (edits live handles and the journal).
+
+Phase 2 lands in slices:
+
+- **2a (done):** `remus_operations::delete_faces` with steps 1, 2, 4, 5, 6
+  and 7 for planar kept faces. A wound vertex on two kept planes slides
+  along their line to the one kept carrier of its gap it meets, or stays
+  where another wound vertex meets it head on (the two sides of a slot);
+  zero or several corners refuse `ambiguous_closure`. Kept faces of one
+  plane merge across the gap. A curved kept face, or a curved kept edge the
+  closure would re-trim, refuses `unsupported_neighbour`, after the blend
+  group, `remove_blends` and `defeature` routes have been tried as
+  fallbacks. The intrusion check of step 6 reads every result edge against
+  every planar result face's interior; curved faces are not read yet. The
+  feature matrix gains a `delete/delete_faces` row per case: every case but
+  the two pipe-tee fillets passes, the through slot included.
+- **2b:** analytic kept faces (step 3's exact pairs, run-out vertices),
+  which the pipe-tee fillets need.
+- **2c:** the independent witness rung (step 8).
+- WASM bindings follow with Phase 6.
 
 ### 3. Blend recognition from any source
 

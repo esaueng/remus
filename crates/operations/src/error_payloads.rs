@@ -3,7 +3,8 @@
 //! The error enum sits below every operation, so the types its variants embed
 //! must too (RFC 0007 stage 0). Each is re-exported at its original path:
 //! `heal::HealingReport`, `resize_blend::ResizeBlendError`,
-//! `blend_cluster::BlendClusterError`, `push_pull::AmbiguousRimBand`.
+//! `blend_cluster::BlendClusterError`, `push_pull::AmbiguousRimBand`,
+//! `delete_faces::DeleteFacesError`.
 
 use crate::RefusalKind;
 use remus_topology::edge::EdgeId;
@@ -407,6 +408,86 @@ impl BlendClusterError {
             Self::InvalidReblend { .. } => "blend-cluster-invalid-reblend",
             Self::ReblendFailed { .. } => "blend-cluster-reblend-failed",
             Self::NotPrepared { .. } => "blend-cluster-not-prepared",
+        }
+    }
+}
+
+/// Stable, machine-readable refusal from
+/// [`delete_faces`](crate::delete_faces::delete_faces).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DeleteFacesError {
+    /// The selection does not name a deletable set of faces: it is empty,
+    /// names a face that is not on the solid's outer shell (another solid's
+    /// face or a cavity face), would leave nothing, or the solid around it is
+    /// not edge-manifold.
+    #[error("invalid face selection: {reason}")]
+    InvalidSelection {
+        /// Refusal detail.
+        reason: String,
+    },
+    /// The kept faces around the gap close it in no way, or in more than
+    /// one way: a vertex whose extension meets no kept carrier, or several
+    /// at different points, or new edges the faces on either side do not
+    /// agree on. The closure is never chosen among several.
+    #[error("the gap closes in {closures} ways, not one: {reason}")]
+    AmbiguousClosure {
+        /// How many closures were found: zero, or two and more.
+        closures: usize,
+        /// What was ambiguous, naming the vertex or edge.
+        reason: String,
+    },
+    /// A kept face that borders the gap lies on a carrier the closure cannot
+    /// extend yet, and no other route removed the selection.
+    #[error("kept face {face} is a {surface}, which the closure does not extend: {detail}")]
+    UnsupportedNeighbour {
+        /// Arena index of the kept face.
+        face: usize,
+        /// Its surface type tag.
+        surface: &'static str,
+        /// The other routes' refusals.
+        detail: String,
+    },
+    /// The deleted faces include a blend that consumed a face whole: the
+    /// gap needs a face no kept carrier provides.
+    #[error("the deleted blend faces {faces:?} consumed a face the closure needs: {reason}")]
+    BlendConsumedFace {
+        /// Arena indices of the deleted faces at the open end.
+        faces: Vec<usize>,
+        /// Refusal detail.
+        reason: String,
+    },
+    /// A route built a closure that failed the result checks (validation,
+    /// a closed mesh, intrusion, or the sign of the volume change).
+    #[error("the {route} closure failed its checks: {reason}")]
+    CheckFailed {
+        /// The route whose result failed.
+        route: &'static str,
+        /// The first failed check.
+        reason: String,
+    },
+}
+
+impl DeleteFacesError {
+    /// Evidence behind this refusal.
+    #[must_use]
+    pub const fn refusal_kind(&self) -> RefusalKind {
+        match self {
+            Self::InvalidSelection { .. } => RefusalKind::InvalidInput,
+            Self::AmbiguousClosure { .. } | Self::CheckFailed { .. } => RefusalKind::Unproven,
+            Self::UnsupportedNeighbour { .. } => RefusalKind::Unsupported,
+            Self::BlendConsumedFace { .. } => RefusalKind::Limit,
+        }
+    }
+
+    /// Stable code used across the WASM boundary.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidSelection { .. } => "delete_faces:invalid_selection",
+            Self::AmbiguousClosure { .. } => "delete_faces:ambiguous_closure",
+            Self::UnsupportedNeighbour { .. } => "delete_faces:unsupported_neighbour",
+            Self::BlendConsumedFace { .. } => "delete_faces:blend_consumed_face",
+            Self::CheckFailed { .. } => "delete_faces:check_failed",
         }
     }
 }

@@ -1,0 +1,170 @@
+//! Unit tests for the face-set delete's routing and checks.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeSet;
+
+use remus_topology::Topology;
+use remus_topology::explorer::{face_vertices, solid_faces};
+use remus_topology::face::FaceId;
+
+use super::checks::{Expected, expected_change, sure_box};
+use super::{DeleteFacesError, DeleteRoute, delete_faces};
+use crate::OperationsError;
+use crate::primitives::make_box;
+
+fn top_face(topo: &Topology, solid: remus_topology::solid::SolidId, z: f64) -> FaceId {
+    solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&face| {
+            face_vertices(topo, face)
+                .unwrap()
+                .into_iter()
+                .all(|v| (topo.vertex(v).unwrap().point().z() - z).abs() < 1e-9)
+        })
+        .unwrap()
+}
+
+#[test]
+fn route_names_are_stable() {
+    assert_eq!(DeleteRoute::Closure.as_str(), "closure");
+    assert_eq!(DeleteRoute::BlendCluster.as_str(), "blend_cluster");
+    assert_eq!(DeleteRoute::RemoveBlends.as_str(), "remove_blends");
+    assert_eq!(DeleteRoute::Defeature.as_str(), "defeature");
+}
+
+#[test]
+fn a_box_face_bounds_a_growth() {
+    // Every edge of a box's top is convex: deleting it would add material
+    // (were there anything to close it with).
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, 2.0, 3.0, 4.0).unwrap();
+    let top = top_face(&topo, solid, 4.0);
+    let selected: BTreeSet<FaceId> = std::iter::once(top).collect();
+    assert_eq!(expected_change(&topo, solid, &selected), Expected::Grows);
+}
+
+#[test]
+fn a_box_top_is_refused_unchanged() {
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, 2.0, 3.0, 4.0).unwrap();
+    let top = top_face(&topo, solid, 4.0);
+    let slots = topo.allocated_slot_count();
+    let error = delete_faces(&mut topo, solid, &[top]).err().unwrap();
+    assert!(
+        matches!(
+            error,
+            OperationsError::DeleteFaces(DeleteFacesError::AmbiguousClosure { .. })
+        ),
+        "{error}"
+    );
+    assert_eq!(topo.allocated_slot_count(), slots);
+}
+
+#[test]
+fn error_codes_and_kinds() {
+    let cases = [
+        (
+            DeleteFacesError::InvalidSelection {
+                reason: String::new(),
+            },
+            "delete_faces:invalid_selection",
+        ),
+        (
+            DeleteFacesError::AmbiguousClosure {
+                closures: 2,
+                reason: String::new(),
+            },
+            "delete_faces:ambiguous_closure",
+        ),
+        (
+            DeleteFacesError::UnsupportedNeighbour {
+                face: 0,
+                surface: "cylinder",
+                detail: String::new(),
+            },
+            "delete_faces:unsupported_neighbour",
+        ),
+        (
+            DeleteFacesError::BlendConsumedFace {
+                faces: vec![1],
+                reason: String::new(),
+            },
+            "delete_faces:blend_consumed_face",
+        ),
+        (
+            DeleteFacesError::CheckFailed {
+                route: "closure",
+                reason: String::new(),
+            },
+            "delete_faces:check_failed",
+        ),
+    ];
+    for (error, code) in cases {
+        assert_eq!(error.code(), code);
+        let wrapped: OperationsError = error.into();
+        assert!(wrapped.to_string().starts_with("delete faces: "));
+    }
+}
+
+#[test]
+fn a_trimmed_sphere_face_is_bounded_by_its_whole_carrier() {
+    // A radius-2 ball with a side cap cut off at x = -1.7, turned so the cut
+    // faces down and the polar axis lies along x, then moved out. Every point
+    // of the ball above the cut plane lies on its sphere face and must lie in
+    // that face's box, the top of the ball included; a box read from the
+    // face's sampled trim need not hold them.
+    use remus_math::mat::Mat4;
+    use remus_math::vec::{Point3, Vec3};
+    use remus_topology::face::FaceSurface;
+
+    let mut topo = Topology::new();
+    let ball = crate::primitives::make_sphere(&mut topo, 2.0, 8).unwrap();
+    let keep = make_box(&mut topo, 6.7, 10.0, 10.0).unwrap();
+    crate::transform::transform_solid(&mut topo, keep, &Mat4::translation(-1.7, -5.0, -5.0))
+        .unwrap();
+    let capped =
+        crate::boolean::boolean(&mut topo, crate::boolean::BooleanOp::Intersect, ball, keep)
+            .unwrap();
+    let place =
+        Mat4::translation(50.0, 30.0, 20.3) * Mat4::rotation_y(-std::f64::consts::FRAC_PI_2);
+    crate::transform::transform_solid(&mut topo, capped, &place).unwrap();
+    let centre = Point3::new(50.0, 30.0, 20.3);
+    let cut = 20.3 - 1.7;
+    let mut union: Option<remus_math::aabb::Aabb3> = None;
+    for face in solid_faces(&topo, capped).unwrap() {
+        let bounds = sure_box(&topo, face).unwrap().expect("bounded");
+        union = Some(union.map_or(bounds, |u| u.union(bounds)));
+    }
+    let union = union.unwrap().expanded(1e-9);
+    for i in 0..=32 {
+        for j in 0..64 {
+            let theta = std::f64::consts::PI * f64::from(i) / 32.0;
+            let phi = std::f64::consts::TAU * f64::from(j) / 64.0;
+            let p = centre
+                + Vec3::new(
+                    theta.sin() * phi.cos(),
+                    theta.sin() * phi.sin(),
+                    theta.cos(),
+                ) * 2.0;
+            if p.z() >= cut + 1e-6 {
+                assert!(union.contains_point(p), "{p:?} outside the faces' boxes");
+            }
+        }
+    }
+    // Each sphere face alone holds the top of the ball: the whole carrier is
+    // in its box.
+    let mut spheres = 0;
+    for face in solid_faces(&topo, capped).unwrap() {
+        if let FaceSurface::Sphere(_) = topo.face(face).unwrap().surface() {
+            spheres += 1;
+            let bounds = sure_box(&topo, face)
+                .unwrap()
+                .expect("bounded")
+                .expanded(1e-9);
+            assert!(bounds.contains_point(Point3::new(50.0, 30.0, 22.3)));
+        }
+    }
+    assert!(spheres > 0, "the ball keeps a sphere face");
+}

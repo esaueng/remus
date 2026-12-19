@@ -9,7 +9,7 @@
 //!
 //! Rows, keyed under `feature/<case>/`: `import` (the round trip kept the
 //! feature's faces), `delete/defeature`, `delete/remove_blends`,
-//! `delete/blend_cluster` and `edit`.
+//! `delete/blend_cluster`, `delete/delete_faces` and `edit`.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -94,6 +94,9 @@ pub struct Case {
     pub p_new: f64,
     /// Selects the feature's faces after the round trip.
     pub region: Region,
+    /// Faces wholly inside this region are left out of the selection: a
+    /// face of the base part that `region` also holds.
+    pub keep: Option<Region>,
     /// The dimension edit.
     pub edit: Edit,
 }
@@ -259,6 +262,7 @@ pub fn cases() -> Vec<Case> {
             p: 5.0,
             p_new: 7.0,
             region: Region([24.0, 24.0, -0.1], [36.0, 36.0, 20.1]),
+            keep: None,
             edit: Edit::Radius(7.0),
         },
         Case {
@@ -273,6 +277,7 @@ pub fn cases() -> Vec<Case> {
             p: 8.0,
             p_new: 11.0,
             region: Region([24.0, 24.0, 11.9], [36.0, 36.0, 20.1]),
+            keep: None,
             edit: Edit::Move(Region([24.0, 24.0, 11.9], [36.0, 36.0, 12.1]), -3.0),
         },
         Case {
@@ -289,6 +294,7 @@ pub fn cases() -> Vec<Case> {
             p: 7.0,
             p_new: 8.0,
             region: Region([22.0, 22.0, -0.1], [38.0, 38.0, 20.1]),
+            keep: None,
             edit: Edit::Radius(8.0),
         },
         Case {
@@ -303,6 +309,7 @@ pub fn cases() -> Vec<Case> {
             p: 10.0,
             p_new: 15.0,
             region: Region([61.0, 21.0, 19.9], [79.0, 39.0, 30.1]),
+            keep: None,
             edit: Edit::Move(Region([61.0, 21.0, 29.9], [79.0, 39.0, 30.1]), 5.0),
         },
         Case {
@@ -317,6 +324,7 @@ pub fn cases() -> Vec<Case> {
             p: 8.0,
             p_new: 10.0,
             region: Region([61.0, 21.0, 19.9], [79.0, 39.0, 30.1]),
+            keep: None,
             edit: Edit::Radius(10.0),
         },
         Case {
@@ -331,6 +339,7 @@ pub fn cases() -> Vec<Case> {
             p: 6.0,
             p_new: 8.0,
             region: Region([35.0, 20.0, 13.9], [65.0, 40.0, 20.1]),
+            keep: None,
             edit: Edit::Move(Region([35.0, 20.0, 13.9], [65.0, 40.0, 14.1]), -2.0),
         },
         Case {
@@ -345,6 +354,7 @@ pub fn cases() -> Vec<Case> {
             p: 8.0,
             p_new: 12.0,
             region: Region([40.0, 20.0, 19.9], [60.0, 40.0, 28.1]),
+            keep: None,
             edit: Edit::Move(Region([40.0, 20.0, 27.9], [60.0, 40.0, 28.1]), 4.0),
         },
         Case {
@@ -359,6 +369,7 @@ pub fn cases() -> Vec<Case> {
             p: 10.0,
             p_new: 12.0,
             region: Region([-0.1, 25.0, 9.9], [100.1, 35.0, 20.1]),
+            keep: None,
             edit: Edit::Move(Region([-0.1, 34.9, 9.9], [100.1, 35.1, 20.1]), -2.0),
         },
         Case {
@@ -372,6 +383,7 @@ pub fn cases() -> Vec<Case> {
             p: 2.0,
             p_new: 3.0,
             region: Region([-0.1, -0.1, 16.9], [100.1, 3.1, 20.1]),
+            keep: None,
             edit: Edit::Blend,
         },
         Case {
@@ -385,6 +397,7 @@ pub fn cases() -> Vec<Case> {
             p: 3.0,
             p_new: 5.0,
             region: Region([-0.1, -0.1, 14.9], [100.1, 5.1, 20.1]),
+            keep: None,
             edit: Edit::Blend,
         },
         Case {
@@ -398,6 +411,8 @@ pub fn cases() -> Vec<Case> {
             p: 4.0,
             p_new: 6.0,
             region: Region([-0.1, 53.9, -0.1], [100.1, 60.1, 20.1]),
+            // The block's back face, which the round trims but did not make.
+            keep: Some(Region([3.9, 59.9, 3.9], [96.1, 60.1, 16.1])),
             edit: Edit::Blend,
         },
         Case {
@@ -411,6 +426,7 @@ pub fn cases() -> Vec<Case> {
             p: 1.0,
             p_new: 2.0,
             region: Region([22.0, 22.0, 15.9], [38.0, 38.0, 20.1]),
+            keep: None,
             edit: Edit::Blend,
         },
         Case {
@@ -424,6 +440,7 @@ pub fn cases() -> Vec<Case> {
             p: 2.0,
             p_new: 3.0,
             region: Region([57.0, 17.0, 19.9], [83.0, 43.0, 23.1]),
+            keep: None,
             edit: Edit::Blend,
         },
         Case {
@@ -437,6 +454,7 @@ pub fn cases() -> Vec<Case> {
             p: 1.0,
             p_new: 1.5,
             region: Region([22.0, 22.0, 17.9], [38.0, 38.0, 20.1]),
+            keep: None,
             edit: Edit::Blend,
         },
         Case {
@@ -452,6 +470,7 @@ pub fn cases() -> Vec<Case> {
             p: 8.0,
             p_new: 8.0,
             region: Region([41.0, 21.0, 11.9], [59.0, 39.0, 20.1]),
+            keep: None,
             edit: Edit::None,
         },
         Case {
@@ -462,6 +481,7 @@ pub fn cases() -> Vec<Case> {
             p: 4.0,
             p_new: 3.0,
             region: PIPE_TEE_BANDS,
+            keep: None,
             edit: Edit::Blend,
         },
         Case {
@@ -475,6 +495,7 @@ pub fn cases() -> Vec<Case> {
             p: 10.0,
             p_new: 8.0,
             region: PIPE_TEE_BANDS,
+            keep: None,
             edit: Edit::Blend,
         },
     ]
@@ -548,7 +569,11 @@ pub fn run_case(case: &Case, data: &Path) -> Vec<Row> {
         .map_err(|e| format!("build: {e}"))
         .and_then(|s| reimport(&native, s))
         .and_then(|(t, s)| {
-            let faces = faces_in(&t, s, case.region).map_err(|e| e.to_string())?;
+            let mut faces = faces_in(&t, s, case.region).map_err(|e| e.to_string())?;
+            if let Some(keep) = case.keep {
+                let kept = faces_in(&t, s, keep).map_err(|e| e.to_string())?;
+                faces.retain(|f| !kept.contains(f));
+            }
             if faces.is_empty() {
                 Err("no feature face in the region after the round trip".to_owned())
             } else {
@@ -576,7 +601,7 @@ pub fn run_case(case: &Case, data: &Path) -> Vec<Row> {
         .detail(format!("feature faces {kinds:?}")),
     ];
     let base = twin_volume(case.base, data, case.base_p.unwrap_or(case.p));
-    let deletes: [(&str, DeleteRoute); 3] = [
+    let deletes: [(&str, DeleteRoute); 4] = [
         ("defeature", |t, s, f| {
             remus_operations::defeature::defeature(t, s, f)
         }),
@@ -586,6 +611,9 @@ pub fn run_case(case: &Case, data: &Path) -> Vec<Row> {
         ("blend_cluster", |t, s, f| {
             let cluster = recognize_blend_cluster(t, s, f[0])?;
             remove_blend_cluster(t, s, &cluster).map(|r| r.solid)
+        }),
+        ("delete_faces", |t, s, f| {
+            remus_operations::delete_faces::delete_faces(t, s, f).map(|r| r.solid)
         }),
     ];
     for (route, delete) in deletes {

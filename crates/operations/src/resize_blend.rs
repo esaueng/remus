@@ -7244,6 +7244,7 @@ pub fn resize_blend_failure_code(error: &OperationsError) -> &'static str {
         | OperationsError::Algo(_)
         | OperationsError::Blend(_)
         | OperationsError::ChamferTangentChainRequired { .. }
+        | OperationsError::DeleteFaces(_)
         | OperationsError::Check(_)
         | OperationsError::Geometry(_)
         | OperationsError::Heal(_)
