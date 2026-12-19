@@ -148,14 +148,13 @@ fn prepared_full_turn_sleeve_refusals_preserve_the_live_arena() {
                 k.preview_prepared_group_edit_impl(prepared, radius)
             }
             .unwrap_err();
+            // Every radius is refused by the resize's volume oracle, R25
+            // too: its sleeve overlaps the neighbouring block, whose
+            // material the oracle counts twice.
             assert!(
                 error
                     .message()
-                    .contains(if radius.to_bits() == 25.0_f64.to_bits() {
-                        "exact-only"
-                    } else {
-                        "cylindrical resize produced volume"
-                    }),
+                    .contains("cylindrical resize produced volume"),
                 "{}",
                 error.message()
             );
