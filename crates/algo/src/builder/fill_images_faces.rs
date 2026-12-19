@@ -4161,6 +4161,66 @@ impl MaterialLoop {
         )
     }
 
+    /// The side of the loop at `q`, read on the one arc beside it where
+    /// [`MaterialLoop::exact_side`] leaves `q` undecided within the arc
+    /// band: the arc (or circle) is the only edge within sixteen bands of
+    /// `q`, `q` lies within two bands of its interior (farther than
+    /// thirty-two from its ends), so `q`'s foot on the circle lies on the
+    /// arc and the loop there is the arc alone. The sides read at two probes
+    /// four bands either side of the arc, on the ray from its centre through
+    /// `q`, are opposite; `q` takes the side of the probe on its own side of
+    /// the circle (a section dipping 5e-7 into a notch's circle runs in the
+    /// notch, one touching it from outside runs in the material). `None`
+    /// where any of that fails, or `q` lies on the circle within the
+    /// rounding of its coordinates.
+    fn side_beside_one_arc(&self, q: remus_math::vec::Point2) -> Option<bool> {
+        use crate::builder::classify_2d::PlanarLoopEdge;
+        let band = EXACT_ARC_BAND_FACTOR * self.line_band;
+        let edges = self.exact.as_ref()?;
+        let mut near = edges
+            .iter()
+            .filter(|&&edge| segment_to_loop_edge_distance(q, q, edge, band) <= 16.0 * band);
+        let (Some(&edge), None) = (near.next(), near.next()) else {
+            return None;
+        };
+        if segment_to_loop_edge_distance(q, q, edge, band) > 2.0 * band {
+            return None;
+        }
+        let (center, radius) = match edge {
+            PlanarLoopEdge::Segment(..) => return None,
+            PlanarLoopEdge::Circle { center, radius, .. } => (center, radius),
+            PlanarLoopEdge::Arc {
+                center,
+                radius,
+                start,
+                end,
+                ..
+            } => {
+                if (q - start).length() <= 32.0 * band || (q - end).length() <= 32.0 * band {
+                    return None;
+                }
+                (center, radius)
+            }
+        };
+        let offset = q - center;
+        let length = offset.length();
+        if radius <= 8.0 * band || length <= 8.0 * band {
+            return None;
+        }
+        let ray = offset * (1.0 / length);
+        let inner = self.exact_side(center + ray * (radius - 4.0 * band))?;
+        let outer = self.exact_side(center + ray * (radius + 4.0 * band))?;
+        if inner == outer {
+            return None;
+        }
+        let magnitude = center.x().abs().max(center.y().abs()) + radius + length;
+        let gap = length - radius;
+        if gap.abs() <= 64.0 * f64::EPSILON * magnitude {
+            return None;
+        }
+        Some(if gap < 0.0 { inner } else { outer })
+    }
+
     /// Whether the line through `a` and `b` truly crosses the loop at `q`:
     /// `q` lies within the arc band of exactly one of the loop's edges, that
     /// edge is an arc or a circle, `q` is farther than the band from its
@@ -4798,7 +4858,11 @@ fn clip_line_to_face_extent(
     // of 96 chords), so a window ending at the rim from a point between the
     // rim and a chord would read as outside and the section be dropped. A
     // midpoint the exact reading leaves undecided lies within its band of
-    // the outline. Where the one crossing is a true crossing of an arc of the
+    // the outline. Where only one arc of the outline lies beside it, the
+    // midpoint takes the side of that arc's circle it lies on
+    // (`side_beside_one_arc`): a section dipping 5e-7 into a notch's circle
+    // runs in the notch there. Otherwise, where the one crossing is a true
+    // crossing of an arc of the
     // outline (no tangency, no vertex), the windows either side of it lie on
     // opposite sides of the outline, so an undecided window takes the side
     // opposite its decided neighbour (a section from 1e-6 inside an r 19.5
@@ -4834,7 +4898,10 @@ fn clip_line_to_face_extent(
                 .windows(2)
                 .map(|w| {
                     let mid = line_start + line_dir * f64::midpoint(w[0], w[1]);
-                    m.outer.exact_side(m.frame.project(mid))
+                    let mid = m.frame.project(mid);
+                    m.outer
+                        .exact_side(mid)
+                        .or_else(|| m.outer.side_beside_one_arc(mid))
                 })
                 .collect();
             // With one crossing, an undecided window takes the side opposite
@@ -6417,22 +6484,16 @@ mod clip_tests {
         edge
     }
 
-    #[test]
-    fn single_tangent_touch_keeps_both_windows() {
-        // An r 5 disc with an r 1 notch about (0, 5) bitten out of its rim
-        // and a small hole at its centre. A section along y = 4 from
-        // x = −1/1024 to 1/8 touches the notch's circle at (0, 4) and lies
-        // in material on both sides of the touch; the short window beside
-        // it lies within the arc band of the notch. One touch is no
-        // crossing, so the window keeps its in-face reading.
-        let mut topo = Topology::new();
+    /// An r 5 disc with an r 1 notch about (0, 5) bitten out of its rim and
+    /// a small hole at its centre.
+    fn notched_disc(topo: &mut Topology) -> FaceId {
         let z = Vec3::new(0.0, 0.0, 1.0);
         let rim = Circle3D::new(Point3::new(0.0, 0.0, 0.0), z, 5.0).unwrap();
         let notch = Circle3D::new(Point3::new(0.0, 5.0, 0.0), z, 1.0).unwrap();
         let x = 0.99_f64.sqrt();
         let (p1, p2) = (Point3::new(x, 4.9, 0.0), Point3::new(-x, 4.9, 0.0));
-        let rim_edge = ccw_arc(&mut topo, &rim, p2, p1);
-        let mut notch_edge = ccw_arc(&mut topo, &notch, p2, p1);
+        let rim_edge = ccw_arc(topo, &rim, p2, p1);
+        let mut notch_edge = ccw_arc(topo, &notch, p2, p1);
         // Both arcs share their vertices.
         notch_edge.set_start(rim_edge.start());
         notch_edge.set_end(rim_edge.end());
@@ -6447,25 +6508,71 @@ mod clip_tests {
             )
             .unwrap(),
         );
-        let hole = closed_circle_wire(&mut topo, 0.5, true);
-        let face = topo.add_face(Face::new(
+        let hole = closed_circle_wire(topo, 0.5, true);
+        topo.add_face(Face::new(
             outer,
             vec![hole],
             FaceSurface::Plane { normal: z, d: 0.0 },
-        ));
+        ))
+    }
+
+    /// The length of `s..e` the clip keeps on `face`, in both directions.
+    fn kept_both_ways(topo: &Topology, face: FaceId, s: Point3, e: Point3) -> [f64; 2] {
+        [(s, e), (e, s)].map(|(s, e)| {
+            clip_line_to_face_boundary(topo, face, s, e, 1e-7)
+                .map_or(0.0, |out| out.iter().map(|(a, b)| (*b - *a).length()).sum())
+        })
+    }
+
+    #[test]
+    fn single_tangent_touch_keeps_both_windows() {
+        // A section along y = 4 from x = −1/1024 to 1/8 touches the notch's
+        // circle at (0, 4) and lies in material on both sides of the touch;
+        // the short window beside it lies within the arc band of the notch.
+        // One touch is no crossing, so the window keeps its in-face reading.
+        let mut topo = Topology::new();
+        let face = notched_disc(&mut topo);
         let (s, e) = (
             Point3::new(-1.0 / 1024.0, 4.0, 0.0),
             Point3::new(0.125, 4.0, 0.0),
         );
-        for (s, e) in [(s, e), (e, s)] {
-            let out = clip_line_to_face_boundary(&topo, face, s, e, 1e-7);
-            assert!(out.is_some(), "{s:?}..{e:?} dropped");
-            let kept: f64 = out.unwrap().iter().map(|(a, b)| (*b - *a).length()).sum();
+        for kept in kept_both_ways(&topo, face, s, e) {
             assert!(
                 ((s - e).length() - kept).abs() < 1e-12,
-                "{s:?}..{e:?} kept {kept} of {}",
+                "kept {kept} of {}",
                 (s - e).length()
             );
+        }
+    }
+
+    #[test]
+    fn shallow_dip_into_a_notch_drops_the_window_in_it() {
+        // A section along y = 4 + 5e-7 from x = −1/8 to 0 enters the notch's
+        // circle (5e-7 deep, inside the arc band) near x = −0.001 and ends
+        // in the notch: the short window is air, though within the band of
+        // the notch's arc. The long window stays; only it is kept. A section
+        // 5e-7 below y = 4 never reaches the notch and is kept whole.
+        let mut topo = Topology::new();
+        let face = notched_disc(&mut topo);
+        let depth = 5e-7_f64;
+        let enters = -(1.0 - (1.0 - depth) * (1.0 - depth)).sqrt();
+        let (s, e) = (
+            Point3::new(-0.125, 4.0 + depth, 0.0),
+            Point3::new(0.0, 4.0 + depth, 0.0),
+        );
+        for kept in kept_both_ways(&topo, face, s, e) {
+            assert!(
+                (kept - (enters + 0.125)).abs() < 1e-9,
+                "kept {kept}, material {}",
+                enters + 0.125
+            );
+        }
+        let (s, e) = (
+            Point3::new(-0.125, 4.0 - depth, 0.0),
+            Point3::new(0.0, 4.0 - depth, 0.0),
+        );
+        for kept in kept_both_ways(&topo, face, s, e) {
+            assert!((kept - 0.125).abs() < 1e-12, "kept {kept} of 0.125");
         }
     }
 
