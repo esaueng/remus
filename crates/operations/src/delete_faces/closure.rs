@@ -2,7 +2,8 @@
 //!
 //! The gap the deleted faces leave is closed from the kept faces around it,
 //! each grown within its own carrier: a plane, cylinder, cone, sphere or
-//! torus (a NURBS kept face is refused).
+//! torus. For a NURBS neighbour, the separate exact case in `untrim`
+//! removes whole inner wires without moving a vertex or fitting a curve.
 //!
 //! 1. **Wound.** The edges between deleted and kept faces, chained into
 //!    loops in the direction their kept faces use them. Where several wound
@@ -65,10 +66,13 @@
 //!    same two faces in a line are joined. The result is built on a private
 //!    arena and copied into the caller's.
 //!
-//! Anything outside this (a NURBS kept face, a pair of carriers with no
+//! Anything outside this (a partial NURBS rim, a pair of carriers with no
 //! closed-form intersection here, a closure the classes do not agree on)
 //! is refused with a typed reason; nothing is written to the caller's arena
 //! before the result is complete. New and re-cut edges carry no pcurves.
+
+mod untrim;
+pub(super) use untrim::removes_nurbs_trim;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
@@ -281,6 +285,8 @@ struct Analysis {
     wound_edge: BTreeMap<EdgeId, Option<usize>>,
     /// Result faces: representative source face, members, cycles (outer first).
     groups: Vec<Group>,
+    /// Inner wires to omit by index on copies whose other trims stay intact.
+    untrim: BTreeMap<FaceId, BTreeSet<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -420,6 +426,14 @@ fn analyse(
     }
     let wound_set: BTreeSet<EdgeId> = wounds.iter().map(|w| w.edge).collect();
     let wound_vertices: BTreeSet<VertexId> = wounds.iter().map(|w| w.from).collect();
+
+    // Do this before classifying any carrier. An entire inner rim can
+    // disappear without needing any carrier-carrier intersection.
+    for wound in &wounds {
+        if matches!(topo.face(wound.kept)?.surface(), FaceSurface::Nurbs(_)) {
+            return untrim::analyse(topo, outer_faces, selected, &wounds, &kept_at, wound.kept);
+        }
+    }
 
     // Edge-connected components of the deleted faces.
     let selected_list: Vec<FaceId> = selected.iter().copied().collect();
@@ -1136,6 +1150,7 @@ fn analyse(
         kept_edge,
         wound_edge,
         groups,
+        untrim: BTreeMap::new(),
     };
     join_collinear(&mut analysis, eps);
     Ok(analysis)
@@ -2214,6 +2229,17 @@ fn build(
         });
     }
     let mut result_face_of: BTreeMap<FaceId, FaceId> = BTreeMap::new();
+    for (&source, omit) in &analysis.untrim {
+        let face = copy_face(source)?;
+        let data = work.face(face)?;
+        let inner = data
+            .inner_wires()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &wire)| (!omit.contains(&i)).then_some(wire))
+            .collect();
+        work.set_face_boundary_wires(face, data.outer_wire(), inner)?;
+    }
     for group in &analysis.groups {
         // Cycles run the way the face's material turns; a reversed face
         // stores its wires the way its surface turns.

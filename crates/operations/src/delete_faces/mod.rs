@@ -7,7 +7,9 @@
 //! faces may come from an import.
 //!
 //! The closure is tried first, then the specialised routes, each in its own
-//! transaction:
+//! transaction. When the selection consumes an entire inner wire on a
+//! NURBS face, only the closure can certify the exposed patch and its
+//! refusal is final.
 //!
 //! 1. [`DeleteRoute::Closure`]: the general closure of analytic kept faces
 //!    (planes, cylinders, cones, spheres and tori; see the `closure`
@@ -15,8 +17,9 @@
 //!    next kept carrier, new edges are arcs of the exact curves where two
 //!    kept carriers meet, kept faces of one carrier on either side of the
 //!    gap merge across it, and every ambiguity is refused rather than
-//!    resolved by choice. A NURBS kept face, or a pair of carriers whose
-//!    intersection has no closed form here, is refused.
+//!    resolved by choice. A NURBS graph can recover a whole inner trim
+//!    within its existing domain. Other NURBS extensions and intersections
+//!    without a closed form here are refused.
 //! 2. [`DeleteRoute::BlendCluster`]: the selection is exactly a recognized
 //!    blend group, or a dependency-closed part of one, removed to its sharp
 //!    parent (curved supports included).
@@ -63,7 +66,7 @@ pub use witness::WitnessVerdict;
 /// The route that built a face-set delete's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteRoute {
-    /// The general closure of analytic kept faces.
+    /// Closure on analytic carriers or by removing complete inner trims.
     Closure,
     /// Removal of a recognized blend group (or a dependency-closed part of
     /// one) to its sharp parent.
@@ -162,6 +165,11 @@ pub fn delete_faces(
         Err(error) => error,
     };
 
+    // A fallback can also drop a whole inner wire, but it cannot prove
+    // the previously hidden spline patch is clear of the rest of the body.
+    if closure::removes_nurbs_trim(topo, solid, &selected)? {
+        return Err(closure_error);
+    }
     let mut declined: Vec<String> = Vec::new();
     for route in [
         DeleteRoute::BlendCluster,

@@ -1,6 +1,7 @@
 # Editing features of imported solids
 
-Status: approved 2026-12-18. Phase 0 done (#2503). Phase 1 in progress.
+Status: approved 2026-12-18. Phases 0 and 1 landed (#2503, #2512).
+Phase 2's native slices landed (#2523, #2534, #2537). Phase 3 is in progress.
 
 Goal: a user imports a STEP file into OpenZCAD, selects any face, and gets
 the feature it belongs to with its dimensions. They can then delete that
@@ -304,6 +305,29 @@ Phase 2 lands in slices:
   closure deletes (now `pass`) and declines on 41 (28 with mixed convexity,
   13 past the cell depth), disagreeing on none.
 - WASM bindings follow with Phase 6.
+
+#### Phase 3a. Removing complete inner trims
+
+A blind pocket or through cut can hide part of a spline that is already
+in the file. If every rim is a complete inner wire, `delete_faces` can
+expose that part by dropping the wire on a copy, preserving the surface
+and every remaining trim. A through cut may have a plane on the other
+side. No new intersection or extrapolation is needed.
+
+The exact case in `delete_faces/closure/untrim.rs` requires a continuous,
+clamped spline with equal positive weights. Two world coordinates must be
+strictly monotone functions of separate parameters, proved from the
+control net. This makes the surface a graph even inside the hole. The
+projected rim must lie strictly inside its domain. The rim bounds the
+footprint of the recovered patch, and the control hull bounds its height.
+The patch box must clear all other surviving outer faces. The usual cavity,
+validation, mesh and volume checks still apply. The independent boolean
+witness declines on a spline neighbour. A fallback cannot override refusal
+of a whole NURBS rim.
+
+Partial rims, general rational or rotated supports outside this graph
+test, and sampled section curves with certified branch counts and error
+bounds remain open. Tier: core (face and boundary history).
 
 ### 3. Blend recognition from any source
 
