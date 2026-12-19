@@ -9,11 +9,14 @@
 //! The closure is tried first, then the specialised routes, each in its own
 //! transaction:
 //!
-//! 1. [`DeleteRoute::Closure`]: the general closure of planar kept faces
-//!    (see the `closure` module): vertices on two kept planes slide along
-//!    their line to the next kept carrier, kept faces of one plane on either
-//!    side of the gap merge across it, and every ambiguity is refused rather
-//!    than resolved by choice.
+//! 1. [`DeleteRoute::Closure`]: the general closure of analytic kept faces
+//!    (planes, cylinders, cones, spheres and tori; see the `closure`
+//!    module): wound vertices slide along their kept edges' carriers to the
+//!    next kept carrier, new edges are arcs of the exact curves where two
+//!    kept carriers meet, kept faces of one carrier on either side of the
+//!    gap merge across it, and every ambiguity is refused rather than
+//!    resolved by choice. A NURBS kept face, or a pair of carriers whose
+//!    intersection has no closed form here, is refused.
 //! 2. [`DeleteRoute::BlendCluster`]: the selection is exactly a recognized
 //!    blend group, or a dependency-closed part of one, removed to its sharp
 //!    parent (curved supports included).
@@ -24,7 +27,8 @@
 //!
 //! Every route's result passes the same checks (see the `checks` module):
 //! both validators, a closed manifold mesh, the volume change the wound
-//! edges call for, and no edge through a planar face's interior. When every
+//! edges call for, and no edge through the interior of a kept face whose
+//! carrier it crosses. When every
 //! route declines, the closure's typed refusal is returned (with the other
 //! routes' reasons in its detail where it names an unsupported neighbour),
 //! and the arena is as it was.
@@ -36,6 +40,7 @@
 //! Tier: core (it edits the live session's solids and records their
 //! evolution).
 
+mod carrier;
 mod checks;
 mod closure;
 #[cfg(test)]
@@ -56,7 +61,7 @@ use crate::evolution::EvolutionMap;
 /// The route that built a face-set delete's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteRoute {
-    /// The general closure of planar kept faces.
+    /// The general closure of analytic kept faces.
     Closure,
     /// Removal of a recognized blend group (or a dependency-closed part of
     /// one) to its sharp parent.
