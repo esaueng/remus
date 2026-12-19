@@ -1,11 +1,12 @@
-//! An open pocket interrupts a straight edge shared by a spline graph and
+//! An open pocket interrupts an edge shared by a spline graph and
 //! a plane. The plane fixes a footprint coordinate at its extreme, so it
-//! meets the graph on exactly one clamped end row or column. If that entire
-//! section is straight, there is only one segment between the shoulders.
+//! meets the graph on exactly one clamped end row or column. Strict monotonicity
+//! gives a unique subcurve between the shoulders.
 //! No extrapolation, sampled intersection or change to a kept edge.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use remus_math::nurbs::{curve::NurbsCurve, surface::NurbsSurface};
 use remus_math::{aabb::Aabb3, tolerance::Tolerance, vec::Point3};
 use remus_topology::{
     Topology,
@@ -82,6 +83,61 @@ fn split(
     })
 }
 
+struct Section {
+    along: usize,
+    reach: Aabb3,
+    curve: Option<NurbsCurve>,
+}
+
+/// The clamped boundary has the varying direction's knots. At a knot
+/// of multiplicity p the curve interpolates its corresponding control.
+/// Two such knots around one nonempty span isolate a Bézier curve, so
+/// the original controls suffice even for a nonuniform parametrisation.
+#[allow(clippy::float_cmp)]
+fn boundary_span(
+    surface: &NurbsSurface,
+    varies_u: bool,
+    row: &[Point3],
+    ends: [Point3; 2],
+    h: usize,
+    wall_below: bool,
+) -> Option<NurbsCurve> {
+    let (p, knots) = if varies_u {
+        (surface.degree_u(), surface.knots_u())
+    } else {
+        (surface.degree_v(), surface.knots_v())
+    };
+    let i = row.iter().position(|pt| ends.contains(pt))?;
+    let j = i + p;
+    let span = row.get(i..=j)?;
+    let z = ends[0].0[h];
+    if !ends.contains(&row[j])
+        || row[i] == row[j]
+        || row[..i].iter().chain(&row[j + 1..]).any(|q| q.0[h] != z)
+        || span
+            .iter()
+            .any(|q| if wall_below { q.0[h] < z } else { q.0[h] > z })
+    {
+        return None;
+    }
+    let (lo, hi) = (knots[j], knots[j + 1]);
+    if lo >= hi
+        || !knots[i + 1..=j].iter().all(|&k| k == lo)
+        || !knots[j + 1..=j + p].iter().all(|&k| k == hi)
+    {
+        return None;
+    }
+    let mut clamped = vec![lo; p + 1];
+    clamped.extend(std::iter::repeat_n(hi, p + 1));
+    NurbsCurve::new(
+        p,
+        clamped,
+        span.to_vec(),
+        vec![surface.weights()[0][0]; p + 1],
+    )
+    .ok()
+}
+
 /// Coordinates defining the line must agree exactly, including on a
 /// hidden bow smaller than the modelling tolerance. Signed zeros agree.
 #[allow(clippy::float_cmp)]
@@ -92,7 +148,7 @@ fn section(
     b: Point3,
     top: &Run,
     side: &Run,
-) -> Option<(usize, Aabb3)> {
+) -> Option<Section> {
     let (FaceSurface::Nurbs(surface), FaceSurface::Plane { normal, d }) = (roof, wall) else {
         return None;
     };
@@ -107,16 +163,6 @@ fn section(
         || b.0[fixed] != level
         || b.0[h] != z
         || (level != bounds.min.0[fixed] && level != bounds.max.0[fixed])
-    {
-        return None;
-    }
-    // Strict monotonicity identifies the entire end row (or column)
-    // even with reversed parameters. Its convex hull is on this line.
-    if surface
-        .control_points()
-        .iter()
-        .flatten()
-        .any(|p| p.0[fixed] == level && p.0[h] != z)
     {
         return None;
     }
@@ -145,7 +191,32 @@ fn section(
     );
     reach.min.0[h] = reach.min.0[h].min(bounds.min.0[h]);
     reach.max.0[h] = reach.max.0[h].max(bounds.max.0[h]);
-    Some((along, reach.expanded(eps)))
+    let row: Vec<_> = surface
+        .control_points()
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|p| p.0[fixed] == level)
+        .collect();
+    let curve = if row.iter().all(|p| p.0[h] == z) {
+        None
+    } else {
+        // The side run lies strictly on one side of the shoulder chord.
+        // Keep the entire Bézier hull on the other side.
+        Some(boundary_span(
+            surface,
+            along == u,
+            &row,
+            [a, b],
+            h,
+            side.interior[0].0[h] < z,
+        )?)
+    };
+    Some(Section {
+        along,
+        reach: reach.expanded(eps),
+        curve,
+    })
 }
 
 pub(super) fn analyse(
@@ -187,7 +258,11 @@ pub(super) fn analyse(
     }
     let a = topo.vertex(top.start)?.point();
     let b = topo.vertex(top.end)?.point();
-    let (along, reach) = section(
+    let Section {
+        along,
+        reach,
+        curve,
+    } = section(
         topo.face(roof)?.surface(),
         topo.face(wall)?.surface(),
         a,
@@ -195,7 +270,9 @@ pub(super) fn analyse(
         &top,
         &side,
     )
-    .ok_or_else(|| refuse("no unique straight section on the NURBS graph boundary"))?;
+    .ok_or_else(|| {
+        refuse("no unique straight section or certified boundary span on the NURBS graph boundary")
+    })?;
     // Only the two continuing line segments may touch the restored
     // patches. They must run away from the gap, never double back into it.
     for (v, p, q) in [(top.start, a, b), (top.end, b, a)] {
@@ -237,6 +314,16 @@ pub(super) fn analyse(
             return Err(refuse("the restored notch may meet another kept face"));
         }
     }
+    // Keep increasing knot order. Reverse the uses instead of reflecting
+    // the knots and introducing rounding into the recovered section.
+    let reverse = curve.as_ref().is_some_and(|c| c.control_points()[0] == b);
+    let mid = curve.as_ref().map_or_else(
+        || a + (b - a) * 0.5,
+        |c| {
+            let (lo, hi) = c.domain();
+            c.evaluate(lo.midpoint(hi))
+        },
+    );
     let node = |v, point| Node {
         point,
         keep: Some(v),
@@ -254,12 +341,12 @@ pub(super) fn analyse(
         nodes: vec![node(top.start, a), node(top.end, b)],
         node_of: BTreeMap::new(),
         edges: vec![ResultEdge {
-            a: 0,
-            b: 1,
-            kind: EdgeKind::New,
-            line: true,
+            a: usize::from(reverse),
+            b: usize::from(!reverse),
+            line: curve.is_none(),
+            kind: curve.map_or(EdgeKind::New, |c| EdgeKind::Section(Box::new(c))),
             arc: None,
-            mid: a + (b - a) * 0.5,
+            mid,
             sources: wounds.iter().map(|w| w.edge).collect(),
             alive: true,
             joined_into: None,
@@ -268,8 +355,35 @@ pub(super) fn analyse(
         wound_edge: wounds.iter().map(|w| (w.edge, Some(0))).collect(),
         groups: Vec::new(),
         untrim: BTreeMap::from([
-            (roof, bridge(top.kept, true)),
-            (wall, bridge(side.kept, forward)),
+            (roof, bridge(top.kept, !reverse)),
+            (wall, bridge(side.kept, forward != reverse)),
         ]),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn shoulder_controls_alone_do_not_certify_a_span() {
+        let row: Vec<_> = (0..7)
+            .map(|i| Point3::new(f64::from(i), 0., if i == 3 { 1. } else { 0. }))
+            .collect();
+        let net = row
+            .iter()
+            .map(|&p| vec![p, Point3::new(p.x(), 1., 0.)])
+            .collect();
+        let s = NurbsSurface::new(
+            2,
+            1,
+            vec![0., 0., 0., 0.2, 0.3, 0.7, 0.8, 1., 1., 1.],
+            vec![0., 0., 1., 1.],
+            net,
+            vec![vec![1.; 2]; 7],
+        )
+        .unwrap();
+        assert!(boundary_span(&s, true, &row, [row[2], row[4]], 2, true).is_none());
+    }
 }

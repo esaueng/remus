@@ -337,6 +337,16 @@ line. Check the exposed patches against other kept faces. Keep the
 original spline, unaffected edge uses and inner wires. Refuse a fold,
 a curved section, an ambiguous rim or a possible collision.
 
+#### Phase 3c. Restoring a curved notch boundary
+
+Tier: core (records a shared spline edge and both boundary uses).
+
+The same graph and plane can meet along a curved section. Recover a
+single Bézier span when both shoulders are interpolated knots, the
+remaining boundary stays straight and the span bows away from the
+planar cut. Copy its controls and parameter interval directly from the
+clamped surface. No fitting or extension is involved.
+
 Other partial rims, general rational or rotated supports outside this graph
 test, and sampled sections with certified branch counts and error bounds
 remain open.

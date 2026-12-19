@@ -179,7 +179,119 @@ fn declines_non_linear_section_fold_or_intrusion_without_mutation() {
 fn transposed_roof_on_a_reversed_face_keeps_the_shared_edge_orientation() {
     let (mut topo, solid) = notch(13., 0., false);
     let selected = selection(&topo, solid);
-    let (roof, n) = solid_faces(&topo, solid)
+    transpose_roof(&mut topo, solid);
+    let result = delete_faces(&mut topo, solid, &selected).unwrap();
+    assert_eq!(result.route, DeleteRoute::Closure);
+    let volume = solid_volume(&topo, result.solid, 0.01).unwrap();
+    assert!((volume - 16_400.).abs() < 0.1, "volume {volume}");
+}
+
+// A quadratic span between two double knots. The peak at the open
+// boundary is hidden in the cut. Its height falls linearly to zero at y=10.
+fn curved_notch(bow: f64, reverse: bool) -> (Topology, SolidId) {
+    let (mut topo, solid) = notch(10., 0., false);
+    let roof = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&f| matches!(topo.face(f).unwrap().surface(), FaceSurface::Nurbs(_)))
+        .unwrap();
+    let xs = [0., 5., 10., 20., 30., 35., 40.];
+    let mut net: Vec<Vec<_>> = xs
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| {
+            [0., 10., 20., 30., 40.]
+                .into_iter()
+                .map(|y| Point3::new(x, y, if i == 3 && y < 1. { 10. + bow } else { 10. }))
+                .collect()
+        })
+        .collect();
+    if reverse {
+        net.reverse();
+        for row in &mut net {
+            row.reverse();
+        }
+    }
+    let s = NurbsSurface::new(
+        2,
+        1,
+        vec![0., 0., 0., 0.25, 0.25, 0.75, 0.75, 1., 1., 1.],
+        vec![0., 0., 0.25, 0.5, 0.75, 1., 1.],
+        net,
+        vec![vec![1.; 5]; 7],
+    )
+    .unwrap();
+    topo.face_mut(roof)
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(s));
+    (topo, solid)
+}
+
+#[test]
+fn recovers_the_exact_curved_seam_in_either_direction() {
+    for (reverse, transpose) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (native, source) = curved_notch(3., reverse);
+        let text = write_step(&native, &[source]).unwrap();
+        let mut topo = Topology::new();
+        let solid = read_step(&text, &mut topo).unwrap()[0];
+        if transpose {
+            transpose_roof(&mut topo, solid);
+        }
+        let selected = selection(&topo, solid);
+        let before = serialize_solid(&topo, solid).unwrap();
+        let out = delete_faces(&mut topo, solid, &selected).unwrap();
+        assert_eq!(out.route, DeleteRoute::Closure);
+        assert_eq!(before, serialize_solid(&topo, solid).unwrap());
+        let edges = solid_edges(&topo, out.solid).unwrap();
+        let curves = edges
+            .iter()
+            .filter_map(|&e| {
+                let edge = topo.edge(e).unwrap();
+                if let remus_topology::edge::EdgeCurve::NurbsCurve(c) = edge.curve() {
+                    Some((e, edge, c))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(curves.len(), 1);
+        let (seam, edge, c) = curves[0];
+        let history = out
+            .boundary_history
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let replacements = selected
+            .iter()
+            .flat_map(|&f| face_edges(&topo, f).unwrap())
+            .filter_map(|e| history[&EntityKey::edge(e.index())])
+            .collect::<Vec<_>>();
+        assert_eq!(replacements, vec![EntityKey::edge(seam.index()); 6]);
+        assert_eq!(edge.strict_domain().unwrap(), (0.25, 0.75));
+        assert_eq!(c.evaluate(0.25), topo.vertex(edge.start()).unwrap().point());
+        assert_eq!(c.evaluate(0.75), topo.vertex(edge.end()).unwrap().point());
+        assert_eq!(c.evaluate(0.5), Point3::new(20., 0., 11.5));
+        // Integral of 6t(1-t) over the 20-wide span times the triangular depth.
+        let volume = solid_volume(&topo, out.solid, 0.001).unwrap();
+        assert!((volume - 16_100.).abs() < 0.2, "volume {volume}");
+    }
+}
+
+#[test]
+fn a_curved_section_crossing_the_cut_floor_is_refused() {
+    let (mut topo, solid) = curved_notch(-12., false);
+    let selected = selection(&topo, solid);
+    let before = serialize_solid(&topo, solid).unwrap();
+    let error = delete_faces(&mut topo, solid, &selected).unwrap_err();
+    assert!(matches!(
+        error,
+        OperationsError::DeleteFaces(DeleteFacesError::UnsupportedNeighbour { .. })
+    ));
+    assert_eq!(before, serialize_solid(&topo, solid).unwrap());
+}
+
+fn transpose_roof(topo: &mut Topology, solid: SolidId) {
+    let (roof, n) = solid_faces(topo, solid)
         .unwrap()
         .into_iter()
         .find_map(|f| match topo.face(f).unwrap().surface() {
@@ -192,20 +304,16 @@ fn transposed_roof_on_a_reversed_face_keeps_the_shared_edge_orientation() {
         .map(|j| net.iter().map(|row| row[j]).collect())
         .collect();
     let surface = NurbsSurface::new(
-        1,
-        1,
+        n.degree_v(),
+        n.degree_u(),
         n.knots_v().to_vec(),
         n.knots_u().to_vec(),
         transposed,
-        n.weights().to_vec(),
+        vec![vec![1.; net.len()]; net[0].len()],
     )
     .unwrap();
     topo.reverse_face_boundaries(&[roof]).unwrap();
     let face = topo.face_mut(roof).unwrap();
     face.set_surface(FaceSurface::Nurbs(surface));
     face.set_reversed(!face.is_reversed());
-    let result = delete_faces(&mut topo, solid, &selected).unwrap();
-    assert_eq!(result.route, DeleteRoute::Closure);
-    let volume = solid_volume(&topo, result.solid, 0.01).unwrap();
-    assert!((volume - 16_400.).abs() < 0.1, "volume {volume}");
 }
