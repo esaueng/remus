@@ -716,3 +716,32 @@ fn close_parameters_do_not_merge_resolved_vertices() {
         assert!(cdt.constraints.contains(&sorted_pair(w[0], w[1])));
     }
 }
+
+/// The bottom rim of #2129. The first hole vertex is only 1e-5 from
+/// the rim, inside the original 44-unit seam's parameter cutoff. It
+/// blocks recovery of the first two units even after the far side of
+/// the hole has split the seam. No new Steiner vertices are needed.
+#[test]
+fn seam_recovers_exact_vertex_inside_endpoint_cutoff() {
+    for indexed in [false, true] {
+        let _policy = Policy::set(Some(indexed));
+        for reverse in [false, true] {
+            let mut cdt = Cdt::new((Point2::new(-1., -1.), Point2::new(1., 46.)));
+            let chain =
+                [0.99999, 1., 3., 45.].map(|y| cdt.insert_point(Point2::new(0., y)).unwrap());
+            let before = cdt.vertices().to_vec();
+            let (a, b) = if reverse { (3, 0) } else { (0, 3) };
+            cdt.insert_constraint(chain[a], chain[b]).unwrap();
+            assert_eq!(cdt.vertices(), before);
+            assert_eq!(cdt.constraints.len(), 3);
+            for w in chain.windows(2) {
+                assert!(cdt.constraints.contains(&sorted_pair(w[0], w[1])));
+                assert!(
+                    cdt.triangles
+                        .iter()
+                        .any(|tri| !tri.removed && tri.v.contains(&w[0]) && tri.v.contains(&w[1]))
+                );
+            }
+        }
+    }
+}

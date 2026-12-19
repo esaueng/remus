@@ -276,9 +276,23 @@ impl Cdt {
             }
         }
 
-        // Flip recovery did not converge. Queue the midpoint halves.
+        // The original query excludes the first and last 1e-6 of
+        // the whole constraint. A distinct vertex there can still lie
+        // exactly on this piece, blocking every flip (#2129). Split at
+        // that vertex before bisecting. Only exact hits qualify here:
+        // re-projecting nearby vertices can make two chords alternate.
         let p0 = self.vertices[v0];
         let p1 = self.vertices[v1];
+        let d = p1 - p0;
+        let len_sq = d.dot(d);
+        for (mid, &p) in self.vertices.iter().enumerate().skip(self.super_count) {
+            let projection = (p - p0).dot(d);
+            if 0.0 < projection && projection < len_sq && orient2d(p0, p1, p) == 0.0 {
+                return Ok(Some((mid, depth)));
+            }
+        }
+
+        // Flip recovery did not converge. Queue the midpoint halves.
         let mid_pt =
             crate::vec::Point2::new(f64::midpoint(p0.x(), p1.x()), f64::midpoint(p0.y(), p1.y()));
         let mid = self.insert_point(mid_pt)?;
