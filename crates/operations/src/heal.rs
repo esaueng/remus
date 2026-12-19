@@ -3360,7 +3360,7 @@ pub use remus_heal::custom::normalize::{
 ///
 /// # Errors
 ///
-/// Returns an error for a tolerance that is not finite and positive, a
+/// Returns an error for a tolerance that is negative or not finite, a
 /// failed check (nothing changed), or a stale handle.
 pub fn convert_to_elementary(
     topo: &mut Topology,

@@ -1,0 +1,361 @@
+//! How far a trimmed edge curve strays from a line, a plane or another
+//! carrier, for the elementary conversions.
+//!
+//! Where it can, a reading is a bound: a positive-weight NURBS curve lies
+//! in the convex hull of the poles of the knot spans its trim meets, and an
+//! analytic edge's distance from a plane has a closed form (a sinusoid for
+//! circles and ellipses, a quadratic for parabolas, `cosh`/`sinh` terms for
+//! hyperbolas) whose largest value over the trim lies at an end or at a
+//! critical point. Elsewhere the curve is sampled at every knot inside its
+//! trim and between them, and each sampled local peak is refined by a
+//! golden-section search between its neighbours, so a narrow bump between
+//! samples is not missed as long as some sample sees its slope.
+
+use remus_math::nurbs::curve::NurbsCurve;
+use remus_math::vec::{Point3, Vec3};
+use remus_topology::edge::EdgeCurve;
+
+/// Samples between consecutive knots (or uniform breaks) of a trim.
+const SPAN_SAMPLES: usize = 8;
+/// Uniform breaks a trim is cut into besides its knots.
+const UNIFORM_BREAKS: usize = 32;
+/// Golden-section steps refining one sampled peak.
+const REFINE_STEPS: usize = 48;
+
+/// The poles of the knot spans `[t0, t1]` meets, when every weight there is
+/// positive and finite (so the trimmed curve lies in their convex hull);
+/// `None` otherwise.
+pub(super) fn trim_poles(curve: &NurbsCurve, (t0, t1): (f64, f64)) -> Option<Vec<Point3>> {
+    let knots = curve.knots();
+    let degree = curve.degree();
+    let poles = curve.control_points();
+    let weights = curve.weights();
+    let last = poles.len().checked_sub(1)?;
+    if knots.len() != poles.len() + degree + 1 || degree > last {
+        return None;
+    }
+    let (low, high) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    // First span: the last one starting at or before `low`.
+    let mut first = degree;
+    for span in degree..=last {
+        if knots[span] <= low {
+            first = span;
+        }
+    }
+    // Last span: the first one ending at or after `high`.
+    let mut final_span = last;
+    for span in (degree..=last).rev() {
+        if knots[span + 1] >= high {
+            final_span = span;
+        }
+    }
+    let final_span = final_span.max(first);
+    let range = first - degree..=final_span;
+    if weights[range.clone()]
+        .iter()
+        .any(|weight| !weight.is_finite() || *weight <= 0.0)
+    {
+        return None;
+    }
+    Some(poles[range].to_vec())
+}
+
+/// Parameters reading `[t0, t1]`: its ends, every distinct knot strictly
+/// inside it, `UNIFORM_BREAKS` even breaks, and `SPAN_SAMPLES` points
+/// between each pair of consecutive breaks. Ascending from `t0` to `t1`
+/// (descending if `t1 < t0`).
+pub(super) fn trim_parameters(curve: &EdgeCurve, (t0, t1): (f64, f64)) -> Vec<f64> {
+    let (low, high) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    let mut breaks: Vec<f64> = Vec::with_capacity(UNIFORM_BREAKS + 1);
+    for index in 0..=UNIFORM_BREAKS {
+        #[allow(clippy::cast_precision_loss)]
+        let fraction = index as f64 / UNIFORM_BREAKS as f64;
+        breaks.push(low + (high - low) * fraction);
+    }
+    if let EdgeCurve::NurbsCurve(nurbs) = curve {
+        breaks.extend(
+            nurbs
+                .knots()
+                .iter()
+                .copied()
+                .filter(|knot| *knot > low && *knot < high),
+        );
+    }
+    remus_math::compact_sort::CompactSort::compact_sort_unstable_by(&mut breaks[..], f64::total_cmp);
+    breaks.dedup();
+    let mut values: Vec<f64> = Vec::with_capacity(breaks.len() * SPAN_SAMPLES + 1);
+    for pair in breaks.windows(2) {
+        for step in 0..SPAN_SAMPLES {
+            #[allow(clippy::cast_precision_loss)]
+            let fraction = step as f64 / SPAN_SAMPLES as f64;
+            values.push(pair[0] + (pair[1] - pair[0]) * fraction);
+        }
+    }
+    values.push(high);
+    if t1 < t0 {
+        values.reverse();
+    }
+    values
+}
+
+/// The largest value of `f` over `parameters` (ascending or descending),
+/// each local peak refined by a golden-section search between its sampled
+/// neighbours. Infinite when any reading is not finite.
+pub(super) fn refined_peak(parameters: &[f64], f: impl Fn(f64) -> f64) -> f64 {
+    let values: Vec<f64> = parameters.iter().map(|&t| f(t)).collect();
+    if values.iter().any(|value| !value.is_finite()) {
+        return f64::INFINITY;
+    }
+    let mut peak = values.iter().copied().fold(0.0, f64::max);
+    let last = values.len().saturating_sub(1);
+    for index in 0..values.len() {
+        let left = index.saturating_sub(1);
+        let right = (index + 1).min(last);
+        if values[index] < values[left] || values[index] < values[right] || left == right {
+            continue;
+        }
+        let (mut a, mut b) = (parameters[left], parameters[right]);
+        let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+        let mut c = b - (b - a) * ratio;
+        let mut d = a + (b - a) * ratio;
+        let (mut fc, mut fd) = (f(c), f(d));
+        for _ in 0..REFINE_STEPS {
+            if !fc.is_finite() || !fd.is_finite() {
+                return f64::INFINITY;
+            }
+            if fc >= fd {
+                b = d;
+                d = c;
+                fd = fc;
+                c = b - (b - a) * ratio;
+                fc = f(c);
+            } else {
+                a = c;
+                c = d;
+                fc = fd;
+                d = a + (b - a) * ratio;
+                fd = f(d);
+            }
+        }
+        peak = peak.max(fc).max(fd);
+    }
+    peak
+}
+
+/// An upper bound on the distance of a trimmed edge from the plane
+/// `normal · p = d`, or `None` when it has no closed form (a NURBS curve
+/// with a weight that is not positive).
+pub(super) fn plane_offset_bound(
+    curve: &EdgeCurve,
+    domain: (f64, f64),
+    start: Point3,
+    end: Point3,
+    normal: Vec3,
+    d: f64,
+) -> Option<f64> {
+    let length = normal.length();
+    if !length.is_finite() || length == 0.0 {
+        return None;
+    }
+    let signed = |point: Point3| (normal.dot(Vec3::new(point.x(), point.y(), point.z())) - d) / length;
+    let at = |t: f64| signed(curve.evaluate_with_endpoints(t, start, end));
+    let (t0, t1) = domain;
+    let (low, high) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    // Rounding of the readings a closed form is rebuilt from, scaled by
+    // the magnitudes involved.
+    let rounding = |scale: f64| 64.0 * f64::EPSILON * (scale + d.abs() / length);
+    let bound = match curve {
+        EdgeCurve::Line => {
+            let (a, b) = (signed(start), signed(end));
+            a.abs().max(b.abs()) + rounding(a.abs().max(b.abs()))
+        }
+        EdgeCurve::NurbsCurve(nurbs) => {
+            let poles = trim_poles(nurbs, domain)?;
+            let largest = poles
+                .iter()
+                .map(|pole| signed(*pole).abs())
+                .fold(0.0, f64::max);
+            largest + rounding(largest)
+        }
+        EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => {
+            // f(t) = c + A cos t + B sin t.
+            let (f0, f1, f2) = (at(0.0), at(std::f64::consts::FRAC_PI_2), at(std::f64::consts::PI));
+            let c = 0.5 * (f0 + f2);
+            let a = 0.5 * (f0 - f2);
+            let b = f1 - c;
+            let value = |t: f64| (c + a * t.cos() + b * t.sin()).abs();
+            let mut largest = value(low).max(value(high));
+            // Critical points `phase + k π` inside the trim (a trim spans at
+            // most a turn and a little, so a handful).
+            let phase = b.atan2(a);
+            let pi = std::f64::consts::PI;
+            let first = ((low - phase) / pi).ceil();
+            for step in 0..8_u8 {
+                let critical = phase + (first + f64::from(step)) * pi;
+                if critical > high {
+                    break;
+                }
+                largest = largest.max(value(critical));
+            }
+            largest + rounding(c.abs() + a.abs() + b.abs())
+        }
+        EdgeCurve::Parabola(_) => {
+            // f(t) = c + p t + q t².
+            let (fm, f0, fp) = (at(-1.0), at(0.0), at(1.0));
+            let c = f0;
+            let p = 0.5 * (fp - fm);
+            let q = 0.5 * (fp + fm) - f0;
+            let value = |t: f64| (c + p * t + q * t * t).abs();
+            let mut largest = value(low).max(value(high));
+            if q != 0.0 {
+                let critical = -p / (2.0 * q);
+                if critical > low && critical < high {
+                    largest = largest.max(value(critical));
+                }
+            }
+            let reach = low.abs().max(high.abs());
+            largest + rounding(c.abs() + p.abs() * reach + q.abs() * reach * reach)
+        }
+        EdgeCurve::Hyperbola(_) => {
+            // f(t) = c + A cosh t + B sinh t.
+            let (fm, f0, fp) = (at(-1.0), at(0.0), at(1.0));
+            let a = (0.5 * (fp + fm) - f0) / (1.0_f64.cosh() - 1.0);
+            let c = f0 - a;
+            let b = 0.5 * (fp - fm) / 1.0_f64.sinh();
+            let value = |t: f64| (c + a * t.cosh() + b * t.sinh()).abs();
+            let mut largest = value(low).max(value(high));
+            if a != 0.0 && (b / a).abs() < 1.0 {
+                let critical = (-b / a).atanh();
+                if critical > low && critical < high {
+                    largest = largest.max(value(critical));
+                }
+            }
+            let reach = low.abs().max(high.abs()).cosh();
+            largest + rounding(c.abs() + (a.abs() + b.abs()) * reach)
+        }
+    };
+    bound.is_finite().then_some(bound)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use remus_math::curves::{Circle3D, Ellipse3D};
+
+    fn tent(height: f64) -> NurbsCurve {
+        // Degree one from (0, 0, 0) to (1, 0, 0) with a tent up to `height`
+        // over [0.10, 0.12].
+        let points = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.10, 0.0, 0.0),
+            Point3::new(0.11, height, 0.0),
+            Point3::new(0.12, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.10, 0.11, 0.12, 1.0, 1.0];
+        NurbsCurve::new(1, knots, points, vec![1.0; 5]).unwrap()
+    }
+
+    #[test]
+    fn a_narrow_tent_is_bounded_by_its_poles_and_found_by_the_knot_samples() {
+        let curve = tent(0.1);
+        let edge = EdgeCurve::NurbsCurve(curve.clone());
+        // Distance from the plane y = 0.
+        let bound = plane_offset_bound(
+            &edge,
+            (0.0, 1.0),
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            0.0,
+        )
+        .unwrap();
+        assert!((bound - 0.1).abs() < 1e-12, "{bound}");
+        let parameters = trim_parameters(&edge, (0.0, 1.0));
+        assert!(parameters.contains(&0.11));
+        let peak = refined_peak(&parameters, |t| curve.evaluate(t).y().abs());
+        assert!((peak - 0.1).abs() < 1e-12, "{peak}");
+    }
+
+    #[test]
+    fn the_poles_read_are_those_of_the_spans_the_trim_meets() {
+        let curve = tent(0.1);
+        assert_eq!(trim_poles(&curve, (0.5, 1.0)).unwrap().len(), 2);
+        assert_eq!(trim_poles(&curve, (0.0, 0.105)).unwrap().len(), 3);
+        assert_eq!(trim_poles(&curve, (0.0, 1.0)).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn a_tilted_circle_peaks_between_uniform_samples_and_is_read_in_closed_form() {
+        // A unit circle tilted so its height is cos(t − π/32) · 1e-3.
+        let tilt = 1e-3;
+        let phase = std::f64::consts::PI / 32.0;
+        let normal = Vec3::new(-tilt * phase.cos(), -tilt * phase.sin(), 1.0)
+            .normalize()
+            .unwrap();
+        let circle = Circle3D::new(Point3::new(0.0, 0.0, 0.0), normal, 1.0).unwrap();
+        let edge = EdgeCurve::Circle(circle.clone());
+        let point = circle.evaluate(0.0);
+        let bound = plane_offset_bound(
+            &edge,
+            (0.0, std::f64::consts::TAU),
+            point,
+            point,
+            Vec3::new(0.0, 0.0, 1.0),
+            0.0,
+        )
+        .unwrap();
+        let mut truth = 0.0_f64;
+        for step in 0..=100_000 {
+            let t = std::f64::consts::TAU * f64::from(step) / 100_000.0;
+            truth = truth.max(circle.evaluate(t).z().abs());
+        }
+        assert!(bound >= truth, "{bound} < {truth}");
+        assert!(bound - truth < 1e-12, "{bound} vs {truth}");
+        // A partial arc: its peak inside it or at an end, read alike.
+        for (low, high) in [(1.0, 1.5), (2.0, 4.5), (-0.3, 0.2)] {
+            let arc = plane_offset_bound(
+                &edge,
+                (low, high),
+                point,
+                point,
+                Vec3::new(0.0, 0.0, 1.0),
+                0.0,
+            )
+            .unwrap();
+            let mut truth = 0.0_f64;
+            for step in 0..=100_000 {
+                let t = low + (high - low) * f64::from(step) / 100_000.0;
+                truth = truth.max(circle.evaluate(t).z().abs());
+            }
+            assert!(arc >= truth && arc - truth < 1e-12, "{arc} vs {truth}");
+        }
+    }
+
+    #[test]
+    fn an_ellipse_is_read_in_closed_form() {
+        let ellipse = Ellipse3D::with_axes(
+            Point3::new(0.0, 0.0, 0.5),
+            Vec3::new(0.0, -0.6, 0.8),
+            3.0,
+            1.0,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.8, 0.6),
+        )
+        .unwrap();
+        let edge = EdgeCurve::Ellipse(ellipse.clone());
+        let point = ellipse.evaluate(0.0);
+        let bound = plane_offset_bound(
+            &edge,
+            (0.0, std::f64::consts::TAU),
+            point,
+            point,
+            Vec3::new(0.0, 0.0, 1.0),
+            0.0,
+        )
+        .unwrap();
+        // Height 0.5 + 0.6 sin t: largest 1.1.
+        assert!((bound - 1.1).abs() < 1e-12, "{bound}");
+    }
+}

@@ -214,7 +214,7 @@ impl RemusKernel {
     ///
     /// # Errors
     ///
-    /// Refuses a tolerance that is not finite and positive, and a rebuilt
+    /// Refuses a tolerance that is negative or not finite, and a rebuilt
     /// pcurve that fails its SameParameter check; nothing changes then.
     #[wasm_bindgen(js_name = "normalizeToElementary")]
     pub fn normalize_to_elementary(
@@ -392,10 +392,10 @@ impl RemusKernel {
         use remus_heal::custom::normalize::{DeviationBound, NormalizeOptions};
 
         if let Some(value) = tolerance
-            && !(value.is_finite() && value > 0.0)
+            && !(value.is_finite() && value >= 0.0)
         {
             return Err(StructuredWasmError::invalid_argument(
-                "'tolerance' must be finite and positive",
+                "'tolerance' must be finite and not negative",
                 Some("tolerance"),
             ));
         }
@@ -618,7 +618,7 @@ mod tests {
         for op in ["normalizeToElementary", "normalizeToElementaryJournaled"] {
             for (args, field) in [
                 (r#"{"solid": 0, "tolerance": -1}"#, "tolerance"),
-                (r#"{"solid": 0, "tolerance": 0}"#, "tolerance"),
+                (r#"{"solid": 0, "tolerance": -0.5}"#, "tolerance"),
                 (r#"{"solid": 999}"#, "solid"),
             ] {
                 let mut k = RemusKernel::new();

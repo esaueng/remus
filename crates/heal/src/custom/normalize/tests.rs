@@ -173,7 +173,20 @@ fn snapshot(topo: &Topology, solid: SolidId) -> String {
     let mut out = String::new();
     for face in solid_faces(topo, solid).unwrap() {
         let data = topo.face(face).unwrap();
-        writeln!(out, "{face:?} {:?} {}", data.surface(), data.is_reversed()).unwrap();
+        // A NURBS surface's lazy caches are not part of its state.
+        let surface = match data.surface() {
+            FaceSurface::Nurbs(nurbs) => format!(
+                "nurbs {} {} {:?} {:?} {:?} {:?}",
+                nurbs.degree_u(),
+                nurbs.degree_v(),
+                nurbs.knots_u(),
+                nurbs.knots_v(),
+                nurbs.control_points(),
+                nurbs.weights()
+            ),
+            other => format!("{other:?}"),
+        };
+        writeln!(out, "{face:?} {surface} {}", data.is_reversed()).unwrap();
     }
     for (edge, face, forward) in uses(topo, solid) {
         let data = topo.edge(edge).unwrap();
@@ -314,11 +327,11 @@ fn a_failure_after_writing_rolls_everything_back() {
 }
 
 #[test]
-fn a_tolerance_that_is_not_finite_and_positive_is_refused() {
+fn a_tolerance_that_is_negative_or_not_finite_is_refused() {
     let mut topo = Topology::new();
     let (solid, _) = bspline_block_with_stale_pcurves(&mut topo);
     let before = snapshot(&topo, solid);
-    for tolerance in [0.0, -1e-6, f64::NAN, f64::INFINITY] {
+    for tolerance in [-1e-6, f64::NAN, f64::INFINITY] {
         let result = normalize_to_elementary(
             &mut topo,
             solid,
@@ -340,3 +353,66 @@ fn the_default_tolerance_follows_the_size() {
     assert_eq!(normalization_tolerance(0.05), 1e-6);
     assert!((normalization_tolerance(100.0) - 1e-3).abs() < 1e-18);
 }
+
+#[test]
+fn an_edge_another_body_uses_is_left_as_it_is() {
+    use remus_math::nurbs::curve::NurbsCurve;
+    use remus_topology::edge::EdgeCurve;
+    use remus_topology::face::Face;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    let mut topo = Topology::new();
+    let solid = hollow_block(&mut topo);
+    // Two of the block's straight edges carried as degree-one B-splines.
+    let mut straight = Vec::new();
+    for (edge, _, _) in uses(&topo, solid) {
+        if !straight.contains(&edge) {
+            straight.push(edge);
+        }
+    }
+    let (own, shared) = (straight[0], straight[1]);
+    for edge in [own, shared] {
+        let data = topo.edge(edge).unwrap();
+        let start = topo.vertex(data.start()).unwrap().point();
+        let end = topo.vertex(data.end()).unwrap().point();
+        let line = NurbsCurve::new(1, vec![0.0, 0.0, 1.0, 1.0], vec![start, end], vec![1.0; 2])
+            .unwrap();
+        let data = topo.edge_mut(edge).unwrap();
+        data.set_curve(EdgeCurve::NurbsCurve(line));
+        data.set_trim(Some((0.0, 1.0)));
+    }
+    // A face outside the solid uses the second one.
+    let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(shared, true)], false).unwrap());
+    topo.add_face(Face::new(
+        wire,
+        vec![],
+        FaceSurface::Plane {
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            d: 0.0,
+        },
+    ));
+
+    let report = normalize_to_elementary(&mut topo, solid, NormalizeOptions::default()).unwrap();
+    assert_eq!(report.edges, vec![own]);
+    assert!(matches!(topo.edge(own).unwrap().curve(), EdgeCurve::Line));
+    assert!(matches!(
+        topo.edge(shared).unwrap().curve(),
+        EdgeCurve::NurbsCurve(_)
+    ));
+}
+
+#[test]
+fn a_zero_tolerance_reads_only_exact_carriers() {
+    let mut topo = Topology::new();
+    let solid = hollow_block(&mut topo);
+    let report = normalize_to_elementary(
+        &mut topo,
+        solid,
+        NormalizeOptions {
+            tolerance: Some(0.0),
+        },
+    )
+    .unwrap();
+    assert_eq!(report.converted(), 0);
+}
+

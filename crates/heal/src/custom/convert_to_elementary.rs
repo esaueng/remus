@@ -14,6 +14,7 @@ use remus_geometry::convert::{
     RecognizedCurve, RecognizedSurface, recognize_curve, recognize_surface,
 };
 
+use super::curve_bounds::{refined_peak, trim_parameters, trim_poles};
 use crate::HealError;
 
 pub(crate) type EdgeConversion = (EdgeId, EdgeCurve, Option<(f64, f64)>);
@@ -379,7 +380,6 @@ fn mapped_trim(
     target: &EdgeCurve,
     tolerance: f64,
 ) -> Result<(f64, f64), HealError> {
-    const SAMPLE_COUNT: usize = 32;
     let project = |point| -> Result<f64, HealError> {
         match target {
             EdgeCurve::Circle(curve) => Ok(curve.project(point)),
@@ -391,12 +391,24 @@ fn mapped_trim(
             ))),
         }
     };
+    // How far the source point at `t` lies from its foot on the target.
+    let residual_at = |t: f64| -> f64 {
+        let source_point = source.evaluate(t);
+        project(source_point).map_or(f64::INFINITY, |parameter| {
+            (target.evaluate_with_endpoints(parameter, source_point, source_point) - source_point)
+                .length()
+        })
+    };
 
+    // The source read at every knot inside its trim and between them, so a
+    // span the target misses cannot hide between samples.
+    let parameters = trim_parameters(
+        &EdgeCurve::NurbsCurve(source.clone()),
+        (source_t0, source_t1),
+    );
     let periodic = matches!(target, EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_));
-    let mut mapped: Vec<f64> = Vec::with_capacity(SAMPLE_COUNT + 1);
-    for index in 0..=SAMPLE_COUNT {
-        let fraction = index as f64 / SAMPLE_COUNT as f64;
-        let source_parameter = source_t0 + (source_t1 - source_t0) * fraction;
+    let mut mapped: Vec<f64> = Vec::with_capacity(parameters.len());
+    for &source_parameter in &parameters {
         let source_point = source.evaluate(source_parameter);
         let raw_parameter = project(source_point)?;
         let parameter = if periodic {
@@ -416,13 +428,21 @@ fn mapped_trim(
             .length();
         if !parameter.is_finite() || !residual.is_finite() || residual > tolerance {
             return Err(HealError::UpgradeFailed(format!(
-                "edge {edge_id:?} analytic conversion residual {residual} at fraction {fraction} exceeds tolerance {tolerance}"
+                "edge {edge_id:?} analytic conversion residual {residual} at parameter {source_parameter} exceeds tolerance {tolerance}"
             )));
         }
         mapped.push(parameter);
     }
+    // Between samples: each sampled peak of the residual refined.
+    let peak = refined_peak(&parameters, residual_at);
+    if !peak.is_finite() || peak > tolerance {
+        return Err(HealError::UpgradeFailed(format!(
+            "edge {edge_id:?} analytic conversion residual {peak} between samples exceeds tolerance {tolerance}"
+        )));
+    }
 
-    let direction = (mapped[SAMPLE_COUNT] - mapped[0]).signum();
+    let last = mapped.len() - 1;
+    let direction = (mapped[last] - mapped[0]).signum();
     if direction == 0.0
         || mapped
             .windows(2)
@@ -432,7 +452,7 @@ fn mapped_trim(
             "edge {edge_id:?} analytic parameter map is ambiguous or non-monotone"
         )));
     }
-    let trim = (mapped[0], mapped[SAMPLE_COUNT]);
+    let trim = (mapped[0], mapped[last]);
     let span = (trim.1 - trim.0).abs();
     if !trim.0.is_finite()
         || !trim.1.is_finite()
@@ -447,6 +467,11 @@ fn mapped_trim(
     Ok(trim)
 }
 
+/// Whether the trimmed source is the segment from `start` to `end`: every
+/// pole of the spans its trim meets within `tolerance` of the line (so the
+/// whole trimmed curve is, by the convex hull), and the curve running along
+/// it from one end to the other without turning back, read at every knot
+/// and between.
 fn validate_line_conversion(
     edge_id: EdgeId,
     source: &remus_math::nurbs::curve::NurbsCurve,
@@ -462,21 +487,39 @@ fn validate_line_conversion(
             "edge {edge_id:?} cannot convert a degenerate NURBS to Line"
         )));
     }
-    for index in 1..4 {
-        let fraction = f64::from(index) / 4.0;
-        let source_point = source.evaluate(t0 + (t1 - t0) * fraction);
-        let line_fraction = (source_point - start).dot(chord) / length_squared;
-        let expected = start + chord * line_fraction;
-        let residual = (source_point - expected).length();
-        if !line_fraction.is_finite()
-            || !(0.0..=1.0).contains(&line_fraction)
-            || !residual.is_finite()
-            || residual > tolerance
-        {
+    let off_line = |point: remus_math::vec::Point3| {
+        let fraction = (point - start).dot(chord) / length_squared;
+        ((point - (start + chord * fraction)).length(), fraction)
+    };
+    let Some(poles) = trim_poles(source, (t0, t1)) else {
+        return Err(HealError::UpgradeFailed(format!(
+            "edge {edge_id:?} has a weight that is not positive"
+        )));
+    };
+    for pole in poles {
+        let (residual, _) = off_line(pole);
+        if !residual.is_finite() || residual > tolerance {
             return Err(HealError::UpgradeFailed(format!(
-                "edge {edge_id:?} line conversion residual {residual} at fraction {fraction} exceeds tolerance {tolerance}"
+                "edge {edge_id:?} line conversion pole residual {residual} exceeds tolerance {tolerance}"
             )));
         }
+    }
+    // Along the line: from 0 to 1 and never back by more than the
+    // tolerance.
+    let slack = tolerance / length_squared.sqrt();
+    let mut previous = f64::NEG_INFINITY;
+    for t in trim_parameters(&EdgeCurve::NurbsCurve(source.clone()), (t0, t1)) {
+        let (_, fraction) = off_line(source.evaluate(t));
+        if !fraction.is_finite()
+            || fraction < -slack
+            || fraction > 1.0 + slack
+            || fraction < previous - slack
+        {
+            return Err(HealError::UpgradeFailed(format!(
+                "edge {edge_id:?} turns back along its line at parameter {t}"
+            )));
+        }
+        previous = previous.max(fraction);
     }
     Ok(())
 }
@@ -945,5 +988,49 @@ mod tests {
             topo.edge(eid).unwrap().curve(),
             EdgeCurve::Parabola(_)
         ));
+    }
+
+    /// A degree-one edge from (0, 0, 0) to (1, 0, 0) with a tent 0.1 high
+    /// over [0.10, 0.12], narrower than the recognizer's samples.
+    fn tent_edge(topo: &mut Topology) -> EdgeId {
+        use remus_math::nurbs::curve::NurbsCurve;
+        let points = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.10, 0.0, 0.0),
+            Point3::new(0.11, 0.1, 0.0),
+            Point3::new(0.12, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.10, 0.11, 0.12, 1.0, 1.0];
+        let nurbs = NurbsCurve::new(1, knots, points, vec![1.0; 5]).unwrap();
+        let v0 = topo.add_vertex(Vertex::new(Point3::new(0.0, 0.0, 0.0), 1e-7));
+        let v1 = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, 0.0), 1e-7));
+        topo.add_edge(Edge::new(v0, v1, EdgeCurve::NurbsCurve(nurbs)))
+    }
+
+    #[test]
+    fn a_narrow_tent_is_not_converted_to_its_chord() {
+        let mut topo = Topology::new();
+        let edge = tent_edge(&mut topo);
+        for tolerance in [1e-5, 1e-3] {
+            let plan = plan_edge_conversion(&topo, edge, tolerance);
+            assert!(
+                !matches!(plan, Ok(Some((_, EdgeCurve::Line, _)))),
+                "{tolerance}: {plan:?}"
+            );
+        }
+        let EdgeCurve::NurbsCurve(nurbs) = topo.edge(edge).unwrap().curve().clone() else {
+            unreachable!()
+        };
+        let error = validate_line_conversion(
+            edge,
+            &nurbs,
+            (0.0, 1.0),
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            1e-3,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("pole residual"), "{error}");
     }
 }

@@ -28,6 +28,7 @@ use remus_topology::solid::SolidId;
 use remus_topology::transaction::run_transacted;
 
 use super::convert_to_elementary::{EdgeConversion, plan_edge_conversion, solid_edge_ids};
+use super::curve_bounds::{plane_offset_bound, refined_peak, trim_parameters};
 use crate::HealError;
 
 /// Samples per knot span and direction when a curved carrier's deviation
@@ -35,8 +36,6 @@ use crate::HealError;
 const SPAN_SAMPLES: usize = 4;
 /// Most surface samples one face's deviation reading takes.
 const MAX_FACE_SAMPLES: usize = 4096;
-/// Samples along each boundary edge when it is checked on a new carrier.
-const EDGE_SAMPLES: usize = 32;
 /// Samples the strict SameParameter check is asked for.
 const SAME_PARAMETER_SAMPLES: usize = 32;
 
@@ -153,8 +152,8 @@ struct FacePlan {
 ///
 /// # Errors
 ///
-/// Returns [`HealError::InvalidConfig`] for a tolerance that is not finite
-/// and positive, [`HealError::UpgradeFailed`] when a rebuilt pcurve fails its
+/// Returns [`HealError::InvalidConfig`] for a tolerance that is negative or
+/// not finite, [`HealError::UpgradeFailed`] when a rebuilt pcurve fails its
 /// check (nothing changed), and lookup errors for stale handles.
 pub fn normalize_to_elementary(
     topo: &mut Topology,
@@ -163,7 +162,9 @@ pub fn normalize_to_elementary(
 ) -> Result<NormalizationReport, HealError> {
     let size = solid_size(topo, solid)?;
     let tolerance = match options.tolerance {
-        Some(value) if value.is_finite() && value > 0.0 => value,
+        // Zero reads only exact carriers, as `convert_to_elementary` always
+        // allowed.
+        Some(value) if value.is_finite() && value >= 0.0 => value,
         Some(value) => {
             return Err(HealError::InvalidConfig(format!(
                 "invalid normalization tolerance {value}"
@@ -189,8 +190,17 @@ pub fn normalize_to_elementary(
             PlanOutcome::NotRecognized => {}
         }
     }
+    let shared = edges_used_elsewhere(topo, solid)?;
     let mut edges: Vec<EdgeConversion> = Vec::new();
     for edge in solid_edge_ids(topo, solid)? {
+        // An edge another body's face also uses stays as it is: its gap on
+        // that face is not this solid's to answer for.
+        if shared
+            .binary_search_by_key(&edge.index(), |edge| edge.index())
+            .is_ok()
+        {
+            continue;
+        }
         // An edge the converter cannot map (its curve misses a vertex, a
         // recognized conic whose parameter map fails) stays as it is.
         if let Ok(Some(conversion)) = plan_edge_conversion(topo, edge, tolerance) {
@@ -379,6 +389,26 @@ fn distance_to(surface: &FaceSurface, point: Point3) -> f64 {
     }
 }
 
+/// How far a trimmed edge lies from a carrier: bounded in closed form on a
+/// plane (the edge's poles, or its conic's extremes), elsewhere sampled at
+/// every knot and between, each sampled peak refined.
+fn edge_offset(
+    curve: &EdgeCurve,
+    domain: (f64, f64),
+    start: Point3,
+    end: Point3,
+    surface: &FaceSurface,
+) -> f64 {
+    if let FaceSurface::Plane { normal, d } = surface
+        && let Some(bound) = plane_offset_bound(curve, domain, start, end, *normal, *d)
+    {
+        return bound;
+    }
+    refined_peak(&trim_parameters(curve, domain), |t| {
+        distance_to(surface, curve.evaluate_with_endpoints(t, start, end))
+    })
+}
+
 fn control_net_offset(nurbs: &NurbsSurface, normal: Vec3, d: f64) -> f64 {
     let plane = FaceSurface::Plane { normal, d };
     let positive = nurbs.weights().iter().flatten().all(|w| *w > 0.0);
@@ -459,8 +489,7 @@ fn sampled_deviation(nurbs: &NurbsSurface, surface: &FaceSurface) -> (f64, usize
 }
 
 /// Whether every edge of the face's wires lies on `surface` within the
-/// larger of `tolerance` and the edge's own tolerance, sampled along its
-/// domain.
+/// larger of `tolerance` and the edge's own tolerance ([`edge_offset`]).
 fn boundary_on_carrier(
     topo: &Topology,
     face_id: FaceId,
@@ -475,19 +504,12 @@ fn boundary_on_carrier(
             let end = topo.vertex(edge.end())?;
             let reach =
                 tolerance.max(edge.effective_tolerance(start.tolerance().max(end.tolerance())));
-            let Ok((t0, t1)) = edge.strict_domain() else {
+            let Ok(domain) = edge.strict_domain() else {
                 return Ok(false);
             };
-            for step in 0..=EDGE_SAMPLES {
-                #[allow(clippy::cast_precision_loss)]
-                let t = t0 + (t1 - t0) * (step as f64 / EDGE_SAMPLES as f64);
-                let point = edge
-                    .curve()
-                    .evaluate_with_endpoints(t, start.point(), end.point());
-                let offset = distance_to(surface, point);
-                if !offset.is_finite() || offset > reach {
-                    return Ok(false);
-                }
+            let offset = edge_offset(edge.curve(), domain, start.point(), end.point(), surface);
+            if !offset.is_finite() || offset > reach {
+                return Ok(false);
             }
         }
     }
@@ -599,14 +621,65 @@ fn rebuild_pcurves(
     Ok((rebuilt, dropped))
 }
 
+/// Every edge a live face outside `solid` uses, sorted by handle.
+fn edges_used_elsewhere(topo: &Topology, solid: SolidId) -> Result<Vec<EdgeId>, HealError> {
+    let mut own = solid_faces(topo, solid)?;
+    // Ties only between identical handles.
+    own.compact_sort_unstable_by_key(|face| face.index());
+    let mut shared: Vec<EdgeId> = Vec::new();
+    for (face_id, face) in topo.faces().iter() {
+        if own.binary_search_by_key(&face_id.index(), |face| face.index()).is_ok() {
+            continue;
+        }
+        for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+            // A face whose wire is gone holds no edge.
+            let Ok(wire) = topo.wire(wire) else { continue };
+            shared.extend(wire.edges().iter().map(remus_topology::OrientedEdge::edge));
+        }
+    }
+    // Ties only between identical handles, which `dedup` then removes.
+    shared.compact_sort_unstable_by_key(|edge| edge.index());
+    shared.dedup();
+    Ok(shared)
+}
+
+/// The faces of `solid` each touched edge bounds, and how far it lay from
+/// each before the conversion.
+type Incidence = Vec<(EdgeId, Vec<(FaceId, Gaps)>)>;
+
+/// How far an edge lies from a face: along its trim ([`edge_offset`]) and
+/// at each end vertex.
+#[derive(Clone, Copy, Debug)]
+struct Gaps {
+    along: f64,
+    start: f64,
+    end: f64,
+}
+
+fn gaps(topo: &Topology, edge_id: EdgeId, face: FaceId) -> Result<Gaps, HealError> {
+    let edge = topo.edge(edge_id)?;
+    let start = topo.vertex(edge.start())?.point();
+    let end = topo.vertex(edge.end())?.point();
+    let surface = topo.face(face)?.surface();
+    let along = edge.strict_domain().map_or(f64::INFINITY, |domain| {
+        edge_offset(edge.curve(), domain, start, end, surface)
+    });
+    Ok(Gaps {
+        along,
+        start: distance_to(surface, start),
+        end: distance_to(surface, end),
+    })
+}
+
 /// Every edge the conversion may have moved off a face (the converted edges
-/// and the edges of converted faces), with the faces of `solid` it bounds.
+/// and the edges of converted faces), with the faces of `solid` it bounds
+/// and how far it lay from each before the conversion.
 fn edge_faces(
     topo: &Topology,
     solid: SolidId,
     faces: &[FaceId],
     edges: &[EdgeId],
-) -> Result<Vec<(EdgeId, Vec<FaceId>)>, HealError> {
+) -> Result<Incidence, HealError> {
     let mut touched: Vec<EdgeId> = edges.to_vec();
     for &face in faces {
         let data = topo.face(face)?;
@@ -622,7 +695,7 @@ fn edge_faces(
     // Ties only between identical handles, which `dedup` then removes.
     touched.compact_sort_unstable_by_key(|edge| edge.index());
     touched.dedup();
-    let mut incidence: Vec<(EdgeId, Vec<FaceId>)> =
+    let mut incidence: Incidence =
         touched.iter().map(|&edge| (edge, Vec::new())).collect();
     for face in solid_faces(topo, solid)? {
         let data = topo.face(face)?;
@@ -630,9 +703,10 @@ fn edge_faces(
             for oriented in topo.wire(wire)?.edges() {
                 if let Ok(slot) =
                     touched.binary_search_by_key(&oriented.edge().index(), |edge| edge.index())
-                    && !incidence[slot].1.contains(&face)
+                    && !incidence[slot].1.iter().any(|(seen, _)| *seen == face)
                 {
-                    incidence[slot].1.push(face);
+                    let before = gaps(topo, oriented.edge(), face)?;
+                    incidence[slot].1.push((face, before));
                 }
             }
         }
@@ -641,57 +715,62 @@ fn edge_faces(
 }
 
 /// Measures, after the conversion, how far each touched edge lies from
-/// every face it bounds (sampled along its domain, its ends at its
-/// vertices), and raises the edge's tolerance to that gap where it is
-/// larger, and each end vertex's to the gap at that end. Returns the number
+/// every face it bounds, and raises the edge's tolerance (and an end
+/// vertex's) to the gap where the conversion widened it past both the
+/// entity's tolerance and the gap that was there before. Returns the number
 /// of edges raised.
 ///
-/// A gap past the normalization tolerance plus the edge's own tolerance, or
-/// one that cannot be measured, fails the conversion.
+/// A gap the conversion widened past the normalization tolerance, or one
+/// that cannot be measured, fails the conversion. A gap the source already
+/// had (an exact rim on a faceted wall) is neither blamed on the conversion
+/// nor hidden by a raised tolerance.
 fn raise_boundary_tolerances(
     topo: &mut Topology,
-    incidence: &[(EdgeId, Vec<FaceId>)],
+    incidence: &Incidence,
     tolerance: f64,
 ) -> Result<usize, HealError> {
+    // A gap that could not be measured before counts as none.
+    let prior = |value: f64| if value.is_finite() { value } else { 0.0 };
     let mut raised = 0;
-    for (edge_id, faces) in incidence {
+    for (edge_id, contacts) in incidence {
         let edge = topo.edge(*edge_id)?;
         let (start_id, end_id) = (edge.start(), edge.end());
-        let (start, end) = (topo.vertex(start_id)?, topo.vertex(end_id)?);
-        let own = edge.effective_tolerance(start.tolerance().max(end.tolerance()));
-        let (start_point, end_point) = (start.point(), end.point());
-        let (start_tolerance, end_tolerance) = (start.tolerance(), end.tolerance());
-        let (t0, t1) = edge.strict_domain().map_err(|error| {
-            HealError::UpgradeFailed(format!("edge {edge_id:?} has no domain: {error}"))
-        })?;
-        let curve = edge.curve().clone();
+        let start_tolerance = topo.vertex(start_id)?.tolerance();
+        let end_tolerance = topo.vertex(end_id)?.tolerance();
+        let own = edge.effective_tolerance(start_tolerance.max(end_tolerance));
         let (mut gap, mut start_gap, mut end_gap) = (0.0_f64, 0.0_f64, 0.0_f64);
-        for &face in faces {
-            let surface = topo.face(face)?.surface();
-            for step in 0..=EDGE_SAMPLES {
-                #[allow(clippy::cast_precision_loss)]
-                let t = t0 + (t1 - t0) * (step as f64 / EDGE_SAMPLES as f64);
-                let point = curve.evaluate_with_endpoints(t, start_point, end_point);
-                let offset = distance_to(surface, point);
-                if !offset.is_finite() || offset > tolerance + own {
-                    return Err(HealError::UpgradeFailed(format!(
-                        "edge {edge_id:?} lies {offset:e} from face {face:?} after the \
-                         conversion (tolerance {tolerance:e}, edge {own:e})"
-                    )));
-                }
-                gap = gap.max(offset);
+        for &(face, before) in contacts {
+            let after = gaps(topo, *edge_id, face)?;
+            let was = prior(before.along);
+            if !after.along.is_finite() || after.along > own.max(was) + tolerance {
+                return Err(HealError::UpgradeFailed(format!(
+                    "edge {edge_id:?} lies {:e} from face {face:?} after the conversion, \
+                     {was:e} before (tolerance {tolerance:e}, edge {own:e})",
+                    after.along
+                )));
             }
-            start_gap = start_gap.max(distance_to(surface, start_point));
-            end_gap = end_gap.max(distance_to(surface, end_point));
+            // Within the edge's own tolerance of where it was is where it
+            // was: the edge conversion moves it no farther.
+            if after.along > own.max(was + own) {
+                gap = gap.max(after.along);
+            }
+            for (now, then, slot, vertex_tolerance) in [
+                (after.start, before.start, &mut start_gap, start_tolerance),
+                (after.end, before.end, &mut end_gap, end_tolerance),
+            ] {
+                if now.is_finite() && now > vertex_tolerance.max(prior(then) + vertex_tolerance) {
+                    *slot = slot.max(now);
+                }
+            }
         }
         if gap > own {
             topo.edge_mut(*edge_id)?.set_tolerance(Some(gap))?;
             raised += 1;
         }
-        if start_gap.is_finite() && start_gap > start_tolerance {
+        if start_gap > start_tolerance {
             topo.vertex_mut(start_id)?.set_tolerance(start_gap)?;
         }
-        if end_gap.is_finite() && end_gap > end_tolerance {
+        if end_gap > end_tolerance {
             topo.vertex_mut(end_id)?.set_tolerance(end_gap)?;
         }
     }
