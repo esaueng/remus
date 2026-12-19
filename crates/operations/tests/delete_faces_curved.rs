@@ -20,7 +20,9 @@
 //! Each is also read moved and turned far out (1e5 along a skew direction),
 //! and the tee and the post at a second scale. A sphere's rim round whose
 //! closure the kept faces cannot tell between two arcs of one circle is
-//! refused as ambiguous with the arena unchanged.
+//! refused as ambiguous with the arena unchanged, and a seam round between
+//! crossing cylinders of different radii, whose walls meet along a curve
+//! with no closed form, is refused as an unsupported neighbour unchanged.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -586,4 +588,58 @@ fn a_slot_across_a_ball_top_is_refused_as_ambiguous_unchanged() {
         Ok(result) => panic!("expected a refusal, got {:?}", result.route),
     }
     assert_eq!(fingerprint(&topo, solid), before, "the arena changed");
+}
+
+/// A Ø8 drill along z fused through a Ø20 bar along x, its upper seam
+/// filleted R1. The drill and bar walls meet along a quartic with no closed
+/// form, so the closure cannot grow them back to an exact seam: every route
+/// refuses, typed as an unsupported neighbour naming the missing closed
+/// form, with the arena unchanged. (An equal-diameter cross, whose seams are
+/// ellipses, cannot be filleted across its tangent points, and the tee's
+/// half seams, which can, are told apart by their windings: see the tee
+/// cases above.)
+#[test]
+fn a_crossing_cylinder_seam_round_is_refused_unchanged() {
+    let mut topo = Topology::new();
+    let bar = along_x(&mut topo, 10.0, -30.0, 60.0);
+    let drill = make_cylinder(&mut topo, 4.0, 40.0).unwrap();
+    transform_solid(&mut topo, drill, &Mat4::translation(0.0, 0.0, -20.0)).unwrap();
+    let body = boolean(&mut topo, BooleanOp::Fuse, bar, drill).unwrap();
+    let upper: Vec<EdgeId> = solid_edges(&topo, body)
+        .unwrap()
+        .into_iter()
+        .filter(|&edge| {
+            let data = topo.edge(edge).unwrap();
+            !matches!(data.curve(), EdgeCurve::Line | EdgeCurve::Circle(_))
+                && [data.start(), data.end()].iter().all(|&v| {
+                    let p = topo.vertex(v).unwrap().point();
+                    (p.x().hypot(p.y()) - 4.0).abs() < 1e-6 && p.z() > 5.0 && p.z() < 15.0
+                })
+        })
+        .collect();
+    assert!(!upper.is_empty(), "no upper seam");
+    let rounded = fillet(&mut topo, body, &upper, 1.0);
+    let band: Vec<FaceId> = solid_faces(&topo, rounded)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| {
+            !matches!(
+                topo.face(face).unwrap().surface(),
+                FaceSurface::Plane { .. } | FaceSurface::Cylinder(_)
+            )
+        })
+        .collect();
+    assert!(!band.is_empty(), "no round band");
+    let before = fingerprint(&topo, rounded);
+    match delete_faces(&mut topo, rounded, &band) {
+        Err(OperationsError::DeleteFaces(DeleteFacesError::UnsupportedNeighbour {
+            detail,
+            ..
+        })) => {
+            assert!(detail.contains("no closed form"), "{detail}");
+        }
+        Err(other) => panic!("expected an unsupported neighbour, got {other}"),
+        Ok(result) => panic!("expected a refusal, got {:?}", result.route),
+    }
+    assert_eq!(fingerprint(&topo, rounded), before, "the arena changed");
 }
