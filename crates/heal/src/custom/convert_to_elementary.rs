@@ -495,7 +495,7 @@ fn validate_line_conversion(
     // Only the piece the trim keeps: the poles of whole spans also stand
     // for curve past the trim, which says nothing about its ends and, far
     // from it, rounds by more than the tolerance.
-    let Some(piece) = trimmed_piece_poles(source, (t0, t1)) else {
+    let Some((piece, rounding)) = trimmed_piece_poles(source, (t0, t1)) else {
         return Err(HealError::UpgradeFailed(format!(
             "edge {edge_id:?} trimmed piece cannot be cut from its NURBS (or has a weight that is not positive)"
         )));
@@ -508,7 +508,14 @@ fn validate_line_conversion(
         .chain([&start, &end])
         .map(|point| point.x().abs().max(point.y().abs()).max(point.z().abs()))
         .fold(0.0_f64, f64::max);
-    let reach = tolerance + 64.0 * f64::EPSILON * magnitude;
+    // Where the cut itself may round past half the tolerance, no reading
+    // here can be trusted: refuse, and the edge stays a NURBS.
+    if rounding > tolerance / 2.0 {
+        return Err(HealError::UpgradeFailed(format!(
+            "edge {edge_id:?} cannot be read as a line within tolerance {tolerance}: its cut rounds by {rounding}"
+        )));
+    }
+    let reach = tolerance + rounding + 64.0 * f64::EPSILON * magnitude;
     let length = length_squared.sqrt();
     let slack = reach / length;
     for pole in piece {
@@ -1168,6 +1175,41 @@ mod tests {
             let to = curve.evaluate(0.9).x();
             line_check(&curve, (0.2, 0.9), from, to).unwrap();
         }
+    }
+
+    #[test]
+    fn a_cut_near_a_knot_of_a_far_pole_is_read_to_its_rounding() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        // The fourth re-check's witness: a segment 1e20 long trimmed to
+        // [0, 1e-17], the piece from x = 0 to x = 1000. Its upper cut reads
+        // the small weight from the knots, so the piece is not collapsed.
+        let far = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1e20, 0.0, 0.0)],
+            vec![1.0; 2],
+        )
+        .unwrap();
+        let to = far.evaluate(1e-17).x();
+        line_check(&far, (0.0, 1e-17), 0.0, to).unwrap();
+        // A curve whose piece leaves the line past the tolerance there is
+        // still refused, and not for its rounding.
+        let bumped = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(5e19, 2e16, 0.0),
+                Point3::new(1e20, 0.0, 0.0),
+            ],
+            vec![1.0; 3],
+        )
+        .unwrap();
+        let mid = bumped.evaluate(5e-18);
+        assert!(mid.y() > 1e-6, "{mid:?}");
+        let to = bumped.evaluate(1e-17);
+        let error = line_check(&bumped, (0.0, 1e-17), 0.0, to.x()).unwrap_err();
+        assert!(!error.to_string().contains("cannot be read"), "{error}");
     }
 
     #[test]

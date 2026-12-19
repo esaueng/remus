@@ -10,6 +10,7 @@
 //! golden-section search between its neighbours, so a narrow bump between
 //! samples is not missed as long as some sample sees its slope.
 
+use remus_math::fma::fma;
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::edge::EdgeCurve;
@@ -25,19 +26,32 @@ const REFINE_STEPS: usize = 48;
 /// positive and finite (so the trimmed curve lies in their convex hull);
 /// `None` otherwise.
 pub(super) fn trim_poles(curve: &NurbsCurve, (t0, t1): (f64, f64)) -> Option<Vec<Point3>> {
+    let (first, final_span) = trim_spans(curve, (t0, t1))?;
+    let range = first - curve.degree()..=final_span;
+    if curve.weights()[range.clone()]
+        .iter()
+        .any(|weight| !weight.is_finite() || *weight <= 0.0)
+    {
+        return None;
+    }
+    Some(curve.control_points()[range].to_vec())
+}
+
+/// The first and last knot spans (by the index of their lower knot) that
+/// can hold a point of `[t0, t1]`, either side of a knot an end lands on
+/// (the evaluator takes the right-hand span there, a discontinuity at a
+/// repeated knot included): the first span ending at or after the lower
+/// end, through the last one starting at or before the upper end. Their
+/// poles run from `first - degree` to `last`. `None` for a knot vector
+/// whose length does not match the poles.
+fn trim_spans(curve: &NurbsCurve, (t0, t1): (f64, f64)) -> Option<(usize, usize)> {
     let knots = curve.knots();
     let degree = curve.degree();
-    let poles = curve.control_points();
-    let weights = curve.weights();
-    let last = poles.len().checked_sub(1)?;
-    if knots.len() != poles.len() + degree + 1 || degree > last {
+    let last = curve.control_points().len().checked_sub(1)?;
+    if knots.len() != last + degree + 2 || degree > last {
         return None;
     }
     let (low, high) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-    // Every span that can hold a point of the trim, either side of a knot
-    // an end lands on (the evaluator takes the right-hand span there, a
-    // discontinuity at a repeated knot included): the first span ending at
-    // or after `low`, through the last one starting at or before `high`.
     let mut first = last;
     for span in (degree..=last).rev() {
         if knots[span + 1] >= low {
@@ -50,27 +64,26 @@ pub(super) fn trim_poles(curve: &NurbsCurve, (t0, t1): (f64, f64)) -> Option<Vec
             final_span = span;
         }
     }
-    let final_span = final_span.max(first);
-    let range = first - degree..=final_span;
-    if weights[range.clone()]
-        .iter()
-        .any(|weight| !weight.is_finite() || *weight <= 0.0)
-    {
-        return None;
-    }
-    Some(poles[range].to_vec())
+    Some((first, final_span.max(first)))
 }
 
-/// The poles of the trimmed curve itself: each trim end inserted as a knot
-/// to multiplicity `degree` (Boehm's insertion in homogeneous coordinates,
-/// knots compared exactly, so a cut however near a knot is made where it
-/// lies), keeping the poles between the two cuts. Each is a convex
-/// combination of the source's, and unlike [`trim_poles`] none stands for
-/// curve past the trim, so their extent along a line is the trimmed
-/// curve's own (to rounding). `None` for a trim outside the domain or of
-/// no length, a knot vector the insertion cannot read, or a weight of the
-/// piece that is not positive and finite.
-pub(super) fn trimmed_piece_poles(curve: &NurbsCurve, (t0, t1): (f64, f64)) -> Option<Vec<Point3>> {
+/// The poles of the trimmed curve itself, with a bound on how far rounding
+/// moved any of them: each trim end inserted as a knot to multiplicity
+/// `degree` (Boehm's insertion in homogeneous coordinates, knots compared
+/// exactly, so a cut however near a knot is made where it lies), keeping
+/// the poles between the two cuts. Each is a convex combination of the
+/// source's, and unlike [`trim_poles`] none stands for curve past the trim,
+/// so their extent along a line is the trimmed curve's own. The work runs
+/// in a frame at the first pole, so placement adds only the rounding of
+/// the move there and back, and the bound follows every blend (each weight
+/// read from the exact trim and knots to a relative `3u`). `None` for a
+/// trim outside the domain or of no length, a knot vector the insertion
+/// cannot read, or a weight of the piece that is not positive past its
+/// rounding.
+pub(super) fn trimmed_piece_poles(
+    curve: &NurbsCurve,
+    (t0, t1): (f64, f64),
+) -> Option<(Vec<Point3>, f64)> {
     let (low, high) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
     let (domain_low, domain_high) = curve.domain();
     if !low.is_finite()
@@ -83,17 +96,29 @@ pub(super) fn trimmed_piece_poles(curve: &NurbsCurve, (t0, t1): (f64, f64)) -> O
     }
     let degree = curve.degree();
     let knots = curve.knots().to_vec();
-    let homogeneous: Vec<[f64; 4]> = curve
+    let origin = *curve.control_points().first()?;
+    // Homogeneous coordinates about `origin`, then bounds on the rounding
+    // of the first three and of the weight (exact as stored). The move and
+    // the product by the weight are each read with their exact error.
+    let homogeneous: Vec<Pole> = curve
         .control_points()
         .iter()
         .zip(curve.weights())
         .map(|(pole, &weight)| {
-            [
-                pole.x() * weight,
-                pole.y() * weight,
-                pole.z() * weight,
-                weight,
-            ]
+            let mut value = [0.0, 0.0, 0.0, weight, 0.0, 0.0];
+            let coordinates = [
+                (pole.x(), origin.x()),
+                (pole.y(), origin.y()),
+                (pole.z(), origin.z()),
+            ];
+            for (c, (at, from)) in coordinates.into_iter().enumerate() {
+                let (moved, moved_error) = difference(at, from);
+                let product = moved * weight;
+                let product_error = fma(moved, weight, -product);
+                value[c] = product;
+                value[4] = value[4].max((moved_error * weight).abs() + product_error.abs());
+            }
+            value
         })
         .collect();
     if knots.len() != homogeneous.len() + degree + 1 {
@@ -107,13 +132,46 @@ pub(super) fn trimmed_piece_poles(curve: &NurbsCurve, (t0, t1): (f64, f64)) -> O
     let (knots, homogeneous) = reversed(knots, homogeneous);
     let (knots, homogeneous) = cut_below(knots, homogeneous, degree, -high)?;
     let (_, homogeneous) = reversed(knots, homogeneous);
-    homogeneous
-        .iter()
-        .map(|&[x, y, z, weight]| {
-            (weight.is_finite() && weight > 0.0)
-                .then(|| Point3::new(x / weight, y / weight, z / weight))
-        })
-        .collect()
+    let mut rounding = 0.0_f64;
+    let mut poles = Vec::with_capacity(homogeneous.len());
+    for [x, y, z, weight, error, weight_error] in homogeneous {
+        if !(weight.is_finite()
+            && error.is_finite()
+            && weight_error.is_finite()
+            && weight > weight_error)
+        {
+            return None;
+        }
+        let local = Point3::new(x / weight, y / weight, z / weight);
+        let pole = origin + (local - Point3::new(0.0, 0.0, 0.0));
+        let local_size = local.x().abs().max(local.y().abs()).max(local.z().abs());
+        let size = pole.x().abs().max(pole.y().abs()).max(pole.z().abs());
+        // `X / W` with `X` and `W` off by their bounds, its own rounding,
+        // then the move back.
+        let off = (error + local_size * weight_error) / (weight - weight_error)
+            + 0.5 * f64::EPSILON * (local_size + size);
+        rounding = rounding.max(off);
+        poles.push(pole);
+    }
+    rounding.is_finite().then_some((poles, rounding))
+}
+
+/// A homogeneous pole `[x w, y w, z w, w]`, then bounds on the rounding of
+/// its first three coordinates and of its weight.
+type Pole = [f64; 6];
+
+/// `a - b` and its exact rounding error (Knuth's TwoSum).
+fn difference(a: f64, b: f64) -> (f64, f64) {
+    let sum = a - b;
+    let virtual_a = sum + b;
+    let virtual_b = virtual_a - sum;
+    let error = (a - virtual_a) + (virtual_b - b);
+    (sum, error)
+}
+
+/// The largest magnitude among `value`.
+fn largest(value: &[f64]) -> f64 {
+    value.iter().fold(0.0_f64, |most, c| most.max(c.abs()))
 }
 
 /// The knots and homogeneous poles of the curve from `u` on: `u` inserted
@@ -122,10 +180,10 @@ pub(super) fn trimmed_piece_poles(curve: &NurbsCurve, (t0, t1): (f64, f64)) -> O
 /// plus `degree + 1` long, its domain now starting at `u`).
 fn cut_below(
     knots: Vec<f64>,
-    poles: Vec<[f64; 4]>,
+    poles: Vec<Pole>,
     degree: usize,
     u: f64,
-) -> Option<(Vec<f64>, Vec<[f64; 4]>)> {
+) -> Option<(Vec<f64>, Vec<Pole>)> {
     let (knots, poles) = insert_to_degree(knots, poles, degree, u)?;
     #[allow(clippy::float_cmp)]
     let first = knots
@@ -140,7 +198,7 @@ fn cut_below(
 
 /// The same curve run backwards: knots negated in reverse order (exact),
 /// poles reversed.
-fn reversed(knots: Vec<f64>, mut poles: Vec<[f64; 4]>) -> (Vec<f64>, Vec<[f64; 4]>) {
+fn reversed(knots: Vec<f64>, mut poles: Vec<Pole>) -> (Vec<f64>, Vec<Pole>) {
     poles.reverse();
     (knots.iter().rev().map(|&knot| -knot).collect(), poles)
 }
@@ -151,10 +209,10 @@ fn reversed(knots: Vec<f64>, mut poles: Vec<[f64; 4]>) -> (Vec<f64>, Vec<[f64; 4
 /// span it divides has no length.
 fn insert_to_degree(
     knots: Vec<f64>,
-    poles: Vec<[f64; 4]>,
+    poles: Vec<Pole>,
     degree: usize,
     u: f64,
-) -> Option<(Vec<f64>, Vec<[f64; 4]>)> {
+) -> Option<(Vec<f64>, Vec<Pole>)> {
     #[allow(clippy::float_cmp)]
     let multiplicity = knots.iter().filter(|&&knot| knot == u).count();
     if multiplicity >= degree {
@@ -170,10 +228,10 @@ fn insert_to_degree(
     if span < degree || span > n {
         return None;
     }
-    let mut out = vec![[0.0; 4]; poles.len() + inserts];
+    let mut out = vec![[0.0; 6]; poles.len() + inserts];
     out[..=span - degree].copy_from_slice(&poles[..=span - degree]);
     out[span - multiplicity + inserts..].copy_from_slice(&poles[span - multiplicity..]);
-    let mut work: Vec<[f64; 4]> = poles[span - degree..=span - multiplicity].to_vec();
+    let mut work: Vec<Pole> = poles[span - degree..=span - multiplicity].to_vec();
     for j in 1..=inserts {
         let left = span - degree + j;
         for i in 0..=degree - j - multiplicity {
@@ -183,10 +241,23 @@ fn insert_to_degree(
             if width.is_nan() || width <= 0.0 {
                 return None;
             }
+            // Both weights read from the knots, each accurate to its own
+            // size: `1 - alpha` would lose a small one to rounding (a cut
+            // 1e-17 from a knot at 1, read from the knot at 0).
             let alpha = (u - below) / width;
+            let beta = (above - u) / width;
+            let (right, left) = (work[i + 1], work[i]);
             for c in 0..4 {
-                work[i][c] = alpha * work[i + 1][c] + (1.0 - alpha) * work[i][c];
+                work[i][c] = alpha * right[c] + beta * left[c];
             }
+            // Each blend weight within `3u` of its own size, then a product
+            // and a sum: `4ε` of the blended magnitudes covers both.
+            work[i][4] = alpha * right[4]
+                + beta * left[4]
+                + 4.0 * f64::EPSILON * (alpha * largest(&right[..3]) + beta * largest(&left[..3]));
+            work[i][5] = alpha * right[5]
+                + beta * left[5]
+                + 4.0 * f64::EPSILON * (alpha * right[3].abs() + beta * left[3].abs());
         }
         out[left] = work[0];
         out[span + inserts - j - multiplicity] = work[degree - j - multiplicity];
@@ -392,7 +463,7 @@ mod tests {
             if high < 1.0 {
                 expected = curve_split(&expected, high).unwrap().0;
             }
-            let poles = trimmed_piece_poles(&curve, (low, high)).unwrap();
+            let (poles, _) = trimmed_piece_poles(&curve, (low, high)).unwrap();
             assert_eq!(poles.len(), expected.control_points().len(), "{low} {high}");
             for (got, want) in poles.iter().zip(expected.control_points()) {
                 assert!(
@@ -417,7 +488,7 @@ mod tests {
         )
         .unwrap();
         for trim in [(0.0, 1.0), (0.2, 1.0), (0.2, 0.7)] {
-            let poles = trimmed_piece_poles(&unclamped, trim).unwrap();
+            let (poles, _) = trimmed_piece_poles(&unclamped, trim).unwrap();
             assert!(
                 (poles[0] - unclamped.evaluate(trim.0)).length() < 1e-12,
                 "{trim:?}"
@@ -436,10 +507,43 @@ mod tests {
             vec![1.0; 2],
         )
         .unwrap();
-        let poles = trimmed_piece_poles(&fast, (5e-16, 0.001)).unwrap();
+        let (poles, _) = trimmed_piece_poles(&fast, (5e-16, 0.001)).unwrap();
         assert_eq!(poles.len(), 2);
         assert!((poles[0].x() - 5e-6).abs() < 1e-12, "{:?}", poles[0]);
         assert!((poles[1].x() - 1e7).abs() < 1e-6, "{:?}", poles[1]);
+    }
+
+    #[test]
+    fn a_cut_near_a_knot_keeps_its_small_weight_and_states_its_rounding() {
+        // The fourth re-check's witness: a segment 1e20 long cut at 1e-17,
+        // its upper end read on the reversed curve, ends near x = 1000.
+        let far = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1e20, 0.0, 0.0)],
+            vec![1.0; 2],
+        )
+        .unwrap();
+        let (poles, rounding) = trimmed_piece_poles(&far, (0.0, 1e-17)).unwrap();
+        assert!(poles[0].x().abs() < 1e-30, "{poles:?}");
+        assert!((poles[1].x() - 1000.0).abs() < 1e-9, "{poles:?}");
+        // Its rounding is the piece's own, not the far pole's.
+        assert!(rounding < 1e-11, "{rounding}");
+        // Far out, the move into the first pole's frame keeps the rounding
+        // at the coordinates' own.
+        let unit = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(1e6, 0.0, 0.0),
+                Point3::new(1e6 + 0.3, 0.0, 0.0),
+                Point3::new(1e6 + 1.0, 0.0, 0.0),
+            ],
+            vec![1.0; 3],
+        )
+        .unwrap();
+        let (_, rounding) = trimmed_piece_poles(&unit, (0.25, 0.75)).unwrap();
+        assert!(rounding < 1e-9, "{rounding}");
     }
 
     #[test]
@@ -452,17 +556,21 @@ mod tests {
         )
         .unwrap();
         for trim in [(0.25, 0.75), (0.75, 0.25)] {
-            let poles = trimmed_piece_poles(&segment, trim).unwrap();
+            let (poles, _) = trimmed_piece_poles(&segment, trim).unwrap();
             assert_eq!(poles.len(), 2);
             assert!((poles[0].x() - 0.25).abs() < 1e-15, "{poles:?}");
             assert!((poles[1].x() - 0.75).abs() < 1e-15, "{poles:?}");
         }
         // At the domain's ends nothing is cut, and a cut however near one is
         // made where it lies.
-        assert_eq!(trimmed_piece_poles(&segment, (0.0, 1.0)).unwrap().len(), 2);
+        assert_eq!(
+            trimmed_piece_poles(&segment, (0.0, 1.0)).unwrap().0.len(),
+            2
+        );
         assert_eq!(
             trimmed_piece_poles(&segment, (1e-17, 1.0 - 1e-17))
                 .unwrap()
+                .0
                 .len(),
             2
         );
