@@ -26,7 +26,10 @@ use std::collections::{HashMap, HashSet};
 use crate::boolean::face_polygon;
 use crate::dot_normal_point;
 
-// Finite-band certification stays private to the section module.
+#[cfg(not(target_arch = "wasm32"))]
+mod qualified;
+#[cfg(not(target_arch = "wasm32"))]
+pub use qualified::{solid_section_area, solid_section_curves};
 
 /// The closed-form curve a curved face's plane section lies on.
 ///
@@ -616,6 +619,7 @@ fn group_wires_by_containment(
 
 /// A circle or ellipse arc of a section wire, in the affine chart that maps
 /// its curve to the unit circle: `chart(p) = ((p − c)·u / a, (p − c)·v / b)`.
+#[derive(Clone)]
 struct OutlineArc {
     center: Point3,
     /// The curve's axes over their semi-axis lengths.
@@ -836,6 +840,10 @@ impl LoopOutline {
     /// area about the normal plus every arc's signed segment, exact for
     /// lines, circles and ellipses.
     fn area(&self, normal: Vec3) -> f64 {
+        self.signed_area(normal).abs()
+    }
+
+    fn signed_area(&self, normal: Vec3) -> f64 {
         let polygon = self.polygon.first().map_or(0.0, |&origin| {
             let doubled = self
                 .polygon
@@ -847,7 +855,7 @@ impl LoopOutline {
             0.5 * doubled.dot(normal)
         });
         let segments: f64 = self.arcs.iter().map(OutlineArc::segment_area).sum();
-        (polygon + segments).abs()
+        polygon + segments
     }
 }
 
@@ -2713,7 +2721,16 @@ mod cylinder {
         }
     }
 
-    use crate::measure::helpers::{AxialBand as Band, axial_band};
+    use crate::measure::helpers::AxialBand as Band;
+
+    pub(super) fn axial_band(
+        topo: &Topology,
+        face: &Face,
+        cylinder: &CylindricalSurface,
+        tol: Tolerance,
+    ) -> Result<Band, OperationsError> {
+        crate::measure::helpers::axial_band(topo, face, cylinder, tol, "section")
+    }
 
     /// What [`append_section`] laid down.
     #[derive(Debug)]
@@ -3014,7 +3031,7 @@ mod cylinder {
         if axial == 0.0 && offset.is_finite() && offset.abs() > amplitude + tol.linear {
             return Ok(Laid::Loop(None));
         }
-        let band = match axial_band(topo, face, cylinder, tol, "section") {
+        let band = match axial_band(topo, face, cylinder, tol) {
             Ok(band) => band,
             Err(not_a_band) => {
                 return trimmed_rulings(
