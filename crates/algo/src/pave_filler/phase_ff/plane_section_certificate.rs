@@ -1824,6 +1824,18 @@ impl PlaneSectionCertificate {
             })
     }
 
+    /// Whether the whole section lies inside one hole that was read: it
+    /// comes nowhere within the band of that hole's edges (no zone), and
+    /// the one gap it is, the whole turn, is decided inside the hole. Such
+    /// a section holds no point of the face.
+    pub(super) fn section_inside_a_hole(&self) -> bool {
+        self.holes.iter().any(|hole| {
+            !hole.coincident
+                && hole.zones.is_empty()
+                && matches!(hole.gaps.as_slice(), [gap] if gap.side == Some(true))
+        })
+    }
+
     /// Whether `p`, a point of the face's plane, lies inside one of the
     /// holes that were read, farther than `band` from its boundary.
     pub(super) fn inside_a_hole(&self, p: Point3, band: f64) -> bool {

@@ -3058,6 +3058,344 @@ pub(super) fn split_closed_torus_into_bands(
     Some(bands)
 }
 
+/// Split a torus face that is a band along the ring — bounded by loops that
+/// each wind once round the tube and not round the axis (a half-ring handle
+/// cut through the torus's axis, its outer and inner wires the two end
+/// meridians) — at closed sections that also wind once round the tube.
+///
+/// Such a section bounds no disc on the face (`split_face_with_internal_loops`
+/// reads every loop as a disc's rim): it cuts the band across, like a level
+/// on a cylinder wall. A plane parallel to the torus's axis, a little off it,
+/// meets a handle in two such loops near its ends; a lid's top through a
+/// handle dipping into it does exactly this.
+///
+/// Every loop is lifted continuously in the torus's `(u, v)` chart from 48
+/// samples an edge, and each must come back with winding `(0, ±1)`. A loop
+/// bounds the face's material on the `+u` side when it runs the way of
+/// `−sense` round the tube (`sense` the sign of `n · (∂u × ∂v)` against the
+/// stored normal, which every loop keeps on its left); the two boundary loops
+/// must be one of each. Sections are ordered by their lifted `u` within the
+/// window from the lower boundary loop, each loop's `u` extent strictly clear
+/// of the next, and the face is cut into the consecutive bands, each its lower
+/// loop as outer wire and its upper loop as inner wire, as the face itself is
+/// stored. Anything else returns `None` so the caller keeps its paths.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(super) fn split_torus_meridian_bands(
+    surface: &FaceSurface,
+    boundary_edges: &[OrientedPCurveEdge],
+    original_inner_wires: &[Vec<OrientedPCurveEdge>],
+    sections: &[SectionEdge],
+    rank: Rank,
+    reversed: bool,
+    face_id: FaceId,
+    tol: f64,
+) -> Option<Vec<SplitSubFace>> {
+    use std::f64::consts::{PI, TAU};
+    const SAMPLES_PER_EDGE: u32 = 48;
+    /// A loop lifted continuously into the `(u, v)` chart.
+    struct Lifted {
+        uv: Vec<Point2>,
+        winding_v: f64,
+        u_lo: f64,
+        u_hi: f64,
+    }
+    /// A section placed in the window, with both orientations.
+    struct Placed {
+        lo: f64,
+        hi: f64,
+        uv: Vec<Point2>,
+        as_lower: Vec<OrientedPCurveEdge>,
+        as_upper: Vec<OrientedPCurveEdge>,
+    }
+
+    let FaceSurface::Torus(torus) = surface else {
+        return None;
+    };
+    let close_tol = tol * 100.0;
+    // Two boundary loops, or a whole torus: its fundamental polygon's seam
+    // lines all collapse onto one point.
+    let seams_collapse = boundary_edges.iter().all(|e| {
+        matches!(e.curve_3d, EdgeCurve::Line) && (e.start_3d - e.end_3d).length() <= close_tol
+    });
+    let inner = match original_inner_wires {
+        [inner] if !inner.is_empty() => Some(inner),
+        [] if seams_collapse => None,
+        _ => return None,
+    };
+    if sections.is_empty() || boundary_edges.is_empty() || (inner.is_none() && sections.len() < 2) {
+        return None;
+    }
+    let wrap = |delta: f64| (delta + PI).rem_euclid(TAU) - PI;
+
+    let lift = |edges: &[OrientedPCurveEdge]| -> Option<Lifted> {
+        let mut uv: Vec<Point2> = Vec::new();
+        for edge in edges {
+            for sample in 0..SAMPLES_PER_EDGE {
+                let fraction = f64::from(sample) / f64::from(SAMPLES_PER_EDGE);
+                let point = super::super::pcurve_compute::evaluate_edge_at_t(
+                    &edge.curve_3d,
+                    edge.start_3d,
+                    edge.end_3d,
+                    edge.traversal_domain(),
+                    fraction,
+                );
+                let (u, v) = torus.project_point(point);
+                if !(u.is_finite() && v.is_finite()) {
+                    return None;
+                }
+                let next = match uv.last() {
+                    Some(prev) => {
+                        Point2::new(prev.x() + wrap(u - prev.x()), prev.y() + wrap(v - prev.y()))
+                    }
+                    None => Point2::new(u, v),
+                };
+                uv.push(next);
+            }
+        }
+        let (first, last) = (*uv.first()?, *uv.last()?);
+        let closing_u = last.x() + wrap(first.x() - last.x()) - first.x();
+        let closing_v = last.y() + wrap(first.y() - last.y()) - first.y();
+        let turns_u = closing_u / TAU;
+        let turns_v = closing_v / TAU;
+        // Winding (0, ±1), read with room for the sampling's rounding.
+        if turns_u.abs() > 0.25 || (turns_v.abs() - 1.0).abs() > 0.25 {
+            return None;
+        }
+        let (u_lo, u_hi) = uv
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p.x()), hi.max(p.x()))
+            });
+        (u_hi - u_lo < PI).then_some(Lifted {
+            uv,
+            winding_v: turns_v.signum(),
+            u_lo,
+            u_hi,
+        })
+    };
+
+    // Sections: single closed curves, carried forward first.
+    let mut section_loops: Vec<OrientedPCurveEdge> = Vec::with_capacity(sections.len());
+    for section in sections {
+        if (section.start - section.end).length() > close_tol {
+            return None;
+        }
+        let pcurve = match rank {
+            Rank::A => &section.pcurve_a,
+            Rank::B => &section.pcurve_b,
+        };
+        let precomputed = match rank {
+            Rank::A => section.start_uv_a.zip(section.end_uv_a),
+            Rank::B => section.start_uv_b.zip(section.end_uv_b),
+        };
+        let (start_uv, end_uv) = match precomputed {
+            Some(uv) => uv,
+            None => {
+                uv_endpoints_from_pcurve(pcurve, section.start, section.end, surface, &[]).ok()?
+            }
+        };
+        section_loops.push(OrientedPCurveEdge {
+            curve_3d: section.curve_3d.clone(),
+            trim: section.trim,
+            pcurve: pcurve.clone(),
+            start_uv,
+            end_uv,
+            start_3d: section.start,
+            end_3d: section.end,
+            forward: true,
+            source_edge_idx: None,
+            pave_block_id: section.pave_block_id,
+            source_topo_edge: None,
+        });
+    }
+    let reverse = |edge: &OrientedPCurveEdge| {
+        let mut e = edge.clone();
+        std::mem::swap(&mut e.start_uv, &mut e.end_uv);
+        std::mem::swap(&mut e.start_3d, &mut e.end_3d);
+        e.forward = !e.forward;
+        e
+    };
+
+    let shifted = |uv: &[Point2], shift: f64| -> Vec<Point2> {
+        uv.iter()
+            .map(|p| Point2::new(p.x() + shift, p.y()))
+            .collect()
+    };
+    let section_lifts: Vec<Lifted> = section_loops
+        .iter()
+        .map(|edge| lift(std::slice::from_ref(edge)))
+        .collect::<Option<_>>()?;
+    let boundary_lifts = match inner {
+        Some(inner) => Some((lift(boundary_edges)?, lift(inner)?)),
+        None => None,
+    };
+
+    // Orientation of the chart against the stored normal.
+    let first = boundary_lifts
+        .as_ref()
+        .map_or(section_lifts[0].uv[0], |(outer, _)| outer.uv[0]);
+    let (u0, v0) = (first.x(), first.y());
+    let h = 1e-6;
+    let du = torus.evaluate(u0 + h, v0) - torus.evaluate(u0 - h, v0);
+    let dv = torus.evaluate(u0, v0 + h) - torus.evaluate(u0, v0 - h);
+    let sense = torus.normal(u0, v0).dot(du.cross(dv));
+    if sense.is_nan() || sense.abs() <= 0.0 {
+        return None;
+    }
+    let sense = sense.signum();
+    let bounds_from_below = |l: &Lifted| -l.winding_v * sense > 0.0;
+
+    // Each section as the loop below one band and above the next, placed in
+    // the window of whole turns that starts at `base`.
+    let place_sections = |base: f64| -> Vec<Placed> {
+        let mut placed: Vec<Placed> = section_loops
+            .iter()
+            .zip(&section_lifts)
+            .map(|(edge, l)| {
+                let shift = ((base - l.u_lo) / TAU).ceil() * TAU;
+                let (as_lower, as_upper) = if bounds_from_below(l) {
+                    (vec![edge.clone()], vec![reverse(edge)])
+                } else {
+                    (vec![reverse(edge)], vec![edge.clone()])
+                };
+                Placed {
+                    lo: l.u_lo + shift,
+                    hi: l.u_hi + shift,
+                    uv: shifted(&l.uv, shift),
+                    as_lower,
+                    as_upper,
+                }
+            })
+            .collect();
+        placed.compact_sort_by(|a, b| a.lo.total_cmp(&b.lo));
+        placed
+    };
+
+    let chain: Vec<Placed> = if let Some((outer_lift, inner_lift)) = boundary_lifts {
+        let inner = inner?;
+        let (lower_edges, lower, upper_edges, upper) = match (
+            bounds_from_below(&outer_lift),
+            bounds_from_below(&inner_lift),
+        ) {
+            (true, false) => (
+                boundary_edges.to_vec(),
+                outer_lift,
+                inner.clone(),
+                inner_lift,
+            ),
+            (false, true) => (
+                inner.clone(),
+                inner_lift,
+                boundary_edges.to_vec(),
+                outer_lift,
+            ),
+            _ => return None,
+        };
+        // Every loop in the window that starts at the lower boundary loop.
+        let base = lower.u_lo;
+        let upper_shift = ((base - upper.u_lo) / TAU).ceil() * TAU;
+        let (upper_lo, upper_hi) = (upper.u_lo + upper_shift, upper.u_hi + upper_shift);
+        if upper_lo <= lower.u_hi || upper_hi > base + TAU {
+            return None;
+        }
+        let placed = place_sections(base);
+        if placed.first()?.lo <= lower.u_hi || placed.last()?.hi >= upper_lo {
+            return None;
+        }
+        let mut chain = Vec::with_capacity(placed.len() + 2);
+        chain.push(Placed {
+            lo: lower.u_lo,
+            hi: lower.u_hi,
+            uv: lower.uv,
+            as_lower: lower_edges,
+            as_upper: Vec::new(),
+        });
+        chain.extend(placed);
+        chain.push(Placed {
+            lo: upper_lo,
+            hi: upper_hi,
+            uv: shifted(&upper.uv, upper_shift),
+            as_lower: Vec::new(),
+            as_upper: upper_edges,
+        });
+        chain
+    } else {
+        // A whole torus: the sections close the chain round the ring, the
+        // first one a turn on as the last band's upper loop.
+        let mut chain = place_sections(section_lifts[0].u_lo);
+        let first = chain.first()?;
+        let wrapped = Placed {
+            lo: first.lo + TAU,
+            hi: first.hi + TAU,
+            uv: shifted(&first.uv, TAU),
+            as_lower: Vec::new(),
+            as_upper: first.as_upper.clone(),
+        };
+        chain.push(wrapped);
+        chain
+    };
+    if chain.windows(2).any(|w| w[0].hi >= w[1].lo) {
+        return None;
+    }
+
+    // `u` of a lifted loop where it crosses tube angle `v` (mod a period).
+    let crossings = |uv: &[Point2], v: f64| -> Vec<f64> {
+        let mut out = Vec::new();
+        let n = uv.len();
+        for i in 0..n {
+            let (a, b) = (uv[i], uv[(i + 1) % n]);
+            let b_v = a.y() + wrap(b.y() - a.y());
+            let target = a.y() + wrap(v - a.y());
+            let (lo, hi) = if a.y() <= b_v {
+                (a.y(), b_v)
+            } else {
+                (b_v, a.y())
+            };
+            if target < lo || target > hi || hi - lo <= 0.0 {
+                continue;
+            }
+            let t = (target - a.y()) / (b_v - a.y());
+            out.push(t.mul_add(b.x() - a.x(), a.x()));
+        }
+        out
+    };
+
+    let mut bands = Vec::with_capacity(chain.len() - 1);
+    for pair in chain.windows(2) {
+        let (below, above) = (&pair[0], &pair[1]);
+        // An interior point: the tube angle with the widest gap between the
+        // two loops, midway across it.
+        let mut best: Option<(f64, f64, f64)> = None;
+        for k in 0..32 {
+            let v = TAU * (f64::from(k) + 0.5) / 32.0;
+            let lo = crossings(&below.uv, v)
+                .into_iter()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let hi = crossings(&above.uv, v)
+                .into_iter()
+                .fold(f64::INFINITY, f64::min);
+            if lo.is_finite()
+                && hi.is_finite()
+                && hi > lo
+                && best.is_none_or(|(g, _, _)| hi - lo > g)
+            {
+                best = Some((hi - lo, f64::midpoint(lo, hi), v));
+            }
+        }
+        let (_, u, v) = best?;
+        bands.push(SplitSubFace {
+            surface: surface.clone(),
+            outer_wire: below.as_lower.clone(),
+            inner_wires: vec![above.as_upper.clone()],
+            reversed,
+            parent: face_id,
+            rank,
+            precomputed_interior: Some(torus.evaluate(u, v)),
+        });
+    }
+    Some(bands)
+}
+
 /// Split a u-periodic face (cylinder lateral) into angular SECTORS at its
 /// full-height ruling sections (u = const lines from rim to rim).
 ///

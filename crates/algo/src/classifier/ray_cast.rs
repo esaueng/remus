@@ -53,6 +53,12 @@ enum FaceGeom {
         surface: remus_math::surfaces::ToroidalSurface,
         trim: super::torus_patch::TorusTrim,
     },
+    /// Exact torus crossings on a band along the ring between two loops that
+    /// each wind the tube (see [`super::torus_patch::TorusBandTrim`]).
+    TorusBand {
+        surface: remus_math::surfaces::ToroidalSurface,
+        trim: Box<super::torus_patch::TorusBandTrim>,
+    },
     /// A planar (or planar-approximated) face: the supporting plane, and the
     /// boundary and hole polygons projected into it.
     Planar {
@@ -1069,9 +1075,9 @@ fn cast_rays_unculled(
 /// tests are closed-form quadratics no cheaper to cull than to run.
 fn line_clears_carrier(geom: &FaceGeom, origin: Point3, ray_dir: Vec3) -> bool {
     match geom {
-        FaceGeom::Torus { surface, .. } | FaceGeom::TrimmedTorus { surface, .. } => {
-            torus_line_is_clear(surface, origin, ray_dir)
-        }
+        FaceGeom::Torus { surface, .. }
+        | FaceGeom::TrimmedTorus { surface, .. }
+        | FaceGeom::TorusBand { surface, .. } => torus_line_is_clear(surface, origin, ray_dir),
         FaceGeom::Planar { .. }
         | FaceGeom::TrimmedSphere { .. }
         | FaceGeom::Cylinder { .. }
@@ -1209,6 +1215,7 @@ fn geom_kind(geom: &FaceGeom) -> String {
         FaceGeom::Cone { .. } => "Cone".into(),
         FaceGeom::Torus { .. } => "Torus".into(),
         FaceGeom::TrimmedTorus { .. } => "TrimmedTorus".into(),
+        FaceGeom::TorusBand { .. } => "TorusBand".into(),
         FaceGeom::TrimmedSphere { .. } => "TrimmedSphere".into(),
     }
 }
@@ -1253,6 +1260,17 @@ fn wire_polygon(
     wire_id: remus_topology::wire::WireId,
 ) -> Result<Vec<Point3>, AlgoError> {
     wire_polygon_arcs(topo, wire_id).map(|(verts, _)| verts)
+}
+
+/// Whether the faces of a solid lie left of their stored loops looking down
+/// their stored surface normals, read off its planar faces as the classifier
+/// reads its sphere trims ([`super::sphere_patch::shell_winds_left`]).
+/// `None` when no planar loop measures it, two disagree, or a loop cannot
+/// be read.
+pub fn faces_wind_left(topo: &Topology, faces: &[remus_topology::face::FaceId]) -> Option<bool> {
+    super::sphere_patch::shell_winds_left(topo, faces, |wire| wire_polygon(topo, wire))
+        .ok()
+        .flatten()
 }
 
 /// [`wire_polygon`] with, for each segment from `verts[i]` to the next
@@ -1667,6 +1685,21 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
                     continue;
                 }
             }
+        }
+
+        // A torus band along the ring between two loops that wind the tube
+        // (a half-ring handle): its outer and inner wires are its two ends,
+        // so no polygon of the outer wire stands for it.
+        if let remus_topology::face::FaceSurface::Torus(t) = face.surface()
+            && face.inner_wires().len() == 1
+            && let Some(trim) =
+                super::torus_patch::meridian_band_trim(topo, fid, Tolerance::default())
+        {
+            result.push(FaceGeom::TorusBand {
+                surface: t.clone(),
+                trim: Box::new(trim),
+            });
+            continue;
         }
 
         // Toroidal faces without inner wires: the whole torus (degenerate
@@ -2102,6 +2135,9 @@ fn ray_geom_crossings(
         } => ray_cone_crossings(origin, ray_dir, surface, (*v_min, *v_max), *u_gap, tol),
         FaceGeom::TrimmedTorus { surface, trim } => {
             ray_trimmed_torus_crossings(origin, ray_dir, surface, trim, tol)
+        }
+        FaceGeom::TorusBand { surface, trim } => {
+            ray_torus_band_crossings(origin, ray_dir, surface, trim, tol)
         }
         FaceGeom::TrimmedSphere { surface, trim } => {
             ray_trimmed_sphere_crossings(origin, ray_dir, surface, trim, tol)
@@ -2575,6 +2611,55 @@ fn ray_trimmed_torus_crossings(
             let (within, near_border) = trim_at(t);
             inside |= within;
             suspicious |= near_border;
+        }
+        if inside {
+            let (crossing, uncertain) = torus_contact_parity(hit.kind);
+            count += crossing;
+            suspicious |= uncertain;
+        }
+    }
+    (count, suspicious)
+}
+
+/// Count ray crossings with a torus band along the ring, as
+/// [`ray_trimmed_torus_crossings`] counts a local patch: a hit counts when its
+/// `(u, v)` lies on the band, and a hit near a loop flags the ray.
+fn ray_torus_band_crossings(
+    origin: Point3,
+    ray_dir: Vec3,
+    surface: &remus_math::surfaces::ToroidalSurface,
+    trim: &super::torus_patch::TorusBandTrim,
+    tol: Tolerance,
+) -> (i32, bool) {
+    let Ok(dir) = ray_dir.normalize() else {
+        return (0, false);
+    };
+    let hits = remus_math::ray::ray_torus(origin, dir, surface);
+    let mut count = 0;
+    let mut suspicious = false;
+    let near = 10.0 * tol.linear;
+    let metric = surface
+        .minor_radius()
+        .min(surface.major_radius() - surface.minor_radius());
+    for (index, hit) in hits.iter().enumerate() {
+        match torus_hit_place(hit, tol) {
+            TorusHitPlace::Behind => continue,
+            TorusHitPlace::AtOrigin => {
+                suspicious = true;
+                continue;
+            }
+            TorusHitPlace::Ahead => {}
+        }
+        suspicious |= hits[index + 1..]
+            .iter()
+            .any(|other| (other.t - hit.t).abs() <= near);
+        let (samples, sample_count) = torus_hit_samples(hit);
+        let mut inside = false;
+        for &t in &samples[..sample_count] {
+            let (u, v) = surface.project_point(origin + dir * t);
+            let (within, distance) = trim.contains(u, v);
+            inside |= within;
+            suspicious |= distance <= trim.margin + near / metric;
         }
         if inside {
             let (crossing, uncertain) = torus_contact_parity(hit.kind);

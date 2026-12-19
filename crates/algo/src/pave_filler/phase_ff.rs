@@ -25,6 +25,7 @@ use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::Vertex;
 
+use crate::classifier::sphere_patch::SphereTrim;
 use crate::ds::{GfaArena, Interference, IntersectionCurveDS, Pave, PaveBlock};
 use crate::error::AlgoError;
 
@@ -645,6 +646,31 @@ fn perform_seeded(
     let faces_a = remus_topology::explorer::solid_faces(topo, solid_a)?;
     let faces_b = remus_topology::explorer::solid_faces(topo, solid_b)?;
 
+    // How each solid winds its faces' loops, which the sphere faces'
+    // hemispheres (the boxes below, the extents, the split-circle writer)
+    // and trims are read with; read only for a solid with a sphere face.
+    let winds = |faces: &[FaceId]| -> Result<Option<bool>, AlgoError> {
+        let mut any_sphere = false;
+        for &face in faces {
+            any_sphere |= matches!(topo.face(face)?.surface(), FaceSurface::Sphere(_));
+        }
+        Ok(any_sphere
+            .then(|| crate::classifier::faces_wind_left(topo, faces))
+            .flatten())
+    };
+    let winds_a = winds(&faces_a)?;
+    let winds_b = winds(&faces_b)?;
+    let mut windings = DetHashMap::default();
+    for (faces, left) in [(&faces_a, winds_a), (&faces_b, winds_b)] {
+        let Some(left) = left else { continue };
+        for &face in faces {
+            if matches!(topo.face(face)?.surface(), FaceSurface::Sphere(_)) {
+                windings.insert(face, left);
+            }
+        }
+    }
+    let _windings = SphereWindingScope::enter(windings);
+
     // Pre-compute face AABBs for rejection. A face of `a` whose conservative
     // box misses every face of `b` keeps that box instead: every pair it
     // forms is rejected either way (see `compute_face_bboxes_against`).
@@ -766,7 +792,9 @@ fn perform_seeded(
             let band_b = &bands_b[idx_b];
             let v_range_a = band_a.range;
             let v_range_b = band_b.range;
-            if torus_cylinder_faces_have_only_point_contact(topo, fa, fb, tol)? {
+            if torus_cylinder_faces_have_only_point_contact(topo, fa, fb, tol)?
+                || torus_cylinder_faces_meet_on_their_meridian_plane(topo, fa, fb, tol)?
+            {
                 continue;
             }
             // A NURBS carrier whose control net is coplanar IS a plane, and
@@ -1395,7 +1423,16 @@ fn perform_seeded(
                             closed_circle_boundary_crossings(topo, fa, fb, circle, tol)?;
                         if crossings.len() >= 2 {
                             emit_split_circle_arcs(
-                                topo, arena, fa, fb, &raw, circle, &crossings, &contacts, tol,
+                                topo,
+                                arena,
+                                fa,
+                                fb,
+                                &raw,
+                                circle,
+                                &crossings,
+                                &contacts,
+                                [winds_a, winds_b],
+                                tol,
                             )?;
                             continue;
                         }
@@ -2832,11 +2869,18 @@ impl FaceExtent {
                 let covered = u_gap.map(|(g0, g1)| {
                     std::f64::consts::TAU - (g1 - g0).rem_euclid(std::f64::consts::TAU)
                 });
-                // `u_gap` is only recorded for cylinders and cones.
+                // `u_gap` is recorded for cylinders, cones and tori. A torus
+                // window (a disc's hull, a band between meridian loops) is
+                // narrowest on the tube's inner equator, `R − r` from the
+                // axis: sampled any coarser, a section crossing a narrow
+                // band can fall between the samples and be dropped.
                 let width = match (surface, covered) {
                     (FaceSurface::Cylinder(c), Some(covered)) => c.radius() * covered,
                     (FaceSurface::Cone(c), Some(covered)) => {
                         c.radius_at(*v0).abs().min(c.radius_at(*v1).abs()) * covered
+                    }
+                    (FaceSurface::Torus(t), Some(covered)) => {
+                        (t.major_radius() - t.minor_radius()).max(0.0) * covered
                     }
                     (
                         FaceSurface::Plane { .. }
@@ -3680,6 +3724,47 @@ fn circle_meets_both_boxes(
     }
 }
 
+/// Whether `raw`, a section of a torus face's carrier, is proved to miss the
+/// torus face: every piece of the curve lies in the face's certified `u` gap
+/// or outside its `v` band (see `torus_extent::section_proved_off_face`).
+/// `false` for a pair with no torus face, a torus extent with no bounds of
+/// its own, and any curve the proof does not settle, which keeps the paths
+/// below. Samples decide nothing: a curve that reaches the face between any
+/// two of its sample points is kept.
+fn torus_section_misses_torus_face(
+    surf_a: &FaceSurface,
+    surf_b: &FaceSurface,
+    ext_a: &FaceExtent,
+    ext_b: &FaceExtent,
+    raw: &RawCurve,
+) -> bool {
+    let torus_extent = if matches!(surf_a, FaceSurface::Torus(_)) {
+        ext_a
+    } else if matches!(surf_b, FaceSurface::Torus(_)) {
+        ext_b
+    } else {
+        return false;
+    };
+    let FaceExtent::Analytic {
+        surface: FaceSurface::Torus(torus),
+        v0,
+        v1,
+        margin,
+        u_gap,
+        ..
+    } = torus_extent
+    else {
+        return false;
+    };
+    torus_extent::section_proved_off_face(
+        torus,
+        &raw.curve,
+        raw.t_range,
+        *u_gap,
+        (*v0 - *margin, *v1 + *margin),
+    )
+}
+
 /// Restrict surface-surface intersection curves to the region inside BOTH
 /// faces. `compute_raw_curves` works on the unbounded surfaces, so a
 /// plane-analytic or algebraic curve (e.g. a cylinder/tilted-plane ellipse)
@@ -3793,6 +3878,21 @@ fn restrict_curves_to_faces(
                 continue;
             }
         } else {
+            // The oval trim below reads only the planar face's boundary: a
+            // section of the torus carrier that misses the torus FACE
+            // altogether (a lid's bottom plane crossing the lower half of a
+            // ring whose upper half alone is the face, a handle arching over
+            // the lid) would be kept whole on a disc cap and split both
+            // faces along a curve neither holds. Drop it when the whole
+            // curve is proved off the torus face's extent; any other keeps
+            // the paths below.
+            if torus_section_misses_torus_face(surf_a, surf_b, ext_a, ext_b, &raw) {
+                log::debug!(
+                    "restrict_curves_to_faces: faces {fa:?} × {fb:?} — dropping a torus \
+                     section off the torus face"
+                );
+                continue;
+            }
             // Torus × box-plane: a plane×torus oval is clipped to its EXACT
             // in-box arc at the box-edge∩torus crossings (shared with the
             // adjacent box wall, so the notch is watertight). Gated to a closed
@@ -3871,7 +3971,22 @@ fn restrict_curves_to_faces(
                 .min(ext_b.min_dimension())
                 .max(tol.linear * 1e3);
             let Some(n_fine) = fine_sample_count(approx_len, min_dim, N) else {
-                out.push(raw);
+                // Too fine a grid to afford: the curve is kept unread, for
+                // the face splitter to trim. Not when it is a closed circle
+                // proven to lie wholly inside a hole of the planar face of
+                // the pair: that holds no point of the face, and kept it
+                // would be cut into both faces (a narrow torus band's
+                // window asks for such a grid).
+                if !(closed
+                    && closed_circle_inside_plane_hole(
+                        topo,
+                        [(fa, surf_a), (fb, surf_b)],
+                        &raw,
+                        tol,
+                    ))
+                {
+                    out.push(raw);
+                }
                 continue;
             };
             // Sampling cannot tell a short real crossing from a graze. For a
@@ -5446,6 +5561,59 @@ fn torus_oval_box_arcs(
         return None;
     }
     Some(out_arcs)
+}
+
+/// Whether a closed section circle lies wholly inside one hole of the
+/// planar face of its pair, decided exactly
+/// ([`plane_section_certificate::PlaneSectionCertificate::section_inside_a_hole`]):
+/// the circle lies in the face's plane, comes nowhere within the band of
+/// the hole's edges, and is decided inside it. `false` for pairs without
+/// exactly one planar face, circles off that face's plane, and whatever
+/// the certificate cannot decide.
+fn closed_circle_inside_plane_hole(
+    topo: &Topology,
+    faces: [(FaceId, &FaceSurface); 2],
+    raw: &RawCurve,
+    tol: Tolerance,
+) -> bool {
+    let EdgeCurve::Circle(circle) = &raw.curve else {
+        return false;
+    };
+    let plane_of = |surface: &FaceSurface| match surface {
+        FaceSurface::Plane { normal, d } => Some((*normal, *d)),
+        FaceSurface::Nurbs(_)
+        | FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => None,
+    };
+    let [first, second] = faces;
+    let ((plane_face, (normal, d)), partner) = match (plane_of(first.1), plane_of(second.1)) {
+        (Some(plane), None) => ((first.0, plane), second.1),
+        (None, Some(plane)) => ((second.0, plane), first.1),
+        (Some(_), Some(_)) | (None, None) => return false,
+    };
+    let length = normal.length();
+    if !length.is_finite() || length <= 0.0 {
+        return false;
+    }
+    let unit_normal = normal * (1.0 / length);
+    let offset = (normal.dot(circle.center() - Point3::new(0.0, 0.0, 0.0)) - d) / length;
+    // The whole circle within the linear tolerance of the plane: its
+    // centre's offset plus how far its tilt lifts its rim.
+    let tilt = circle.normal().cross(unit_normal).length();
+    let reach = circle.radius().mul_add(tilt, offset.abs());
+    if !(reach.is_finite() && reach <= tol.linear && tilt <= tol.angular) {
+        return false;
+    }
+    plane_section_certificate::PlaneSectionCertificate::of_face(
+        topo,
+        plane_face,
+        &raw.curve,
+        Some(partner),
+        tol,
+    )
+    .is_some_and(|certificate| certificate.section_inside_a_hole())
 }
 
 /// Whether a closed section circle really crosses into the planar face of
@@ -8483,12 +8651,61 @@ fn conic_arc_axis_extrema(curve: &EdgeCurve, t0: f64, t1: f64) -> Vec<Point3> {
     out
 }
 
+thread_local! {
+    /// The loop windings of the solids whose phase-FF pass is open on this
+    /// thread, by sphere face, innermost pass last (see
+    /// [`SphereWindingScope`]).
+    static SPHERE_WINDINGS: std::cell::RefCell<Vec<DetHashMap<FaceId, bool>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How the solids of one phase-FF pass wind their faces' loops, read by
+/// [`sphere_region_axis`] for their sphere faces while the scope is open: a
+/// sphere face's hemisphere is the side its solid winds its stored loops,
+/// which one loop cannot tell. A sphere face of a solid whose winding is
+/// not measured (no planar loop, or two that disagree) is absent, and is
+/// read on the left.
+struct SphereWindingScope;
+
+impl SphereWindingScope {
+    fn enter(windings: DetHashMap<FaceId, bool>) -> Self {
+        SPHERE_WINDINGS.with(|stack| stack.borrow_mut().push(windings));
+        Self
+    }
+}
+
+impl Drop for SphereWindingScope {
+    fn drop(&mut self) {
+        SPHERE_WINDINGS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+/// Whether `face_id`'s solid winds its stored loops on their left, in the
+/// innermost open [`SphereWindingScope`]; `None` outside a scope or for a
+/// face of a solid whose winding is not measured.
+fn scoped_sphere_winding(face_id: FaceId) -> Option<bool> {
+    SPHERE_WINDINGS.with(|stack| stack.borrow().last().and_then(|w| w.get(&face_id).copied()))
+}
+
 /// Pole-side axis of a spherical face, from its boundary winding: the summed
 /// `(midpoint − center) × chord` over the outer wire points from the sphere
-/// center into the face's hemisphere (negated for a reversed face). Returns
-/// `None` when the wire is degenerate or near-planar through the center, so the
-/// side is ambiguous. Shared by the broad-phase AABB and the section in-both
-/// filter so the two stay consistent.
+/// center into the face's hemisphere when its solid winds its faces on the
+/// left of their stored loops, reversed or not (a reversed face keeps its
+/// stored loops, and the side they wind is read against the stored outward
+/// sphere normal, as the classifiers read it since remus#2305), and away
+/// from it when the solid winds them on the right. The winding is the one
+/// the open [`SphereWindingScope`] measured for the face's solid; a face
+/// without one (a ball or a hollow ball has no planar face to measure it) is
+/// read on the left, the side every boolean result and primitive keeps.
+/// Negating the axis for every reversed face picked the opposite hemisphere
+/// for a ball cut out of a block or out of a larger ball (a dimple, a
+/// cavity), so a plane through it was never sectioned against it. Returns
+/// `None` when the wire is degenerate or near-planar through the center, so
+/// the side is ambiguous. Shared by the
+/// broad-phase AABB and the section in-both filter so the two stay
+/// consistent.
 fn sphere_region_axis(
     topo: &Topology,
     face_id: FaceId,
@@ -8530,11 +8747,11 @@ fn sphere_region_axis(
         return Ok(None);
     }
     // Summed (midpoint − center) × chord around the closed loop ≈ 2·(area
-    // vector): its direction is the face's outward pole axis (negated for a
-    // reversed face). The cross products have units of length^2, so the
-    // degeneracy threshold is derived from the input magnitudes: `scale` sums
-    // each term's bound (|mid − center| · |chord|); a near-planar-through-center
-    // loop (ambiguous side) leaves `axis` small relative to it.
+    // vector): its direction is the face's outward pole axis. The cross
+    // products have units of length^2, so the degeneracy threshold is derived
+    // from the input magnitudes: `scale` sums each term's bound
+    // (|mid − center| · |chord|); a near-planar-through-center loop
+    // (ambiguous side) leaves `axis` small relative to it.
     let mut axis = Vec3::new(0.0, 0.0, 0.0);
     let mut scale = 0.0;
     let count = pts.len();
@@ -8547,14 +8764,12 @@ fn sphere_region_axis(
         scale += radial.length() * chord.length();
         axis += radial.cross(chord);
     }
-    if face.is_reversed() {
-        axis = axis * -1.0;
-    }
     let len = axis.length();
     if scale < tol.linear * tol.linear || len < scale * tol.linear {
         return Ok(None);
     }
-    Ok(Some(axis * (1.0 / len)))
+    let left = scoped_sphere_winding(face_id).unwrap_or(true);
+    Ok(Some(axis * (if left { 1.0 } else { -1.0 } / len)))
 }
 
 /// True when every edge of the face has zero spatial extent (a degenerate seam
@@ -8812,6 +9027,125 @@ fn torus_cylinder_faces_have_only_point_contact(
         range,
         tol,
     ))
+}
+
+/// A cylinder whose axis is tangent to a torus's core circle (a straight
+/// pipe leg running into a bend) and a torus face that lie on opposite sides
+/// of the meridian plane through the tangent point meet only in that plane:
+/// on the meridian circle there and the cylinder face's rim, the same circle
+/// when the radii agree (the leg meets the bend tangentially along it) and no
+/// point otherwise. That circle is already an edge of both faces, so the
+/// pair has no section to add; marched, the tangency along the whole circle
+/// stalls the marcher and fails the boolean.
+///
+/// The torus face's side is read from its certified `u` window
+/// (`torus_extent::torus_u_gap`: a disc's outer hull or a band between two
+/// meridian loops), the cylinder face's from its axial range, exact only when
+/// its boundary holds nothing but lines and circles square to its axis.
+fn torus_cylinder_faces_meet_on_their_meridian_plane(
+    topo: &Topology,
+    fa: FaceId,
+    fb: FaceId,
+    tol: Tolerance,
+) -> Result<bool, AlgoError> {
+    use std::f64::consts::{PI, TAU};
+    let (tf, cf, torus, cylinder) = match (topo.face(fa)?.surface(), topo.face(fb)?.surface()) {
+        (FaceSurface::Torus(t), FaceSurface::Cylinder(c)) => (fa, fb, t, c),
+        (FaceSurface::Cylinder(c), FaceSurface::Torus(t)) => (fb, fa, t, c),
+        // B24: exhaustive over the `FaceSurface` pair — only a
+        // torus×cylinder pair has a meridian plane to share.
+        (
+            FaceSurface::Plane { .. }
+            | FaceSurface::Nurbs(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_),
+            _,
+        )
+        | (
+            FaceSurface::Cylinder(_),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Nurbs(_)
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_),
+        )
+        | (
+            FaceSurface::Torus(_),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Nurbs(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_),
+        ) => return Ok(false),
+    };
+    let (major, minor) = (torus.major_radius(), torus.minor_radius());
+    let axis = cylinder.axis();
+    if major <= minor || axis.dot(torus.z_axis()).abs() * (major + minor) > tol.linear {
+        return Ok(false);
+    }
+    // The axis's closest point to the torus centre must lie on the core
+    // circle: there the axis is the circle's tangent.
+    let centre = torus.center();
+    let station = (centre - cylinder.origin()).dot(axis);
+    let touch = cylinder.origin() + axis * station;
+    let radial = touch - centre;
+    if radial.dot(torus.z_axis()).abs() > tol.linear || (radial.length() - major).abs() > tol.linear
+    {
+        return Ok(false);
+    }
+    let u_touch = radial.dot(torus.y_axis()).atan2(radial.dot(torus.x_axis()));
+    // The torus's +u direction at the touch point, against the axis.
+    let tangent = torus.y_axis() * u_touch.cos() - torus.x_axis() * u_touch.sin();
+    let sigma = tangent.dot(axis).signum();
+
+    // The cylinder face's axial range, exact from its boundary.
+    let face = topo.face(cf)?;
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oe in topo.wire(wire)?.edges() {
+            match topo.edge(oe.edge())?.curve() {
+                EdgeCurve::Line => {}
+                EdgeCurve::Circle(c)
+                    if c.normal().cross(axis).length() * c.radius() <= tol.linear => {}
+                // B24: exhaustive over `EdgeCurve` — any other boundary
+                // leaves the axial range unproven.
+                EdgeCurve::Circle(_)
+                | EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_) => return Ok(false),
+            }
+        }
+    }
+    let Some((v0, v1)) = face_v_range(topo, cf, face.surface(), tol)? else {
+        return Ok(false);
+    };
+    // +1 when the cylinder face lies on the axis's far side of the plane.
+    let cylinder_side = if v0 >= station - tol.linear {
+        1.0
+    } else if v1 <= station + tol.linear {
+        -1.0
+    } else {
+        return Ok(false);
+    };
+
+    // The torus face's certified `u` window, which must lie on the other
+    // side: `σ sin(u − u_touch)` of the opposite sign throughout.
+    let Some((gap_lo, gap_hi)) = torus_extent::torus_u_gap(topo, tf, torus)? else {
+        return Ok(false);
+    };
+    let (lo, hi) = (gap_hi - TAU, gap_lo);
+    let start = if -cylinder_side * sigma > 0.0 {
+        u_touch
+    } else {
+        u_touch - PI
+    };
+    // A window end `δ` past the plane moves a point of the face at most
+    // `(R + r) δ` off it, the farthest radius from the axis; the inner
+    // equator's `R − r` would let a near-horn torus's window swing radians
+    // past the plane (#2514 review).
+    let slack = tol.linear / (major + minor);
+    let shift = TAU * ((start - slack - lo) / TAU).ceil();
+    Ok(hi + shift <= start + PI + slack)
 }
 
 fn torus_cylinder_opposed_end_planes(
@@ -9876,9 +10210,17 @@ fn find_plane_plane_point(na: Vec3, da: f64, nb: Vec3, db: f64, dir: Vec3) -> Po
     )
 }
 
-/// The exact section of a complete torus face by a plane normal to its axis:
-/// two concentric latitude circles (constant tube angle) when the plane
-/// crosses the tube transversally.
+/// The exact section of a complete torus face by a plane normal to its axis
+/// (two concentric latitude circles, constant tube angle) or through its axis
+/// (two meridian circles, constant ring angle), when the plane crosses the
+/// tube transversally.
+///
+/// A meridian circle winds the tube, so it cuts the whole torus across rather
+/// than bounding a disc on it; the band splitter for such loops
+/// (`split_torus_meridian_bands`) cuts the face along them. Sampled, the
+/// meridian came back as a spline weaving round the true circle, and a pipe
+/// leg's exact rim circle against the bend's end read as dozens of edge
+/// crossings.
 ///
 /// The generic plane-analytic path samples every plane × torus section into
 /// point chains that are refit as NURBS. A latitude circle is exactly the
@@ -9891,7 +10233,7 @@ fn find_plane_plane_point(na: Vec3, da: f64, nb: Vec3, db: f64, dir: Vec3) -> Po
 /// path. A trimmed torus patch (a fillet) keeps the sampled path its
 /// trimming was built on: an exact circle there split a coplanar neighbour
 /// it used to leave whole. `None` also keeps the sampled path for oblique
-/// and meridian planes, tangency and misses.
+/// planes, meridian planes off the centre, tangency and misses.
 fn closed_torus_axis_normal_section(
     topo: &Topology,
     fa: FaceId,
@@ -9939,7 +10281,10 @@ fn axis_normal_torus_section_circles(
         ContactKind, CurveGeometry, IntersectionElement, PlaneOperand, SurfaceOperand,
         intersect_surfaces,
     };
-    if normal.cross(torus.z_axis()).length() > 4.0 * f64::EPSILON * normal.length() {
+    // A plane normal to the axis (latitudes), or one along it (meridians,
+    // when it holds the centre; `intersect_surfaces` decides that).
+    let slack = 4.0 * f64::EPSILON * normal.length();
+    if normal.cross(torus.z_axis()).length() > slack && normal.dot(torus.z_axis()).abs() > slack {
         return Ok(None);
     }
     let section = intersect_surfaces(
@@ -12037,6 +12382,176 @@ fn hits_are_boundary_vertices(
         .all(|(_, p)| corners.iter().any(|c| (*c - *p).length() <= reach)))
 }
 
+/// Whether the span `(t0, t1)` of `circle` lies certainly off plane face
+/// `fid`: its midpoint outside the face's outer wire, read exactly as lines
+/// and circular arcs, and no line or circle carrying an edge of that wire
+/// meeting the circle inside the span. A span whose midpoint lies outside
+/// but which dips into the face between crossings the collector merged
+/// meets an outline carrier inside it and is not read as off. `false` for a
+/// face that is not a plane, a circle off its plane, a wire with any other
+/// curve, a midpoint near the wire, any tangency or coincidence within ten
+/// linear tolerances, and a meet whose rounding bound reaches into the span
+/// past them.
+fn plane_span_off_outline(
+    topo: &Topology,
+    fid: FaceId,
+    circle: &remus_math::curves::Circle3D,
+    (t0, t1): (f64, f64),
+    tol: Tolerance,
+) -> Result<bool, AlgoError> {
+    use crate::builder::classify_2d::{PlanarLoopEdge, point_in_planar_loop};
+    use remus_math::vec::Point2;
+    let band = tol.linear * 10.0;
+    let face = topo.face(fid)?;
+    let FaceSurface::Plane { normal, .. } = face.surface() else {
+        return Ok(false);
+    };
+    if circle.normal().cross(*normal).length() > 1e-9 {
+        return Ok(false);
+    }
+    let (c, r) = (circle.center(), circle.radius());
+    let frame = crate::builder::plane_frame::PlaneFrame::from_normal_and_point(*normal, c);
+    let mut edges = Vec::new();
+    // Each outline carrier in the circle's own plane frame (centre at the
+    // origin): a line through two points, or a circle.
+    let mut lines: Vec<(Point2, Point2)> = Vec::new();
+    let mut circles: Vec<(Point2, f64)> = Vec::new();
+    // The largest coordinate or radius read: projected points carry
+    // rounding in proportion to it.
+    let magnitude = |p: Point3| p.x().abs().max(p.y().abs()).max(p.z().abs());
+    let mut scale = magnitude(c).max(r);
+    for oe in topo.wire(face.outer_wire())?.edges() {
+        let edge = topo.edge(oe.edge())?;
+        let (s3, e3) = (
+            topo.vertex(edge.start())?.point(),
+            topo.vertex(edge.end())?.point(),
+        );
+        scale = scale.max(magnitude(s3)).max(magnitude(e3));
+        if (s3 - c).dot(*normal).abs() > band || (e3 - c).dot(*normal).abs() > band {
+            return Ok(false);
+        }
+        match edge.curve() {
+            EdgeCurve::Line => lines.push((frame.project(s3), frame.project(e3))),
+            EdgeCurve::Circle(carrier) => {
+                if carrier.normal().cross(*normal).length() > 1e-9 {
+                    return Ok(false);
+                }
+                scale = scale.max(magnitude(carrier.center())).max(carrier.radius());
+                circles.push((frame.project(carrier.center()), carrier.radius()));
+            }
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return Ok(false),
+        }
+        // Only an edge with authoritative parameters is read: a circle's
+        // branch is not recoverable from its end points.
+        let Ok((u0, u1)) = edge.strict_domain() else {
+            return Ok(false);
+        };
+        let forward = oe.is_forward();
+        let at = |t: f64| {
+            let t = if forward { t } else { 1.0 - t };
+            edge.curve()
+                .evaluate_with_endpoints((u1 - u0).mul_add(t, u0), s3, e3)
+        };
+        let closed = edge.start() == edge.end();
+        let Some(projected) =
+            PlanarLoopEdge::project(edge.curve(), at, closed, &frame, tol.angular)
+        else {
+            return Ok(false);
+        };
+        edges.push(projected);
+    }
+    let mid = circle.evaluate((t0 + t1) * 0.5);
+    if edges.is_empty() || point_in_planar_loop(frame.project(mid), &edges, band) != Some(false) {
+        return Ok(false);
+    }
+    // Where the outline's carriers meet the section circle, each with a
+    // bound on its position's rounding; a tangency or coincidence the band
+    // cannot resolve declines.
+    //
+    // `delta` bounds the rounding of a projected coordinate, a distance
+    // between two of them and a radius. Each meet's bound carries it through
+    // the closed form: a meet of two circles of radius 1e8 whose centres lie
+    // 1.1 apart moves by units for a rounding of the centres, so such a span
+    // is never certified.
+    let eps = f64::EPSILON;
+    let delta = 16.0 * eps * scale;
+    let mut meets: Vec<(Point2, f64)> = Vec::new();
+    for (a, b) in lines {
+        let (dx, dy) = (b.x() - a.x(), b.y() - a.y());
+        let len = dx.hypot(dy);
+        if len <= band {
+            return Ok(false);
+        }
+        let (ux, uy) = (dx / len, dy / len);
+        let along = a.x().mul_add(ux, a.y() * uy);
+        let (fx, fy) = (along.mul_add(-ux, a.x()), along.mul_add(-uy, a.y()));
+        let dist = fx.hypot(fy);
+        if (dist - r).abs() <= band {
+            return Ok(false);
+        }
+        if dist < r {
+            let h = ((r - dist) * (r + dist)).sqrt();
+            // The foot moves by the points' rounding and by the direction's
+            // turn over `along`; the half chord by `dist / h` times the
+            // foot's distance error.
+            let err = delta * (3.0 + dist / h + (along.abs() + h) / len) + 4.0 * eps * r;
+            meets.push((Point2::new(h.mul_add(ux, fx), h.mul_add(uy, fy)), err));
+            meets.push((Point2::new(h.mul_add(-ux, fx), h.mul_add(-uy, fy)), err));
+        }
+    }
+    for (e, re) in circles {
+        let dist = e.x().hypot(e.y());
+        if dist <= band {
+            if (re - r).abs() <= band {
+                return Ok(false);
+            }
+            continue;
+        }
+        let (outer, inner) = (r + re, (r - re).abs());
+        if (dist - outer).abs() <= band || (dist - inner).abs() <= band {
+            return Ok(false);
+        }
+        if dist > outer || dist < inner {
+            continue;
+        }
+        // `r² − re²` as a product, so equal radii cancel exactly.
+        let squares = (r - re) * (r + re);
+        let a = dist.mul_add(dist, squares) / (2.0 * dist);
+        let h = ((r - a) * (r + a)).max(0.0).sqrt();
+        if h <= band {
+            return Ok(false);
+        }
+        // `a` moves by `|½ − (r² − re²) / 2d²|` times the centres' distance
+        // error and by `re / d` times the radius's; the half chord by
+        // `|a| / h` times that; the direction's turn by `(|a| + h) / d`.
+        let err_a = delta * ((0.5 - squares / (2.0 * dist * dist)).abs() + re / dist + 1.0)
+            + 4.0 * eps * dist.mul_add(dist, squares.abs()) / dist;
+        let err_h = err_a * a.abs() / h + 4.0 * eps * r;
+        let err = err_a + err_h + (a.abs() + h) * delta / dist;
+        let (ux, uy) = (e.x() / dist, e.y() / dist);
+        let (fx, fy) = (a * ux, a * uy);
+        meets.push((Point2::new(h.mul_add(-uy, fx), h.mul_add(ux, fy)), err));
+        meets.push((Point2::new(h.mul_add(uy, fx), h.mul_add(-ux, fy)), err));
+    }
+    let margin = band / r;
+    let width = t1 - t0;
+    // A meet is at an end when its whole uncertainty (its rounding bound,
+    // and the rounding of its angle) lies within the band of an end or off
+    // the span, read round the circle: no true meet then lies inside.
+    let (lo, hi) = (margin, width - margin);
+    Ok(meets.into_iter().all(|(q, err)| {
+        let reach = err / r + 4.0 * eps * std::f64::consts::TAU;
+        let t = circle.project(frame.evaluate(q.x(), q.y()));
+        let s = (t - t0).rem_euclid(std::f64::consts::TAU);
+        [s - std::f64::consts::TAU, s, s + std::f64::consts::TAU]
+            .into_iter()
+            .all(|x| x + reach <= lo || x - reach >= hi)
+    }))
+}
+
 /// Whether boundary/circle hits describe an inscribed polygon (the boundary
 /// is coincident with the section circle) rather than a small set of
 /// entry/exit crossings.
@@ -12105,6 +12620,7 @@ fn emit_split_circle_arcs(
     circle: &remus_math::curves::Circle3D,
     crossings: &[(f64, Point3)],
     contacts: &PlaneFaceContacts,
+    shell_left: [Option<bool>; 2],
     tol: Tolerance,
 ) -> Result<(), AlgoError> {
     // The raw full-circle domain is part of the writer contract even though
@@ -12207,6 +12723,28 @@ fn emit_split_circle_arcs(
     let side_a = sphere_side(face_a)?;
     let side_b = sphere_side(face_b)?;
     let side_eps = tol.linear * 10.0;
+    // The hemisphere is only a bound: a sphere face trimmed further (an
+    // elbow's joint, the quarter of a ball outside two crossing pipes) holds
+    // points of its hemisphere it does not cover, and a bore's circle across
+    // the pipe beside it kept an arc off the face, which the splitter could
+    // not place. A face bounded by circle arcs on its sphere is read exactly
+    // (the walk the ray classifier reads its hits with, on the side its
+    // solid winds its loops); a point within the band of its boundary, or
+    // one no walk decides, keeps the bound's answer, as does a face of a
+    // solid whose winding is not read.
+    let sphere_trim = |fid: FaceId, left: Option<bool>| -> Result<Option<SphereTrim>, AlgoError> {
+        let face = topo.face(fid)?;
+        let (FaceSurface::Sphere(sphere), Some(left)) = (face.surface(), left) else {
+            return Ok(None);
+        };
+        SphereTrim::build(topo, face, sphere, left)
+    };
+    let trim_a = sphere_trim(face_a, shell_left[0])?;
+    let trim_b = sphere_trim(face_b, shell_left[1])?;
+    let off_trim = |trim: &Option<SphereTrim>, p: Point3| {
+        trim.as_ref()
+            .is_some_and(|t| !t.near_boundary(p, side_eps) && t.contains(p) == Some(false))
+    };
     let in_both = |p: Point3| -> bool {
         let a_ok = bbox_a.as_ref().is_none_or(|b| b.contains_point(p));
         let b_ok = bbox_b.as_ref().is_none_or(|b| b.contains_point(p));
@@ -12214,7 +12752,11 @@ fn emit_split_circle_arcs(
             side.as_ref()
                 .is_none_or(|(c, axis)| (p - *c).dot(*axis) >= -side_eps)
         };
-        a_ok && b_ok && side_ok(&side_a) && side_ok(&side_b)
+        a_ok && b_ok
+            && side_ok(&side_a)
+            && side_ok(&side_b)
+            && !off_trim(&trim_a, p)
+            && !off_trim(&trim_b, p)
     };
     // The boxes are a necessary condition only. A disc's box holds its
     // corners, so a span from a cap's rim to a split point just past it (the
@@ -12228,6 +12770,16 @@ fn emit_split_circle_arcs(
     let disc_cap = contacts
         .face
         .and_then(|plane| disc_cap::DiscCap::read(topo, plane, circle, tol));
+    // A plane face's box is only a necessary condition too: the box of an
+    // end face split into a disc part and a rectangle part along a line
+    // holds both halves of a bore circle centred on that line, so the half
+    // on the rectangle would go to the disc part (and then be skipped as a
+    // duplicate for the rectangle). A plane face whose outline is lines and
+    // circular arcs proves a span off it when the span's midpoint lies
+    // outside and no outline carrier meets the circle within the span.
+    let span_off_outline = |fid: FaceId, span: (f64, f64)| {
+        plane_span_off_outline(topo, fid, circle, span, tol).unwrap_or(false)
+    };
 
     // Pass 1: determine which arcs survive the AABB filter, *before*
     // allocating any topology vertices. Otherwise dropping an arc could
@@ -12274,8 +12826,10 @@ fn emit_split_circle_arcs(
 
         let t_mid = (t0 + t1) * 0.5;
         let mid_3d = circle.evaluate(t_mid);
-        let on_pair =
-            in_both(mid_3d) && !disc_cap.as_ref().is_some_and(|cap| cap.span_off((t0, t1)));
+        let on_pair = in_both(mid_3d)
+            && !disc_cap.as_ref().is_some_and(|cap| cap.span_off((t0, t1)))
+            && !span_off_outline(face_a, (t0, t1))
+            && !span_off_outline(face_b, (t0, t1));
         let kept = match &plan {
             Some(plan) => {
                 let elsewhere = plane_section_certificate::Elsewhere::of(on_pair);
@@ -13073,6 +13627,117 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
+    /// A quarter torus band (`u` from 0 to π/2, so `y ≥ 0`) and a cylinder
+    /// of the tube's radius whose axis runs along `+y` through the core
+    /// circle at `u = 0` (a pipe leg on the band's end disc). The pair skips
+    /// the marcher only when the leg lies on the other side of the end plane
+    /// (`y ≤ 0`). A leg on the band's side crosses the band's interior,
+    /// also on a torus a hair from a horn (`R − r = 1e-8`), where reading
+    /// the window's slack at the inner equator (`tol / (R − r)`, 10 radians)
+    /// once let the same-side pair through (#2514 review).
+    #[test]
+    fn a_leg_on_the_bands_side_of_its_end_plane_is_marched() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::{CylindricalSurface, ToroidalSurface};
+        use remus_topology::face::Face;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        use std::f64::consts::{FRAC_PI_2, TAU};
+
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let major = 40.0;
+        // (minor radius, leg's axial range, whether the skip must be taken):
+        // a leg on the band's side is never skipped; one beyond the end
+        // plane is, on an ordinary torus. Near a horn the band's certified
+        // window widens past the plane (1.4e-3 rad), so the skip is not
+        // proven there and the pair is marched, which is no wrong answer.
+        let cases = [
+            (12.5, -2.0, 0.0, Some(true)),
+            (12.5, 0.0, 2.0, Some(false)),
+            (major - 1e-8, -2.0, 0.0, None),
+            (major - 1e-8, 0.0, 2.0, Some(false)),
+        ];
+        for (minor, v0, v1, expected) in cases {
+            {
+                let mut topo = Topology::new();
+                let torus =
+                    ToroidalSurface::with_axis_and_ref_dir(origin, major, minor, z, x).unwrap();
+                let closed = |topo: &mut Topology, c: Circle3D, forward: bool| {
+                    let v = topo.add_vertex(Vertex::new(c.evaluate(0.0), 1e-7));
+                    let mut edge = Edge::new(v, v, EdgeCurve::Circle(c));
+                    edge.set_trim(Some((0.0, TAU)));
+                    let e = topo.add_edge(edge);
+                    topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap())
+                };
+                let meridian = |u: f64| {
+                    let radial = x * u.cos() + y * u.sin();
+                    Circle3D::new_with_ref(origin + radial * major, radial.cross(z), minor, radial)
+                        .unwrap()
+                };
+                // The sense of the loops whose band is the quarter.
+                let mut band = None;
+                for forward in [true, false] {
+                    let outer = closed(&mut topo, meridian(0.0), forward);
+                    let inner = closed(&mut topo, meridian(FRAC_PI_2), !forward);
+                    let face = topo.add_face(Face::new(
+                        outer,
+                        vec![inner],
+                        FaceSurface::Torus(torus.clone()),
+                    ));
+                    if let Some((g0, g1)) = torus_extent::torus_u_gap(&topo, face, &torus).unwrap()
+                        && (g1 - g0 - 1.5 * std::f64::consts::PI).abs() < 1e-2
+                    {
+                        band = Some(face);
+                    }
+                }
+                let band = band.expect("one sense of the loops is the quarter band");
+                let foot = origin + x * major;
+                let cylinder = CylindricalSurface::new(foot, y, minor).unwrap();
+                let rim = |v: f64| Circle3D::new_with_ref(foot + y * v, y, minor, x).unwrap();
+                // Two rims joined by a seam used once each way, as a
+                // primitive's wall is.
+                let (c0, c1) = (rim(v0), rim(v1));
+                let s0 = topo.add_vertex(Vertex::new(c0.evaluate(0.0), 1e-7));
+                let s1 = topo.add_vertex(Vertex::new(c1.evaluate(0.0), 1e-7));
+                let mut bottom = Edge::new(s0, s0, EdgeCurve::Circle(c0));
+                bottom.set_trim(Some((0.0, TAU)));
+                let mut top = Edge::new(s1, s1, EdgeCurve::Circle(c1));
+                top.set_trim(Some((0.0, TAU)));
+                let (bottom, top) = (topo.add_edge(bottom), topo.add_edge(top));
+                let seam = topo.add_edge(Edge::new(s0, s1, EdgeCurve::Line));
+                let wall = topo.add_wire(
+                    Wire::new(
+                        vec![
+                            OrientedEdge::new(bottom, true),
+                            OrientedEdge::new(seam, true),
+                            OrientedEdge::new(top, false),
+                            OrientedEdge::new(seam, false),
+                        ],
+                        true,
+                    )
+                    .unwrap(),
+                );
+                let leg = topo.add_face(Face::new(wall, vec![], FaceSurface::Cylinder(cylinder)));
+                let tol = Tolerance::default();
+                for (fa, fb) in [(band, leg), (leg, band)] {
+                    let skipped =
+                        torus_cylinder_faces_meet_on_their_meridian_plane(&topo, fa, fb, tol)
+                            .unwrap();
+                    if let Some(expected) = expected {
+                        assert_eq!(
+                            skipped, expected,
+                            "minor {minor}, leg over y in [{v0}, {v1}]"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn opposed_torus_cylinder_end_planes_preserve_real_curves_and_overlap() {
         use remus_math::surfaces::{CylindricalSurface, ToroidalSurface};
@@ -13658,6 +14323,207 @@ mod tests {
         }
     }
 
+    /// Whether phase FF keeps the tube's outer equator (the circle of radius
+    /// 6 in `z = 0`) as a section of a torus face `2 · half_width` wide round
+    /// the ring (a band between two meridian circles, the whole tube) and a
+    /// round plate of radius 10 in `z = 0` holed to `hole`: one answer per
+    /// operand order.
+    fn narrow_torus_band_section_kept(half_width: f64, hole: f64) -> Vec<bool> {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::ToroidalSurface;
+        use remus_topology::face::Face;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        use std::f64::consts::{PI, TAU};
+
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let torus = ToroidalSurface::with_axis_and_ref_dir(origin, 5.0, 1.0, z, x).unwrap();
+        let meridian = |u: f64| {
+            let radial = x * u.cos() + y * u.sin();
+            let c = Circle3D::new_with_ref(origin + radial * 5.0, radial.cross(z), 1.0, radial)
+                .unwrap();
+            assert!((c.evaluate(1.3) - torus.evaluate(u, 1.3)).length() < 1e-12);
+            c
+        };
+        let (u0, u1) = (PI / 24.0 - half_width, PI / 24.0 + half_width);
+        let section = Circle3D::new_with_ref(origin, z, 6.0, x).unwrap();
+        let raw = RawCurve {
+            curve: EdgeCurve::Circle(section.clone()),
+            bbox: Aabb3::from_points([Point3::new(-6.0, -6.0, 0.0), Point3::new(6.0, 6.0, 0.0)]),
+            t_range: (0.0, TAU),
+            p_start: section.evaluate(0.0),
+            p_end: section.evaluate(TAU),
+        };
+
+        // Either sense of the loops gives one of the two bands; the narrow
+        // one is the face whose extent leaves the rest of the ring out.
+        let mut narrow = 0;
+        let mut answers = Vec::new();
+        for forward in [true, false] {
+            let mut topo = Topology::new();
+            // A holed round plate: a square plate or a whole disc takes the
+            // exact box-oval trim, an annulus leaves the section to the
+            // sampler.
+            let plane = {
+                let mut ring = |radius: f64, forward: bool| {
+                    let rim = Circle3D::new_with_ref(origin, z, radius, x).unwrap();
+                    let v = topo.add_vertex(Vertex::new(rim.evaluate(0.0), 1e-7));
+                    let mut edge = Edge::new(v, v, EdgeCurve::Circle(rim));
+                    edge.set_trim(Some((0.0, TAU)));
+                    let e = topo.add_edge(edge);
+                    topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap())
+                };
+                let outer = ring(10.0, true);
+                let hole = ring(hole, false);
+                topo.add_face(Face::new(
+                    outer,
+                    vec![hole],
+                    FaceSurface::Plane { normal: z, d: 0.0 },
+                ))
+            };
+            let mut loop_at = |u: f64, forward: bool| {
+                let c = meridian(u);
+                let v = topo.add_vertex(Vertex::new(c.evaluate(0.0), 1e-7));
+                let mut edge = Edge::new(v, v, EdgeCurve::Circle(c));
+                edge.set_trim(Some((0.0, TAU)));
+                let e = topo.add_edge(edge);
+                topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap())
+            };
+            let outer = loop_at(u0, forward);
+            let inner = loop_at(u1, !forward);
+            let band = topo.add_face(Face::new(
+                outer,
+                vec![inner],
+                FaceSurface::Torus(torus.clone()),
+            ));
+            let Some((g0, g1)) = super::torus_extent::torus_u_gap(&topo, band, &torus).unwrap()
+            else {
+                continue;
+            };
+            if (g1 - g0) < TAU - 0.1 {
+                continue;
+            }
+            narrow += 1;
+            let surf_plane = topo.face(plane).unwrap().surface().clone();
+            let surf_band = topo.face(band).unwrap().surface().clone();
+            let tol = Tolerance::default();
+            for (fa, fb, sa, sb) in [
+                (plane, band, &surf_plane, &surf_band),
+                (band, plane, &surf_band, &surf_plane),
+            ] {
+                // Each face's own band, as phase FF builds it.
+                let band_a = face_v_band(&topo, fa, sa, tol).unwrap();
+                let band_b = face_v_band(&topo, fb, sb, tol).unwrap();
+                let kept = restrict_curves_to_faces(
+                    &topo,
+                    fa,
+                    fb,
+                    sa,
+                    sb,
+                    &band_a,
+                    &band_b,
+                    vec![raw.clone()],
+                    tol,
+                    &mut JunctionRegistry::default(),
+                    &mut FaceExtents::default(),
+                )
+                .unwrap();
+                answers.push(!kept.is_empty());
+            }
+        }
+        assert_eq!(narrow, 1, "one sense of the loops is the narrow band");
+        answers
+    }
+
+    /// A band 0.01 wide crossed by a plate holed to radius 2 along the tube's
+    /// outer equator: the crossing is shorter than both sample grids'
+    /// spacing unless the fine grid is sized by the band's width, and the
+    /// section was dropped (#2502 re-check). A closed circle the fine grid
+    /// keeps is passed on whole, as every circle is; the face splitter trims
+    /// it.
+    #[test]
+    fn a_plane_section_crossing_a_narrow_torus_band_is_kept() {
+        assert_eq!(
+            narrow_torus_band_section_kept(0.005, 2.0),
+            [true, true],
+            "the crossing at u = π/24 was dropped"
+        );
+        // A band 0.001 wide asks for a grid past the budget: the section is
+        // kept unread.
+        assert_eq!(narrow_torus_band_section_kept(0.0005, 2.0), [true, true]);
+    }
+
+    /// The same band 0.001 wide, its grid past the budget, against a plate
+    /// holed to radius 8: the equator lies wholly in the hole, holds no
+    /// point of the plate, and is dropped, as the in-budget grid dropped it
+    /// before the band's window sized it (#2502 second re-check).
+    #[test]
+    fn a_section_wholly_in_a_plate_hole_is_dropped_past_the_grid_budget() {
+        assert_eq!(narrow_torus_band_section_kept(0.0005, 8.0), [false, false]);
+        // Its in-budget neighbour, a band 0.01 wide.
+        assert_eq!(narrow_torus_band_section_kept(0.005, 8.0), [false, false]);
+    }
+
+    /// The drop past the grid budget takes a circle only when all of it lies
+    /// within the linear tolerance of the plate: a circle of radius 1e6
+    /// centred on the plate but tilted 5e-11 (inside the angular tolerance)
+    /// lifts its rim 5e-5 off it and is kept, while the untilted circle in
+    /// the same hole is dropped.
+    #[test]
+    fn a_tilted_circle_is_not_read_as_lying_in_a_plate_hole() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::SphericalSurface;
+        use remus_topology::face::Face;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        use std::f64::consts::TAU;
+
+        let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let mut topo = Topology::new();
+        let mut ring = |radius: f64, forward: bool| {
+            let rim = Circle3D::new_with_ref(origin, z, radius, x).unwrap();
+            let v = topo.add_vertex(Vertex::new(rim.evaluate(0.0), 1e-7));
+            let mut edge = Edge::new(v, v, EdgeCurve::Circle(rim));
+            edge.set_trim(Some((0.0, TAU)));
+            let e = topo.add_edge(edge);
+            topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap())
+        };
+        let outer = ring(3e6, true);
+        let hole = ring(2e6, false);
+        let plate_surface = FaceSurface::Plane { normal: z, d: 0.0 };
+        let plate = topo.add_face(Face::new(outer, vec![hole], plate_surface.clone()));
+        let ball = FaceSurface::Sphere(SphericalSurface::new(origin, 1e6).unwrap());
+        let inside = |tilt: f64| {
+            let normal = Vec3::new(0.0, tilt.sin(), tilt.cos());
+            let section = Circle3D::new(origin, normal, 1e6).unwrap();
+            let raw = RawCurve {
+                curve: EdgeCurve::Circle(section.clone()),
+                bbox: Aabb3::from_points([
+                    Point3::new(-1e6, -1e6, -1.0),
+                    Point3::new(1e6, 1e6, 1.0),
+                ]),
+                t_range: (0.0, TAU),
+                p_start: section.evaluate(0.0),
+                p_end: section.evaluate(TAU),
+            };
+            closed_circle_inside_plane_hole(
+                &topo,
+                [(plate, &plate_surface), (plate, &ball)],
+                &raw,
+                Tolerance {
+                    angular: 1e-10,
+                    ..Tolerance::default()
+                },
+            )
+        };
+        assert!(inside(0.0));
+        assert!(!inside(5e-11));
+    }
+
     #[test]
     fn fine_sample_count_refuses_an_aliasing_clamp() {
         assert_eq!(fine_sample_count(1173.0, 0.8, 24), Some(11_730));
@@ -14057,6 +14923,7 @@ mod tests {
             &circle,
             &crossings,
             &PlaneFaceContacts::default(),
+            [None, None],
             Tolerance::default(),
         )
         .unwrap();
@@ -14117,6 +14984,7 @@ mod tests {
                 &circle,
                 &crossings,
                 &PlaneFaceContacts::default(),
+                [None, None],
                 Tolerance::default(),
             )
             .unwrap_err();
@@ -14918,6 +15786,58 @@ mod tests {
         // The equatorial circle's plane normal is ±z; sampling recovers it.
         assert!(axis.z().abs() > 0.99, "axis not aligned with z: {axis:?}");
         assert!(axis.x().abs() < 0.05 && axis.y().abs() < 0.05);
+    }
+
+    /// The pole axis of a sphere cap above `z = 3`, its rim wound
+    /// counterclockwise about `+z`, follows its solid's measured winding:
+    /// north when the solid winds its faces on the left of their stored
+    /// loops, south on the right, reversed or not. A face whose solid's
+    /// winding is not measured (no planar face) is read on the left; reading
+    /// a reversed one as south lost a hollow ball's cavity (#2511 re-check).
+    #[test]
+    fn sphere_region_axis_follows_its_solids_winding() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::SphericalSurface;
+        use remus_topology::face::Face;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        let centre = Point3::new(0.0, 0.0, 0.0);
+        for reversed in [false, true] {
+            for (winding, north) in [(None, true), (Some(true), true), (Some(false), false)] {
+                let mut topo = Topology::default();
+                let rim = Circle3D::new(
+                    Point3::new(0.0, 0.0, 3.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    27f64.sqrt(),
+                )
+                .unwrap();
+                let v0 = topo.add_vertex(Vertex::new(rim.evaluate(0.0), 1e-7));
+                let mut edge = Edge::new(v0, v0, EdgeCurve::Circle(rim));
+                edge.set_trim(Some((0.0, std::f64::consts::TAU)));
+                let edge = topo.add_edge(edge);
+                let wire =
+                    topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+                let sphere = SphericalSurface::new(centre, 6.0).unwrap();
+                let mut face = Face::new(wire, vec![], FaceSurface::Sphere(sphere));
+                face.set_reversed(reversed);
+                let face = topo.add_face(face);
+                let mut windings = DetHashMap::default();
+                if let Some(left) = winding {
+                    windings.insert(face, left);
+                }
+                let axis = {
+                    let _scope = SphereWindingScope::enter(windings);
+                    sphere_region_axis(&topo, face, centre, Tolerance::default())
+                        .unwrap()
+                        .unwrap()
+                };
+                assert!(
+                    (axis.z() - if north { 1.0 } else { -1.0 }).abs() < 1e-9,
+                    "reversed {reversed}, winding {winding:?}: axis {axis:?}"
+                );
+                // The scope closes with its guard.
+                assert_eq!(scoped_sphere_winding(face), None);
+            }
+        }
     }
 
     #[test]
@@ -15970,3 +16890,6 @@ mod plane_hole_tests;
 
 #[cfg(test)]
 mod plane_section_oracle_tests;
+
+#[cfg(test)]
+mod span_off_outline_tests;

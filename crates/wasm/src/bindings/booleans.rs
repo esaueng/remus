@@ -2418,8 +2418,16 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "pin_through_split_end_face_tests.rs"]
+mod pin_through_split_end_face_tests;
+
+#[cfg(test)]
 #[path = "box_torus_cut_tests.rs"]
 mod box_torus_cut_tests;
+
+#[cfg(test)]
+#[path = "ear_flush_on_bored_ring_tests.rs"]
+mod ear_flush_on_bored_ring_tests;
 
 #[cfg(test)]
 #[path = "steinmetz_measurement_tests.rs"]
@@ -2434,5 +2442,13 @@ mod bore_across_coplanar_strip_tests;
 mod tangent_cross_drill_tests;
 
 #[cfg(test)]
+#[path = "spoke_across_round_opening_tests.rs"]
+mod spoke_across_round_opening_tests;
+
+#[cfg(test)]
 #[path = "shelled_wall_notch_tests.rs"]
 mod shelled_wall_notch_tests;
+
+#[cfg(test)]
+#[path = "post_into_bar_end_tests.rs"]
+mod post_into_bar_end_tests;

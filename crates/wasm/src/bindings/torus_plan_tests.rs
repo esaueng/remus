@@ -4,7 +4,8 @@
 //!
 //! The native root causes and oracles are in
 //! `crates/operations/tests/regress_torus_handle_dip.rs` (a ring dipping
-//! into a lid or a box top). Here each plan must build through
+//! into a lid or a box top) and `regress_torus_bend_elbow.rs` (a pipe bend's
+//! legs on its end discs). Here each plan must build through
 //! `executeBatch` and `executeBatchV2`, validate, mesh watertight, meet its
 //! independent volume and classify its probes. A torus trimmed by a fitted
 //! plane section measures about `1e-5` of its volume high (the fitted
@@ -90,6 +91,59 @@ fn ring_handle_on_a_lid() {
     }
 }
 
+/// `join-handle-loop-0` and `-1`: the ring's lower half cut away by a box
+/// (an arch standing on its two meridian ends), resting on the lid top or
+/// sunk 1 into it, then fused, and the lip fused below.
+#[test]
+fn arch_handles_on_a_lid() {
+    for v2 in [false, true] {
+        for (z, sunk) in [
+            (6.0, 0.0),
+            (
+                5.0,
+                tube_beyond_plane(15.0, 4.0, 0.0) - tube_beyond_plane(15.0, 4.0, 1.0),
+            ),
+        ] {
+            let mut plan = Plan::new(v2);
+            let mut steps = lid_and_ring(z);
+            steps.extend([
+                ("makeBox", json!({"width": 60, "height": 20, "depth": 25})),
+                (
+                    "translate",
+                    json!({"solid": "$4", "by": [-30, -10, z - 25.0]}),
+                ),
+                ("cut", json!({"solidA": "$1", "solidB": "$4"})),
+                ("fuse", json!({"solidA": "$0", "solidB": "$6"})),
+            ]);
+            let top = plan.run(&steps);
+            let volume = LID + TORUS / 2.0 - sunk;
+            plan.check(
+                &format!("arch at {z}"),
+                &top,
+                volume,
+                5e-5,
+                &[
+                    ([0.0, 0.0, z + 15.0], true),
+                    ([15.0, 0.0, 6.5], true),
+                    ([0.0, 0.0, 7.0], false),
+                ],
+            );
+            let part = plan.run(&[
+                ("makeCylinder", json!({"radius": 36, "height": 4})),
+                ("translate", json!({"solid": "$8", "by": [0, 0, -4]})),
+                ("fuse", json!({"solidA": "$7", "solidB": "$8"})),
+            ]);
+            plan.check(
+                "with lip",
+                &part,
+                volume + LIP,
+                5e-5,
+                &[([0.0, 0.0, -2.0], true)],
+            );
+        }
+    }
+}
+
 /// `join-box-handle-1`: a box with every edge rounded (R4) and a ring
 /// handle dipping 6 into its top (the demo then rounds the joint, which the
 /// fillet engine refuses; not covered here).
@@ -138,5 +192,62 @@ fn ring_handle_on_a_rounded_box() {
                 ([0.0, 0.0, 52.0], false),
             ],
         );
+    }
+}
+
+/// `pipe-elbow-1`: a quarter-torus bend with straight legs on its end discs,
+/// fused in one call; then the demo's bore, whose legs reach 1 into its
+/// bend and graze the bend's tube, which the kernel refuses.
+#[test]
+fn torus_bend_pipe_elbow() {
+    for v2 in [false, true] {
+        let mut plan = Plan::new(v2);
+        let outer = plan.run(&[
+            ("makeTorus", json!({"majorRadius": 40, "minorRadius": 12.5})),
+            ("makeBox", json!({"width": 60, "height": 60, "depth": 40})),
+            ("translate", json!({"solid": "$1", "by": [0, 0, -20]})),
+            ("intersect", json!({"solidA": "$0", "solidB": "$1"})),
+            ("makeCylinder", json!({"radius": 12.5, "height": 20})),
+            (
+                "rotate",
+                json!({"solid": "$4", "axis": "x", "degrees": -90}),
+            ),
+            ("translate", json!({"solid": "$4", "by": [40, -20, 0]})),
+            ("makeCylinder", json!({"radius": 12.5, "height": 20})),
+            ("rotate", json!({"solid": "$7", "axis": "y", "degrees": 90})),
+            ("translate", json!({"solid": "$7", "by": [-20, 40, 0]})),
+            ("fuseAll", json!({"solids": ["$3", "$4", "$7"]})),
+        ]);
+        let volume = PI * PI * 40.0 * 12.5 * 12.5 / 2.0 + 2.0 * PI * 12.5 * 12.5 * 20.0;
+        let probes = [
+            ([40.0, -10.0, 11.5], true),
+            ([28.3, 28.3, 0.0], true),
+            ([15.0, 15.0, 0.0], false),
+        ];
+        plan.check("torus elbow", &outer, volume, 1e-9, &probes);
+        plan.run(&[
+            ("makeTorus", json!({"majorRadius": 40, "minorRadius": 10.5})),
+            ("makeBox", json!({"width": 60, "height": 60, "depth": 40})),
+            ("translate", json!({"solid": "$12", "by": [0, 0, -20]})),
+            ("intersect", json!({"solidA": "$11", "solidB": "$12"})),
+            ("makeCylinder", json!({"radius": 10.5, "height": 22})),
+            (
+                "rotate",
+                json!({"solid": "$15", "axis": "x", "degrees": -90}),
+            ),
+            ("translate", json!({"solid": "$15", "by": [40, -21, 0]})),
+        ]);
+        let (bend, leg) = (
+            plan.results[14]["ok"].clone(),
+            plan.results[15]["ok"].clone(),
+        );
+        let refused = plan.call("fuseAll", &json!({"solids": [bend, leg]}));
+        assert!(refused.get("ok").is_none(), "v2={v2}: {refused}");
+        // The refusal leaves the session as it was.
+        plan.check("torus elbow after refusal", &outer, volume, 1e-9, &probes);
+        let bend_volume = PI * PI * 40.0 * 10.5 * 10.5 / 2.0;
+        plan.check("bore bend after refusal", &bend, bend_volume, 1e-9, &[]);
+        let leg_volume = PI * 10.5 * 10.5 * 22.0;
+        plan.check("bore leg after refusal", &leg, leg_volume, 1e-9, &[]);
     }
 }

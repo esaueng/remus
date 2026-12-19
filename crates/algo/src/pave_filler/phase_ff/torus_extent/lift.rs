@@ -780,6 +780,72 @@ fn refine_pieces(pieces: Vec<Piece>, refine: Vec<bool>, carrier: &Carrier) -> Ve
     next
 }
 
+/// Whether every point of `curve` over `t0 → t1` is proved to lie where
+/// `outside` holds, `outside` being a test on a piece's proved `(u, v)`
+/// ranges (each in the piece's own branch) that is true only when every
+/// point of those ranges lies off some region.
+///
+/// The curve is cut as a boundary edge is (rational Bezier spans, exact
+/// quarter-turn arcs) and a span `outside` does not settle is halved by
+/// exact de Casteljau subdivision. `false` as soon as a span's first point,
+/// a point of the curve, is not itself settled (the curve then reaches the
+/// region, or comes within its rounding of it), and whenever the depth or
+/// the piece budget runs out, or the carrier is one the lift does not read
+/// (lines, ellipses, hyperbolas, parabolas, invalid NURBS data). Samples
+/// decide nothing.
+pub(super) fn curve_proved(
+    curve: &EdgeCurve,
+    (t0, t1): (f64, f64),
+    carrier: &Carrier,
+    outside: &dyn Fn((f64, f64), (f64, f64)) -> bool,
+) -> bool {
+    fn settle(
+        cps: Vec<Hom>,
+        depth: u32,
+        carrier: &Carrier,
+        outside: &dyn Fn((f64, f64), (f64, f64)) -> bool,
+        budget: &mut usize,
+    ) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        if let Some(enclosure) = enclose(&cps, carrier) {
+            if outside(enclosure.u, enclosure.v) {
+                return true;
+            }
+            let (u, v) = enclosure.start;
+            let (pu, pv) = enclosure.pad;
+            if !outside((u - pu, u + pu), (v - pv, v + pv)) {
+                return false;
+            }
+        }
+        if depth >= MAX_DEPTH {
+            return false;
+        }
+        let (left, right) = split(&cps);
+        settle(left, depth + 1, carrier, outside, budget)
+            && settle(right, depth + 1, carrier, outside, budget)
+    }
+    let spans = match curve {
+        EdgeCurve::Circle(circle) => circle_spans(circle, t0, t1, carrier),
+        EdgeCurve::NurbsCurve(nurbs) => nurbs_spans(nurbs, t0, t1, carrier),
+        // B24: exhaustive over `EdgeCurve` — only the carriers the lift
+        // certifies are read; any other keeps the curve.
+        EdgeCurve::Line
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => None,
+    };
+    let Some(spans) = spans else {
+        return false;
+    };
+    let mut budget = MAX_PIECES;
+    spans
+        .into_iter()
+        .all(|span| settle(span, 0, carrier, outside, &mut budget))
+}
+
 /// The certified lift of the loop `wire` on the torus `carrier`, `Ok(None)`
 /// when it cannot be certified (an unsupported or invalid edge carrier, a
 /// piece whose hull keeps meeting the axis or the tube centre, a junction
