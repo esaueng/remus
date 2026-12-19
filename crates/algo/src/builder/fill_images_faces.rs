@@ -4172,8 +4172,10 @@ impl MaterialLoop {
     /// the circle (a section dipping 5e-7 into a notch's circle runs in the
     /// notch, one touching it from outside runs in the material). `None`
     /// where any of that fails, or `q` lies on the circle within the
-    /// rounding of its coordinates.
-    fn side_beside_one_arc(&self, q: remus_math::vec::Point2) -> Option<bool> {
+    /// rounding of its coordinates or within `rounding`, how far the
+    /// caller's own arithmetic may have moved it (a midpoint formed in
+    /// model coordinates far from the origin).
+    fn side_beside_one_arc(&self, q: remus_math::vec::Point2, rounding: f64) -> Option<bool> {
         use crate::builder::classify_2d::PlanarLoopEdge;
         let band = EXACT_ARC_BAND_FACTOR * self.line_band;
         let edges = self.exact.as_ref()?;
@@ -4215,7 +4217,7 @@ impl MaterialLoop {
         }
         let magnitude = center.x().abs().max(center.y().abs()) + radius + length;
         let gap = length - radius;
-        if gap.abs() <= 64.0 * f64::EPSILON * magnitude {
+        if !(rounding.is_finite() && gap.abs() > rounding + 64.0 * f64::EPSILON * magnitude) {
             return None;
         }
         Some(if gap < 0.0 { inner } else { outer })
@@ -4898,10 +4900,19 @@ fn clip_line_to_face_extent(
                 .windows(2)
                 .map(|w| {
                     let mid = line_start + line_dir * f64::midpoint(w[0], w[1]);
+                    // The midpoint is formed in model coordinates: its
+                    // rounding there (and in the projection) can carry it
+                    // across an arc the exact reading leaves it beside.
+                    let norm = |x: f64, y: f64, z: f64| x.abs() + y.abs() + z.abs();
+                    let rounding = 32.0
+                        * f64::EPSILON
+                        * (norm(line_start.x(), line_start.y(), line_start.z())
+                            + norm(line_dir.x(), line_dir.y(), line_dir.z())
+                            + norm(mid.x(), mid.y(), mid.z()));
                     let mid = m.frame.project(mid);
                     m.outer
                         .exact_side(mid)
-                        .or_else(|| m.outer.side_beside_one_arc(mid))
+                        .or_else(|| m.outer.side_beside_one_arc(mid, rounding))
                 })
                 .collect();
             // With one crossing, an undecided window takes the side opposite
@@ -6394,8 +6405,16 @@ mod clip_tests {
     /// One closed circle of radius `r` about the origin in `z = 0`, its seam
     /// at `(r, 0, 0)`: counter-clockwise, or clockwise for a hole.
     fn closed_circle_wire(topo: &mut Topology, r: f64, hole: bool) -> remus_topology::wire::WireId {
-        let circle =
-            Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), r).unwrap();
+        closed_circle_wire_at(topo, Point3::new(0.0, 0.0, 0.0), r, hole)
+    }
+
+    fn closed_circle_wire_at(
+        topo: &mut Topology,
+        center: Point3,
+        r: f64,
+        hole: bool,
+    ) -> remus_topology::wire::WireId {
+        let circle = Circle3D::new(center, Vec3::new(0.0, 0.0, 1.0), r).unwrap();
         let seam = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
         let mut edge = Edge::new(seam, seam, EdgeCurve::Circle(circle));
         edge.set_trim(Some((0.0, std::f64::consts::TAU)));
@@ -6573,6 +6592,48 @@ mod clip_tests {
         );
         for kept in kept_both_ways(&topo, face, s, e) {
             assert!((kept - 0.125).abs() < 1e-12, "kept {kept} of 0.125");
+        }
+    }
+
+    #[test]
+    fn a_midpoint_rounded_across_the_rim_far_out_is_not_read_beside_it() {
+        // An annulus 2³² out, where model coordinates are spaced 2⁻²⁰: a
+        // section from just inside its r 5 rim out past it crosses the rim
+        // 1.4e-6 from its start. Its first window's midpoint lies 2.5e-7
+        // inside the rim, but formed in model coordinates it rounds 2.3e-7
+        // outside, which must not drop the window as air.
+        let mut topo = Topology::new();
+        let far = 2f64.powi(32);
+        let center = Point3::new(far, far, 0.0);
+        let outer = closed_circle_wire_at(&mut topo, center, 5.0, false);
+        let hole = closed_circle_wire_at(&mut topo, center, 0.5, true);
+        let face = topo.add_face(Face::new(
+            outer,
+            vec![hole],
+            FaceSurface::Plane {
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                d: 0.0,
+            },
+        ));
+        let unit = 2f64.powi(-20);
+        let (s, e) = ((218_145.0, 5_238_339.0), (137_822.0, 5_325_643.0));
+        let at = |(x, y): (f64, f64)| Point3::new(far + x * unit, far + y * unit, 0.0);
+        // The material along the section, read about the centre.
+        let (sx, sy) = (s.0 * unit, s.1 * unit);
+        let (dx, dy) = ((e.0 - s.0) * unit, (e.1 - s.1) * unit);
+        let (qa, qb, qc) = (
+            dx.mul_add(dx, dy * dy),
+            sx.mul_add(dx, sy * dy),
+            sx.mul_add(sx, sy * sy) - 25.0,
+        );
+        let t = (-qb + qb.mul_add(qb, -qa * qc).sqrt()) / qa;
+        let material = t * qa.sqrt();
+        assert!(material > 1e-6 && material < 2e-6, "material {material}");
+        for kept in kept_both_ways(&topo, face, at(s), at(e)) {
+            assert!(
+                kept > 0.0 && kept < material + 4e-6,
+                "kept {kept}, material {material}"
+            );
         }
     }
 
