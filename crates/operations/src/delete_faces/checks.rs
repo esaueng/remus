@@ -39,6 +39,7 @@
 use std::collections::BTreeSet;
 
 use remus_math::aabb::Aabb3;
+use remus_math::compact_sort::CompactSort;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -451,18 +452,50 @@ pub(super) fn crossings(
             // The line lies on the carrier: it crosses nothing.
             return out;
         };
-        // A hit counts only where the line passes through the carrier: read
-        // either side of it, a step clear of the margin band, and clamped to
-        // the segment.
-        let step = 4.0 * margin;
-        for t in hits {
-            if t <= margin || t >= length - margin {
-                continue;
+        // The hits cut the segment into stretches, each wholly on one side
+        // of the carrier (the hits are every root). A stretch counts as on a
+        // side only where it reaches past the margin, read at its middle
+        // (where a quadric's reading peaks between two roots) and at the
+        // segment's end it holds; a hit is a crossing when the nearest
+        // counted stretches either side of it lie on opposite sides. A
+        // fixed step either side of a hit cannot decide it: a shallow chord
+        // stays within the margin for far longer than any such step.
+        let mut cuts: Vec<f64> = hits
+            .into_iter()
+            .filter(|&t| t > margin && t < length - margin)
+            .collect();
+        cuts.compact_sort_by(f64::total_cmp);
+        cuts.dedup();
+        let at = |t: f64| *a + direction * t;
+        let mut signs = Vec::with_capacity(cuts.len() + 1);
+        for k in 0..=cuts.len() {
+            let from = if k == 0 { 0.0 } else { cuts[k - 1] };
+            let to = cuts.get(k).copied().unwrap_or(length);
+            let mut depth = side(at(0.5 * (from + to)));
+            for end in [(k == 0).then_some(0.0), (k == cuts.len()).then_some(length)]
+                .into_iter()
+                .flatten()
+            {
+                let reading = side(at(end));
+                if reading.abs() > depth.abs() {
+                    depth = reading;
+                }
             }
-            let before = *a + direction * (t - step).max(0.0);
-            let after = *a + direction * (t + step).min(length);
-            if opposite(side(before), side(after)) {
-                out.push(*a + direction * t);
+            signs.push(if depth > margin {
+                1
+            } else if depth < -margin {
+                -1
+            } else {
+                0
+            });
+        }
+        for (k, &t) in cuts.iter().enumerate() {
+            let left = signs[..=k].iter().rev().find(|&&s| s != 0);
+            let right = signs[k + 1..].iter().find(|&&s| s != 0);
+            if let (Some(&l), Some(&r)) = (left, right)
+                && l != r
+            {
+                out.push(at(t));
             }
         }
         return out;
