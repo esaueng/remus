@@ -3344,37 +3344,68 @@ pub use remus_heal::custom::normalize::{
 };
 
 /// Recognize and replace NURBS surfaces and edges with their analytic
-/// (elementary) forms wherever possible, at `tolerance`.
+/// (elementary) forms wherever possible.
 ///
-/// Runs [`normalize_to_elementary`] with that tolerance and returns the
-/// number of faces and edges rewritten. This is the inverse of
-/// [`convert_to_bspline`]: STEP/IGES imports that came in as NURBS (e.g.,
-/// from CAD systems that export everything as B-splines) are normalized
-/// back into the analytic forms that remus's intersection / blend / boolean
-/// operators handle most efficiently.
+/// Runs both face-surface recognition (Plane, Cylinder, Sphere, Cone,
+/// Torus) and edge-curve recognition (Line, Circle, Ellipse) in
+/// sequence. Returns the combined number of replacements.
+///
+/// This is the inverse of [`convert_to_bspline`]: STEP/IGES imports
+/// that came in as NURBS (e.g., from CAD systems that export
+/// everything as B-splines) can be normalized back into the analytic
+/// forms that remus's intersection / blend / boolean operators
+/// handle most efficiently.
+///
+/// The browser kernel's `convertToElementary` calls this. For the all or
+/// nothing conversion with a per-face deviation report, use
+/// [`normalize_to_elementary`], which the native API and the STEP editing
+/// import run; the kernel keeps this two-pass path for its size budget.
+///
+/// Hyperbola and Parabola curve types are recognized but cannot yet
+/// be stored as analytic `EdgeCurve` variants (no
+/// `EdgeCurve::Hyperbola`/`Parabola` exists in topology); they keep
+/// their NURBS representation.
 ///
 /// # Atomicity
 ///
-/// All or nothing: a rebuilt pcurve that fails its SameParameter check
-/// rolls every change back before the error is returned.
+/// Recognition runs in two passes (surfaces, then edges). Each pass
+/// snapshots its inputs before mutating, and individual mutations
+/// can't fail on valid topology — the only failure path is the
+/// initial topology lookup at the start of each pass. A pass that
+/// gets past its snapshot will run to completion.
+///
+/// As a result, an error from the *edge* pass means the surface
+/// pass already committed its mutations: the topology is in a
+/// partially converted state (analytic surfaces, NURBS edges).
+/// In practice the edge-pass failure mode requires malformed
+/// topology — a cleanly-loaded solid won't hit it. Callers that
+/// need transactional semantics should checkpoint the topology
+/// first and restore on error.
 ///
 /// # Errors
 ///
-/// Returns an error for a tolerance that is negative or not finite, a
-/// failed check (nothing changed), or a stale handle.
+/// Returns an error if any topology lookup fails. See the
+/// "Atomicity" section above for partial-mutation semantics.
 pub fn convert_to_elementary(
     topo: &mut Topology,
     solid: SolidId,
     tolerance: f64,
 ) -> Result<usize, crate::OperationsError> {
-    let report = normalize_to_elementary(
-        topo,
-        solid,
-        NormalizeOptions {
-            tolerance: Some(tolerance),
-        },
-    )?;
-    Ok(report.converted())
+    let tol = remus_math::tolerance::Tolerance {
+        linear: tolerance,
+        ..remus_math::tolerance::Tolerance::new()
+    };
+    let surfaces =
+        remus_heal::custom::convert_to_elementary::convert_to_elementary(topo, solid, &tol)
+            .map_err(|e| crate::OperationsError::InvalidInput {
+                reason: format!("convert_to_elementary (surfaces) failed: {e}"),
+            })?;
+    let edges =
+        remus_heal::custom::convert_to_elementary::convert_edges_to_elementary(topo, solid, &tol)
+            .map_err(|e| crate::OperationsError::InvalidInput {
+            reason: format!("convert_to_elementary (edges) failed: {e}"),
+        })?;
+    Ok(surfaces + edges)
 }
 
 /// Rewrite the NURBS faces and edges of `solid` that are planes, cylinders,

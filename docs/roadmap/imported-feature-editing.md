@@ -178,7 +178,8 @@ binding, but no import or edit path runs it.
   core edit for bodies already in the session. That kernel command is
   deferred: the kernel sits at its 6 MiB gzip limit, so Layer 1 ships
   native and in the import path first, and the command lands once size
-  work frees room for it.
+  work frees room for it. For the same reason the kernel's existing
+  `convertToElementary` keeps its two-pass conversion for now.
 - Fix what it misses: the rational half cylinder; NURBS planes of degree
   (1, 3).
 - Record the measured deviation per converted face, which feeds the quality
