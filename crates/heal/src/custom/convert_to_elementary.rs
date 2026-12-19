@@ -492,6 +492,14 @@ fn validate_line_conversion(
         let fraction = (point - start).dot(chord) / length_squared;
         ((point - (start + chord * fraction)).length(), fraction)
     };
+    // Only the plain case is read: every number in the normal range and
+    // each trim end on a knot or clear of every one. Anything else (a cut
+    // a hair from a knot, a subnormal trim) stays a NURBS.
+    if let Err(reason) = plain_line_trim(source, (t0, t1)) {
+        return Err(HealError::UpgradeFailed(format!(
+            "edge {edge_id:?} is not read as a line: {reason}"
+        )));
+    }
     // Only the piece the trim keeps: the poles of whole spans also stand
     // for curve past the trim, which says nothing about its ends and, far
     // from it, rounds by more than the tolerance.
@@ -508,9 +516,9 @@ fn validate_line_conversion(
         .chain([&start, &end])
         .map(|point| point.x().abs().max(point.y().abs()).max(point.z().abs()))
         .fold(0.0_f64, f64::max);
-    // Where the cut itself may round past half the tolerance, no reading
-    // here can be trusted: refuse, and the edge stays a NURBS.
-    if rounding > tolerance / 2.0 {
+    // Where the cut itself may round past a sixteenth of the tolerance,
+    // the reading is not the plain case: refuse, and the edge stays a NURBS.
+    if rounding > tolerance / 16.0 {
         return Err(HealError::UpgradeFailed(format!(
             "edge {edge_id:?} cannot be read as a line within tolerance {tolerance}: its cut rounds by {rounding}"
         )));
@@ -526,17 +534,27 @@ fn validate_line_conversion(
         )));
     }
     let length = length_squared.sqrt();
-    let slack = reach / length;
+    // Each pole within `reach` of the segment itself (its nearest end past
+    // either end, never the line alone): the piece's weights are positive,
+    // so the curve lies in its poles' hull, and the band round a segment is
+    // convex, so the whole piece lies within the tolerance of the segment.
     for pole in piece {
         let (residual, fraction) = off_line(pole);
-        if !residual.is_finite() || residual > reach {
+        let distance = if fraction < 0.0 {
+            (pole - start).length()
+        } else if fraction > 1.0 {
+            (pole - end).length()
+        } else {
+            residual
+        };
+        if !distance.is_finite() || !fraction.is_finite() || distance > reach {
+            let what = if (0.0..=1.0).contains(&fraction) {
+                "pole residual"
+            } else {
+                "pole lies past an end of the segment:"
+            };
             return Err(HealError::UpgradeFailed(format!(
-                "edge {edge_id:?} line conversion pole residual {residual} exceeds tolerance {tolerance}"
-            )));
-        }
-        if !fraction.is_finite() || fraction < -slack || fraction > 1.0 + slack {
-            return Err(HealError::UpgradeFailed(format!(
-                "edge {edge_id:?} line conversion pole lies past an end of the segment"
+                "edge {edge_id:?} line conversion {what} {distance} exceeds tolerance {tolerance}"
             )));
         }
     }
@@ -557,6 +575,45 @@ fn validate_line_conversion(
         previous = previous.max(fraction);
     }
     Ok(())
+}
+
+/// Whether a trimmed NURBS is the plain case the line check reads: every
+/// knot, weight, coordinate and trim end zero or in the normal range, and
+/// each trim end on a knot or at least a millionth of the domain from
+/// every one.
+fn plain_line_trim(
+    source: &remus_math::nurbs::curve::NurbsCurve,
+    (t0, t1): (f64, f64),
+) -> Result<(), &'static str> {
+    let plain = |value: f64| value == 0.0 || value.is_normal();
+    let numbers_plain = source.knots().iter().all(|&k| plain(k))
+        && source.weights().iter().all(|&w| plain(w))
+        && source
+            .control_points()
+            .iter()
+            .all(|p| plain(p.x()) && plain(p.y()) && plain(p.z()))
+        && plain(t0)
+        && plain(t1);
+    if !numbers_plain {
+        return Err("a number of it lies outside the normal range");
+    }
+    let (low, high) = source.domain();
+    let clearance = 1e-6 * (high - low);
+    if !clearance.is_normal() {
+        return Err("its domain is too narrow");
+    }
+    #[allow(clippy::float_cmp)]
+    let clear = |t: f64| {
+        source
+            .knots()
+            .iter()
+            .all(|&knot| knot == t || (knot - t).abs() >= clearance)
+    };
+    if clear(t0) && clear(t1) {
+        Ok(())
+    } else {
+        Err("a trim end lies off a knot but within a millionth of its domain of one")
+    }
 }
 
 /// Choose the sign of a recognized hyperbola's real axis so it points at
@@ -1156,14 +1213,29 @@ mod tests {
             vec![1.0; 2],
         )
         .unwrap();
+        // A trim end a hair from a knot is not the plain case: it stays a
+        // NURBS at any tolerance.
         let from = fast.evaluate(5e-16).x();
         let to = fast.evaluate(0.001).x();
-        line_check_at(&fast, (5e-16, 0.001), from, to, 1e-6).unwrap();
-        // At 1e-7, a hundred-trillionth of its 1e7 length, the cut's rounding
-        // and the reading's leave no band a pole is sure to lie in: refused
-        // for that, never read past the tolerance, and it stays a NURBS.
-        let error = line_check(&fast, (5e-16, 0.001), from, to).unwrap_err();
-        assert!(error.to_string().contains("poles round by"), "{error}");
+        for tolerance in [1e-7, 1e-6, 1e-3] {
+            let error = line_check_at(&fast, (5e-16, 0.001), from, to, tolerance).unwrap_err();
+            assert!(
+                error.to_string().contains("is not read as a line"),
+                "{error}"
+            );
+        }
+        // Clear of the knots it is read: at 1e-5 a line; at 1e-7, a
+        // hundred-trillionth of its 1e7 length, the cut's rounding and the
+        // reading's leave no band a pole is sure to lie in, so it is
+        // refused for that, never read past the tolerance.
+        let from = fast.evaluate(0.001).x();
+        let to = fast.evaluate(0.002).x();
+        line_check_at(&fast, (0.001, 0.002), from, to, 1e-5).unwrap();
+        let error = line_check(&fast, (0.001, 0.002), from, to).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot be read as a line"),
+            "{error}"
+        );
         // The third re-check's witness: knots unclamped at the right, its
         // domain [0, 1] running from x = 0 to x = 1.5.
         let unclamped = NurbsCurve::new(
@@ -1252,11 +1324,11 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_near_a_knot_of_a_far_pole_is_read_to_its_rounding() {
+    fn a_cut_near_a_knot_of_a_far_pole_stays_a_nurbs() {
         use remus_math::nurbs::curve::NurbsCurve;
         // The fourth re-check's witness: a segment 1e20 long trimmed to
-        // [0, 1e-17], the piece from x = 0 to x = 1000. Its upper cut reads
-        // the small weight from the knots, so the piece is not collapsed.
+        // [0, 1e-17], the piece from x = 0 to x = 1000. A trim end that
+        // close to a knot is not the plain case, so it is not read.
         let far = NurbsCurve::new(
             1,
             vec![0.0, 0.0, 1.0, 1.0],
@@ -1265,9 +1337,12 @@ mod tests {
         )
         .unwrap();
         let to = far.evaluate(1e-17).x();
-        line_check(&far, (0.0, 1e-17), 0.0, to).unwrap();
-        // A curve whose piece leaves the line past the tolerance there is
-        // still refused, and not for its rounding.
+        let error = line_check(&far, (0.0, 1e-17), 0.0, to).unwrap_err();
+        assert!(
+            error.to_string().contains("is not read as a line"),
+            "{error}"
+        );
+        // Nor is a curve whose piece leaves the line there.
         let bumped = NurbsCurve::new(
             2,
             vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
@@ -1282,8 +1357,56 @@ mod tests {
         let mid = bumped.evaluate(5e-18);
         assert!(mid.y() > 1e-6, "{mid:?}");
         let to = bumped.evaluate(1e-17);
-        let error = line_check(&bumped, (0.0, 1e-17), 0.0, to.x()).unwrap_err();
-        assert!(!error.to_string().contains("cannot be read"), "{error}");
+        line_check(&bumped, (0.0, 1e-17), 0.0, to.x()).unwrap_err();
+        // A subnormal trim end is not the plain case either (the sixth
+        // re-check's 1e308 witness).
+        let huge = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 2.0, 2.0],
+            vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1e308, 0.0, 0.0)],
+            vec![1.0; 2],
+        )
+        .unwrap();
+        let error = line_check(&huge, (0.0, f64::from_bits(1)), 0.0, 2.5e-16).unwrap_err();
+        assert!(
+            error.to_string().contains("is not read as a line"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_pole_beside_an_end_is_measured_from_that_end() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        // The seventh re-check's witness: a degree-one curve through
+        // (-a, a), a = 0.75 tolerance, before the start of the segment from
+        // (0, 0) to (1, 0). Its distance off the line and its overshoot past
+        // the start are each under the tolerance, but it lies √2 a, past
+        // the tolerance, from the segment.
+        let tolerance = 2.0_f64.powi(-20);
+        let a = 0.75 * tolerance;
+        let beside = |at: Point3| {
+            NurbsCurve::new(
+                1,
+                vec![0.0, 0.0, 0.5, 1.0, 1.0],
+                vec![Point3::new(0.0, 0.0, 0.0), at, Point3::new(1.0, 0.0, 0.0)],
+                vec![1.0; 3],
+            )
+            .unwrap()
+        };
+        for at in [Point3::new(-a, a, 0.0), Point3::new(1.0 + a, -a, 0.0)] {
+            let error = line_check_at(&beside(at), (0.0, 1.0), 0.0, 1.0, tolerance).unwrap_err();
+            assert!(error.to_string().contains("past an end"), "{at:?}: {error}");
+        }
+        // Within the tolerance of the end, it is a line.
+        let near = 0.25 * tolerance;
+        line_check_at(
+            &beside(Point3::new(-near, near, 0.0)),
+            (0.0, 1.0),
+            0.0,
+            1.0,
+            tolerance,
+        )
+        .unwrap();
     }
 
     #[test]
