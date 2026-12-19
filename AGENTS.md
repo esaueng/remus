@@ -925,6 +925,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Offset v2 (delegates to remus-offset) | `offset_v2.rs` |
 | Shared winding utilities | `winding.rs` |
 | Edge projection with hidden-line removal | `projection.rs` |
+| Native solid drawings with qualified outlines and hidden edges | `projection/drawing.rs` |
 | Shared visibility probes for projected edges and silhouettes, including trimmed cylindrical blockers along the view ray | `projection/occlusion.rs` |
 | Cylindrical occlusion regression cases for bores, bosses and planar controls (tests) | `projection/occlusion_tests.rs` |
 | Exact silhouettes of cylinder, cone, sphere and torus faces (torus branches sampled adaptively), trimmed and split by the same occlusion probe; NURBS faces' traced ones, reported approximate | `projection/silhouette.rs` |
