@@ -357,6 +357,27 @@ fn tilted_cone_cuts_are_trimmed_on_every_box_plane() {
 }
 
 #[test]
+fn transverse_ray_crosses_each_incident_face_at_a_blend_corner() {
+    let mut topo = Topology::new();
+    let solid = linear_round(&mut topo);
+    // Enter through the common corner of the X wall, lower cap and
+    // fillet at (8,6,0). Exit through the opposite wall at (0,6,4).
+    let d = Vec3::new(-2., 0., 1.);
+    let t = d.length();
+    let hits = solid_ray_distances(
+        &topo,
+        solid,
+        &[
+            (Point3::new(10., 6., -1.), d),
+            (Point3::new(-2., 6., 5.), -d),
+        ],
+    )
+    .unwrap();
+    check(&hits[0], &[t, t, t, 5. * t]);
+    check(&hits[1], &[t, 5. * t, 5. * t, 5. * t]);
+}
+
+#[test]
 fn variable_blend_rails_and_end_arcs_follow_the_radius_law() {
     let mut topo = Topology::new();
     let block = make_box(&mut topo, 10., 10., 10.).unwrap();
@@ -376,6 +397,26 @@ fn variable_blend_rails_and_end_arcs_follow_the_radius_law() {
         stations: vec![(0., 1.), (0.5, 3.), (1., 1.)],
     };
     let rounded = fillet_variable(&mut topo, block, &[(edge, law)]).unwrap();
+    // Along the spine the radius reaches 2 at both half-segments.
+    // Both contacts are on the same face, with surviving caps beyond.
+    let a = 2. - 2_f64.sqrt();
+    let hits = solid_ray_distances(
+        &topo,
+        rounded,
+        &[
+            (Point3::new(-1., a, a), X),
+            (Point3::new(13., a, a), -X),
+            (Point3::new(5., a, a), X),
+            // The maximum radius is exactly at an interior triple knot.
+            (Point3::new(5., 1.2, -1.), Z),
+        ],
+    )
+    .unwrap();
+    check(&hits[0], &[1., 3.5, 8.5, 11.]);
+    check(&hits[1], &[3., 5.5, 10.5, 13.]);
+    check(&hits[2], &[2.5, 5.]);
+    check(&hits[3], &[1.6, 11.]);
+
     let planes = planar_faces(&mut topo, rounded);
     // At x=1.25 the cubic easing fraction is 3/16 - 2/64.
     let r = 1.3125;
@@ -393,6 +434,152 @@ fn variable_blend_rails_and_end_arcs_follow_the_radius_law() {
     check(&hits[2], &[2., 12.]);
     check(&hits[3], &[]);
     check(&hits[4], &[2., 12.]);
+}
+
+fn linear_round(topo: &mut Topology) -> SolidId {
+    let block = make_box(topo, 8., 7., 10.).unwrap();
+    let edge = solid_edges(topo, block)
+        .unwrap()
+        .into_iter()
+        .find(|&id| {
+            let edge = topo.edge(id).unwrap();
+            [edge.start(), edge.end()].into_iter().all(|id| {
+                let p = topo.vertex(id).unwrap().point();
+                p.x() > 0. && p.y() > 0.
+            })
+        })
+        .unwrap();
+    let start = topo
+        .vertex(topo.edge(edge).unwrap().start())
+        .unwrap()
+        .point()
+        .z();
+    let (start, end) = if start == 0. { (1., 3.) } else { (3., 1.) };
+    fillet_variable(
+        topo,
+        block,
+        &[(edge, FilletRadiusLaw::Linear { start, end })],
+    )
+    .unwrap()
+}
+
+#[test]
+fn linear_round_hits_the_quarter_arc_only_inside_the_band() {
+    let mut topo = Topology::new();
+    let solid = linear_round(&mut topo);
+    for z in [1e-8, 1.5, 5., 8.5, 10. - 1e-8] {
+        let r = 1. + z / 5.;
+        // The 3-4-5 triangle gives an interior point on the arc.
+        let x = 8. - r * 0.2;
+        let y = 7. - r * 0.4;
+        let hits = solid_ray_distances(
+            &topo,
+            solid,
+            &[
+                (Point3::new(-1., y, z), X * 3.),
+                (Point3::new(10., y, z), -X),
+                (Point3::new(x - 1e-8, y, z), X),
+                (Point3::new(x + 1e-8, y, z), X),
+                (
+                    Point3::new(8. - 0.1 * r, 7. - 0.1 * r, z),
+                    Vec3::new(-1., 1., 0.),
+                ),
+            ],
+        )
+        .unwrap();
+        check(&hits[0], &[1., 1. + x]);
+        check(&hits[1], &[10. - x, 10.]);
+        check(&hits[2], &[1e-8]);
+        check(&hits[3], &[]);
+        check(&hits[4], &[]);
+    }
+    for z in [-1e-8, 10. + 1e-8] {
+        check(
+            &solid_ray_distances(&topo, solid, &[(Point3::new(9., 6.8, z), -X)]).unwrap()[0],
+            &[],
+        );
+    }
+}
+
+#[test]
+fn fillet_crossings_on_subdivision_lines_are_counted_once() {
+    let mut topo = Topology::new();
+    let solid = linear_round(&mut topo);
+    let patch = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find_map(|id| match topo.face(id).unwrap().surface() {
+            FaceSurface::Nurbs(s) => Some(s),
+            _ => None,
+        })
+        .unwrap();
+    for u in [0.25, 0.4375, 0.5, 0.75] {
+        let p = patch.evaluate(u, 0.5);
+        let hits = solid_ray_distances(&topo, solid, &[(p + X, -X)]).unwrap();
+        check(&hits[0], &[1., 1. + p.x()]);
+    }
+}
+
+#[test]
+fn oblique_chord_crosses_one_fillet_patch_twice() {
+    let mut topo = Topology::new();
+    let solid = linear_round(&mut topo);
+    // Swapping the legs of a 3-4-5 section triangle at two different
+    // radii gives a chord across the band with no intervening face.
+    let a = Point3::new(8. - 0.2 * 1.5, 7. - 0.4 * 1.5, 2.5);
+    let b = Point3::new(8. - 0.4 * 2.5, 7. - 0.2 * 2.5, 7.5);
+    let d = b - a;
+    let length = d.length();
+    let hits = solid_ray_distances(
+        &topo,
+        solid,
+        &[(a - d, d), (b + d * 2., -d), (a + d * 0.5, d), (b + d, d)],
+    )
+    .unwrap();
+    check(&hits[0], &[length, length * 2.]);
+    check(&hits[1], &[length * 2., length * 3.]);
+    check(&hits[2], &[length * 0.5]);
+    check(&hits[3], &[]);
+}
+
+#[test]
+fn fillet_rejects_unresolved_contacts_and_incomplete_boundaries() {
+    let mut topo = Topology::new();
+    let solid = linear_round(&mut topo);
+    let good = (Point3::new(-1., 6., 5.), X);
+    // A tangent to the middle of the arc is indistinguishable from
+    // two nearby crossings at the precision of the stored poles.
+    let offset = 2. - 2_f64.sqrt();
+    let tangent = (
+        Point3::new(9. - offset, 6. - offset, 5.),
+        Vec3::new(-1., 1., 0.),
+    );
+    assert!(solid_ray_distances(&topo, solid, &[good, tangent]).is_err());
+    let face = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&id| matches!(topo.face(id).unwrap().surface(), FaceSurface::Nurbs(_)))
+        .unwrap();
+    let wire = topo.wire(topo.face(face).unwrap().outer_wire()).unwrap();
+    let side = wire.edges()[0];
+    let id = side.edge();
+    let pc = topo
+        .remove_pcurve_oriented(id, face, side.is_forward())
+        .unwrap()
+        .unwrap();
+    // This ray misses the patch box. Unsupported trims still fail the batch.
+    let miss = (Point3::new(-1., 1., 5.), X);
+    assert!(solid_ray_distances(&topo, solid, &[miss]).is_err());
+    topo.set_pcurve_oriented(id, face, side.is_forward(), pc)
+        .unwrap();
+    check(
+        &solid_ray_distances(&topo, solid, &[miss]).unwrap()[0],
+        &[1., 9.],
+    );
+    topo.edge_mut(id)
+        .unwrap()
+        .set_trim(Some((0., 1_f64.next_down())));
+    assert!(solid_ray_distances(&topo, solid, &[miss]).is_err());
 }
 
 fn xy(x: f64, y: f64) -> Point3 {
