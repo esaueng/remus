@@ -38,6 +38,8 @@ use super::pcurve_chart::{
 };
 mod generator_record;
 mod outer_bound;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod sew;
 #[path = "reader/structure.rs"]
 pub mod structure;
 
