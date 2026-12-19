@@ -1132,3 +1132,50 @@ fn oblique_rays_recover_known_quadratic_wall_points() {
         }
     }
 }
+
+#[test]
+fn distant_conical_rims_bound_both_senses_of_a_frustum() {
+    for (base, top) in [(7., 5.), (5., 7.)] {
+        let mut topo = Topology::new();
+        let solid = make_cone(&mut topo, base, top, 5.).unwrap();
+        let frame = Mat4::translation(200_000., -300_000., 400_000.)
+            * Mat4::rotation_y(0.67)
+            * Mat4::rotation_x(0.3);
+        transform_solid(&mut topo, solid, &frame).unwrap();
+        let direction = Vec3::new(frame.0[0][0], frame.0[1][0], frame.0[2][0]);
+        let ray = |h| (frame.mul_point(Point3::new(-10., 0., h)), direction);
+        let hits = solid_ray_distances(&topo, solid, &[ray(2.5), ray(-0.001), ray(5.001)]).unwrap();
+        assert_eq!(hits[0].len(), 2);
+        assert!((hits[0][0] - 4.).abs() < 1e-9 && (hits[0][1] - 16.).abs() < 1e-9);
+        check(&hits[1], &[]);
+        check(&hits[2], &[]);
+
+        // Tilt the rim about its seam radius. Its endpoints still agree
+        // with the wall, but the interior departs from the cone.
+        let id = solid_edges(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&id| matches!(topo.edge(id).unwrap().curve(), EdgeCurve::Circle(_)))
+            .unwrap();
+        let edge = topo.edge(id).unwrap();
+        let trim = edge.trim();
+        let EdgeCurve::Circle(c) = edge.curve() else {
+            unreachable!()
+        };
+        let radial = (topo.vertex(edge.start()).unwrap().point() - c.center())
+            .normalize()
+            .unwrap();
+        let tilted = remus_math::curves::Circle3D::new_with_ref(
+            c.center(),
+            c.normal() + c.normal().cross(radial) * 0.01,
+            c.radius(),
+            radial,
+        )
+        .unwrap();
+        let edge = topo.edge_mut(id).unwrap();
+        edge.set_curve(EdgeCurve::Circle(tilted));
+        edge.set_trim(trim);
+        let err = solid_ray_distances(&topo, solid, &[ray(2.5)]).unwrap_err();
+        assert!(err.to_string().contains("unresolved cone rim"), "{err}");
+    }
+}
