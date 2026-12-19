@@ -11578,11 +11578,13 @@ fn plane_internal_line_loops(
     Some(deduped)
 }
 
-/// Whether the straight segment `start`→`end` crosses a curved hole edge
-/// of a planar face transversally. A circle is solved exactly (the crossing
-/// kept only inside the edge's arc and clear of the segment's ends by more
-/// than `tol_linear`, and a touch within `tol_linear` of tangency is no
-/// crossing); other curves are read on a fine chord polygon of the edge.
+/// Whether the straight segment `start`→`end` may cross a curved hole edge
+/// of a planar face transversally. Circles and ellipses are solved exactly
+/// (a crossing kept only inside the edge's arc and clear of the segment's
+/// ends by more than `tol_linear`, and a touch within `tol_linear` of
+/// tangency no crossing); a NURBS edge is taken to cross wherever the
+/// segment meets the box of its control points (which holds the curve
+/// while its weights are positive), and any other curve always.
 fn segment_crosses_curved_hole_edge(
     start: Point3,
     end: Point3,
@@ -11590,53 +11592,135 @@ fn segment_crosses_curved_hole_edge(
     frame: &PlaneFrame,
     tol_linear: f64,
 ) -> bool {
-    const SAMPLES: usize = 64;
     let (lo, hi) = edge.native_domain();
-    if let EdgeCurve::Circle(circle) = &edge.curve_3d {
-        let d = end - start;
-        let len = d.length();
-        if len <= tol_linear {
-            return false;
+    let within_arc = |t: f64| lo + (t - lo).rem_euclid(std::f64::consts::TAU) <= hi;
+    match &edge.curve_3d {
+        EdgeCurve::Line => false,
+        EdgeCurve::Circle(circle) => {
+            let axes = PlaneFrame::from_normal_and_point(circle.normal(), circle.center());
+            let r = circle.radius();
+            let conic = Conic {
+                center: circle.center(),
+                axes: (axes.u_axis(), axes.v_axis()),
+                radii: (r, r),
+            };
+            conic_crossings(start, end, &conic, tol_linear)
+                .into_iter()
+                .any(|p| within_arc(circle.project(p)))
         }
-        let dir = d * (1.0 / len);
-        let f = start - circle.center();
-        // |f + s·dir|² = r², s the distance along the segment.
-        let b = f.dot(dir);
-        let c = f.dot(f) - circle.radius() * circle.radius();
-        let disc = b * b - c;
-        // The chord half-length; below the tolerance the line only grazes.
-        if disc <= tol_linear * tol_linear {
-            return false;
+        EdgeCurve::Ellipse(ellipse) => {
+            let conic = Conic {
+                center: ellipse.center(),
+                axes: (ellipse.u_axis(), ellipse.v_axis()),
+                radii: (ellipse.semi_major(), ellipse.semi_minor()),
+            };
+            conic_crossings(start, end, &conic, tol_linear)
+                .into_iter()
+                .any(|p| within_arc(ellipse.project(p)))
         }
-        let half = disc.sqrt();
-        return [-b - half, -b + half].into_iter().any(|s| {
-            if s <= tol_linear || s >= len - tol_linear {
+        EdgeCurve::NurbsCurve(curve) => {
+            if curve
+                .weights()
+                .iter()
+                .any(|&w| w.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater))
+            {
+                return true;
+            }
+            let (mut min, mut max) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+            for &q in curve.control_points() {
+                let q = frame.project(q);
+                min = [min[0].min(q.x()), min[1].min(q.y())];
+                max = [max[0].max(q.x()), max[1].max(q.y())];
+            }
+            let (a, b) = (frame.project(start), frame.project(end));
+            segment_meets_box(
+                [a.x(), a.y()],
+                [b.x(), b.y()],
+                [min[0] - tol_linear, min[1] - tol_linear],
+                [max[0] + tol_linear, max[1] + tol_linear],
+            )
+        }
+        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => true,
+    }
+}
+
+/// An ellipse (a circle when its radii are equal): its centre, the unit
+/// axes of its plane and its radius along each.
+struct Conic {
+    center: Point3,
+    axes: (Vec3, Vec3),
+    radii: (f64, f64),
+}
+
+/// Where the straight segment `start`→`end`, in the conic's plane, crosses
+/// it transversally: read in the conic's frame scaled to a unit circle,
+/// with the half chord taken from the line's distance to the centre as
+/// `(1 − h)(1 + h)`, so a crossing near tangency is not lost to the
+/// cancellation of `b² − c` on a long segment. A half chord within
+/// `tol_linear` (at the larger radius) is a touch; crossings within
+/// `tol_linear` of either end are left out.
+fn conic_crossings(start: Point3, end: Point3, conic: &Conic, tol_linear: f64) -> Vec<Point3> {
+    let len = (end - start).length();
+    if len <= tol_linear {
+        return Vec::new();
+    }
+    let (u, v) = conic.axes;
+    let (a, b) = conic.radii;
+    let scaled = |p: Point3| {
+        let d = p - conic.center;
+        (d.dot(u) / a, d.dot(v) / b)
+    };
+    let (s, e) = (scaled(start), scaled(end));
+    let (dx, dy) = (e.0 - s.0, e.1 - s.1);
+    let span = dx.hypot(dy);
+    if span <= f64::MIN_POSITIVE {
+        return Vec::new();
+    }
+    let (ux, uy) = (dx / span, dy / span);
+    // The line's distance from the centre, and the foot's place along it.
+    let h = s.0.mul_add(uy, -(s.1 * ux)).abs();
+    if h >= 1.0 {
+        return Vec::new();
+    }
+    let along = -s.0.mul_add(ux, s.1 * uy);
+    let half = ((1.0 - h) * (1.0 + h)).sqrt();
+    if half * a.max(b) <= tol_linear {
+        return Vec::new();
+    }
+    [along - half, along + half]
+        .into_iter()
+        .filter_map(|at| {
+            let lambda = at / span;
+            let from_start = lambda * len;
+            (from_start > tol_linear && from_start < len - tol_linear)
+                .then(|| start + (end - start) * lambda)
+        })
+        .collect()
+}
+
+/// Whether the 2D segment `a`→`b` meets the closed box `min`..`max`
+/// (Liang–Barsky clipping).
+fn segment_meets_box(a: [f64; 2], b: [f64; 2], min: [f64; 2], max: [f64; 2]) -> bool {
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for k in 0..2 {
+        let d = b[k] - a[k];
+        if d == 0.0 {
+            if a[k] < min[k] || a[k] > max[k] {
                 return false;
             }
-            let raw = circle.project(start + dir * s);
-            let lifted = lo + (raw - lo).rem_euclid(std::f64::consts::TAU);
-            lifted <= hi
-        });
+            continue;
+        }
+        let (mut near, mut far) = ((min[k] - a[k]) / d, (max[k] - a[k]) / d);
+        if near > far {
+            std::mem::swap(&mut near, &mut far);
+        }
+        t0 = t0.max(near);
+        t1 = t1.min(far);
+        if t0 > t1 {
+            return false;
+        }
     }
-    let a = frame.project(start);
-    let b = frame.project(end);
-    let mut prev = frame.project(edge.curve_3d.evaluate_with_endpoints(
-        lo,
-        edge.start_3d,
-        edge.end_3d,
-    ));
-    (1..=SAMPLES).any(|i| {
-        #[allow(clippy::cast_precision_loss)]
-        let t = lo + (hi - lo) * (i as f64) / (SAMPLES as f64);
-        let next = frame.project(edge.curve_3d.evaluate_with_endpoints(
-            t,
-            edge.start_3d,
-            edge.end_3d,
-        ));
-        let crosses = plane_segments_cross(a, b, prev, next);
-        prev = next;
-        crosses
-    })
+    true
 }
 
 #[cfg(test)]
@@ -12730,5 +12814,129 @@ mod tests {
                 "notch [{theta1}, {theta2}]: seam pair placement"
             );
         }
+    }
+
+    /// A whole closed hole edge on `curve`, for the internal-loop guard.
+    fn hole_edge(curve: EdgeCurve, domain: (f64, f64)) -> OrientedPCurveEdge {
+        let seam = curve.evaluate_with_endpoints(
+            domain.0,
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+        );
+        OrientedPCurveEdge {
+            curve_3d: curve,
+            trim: Some(domain),
+            pcurve: remus_math::curves2d::Curve2D::Line(
+                Line2D::new(Point2::new(0.0, 0.0), Vec2::new(1.0, 0.0)).unwrap(),
+            ),
+            start_uv: Point2::new(0.0, 0.0),
+            end_uv: Point2::new(0.0, 0.0),
+            start_3d: seam,
+            end_3d: seam,
+            forward: true,
+            source_edge_idx: None,
+            pave_block_id: None,
+            source_topo_edge: None,
+        }
+    }
+
+    fn z_frame() -> PlaneFrame {
+        PlaneFrame::from_normal_and_point(Vec3::new(0.0, 0.0, 1.0), Point3::new(0.0, 0.0, 0.0))
+    }
+
+    #[test]
+    fn a_long_section_just_inside_a_round_hole_crosses_it() {
+        // An R18 hole and a section 2e6 long, 1e-6 inside its top: the half
+        // chord (6e-3) is far past the tolerance, but `b² − c` at 1e12
+        // rounded it to nothing and read a graze.
+        let circle = remus_math::curves::Circle3D::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            18.0,
+        )
+        .unwrap();
+        let edge = hole_edge(EdgeCurve::Circle(circle), (0.0, std::f64::consts::TAU));
+        let frame = z_frame();
+        for (y, crosses) in [
+            (17.999_999, true),
+            (18.0, false),
+            (18.001, false),
+            (0.0, true),
+        ] {
+            for reach in [30.0, 1e6] {
+                let (a, b) = (Point3::new(-reach, y, 0.0), Point3::new(reach, y, 0.0));
+                assert_eq!(
+                    segment_crosses_curved_hole_edge(a, b, &edge, &frame, 1e-7),
+                    crosses,
+                    "y {y}, reach {reach}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_section_between_an_ellipse_and_its_chords_crosses_it() {
+        // A tilted 10 × 4 ellipse; a section 1e-4 under its highest point
+        // crosses it twice, though a chord polygon of it can lie wholly below.
+        let ellipse = remus_math::curves::Ellipse3D::new_with_ref(
+            Point3::new(3.0, -2.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            10.0,
+            4.0,
+            Vec3::new(1.0, 0.7, 0.0),
+        )
+        .unwrap();
+        let top = (0..200_000)
+            .map(|k| {
+                ellipse
+                    .evaluate(f64::from(k) * std::f64::consts::TAU / 200_000.0)
+                    .y()
+            })
+            .fold(f64::NEG_INFINITY, f64::max);
+        let edge = hole_edge(EdgeCurve::Ellipse(ellipse), (0.0, std::f64::consts::TAU));
+        let frame = z_frame();
+        for (y, crosses) in [(top - 1e-4, true), (top + 1e-3, false), (-2.0, true)] {
+            let (a, b) = (Point3::new(-40.0, y, 0.0), Point3::new(40.0, y, 0.0));
+            assert_eq!(
+                segment_crosses_curved_hole_edge(a, b, &edge, &frame, 1e-7),
+                crosses,
+                "y {y}"
+            );
+        }
+        // A section ending inside the ellipse crosses it once.
+        let (a, b) = (Point3::new(3.0, -2.0, 0.0), Point3::new(40.0, -2.0, 0.0));
+        assert!(segment_crosses_curved_hole_edge(a, b, &edge, &frame, 1e-7));
+    }
+
+    #[test]
+    fn a_nurbs_hole_edge_is_read_by_its_control_box() {
+        let curve = remus_math::nurbs::curve::NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 2.0, 0.0),
+                Point3::new(2.0, 0.0, 0.0),
+            ],
+            vec![1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let edge = hole_edge(EdgeCurve::NurbsCurve(curve), (0.0, 1.0));
+        let frame = z_frame();
+        let crosses = |a: (f64, f64), b: (f64, f64)| {
+            segment_crosses_curved_hole_edge(
+                Point3::new(a.0, a.1, 0.0),
+                Point3::new(b.0, b.1, 0.0),
+                &edge,
+                &frame,
+                1e-7,
+            )
+        };
+        // Through the arch, and over it inside the box (taken as crossing).
+        assert!(crosses((-1.0, 0.5), (3.0, 0.5)));
+        assert!(crosses((-1.0, 1.5), (3.0, 1.5)));
+        // Clear of the box.
+        assert!(!crosses((-1.0, 2.5), (3.0, 2.5)));
+        assert!(!crosses((3.0, -1.0), (3.0, 3.0)));
     }
 }
