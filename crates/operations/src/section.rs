@@ -26,6 +26,11 @@ use std::collections::{HashMap, HashSet};
 use crate::boolean::face_polygon;
 use crate::dot_normal_point;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod qualified;
+#[cfg(not(target_arch = "wasm32"))]
+pub use qualified::{solid_section_area, solid_section_curves};
+
 // Finite-band certification stays private to the section module.
 
 /// The closed-form curve a curved face's plane section lies on.
@@ -616,6 +621,7 @@ fn group_wires_by_containment(
 
 /// A circle or ellipse arc of a section wire, in the affine chart that maps
 /// its curve to the unit circle: `chart(p) = ((p − c)·u / a, (p − c)·v / b)`.
+#[derive(Clone)]
 struct OutlineArc {
     center: Point3,
     /// The curve's axes over their semi-axis lengths.
@@ -836,6 +842,10 @@ impl LoopOutline {
     /// area about the normal plus every arc's signed segment, exact for
     /// lines, circles and ellipses.
     fn area(&self, normal: Vec3) -> f64 {
+        self.signed_area(normal).abs()
+    }
+
+    fn signed_area(&self, normal: Vec3) -> f64 {
         let polygon = self.polygon.first().map_or(0.0, |&origin| {
             let doubled = self
                 .polygon
@@ -847,7 +857,7 @@ impl LoopOutline {
             0.5 * doubled.dot(normal)
         });
         let segments: f64 = self.arcs.iter().map(OutlineArc::segment_area).sum();
-        (polygon + segments).abs()
+        polygon + segments
     }
 }
 
@@ -2715,16 +2725,16 @@ mod cylinder {
 
     /// A complete two-rim band: its rims' levels along the axis, low then
     /// high, and their circles in the same order.
-    struct Band {
-        low: f64,
-        high: f64,
+    pub(super) struct Band {
+        pub(super) low: f64,
+        pub(super) high: f64,
         rims: [Circle3D; 2],
     }
 
     /// Recognize a periodic band bounded by two full circular rims and a paired
     /// axial seam. Closed endpoint identity alone does not certify a full turn:
     /// each authoritative circle span, carrier, endpoint and wire use is checked.
-    fn axial_band(
+    pub(super) fn axial_band(
         topo: &Topology,
         face: &Face,
         cylinder: &CylindricalSurface,
