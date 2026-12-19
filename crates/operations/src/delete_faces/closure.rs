@@ -3,7 +3,7 @@
 //! The gap the deleted faces leave is closed from the kept faces around it,
 //! each grown within its own carrier: a plane, cylinder, cone, sphere or
 //! torus. For a NURBS neighbour, the exact cases in `untrim` and
-//! `notch` recover whole inner wires or a straight domain boundary without
+//! `notch` recover whole inner wires or a certified domain boundary without
 //! moving a vertex or fitting a curve.
 //!
 //! 1. **Wound.** The edges between deleted and kept faces, chained into
@@ -222,8 +222,10 @@ struct Node {
     alive: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum EdgeKind {
+    /// Exact clamped boundary span shared by the two sides of a notch.
+    Section(Box<remus_math::nurbs::curve::NurbsCurve>),
     /// A source edge carried with both ends where they were.
     Kept(EdgeId),
     /// A source line, circle or ellipse whose ends moved.
@@ -293,7 +295,7 @@ struct Analysis {
 
 enum TrimEdit {
     RemoveInner(BTreeSet<usize>),
-    /// The open outer wire, in stored order, followed by a shared line.
+    /// The open outer wire, in stored order, followed by a shared edge.
     Bridge {
         kept: Vec<OrientedEdge>,
         edge: usize,
@@ -2231,6 +2233,13 @@ fn build(
         }
         edge_work[index] = Some(match edge.kind {
             EdgeKind::Kept(source) => copy_edge(source)?,
+            EdgeKind::Section(ref curve) => {
+                let a = node_vertex[edge.a].ok_or_else(lost)?;
+                let b = node_vertex[edge.b].ok_or_else(lost)?;
+                let mut new = Edge::new(a, b, EdgeCurve::NurbsCurve((**curve).clone()));
+                new.set_trim(Some(curve.domain()));
+                work.add_edge(new)
+            }
             EdgeKind::Recut(_) | EdgeKind::New => {
                 let (Some(a), Some(b)) = (node_vertex[edge.a], node_vertex[edge.b]) else {
                     return Err(lost().into());

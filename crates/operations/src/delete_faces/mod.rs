@@ -18,7 +18,7 @@
 //!    kept carriers meet, kept faces of one carrier on either side of the
 //!    gap merge across it, and every ambiguity is refused rather than
 //!    resolved by choice. A NURBS graph can recover a whole inner trim
-//!    or a notch on a straight domain boundary. Other NURBS extensions
+//!    or a notch on a straight or single Bézier boundary span. Other NURBS extensions
 //!    and intersections without a closed form here are refused.
 //! 2. [`DeleteRoute::BlendCluster`]: the selection is exactly a recognized
 //!    blend group, or a dependency-closed part of one, removed to its sharp
