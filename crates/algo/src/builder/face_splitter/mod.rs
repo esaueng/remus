@@ -6011,6 +6011,29 @@ pub fn split_face_2d(
         return Ok(parts);
     };
     let surface = face.surface().clone();
+    // A bicubic roof can lose a spline section across a corner,
+    // even if another section split the face. No chart can rescue this
+    // partition. A grid cannot exclude the missing piece: a crossing
+    // arbitrarily near the corner can lie between all its probes.
+    if matches!(&surface, FaceSurface::Nurbs(n) if n.degree_u() == 3 && n.degree_v() == 3) {
+        if bicubic_sections_left_out(sections, &parts, tol.linear, || {
+            split_face_2d_impl(
+                topo,
+                face_id,
+                &[],
+                rank,
+                tol,
+                frame,
+                info,
+                edge_images,
+                context,
+                None,
+            )
+        })? {
+            crate::gfa::note_unrescued_partition();
+        }
+        return Ok(parts);
+    }
     if !matches!(
         surface,
         FaceSurface::Plane { .. } | FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
@@ -6161,6 +6184,151 @@ pub fn split_face_2d(
         crate::gfa::note_unrescued_partition();
     }
     Ok(parts)
+}
+
+/// An empty split means the caller keeps the original face. Compare
+/// against its actual wires too: a section retracing a spline trim is
+/// already carried, even when no new part was emitted.
+fn bicubic_sections_left_out(
+    sections: &[SectionEdge],
+    parts: &[SplitSubFace],
+    tol: f64,
+    unsplit: impl FnOnce() -> Result<Vec<SplitSubFace>, AlgoError>,
+) -> Result<bool, AlgoError> {
+    let whole;
+    let checked = if parts.is_empty() {
+        whole = unsplit()?;
+        &whole[..]
+    } else {
+        parts
+    };
+    Ok(sections
+        .iter()
+        .any(|s| bicubic_section_left_out(s, checked, tol)))
+}
+
+/// A corner section can leave a face and return between any two samples.
+/// Compare the stored carrier and its full interval instead. A retained
+/// spline may have been split into multiple trims in either direction.
+/// For a line, the tolerance tube around the finite segment is convex:
+/// it contains the entire positive-weight spline if it contains its net.
+/// Decline different curve representations for which neither proof holds.
+fn bicubic_section_left_out(section: &SectionEdge, parts: &[SplitSubFace], tol: f64) -> bool {
+    let EdgeCurve::NurbsCurve(curve) = &section.curve_3d else {
+        return false;
+    };
+    // Never reconstruct a short or closed spline's interval from
+    // endpoints: they need not distinguish its parameter branches.
+    let Some((a, b)) = section.trim else {
+        return true;
+    };
+    let (lo, hi) = (a.min(b), a.max(b));
+    if lo >= hi || !lo.is_finite() || !hi.is_finite() {
+        return true;
+    }
+    let mut spans = Vec::new();
+    let mut lines = Vec::new();
+    for part in parts {
+        for wire in std::iter::once(&part.outer_wire).chain(&part.inner_wires) {
+            for edge in wire {
+                if let EdgeCurve::NurbsCurve(retained) = &edge.curve_3d {
+                    if retained == curve
+                        && let Some((u, v)) = edge.trim
+                        && u.is_finite()
+                        && v.is_finite()
+                    {
+                        spans.push((u.min(v), u.max(v)));
+                    }
+                } else if matches!(edge.curve_3d, EdgeCurve::Line) {
+                    lines.push((edge.start_3d, edge.end_3d));
+                }
+            }
+        }
+    }
+    !interval_covered(&mut spans, lo, hi) && !spline_on_lines(curve, lo, hi, &lines, tol)
+}
+
+/// No parameter slack: a gap of even one ulp may hide a whole knot span.
+fn interval_covered(spans: &mut [(f64, f64)], mut end: f64, goal: f64) -> bool {
+    spans.compact_sort_by(|x, y| x.0.total_cmp(&y.0));
+    for &(start, stop) in spans.iter() {
+        if start > end {
+            break;
+        }
+        end = end.max(stop);
+    }
+    end >= goal
+}
+
+/// Trim before reading the hull: a remote span can leave the rim. A
+/// knot split can snap to a nearby knot. A larger hull still bounds
+/// the entire requested trim, but a shorter one could omit a bow.
+fn spline_on_lines(
+    curve: &remus_math::nurbs::NurbsCurve,
+    lo: f64,
+    hi: f64,
+    lines: &[(Point3, Point3)],
+    tol: f64,
+) -> bool {
+    use remus_math::nurbs::knot_ops::curve_split;
+    if lines.is_empty() || curve.validate_weights().is_err() {
+        return false;
+    }
+    let mut span = curve.clone();
+    if hi < span.domain().1 {
+        let Ok((left, _)) = curve_split(&span, hi) else {
+            return false;
+        };
+        span = left;
+    }
+    if lo > span.domain().0 {
+        let Ok((_, right)) = curve_split(&span, lo) else {
+            return false;
+        };
+        span = right;
+    }
+    let (start, stop) = span.domain();
+    if !(start <= lo && hi <= stop) {
+        return false;
+    }
+    let net = span.control_points();
+    if lines
+        .iter()
+        .any(|&(a, b)| net.iter().all(|&p| segment_distance_3d(p, a, b) <= tol))
+    {
+        return true;
+    }
+    // A split rim must cover the entire hull along one world coordinate
+    // without gaps. At the same coordinate each control and each line
+    // endpoint must stay within half a tolerance of the chord's line;
+    // convexity then bounds their separation by one tolerance.
+    let origin = net[0];
+    let d = net[net.len() - 1] - origin;
+    let k = (0..3)
+        .max_by(|&i, &j| d.0[i].abs().total_cmp(&d.0[j].abs()))
+        .unwrap_or(0);
+    if d.0[k] == 0.0 {
+        return false;
+    }
+    let near = |p: Point3| {
+        let v = p - origin;
+        (v - d * (v.0[k] / d.0[k])).length() <= 0.5 * tol
+    };
+    let (mut min, mut max) = (origin.0[k], origin.0[k]);
+    for &p in net {
+        if !near(p) {
+            return false;
+        }
+        min = min.min(p.0[k]);
+        max = max.max(p.0[k]);
+    }
+    let mut spans = Vec::new();
+    for &(a, b) in lines {
+        if near(a) && near(b) {
+            spans.push((a.0[k].min(b.0[k]), a.0[k].max(b.0[k])));
+        }
+    }
+    interval_covered(&mut spans, min, max)
 }
 
 /// Traversal samples of one sub-face wire edge.

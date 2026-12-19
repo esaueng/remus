@@ -2,11 +2,14 @@
 //! Parametric primitive shape builders.
 //!
 //! Provides factory functions for creating standard CAD primitives as
-//! proper B-Rep solids: boxes, cylinders, cones, spheres, and tori.
+//! proper B-Rep solids: boxes, cylinders, cones, spheres, tori, and height fields.
 //!
 //! Each function returns a [`SolidId`] for a newly created solid in
 //! the given [`Topology`]. The solids are built with correct manifold
 //! topology and outward-pointing face normals.
+
+mod height_field;
+pub use height_field::make_height_field;
 
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -911,3 +914,6 @@ mod tests;
 #[cfg(test)]
 #[path = "primitives/sphere_equator_tests.rs"]
 mod sphere_equator_tests;
+
+#[cfg(test)]
+mod height_field_tests;

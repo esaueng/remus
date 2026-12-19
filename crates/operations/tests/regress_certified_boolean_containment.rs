@@ -1835,3 +1835,95 @@ fn tilted_far_box_is_not_certified_contained() {
         "{outcome:?}"
     );
 }
+
+mod bicubic_roofs {
+    //! A section that cuts just a corner off a bicubic roof. Dropping it
+    //! returned all of A as the intersection and all of B as the union.
+    use remus_math::{mat::Mat4, vec::Point3};
+    use remus_operations::{
+        OperationsError,
+        boolean::{BooleanOp, boolean},
+        classify::{PointClassification, classify_point},
+        measure::solid_volume,
+        primitives::make_height_field,
+        transform::transform_solid,
+    };
+    use remus_topology::{Topology, solid::SolidId, topology::live_state};
+
+    fn roofs(high: f64, turn: bool) -> (Topology, SolidId, SolidId) {
+        const K: [f64; 8] = [0., 0., 0., 0., 1., 1., 1., 1.];
+        let mut t = Topology::new();
+        let mut small = vec![vec![4.; 4]; 4];
+        small[0][0] = high;
+        let a = make_height_field(&mut t, [4., 4.], &K, &K, &small).unwrap();
+        let mut large = vec![vec![6.; 4]; 4];
+        large[2][2] = 7.;
+        let b = make_height_field(&mut t, [8., 8.], &K, &K, &large).unwrap();
+        let place = if turn {
+            Mat4::translation(6., -2., -1.) * Mat4::rotation_z(std::f64::consts::FRAC_PI_2)
+        } else {
+            Mat4::translation(-2., -2., -1.)
+        };
+        transform_solid(&mut t, b, &place).unwrap();
+        (t, a, b)
+    }
+
+    #[test]
+    fn a_missing_corner_section_cannot_pass_as_containment() {
+        // The lower crossing fits between the probes of a corner grid.
+        // At (x,x) A's height is 4 + (high - 4)(1 - x/4)^6. For the
+        // unturned B it is 5 + (3t²(1 - t))², t = (x + 2)/8. Even
+        // turned, B's height is at most 5 + (4/9)².
+        for (turn, high, xy, z) in [
+            (false, 5.06, 0.01, 5.03),
+            (false, 6., 0.05, 5.5),
+            (true, 6., 0.05, 5.5),
+        ] {
+            let (mut t, a, b) = roofs(high, turn);
+            let point = Point3::new(xy, xy, z);
+            assert_eq!(
+                classify_point(&t, a, point, 0.01, 1e-7).unwrap(),
+                PointClassification::Inside
+            );
+            assert_eq!(
+                classify_point(&t, b, point, 0.01, 1e-7).unwrap(),
+                PointClassification::Outside
+            );
+            let before = live_state(&t);
+            for (first, second) in [(a, b), (b, a)] {
+                for op in [BooleanOp::Intersect, BooleanOp::Fuse] {
+                    let result = boolean(&mut t, op, first, second);
+                    assert!(
+                        matches!(result, Err(OperationsError::ExactOnlyUnattainable)),
+                        "{op:?} turn={turn} first={first:?}: {result:?}"
+                    );
+                    assert_eq!(live_state(&t), before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strictly_nested_bicubic_roofs_still_succeed() {
+        // The 5.01 roof overlaps B's control box but never reaches B:
+        // on A's footprint both of B's parameters lie in [1/4, 3/4],
+        // so its minimum height is at least 5 + (9/64)².
+        // Each bicubic Bernstein basis integrates to 1/16 on the unit square.
+        for (turn, high) in [(false, 4.5), (true, 4.5), (false, 5.01), (true, 5.01)] {
+            let (mut t, a, b) = roofs(high, turn);
+            for (first, second) in [(a, b), (b, a)] {
+                for (op, expected) in [
+                    (BooleanOp::Intersect, 64. + high - 4.),
+                    (BooleanOp::Fuse, 388.),
+                ] {
+                    let r = boolean(&mut t, op, first, second).unwrap();
+                    let volume = solid_volume(&t, r, 0.01).unwrap();
+                    assert!(
+                        (volume - expected).abs() < 1e-10,
+                        "{op:?} turn={turn} first={first:?}: {volume}"
+                    );
+                }
+            }
+        }
+    }
+}

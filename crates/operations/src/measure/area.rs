@@ -340,9 +340,11 @@ pub fn solid_surface_area(
     Ok(total)
 }
 
-/// Integrate the walls of a ruled solid, including extrusions with mixed
-/// spline and circular boundaries. For solids outside that family, use
-/// [`solid_surface_area`] with the supplied deflection.
+/// Integrate ruled walls and whole polynomial bicubic patches.
+///
+/// Include the planar sides under a curved roof. Use surface quadrature for the
+/// complete solid in these cases, so the side integrals use the same roof
+/// curves. Other solids keep [`solid_surface_area`] at the given deflection.
 ///
 /// # Errors
 /// Propagates missing topology, quadrature and tessellation failures.
@@ -351,26 +353,103 @@ pub fn solid_area_with_ruled_walls(
     solid: SolidId,
     deflection: f64,
 ) -> Result<f64, crate::OperationsError> {
-    let mut ruled = false;
+    let mut quadrature = false;
+    let mut options = super::mass_properties_default_options();
     for id in collect_solid_face_ids(topo, solid)? {
         match topo.face(id)?.surface() {
             FaceSurface::Plane { .. } | FaceSurface::Cylinder(_) => {}
-            FaceSurface::Nurbs(s) if s.degree_u() == 1 && s.knots_u().len() == 4 => ruled = true,
+            FaceSurface::Nurbs(s) if s.degree_u() == 1 && s.knots_u().len() == 4 => {
+                quadrature = true;
+            }
+            FaceSurface::Nurbs(s) if whole_bicubic_patch(topo, id, s) => {
+                // The norm of the Jacobian need not be polynomial, even on
+                // one span. Request the knot-aligned adaptive rule. Convert
+                // chord deflection to a relative target in the patch's units.
+                let bounds = s.aabb();
+                let extent = (bounds.max - bounds.min).length();
+                if !(deflection.is_finite() && deflection > 0. && extent.is_finite() && extent > 0.)
+                {
+                    return solid_surface_area(topo, solid, deflection);
+                }
+                options.adaptive_eps = options
+                    .adaptive_eps
+                    .min((deflection / extent).clamp(1e-12, 1e-9));
+                // Each bisection doubles the inner tiling too. A higher
+                // order needs fewer levels at a narrow turn along v.
+                options.gauss_order = remus_math::quadrature::MAX_ORDER;
+                options.max_depth = 12;
+                quadrature = true;
+            }
             FaceSurface::Nurbs(_)
             | FaceSurface::Sphere(_)
             | FaceSurface::Torus(_)
             | FaceSurface::Cone(_) => return solid_surface_area(topo, solid, deflection),
         }
     }
-    if ruled {
-        Ok(remus_check::properties::solid_area(
-            topo,
-            solid,
-            &super::mass_properties_default_options(),
-        )?)
+    if quadrature {
+        Ok(remus_check::properties::solid_area(topo, solid, &options)?)
     } else {
         solid_surface_area(topo, solid, deflection)
     }
+}
+
+/// Only switch rules on a full polynomial patch. A cubic support alone
+/// says nothing about its trim. Require the four directed linear pcurves
+/// to visit the corners of the carrier in order, in either direction.
+/// The integrator still reads and qualifies the actual 3D boundary.
+fn whole_bicubic_patch(
+    topo: &Topology,
+    id: FaceId,
+    surface: &remus_math::nurbs::NurbsSurface,
+) -> bool {
+    use remus_math::curves2d::Curve2D;
+    use remus_math::vec::Point2;
+
+    if surface.degree_u() != 3
+        || surface.degree_v() != 3
+        || surface
+            .weights()
+            .iter()
+            .flatten()
+            .any(|w| w.to_bits() != 1.0_f64.to_bits())
+    {
+        return false;
+    }
+    let Ok(face) = topo.face(id) else {
+        return false;
+    };
+    let Ok(wire) = topo.wire(face.outer_wire()) else {
+        return false;
+    };
+    if !face.inner_wires().is_empty() || !wire.is_closed() || wire.edges().len() != 4 {
+        return false;
+    }
+    let (u0, u1) = surface.domain_u();
+    let (v0, v1) = surface.domain_v();
+    let corners = [
+        Point2::new(u0, v0),
+        Point2::new(u1, v0),
+        Point2::new(u1, v1),
+        Point2::new(u0, v1),
+    ];
+    let mut sides = [(corners[0], corners[0]); 4];
+    for (side, edge) in sides.iter_mut().zip(wire.edges()) {
+        let Some(pc) = topo.pcurve_oriented(edge.edge(), id, edge.is_forward()) else {
+            return false;
+        };
+        if !matches!(pc.curve(), Curve2D::Line(_)) {
+            return false;
+        }
+        *side = (pc.evaluate(pc.t_start()), pc.evaluate(pc.t_end()));
+    }
+    (0..4).any(|start| {
+        [1, 3].into_iter().any(|step| {
+            sides.iter().enumerate().all(|(i, &side)| {
+                let j = start + i * step;
+                side == (corners[j % 4], corners[(j + step) % 4])
+            })
+        })
+    })
 }
 
 /// Compute the total area of a first-class sheet body.
