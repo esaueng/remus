@@ -11605,8 +11605,7 @@ fn segment_crosses_curved_hole_edge(
                 radii: (r, r),
             };
             conic_crossings(start, end, &conic, tol_linear)
-                .into_iter()
-                .any(|p| within_arc(circle.project(p)))
+                .is_none_or(|ps| ps.into_iter().any(|p| within_arc(circle.project(p))))
         }
         EdgeCurve::Ellipse(ellipse) => {
             let conic = Conic {
@@ -11615,8 +11614,7 @@ fn segment_crosses_curved_hole_edge(
                 radii: (ellipse.semi_major(), ellipse.semi_minor()),
             };
             conic_crossings(start, end, &conic, tol_linear)
-                .into_iter()
-                .any(|p| within_arc(ellipse.project(p)))
+                .is_none_or(|ps| ps.into_iter().any(|p| within_arc(ellipse.project(p))))
         }
         EdgeCurve::NurbsCurve(curve) => {
             if curve
@@ -11653,20 +11651,28 @@ struct Conic {
 }
 
 /// Where the straight segment `start`→`end`, in the conic's plane, crosses
-/// it transversally: read in the conic's frame scaled to a unit circle,
-/// with the half chord taken from the line's distance to the centre as
-/// `(1 − h)(1 + h)`, so a crossing near tangency is not lost to the
-/// cancellation of `b² − c` on a long segment. The distance carries the
-/// rounding of the scaled ends (about `1e-11` of the radius on a segment
-/// 2e6 long about a unit circle, enough to read a half chord of `1e-6` as
-/// a miss): a line within that bound of tangency crosses at its foot unless
-/// even the largest half chord the bound allows is within `tol_linear` (at
-/// the larger radius), a touch. Crossings within `tol_linear` of either end
-/// are left out.
-fn conic_crossings(start: Point3, end: Point3, conic: &Conic, tol_linear: f64) -> Vec<Point3> {
+/// it transversally, or `None` when rounding leaves that undecided: read in
+/// the conic's frame scaled to a unit circle, with the half chord taken from
+/// the line's distance `h` to the centre as `(1 − h)(1 + h)`, so a crossing
+/// near tangency is not lost to the cancellation of `b² − c` on a long
+/// segment. The distance and the foot carry the rounding of the scaled ends
+/// (about `1e-11` of the radius on a segment 2e6 long about a unit circle,
+/// enough to read a half chord of `1e-6` as a miss), so each root is placed
+/// only within an interval along the line (its half chord read from `h`
+/// less and plus that bound): a root whose interval lies inside the segment
+/// (clear of `tol_linear` at either end) is a crossing, one whose interval
+/// lies outside it is none, and one whose interval meets either end's
+/// window is undecided. A line whose largest possible half chord is within
+/// `tol_linear` (at the larger radius) only touches the conic.
+fn conic_crossings(
+    start: Point3,
+    end: Point3,
+    conic: &Conic,
+    tol_linear: f64,
+) -> Option<Vec<Point3>> {
     let len = (end - start).length();
     if len <= tol_linear {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let (u, v) = conic.axes;
     let (a, b) = conic.radii;
@@ -11678,35 +11684,42 @@ fn conic_crossings(start: Point3, end: Point3, conic: &Conic, tol_linear: f64) -
     let (dx, dy) = (e.0 - s.0, e.1 - s.1);
     let span = dx.hypot(dy);
     if span <= f64::MIN_POSITIVE {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let (ux, uy) = (dx / span, dy / span);
-    // The line's distance from the centre, and the foot's place along it.
+    // The line's distance from the centre, and the foot's place along it,
+    // each within `err` of its exact value.
     let h = s.0.mul_add(uy, -(s.1 * ux)).abs();
     let reach = s.0.abs() + s.1.abs() + e.0.abs() + e.1.abs();
-    let err_h = 8.0 * f64::EPSILON * (reach + 1.0) * (1.0 + reach / span);
-    if h - err_h >= 1.0 {
-        return Vec::new();
+    let err = 8.0 * f64::EPSILON * (reach + 1.0) * (1.0 + reach / span);
+    if h - err >= 1.0 {
+        return Some(Vec::new());
     }
-    let half_bound = ((1.0 - (h - err_h)).max(0.0) * (1.0 + h)).sqrt();
-    if half_bound * a.max(b) <= tol_linear {
-        return Vec::new();
+    let half_chord = |h: f64| ((1.0 - h).max(0.0) * (1.0 + h)).sqrt();
+    let (half_lo, half_hi) = (half_chord(h + err), half_chord(h - err));
+    if half_hi * a.max(b) <= tol_linear {
+        return Some(Vec::new());
     }
     let along = -s.0.mul_add(ux, s.1 * uy);
-    let at: Vec<f64> = if h + err_h >= 1.0 {
-        vec![along]
-    } else {
-        let half = ((1.0 - h) * (1.0 + h)).sqrt();
-        vec![along - half, along + half]
-    };
-    at.into_iter()
-        .filter_map(|at| {
-            let lambda = at / span;
-            let from_start = lambda * len;
-            (from_start > tol_linear && from_start < len - tol_linear)
-                .then(|| start + (end - start) * lambda)
-        })
-        .collect()
+    // Distances from `start` in model units, and the segment's interior.
+    let to_model = |at: f64| at / span * len;
+    let (lo, hi) = (tol_linear, len - tol_linear);
+    let mut crossings = Vec::with_capacity(2);
+    for (near, far) in [
+        (along - half_hi - err, along - half_lo + err),
+        (along + half_lo - err, along + half_hi + err),
+    ] {
+        let (near, far) = (to_model(near), to_model(far));
+        if far <= lo || near >= hi {
+            continue;
+        }
+        if near <= lo || far >= hi {
+            return None;
+        }
+        let mid = f64::midpoint(near, far) / len;
+        crossings.push(start + (end - start) * mid);
+    }
+    Some(crossings)
 }
 
 /// Whether the 2D segment `a`→`b` meets the closed box `min`..`max`
@@ -12910,6 +12923,56 @@ mod tests {
         assert!(crosses(1.0));
         // Clear of the circle by 1e-3, the same line misses it.
         assert!(!crosses(1.001_414_213_563_787_3));
+    }
+
+    #[test]
+    fn a_root_near_a_section_end_within_rounding_is_not_dropped() {
+        // A unit circle and the line `y = 1 − 2⁻⁵⁰` from `x = 1e-8` to 2:
+        // its crossing at `x ≈ 4.2e-8` lies 3.2e-8 inside the segment, past
+        // the 1e-9 end window, but closer to the line's foot (`x = 0`) than
+        // the rounding of the line's distance can tell. Read at the foot,
+        // the crossing fell outside the segment and the hole was passed.
+        let circle = remus_math::curves::Circle3D::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        let edge = hole_edge(EdgeCurve::Circle(circle), (0.0, std::f64::consts::TAU));
+        let y = 1.0 - 2f64.powi(-50);
+        let (a, b) = (Point3::new(1e-8, y, 0.0), Point3::new(2.0, y, 0.0));
+        assert!(segment_crosses_curved_hole_edge(
+            a,
+            b,
+            &edge,
+            &z_frame(),
+            1e-9
+        ));
+        assert!(segment_crosses_curved_hole_edge(
+            b,
+            a,
+            &edge,
+            &z_frame(),
+            1e-9
+        ));
+        // A crossing well inside a segment is still found, and a segment
+        // well clear of the circle still misses it.
+        let inside = (Point3::new(-2.0, 0.5, 0.0), Point3::new(0.0, 0.5, 0.0));
+        assert!(segment_crosses_curved_hole_edge(
+            inside.0,
+            inside.1,
+            &edge,
+            &z_frame(),
+            1e-9
+        ));
+        let clear = (Point3::new(-2.0, 1.5, 0.0), Point3::new(2.0, 1.5, 0.0));
+        assert!(!segment_crosses_curved_hole_edge(
+            clear.0,
+            clear.1,
+            &edge,
+            &z_frame(),
+            1e-9
+        ));
     }
 
     #[test]
