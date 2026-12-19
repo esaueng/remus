@@ -165,6 +165,22 @@ export class RemusIo {
      */
     importStepBodies(data: Uint8Array, max_input_bytes?: number | null, max_entities?: number | null): StepImportResult;
     /**
+     * Read a STEP file's solids for editing: `importStepStructure`'s solids,
+     * product structure and presentation, with every solid's NURBS faces
+     * and edges that are planes, cylinders, cones, spheres or tori (within
+     * `max(1e-6, 1e-5 · size)` of the solid) rewritten as those carriers,
+     * so recognition and direct edits read exact geometry.
+     *
+     * `options` is JSON `{"normalize": bool}` (default `true`; `false`
+     * reads as `importStepStructure`). Each solid is normalized all or
+     * nothing: `report.diagnostics` carries one
+     * `step_elementary_normalized` entry per solid that changed (faces,
+     * sampled faces, edges, the largest measured deviation and the
+     * tolerance, in millimetres) and one
+     * `step_elementary_normalization_refused` per solid left as read.
+     */
+    importStepForEditing(data: Uint8Array, options?: string | null, max_input_bytes?: number | null, max_entities?: number | null): StepImportResult;
+    /**
      * Read a STEP file's solids with their product structure.
      *
      * Every product occurrence is a node of `report.structure.nodes`
