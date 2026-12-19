@@ -116,7 +116,10 @@ pub(super) fn trimmed_piece_poles(
                 let product = moved * weight;
                 let product_error = fma(moved, weight, -product);
                 value[c] = product;
-                value[4] = value[4].max((moved_error * weight).abs() + product_error.abs());
+                // `UNDERFLOW` for a product or residual rounded below the
+                // normal range, where no relative bound holds.
+                value[4] = value[4]
+                    .max((moved_error * weight).abs() + product_error.abs() + 2.0 * UNDERFLOW);
             }
             value
         })
@@ -149,7 +152,8 @@ pub(super) fn trimmed_piece_poles(
         // `X / W` with `X` and `W` off by their bounds, its own rounding,
         // then the move back.
         let off = (error + local_size * weight_error) / (weight - weight_error)
-            + 0.5 * f64::EPSILON * (local_size + size);
+            + 0.5 * f64::EPSILON * (local_size + size)
+            + 2.0 * UNDERFLOW;
         rounding = rounding.max(off);
         poles.push(pole);
     }
@@ -159,6 +163,10 @@ pub(super) fn trimmed_piece_poles(
 /// A homogeneous pole `[x w, y w, z w, w]`, then bounds on the rounding of
 /// its first three coordinates and of its weight.
 type Pole = [f64; 6];
+
+/// The spacing of the subnormal numbers: the absolute error of a result
+/// rounded below the normal range, where a relative bound does not hold.
+const UNDERFLOW: f64 = f64::MIN_POSITIVE * f64::EPSILON;
 
 /// `a - b` and its exact rounding error (Knuth's TwoSum).
 fn difference(a: f64, b: f64) -> (f64, f64) {
@@ -251,13 +259,20 @@ fn insert_to_degree(
                 work[i][c] = alpha * right[c] + beta * left[c];
             }
             // Each blend weight within `3u` of its own size, then a product
-            // and a sum: `4ε` of the blended magnitudes covers both.
+            // and a sum: `4ε` of the blended magnitudes covers both. Below
+            // the normal range each weight is off by up to `UNDERFLOW`
+            // instead (a weight of half the least subnormal reads as zero),
+            // and each product and the sum by `UNDERFLOW` more.
+            let (right_size, left_size) = (largest(&right[..3]), largest(&left[..3]));
             work[i][4] = alpha * right[4]
                 + beta * left[4]
-                + 4.0 * f64::EPSILON * (alpha * largest(&right[..3]) + beta * largest(&left[..3]));
+                + 4.0 * f64::EPSILON * (alpha * right_size + beta * left_size)
+                + UNDERFLOW * (right_size + left_size + 3.0);
+            let (right_weight, left_weight) = (right[3].abs(), left[3].abs());
             work[i][5] = alpha * right[5]
                 + beta * left[5]
-                + 4.0 * f64::EPSILON * (alpha * right[3].abs() + beta * left[3].abs());
+                + 4.0 * f64::EPSILON * (alpha * right_weight + beta * left_weight)
+                + UNDERFLOW * (right_weight + left_weight + 3.0);
         }
         out[left] = work[0];
         out[span + inserts - j - multiplicity] = work[degree - j - multiplicity];
@@ -544,6 +559,33 @@ mod tests {
         .unwrap();
         let (_, rounding) = trimmed_piece_poles(&unit, (0.25, 0.75)).unwrap();
         assert!(rounding < 1e-9, "{rounding}");
+    }
+
+    #[test]
+    fn a_blend_weight_below_the_normal_range_is_charged_to_the_rounding() {
+        // The sixth re-check's witness: a segment to x = 1e308 trimmed to
+        // the least subnormal parameter. On the reversed curve one blend
+        // weight is half the least subnormal and reads as zero, so both
+        // poles land at the origin; the true end lies at about 2.47e-16.
+        let far = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 2.0, 2.0],
+            vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1e308, 0.0, 0.0)],
+            vec![1.0; 2],
+        )
+        .unwrap();
+        let tiny = f64::from_bits(1);
+        let (poles, rounding) = trimmed_piece_poles(&far, (0.0, tiny)).unwrap();
+        let end = 5e307 * tiny;
+        assert!(end > 2e-16, "{end}");
+        assert_eq!(poles.len(), 2, "{poles:?}");
+        assert!(poles[0].x().abs() <= rounding, "{poles:?} {rounding}");
+        assert!(
+            (poles[1].x() - end).abs() <= rounding,
+            "{poles:?} {end} {rounding}"
+        );
+        // The charge stays far below anything a tolerance sees.
+        assert!(rounding < 1e-14, "{rounding}");
     }
 
     #[test]

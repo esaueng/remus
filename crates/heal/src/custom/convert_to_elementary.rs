@@ -515,7 +515,16 @@ fn validate_line_conversion(
             "edge {edge_id:?} cannot be read as a line within tolerance {tolerance}: its cut rounds by {rounding}"
         )));
     }
-    let reach = tolerance + rounding + 64.0 * f64::EPSILON * magnitude;
+    // A pole is read on the line only when it stays there however far its
+    // cut and this reading rounded it: the rounding narrows the band, it
+    // never widens it, so a curve off the line by more than the tolerance
+    // is never taken for one.
+    let reach = tolerance - rounding - 64.0 * f64::EPSILON * magnitude;
+    if reach.is_nan() || reach <= 0.0 {
+        return Err(HealError::UpgradeFailed(format!(
+            "edge {edge_id:?} cannot be read as a line within tolerance {tolerance}: its poles round by {rounding} at magnitude {magnitude}"
+        )));
+    }
     let length = length_squared.sqrt();
     let slack = reach / length;
     for pole in piece {
@@ -1099,6 +1108,16 @@ mod tests {
         from: f64,
         to: f64,
     ) -> Result<(), HealError> {
+        line_check_at(nurbs, trim, from, to, 1e-7)
+    }
+
+    fn line_check_at(
+        nurbs: &remus_math::nurbs::curve::NurbsCurve,
+        trim: (f64, f64),
+        from: f64,
+        to: f64,
+        tolerance: f64,
+    ) -> Result<(), HealError> {
         let mut topo = Topology::new();
         let v0 = topo.add_vertex(Vertex::new(Point3::new(from, 0.0, 0.0), 1e-7));
         let v1 = topo.add_vertex(Vertex::new(Point3::new(to, 0.0, 0.0), 1e-7));
@@ -1109,7 +1128,7 @@ mod tests {
             trim,
             Point3::new(from, 0.0, 0.0),
             Point3::new(to, 0.0, 0.0),
-            1e-7,
+            tolerance,
         )
     }
 
@@ -1139,7 +1158,12 @@ mod tests {
         .unwrap();
         let from = fast.evaluate(5e-16).x();
         let to = fast.evaluate(0.001).x();
-        line_check(&fast, (5e-16, 0.001), from, to).unwrap();
+        line_check_at(&fast, (5e-16, 0.001), from, to, 1e-6).unwrap();
+        // At 1e-7, a hundred-trillionth of its 1e7 length, the cut's rounding
+        // and the reading's leave no band a pole is sure to lie in: refused
+        // for that, never read past the tolerance, and it stays a NURBS.
+        let error = line_check(&fast, (5e-16, 0.001), from, to).unwrap_err();
+        assert!(error.to_string().contains("poles round by"), "{error}");
         // The third re-check's witness: knots unclamped at the right, its
         // domain [0, 1] running from x = 0 to x = 1.5.
         let unclamped = NurbsCurve::new(
@@ -1175,6 +1199,56 @@ mod tests {
             let to = curve.evaluate(0.9).x();
             line_check(&curve, (0.2, 0.9), from, to).unwrap();
         }
+    }
+
+    #[test]
+    fn a_pole_past_the_tolerance_is_refused_whatever_its_rounding() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        // The sixth re-check's witness: a degree-one tent whose middle pole
+        // stands just past the tolerance off the chord. The rounding of the
+        // cut and the reading narrows the band a pole must lie in; it never
+        // lets a pole past the tolerance through.
+        let tolerance = 2.0_f64.powi(-20);
+        let tent = |height: f64| {
+            NurbsCurve::new(
+                1,
+                vec![0.0, 0.0, 0.5, 1.0, 1.0],
+                vec![
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(0.5, height, 0.0),
+                    Point3::new(1.0, 0.0, 0.0),
+                ],
+                vec![1.0; 3],
+            )
+            .unwrap()
+        };
+        let check = |height: f64| {
+            let mut topo = Topology::new();
+            let v0 = topo.add_vertex(Vertex::new(Point3::new(0.0, 0.0, 0.0), 1e-7));
+            let v1 = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, 0.0), 1e-7));
+            let edge = topo.add_edge(Edge::new(v0, v1, EdgeCurve::Line));
+            validate_line_conversion(
+                edge,
+                &tent(height),
+                (0.0, 1.0),
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+                tolerance,
+            )
+        };
+        for over in [
+            2.0_f64.powi(-52),
+            2.0_f64.powi(-46) + 2.0_f64.powi(-52),
+            2.0_f64.powi(-40),
+        ] {
+            let error = check(tolerance + over).unwrap_err();
+            assert!(
+                error.to_string().contains("pole residual"),
+                "{over}: {error}"
+            );
+        }
+        // Well inside the tolerance, the tent is still a line.
+        check(tolerance / 4.0).unwrap();
     }
 
     #[test]
