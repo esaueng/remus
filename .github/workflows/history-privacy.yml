@@ -30,7 +30,9 @@ jobs:
     if: >-
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.head_repository.full_name == github.repository &&
-       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'merge_group'))
+       (github.event.workflow_run.event == 'merge_group' ||
+        (github.event.workflow_run.event == 'push' &&
+         !startsWith(github.event.workflow_run.head_branch, 'gh-readonly-queue/'))))
     environment: history-privacy
     runs-on: ubuntu-24.04
     timeout-minutes: 30

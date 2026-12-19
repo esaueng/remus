@@ -10,7 +10,7 @@ GROUPS = {
     "heavy": {"test", "test-shards", "doc-tests", "clippy", "complexity-guards", "approx-census",
               "wasm-no-io", "render"},
     "full": {"msrv", "deny"},
-    "wasm": {"wasm", "wasm-runtime", "w9-preflight"},
+    "wasm": {"wasm-compile", "wasm", "wasm-runtime", "w9-preflight"},
     "docs": {"docs"},
     "size": {"wasm-size-gate"},
 }

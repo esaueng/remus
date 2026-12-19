@@ -29,8 +29,8 @@ PACKAGE_ROOTS = ("crates/wasm/pkg", "crates/wasm-io/pkg")
 # Every part of both runtime suites; scripts/test-packaged-suite-parts.mjs
 # keeps this list in step with the matrix in ci-checks.yml.
 REQUIRED_JOBS = {"checks / WASM Build & Validate", "checks / CI Pass",
-                 *(f"checks / WASM runtime ({suite} {part}/3)"
-                   for suite in ("smoke", "tarball-consumer") for part in (1, 2, 3))}
+                 *(f"checks / WASM runtime ({suite} {part}/4)"
+                   for suite in ("smoke", "tarball-consumer") for part in (1, 2, 3, 4))}
 MAX_BYTES = 128 * 1024 * 1024
 INTEGRITY_REASONS = {"provenance_mismatch", "package_mismatch", "invalid_package_layout"}
 

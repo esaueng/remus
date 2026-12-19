@@ -2,7 +2,8 @@ name: History privacy request
 
 on:
   push:
-    branches: ["**"]
+    # GitHub merge-queue branches are audited by the merge_group event below.
+    branches: ["**", "!gh-readonly-queue/**"]
     tags: ["**"]
   merge_group:
 

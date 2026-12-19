@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -67,9 +68,14 @@ def require(condition: bool, message: str) -> None:
 
 
 def git(*args: str) -> subprocess.CompletedProcess[str]:
+    # Partial clones otherwise try to promisor-fetch absent historical SHAs over
+    # HTTPS on every `cat-file -e` probe.
+    env = os.environ.copy()
+    env["GIT_NO_LAZY_FETCH"] = "1"
     return subprocess.run(
         ["git", *args],
         cwd=ROOT,
+        env=env,
         check=False,
         capture_output=True,
         text=True,
