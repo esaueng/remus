@@ -23,6 +23,9 @@ use remus_topology::wire::{OrientedEdge, Wire, WireId};
 use crate::OperationsError;
 use crate::extrude::extrude;
 
+mod selected;
+pub use selected::thicken_faces;
+
 /// Thicken a face into a solid along its outward normal.
 ///
 /// The outward normal is the face's own: the surface normal, negated on a
