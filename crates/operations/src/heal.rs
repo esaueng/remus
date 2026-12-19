@@ -2008,6 +2008,18 @@ pub(crate) fn unify_faces_with_history_selecting(
     solid: SolidId,
     select: impl Fn(&Topology, &[FaceId]) -> Option<Vec<FaceId>>,
 ) -> Result<FaceUnifyHistory, crate::OperationsError> {
+    unify_selected_groups(topo, solid, &select)
+}
+
+// The selection varies by caller. Share the planning, validation and merge
+// across callers, dispatching only once per proposed group.
+type GroupSelector<'a> = dyn Fn(&Topology, &[FaceId]) -> Option<Vec<FaceId>> + 'a;
+
+fn unify_selected_groups(
+    topo: &mut Topology,
+    solid: SolidId,
+    select: &GroupSelector<'_>,
+) -> Result<FaceUnifyHistory, crate::OperationsError> {
     // Only the revert rule reads the input verdict here, and only after a
     // merge, so the orientation probe (nearly all of a strict validation on
     // curved faces) waits for a planned merge on an input that passed
