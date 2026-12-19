@@ -46,6 +46,7 @@
 //!   hole's floor.
 
 use remus_math::aabb::Aabb3;
+use remus_math::compact_sort::CompactSort;
 use remus_math::curves::Circle3D;
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::tolerance::Tolerance;
@@ -175,13 +176,13 @@ pub(super) fn try_local_hole(
     let Some(tool) = recognize_tool(topo, b, tol)? else {
         return Ok(None);
     };
-    let Some(cell) = qualify_blank(topo, a, b, &tool, tol)? else {
+    let Some((cell, _)) = qualify_blank(topo, a, b, &tool, tol)? else {
         return Ok(None);
     };
     let attempt = remus_topology::transaction::run_transacted(topo, |topo| {
         let splice = match &cell {
             Cell::Through { lower, upper } => {
-                through_hole_splice(topo, a, &tool, lower, upper, tol)?
+                through_hole_splice(topo, a, &[(&tool, lower, upper)], tol)?
             }
             Cell::Blind { entry, floor } => blind_hole_splice(topo, a, &tool, entry, *floor, tol)?,
         };
@@ -376,7 +377,7 @@ fn qualify_blank(
     b: SolidId,
     tool: &ToolCylinder,
     tol: Tolerance,
-) -> Result<Option<Cell>, crate::OperationsError> {
+) -> Result<Option<(Cell, Aabb3)>, crate::OperationsError> {
     let solid = topo.solid(a)?;
     if !solid.inner_shells().is_empty() {
         return Ok(None);
@@ -423,7 +424,7 @@ fn qualify_blank(
             } else {
                 return Ok(None);
             };
-            Ok(Some(Cell::Blind { entry, floor }))
+            Ok(Some((Cell::Blind { entry, floor }, reach)))
         }
         [first, second] => {
             let (Some(first), Some(second)) = (
@@ -444,7 +445,7 @@ fn qualify_blank(
             {
                 return Ok(None);
             }
-            Ok(Some(Cell::Through { lower, upper }))
+            Ok(Some((Cell::Through { lower, upper }, reach)))
         }
         _ => Ok(None),
     }
@@ -873,45 +874,113 @@ fn wall(tool: &ToolCylinder, outer: usize) -> SpliceFace {
     }
 }
 
-/// Splice for a through hole: two pierced faces gain circular inner wires,
-/// joined by a reversed cylindrical wall.
+/// For pairwise separated cylinders, the blank inside each tool is
+/// unaffected by every other cut. Prove each cell against the original
+/// blank, then copy its shell only once. No tool shell needs copying.
+pub(super) fn try_disjoint_drills(
+    topo: &mut Topology,
+    blank: SolidId,
+    tools: &[SolidId],
+    tol: Tolerance,
+) -> Option<SolidId> {
+    #[cfg(test)]
+    if DISABLED.with(std::cell::Cell::get) {
+        return None;
+    }
+
+    let mut cells = Vec::with_capacity(tools.len());
+    let mut bounds = Vec::with_capacity(tools.len());
+    for &id in tools {
+        let tool = recognize_tool(topo, id, tol).ok()??;
+        let (Cell::Through { lower, upper }, reach) =
+            qualify_blank(topo, blank, id, &tool, tol).ok()??
+        else {
+            return None;
+        };
+        if ![reach.min, reach.max]
+            .iter()
+            .all(|p| p.x().is_finite() && p.y().is_finite() && p.z().is_finite())
+        {
+            return None;
+        }
+        bounds.push(reach);
+        cells.push((tool, lower, upper));
+    }
+
+    // Sweep only the bounds, retaining input order for the shell and rims.
+    bounds.compact_sort_by(|a, b| a.min.x().total_cmp(&b.min.x()));
+    for (i, &a) in bounds.iter().enumerate() {
+        for &b in &bounds[i + 1..] {
+            if b.min.x() > a.max.x() {
+                break;
+            }
+            if a.intersects(b) {
+                return None;
+            }
+        }
+    }
+
+    let holes: Vec<_> = cells.iter().map(|(t, l, u)| (t, l, u)).collect();
+    let splice = through_hole_splice(topo, blank, &holes, tol).ok()?;
+    let result = remus_topology::transaction::run_transacted(topo, |topo| {
+        let result = crate::copy::copy_solid_spliced(topo, blank, &splice)?;
+        super::normalize_hole_windings(topo, result, &[blank])?;
+        super::assembly::validate_boolean_result_with_tolerance(topo, result, tol)?;
+        Ok::<_, crate::OperationsError>(result)
+    })
+    .ok()?;
+    #[cfg(test)]
+    BUILT.with(|built| built.set(built.get() + tools.len()));
+    Some(result)
+}
+
+/// Each pair of pierced faces gains circular inner wires, joined by a
+/// reversed cylindrical wall. A wire and its corresponding edge have
+/// the same ordinal (two rims then the wall loop / seam).
 fn through_hole_splice(
     topo: &Topology,
     a: SolidId,
-    tool: &ToolCylinder,
-    lower: &PiercedFace,
-    upper: &PiercedFace,
+    holes: &[(&ToolCylinder, &PiercedFace, &PiercedFace)],
     tol: Tolerance,
 ) -> Result<Splice, crate::OperationsError> {
-    // Spliced entity indices: vertices 0 (lower) and 1 (upper); edges
-    // 0 (lower rim), 1 (upper rim), 2 (seam); wires 0 and 1 (the holes) and
-    // 2 (the wall); face 0 (the wall).
-    let (lower_vertex, lower_rim) = section_rim(tool, lower, 0, tol)?;
-    let (upper_vertex, upper_rim) = section_rim(tool, upper, 1, tol)?;
-    // The wall's loop is the cylinder's natural (u, v) rectangle: lower rim
-    // with increasing u, seam up, upper rim back, seam down. The plane faces
-    // and the reversed wall both traverse each rim reversed.
-    let wall_loop = vec![(0, false), (2, true), (1, false), (2, false)];
-    let outer_shell = gfa_shell_order(
-        topo,
-        a,
-        &[(lower.face, Use::Spliced(0)), (upper.face, Use::Spliced(1))],
-        &[vec![
-            Use::Spliced(0),
-            Use::Spliced(2),
-            Use::Spliced(1),
-            Use::Spliced(2),
-        ]],
-    )?;
-    Ok(Splice {
-        vertices: vec![lower_vertex, upper_vertex],
-        edges: vec![lower_rim, upper_rim, seam(0, 1, tol)],
-        wires: vec![hole(0), hole(1), SpliceWire::of_new(&wall_loop)],
-        faces: vec![wall(tool, 2)],
-        leading_inner: vec![(lower.face, 0), (upper.face, 1)],
-        outer_shell,
+    let n = holes.len();
+    let mut splice = Splice {
+        vertices: Vec::with_capacity(2 * n),
+        edges: Vec::with_capacity(3 * n),
+        wires: Vec::with_capacity(3 * n),
+        faces: Vec::with_capacity(n),
+        leading_inner: Vec::with_capacity(2 * n),
+        outer_shell: Vec::new(),
         replaced: Vec::new(),
-    })
+    };
+    let mut pierced = Vec::with_capacity(2 * n);
+    let mut walls = Vec::with_capacity(n);
+    for &(tool, lower, upper) in holes {
+        let vertex = splice.vertices.len();
+        let rim = splice.edges.len();
+        for face in [lower, upper] {
+            let index = splice.edges.len();
+            let (point, edge) = section_rim(tool, face, splice.vertices.len(), tol)?;
+            splice.vertices.push(point);
+            splice.edges.push(edge);
+            splice.wires.push(hole(index));
+            splice.leading_inner.push((face.face, index));
+            pierced.push((face.face, Use::Spliced(index)));
+        }
+        splice.edges.push(seam(vertex, vertex + 1, tol));
+        // Natural rectangle: lower rim, seam up, upper rim, seam down.
+        let wall_loop = [
+            (rim, false),
+            (rim + 2, true),
+            (rim + 1, false),
+            (rim + 2, false),
+        ];
+        splice.wires.push(SpliceWire::of_new(&wall_loop));
+        splice.faces.push(wall(tool, rim + 2));
+        walls.push(wall_loop.map(|(e, _)| Use::Spliced(e)).to_vec());
+    }
+    splice.outer_shell = gfa_shell_order(topo, a, &pierced, &walls)?;
+    Ok(splice)
 }
 
 /// Splice for a blind hole: the entry face gains a circular inner wire, a

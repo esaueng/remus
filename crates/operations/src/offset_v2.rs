@@ -55,6 +55,28 @@ fn validate_offset_postcondition(
         &remus_check::validate::ValidateOptions::default(),
     )?;
     if !report.is_valid() {
+        use remus_check::validate::{CheckId, EntityRef, Severity, shell};
+        // Disjoint booleans can represent multiple components in one outer
+        // shell. The offset engine carries the shell arrangement through and
+        // has no way to join or separate those components. Qualify this
+        // limitation only on a matching source and result. In particular,
+        // a connected source split by construction is still a failed result.
+        let outer = topo.solid(solid)?.outer_shell();
+        if let (Some(source), Some(_)) = (source, distance)
+            && report.error_count() == 1
+            && report.issues.iter().any(|issue| {
+                issue.severity == Severity::Error
+                    && issue.check == CheckId::ShellConnected
+                    && matches!(issue.entity, EntityRef::Shell(id) if id == outer)
+            })
+            && !shell::check_shell_connected(topo, topo.solid(source)?.outer_shell())?.is_empty()
+        {
+            return Err(OperationsError::Unsupported {
+                operation,
+                reason: "offset of a disconnected outer shell requires component reconstruction"
+                    .into(),
+            });
+        }
         let summary = report
             .issues
             .iter()
@@ -499,6 +521,83 @@ pub fn shell_v2(
     })
 }
 
+// A smooth closed carrier has no joint to round. The general intersection
+// offset projects sphere seam vertices independently, which can lose the
+// exact equatorial trim. A concentric dilation keeps that trim intact.
+fn smooth_growth(
+    topo: &mut Topology,
+    solid: SolidId,
+    distance: f64,
+) -> Result<Option<SolidId>, OperationsError> {
+    use remus_math::mat::Mat4;
+    use remus_topology::face::FaceSurface;
+    let source = topo.solid(solid)?;
+    if !distance.is_finite()
+        || distance < OffsetOptions::default().tolerance.linear
+        || !source.inner_shells().is_empty()
+    {
+        return Ok(None);
+    }
+    let shell = topo.shell(source.outer_shell())?;
+    if let [id] = shell.faces() {
+        let face = topo.face(*id)?;
+        if let FaceSurface::Torus(t) = face.surface()
+            && !face.is_reversed()
+            && crate::distance::native_torus(topo, face)
+            && t.minor_radius() + distance < t.major_radius()
+        {
+            return offset_solid_v2(topo, solid, distance).map(Some);
+        }
+    }
+    let Some(s) = remus_check::distance::complete_sphere(topo, solid)? else {
+        return Ok(None);
+    };
+    for &id in shell.faces() {
+        if topo.face(id)?.is_reversed() {
+            return Ok(None);
+        }
+    }
+    let unsupported = || OperationsError::Unsupported {
+        operation: "arc offset",
+        reason: "sphere growth cannot preserve the centre and radius".into(),
+    };
+    let c = s.center();
+    let radius = s.radius() + distance;
+    let scale = radius / s.radius();
+    if !scale.is_finite() || scale <= 1.0 {
+        return Err(unsupported());
+    }
+    let shift = 1.0 - scale;
+    let matrix = Mat4::translation(c.x() * shift, c.y() * shift, c.z() * shift)
+        * Mat4::scale(scale, scale, scale);
+    let result = crate::copy::copy_and_transform_solid(topo, solid, &matrix)?;
+    let measured = remus_check::distance::complete_sphere(topo, result)?.ok_or_else(unsupported)?;
+    let tol = remus_math::tolerance::Tolerance::new().linear;
+    if !((measured.center() - c).length() + (measured.radius() - radius).abs() <= tol
+        && measured.radius() > s.radius())
+    {
+        return Err(unsupported());
+    }
+    Ok(Some(result))
+}
+
+/// Grow material outward by a positive distance with rounded convex joints.
+///
+/// # Errors
+/// Rejects non-positive distances and propagates [`offset_solid_arc_v2`] errors.
+pub fn grow_solid(
+    topo: &mut Topology,
+    solid: SolidId,
+    distance: f64,
+) -> Result<SolidId, OperationsError> {
+    if !distance.is_finite() || distance <= 0.0 {
+        return Err(OperationsError::InvalidInput {
+            reason: "outward growth requires a finite positive distance".into(),
+        });
+    }
+    offset_solid_arc_v2(topo, solid, distance)
+}
+
 /// Offset with arc joints (V2 pipeline).
 ///
 /// # Errors
@@ -516,8 +615,11 @@ pub fn offset_solid_arc_v2(
     refuse_certified_collapse(topo, "arc offset", solid, distance)?;
     refuse_certified_interference(topo, "arc offset", solid, distance)?;
     remus_topology::transaction::run_transacted(topo, |topo| {
-        let result = remus_offset::offset_solid(topo, solid, distance, options)
-            .map_err(|error| map_offset_error(error, "arc offset", distance))?;
+        let result = match smooth_growth(topo, solid, distance)? {
+            Some(s) => s,
+            None => remus_offset::offset_solid(topo, solid, distance, options)
+                .map_err(|error| map_offset_error(error, "arc offset", distance))?,
+        };
         validate_offset_postcondition(topo, "arc offset", result, Some(distance), Some(solid))
     })
 }
@@ -530,6 +632,61 @@ mod tests {
     use remus_topology::Topology;
     use remus_topology::explorer::solid_faces;
     use remus_topology::face::FaceSurface;
+
+    #[test]
+    fn smooth_arc_growth_keeps_analytic_material() {
+        use crate::classify::{PointClassification, classify_points};
+        use remus_math::vec::Point3;
+        let mut topo = Topology::new();
+        let ball = crate::primitives::make_sphere(&mut topo, 2., 32).unwrap();
+        let below_minimum = OffsetOptions::default().tolerance.linear / 2.0;
+        assert!(matches!(
+            offset_solid_arc_v2(&mut topo, ball, below_minimum),
+            Err(OperationsError::InvalidInput { .. })
+        ));
+        let ring = crate::primitives::make_torus(&mut topo, 5., 2., 32).unwrap();
+        let pi = std::f64::consts::PI;
+        for (s, expected, center) in [
+            (ball, 36. * pi, PointClassification::Inside),
+            (ring, 90. * pi * pi, PointClassification::Outside),
+        ] {
+            let before = crate::measure::mass_properties(&topo, s).unwrap().mass;
+            let grown = offset_solid_arc_v2(&mut topo, s, 1.).unwrap();
+            let volume = crate::measure::mass_properties(&topo, grown).unwrap().mass;
+            assert!((volume - expected).abs() < 1e-7, "{volume} vs {expected}");
+            assert!(
+                (crate::measure::mass_properties(&topo, s).unwrap().mass - before).abs() < 1e-9
+            );
+            let probes = [
+                Point3::new(0., 0., 0.),
+                Point3::new(2.5, 0., 0.),
+                Point3::new(8.1, 0., 0.),
+            ];
+            assert_eq!(
+                classify_points(&topo, grown, &probes, 1e-4, 1e-7).unwrap(),
+                [
+                    center,
+                    PointClassification::Inside,
+                    PointClassification::Outside
+                ]
+            );
+        }
+        assert!(offset_solid_arc_v2(&mut topo, ring, 3.5).is_err());
+    }
+
+    #[test]
+    fn a_newly_disconnected_offset_is_still_a_construction_failure() {
+        let mut topo = Topology::new();
+        let ball = crate::primitives::make_sphere(&mut topo, 3.5, 16).unwrap();
+        let ring = crate::primitives::make_torus(&mut topo, 5.0, 1.0, 16).unwrap();
+        let disconnected = crate::compound_ops::fuse_solids(&mut topo, &[ball, ring]).unwrap();
+        let result =
+            validate_offset_postcondition(&topo, "offset", disconnected, Some(0.25), Some(ball));
+        assert!(
+            matches!(result, Err(OperationsError::InvalidInput { .. })),
+            "{result:?}"
+        );
+    }
 
     /// The postcondition's inversion check, reached directly: only an
     /// inward solid offset makes it the typed collapse; an outward offset or

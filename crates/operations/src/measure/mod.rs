@@ -2,6 +2,8 @@
 //! Measurement operations for B-rep geometry: bounding boxes, areas,
 //! volumes, and centers of mass.
 
+#[cfg(test)]
+mod affine_sphere_tests;
 mod area;
 mod bounding_box;
 mod edge_length;
@@ -20,7 +22,8 @@ pub(crate) mod loop_fixtures;
 pub(crate) mod test_support;
 
 pub use area::{
-    body_surface_area, face_area, sheet_center_of_area, sheet_surface_area, solid_surface_area,
+    body_surface_area, face_area, sheet_center_of_area, sheet_surface_area,
+    solid_area_with_ruled_walls, solid_surface_area,
 };
 pub(crate) use bounding_box::cavity_plane_range;
 pub(crate) use bounding_box::solid_vertex_bounding_box;

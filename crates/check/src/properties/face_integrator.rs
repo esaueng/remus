@@ -583,6 +583,7 @@ pub fn nurbs_trim_steps_across_period(topo: &Topology, face: FaceId) -> Result<b
         }
     }
     if natural_rectangle::is_complete(topo, face, s)?
+        || crate::nurbs_cap::is_complete(topo, face, s)
         || natural_rectangle::iso_bounded_is_complete(topo, face, s)?
         || natural_rectangle::periodic_band_is_complete(topo, face, s)?
     {
@@ -1603,7 +1604,11 @@ fn integrate_face_impl(
                 ..rule.compatibility()
             };
             let full = (s.domain_u(), s.domain_v());
-            if natural_rectangle::is_complete(topo, face_id, s)? {
+            // A complete polar cap has a single rim. Projected alone, it
+            // encloses zero UV area and omits every point towards the pole.
+            if natural_rectangle::is_complete(topo, face_id, s)?
+                || crate::nurbs_cap::is_complete(topo, face_id, s)
+            {
                 return by_area_mode!(
                     area_only,
                     AREA_ONLY,

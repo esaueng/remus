@@ -112,6 +112,12 @@ fn handles_are_bounded_released_and_never_reused() {
     assert!(kernel.prepare_move_faces_impl(source, &[face]).is_err());
     assert!(kernel.release_prepared_move(handles[3]));
     assert!(!kernel.release_prepared_move(handles[3]));
+    // Releasing a middle handle may move another live entry. Both ends
+    // remain addressable across edits that take and return an entry.
+    for handle in [handles[MAX_PREPARED_MOVES - 1], handles[0], handles[4]] {
+        assert!(kernel.move_faces_prepared_impl(handle, 1.0).is_ok());
+        assert!(kernel.move_faces_prepared_impl(handle, 2.0).is_ok());
+    }
     assert!(kernel.move_faces_prepared_impl(handles[3], 1.0).is_err());
     let next = kernel.prepare_move_faces_impl(source, &[face]).unwrap();
     assert!(!handles.contains(&next));

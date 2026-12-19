@@ -28,36 +28,11 @@
 use remus_wasm::repro::ReproBundle;
 use serde_json::Value;
 
-/// Producer-op names, shared with the response parser below.
-fn is_producer(op: &Value) -> bool {
-    matches!(
-        op.get("op").and_then(Value::as_str).unwrap_or(""),
-        "makeBox"
-            | "makeCylinder"
-            | "makeSphere"
-            | "makeCone"
-            | "makeTorus"
-            | "booleanWithQuality"
-            | "copySolid"
-            | "copyAndTransformSolid"
-            | "mirror"
-            | "offsetSolidV2"
-    )
-}
-
-/// Read the produced handle back out of a batch response envelope: bare
-/// numbers (`{"ok": 2}`) or quality envelopes (`{"ok": {"solid": 5,
-/// ...}}`). Never predict when the surface tells you: some booleans
-/// retain internal intermediate solids (F11's fuse lands on 5, not the
-/// dense 3), so dense prediction misprobes them. Returns `None` for
-/// read-only ops.
-fn produced_handle(result: &Value) -> Option<u32> {
-    let ok = result.get("ok")?;
-    if let Some(h) = ok.as_u64() {
-        return u32::try_from(h).ok();
-    }
-    ok.get("solid")?.as_u64()?.try_into().ok()
-}
+// Share the native-only bundle adapter without exporting a second kernel API.
+#[path = "../src/repro/opseq81.rs"]
+mod opseq81;
+use opseq81::{is_producer, produced_handle};
+use remus_wasm::kernel::RemusKernel;
 
 #[derive(Clone, Copy)]
 enum ValidateExpect {
@@ -367,20 +342,19 @@ fn opseq81_native_batch_crosscheck() {
             .run()
             .unwrap_or_else(|e| panic!("{}: {e}", check.file));
 
-        let ops = bundle.operations.clone();
+        let response = opseq81::execute(&bundle, &mut kernel).unwrap();
+        let prefix: Vec<Value> =
+            serde_json::from_str(&response).expect("batch response must parse");
         match check.signature {
             Signature::TerminalError { op_index, refusal } => {
                 // No probes: nothing is produced past the terminal op. The
                 // prefix must succeed exactly as natively; the terminal op
                 // must error (never silently succeed, never crash the
                 // batch); nothing may execute past it with a fabricated ok.
-                let request = serde_json::to_string(&ops).expect("batch serializes");
-                let response = kernel.execute_batch_v2(&request);
-                let results: Vec<Value> =
-                    serde_json::from_str(&response).expect("batch response must parse");
+                let results = &prefix;
                 assert_eq!(
                     results.len(),
-                    ops.len(),
+                    bundle.operations.len(),
                     "{}: batch must answer every op",
                     check.file
                 );
@@ -391,7 +365,7 @@ fn opseq81_native_batch_crosscheck() {
                         check.file
                     );
                 }
-                let terminal = ok_at(&results, op_index);
+                let terminal = ok_at(results, op_index);
                 let code = terminal
                     .get("error")
                     .and_then(|e| e.get("code"))
@@ -442,10 +416,6 @@ fn opseq81_native_batch_crosscheck() {
         // exactly as it does natively (a batch-side error where native
         // succeeds is a binding/package defect, never the retained engine
         // defect).
-        let request = serde_json::to_string(&bundle.operations).expect("bundle serializes");
-        let response = kernel.execute_batch_v2(&request);
-        let prefix: Vec<Value> =
-            serde_json::from_str(&response).expect("batch response must parse");
         assert_eq!(
             prefix.len(),
             bundle.operations.len(),
@@ -600,4 +570,80 @@ fn f13_both_batches_keep_holed_sphere_mesh_closed_on_cache_replay() {
             }
         }
     }
+}
+
+/// The intersection leaves scratch solids. Both transforms and the fuse
+/// must use public results even though the positional handles still exist.
+#[test]
+fn campaign_v3_sphere_box_replays_returned_solids() {
+    let mut bundle =
+        ReproBundle::from_json(include_str!("repro/opseq81-seed-4023379407181500831.json"))
+            .unwrap();
+    // The last producer is an independent box. Probe the preceding fuse
+    // by logical handle, comparing with the native battery's volume.
+    bundle.operations.push(serde_json::json!(
+        {"op":"volume", "args":{"solid":4, "deflection":0.1}}
+    ));
+    // A point in each placed component, outside the original pair. A
+    // disjoint fuse's volume alone cannot distinguish missed transforms.
+    for [x, y, z] in [[2.0, -2.5, -2.0], [8.0, -1.0, 1.5]] {
+        bundle.operations.push(serde_json::json!(
+            {"op":"classifyPoint","args":{"solid":4,"x":x,"y":y,"z":z}}
+        ));
+    }
+    bundle.expect.resize_with(8, || None);
+    bundle.expect.push(Some(remus_wasm::repro::Expectation {
+        ok_near: Some(163.590_232),
+        tol: Some(0.05),
+        ..Default::default()
+    }));
+    bundle.run().unwrap();
+
+    let response = opseq81::execute(&bundle, &mut RemusKernel::new()).unwrap();
+    let cells: Vec<Value> = serde_json::from_str(&response).unwrap();
+    assert!(cells.iter().all(|c| c.get("ok").is_some()), "{cells:?}");
+    assert_eq!(cells[2]["ok"]["quality"], "exact");
+    assert_eq!(cells[6]["ok"]["quality"], "exact");
+    assert!((cells[8]["ok"].as_f64().unwrap() - 163.590_232).abs() < 0.05);
+    assert_eq!(cells[9]["ok"], "inside");
+    assert_eq!(cells[10]["ok"], "inside");
+}
+
+#[test]
+fn campaign_v3_rejects_consumed_operands_and_v2_keeps_arena_ids() {
+    let mut bundle =
+        ReproBundle::from_json(include_str!("repro/opseq81-seed-4023379407181500831.json"))
+            .unwrap();
+    bundle.operations.truncate(3);
+    bundle
+        .operations
+        .push(serde_json::json!({"op":"copySolid","args":{"solid":0}}));
+    assert!(
+        bundle
+            .run()
+            .unwrap_err()
+            .to_string()
+            .contains("unbound logical solid 0")
+    );
+    bundle.description = bundle.description.replace("op_seq_81/v3", "op_seq_81/v2");
+    let response = opseq81::execute(&bundle, &mut RemusKernel::new()).unwrap();
+    let cells: Vec<Value> = serde_json::from_str(&response).unwrap();
+    assert!(produced_handle(&cells[3]).is_some(), "{cells:?}");
+    bundle.run().unwrap();
+}
+
+#[test]
+fn campaign_v3_failed_producer_stops_before_later_bindings() {
+    let mut bundle =
+        ReproBundle::from_json(include_str!("repro/opseq81-seed-4023379407181500831.json"))
+            .unwrap();
+    bundle.operations[1]["args"]["width"] = Value::Null;
+    let output = opseq81::execute(&bundle, &mut RemusKernel::new()).unwrap();
+    let cells: Vec<Value> = serde_json::from_str(&output).unwrap();
+    assert_eq!(cells.len(), 2);
+    assert_eq!(cells[0]["ok"], 0);
+    assert_eq!(cells[1]["error"]["code"], "invalid_argument");
+    // The complete bundle fails with its original, short prefix.
+    let failure = bundle.run().unwrap_err().to_string();
+    assert!(failure.contains("expected 8 results, got 2") && failure.contains("invalid_argument"));
 }

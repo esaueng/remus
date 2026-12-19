@@ -648,7 +648,7 @@ const NURBS_RAY_SAMPLES: usize = 20;
 /// prepared face and then shared by every later query (O06).
 ///
 /// Each value is a pure function of the face's support surface and its trim
-/// polygons, so a cached value is bit-for-bit what the one-shot path
+/// curves and polygons, so a cached value is bit-for-bit what the one-shot path
 /// recomputes on every ray: for a NURBS face the line-intersection seed grid
 /// behind `ray_nurbs` ([`LineSurfaceSeedGrid`]), the point-projection seed
 /// grid behind `project_point_to_surface` ([`SurfaceSeedGrid`]) and the UV
@@ -659,6 +659,7 @@ const NURBS_RAY_SAMPLES: usize = 20;
 pub struct FaceCache {
     line_grid: OnceLock<LineSurfaceSeedGrid>,
     projection_grid: OnceLock<SurfaceSeedGrid>,
+    complete_nurbs_cap: OnceLock<bool>,
     uv_trim: OnceLock<NurbsUvTrim>,
     analytic_uv_trim: OnceLock<AnalyticUvTrim>,
     cylinder_cap_band: OnceLock<Option<cylinder_cap_band::CylinderCapBand>>,
@@ -2945,6 +2946,13 @@ fn count_nurbs_hits_with_trim(
     surface: &NurbsSurface,
     hits: &[(Point3, f64, f64)],
 ) -> Result<u32, CheckError> {
+    // Every hit on a complete polar patch is on the face. Decide this
+    // before projecting the rim: under shear the projection noise alone
+    // can give the constant-v loop enough area to reject the entire cap.
+    let complete = || crate::nurbs_cap::is_complete(topo, face_id, surface);
+    if cache.map_or_else(complete, |c| *c.complete_nurbs_cap.get_or_init(complete)) {
+        return Ok(u32::try_from(hits.len()).unwrap_or(u32::MAX));
+    }
     let owned_trim;
     let trim_data = if let Some(cached) = trim {
         cached

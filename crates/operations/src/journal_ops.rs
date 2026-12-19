@@ -472,51 +472,62 @@ pub fn linear_pattern_journaled(
         let (compound, history) = crate::pattern::linear_pattern_with_entity_history(
             topo, solid, direction, spacing, count,
         )?;
-        let members = topo.compound(compound)?.solids().to_vec();
-        // Original-instance boundaries: modified-into-themselves, mirroring
-        // the face map. Copies: generated from their copy-time source.
-        let mut boundary_pairs =
-            Vec::with_capacity(history.source_edges.len() + history.source_vertices.len());
-        for &src in &history.source_edges {
-            let key = EntityKey::edge(src);
-            boundary_pairs.push((key, key));
-        }
-        for &src in &history.source_vertices {
-            let key = EntityKey::vertex(src);
-            boundary_pairs.push((key, key));
-        }
-        let mut additional =
-            Vec::with_capacity(history.edge_copies.len() + history.vertex_copies.len());
-        for &(src, dst) in &history.edge_copies {
-            additional.push((
-                EntityKey::edge(dst),
-                EventDraft::Generated {
-                    sources: vec![EntityKey::edge(src)],
-                },
-            ));
-        }
-        for &(src, dst) in &history.vertex_copies {
-            additional.push((
-                EntityKey::vertex(dst),
-                EventDraft::Generated {
-                    sources: vec![EntityKey::vertex(src)],
-                },
-            ));
-        }
-        additional.compact_sort_unstable_by_key(|(subject, _)| *subject);
-        let op = record_entity_evolution_with_outputs(
-            topo,
-            pending,
-            &history.map,
-            &members,
-            &boundary_pairs,
-            &additional,
-        )?;
-        Ok(JournaledPattern {
-            compound,
-            op,
-            map: history.map,
-        })
+        finish_pattern(topo, pending, compound, history)
+    })
+}
+
+// Keep this inside the originating transaction so geometry and all
+// correspondence drafts are committed or rolled back as a unit.
+fn finish_pattern(
+    topo: &mut Topology,
+    pending: PendingOp,
+    compound: remus_topology::CompoundId,
+    history: crate::pattern::PatternEntityHistory,
+) -> Result<JournaledPattern, OperationsError> {
+    let members = topo.compound(compound)?.solids().to_vec();
+    // Original-instance boundaries: modified-into-themselves, mirroring
+    // the face map. Copies: generated from their copy-time source.
+    let mut boundary_pairs =
+        Vec::with_capacity(history.source_edges.len() + history.source_vertices.len());
+    for &src in &history.source_edges {
+        let key = EntityKey::edge(src);
+        boundary_pairs.push((key, key));
+    }
+    for &src in &history.source_vertices {
+        let key = EntityKey::vertex(src);
+        boundary_pairs.push((key, key));
+    }
+    let mut additional =
+        Vec::with_capacity(history.edge_copies.len() + history.vertex_copies.len());
+    for &(src, dst) in &history.edge_copies {
+        additional.push((
+            EntityKey::edge(dst),
+            EventDraft::Generated {
+                sources: vec![EntityKey::edge(src)],
+            },
+        ));
+    }
+    for &(src, dst) in &history.vertex_copies {
+        additional.push((
+            EntityKey::vertex(dst),
+            EventDraft::Generated {
+                sources: vec![EntityKey::vertex(src)],
+            },
+        ));
+    }
+    additional.compact_sort_unstable_by_key(|(subject, _)| *subject);
+    let op = record_entity_evolution_with_outputs(
+        topo,
+        pending,
+        &history.map,
+        &members,
+        &boundary_pairs,
+        &additional,
+    )?;
+    Ok(JournaledPattern {
+        compound,
+        op,
+        map: history.map,
     })
 }
 
@@ -556,51 +567,7 @@ pub fn circular_pattern_journaled(
             axis_direction,
             count,
         )?;
-        let members = topo.compound(compound)?.solids().to_vec();
-        // Original-instance boundaries: modified-into-themselves, mirroring
-        // the face map. Copies: generated from their copy-time source.
-        let mut boundary_pairs =
-            Vec::with_capacity(history.source_edges.len() + history.source_vertices.len());
-        for &src in &history.source_edges {
-            let key = EntityKey::edge(src);
-            boundary_pairs.push((key, key));
-        }
-        for &src in &history.source_vertices {
-            let key = EntityKey::vertex(src);
-            boundary_pairs.push((key, key));
-        }
-        let mut additional =
-            Vec::with_capacity(history.edge_copies.len() + history.vertex_copies.len());
-        for &(src, dst) in &history.edge_copies {
-            additional.push((
-                EntityKey::edge(dst),
-                EventDraft::Generated {
-                    sources: vec![EntityKey::edge(src)],
-                },
-            ));
-        }
-        for &(src, dst) in &history.vertex_copies {
-            additional.push((
-                EntityKey::vertex(dst),
-                EventDraft::Generated {
-                    sources: vec![EntityKey::vertex(src)],
-                },
-            ));
-        }
-        additional.compact_sort_unstable_by_key(|(subject, _)| *subject);
-        let op = record_entity_evolution_with_outputs(
-            topo,
-            pending,
-            &history.map,
-            &members,
-            &boundary_pairs,
-            &additional,
-        )?;
-        Ok(JournaledPattern {
-            compound,
-            op,
-            map: history.map,
-        })
+        finish_pattern(topo, pending, compound, history)
     })
 }
 
@@ -644,51 +611,7 @@ pub fn grid_pattern_journaled(
         let (compound, history) = crate::pattern::grid_pattern_with_entity_history(
             topo, solid, dir_x, dir_y, spacing_x, spacing_y, count_x, count_y,
         )?;
-        let members = topo.compound(compound)?.solids().to_vec();
-        // Original-instance boundaries: modified-into-themselves, mirroring
-        // the face map. Copies: generated from their copy-time source.
-        let mut boundary_pairs =
-            Vec::with_capacity(history.source_edges.len() + history.source_vertices.len());
-        for &src in &history.source_edges {
-            let key = EntityKey::edge(src);
-            boundary_pairs.push((key, key));
-        }
-        for &src in &history.source_vertices {
-            let key = EntityKey::vertex(src);
-            boundary_pairs.push((key, key));
-        }
-        let mut additional =
-            Vec::with_capacity(history.edge_copies.len() + history.vertex_copies.len());
-        for &(src, dst) in &history.edge_copies {
-            additional.push((
-                EntityKey::edge(dst),
-                EventDraft::Generated {
-                    sources: vec![EntityKey::edge(src)],
-                },
-            ));
-        }
-        for &(src, dst) in &history.vertex_copies {
-            additional.push((
-                EntityKey::vertex(dst),
-                EventDraft::Generated {
-                    sources: vec![EntityKey::vertex(src)],
-                },
-            ));
-        }
-        additional.compact_sort_unstable_by_key(|(subject, _)| *subject);
-        let op = record_entity_evolution_with_outputs(
-            topo,
-            pending,
-            &history.map,
-            &members,
-            &boundary_pairs,
-            &additional,
-        )?;
-        Ok(JournaledPattern {
-            compound,
-            op,
-            map: history.map,
-        })
+        finish_pattern(topo, pending, compound, history)
     })
 }
 

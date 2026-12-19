@@ -278,6 +278,7 @@ Quick reference — find the right file for any task:
 | Narrow whole-interval SameParameter certificates | `validation/same_parameter_proof.rs` |
 | Test utilities (`test-utils` feature) | `test_utils.rs` |
 | Coedge — one directed use of an edge by a face boundary | `coedge.rs` |
+| Circular boundary walks and equator certificates for spherical trims | `sphere_trim.rs` |
 | Loop — ordered cycle of coedges bounding a face | `face_loop.rs` |
 | Transactional mutation (`run_transacted`, `run_validated`) | `transaction.rs` |
 | Mutation-local undo log, scope marks, append-only guard (`run_append_only`) | `undo_log.rs` |
@@ -530,6 +531,7 @@ Quick reference — find the right file for any task:
 | Closed-form formulas (box, sphere, cylinder, etc.) | `properties/analytic.rs` |
 | AABB computation | `properties/bbox.rs` |
 | Face Gauss integration, with area/volume/vector-flux-only orientation accumulation | `properties/face_integrator.rs` |
+| Full rational hemisphere and equatorial rim qualification shared by measurement and classification | `nurbs_cap.rs` |
 | Recover a knot-budget refusal by sweeping a nonperiodic trim the other way | `properties/face_integrator/knot_axis.rs` |
 | Independent planar oracles for a trim crossing many spline knot spans (tests) | `properties/face_integrator/anisotropic_tests.rs` |
 | NURBS faces certified as their carrier's whole parameter rectangle, so the fixed rule integrates them untrimmed: complete degree-(2,1) rectangles from iso-row and circular-section boundary images; ruled degree-(1, q) full-turn bands whose rows are whole circle edges closed on one straight seam; any clamped carrier whose wire runs along its four iso sides (NURBS edges either way round, lines, circles; gear and thread flanks); and bands closed in one direction between two whole rims and one seam (in-place helical sweeps) | `properties/face_integrator/natural_rectangle.rs` |
@@ -683,6 +685,8 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Mesh boolean (co-refinement) | `mesh_boolean.rs` |
 | Robust triangle-triangle intersection: the narrow phase shared by mesh co-refinement and validation's component-overlap check; `triangles_cross`, triangles crossing through each other deeper than a given depth (contact excluded), for the overlap veto | `triangle_intersection.rs` |
 | Extrude, Revolve, Sweep, Loft, Pipe | `extrude.rs`, `revolve.rs`, `sweep.rs`, `loft.rs`, `pipe.rs` |
+| Curve-preserving planar extrusion with analytic or spline boundaries | `extrude/preserve.rs`, `extrude/preserve/tests.rs` |
+| Planar line-and-bend path sweep and section reach | `exact_sweep/planar_path.rs`, `exact_sweep/planar_path/tests.rs` |
 | Exact path sweep along a tangent-continuous chain of lines and circular arcs: the profile carried in place by the path's rigid motions (translations along lines, turns about arc axes, the rotation-minimizing frame exactly), one face per profile edge per segment — planes, cylinders, cones and tori where they apply, exact rational tensor-product NURBS otherwise — shared rails and joint sections, capless rings for closed chains; arcs read on their carriers between their trims (vertices only link the chain); a run's crossing read both from its motion and where its two sections are placed, the two agreeing (a 1/8192 run 1e11 out, eight units in the last place of x, built; half a unit refused; a `0.9 · 2⁻¹⁶` run along a disc 1e11 out tilted to `(1, 1, 0)`, whose placed sections stand `1.1e-6` apart, refused), a closed chain's turn count allowing the rounding of turns re-read from joined points (an open chain's turns are its carriers' own, with no allowance); refusals for corners, folds, self-approach, non-line/arc paths and a run whose two sections round onto one plane (a disc 1e11 out on a 2.5e-6 run) | `exact_sweep.rs`, `exact_sweep/tests.rs` |
 | Tight, tilted exact-sweep turns cleared by the separating-plane certificate against an independent section-pair oracle (two discs of the body sharing a point): clean bodies build with flux volumes at three scales, overlapping ones stay refused with a witness, radius sweeps across contact never accept an overlap (tests) | `exact_sweep/clearance_tests.rs` |
 | `sweep_exact_with_options`: twist and end scale along a straight path with the profile square to it, built as a twisted or similar extrusion about the path's line (frustum volumes by Cavalieri, exact planes and cones without a twist, certified fits with one); refusals for arcs, corners, closed paths, tilted profiles and curves the construction cannot carry, each typed and atomic (tests) | `exact_sweep/options_tests.rs` |
@@ -807,6 +811,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | The `u` window of a torus face that is a whole-tube band between two meridians (a circle swept round an arc: two closed meridian circles and one rail about the axis run once each way), read from the rail's own trim; its vertices all lie on one parallel, so the vertex-angle window read no `v` extent and the band measured zero (#2033); a meridian's lean off the axis's plane read as a length on the tube, so a centre rounded 2e8 out keeps the band | `measure/volume/torus_meridian_band.rs` |
 | Fan-read planar caps in `solid_volume`'s face integrals: a half cylinder whose caps' chord errors cancel in closure is declined by the fan bound (it read 1.347e-4 short), a narrow sector within the budget keeps its face integrals (tests) | `measure/volume/fan_chord_bound_tests.rs` |
 | Bounded opt-in exact-content scalar memo for trimmed NURBS face areas | `measure/nurbs_area_memo.rs`, `measure/nurbs_area_memo/tests.rs` |
+| Affine sphere mass, moments, area and containment under placement, shear and reversed trims | `measure/affine_sphere_tests.rs` |
 | 128-bit exact content digest of a single face (handle-free; lets a consumer keep what it derived from faces an edit left untouched) | `measure/face_digest.rs` |
 | Bounded opt-in exact-content memo of single-face bounding boxes (the move's swept-region refusal), and its bit-identity tests | `measure/face_box_memo.rs`, `measure/face_box_memo/tests.rs` |
 | Test assertions that measure volumes and areas (tests) | `measure/test_support.rs` |
@@ -815,6 +820,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Bounded opt-in host-clock phase timings | `performance.rs` |
 | The thread's default cache scope, shared by kernels and the `*_thread_*` cache switches (RFC 0009) | `cache.rs` |
 | Distance queries | `distance.rs` |
+| Closed-material clearance, containment witnesses, and batched point projection | `distance/material.rs`, `distance/material/point.rs` |
 | Independent global maximum-distance oracles (tests) | `distance/maximum_tests.rs` |
 | Tessellation | `tessellate/` (mod, face, planar, nonplanar, nurbs, solid, edge_sampling, mesh_ops, tests, tests/face_cache, tests/mesh_oracles, tests/mutation_oracles) |
 | A scoped triangle allowance (`with_triangle_allowance`) for the meshes whose size is known before they are made: the analytic grids every cylinder, cone, sphere and torus band is meshed into (exactly), and planar triangulations (a simple outline's samples less two, two more per hole; an outline that is not simple charged what it took once made); one that would pass it is declined, with an error, before it is made (the overlap veto's refined levels hold their side's remaining triangles); NURBS patches and curved chart triangulations are not held to it; exact counts for every row kind, bit-identical meshes within it, scopes restored on exit, no effect outside a scope (tests) | `tessellate/planar.rs` |
@@ -1181,6 +1187,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | `log` → JS `console` bridge | `logging.rs` |
 | Panic capture for post-mortem diagnosis | `panics.rs` |
 | Deterministic reproduction bundles | `repro.rs` |
+| Native campaign replay from logical operands to returned batch handles | `repro/opseq81.rs` |
 | Entity lifecycle (delete / restore) | `bindings/lifecycle.rs` |
 | Persistent-naming bindings | `bindings/naming.rs` |
 | Holed-face integration tests | `bindings/holed_face_tests.rs` |
