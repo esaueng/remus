@@ -11067,7 +11067,12 @@ fn plane_closed_loops_separate(
             {
                 point_bounds(spline.control_points())
             }
-            _ => analytic_bounds(curve),
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Line
+            | EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => analytic_bounds(curve),
         }
     };
     let Some(boxes): Option<Vec<Bounds>> = sections

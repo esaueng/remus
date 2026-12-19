@@ -29,4 +29,4 @@ raise special_cases.production_lines +95 o-o2-3d torus disc-loop probe (a torus 
 raise mod.dispatch_returns.split_face_2d_impl +1 o-o2-3d torus meridian bands (a band along the ring cut across by section loops that wind the tube, ordered like levels on a cylinder wall), until torus faces move onto the arrangement
 raise special_cases.entry_points +1 o-o2-3d torus meridian bands, until torus faces move onto the arrangement
 raise special_cases.pub_fns +1 o-o2-3d torus meridian bands, until torus faces move onto the arrangement
-raise special_cases.production_lines +340 o-o2-3d torus meridian bands, until torus faces move onto the arrangement
+raise special_cases.production_lines +338 o-o2-3d torus meridian bands, until torus faces move onto the arrangement

@@ -3934,7 +3934,22 @@ fn restrict_curves_to_faces(
                 .min(ext_b.min_dimension())
                 .max(tol.linear * 1e3);
             let Some(n_fine) = fine_sample_count(approx_len, min_dim, N) else {
-                out.push(raw);
+                // Too fine a grid to afford: the curve is kept unread, for
+                // the face splitter to trim. Not when it is a closed circle
+                // proven to lie wholly inside a hole of the planar face of
+                // the pair: that holds no point of the face, and kept it
+                // would be cut into both faces (a narrow torus band's
+                // window asks for such a grid).
+                if !(closed
+                    && closed_circle_inside_plane_hole(
+                        topo,
+                        [(fa, surf_a), (fb, surf_b)],
+                        &raw,
+                        tol,
+                    ))
+                {
+                    out.push(raw);
+                }
                 continue;
             };
             // Sampling cannot tell a short real crossing from a graze. For a
@@ -5509,6 +5524,58 @@ fn torus_oval_box_arcs(
         return None;
     }
     Some(out_arcs)
+}
+
+/// Whether a closed section circle lies wholly inside one hole of the
+/// planar face of its pair, decided exactly
+/// ([`plane_section_certificate::PlaneSectionCertificate::section_inside_a_hole`]):
+/// the circle lies in the face's plane, comes nowhere within the band of
+/// the hole's edges, and is decided inside it. `false` for pairs without
+/// exactly one planar face, circles off that face's plane, and whatever
+/// the certificate cannot decide.
+fn closed_circle_inside_plane_hole(
+    topo: &Topology,
+    faces: [(FaceId, &FaceSurface); 2],
+    raw: &RawCurve,
+    tol: Tolerance,
+) -> bool {
+    let EdgeCurve::Circle(circle) = &raw.curve else {
+        return false;
+    };
+    let plane_of = |surface: &FaceSurface| match surface {
+        FaceSurface::Plane { normal, d } => Some((*normal, *d)),
+        FaceSurface::Nurbs(_)
+        | FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => None,
+    };
+    let [first, second] = faces;
+    let ((plane_face, (normal, d)), partner) = match (plane_of(first.1), plane_of(second.1)) {
+        (Some(plane), None) => ((first.0, plane), second.1),
+        (None, Some(plane)) => ((second.0, plane), first.1),
+        (Some(_), Some(_)) | (None, None) => return false,
+    };
+    let length = normal.length();
+    if !length.is_finite() || length <= 0.0 {
+        return false;
+    }
+    let unit_normal = normal * (1.0 / length);
+    let offset = (normal.dot(circle.center() - Point3::new(0.0, 0.0, 0.0)) - d) / length;
+    if offset.is_nan()
+        || offset.abs() > tol.linear
+        || circle.normal().cross(unit_normal).length() > tol.angular
+    {
+        return false;
+    }
+    plane_section_certificate::PlaneSectionCertificate::of_face(
+        topo,
+        plane_face,
+        &raw.curve,
+        Some(partner),
+        tol,
+    )
+    .is_some_and(|certificate| certificate.section_inside_a_hole())
 }
 
 /// Whether a closed section circle really crosses into the planar face of
@@ -13721,13 +13788,12 @@ mod tests {
         }
     }
 
-    /// A torus face 0.01 wide round the ring (a band between two meridian
-    /// circles, the whole tube) crossed by a holed round plate in `z = 0` along
-    /// the tube's outer equator: the crossing is shorter than both sample
-    /// grids' spacing unless the fine grid is sized by the band's width, and
-    /// the section was dropped (#2502 re-check).
-    #[test]
-    fn a_plane_section_crossing_a_narrow_torus_band_is_kept() {
+    /// Whether phase FF keeps the tube's outer equator (the circle of radius
+    /// 6 in `z = 0`) as a section of a torus face `2 · half_width` wide round
+    /// the ring (a band between two meridian circles, the whole tube) and a
+    /// round plate of radius 10 in `z = 0` holed to `hole`: one answer per
+    /// operand order.
+    fn narrow_torus_band_section_kept(half_width: f64, hole: f64) -> Vec<bool> {
         use remus_math::curves::Circle3D;
         use remus_math::surfaces::ToroidalSurface;
         use remus_topology::face::Face;
@@ -13748,7 +13814,7 @@ mod tests {
             assert!((c.evaluate(1.3) - torus.evaluate(u, 1.3)).length() < 1e-12);
             c
         };
-        let (u0, u1) = (PI / 24.0 - 0.005, PI / 24.0 + 0.005);
+        let (u0, u1) = (PI / 24.0 - half_width, PI / 24.0 + half_width);
         let section = Circle3D::new_with_ref(origin, z, 6.0, x).unwrap();
         let raw = RawCurve {
             curve: EdgeCurve::Circle(section.clone()),
@@ -13761,6 +13827,7 @@ mod tests {
         // Either sense of the loops gives one of the two bands; the narrow
         // one is the face whose extent leaves the rest of the ring out.
         let mut narrow = 0;
+        let mut answers = Vec::new();
         for forward in [true, false] {
             let mut topo = Topology::new();
             // A holed round plate: a square plate or a whole disc takes the
@@ -13776,7 +13843,7 @@ mod tests {
                     topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap())
                 };
                 let outer = ring(10.0, true);
-                let hole = ring(2.0, false);
+                let hole = ring(hole, false);
                 topo.add_face(Face::new(
                     outer,
                     vec![hole],
@@ -13830,12 +13897,40 @@ mod tests {
                     &mut FaceExtents::default(),
                 )
                 .unwrap();
-                // A closed circle the fine grid keeps is passed on whole, as
-                // every circle is; the face splitter trims it.
-                assert!(!kept.is_empty(), "the crossing at u = π/24 was dropped");
+                answers.push(!kept.is_empty());
             }
         }
         assert_eq!(narrow, 1, "one sense of the loops is the narrow band");
+        answers
+    }
+
+    /// A band 0.01 wide crossed by a plate holed to radius 2 along the tube's
+    /// outer equator: the crossing is shorter than both sample grids'
+    /// spacing unless the fine grid is sized by the band's width, and the
+    /// section was dropped (#2502 re-check). A closed circle the fine grid
+    /// keeps is passed on whole, as every circle is; the face splitter trims
+    /// it.
+    #[test]
+    fn a_plane_section_crossing_a_narrow_torus_band_is_kept() {
+        assert_eq!(
+            narrow_torus_band_section_kept(0.005, 2.0),
+            [true, true],
+            "the crossing at u = π/24 was dropped"
+        );
+        // A band 0.001 wide asks for a grid past the budget: the section is
+        // kept unread.
+        assert_eq!(narrow_torus_band_section_kept(0.0005, 2.0), [true, true]);
+    }
+
+    /// The same band 0.001 wide, its grid past the budget, against a plate
+    /// holed to radius 8: the equator lies wholly in the hole, holds no
+    /// point of the plate, and is dropped, as the in-budget grid dropped it
+    /// before the band's window sized it (#2502 second re-check).
+    #[test]
+    fn a_section_wholly_in_a_plate_hole_is_dropped_past_the_grid_budget() {
+        assert_eq!(narrow_torus_band_section_kept(0.0005, 8.0), [false, false]);
+        // Its in-budget neighbour, a band 0.01 wide.
+        assert_eq!(narrow_torus_band_section_kept(0.005, 8.0), [false, false]);
     }
 
     #[test]

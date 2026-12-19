@@ -3114,14 +3114,12 @@ pub(super) fn split_torus_meridian_bands(
     let close_tol = tol * 100.0;
     // Two boundary loops, or a whole torus: its fundamental polygon's seam
     // lines all collapse onto one point.
+    let seams_collapse = boundary_edges.iter().all(|e| {
+        matches!(e.curve_3d, EdgeCurve::Line) && (e.start_3d - e.end_3d).length() <= close_tol
+    });
     let inner = match original_inner_wires {
         [inner] if !inner.is_empty() => Some(inner),
-        [] if boundary_edges.iter().all(|e| {
-            matches!(e.curve_3d, EdgeCurve::Line) && (e.start_3d - e.end_3d).length() <= close_tol
-        }) =>
-        {
-            None
-        }
+        [] if seams_collapse => None,
         _ => return None,
     };
     if sections.is_empty() || boundary_edges.is_empty() || (inner.is_none() && sections.len() < 2) {

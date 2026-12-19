@@ -434,7 +434,7 @@ pub(super) fn section_proved_off_face(
         })
     };
     let off_band = |(lo, hi): (f64, f64)| {
-        if !(band_span.is_finite() && (0.0..TAU).contains(&band_span)) || !(hi >= lo) {
+        if !(band_span.is_finite() && (0.0..TAU).contains(&band_span) && hi >= lo) {
             return false;
         }
         let shifted = band_hi + (lo - band_hi).rem_euclid(TAU);
