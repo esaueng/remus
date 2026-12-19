@@ -792,7 +792,9 @@ fn probes(
         if ca == cb {
             continue;
         }
-        let samples = crate::tessellate::sample_edge_fixed(scratch, edge, 3)?;
+        // `edge_samples`, not the raw sampler: a straight edge samples to
+        // its two ends there, and index 1 would probe a corner.
+        let samples = edge_samples(scratch, edge, 3)?;
         let Some(&middle) = samples.get(1) else {
             continue;
         };
