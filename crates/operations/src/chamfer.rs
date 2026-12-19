@@ -143,12 +143,7 @@ pub(crate) fn chamfer_with_origins(
     }
     keeping_ridge_continuations(topo, solid, edges, |topo| {
         let planar = remus_topology::transaction::run_transacted(topo, |t| {
-            chamfer_core(
-                t,
-                solid,
-                edges,
-                ChamferRequest::Uniform(ChamferDistances::Symmetric(distance)),
-            )
+            chamfer_core(t, solid, edges, ChamferDistances::Symmetric(distance))
         });
         finish_with_curved_corner(topo, solid, edges, distance, planar)
     })
@@ -184,14 +179,60 @@ pub fn chamfer_distances(
                 .into(),
         });
     }
-    remus_topology::transaction::run_transacted(topo, |t| {
-        chamfer_core(t, solid, edges, ChamferRequest::PerChain(distances)).map(|(result, _)| result)
+    remus_topology::transaction::run_transacted(topo, |topo| {
+        let tol = Tolerance::new();
+        let ChamferInput {
+            before,
+            shell_face_ids,
+            face_polygons,
+            edge_to_faces,
+            curved_faces,
+            inner_wire_edges,
+            ..
+        } = chamfer_input(topo, solid)?;
+        if !curved_faces.is_empty() || !inner_wire_edges.is_empty() {
+            return Err(unsupported(
+                "independent chamfers require hole-free planar faces",
+            ));
+        }
+        let (specs, origins) = chain_bevels(
+            topo,
+            &shell_face_ids,
+            &face_polygons,
+            &edge_to_faces,
+            edges,
+            distances,
+            tol,
+        )?;
+        let assembly = assemble_solid_mixed_with_history(topo, &specs, tol)?;
+        // The assembler welds by model scale. A tiny bevel or a short
+        // miter can disappear while the remaining shell is still closed.
+        for (spec, face) in specs.iter().zip(&assembly.faces_by_spec) {
+            let face = face.ok_or_else(|| unsupported("assembly lost a chamfer face"))?;
+            let actual = wire_points(topo, topo.face(face)?.outer_wire())?;
+            if actual.len() != spec.vertices().len()
+                || spec
+                    .vertices()
+                    .iter()
+                    .any(|&p| !actual.iter().any(|&q| (p - q).length() <= tol.linear))
+            {
+                return Err(unsupported("assembly changed a chamfer boundary"));
+            }
+        }
+        finish_chamfer(
+            topo,
+            solid,
+            assembly,
+            origins,
+            before,
+            ChamferChecks {
+                all_convex: true,
+                all_concave: false,
+                twisted_bevel: false,
+            },
+        )
+        .map(|(result, _)| result)
     })
-}
-
-enum ChamferRequest<'a> {
-    Uniform(ChamferDistances),
-    PerChain(&'a [f64]),
 }
 
 /// Asymmetric chamfer: `d1` on the first adjacent face, `d2` on the second.
@@ -239,12 +280,7 @@ pub(crate) fn chamfer_asymmetric_with_origins(
     }
     keeping_ridge_continuations(topo, solid, edges, |topo| {
         let planar = remus_topology::transaction::run_transacted(topo, |t| {
-            chamfer_core(
-                t,
-                solid,
-                edges,
-                ChamferRequest::Uniform(ChamferDistances::Asymmetric { d1, d2 }),
-            )
+            chamfer_core(t, solid, edges, ChamferDistances::Asymmetric { d1, d2 })
         });
         if d1.to_bits() == d2.to_bits() {
             finish_with_curved_corner(topo, solid, edges, d1, planar)
@@ -336,18 +372,21 @@ impl ChamferDistances {
     }
 }
 
-/// Transaction body of the flat-bevel chamfer. The public entry points run it
-/// inside [`remus_topology::transaction::run_transacted`], so a refusal at any
-/// stage — including the closing validation gate — leaves the arena and the
-/// input solid exactly as they were instead of leaking the half-built result.
-#[allow(clippy::too_many_lines)]
-fn chamfer_core(
-    topo: &mut Topology,
-    solid: SolidId,
-    edges: &[EdgeId],
-    request: ChamferRequest<'_>,
-) -> Result<(SolidId, BlendFaceOrigins), crate::OperationsError> {
-    let tol = Tolerance::new();
+// Both bevel modes inspect the same source before building any faces.
+// Keeping their dispatch outside this pass leaves the independent chain
+// builder unreachable from clients of the uniform API alone.
+struct ChamferInput {
+    before: f64,
+    shell_face_ids: Vec<FaceId>,
+    edge_to_faces: HashMap<usize, Vec<FaceId>>,
+    face_polygons: HashMap<usize, FacePolygon>,
+    curved_faces: BTreeSet<usize>,
+    faces_at_vertex: BTreeMap<usize, BTreeSet<usize>>,
+    inner_wire_edges: BTreeSet<usize>,
+    inner_wire_vertices: BTreeSet<usize>,
+}
+
+fn chamfer_input(topo: &Topology, solid: SolidId) -> Result<ChamferInput, OperationsError> {
     crate::refuse_cavity_shells(topo, solid, OP)?;
 
     // Measured before anything is built so the closing gate can insist the
@@ -441,26 +480,40 @@ fn chamfer_core(
         );
     }
 
-    let distances = match request {
-        ChamferRequest::Uniform(distances) => distances,
-        ChamferRequest::PerChain(distances) => {
-            if !curved_faces.is_empty() || !inner_wire_edges.is_empty() {
-                return Err(unsupported(
-                    "independent chamfers require hole-free planar faces",
-                ));
-            }
-            let (specs, origins) = chain_bevels(
-                topo,
-                &shell_face_ids,
-                &face_polygons,
-                &edge_to_faces,
-                edges,
-                distances,
-                tol,
-            )?;
-            return assemble_chamfer(topo, solid, specs, origins, before, ChamferChecks::PerChain);
-        }
-    };
+    Ok(ChamferInput {
+        before,
+        shell_face_ids,
+        edge_to_faces,
+        face_polygons,
+        curved_faces,
+        faces_at_vertex,
+        inner_wire_edges,
+        inner_wire_vertices,
+    })
+}
+
+/// Transaction body of the flat-bevel chamfer. The public entry points run it
+/// inside [`remus_topology::transaction::run_transacted`], so a refusal at any
+/// stage — including the closing validation gate — leaves the arena and the
+/// input solid exactly as they were instead of leaking the half-built result.
+#[allow(clippy::too_many_lines)]
+fn chamfer_core(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    distances: ChamferDistances,
+) -> Result<(SolidId, BlendFaceOrigins), crate::OperationsError> {
+    let tol = Tolerance::new();
+    let ChamferInput {
+        before,
+        shell_face_ids,
+        edge_to_faces,
+        face_polygons,
+        curved_faces,
+        faces_at_vertex,
+        inner_wire_edges,
+        inner_wire_vertices,
+    } = chamfer_input(topo, solid)?;
 
     // Like fillet, silently skip non-manifold edges (shared by != 2 faces)
     // which commonly occur in boolean operation output.
@@ -1217,13 +1270,14 @@ fn chamfer_core(
         );
     }
 
-    assemble_chamfer(
+    let assembly = assemble_solid_mixed_with_history(topo, &result_specs, tol)?;
+    finish_chamfer(
         topo,
         solid,
-        result_specs,
+        assembly,
         result_spec_origins,
         before,
-        ChamferChecks::Uniform {
+        ChamferChecks {
             all_convex,
             all_concave,
             twisted_bevel,
@@ -1231,51 +1285,26 @@ fn chamfer_core(
     )
 }
 
-enum ChamferChecks {
-    Uniform {
-        all_convex: bool,
-        all_concave: bool,
-        twisted_bevel: bool,
-    },
-    PerChain,
+struct ChamferChecks {
+    all_convex: bool,
+    all_concave: bool,
+    twisted_bevel: bool,
 }
 
-fn assemble_chamfer(
+fn finish_chamfer(
     topo: &mut Topology,
     solid: SolidId,
-    result_specs: Vec<FaceSpec>,
+    assembly: crate::boolean::assembly::MixedAssemblyResult,
     result_spec_origins: Vec<FaceSpecOrigin>,
     before: f64,
     checks: ChamferChecks,
 ) -> Result<(SolidId, BlendFaceOrigins), OperationsError> {
-    let tol = Tolerance::new();
-    let assembly = assemble_solid_mixed_with_history(topo, &result_specs, tol)?;
     let result = assembly.solid;
-
-    let (all_convex, all_concave, twisted_bevel) = match checks {
-        ChamferChecks::Uniform {
-            all_convex,
-            all_concave,
-            twisted_bevel,
-        } => (all_convex, all_concave, twisted_bevel),
-        ChamferChecks::PerChain => {
-            // The assembler welds by model scale. A tiny bevel or a short
-            // miter can disappear while the remaining shell is still closed.
-            for (spec, face) in result_specs.iter().zip(&assembly.faces_by_spec) {
-                let face = face.ok_or_else(|| unsupported("assembly lost a chamfer face"))?;
-                let actual = wire_points(topo, topo.face(face)?.outer_wire())?;
-                if actual.len() != spec.vertices().len()
-                    || spec
-                        .vertices()
-                        .iter()
-                        .any(|&p| !actual.iter().any(|&q| (p - q).length() <= tol.linear))
-                {
-                    return Err(unsupported("assembly changed a chamfer boundary"));
-                }
-            }
-            (true, false, false)
-        }
-    };
+    let ChamferChecks {
+        all_convex,
+        all_concave,
+        twisted_bevel,
+    } = checks;
 
     analytic_tools::normalize_new_planar_wires(topo, solid, result)?;
 
