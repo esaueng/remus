@@ -9,12 +9,20 @@
 //!    hole, pocket, slot or chamfer, whose deletion adds material) or a
 //!    growth (every wound edge concave: the foot of a boss or pad, whose
 //!    deletion removes material). When they agree, the volume must change that way.
-//! 4. **Intrusion.** No edge of the result crosses the interior of a planar
-//!    result face it does not bound. A face that grew across the gap could
-//!    pass through material the deleted faces hid; this reads that directly.
-//!    Edges are read as their sample polygons, and a crossing within a
-//!    margin of a face's boundary (a ten-thousandth of the part's diagonal)
-//!    is not counted. Curved result faces are not read here.
+//! 4. **Intrusion.** No edge of the result crosses the interior of a result
+//!    face it does not bound. A face that grew across the gap could pass
+//!    through material the deleted faces hid; this reads that directly.
+//!    Edges are read as their sample polygons. A planar face is crossed where
+//!    a segment's ends lie on opposite sides of its plane; a cylinder, cone,
+//!    sphere or torus face where they lie on opposite sides of its carrier
+//!    (its signed implicit distance changes sign), the crossing refined onto
+//!    the carrier by bisection along the segment. A crossing within a margin
+//!    of a face's boundary (a ten-thousandth of the part's diagonal) is not
+//!    counted, and one is an intrusion only when the face's exact trim
+//!    (`surface_point_in_face`) holds it. Not read: a segment crossing a
+//!    curved carrier twice (it enters and leaves within one sample step),
+//!    crossings of NURBS faces, and the parts of an edge between its
+//!    samples.
 //! 5. **Cavities.** Every inner shell of the result lies inside its outer
 //!    shell. The routes carry a source's cavities over unchanged, and a
 //!    closure that pulls the outer boundary in (a pad holding a sealed void)
@@ -367,12 +375,6 @@ fn intrusion(topo: &Topology, solid: SolidId, margin: f64) -> Result<(), String>
     }
     for &face in &faces {
         let data = topo.face(face).map_err(|e| read(&e))?;
-        let FaceSurface::Plane { normal, .. } = data.surface() else {
-            continue;
-        };
-        let Ok(normal) = normal.normalize() else {
-            continue;
-        };
         let own: BTreeSet<EdgeId> = remus_topology::explorer::face_edges(topo, face)
             .map_err(|e| read(&e))?
             .into_iter()
@@ -385,18 +387,34 @@ fn intrusion(topo: &Topology, solid: SolidId, margin: f64) -> Result<(), String>
         let Some(&anchor) = all.first() else {
             continue;
         };
-        let (lo, hi) = bounds(&all);
+        let Some(carrier) = super::carrier::Carrier::of_face(data, anchor) else {
+            continue;
+        };
+        // The face's extent: its boundary's box for a plane, a box certainly
+        // holding it otherwise.
+        let (lo, hi) = match &carrier {
+            super::carrier::Carrier::Plane(_) => bounds(&all),
+            super::carrier::Carrier::Curved { .. } => {
+                let Some(sure) = sure_box(topo, face).map_err(|e| read(&e))? else {
+                    continue;
+                };
+                (sure.min, sure.max)
+            }
+        };
+        let side = |p: Point3| match &carrier {
+            super::carrier::Carrier::Plane(plane) => plane.offset(p),
+            super::carrier::Carrier::Curved { surface, .. } => surface.implicit(p),
+        };
         for (edge, points, elo, ehi) in &polylines {
             if own.contains(edge) || !overlaps(lo, hi, *elo, *ehi, margin) {
                 continue;
             }
             for pair in points.windows(2) {
-                let (da, db) = (normal.dot(pair[0] - anchor), normal.dot(pair[1] - anchor));
+                let (da, db) = (side(pair[0]), side(pair[1]));
                 if !((da > margin && db < -margin) || (da < -margin && db > margin)) {
                     continue;
                 }
-                let t = da / (da - db);
-                let crossing = pair[0] + (pair[1] - pair[0]) * t;
+                let crossing = crossing(pair[0], pair[1], da, &side);
                 if near_boundary(&boundary, crossing, margin) {
                     continue;
                 }
@@ -413,6 +431,28 @@ fn intrusion(topo: &Topology, solid: SolidId, margin: f64) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// Where the segment from `a` to `b` crosses the zero of `side`, which has
+/// the sign of `da` at `a` and the other sign at `b`: bisected for a curved
+/// carrier, exact for a plane (where `side` is linear).
+fn crossing(a: Point3, b: Point3, da: f64, side: &impl Fn(Point3) -> f64) -> Point3 {
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    let db = side(b);
+    let linear = da / (da - db);
+    let guess = a + (b - a) * linear;
+    if side(guess).abs() <= f64::EPSILON * (da.abs() + db.abs()) {
+        return guess;
+    }
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if (side(a + (b - a) * mid) > 0.0) == (da > 0.0) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    a + (b - a) * (0.5 * (lo + hi))
 }
 
 fn bounds(points: &[Point3]) -> (Point3, Point3) {
