@@ -1329,6 +1329,7 @@ fn try_circle_revolution_torus(
     // Partial turn: the input circle bounds the start; its rotated copy bounds
     // the end; the seam is the arc the profile vertex sweeps (an axis-centred
     // `Circle3D` arc whose CCW start→end span is exactly `angle`).
+    let (t0, t1) = crate::authoritative_edge_domain(edge, "partial torus start rim")?;
     let p0 = topo.vertex(profile_vid)?.point();
     let (seam_r, seam_z) = radial_axial(p0, axis_origin, axis);
     if seam_r < tol.linear {
@@ -1354,47 +1355,34 @@ fn try_circle_revolution_torus(
         "partial torus sweep seam",
     )?;
 
+    // Wind each disc CCW about its outward normal. The input edge can
+    // traverse its circle with decreasing parameters, while the generated
+    // end rim always has an increasing trim.
+    let sweep0 = axis
+        .cross(center - torus_center)
+        .normalize()
+        .map_err(crate::OperationsError::Math)?;
+    let start_normal = -sweep0;
+    let final_normal = rotate_vec(sweep0, axis, angle);
+    let start_fwd = (circ_normal.dot(start_normal) > 0.0) == (t1 > t0);
+    let end_fwd = end_normal.dot(final_normal) > 0.0;
+
+    // The ring torus has an outward natural normal. Its boundary must
+    // traverse each shared rim opposite the disc, for either profile winding.
     let wall_wire = Wire::new(
         vec![
-            OrientedEdge::new(profile_eid, true),
+            OrientedEdge::new(profile_eid, !start_fwd),
             OrientedEdge::new(seam_eid, true),
-            OrientedEdge::new(end_eid, false),
+            OrientedEdge::new(end_eid, !end_fwd),
             OrientedEdge::new(seam_eid, false),
         ],
         true,
     )
     .map_err(crate::OperationsError::Topology)?;
     let wall_wid = topo.add_wire(wall_wire);
-    // Orient the band outward at the tube's outer equator, mid-sweep.
-    let radial_c = (center - torus_center)
-        .normalize()
-        .map_err(crate::OperationsError::Math)?;
-    let outer0 = center + radial_c * radius;
-    let probe = rotate_point(outer0, axis_origin, axis, angle / 2.0);
-    let (pu, pv) = surface.project_point(probe);
-    let nat = surface.normal(pu, pv);
-    let out_probe = probe - (axis_origin + axis * axis.dot(probe - axis_origin));
-    let wall_reversed = nat.dot(out_probe) < 0.0;
     let mut faces = Vec::with_capacity(3);
-    faces.push(if wall_reversed {
-        topo.add_face(Face::new_reversed(
-            wall_wid,
-            vec![],
-            FaceSurface::Torus(surface),
-        ))
-    } else {
-        topo.add_face(Face::new(wall_wid, vec![], FaceSurface::Torus(surface)))
-    });
+    faces.push(topo.add_face(Face::new(wall_wid, vec![], FaceSurface::Torus(surface))));
 
-    // End caps: planar discs whose outward normals oppose (start) and follow
-    // (end) the sweep direction; each is bounded by its full profile circle,
-    // wound CCW about the cap normal.
-    let sweep0 = axis
-        .cross(center - torus_center)
-        .normalize()
-        .map_err(crate::OperationsError::Math)?;
-    let start_normal = -sweep0;
-    let start_fwd = circ_normal.dot(start_normal) > 0.0;
     let start_wire = Wire::new(vec![OrientedEdge::new(profile_eid, start_fwd)], true)
         .map_err(crate::OperationsError::Topology)?;
     let start_wid = topo.add_wire(start_wire);
@@ -1406,8 +1394,6 @@ fn try_circle_revolution_torus(
             d: dot_normal_point(start_normal, p0),
         },
     )));
-    let final_normal = rotate_vec(sweep0, axis, angle);
-    let end_fwd = end_normal.dot(final_normal) > 0.0;
     let end_wire = Wire::new(vec![OrientedEdge::new(end_eid, end_fwd)], true)
         .map_err(crate::OperationsError::Topology)?;
     let end_wid = topo.add_wire(end_wire);
@@ -3222,6 +3208,115 @@ mod tests {
             (vol - expected).abs() / expected < 1e-9,
             "torus sector volume {expected}, got {vol}"
         );
+    }
+
+    #[test]
+    fn partial_circle_rims_and_mass_are_independent_of_winding() {
+        use remus_math::curves::Circle3D;
+        use std::f64::consts::TAU;
+
+        let (major, minor) = (5.0, 1.0);
+        for (origin, radial, axis, angle, phase) in [
+            (
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                2.8_f64,
+                0.0,
+            ),
+            (
+                Point3::new(-13.0, 9.0, 17.0),
+                Vec3::new(0.6, 0.64, -0.48),
+                Vec3::new(0.8, -0.48, 0.36),
+                1.5 * PI,
+                0.7,
+            ),
+        ] {
+            let sweep = axis.cross(radial);
+            let base = origin + axis * 2.0;
+            let center = base + radial * major;
+            let end_sweep = sweep * angle.cos() - radial * angle.sin();
+            let end_center = base + (radial * angle.cos() + sweep * angle.sin()) * major;
+            for (up, span, forward) in [
+                (axis, TAU, true),
+                (-axis, TAU, true),
+                (axis, -TAU, true),
+                (axis, TAU, false),
+            ] {
+                let mut topo = Topology::new();
+                let circle =
+                    Circle3D::with_axes(center, radial.cross(up), minor, radial, up).unwrap();
+                let vertex =
+                    topo.add_vertex(Vertex::new(circle.evaluate(phase), Tolerance::new().linear));
+                let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(circle));
+                edge.set_trim(Some((phase, phase + span)));
+                let rim = topo.add_edge(edge);
+                let wire =
+                    topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, forward)], true).unwrap());
+                let (normal, d) = remus_topology::builder::wire_plane(&topo, wire).unwrap();
+                let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Plane { normal, d }));
+                let solid = revolve(&mut topo, face, origin, axis, angle).unwrap();
+                let report = crate::validate::validate_solid(&topo, solid).unwrap();
+                assert!(
+                    report.is_valid(),
+                    "{angle}, {up:?}, {span}, {forward}: {report:?}"
+                );
+
+                let shell = topo
+                    .shell(topo.solid(solid).unwrap().outer_shell())
+                    .unwrap();
+                assert_eq!(shell.faces().len(), 3);
+                let mut caps = 0;
+                for &fid in shell.faces() {
+                    let cap = topo.face(fid).unwrap();
+                    let FaceSurface::Plane { normal, d } = cap.surface() else {
+                        assert!(matches!(cap.surface(), FaceSurface::Torus(_)));
+                        assert!(!cap.is_reversed());
+                        continue;
+                    };
+                    caps += 1;
+                    let edges = topo.wire(cap.outer_wire()).unwrap().edges();
+                    assert_eq!(edges.len(), 1);
+                    let usage = edges[0];
+                    let (point, outward) = if usage.edge() == rim {
+                        (center, -sweep)
+                    } else {
+                        (end_center, end_sweep)
+                    };
+                    assert!((cap.effective_plane_normal().unwrap() - outward).length() < 1e-12);
+                    assert!((dot_normal_point(*normal, point) - d).abs() < 1e-12);
+                    let edge = topo.edge(usage.edge()).unwrap();
+                    let EdgeCurve::Circle(c) = edge.curve() else {
+                        unreachable!()
+                    };
+                    let (a, b) = edge.strict_domain().unwrap();
+                    let turn = (c.evaluate(a) - point).cross(c.evaluate(a + (b - a) / 4.0) - point);
+                    assert_eq!(turn.dot(*normal) > 0.0, usage.is_forward());
+                }
+                assert_eq!(caps, 2);
+
+                // dV = (R + x) dA du. The disc's second moment is A r²/4,
+                // so its volume-weighted radius is R + r²/(4R).
+                let volume = PI * minor * minor * major * angle;
+                let centroid = base
+                    + (radial * angle.sin() + sweep * (1.0 - angle.cos()))
+                        * ((major + minor * minor / (4.0 * major)) / angle);
+                let props = crate::measure::mass_properties(&topo, solid).unwrap();
+                let measured = crate::measure::solid_volume(&topo, solid, 0.01).unwrap();
+                let area = TAU * minor * (major * angle + minor);
+                let surface = crate::measure::solid_surface_area(&topo, solid, 0.01).unwrap();
+                assert!((surface - area).abs() < area * 1e-9, "{surface} vs {area}");
+                assert!((props.mass - volume).abs() < volume * 1e-9, "{props:?}");
+                assert!(
+                    (measured - volume).abs() < volume * 1e-9,
+                    "{measured} vs {volume}"
+                );
+                assert!(
+                    (props.center - centroid).length() < 1e-9,
+                    "{props:?} vs {centroid:?}"
+                );
+            }
+        }
     }
 
     #[test]
