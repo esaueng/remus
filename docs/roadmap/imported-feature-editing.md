@@ -54,7 +54,7 @@ built fresh at the edited dimension (relative error under `1e-6`).
 | Fillet, boss foot (concave torus) | all three routes | radius: `resize_blend` |
 | Chamfer, straight edge | `defeature`, blend group | distance: **refused** (`resize_blend` reads the plane as a non-blend) |
 | Chamfer, hole rim | not tested: `chamfer` refuses to create one on an inner wire | — |
-| Pipe-tee seam fillet (runs out at both ends) | **refused** by every route | **refused** |
+| Pipe-tee seam fillet (runs out at both ends) | `delete_faces` (since Phase 2b) | **refused** |
 
 The three delete routes are `defeature`, `remove_blends`, and
 `recognize_blend_cluster` followed by `remove_blend_cluster`.
@@ -259,8 +259,29 @@ Phase 2 lands in slices:
   every planar result face's interior; curved faces are not read yet. The
   feature matrix gains a `delete/delete_faces` row per case: every case but
   the two pipe-tee fillets passes, the through slot included.
-- **2b:** analytic kept faces (step 3's exact pairs, run-out vertices),
-  which the pipe-tee fillets need.
+- **2b (done):** analytic kept faces (planes, cylinders, cones, spheres and
+  tori). New edges are arcs of the exact curves two kept carriers meet
+  along (step 3's pairs: plane × plane, plane × cylinder in lines, a circle
+  or an ellipse, plane × sphere, plane × cone and plane × torus square to
+  the axis, and the quadric and coaxial pairs `analytic_intersection`
+  solves in closed form); any other pair, or a NURBS kept face, refuses
+  `unsupported_neighbour` naming it. Step 7's criterion is topological: an
+  arc is admissible when it and the wound run it replaces bound a patch of
+  the face's carrier, so they wind zero times round its axis (and a torus's
+  tube), and likewise on the other face when the rest of the loop lies on
+  it alone. Exactly one admissible arc is used; zero or several refuse
+  `ambiguous_closure` (a sphere or plane, which winds round nothing, cannot
+  tell the two arcs of a circle apart). Run-out vertices on their kept
+  carriers stay; others slide along a kept edge's line, circle or ellipse
+  to the next kept carrier in closed form. Kept conics whose ends moved are
+  re-cut on their own curve. The intrusion check reads curved faces too,
+  by the sign of the carrier's implicit along each edge and the face's
+  exact trim. Both pipe-tee fillet rows of the feature matrix pass, and the
+  corpus job deletes each recognized feature and blend group with
+  `delete_faces` on a normalized copy. The corpus's pipe-tee bore deletes
+  still refuse: the imported run bore is split into patches whose shared
+  edges end on the deleted seam, which the closure would have to merge
+  across the hole.
 - **2c:** the independent witness rung (step 8).
 - WASM bindings follow with Phase 6.
 

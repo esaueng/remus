@@ -9,12 +9,20 @@
 //!    hole, pocket, slot or chamfer, whose deletion adds material) or a
 //!    growth (every wound edge concave: the foot of a boss or pad, whose
 //!    deletion removes material). When they agree, the volume must change that way.
-//! 4. **Intrusion.** No edge of the result crosses the interior of a planar
-//!    result face it does not bound. A face that grew across the gap could
-//!    pass through material the deleted faces hid; this reads that directly.
-//!    Edges are read as their sample polygons, and a crossing within a
-//!    margin of a face's boundary (a ten-thousandth of the part's diagonal)
-//!    is not counted. Curved result faces are not read here.
+//! 4. **Intrusion.** No edge of the result crosses the interior of a result
+//!    face it does not bound. A face that grew across the gap could pass
+//!    through material the deleted faces hid; this reads that directly.
+//!    Edges are read as their sample polygons. A planar face is crossed where
+//!    a segment's ends lie on opposite sides of its plane; a cylinder, cone,
+//!    sphere or torus face where they lie on opposite sides of its carrier
+//!    (its signed implicit distance changes sign), the crossing refined onto
+//!    the carrier by bisection along the segment. A crossing within a margin
+//!    of a face's boundary (a ten-thousandth of the part's diagonal) is not
+//!    counted, and one is an intrusion only when the face's exact trim
+//!    (`surface_point_in_face`) holds it. Not read: a segment crossing a
+//!    curved carrier twice (it enters and leaves within one sample step),
+//!    crossings of NURBS faces, and the parts of an edge between its
+//!    samples.
 //! 5. **Cavities.** Every inner shell of the result lies inside its outer
 //!    shell. The routes carry a source's cavities over unchanged, and a
 //!    closure that pulls the outer boundary in (a pad holding a sealed void)
@@ -31,6 +39,7 @@
 use std::collections::BTreeSet;
 
 use remus_math::aabb::Aabb3;
+use remus_math::compact_sort::CompactSort;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -38,6 +47,7 @@ use remus_topology::edge::EdgeId;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::{Solid, SolidId};
 
+use super::carrier::Carrier;
 use crate::OperationsError;
 use crate::copy::copy_solid_between_with_entity_map;
 use crate::error_payloads::DeleteFacesError;
@@ -367,12 +377,6 @@ fn intrusion(topo: &Topology, solid: SolidId, margin: f64) -> Result<(), String>
     }
     for &face in &faces {
         let data = topo.face(face).map_err(|e| read(&e))?;
-        let FaceSurface::Plane { normal, .. } = data.surface() else {
-            continue;
-        };
-        let Ok(normal) = normal.normalize() else {
-            continue;
-        };
         let own: BTreeSet<EdgeId> = remus_topology::explorer::face_edges(topo, face)
             .map_err(|e| read(&e))?
             .into_iter()
@@ -385,18 +389,29 @@ fn intrusion(topo: &Topology, solid: SolidId, margin: f64) -> Result<(), String>
         let Some(&anchor) = all.first() else {
             continue;
         };
-        let (lo, hi) = bounds(&all);
+        let Some(carrier) = super::carrier::Carrier::of_face(data, anchor) else {
+            continue;
+        };
+        // The face's extent: its boundary's box for a plane, a box certainly
+        // holding it otherwise.
+        let (lo, hi) = match &carrier {
+            super::carrier::Carrier::Plane(_) => bounds(&all),
+            super::carrier::Carrier::Curved { .. } => {
+                let Some(sure) = sure_box(topo, face).map_err(|e| read(&e))? else {
+                    continue;
+                };
+                (sure.min, sure.max)
+            }
+        };
+        let side = |p: Point3| match &carrier {
+            super::carrier::Carrier::Plane(plane) => plane.offset(p),
+            super::carrier::Carrier::Curved { surface, .. } => surface.implicit(p),
+        };
         for (edge, points, elo, ehi) in &polylines {
             if own.contains(edge) || !overlaps(lo, hi, *elo, *ehi, margin) {
                 continue;
             }
-            for pair in points.windows(2) {
-                let (da, db) = (normal.dot(pair[0] - anchor), normal.dot(pair[1] - anchor));
-                if !((da > margin && db < -margin) || (da < -margin && db > margin)) {
-                    continue;
-                }
-                let t = da / (da - db);
-                let crossing = pair[0] + (pair[1] - pair[0]) * t;
+            for crossing in crossings(&carrier, points, margin, &side) {
                 if near_boundary(&boundary, crossing, margin) {
                     continue;
                 }
@@ -413,6 +428,123 @@ fn intrusion(topo: &Topology, solid: SolidId, margin: f64) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// Where the edge sampled at `points` crosses `carrier` from one side to the
+/// other by more than `margin`. A straight edge (two points) against a
+/// curved carrier is met exactly, at the roots of the line and the carrier:
+/// a chord whose ends both lie outside a cylinder, sphere, cone or torus can
+/// still pass through it twice. Every other edge is read sample by sample.
+pub(super) fn crossings(
+    carrier: &Carrier,
+    points: &[Point3],
+    margin: f64,
+    side: &impl Fn(Point3) -> f64,
+) -> Vec<Point3> {
+    let mut out = Vec::new();
+    let opposite =
+        |da: f64, db: f64| (da > margin && db < -margin) || (da < -margin && db > margin);
+    if let ([a, b], Carrier::Curved { .. }) = (points, carrier) {
+        let length = (*b - *a).length();
+        let Ok(direction) = (*b - *a).normalize() else {
+            return out;
+        };
+        let Carrier::Curved { surface, .. } = carrier else {
+            return out;
+        };
+        // The implicit is a signed distance, so along the line it passes
+        // `±margin` only where the line meets the carrier offset by the
+        // margin. Cut at those roots (and the carrier's own, and the ends),
+        // each piece lies wholly past `+margin`, wholly past `−margin`, or
+        // wholly within, and is read once at its middle. A crossing is where
+        // the pieces past the margin change side; it lies in the gap between
+        // them, at every one of the carrier's roots there. Nothing is sampled or stepped,
+        // so a shallow chord or a torus tube whose deepest point is far from
+        // any middle is read alike, and nothing asks whether the line lies
+        // on the carrier: one that does reads within the margin throughout.
+        // Every root is taken unfiltered: a spurious one only splits a piece
+        // in two, while a missed one could hide a change of side.
+        let inside = |t: f64| t.is_finite() && t > 0.0 && t < length;
+        let own: Vec<f64> = super::carrier::line_roots(carrier, *a, direction, margin)
+            .into_iter()
+            .filter(|&t| inside(t))
+            .collect();
+        let mut breaks: Vec<f64> = vec![0.0, length];
+        breaks.extend(own.iter().copied());
+        for level in [margin, -margin] {
+            if let Some(offset) = surface.level_set(level) {
+                breaks.extend(
+                    super::carrier::line_roots(&offset, *a, direction, margin)
+                        .into_iter()
+                        .filter(|&t| inside(t)),
+                );
+            }
+        }
+        breaks.compact_sort_by(f64::total_cmp);
+        breaks.dedup();
+        let at = |t: f64| *a + direction * t;
+        // The last piece past the margin: its side and where it ended.
+        let mut last: Option<(bool, f64)> = None;
+        for pair in breaks.windows(2) {
+            let reading = side(at(0.5 * (pair[0] + pair[1])));
+            let outside = if reading > margin {
+                true
+            } else if reading < -margin {
+                false
+            } else {
+                continue;
+            };
+            if let Some((was, from)) = last
+                && was != outside
+            {
+                // Every root of the carrier in the gap: the line may cross
+                // it there more than once (in and out of a tube on the way),
+                // and a face's trim may hold any of them.
+                let to = pair[0];
+                let before = out.len();
+                out.extend(
+                    own.iter()
+                        .copied()
+                        .filter(|&t| t >= from && t <= to)
+                        .map(at),
+                );
+                if out.len() == before {
+                    out.push(at(0.5 * (from + to)));
+                }
+            }
+            last = Some((outside, pair[1]));
+        }
+        return out;
+    }
+    for pair in points.windows(2) {
+        let (da, db) = (side(pair[0]), side(pair[1]));
+        if opposite(da, db) {
+            out.push(crossing(pair[0], pair[1], da, side));
+        }
+    }
+    out
+}
+
+/// Where the segment from `a` to `b` crosses the zero of `side`, which has
+/// the sign of `da` at `a` and the other sign at `b`: bisected for a curved
+/// carrier, exact for a plane (where `side` is linear).
+fn crossing(a: Point3, b: Point3, da: f64, side: &impl Fn(Point3) -> f64) -> Point3 {
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    let db = side(b);
+    let linear = da / (da - db);
+    let guess = a + (b - a) * linear;
+    if side(guess).abs() <= f64::EPSILON * (da.abs() + db.abs()) {
+        return guess;
+    }
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if (side(a + (b - a) * mid) > 0.0) == (da > 0.0) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    a + (b - a) * (0.5 * (lo + hi))
 }
 
 fn bounds(points: &[Point3]) -> (Point3, Point3) {
