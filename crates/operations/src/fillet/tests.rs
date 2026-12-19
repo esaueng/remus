@@ -3245,3 +3245,55 @@ fn planar_contact_chord_sag_is_the_contact_sagitta() {
     let expected = rho * (1.0 - std::f64::consts::FRAC_PI_4.cos());
     assert!((sag - expected).abs() < 1e-12, "sag {sag} vs {expected}");
 }
+
+/// A small placed blank loses digits in the difference between two contact
+/// positions. Its tangent ball still has the radius of the shared arcs.
+#[test]
+fn rounded_box_corner_balls_match_the_arcs_after_placement() {
+    use remus_math::mat::Mat4;
+    use std::f64::consts::PI;
+
+    for scale in [0.1, 1.0] {
+        let (a, b, c, r) = (20.0 * scale, 10.0 * scale, 8.0 * scale, 2.0 * scale);
+        let (u, v, w) = (a - 2.0 * r, b - 2.0 * r, c - 2.0 * r);
+        let expected = u * v * w
+            + 2.0 * r * (u * v + v * w + w * u)
+            + PI * r * r * (u + v + w)
+            + (4.0 / 3.0) * PI * r * r * r;
+        let shift = Mat4::translation(12_500.0, -8_600.0, 3_072.0);
+        for move_first in [false, true] {
+            let mut topo = Topology::new();
+            let blank = crate::primitives::make_box(&mut topo, a, b, c).unwrap();
+            if move_first {
+                crate::transform::transform_solid(&mut topo, blank, &shift).unwrap();
+            }
+            let edges = solid_edges(&topo, blank).unwrap();
+            let body = crate::blend_ops::fillet_cascade(&mut topo, blank, &edges, r)
+                .unwrap()
+                .solid;
+            if !move_first {
+                crate::transform::transform_solid(&mut topo, body, &shift).unwrap();
+            }
+            let mut corners = 0;
+            for id in solid_faces(&topo, body).unwrap() {
+                let face = topo.face(id).unwrap();
+                if let FaceSurface::Sphere(sphere) = face.surface() {
+                    corners += 1;
+                    assert_eq!(sphere.radius().to_bits(), r.to_bits());
+                    for oe in topo.wire(face.outer_wire()).unwrap().edges() {
+                        let EdgeCurve::Circle(c) = topo.edge(oe.edge()).unwrap().curve() else {
+                            panic!("expected an analytic corner arc");
+                        };
+                        assert_eq!(c.radius().to_bits(), sphere.radius().to_bits());
+                    }
+                }
+            }
+            assert_eq!(corners, 8);
+            let volume = crate::measure::mass_properties(&topo, body).unwrap().mass;
+            assert!(
+                (volume - expected).abs() <= 1e-10 * expected,
+                "scale {scale}, move first {move_first}, {volume} vs {expected}"
+            );
+        }
+    }
+}
