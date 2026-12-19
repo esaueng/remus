@@ -5665,6 +5665,28 @@ impl CylinderRowNormal {
             };
             value
         };
+        // For constant density the whole list of rounded increments repeats in
+        // every axial cell. Replay it without regrouping a single addition.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !AREA_ONLY && cells > 1 {
+            let mut terms =
+                [(0.0, 0.0, Vec3::new(0.0, 0.0, 0.0)); remus_math::quadrature::MAX_ORDER];
+            let terms = &mut terms[..gauss.len()];
+            for (term, gp) in terms.iter_mut().zip(gauss) {
+                let weight = u_weight * gp.w * u_scale * half;
+                *term = (weight * length, weight * density / 3.0, normal * weight);
+            }
+            for _ in 0..cells {
+                for &(area, volume, flux) in terms.iter() {
+                    acc.area += area;
+                    acc.vol += volume;
+                    acc.nx += flux.x();
+                    acc.ny += flux.y();
+                    acc.nz += flux.z();
+                }
+            }
+            return true;
+        }
         for _ in 0..cells {
             for gp in gauss {
                 let weight = u_weight * gp.w * u_scale * half;
@@ -6190,6 +6212,58 @@ impl RepeatedSpanNodes {
     }
 }
 
+/// Consecutive longitudes of a spherical polygon often span the same
+/// latitudes. Keep one window of Gauss weights and trigonometric values.
+/// Key the exact inputs to the node calculation, including signed zeros.
+/// The order is fixed for the lifetime of this table (one integration).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct LatitudeNodes {
+    window: Option<(u64, u64, usize)>,
+    nodes: Vec<(f64, f64, f64)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LatitudeNodes {
+    fn add_window<const AREA_ONLY: bool>(
+        &mut self,
+        acc: &mut Accumulator,
+        sphere: &remus_math::surfaces::SphericalSurface,
+        (u, weight, scale): (f64, f64, f64),
+        (start, width, cells): (f64, f64, usize),
+        gauss: &[GaussPoint],
+        reference: Point3,
+    ) -> bool {
+        let key = (start.to_bits(), width.to_bits(), cells);
+        if self.window.replace(key) != Some(key) {
+            self.nodes.clear();
+            return false;
+        }
+        let half = width / 2.0;
+        if self.nodes.is_empty() {
+            for i in 0..cells {
+                let mid = width.fma(i as f64, start) + half;
+                for gp in gauss {
+                    let (sin, cos) = half.fma(gp.x, mid).sin_cos();
+                    self.nodes.push((sin, cos, gp.w));
+                }
+            }
+        }
+        let (su, cu) = u.sin_cos();
+        let (x, y, z) = (sphere.x_axis(), sphere.y_axis(), sphere.z_axis());
+        let r = sphere.radius();
+        for &(sv, cv, w) in &self.nodes {
+            let (p, _) = sphere.point_and_normal_trig(su, cu, sv, cv);
+            // Match SphericalSurface's partials, including multiplication
+            // order. The analytic unit normal would round differently.
+            let du = x * (-r * cv * su) + y * (r * cv * cu);
+            let dv = x * (-r * sv * cu) + y * (-r * sv * su) + z * (r * cv);
+            acc.add_sample::<AREA_ONLY>(p, du, dv, weight * w * scale * half, reference);
+        }
+        true
+    }
+}
+
 /// Static sample expansion keeps the ordinary loop's original direct call.
 macro_rules! quadrature_sample {
     // The browser shares the rectangular adaptive integrator for the other
@@ -6203,6 +6277,14 @@ macro_rules! quadrature_sample {
         carrier
     }};
     (cylinder; adaptive $surface:ident) => { $surface };
+    (sphere; init $nodes:ident) => {
+        let mut $nodes = LatitudeNodes::default();
+    };
+    (sphere; window $nodes:ident, $area:ident, $acc:expr, $surface:expr,
+        $row:expr, $window:expr, $gauss:expr, $reference:expr, $scratch:expr) => {
+        $nodes.add_window::<$area>($acc, $surface, $row, $window, $gauss, $reference)
+    };
+    (sphere; $($args:tt)*) => { quadrature_sample!(fresh; $($args)*) };
     (fresh; window $($args:tt)*) => { false };
     (cylinder; window $row:ident, $area:ident, $($args:expr),+) => {
         $row.add_window::<_, $area>($($args),+)
@@ -6320,9 +6402,12 @@ fn integrate_sliced_request(
 /// bore wall 0.16 % short of their closed form.
 macro_rules! define_parametric_integrator {
     ($name:ident, $sampler:ident) => {
+        define_parametric_integrator!($name, $sampler, [S: ParametricSurface,], S);
+    };
+    ($name:ident, $sampler:ident, [$($generic:tt)*], $surface:ty) => {
 #[allow(clippy::cast_precision_loss)]
-fn $name<S: ParametricSurface, const AREA_ONLY: bool>(
-    surface: &S,
+fn $name<$($generic)* const AREA_ONLY: bool>(
+    surface: &$surface,
     u_range: (f64, f64),
     v_range: (f64, f64),
     rule: IntegrationRule<'_>,
@@ -6501,6 +6586,13 @@ fn $name<S: ParametricSurface, const AREA_ONLY: bool>(
 
 define_parametric_integrator!(integrate_parametric, fresh);
 define_parametric_integrator!(integrate_cylinder_parametric, cylinder);
+#[cfg(not(target_arch = "wasm32"))]
+define_parametric_integrator!(
+    integrate_sphere_parametric,
+    sphere,
+    [],
+    remus_math::surfaces::SphericalSurface
+);
 
 /// How many distinct v windows [`NurbsRows`] keeps tables for.
 const NURBS_ROW_WINDOWS: usize = 4;
