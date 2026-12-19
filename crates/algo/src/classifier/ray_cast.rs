@@ -1255,22 +1255,11 @@ fn segment_distance(p: Point3, a: Point3, b: Point3) -> f64 {
 /// the polylines are chained by endpoint matching. Closed curved edges
 /// (full circles) get dense sampling; open curved edges get interior
 /// samples for better coverage.
-fn wire_polygon(
+pub(super) fn wire_polygon(
     topo: &Topology,
     wire_id: remus_topology::wire::WireId,
 ) -> Result<Vec<Point3>, AlgoError> {
     wire_polygon_arcs(topo, wire_id).map(|(verts, _)| verts)
-}
-
-/// Whether the faces of a solid lie left of their stored loops looking down
-/// their stored surface normals, read off its planar faces as the classifier
-/// reads its sphere trims ([`super::sphere_patch::shell_winds_left`]).
-/// `None` when no planar loop measures it, two disagree, or a loop cannot
-/// be read.
-pub fn faces_wind_left(topo: &Topology, faces: &[remus_topology::face::FaceId]) -> Option<bool> {
-    super::sphere_patch::shell_winds_left(topo, faces, |wire| wire_polygon(topo, wire))
-        .ok()
-        .flatten()
 }
 
 /// [`wire_polygon`] with, for each segment from `verts[i]` to the next
@@ -1416,9 +1405,14 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
     crate::perf::bump_ray_geom_build();
     let faces = remus_topology::explorer::solid_faces(topo, solid)?;
     let mut result = Vec::with_capacity(faces.len());
-    // Which side of its loops the shell's faces lie on, read once from its
-    // planar faces when a sphere face needs it.
-    let mut shell_left: Option<Option<bool>> = None;
+    // Which side of its loops each shell's faces lie on, read once from the
+    // shells holding a sphere face when the first sphere face needs it.
+    let mut sphere_windings: Option<
+        remus_math::det_hash::DetHashMap<
+            remus_topology::face::FaceId,
+            super::sphere_patch::ShellWinding,
+        >,
+    > = None;
 
     for &fid in &faces {
         let face = topo.face(fid)?;
@@ -1814,15 +1808,15 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
         }
 
         if let remus_topology::face::FaceSurface::Sphere(sphere) = face.surface() {
-            let left = match shell_left {
-                Some(left) => left,
-                None => *shell_left.insert(super::sphere_patch::shell_winds_left(
-                    topo,
-                    &faces,
-                    |wire| wire_polygon(topo, wire),
-                )?),
-            };
-            if let Some(left) = left
+            if sphere_windings.is_none() {
+                let mut windings = remus_math::det_hash::DetHashMap::default();
+                super::sphere_patch::sphere_face_windings(topo, solid, &mut windings)?;
+                sphere_windings = Some(windings);
+            }
+            if let Some(left) = sphere_windings
+                .as_ref()
+                .and_then(|windings| windings.get(&fid))
+                .and_then(|winding| winding.left())
                 && let Some(trim) =
                     super::sphere_patch::SphereTrim::build(topo, face, sphere, left)?
             {
