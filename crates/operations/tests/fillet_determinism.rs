@@ -1,4 +1,4 @@
-//! Cross-process determinism gate for the rolling-ball fillet.
+//! Cross-process and same-arena determinism gates for the rolling-ball fillet.
 //!
 //! The fillet's adjacency, setback and contact tables were std
 //! `HashMap`/`HashSet`, whose per-process random seed reached the iteration
@@ -135,4 +135,64 @@ fn l_bracket_fillet_is_byte_identical_across_processes() {
 #[test]
 fn box_v2_fillet_is_byte_identical_across_processes() {
     assert_cross_process_identical("box_v2");
+}
+
+/// Rebuilding in the same arena shifts every vertex index. The rolling ball
+/// must still emit the same corner caps in the same order: changing the order
+/// of otherwise identical contributions changes the last bits of the sums.
+#[test]
+fn convex_bracket_fillets_repeat_across_arena_offsets() {
+    use remus_math::vec::{Point3, Vec3};
+    use remus_topology::explorer::solid_faces;
+    use remus_topology::face::FaceSurface;
+
+    fn build(topo: &mut Topology) -> (u64, u64, Vec<Point3>) {
+        let t = 2.6;
+        let outline = [(0., 0.), (8.3, 0.), (8.3, t), (t, t), (t, 7.8), (0., 7.8)];
+        let profile = remus_topology::builder::make_planar_face(
+            topo,
+            &outline.map(|(x, y)| Point3::new(x, y, 0.0)),
+            1e-7,
+        )
+        .unwrap();
+        let blank = remus_operations::extrude::extrude_preserving_curves(
+            topo,
+            profile,
+            Vec3::new(0.0, 0.0, 1.0),
+            3.4,
+        )
+        .unwrap();
+        // Both rims and every upright except the reentrant one.
+        let mut edges = solid_edges(topo, blank).unwrap();
+        edges.retain(|&id| {
+            let edge = topo.edge(id).unwrap();
+            ![edge.start(), edge.end()].into_iter().all(|vertex| {
+                let p = topo.vertex(vertex).unwrap().point();
+                (p.x() - t).abs() < 1e-9 && (p.y() - t).abs() < 1e-9
+            })
+        });
+        assert_eq!(edges.len(), 17);
+        let solid = remus_operations::blend_ops::fillet_cascade(topo, blank, &edges, 0.82)
+            .unwrap()
+            .solid;
+        let caps: Vec<_> = solid_faces(topo, solid)
+            .unwrap()
+            .into_iter()
+            .filter_map(|face| match topo.face(face).unwrap().surface() {
+                FaceSurface::Sphere(sphere) => Some(sphere.center()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(caps.len(), 10);
+        let mass = remus_operations::measure::mass_properties(topo, solid)
+            .unwrap()
+            .mass;
+        let area =
+            remus_operations::measure::solid_area_with_ruled_walls(topo, solid, 1e-4).unwrap();
+        (mass.to_bits(), area.to_bits(), caps)
+    }
+
+    let mut topo = Topology::new();
+    let first = build(&mut topo);
+    assert_eq!(build(&mut topo), first);
 }
