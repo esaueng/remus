@@ -376,9 +376,9 @@ impl SectionDropScope {
         self.counts().uncertified_rescues
     }
 
-    /// Cylinder laterals whose established partition failed its consistency
-    /// checks, whose split discarded an incomplete wire loop, and which no
-    /// certified re-partition admits, since this scope opened. The
+    /// Failed partitions no certified re-partition admits since this scope
+    /// opened: cylinder laterals whose split discarded an incomplete wire
+    /// loop, and bicubic faces missing a spline section. The
     /// established result was kept with a region of the face missing from
     /// it. Assembly can still close such a shell by dropping the open
     /// fragment the lost region leaves, and return a valid solid with
@@ -483,8 +483,8 @@ pub(crate) fn note_uncertified_rescue() {
     note(|c| c.uncertified_rescues = c.uncertified_rescues.saturating_add(1));
 }
 
-/// Count one cylinder lateral whose failed established partition lost a
-/// discarded loop and which no certified re-partition admits (see
+/// Count one failed partition missing a loop or section which no
+/// certified re-partition admits (see
 /// [`SectionDropScope::unrescued_partitions`]).
 pub(crate) fn note_unrescued_partition() {
     note(|c| c.unrescued_partitions = c.unrescued_partitions.saturating_add(1));
