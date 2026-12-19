@@ -48,6 +48,7 @@ impl Cut {
             } else {
                 -signed.signum()
             };
+            let mut lower_vertices = Vec::new();
             for (i, oe) in wire.edges().iter().enumerate() {
                 let edge = topo.edge(oe.edge())?;
                 let next = wire.edges()[(i + 1) % wire.edges().len()];
@@ -99,13 +100,18 @@ impl Cut {
                         {
                             return Err(unsupported("conic trim endpoints disagree"));
                         }
+                        // holds() includes the lower parameter. On an open
+                        // arc its vertex already has an outgoing use.
+                        let (t, p, h) = if lo < hi { (lo, a, ha) } else { (hi, b, hb) };
+                        lower_vertices
+                            .push((edge.start() != edge.end() && h == 0.).then_some((t, p)));
                     }
                     EdgeCurve::NurbsCurve(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
                         return Err(unsupported("unqualified planar trim curve"));
                     }
                 }
             }
-            for arc in &trim.arcs {
+            for (arc, lower) in trim.arcs.iter().zip(lower_vertices) {
                 let x = arc.major.dot(self.normal);
                 let y = arc.minor.dot(self.normal);
                 let amplitude = x.hypot(y);
@@ -118,7 +124,14 @@ impl Cut {
                     let half = ratio.acos();
                     for t in [phase - half, phase + half] {
                         if arc.holds(t) {
-                            events.push(arc.at(t));
+                            let p = arc.at(t);
+                            // Suppress only the same root at the same vertex.
+                            // A nearby interior crossing still counts.
+                            if !lower.is_some_and(|(start, vertex)| {
+                                p == vertex && (t - start) % super::TAU == 0.
+                            }) {
+                                events.push(p);
+                            }
                         }
                         // At either extreme the two parameters name one tangent.
                         if ratio.abs() >= 1.0 {
