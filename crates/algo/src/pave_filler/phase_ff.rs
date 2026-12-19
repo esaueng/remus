@@ -12176,7 +12176,8 @@ fn hits_are_boundary_vertices(
 /// meets an outline carrier inside it and is not read as off. `false` for a
 /// face that is not a plane, a circle off its plane, a wire with any other
 /// curve, a midpoint near the wire, any tangency or coincidence within ten
-/// linear tolerances, and a meet whose rounding bound reaches past them.
+/// linear tolerances, and a meet whose rounding bound reaches into the span
+/// past them.
 fn plane_span_off_outline(
     topo: &Topology,
     fid: FaceId,
@@ -12323,18 +12324,17 @@ fn plane_span_off_outline(
     }
     let margin = band / r;
     let width = t1 - t0;
-    // A meet whose rounding reaches past the band could lie inside the span
-    // while it reads at an end: nothing is certified then.
-    if meets
-        .iter()
-        .any(|&(_, err)| err / r + 4.0 * eps * std::f64::consts::TAU > margin)
-    {
-        return Ok(false);
-    }
-    Ok(meets.into_iter().all(|(q, _)| {
+    // A meet is at an end when its whole uncertainty (its rounding bound,
+    // and the rounding of its angle) lies within the band of an end or off
+    // the span, read round the circle: no true meet then lies inside.
+    let (lo, hi) = (margin, width - margin);
+    Ok(meets.into_iter().all(|(q, err)| {
+        let reach = err / r + 4.0 * eps * std::f64::consts::TAU;
         let t = circle.project(frame.evaluate(q.x(), q.y()));
         let s = (t - t0).rem_euclid(std::f64::consts::TAU);
-        s <= margin || s >= width - margin
+        [s - std::f64::consts::TAU, s, s + std::f64::consts::TAU]
+            .into_iter()
+            .all(|x| x + reach <= lo || x - reach >= hi)
     }))
 }
 

@@ -107,3 +107,23 @@ fn an_ill_conditioned_meet_certifies_nothing() {
     let from = (0.7 / r).acos();
     assert!(!plane_span_off_outline(&topo, face, &section, span(&section, from, PI), tol).unwrap());
 }
+
+/// A meet's uncertainty must lie wholly within the band of an end: on the
+/// split disc 1e3 out, a span starting inside the band of the diameter's
+/// meet by less than the meet's rounding bound is not certified, while one
+/// starting on the meet is.
+#[test]
+fn a_meet_is_at_an_end_only_with_its_whole_rounding() {
+    let tol = Tolerance::new();
+    let mut topo = Topology::new();
+    let at = (1000.0, -1000.0);
+    let face = lower_half_disc(&mut topo, at, 7.5);
+    let pin = circle(at, 2.0);
+    let margin = 10.0 * tol.linear / 2.0;
+    assert!(plane_span_off_outline(&topo, face, &pin, span(&pin, 0.0, PI), tol).unwrap());
+    let inside = margin * (1.0 - 1e-9);
+    assert!(
+        !plane_span_off_outline(&topo, face, &pin, span(&pin, -inside, PI), tol).unwrap(),
+        "a meet at the band's edge, its rounding reaching into the span"
+    );
+}
