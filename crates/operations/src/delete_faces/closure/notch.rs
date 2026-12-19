@@ -91,8 +91,8 @@ struct Section {
 
 /// The clamped boundary has the varying direction's knots. At a knot
 /// of multiplicity p the curve interpolates its corresponding control.
-/// Two such knots around one nonempty span isolate a Bézier curve, so
-/// the original controls suffice even for a nonuniform parametrisation.
+/// Between two such knots the original controls and interior knots
+/// define the restriction exactly. Only the two ends need clamping.
 #[allow(clippy::float_cmp)]
 fn boundary_span(
     surface: &NurbsSurface,
@@ -108,11 +108,13 @@ fn boundary_span(
         (surface.degree_v(), surface.knots_v())
     };
     let i = row.iter().position(|pt| ends.contains(pt))?;
-    let j = i + p;
+    let j = row.iter().rposition(|pt| ends.contains(pt))?;
+    if j - i < p {
+        return None;
+    }
     let span = row.get(i..=j)?;
     let z = ends[0].0[h];
-    if !ends.contains(&row[j])
-        || row[i] == row[j]
+    if row[i] == row[j]
         || row[..i].iter().chain(&row[j + 1..]).any(|q| q.0[h] != z)
         || span
             .iter()
@@ -120,20 +122,25 @@ fn boundary_span(
     {
         return None;
     }
-    let (lo, hi) = (knots[j], knots[j + 1]);
+    let (lo, hi) = (knots[i + p], knots[j + 1]);
+    // One edge must not hide a potential corner. An internal knot
+    // repeated p times only guarantees positional continuity.
+    let interior = &knots[i + p + 1..=j];
     if lo >= hi
-        || !knots[i + 1..=j].iter().all(|&k| k == lo)
+        || interior.windows(p).any(|w| w[0] == w[p - 1])
+        || !knots[i + 1..=i + p].iter().all(|&k| k == lo)
         || !knots[j + 1..=j + p].iter().all(|&k| k == hi)
     {
         return None;
     }
     let mut clamped = vec![lo; p + 1];
+    clamped.extend_from_slice(interior);
     clamped.extend(std::iter::repeat_n(hi, p + 1));
     NurbsCurve::new(
         p,
         clamped,
         span.to_vec(),
-        vec![surface.weights()[0][0]; p + 1],
+        vec![surface.weights()[0][0]; span.len()],
     )
     .ok()
 }
@@ -202,7 +209,7 @@ fn section(
         None
     } else {
         // The side run lies strictly on one side of the shoulder chord.
-        // Keep the entire Bézier hull on the other side.
+        // Keep the entire spline hull on the other side.
         Some(boundary_span(
             surface,
             along == u,
