@@ -25,6 +25,7 @@ use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::Vertex;
 
+use crate::classifier::sphere_patch::SphereTrim;
 use crate::ds::{GfaArena, Interference, IntersectionCurveDS, Pave, PaveBlock};
 use crate::error::AlgoError;
 
@@ -667,6 +668,18 @@ fn perform_seeded(
         .iter()
         .map(|&fb| topo.face(fb).map(|f| f.surface().clone()))
         .collect::<Result<_, _>>()?;
+    // How each solid winds its faces' loops, which the split-circle writer
+    // reads its sphere faces' trims with; read only for a solid with a
+    // sphere face.
+    let winds = |faces: &[FaceId], surfs: &[FaceSurface]| {
+        surfs
+            .iter()
+            .any(|surface| matches!(surface, FaceSurface::Sphere(_)))
+            .then(|| crate::classifier::faces_wind_left(topo, faces))
+            .flatten()
+    };
+    let winds_a = winds(&faces_a, &surfs_a);
+    let winds_b = winds(&faces_b, &surfs_b);
 
     // Pre-compute v-parameter bands for analytic surfaces (used by AA
     // intersection and the face extents), with what each band proves.
@@ -1395,7 +1408,16 @@ fn perform_seeded(
                             closed_circle_boundary_crossings(topo, fa, fb, circle, tol)?;
                         if crossings.len() >= 2 {
                             emit_split_circle_arcs(
-                                topo, arena, fa, fb, &raw, circle, &crossings, &contacts, tol,
+                                topo,
+                                arena,
+                                fa,
+                                fb,
+                                &raw,
+                                circle,
+                                &crossings,
+                                &contacts,
+                                [winds_a, winds_b],
+                                tol,
                             )?;
                             continue;
                         }
@@ -12236,6 +12258,7 @@ fn emit_split_circle_arcs(
     circle: &remus_math::curves::Circle3D,
     crossings: &[(f64, Point3)],
     contacts: &PlaneFaceContacts,
+    shell_left: [Option<bool>; 2],
     tol: Tolerance,
 ) -> Result<(), AlgoError> {
     // The raw full-circle domain is part of the writer contract even though
@@ -12338,6 +12361,28 @@ fn emit_split_circle_arcs(
     let side_a = sphere_side(face_a)?;
     let side_b = sphere_side(face_b)?;
     let side_eps = tol.linear * 10.0;
+    // The hemisphere is only a bound: a sphere face trimmed further (an
+    // elbow's joint, the quarter of a ball outside two crossing pipes) holds
+    // points of its hemisphere it does not cover, and a bore's circle across
+    // the pipe beside it kept an arc off the face, which the splitter could
+    // not place. A face bounded by circle arcs on its sphere is read exactly
+    // (the walk the ray classifier reads its hits with, on the side its
+    // solid winds its loops); a point within the band of its boundary, or
+    // one no walk decides, keeps the bound's answer, as does a face of a
+    // solid whose winding is not read.
+    let sphere_trim = |fid: FaceId, left: Option<bool>| -> Result<Option<SphereTrim>, AlgoError> {
+        let face = topo.face(fid)?;
+        let (FaceSurface::Sphere(sphere), Some(left)) = (face.surface(), left) else {
+            return Ok(None);
+        };
+        SphereTrim::build(topo, face, sphere, left)
+    };
+    let trim_a = sphere_trim(face_a, shell_left[0])?;
+    let trim_b = sphere_trim(face_b, shell_left[1])?;
+    let off_trim = |trim: &Option<SphereTrim>, p: Point3| {
+        trim.as_ref()
+            .is_some_and(|t| !t.near_boundary(p, side_eps) && t.contains(p) == Some(false))
+    };
     let in_both = |p: Point3| -> bool {
         let a_ok = bbox_a.as_ref().is_none_or(|b| b.contains_point(p));
         let b_ok = bbox_b.as_ref().is_none_or(|b| b.contains_point(p));
@@ -12345,7 +12390,11 @@ fn emit_split_circle_arcs(
             side.as_ref()
                 .is_none_or(|(c, axis)| (p - *c).dot(*axis) >= -side_eps)
         };
-        a_ok && b_ok && side_ok(&side_a) && side_ok(&side_b)
+        a_ok && b_ok
+            && side_ok(&side_a)
+            && side_ok(&side_b)
+            && !off_trim(&trim_a, p)
+            && !off_trim(&trim_b, p)
     };
     // The boxes are a necessary condition only. A disc's box holds its
     // corners, so a span from a cap's rim to a split point just past it (the
@@ -14389,6 +14438,7 @@ mod tests {
             &circle,
             &crossings,
             &PlaneFaceContacts::default(),
+            [None, None],
             Tolerance::default(),
         )
         .unwrap();
@@ -14449,6 +14499,7 @@ mod tests {
                 &circle,
                 &crossings,
                 &PlaneFaceContacts::default(),
+                [None, None],
                 Tolerance::default(),
             )
             .unwrap_err();

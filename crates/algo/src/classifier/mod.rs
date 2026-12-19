@@ -8,7 +8,7 @@
 
 mod analytic;
 mod ray_cast;
-mod sphere_patch;
+pub(crate) mod sphere_patch;
 mod torus_patch;
 pub(crate) use torus_patch::{TorusTrim, rectangular_torus_domain};
 
@@ -23,7 +23,7 @@ pub use ray_cast::{
     ray_cast_inside_votes_cached, ray_cast_inside_votes_cached_with_tolerance,
     ray_cast_inside_votes_with_tolerance, ray_cast_rays_cached,
 };
-pub(crate) use ray_cast::{largest_u_gap, u_in_gap};
+pub(crate) use ray_cast::{faces_wind_left, largest_u_gap, u_in_gap};
 
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};

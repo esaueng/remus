@@ -103,7 +103,7 @@ impl TrimArc {
 /// Every boundary arc of a sphere face whose edges are all circles on its
 /// sphere.
 #[derive(Debug, Clone)]
-pub(super) struct SphereTrim {
+pub struct SphereTrim {
     center: Point3,
     radius: f64,
     /// `1` when the face lies left of its loops looking down the outward
@@ -116,7 +116,7 @@ impl SphereTrim {
     /// The trim of `face`, whose shell lies left of its loops looking down
     /// each face's effective normal when `shell_left`. `None` when an edge is
     /// not a circle on the sphere or a domain is invalid.
-    pub(super) fn build(
+    pub fn build(
         topo: &Topology,
         face: &Face,
         sphere: &SphericalSurface,
@@ -182,13 +182,13 @@ impl SphereTrim {
     }
 
     /// Whether `point` lies within `eps` of a boundary arc.
-    pub(super) fn near_boundary(&self, point: Point3, eps: f64) -> bool {
+    pub fn near_boundary(&self, point: Point3, eps: f64) -> bool {
         self.arcs.iter().any(|arc| arc.distance(point) <= eps)
     }
 
     /// Whether `point`, on the sphere, lies in the face; `None` when no walk
     /// decides it.
-    pub(super) fn contains(&self, point: Point3) -> Option<bool> {
+    pub fn contains(&self, point: Point3) -> Option<bool> {
         let p = (point - self.center).normalize().ok()?;
         // Tangent walk directions from fixed oblique references; a reference
         // nearly parallel to `p` gives no direction and is skipped.

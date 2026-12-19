@@ -1379,7 +1379,16 @@ fn emit(
     };
     let mut arena = GfaArena::new();
     emit_split_circle_arcs(
-        topo, &mut arena, plane, wall, &raw, circle, &crossings, &contacts, tol,
+        topo,
+        &mut arena,
+        plane,
+        wall,
+        &raw,
+        circle,
+        &crossings,
+        &contacts,
+        [None, None],
+        tol,
     )?;
     Ok(arena.curves.iter().map(|curve| curve.t_range).collect())
 }
