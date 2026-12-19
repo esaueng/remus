@@ -4725,7 +4725,12 @@ fn clip_line_to_face_extent(
     // of 96 chords), so a window ending at the rim from a point between the
     // rim and a chord would read as outside and the section be dropped. A
     // midpoint the exact reading leaves undecided lies within its band of
-    // the outline, and counts as in the face, as a boundary-coincident
+    // the outline. The one crossing then decides it: the windows either side
+    // of it lie on opposite sides of the outline, so an undecided window
+    // takes the side opposite its decided neighbour (a section from 1e-6
+    // inside an r 19.5 rim out to r 20 keeps its piece inside; one from
+    // r 19.495 to 1e-6 past the rim drops its piece outside). With no
+    // decided neighbour it counts as in the face, as a boundary-coincident
     // midpoint does on the polygon below.
     let exact_outer = if single_crossing_ok && !face.inner_wires().is_empty() {
         PlaneMaterial::new(topo, face, tol).filter(|m| m.outer.exact.is_some())
@@ -4749,26 +4754,43 @@ fn clip_line_to_face_extent(
         #[allow(clippy::disallowed_methods)]
         borders.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         borders.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
-        borders
-            .windows(2)
-            .filter_map(|w| {
-                let mid = line_start + line_dir * f64::midpoint(w[0], w[1]);
-                if let Some(m) = exact_outer.as_ref() {
-                    let inside = m.outer.exact_side(m.frame.project(mid)).unwrap_or(true);
-                    return inside.then_some((w[0], w[1]));
-                }
-                let mid_uv = frame.project(mid);
-                // Boundary-coincident midpoints count as in-face: a section
-                // that re-traces a boundary edge (the load-bearing
-                // whole-edge duplicate of the shelled-cup lip fuses) has
-                // every midpoint ON the polygon, where the even-odd test
-                // is unreliable.
-                let inside = crate::builder::classify_2d::point_in_polygon_2d(mid_uv, poly)
-                    || crate::builder::classify_2d::distance_to_polygon_boundary(mid_uv, poly)
-                        <= crate::builder::classify_2d::boundary_eps(poly);
-                inside.then_some((w[0], w[1]))
-            })
-            .collect()
+        if let Some(m) = exact_outer.as_ref() {
+            let sides: Vec<Option<bool>> = borders
+                .windows(2)
+                .map(|w| {
+                    let mid = line_start + line_dir * f64::midpoint(w[0], w[1]);
+                    m.outer.exact_side(m.frame.project(mid))
+                })
+                .collect();
+            borders
+                .windows(2)
+                .enumerate()
+                .filter_map(|(i, w)| {
+                    let inside = sides[i].unwrap_or(match sides.as_slice() {
+                        [None, Some(other)] | [Some(other), None] => !*other,
+                        _ => true,
+                    });
+                    inside.then_some((w[0], w[1]))
+                })
+                .collect()
+        } else {
+            borders
+                .windows(2)
+                .filter_map(|w| {
+                    let mid = line_start + line_dir * f64::midpoint(w[0], w[1]);
+                    let mid_uv = frame.project(mid);
+                    // Boundary-coincident midpoints count as in-face: a section
+                    // that re-traces a boundary edge (the load-bearing
+                    // whole-edge duplicate of the shelled-cup lip fuses) has
+                    // every midpoint ON the polygon, where the even-odd test
+                    // is unreliable.
+                    let inside = crate::builder::classify_2d::point_in_polygon_2d(mid_uv, poly)
+                        || crate::builder::classify_2d::distance_to_polygon_boundary(mid_uv, poly)
+                            <= crate::builder::classify_2d::boundary_eps(poly);
+                    inside.then_some((w[0], w[1]))
+                })
+                .collect()
+        }
     } else if one_sided
         && certified_section_in_plane_face(topo, face, line_start, line_end, tol) == Some(true)
     {
@@ -6272,6 +6294,26 @@ mod clip_tests {
                     "{s:?}..{e:?} clipped to {cs:?}..{ce:?}"
                 );
             }
+        }
+        // A section from r 19.495 to 1e-6 past the rim keeps only its piece
+        // inside the rim: the piece past it lies within the arc band, and
+        // takes the side opposite the decided piece inside.
+        let (inner, rim, beyond) = (at(19.495), at(19.5), at(19.500_001));
+        for (s, e) in [(inner, beyond), (beyond, inner)] {
+            let out = clip_line_to_face_boundary(&topo, face, s, e, 1e-7);
+            assert!(out.is_some(), "{s:?}..{e:?} dropped");
+            let out = out.unwrap();
+            assert_eq!(out.len(), 1, "{s:?}..{e:?}: {out:?}");
+            let (cs, ce) = out[0];
+            let (want_s, want_e) = if s == inner {
+                (inner, rim)
+            } else {
+                (rim, inner)
+            };
+            assert!(
+                (cs - want_s).length() < 1e-9 && (ce - want_e).length() < 1e-9,
+                "{s:?}..{e:?} clipped to {cs:?}..{ce:?}"
+            );
         }
         // The control: the same section moved out past the rim lies off the
         // face (no crossing within it, the line's only crossing behind it).
