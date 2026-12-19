@@ -1124,8 +1124,9 @@ fn nurbs_is_quadratic_circle(
 /// components of the aggregate outer shell (the same representation as a
 /// disjoint fuse). They are never cavity shells. Multi-inner profiles use the
 /// shared certified reader for line, conic and positive-weight NURBS trims.
-/// Invalid or undecided nesting returns a typed unsupported error. Unnested
-/// single-hole profiles keep their existing behavior.
+/// Invalid or undecided nesting returns a typed unsupported error. Proven
+/// boundary crossings, retraced circular arcs and holes outside the outline
+/// detected after trim normalization return a typed invalid input error.
 ///
 /// # Errors
 ///
@@ -1226,7 +1227,21 @@ fn extrude_with_policy(
     if policy == SplinePolicy::Preserve {
         preserve::check_profile(topo, face_data, direction * distance)?;
     }
-    let regions = profile_regions(topo, face)?;
+    // Region qualification can refuse before domain normalization. A
+    // curve-preserving request can report a proven defect on those very
+    // carriers. Keep the legacy nesting refusal for recognition sweeps.
+    let regions = match profile_regions(topo, face) {
+        Ok(regions) => regions,
+        Err(error) if policy == SplinePolicy::Preserve => {
+            // The preserving entry point runs inside a transaction. Read
+            // the same reconstructed domains as the nesting preflight.
+            for wire in std::iter::once(input_wire_id).chain(inner_wire_ids.iter().copied()) {
+                normalize_profile_wire_domains(topo, wire)?;
+            }
+            return Err(nesting::containment_error(topo, face, tol.linear).unwrap_or(error));
+        }
+        Err(error) => return Err(error),
+    };
     let nested = regions.depths.iter().any(|&depth| depth > 0);
     if let FaceSurface::Plane { normal, .. } = input_surface
         && normal.dot(direction * distance).abs() <= tol.linear
@@ -1252,6 +1267,10 @@ fn extrude_with_policy(
         if policy == SplinePolicy::Recognize {
             normalize_profile_wire_curves(topo, wire, tol.linear)?;
         }
+    }
+
+    if let FaceSurface::Plane { normal, .. } = input_surface {
+        nesting::check_boundaries(topo, face, normal, tol.linear)?;
     }
 
     let offset = Vec3::new(

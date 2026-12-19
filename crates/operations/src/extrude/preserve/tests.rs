@@ -2,10 +2,10 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use remus_math::nurbs::NurbsCurve;
 use remus_math::vec::Point3;
+use remus_math::{curves::Circle3D, nurbs::NurbsCurve};
 use remus_topology::{
-    builder::make_circle_edge,
+    builder::{make_circle_edge, make_polygon_wire},
     edge::Edge,
     explorer::solid_faces,
     vertex::Vertex,
@@ -162,5 +162,230 @@ fn closed_spline_on_either_wire_refuses_before_chordal_split() {
         let result = extrude_preserving_curves(&mut t, face, Z, 2.);
         assert!(matches!(result, Err(OperationsError::Unsupported { .. })));
         assert_eq!(t.allocated_slot_count(), before);
+    }
+}
+
+fn assert_invalid(t: &mut Topology, face: FaceId) {
+    let before = format!("{t:?}");
+    for extrude in [extrude_preserving_curves, super::super::extrude] {
+        let result = extrude(t, face, Z, 2.);
+        assert!(
+            matches!(result, Err(OperationsError::InvalidInput { .. })),
+            "{result:?}"
+        );
+        assert_eq!(format!("{t:?}"), before);
+    }
+}
+
+#[test]
+fn crossing_polygon_on_either_boundary_is_invalid() {
+    for hole in [false, true] {
+        let mut t = Topology::new();
+        // Unequal lobes: a nonzero signed area does not prove simplicity.
+        let wire = make_polygon_wire(
+            &mut t,
+            &[p(-2., -1.), p(2., 1.), p(-1., 1.), p(1.5, -1.)],
+            1e-9,
+        )
+        .unwrap();
+        let face = if hole {
+            let outer = ring(&mut t, 5.);
+            planar(&mut t, outer, vec![wire])
+        } else {
+            planar(&mut t, wire, vec![])
+        };
+        assert_invalid(&mut t, face);
+    }
+}
+
+#[test]
+fn outside_and_straddling_holes_are_invalid_but_tangency_is_not_a_crossing() {
+    for x in [8., 3., 2.0001, 2., 2. + 1e-9, 1.] {
+        let mut t = Topology::new();
+        let outer = make_polygon_wire(
+            &mut t,
+            &[p(-3., -3.), p(3., -3.), p(3., 3.), p(-3., 3.)],
+            1e-9,
+        )
+        .unwrap();
+        let e = make_circle_edge(&mut t, p(x, 0.), Z, 1., 1e-9).unwrap();
+        // A refusal must also undo reconstruction of a missing raw trim.
+        t.edge_mut(e).unwrap().set_trim(None);
+        let hole = t.add_wire(Wire::new(vec![OrientedEdge::new(e, false)], true).unwrap());
+        let face = planar(&mut t, outer, vec![hole]);
+        if x > 2. + Tolerance::new().linear {
+            assert_invalid(&mut t, face);
+        } else {
+            extrude_preserving_curves(&mut t, face, Z, 2.).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_rational_hole_can_leave_a_circular_outline() {
+    let mut t = Topology::new();
+    let outer = ring(&mut t, 1.5);
+    let curve = NurbsCurve::new(
+        2,
+        vec![0., 0., 0., 1., 1., 1.],
+        vec![p(1., 0.), p(3., 3.), p(0., 1.)],
+        vec![1., 0.75, 1.],
+    )
+    .unwrap();
+    let hole = sector(&mut t, &curve, true);
+    let face = planar(&mut t, outer, vec![hole]);
+    assert_invalid(&mut t, face);
+}
+
+fn arc_wire(t: &mut Topology, spans: &[(Circle3D, f64, f64)], corners: &[Point3]) -> WireId {
+    let vertices: Vec<_> = spans
+        .iter()
+        .map(|(c, a, _)| c.evaluate(*a))
+        .chain(corners.iter().copied())
+        .map(|q| t.add_vertex(Vertex::new(q, 1e-9)))
+        .collect();
+    let mut edges = vec![];
+    for (i, &a) in vertices.iter().enumerate() {
+        let b = vertices[(i + 1) % vertices.len()];
+        let mut edge = Edge::new(a, b, EdgeCurve::Line);
+        if let Some((c, lo, hi)) = spans.get(i) {
+            edge = Edge::new(a, b, EdgeCurve::Circle(c.clone()));
+            edge.set_trim(Some((*lo, *hi)));
+        }
+        edges.push(OrientedEdge::new(t.add_edge(edge), true));
+    }
+    t.add_wire(Wire::new(edges, true).unwrap())
+}
+
+fn circle(x: f64) -> Circle3D {
+    Circle3D::new_with_ref(p(x, 0.), Z, 2., Vec3::new(1., 0., 0.)).unwrap()
+}
+
+#[test]
+fn a_line_can_cross_its_neighbor_again_only_on_the_trimmed_arc() {
+    for y in [-3., 3.] {
+        let mut t = Topology::new();
+        let wire = arc_wire(
+            &mut t,
+            &[(circle(0.), -2. * PI, -PI)],
+            &[p(-2., 0.), p(0., y)],
+        );
+        let face = planar(&mut t, wire, vec![]);
+        if y > 0. {
+            assert_invalid(&mut t, face);
+        } else {
+            extrude_preserving_curves(&mut t, face, Z, 2.).unwrap();
+        }
+    }
+}
+
+#[test]
+fn adjacent_arcs_can_cross_again_or_retrace_beyond_their_join() {
+    // The circles share both (0, ±sqrt(3)), only the lower one is a join.
+    let mut t = Topology::new();
+    let spans = [
+        (circle(-1.), 0., 5. * PI / 3.),
+        (circle(1.), 4. * PI / 3., 3. * PI),
+    ];
+    let wire = arc_wire(&mut t, &spans, &[p(-1., 0.)]);
+    let face = planar(&mut t, wire, vec![]);
+    assert_invalid(&mut t, face);
+
+    let mut t = Topology::new();
+    let spans = [
+        (circle(0.), 0., PI),
+        (circle(0.).reversed(), -PI, -PI / 2.),
+        (circle(0.), PI / 2., 2. * PI),
+    ];
+    let wire = arc_wire(&mut t, &spans, &[]);
+    let face = planar(&mut t, wire, vec![]);
+    assert_invalid(&mut t, face);
+}
+
+#[test]
+fn fine_tilted_polygon_retains_only_the_simple_order() {
+    let mut points: Vec<_> = (0..32)
+        .map(|i| {
+            let (s, c) = (f64::from(i) * PI / 16.).sin_cos();
+            Point3::new(c, 0.6 * s, 0.8 * s)
+        })
+        .collect();
+    for crossed in [false, true] {
+        let mut t = Topology::new();
+        if crossed {
+            points.swap(1, 2);
+        }
+        let outline = make_polygon_wire(&mut t, &points, 1e-9).unwrap();
+        let face = t.add_face(Face::new(
+            outline,
+            vec![],
+            FaceSurface::Plane {
+                normal: Vec3::new(0., -0.8, 0.6),
+                d: 0.,
+            },
+        ));
+        if crossed {
+            assert_invalid(&mut t, face);
+        } else {
+            extrude_preserving_curves(&mut t, face, Z, 2.).unwrap();
+        }
+    }
+}
+
+#[test]
+fn vertex_crossing_and_tangent_have_different_outcomes() {
+    for y in [-1., 1.] {
+        let mut t = Topology::new();
+        let wire = make_polygon_wire(
+            &mut t,
+            &[
+                p(-3., 0.),
+                p(3., 0.),
+                p(3., 2.),
+                p(1., 0.),
+                p(0., y),
+                p(-1., 0.),
+                p(-3., 2.),
+            ],
+            1e-9,
+        )
+        .unwrap();
+        let face = planar(&mut t, wire, vec![]);
+        if y < 0. {
+            assert_invalid(&mut t, face);
+        } else {
+            extrude_preserving_curves(&mut t, face, Z, 2.).unwrap();
+        }
+    }
+}
+
+#[test]
+fn outside_hole_is_invalid_even_with_a_second_hole() {
+    let mut t = Topology::new();
+    let outer = make_polygon_wire(
+        &mut t,
+        &[p(-3., -3.), p(3., -3.), p(3., 3.), p(-3., 3.)],
+        1e-9,
+    )
+    .unwrap();
+    let inside = ring(&mut t, 1.);
+    let e = make_circle_edge(&mut t, p(8., 0.), Z, 1., 1e-9).unwrap();
+    let outside = t.add_wire(Wire::new(vec![OrientedEdge::new(e, false)], true).unwrap());
+    let face = planar(&mut t, outer, vec![inside, outside]);
+    for trim in [t.edge(e).unwrap().trim(), None] {
+        t.edge_mut(e).unwrap().set_trim(trim);
+        let before = format!("{t:?}");
+        assert!(matches!(
+            extrude_preserving_curves(&mut t, face, Z, 2.),
+            Err(OperationsError::InvalidInput { .. })
+        ));
+        assert_eq!(format!("{t:?}"), before);
+        // The recognition API already promises Unsupported for unqualified
+        // multiple inner boundaries.
+        assert!(matches!(
+            super::super::extrude(&mut t, face, Z, 2.),
+            Err(OperationsError::Unsupported { .. })
+        ));
+        assert_eq!(format!("{t:?}"), before);
     }
 }
