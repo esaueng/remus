@@ -467,14 +467,13 @@ fn local_circle_samples(
             return None;
         }
         let (a, b) = edge.strict_domain().ok()?;
-        // Keep the angular interpolation in the local position budget.
-        // Large whole-turn offsets can round several samples to one angle.
-        if a.abs().max(b.abs()) > 2.0 * TAU {
+        let span = b - a;
+        if !span.is_finite() || span.abs() > TAU {
             return None;
         }
         // Match the sampler's positional reversal, even on descending
         // trims. Its last evaluation can round differently from c(b).
-        let parameter = |i: usize| (b - a).mul_add(i as f64 / TRIM_SAMPLES as f64, a);
+        let parameter = |i: usize| span.mul_add(i as f64 / TRIM_SAMPLES as f64, a);
         let reversed = match (
             samples[0] == c.evaluate(a),
             samples[0] == c.evaluate(parameter(TRIM_SAMPLES)),
@@ -486,11 +485,16 @@ fn local_circle_samples(
         let local = |t: f64| {
             origin + c.u_axis() * (c.radius() * t.cos()) + c.v_axis() * (c.radius() * t.sin())
         };
+        // Anchor interpolation to the actual periodic phase. Adding a short
+        // step to a parameter many turns away can consume the local error
+        // budget. Keep the endpoints themselves for the join checks.
+        let phase = a.sin().atan2(a.cos());
         for (i, p) in samples.iter_mut().enumerate() {
             let t = if i == 0 {
                 if reversed { b } else { a }
             } else {
-                parameter(if reversed { TRIM_SAMPLES - i } else { i })
+                let step = if reversed { TRIM_SAMPLES - i } else { i };
+                span.mul_add(step as f64 / TRIM_SAMPLES as f64, phase)
             };
             *p = local(t);
         }
