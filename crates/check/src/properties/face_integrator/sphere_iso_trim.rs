@@ -39,6 +39,9 @@
 //!   that rounding times the area's first-order sensitivity to it (#2308
 //!   re-check: a wedge `2e-7` wide read 1.6e-9 low on its longitudes'
 //!   rounding alone). Their sum must stay within [`CERTIFIED`] of the area.
+//! - If world-coordinate rounding costs the certificate, open arcs sharing
+//!   the sphere's centre can be evaluated again about that centre. Only
+//!   the chart is local: the moments still use the placed sphere.
 //! - A meridian's samples take their longitude from its plane, which fixes
 //!   it to a few ulps of a unit vector, not from their positions, whose
 //!   rounding turns `u` by that rounding over the sample's distance from the
@@ -436,6 +439,69 @@ fn read_loop(
     })
 }
 
+/// Re-evaluate the wire sampler's half-open arcs about the sphere centre.
+/// Use the actual evaluation axes and radius, never a reconstructed circle.
+/// Require the omitted ends to meet the next starts to local roundoff:
+/// a junction hidden by world-coordinate rounding need not close locally.
+#[allow(clippy::cast_precision_loss)] // Fixed TRIM_SAMPLES.
+fn local_circle_samples(
+    topo: &Topology,
+    face: &Face,
+    sphere: &SphericalSurface,
+    points: &mut [Point3],
+) -> Option<()> {
+    let edges = topo.wire(face.outer_wire()).ok()?.edges();
+    if edges.len().checked_mul(TRIM_SAMPLES)? != points.len() {
+        return None;
+    }
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let mut previous = None;
+    let joins =
+        |a: Point3, b: Point3| ((a - b) * sphere.radius().recip()).length() <= 32.0 * f64::EPSILON;
+    for (oe, samples) in edges.iter().zip(points.chunks_exact_mut(TRIM_SAMPLES)) {
+        let edge = topo.edge(oe.edge()).ok()?;
+        let EdgeCurve::Circle(c) = edge.curve() else {
+            return None;
+        };
+        if edge.is_closed() || c.center() != sphere.center() {
+            return None;
+        }
+        let (a, b) = edge.strict_domain().ok()?;
+        // Keep the angular interpolation in the local position budget.
+        // Large whole-turn offsets can round several samples to one angle.
+        if a.abs().max(b.abs()) > 2.0 * TAU {
+            return None;
+        }
+        // Match the sampler's positional reversal, even on descending
+        // trims. Its last evaluation can round differently from c(b).
+        let parameter = |i: usize| (b - a).mul_add(i as f64 / TRIM_SAMPLES as f64, a);
+        let reversed = match (
+            samples[0] == c.evaluate(a),
+            samples[0] == c.evaluate(parameter(TRIM_SAMPLES)),
+        ) {
+            (true, false) => false,
+            (false, true) => true,
+            _ => return None,
+        };
+        let local = |t: f64| {
+            origin + c.u_axis() * (c.radius() * t.cos()) + c.v_axis() * (c.radius() * t.sin())
+        };
+        for (i, p) in samples.iter_mut().enumerate() {
+            let t = if i == 0 {
+                if reversed { b } else { a }
+            } else {
+                parameter(if reversed { TRIM_SAMPLES - i } else { i })
+            };
+            *p = local(t);
+        }
+        if previous.is_some_and(|end| !joins(end, samples[0])) {
+            return None;
+        }
+        previous = Some(local(if reversed { a } else { b }));
+    }
+    joins(previous?, *points.first()?).then_some(())
+}
+
 /// The moments of a sphere face read on its exact `(u, v)` polygon, or
 /// `None` when the face is outside this reading (see the module notes).
 pub(super) fn integrate<const AREA_ONLY: bool>(
@@ -502,7 +568,7 @@ fn integrate_polygon(
         return Ok(None);
     }
     let frame = SphericalSurface::with_axis(sphere.center(), sphere.radius(), axis)?;
-    let (points, junctions) = crate::util::wire_polygon_curve_sampled_with_junctions(
+    let (mut points, junctions) = crate::util::wire_polygon_curve_sampled_with_junctions(
         topo,
         face.outer_wire(),
         TRIM_SAMPLES,
@@ -521,14 +587,21 @@ fn integrate_polygon(
         };
         samples.fill(meridians[e]);
     }
-    let Some(exact) = exact_loop(&points, &sample_meridians, &frame) else {
+    // A bound that is not a number certifies nothing.
+    let certified =
+        |exact: &ExactLoop| departure + exact.lean + exact.rounding <= CERTIFIED * exact.area;
+    let exact = exact_loop(&points, &sample_meridians, &frame).filter(certified);
+    let Some(exact) = exact.or_else(|| {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        if sphere.center() == origin {
+            return None;
+        }
+        local_circle_samples(topo, face, sphere, &mut points)?;
+        let local = SphericalSurface::with_axis(origin, sphere.radius(), axis).ok()?;
+        exact_loop(&points, &sample_meridians, &local).filter(certified)
+    }) else {
         return Ok(None);
     };
-    // A bound that is not a number certifies nothing.
-    let certified = departure + exact.lean + exact.rounding <= CERTIFIED * exact.area;
-    if !certified {
-        return Ok(None);
-    }
     let (mut u_range, mut v_range) = (
         (f64::INFINITY, f64::NEG_INFINITY),
         (f64::INFINITY, f64::NEG_INFINITY),
