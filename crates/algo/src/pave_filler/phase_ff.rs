@@ -2832,11 +2832,18 @@ impl FaceExtent {
                 let covered = u_gap.map(|(g0, g1)| {
                     std::f64::consts::TAU - (g1 - g0).rem_euclid(std::f64::consts::TAU)
                 });
-                // `u_gap` is only recorded for cylinders and cones.
+                // `u_gap` is recorded for cylinders, cones and tori. A torus
+                // window (a disc's hull, a band between meridian loops) is
+                // narrowest on the tube's inner equator, `R − r` from the
+                // axis: sampled any coarser, a section crossing a narrow
+                // band can fall between the samples and be dropped.
                 let width = match (surface, covered) {
                     (FaceSurface::Cylinder(c), Some(covered)) => c.radius() * covered,
                     (FaceSurface::Cone(c), Some(covered)) => {
                         c.radius_at(*v0).abs().min(c.radius_at(*v1).abs()) * covered
+                    }
+                    (FaceSurface::Torus(t), Some(covered)) => {
+                        (t.major_radius() - t.minor_radius()).max(0.0) * covered
                     }
                     (
                         FaceSurface::Plane { .. }
@@ -3680,6 +3687,47 @@ fn circle_meets_both_boxes(
     }
 }
 
+/// Whether `raw`, a section of a torus face's carrier, is proved to miss the
+/// torus face: every piece of the curve lies in the face's certified `u` gap
+/// or outside its `v` band (see `torus_extent::section_proved_off_face`).
+/// `false` for a pair with no torus face, a torus extent with no bounds of
+/// its own, and any curve the proof does not settle, which keeps the paths
+/// below. Samples decide nothing: a curve that reaches the face between any
+/// two of its sample points is kept.
+fn torus_section_misses_torus_face(
+    surf_a: &FaceSurface,
+    surf_b: &FaceSurface,
+    ext_a: &FaceExtent,
+    ext_b: &FaceExtent,
+    raw: &RawCurve,
+) -> bool {
+    let torus_extent = if matches!(surf_a, FaceSurface::Torus(_)) {
+        ext_a
+    } else if matches!(surf_b, FaceSurface::Torus(_)) {
+        ext_b
+    } else {
+        return false;
+    };
+    let FaceExtent::Analytic {
+        surface: FaceSurface::Torus(torus),
+        v0,
+        v1,
+        margin,
+        u_gap,
+        ..
+    } = torus_extent
+    else {
+        return false;
+    };
+    torus_extent::section_proved_off_face(
+        torus,
+        &raw.curve,
+        raw.t_range,
+        *u_gap,
+        (*v0 - *margin, *v1 + *margin),
+    )
+}
+
 /// Restrict surface-surface intersection curves to the region inside BOTH
 /// faces. `compute_raw_curves` works on the unbounded surfaces, so a
 /// plane-analytic or algebraic curve (e.g. a cylinder/tilted-plane ellipse)
@@ -3793,6 +3841,21 @@ fn restrict_curves_to_faces(
                 continue;
             }
         } else {
+            // The oval trim below reads only the planar face's boundary: a
+            // section of the torus carrier that misses the torus FACE
+            // altogether (a lid's bottom plane crossing the lower half of a
+            // ring whose upper half alone is the face, a handle arching over
+            // the lid) would be kept whole on a disc cap and split both
+            // faces along a curve neither holds. Drop it when the whole
+            // curve is proved off the torus face's extent; any other keeps
+            // the paths below.
+            if torus_section_misses_torus_face(surf_a, surf_b, ext_a, ext_b, &raw) {
+                log::debug!(
+                    "restrict_curves_to_faces: faces {fa:?} × {fb:?} — dropping a torus \
+                     section off the torus face"
+                );
+                continue;
+            }
             // Torus × box-plane: a plane×torus oval is clipped to its EXACT
             // in-box arc at the box-edge∩torus crossings (shared with the
             // adjacent box wall, so the notch is watertight). Gated to a closed
@@ -3871,7 +3934,22 @@ fn restrict_curves_to_faces(
                 .min(ext_b.min_dimension())
                 .max(tol.linear * 1e3);
             let Some(n_fine) = fine_sample_count(approx_len, min_dim, N) else {
-                out.push(raw);
+                // Too fine a grid to afford: the curve is kept unread, for
+                // the face splitter to trim. Not when it is a closed circle
+                // proven to lie wholly inside a hole of the planar face of
+                // the pair: that holds no point of the face, and kept it
+                // would be cut into both faces (a narrow torus band's
+                // window asks for such a grid).
+                if !(closed
+                    && closed_circle_inside_plane_hole(
+                        topo,
+                        [(fa, surf_a), (fb, surf_b)],
+                        &raw,
+                        tol,
+                    ))
+                {
+                    out.push(raw);
+                }
                 continue;
             };
             // Sampling cannot tell a short real crossing from a graze. For a
@@ -5446,6 +5524,59 @@ fn torus_oval_box_arcs(
         return None;
     }
     Some(out_arcs)
+}
+
+/// Whether a closed section circle lies wholly inside one hole of the
+/// planar face of its pair, decided exactly
+/// ([`plane_section_certificate::PlaneSectionCertificate::section_inside_a_hole`]):
+/// the circle lies in the face's plane, comes nowhere within the band of
+/// the hole's edges, and is decided inside it. `false` for pairs without
+/// exactly one planar face, circles off that face's plane, and whatever
+/// the certificate cannot decide.
+fn closed_circle_inside_plane_hole(
+    topo: &Topology,
+    faces: [(FaceId, &FaceSurface); 2],
+    raw: &RawCurve,
+    tol: Tolerance,
+) -> bool {
+    let EdgeCurve::Circle(circle) = &raw.curve else {
+        return false;
+    };
+    let plane_of = |surface: &FaceSurface| match surface {
+        FaceSurface::Plane { normal, d } => Some((*normal, *d)),
+        FaceSurface::Nurbs(_)
+        | FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => None,
+    };
+    let [first, second] = faces;
+    let ((plane_face, (normal, d)), partner) = match (plane_of(first.1), plane_of(second.1)) {
+        (Some(plane), None) => ((first.0, plane), second.1),
+        (None, Some(plane)) => ((second.0, plane), first.1),
+        (Some(_), Some(_)) | (None, None) => return false,
+    };
+    let length = normal.length();
+    if !length.is_finite() || length <= 0.0 {
+        return false;
+    }
+    let unit_normal = normal * (1.0 / length);
+    let offset = (normal.dot(circle.center() - Point3::new(0.0, 0.0, 0.0)) - d) / length;
+    // The whole circle within the linear tolerance of the plane: its
+    // centre's offset plus how far its tilt lifts its rim.
+    let tilt = circle.normal().cross(unit_normal).length();
+    let reach = circle.radius().mul_add(tilt, offset.abs());
+    if !(reach.is_finite() && reach <= tol.linear && tilt <= tol.angular) {
+        return false;
+    }
+    plane_section_certificate::PlaneSectionCertificate::of_face(
+        topo,
+        plane_face,
+        &raw.curve,
+        Some(partner),
+        tol,
+    )
+    .is_some_and(|certificate| certificate.section_inside_a_hole())
 }
 
 /// Whether a closed section circle really crosses into the planar face of
@@ -13656,6 +13787,207 @@ mod tests {
             p_start: start,
             p_end: end,
         }
+    }
+
+    /// Whether phase FF keeps the tube's outer equator (the circle of radius
+    /// 6 in `z = 0`) as a section of a torus face `2 · half_width` wide round
+    /// the ring (a band between two meridian circles, the whole tube) and a
+    /// round plate of radius 10 in `z = 0` holed to `hole`: one answer per
+    /// operand order.
+    fn narrow_torus_band_section_kept(half_width: f64, hole: f64) -> Vec<bool> {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::ToroidalSurface;
+        use remus_topology::face::Face;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        use std::f64::consts::{PI, TAU};
+
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let torus = ToroidalSurface::with_axis_and_ref_dir(origin, 5.0, 1.0, z, x).unwrap();
+        let meridian = |u: f64| {
+            let radial = x * u.cos() + y * u.sin();
+            let c = Circle3D::new_with_ref(origin + radial * 5.0, radial.cross(z), 1.0, radial)
+                .unwrap();
+            assert!((c.evaluate(1.3) - torus.evaluate(u, 1.3)).length() < 1e-12);
+            c
+        };
+        let (u0, u1) = (PI / 24.0 - half_width, PI / 24.0 + half_width);
+        let section = Circle3D::new_with_ref(origin, z, 6.0, x).unwrap();
+        let raw = RawCurve {
+            curve: EdgeCurve::Circle(section.clone()),
+            bbox: Aabb3::from_points([Point3::new(-6.0, -6.0, 0.0), Point3::new(6.0, 6.0, 0.0)]),
+            t_range: (0.0, TAU),
+            p_start: section.evaluate(0.0),
+            p_end: section.evaluate(TAU),
+        };
+
+        // Either sense of the loops gives one of the two bands; the narrow
+        // one is the face whose extent leaves the rest of the ring out.
+        let mut narrow = 0;
+        let mut answers = Vec::new();
+        for forward in [true, false] {
+            let mut topo = Topology::new();
+            // A holed round plate: a square plate or a whole disc takes the
+            // exact box-oval trim, an annulus leaves the section to the
+            // sampler.
+            let plane = {
+                let mut ring = |radius: f64, forward: bool| {
+                    let rim = Circle3D::new_with_ref(origin, z, radius, x).unwrap();
+                    let v = topo.add_vertex(Vertex::new(rim.evaluate(0.0), 1e-7));
+                    let mut edge = Edge::new(v, v, EdgeCurve::Circle(rim));
+                    edge.set_trim(Some((0.0, TAU)));
+                    let e = topo.add_edge(edge);
+                    topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap())
+                };
+                let outer = ring(10.0, true);
+                let hole = ring(hole, false);
+                topo.add_face(Face::new(
+                    outer,
+                    vec![hole],
+                    FaceSurface::Plane { normal: z, d: 0.0 },
+                ))
+            };
+            let mut loop_at = |u: f64, forward: bool| {
+                let c = meridian(u);
+                let v = topo.add_vertex(Vertex::new(c.evaluate(0.0), 1e-7));
+                let mut edge = Edge::new(v, v, EdgeCurve::Circle(c));
+                edge.set_trim(Some((0.0, TAU)));
+                let e = topo.add_edge(edge);
+                topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap())
+            };
+            let outer = loop_at(u0, forward);
+            let inner = loop_at(u1, !forward);
+            let band = topo.add_face(Face::new(
+                outer,
+                vec![inner],
+                FaceSurface::Torus(torus.clone()),
+            ));
+            let Some((g0, g1)) = super::torus_extent::torus_u_gap(&topo, band, &torus).unwrap()
+            else {
+                continue;
+            };
+            if (g1 - g0) < TAU - 0.1 {
+                continue;
+            }
+            narrow += 1;
+            let surf_plane = topo.face(plane).unwrap().surface().clone();
+            let surf_band = topo.face(band).unwrap().surface().clone();
+            let tol = Tolerance::default();
+            for (fa, fb, sa, sb) in [
+                (plane, band, &surf_plane, &surf_band),
+                (band, plane, &surf_band, &surf_plane),
+            ] {
+                // Each face's own band, as phase FF builds it.
+                let band_a = face_v_band(&topo, fa, sa, tol).unwrap();
+                let band_b = face_v_band(&topo, fb, sb, tol).unwrap();
+                let kept = restrict_curves_to_faces(
+                    &topo,
+                    fa,
+                    fb,
+                    sa,
+                    sb,
+                    &band_a,
+                    &band_b,
+                    vec![raw.clone()],
+                    tol,
+                    &mut JunctionRegistry::default(),
+                    &mut FaceExtents::default(),
+                )
+                .unwrap();
+                answers.push(!kept.is_empty());
+            }
+        }
+        assert_eq!(narrow, 1, "one sense of the loops is the narrow band");
+        answers
+    }
+
+    /// A band 0.01 wide crossed by a plate holed to radius 2 along the tube's
+    /// outer equator: the crossing is shorter than both sample grids'
+    /// spacing unless the fine grid is sized by the band's width, and the
+    /// section was dropped (#2502 re-check). A closed circle the fine grid
+    /// keeps is passed on whole, as every circle is; the face splitter trims
+    /// it.
+    #[test]
+    fn a_plane_section_crossing_a_narrow_torus_band_is_kept() {
+        assert_eq!(
+            narrow_torus_band_section_kept(0.005, 2.0),
+            [true, true],
+            "the crossing at u = π/24 was dropped"
+        );
+        // A band 0.001 wide asks for a grid past the budget: the section is
+        // kept unread.
+        assert_eq!(narrow_torus_band_section_kept(0.0005, 2.0), [true, true]);
+    }
+
+    /// The same band 0.001 wide, its grid past the budget, against a plate
+    /// holed to radius 8: the equator lies wholly in the hole, holds no
+    /// point of the plate, and is dropped, as the in-budget grid dropped it
+    /// before the band's window sized it (#2502 second re-check).
+    #[test]
+    fn a_section_wholly_in_a_plate_hole_is_dropped_past_the_grid_budget() {
+        assert_eq!(narrow_torus_band_section_kept(0.0005, 8.0), [false, false]);
+        // Its in-budget neighbour, a band 0.01 wide.
+        assert_eq!(narrow_torus_band_section_kept(0.005, 8.0), [false, false]);
+    }
+
+    /// The drop past the grid budget takes a circle only when all of it lies
+    /// within the linear tolerance of the plate: a circle of radius 1e6
+    /// centred on the plate but tilted 5e-11 (inside the angular tolerance)
+    /// lifts its rim 5e-5 off it and is kept, while the untilted circle in
+    /// the same hole is dropped.
+    #[test]
+    fn a_tilted_circle_is_not_read_as_lying_in_a_plate_hole() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::SphericalSurface;
+        use remus_topology::face::Face;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        use std::f64::consts::TAU;
+
+        let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let mut topo = Topology::new();
+        let mut ring = |radius: f64, forward: bool| {
+            let rim = Circle3D::new_with_ref(origin, z, radius, x).unwrap();
+            let v = topo.add_vertex(Vertex::new(rim.evaluate(0.0), 1e-7));
+            let mut edge = Edge::new(v, v, EdgeCurve::Circle(rim));
+            edge.set_trim(Some((0.0, TAU)));
+            let e = topo.add_edge(edge);
+            topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap())
+        };
+        let outer = ring(3e6, true);
+        let hole = ring(2e6, false);
+        let plate_surface = FaceSurface::Plane { normal: z, d: 0.0 };
+        let plate = topo.add_face(Face::new(outer, vec![hole], plate_surface.clone()));
+        let ball = FaceSurface::Sphere(SphericalSurface::new(origin, 1e6).unwrap());
+        let inside = |tilt: f64| {
+            let normal = Vec3::new(0.0, tilt.sin(), tilt.cos());
+            let section = Circle3D::new(origin, normal, 1e6).unwrap();
+            let raw = RawCurve {
+                curve: EdgeCurve::Circle(section.clone()),
+                bbox: Aabb3::from_points([
+                    Point3::new(-1e6, -1e6, -1.0),
+                    Point3::new(1e6, 1e6, 1.0),
+                ]),
+                t_range: (0.0, TAU),
+                p_start: section.evaluate(0.0),
+                p_end: section.evaluate(TAU),
+            };
+            closed_circle_inside_plane_hole(
+                &topo,
+                [(plate, &plate_surface), (plate, &ball)],
+                &raw,
+                Tolerance {
+                    angular: 1e-10,
+                    ..Tolerance::default()
+                },
+            )
+        };
+        assert!(inside(0.0));
+        assert!(!inside(5e-11));
     }
 
     #[test]

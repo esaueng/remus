@@ -2410,6 +2410,27 @@ fn build_section_edges(
                     continue;
                 }
 
+                // A spline section whose every piece phase FF linked to one of
+                // this face's own boundary edges (a common block holding both)
+                // re-traces that boundary: a plane through a torus's axis
+                // meets a half ring in the meridians that already bound it,
+                // fitted as splines. On this face it bounds nothing; the
+                // partner face still receives the section. Read only for a
+                // section of a torus face: elsewhere a spline section sharing
+                // a common block with a boundary edge (a gear flank glued
+                // onto a bore's teeth) can still be the cut that splits the
+                // face, and dropping it lost material.
+                let of_torus = [curve_ds.face_a, curve_ds.face_b].into_iter().any(|f| {
+                    topo.face(f)
+                        .is_ok_and(|f| matches!(f.surface(), FaceSurface::Torus(_)))
+                });
+                if of_torus
+                    && matches!(curve_ds.curve, EdgeCurve::NurbsCurve(_))
+                    && spline_section_retraces_own_boundary(topo, arena, face_id, curve_ds)
+                {
+                    continue;
+                }
+
                 // A circle that leaves a plane face and never enters its
                 // material bounds no region of it: a collar's rim against a
                 // tooth outline that only touches it at the tips, or runs
@@ -2939,6 +2960,44 @@ fn circle_inside_face(
         }
     }
     Ok(true)
+}
+
+/// Whether every leaf pave block of `curve_ds` shares a common block with a
+/// pave block of one of `face_id`'s own boundary edges: the section is that
+/// boundary, linked edge for edge by `link_existing`.
+fn spline_section_retraces_own_boundary(
+    topo: &Topology,
+    arena: &GfaArena,
+    face_id: FaceId,
+    curve_ds: &crate::ds::IntersectionCurveDS,
+) -> bool {
+    let Ok(face) = topo.face(face_id) else {
+        return false;
+    };
+    let mut own: Vec<EdgeId> = Vec::new();
+    for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        let Ok(wire) = topo.wire(wid) else {
+            return false;
+        };
+        own.extend(wire.edges().iter().map(OrientedEdge::edge));
+    }
+    let leaves = arena.collect_leaf_pave_blocks(&curve_ds.pave_blocks);
+    !leaves.is_empty()
+        && leaves.iter().all(|leaf| {
+            arena
+                .pb_to_cb
+                .get(leaf)
+                .and_then(|cb| arena.common_blocks.get(*cb))
+                .is_some_and(|cb| {
+                    cb.pave_blocks.iter().any(|pb| {
+                        *pb != *leaf
+                            && arena
+                                .pave_blocks
+                                .get(*pb)
+                                .is_some_and(|pb| own.contains(&pb.original_edge))
+                    })
+                })
+        })
 }
 
 /// Whether two closed Circle or Ellipse curves trace the same point set:

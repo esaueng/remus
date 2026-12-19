@@ -92,7 +92,8 @@ use sampling::{sample_wire_loop_uv, sample_wire_loop_uv_periodic, sample_wire_lo
 use special_cases::{
     split_closed_torus_into_bands, split_converted_wall_into_bands, split_face_with_internal_loops,
     split_noseam_face_direct, split_periodic_face_into_bands, split_periodic_face_into_sectors,
-    split_torus_band_by_arrangement, try_split_crossing_plane_face, try_split_disk_by_chords,
+    split_torus_band_by_arrangement, split_torus_meridian_bands, try_split_crossing_plane_face,
+    try_split_disk_by_chords,
 };
 
 /// Number of probe points (plus one for the closing sample) walked along a
@@ -7917,6 +7918,27 @@ fn split_face_2d_impl(
         return Ok(bands);
     }
 
+    // A torus band along the ring (two end meridian loops) cut across by
+    // sections that wind the tube: consecutive bands, never discs.
+    if !is_plane
+        && let Some(bands) = split_torus_meridian_bands(
+            &surface,
+            &boundary_edges,
+            &original_inner_wires,
+            sections,
+            rank,
+            reversed,
+            face_id,
+            tol.linear,
+        )
+    {
+        log::debug!(
+            "split_face_2d: face {face_id:?} split into {} torus bands across the ring",
+            bands.len()
+        );
+        return Ok(bands);
+    }
+
     // Provenance-preserving cylinder arrangement (O2.3b/c/d): finite
     // cylindrical laterals with exact latitude circles and/or axial rulings.
     // Fires ahead of the band/sector emitters for qualified cylinder inputs
@@ -11033,12 +11055,29 @@ fn plane_closed_loops_separate(
         }
     };
 
-    // Multiple-loop shortcut is limited to closed analytic conics whose exact
-    // projected bounds are available. Sampled/NURBS bounds are insufficient
-    // to prove separation.
+    // Multiple-loop shortcut is limited to sections whose projected bounds
+    // are proven: closed analytic conics exactly, and positive-weight splines
+    // (a plane's section of a torus through its axis) by the box of their
+    // control net, which holds the whole curve. Sampled bounds are
+    // insufficient to prove separation.
+    let section_bounds = |curve: &EdgeCurve| -> Option<Bounds> {
+        match curve {
+            EdgeCurve::NurbsCurve(spline)
+                if spline.weights().iter().all(|w| w.is_finite() && *w > 0.0) =>
+            {
+                point_bounds(spline.control_points())
+            }
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Line
+            | EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => analytic_bounds(curve),
+        }
+    };
     let Some(boxes): Option<Vec<Bounds>> = sections
         .iter()
-        .map(|section| analytic_bounds(&section.curve_3d))
+        .map(|section| section_bounds(&section.curve_3d))
         .collect()
     else {
         return false;

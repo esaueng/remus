@@ -26,3 +26,7 @@
 # Ledger: `raise <metric> +<n> <roadmap-anchor> <reason>`, where the anchor is
 # the row's `<a id>` in docs/kernel-maturity/roadmap.md (for example `o-o2-3d`).
 raise special_cases.production_lines +95 o-o2-3d torus disc-loop probe (a torus point inside a closed section loop, beside the cylinder, cone and sphere loop probes in split_face_with_internal_loops), until torus faces move onto the arrangement
+raise mod.dispatch_returns.split_face_2d_impl +1 o-o2-3d torus meridian bands (a band along the ring cut across by section loops that wind the tube, ordered like levels on a cylinder wall), until torus faces move onto the arrangement
+raise special_cases.entry_points +1 o-o2-3d torus meridian bands, until torus faces move onto the arrangement
+raise special_cases.pub_fns +1 o-o2-3d torus meridian bands, until torus faces move onto the arrangement
+raise special_cases.production_lines +338 o-o2-3d torus meridian bands, until torus faces move onto the arrangement

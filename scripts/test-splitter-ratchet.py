@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the splitter special-case ratchet against small Rust fixtures."""
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -228,7 +229,15 @@ class SplitterRatchetTests(unittest.TestCase):
                 [sys.executable, str(SCRIPT), "--root", directory],
                 text=True, capture_output=True, check=False,
             )
-        self.assert_exit(result, 1, "`special_cases.entry_points` grew: allowed 16, observed 17")
+        # The allowance moves with ledgered raises: the copy must exceed it
+        # by exactly the one function added.
+        self.assert_exit(result, 1, "`special_cases.entry_points` grew: allowed ")
+        grew = re.search(
+            r"`special_cases\.entry_points` grew: allowed (\d+), observed (\d+)",
+            result.stdout + result.stderr,
+        )
+        self.assertIsNotNone(grew)
+        self.assertEqual(int(grew.group(2)), int(grew.group(1)) + 1)
 
 
 if __name__ == "__main__":
