@@ -5562,10 +5562,11 @@ fn closed_circle_inside_plane_hole(
     }
     let unit_normal = normal * (1.0 / length);
     let offset = (normal.dot(circle.center() - Point3::new(0.0, 0.0, 0.0)) - d) / length;
-    if offset.is_nan()
-        || offset.abs() > tol.linear
-        || circle.normal().cross(unit_normal).length() > tol.angular
-    {
+    // The whole circle within the linear tolerance of the plane: its
+    // centre's offset plus how far its tilt lifts its rim.
+    let tilt = circle.normal().cross(unit_normal).length();
+    let reach = circle.radius().mul_add(tilt, offset.abs());
+    if !(reach.is_finite() && reach <= tol.linear && tilt <= tol.angular) {
         return false;
     }
     plane_section_certificate::PlaneSectionCertificate::of_face(
@@ -13931,6 +13932,62 @@ mod tests {
         assert_eq!(narrow_torus_band_section_kept(0.0005, 8.0), [false, false]);
         // Its in-budget neighbour, a band 0.01 wide.
         assert_eq!(narrow_torus_band_section_kept(0.005, 8.0), [false, false]);
+    }
+
+    /// The drop past the grid budget takes a circle only when all of it lies
+    /// within the linear tolerance of the plate: a circle of radius 1e6
+    /// centred on the plate but tilted 5e-11 (inside the angular tolerance)
+    /// lifts its rim 5e-5 off it and is kept, while the untilted circle in
+    /// the same hole is dropped.
+    #[test]
+    fn a_tilted_circle_is_not_read_as_lying_in_a_plate_hole() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::SphericalSurface;
+        use remus_topology::face::Face;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        use std::f64::consts::TAU;
+
+        let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let mut topo = Topology::new();
+        let mut ring = |radius: f64, forward: bool| {
+            let rim = Circle3D::new_with_ref(origin, z, radius, x).unwrap();
+            let v = topo.add_vertex(Vertex::new(rim.evaluate(0.0), 1e-7));
+            let mut edge = Edge::new(v, v, EdgeCurve::Circle(rim));
+            edge.set_trim(Some((0.0, TAU)));
+            let e = topo.add_edge(edge);
+            topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap())
+        };
+        let outer = ring(3e6, true);
+        let hole = ring(2e6, false);
+        let plate_surface = FaceSurface::Plane { normal: z, d: 0.0 };
+        let plate = topo.add_face(Face::new(outer, vec![hole], plate_surface.clone()));
+        let ball = FaceSurface::Sphere(SphericalSurface::new(origin, 1e6).unwrap());
+        let inside = |tilt: f64| {
+            let normal = Vec3::new(0.0, tilt.sin(), tilt.cos());
+            let section = Circle3D::new(origin, normal, 1e6).unwrap();
+            let raw = RawCurve {
+                curve: EdgeCurve::Circle(section.clone()),
+                bbox: Aabb3::from_points([
+                    Point3::new(-1e6, -1e6, -1.0),
+                    Point3::new(1e6, 1e6, 1.0),
+                ]),
+                t_range: (0.0, TAU),
+                p_start: section.evaluate(0.0),
+                p_end: section.evaluate(TAU),
+            };
+            closed_circle_inside_plane_hole(
+                &topo,
+                [(plate, &plate_surface), (plate, &ball)],
+                &raw,
+                Tolerance {
+                    angular: 1e-10,
+                    ..Tolerance::default()
+                },
+            )
+        };
+        assert!(inside(0.0));
+        assert!(!inside(5e-11));
     }
 
     #[test]
