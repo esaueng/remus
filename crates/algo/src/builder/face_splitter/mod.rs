@@ -11594,6 +11594,19 @@ fn segment_crosses_curved_hole_edge(
 ) -> bool {
     let (lo, hi) = edge.native_domain();
     let within_arc = |t: f64| lo + (t - lo).rem_euclid(std::f64::consts::TAU) <= hi;
+    // A root lies somewhere on the conic between the parameters `a` and `b`
+    // (less than half a turn apart): it is certainly off the arc only when
+    // `a` is off it and neither of the arc's ends lies between them.
+    let root_may_lie_on_arc = |a: f64, b: f64| {
+        use std::f64::consts::{PI, TAU};
+        let (mut from, mut sweep) = (a, (b - a).rem_euclid(TAU));
+        if sweep > PI {
+            (from, sweep) = (b, TAU - sweep);
+        }
+        let pad = 64.0 * f64::EPSILON * TAU;
+        let swept = |t: f64| (t - from + pad).rem_euclid(TAU) <= sweep + 2.0 * pad;
+        swept(lo) || swept(hi) || within_arc(from)
+    };
     match &edge.curve_3d {
         EdgeCurve::Line => false,
         EdgeCurve::Circle(circle) => {
@@ -11604,8 +11617,11 @@ fn segment_crosses_curved_hole_edge(
                 axes: (axes.u_axis(), axes.v_axis()),
                 radii: (r, r),
             };
-            conic_crossings(start, end, &conic, tol_linear)
-                .is_none_or(|ps| ps.into_iter().any(|p| within_arc(circle.project(p))))
+            conic_crossings(start, end, &conic, tol_linear).is_none_or(|roots| {
+                roots
+                    .into_iter()
+                    .any(|(a, b)| root_may_lie_on_arc(circle.project(a), circle.project(b)))
+            })
         }
         EdgeCurve::Ellipse(ellipse) => {
             let conic = Conic {
@@ -11613,8 +11629,11 @@ fn segment_crosses_curved_hole_edge(
                 axes: (ellipse.u_axis(), ellipse.v_axis()),
                 radii: (ellipse.semi_major(), ellipse.semi_minor()),
             };
-            conic_crossings(start, end, &conic, tol_linear)
-                .is_none_or(|ps| ps.into_iter().any(|p| within_arc(ellipse.project(p))))
+            conic_crossings(start, end, &conic, tol_linear).is_none_or(|roots| {
+                roots
+                    .into_iter()
+                    .any(|(a, b)| root_may_lie_on_arc(ellipse.project(a), ellipse.project(b)))
+            })
         }
         EdgeCurve::NurbsCurve(curve) => {
             if curve
@@ -11662,14 +11681,20 @@ struct Conic {
 /// less and plus that bound): a root whose interval lies inside the segment
 /// (clear of `tol_linear` at either end) is a crossing, one whose interval
 /// lies outside it is none, and one whose interval meets either end's
-/// window is undecided. A line whose largest possible half chord is within
+/// window is undecided, as is every root when the bound reaches a quarter
+/// of the radius. A line whose largest possible half chord is within
 /// `tol_linear` (at the larger radius) only touches the conic.
+///
+/// Each crossing is returned as the two points of the conic seen from its
+/// centre (in the unit-circle frame) at the ends of its interval: the root
+/// lies on the conic between them, less than half a turn apart, since the
+/// interval stays on one side of the centre.
 fn conic_crossings(
     start: Point3,
     end: Point3,
     conic: &Conic,
     tol_linear: f64,
-) -> Option<Vec<Point3>> {
+) -> Option<Vec<(Point3, Point3)>> {
     let len = (end - start).length();
     if len <= tol_linear {
         return Some(Vec::new());
@@ -11695,7 +11720,15 @@ fn conic_crossings(
     if h - err >= 1.0 {
         return Some(Vec::new());
     }
-    let half_chord = |h: f64| ((1.0 - h).max(0.0) * (1.0 + h)).sqrt();
+    // Past a quarter of the radius the interval no longer keeps to one side
+    // of the centre, and nothing is read.
+    if err > 0.25 {
+        return None;
+    }
+    let half_chord = |h: f64| {
+        let h = h.clamp(0.0, 1.0);
+        ((1.0 - h) * (1.0 + h)).sqrt()
+    };
     let (half_lo, half_hi) = (half_chord(h + err), half_chord(h - err));
     if half_hi * a.max(b) <= tol_linear {
         return Some(Vec::new());
@@ -11716,8 +11749,13 @@ fn conic_crossings(
         if near <= lo || far >= hi {
             return None;
         }
-        let mid = f64::midpoint(near, far) / len;
-        crossings.push(start + (end - start) * mid);
+        let on_conic = |at: f64| {
+            let t = at / len;
+            let (x, y) = (s.0 + dx * t, s.1 + dy * t);
+            let angle = y.atan2(x);
+            conic.center + u * (a * angle.cos()) + v * (b * angle.sin())
+        };
+        crossings.push((on_conic(near), on_conic(far)));
     }
     Some(crossings)
 }
@@ -12970,6 +13008,59 @@ mod tests {
             clear.0,
             clear.1,
             &edge,
+            &z_frame(),
+            1e-9
+        ));
+    }
+
+    #[test]
+    fn a_root_read_within_its_rounding_keeps_its_arc_and_its_diameter() {
+        let circle = remus_math::curves::Circle3D::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        // The line `y = 1 − 2⁻⁵⁰` across the circle: its crossing at
+        // `x ≈ 4.2e-8` lies on a short arc about it, which a point read
+        // anywhere else in the root's rounding interval misses.
+        let y = 1.0 - 2f64.powi(-50);
+        let (a, b) = (Point3::new(-1.0, y, 0.0), Point3::new(1.0, y, 0.0));
+        let root = circle.project(Point3::new(4.215e-8, y, 0.0));
+        for (lo, hi) in [(root - 1e-8, root + 1e-8), (root - 2e-8, root - 1e-8)] {
+            let edge = hole_edge(EdgeCurve::Circle(circle.clone()), (lo, hi));
+            assert!(segment_crosses_curved_hole_edge(
+                a,
+                b,
+                &edge,
+                &z_frame(),
+                1e-9
+            ));
+            assert!(segment_crosses_curved_hole_edge(
+                b,
+                a,
+                &edge,
+                &z_frame(),
+                1e-9
+            ));
+        }
+        // An arc a tenth of a radian off both roots is still passed.
+        let far = hole_edge(EdgeCurve::Circle(circle.clone()), (root + 0.1, root + 0.2));
+        assert!(!segment_crosses_curved_hole_edge(
+            a,
+            b,
+            &far,
+            &z_frame(),
+            1e-9
+        ));
+        // A diameter 2e15 long: its ends' rounding exceeds the radius, so
+        // the crossings at `x = ±1` are undecided, never passed.
+        let whole = hole_edge(EdgeCurve::Circle(circle), (0.0, std::f64::consts::TAU));
+        let (a, b) = (Point3::new(-1e15, 0.0, 0.0), Point3::new(1e15, 0.0, 0.0));
+        assert!(segment_crosses_curved_hole_edge(
+            a,
+            b,
+            &whole,
             &z_frame(),
             1e-9
         ));
