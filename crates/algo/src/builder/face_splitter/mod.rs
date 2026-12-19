@@ -11697,6 +11697,18 @@ fn conic_crossings(
     }
     let (u, v) = conic.axes;
     let (a, b) = conic.radii;
+    // The scaled chart reads coordinates as dot products, which is exact
+    // only for an orthonormal frame; curves built with explicit axes are not
+    // checked for one. A frame off by more than rounding is not read, and
+    // its departure is charged to every root's interval below.
+    let skew = (u.length() - 1.0)
+        .abs()
+        .max((v.length() - 1.0).abs())
+        .max(u.dot(v).abs());
+    let sizes_ok = a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0;
+    if !skew.is_finite() || skew > 1e-9 || !sizes_ok {
+        return None;
+    }
     let scaled = |p: Point3| {
         let d = p - conic.center;
         (d.dot(u) / a, d.dot(v) / b)
@@ -11712,7 +11724,8 @@ fn conic_crossings(
     // each within `err` of its exact value.
     let h = s.0.mul_add(uy, -(s.1 * ux)).abs();
     let reach = s.0.abs() + s.1.abs() + e.0.abs() + e.1.abs();
-    let err = 8.0 * f64::EPSILON * (reach + 1.0) * (1.0 + reach / span);
+    let err = 8.0 * f64::EPSILON * (reach + 1.0) * (1.0 + reach / span)
+        + 8.0 * skew * (1.0 + a.max(b) / a.min(b)) * (reach + 1.0) * (1.0 + reach / span);
     if h - err >= 1.0 {
         return Some(Vec::new());
     }
@@ -13102,6 +13115,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_frame_that_is_not_orthonormal_is_never_passed() {
+        // A "circle" whose stored u axis is twice too long traces an
+        // ellipse; its root at `π/6` lies at `x = √3`, which a chart reading
+        // dot products would place at `√3/4`, behind the segment.
+        let skewed = remus_math::curves::Circle3D::with_axes(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let edge = hole_edge(EdgeCurve::Circle(skewed), (0.0, 1.0));
+        let (a, b) = (Point3::new(0.75, 0.5, 0.0), Point3::new(2.0, 0.5, 0.0));
+        assert!(segment_crosses_curved_hole_edge(
+            a,
+            b,
+            &edge,
+            &z_frame(),
+            1e-9
+        ));
     }
 
     #[test]
