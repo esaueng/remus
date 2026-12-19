@@ -7,8 +7,9 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
 use remus_math::mat::Mat4;
+use remus_math::vec::Point3;
 use remus_operations::boolean::{BooleanOp, boolean};
-use remus_operations::measure::solid_volume;
+use remus_operations::measure::{mass_properties, solid_volume};
 use remus_operations::primitives::make_cylinder;
 use remus_operations::tessellate::{
     boundary_edge_count, non_manifold_edge_count, tessellate_solid,
@@ -21,8 +22,10 @@ use remus_topology::explorer::{edge_to_face_map, solid_edges, solid_faces};
 use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
 
+const HEIGHT: f64 = 20.0;
+
 fn perpendicular_pair(topo: &mut Topology, radius: f64) -> (SolidId, SolidId) {
-    let height = 20.0;
+    let height = HEIGHT;
     let first = make_cylinder(topo, radius, height).expect("first cylinder");
     transform_solid(topo, first, &Mat4::translation(0.0, 0.0, -height / 2.0))
         .expect("centre first cylinder");
@@ -157,4 +160,102 @@ fn rigidly_transformed_steinmetz_intersect_is_exact_analytic() {
     let result = boolean(&mut topo, BooleanOp::Intersect, first, second)
         .expect("transformed Steinmetz intersect");
     assert_exact_steinmetz(&topo, result, radius);
+}
+
+/// Offsetting the X axis along Y replaces the two crossing ellipses by
+/// one tight-turning loop. At each y in [offset - r, r] the common section
+/// is a rectangle. Integrate its area with y = offset/2 + h cos(t) to
+/// remove the square-root end singularities.
+fn offset_overlap(r: f64, offset: f64) -> f64 {
+    let h = r - 0.5 * offset;
+    let n = 1024;
+    let step = std::f64::consts::PI / f64::from(n);
+    (0..n)
+        .map(|i| {
+            let (sin, cos) = ((f64::from(i) + 0.5) * step).sin_cos();
+            let y = 0.5 * offset + h * cos;
+            let chord = |d: f64| 2.0 * (r * r - d * d).sqrt();
+            chord(y) * chord(y - offset) * h * sin
+        })
+        .sum::<f64>()
+        * step
+}
+
+#[test]
+fn offset_equal_cylinders_keep_both_sides_of_the_section() {
+    use remus_operations::classify::{PointClassification, classify_points};
+
+    let r = 3.0;
+    let offset = 0.001 * r;
+    let overlap = offset_overlap(r, offset);
+    let cylinder = std::f64::consts::PI * r * r * HEIGHT;
+    // The grid straddles both walls, well clear of the caps. Exclude
+    // boundary points so the two implicit equations decide every side.
+    let mut points = Vec::new();
+    let mut membership = Vec::new();
+    for i in -11..=11 {
+        for j in -11..=11 {
+            for k in -11..=11 {
+                let [x, y, z] = [i, j, k].map(|v| r * f64::from(v) / 10.0);
+                let da = x.hypot(y) - r;
+                let db = z.hypot(y - offset) - r;
+                if da.abs().min(db.abs()) > 1e-6 {
+                    points.push(Point3::new(x, y, z));
+                    membership.push((da < 0.0, db < 0.0));
+                }
+            }
+        }
+    }
+    for (op, volume) in [
+        (BooleanOp::Intersect, overlap),
+        (BooleanOp::Cut, cylinder - overlap),
+        (BooleanOp::Fuse, 2.0 * cylinder - overlap),
+    ] {
+        let mut topo = Topology::new();
+        let (a, b) = perpendicular_pair(&mut topo, r);
+        transform_solid(&mut topo, b, &Mat4::translation(0.0, offset, 0.0)).expect("offset");
+        let solid = boolean(&mut topo, op, a, b).expect("offset crossing");
+        let report = validate_solid(&topo, solid).expect("validate");
+        assert!(report.is_valid(), "{op:?}: {:?}", report.issues);
+
+        let sides = classify_points(&topo, solid, &points, 1e-4, 1e-7).expect("classify");
+        assert_eq!(sides.len(), points.len());
+        for ((point, side), &(in_a, in_b)) in points.iter().zip(sides).zip(&membership) {
+            let inside = match op {
+                BooleanOp::Intersect => in_a && in_b,
+                BooleanOp::Cut => in_a && !in_b,
+                BooleanOp::Fuse => in_a || in_b,
+            };
+            let want = if inside {
+                PointClassification::Inside
+            } else {
+                PointClassification::Outside
+            };
+            assert_eq!(side, want, "{op:?} at {point:?}");
+        }
+        let props = mass_properties(&topo, solid).expect("properties");
+        if op == BooleanOp::Intersect {
+            assert!((props.center - Point3::new(0.0, 0.5 * offset, 0.0)).length() < 1e-7 * r);
+            // One fitted loop bounds both patches. Check its interior
+            // against both walls, independently of the trim polygons.
+            let edges = solid_edges(&topo, solid).expect("section edges");
+            assert_eq!(edges.len(), 1);
+            let edge = topo.edge(edges[0]).expect("section");
+            assert!(edge.is_closed());
+            let EdgeCurve::NurbsCurve(curve) = edge.curve() else {
+                panic!("expected a fitted section");
+            };
+            let (a, b) = curve.domain();
+            for i in 0..=257 {
+                let p = curve.evaluate(a + (b - a) * f64::from(i) / 257.0);
+                assert!((p.x().hypot(p.y()) - r).abs() < 1e-6);
+                assert!((p.z().hypot(p.y() - offset) - r).abs() < 1e-6);
+            }
+        }
+        assert!(
+            (props.mass - volume).abs() < 1e-7 * overlap,
+            "{op:?}: {} vs {volume}",
+            props.mass,
+        );
+    }
 }

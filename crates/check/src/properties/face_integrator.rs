@@ -1968,7 +1968,8 @@ const TRIM_SAMPLES: usize = 128;
 /// placing a hard upper bound on the superlinear portion of the work.
 const MAX_TRIM_POINTS: usize = 4096;
 
-fn check_trim_point_budget(topo: &Topology, face: &Face) -> Result<(), CheckError> {
+/// Return the remaining allowance after charging the default outlines.
+fn check_trim_point_budget(topo: &Topology, face: &Face) -> Result<usize, CheckError> {
     let mut trim_points = 0_usize;
     for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         let wire = topo.wire(wire_id)?;
@@ -1987,7 +1988,7 @@ fn check_trim_point_budget(topo: &Topology, face: &Face) -> Result<(), CheckErro
             }
         }
     }
-    Ok(())
+    Ok(MAX_TRIM_POINTS - trim_points)
 }
 
 /// The axial range `(v_lo, v_hi)` of a full-turn cylinder band: a face with
@@ -3745,12 +3746,26 @@ fn face_uv_bounds_with_outline(
             && outer_has_edge(|c| !matches!(c, EdgeCurve::Line))?)
     {
         // A quadric section can bulge far beyond its edge endpoints.
+        // When a fitted cylinder section bounds the entire patch, 128
+        // chords can miss enough area to reject a converged Green reading.
+        // A pocket must not coarsen the rim unless the extra points
+        // would exceed the budget for the whole face. In that case
+        // preserve the original grid and its usual acceptance check.
+        const { assert!(crate::util::CYLINDER_LOOP_LIMIT <= MAX_TRIM_POINTS) }
+        let mut closed_samples =
+            crate::util::cylinder_loop_samples(topo, face, face.outer_wire(), TRIM_SAMPLES)?;
+        if closed_samples > TRIM_SAMPLES
+            && !face.inner_wires().is_empty()
+            && closed_samples - TRIM_SAMPLES > check_trim_point_budget(topo, face)?
+        {
+            closed_samples = TRIM_SAMPLES;
+        }
         let (points, junctions) = match prepared_outline {
             Some((points, junctions)) => (points.to_vec(), junctions.to_vec()),
             None => crate::util::wire_polygon_curve_sampled_with_junctions(
                 topo,
                 face.outer_wire(),
-                TRIM_SAMPLES,
+                closed_samples,
                 TRIM_SAMPLES,
                 &[],
             )?,
@@ -8039,6 +8054,131 @@ mod tests {
 
     use super::*;
     use remus_math::vec::{Point3, Vec3};
+
+    // A many-span fitted loop away from the seam, shared by the face with
+    // the hole and the patch filling it. Only the trim readers are tested.
+    fn fitted_oval(
+        topo: &mut Topology,
+        width: f64,
+        seam: usize,
+        forward: bool,
+    ) -> remus_topology::wire::WireId {
+        use remus_math::nurbs::curve::NurbsCurve;
+        use remus_topology::edge::Edge;
+        use remus_topology::test_utils::unit_cylinder_point;
+        use remus_topology::vertex::Vertex;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        let mut points: Vec<_> = (0..193)
+            .map(|i| {
+                let t = std::f64::consts::TAU * f64::from(i) / 193.0;
+                unit_cylinder_point(2.0 + width * t.cos(), 2.0 + width * t.sin())
+            })
+            .collect();
+        points.push(points[0]);
+        let knots = std::iter::once(0.0)
+            .chain((0..=193).map(|i| f64::from(i) / 193.0))
+            .chain([1.0])
+            .collect();
+        let v = topo.add_vertex(Vertex::new(points[seam], 1e-7));
+        let curve = NurbsCurve::new(1, knots, points, vec![1.0; 194]).unwrap();
+        let e = topo.add_edge(Edge::new(v, v, EdgeCurve::NurbsCurve(curve)));
+        topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap())
+    }
+
+    #[test]
+    fn fitted_oval_retains_the_shared_grid_after_seam_splicing() {
+        for seam in [0, 1] {
+            let mut previous = None;
+            for forward in [true, false] {
+                use remus_topology::test_utils::{RingedCylinderSpec, make_ringed_cylinder_face};
+                let mut topo = Topology::new();
+                let fixture = make_ringed_cylinder_face(
+                    &mut topo,
+                    &RingedCylinderSpec {
+                        outer_arcs: 1,
+                        outer_start: 0,
+                        ring_arcs: 4,
+                        ring_start: 0,
+                        tail: false,
+                        descending_rims: false,
+                        ring_winds_with_outer: false,
+                        ring_first: false,
+                        outer_nurbs: false,
+                        ring_lift: 0.0,
+                        outer_nurbs_descending: false,
+                        second_slit: None,
+                    },
+                );
+                let wall = topo.face(fixture.face).unwrap().clone();
+                let rim = fitted_oval(&mut topo, 0.2, seam, forward);
+                let patch = topo.add_face(Face::new(rim, vec![], wall.surface().clone()));
+                let mut holes = wall.inner_wires().to_vec();
+                holes.push(rim);
+                let wall =
+                    topo.add_face(Face::new(wall.outer_wire(), holes, wall.surface().clone()));
+                let grid = crate::util::face_polygon(&topo, patch).unwrap();
+                assert_eq!(grid.len(), 256);
+                let (_, holes) = crate::util::face_trim_polygons(&topo, wall).unwrap();
+                assert_eq!(
+                    holes.len(),
+                    1,
+                    "the slit and ring must splice into the outer walk"
+                );
+                assert_eq!(
+                    holes,
+                    crate::util::face_trim_hole_polygons(&topo, wall).unwrap()
+                );
+                // This reader also adds knot-span samples. Keep those too.
+                assert!(holes[0].len() > grid.len());
+                if let Some(len) = previous {
+                    assert_eq!(
+                        holes[0].len(),
+                        len,
+                        "reversing the hole must not duplicate the seam"
+                    );
+                }
+                previous = Some(holes[0].len());
+                for p in grid {
+                    assert!(
+                        holes[0].iter().any(|q| (*q - p).length() < 1e-12),
+                        "missing {p:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fitted_oval_with_pockets_respects_the_whole_face_budget() {
+        use remus_math::surfaces::CylindricalSurface;
+        let mut topo = Topology::new();
+        let rim = fitted_oval(&mut topo, 0.2, 0, true);
+        let hole = fitted_oval(&mut topo, 0.04, 0, true);
+        let s =
+            CylindricalSurface::new(Point3::new(0., 0., 0.), Vec3::new(0., 0., 1.), 1.).unwrap();
+        // Repeated wire IDs below exercise the sampler budget only.
+        for (n, expected) in [(0, 256), (1, 256), (30, 256), (31, 128), (32, 0)] {
+            let fid = topo.add_face(Face::new(
+                rim,
+                vec![hole; n],
+                FaceSurface::Cylinder(s.clone()),
+            ));
+            if expected == 0 {
+                assert!(check_trim_point_budget(&topo, topo.face(fid).unwrap()).is_err());
+                continue;
+            }
+            let (_, outline) = face_uv_bounds(
+                &topo,
+                fid,
+                &|p| s.project_point(p),
+                true,
+                false,
+                ((0.0, std::f64::consts::TAU), (0.0, 4.0)),
+            )
+            .unwrap();
+            assert_eq!(outline.unwrap().points.len(), expected, "{n} pockets");
+        }
+    }
 
     fn angular_rectangle(u: (f64, f64), v: (f64, f64)) -> UvLoop {
         // Already unwrapped, as produced by build_face_uv. A single straight

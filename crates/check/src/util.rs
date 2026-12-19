@@ -42,6 +42,45 @@ pub const CLOSED_CURVE_SAMPLES: usize = 32;
 /// wire polygons; sized for sub-degree angular steps on typical arcs.
 pub const OPEN_CURVE_SAMPLES: usize = 32;
 
+/// Cap the refinement at eight times the default closed-edge grid.
+pub(crate) const CYLINDER_LOOP_LIMIT: usize = 8 * CLOSED_CURVE_SAMPLES;
+
+/// A cylinder section may be one closed spline shared by two walls. Near a
+/// tangency the fit needs many spans to turn back on itself. Chording that
+/// whole loop just 32 times leaves gaps or overlaps between the two UV
+/// outlines, so a ray can lose a crossing or count it twice. Refine in
+/// powers of two (keeping the old samples) with the size of the fit, bounded
+/// independently of its knot count. Use the same grid for a hole and a rim.
+pub(crate) fn cylinder_loop_samples(
+    topo: &Topology,
+    face: &remus_topology::face::Face,
+    wire: remus_topology::wire::WireId,
+    base: usize,
+) -> Result<usize, CheckError> {
+    if !matches!(face.surface(), FaceSurface::Cylinder(_)) {
+        return Ok(base);
+    }
+    fitted_loop_samples(topo, topo.wire(wire)?.edges(), base)
+}
+
+fn fitted_loop_samples(
+    topo: &Topology,
+    edges: &[remus_topology::wire::OrientedEdge],
+    base: usize,
+) -> Result<usize, CheckError> {
+    let [oriented] = edges else {
+        return Ok(base);
+    };
+    let edge = topo.edge(oriented.edge())?;
+    if edge.is_closed()
+        && let EdgeCurve::NurbsCurve(curve) = edge.curve()
+    {
+        let spans = curve.control_points().len().saturating_sub(curve.degree());
+        return Ok(base.max(spans.next_power_of_two().min(CYLINDER_LOOP_LIMIT)));
+    }
+    Ok(base)
+}
+
 /// Sample a closed-edge curve at `n` evenly spaced parameter values.
 ///
 /// Returns an empty vector for `Line` edges (geometry determined by
@@ -91,7 +130,8 @@ pub fn sample_edge_curve(curve: &EdgeCurve, n: usize) -> Vec<Point3> {
 /// Returns an error if any topology entity referenced by the face is missing.
 pub fn face_polygon(topo: &Topology, face_id: FaceId) -> Result<Vec<Point3>, CheckError> {
     let face = topo.face(face_id)?;
-    wire_polygon(topo, face.outer_wire())
+    let samples = cylinder_loop_samples(topo, face, face.outer_wire(), CLOSED_CURVE_SAMPLES)?;
+    wire_polygon_curve_sampled(topo, face.outer_wire(), samples, OPEN_CURVE_SAMPLES)
 }
 
 /// Whether the trim readers ([`face_trim_polygons`]) read `surface`'s face
@@ -211,7 +251,9 @@ fn walk_hole_polygons(
         let poly = walk_polygon_curve_sampled_except(
             topo,
             hole,
-            CLOSED_CURVE_SAMPLES,
+            // Splicing a cylinder seam leaves any independent sections
+            // on the shared uniform grid, in addition to knot samples.
+            fitted_loop_samples(topo, hole, CLOSED_CURVE_SAMPLES)?,
             OPEN_CURVE_SAMPLES,
             &[],
             true,
@@ -454,6 +496,16 @@ fn walk_polygon_curve_sampled_except(
                                 .filter(|d| *d < span)
                                 .chain([0.0])
                                 .collect();
+                        // An independent section also needs the mating rim's
+                        // seam-relative grid. Knot-span samples are anchored
+                        // at the domain start, which need not be the seam.
+                        if walk.len() == 1 && t0 > u0 {
+                            // The seam is already present at zero. The
+                            // reverse traversal starts at the full span.
+                            offsets.extend(
+                                params(closed_samples, span).filter(|&d| d > 0.0 && d < span),
+                            );
+                        }
                         offsets.compact_sort_unstable_by(f64::total_cmp);
                         offsets.dedup();
                         // The edge runs against its curve's parameter when
@@ -565,7 +617,7 @@ pub fn face_hole_polygons(
     topo: &Topology,
     face_id: FaceId,
 ) -> Result<Vec<Vec<Point3>>, CheckError> {
-    face_hole_polygons_curve_sampled(topo, face_id, CLOSED_CURVE_SAMPLES, OPEN_CURVE_SAMPLES)
+    hole_polygons(topo, face_id, None, OPEN_CURVE_SAMPLES)
 }
 
 /// [`face_hole_polygons`] with the closed-curve sample count chosen by the
@@ -626,9 +678,22 @@ pub fn face_hole_polygons_curve_sampled(
     closed_samples: usize,
     open_samples: usize,
 ) -> Result<Vec<Vec<Point3>>, CheckError> {
+    hole_polygons(topo, face_id, Some(closed_samples), open_samples)
+}
+
+fn hole_polygons(
+    topo: &Topology,
+    face_id: FaceId,
+    closed_samples: Option<usize>,
+    open_samples: usize,
+) -> Result<Vec<Vec<Point3>>, CheckError> {
     let face = topo.face(face_id)?;
     let mut holes = Vec::with_capacity(face.inner_wires().len());
     for &wire_id in face.inner_wires() {
+        let closed_samples = match closed_samples {
+            Some(samples) => samples,
+            None => cylinder_loop_samples(topo, face, wire_id, CLOSED_CURVE_SAMPLES)?,
+        };
         let poly = wire_polygon_curve_sampled(topo, wire_id, closed_samples, open_samples)?;
         if poly.len() >= 3 {
             holes.push(poly);
