@@ -11610,18 +11610,14 @@ fn segment_crosses_curved_hole_edge(
     match &edge.curve_3d {
         EdgeCurve::Line => false,
         EdgeCurve::Circle(circle) => {
-            let axes = PlaneFrame::from_normal_and_point(circle.normal(), circle.center());
             let r = circle.radius();
             let conic = Conic {
                 center: circle.center(),
-                axes: (axes.u_axis(), axes.v_axis()),
+                axes: (circle.u_axis(), circle.v_axis()),
                 radii: (r, r),
             };
-            conic_crossings(start, end, &conic, tol_linear).is_none_or(|roots| {
-                roots
-                    .into_iter()
-                    .any(|(a, b)| root_may_lie_on_arc(circle.project(a), circle.project(b)))
-            })
+            conic_crossings(start, end, &conic, tol_linear)
+                .is_none_or(|roots| roots.into_iter().any(|(a, b)| root_may_lie_on_arc(a, b)))
         }
         EdgeCurve::Ellipse(ellipse) => {
             let conic = Conic {
@@ -11629,11 +11625,8 @@ fn segment_crosses_curved_hole_edge(
                 axes: (ellipse.u_axis(), ellipse.v_axis()),
                 radii: (ellipse.semi_major(), ellipse.semi_minor()),
             };
-            conic_crossings(start, end, &conic, tol_linear).is_none_or(|roots| {
-                roots
-                    .into_iter()
-                    .any(|(a, b)| root_may_lie_on_arc(ellipse.project(a), ellipse.project(b)))
-            })
+            conic_crossings(start, end, &conic, tol_linear)
+                .is_none_or(|roots| roots.into_iter().any(|(a, b)| root_may_lie_on_arc(a, b)))
         }
         EdgeCurve::NurbsCurve(curve) => {
             if curve
@@ -11685,16 +11678,19 @@ struct Conic {
 /// of the radius. A line whose largest possible half chord is within
 /// `tol_linear` (at the larger radius) only touches the conic.
 ///
-/// Each crossing is returned as the two points of the conic seen from its
-/// centre (in the unit-circle frame) at the ends of its interval: the root
-/// lies on the conic between them, less than half a turn apart, since the
-/// interval stays on one side of the centre.
+/// Each crossing is returned as the conic's own parameters (the angle about
+/// its centre in the unit-circle frame of its axes, a circle's or an
+/// ellipse's parameter) at the ends of its interval, read in that frame and
+/// never through model coordinates, whose rounding far from the origin can
+/// move them by more than the interval: the root lies on the conic between
+/// them, less than half a turn apart, since the interval stays on one side
+/// of the centre.
 fn conic_crossings(
     start: Point3,
     end: Point3,
     conic: &Conic,
     tol_linear: f64,
-) -> Option<Vec<(Point3, Point3)>> {
+) -> Option<Vec<(f64, f64)>> {
     let len = (end - start).length();
     if len <= tol_linear {
         return Some(Vec::new());
@@ -11749,13 +11745,11 @@ fn conic_crossings(
         if near <= lo || far >= hi {
             return None;
         }
-        let on_conic = |at: f64| {
+        let angle = |at: f64| {
             let t = at / len;
-            let (x, y) = (s.0 + dx * t, s.1 + dy * t);
-            let angle = y.atan2(x);
-            conic.center + u * (a * angle.cos()) + v * (b * angle.sin())
+            dy.mul_add(t, s.1).atan2(dx.mul_add(t, s.0))
         };
-        crossings.push((on_conic(near), on_conic(far)));
+        crossings.push((angle(near), angle(far)));
     }
     Some(crossings)
 }
@@ -13064,6 +13058,50 @@ mod tests {
             &z_frame(),
             1e-9
         ));
+    }
+
+    #[test]
+    fn a_root_far_from_the_origin_is_read_on_its_own_arc() {
+        // A unit circle `2⁵²` out, where model coordinates are whole units:
+        // the line `y = 0.5` crosses it at `x = 2⁵² ± √3/2`, which points
+        // rebuilt in model coordinates would both round onto `x = 2⁵² + 1`.
+        let far = 2f64.powi(52);
+        let circle = remus_math::curves::Circle3D::new(
+            Point3::new(far, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        let (a, b) = (
+            Point3::new(far - 2.0, 0.5, 0.0),
+            Point3::new(far + 2.0, 0.5, 0.0),
+        );
+        // The roots' parameters, read on offsets from the centre.
+        let angle = |d: Vec3| {
+            d.dot(circle.v_axis())
+                .atan2(d.dot(circle.u_axis()))
+                .rem_euclid(std::f64::consts::TAU)
+        };
+        let half = 0.75_f64.sqrt();
+        let (near, far_root) = (
+            angle(Vec3::new(half, 0.5, 0.0)),
+            angle(Vec3::new(-half, 0.5, 0.0)),
+        );
+        for (trim, crosses) in [
+            ((near - 0.005, near + 0.005), true),
+            ((far_root - 0.005, far_root + 0.005), true),
+            ((near + 0.08, near + 0.18), false),
+            ((far_root + 0.08, far_root + 0.18), false),
+        ] {
+            let edge = hole_edge(EdgeCurve::Circle(circle.clone()), trim);
+            for (s, e) in [(a, b), (b, a)] {
+                assert_eq!(
+                    segment_crosses_curved_hole_edge(s, e, &edge, &z_frame(), 1e-9),
+                    crosses,
+                    "trim {trim:?}"
+                );
+            }
+        }
     }
 
     #[test]
