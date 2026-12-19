@@ -1908,54 +1908,13 @@ fn validate_solid_observed(
         observe,
     )?);
 
-    // Only faces on a planar surface bounded entirely by straight edges
-    // require ≥3 unique vertices. Faces with curved edges (Circle,
-    // Ellipse, NURBS) or non-planar surfaces (Cylinder, Sphere, Torus,
-    // etc.) can validly have fewer vertices because the surface/edge
-    // geometry defines the boundary shape.
     let faces = explorer::solid_faces(topo, solid)?;
-    for fid in &faces {
-        let face_data = topo.face(*fid)?;
-        let is_planar = matches!(
-            face_data.surface(),
-            remus_topology::face::FaceSurface::Plane { .. }
-        );
-
-        if is_planar && face_all_edges_straight(topo, face_data)? {
-            let face_verts = explorer::face_vertices(topo, *fid)?;
-            if face_verts.len() < 3 {
-                issues.push(ValidationIssue {
-                    severity: Severity::Error,
-                    description: format!(
-                        "face {} has only {} vertices (need at least 3)",
-                        fid.index(),
-                        face_verts.len()
-                    ),
-                });
-            }
-        }
-    }
-
     let scaled_tol = Tolerance {
         linear: tol.linear * scale,
         angular: tol.angular * scale,
         relative: tol.relative * scale,
     };
-    for fid in &faces {
-        let face = topo.face(*fid)?;
-        if let remus_topology::face::FaceSurface::Plane { normal, .. } = face.surface() {
-            let len = normal.length();
-            if !scaled_tol.approx_eq(len, 1.0) {
-                issues.push(ValidationIssue {
-                    severity: Severity::Warning,
-                    description: format!(
-                        "face {} has non-unit normal (length = {len})",
-                        fid.index()
-                    ),
-                });
-            }
-        }
-    }
+    check_planar_faces(topo, &faces, scaled_tol, Severity::Error, &mut issues)?;
 
     for fid in &faces {
         let face = topo.face(*fid)?;
@@ -1991,102 +1950,15 @@ fn validate_solid_observed(
         }
     }
 
-    // Only meaningful for faces bounded entirely by straight edges.
-    // The polygon area formula uses vertex positions, which is
-    // meaningless when edges are curved (e.g. a cylinder cap has
-    // 1 vertex → zero polygon area despite being a valid disc).
-    let area_tol_sq = scaled_tol.linear * scaled_tol.linear;
-    for fid in &faces {
-        let face = topo.face(*fid)?;
-
-        // Skip non-planar faces and faces with curved edges — the polygon
-        // area formula is only meaningful for planar faces with straight edges.
-        if !matches!(
-            face.surface(),
-            remus_topology::face::FaceSurface::Plane { .. }
-        ) {
-            continue;
-        }
-        if !face_all_edges_straight(topo, face)? {
-            continue;
-        }
-
-        let wire = topo.wire(face.outer_wire())?;
-
-        let mut positions = Vec::new();
-        for oe in wire.edges() {
-            let edge = topo.edge(oe.edge())?;
-            let vid = oe.oriented_start(edge);
-            positions.push(topo.vertex(vid)?.point());
-        }
-
-        if positions.len() >= 3 {
-            let area = polygon_area_3d(&positions);
-            if area < area_tol_sq {
-                issues.push(ValidationIssue {
-                    severity: Severity::Warning,
-                    description: format!(
-                        "face {} has near-zero area ({area:.2e} < {area_tol_sq:.2e})",
-                        fid.index()
-                    ),
-                });
-            }
-        }
-    }
-
-    // Skip intentionally closed edges (like circles) when checking for
-    // coincident start/end vertices.
-    let all_edges = explorer::solid_edges(topo, solid)?;
-    for eid in &all_edges {
-        let edge = topo.edge(*eid)?;
-        if !edge.is_closed() {
-            let p_start = topo.vertex(edge.start())?.point();
-            let p_end = topo.vertex(edge.end())?.point();
-            let dx = p_start.x() - p_end.x();
-            let dy = p_start.y() - p_end.y();
-            let dz = p_start.z() - p_end.z();
-            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-            // Honour a tolerance the edge declares for itself (the way the
-            // classifier and pave filler do): an edge minted from sampled or
-            // marched curves legitimately carries a tolerance above the
-            // global floor, and a gap inside that declared band is honest
-            // noise, not degeneracy. The vertex-inherited fallback is not
-            // consulted: coincident endpoints on default-tolerance vertices
-            // must keep flagging.
-            let covered = edge.tolerance().is_some_and(|t| dist <= t);
-            if dist < tol.linear && !covered {
-                issues.push(ValidationIssue {
-                    severity: Severity::Error,
-                    description: format!(
-                        "edge {} has near-zero length ({dist:.2e} < {:.2e})",
-                        eid.index(),
-                        tol.linear
-                    ),
-                });
-            }
-        }
-    }
-
-    for fid in &faces {
-        let face = topo.face(*fid)?;
-        let wire_ids: Vec<_> = std::iter::once(face.outer_wire())
-            .chain(face.inner_wires().iter().copied())
-            .collect();
-
-        for wire_id in wire_ids {
-            let wire = topo.wire(wire_id)?;
-            if wire.edges().is_empty() {
-                issues.push(ValidationIssue {
-                    severity: Severity::Error,
-                    description: format!(
-                        "wire {} on face {} has no edges",
-                        wire_id.index(),
-                        fid.index()
-                    ),
-                });
-            }
-        }
-    }
+    let all_edges = check_face_areas_and_edges(
+        topo,
+        solid,
+        &faces,
+        tol,
+        scaled_tol,
+        Severity::Error,
+        &mut issues,
+    )?;
 
     // Loop containment: a planar face whose outer loop crosses an inner loop
     // (a blend contact line run past a boss's foot) or whose inner loops cross
@@ -2156,48 +2028,7 @@ fn validate_solid_observed(
         }
     }
 
-    {
-        let mut face_counts = std::collections::HashMap::new();
-        for fid in &faces {
-            *face_counts.entry(fid.index()).or_insert(0usize) += 1;
-        }
-        for (&idx, &count) in &face_counts {
-            if count > 1 {
-                issues.push(ValidationIssue {
-                    severity: Severity::Error,
-                    description: format!("face {idx} appears {count} times in shell (redundant)"),
-                });
-            }
-        }
-    }
-
-    let vertex_set: std::collections::HashSet<usize> = {
-        let verts = explorer::solid_vertices(topo, solid)?;
-        verts.iter().map(|v| v.index()).collect()
-    };
-    for eid in &all_edges {
-        let edge = topo.edge(*eid)?;
-        if !vertex_set.contains(&edge.start().index()) {
-            issues.push(ValidationIssue {
-                severity: Severity::Error,
-                description: format!(
-                    "edge {} start vertex {} not found in solid",
-                    eid.index(),
-                    edge.start().index()
-                ),
-            });
-        }
-        if !vertex_set.contains(&edge.end().index()) {
-            issues.push(ValidationIssue {
-                severity: Severity::Error,
-                description: format!(
-                    "edge {} end vertex {} not found in solid",
-                    eid.index(),
-                    edge.end().index()
-                ),
-            });
-        }
-    }
+    check_face_and_vertex_references(topo, solid, &faces, &all_edges, &mut issues)?;
 
     // Orientation consistency: adjacent faces must traverse a shared edge in
     // opposite effective senses (is_forward XOR is_reversed). Edge-use
@@ -2301,49 +2132,12 @@ pub fn validate_solid_relaxed_with_options(
     let scale = options.tolerance_scale.clamp(0.1, 1000.0);
 
     let faces = explorer::solid_faces(topo, solid)?;
-
-    for fid in &faces {
-        let face_data = topo.face(*fid)?;
-        let is_planar = matches!(
-            face_data.surface(),
-            remus_topology::face::FaceSurface::Plane { .. }
-        );
-
-        if is_planar && face_all_edges_straight(topo, face_data)? {
-            let face_verts = explorer::face_vertices(topo, *fid)?;
-            if face_verts.len() < 3 {
-                issues.push(ValidationIssue {
-                    severity: Severity::Warning,
-                    description: format!(
-                        "face {} has only {} vertices (need at least 3)",
-                        fid.index(),
-                        face_verts.len()
-                    ),
-                });
-            }
-        }
-    }
-
     let scaled_tol = Tolerance {
         linear: tol.linear * scale,
         angular: tol.angular * scale,
         relative: tol.relative * scale,
     };
-    for fid in &faces {
-        let face = topo.face(*fid)?;
-        if let remus_topology::face::FaceSurface::Plane { normal, .. } = face.surface() {
-            let len = normal.length();
-            if !scaled_tol.approx_eq(len, 1.0) {
-                issues.push(ValidationIssue {
-                    severity: Severity::Warning,
-                    description: format!(
-                        "face {} has non-unit normal (length = {len})",
-                        fid.index()
-                    ),
-                });
-            }
-        }
-    }
+    check_planar_faces(topo, &faces, scaled_tol, Severity::Warning, &mut issues)?;
 
     // Wire closure — demoted to Warning for relaxed validation.
     // Boolean assembly can produce faces with technically-open wires
@@ -2374,10 +2168,95 @@ pub fn validate_solid_relaxed_with_options(
         }
     }
 
+    let all_edges = check_face_areas_and_edges(
+        topo,
+        solid,
+        &faces,
+        tol,
+        scaled_tol,
+        Severity::Warning,
+        &mut issues,
+    )?;
+
+    check_face_and_vertex_references(topo, solid, &faces, &all_edges, &mut issues)?;
+
+    Ok(ValidationReport { issues })
+}
+
+// Both validation modes run these passes in the same order. Keep wire
+// closure and the strict shell checks at the call sites between passes.
+fn check_planar_faces(
+    topo: &Topology,
+    faces: &[FaceId],
+    scaled_tol: Tolerance,
+    vertex_severity: Severity,
+    issues: &mut Vec<ValidationIssue>,
+) -> Result<(), TopologyError> {
+    // Only faces on a planar surface bounded entirely by straight edges
+    // require ≥3 unique vertices. Faces with curved edges (Circle,
+    // Ellipse, NURBS) or non-planar surfaces (Cylinder, Sphere, Torus,
+    // etc.) can validly have fewer vertices because the surface/edge
+    // geometry defines the boundary shape.
+    for fid in faces {
+        let face_data = topo.face(*fid)?;
+        let is_planar = matches!(
+            face_data.surface(),
+            remus_topology::face::FaceSurface::Plane { .. }
+        );
+
+        if is_planar && face_all_edges_straight(topo, face_data)? {
+            let face_verts = explorer::face_vertices(topo, *fid)?;
+            if face_verts.len() < 3 {
+                issues.push(ValidationIssue {
+                    severity: vertex_severity,
+                    description: format!(
+                        "face {} has only {} vertices (need at least 3)",
+                        fid.index(),
+                        face_verts.len()
+                    ),
+                });
+            }
+        }
+    }
+
+    for fid in faces {
+        let face = topo.face(*fid)?;
+        if let remus_topology::face::FaceSurface::Plane { normal, .. } = face.surface() {
+            let len = normal.length();
+            if !scaled_tol.approx_eq(len, 1.0) {
+                issues.push(ValidationIssue {
+                    severity: Severity::Warning,
+                    description: format!(
+                        "face {} has non-unit normal (length = {len})",
+                        fid.index()
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn check_face_areas_and_edges(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    tol: Tolerance,
+    scaled_tol: Tolerance,
+    length_severity: Severity,
+    issues: &mut Vec<ValidationIssue>,
+) -> Result<Vec<remus_topology::EdgeId>, TopologyError> {
+    // Only meaningful for faces bounded entirely by straight edges.
+    // The polygon area formula uses vertex positions, which is
+    // meaningless when edges are curved (e.g. a cylinder cap has
+    // 1 vertex → zero polygon area despite being a valid disc).
     let area_tol_sq = scaled_tol.linear * scaled_tol.linear;
-    for fid in &faces {
+    for fid in faces {
         let face = topo.face(*fid)?;
 
+        // Skip non-planar faces and faces with curved edges — the polygon
+        // area formula is only meaningful for planar faces with straight edges.
         if !matches!(
             face.surface(),
             remus_topology::face::FaceSurface::Plane { .. }
@@ -2389,6 +2268,7 @@ pub fn validate_solid_relaxed_with_options(
         }
 
         let wire = topo.wire(face.outer_wire())?;
+
         let mut positions = Vec::new();
         for oe in wire.edges() {
             let edge = topo.edge(oe.edge())?;
@@ -2410,10 +2290,8 @@ pub fn validate_solid_relaxed_with_options(
         }
     }
 
-    // Zero-length edges — demoted to Warning in relaxed validation.
-    // Boolean edge splitting can create tiny edges below tolerance.
-    // An edge whose declared tolerance covers the endpoint gap is accepted,
-    // matching the strict path above.
+    // Skip intentionally closed edges (like circles) when checking for
+    // coincident start/end vertices.
     let all_edges = explorer::solid_edges(topo, solid)?;
     for eid in &all_edges {
         let edge = topo.edge(*eid)?;
@@ -2424,10 +2302,17 @@ pub fn validate_solid_relaxed_with_options(
             let dy = p_start.y() - p_end.y();
             let dz = p_start.z() - p_end.z();
             let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            // Honour a tolerance the edge declares for itself (the way the
+            // classifier and pave filler do): an edge minted from sampled or
+            // marched curves legitimately carries a tolerance above the
+            // global floor, and a gap inside that declared band is honest
+            // noise, not degeneracy. The vertex-inherited fallback is not
+            // consulted: coincident endpoints on default-tolerance vertices
+            // must keep flagging.
             let covered = edge.tolerance().is_some_and(|t| dist <= t);
             if dist < tol.linear && !covered {
                 issues.push(ValidationIssue {
-                    severity: Severity::Warning,
+                    severity: length_severity,
                     description: format!(
                         "edge {} has near-zero length ({dist:.2e} < {:.2e})",
                         eid.index(),
@@ -2438,7 +2323,7 @@ pub fn validate_solid_relaxed_with_options(
         }
     }
 
-    for fid in &faces {
+    for fid in faces {
         let face = topo.face(*fid)?;
         let wire_ids: Vec<_> = std::iter::once(face.outer_wire())
             .chain(face.inner_wires().iter().copied())
@@ -2459,9 +2344,19 @@ pub fn validate_solid_relaxed_with_options(
         }
     }
 
+    Ok(all_edges)
+}
+
+fn check_face_and_vertex_references(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    all_edges: &[remus_topology::EdgeId],
+    issues: &mut Vec<ValidationIssue>,
+) -> Result<(), TopologyError> {
     {
         let mut face_counts = std::collections::HashMap::new();
-        for fid in &faces {
+        for fid in faces {
             *face_counts.entry(fid.index()).or_insert(0usize) += 1;
         }
         for (&idx, &count) in &face_counts {
@@ -2478,7 +2373,7 @@ pub fn validate_solid_relaxed_with_options(
         let verts = explorer::solid_vertices(topo, solid)?;
         verts.iter().map(|v| v.index()).collect()
     };
-    for eid in &all_edges {
+    for eid in all_edges {
         let edge = topo.edge(*eid)?;
         if !vertex_set.contains(&edge.start().index()) {
             issues.push(ValidationIssue {
@@ -2502,7 +2397,7 @@ pub fn validate_solid_relaxed_with_options(
         }
     }
 
-    Ok(ValidationReport { issues })
+    Ok(())
 }
 
 /// Compute the area of a 3D polygon using the cross-product method.

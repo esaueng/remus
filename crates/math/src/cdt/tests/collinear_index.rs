@@ -580,3 +580,139 @@ fn collinear_index_bounds_hole_grid_constraint_work() {
     let bound = 2 * n * log2 + n + 64 * edges.len();
     assert!(total <= bound, "{total} vertex visits, bound {bound}");
 }
+
+/// Mutually near-collinear AB and CB used to subdivide into each other.
+/// Keep the abort isolated even if recursion is reintroduced.
+#[test]
+fn three_point_constraint_progress() {
+    const CHILD: &str = "REMUS_CDT_THREE_POINT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(module_path!(), "::three_point_constraint_progress")
+                    .split_once("::")
+                    .unwrap()
+                    .1,
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+        return;
+    }
+    for indexed in [false, true] {
+        let _policy = Policy::set(Some(indexed));
+        for hilbert in [false, true] {
+            for reverse in [false, true] {
+                for scale in [1e-8, 2e-8, 1e4] {
+                    for moved in [false, true] {
+                        let bound = f64::max(1.0, scale * 8.0);
+                        let mut cdt =
+                            Cdt::new((Point2::new(-bound, -bound), Point2::new(bound, bound)));
+                        let points = [(-0.51, 0.), (0., 2.), (0.51, 0.)].map(|(x, y)| {
+                            if moved {
+                                Point2::new(0.25 - y * scale, x * scale - 0.5)
+                            } else {
+                                Point2::new(x * scale, y * scale)
+                            }
+                        });
+                        let ids = if hilbert {
+                            cdt.insert_points_hilbert(&points).unwrap()
+                        } else {
+                            points
+                                .iter()
+                                .map(|&p| cdt.insert_point(p).unwrap())
+                                .collect()
+                        };
+                        let (a, b, c) = (ids[0], ids[1], ids[2]);
+                        let before = cdt.vertices().to_vec();
+                        for (u, v) in [(a, b), (b, c), (c, a), (a, b)] {
+                            if reverse {
+                                cdt.insert_constraint(v, u)
+                            } else {
+                                cdt.insert_constraint(u, v)
+                            }
+                            .unwrap();
+                            assert!(cdt.constraint_edges().contains(&sorted_pair(u, v)));
+                        }
+                        assert_eq!(is_built(&cdt), indexed);
+                        assert_eq!(cdt.vertices(), before);
+                        assert_eq!(cdt.constraint_edges().len(), 3);
+                        cdt.remove_exterior(&[]);
+                        let triangles = cdt.triangles();
+                        assert_eq!(triangles.len(), 1);
+                        assert!([(a, c, b), (c, b, a), (b, a, c)].contains(&triangles[0]));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unresolved_crossing_discards_even_the_first_recovered_piece() {
+    let mut cdt = Cdt::new((Point2::new(-1., -1.), Point2::new(1., 1.)));
+    let [a, b, c, d, e] = [
+        (-5e-8, 0.),
+        (-1.5e-8, 0.),
+        (1.5e-8, 0.),
+        (0., 1.5e-8),
+        (0., -1.5e-8),
+    ]
+    .map(|(x, y)| cdt.insert_point(Point2::new(x, y)).unwrap());
+    cdt.insert_constraint(d, e).unwrap();
+    // The existing intersection solver cannot resolve a determinant
+    // of 9e-16. AB is recoverable but BC crosses DE.
+    let before = (
+        cdt.vertices.clone(),
+        cdt.triangles(),
+        cdt.constraints.clone(),
+    );
+    assert!(matches!(
+        cdt.insert_constraint(a, c),
+        Err(MathError::ConvergenceFailure { .. })
+    ));
+    assert_eq!(
+        before,
+        (
+            cdt.vertices.clone(),
+            cdt.triangles(),
+            cdt.constraints.clone()
+        )
+    );
+    cdt.insert_constraint(a, b).unwrap();
+    assert!(cdt.constraints.contains(&sorted_pair(a, b)));
+}
+
+#[test]
+fn repeated_crossings_have_their_own_work_budget() {
+    let mut cdt = Cdt::new((Point2::new(-1., -2.), Point2::new(41., 2.)));
+    let a = cdt.insert_point(Point2::new(0., 0.)).unwrap();
+    let b = cdt.insert_point(Point2::new(40., 0.)).unwrap();
+    for i in 1..40 {
+        let [u, v] = [-1., 1.].map(|y| cdt.insert_point(Point2::new(f64::from(i), y)).unwrap());
+        cdt.insert_constraint(u, v).unwrap();
+    }
+    cdt.insert_constraint(a, b).unwrap();
+    // Every vertical has two halves and the horizontal has 40.
+    assert_eq!(cdt.constraints.len(), 39 * 2 + 40);
+    for &(u, v) in &cdt.constraints {
+        assert!(
+            cdt.triangles()
+                .iter()
+                .any(|&(a, b, c)| { [a, b, c].contains(&u) && [a, b, c].contains(&v) })
+        );
+    }
+}
+
+#[test]
+fn close_parameters_do_not_merge_resolved_vertices() {
+    let mut cdt = Cdt::new((Point2::new(-1., -1.), Point2::new(1e6 + 1., 1.)));
+    let chain = [0., 5e5, 5e5 + 1e-3, 1e6].map(|x| cdt.insert_point(Point2::new(x, 0.)).unwrap());
+    cdt.insert_constraint(chain[0], chain[3]).unwrap();
+    assert_eq!(cdt.constraints.len(), 3);
+    for w in chain.windows(2) {
+        assert!(cdt.constraints.contains(&sorted_pair(w[0], w[1])));
+    }
+}

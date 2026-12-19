@@ -16,8 +16,6 @@
 //! multi-face move in the same table: the same `moveFacesPrepared*` calls
 //! move it, and `releasePreparedMove` releases it.
 
-use std::collections::BTreeMap;
-
 use remus_operations::prepared_move::PreparedFaceMove;
 use wasm_bindgen::prelude::*;
 
@@ -32,7 +30,7 @@ pub const MAX_PREPARED_MOVES: usize = 16;
 /// reused, so a released one cannot alias a later preparation.
 #[derive(Debug, Default)]
 pub struct PreparedMoves {
-    live: BTreeMap<u32, PreparedFaceMove>,
+    live: Vec<(u32, PreparedFaceMove)>,
     next: u32,
 }
 
@@ -135,7 +133,7 @@ impl RemusKernel {
     /// Release a prepared move. Returns whether `prepared` was live.
     #[wasm_bindgen(js_name = "releasePreparedMove")]
     pub fn release_prepared_move(&mut self, prepared: u32) -> bool {
-        self.prepared_moves.live.remove(&prepared).is_some()
+        super::take_prepared(&mut self.prepared_moves.live, prepared).is_some()
     }
 }
 
@@ -191,7 +189,7 @@ impl RemusKernel {
                 reason: "prepared move handles are exhausted".into(),
             })?;
         let prepared = prepare(self.topo())?;
-        self.prepared_moves.live.insert(handle, prepared);
+        self.prepared_moves.live.push((handle, prepared));
         self.prepared_moves.next = next;
         Ok(handle)
     }
@@ -252,16 +250,14 @@ impl RemusKernel {
         edit: impl FnOnce(&mut remus_topology::Topology, &mut PreparedFaceMove) -> T,
     ) -> Result<T, WasmError> {
         // Taken out for the call so the topology can be borrowed mutably.
-        let mut move_ =
-            self.prepared_moves
-                .live
-                .remove(&prepared)
-                .ok_or(WasmError::InvalidHandle {
-                    entity: "prepared move",
-                    index: prepared as usize,
-                })?;
+        let mut move_ = super::take_prepared(&mut self.prepared_moves.live, prepared).ok_or(
+            WasmError::InvalidHandle {
+                entity: "prepared move",
+                index: prepared as usize,
+            },
+        )?;
         let result = edit(self.topo_mut(), &mut move_);
-        self.prepared_moves.live.insert(prepared, move_);
+        self.prepared_moves.live.push((prepared, move_));
         Ok(result)
     }
 }

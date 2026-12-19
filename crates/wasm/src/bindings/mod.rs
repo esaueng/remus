@@ -5,6 +5,15 @@
 //! for a specific domain. wasm-bindgen supports multiple impl blocks
 //! across files.
 
+// Both prepared-edit tables have a hard limit of 16 entries and normally
+// contain one. Only the opaque handle is observable. Taking a value keeps
+// the existing topology borrow and reinsert-on-error semantics without
+// allocating tree nodes or instantiating a tree per edit type.
+fn take_prepared<T>(live: &mut Vec<(u32, T)>, handle: u32) -> Option<T> {
+    let index = live.iter().position(|(id, _)| *id == handle)?;
+    Some(live.swap_remove(index).1)
+}
+
 pub mod arena;
 pub mod assembly;
 pub mod batch;

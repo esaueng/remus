@@ -27,13 +27,12 @@
 //!   Copies (`copySolid`, `copyAndTransformSolid`, `mirror`) mint a fresh
 //!   slot and leave their input live; `offsetSolidV2` likewise produces a
 //!   new slot without consuming its input.
-//! - **One format:** a sequence IS a schema-1 reproduction bundle operations
-//!   array ([`RemusKernel::execute_batch_v2`][remus_wasm] compatible, same
-//!   shape as `crates/wasm/tests/repro/*.json`). Generation, execution,
-//!   shrinking, and export all operate on that array — no second,
-//!   incompatible reproduction format is introduced. The pre-execution copy
-//!   is persisted before the kernel runs, so a crash or timeout cannot lose
-//!   the inputs that caused it.
+//! - **Bundle format:** generation, native execution, shrinking, and export
+//!   share the schema-1 operation shape. The native campaign's operands are
+//!   logical handles. A batch cross-check must bind them to the IDs in the
+//!   [`RemusKernel::execute_batch_v2`][remus_wasm] responses before dispatching
+//!   dependent operations. The pre-execution copy is persisted before the
+//!   kernel runs, so a crash or timeout cannot lose its inputs.
 //! - **Outcome taxonomy:** every sequence lands in exactly one of
 //!   `exact_ok` / `approximate` (disclosed, non-exact success — currently
 //!   only `offsetSolidV2`) / `supported_empty` / `refused` /
@@ -45,21 +44,10 @@
 //!   invalid handle, failed construction): a dependent chain cannot proceed
 //!   past a missing link, so the verdict always comes from the executed
 //!   prefix — the same rule committed schema-1 bundles follow (success
-//!   chains with terminal expectations). Refused booleans burn no arena
-//!   slots (measured during development: a refused exact boolean leaves
-//!   `num_solids` unchanged and the next solid takes the predicted slot),
-//!   which is why positional handles stay meaningful only on the executed
-//!   prefix. One measured exception: successful booleans sometimes retain
-//!   internal intermediate solids (F11's fuse lands on handle 5 with two
-//!   intermediates behind it, where a plain fuse lands densely). The native
-//!   executor is immune — it resolves live handles from the arena, and its
-//!   live set keys on actual returned handles — but the GENERATOR's dense
-//!   `next` counter cannot foresee a burn, so a sequence that burns
-//!   mid-chain and references past it would dangle into `invalid_handle`.
-//!   No generated campaign has done so to date (`invalid_handle` holds at
-//!   zero across every run); the WASM cross-check reads produced handles
-//!   back out of response envelopes instead of predicting them, for the
-//!   same reason.
+//!   chains with terminal expectations). Each producing operation binds the
+//!   next logical handle to its returned solid ID. Scratch arena slots are
+//!   never public operands, regardless of how many a boolean leaves behind.
+//!   Shrinking remaps the same logical numbering.
 //! - **Oracles (independent of the paths under test):** hand closed forms
 //!   for all five primitives, disjoint-operand exact algebra, volume bounds,
 //!   complementary boolean identities recomputed on scratch clones
@@ -147,11 +135,10 @@ use serde_json::{Value, json};
 // ── Slice constants ──────────────────────────────────────────────────
 
 /// Repro-bundle schema version sequences are generated and exported as.
-/// Must match `remus-wasm`'s `repro::SCHEMA_VERSION`; a mismatch means the
-/// exported bundles no longer replay through `executeBatchV2`.
+/// Shares the operation shape with `remus-wasm`'s repro bundles.
 const SCHEMA_VERSION: u32 = 1;
 /// Source identity stamped into every persisted bundle description.
-const HARNESS_SOURCE: &str = "op_seq_81/v2";
+const HARNESS_SOURCE: &str = "op_seq_81/v3";
 /// Longest sequence this slice generates (primitives + placements + copies +
 /// offsets + bools).
 const MAX_SEQ_OPS: usize = 8;
@@ -905,6 +892,7 @@ impl SeqKind {
 }
 
 /// One executed operation's verdict.
+#[derive(Debug)]
 struct OpNote {
     index: usize,
     op: &'static str,
@@ -1127,7 +1115,8 @@ fn classify_offset_refusal(e: &OperationsError, retained_x6: bool) -> RefusalCla
 
 struct ExecState<'a> {
     topo: Topology,
-    live: BTreeMap<u32, LiveInfo>,
+    live: BTreeMap<u32, (SolidId, LiveInfo)>,
+    next_handle: u32,
     /// Live handles produced by a boolean, carried through copies, mirrors
     /// and in-place transforms, not through offsets (the X6 cell).
     from_bool: BTreeSet<u32>,
@@ -1145,6 +1134,7 @@ impl<'a> ExecState<'a> {
         Self {
             topo: Topology::new(),
             live: BTreeMap::new(),
+            next_handle: 0,
             from_bool: BTreeSet::new(),
             limits,
             fault,
@@ -1154,6 +1144,23 @@ impl<'a> ExecState<'a> {
             exact_ok_bools: 0,
             aborted: false,
         }
+    }
+
+    fn publish(&mut self, solid: SolidId, exact: LiveInfo, from_bool: bool) {
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.live.insert(handle, (solid, exact));
+        if from_bool {
+            self.from_bool.insert(handle);
+        }
+    }
+
+    fn resolve(&self, handle: u32) -> Option<SolidId> {
+        self.live.get(&handle).map(|&(solid, _)| solid)
+    }
+
+    fn expected_volume(&self, handle: u32) -> LiveInfo {
+        self.live.get(&handle).and_then(|&(_, exact)| exact)
     }
 
     fn elapsed_ms(&self) -> u64 {
@@ -1870,7 +1877,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                         "prim_args",
                         "non-numeric box dims".to_owned(),
                     );
-                    return false;
+                    return true;
                 };
                 if !(dx.is_finite()
                     && dy.is_finite()
@@ -1887,7 +1894,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                         "prim_args",
                         format!("invalid box dims {dx}/{dy}/{dz}"),
                     );
-                    return false;
+                    return true;
                 }
                 (
                     Some(dx * dy * dz),
@@ -1903,7 +1910,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                         "prim_args",
                         "non-numeric cylinder dims".to_owned(),
                     );
-                    return false;
+                    return true;
                 };
                 if !(r.is_finite() && h.is_finite() && r > 0.0 && h > 0.0) {
                     note(
@@ -1914,7 +1921,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                         "prim_args",
                         format!("invalid cylinder dims {r}/{h}"),
                     );
-                    return false;
+                    return true;
                 }
                 (
                     Some(PI * r * r * h),
@@ -1930,7 +1937,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                         "prim_args",
                         "non-numeric sphere radius".to_owned(),
                     );
-                    return false;
+                    return true;
                 };
                 if !(r.is_finite() && r > 0.0) {
                     note(
@@ -1941,7 +1948,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                         "prim_args",
                         format!("invalid sphere radius {r}"),
                     );
-                    return false;
+                    return true;
                 }
                 if segments < 4 {
                     note(
@@ -1952,7 +1959,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                         "prim_args",
                         format!("sphere needs at least 4 segments, got {segments}"),
                     );
-                    return false;
+                    return true;
                 }
                 (
                     Some(4.0 / 3.0 * PI * r * r * r),
@@ -1972,7 +1979,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                         "prim_args",
                         "non-numeric cone dims".to_owned(),
                     );
-                    return false;
+                    return true;
                 };
                 if !(br.is_finite()
                     && tr.is_finite()
@@ -1990,7 +1997,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                         "prim_args",
                         format!("invalid cone dims {br}/{tr}/{h}"),
                     );
-                    return false;
+                    return true;
                 }
                 (
                     Some(PI * h / 3.0 * (br * br + br * tr + tr * tr)),
@@ -2009,7 +2016,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                         "prim_args",
                         "non-numeric torus radii".to_owned(),
                     );
-                    return false;
+                    return true;
                 };
                 if !(major.is_finite()
                     && minor.is_finite()
@@ -2025,7 +2032,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                         "prim_args",
                         format!("invalid torus radii {major}/{minor}"),
                     );
-                    return false;
+                    return true;
                 }
                 if segments < 4 {
                     note(
@@ -2036,7 +2043,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                         "prim_args",
                         format!("torus needs at least 4 segments, got {segments}"),
                     );
-                    return false;
+                    return true;
                 }
                 (
                     Some(2.0 * PI * PI * major * minor * minor),
@@ -2056,48 +2063,49 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                     );
                     return true;
                 }
-                Ok(solid) => match measure_vol(&st.topo, solid) {
-                    Measured::NonFinite => note(
-                        st,
-                        index,
-                        "prim",
-                        SeqKind::Incorrect,
-                        "non_finite",
-                        "fresh primitive measures non-finite".to_owned(),
-                    ),
-                    Measured::Refused => note(
-                        st,
-                        index,
-                        "prim",
-                        SeqKind::Incorrect,
-                        "prim_measure",
-                        "fresh primitive unmeasurable".to_owned(),
-                    ),
-                    Measured::Value(v) => {
-                        let expected = closed.expect("closed form set for all prim kinds");
-                        if rel_err(v, expected) > VOL_SLACK {
-                            note(
-                                st,
-                                index,
-                                "prim",
-                                SeqKind::Incorrect,
-                                "prim_pin",
-                                format!("measured {v:.9} != closed form {expected:.9}"),
-                            );
-                        } else {
-                            let handle = solid.index() as u32;
-                            st.live.insert(handle, Some(expected));
-                            note(
-                                st,
-                                index,
-                                "prim",
-                                SeqKind::ExactOk,
-                                "ok",
-                                format!("closed form {expected:.6} pinned"),
-                            );
+                Ok(solid) => {
+                    let expected = closed.expect("closed form set for all prim kinds");
+                    st.publish(solid, Some(expected), false);
+                    match measure_vol(&st.topo, solid) {
+                        Measured::NonFinite => note(
+                            st,
+                            index,
+                            "prim",
+                            SeqKind::Incorrect,
+                            "non_finite",
+                            "fresh primitive measures non-finite".to_owned(),
+                        ),
+                        Measured::Refused => note(
+                            st,
+                            index,
+                            "prim",
+                            SeqKind::Incorrect,
+                            "prim_measure",
+                            "fresh primitive unmeasurable".to_owned(),
+                        ),
+                        Measured::Value(v) => {
+                            if rel_err(v, expected) > VOL_SLACK {
+                                note(
+                                    st,
+                                    index,
+                                    "prim",
+                                    SeqKind::Incorrect,
+                                    "prim_pin",
+                                    format!("measured {v:.9} != closed form {expected:.9}"),
+                                );
+                            } else {
+                                note(
+                                    st,
+                                    index,
+                                    "prim",
+                                    SeqKind::ExactOk,
+                                    "ok",
+                                    format!("closed form {expected:.6} pinned"),
+                                );
+                            }
                         }
                     }
-                },
+                }
             }
             false
         }
@@ -2146,7 +2154,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
             }
             let rows = std::array::from_fn(|i| std::array::from_fn(|j| elems[i * 4 + j]));
             let mat = Mat4(rows);
-            let Some(solid) = st.topo.solid_id_from_index(handle as usize) else {
+            let Some(solid) = st.resolve(handle) else {
                 note(
                     st,
                     index,
@@ -2244,7 +2252,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                     "mirror_args",
                     "non-numeric mirror handle".to_owned(),
                 );
-                return false;
+                return true;
             };
             let (Some(px), Some(py), Some(pz), Some(nx), Some(ny), Some(nz)) = (
                 get_f64(args, "px"),
@@ -2262,9 +2270,9 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                     "mirror_args",
                     "non-numeric mirror plane".to_owned(),
                 );
-                return false;
+                return true;
             };
-            let Some(solid) = st.topo.solid_id_from_index(handle as usize) else {
+            let Some(solid) = st.resolve(handle) else {
                 note(
                     st,
                     index,
@@ -2284,10 +2292,10 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                     "mirror_measure",
                     "pre-mirror volume unmeasurable or non-finite".to_owned(),
                 );
-                return false;
+                return true;
             };
             let faces0 = explorer::solid_entity_counts(&st.topo, solid).map(|(f, _, _)| f);
-            let exact0 = st.live.get(&handle).copied().flatten();
+            let exact0 = st.expected_volume(handle);
             match remus_operations::mirror::mirror(
                 &mut st.topo,
                 solid,
@@ -2303,8 +2311,10 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                         "mirror",
                         format!("mirror refused on valid solid: {e:?}"),
                     );
+                    return true;
                 }
                 Ok(fresh) => {
+                    st.publish(fresh, exact0, st.from_bool.contains(&handle));
                     let bad = match measure_vol(&st.topo, fresh) {
                         Measured::Value(v1) if rel_err(v0, v1) > VOL_SLACK => Some((
                             "mirror_volume",
@@ -2330,10 +2340,6 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                     if let Some((oracle, detail)) = bad {
                         note(st, index, "mirror", SeqKind::Incorrect, oracle, detail);
                     } else {
-                        st.live.insert(fresh.index() as u32, exact0);
-                        if st.from_bool.contains(&handle) {
-                            st.from_bool.insert(fresh.index() as u32);
-                        }
                         note(
                             st,
                             index,
@@ -2362,7 +2368,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                     "copy_args",
                     "non-numeric copy handle".to_owned(),
                 );
-                return false;
+                return true;
             };
             let mat_opt: Option<Mat4> = if is_xform {
                 match args.get("matrix").and_then(Value::as_array) {
@@ -2383,7 +2389,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                                     "copy_args",
                                     "non-finite copy matrix entry".to_owned(),
                                 );
-                                return false;
+                                return true;
                             }
                         }
                     }
@@ -2396,13 +2402,13 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                             "copy_args",
                             "matrix must hold 16 numbers".to_owned(),
                         );
-                        return false;
+                        return true;
                     }
                 }
             } else {
                 None
             };
-            let Some(solid) = st.topo.solid_id_from_index(handle as usize) else {
+            let Some(solid) = st.resolve(handle) else {
                 note(
                     st,
                     index,
@@ -2422,10 +2428,10 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                     "copy_measure",
                     "pre-copy volume unmeasurable or non-finite".to_owned(),
                 );
-                return false;
+                return true;
             };
             let faces0 = explorer::solid_entity_counts(&st.topo, solid).map(|(f, _, _)| f);
-            let exact0 = st.live.get(&handle).copied().flatten();
+            let exact0 = st.expected_volume(handle);
             let det = mat_opt.as_ref().map(|m| {
                 let r = m.0;
                 (r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
@@ -2449,9 +2455,18 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                         "copy",
                         format!("copy refused on valid solid: {e:?}"),
                     );
+                    return true;
                 }
                 Ok(fresh) => {
                     let expected = det.map_or(v0, |d| v0 * d);
+                    // Plain copies preserve the closed form; transforming
+                    // copies preserve it only under rigid motion.
+                    let exact = match det {
+                        None => exact0,
+                        Some(d) if (d - 1.0).abs() <= 1e-9 => exact0,
+                        Some(_) => None,
+                    };
+                    st.publish(fresh, exact, st.from_bool.contains(&handle));
                     let bad = match measure_vol(&st.topo, fresh) {
                         Measured::Value(v1) if rel_err(expected, v1) > VOL_SLACK => Some((
                             "copy_volume",
@@ -2472,17 +2487,6 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                     if let Some((oracle, detail)) = bad {
                         note(st, index, "copy", SeqKind::Incorrect, oracle, detail);
                     } else {
-                        // Plain copies preserve the closed form; transforming
-                        // copies preserve it only under rigid motion.
-                        let exact = match det {
-                            None => exact0,
-                            Some(d) if (d - 1.0).abs() <= 1e-9 => exact0,
-                            Some(_) => None,
-                        };
-                        st.live.insert(fresh.index() as u32, exact);
-                        if st.from_bool.contains(&handle) {
-                            st.from_bool.insert(fresh.index() as u32);
-                        }
                         note(
                             st,
                             index,
@@ -2511,7 +2515,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                     "offset_args",
                     "non-numeric offset handle or distance".to_owned(),
                 );
-                return false;
+                return true;
             };
             if !distance.is_finite() || distance == 0.0 {
                 note(
@@ -2522,9 +2526,9 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                     "offset_args",
                     format!("offset distance must be finite and nonzero, got {distance}"),
                 );
-                return false;
+                return true;
             }
-            let Some(solid) = st.topo.solid_id_from_index(handle as usize) else {
+            let Some(solid) = st.resolve(handle) else {
                 note(
                     st,
                     index,
@@ -2544,7 +2548,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                     "offset_measure",
                     "pre-offset volume unmeasurable or non-finite".to_owned(),
                 );
-                return false;
+                return true;
             };
             let solids_before = st.topo.num_solids();
             let produced =
@@ -2565,7 +2569,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                             false
                         }
                         RefusalClass::Refused => {
-                            let mut ok = st.topo.num_solids() >= solids_before;
+                            let mut ok = st.topo.num_solids() == solids_before;
                             if ok {
                                 match measure_vol(&st.topo, solid) {
                                     Measured::Value(v1) if rel_err(v0, v1) <= VOL_SLACK => {}
@@ -2607,12 +2611,12 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                     },
                     Ok(fresh) => match measure_vol(&st.topo, fresh) {
                         Measured::Value(vf) => {
+                            st.publish(fresh, None, false);
                             if let Some((oracle, detail)) =
                                 battery_approx(st, fresh, vf, v0, distance)
                             {
                                 note(st, index, "offset", SeqKind::Incorrect, oracle, detail);
                             } else {
-                                st.live.insert(fresh.index() as u32, None);
                                 note(
                                     st,
                                     index,
@@ -2633,7 +2637,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                                 "non_finite",
                                 "offset result measures non-finite".to_owned(),
                             );
-                            true
+                            false
                         }
                         Measured::Refused => {
                             note(
@@ -2644,7 +2648,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                                 "result_measure",
                                 "offset result unmeasurable".to_owned(),
                             );
-                            true
+                            false
                         }
                     },
                 };
@@ -2689,10 +2693,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                 return true;
             };
             let kind_name = bool_kind_name(kind);
-            let (Some(a), Some(b)) = (
-                st.topo.solid_id_from_index(ha as usize),
-                st.topo.solid_id_from_index(hb as usize),
-            ) else {
+            let (Some(a), Some(b)) = (st.resolve(ha), st.resolve(hb)) else {
                 note(
                     st,
                     index,
@@ -2716,7 +2717,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                     "operand_measure",
                     "operand volume unmeasurable or non-finite".to_owned(),
                 );
-                return false;
+                return true;
             };
             let boxes = solid_bounding_box(&st.topo, a)
                 .ok()
@@ -2746,8 +2747,8 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
             // outside their own solid, so their centers probe nothing.
             let self_a = membership(probe_a, a);
             let self_b = membership(probe_b, b);
-            let exact_a = st.live.get(&ha).copied().flatten();
-            let exact_b = st.live.get(&hb).copied().flatten();
+            let exact_a = st.expected_volume(ha);
+            let exact_b = st.expected_volume(hb);
             let solids_before = st.topo.num_solids();
 
             // Main attempt on the live topology.
@@ -2979,7 +2980,7 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
             // Operand consumption bookkeeping: successful main attempts retire
             // their operands (later ops must use live results). Refusals keep
             // every operand live — the transactional contract.
-            if main_solid.is_some() {
+            if let Some(solid) = main_solid {
                 let exact = match (disjoint, exact_a, exact_b) {
                     (true, Some(x), Some(y)) => Some(match kind {
                         BooleanOp::Fuse => x + y,
@@ -2990,10 +2991,9 @@ fn exec_one(st: &mut ExecState<'_>, index: usize, op: &Value) -> bool {
                 };
                 st.live.remove(&ha);
                 st.live.remove(&hb);
-                if let Some(handle) = main_solid.map(|s| s.index() as u32) {
-                    st.live.insert(handle, exact);
-                    st.from_bool.insert(handle);
-                }
+                st.from_bool.remove(&ha);
+                st.from_bool.remove(&hb);
+                st.publish(solid, exact, true);
             }
             // A boolean that yields no solid breaks the chain; one that
             // yields a (possibly wrong) solid continues so every downstream
@@ -3077,8 +3077,7 @@ fn execute_sequence(ops: &[Value], limits: &SeqLimits, fault: Fault) -> SeqRepor
 
 // ── Schema-1 export and pre-execution persistence ────────────────────
 
-/// Wrap an operations array as a schema-1 bundle document replayable via
-/// `RemusKernel::execute_batch_v2` (native runner: `execute_sequence`).
+/// Wrap a logical operations array as a schema-1 native repro bundle.
 fn to_bundle(name: &str, description: String, ops: &[Value]) -> Value {
     let revision = std::env::var("OPSEQ81_REVISION").unwrap_or_else(|_| "unknown".to_owned());
     json!({
@@ -3131,9 +3130,9 @@ fn persist_inputs(name: &str, seed: u64, ops: &[Value], limits: &SeqLimits) -> s
 // identical: an invalid handle, an unrelated refusal, or a timeout never
 // replaces an incorrect-success witness.
 
-/// Simulate dense handle assignment: every primitive, every boolean, every
-/// copy/mirror, and every offset produces one fresh solid slot; `transform`
-/// mutates in place and produces none.
+/// Identify dense logical producers for dependency repair. Primitives,
+/// booleans, copies, mirrors and offsets each publish one solid.
+/// `transform` mutates in place and publishes none.
 fn produced_handles(ops: &[Value]) -> Vec<Option<u32>> {
     let mut next: u32 = 0;
     ops.iter()
@@ -4293,14 +4292,11 @@ fn run_case_isolated(
     let out_path = dir.join(format!("{case_name}.report.json"));
     std::fs::write(
         &case_path,
-        serde_json::to_string_pretty(&json!({
-            "schema": SCHEMA_VERSION,
-            "name": case_name,
-            "description": bundle_description(case_seed, None, limits),
-            "revision": std::env::var("OPSEQ81_REVISION").unwrap_or_else(|_| "unknown".to_owned()),
-            "operations": ops,
-            "expect": [],
-        }))
+        serde_json::to_string_pretty(&to_bundle(
+            case_name,
+            bundle_description(case_seed, None, limits),
+            ops,
+        ))
         .expect("case serializes"),
     )
     .expect("case file must be writable");
@@ -4710,6 +4706,131 @@ fn finding_closed_sphere_cap_uses_a_contained_interior_witness() {
             .collect::<Vec<_>>()
     );
     assert_eq!(report.exact_ok_bools, 1);
+}
+
+/// A failed producer has no logical result. Running the tail would shift
+/// later bindings and can obscure the cause with a spurious invalid handle.
+#[test]
+fn campaign_stops_at_missing_producer() {
+    for (bad, oracle) in [
+        (op_offset(0, 0.0), "offset_args"),
+        (op_make_sphere(-1.0), "prim_args"),
+        (json!({"op":"makeBox","args":{}}), "prim_args"),
+    ] {
+        let ops = [
+            op_make_sphere(1.0),
+            bad,
+            op_make_box(1.0, 2.0, 3.0),
+            op_copy(2),
+        ];
+        let report = execute_sequence(&ops, &replay_limits(), Fault::None);
+        assert_eq!(report.kind, SeqKind::Incorrect, "{:?}", report.notes);
+        assert_eq!(report.oracle, oracle);
+        assert_eq!(report.notes.len(), 2);
+        assert_eq!(report.notes[1].index, 1);
+    }
+}
+
+/// The archived intersection returns a different arena ID from its logical
+/// handle. Both transforms and the final union must see public results.
+#[test]
+fn campaign_sphere_box_uses_returned_solids() {
+    let ops = generate_sequence(4_023_379_407_181_500_831, 8);
+    let captured: Value = serde_json::from_str(include_str!(
+        "../../wasm/tests/repro/opseq81-seed-4023379407181500831.json"
+    ))
+    .unwrap();
+    assert_eq!(captured["operations"], json!(ops));
+    let limits = replay_limits();
+    let mut st = ExecState::new(&limits, Fault::None);
+    for (index, op) in ops[..3].iter().enumerate() {
+        assert!(!exec_one(&mut st, index, op));
+    }
+    let result = st.resolve(2).expect("public intersection");
+    if let Some(scratch) = st.topo.solid_id_from_index(2)
+        && scratch != result
+    {
+        assert!(st.resolve(scratch.index() as u32) != Some(scratch));
+    }
+    // The arena still contains the boolean operands. The sequence must
+    // reject a consumed operand, even though its underlying solid is live.
+    assert!(st.topo.solid_id_from_index(0).is_some());
+    let rejected = execute_sequence(
+        &[ops[..3].to_vec(), vec![op_copy(0)]].concat(),
+        &limits,
+        Fault::None,
+    );
+    assert_eq!(rejected.kind, SeqKind::InvalidHandle);
+
+    let report = execute_sequence(&ops, &limits, Fault::None);
+    assert_eq!(report.kind, SeqKind::ExactOk, "{:?}", report.notes);
+    assert_eq!(report.exact_ok_bools, 2);
+    assert_eq!(report.notes[4].oracle, "ok");
+    assert_eq!(report.notes[5].oracle, "ok");
+
+    // Deleting the intersection must cascade through its transform and
+    // union, while retaining and renumbering the independent torus.
+    let shrunk = delete_cascade_remap(&ops, 2).expect("independent ops remain");
+    assert_eq!(shrunk.len(), 5);
+    assert_eq!(referenced_handles(&shrunk[3]), vec![2]);
+    let report = execute_sequence(&shrunk, &limits, Fault::None);
+    assert_eq!(report.kind, SeqKind::ExactOk, "{:?}", report.notes);
+}
+
+/// The disconnected source cannot be rebuilt as a connected offset.
+/// Its reduced cut has a different failure and remains a finding.
+#[test]
+fn campaign_disconnected_offset_classification() {
+    let limits = replay_limits();
+    for (major, radius, boolean, distance, expected) in [
+        (5.0, 3.5, "fuse", 0.20, SeqKind::Refused),
+        (5.0, 3.5, "fuse", 0.25, SeqKind::Refused),
+        (5.0, 3.5, "fuse", 0.30, SeqKind::Refused),
+        (1.5, 1.5, "cut", 0.25, SeqKind::Incorrect),
+    ] {
+        let mut st = ExecState::new(&limits, Fault::None);
+        for (index, op) in [
+            op_make_torus(major, 1.0),
+            op_make_sphere(radius),
+            op_bool(boolean, 1, 0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(!exec_one(&mut st, index, op));
+            assert_eq!(st.notes.last().unwrap().kind, SeqKind::ExactOk);
+        }
+        let input = st.resolve(2).unwrap();
+        let Measured::Value(volume) = measure_vol(&st.topo, input) else {
+            panic!("input volume is unmeasurable");
+        };
+        let faces = explorer::solid_faces(&st.topo, input).unwrap();
+        let solids = st.topo.num_solids();
+        assert!(exec_one(&mut st, 3, &op_offset(2, distance)));
+        let report = st.notes.last().unwrap();
+        assert_eq!(report.kind, expected, "{report:?}");
+        if expected == SeqKind::Refused {
+            assert_eq!(report.oracle, "refused");
+            assert!(
+                report.detail.contains("disconnected outer shell"),
+                "{report:?}"
+            );
+        } else {
+            assert_eq!(report.oracle, "untyped_err");
+            assert!(
+                report.detail.contains("Offset(AssemblyFailed")
+                    && report.detail.contains("has no reconstructed wire loops"),
+                "{report:?}"
+            );
+        }
+        assert_eq!(st.topo.num_solids(), solids);
+        assert_eq!(st.resolve(2), Some(input));
+        assert_eq!(explorer::solid_faces(&st.topo, input).unwrap(), faces);
+        assert!(
+            matches!(measure_vol(&st.topo, input), Measured::Value(after) if after.to_bits() == volume.to_bits())
+        );
+        assert!(st.resolve(3).is_none());
+    }
 }
 
 /// Retained campaign seeds 10434068600042686585 (zero thickness) and

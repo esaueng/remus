@@ -30,8 +30,10 @@ use remus_topology::Topology;
 use remus_topology::face::FaceId;
 use remus_topology::solid::SolidId;
 
+mod material;
 #[cfg(test)]
 mod maximum_tests;
+pub use material::{material_distance, point_to_material_distance, points_to_material_distance};
 
 pub use remus_check::distance::maximum::{MaximumDistanceError, MaximumDistanceResult};
 

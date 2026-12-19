@@ -3851,62 +3851,108 @@ pub fn exact_torus_sphere(
     sphere: &SphericalSurface,
 ) -> Result<Option<Vec<ExactIntersectionCurve>>, MathError> {
     let axis = torus.z_axis();
-    let delta = sphere.center() - torus.center();
-    let delta_vec = Vec3::new(delta.x(), delta.y(), delta.z());
-    let d = delta_vec.dot(axis);
-    if (delta_vec - axis * d).length() > 1e-7 {
+    let origin = torus.center();
+    let delta = sphere.center() - origin;
+    let d = delta.dot(axis);
+    // An almost axial sphere need not meet the torus in rings at all.
+    // Require each component of the cross product to vanish as stored,
+    // including the subtraction residual of the two centres.
+    if (delta - axis * d).length() > EXACT_SECTION_ANGULAR_EPS * d.abs()
+        || ![
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ]
+        .into_iter()
+        .all(|e| axes_coplanarity(origin, axis, sphere.center(), e) == Some(true))
+    {
         return Ok(None);
     }
 
     let big_r = torus.major_radius();
     let r = torus.minor_radius();
-    let r_s = sphere.radius();
-    let a = 2.0 * big_r * r;
-    let b = -2.0 * d * r;
-    let c = r_s.fma(r_s, -big_r.fma(big_r, r.fma(r, d * d)));
-    let amp = a.hypot(b);
-    if amp < 1e-12 {
-        // Degenerate torus (R = 0 and d = 0) — defer.
+    let s = sphere.radius();
+    let Some((near, far, chord)) = meridian_gaps(torus, sphere) else {
         return Ok(None);
-    }
-    let ratio = c / amp;
-    if ratio.abs() > 1.0 + 1e-12 {
-        // The sphere misses the tube entirely — exactly no intersection.
-        return Ok(Some(vec![]));
-    }
-    let phase = b.atan2(a);
-    let spread = ratio.clamp(-1.0, 1.0).acos();
-    let vs: &[f64] = if spread.abs() < 1e-10 || (std::f64::consts::PI - spread).abs() < 1e-10 {
-        &[phase]
-    } else {
-        // v = phase ± spread — two distinct tube angles.
-        &[0.0, 1.0]
     };
+    if near < 0.0 || far < 0.0 {
+        return Ok(Some(Vec::new()));
+    }
+    // The meridian circles are L apart. The chord midpoint measured
+    // from the tube centre has signed offset (s² − r² − L²)/(2L).
+    // At inner contact this is −r, the opposite of the outer contact.
+    // Factoring the chord height keeps distinct roots even when taking
+    // acos of the rounded cosine would collapse them.
+    let length = big_r.hypot(d);
+    let (ux, uz) = (big_r / length, -d / length);
+    let offset = 0.5 * (chord / length);
+    let height = 0.5 * (near.sqrt() / length) * far.sqrt();
+    let mid = (offset.fma(ux, big_r), offset * uz);
     let mut circles = Vec::new();
-    let mut emit = |v: f64| -> Result<(), MathError> {
-        let radius = r.fma(v.cos(), big_r);
-        if radius <= 1e-12 {
-            return Ok(());
+    let count = if near > 0.0 && far > 0.0 { 2 } else { 1 };
+    for h in [height, -height].into_iter().take(count) {
+        let radius = h.fma(-uz, mid.0);
+        let z = h.fma(ux, mid.1);
+        if radius <= 0.0 || !radius.is_finite() || !z.is_finite() {
+            return Ok(None);
         }
-        let z = r * v.sin();
-        let c0 = torus.center();
         let center = Point3::new(
-            axis.x().fma(z, c0.x()),
-            axis.y().fma(z, c0.y()),
-            axis.z().fma(z, c0.z()),
+            axis.x().fma(z, origin.x()),
+            axis.y().fma(z, origin.y()),
+            axis.z().fma(z, origin.z()),
         );
+        // Re-read the stored centre. A distant placement can round away
+        // the offset, even when the local meridian solve is well resolved.
+        let realized = center - origin;
+        let axial = realized.dot(axis);
+        let drift = (realized - axis * axial).length();
+        let error = (radius - big_r).hypot(axial) - r;
+        let sphere_error = radius.hypot(axial - d) - s;
+        let limit = (64.0 * f64::EPSILON * length.max(r).max(s)).min(Tolerance::new().linear);
+        if !drift.is_finite() || drift + error.abs().max(sphere_error.abs()) > limit {
+            return Ok(None);
+        }
+        if let Some(ExactIntersectionCurve::Circle(first)) = circles.first()
+            && first.center() == center
+            && first.radius().to_bits() == radius.to_bits()
+        {
+            return Ok(None);
+        }
         circles.push(ExactIntersectionCurve::Circle(Circle3D::new(
             center, axis, radius,
         )?));
-        Ok(())
-    };
-    if vs.len() == 1 {
-        emit(phase)?;
-    } else {
-        emit(phase + spread)?;
-        emit(phase - spread)?;
     }
     Ok(Some(circles))
+}
+
+/// Exact signs for the meridian intersection. With L² = R² + |delta|²,
+/// the first two numbers are (s+r)² − L² and L² − (s−r)². The third
+/// is the signed chord numerator s² − r² − L². Keep the low parts of
+/// the coordinates before squaring, even at a translated contact.
+fn meridian_gaps(torus: &ToroidalSurface, sphere: &SphericalSurface) -> Option<(f64, f64, f64)> {
+    let (major, r, s) = (torus.major_radius(), torus.minor_radius(), sphere.radius());
+    let mut chord = AxisExpansion::default();
+    chord.add_product(s, s)?;
+    chord.add_product(-r, r)?;
+    chord.add_product(-major, major)?;
+    for (x, y) in sphere.center().0.into_iter().zip(torus.center().0) {
+        let hi = x - y;
+        let b = x - hi;
+        let lo = (x - (hi + b)) + (b - y);
+        if !hi.is_finite() || !lo.is_finite() {
+            return None;
+        }
+        chord.add_product(-hi, hi)?;
+        chord.add_product(-2.0 * hi, lo)?;
+        chord.add_product(-lo, lo)?;
+    }
+    let numerator = chord.0.iter().sum();
+    chord.add_product(2.0 * r, r)?;
+    chord.add_product(2.0 * r, s)?;
+    let near = chord.0.iter().sum();
+    chord.add_product(-4.0 * r, s)?;
+    let far = -chord.0.iter().sum::<f64>();
+    Some((near, far, numerator))
 }
 
 /// Shared coaxiality test for the exact ring routes: the axes must be
@@ -5622,6 +5668,35 @@ impl AxisExpansion {
         }
         Some(())
     }
+}
+
+/// Signed sphere power `|point - center - offset|² - radius²` with an
+/// exact sign for stored inputs. The offset remains a separate addend so a
+/// displaced centre need not be representable. Returns `None` outside the
+/// expansion's product range. The magnitude is rounded to a single float.
+#[doc(hidden)]
+#[must_use]
+pub fn sphere_power_at(point: Point3, center: Point3, offset: Vec3, radius: f64) -> Option<f64> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let mut power = AxisExpansion::default();
+    power.add_product(-radius, radius)?;
+    for ((x, y), shift) in point.0.into_iter().zip(center.0).zip(offset.0) {
+        let hi = x - y;
+        let b = x - hi;
+        let lo = (x - (hi + b)) + (b - y);
+        let terms = [hi, lo, -shift];
+        if !terms.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        for term in terms {
+            for other in terms {
+                power.add_product(term, other)?;
+            }
+        }
+    }
+    Some(power.0.iter().sum())
 }
 
 /// Whether the stored axis lines `o₁ + t·a₁` and `o₂ + t·a₂` lie in one

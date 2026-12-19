@@ -55,6 +55,28 @@ fn validate_offset_postcondition(
         &remus_check::validate::ValidateOptions::default(),
     )?;
     if !report.is_valid() {
+        use remus_check::validate::{CheckId, EntityRef, Severity, shell};
+        // Disjoint booleans can represent multiple components in one outer
+        // shell. The offset engine carries the shell arrangement through and
+        // has no way to join or separate those components. Qualify this
+        // limitation only on a matching source and result. In particular,
+        // a connected source split by construction is still a failed result.
+        let outer = topo.solid(solid)?.outer_shell();
+        if let (Some(source), Some(_)) = (source, distance)
+            && report.error_count() == 1
+            && report.issues.iter().any(|issue| {
+                issue.severity == Severity::Error
+                    && issue.check == CheckId::ShellConnected
+                    && matches!(issue.entity, EntityRef::Shell(id) if id == outer)
+            })
+            && !shell::check_shell_connected(topo, topo.solid(source)?.outer_shell())?.is_empty()
+        {
+            return Err(OperationsError::Unsupported {
+                operation,
+                reason: "offset of a disconnected outer shell requires component reconstruction"
+                    .into(),
+            });
+        }
         let summary = report
             .issues
             .iter()
@@ -530,6 +552,20 @@ mod tests {
     use remus_topology::Topology;
     use remus_topology::explorer::solid_faces;
     use remus_topology::face::FaceSurface;
+
+    #[test]
+    fn a_newly_disconnected_offset_is_still_a_construction_failure() {
+        let mut topo = Topology::new();
+        let ball = crate::primitives::make_sphere(&mut topo, 3.5, 16).unwrap();
+        let ring = crate::primitives::make_torus(&mut topo, 5.0, 1.0, 16).unwrap();
+        let disconnected = crate::compound_ops::fuse_solids(&mut topo, &[ball, ring]).unwrap();
+        let result =
+            validate_offset_postcondition(&topo, "offset", disconnected, Some(0.25), Some(ball));
+        assert!(
+            matches!(result, Err(OperationsError::InvalidInput { .. })),
+            "{result:?}"
+        );
+    }
 
     /// The postcondition's inversion check, reached directly: only an
     /// inward solid offset makes it the typed collapse; an outward offset or

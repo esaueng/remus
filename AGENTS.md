@@ -278,6 +278,7 @@ Quick reference — find the right file for any task:
 | Narrow whole-interval SameParameter certificates | `validation/same_parameter_proof.rs` |
 | Test utilities (`test-utils` feature) | `test_utils.rs` |
 | Coedge — one directed use of an edge by a face boundary | `coedge.rs` |
+| Circular boundary walks and equator certificates for spherical trims | `sphere_trim.rs` |
 | Loop — ordered cycle of coedges bounding a face | `face_loop.rs` |
 | Transactional mutation (`run_transacted`, `run_validated`) | `transaction.rs` |
 | Mutation-local undo log, scope marks, append-only guard (`run_append_only`) | `undo_log.rs` |
@@ -815,6 +816,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Bounded opt-in host-clock phase timings | `performance.rs` |
 | The thread's default cache scope, shared by kernels and the `*_thread_*` cache switches (RFC 0009) | `cache.rs` |
 | Distance queries | `distance.rs` |
+| Closed-material clearance, containment witnesses, and batched point projection | `distance/material.rs`, `distance/material/point.rs` |
 | Independent global maximum-distance oracles (tests) | `distance/maximum_tests.rs` |
 | Tessellation | `tessellate/` (mod, face, planar, nonplanar, nurbs, solid, edge_sampling, mesh_ops, tests, tests/face_cache, tests/mesh_oracles, tests/mutation_oracles) |
 | A scoped triangle allowance (`with_triangle_allowance`) for the meshes whose size is known before they are made: the analytic grids every cylinder, cone, sphere and torus band is meshed into (exactly), and planar triangulations (a simple outline's samples less two, two more per hole; an outline that is not simple charged what it took once made); one that would pass it is declined, with an error, before it is made (the overlap veto's refined levels hold their side's remaining triangles); NURBS patches and curved chart triangulations are not held to it; exact counts for every row kind, bit-identical meshes within it, scopes restored on exit, no effect outside a scope (tests) | `tessellate/planar.rs` |
@@ -1181,6 +1183,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | `log` → JS `console` bridge | `logging.rs` |
 | Panic capture for post-mortem diagnosis | `panics.rs` |
 | Deterministic reproduction bundles | `repro.rs` |
+| Native campaign replay from logical operands to returned batch handles | `repro/opseq81.rs` |
 | Entity lifecycle (delete / restore) | `bindings/lifecycle.rs` |
 | Persistent-naming bindings | `bindings/naming.rs` |
 | Holed-face integration tests | `bindings/holed_face_tests.rs` |

@@ -10,8 +10,8 @@ const MAX_SPLIT_DEPTH: usize = 16;
 
 /// Outcome of [`Cdt::split_at_constrained_crossing`].
 enum CrossingSplit {
-    /// Both halves of the segment were recovered.
-    Recovered,
+    /// Recover both halves through this vertex.
+    Split(usize),
     /// The crossing welded onto one of the segment's own endpoints. The
     /// crossed constraint was split there and no longer crosses.
     OntoEndpoint,
@@ -63,17 +63,120 @@ enum QueueRecovery {
 }
 
 impl Cdt {
-    /// Recover a constraint edge (v0, v1) by flipping intersecting edges.
-    ///
-    /// Uses an iterative approach: find edges that cross the constraint
-    /// segment and flip them until the constraint edge exists.
-    #[allow(clippy::too_many_lines)]
-    pub(super) fn recover_edge(&mut self, v0: usize, v1: usize) -> Result<(), MathError> {
-        self.recover_edge_depth(v0, v1, 0)
+    /// First prefer an actual edge to an approximate subdivision. This
+    /// also keeps the common case free of scratch triangulation copies.
+    pub(super) fn recover_constraint(
+        &mut self,
+        start: usize,
+        end: usize,
+        interior: Vec<(f64, usize)>,
+    ) -> Result<(), MathError> {
+        let first = self.next_crossing_edge(start, end);
+        if matches!(first, NextCrossing::Recovered) {
+            self.constraints.insert(sorted_pair(start, end));
+            return Ok(());
+        }
+        // An isolated diagonal flip has no fallible work after the
+        // preflight. Do it in place, particularly on large grid meshes.
+        if interior.is_empty()
+            && let NextCrossing::Edge((ti, local)) = first
+            && let Some(adj) = self.triangles[ti].adj[local]
+        {
+            let tri = &self.triangles[ti];
+            let u = tri.v[(local + 1) % 3];
+            let v = tri.v[(local + 2) % 3];
+            if !self.constraints.contains(&sorted_pair(u, v))
+                && let Some(opp) = self.find_shared_edge_local(adj, u, v)
+                && sorted_pair(tri.v[local], self.triangles[adj].v[opp]) == sorted_pair(start, end)
+                && self.is_convex_quad(ti, local, adj, opp)
+            {
+                self.flip_edge(ti, local, adj, opp);
+                self.constraints.insert(sorted_pair(start, end));
+                return Ok(());
+            }
+        }
+        // Keep the distinct vertices, even on long edges where their t
+        // values differ by less than the old dimensionless dedup band.
+        let mut chain = vec![start];
+        let mut prev = 0.0;
+        for (t, v) in interior {
+            if !(prev < t && t < 1.0) {
+                return Err(MathError::ConvergenceFailure { iterations: 0 });
+            }
+            chain.push(v);
+            prev = t;
+        }
+        chain.push(end);
+        if chain.len() > 2
+            && chain
+                .windows(2)
+                .all(|w| matches!(self.next_crossing_edge(w[0], w[1]), NextCrossing::Recovered))
+        {
+            self.constraints
+                .extend(chain.windows(2).map(|w| sorted_pair(w[0], w[1])));
+            return Ok(());
+        }
+
+        // Only missing edges can require flips, new vertices or changes
+        // to earlier constraints. Publish those changes together. The
+        // collinearity index remains valid across appended vertices.
+        let mut trial = Self {
+            vertices: self.vertices.clone(),
+            triangles: self.triangles.clone(),
+            constraints: self.constraints.clone(),
+            super_count: self.super_count,
+            dup_index: self.dup_index.clone(),
+            last_located: self.last_located,
+            vertex_tri: self.vertex_tri.clone(),
+            collinear_index: super::collinear::CollinearIndex::default(),
+            legalize_stack: Vec::new(),
+        };
+        trial.recover_chain(&chain)?;
+        std::mem::swap(&mut trial.collinear_index, &mut self.collinear_index);
+        *self = trial;
+        Ok(())
     }
 
-    /// [`Cdt::recover_edge`] with a Steiner-split depth budget.
-    ///
+    fn recover_chain(&mut self, chain: &[usize]) -> Result<(), MathError> {
+        // Every window consumes one interval of the fixed original order.
+        // Crossings and Steiner splits can add work, but never reset the
+        // budget or put an ancestor back on the process stack.
+        let mut pending: Vec<_> = chain
+            .windows(2)
+            .rev()
+            .map(|w| (w[0], w[1], 0usize))
+            .collect();
+        let mut attempted = crate::det_hash::DetHashSet::default();
+        // Two children per original crossing plus one complete tree
+        // of midpoint bisections shared by the entire insertion.
+        let budget = chain
+            .len()
+            .saturating_add(self.constraints.len().saturating_mul(2))
+            .saturating_add(1 << (MAX_SPLIT_DEPTH + 1));
+        while let Some((a, b, depth)) = pending.pop() {
+            let key = sorted_pair(a, b);
+            let failure = MathError::ConvergenceFailure {
+                iterations: attempted.len(),
+            };
+            if attempted.len() >= budget || a == b || !attempted.insert(key) {
+                return Err(failure);
+            }
+            if let Some((mid, child_depth)) = self.recover_piece(a, b, depth)? {
+                let d = self.vertices[b] - self.vertices[a];
+                let p = self.vertices[mid] - self.vertices[a];
+                let t = p.dot(d) / d.dot(d);
+                if !(0.0 < t && t < 1.0) || child_depth > MAX_SPLIT_DEPTH {
+                    return Err(failure);
+                }
+                pending.push((mid, b, child_depth));
+                pending.push((a, mid, child_depth));
+            } else {
+                self.constraints.insert(key);
+            }
+        }
+        Ok(())
+    }
+
     /// Flip recovery can stall without converging: a long constraint whose
     /// endpoints carry last-ULP coordinate noise (a 33.5 mm rail tilted by
     /// 1.8e-14 from boolean vertex welding) threads a corridor of
@@ -93,16 +196,18 @@ impl Cdt {
     /// [`Cdt::recover_edge_by_queue`] works through every crossing edge.
     /// Only if that also fails does the midpoint split above run.
     #[allow(clippy::too_many_lines)]
-    fn recover_edge_depth(&mut self, v0: usize, v1: usize, depth: usize) -> Result<(), MathError> {
-        if v0 == v1 {
-            return Ok(());
-        }
+    fn recover_piece(
+        &mut self,
+        v0: usize,
+        v1: usize,
+        depth: usize,
+    ) -> Result<Option<(usize, usize)>, MathError> {
         let max_iter = self.triangles.len() * 4 + 100;
 
         for _ in 0..max_iter {
             let (ti, local) = match self.next_crossing_edge(v0, v1) {
                 NextCrossing::Edge(found) => found,
-                NextCrossing::Recovered => return Ok(()),
+                NextCrossing::Recovered => return Ok(None),
                 // No crossing edge could be found although the segment is no
                 // edge: near-degenerate geometry, where the walk and the
                 // scan fail to see the crossing. Fall through to the Steiner
@@ -122,23 +227,22 @@ impl Cdt {
             // at their intersection point rather than giving up.
             if self.constraints.contains(&sorted_pair(e0, e1)) {
                 match self.split_at_constrained_crossing(v0, v1, e0, e1)? {
-                    CrossingSplit::Recovered => return Ok(()),
+                    CrossingSplit::Split(mid) => return Ok(Some((mid, depth))),
                     // The crossed constraint no longer properly
                     // crosses this segment. Retry the flip loop.
                     CrossingSplit::OntoEndpoint => continue,
                     CrossingSplit::NoIntersection => {}
                 }
-                // Intersection computation failed — give up gracefully.
-                if std::env::var("BK_CDT").is_ok() {
-                    log::debug!(
-                        "CDT recover_edge: constrained-crossing give-up, edge {v0}->{v1} exists={}",
-                        self.edge_exists(v0, v1)
-                    );
-                }
-                return Ok(());
+                return Err(MathError::ConvergenceFailure {
+                    iterations: max_iter,
+                });
             }
 
-            let opp_local = self.find_shared_edge_local(adj, e0, e1).unwrap_or(0);
+            let Some(opp_local) = self.find_shared_edge_local(adj, e0, e1) else {
+                return Err(MathError::ConvergenceFailure {
+                    iterations: max_iter,
+                });
+            };
 
             // Check that flipping is valid (the quad is convex).
             if self.is_convex_quad(ti, local, adj, opp_local) {
@@ -158,7 +262,7 @@ impl Cdt {
         // whole corridor of crossing edges before resorting to a Steiner
         // point.
         match self.recover_edge_by_queue(v0, v1, max_iter) {
-            QueueRecovery::Recovered => return Ok(()),
+            QueueRecovery::Recovered => return Ok(None),
             QueueRecovery::Stuck => {}
             QueueRecovery::ConstraintCrossing(e0, e1) => {
                 // The constraints genuinely cross, so they must meet at a
@@ -166,24 +270,13 @@ impl Cdt {
                 // does when it meets one first, instead of bisecting
                 // blindly toward it.
                 match self.split_at_constrained_crossing(v0, v1, e0, e1)? {
-                    CrossingSplit::Recovered => return Ok(()),
-                    // One crossing constraint fewer: start over, within the
-                    // same depth budget as the Steiner splits.
-                    CrossingSplit::OntoEndpoint if depth < MAX_SPLIT_DEPTH => {
-                        return self.recover_edge_depth(v0, v1, depth + 1);
-                    }
+                    CrossingSplit::Split(mid) => return Ok(Some((mid, depth))),
                     CrossingSplit::OntoEndpoint | CrossingSplit::NoIntersection => {}
                 }
             }
         }
 
-        // Flip recovery did not converge. Bisect: insert the constraint's
-        // midpoint and recover both (strictly shorter) halves.
-        if depth >= MAX_SPLIT_DEPTH {
-            return Err(MathError::ConvergenceFailure {
-                iterations: max_iter,
-            });
-        }
+        // Flip recovery did not converge. Queue the midpoint halves.
         let p0 = self.vertices[v0];
         let p1 = self.vertices[v1];
         let mid_pt =
@@ -194,11 +287,7 @@ impl Cdt {
                 iterations: max_iter,
             });
         }
-        self.recover_edge_depth(v0, mid, depth + 1)?;
-        self.constraints.insert(sorted_pair(v0, mid));
-        self.recover_edge_depth(mid, v1, depth + 1)?;
-        self.constraints.insert(sorted_pair(mid, v1));
-        Ok(())
+        Ok(Some((mid, depth + 1)))
     }
 
     /// What the first-crossing loop does next for the segment `(v0, v1)`.
@@ -241,7 +330,7 @@ impl Cdt {
     }
 
     /// Split the segment `(v0, v1)` and the constraint `(e0, e1)` that
-    /// crosses it at their intersection, then recover both halves of the
+    /// crosses it at their intersection, then queue both halves of the
     /// segment.
     fn split_at_constrained_crossing(
         &mut self,
@@ -260,29 +349,19 @@ impl Cdt {
         // `insert_point` welds onto an existing vertex when the
         // intersection lands within snap distance of one, so
         // `mid` can come back as any of the four endpoints.
-        // Recursing with a degenerate pair (v0 == mid) spins
-        // the flip loop and dead-ends in the bisect backstop
-        // (its midpoint snaps straight back to the vertex), so
-        // every recursion and constraint below is guarded.
         let mid = self.insert_point(mid_pt)?;
         if mid != e0 && mid != e1 {
-            // Replace old constraint (e0,e1) with two sub-constraints.
+            if !self.edge_exists(e0, mid) || !self.edge_exists(mid, e1) {
+                return Err(MathError::ConvergenceFailure { iterations: 1 });
+            }
             self.constraints.remove(&sorted_pair(e0, e1));
             self.constraints.insert(sorted_pair(e0, mid));
             self.constraints.insert(sorted_pair(mid, e1));
         }
         if mid == v0 || mid == v1 {
-            // The crossing degenerated onto one of our own endpoints: the
-            // crossed constraint (if any) was split there, so it no longer
-            // properly crosses this segment.
             return Ok(CrossingSplit::OntoEndpoint);
         }
-        // Recover the two halves of the original edge.
-        self.recover_edge(v0, mid)?;
-        self.constraints.insert(sorted_pair(v0, mid));
-        self.recover_edge(mid, v1)?;
-        self.constraints.insert(sorted_pair(mid, v1));
-        Ok(CrossingSplit::Recovered)
+        Ok(CrossingSplit::Split(mid))
     }
 
     /// Try one flip on a crossing edge other than `(e0, e1)`.
@@ -313,7 +392,7 @@ impl Cdt {
     /// Sloan-style recovery of the edge `(v0, v1)` by flipping every edge
     /// that crosses it, in a queue.
     ///
-    /// The first-crossing loop in [`Cdt::recover_edge_depth`] only ever
+    /// The first-crossing loop in [`Cdt::recover_piece`] only ever
     /// inspects two crossing edges: the first seen from each endpoint. It
     /// stalls when both have non-convex quads while flippable edges sit
     /// further along the corridor. The U-bracket floor cap does that: of

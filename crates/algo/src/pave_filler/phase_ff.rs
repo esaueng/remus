@@ -12780,7 +12780,7 @@ fn emit_split_circle_arcs(
         else {
             return Ok(None);
         };
-        SphereTrim::build(topo, face, sphere, left)
+        SphereTrim::build(topo, face, sphere, left).map_err(Into::into)
     };
     let trim_a = sphere_trim(face_a)?;
     let trim_b = sphere_trim(face_b)?;

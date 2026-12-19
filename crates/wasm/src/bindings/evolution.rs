@@ -388,6 +388,13 @@ impl RemusKernel {
         })
     }
 
+    fn pattern_json(journaled: &journal_ops::JournaledPattern) -> serde_json::Value {
+        serde_json::json!({
+            "compound": crate::handles::compound_id_to_u32(journaled.compound),
+            "op": u32::try_from(journaled.op.value()).unwrap_or(u32::MAX),
+        })
+    }
+
     fn linear_pattern_journaled_json(
         &mut self,
         solid: u32,
@@ -408,10 +415,7 @@ impl RemusKernel {
             count,
         )
         .map_err(StructuredWasmError::from)?;
-        Ok(serde_json::json!({
-            "compound": crate::handles::compound_id_to_u32(journaled.compound),
-            "op": u32::try_from(journaled.op.value()).unwrap_or(u32::MAX),
-        }))
+        Ok(Self::pattern_json(&journaled))
     }
 
     fn circular_pattern_journaled_json(
@@ -432,10 +436,7 @@ impl RemusKernel {
             count,
         )
         .map_err(StructuredWasmError::from)?;
-        Ok(serde_json::json!({
-            "compound": crate::handles::compound_id_to_u32(journaled.compound),
-            "op": u32::try_from(journaled.op.value()).unwrap_or(u32::MAX),
-        }))
+        Ok(Self::pattern_json(&journaled))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -494,10 +495,7 @@ impl RemusKernel {
             count_y as usize,
         )
         .map_err(StructuredWasmError::from)?;
-        Ok(serde_json::json!({
-            "compound": crate::handles::compound_id_to_u32(journaled.compound),
-            "op": u32::try_from(journaled.op.value()).unwrap_or(u32::MAX),
-        }))
+        Ok(Self::pattern_json(&journaled))
     }
 
     fn imprint_json(
