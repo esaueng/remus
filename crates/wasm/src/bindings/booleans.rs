@@ -2438,6 +2438,10 @@ mod steinmetz_measurement_tests;
 mod bore_across_coplanar_strip_tests;
 
 #[cfg(test)]
+#[path = "rook_slot_rim_tests.rs"]
+mod rook_slot_rim_tests;
+
+#[cfg(test)]
 #[path = "tangent_cross_drill_tests.rs"]
 mod tangent_cross_drill_tests;
 
