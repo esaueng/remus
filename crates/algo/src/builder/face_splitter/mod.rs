@@ -11595,15 +11595,16 @@ fn segment_crosses_curved_hole_edge(
     let (lo, hi) = edge.native_domain();
     let within_arc = |t: f64| lo + (t - lo).rem_euclid(std::f64::consts::TAU) <= hi;
     // A root lies somewhere on the conic between the parameters `a` and `b`
-    // (less than half a turn apart): it is certainly off the arc only when
-    // `a` is off it and neither of the arc's ends lies between them.
-    let root_may_lie_on_arc = |a: f64, b: f64| {
+    // (less than half a turn apart), widened by `margin` either way: it is
+    // certainly off the arc only when `a` is off it and neither of the
+    // arc's ends lies between them.
+    let root_may_lie_on_arc = |a: f64, b: f64, margin: f64| {
         use std::f64::consts::{PI, TAU};
         let (mut from, mut sweep) = (a, (b - a).rem_euclid(TAU));
         if sweep > PI {
             (from, sweep) = (b, TAU - sweep);
         }
-        let pad = 64.0 * f64::EPSILON * TAU;
+        let pad = 64.0f64.mul_add(f64::EPSILON * TAU, margin);
         let swept = |t: f64| (t - from + pad).rem_euclid(TAU) <= sweep + 2.0 * pad;
         swept(lo) || swept(hi) || within_arc(from)
     };
@@ -11616,8 +11617,11 @@ fn segment_crosses_curved_hole_edge(
                 axes: (circle.u_axis(), circle.v_axis()),
                 radii: (r, r),
             };
-            conic_crossings(start, end, &conic, tol_linear)
-                .is_none_or(|roots| roots.into_iter().any(|(a, b)| root_may_lie_on_arc(a, b)))
+            conic_crossings(start, end, &conic, tol_linear).is_none_or(|roots| {
+                roots
+                    .into_iter()
+                    .any(|(a, b, margin)| root_may_lie_on_arc(a, b, margin))
+            })
         }
         EdgeCurve::Ellipse(ellipse) => {
             let conic = Conic {
@@ -11625,8 +11629,11 @@ fn segment_crosses_curved_hole_edge(
                 axes: (ellipse.u_axis(), ellipse.v_axis()),
                 radii: (ellipse.semi_major(), ellipse.semi_minor()),
             };
-            conic_crossings(start, end, &conic, tol_linear)
-                .is_none_or(|roots| roots.into_iter().any(|(a, b)| root_may_lie_on_arc(a, b)))
+            conic_crossings(start, end, &conic, tol_linear).is_none_or(|roots| {
+                roots
+                    .into_iter()
+                    .any(|(a, b, margin)| root_may_lie_on_arc(a, b, margin))
+            })
         }
         EdgeCurve::NurbsCurve(curve) => {
             if curve
@@ -11669,29 +11676,32 @@ struct Conic {
 /// near tangency is not lost to the cancellation of `b² − c` on a long
 /// segment. The distance and the foot carry the rounding of the scaled ends
 /// (about `1e-11` of the radius on a segment 2e6 long about a unit circle,
-/// enough to read a half chord of `1e-6` as a miss), so each root is placed
+/// enough to read a half chord of `1e-6` as a miss, and more where the
+/// ends' offsets from a far centre are long beside the minor radius: a
+/// `2⁵⁴` by 1 ellipse whose ends both round onto one chart point), so each
+/// root is placed
 /// only within an interval along the line (its half chord read from `h`
 /// less and plus that bound): a root whose interval lies inside the segment
 /// (clear of `tol_linear` at either end) is a crossing, one whose interval
 /// lies outside it is none, and one whose interval meets either end's
 /// window is undecided, as is every root when the bound reaches a quarter
-/// of the radius. A line whose largest possible half chord is within
-/// `tol_linear` (at the larger radius along the longer axis) only touches
-/// the conic.
+/// of the radius or the chart span is within the ends' rounding. A line
+/// whose largest possible half chord is within `tol_linear` (at the larger
+/// radius, stretched by the frame's axes together) only touches the conic.
 ///
 /// Each crossing is returned as the conic's own parameters (the angle about
 /// its centre in the unit-circle frame of its axes, a circle's or an
 /// ellipse's parameter) at the ends of its interval, read in that frame and
 /// never through model coordinates, whose rounding far from the origin can
-/// move them by more than the interval: the root lies on the conic between
-/// them, less than half a turn apart, since the interval stays on one side
-/// of the centre.
+/// move them by more than the interval, with a margin: the root lies on the
+/// conic between them, less than half a turn apart (the interval stays on
+/// one side of the centre), widened by the margin either way.
 fn conic_crossings(
     start: Point3,
     end: Point3,
     conic: &Conic,
     tol_linear: f64,
-) -> Option<Vec<(f64, f64)>> {
+) -> Option<Vec<(f64, f64, f64)>> {
     let len = (end - start).length();
     if len <= tol_linear {
         return Some(Vec::new());
@@ -11711,26 +11721,48 @@ fn conic_crossings(
     if !sizes_ok || !det.is_finite() || det <= 0.75 * uu * vv {
         return None;
     }
+    // An end's chart point, and a bound on how far the rounding of its
+    // offset from the centre (relative to the offset's own length, which is
+    // long beside a minor radius when the centre lies far from the segment)
+    // and of its dot products moves it.
+    let longest = uu.max(vv).sqrt();
     let scaled = |p: Point3| {
         let d = p - conic.center;
         let (du, dv) = (d.dot(u), d.dot(v));
-        (
+        let offset = 8.0 * f64::EPSILON * (d.x().abs() + d.y().abs() + d.z().abs()) * longest;
+        let chart = (
             vv.mul_add(du, -(uv * dv)) / (det * a),
             uu.mul_add(dv, -(uv * du)) / (det * b),
-        )
+        );
+        let moved = (vv + uv.abs()).mul_add(
+            offset,
+            4.0 * f64::EPSILON * vv.mul_add(du.abs(), uv.abs() * dv.abs()),
+        ) / (det * a)
+            + (uu + uv.abs()).mul_add(
+                offset,
+                4.0 * f64::EPSILON * uu.mul_add(dv.abs(), uv.abs() * du.abs()),
+            ) / (det * b);
+        (chart, moved)
     };
-    let (s, e) = (scaled(start), scaled(end));
+    let ((s, s_moved), (e, e_moved)) = (scaled(start), scaled(end));
+    let moved = s_moved.max(e_moved);
     let (dx, dy) = (e.0 - s.0, e.1 - s.1);
     let span = dx.hypot(dy);
-    if span <= f64::MIN_POSITIVE {
-        return Some(Vec::new());
+    // A segment longer than the tolerance whose chart span rounds away (or
+    // is within the ends' rounding) is not read.
+    if span.is_nan() || span <= f64::MIN_POSITIVE || span <= 2.0 * moved {
+        return None;
     }
     let (ux, uy) = (dx / span, dy / span);
     // The line's distance from the centre, and the foot's place along it,
-    // each within `err` of its exact value.
+    // each within `err` of its exact value: the rounding of the chart's own
+    // arithmetic, and the ends' rounding carried into the line (moving an
+    // end by `moved` moves the distance by at most `3 moved reach / span`
+    // and the foot by `moved (1 + 4 reach / span)`).
     let h = s.0.mul_add(uy, -(s.1 * ux)).abs();
     let reach = s.0.abs() + s.1.abs() + e.0.abs() + e.1.abs();
-    let err = 32.0 * f64::EPSILON * (reach + 1.0) * (1.0 + reach / span);
+    let err = 32.0 * f64::EPSILON * (reach + 1.0) * (1.0 + reach / span)
+        + moved * 4.0f64.mul_add(reach / span, 2.0);
     if !(reach.is_finite() && err.is_finite()) {
         return None;
     }
@@ -11747,10 +11779,17 @@ fn conic_crossings(
         ((1.0 - h) * (1.0 + h)).sqrt()
     };
     let (half_lo, half_hi) = (half_chord(h + err), half_chord(h - err));
-    if half_hi * a.max(b) * uu.max(vv).sqrt() <= tol_linear {
+    // A chart vector `(x, y)` is `a x u + b y v` in the model, no longer
+    // than `max(a, b) √(u·u + v·v)` times its own length.
+    if half_hi * a.max(b) * (uu + vv).sqrt() <= tol_linear {
         return Some(Vec::new());
     }
     let along = -s.0.mul_add(ux, s.1 * uy);
+    // The root lies on the unit circle within `err` of the point of the
+    // read line at its place along it, which lies between the interval's
+    // ends: its parameter within `asin(err) < 1.25 err` of the angles read
+    // there.
+    let margin = 1.25f64.mul_add(err, 64.0 * f64::EPSILON);
     // Distances from `start` in model units, and the segment's interior.
     let to_model = |at: f64| at / span * len;
     let (lo, hi) = (tol_linear, len - tol_linear);
@@ -11770,7 +11809,7 @@ fn conic_crossings(
             let t = at / len;
             dy.mul_add(t, s.1).atan2(dx.mul_add(t, s.0))
         };
-        crossings.push((angle(near), angle(far)));
+        crossings.push((angle(near), angle(far), margin));
     }
     Some(crossings)
 }
@@ -13200,6 +13239,40 @@ mod tests {
         );
         assert_eq!(
             crosses(EdgeCurve::Ellipse(thin), (1.5, 1.6), a, b, 1e-160),
+            [true; 2]
+        );
+        // A `2⁵⁴` by 1 ellipse about a centre `2⁵⁴` away on skew axes: both
+        // ends' offsets round onto one chart point, but the segment crosses
+        // at parameter 0.
+        let far = 2f64.powi(54);
+        let skew_far = Ellipse3D::with_axes(
+            Point3::new(-far, 0.0, 0.0),
+            z,
+            far,
+            1.0,
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(1.0, -1.0, 0.0),
+        )
+        .unwrap();
+        let (a, b) = (Point3::new(-0.75, far, 0.0), Point3::new(0.75, far, 0.0));
+        assert_eq!(
+            crosses(EdgeCurve::Ellipse(skew_far), (-0.1, 0.1), a, b, 1e-9),
+            [true; 2]
+        );
+        // Axes 63° apart: the chart diameter along `(1, 1)` crosses at `π/4`,
+        // `√(13/8) ≈ 1.275` from the centre, past a tolerance of 1.2 though
+        // each axis alone stretches it by at most `√1.25 ≈ 1.118`.
+        let skew = Circle3D::with_axes(
+            o,
+            z,
+            1.0,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.5, 1.0, 0.0),
+        )
+        .unwrap();
+        let (a, b) = (Point3::new(-3.0, -2.0, 0.0), Point3::new(3.0, 2.0, 0.0));
+        assert_eq!(
+            crosses(EdgeCurve::Circle(skew), (0.7, 0.9), a, b, 1.2),
             [true; 2]
         );
     }
