@@ -242,3 +242,58 @@ fn a_straight_edge_through_a_cylinder_crosses_it_twice() {
         );
     }
 }
+
+/// A chord across a torus (centre at the origin, axis `z`, radii 2 and 0.5)
+/// along `y = 1.49` passes through the tube twice, each time reaching
+/// 0.5 deep where it is farthest from the hole, far from the middle of its
+/// stretch between the hits (where it reads only 0.35 deep), and between
+/// the tubes crosses the hole 0.01 clear of the tube. Read with a margin
+/// of 0.4, the outer hits at `x = ±√4.0299` are crossings and the inner
+/// ones, which bound only the 0.01 sliver, are contact. With a margin of
+/// 0.005 all four are crossings.
+#[test]
+fn a_straight_edge_through_a_torus_tube_crosses_it_where_it_runs_deep() {
+    use remus_math::surfaces::ToroidalSurface;
+    use remus_math::vec::{Point3, Vec3};
+
+    use super::carrier::{Carrier, Curved};
+    use super::checks::crossings;
+
+    let carrier = Carrier::Curved {
+        surface: Curved::Torus(
+            ToroidalSurface::with_axis(
+                Point3::new(0.0, 0.0, 0.0),
+                2.0,
+                0.5,
+                Vec3::new(0.0, 0.0, 1.0),
+            )
+            .unwrap(),
+        ),
+        reversed: false,
+    };
+    let side = |p: Point3| match &carrier {
+        Carrier::Curved { surface, .. } => surface.implicit(p),
+        Carrier::Plane(plane) => plane.offset(p),
+    };
+    let chord = [Point3::new(-4.0, 1.49, 0.0), Point3::new(4.0, 1.49, 0.0)];
+    let read = |margin: f64| {
+        let mut xs: Vec<f64> = crossings(&carrier, &chord, margin, &side)
+            .into_iter()
+            .map(Point3::x)
+            .collect();
+        xs.sort_by(f64::total_cmp);
+        xs
+    };
+    let (outer, inner) = (4.0299_f64.sqrt(), 0.0299_f64.sqrt());
+    let xs = read(0.4);
+    assert_eq!(xs.len(), 2, "{xs:?}");
+    assert!(
+        (xs[0] + outer).abs() < 1e-9 && (xs[1] - outer).abs() < 1e-9,
+        "{xs:?}"
+    );
+    let xs = read(0.005);
+    assert_eq!(xs.len(), 4, "{xs:?}");
+    for (x, want) in xs.iter().zip([-outer, -inner, inner, outer]) {
+        assert!((x - want).abs() < 1e-9, "{xs:?}");
+    }
+}

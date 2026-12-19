@@ -106,6 +106,50 @@ impl Curved {
         }
     }
 
+    /// The level set `implicit = level` as a surface of the same kind, or
+    /// `None` when that set is empty (a level below minus the radius of a
+    /// cylinder, sphere or tube). Each implicit is a signed distance
+    /// (exactly, on a cone, off its lower nappe), so the level set is the
+    /// offset surface: radius (or tube) grown by `level`, or a cone's apex
+    /// moved `level / cos a` back along its axis.
+    pub(super) fn level_set(&self, level: f64) -> Option<Carrier> {
+        let surface = match self {
+            Self::Cylinder(c) => Self::Cylinder(
+                CylindricalSurface::new(c.origin(), c.axis(), c.radius() + level).ok()?,
+            ),
+            Self::Sphere(s) => {
+                Self::Sphere(SphericalSurface::new(s.center(), s.radius() + level).ok()?)
+            }
+            Self::Torus(t) => Self::Torus(
+                ToroidalSurface::with_axis(
+                    t.center(),
+                    t.major_radius(),
+                    t.minor_radius() + level,
+                    t.z_axis(),
+                )
+                .ok()?,
+            ),
+            Self::Cone(c) => {
+                let cos_a = c.half_angle().cos();
+                if cos_a <= 0.0 {
+                    return None;
+                }
+                Self::Cone(
+                    ConicalSurface::new(
+                        c.apex() - c.axis() * (level / cos_a),
+                        c.axis(),
+                        c.half_angle(),
+                    )
+                    .ok()?,
+                )
+            }
+        };
+        Some(Carrier::Curved {
+            surface,
+            reversed: false,
+        })
+    }
+
     /// Signed implicit value: zero on the surface, a length near it.
     pub(super) fn implicit(&self, point: Point3) -> f64 {
         match self {
@@ -620,18 +664,11 @@ fn quadratic(a: f64, b: f64, c: f64) -> Vec<f64> {
     out
 }
 
-/// Parameters along the line `origin + t·direction` (unit direction) where
-/// it meets `carrier`; `None` when the line lies on the carrier.
-pub(super) fn line_hits(
-    carrier: &Carrier,
-    origin: Point3,
-    direction: Vec3,
-    eps: f64,
-) -> Option<Vec<f64>> {
-    if carrier.holds(origin, eps) && carrier.holds(origin + direction, eps) {
-        return None;
-    }
-    let roots = match carrier {
+/// Every real root of the line `origin + t·direction` (unit direction) and
+/// `carrier`, unfiltered: a cone's roots on its lower nappe (more than
+/// `eps` below the apex) are left out, and nothing else.
+pub(super) fn line_roots(carrier: &Carrier, origin: Point3, direction: Vec3, eps: f64) -> Vec<f64> {
+    match carrier {
         Carrier::Plane(plane) => {
             let along = plane.normal.dot(direction);
             if along.abs() < MIN_SINE {
@@ -679,7 +716,21 @@ pub(super) fn line_hits(
             }
             Curved::Torus(t) => intersect_line_torus(t, origin, direction),
         },
-    };
+    }
+}
+
+/// Parameters along the line `origin + t·direction` (unit direction) where
+/// it meets `carrier`; `None` when the line lies on the carrier.
+pub(super) fn line_hits(
+    carrier: &Carrier,
+    origin: Point3,
+    direction: Vec3,
+    eps: f64,
+) -> Option<Vec<f64>> {
+    if carrier.holds(origin, eps) && carrier.holds(origin + direction, eps) {
+        return None;
+    }
+    let roots = line_roots(carrier, origin, direction, eps);
     Some(
         roots
             .into_iter()
