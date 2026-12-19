@@ -14,7 +14,7 @@ use remus_geometry::convert::{
     RecognizedCurve, RecognizedSurface, recognize_curve, recognize_surface,
 };
 
-use super::curve_bounds::{refined_peak, trim_parameters, trim_poles, trimmed_piece_poles};
+use super::curve_bounds::{refined_peak, trim_parameters, trimmed_piece_poles};
 use crate::HealError;
 
 pub(crate) type EdgeConversion = (EdgeId, EdgeCurve, Option<(f64, f64)>);
@@ -468,11 +468,11 @@ fn mapped_trim(
 }
 
 /// Whether the trimmed source is the segment from `start` to `end`: every
-/// pole of the spans its trim meets within `tolerance` of the line (so the
-/// whole trimmed curve is, by the convex hull), the poles of the trimmed
-/// piece itself between its ends (so the curve never overshoots one), and the curve running along it from
-/// one end to the other without turning back, read at every knot and
-/// between.
+/// pole of the trimmed piece itself (cut out by exact knot insertion)
+/// within `tolerance` of the line (so the whole trimmed curve is, by the
+/// convex hull) and between its ends (so the curve never overshoots one),
+/// and the curve running along it from one end to the other without
+/// turning back, read at every knot and between.
 fn validate_line_conversion(
     edge_id: EdgeId,
     source: &remus_math::nurbs::curve::NurbsCurve,
@@ -492,39 +492,32 @@ fn validate_line_conversion(
         let fraction = (point - start).dot(chord) / length_squared;
         ((point - (start + chord * fraction)).length(), fraction)
     };
-    let Some(poles) = trim_poles(source, (t0, t1)) else {
-        return Err(HealError::UpgradeFailed(format!(
-            "edge {edge_id:?} has a weight that is not positive"
-        )));
-    };
-    for pole in poles {
-        let (residual, _) = off_line(pole);
-        if !residual.is_finite() || residual > tolerance {
-            return Err(HealError::UpgradeFailed(format!(
-                "edge {edge_id:?} line conversion pole residual {residual} exceeds tolerance {tolerance}"
-            )));
-        }
-    }
-    // Within the tolerance of the segment, not only of its line: no pole of
-    // the trimmed piece itself past either end, so the curve cannot
-    // overshoot an end and come back. (The spans' poles above also stand
-    // for curve outside the trim, so they say nothing about its ends.)
+    // Only the piece the trim keeps: the poles of whole spans also stand
+    // for curve past the trim, which says nothing about its ends and, far
+    // from it, rounds by more than the tolerance.
     let Some(piece) = trimmed_piece_poles(source, (t0, t1)) else {
         return Err(HealError::UpgradeFailed(format!(
-            "edge {edge_id:?} trimmed piece cannot be cut from its NURBS"
+            "edge {edge_id:?} trimmed piece cannot be cut from its NURBS (or has a weight that is not positive)"
         )));
     };
-    // The split's convex combinations round each coordinate by a few units
-    // in the last place of the largest one.
+    // The insertion's convex combinations, and the residual and fraction
+    // themselves, round each coordinate by a few units in the last place
+    // of the largest one.
     let magnitude = piece
         .iter()
         .chain([&start, &end])
         .map(|point| point.x().abs().max(point.y().abs()).max(point.z().abs()))
         .fold(0.0_f64, f64::max);
+    let reach = tolerance + 64.0 * f64::EPSILON * magnitude;
     let length = length_squared.sqrt();
-    let slack = (tolerance + 64.0 * f64::EPSILON * magnitude) / length;
+    let slack = reach / length;
     for pole in piece {
-        let (_, fraction) = off_line(pole);
+        let (residual, fraction) = off_line(pole);
+        if !residual.is_finite() || residual > reach {
+            return Err(HealError::UpgradeFailed(format!(
+                "edge {edge_id:?} line conversion pole residual {residual} exceeds tolerance {tolerance}"
+            )));
+        }
         if !fraction.is_finite() || fraction < -slack || fraction > 1.0 + slack {
             return Err(HealError::UpgradeFailed(format!(
                 "edge {edge_id:?} line conversion pole lies past an end of the segment"
@@ -1128,6 +1121,18 @@ mod tests {
         .unwrap();
         line_check(&segment, (0.25, 0.75), 0.25, 0.75).unwrap();
         line_check(&segment, (0.75, 0.25), 0.75, 0.25).unwrap();
+        // The second re-check's witness: a segment 1e10 long whose trim
+        // starts 5e-16 from its first knot, 5e-6 along it.
+        let fast = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1e10, 0.0, 0.0)],
+            vec![1.0; 2],
+        )
+        .unwrap();
+        let from = fast.evaluate(5e-16).x();
+        let to = fast.evaluate(0.001).x();
+        line_check(&fast, (5e-16, 0.001), from, to).unwrap();
         // A quadratic running along x unevenly, trimmed inside one span,
         // and placed far out.
         let quadratic = |offset: f64| {

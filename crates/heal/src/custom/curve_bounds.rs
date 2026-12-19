@@ -10,7 +10,6 @@
 //! golden-section search between its neighbours, so a narrow bump between
 //! samples is not missed as long as some sample sees its slope.
 
-use remus_math::MathError;
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::edge::EdgeCurve;
@@ -62,36 +61,127 @@ pub(super) fn trim_poles(curve: &NurbsCurve, (t0, t1): (f64, f64)) -> Option<Vec
     Some(poles[range].to_vec())
 }
 
-/// The poles of the trimmed curve itself: the curve split at each trim end
-/// strictly inside its domain (knot insertion, so each pole is a convex
-/// combination of the source's), keeping the piece between them. Unlike
-/// [`trim_poles`], none stands for curve past the trim, so their extent
-/// along a line is the trimmed curve's own (to rounding). `None` when a
-/// split fails or a weight of the piece is not positive and finite.
+/// The poles of the trimmed curve itself: each trim end inserted as a knot
+/// to multiplicity `degree` (Boehm's insertion in homogeneous coordinates,
+/// knots compared exactly, so a cut however near a knot is made where it
+/// lies), keeping the poles between the two cuts. Each is a convex
+/// combination of the source's, and unlike [`trim_poles`] none stands for
+/// curve past the trim, so their extent along a line is the trimmed
+/// curve's own (to rounding). `None` for a trim outside the domain or of
+/// no length, a knot vector the insertion cannot read, or a weight of the
+/// piece that is not positive and finite.
 pub(super) fn trimmed_piece_poles(curve: &NurbsCurve, (t0, t1): (f64, f64)) -> Option<Vec<Point3>> {
-    use remus_math::nurbs::knot_ops::curve_split;
     let (low, high) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
     let (domain_low, domain_high) = curve.domain();
-    if low >= high || low < domain_low || high > domain_high {
-        return None;
-    }
-    // A split refused as out of range lies within rounding of the piece's
-    // end, where the piece already ends at the trim.
-    let split = |piece: NurbsCurve, at: f64, keep_right: bool| match curve_split(&piece, at) {
-        Ok((left, right)) => Some(if keep_right { right } else { left }),
-        Err(MathError::ParameterOutOfRange { .. }) => Some(piece),
-        Err(_) => None,
-    };
-    let piece = split(curve.clone(), low, true)?;
-    let piece = split(piece, high, false)?;
-    if piece
-        .weights()
-        .iter()
-        .any(|weight| !weight.is_finite() || *weight <= 0.0)
+    if !low.is_finite()
+        || !high.is_finite()
+        || low >= high
+        || low < domain_low
+        || high > domain_high
     {
         return None;
     }
-    Some(piece.control_points().to_vec())
+    let degree = curve.degree();
+    let knots = curve.knots().to_vec();
+    let homogeneous: Vec<[f64; 4]> = curve
+        .control_points()
+        .iter()
+        .zip(curve.weights())
+        .map(|(pole, &weight)| {
+            [
+                pole.x() * weight,
+                pole.y() * weight,
+                pole.z() * weight,
+                weight,
+            ]
+        })
+        .collect();
+    if knots.len() != homogeneous.len() + degree + 1 {
+        return None;
+    }
+    let (knots, homogeneous) = insert_to_degree(knots, homogeneous, degree, low)?;
+    let (knots, homogeneous) = insert_to_degree(knots, homogeneous, degree, high)?;
+    // With `low` at multiplicity at least `degree`, the piece from it starts
+    // at the pole `degree` before its last copy; the piece up to `high`
+    // ends at the pole before its first copy.
+    #[allow(clippy::float_cmp)]
+    let first = knots
+        .iter()
+        .rposition(|&knot| knot == low)?
+        .checked_sub(degree)?;
+    #[allow(clippy::float_cmp)]
+    let last = knots
+        .iter()
+        .position(|&knot| knot == high)?
+        .checked_sub(1)?;
+    if first > last {
+        return None;
+    }
+    homogeneous
+        .get(first..=last)?
+        .iter()
+        .map(|&[x, y, z, weight]| {
+            (weight.is_finite() && weight > 0.0)
+                .then(|| Point3::new(x / weight, y / weight, z / weight))
+        })
+        .collect()
+}
+
+/// Knots and homogeneous poles with `u` inserted until it has multiplicity
+/// `degree` (unchanged if it already has), by Boehm's algorithm; knots are
+/// compared exactly. `None` when `u` has no span among the poles or a
+/// span it divides has no length.
+fn insert_to_degree(
+    knots: Vec<f64>,
+    poles: Vec<[f64; 4]>,
+    degree: usize,
+    u: f64,
+) -> Option<(Vec<f64>, Vec<[f64; 4]>)> {
+    #[allow(clippy::float_cmp)]
+    let multiplicity = knots.iter().filter(|&&knot| knot == u).count();
+    if multiplicity >= degree {
+        return Some((knots, poles));
+    }
+    let inserts = degree - multiplicity;
+    let n = poles.len().checked_sub(1)?;
+    if multiplicity > n {
+        return None;
+    }
+    // The span holding `u`: the last knot at or below it.
+    let span = knots.iter().rposition(|&knot| knot <= u)?;
+    if span < degree || span > n {
+        return None;
+    }
+    let mut out = vec![[0.0; 4]; poles.len() + inserts];
+    out[..=span - degree].copy_from_slice(&poles[..=span - degree]);
+    out[span - multiplicity + inserts..].copy_from_slice(&poles[span - multiplicity..]);
+    let mut work: Vec<[f64; 4]> = poles[span - degree..=span - multiplicity].to_vec();
+    for j in 1..=inserts {
+        let left = span - degree + j;
+        for i in 0..=degree - j - multiplicity {
+            let below = *knots.get(left + i)?;
+            let above = *knots.get(i + span + 1)?;
+            let width = above - below;
+            if width.is_nan() || width <= 0.0 {
+                return None;
+            }
+            let alpha = (u - below) / width;
+            for c in 0..4 {
+                work[i][c] = alpha * work[i + 1][c] + (1.0 - alpha) * work[i][c];
+            }
+        }
+        out[left] = work[0];
+        out[span + inserts - j - multiplicity] = work[degree - j - multiplicity];
+    }
+    let left = span - degree + inserts;
+    if left + 1 < span - multiplicity {
+        out[left + 1..span - multiplicity].copy_from_slice(&work[1..span - multiplicity - left]);
+    }
+    let mut new_knots = Vec::with_capacity(knots.len() + inserts);
+    new_knots.extend_from_slice(&knots[..=span]);
+    new_knots.extend(std::iter::repeat_n(u, inserts));
+    new_knots.extend_from_slice(&knots[span + 1..]);
+    Some((new_knots, out))
 }
 
 /// Parameters reading `[t0, t1]`: its ends, every distinct knot strictly
@@ -254,6 +344,61 @@ pub(super) fn plane_offset_bound(
 mod tests {
     use super::*;
     use remus_math::curves::{Circle3D, Ellipse3D};
+
+    #[test]
+    fn the_trimmed_piece_poles_match_a_split_and_cut_where_the_trim_lies() {
+        use remus_math::nurbs::knot_ops::curve_split;
+        // A rational cubic with an interior double knot, cut inside spans,
+        // on a knot and at the domain's ends: the piece's poles are the
+        // poles `curve_split` cuts out.
+        let curve = NurbsCurve::new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 0.3, 0.6, 0.6, 1.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 2.0, 0.5),
+                Point3::new(2.0, -1.0, 1.0),
+                Point3::new(3.0, 1.0, 0.0),
+                Point3::new(4.0, 3.0, -1.0),
+                Point3::new(5.0, 0.0, 2.0),
+                Point3::new(6.0, 1.0, 0.0),
+            ],
+            vec![1.0, 0.8, 1.3, 0.7, 1.1, 0.9, 1.0],
+        )
+        .unwrap();
+        for (low, high) in [(0.1, 0.8), (0.3, 0.6), (0.0, 0.45), (0.2, 1.0), (0.0, 1.0)] {
+            let mut expected = curve.clone();
+            if low > 0.0 {
+                expected = curve_split(&expected, low).unwrap().1;
+            }
+            if high < 1.0 {
+                expected = curve_split(&expected, high).unwrap().0;
+            }
+            let poles = trimmed_piece_poles(&curve, (low, high)).unwrap();
+            assert_eq!(poles.len(), expected.control_points().len(), "{low} {high}");
+            for (got, want) in poles.iter().zip(expected.control_points()) {
+                assert!(
+                    (*got - *want).length() < 1e-12,
+                    "{low} {high}: {got:?} {want:?}"
+                );
+            }
+            assert!((poles[0] - curve.evaluate(low)).length() < 1e-12);
+            assert!((poles[poles.len() - 1] - curve.evaluate(high)).length() < 1e-12);
+        }
+        // The re-check's witness: a cut 5e-16 from the start knot of a
+        // segment 1e10 long lies 5e-6 along it, and is made there.
+        let fast = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1e10, 0.0, 0.0)],
+            vec![1.0; 2],
+        )
+        .unwrap();
+        let poles = trimmed_piece_poles(&fast, (5e-16, 0.001)).unwrap();
+        assert_eq!(poles.len(), 2);
+        assert!((poles[0].x() - 5e-6).abs() < 1e-12, "{:?}", poles[0]);
+        assert!((poles[1].x() - 1e7).abs() < 1e-6, "{:?}", poles[1]);
+    }
 
     #[test]
     fn the_trimmed_piece_poles_span_only_the_trim() {
