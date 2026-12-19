@@ -6086,8 +6086,14 @@ pub fn fillet_rolling_ball_with_origins(
                 // equidistance qualification. Four or more faces require the
                 // explicit all-plane solve above; a normal-sum estimate can happen
                 // to be equidistant while carrying the wrong radius.
-                if (ordered_points.len() == 3 || exact_corner_balls.contains_key(&vi))
-                    && let Some(spec) = build_sphere_cap(&ordered_points, sphere_center, is_concave)
+                let solved_radius = exact_corner_balls.contains_key(&vi).then_some(radius);
+                if (ordered_points.len() == 3 || solved_radius.is_some())
+                    && let Some(spec) = sphere_cap_on_ball(
+                        &ordered_points,
+                        sphere_center,
+                        is_concave,
+                        solved_radius,
+                    )
                 {
                     push_face_spec(
                         &mut all_specs,
@@ -6651,6 +6657,15 @@ pub(super) fn build_sphere_cap(
     sphere_center: Point3,
     is_concave: bool,
 ) -> Option<FaceSpec> {
+    sphere_cap_on_ball(points, sphere_center, is_concave, None)
+}
+
+fn sphere_cap_on_ball(
+    points: &[Point3],
+    sphere_center: Point3,
+    is_concave: bool,
+    solved_radius: Option<f64>,
+) -> Option<FaceSpec> {
     if points.len() < 3 {
         return Option::None;
     }
@@ -6671,6 +6686,22 @@ pub(super) fn build_sphere_cap(
     {
         return Option::None;
     }
+
+    // A solved tangent ball and its bounding arcs share the specified
+    // radius. Averaging distances between rounded world positions can
+    // separate those carriers, especially for small parts far from zero.
+    // Only substitute the solved radius when every projected contact
+    // rounds back to the stored point. Otherwise keep the legacy cap.
+    let r = solved_radius
+        .filter(|&solved| {
+            solved.is_finite()
+                && solved >= 1e-12
+                && directions
+                    .iter()
+                    .zip(points)
+                    .all(|(&d, &point)| sphere_center + d * (solved / d.length()) == point)
+        })
+        .unwrap_or(r);
 
     let mean = directions
         .iter()
@@ -6988,6 +7019,35 @@ mod rational_arc_tests {
     #![allow(clippy::unwrap_used)]
     use super::rational_arc_control_point;
     use remus_math::vec::Point3;
+
+    #[test]
+    fn solved_radius_must_reproduce_the_stored_contacts() {
+        use super::{FaceSpec, sphere_cap_on_ball};
+        use remus_math::vec::Vec3;
+
+        let cap_radius = |x, solved| {
+            let center = Point3::new(x, x, x);
+            let points = [
+                center + Vec3::new(0.2, 0.0, 0.0),
+                center + Vec3::new(0.0, 0.2, 0.0),
+                center + Vec3::new(0.0, 0.0, 0.2),
+            ];
+            match sphere_cap_on_ball(&points, center, false, solved) {
+                Some(FaceSpec::SphereCapFace { sphere, .. }) => Some(sphere.radius().to_bits()),
+                _ => None,
+            }
+        };
+        // The rounded offset is 0.200000762939453125. Even though this
+        // differs from 0.2 by more than a part per million, moving by 0.2
+        // reproduces all three contacts exactly at this placement.
+        let far = 2.0_f64.powi(33);
+        assert_eq!(cap_radius(far, Some(0.2)), Some(0.2_f64.to_bits()));
+        assert_ne!(cap_radius(far, None), cap_radius(far, Some(0.2)));
+        // An actual displacement at the origin must not be rounded away.
+        let original = cap_radius(0.0, None);
+        assert!(original.is_some());
+        assert_eq!(cap_radius(0.0, Some(0.2 + 1e-9)), original);
+    }
 
     /// Mutation survivor (2026-09-06): the z component of the bisector was
     /// only reachable through a three-stripe corner whose analytic sphere cap

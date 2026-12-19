@@ -710,3 +710,82 @@ fn a_meridian_is_read_in_the_plane_it_evaluates() {
         );
     }
 }
+
+/// Three great-circle quadrants enclose one eighth of the sphere, whatever
+/// its placement. Reverse a stored interval too: the wire walk must still
+/// choose the same end of that arc for its first sample.
+#[test]
+fn distant_great_circle_corners_keep_their_octant_area() {
+    use super::super::{integrate_face_area, integrate_face_fixed_about};
+
+    for shift in [0.0, 2.0 * TAU, -3.0 * TAU] {
+        for radius in [2.0, 0.2] {
+            for centre in [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, -0.5, 0.75),
+                Point3::new(12_500.0, -8_600.0, 3_072.0),
+                Point3::new(-4_093.0, 6_210.0, 17_003.0),
+            ] {
+                let ball = Placed {
+                    centre,
+                    radius,
+                    axes: placements()[0].axes,
+                };
+                let sphere = ball.surface();
+                let (mut topo, id) = face_on(&sphere, &ball.octant(None, None));
+                let wire = topo.wire(topo.face(id).unwrap().outer_wire()).unwrap();
+                let edge = topo.edge_mut(wire.edges()[1].edge()).unwrap();
+                let (a, b) = edge.strict_domain().unwrap();
+                edge.set_trim(Some((b + shift, a + shift)));
+                let what = format!("R {radius} at {centre:?}, shift {shift}");
+                let area = 4.0 * PI * radius * radius / 8.0;
+                let full = integrate_face_fixed_about(&topo, id, 5, centre).unwrap();
+                assert_within(full.area, area, 1e-12, &what);
+                assert_within(full.volume, radius * area / 3.0, 1e-12, &what);
+                assert_within(
+                    integrate_face_area(&topo, id, 5).unwrap(),
+                    area,
+                    1e-12,
+                    &what,
+                );
+                assert!(
+                    integrate::<false>(&topo, topo.face(id).unwrap(), &sphere, rule(), 1.0)
+                        .unwrap()
+                        .is_some(),
+                    "{what}: fell back"
+                );
+            }
+        }
+    }
+}
+
+/// A distant placement must not hide a bad join or cancel the charge for
+/// the actual circle radii. A common radius error leaves all joins intact.
+#[test]
+fn local_samples_still_require_closed_arcs_on_the_sphere() {
+    let ball = Placed {
+        centre: Point3::new(12_500.0, -8_600.0, 3_072.0),
+        radius: 2.0,
+        axes: placements()[0].axes,
+    };
+    for bad_radius in [false, true] {
+        let sphere = ball.surface();
+        let arcs = Placed {
+            radius: if bad_radius { 2.0 + 1e-11 } else { 2.0 },
+            ..ball
+        };
+        let (mut topo, id) = face_on(&sphere, &arcs.octant(None, None));
+        if !bad_radius {
+            // Shorten the first arc by less than one world-coordinate ulp.
+            let wire = topo.wire(topo.face(id).unwrap().outer_wire()).unwrap();
+            let edge = topo.edge_mut(wire.edges()[0].edge()).unwrap();
+            let (a, b) = edge.strict_domain().unwrap();
+            edge.set_trim(Some((a, b - 1e-13)));
+        }
+        assert!(
+            integrate::<false>(&topo, topo.face(id).unwrap(), &sphere, rule(), 1.0)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
