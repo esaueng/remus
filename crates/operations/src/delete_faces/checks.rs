@@ -325,7 +325,8 @@ pub(super) fn sure_box(topo: &Topology, face: FaceId) -> Result<Option<Aabb3>, O
         FaceSurface::Cone(c) => {
             let axis = c.axis();
             let (lo, hi) = axial(c.apex(), axis);
-            let radius = lo.abs().max(hi.abs()) * c.half_angle().tan().abs();
+            // The half angle is measured from the radial plane: radius h / tan a.
+            let radius = lo.abs().max(hi.abs()) / c.half_angle().tan();
             cube(c.apex() + axis * lo, radius)
                 .union(cube(c.apex() + axis * hi, radius))
                 .union(cube(c.apex(), 0.0))
