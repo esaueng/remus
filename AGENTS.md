@@ -504,6 +504,7 @@ Quick reference — find the right file for any task:
 | Shared utilities (face polygon, AABB over every wire, edge sampling); trim polygons of a cylinder face with touching cycles read as one spliced walk, its NURBS edges sampled in every knot span, run down the parameter when exactly one of the coedge and the stored trim is reversed (`face_trim_polygons`) | `util.rs` |
 | Ray-surface intersection (all types + solvers) | `classify/ray_surface.rs` |
 | UV boundary polygon, containment tests | `classify/boundary.rs` |
+| Native batch all-hit ray distances on trimmed analytic solids, including cavities and shared rims | `classify/boundary/ray_distances.rs`, `operations/tests/trimmed_ray_distances.rs` |
 | Trim membership of a point on a face's carrier: one-shot `surface_point_in_face`, and `PreparedFaceTrim` reading the trim once for repeated queries against one face (same answers) | `classify/boundary.rs` |
 | Point-in-solid classification (ray casting) | `classify/mod.rs` |
 | Winding number classifier | `classify/winding.rs` |
