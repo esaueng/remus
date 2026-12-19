@@ -4613,9 +4613,11 @@ fn window_borders(crossings: &[f64], crossings_ext: &[f64]) -> Vec<f64> {
 /// `borders` of the section `line_start + t line_dir` lies on, read at its
 /// midpoint on the wire's own lines and arcs (`None` for a window that
 /// reading leaves undecided). `None` overall when the rounding of a
-/// midpoint's model coordinates is what leaves it undecided: the midpoint
-/// would be decided at its computed place, but may lie across an edge from
-/// the window it stands for.
+/// midpoint's model coordinates may be what leaves it undecided: the
+/// midpoint would be decided at its computed place, or that rounding passes
+/// a sixteenth of the line band, so the midpoint may lie across an edge from
+/// the window it stands for (2³⁵ out, an exterior midpoint half a unit in
+/// the last place past a straight rim rounds onto it).
 fn exact_window_sides(
     m: &PlaneMaterial,
     line_start: Point3,
@@ -4652,7 +4654,7 @@ fn exact_window_sides(
                     .is_some()
             };
             match side {
-                None if decided_unrounded() => None,
+                None if 16.0 * rounding > m.outer.line_band || decided_unrounded() => None,
                 side => Some(side),
             }
         })
@@ -6710,6 +6712,57 @@ mod clip_tests {
                     kept < material + 4e-6 * scale,
                     "kept {kept}, material {material} at 2^{k}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_midpoint_rounded_onto_a_straight_rim_far_out_is_declined() {
+        // A holed rectangle whose right side is `x = far`, and a section
+        // `x = far - 1 + 2t`, `y = 0`, with a window from its crossing at
+        // `t = 0.5` to `0.5 + 2⁻¹⁸`. 2³⁵ out the window's midpoint, half a
+        // unit in the last place past the side, rounds onto it, undecided at
+        // any slack, and must decline the reading rather than leave the
+        // window to the fallback, which keeps it. At the origin the
+        // midpoint lies 3.8e-6 past the side and is read outside.
+        for (far, declined) in [(2f64.powi(35), true), (0.0, false)] {
+            let mut topo = Topology::new();
+            let outer = polygon_wire(
+                &mut topo,
+                &[
+                    (far - 80.0, -40.0),
+                    (far, -40.0),
+                    (far, 40.0),
+                    (far - 80.0, 40.0),
+                ],
+            );
+            let hole = polygon_wire(
+                &mut topo,
+                &[
+                    (far - 41.0, 19.0),
+                    (far - 41.0, 21.0),
+                    (far - 39.0, 21.0),
+                    (far - 39.0, 19.0),
+                ],
+            );
+            let face = topo.add_face(Face::new(
+                outer,
+                vec![hole],
+                FaceSurface::Plane {
+                    normal: Vec3::new(0.0, 0.0, 1.0),
+                    d: 0.0,
+                },
+            ));
+            let material =
+                super::PlaneMaterial::new(&topo, topo.face(face).unwrap(), 1e-7).unwrap();
+            let start = Point3::new(far - 1.0, 0.0, 0.0);
+            let dir = Vec3::new(2.0, 0.0, 0.0);
+            let borders = [0.0, 0.5, 0.5 + 2f64.powi(-18)];
+            let sides = super::exact_window_sides(&material, start, dir, &borders);
+            if declined {
+                assert_eq!(sides, None, "at {far}");
+            } else {
+                assert_eq!(sides, Some(vec![Some(true), Some(false)]), "at {far}");
             }
         }
     }
