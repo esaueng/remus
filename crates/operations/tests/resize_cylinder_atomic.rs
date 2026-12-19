@@ -72,18 +72,33 @@ fn fingerprint(t: &Topology, solid: SolidId) -> ([usize; 11], Vec<u8>, String) {
 }
 
 fn assert_refusal(error: &OperationsError, radius: f64) {
+    // The volume postcondition could not verify the result: an unproven
+    // refusal, still reported under the invalid-input code.
+    let OperationsError::EditRefused {
+        kind: RefusalKind::Unproven,
+        reason,
+    } = error
+    else {
+        panic!("R{radius}: {error}");
+    };
+    let Some(numbers) = reason.strip_prefix("cylindrical resize produced volume ") else {
+        panic!("R{radius}: {error}");
+    };
     if radius.to_bits() == 25.0_f64.to_bits() {
+        // The exact boolean builds the R25 sleeve (z 11..20 above the R1
+        // shoulder), and the result is right: the postcondition's sleeve
+        // counts the part of it inside the neighbouring block twice. That
+        // part is the R25 disc about (20, 20) within x 30..40, y 0..40,
+        // `40 · 5 + 2 ∫₁₅²⁰ √(625 − t²) dt`, over the sleeve's height 9.
+        let (produced, expected) = numbers.split_once(", expected ").unwrap();
+        let (produced, expected): (f64, f64) =
+            (produced.parse().unwrap(), expected.parse().unwrap());
+        let primitive = |t: f64| 0.5 * t.mul_add((625.0 - t * t).sqrt(), 625.0 * (t / 25.0).asin());
+        let overlap = 2.0f64.mul_add(primitive(20.0) - primitive(15.0), 200.0);
+        let truth = 9.0f64.mul_add(-overlap, expected);
         assert!(
-            matches!(error, OperationsError::ExactOnlyUnattainable),
-            "{error}"
-        );
-    } else {
-        // The volume postcondition could not verify the result: an
-        // unproven refusal, still reported under the invalid-input code.
-        assert!(
-            matches!(error, OperationsError::EditRefused { kind: RefusalKind::Unproven, reason }
-            if reason.starts_with("cylindrical resize produced volume")),
-            "{error}"
+            (produced - truth).abs() <= 1e-6 * truth,
+            "R25 produced {produced}, the union holds {truth}"
         );
     }
 }
@@ -93,8 +108,9 @@ fn push_pull_refused_sleeve_resize_is_atomic_on_and_off_z() {
     for off_z in [false, true] {
         let (mut topo, solid, face) = fixture(off_z);
         let before = fingerprint(&topo, solid);
-        // R12 meets the neighboring wall, R25 is refused by the exact
-        // boolean, R40 engulfs the step. Each fails after tool allocation.
+        // R12 meets the neighboring wall, R25 overlaps the neighbouring block
+        // (whose material the sleeve's volume counts twice), R40 engulfs the
+        // step. Each fails after tool allocation.
         for radius in [12.0, 25.0, 40.0] {
             let error = resize_cylindrical_face(&mut topo, solid, face, radius).unwrap_err();
             assert_refusal(&error, radius);
