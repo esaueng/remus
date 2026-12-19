@@ -68,10 +68,7 @@ use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::face::Face;
 
-use super::{
-    FaceContribution, FaceUv, IntegrationRule, PatchScale, TRIM_SAMPLES, UvLoop, UvTrim,
-    integrate_parametric,
-};
+use super::{FaceContribution, FaceUv, IntegrationRule, PatchScale, TRIM_SAMPLES, UvLoop, UvTrim};
 use crate::CheckError;
 
 #[cfg(test)]
@@ -625,10 +622,12 @@ fn integrate_polygon(
         seamless_outer: true,
         ..FaceUv::default()
     };
-    by_area_mode!(
-        area_only,
-        AREA_ONLY,
-        integrate_parametric::<_, AREA_ONLY>(
+    by_area_mode!(area_only, AREA_ONLY, {
+        #[cfg(not(target_arch = "wasm32"))]
+        let integrate = super::integrate_sphere_parametric::<AREA_ONLY>;
+        #[cfg(target_arch = "wasm32")]
+        let integrate = super::integrate_parametric::<SphericalSurface, AREA_ONLY>;
+        integrate(
             &frame,
             u_range,
             v_range,
@@ -637,6 +636,6 @@ fn integrate_polygon(
             &UvTrim::boundary_of(&uv),
             PatchScale::ANGULAR,
         )
-    )
+    })
     .map(Some)
 }

@@ -468,3 +468,135 @@ fn split_matches_before_on_nurbs() {
         );
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn latitude_windows_match_direct_samples_through_steps_and_poles() {
+    let domain = (
+        (-0.3, 1.7),
+        (-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2),
+    );
+    let outline = mapped(
+        domain,
+        &[
+            (0., 0.),
+            (0.3, 0.),
+            (0.3, 0.25),
+            (0.7, 0.25),
+            (0.7, 0.),
+            (1., 0.),
+            (1., 1.),
+            (0., 1.),
+        ],
+    );
+    let trim = UvTrim::new(Some(&outline), &[], &[], false);
+    for (center, radius) in [
+        (Point3::new(0., 0., 0.), 2.0),
+        (Point3::new(1e8, -1e7, 3e7), 0.003),
+        (Point3::new(3., -4., 5.), 1e5),
+    ] {
+        let s = SphericalSurface::with_axis(center, radius, Vec3::new(-0.3, 1., 0.7)).unwrap();
+        for order in [1, 5, 8, 13, 20] {
+            for moments in [MomentRequest::Full, MomentRequest::VolumeAreaAndFlux] {
+                for area_only in [false, true] {
+                    let run = |reuse: bool| {
+                        let flux = Cell::new(None);
+                        let rule = IntegrationRule {
+                            order,
+                            adaptive: None,
+                            knots: None,
+                            reference: center + Vec3::new(1.0, -2.0, 3.0),
+                            moments,
+                            ruled_guard: false,
+                            flux: Some(&flux),
+                            cone_apex: None,
+                            boundary: None,
+                        };
+                        let result = by_area_mode!(area_only, AREA_ONLY, {
+                            let integrate = if reuse {
+                                integrate_sphere_parametric::<AREA_ONLY>
+                            } else {
+                                integrate_parametric::<SphericalSurface, AREA_ONLY>
+                            };
+                            integrate(
+                                &s,
+                                domain.0,
+                                domain.1,
+                                rule,
+                                -1.,
+                                &trim,
+                                PatchScale::ANGULAR,
+                            )
+                        });
+                        outcome(result, &flux).unwrap()
+                    };
+                    assert_eq!(run(true), run(false));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn mixed_face_batches_preserve_order_bits_and_errors() {
+    use super::super::{face_readings, round_readings};
+    use remus_topology::test_utils::{
+        SeamCylinderSpec, make_seam_cylinder_face, make_unit_square_face,
+    };
+    let mut topo = Topology::new();
+    let cylinder = make_seam_cylinder_face(
+        &mut topo,
+        &SeamCylinderSpec {
+            seam_splits: &[],
+            holes: &[],
+            outer_start: 0,
+            descending_rims: true,
+        },
+    )
+    .face;
+    let mut reversed = topo.face(cylinder).unwrap().clone();
+    reversed.set_reversed(true);
+    let reversed = topo.add_face(reversed);
+    let plane = make_unit_square_face(&mut topo);
+    let snapshot = topo.clone();
+    let retired = make_unit_square_face(&mut topo);
+    topo.restore_preserving_handle_slots(&snapshot);
+
+    let mut faces = vec![plane; 73];
+    for i in [0, 3, 5, 6, 13, 24, 34, 63, 64, 65, 66, 67, 68, 69, 70, 72] {
+        faces[i] = if i % 2 == 0 { cylinder } else { reversed };
+    }
+    faces[7] = retired;
+    let reference = Point3::new(1e6, -1e5, 1.75);
+    let opts = PropertiesOptions {
+        gauss_order: 8,
+        ..Default::default()
+    };
+    let jobs = round_readings(&topo, &faces[..64], &opts, reference, || 4);
+    assert_eq!(jobs.len(), 8);
+    assert!(
+        jobs.iter()
+            .all(|(_, slot)| slot.get().is_some_and(Result::is_ok))
+    );
+    assert!(round_readings(&topo, &faces, &opts, reference, || 1).is_empty());
+    let refined = PropertiesOptions {
+        adaptive_eps: 1e-9,
+        ..opts
+    };
+    assert!(round_readings(&topo, &faces, &refined, reference, || 4).is_empty());
+
+    let bits = |r| outcome(r, &Cell::new(None));
+    let expected: Vec<_> = faces
+        .iter()
+        .map(|&id| bits(integrate_face_about(&topo, id, &opts, reference)))
+        .collect();
+    assert!(expected[7].is_err());
+    assert_ne!(expected[0], expected[3]);
+    for workers in [1, 2, 4] {
+        let got: Vec<_> = face_readings(&topo, &faces, &opts, reference, || workers)
+            .map(bits)
+            .collect();
+        assert_eq!(got, expected);
+    }
+}
