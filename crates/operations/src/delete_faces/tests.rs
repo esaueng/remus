@@ -100,6 +100,12 @@ fn error_codes_and_kinds() {
             },
             "delete_faces:check_failed",
         ),
+        (
+            DeleteFacesError::WitnessDisagrees {
+                reason: String::new(),
+            },
+            "delete_faces:witness_disagrees",
+        ),
     ];
     for (error, code) in cases {
         assert_eq!(error.code(), code);

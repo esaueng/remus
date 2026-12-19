@@ -72,3 +72,15 @@ pub fn judge_built(topo: &Topology, solid: SolidId) -> (Status, Option<String>) 
         (Status::Invalid, Some(row::short(&reason)))
     })
 }
+
+/// The independent witness's verdict on a `delete_faces` result, for a
+/// row's detail: empty on the routes that have none.
+#[must_use]
+pub fn witness_detail(verdict: &remus_operations::delete_faces::WitnessVerdict) -> String {
+    use remus_operations::delete_faces::WitnessVerdict;
+    match verdict {
+        WitnessVerdict::Agreed => ", witness agreed".to_owned(),
+        WitnessVerdict::Declined(reason) => format!(", witness declined ({})", row::short(reason)),
+        WitnessVerdict::NotRun => String::new(),
+    }
+}

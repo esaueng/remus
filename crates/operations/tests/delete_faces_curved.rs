@@ -36,7 +36,7 @@ use remus_operations::OperationsError;
 use remus_operations::blend_ops::fillet_cascade;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::delete_faces::{
-    DeleteFacesError, DeleteFacesResult, DeleteRoute, delete_faces,
+    DeleteFacesError, DeleteFacesResult, DeleteRoute, WitnessVerdict, delete_faces,
 };
 use remus_operations::measure::solid_volume;
 use remus_operations::primitives::{make_box, make_cylinder, make_sphere};
@@ -127,6 +127,11 @@ struct Expect<'a> {
     inside: &'a [[f64; 3]],
     /// Points (in the part's own frame) that must be air.
     outside: &'a [[f64; 3]],
+    /// Whether the independent witness must agree. Where it may decline
+    /// (the tee: its material across the equal walls' tangent crossing
+    /// is past the exact booleans), it must still have run and never
+    /// disagreed, which would have refused the delete.
+    witness_agrees: bool,
 }
 
 /// Hold `result` to the sharp part.
@@ -140,6 +145,11 @@ fn assert_sharp(
 ) {
     let solid = result.solid;
     assert_eq!(result.route, DeleteRoute::Closure, "{label}: route");
+    if expect.witness_agrees {
+        assert_eq!(result.witness, WitnessVerdict::Agreed, "{label}: witness");
+    } else {
+        assert_ne!(result.witness, WitnessVerdict::NotRun, "{label}: witness");
+    }
     let report = remus_operations::validate::validate_solid(topo, solid).unwrap();
     assert!(report.is_valid(), "{label}: {:?}", report.issues);
     let strict = remus_check::validate::validate_solid(
@@ -361,6 +371,7 @@ fn tee_case(
             gone: "nurbs",
             inside: &inside,
             outside: &outside,
+            witness_agrees: false,
         },
         label,
     );
@@ -443,6 +454,7 @@ fn boss_foot_case(placement: Placement, label: &str) {
             gone: "torus",
             inside: &[[50.0, 30.0, 30.0], [50.0, 30.0, 10.0], [60.0, 30.0, 19.5]],
             outside: &[[58.5, 30.0, 20.5], [50.0, 38.5, 20.5]],
+            witness_agrees: true,
         },
         label,
     );
@@ -486,6 +498,7 @@ fn hole_rim_case(placement: Placement, label: &str) {
             gone: "torus",
             inside: &[[55.3, 30.0, 19.7], [50.0, 35.3, 19.7], [70.0, 30.0, 10.0]],
             outside: &[[50.0, 30.0, 10.0], [50.0, 30.0, 19.9]],
+            witness_agrees: true,
         },
         label,
     );
@@ -499,6 +512,11 @@ fn hole_rim_round_deletes_to_the_sharp_hole() {
 #[test]
 fn far_hole_rim_round_deletes_to_the_sharp_hole() {
     hole_rim_case(Placement::far(), "hole rim 1e5 out");
+}
+
+#[test]
+fn scaled_hole_rim_round_deletes_to_the_sharp_hole() {
+    hole_rim_case(Placement::scaled(0.01), "hole rim at 0.01");
 }
 
 fn cylinder_chamfer_case(placement: Placement, label: &str) {
@@ -524,6 +542,7 @@ fn cylinder_chamfer_case(placement: Placement, label: &str) {
             gone: "cone",
             inside: &[[9.7, 0.0, 29.7], [0.0, -9.7, 29.7], [0.0, 0.0, 15.0]],
             outside: &[[0.0, 0.0, 30.3], [10.3, 0.0, 29.0]],
+            witness_agrees: true,
         },
         label,
     );
@@ -537,6 +556,11 @@ fn cylinder_end_chamfer_deletes_to_the_cylinder() {
 #[test]
 fn far_cylinder_end_chamfer_deletes_to_the_cylinder() {
     cylinder_chamfer_case(Placement::far(), "cylinder chamfer 1e5 out");
+}
+
+#[test]
+fn scaled_cylinder_end_chamfer_deletes_to_the_cylinder() {
+    cylinder_chamfer_case(Placement::scaled(10.0), "cylinder chamfer at 10");
 }
 
 /// A ball of radius 10 cut flat at `z = 5`, with a slot 2 wide and 2 deep

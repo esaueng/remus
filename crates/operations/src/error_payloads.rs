@@ -467,6 +467,17 @@ pub enum DeleteFacesError {
         /// The first failed check.
         reason: String,
     },
+    /// The closure built a result that passed its checks, but the
+    /// independent witness (the source with the deleted faces' region
+    /// filled from the kept faces' carrier sides alone) is another solid:
+    /// their volumes differ, a surface point of one lies off the other, or
+    /// a point beside a new edge reads otherwise in the result than the
+    /// kept carriers' sides say. Code `delete_faces:witness_disagrees`.
+    #[error("the closure's result disagrees with its independent witness: {reason}")]
+    WitnessDisagrees {
+        /// How the two differ.
+        reason: String,
+    },
 }
 
 impl DeleteFacesError {
@@ -475,7 +486,9 @@ impl DeleteFacesError {
     pub const fn refusal_kind(&self) -> RefusalKind {
         match self {
             Self::InvalidSelection { .. } => RefusalKind::InvalidInput,
-            Self::AmbiguousClosure { .. } | Self::CheckFailed { .. } => RefusalKind::Unproven,
+            Self::AmbiguousClosure { .. }
+            | Self::CheckFailed { .. }
+            | Self::WitnessDisagrees { .. } => RefusalKind::Unproven,
             Self::UnsupportedNeighbour { .. } => RefusalKind::Unsupported,
             Self::BlendConsumedFace { .. } => RefusalKind::Limit,
         }
@@ -490,6 +503,7 @@ impl DeleteFacesError {
             Self::UnsupportedNeighbour { .. } => "delete_faces:unsupported_neighbour",
             Self::BlendConsumedFace { .. } => "delete_faces:blend_consumed_face",
             Self::CheckFailed { .. } => "delete_faces:check_failed",
+            Self::WitnessDisagrees { .. } => "delete_faces:witness_disagrees",
         }
     }
 }
