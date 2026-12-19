@@ -37,7 +37,8 @@ fn refused(message: &str) -> CheckError {
 ///
 /// Supports planar faces, qualified spherical trims, cylindrical and conical patches
 /// and ring tori with supported trims, plus whole bilinear and ruled
-/// quadratic Bézier patches. Includes all cavity shells.
+/// quadratic Bézier patches and straight variable-radius fillet bands.
+/// Includes all cavity shells.
 ///
 /// # Errors
 ///
@@ -242,7 +243,7 @@ impl Ray {
                 ray_surface::ray_cone(o, d, c)
             }
             FaceSurface::Sphere(s) => ray_surface::ray_sphere(o, d, s),
-            FaceSurface::Nurbs(s) => return ruled::intersect(self, s, accept),
+            FaceSurface::Nurbs(s) => return patches::intersect(self, s, accept),
         };
         for &hit in roots.iter() {
             if hit.kind == ContactKind::Transversal {
@@ -567,15 +568,15 @@ enum Trim<'a> {
     Wall(Box<WallTrim>),
     TorusBand(Box<TorusBand>),
     WholeTorus,
-    WholeRuled,
+    WholePatch,
 }
 
 impl<'a> Trim<'a> {
     fn prepare(topo: &'a Topology, id: FaceId, surface: &FaceSurface) -> Result<Self, CheckError> {
         match surface {
             FaceSurface::Nurbs(s) => {
-                ruled::qualify(topo, id, s)?;
-                return Ok(Self::WholeRuled);
+                patches::qualify(topo, id, s)?;
+                return Ok(Self::WholePatch);
             }
             FaceSurface::Plane { normal, d } => {
                 let trim = PlanarTrim::build(topo, id, *normal)?;
@@ -679,7 +680,7 @@ impl<'a> Trim<'a> {
                 };
                 return band.contains(t, point, distance, ray);
             }
-            Self::WholeTorus | Self::WholeRuled => return Ok(true),
+            Self::WholeTorus | Self::WholePatch => return Ok(true),
             Self::GreatCircles(trim) => {
                 let FaceSurface::Sphere(s) = topo.face(id)?.surface() else {
                     return Err(refused("invalid spherical trim"));
@@ -1794,9 +1795,10 @@ fn rational_wall_keeps_the_short_endpoint_factor() -> Result<(), CheckError> {
 }
 
 /// Whole degree-(1,1) loft quads and degree-(1,2) bands. Each quadratic
-/// span is a Bézier patch (double interior knots). No surface projection
+/// span is a Bézier patch (double interior knots). Straight variable
+/// fillets use degree (2,3) with triple spine knots. No surface projection
 /// or sampled trim is used to decide membership.
-mod ruled {
+mod patches {
     use super::super::spherical_trim_math::{I, difference, dot, vector};
     use super::{CheckError, EdgeCurve, FaceId, Ray, Tolerance, Topology, refused};
     use remus_geometry::convert::circle_to_nurbs_with_segments;
@@ -1846,6 +1848,59 @@ mod ruled {
         }
     }
 
+    // A native stripe carries four complete isocurves in the increasing
+    // parameter direction. The oriented pcurve range supplies the winding.
+    // Check both representations, including every interior pole and weight.
+    fn stripe_edge(
+        s: &NurbsSurface,
+        edge: &remus_topology::edge::Edge,
+        pc: &remus_topology::pcurve::PCurve,
+        forward: bool,
+        from: (usize, usize),
+        to: (usize, usize),
+    ) -> bool {
+        let EdgeCurve::NurbsCurve(curve) = edge.curve() else {
+            return false;
+        };
+        let Curve2D::Line(line) = pc.curve() else {
+            return false;
+        };
+        let along_u = from.0 != to.0;
+        let (degree, knots, origin, direction) = if along_u {
+            (
+                2,
+                s.knots_u(),
+                Point2::new(0., f64::from(from.1 != 0)),
+                remus_math::vec::Vec2::new(1., 0.),
+            )
+        } else {
+            (
+                3,
+                s.knots_v(),
+                Point2::new(f64::from(from.0 != 0), 0.),
+                remus_math::vec::Vec2::new(0., 1.),
+            )
+        };
+        let range = if from < to { (0., 1.) } else { (1., 0.) };
+        let trim = if forward { range } else { (range.1, range.0) };
+        curve.validate().is_ok()
+            && edge.strict_domain().is_ok_and(|domain| domain == trim)
+            && (pc.t_start(), pc.t_end()) == range
+            && line.origin() == origin
+            && line.direction() == direction
+            && curve.degree() == degree
+            && curve.knots() == knots
+            && curve
+                .control_points()
+                .iter()
+                .zip(curve.weights())
+                .enumerate()
+                .all(|(i, (p, w))| {
+                    let (r, c) = if along_u { (i, from.1) } else { (from.0, i) };
+                    *p == s.control_points()[r][c] && w.to_bits() == s.weights()[r][c].to_bits()
+                })
+    }
+
     #[allow(clippy::float_cmp)] // Knot multiplicities must be exact.
     pub(super) fn qualify(topo: &Topology, id: FaceId, s: &NurbsSurface) -> Result<(), CheckError> {
         let face = topo.face(id)?;
@@ -1855,15 +1910,32 @@ mod ruled {
             || !wire.is_closed()
             || wire.edges().len() != 4
             || s.validate().is_err()
-            || s.degree_u() != 1
-            || s.knots_u() != [0., 0., 1., 1.]
         {
             return Err(fail());
         }
         let last = s.control_points()[0].len() - 1;
         let knots = s.knots_v();
         let linear = s.degree_v() == 1;
-        if linear {
+        let stripe = s.degree_u() == 2;
+        if stripe {
+            if s.degree_v() != 3
+                || s.knots_u() != [0., 0., 0., 1., 1., 1.]
+                || !last.is_multiple_of(3)
+                || knots[0] != 0.
+                || knots[last + 4] != 1.
+                || knots[1] != 0.
+                || knots[last + 1] != 1.
+                || (1..=last + 1).step_by(3).any(|i| {
+                    knots[i] != knots[i + 1]
+                        || knots[i] != knots[i + 2]
+                        || (i > 1 && knots[i] <= knots[i - 3])
+                })
+            {
+                return Err(fail());
+            }
+        } else if s.degree_u() != 1 || s.knots_u() != [0., 0., 1., 1.] {
+            return Err(fail());
+        } else if linear {
             if knots != [0., 0., 1., 1.] {
                 return Err(fail());
             }
@@ -1881,7 +1953,7 @@ mod ruled {
         // Follow the wire around all four sides in either winding, starting
         // at any corner. Bilinear lofts author the unit-square pcurves.
         // Curved bands instead carry their exact 3D profile edges.
-        let corners = [(0, 0), (1, 0), (1, last), (0, last)];
+        let corners = [(0, 0), (s.degree_u(), 0), (s.degree_u(), last), (0, last)];
         let uv = |(u, v): (usize, usize)| Point2::new(u as f64, v as f64);
         for start in 0..4 {
             'winding: for step in [1, 3] {
@@ -1897,6 +1969,18 @@ mod ruled {
                     let to = corners[(start + (i + 1) * step) % 4];
                     let vertex = topo.vertex(oe.oriented_start(edge))?.point();
                     let pole = s.control_points()[from.0][from.1];
+                    if stripe {
+                        if vertex != pole
+                            || !topo
+                                .pcurve_oriented(oe.edge(), id, oe.is_forward())
+                                .is_some_and(|pc| {
+                                    stripe_edge(s, edge, pc, oe.is_forward(), from, to)
+                                })
+                        {
+                            continue 'winding;
+                        }
+                        continue;
+                    }
                     if vertex != pole {
                         // Circular arcs can differ from the shared junction
                         // by trig rounding. Still require the entire row net.
@@ -2141,6 +2225,210 @@ mod ruled {
         Ok(())
     }
 
+    type StripeSpan = [[H; 4]; 3];
+
+    // De Casteljau on an interval. The affine blend takes its extrema at
+    // the interval ends, even when its arguments are themselves enclosures.
+    fn bezier<const N: usize>(mut p: [I; N], t: I) -> I {
+        for n in (1..N).rev() {
+            for i in 0..n {
+                let at = |x| {
+                    let x = I::point(x);
+                    p[i].mul(I::point(1.).sub(x)).add(p[i + 1].mul(x))
+                };
+                let a = at(t.lo);
+                let b = at(t.hi);
+                p[i] = I {
+                    lo: a.lo.min(b.lo),
+                    hi: a.hi.max(b.hi),
+                };
+            }
+        }
+        p[0]
+    }
+
+    fn component(p: &StripeSpan, k: usize, [u, v]: [I; 2]) -> I {
+        bezier(p.each_ref().map(|row| bezier(row.map(|h| h[k]), v)), u)
+    }
+
+    // Differentiate the homogeneous Bernstein polynomials, before division
+    // by the positive weight. The first two components vanish on the ray.
+    fn gradient(p: &StripeSpan, k: usize, [u, v]: [I; 2]) -> [I; 2] {
+        let du = [0, 1].map(|i| {
+            bezier(
+                [0, 1, 2, 3].map(|j| p[i + 1][j][k].sub(p[i][j][k]).mul(I::point(2.))),
+                v,
+            )
+        });
+        let dv = p.each_ref().map(|row| {
+            bezier(
+                [0, 1, 2].map(|j| row[j + 1][k].sub(row[j][k]).mul(I::point(3.))),
+                v,
+            )
+        });
+        [bezier(du, u), bezier(dv, u)]
+    }
+
+    // Give each span one unit of parameter. A triple knot shares an
+    // entire column, so the projected polynomials are continuous there.
+    // Enclose values and one-sided derivatives over *all* pieces of a
+    // cell: a crossing on a station can then be isolated in its interior.
+    fn enclose<const N: usize>(
+        spans: &[StripeSpan],
+        [u, v]: [I; 2],
+        evaluate: impl Fn(&StripeSpan, [I; 2]) -> [I; N],
+    ) -> [I; N] {
+        let first = (v.lo as usize).min(spans.len() - 1);
+        let last = (v.hi as usize).min(spans.len() - 1);
+        let local = |i: usize| {
+            // Subtracting i on [i,i+1] is exact by Sterbenz (or i=0).
+            let t = I {
+                lo: (v.lo - i as f64).max(0.),
+                hi: (v.hi - i as f64).min(1.),
+            };
+            evaluate(&spans[i], [u, t])
+        };
+        let mut hull = local(first);
+        for i in first + 1..=last {
+            let next = local(i);
+            hull = std::array::from_fn(|k| I {
+                lo: hull[k].lo.min(next[k].lo),
+                hi: hull[k].hi.max(next[k].hi),
+            });
+        }
+        hull
+    }
+
+    // A root on a subdivision line could never satisfy strict inclusion
+    // in either child. Certify a separating cut by enclosing its image in
+    // the two transverse coordinates, subdividing along the cut as needed.
+    fn clear_cut(
+        mut cell: [I; 2],
+        along: usize,
+        component: &impl Fn(usize, [I; 2]) -> I,
+        budget: &mut usize,
+    ) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        if (0..2).any(|k| away(component(k, cell))) {
+            return true;
+        }
+        let x = cell[along];
+        let mid = x.lo.midpoint(x.hi);
+        if mid <= x.lo || mid >= x.hi {
+            return false;
+        }
+        let mut other = cell;
+        cell[along].hi = mid;
+        other[along].lo = mid;
+        clear_cut(cell, along, component, budget) && clear_cut(other, along, component, budget)
+    }
+
+    fn stripe_hits(
+        spans: &[StripeSpan],
+        corner_on_ray: impl Fn([I; 2]) -> bool,
+        travel: I,
+        accept: &mut impl FnMut(f64) -> Result<(), CheckError>,
+    ) -> Result<(), CheckError> {
+        let fail = || refused("unresolved fillet ray contact");
+        let component = |k, cell| enclose(spans, cell, |p, uv| [component(p, k, uv)])[0];
+        let gradient = |k, cell| enclose(spans, cell, |p, uv| gradient(p, k, uv));
+        let mut cells = vec![[
+            I { lo: 0., hi: 1. },
+            I {
+                lo: 0.,
+                hi: spans.len() as f64,
+            },
+        ]];
+        let mut budget = 1024 * spans.len();
+        'cell: while let Some(mut cell) = cells.pop() {
+            let mut unique = false;
+            loop {
+                if budget == 0 {
+                    return Err(fail());
+                }
+                budget -= 1;
+                if (0..2).any(|k| away(component(k, cell))) {
+                    continue 'cell;
+                }
+                let weight = component(3, cell);
+                let mut distance = None;
+                if weight.lo > 0. {
+                    let t = travel.add(divide(component(2, cell), weight));
+                    if t.hi < 0. {
+                        continue 'cell;
+                    }
+                    if unique && t.lo > 0. && t.hi - t.lo <= Tolerance::new().linear {
+                        distance = Some(t.lo.midpoint(t.hi));
+                        if t.hi - t.lo <= Tolerance::tight().linear {
+                            accept(t.lo.midpoint(t.hi))?;
+                            continue 'cell;
+                        }
+                    }
+                }
+                // Interval Newton in both parameters. A nonsingular interval
+                // Jacobian also encloses every mean Jacobian from the centre.
+                // Thus every root lies in N = m - J^-1 F(m), and strict
+                // inclusion proves existence and uniqueness in this cell.
+                let [a, b] = gradient(0, cell);
+                let [c, d] = gradient(1, cell);
+                let determinant = a.mul(d).sub(b.mul(c));
+                let width = |x: I| x.hi - x.lo;
+                if away(determinant) {
+                    let mid = cell.map(|x| I::point(x.lo.midpoint(x.hi)));
+                    let [f, g] = [0, 1].map(|k| component(k, mid));
+                    let n = [
+                        mid[0].sub(divide(d.mul(f).sub(b.mul(g)), determinant)),
+                        mid[1].sub(divide(a.mul(g).sub(c.mul(f)), determinant)),
+                    ];
+                    if (0..2).any(|i| n[i].hi < cell[i].lo || n[i].lo > cell[i].hi) {
+                        continue 'cell;
+                    }
+                    // A transverse root at a clamped corner cannot lie
+                    // strictly inside any parameter box. Exact incidence
+                    // of that control point supplies existence instead.
+                    // The nonsingular interval Jacobian above proves at
+                    // most one root, including on the closed boundary.
+                    let was_unique = unique;
+                    unique |= (0..2).all(|i| n[i].lo > cell[i].lo && n[i].hi < cell[i].hi)
+                        || corner_on_ray(cell);
+                    let clipped = [0, 1].map(|i| I {
+                        lo: cell[i].lo.max(n[i].lo),
+                        hi: cell[i].hi.min(n[i].hi),
+                    });
+                    if (!was_unique && unique)
+                        || (0..2).any(|i| width(clipped[i]) < 0.9 * width(cell[i]))
+                    {
+                        cell = clipped;
+                        continue;
+                    }
+                }
+                if unique {
+                    accept(distance.ok_or_else(fail)?)?;
+                    continue 'cell;
+                }
+                let axis = usize::from(width(cell[1]) > width(cell[0]));
+                let x = cell[axis];
+                let cut = [0.4375, 0.625, 0.25, 0.75, 0.5]
+                    .into_iter()
+                    .map(|f| width(x).mul_add(f, x.lo))
+                    .find(|&cut| {
+                        let mut line = cell;
+                        line[axis] = I::point(cut);
+                        cut > x.lo && cut < x.hi && clear_cut(line, 1 - axis, &component, &mut 64)
+                    })
+                    .ok_or_else(fail)?;
+                let mut other = cell;
+                other[axis].lo = cut;
+                cells.push(other);
+                cell[axis].hi = cut;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn intersect(
         ray: &Ray,
         s: &NurbsSurface,
@@ -2177,7 +2465,33 @@ mod ruled {
             ]
         };
         let degree = s.degree_v();
-        for j in (0..s.control_points()[0].len() - 1).step_by(degree) {
+        let starts = (0..s.control_points()[0].len() - 1).step_by(degree);
+        if s.degree_u() == 2 {
+            let spans: Vec<StripeSpan> = starts
+                .map(|j| std::array::from_fn(|r| std::array::from_fn(|i| project(r, j + i))))
+                .collect();
+            let corner_on_ray = |[u, v]: [I; 2]| {
+                let last = s.control_points()[0].len() - 1;
+                [(u.lo == 0., 0), (u.hi.to_bits() == 1.0_f64.to_bits(), 2)]
+                    .into_iter()
+                    .any(|(at_u, r)| {
+                        at_u && [
+                            (v.lo == 0., 0),
+                            (v.hi.to_bits() == (spans.len() as f64).to_bits(), last),
+                        ]
+                        .into_iter()
+                        .any(|(at_v, c)| {
+                            at_v && remus_math::analytic_intersection::certified_on_axis(
+                                s.control_points()[r][c],
+                                ray.origin,
+                                ray.scaled,
+                            )
+                        })
+                    })
+            };
+            return stripe_hits(&spans, corner_on_ray, travel, &mut accept);
+        }
+        for j in starts {
             let rows = [0, 1].map(|r| {
                 let p = project(r, j);
                 let q = project(r, j + 1);
@@ -2225,7 +2539,7 @@ fn ruled_internal_knot_is_one_crossing() -> Result<(), CheckError> {
     )?;
     let ray = Ray::new(Point3::new(-1., 0.25, 0.5), Vec3::new(1., 0., 0.))?;
     let mut hits = Vec::new();
-    ruled::intersect(&ray, &s, |t| {
+    patches::intersect(&ray, &s, |t| {
         hits.push(t);
         Ok(())
     })?;
@@ -2249,7 +2563,7 @@ fn ruled_subdivision_preserves_both_interior_roots() -> Result<(), CheckError> {
     let d = Vec3::new(1., 1., 0.75);
     let ray = Ray::new(Point3::new(0., 0., -0.125), d)?;
     let mut hits = Vec::new();
-    ruled::intersect(&ray, &s, |t| {
+    patches::intersect(&ray, &s, |t| {
         hits.push(t);
         Ok(())
     })?;
