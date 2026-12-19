@@ -820,6 +820,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Bounded opt-in host-clock phase timings | `performance.rs` |
 | The thread's default cache scope, shared by kernels and the `*_thread_*` cache switches (RFC 0009) | `cache.rs` |
 | Distance queries | `distance.rs` |
+| Differential geometry of oriented trimmed solid boundaries and finite ruled bands with circular rims | `distance/boundary.rs`, `distance/boundary/band.rs` |
 | Closed-material clearance, containment witnesses, and batched point projection | `distance/material.rs`, `distance/material/point.rs` |
 | Independent global maximum-distance oracles (tests) | `distance/maximum_tests.rs` |
 | Tessellation | `tessellate/` (mod, face, planar, nonplanar, nurbs, solid, edge_sampling, mesh_ops, tests, tests/face_cache, tests/mesh_oracles, tests/mutation_oracles) |

@@ -1,0 +1,515 @@
+//! Differential geometry of a valid, oriented solid's trimmed boundary.
+
+use super::{FaceId, Point3, SolidId, Tolerance, Topology, Vec3, native_torus};
+use crate::OperationsError;
+use remus_check::analyze::curvature::surface_curvature;
+use remus_topology::edge::EdgeCurve;
+use remus_topology::face::FaceSurface;
+
+mod band;
+use band::Band;
+#[cfg(test)]
+mod tests;
+
+/// Outward unit normals, in input order, on a valid oriented solid.
+///
+/// Returns `None` at a crease, a cone apex, a horn torus pinch or more
+/// than ten default linear tolerances from the boundary. Within the band
+/// the normal is taken at the nearest boundary point. Tangent faces share
+/// a normal. Cavity faces must be oriented into the void, as for volume.
+///
+/// # Errors
+/// Refuses the batch on invalid input, unresolved projection or conflicting
+/// nearest points. Supports line/circle-trimmed planes, circular cylinder
+/// and cone bands, complete or circularly trimmed spheres and native ring or horn tori.
+/// No numerical surface or mesh fallback.
+pub fn solid_boundary_normals(
+    topo: &Topology,
+    points: &[Point3],
+    solid: SolidId,
+) -> Result<Vec<Option<Vec3>>, OperationsError> {
+    query(
+        topo,
+        points,
+        solid,
+        Some(10.0 * Tolerance::new().linear),
+        |_, normal| Ok(normal),
+        same_normal,
+    )
+}
+
+/// Principal curvatures at the nearest boundary (including from inside),
+/// in input order, largest first, in inverse model units.
+///
+/// Convex curvature is positive relative to the outward normal. A crease or
+/// singularity gives `None`. There is no distance cutoff.
+///
+/// # Errors
+/// As for [`solid_boundary_normals`]. Also refuses a non-unique curvature,
+/// including a tangent join whose two sides give different values.
+pub fn nearest_boundary_curvatures(
+    topo: &Topology,
+    points: &[Point3],
+    solid: SolidId,
+) -> Result<Vec<Option<[f64; 2]>>, OperationsError> {
+    query(
+        topo,
+        points,
+        solid,
+        None,
+        |hit, _| {
+            let report = surface_curvature(topo, hit.id, hit.u, hit.v)?;
+            if !report.k1.is_finite() || !report.k2.is_finite() {
+                return Err(unresolved());
+            }
+            Ok([report.k1, report.k2])
+        },
+        |a, b| {
+            a.into_iter()
+                .zip(b)
+                .all(|(x, y)| (x - y).abs() <= Tolerance::new().relative * x.abs().max(y.abs()))
+        },
+    )
+}
+
+fn same_normal(a: Vec3, b: Vec3) -> bool {
+    (a - b).length() <= Tolerance::new().angular
+}
+
+fn unsupported() -> OperationsError {
+    OperationsError::Unsupported {
+        operation: "solid boundary geometry",
+        reason: "no analytic minimum for this surface or trim".into(),
+    }
+}
+
+fn unresolved() -> OperationsError {
+    remus_check::CheckError::DistanceFailed(
+        "nearest boundary geometry is ambiguous or numerically unresolved".into(),
+    )
+    .into()
+}
+
+struct Patch {
+    id: FaceId,
+    band: Option<Band>,
+    whole_sphere: bool,
+}
+
+// Every shell participates. Face reversal already includes material sense
+// on the walls of bores and on Boolean cavity shells.
+fn prepare(topo: &Topology, solid: SolidId) -> Result<Vec<Patch>, OperationsError> {
+    let body = topo.solid(solid)?;
+    let mut patches = Vec::new();
+    let mut planes = Vec::new();
+    for sid in std::iter::once(body.outer_shell()).chain(body.inner_shells().iter().copied()) {
+        let shell = topo.shell(sid)?;
+        remus_topology::validation::validate_shell_closed(shell, topo)?;
+        let &first = shell.faces().first().ok_or_else(unresolved)?;
+        let face = topo.face(first)?;
+        // A closed shell entirely on the same sphere covers it. Its
+        // partition edges, even the equatorial seam, are immaterial.
+        let whole_sphere = if let FaceSurface::Sphere(s) = face.surface() {
+            let mut same = true;
+            for &id in shell.faces() {
+                let other = topo.face(id)?;
+                same &= matches!(other.surface(), FaceSurface::Sphere(t)
+                    if s.center() == t.center() && s.radius().to_bits() == t.radius().to_bits())
+                    && other.is_reversed() == face.is_reversed();
+            }
+            same
+        } else {
+            false
+        };
+        if whole_sphere {
+            patches.push(Patch {
+                id: first,
+                band: None,
+                whole_sphere,
+            });
+            continue;
+        }
+        for &id in shell.faces() {
+            let f = topo.face(id)?;
+            let band = match f.surface() {
+                FaceSurface::Plane { .. } => {
+                    for wid in
+                        std::iter::once(f.outer_wire()).chain(f.inner_wires().iter().copied())
+                    {
+                        for oe in topo.wire(wid)?.edges() {
+                            if !matches!(
+                                topo.edge(oe.edge())?.curve(),
+                                EdgeCurve::Line | EdgeCurve::Circle(_)
+                            ) {
+                                return Err(unsupported());
+                            }
+                        }
+                    }
+                    planes.push(Patch {
+                        id,
+                        band: None,
+                        whole_sphere,
+                    });
+                    continue;
+                }
+                FaceSurface::Cylinder(_) | FaceSurface::Cone(_) => Some(Band::read(topo, f)?),
+                FaceSurface::Torus(t)
+                    if t.major_radius() >= t.minor_radius() && native_torus(topo, f) =>
+                {
+                    None
+                }
+                // Qualify every arc before using trimmed point-to-face
+                // distance. This check is independent of the loop side.
+                FaceSurface::Sphere(s)
+                    if remus_topology::sphere_trim::SphereTrim::build(topo, f, s, true)?
+                        .is_some() =>
+                {
+                    None
+                }
+                FaceSurface::Torus(_) | FaceSurface::Sphere(_) | FaceSurface::Nurbs(_) => {
+                    return Err(unsupported());
+                }
+            };
+            patches.push(Patch {
+                id,
+                band,
+                whole_sphere,
+            });
+        }
+    }
+    patches.extend(planes);
+    Ok(patches)
+}
+
+enum Foot {
+    Regular,
+    Singular,
+    // Different closest points have the same principal values but
+    // disagree on the normal (e.g. a ball queried at its centre).
+    MultipleNormals,
+    Ambiguous,
+}
+
+struct Hit {
+    id: FaceId,
+    point: Point3,
+    distance: f64,
+    u: f64,
+    v: f64,
+    kind: Foot,
+}
+
+impl Patch {
+    fn project(&self, topo: &Topology, p: Point3) -> Result<Hit, OperationsError> {
+        let id = self.id;
+        let surface = topo.face(id)?.surface();
+        let mut rim_extent = None;
+        let (point, u, v, kind) = match surface {
+            FaceSurface::Plane { .. } => {
+                let (_, q) =
+                    remus_check::distance::point_to_face(topo, p, id)?.ok_or_else(unresolved)?;
+                (q, 0.0, 0.0, Foot::Regular)
+            }
+            FaceSurface::Sphere(s) => {
+                let q = if self.whole_sphere {
+                    p
+                } else {
+                    remus_check::distance::point_to_face(topo, p, id)?
+                        .ok_or_else(unresolved)?
+                        .1
+                };
+                let r = q - s.center();
+                // atan2 retains the radial component even very near a pole.
+                let (x, y) = (r.dot(s.x_axis()), r.dot(s.y_axis()));
+                let (u, v) = (y.atan2(x), r.dot(s.z_axis()).atan2(x.hypot(y)));
+                let kind = if p == s.center() {
+                    Foot::MultipleNormals
+                } else {
+                    Foot::Regular
+                };
+                let point = if self.whole_sphere {
+                    s.evaluate(u, v)
+                } else {
+                    q
+                };
+                (point, u, v, kind)
+            }
+            FaceSurface::Torus(t) => {
+                let r = p - t.center();
+                let (x, y) = (r.dot(t.x_axis()), r.dot(t.y_axis()));
+                let radial = x.hypot(y) - t.major_radius();
+                let z = r.dot(t.z_axis());
+                // On the spine every tube angle minimizes distance. Only
+                // relevant if this patch wins and lies within the cutoff.
+                let uncertainty = 32.0 * f64::EPSILON * t.major_radius();
+                let (u, v) = (y.atan2(x), z.atan2(radial));
+                // In the equatorial plane the entire interior of the
+                // spine circle projects to the pinch of a horn torus.
+                let pinch = t.major_radius().to_bits() == t.minor_radius().to_bits()
+                    && radial < 0.0
+                    && z == 0.0;
+                let kind = if pinch {
+                    Foot::Singular
+                } else if radial.hypot(z) <= uncertainty {
+                    Foot::Ambiguous
+                } else if x.hypot(y) <= uncertainty {
+                    Foot::MultipleNormals
+                } else {
+                    Foot::Regular
+                };
+                let point = if pinch { t.center() } else { t.evaluate(u, v) };
+                (point, u, v, kind)
+            }
+            FaceSurface::Cylinder(_) | FaceSurface::Cone(_) => {
+                let band = self.band.as_ref().ok_or_else(unsupported)?;
+                let (u, v, on_axis) = band.project(p);
+                let apex = matches!(surface, FaceSurface::Cone(_)) && v == 0.0;
+                let kind = if apex {
+                    Foot::Singular
+                } else if on_axis {
+                    Foot::MultipleNormals
+                } else {
+                    Foot::Regular
+                };
+                let mut foot = surface.evaluate(u, v).ok_or_else(unresolved)?;
+                // Near a shallow cone's rim, reconstructing a point from
+                // the distant apex can lose the shared edge. Include each
+                // stored trim as a candidate for the nearest point.
+                if matches!(surface, FaceSurface::Cone(_)) && !apex {
+                    for &edge in &band.rims {
+                        let (_, q) = remus_check::distance::point_to_edge(topo, p, edge)?;
+                        let EdgeCurve::Circle(circle) = topo.edge(edge)?.curve() else {
+                            return Err(unsupported());
+                        };
+                        let radius = circle.radius();
+                        let gap = (q - p).length();
+                        // A point on a stored rim has a direct witness
+                        // independent of the flank's distant apex. Prefer
+                        // it on a tie. Keep the apex budget off the rim.
+                        if gap <= 64.0 * f64::EPSILON * radius {
+                            foot = q;
+                            rim_extent = Some(radius);
+                            break;
+                        }
+                        if gap < (foot - p).length() {
+                            foot = q;
+                        }
+                    }
+                }
+                (foot, u, v, kind)
+            }
+            FaceSurface::Nurbs(_) => return Err(unsupported()),
+        };
+        // A large carrier can cancel its placement almost completely.
+        // Looking only at the world coordinates of the foot then misses
+        // the rounding of e.g. radius * sin(pi) on the far meridian.
+        let extent = match surface {
+            FaceSurface::Plane { d, .. } => d.abs(),
+            FaceSurface::Sphere(s) => s.radius(),
+            FaceSurface::Cylinder(c) => c.radius().max(v.abs()),
+            FaceSurface::Cone(_) => rim_extent.unwrap_or(v),
+            FaceSurface::Torus(t) => t.major_radius() + t.minor_radius(),
+            FaceSurface::Nurbs(_) => return Err(unsupported()),
+        };
+        // Squaring a finite, far-off query can overflow before the
+        // normal cutoff has a chance to discard it.
+        let d = point - p;
+        let distance = d.x().hypot(d.y()).hypot(d.z());
+        if !distance.is_finite() || 64.0 * f64::EPSILON * extent > Tolerance::new().linear {
+            return Err(unresolved());
+        }
+        Ok(Hit {
+            id,
+            point,
+            distance,
+            u,
+            v,
+            kind,
+        })
+    }
+}
+
+// An axial plane needs just one subtraction. In particular a
+// representable gap beside a nonzero offset must not be consumed by
+// a general dot-product error budget.
+fn axis_gap(surface: &FaceSurface, p: Point3) -> Option<f64> {
+    let FaceSurface::Plane { normal, d } = surface else {
+        return None;
+    };
+    let [x, y, z] = normal.0;
+    match (x, y, z) {
+        (1.0 | -1.0, 0.0, 0.0) => Some((p.x() - x * d).abs()),
+        (0.0, 1.0 | -1.0, 0.0) => Some((p.y() - y * d).abs()),
+        (0.0, 0.0, 1.0 | -1.0) => Some((p.z() - z * d).abs()),
+        _ => None,
+    }
+}
+
+/// Distance to a unit support plane bounds distance to its trim from
+/// below. Charge the dot product for coordinates it actually uses. An
+/// unrelated axial translation should not enlarge a side wall's band.
+fn plane_lower_bound(surface: &FaceSurface, p: Point3) -> Option<f64> {
+    let FaceSurface::Plane { normal, d } = surface else {
+        return None;
+    };
+    let [x, y, z] = normal.0;
+    let gap = (crate::dot_normal_point(*normal, p) - d).abs();
+    let error =
+        64.0 * f64::EPSILON * ((x * p.x()).abs() + (y * p.y()).abs() + (z * p.z()).abs() + d.abs());
+    Some(gap - error)
+}
+
+fn query<T: Copy>(
+    topo: &Topology,
+    points: &[Point3],
+    solid: SolidId,
+    cutoff: Option<f64>,
+    read: impl Fn(&Hit, Vec3) -> Result<T, OperationsError>,
+    agrees: impl Fn(T, T) -> bool,
+) -> Result<Vec<Option<T>>, OperationsError> {
+    let patches = prepare(topo, solid)?;
+    // A finite coordinate can overflow squared lengths inside a trim
+    // projection. Reject remote normal queries before projecting, only
+    // when the conservative carrier and span bounds prove separation.
+    // Avoid building the box for ordinary batches or unbounded queries.
+    let envelope = cutoff.and_then(|limit| {
+        if !points
+            .iter()
+            .any(|p| p.0.iter().any(|x| x.abs() > f64::MAX.sqrt() / 8.0))
+        {
+            return None;
+        }
+        let bounds = crate::measure::conservative_solid_bounding_box(topo, solid).ok()?;
+        let magnitude = bounds
+            .min
+            .0
+            .into_iter()
+            .chain(bounds.max.0)
+            .map(f64::abs)
+            .fold(1.0, f64::max);
+        Some(bounds.expanded(limit + 64.0 * f64::EPSILON * magnitude))
+    });
+    let mut hits = Vec::with_capacity(patches.len());
+    let mut normals: Vec<(Point3, Vec3)> = Vec::new();
+    points
+        .iter()
+        .map(|&p| {
+            if !p.0.iter().all(|x| x.is_finite()) {
+                return Err(OperationsError::InvalidInput {
+                    reason: "nonfinite boundary query point".into(),
+                });
+            }
+            if envelope.is_some_and(|bounds| !bounds.contains_point(p)) {
+                return Ok(None);
+            }
+            hits.clear();
+            let mut upper = cutoff.unwrap_or(f64::INFINITY);
+            for patch in &patches {
+                // Visit curved patches first. A plane farther away than
+                // an actual witness cannot contribute, even if a trim
+                // ray on that plane would meet an unresolved arc end.
+                if plane_lower_bound(topo.face(patch.id)?.surface(), p)
+                    .is_some_and(|gap| gap > upper + Tolerance::new().linear)
+                {
+                    continue;
+                }
+                let hit = patch.project(topo, p)?;
+                upper = upper.min(hit.distance);
+                hits.push((patch, hit));
+            }
+            if hits.is_empty() && cutoff.is_some() {
+                return Ok(None);
+            }
+            let best = hits
+                .iter()
+                .map(|(_, hit)| hit)
+                .min_by(|a, b| a.distance.total_cmp(&b.distance))
+                .ok_or_else(unresolved)?;
+            // Resolve coincident feet at arithmetic precision, independently
+            // of the normal cutoff. A nearby distinct face is not a crease.
+            let scale =
+                p.0.into_iter()
+                    .chain(best.point.0)
+                    .map(f64::abs)
+                    .fold(1.0, f64::max);
+            let rounding = 64.0 * f64::EPSILON * scale;
+            if cutoff.is_some_and(|limit| best.distance > limit + rounding) {
+                return Ok(None);
+            }
+            if rounding > Tolerance::new().linear {
+                return Err(unresolved());
+            }
+            if cutoff.is_some_and(|limit| best.distance > limit) {
+                return Ok(None);
+            }
+            let axial_witness = axis_gap(topo.face(best.id)?.surface(), p)
+                .is_some_and(|gap| gap.to_bits() == best.distance.to_bits());
+            let mut answer = None;
+            let mut crease = false;
+            let mut conflict = false;
+            let mut separate = false;
+            normals.clear();
+            for (patch, hit) in hits
+                .iter()
+                .filter(|(_, h)| h.distance <= best.distance + rounding)
+            {
+                let surface = topo.face(hit.id)?.surface();
+                let lower = if axial_witness {
+                    axis_gap(surface, p).or_else(|| plane_lower_bound(surface, p))
+                } else {
+                    plane_lower_bound(surface, p)
+                };
+                if hit.id != best.id
+                    && lower.is_some_and(|gap| gap > best.distance * (1.0 + 4.0 * f64::EPSILON))
+                {
+                    continue;
+                }
+                // On the axis of a bore the cap and wall may return
+                // different longitudes of the same sharp rim. Check
+                // incidence at a common foot before comparing normals.
+                let at_best;
+                let hit = if (hit.point - best.point).length() > rounding {
+                    at_best = patch.project(topo, best.point)?;
+                    if at_best.distance <= rounding {
+                        &at_best
+                    } else {
+                        hit
+                    }
+                } else {
+                    hit
+                };
+                separate |= (hit.point - best.point).length() > rounding;
+                match hit.kind {
+                    Foot::Ambiguous => return Err(unresolved()),
+                    Foot::MultipleNormals if cutoff.is_some() => return Err(unresolved()),
+                    Foot::Singular => {
+                        crease = true;
+                        continue;
+                    }
+                    Foot::Regular | Foot::MultipleNormals => {}
+                }
+                let face = topo.face(hit.id)?;
+                let n = face.surface().normal(hit.u, hit.v).normalize()?;
+                let normal = if face.is_reversed() { -n } else { n };
+                for &(q, other) in &normals {
+                    if (hit.point - q).length() <= rounding && !same_normal(normal, other) {
+                        crease = true;
+                    }
+                }
+                normals.push((hit.point, normal));
+                let value = read(hit, normal)?;
+                conflict |= answer.is_some_and(|prior| !agrees(prior, value));
+                answer = Some(value);
+            }
+            if crease && separate {
+                Err(unresolved())
+            } else if crease {
+                Ok(None)
+            } else if conflict {
+                Err(unresolved())
+            } else {
+                Ok(answer)
+            }
+        })
+        .collect()
+}
