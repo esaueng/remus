@@ -616,7 +616,13 @@ impl<'a> Trim<'a> {
                 if let Some(band) = CylinderCapBand::read(topo, id, c) {
                     return Ok(Self::Band(band));
                 }
-                if let Some(wall) = WallTrim::read(topo, id, c.origin(), c.axis())? {
+                if let Some(wall) = WallTrim::read(
+                    topo,
+                    id,
+                    c.origin(),
+                    c.axis(),
+                    WallCarrier::Cylinder(c.radius()),
+                )? {
                     return Ok(Self::Wall(Box::new(wall)));
                 }
             }
@@ -632,7 +638,13 @@ impl<'a> Trim<'a> {
                 }
             }
             FaceSurface::Cone(c) => {
-                if let Some(wall) = WallTrim::read(topo, id, c.apex(), c.axis())? {
+                if let Some(wall) = WallTrim::read(
+                    topo,
+                    id,
+                    c.apex(),
+                    c.axis(),
+                    WallCarrier::Cone(c.half_angle()),
+                )? {
                     return Ok(Self::Wall(Box::new(wall)));
                 }
             }
@@ -1314,10 +1326,15 @@ struct WallPiece {
     error: f64,
 }
 
+enum WallCarrier {
+    Cylinder(f64),
+    Cone(f64),
+}
+
 struct WallTrim {
     origin: Point3,
     axis: Vec3,
-    cylinder_radius: Option<f64>,
+    carrier: WallCarrier,
     pieces: Vec<WallPiece>,
 }
 
@@ -1327,6 +1344,7 @@ impl WallTrim {
         id: FaceId,
         origin: Point3,
         axis: Vec3,
+        carrier: WallCarrier,
     ) -> Result<Option<Self>, CheckError> {
         let face = topo.face(id)?;
         let wires = std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied());
@@ -1352,11 +1370,7 @@ impl WallTrim {
         let mut wall = Self {
             origin,
             axis,
-            cylinder_radius: if let FaceSurface::Cylinder(c) = face.surface() {
-                Some(c.radius())
-            } else {
-                None
-            },
+            carrier,
             pieces: Vec::new(),
         };
         for wire in wires {
@@ -1404,14 +1418,33 @@ impl WallTrim {
                 // A far rigid placement can tilt a rim past the angular
                 // threshold. Bound the whole circle's radial displacement
                 // by the centre offset, radius mismatch and maximal tilt.
-                let Some(radius) = self.cylinder_radius else {
-                    return Err(refused("non-isoparametric conical ray trim"));
+                let offset = c.center() - self.origin;
+                let lateral = offset.cross(self.axis).length();
+                let tilt = c.radius() * c.normal().cross(self.axis).length();
+                let (deviation, message) = match self.carrier {
+                    WallCarrier::Cylinder(radius) => (
+                        lateral + (radius - c.radius()).abs() + tilt,
+                        "unresolved cylinder rim",
+                    ),
+                    WallCarrier::Cone(angle) => {
+                        // Rotate the circle to the nearer axial normal.
+                        // The maximum displacement is 2r sin(theta/2),
+                        // bounded by sqrt(2) r sin(theta) for theta <= pi/2.
+                        // Recenter on the axis, then project the meridian
+                        // point (radius, |height|) onto the generator. The
+                        // angle is measured from the radial plane.
+                        let height = offset.dot(self.axis).abs();
+                        let (sin, cos) = angle.sin_cos();
+                        let residual = (c.radius() * sin - height * cos).abs();
+                        let arithmetic = 64. * f64::EPSILON * (offset.length() + c.radius());
+                        (
+                            lateral + std::f64::consts::SQRT_2 * tilt + residual + arithmetic,
+                            "unresolved cone rim",
+                        )
+                    }
                 };
-                let deviation = (c.center() - self.origin).cross(self.axis).length()
-                    + (radius - c.radius()).abs()
-                    + c.radius() * c.normal().cross(self.axis).length();
                 if !deviation.is_finite() || deviation > tol {
-                    return Err(refused("unresolved cylinder rim"));
+                    return Err(refused(message));
                 }
                 deviation
             }
@@ -1494,8 +1527,8 @@ impl WallTrim {
         let base = 64.0
             * f64::EPSILON
             * (distance + q.length() + point.0.into_iter().map(f64::abs).fold(0., f64::max));
-        let (normal, rounding, angular) = if self.cylinder_radius.is_none() && point == self.origin
-        {
+        let conical = matches!(self.carrier, WallCarrier::Cone(_));
+        let (normal, rounding, angular) = if conical && point == self.origin {
             // The exact axial apex hit has no preferred azimuth. Any
             // ruling works unless the boundary reaches the apex itself.
             (
@@ -1506,17 +1539,14 @@ impl WallTrim {
         } else {
             let normal = tangent.normalize()?;
             let radial = normal.cross(axis);
-            let surface_normal = if self.cylinder_radius.is_none() {
+            let surface_normal = if conical {
                 (radial * height - axis * radius).normalize()?
             } else {
                 radial
             };
             // Grazing roots amplify position error along the ray.
             let rounding = base / surface_normal.dot(direction).abs();
-            if !rounding.is_finite()
-                || radius <= rounding
-                || (self.cylinder_radius.is_none() && height <= rounding)
-            {
+            if !rounding.is_finite() || radius <= rounding || (conical && height <= rounding) {
                 return Err(refused("unresolved ray trim at axis"));
             }
             (normal, rounding, rounding / radius)
