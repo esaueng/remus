@@ -410,8 +410,9 @@ impl RulingTrim {
     /// from `from`) lies on a stop whose gap on the far side, read away from
     /// the stretch (`outward` `+1` past its end, `-1` before its start), is
     /// decided on the face at level `v`. Stops chained within `merge` of
-    /// the end are one point while the chain is; a longer chain, or an end
-    /// on no stop, is not read.
+    /// each other through the end, on both its sides, are one point while
+    /// the whole chain is; a longer chain, or an end on no stop, is not
+    /// read.
     #[allow(clippy::too_many_arguments)]
     fn face_resumes_past(
         &self,
@@ -423,29 +424,37 @@ impl RulingTrim {
         band: f64,
         merge: f64,
     ) -> bool {
-        // Each stop's distance past the end, away from the stretch; one just
-        // behind the end reads as on it.
-        let mut past: Vec<f64> = along
-            .iter()
-            .map(|&a| {
-                let d = wrap(outward * (a - at));
-                if d >= TAU - merge { 0.0 } else { d }
-            })
-            .collect();
+        // Each stop's distance past the end, away from the stretch, and
+        // behind it, into the stretch.
+        let mut past: Vec<f64> = along.iter().map(|&a| wrap(outward * (a - at))).collect();
         past.compact_sort_unstable_by(f64::total_cmp);
-        if past.first().is_none_or(|&first| first > merge) {
-            return false;
+        let mut behind: Vec<f64> = past.iter().map(|&d| TAU - d).collect();
+        behind.compact_sort_unstable_by(f64::total_cmp);
+        // The chain of stops through the end, both ways: it is one point
+        // only while its whole width is within `merge`, inside the stretch
+        // as well as past it.
+        let mut inner = None;
+        for &w in behind.iter().take_while(|&&w| w <= merge) {
+            if w - inner.unwrap_or(0.0) > merge {
+                break;
+            }
+            inner = Some(w);
         }
-        let mut edge = 0.0;
+        let mut edge = None;
         for &d in &past {
-            if d - edge <= merge {
-                if d > merge {
-                    return false;
-                }
-                edge = d;
+            if d - edge.unwrap_or(0.0) <= merge {
+                edge = Some(d);
                 continue;
             }
-            let probe = at + outward * 0.5 * (edge + d);
+            // No stop at the end, or a chain wider than `merge`.
+            if inner.is_none() && edge.is_none() {
+                return false;
+            }
+            let outer = edge.unwrap_or(0.0);
+            if inner.unwrap_or(0.0) + outer > merge {
+                return false;
+            }
+            let probe = at + outward * 0.5 * (outer + d);
             return self.contains((wrap(from + probe), v), band) == Some(true);
         }
         false
@@ -921,5 +930,34 @@ pub mod tests {
         assert_eq!(wall.contains((2.0 + 8.0 * step, 8.0), 1e-9), None);
         assert!(!wall.level_stretch_off(2.0, 16.0 * step, 8.0, 1e-9));
         assert!(!wall.level_stretch_off(2.0 - 4.0 * step, 24.0 * step, 8.0, 1e-9));
+    }
+
+    /// A stretch ending a hair past the notch's side, with arc ends at
+    /// another level just inside and just past its end: each stop within
+    /// the margin of the next, but the chain through the end wider than it,
+    /// so the sliver of wall between the side and the end is not hidden
+    /// (#2533 re-check). Read from side to side before those arc ends are
+    /// added, the stretch is off.
+    #[test]
+    fn a_chain_through_a_stretch_end_counts_its_inner_stops() {
+        let mut wall = trim(
+            &[
+                (0.5, 5.5, 0.0),
+                (0.5, 1.5, 10.0),
+                (3.0, 3.0, 10.0),
+                (2.0, 1.0, 6.0),
+            ],
+            &[0.5, 6.0, 2.0, 3.0],
+        );
+        wall.margin = 1e-6;
+        let merge = 2.0 * (wall.margin / (2.0 * wall.radius)).asin();
+        assert!(wall.level_stretch_off(2.0, 1.0, 8.0, 1e-9));
+        wall.arcs.push(Arc {
+            start: 3.0 + 0.5 * merge,
+            end: 3.0 + 1.5 * merge,
+            sweep: merge,
+            v: 2.0,
+        });
+        assert!(!wall.level_stretch_off(2.0, 1.0 + 0.75 * merge, 8.0, 1e-9));
     }
 }
