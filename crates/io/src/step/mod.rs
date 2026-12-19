@@ -2,12 +2,14 @@
 //! STEP (ISO 10303) data exchange.
 
 mod generator_record;
+mod normalize;
 mod pcurve_chart;
 pub mod reader;
 pub mod writer;
 
 use remus_math::vec::{Point3, Vec3};
 
+pub use normalize::{StepEditOptions, normalize_step_solids, read_step_structure_for_editing};
 pub use reader::assembly::{
     StepAssemblyReadResult, read_step_assembly, read_step_assembly_with_limits,
 };

@@ -1773,6 +1773,53 @@ pub fn fix_shape_journaled(
     })
 }
 
+/// A journaled normalization's result: what it rewrote and its journal
+/// entry.
+pub struct JournaledNormalization {
+    /// What the normalization rewrote, with each face's measured deviation.
+    pub report: remus_heal::custom::normalize::NormalizationReport,
+    /// The journal entry (kind `normalize_to_elementary`).
+    pub op: OpId,
+}
+
+/// Rewrite the NURBS faces and edges of `solid` that are elementary
+/// carriers as those carriers ([`crate::heal::normalize_to_elementary`]),
+/// with construction history.
+///
+/// The normalization keeps every face, edge and vertex under its handle and
+/// moves none by more than the tolerance, so the entry records each one as
+/// modified into itself, and every persistent reference resolves across it.
+///
+/// # Errors
+///
+/// Returns the normalization's refusal or a history error. Every failure
+/// restores topology and journal state together.
+pub fn normalize_to_elementary_journaled(
+    topo: &mut Topology,
+    solid: SolidId,
+    options: remus_heal::custom::normalize::NormalizeOptions,
+) -> Result<JournaledNormalization, OperationsError> {
+    remus_topology::transaction::run_transacted(topo, |topo| {
+        let pending = begin_scoped(topo, "normalize_to_elementary", &[solid])?;
+        let report = crate::heal::normalize_to_elementary(topo, solid, options)?;
+        let mut map = EvolutionMap::exact();
+        for face in solid_faces(topo, solid)? {
+            map.add_modified(face.index(), face.index());
+        }
+        let mut boundary_pairs: Vec<(EntityKey, EntityKey)> = Vec::new();
+        for edge in solid_edges(topo, solid)? {
+            let key = EntityKey::edge(edge.index());
+            boundary_pairs.push((key, key));
+        }
+        for vertex in solid_vertices(topo, solid)? {
+            let key = EntityKey::vertex(vertex.index());
+            boundary_pairs.push((key, key));
+        }
+        let op = record_entity_evolution(topo, pending, &map, &[solid], &boundary_pairs)?;
+        Ok(JournaledNormalization { report, op })
+    })
+}
+
 /// Run a verified healing pipeline with recorded replacement history.
 ///
 /// # Errors

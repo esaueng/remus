@@ -257,7 +257,7 @@ Quick reference — find the right file for any task:
 | Circle/Ellipse/Line → NURBS | `convert/curve_to_nurbs.rs` |
 | Analytic surfaces → NURBS | `convert/surface_to_nurbs.rs` |
 | NURBS → analytic curve recognition | `convert/recognize_curve.rs` |
-| NURBS → analytic surface recognition | `convert/recognize_surface.rs` |
+| NURBS → analytic surface recognition; cylinders and cones read with the surface's parameters exchanged when their generator runs along `u` | `convert/recognize_surface.rs` |
 | Algebraic qualification of affine degree-one NURBS plane patches | `convert/certified_plane.rs` |
 | Conservative finite-domain bounds with explicit confidence | `bounds/` (mod, curve, surface) |
 | Error types | `error.rs` |
@@ -482,6 +482,8 @@ Quick reference — find the right file for any task:
 | Convert all to B-Spline | `custom/convert_to_bspline.rs` |
 | B-Spline degree/continuity restriction | `custom/bspline_restriction.rs` |
 | Recognize NURBS as elementary surfaces | `custom/convert_to_elementary.rs` |
+| All-or-nothing normalization of a solid's NURBS faces and edges to elementary carriers (imported feature editing, Layer 1): a face taken only when recognized within `max(1e-6, 1e-5 · size)`, its deviation measured (control-net bound for planes, sampled on every knot span for curved carriers) and its boundary on the new carrier; carriers framed so their seam falls on the source's boundary; a face whose new carrier faces the other way flips its flag and its wires together; touched pcurves rebuilt exactly on planes under the strict SameParameter check or dropped; edges left off a moved carrier raise their tolerance (and their vertices') to the gap measured; any failure rolls everything back | `custom/normalize.rs` |
+| Normalization oracles: a B-spline hollow block with stale charts back to its planes, exact pcurves and outward sides (surfaces with exchanged parameters too), idempotence, rollback after every write, refused tolerances (tests) | `custom/normalize/tests.rs` |
 | HealOperator trait | `pipeline/operator.rs` |
 | Operator registry | `pipeline/registry.rs` |
 | Configurable pipeline executor | `pipeline/process.rs` |
@@ -894,7 +896,8 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | NURBS silhouette tracing: `n·d` sampled on a knot-aligned grid, marching squares, crossings bisected onto `n·d = 0`, refined to the deflection | `projection/silhouette/nurbs.rs` |
 | Closed-form oracles for silhouettes: side, axial and oblique views, seam rulings, bores across scales, notch trims, the torus condition and torus views, and traced NURBS cylinders, spheres and tori against their exact outlines (tests) | `projection/silhouette_tests.rs` |
 | Shared loft/sweep/pipe/revolve end caps | `cap.rs` |
-| Journal ingestion for modeling operations | `journal_ops.rs` |
+| Journal ingestion for modeling operations; `normalize_to_elementary_journaled` records the normalization as an exact identity edit | `journal_ops.rs` |
+| Normalization to elementary carriers through the operations layer: a B-spline cylinder back to its exact volume, a wall with exchanged parameters flipped to face out, an approximate cone wall left NURBS, every reference kept through the journaled edit, a refused edit leaving topology and journal unchanged (tests) | `tests/normalize_elementary.rs` |
 | A local cylindrical resize's explicit boundary construction events recorded beside its identity pairs and inferred cap subdivisions (`record_cylinder_resize`): on a box whose two corners split into two vertices joined by a connector edge and merge back, every face, edge and vertex reference binds its image, a split junction binds both pieces, merged pieces bind one vertex, a deleted connector dangles, every result entity is an output; duplicate, cross-kind, stale, foreign and contradicting claims refused with topology and journal unchanged, identity pairs beside events held to the same contract (faces, kinds, source and result) and a deletion still in the result refused; a refusal after a candidate body was built in the transaction leaves the live topology and journal as they were; identities stated only as events complete cap-subdivision inference as pairs do (a top split by a diagonal), claims stating none infer nothing; routes emitting no events record the legacy entry bit for bit (full turn, bore, boss, oblique wall); the oblique route's copy restates event sources, generated, merged and deleted included, from a differently numbered copy in both directions (tests) | `journal_ops/cylinder_resize_claims_tests.rs` |
 | Direct push/pull face editing | `push_pull.rs` |
 | Rim arcs of one circle split at a vertex that carries nothing else (a fused boss's foot or top rim cut where the block side met it), joined in a private arena so a planar face move or a partial boss-wall resize can slide a corner past that vertex: on the rebuild's `lost its source trim branch` refusal, the refused arc is joined with the one beyond its fixed end (contiguous parameters, under a full turn, the second arc moved onto the first's circle by at most a bound from the circles' own centres, radii and frames that lies within both edges' tolerances, both far vertices met, one after the other in both faces' wires), a cylinder seam whose foot is there re-cut clear first, and the rebuild retried (at most 16 joins); only an accepted build is copied into the caller's arena, joined and split source edges reported with their result edges for the edit's history; otherwise the refusal stands with the arena as the plain refusal left it; the move boolean rung's finish joins two straight pieces of one segment the same way (`merge_lines_at`: the shared vertex strictly between the far ends and its outward-rounded distance from their chord within both edges' tolerances) | `push_pull/arc_merge.rs` |
@@ -987,6 +990,8 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | FreeCAD saved-shape ASCII BREP read and bounded planar loop classification | `brep/mod.rs`, `brep/reader.rs`, `brep/planar.rs` |
 | Saved-shape analytic line/circle and plane/cylinder carriers, rigid location words, bounded placed occurrences, circular caps and cylindrical seam bands | `brep/reader/carriers.rs`, `brep/reader/locations.rs`, `brep/reader/placed.rs`, `brep/reader/curved.rs` |
 | STEP read/write | `step/reader.rs`, `step/writer.rs` |
+| Editable STEP import (`read_step_structure_for_editing`, `StepEditOptions`): the structure import with every solid normalized to elementary carriers by default, each solid all or nothing, reported as `step_elementary_normalized` / `step_elementary_normalization_refused` | `step/normalize.rs` |
+| Editable imports against viewing ones: the cavity fixtures' fourteen NURBS planes and the rational half cylinder read as exact carriers with their volume, exact-carrier files unchanged, the hammer holder's approximate cylinders valid with their gaps in edge tolerances, edit options from JSON (tests) | `tests/step_normalize_elementary.rs` |
 | Affine conversion of STEP pcurves and the signed cone evaluation chart (ISO axial parameters, certified legacy generator and rim lifts) | `step/pcurve_chart.rs` |
 | A fitted surface's generating record in STEP as a Remus property (the validation properties' shape-aspect chain to its `B_SPLINE_SURFACE`, the record's flat numbers as bit patterns in the description of a property on the aspect, all within AP203's `CONFIG_CONTROL_DESIGN`): written only while it verifies against its carrier, indexed once per import without ever failing it (incomplete, ambiguous or malformed chains ignored), attached to the imported surface only when the cap reader's check passes on the imported net | `step/generator_record.rs`, `step/reader/generator_record.rs` |
 | Boss-corner records through STEP on the shoulder-cap part: the joined-cap moves after a round trip match the session, stale records not written, edited, swapped and doubled records dropped on read, malformed and foreign property text ignored, a file without the property read as before (byte for byte the export less the record entities), the validation, structure and assembly entry points, an orphaned record link that leaves the product geometry readable, one record per surface shared by two assembly solids, and every entity of an export with records inside AP203 `CONFIG_CONTROL_DESIGN` (tests) | `tests/step_boss_corner_record.rs`, `tests/data/config_control_design_entities.txt` |
@@ -1104,7 +1109,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Tessellation & wireframe | `bindings/tessellate.rs` |
 | Exact arena document bindings (`serializeSolids`, always compiled) | `bindings/arena.rs` |
 | File I/O import/export (`#[cfg(feature = "io")]`; off in the shipped kernel package) | `bindings/io.rs` |
-| Shape healing, validation, feature recognition | `bindings/heal.rs` |
+| Shape healing, validation, feature recognition; `normalizeToElementary` and `normalizeToElementaryJournaled` (direct and batch) report every rewritten face's carrier, deviation and how it was measured | `bindings/heal.rs` |
 | Checkpoint / restore | `bindings/checkpoint.rs` |
 | Whole-session snapshots (`snapshot`, `fromSnapshot`, `snapshotDigest`, `snapshotBuildId`): the topology verbatim plus the session handle counters, `snapshot:<code>` refusals; the build identity names the snapshot format, so only the writing build reads a snapshot (format 1 compatibility is the io codec's) | `bindings/snapshot.rs` |
 | Snapshot contracts: handle and counter parity, stale-handle refusals, journaled edits byte-identical after a restore (primitives and the Gentle-Gecko STEP), refusals of transient, poisoned, truncated, corrupt, foreign-format and foreign-build input, a format-1 snapshot of the previous build refused `build_mismatch` before decoding (tests) | `bindings/snapshot_tests.rs` |
@@ -1174,7 +1179,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 ### L4: wasm-io (`crates/wasm-io/src/`)
 | Task | File(s) |
 |------|---------|
-| `RemusIo` translator class: every format import/export over arena documents | `lib.rs` |
+| `RemusIo` translator class: every format import/export over arena documents; `importStepForEditing` normalizes to elementary carriers by default | `lib.rs` |
 | Error type, `validate_positive` | `error.rs` |
 
 The shipped browser kernel (`crates/wasm/pkg`) is built without the `io`

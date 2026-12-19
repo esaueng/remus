@@ -1,6 +1,6 @@
 # Editing features of imported solids
 
-Status: approved 2026-12-18. Phase 0 in progress.
+Status: approved 2026-12-18. Phase 0 done (#2503). Phase 1 in progress.
 
 Goal: a user imports a STEP file into OpenZCAD, selects any face, and gets
 the feature it belongs to with its dimensions. They can then delete that

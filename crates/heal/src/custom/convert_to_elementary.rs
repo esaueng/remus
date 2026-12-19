@@ -16,7 +16,7 @@ use remus_geometry::convert::{
 
 use crate::HealError;
 
-type EdgeConversion = (EdgeId, EdgeCurve, Option<(f64, f64)>);
+pub(crate) type EdgeConversion = (EdgeId, EdgeCurve, Option<(f64, f64)>);
 
 /// Try to recognize and replace NURBS surfaces with analytic equivalents.
 ///
@@ -146,184 +146,12 @@ pub fn convert_edges_to_elementary(
             )));
         }
     }
-    let face_ids: Vec<FaceId> = solid_faces(topo, solid_id)?;
-
-    // Collect unique edge IDs across all faces (edges may be shared
-    // between faces).
-    let mut edge_ids: Vec<EdgeId> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for &fid in &face_ids {
-        let face = topo.face(fid)?;
-        for &wid in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
-            let wire = topo.wire(wid)?;
-            for oe in wire.edges() {
-                let eid = oe.edge();
-                if seen.insert(eid.index()) {
-                    edge_ids.push(eid);
-                }
-            }
-        }
-    }
+    let edge_ids = solid_edge_ids(topo, solid_id)?;
 
     let mut conversions: Vec<EdgeConversion> = Vec::new();
     for eid in edge_ids {
-        let edge = topo.edge(eid)?;
-        let nurbs = match edge.curve() {
-            EdgeCurve::NurbsCurve(n) => n.clone(),
-            // Already analytic — nothing to convert.
-            EdgeCurve::Line
-            | EdgeCurve::Circle(_)
-            | EdgeCurve::Ellipse(_)
-            | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => continue,
-        };
-        let start_vertex = topo.vertex(edge.start())?;
-        let end_vertex = topo.vertex(edge.end())?;
-        for (label, value) in [
-            ("start vertex", start_vertex.tolerance()),
-            ("end vertex", end_vertex.tolerance()),
-        ] {
-            if !value.is_finite() || value.is_sign_negative() {
-                return Err(HealError::UpgradeFailed(format!(
-                    "edge {eid:?} has invalid {label} tolerance {value}"
-                )));
-            }
-        }
-        if let Some(value) = edge.tolerance()
-            && (!value.is_finite() || value.is_sign_negative())
-        {
-            return Err(HealError::UpgradeFailed(format!(
-                "edge {eid:?} has invalid explicit tolerance {value}"
-            )));
-        }
-        let source_domain = edge.strict_domain().map_err(|error| {
-            HealError::UpgradeFailed(format!("edge {eid:?} cannot be converted: {error}"))
-        })?;
-        let endpoint_tolerance =
-            edge.effective_tolerance(start_vertex.tolerance().max(end_vertex.tolerance()));
-        validate_source_endpoints(
-            eid,
-            &nurbs,
-            source_domain,
-            start_vertex.point(),
-            end_vertex.point(),
-            endpoint_tolerance,
-        )?;
-
-        let planned = match recognize_curve(&nurbs, tolerance.linear) {
-            RecognizedCurve::Circle {
-                center,
-                normal,
-                radius,
-            } => {
-                if let Ok(c) = Circle3D::new(center, normal, radius) {
-                    let curve = EdgeCurve::Circle(c);
-                    let trim = mapped_trim(eid, &nurbs, source_domain, &curve, endpoint_tolerance)?;
-                    Some((curve, Some(trim)))
-                } else {
-                    None
-                }
-            }
-            RecognizedCurve::Ellipse {
-                center,
-                normal,
-                u_axis,
-                semi_major,
-                semi_minor,
-            } => {
-                // `with_axes`, not `new`: `Ellipse3D::new` derives its own
-                // in-plane frame from the normal alone (`Frame3::from_normal`)
-                // and puts `semi_major` along it, so the recognized major-axis
-                // direction is replaced by an arbitrary one. That rotates the
-                // ellipse inside its plane by the angle between the two
-                // frames — a different point set, published as an exact
-                // analytic conversion. Only a circle is exempt, because
-                // rotation about its own normal is the identity on it.
-                //
-                // The recognizer's `u_axis` is an eigenvector, so its sign is
-                // arbitrary, but unlike the hyperbola that costs nothing
-                // here: taking `v = normal × u` flips `v` with `u`, and a
-                // 180° rotation maps an ellipse onto itself. Only the
-                // parameter origin moves, and `domain_with_endpoints`
-                // re-projects the edge's vertices onto whatever frame it is
-                // given, so the trimmed arc is unaffected.
-                let v_axis = normal.cross(u_axis);
-                if let Ok(e) =
-                    Ellipse3D::with_axes(center, normal, semi_major, semi_minor, u_axis, v_axis)
-                {
-                    let curve = EdgeCurve::Ellipse(e);
-                    let trim = mapped_trim(eid, &nurbs, source_domain, &curve, endpoint_tolerance)?;
-                    Some((curve, Some(trim)))
-                } else {
-                    None
-                }
-            }
-            RecognizedCurve::Line { .. } => {
-                // EdgeCurve::Line stores no geometry — vertex
-                // positions imply the line. Replace the NURBS with
-                // the implicit Line variant.
-                validate_line_conversion(
-                    eid,
-                    &nurbs,
-                    source_domain,
-                    start_vertex.point(),
-                    end_vertex.point(),
-                    endpoint_tolerance,
-                )?;
-                Some((EdgeCurve::Line, None))
-            }
-            RecognizedCurve::Hyperbola {
-                center,
-                normal,
-                u_axis,
-                semi_major,
-                semi_minor,
-            } => {
-                // `with_axes`, not `new`: `Hyperbola3D::new` picks an
-                // arbitrary in-plane u-axis, which would rotate the branch
-                // inside its plane and yield a different point set.
-                //
-                // The recognizer's u_axis is an eigenvector, so its SIGN is
-                // arbitrary (`0.5·atan2(B, A−C)` always lands in the
-                // half-plane `cos θ ≥ 0`). `Hyperbola3D` represents only
-                // the `+u` branch, so an unflipped axis would mirror the
-                // edge onto the opposite branch — the classic silent
-                // wrong-geometry conversion. Pick the sign from the curve
-                // itself.
-                let u_axis = orient_hyperbola_axis(&nurbs, center, u_axis);
-                if let Ok(h) =
-                    Hyperbola3D::with_axes(center, normal, u_axis, semi_major, semi_minor)
-                {
-                    let curve = EdgeCurve::Hyperbola(h);
-                    let trim = mapped_trim(eid, &nurbs, source_domain, &curve, endpoint_tolerance)?;
-                    Some((curve, Some(trim)))
-                } else {
-                    None
-                }
-            }
-            RecognizedCurve::Parabola {
-                vertex,
-                normal,
-                axis_dir,
-                focal_length,
-            } => {
-                // The recognized `normal` fixes the parabola's plane, which
-                // `Parabola3D::new` cannot represent (it takes only the
-                // symmetry axis). `u_axis = normal × axis_dir` recovers the
-                // in-plane direction, so the plane survives the conversion.
-                let u_axis = normal.cross(axis_dir);
-                if let Ok(p) = Parabola3D::with_axes(vertex, axis_dir, u_axis, focal_length) {
-                    let curve = EdgeCurve::Parabola(p);
-                    let trim = mapped_trim(eid, &nurbs, source_domain, &curve, endpoint_tolerance)?;
-                    Some((curve, Some(trim)))
-                } else {
-                    None
-                }
-            }
-            RecognizedCurve::NotRecognized => None,
-        };
-        if let Some((curve, trim)) = planned {
-            conversions.push((eid, curve, trim));
+        if let Some(conversion) = plan_edge_conversion(topo, eid, tolerance.linear)? {
+            conversions.push(conversion);
         }
     }
 
@@ -334,6 +162,195 @@ pub fn convert_edges_to_elementary(
     }
 
     Ok(conversions.len())
+}
+
+/// Every edge bounding a face of `solid_id` (outer and inner shells), once
+/// each, in the order the faces' wires first reach it.
+pub(crate) fn solid_edge_ids(topo: &Topology, solid_id: SolidId) -> Result<Vec<EdgeId>, HealError> {
+    let mut edge_ids: Vec<EdgeId> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for fid in solid_faces(topo, solid_id)? {
+        let face = topo.face(fid)?;
+        for &wid in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+            for oe in topo.wire(wid)?.edges() {
+                let eid = oe.edge();
+                if seen.insert(eid.index()) {
+                    edge_ids.push(eid);
+                }
+            }
+        }
+    }
+    Ok(edge_ids)
+}
+
+/// The analytic curve and trim that replace one NURBS edge, read at
+/// `tolerance`: `None` for an edge that is already analytic or is not
+/// recognized.
+///
+/// # Errors
+///
+/// Returns [`HealError`] for invalid vertex or edge tolerances, an edge
+/// whose curve misses its vertices, or a recognized curve whose parameter
+/// map fails.
+pub(crate) fn plan_edge_conversion(
+    topo: &Topology,
+    eid: EdgeId,
+    tolerance: f64,
+) -> Result<Option<EdgeConversion>, HealError> {
+    let edge = topo.edge(eid)?;
+    let nurbs = match edge.curve() {
+        EdgeCurve::NurbsCurve(n) => n.clone(),
+        // Already analytic — nothing to convert.
+        EdgeCurve::Line
+        | EdgeCurve::Circle(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => return Ok(None),
+    };
+    let start_vertex = topo.vertex(edge.start())?;
+    let end_vertex = topo.vertex(edge.end())?;
+    for (label, value) in [
+        ("start vertex", start_vertex.tolerance()),
+        ("end vertex", end_vertex.tolerance()),
+    ] {
+        if !value.is_finite() || value.is_sign_negative() {
+            return Err(HealError::UpgradeFailed(format!(
+                "edge {eid:?} has invalid {label} tolerance {value}"
+            )));
+        }
+    }
+    if let Some(value) = edge.tolerance()
+        && (!value.is_finite() || value.is_sign_negative())
+    {
+        return Err(HealError::UpgradeFailed(format!(
+            "edge {eid:?} has invalid explicit tolerance {value}"
+        )));
+    }
+    let source_domain = edge.strict_domain().map_err(|error| {
+        HealError::UpgradeFailed(format!("edge {eid:?} cannot be converted: {error}"))
+    })?;
+    let endpoint_tolerance =
+        edge.effective_tolerance(start_vertex.tolerance().max(end_vertex.tolerance()));
+    validate_source_endpoints(
+        eid,
+        &nurbs,
+        source_domain,
+        start_vertex.point(),
+        end_vertex.point(),
+        endpoint_tolerance,
+    )?;
+
+    let planned = match recognize_curve(&nurbs, tolerance) {
+        RecognizedCurve::Circle {
+            center,
+            normal,
+            radius,
+        } => {
+            if let Ok(c) = Circle3D::new(center, normal, radius) {
+                let curve = EdgeCurve::Circle(c);
+                let trim = mapped_trim(eid, &nurbs, source_domain, &curve, endpoint_tolerance)?;
+                Some((curve, Some(trim)))
+            } else {
+                None
+            }
+        }
+        RecognizedCurve::Ellipse {
+            center,
+            normal,
+            u_axis,
+            semi_major,
+            semi_minor,
+        } => {
+            // `with_axes`, not `new`: `Ellipse3D::new` derives its own
+            // in-plane frame from the normal alone (`Frame3::from_normal`)
+            // and puts `semi_major` along it, so the recognized major-axis
+            // direction is replaced by an arbitrary one. That rotates the
+            // ellipse inside its plane by the angle between the two
+            // frames — a different point set, published as an exact
+            // analytic conversion. Only a circle is exempt, because
+            // rotation about its own normal is the identity on it.
+            //
+            // The recognizer's `u_axis` is an eigenvector, so its sign is
+            // arbitrary, but unlike the hyperbola that costs nothing
+            // here: taking `v = normal × u` flips `v` with `u`, and a
+            // 180° rotation maps an ellipse onto itself. Only the
+            // parameter origin moves, and `domain_with_endpoints`
+            // re-projects the edge's vertices onto whatever frame it is
+            // given, so the trimmed arc is unaffected.
+            let v_axis = normal.cross(u_axis);
+            if let Ok(e) =
+                Ellipse3D::with_axes(center, normal, semi_major, semi_minor, u_axis, v_axis)
+            {
+                let curve = EdgeCurve::Ellipse(e);
+                let trim = mapped_trim(eid, &nurbs, source_domain, &curve, endpoint_tolerance)?;
+                Some((curve, Some(trim)))
+            } else {
+                None
+            }
+        }
+        RecognizedCurve::Line { .. } => {
+            // EdgeCurve::Line stores no geometry — vertex
+            // positions imply the line. Replace the NURBS with
+            // the implicit Line variant.
+            validate_line_conversion(
+                eid,
+                &nurbs,
+                source_domain,
+                start_vertex.point(),
+                end_vertex.point(),
+                endpoint_tolerance,
+            )?;
+            Some((EdgeCurve::Line, None))
+        }
+        RecognizedCurve::Hyperbola {
+            center,
+            normal,
+            u_axis,
+            semi_major,
+            semi_minor,
+        } => {
+            // `with_axes`, not `new`: `Hyperbola3D::new` picks an
+            // arbitrary in-plane u-axis, which would rotate the branch
+            // inside its plane and yield a different point set.
+            //
+            // The recognizer's u_axis is an eigenvector, so its SIGN is
+            // arbitrary (`0.5·atan2(B, A−C)` always lands in the
+            // half-plane `cos θ ≥ 0`). `Hyperbola3D` represents only
+            // the `+u` branch, so an unflipped axis would mirror the
+            // edge onto the opposite branch — the classic silent
+            // wrong-geometry conversion. Pick the sign from the curve
+            // itself.
+            let u_axis = orient_hyperbola_axis(&nurbs, center, u_axis);
+            if let Ok(h) = Hyperbola3D::with_axes(center, normal, u_axis, semi_major, semi_minor) {
+                let curve = EdgeCurve::Hyperbola(h);
+                let trim = mapped_trim(eid, &nurbs, source_domain, &curve, endpoint_tolerance)?;
+                Some((curve, Some(trim)))
+            } else {
+                None
+            }
+        }
+        RecognizedCurve::Parabola {
+            vertex,
+            normal,
+            axis_dir,
+            focal_length,
+        } => {
+            // The recognized `normal` fixes the parabola's plane, which
+            // `Parabola3D::new` cannot represent (it takes only the
+            // symmetry axis). `u_axis = normal × axis_dir` recovers the
+            // in-plane direction, so the plane survives the conversion.
+            let u_axis = normal.cross(axis_dir);
+            if let Ok(p) = Parabola3D::with_axes(vertex, axis_dir, u_axis, focal_length) {
+                let curve = EdgeCurve::Parabola(p);
+                let trim = mapped_trim(eid, &nurbs, source_domain, &curve, endpoint_tolerance)?;
+                Some((curve, Some(trim)))
+            } else {
+                None
+            }
+        }
+        RecognizedCurve::NotRecognized => None,
+    };
+    Ok(planned.map(|(curve, trim)| (eid, curve, trim)))
 }
 
 fn validate_source_endpoints(

@@ -811,17 +811,50 @@ pub enum StepImportDiagnostic {
         /// Tessellated body entities in the file.
         tessellated_body_count: usize,
     },
+    /// An editable import rewrote an imported solid's NURBS faces and edges
+    /// that are planes, cylinders, cones, spheres, tori, lines or conics as
+    /// those exact carriers ([`super::normalize_step_solids`]). Every face
+    /// moved by at most `max_deviation_mm`.
+    ElementaryNormalized {
+        /// Index of the solid in the import's solid list.
+        solid_index: usize,
+        /// Faces rewritten.
+        faces: usize,
+        /// Of those, faces whose deviation is a sampled measurement rather
+        /// than a bound over the whole face.
+        sampled_faces: usize,
+        /// Edges rewritten.
+        edges: usize,
+        /// Edges whose tolerance was raised to the gap left between them
+        /// and a face they bound.
+        edge_tolerances_raised: usize,
+        /// Largest deviation of a rewritten face from its source surface,
+        /// in millimetres.
+        max_deviation_mm: f64,
+        /// The tolerance the normalization ran at, in millimetres.
+        tolerance_mm: f64,
+    },
+    /// An editable import's normalization of a solid failed its checks and
+    /// was rolled back; the solid is as the file describes it.
+    ElementaryNormalizationRefused {
+        /// Index of the solid in the import's solid list.
+        solid_index: usize,
+        /// Why the normalization was refused.
+        reason: String,
+    },
 }
 
 impl StepImportDiagnostic {
     /// STEP `EDGE_CURVE` entity associated with this diagnostic: for a
     /// face-level diagnostic, an edge of the bound it concerns; `0` for a
-    /// file-level diagnostic ([`Self::TessellatedBodiesOnly`]), which
-    /// concerns no edge.
+    /// file-level or solid-level diagnostic ([`Self::TessellatedBodiesOnly`],
+    /// the normalization's), which concerns no edge.
     #[must_use]
     pub const fn edge_curve_entity(&self) -> u64 {
         match self {
-            Self::TessellatedBodiesOnly { .. } => 0,
+            Self::TessellatedBodiesOnly { .. }
+            | Self::ElementaryNormalized { .. }
+            | Self::ElementaryNormalizationRefused { .. } => 0,
             Self::UntrimmedNurbsDomainRecovered {
                 edge_curve_entity, ..
             }
@@ -949,6 +982,45 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
             )
             .with_detail("edgeCurveEntity", usize::try_from(*edge_curve_entity).unwrap_or(usize::MAX))
             .with_detail("pcurveEntity", usize::try_from(*pcurve_entity).unwrap_or(usize::MAX)),
+            Self::ElementaryNormalized {
+                solid_index,
+                faces,
+                sampled_faces,
+                edges,
+                edge_tolerances_raised,
+                max_deviation_mm,
+                tolerance_mm,
+            } => Diagnostic::new(
+                FailureCategory::ToleranceViolation,
+                "step_elementary_normalized",
+                format!(
+                    "solid {solid_index}: {faces} NURBS faces and {edges} NURBS edges rewritten \
+                     as exact elementary carriers; largest face deviation \
+                     {max_deviation_mm:.3e} mm ({sampled_faces} faces measured by sampling), \
+                     tolerance {tolerance_mm:.3e} mm, {edge_tolerances_raised} edge \
+                     tolerances raised to the gap left"
+                ),
+            )
+            .with_detail("solidIndex", *solid_index)
+            .with_detail("faces", *faces)
+            .with_detail("sampledFaces", *sampled_faces)
+            .with_detail("edges", *edges)
+            .with_detail("edgeTolerancesRaised", *edge_tolerances_raised)
+            .with_detail("maxDeviationMm", *max_deviation_mm)
+            .with_detail("toleranceMm", *tolerance_mm),
+            Self::ElementaryNormalizationRefused {
+                solid_index,
+                reason,
+            } => Diagnostic::new(
+                FailureCategory::Unsupported,
+                "step_elementary_normalization_refused",
+                format!(
+                    "solid {solid_index}: normalization to elementary carriers was refused and \
+                     rolled back: {reason}"
+                ),
+            )
+            .with_detail("solidIndex", *solid_index)
+            .with_detail("reason", reason.as_str()),
             Self::TessellatedBodiesOnly {
                 tessellated_entity,
                 tessellated_body_count,
