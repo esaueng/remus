@@ -328,8 +328,9 @@ impl RulingTrim {
     ///
     /// Along a level the reading only changes at a ruling edge or an arc
     /// end (the stops), so it is constant across each gap between them. The
-    /// stretch is off when each of its ends lies on a stop and the middle of
-    /// every gap is decided off by [`Self::contains`]. Only stops within the
+    /// stretch is off when each of its ends lies on a stop past which the
+    /// face resumes at this level (the gap beyond decided on) and the middle
+    /// of every gap along it is decided off by [`Self::contains`]. Only stops within the
     /// margin (the face's stated tolerances and the reading's rounding, as
     /// an angle, the chord it spans) of each other, or of the stretch's
     /// ends, are one point, and only while their whole chain lies within the
@@ -339,13 +340,14 @@ impl RulingTrim {
     /// than off. A stop between two gaps off the face carries no material at
     /// this level either: a ruling used once has the face on one side, one
     /// used once each way on both, and an arc's end lies off the level.
-    /// A stretch ending off the face but on no stop ends on some other
-    /// curve there (another section crossing the level), which this reading
-    /// says nothing of; it is left undecided, so a caller dropping the
-    /// stretch never leaves that curve hanging.
+    /// A stretch ending off the face but not where the face resumes (on no
+    /// stop, or on one at another level) ends on some other curve there
+    /// (another section crossing the level), which this reading says
+    /// nothing of; it is left undecided, so a caller dropping the stretch
+    /// never leaves that curve hanging.
     /// `false` when the stretch is no wider than twice `band` plus the margin
-    /// (as an angle) or makes a whole turn, an end lies on no stop, or a gap
-    /// is not decided off.
+    /// (as an angle) or makes a whole turn, the face is not decided to
+    /// resume past either end, or a gap is not decided off.
     #[must_use]
     pub fn level_stretch_off(&self, from: f64, sweep: f64, v: f64, band: f64) -> bool {
         let chord_angle = |length: f64| 2.0 * (length / (2.0 * self.radius)).min(1.0).asin();
@@ -367,11 +369,12 @@ impl RulingTrim {
             .chain(arc_ends)
             .map(|stop| wrap(stop - from))
             .collect();
-        // Both ends on a stop: one just before the start reads close to a
-        // whole turn along.
-        let starts_on_stop = along.iter().any(|&a| a <= merge || a >= TAU - merge);
-        let ends_on_stop = along.iter().any(|&a| (a - sweep).abs() <= merge);
-        if !(starts_on_stop && ends_on_stop) {
+        // Both ends on the face's boundary at this level: on a stop, with
+        // the face resuming past it (a stop at another level, such as an
+        // arc end below the stretch, has no face beside it here).
+        if !(self.face_resumes_past(&along, sweep, 1.0, from, v, band, merge)
+            && self.face_resumes_past(&along, 0.0, -1.0, from, v, band, merge))
+        {
             return false;
         }
         // Those past its end (before its start) are left out.
@@ -401,6 +404,51 @@ impl RulingTrim {
             chain_start = pair[1];
         }
         read > 0
+    }
+
+    /// Whether the end of a stretch at `at` along it (stops `along`, angles
+    /// from `from`) lies on a stop whose gap on the far side, read away from
+    /// the stretch (`outward` `+1` past its end, `-1` before its start), is
+    /// decided on the face at level `v`. Stops chained within `merge` of
+    /// the end are one point while the chain is; a longer chain, or an end
+    /// on no stop, is not read.
+    #[allow(clippy::too_many_arguments)]
+    fn face_resumes_past(
+        &self,
+        along: &[f64],
+        at: f64,
+        outward: f64,
+        from: f64,
+        v: f64,
+        band: f64,
+        merge: f64,
+    ) -> bool {
+        // Each stop's distance past the end, away from the stretch; one just
+        // behind the end reads as on it.
+        let mut past: Vec<f64> = along
+            .iter()
+            .map(|&a| {
+                let d = wrap(outward * (a - at));
+                if d >= TAU - merge { 0.0 } else { d }
+            })
+            .collect();
+        past.compact_sort_unstable_by(f64::total_cmp);
+        if past.first().is_none_or(|&first| first > merge) {
+            return false;
+        }
+        let mut edge = 0.0;
+        for &d in &past {
+            if d - edge <= merge {
+                if d > merge {
+                    return false;
+                }
+                edge = d;
+                continue;
+            }
+            let probe = at + outward * 0.5 * (edge + d);
+            return self.contains((wrap(from + probe), v), band) == Some(true);
+        }
+        false
     }
 
     /// A point on the face, decided by [`Self::contains`] at `band`: on the

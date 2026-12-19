@@ -164,12 +164,14 @@ fn a_sliver_of_wall_beside_an_end_keeps_the_span_on() {
 }
 
 /// A span off the wall that ends inside the notch, or past the wall's
-/// partial turn, on no ruling or arc end, ends on some other curve there (a
-/// tool's wall crossing the level, #2533's blend-qualify notch), which the
-/// reading says nothing of: it is not read as off, so dropping it never
-/// leaves that curve hanging.
+/// partial turn, where the wall does not resume, ends on some other curve
+/// there (a tool's wall crossing the level, #2533's blend-qualify notch),
+/// which the reading says nothing of: it is not read as off, so dropping it
+/// never leaves that curve hanging. An end over the joint of the notch's
+/// floor, an arc end at another level, is no boundary here either (#2533
+/// re-check).
 #[test]
-fn a_span_ending_off_the_wall_on_no_boundary_is_not_read() {
+fn a_span_ending_off_the_wall_where_it_does_not_resume_is_not_read() {
     for with_u in [true, false] {
         let mut topo = Topology::new();
         let (face, surface) = notched_wall(&mut topo, Point3::new(0.0, 0.0, 0.0));
@@ -179,5 +181,7 @@ fn a_span_ending_off_the_wall_on_no_boundary_is_not_read() {
         assert!(!off(&topo, face, &circle, span(with_u, 2.2, 2.8)));
         assert!(!off(&topo, face, &circle, span(with_u, 6.0, 6.2)));
         assert!(!off(&topo, face, &circle, span(with_u, 6.1, 0.5 + TAU)));
+        assert!(!off(&topo, face, &circle, span(with_u, 2.0, 2.5)));
+        assert!(!off(&topo, face, &circle, span(with_u, 2.5, 3.0)));
     }
 }
