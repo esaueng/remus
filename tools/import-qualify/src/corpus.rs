@@ -16,6 +16,11 @@
 //!   first band is resized to 0.8 of its radius.
 //! - `s<i>/x<k>/delete`: the heuristic feature (hole, pocket, chamfer) whose
 //!   smallest face is `k` is deleted with `defeature`.
+//! - `s<i>/x<k>/delete_faces` and `s<i>/g<k>/delete_faces`: the same
+//!   feature, or the recognized blend group, deleted with `delete_faces` on
+//!   a copy first normalized to elementary carriers (`normalize_to_elementary`
+//!   at its default tolerance, all or nothing; when it refuses, the copy is
+//!   read as imported). The row's detail says which.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -28,7 +33,9 @@ use remus_operations::blend_cluster::{
     BlendCluster, BlendClusterError, BlendMemberKind, recognize_blend_cluster, remove_blend_cluster,
 };
 use remus_operations::defeature::defeature;
+use remus_operations::delete_faces::delete_faces;
 use remus_operations::feature_recognition::{Feature, recognize_features};
+use remus_operations::heal::{NormalizeOptions, normalize_to_elementary};
 use remus_operations::resize_blend::resize_blend;
 use remus_topology::Topology;
 use remus_topology::explorer::solid_faces;
@@ -160,6 +167,13 @@ fn run_solid(topo: &Topology, solid: SolidId, prefix: &str) -> Vec<Row> {
             cluster,
             &format!("{prefix}/g{k}/resize"),
         ));
+        rows.push(delete_faces_row(
+            topo,
+            solid,
+            &cluster.faces(),
+            "blend group",
+            &format!("{prefix}/g{k}/delete_faces"),
+        ));
     }
     rows.extend(delete_features(topo, solid, &ordinal, prefix));
     rows
@@ -270,14 +284,14 @@ fn delete_features(
         seen.entry(smallest).or_insert((kind, faces));
     }
     seen.into_iter()
-        .map(|(k, (kind, faces))| {
+        .flat_map(|(k, (kind, faces))| {
             let key = format!("{prefix}/x{k}/delete");
             let mut scratch = topo.clone();
             let started = Instant::now();
             let result = defeature(&mut scratch, solid, &faces);
             let ms = millis(started);
             let detail = format!("{kind}, {} faces", faces.len());
-            match result {
+            let row = match result {
                 Ok(result) => {
                     let (status, reason) = judge_built(&scratch, result);
                     Row::new(key, status, ms).detail(detail).reason(reason)
@@ -285,7 +299,49 @@ fn delete_features(
                 Err(error) => Row::new(key, Status::Refused, ms)
                     .detail(detail)
                     .reason(Some(error.to_string())),
-            }
+            };
+            [
+                row,
+                delete_faces_row(
+                    topo,
+                    solid,
+                    &faces,
+                    kind,
+                    &format!("{prefix}/x{k}/delete_faces"),
+                ),
+            ]
         })
         .collect()
+}
+
+/// Delete `faces` with `delete_faces` on a copy of the import normalized to
+/// elementary carriers where the normalization accepts it.
+fn delete_faces_row(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    kind: &str,
+    key: &str,
+) -> Row {
+    let mut scratch = topo.clone();
+    let started = Instant::now();
+    let normalized = normalize_to_elementary(&mut scratch, solid, NormalizeOptions::default())
+        .map_or_else(
+            |_| "as imported".to_owned(),
+            |report| format!("normalized {} faces", report.faces.len()),
+        );
+    let result = delete_faces(&mut scratch, solid, faces);
+    let ms = millis(started);
+    let detail = format!("{kind}, {} faces, {normalized}", faces.len());
+    match result {
+        Ok(result) => {
+            let (status, reason) = judge_built(&scratch, result.solid);
+            Row::new(key.to_owned(), status, ms)
+                .detail(format!("{detail}, by {}", result.route.as_str()))
+                .reason(reason)
+        }
+        Err(error) => Row::new(key.to_owned(), Status::Refused, ms)
+            .detail(detail)
+            .reason(Some(error.to_string())),
+    }
 }
