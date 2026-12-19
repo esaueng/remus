@@ -10,6 +10,8 @@ use remus_topology::explorer::{solid_faces, solid_vertices};
 use remus_topology::face::{Face, FaceSurface};
 use remus_topology::solid::SolidId;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod interference;
 mod point;
 pub use point::{point_to_material_distance, points_to_material_distance};
 
@@ -43,14 +45,24 @@ pub fn material_distance(
 ) -> Result<DistanceResult, OperationsError> {
     let a = Body::prepare(topo, solid_a)?;
     let b = Body::prepare(topo, solid_b)?;
-    for (source, target) in [(&a, &b), (&b, &a)] {
+    prepared_distance(topo, solid_a, solid_b, &a, &b)
+}
+
+fn prepared_distance(
+    topo: &Topology,
+    solid_a: SolidId,
+    solid_b: SolidId,
+    a: &Body<'_>,
+    b: &Body<'_>,
+) -> Result<DistanceResult, OperationsError> {
+    for (source, target) in [(a, b), (b, a)] {
         for &p in &source.vertices {
             if target.strictly_inside(p) {
                 return Ok(common(p));
             }
         }
     }
-    if let Some(p) = shared_interior(&a, &b) {
+    if let Some(p) = shared_interior(a, b) {
         return Ok(common(p));
     }
     let boundary = solid_to_solid_distance(topo, solid_a, solid_b)?;
@@ -119,7 +131,7 @@ pub fn material_distance(
     // Disjoint boundaries: membership is constant on each connected
     // component. Cover all components (including every cavity) by testing
     // their vertices. Overlap would put some boundary in the other body.
-    for (source, target) in [(&a, &b), (&b, &a)] {
+    for (source, target) in [(a, b), (b, a)] {
         let triangles = target.triangles(topo)?;
         for &p in &source.vertices {
             if inside_polyhedron(&triangles, p)? {

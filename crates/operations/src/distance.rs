@@ -9,34 +9,11 @@
 //! Solid-pair minima require supported global certificates; unsupported
 //! curved pairs return a typed error.
 
-#![allow(
-    clippy::many_single_char_names,
-    clippy::similar_names,
-    clippy::suboptimal_flops,
-    clippy::needless_range_loop,
-    clippy::cast_precision_loss,
-    clippy::doc_markdown,
-    clippy::module_name_repetitions,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation,
-    clippy::manual_let_else,
-    clippy::needless_pass_by_value,
-    clippy::imprecise_flops
-)]
-
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::face::FaceId;
 use remus_topology::solid::SolidId;
-
-mod boundary;
-pub use boundary::{nearest_boundary_curvatures, solid_boundary_normals};
-mod material;
-pub(crate) use material::native_torus;
-#[cfg(test)]
-mod maximum_tests;
-pub use material::{material_distance, point_to_material_distance, points_to_material_distance};
 
 pub use remus_check::distance::maximum::{MaximumDistanceError, MaximumDistanceResult};
 
@@ -214,7 +191,7 @@ pub fn point_to_edge(
 
 /// Shared trim-aware narrow phase. NURBS surfaces and trims retain the documented
 /// local numerical estimates; they do not certify a solid-to-solid minimum.
-pub(crate) fn point_to_face_distance(
+pub fn point_to_face_distance(
     topo: &Topology,
     point: Point3,
     face_id: FaceId,
@@ -231,7 +208,7 @@ pub(crate) fn point_to_face_distance(
 }
 
 /// Point-in-polygon test for 3D (projecting to 2D).
-pub(crate) fn point_in_polygon_3d(point: &Point3, polygon: &[Point3], normal: &Vec3) -> bool {
+pub fn point_in_polygon_3d(point: &Point3, polygon: &[Point3], normal: &Vec3) -> bool {
     use remus_math::predicates::point_in_polygon;
     use remus_math::vec::Point2;
 

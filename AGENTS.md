@@ -822,6 +822,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Distance queries | `distance.rs` |
 | Differential geometry of oriented trimmed solid boundaries and finite ruled bands with circular rims | `distance/boundary.rs`, `distance/boundary/band.rs` |
 | Closed-material clearance, containment witnesses, and batched point projection | `distance/material.rs`, `distance/material/point.rs` |
+| Native solid interference, material gap and shared volume | `distance/material/interference.rs`, `boolean/interference.rs`, `boolean/interference/tests.rs` |
 | Independent global maximum-distance oracles (tests) | `distance/maximum_tests.rs` |
 | Tessellation | `tessellate/` (mod, face, planar, nonplanar, nurbs, solid, edge_sampling, mesh_ops, tests, tests/face_cache, tests/mesh_oracles, tests/mutation_oracles) |
 | A scoped triangle allowance (`with_triangle_allowance`) for the meshes whose size is known before they are made: the analytic grids every cylinder, cone, sphere and torus band is meshed into (exactly), and planar triangulations (a simple outline's samples less two, two more per hole; an outline that is not simple charged what it took once made); one that would pass it is declined, with an error, before it is made (the overlap veto's refined levels hold their side's remaining triangles); NURBS patches and curved chart triangulations are not held to it; exact counts for every row kind, bit-identical meshes within it, scopes restored on exit, no effect outside a scope (tests) | `tessellate/planar.rs` |

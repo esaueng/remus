@@ -1,10 +1,13 @@
 //! Differential geometry of a valid, oriented solid's trimmed boundary.
 
-use super::{FaceId, Point3, SolidId, Tolerance, Topology, Vec3, native_torus};
+use super::native_torus;
 use crate::OperationsError;
 use remus_check::analyze::curvature::surface_curvature;
+use remus_math::tolerance::Tolerance;
+use remus_math::vec::{Point3, Vec3};
 use remus_topology::edge::EdgeCurve;
 use remus_topology::face::FaceSurface;
+use remus_topology::{FaceId, SolidId, Topology};
 
 mod band;
 use band::Band;

@@ -51,6 +51,8 @@ pub use reuse::{
     clear_measurement_reuse, enable_default_measurement_reuse, enable_measurement_reuse,
     measurement_reuse_stats, set_measurement_reuse_enabled, set_measurement_reuse_limits,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use volume::qualified_face_integral_volume;
 pub(crate) use volume::{
     faces_signed_volume, gauss_unqualified_face, negligible_volume, shell_signed_volume,
     volume_tessellation_deflection,
