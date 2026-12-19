@@ -1133,6 +1133,20 @@ mod tests {
         let from = fast.evaluate(5e-16).x();
         let to = fast.evaluate(0.001).x();
         line_check(&fast, (5e-16, 0.001), from, to).unwrap();
+        // The third re-check's witness: knots unclamped at the right, its
+        // domain [0, 1] running from x = 0 to x = 1.5.
+        let unclamped = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(2.0, 0.0, 0.0),
+            ],
+            vec![1.0; 3],
+        )
+        .unwrap();
+        line_check(&unclamped, (0.0, 1.0), 0.0, 1.5).unwrap();
         // A quadratic running along x unevenly, trimmed inside one span,
         // and placed far out.
         let quadratic = |offset: f64| {

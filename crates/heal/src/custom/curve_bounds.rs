@@ -99,32 +99,50 @@ pub(super) fn trimmed_piece_poles(curve: &NurbsCurve, (t0, t1): (f64, f64)) -> O
     if knots.len() != homogeneous.len() + degree + 1 {
         return None;
     }
-    let (knots, homogeneous) = insert_to_degree(knots, homogeneous, degree, low)?;
-    let (knots, homogeneous) = insert_to_degree(knots, homogeneous, degree, high)?;
-    // With `low` at multiplicity at least `degree`, the piece from it starts
-    // at the pole `degree` before its last copy; the piece up to `high`
-    // ends at the pole before its first copy.
-    #[allow(clippy::float_cmp)]
-    let first = knots
-        .iter()
-        .rposition(|&knot| knot == low)?
-        .checked_sub(degree)?;
-    #[allow(clippy::float_cmp)]
-    let last = knots
-        .iter()
-        .position(|&knot| knot == high)?
-        .checked_sub(1)?;
-    if first > last {
-        return None;
-    }
+    // Cut off what lies below `low`; then, on the curve run backwards
+    // (knots negated, exactly), what lies above `high`. Each cut so falls at
+    // the start of a span, where the insertion finds it even at a domain
+    // end the knot vector does not clamp.
+    let (knots, homogeneous) = cut_below(knots, homogeneous, degree, low)?;
+    let (knots, homogeneous) = reversed(knots, homogeneous);
+    let (knots, homogeneous) = cut_below(knots, homogeneous, degree, -high)?;
+    let (_, homogeneous) = reversed(knots, homogeneous);
     homogeneous
-        .get(first..=last)?
         .iter()
         .map(|&[x, y, z, weight]| {
             (weight.is_finite() && weight > 0.0)
                 .then(|| Point3::new(x / weight, y / weight, z / weight))
         })
         .collect()
+}
+
+/// The knots and homogeneous poles of the curve from `u` on: `u` inserted
+/// to multiplicity `degree`, then everything before the pole `degree`
+/// before its last copy dropped (the knot vector stays one pole count
+/// plus `degree + 1` long, its domain now starting at `u`).
+fn cut_below(
+    knots: Vec<f64>,
+    poles: Vec<[f64; 4]>,
+    degree: usize,
+    u: f64,
+) -> Option<(Vec<f64>, Vec<[f64; 4]>)> {
+    let (knots, poles) = insert_to_degree(knots, poles, degree, u)?;
+    #[allow(clippy::float_cmp)]
+    let first = knots
+        .iter()
+        .rposition(|&knot| knot == u)?
+        .checked_sub(degree)?;
+    let kept_knots = knots.get(first..)?.to_vec();
+    let kept_poles = poles.get(first..)?.to_vec();
+    (!kept_poles.is_empty() && kept_knots.len() == kept_poles.len() + degree + 1)
+        .then_some((kept_knots, kept_poles))
+}
+
+/// The same curve run backwards: knots negated in reverse order (exact),
+/// poles reversed.
+fn reversed(knots: Vec<f64>, mut poles: Vec<[f64; 4]>) -> (Vec<f64>, Vec<[f64; 4]>) {
+    poles.reverse();
+    (knots.iter().rev().map(|&knot| -knot).collect(), poles)
 }
 
 /// Knots and homogeneous poles with `u` inserted until it has multiplicity
@@ -385,6 +403,30 @@ mod tests {
             assert!((poles[0] - curve.evaluate(low)).length() < 1e-12);
             assert!((poles[poles.len() - 1] - curve.evaluate(high)).length() < 1e-12);
         }
+        // The third re-check's witness: knots unclamped at the right, domain
+        // [0, 1], running from x = 0 to x = 1.5.
+        let unclamped = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(2.0, 0.0, 0.0),
+            ],
+            vec![1.0; 3],
+        )
+        .unwrap();
+        for trim in [(0.0, 1.0), (0.2, 1.0), (0.2, 0.7)] {
+            let poles = trimmed_piece_poles(&unclamped, trim).unwrap();
+            assert!(
+                (poles[0] - unclamped.evaluate(trim.0)).length() < 1e-12,
+                "{trim:?}"
+            );
+            assert!(
+                (poles[poles.len() - 1] - unclamped.evaluate(trim.1)).length() < 1e-12,
+                "{trim:?}"
+            );
+        }
         // The re-check's witness: a cut 5e-16 from the start knot of a
         // segment 1e10 long lies 5e-6 along it, and is made there.
         let fast = NurbsCurve::new(
@@ -411,10 +453,12 @@ mod tests {
         .unwrap();
         for trim in [(0.25, 0.75), (0.75, 0.25)] {
             let poles = trimmed_piece_poles(&segment, trim).unwrap();
-            let xs: Vec<f64> = poles.iter().map(|pole| pole.x()).collect();
-            assert_eq!(xs, vec![0.25, 0.75]);
+            assert_eq!(poles.len(), 2);
+            assert!((poles[0].x() - 0.25).abs() < 1e-15, "{poles:?}");
+            assert!((poles[1].x() - 0.75).abs() < 1e-15, "{poles:?}");
         }
-        // At the domain's ends and within rounding of them, nothing is cut.
+        // At the domain's ends nothing is cut, and a cut however near one is
+        // made where it lies.
         assert_eq!(trimmed_piece_poles(&segment, (0.0, 1.0)).unwrap().len(), 2);
         assert_eq!(
             trimmed_piece_poles(&segment, (1e-17, 1.0 - 1e-17))
