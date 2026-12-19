@@ -15,16 +15,23 @@
 //!    Edges are read as their sample polygons, and a crossing within a
 //!    margin of a face's boundary (a ten-thousandth of the part's diagonal)
 //!    is not counted. Curved result faces are not read here.
+//! 5. **Cavities.** Every inner shell of the result lies inside its outer
+//!    shell: a point of each is classified against the outer shell alone.
+//!    The routes carry a source's cavities over unchanged, and a closure that
+//!    pulls the outer boundary in (a pad holding a sealed void) could leave
+//!    one outside, still subtracting from the volume.
 
 use std::collections::BTreeSet;
 
+use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeId;
 use remus_topology::face::{FaceId, FaceSurface};
-use remus_topology::solid::SolidId;
+use remus_topology::solid::{Solid, SolidId};
 
 use crate::OperationsError;
+use crate::copy::copy_solid_between_with_entity_map;
 use crate::error_payloads::DeleteFacesError;
 
 /// Deflection of the check mesh, relative to the part's diagonal.
@@ -155,7 +162,58 @@ pub(super) fn check(
         }
     }
 
-    intrusion(topo, result, diagonal * INTRUSION_MARGIN).map_err(|reason| failed(route, reason))
+    intrusion(topo, result, diagonal * INTRUSION_MARGIN).map_err(|reason| failed(route, reason))?;
+    cavities_inside(topo, result, diagonal * MESH_DEFLECTION).map_err(|reason| failed(route, reason))
+}
+
+/// Every inner shell of `solid` lies inside its outer shell.
+///
+/// A source's cavities are disjoint from each other and from its outer
+/// shell, and no route touches them, so one point of each decides it: a
+/// vertex of its first face, classified against a copy of the outer shell
+/// alone. Anything but strictly inside refuses.
+fn cavities_inside(topo: &Topology, solid: SolidId, deflection: f64) -> Result<(), String> {
+    let read = |error: &dyn std::fmt::Display| format!("the cavity check could not run: {error}");
+    if topo.solid(solid).map_err(|e| read(&e))?.inner_shells().is_empty() {
+        return Ok(());
+    }
+    let mut scratch = Topology::new();
+    let copied = copy_solid_between_with_entity_map(topo, &mut scratch, solid).map_err(|e| read(&e))?;
+    let copy = scratch.solid(copied.solid).map_err(|e| read(&e))?;
+    let outer = copy.outer_shell();
+    let inner = copy.inner_shells().to_vec();
+    let outer_only = scratch.add_solid(Solid::new(outer, Vec::new()));
+    let tolerance = Tolerance::new().linear;
+    for shell in inner {
+        let face = scratch
+            .shell(shell)
+            .map_err(|e| read(&e))?
+            .faces()
+            .first()
+            .copied()
+            .ok_or_else(|| "the result has an empty cavity shell".to_string())?;
+        let vertex = remus_topology::explorer::face_vertices(&scratch, face)
+            .map_err(|e| read(&e))?
+            .first()
+            .copied()
+            .ok_or_else(|| "the result has a cavity face with no vertex".to_string())?;
+        let point = scratch.vertex(vertex).map_err(|e| read(&e))?.point();
+        let side = crate::classify::classify_point_robust(
+            &scratch, outer_only, point, deflection, tolerance,
+        )
+        .map_err(|e| read(&e))?;
+        if side != crate::classify::PointClassification::Inside {
+            return Err(format!(
+                "a cavity of the result lies {} its outer shell",
+                if side == crate::classify::PointClassification::Outside {
+                    "outside"
+                } else {
+                    "against"
+                }
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// An edge of `solid` crossing the interior of a planar face it does not

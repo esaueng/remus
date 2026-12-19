@@ -324,6 +324,74 @@ fn pad_deletes_to_the_block() {
     );
 }
 
+/// A pad on the block with a sealed box void at `lo`..`hi`, and the pad's
+/// five outer faces.
+fn pad_with_void(topo: &mut Topology, lo: [f64; 3], hi: [f64; 3]) -> (SolidId, Vec<FaceId>) {
+    let blank = block(topo);
+    let pad = tool(topo, [30.0, 20.0, 20.0], [70.0, 40.0, 30.0]);
+    let padded = boolean(topo, BooleanOp::Fuse, blank, pad).unwrap();
+    let void = tool(topo, lo, hi);
+    let solid = boolean(topo, BooleanOp::Cut, padded, void).unwrap();
+    let inner = topo.solid(solid).unwrap().inner_shells().to_vec();
+    assert_eq!(inner.len(), 1, "the void is a cavity");
+    let cavity: Vec<FaceId> = topo.shell(inner[0]).unwrap().faces().to_vec();
+    let faces: Vec<FaceId> = faces_in(topo, solid, [29.9, 19.9, 19.9], [70.1, 40.1, 30.1])
+        .into_iter()
+        .filter(|face| !cavity.contains(face))
+        .collect();
+    assert_eq!(faces.len(), 5, "pad faces");
+    (solid, faces)
+}
+
+#[test]
+fn pad_holding_a_cavity_is_refused_unchanged() {
+    // Deleting the pad pulls the top back to z = 20, which would leave the
+    // void (z 23..27) outside the body while it still subtracts from it.
+    let mut topo = Topology::new();
+    let (solid, faces) = pad_with_void(&mut topo, [45.0, 25.0, 23.0], [55.0, 35.0, 27.0]);
+    let before = fingerprint(&topo, solid);
+    let error = refusal(delete_faces(&mut topo, solid, &faces));
+    assert!(
+        !matches!(error, DeleteFacesError::InvalidSelection { .. }),
+        "{error}"
+    );
+    assert_eq!(fingerprint(&topo, solid), before);
+}
+
+#[test]
+fn pad_deletes_keeping_a_cavity_in_the_block() {
+    let mut topo = Topology::new();
+    let (solid, faces) = pad_with_void(&mut topo, [45.0, 25.0, 5.0], [55.0, 35.0, 15.0]);
+    let result = delete_faces(&mut topo, solid, &faces).unwrap();
+    assert_eq!(result.route, DeleteRoute::Closure);
+    assert_eq!(
+        topo.solid(result.solid).unwrap().inner_shells().len(),
+        1,
+        "the cavity is kept"
+    );
+    let volume = solid_volume(&topo, result.solid, 0.05).unwrap();
+    let expected = BLOCK_VOLUME - 10.0 * 10.0 * 10.0;
+    assert!(
+        (volume - expected).abs() < 1e-6 * expected,
+        "volume {volume}, expected {expected}"
+    );
+    assert_eq!(
+        classify(&topo, result.solid, Point3::new(50.0, 30.0, 10.0)),
+        PointClassification::Outside,
+        "the void stays empty"
+    );
+    assert_eq!(
+        classify(&topo, result.solid, Point3::new(50.0, 30.0, 18.0)),
+        PointClassification::Inside,
+        "material over the void"
+    );
+    assert_eq!(
+        classify(&topo, result.solid, Point3::new(50.0, 30.0, 25.0)),
+        PointClassification::Outside,
+        "the pad is gone"
+    );
+}
+
 #[test]
 fn through_hole_deletes_to_the_block() {
     let mut topo = Topology::new();
@@ -394,12 +462,13 @@ fn chamfer_deletes_to_the_block() {
     );
 }
 
-/// What a refusal must leave alone: every slot of the arena and the source
-/// solid's STEP text.
-fn fingerprint(topo: &Topology, solid: SolidId) -> (String, usize) {
+/// What a refusal must leave alone: every live entity of the arena and the
+/// source solid's STEP text. (The allocated slot count is a high-water mark
+/// that rises even across a rolled-back attempt, so it is not compared.)
+fn fingerprint(topo: &Topology, solid: SolidId) -> (String, String) {
     (
         remus_io::step::writer::write_step(topo, &[solid]).unwrap(),
-        topo.allocated_slot_count(),
+        remus_topology::topology::live_state(topo),
     )
 }
 
