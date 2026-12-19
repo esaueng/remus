@@ -25,6 +25,7 @@ use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::Vertex;
 
+use crate::classifier::sphere_patch::SphereTrim;
 use crate::ds::{GfaArena, Interference, IntersectionCurveDS, Pave, PaveBlock};
 use crate::error::AlgoError;
 
@@ -644,6 +645,31 @@ fn perform_seeded(
     let tol = context.tolerance;
     let faces_a = remus_topology::explorer::solid_faces(topo, solid_a)?;
     let faces_b = remus_topology::explorer::solid_faces(topo, solid_b)?;
+
+    // How each solid winds its faces' loops, which the sphere faces'
+    // hemispheres (the boxes below, the extents, the split-circle writer)
+    // and trims are read with; read only for a solid with a sphere face.
+    let winds = |faces: &[FaceId]| -> Result<Option<bool>, AlgoError> {
+        let mut any_sphere = false;
+        for &face in faces {
+            any_sphere |= matches!(topo.face(face)?.surface(), FaceSurface::Sphere(_));
+        }
+        Ok(any_sphere
+            .then(|| crate::classifier::faces_wind_left(topo, faces))
+            .flatten())
+    };
+    let winds_a = winds(&faces_a)?;
+    let winds_b = winds(&faces_b)?;
+    let mut windings = DetHashMap::default();
+    for (faces, left) in [(&faces_a, winds_a), (&faces_b, winds_b)] {
+        let Some(left) = left else { continue };
+        for &face in faces {
+            if matches!(topo.face(face)?.surface(), FaceSurface::Sphere(_)) {
+                windings.insert(face, left);
+            }
+        }
+    }
+    let _windings = SphereWindingScope::enter(windings);
 
     // Pre-compute face AABBs for rejection. A face of `a` whose conservative
     // box misses every face of `b` keeps that box instead: every pair it
@@ -1397,7 +1423,16 @@ fn perform_seeded(
                             closed_circle_boundary_crossings(topo, fa, fb, circle, tol)?;
                         if crossings.len() >= 2 {
                             emit_split_circle_arcs(
-                                topo, arena, fa, fb, &raw, circle, &crossings, &contacts, tol,
+                                topo,
+                                arena,
+                                fa,
+                                fb,
+                                &raw,
+                                circle,
+                                &crossings,
+                                &contacts,
+                                [winds_a, winds_b],
+                                tol,
                             )?;
                             continue;
                         }
@@ -8616,12 +8651,61 @@ fn conic_arc_axis_extrema(curve: &EdgeCurve, t0: f64, t1: f64) -> Vec<Point3> {
     out
 }
 
+thread_local! {
+    /// The loop windings of the solids whose phase-FF pass is open on this
+    /// thread, by sphere face, innermost pass last (see
+    /// [`SphereWindingScope`]).
+    static SPHERE_WINDINGS: std::cell::RefCell<Vec<DetHashMap<FaceId, bool>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How the solids of one phase-FF pass wind their faces' loops, read by
+/// [`sphere_region_axis`] for their sphere faces while the scope is open: a
+/// sphere face's hemisphere is the side its solid winds its stored loops,
+/// which one loop cannot tell. A sphere face of a solid whose winding is
+/// not measured (no planar loop, or two that disagree) is absent, and is
+/// read on the left.
+struct SphereWindingScope;
+
+impl SphereWindingScope {
+    fn enter(windings: DetHashMap<FaceId, bool>) -> Self {
+        SPHERE_WINDINGS.with(|stack| stack.borrow_mut().push(windings));
+        Self
+    }
+}
+
+impl Drop for SphereWindingScope {
+    fn drop(&mut self) {
+        SPHERE_WINDINGS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+/// Whether `face_id`'s solid winds its stored loops on their left, in the
+/// innermost open [`SphereWindingScope`]; `None` outside a scope or for a
+/// face of a solid whose winding is not measured.
+fn scoped_sphere_winding(face_id: FaceId) -> Option<bool> {
+    SPHERE_WINDINGS.with(|stack| stack.borrow().last().and_then(|w| w.get(&face_id).copied()))
+}
+
 /// Pole-side axis of a spherical face, from its boundary winding: the summed
 /// `(midpoint − center) × chord` over the outer wire points from the sphere
-/// center into the face's hemisphere (negated for a reversed face). Returns
-/// `None` when the wire is degenerate or near-planar through the center, so the
-/// side is ambiguous. Shared by the broad-phase AABB and the section in-both
-/// filter so the two stay consistent.
+/// center into the face's hemisphere when its solid winds its faces on the
+/// left of their stored loops, reversed or not (a reversed face keeps its
+/// stored loops, and the side they wind is read against the stored outward
+/// sphere normal, as the classifiers read it since remus#2305), and away
+/// from it when the solid winds them on the right. The winding is the one
+/// the open [`SphereWindingScope`] measured for the face's solid; a face
+/// without one (a ball or a hollow ball has no planar face to measure it) is
+/// read on the left, the side every boolean result and primitive keeps.
+/// Negating the axis for every reversed face picked the opposite hemisphere
+/// for a ball cut out of a block or out of a larger ball (a dimple, a
+/// cavity), so a plane through it was never sectioned against it. Returns
+/// `None` when the wire is degenerate or near-planar through the center, so
+/// the side is ambiguous. Shared by the
+/// broad-phase AABB and the section in-both filter so the two stay
+/// consistent.
 fn sphere_region_axis(
     topo: &Topology,
     face_id: FaceId,
@@ -8663,11 +8747,11 @@ fn sphere_region_axis(
         return Ok(None);
     }
     // Summed (midpoint − center) × chord around the closed loop ≈ 2·(area
-    // vector): its direction is the face's outward pole axis (negated for a
-    // reversed face). The cross products have units of length^2, so the
-    // degeneracy threshold is derived from the input magnitudes: `scale` sums
-    // each term's bound (|mid − center| · |chord|); a near-planar-through-center
-    // loop (ambiguous side) leaves `axis` small relative to it.
+    // vector): its direction is the face's outward pole axis. The cross
+    // products have units of length^2, so the degeneracy threshold is derived
+    // from the input magnitudes: `scale` sums each term's bound
+    // (|mid − center| · |chord|); a near-planar-through-center loop
+    // (ambiguous side) leaves `axis` small relative to it.
     let mut axis = Vec3::new(0.0, 0.0, 0.0);
     let mut scale = 0.0;
     let count = pts.len();
@@ -8680,14 +8764,12 @@ fn sphere_region_axis(
         scale += radial.length() * chord.length();
         axis += radial.cross(chord);
     }
-    if face.is_reversed() {
-        axis = axis * -1.0;
-    }
     let len = axis.length();
     if scale < tol.linear * tol.linear || len < scale * tol.linear {
         return Ok(None);
     }
-    Ok(Some(axis * (1.0 / len)))
+    let left = scoped_sphere_winding(face_id).unwrap_or(true);
+    Ok(Some(axis * (if left { 1.0 } else { -1.0 } / len)))
 }
 
 /// True when every edge of the face has zero spatial extent (a degenerate seam
@@ -12538,6 +12620,7 @@ fn emit_split_circle_arcs(
     circle: &remus_math::curves::Circle3D,
     crossings: &[(f64, Point3)],
     contacts: &PlaneFaceContacts,
+    shell_left: [Option<bool>; 2],
     tol: Tolerance,
 ) -> Result<(), AlgoError> {
     // The raw full-circle domain is part of the writer contract even though
@@ -12640,6 +12723,28 @@ fn emit_split_circle_arcs(
     let side_a = sphere_side(face_a)?;
     let side_b = sphere_side(face_b)?;
     let side_eps = tol.linear * 10.0;
+    // The hemisphere is only a bound: a sphere face trimmed further (an
+    // elbow's joint, the quarter of a ball outside two crossing pipes) holds
+    // points of its hemisphere it does not cover, and a bore's circle across
+    // the pipe beside it kept an arc off the face, which the splitter could
+    // not place. A face bounded by circle arcs on its sphere is read exactly
+    // (the walk the ray classifier reads its hits with, on the side its
+    // solid winds its loops); a point within the band of its boundary, or
+    // one no walk decides, keeps the bound's answer, as does a face of a
+    // solid whose winding is not read.
+    let sphere_trim = |fid: FaceId, left: Option<bool>| -> Result<Option<SphereTrim>, AlgoError> {
+        let face = topo.face(fid)?;
+        let (FaceSurface::Sphere(sphere), Some(left)) = (face.surface(), left) else {
+            return Ok(None);
+        };
+        SphereTrim::build(topo, face, sphere, left)
+    };
+    let trim_a = sphere_trim(face_a, shell_left[0])?;
+    let trim_b = sphere_trim(face_b, shell_left[1])?;
+    let off_trim = |trim: &Option<SphereTrim>, p: Point3| {
+        trim.as_ref()
+            .is_some_and(|t| !t.near_boundary(p, side_eps) && t.contains(p) == Some(false))
+    };
     let in_both = |p: Point3| -> bool {
         let a_ok = bbox_a.as_ref().is_none_or(|b| b.contains_point(p));
         let b_ok = bbox_b.as_ref().is_none_or(|b| b.contains_point(p));
@@ -12647,7 +12752,11 @@ fn emit_split_circle_arcs(
             side.as_ref()
                 .is_none_or(|(c, axis)| (p - *c).dot(*axis) >= -side_eps)
         };
-        a_ok && b_ok && side_ok(&side_a) && side_ok(&side_b)
+        a_ok && b_ok
+            && side_ok(&side_a)
+            && side_ok(&side_b)
+            && !off_trim(&trim_a, p)
+            && !off_trim(&trim_b, p)
     };
     // The boxes are a necessary condition only. A disc's box holds its
     // corners, so a span from a cap's rim to a split point just past it (the
@@ -14814,6 +14923,7 @@ mod tests {
             &circle,
             &crossings,
             &PlaneFaceContacts::default(),
+            [None, None],
             Tolerance::default(),
         )
         .unwrap();
@@ -14874,6 +14984,7 @@ mod tests {
                 &circle,
                 &crossings,
                 &PlaneFaceContacts::default(),
+                [None, None],
                 Tolerance::default(),
             )
             .unwrap_err();
@@ -15675,6 +15786,58 @@ mod tests {
         // The equatorial circle's plane normal is ±z; sampling recovers it.
         assert!(axis.z().abs() > 0.99, "axis not aligned with z: {axis:?}");
         assert!(axis.x().abs() < 0.05 && axis.y().abs() < 0.05);
+    }
+
+    /// The pole axis of a sphere cap above `z = 3`, its rim wound
+    /// counterclockwise about `+z`, follows its solid's measured winding:
+    /// north when the solid winds its faces on the left of their stored
+    /// loops, south on the right, reversed or not. A face whose solid's
+    /// winding is not measured (no planar face) is read on the left; reading
+    /// a reversed one as south lost a hollow ball's cavity (#2511 re-check).
+    #[test]
+    fn sphere_region_axis_follows_its_solids_winding() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::SphericalSurface;
+        use remus_topology::face::Face;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        let centre = Point3::new(0.0, 0.0, 0.0);
+        for reversed in [false, true] {
+            for (winding, north) in [(None, true), (Some(true), true), (Some(false), false)] {
+                let mut topo = Topology::default();
+                let rim = Circle3D::new(
+                    Point3::new(0.0, 0.0, 3.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    27f64.sqrt(),
+                )
+                .unwrap();
+                let v0 = topo.add_vertex(Vertex::new(rim.evaluate(0.0), 1e-7));
+                let mut edge = Edge::new(v0, v0, EdgeCurve::Circle(rim));
+                edge.set_trim(Some((0.0, std::f64::consts::TAU)));
+                let edge = topo.add_edge(edge);
+                let wire =
+                    topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+                let sphere = SphericalSurface::new(centre, 6.0).unwrap();
+                let mut face = Face::new(wire, vec![], FaceSurface::Sphere(sphere));
+                face.set_reversed(reversed);
+                let face = topo.add_face(face);
+                let mut windings = DetHashMap::default();
+                if let Some(left) = winding {
+                    windings.insert(face, left);
+                }
+                let axis = {
+                    let _scope = SphereWindingScope::enter(windings);
+                    sphere_region_axis(&topo, face, centre, Tolerance::default())
+                        .unwrap()
+                        .unwrap()
+                };
+                assert!(
+                    (axis.z() - if north { 1.0 } else { -1.0 }).abs() < 1e-9,
+                    "reversed {reversed}, winding {winding:?}: axis {axis:?}"
+                );
+                // The scope closes with its guard.
+                assert_eq!(scoped_sphere_winding(face), None);
+            }
+        }
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //!
 //! The native root causes and oracles are in
 //! `crates/operations/tests/regress_concentric_ball_shell.rs` (the bowl's
-//! hollow ball). Here each plan must build through `executeBatch` and
+//! hollow ball) and `regress_sphere_jointed_elbow.rs` (the sphere-jointed
+//! pipe elbow). Here each plan must build through `executeBatch` and
 //! `executeBatchV2`, validate, mesh watertight, meet its closed form and
 //! classify its probes.
 
@@ -12,7 +13,7 @@
 
 use std::f64::consts::PI;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::batch_plan_support::Plan;
 
@@ -37,6 +38,52 @@ fn hollow_ball() {
                 ([0.0, 0.0, -48.5], true),
                 ([0.0, 0.0, 0.0], false),
                 ([0.0, 0.0, 51.0], false),
+            ],
+        );
+    }
+}
+
+/// The steps of a pipe elbow joined by a ball: pipes of radius `r` along
+/// `+z` and `+x`, length 50, and the ball, fused in one call. Step indices
+/// start at `base`.
+fn sphere_elbow(base: usize, r: f64) -> Vec<(&'static str, Value)> {
+    vec![
+        ("makeCylinder", json!({"radius": r, "height": 50})),
+        ("makeCylinder", json!({"radius": r, "height": 50})),
+        (
+            "rotate",
+            json!({"solid": format!("${}", base + 1), "axis": "y", "degrees": 90}),
+        ),
+        ("makeSphere", json!({"radius": r})),
+        (
+            "fuseAll",
+            json!({"solids": [format!("${base}"), format!("${}", base + 1), format!("${}", base + 3)]}),
+        ),
+    ]
+}
+
+/// `pipe-elbow-0`: the sphere-jointed elbow bored by the same shape at a
+/// smaller radius. Two pipes less the quarter Steinmetz bicylinder they
+/// share, plus the quarter ball outside both.
+#[test]
+fn sphere_jointed_pipe_elbow() {
+    let elbow = |r: f64| 2.0 * PI * r * r * 50.0 - 4.0 * r.powi(3) / 3.0 + PI * r.powi(3) / 3.0;
+    for v2 in [false, true] {
+        let mut plan = Plan::new(v2);
+        let mut steps = sphere_elbow(0, 12.5);
+        steps.extend(sphere_elbow(5, 10.5));
+        steps.push(("cut", json!({"solidA": "$4", "solidB": "$9"})));
+        let part = plan.run(&steps);
+        plan.check(
+            "sphere elbow",
+            &part,
+            elbow(12.5) - elbow(10.5),
+            1e-9,
+            &[
+                ([11.5, 0.0, 25.0], true),
+                ([0.0, 0.0, 25.0], false),
+                ([-8.0, -8.0, -1.0], true),
+                ([-4.0, 0.0, -4.0], false),
             ],
         );
     }

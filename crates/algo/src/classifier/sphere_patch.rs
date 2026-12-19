@@ -8,11 +8,15 @@
 //! above `z = 1` then cut below `z = -1` dropped the closing disc).
 //!
 //! The face lies on one side of every one of its loops, looking down its
-//! normal (the outward sphere normal, flipped for a reversed face). No single
-//! loop says which side, so the side is read off the shell: in a consistently
-//! oriented shell every face lies on the same side of its loops, and a planar
-//! face measures that side exactly (its loop's vector area against its
-//! effective normal). From the query point, walk a great circle and find the
+//! stored surface normal (the outward sphere normal) whether or not it is
+//! reversed: a reversed face traverses each loop edge the other way and turns
+//! its normal over, and the two flips cancel (as the check crate's
+//! `sphere_arcs` reads it since remus#2305; reading the side against the
+//! effective normal turned a reversed sphere face, a dimple or a cavity,
+//! inside out). No single loop says which side, so the side is read off the
+//! shell: in a consistently oriented shell every face lies on the same side
+//! of its stored loops, and a planar face measures that side exactly (its
+//! loop's vector area against its stored plane normal). From the query point, walk a great circle and find the
 //! first boundary arc it crosses: the point is inside exactly when the walk
 //! leaves the face there. Every crossing is a closed-form circle-circle event
 //! on the sphere, so no chord approximates the boundary. A walk that meets a
@@ -103,7 +107,7 @@ impl TrimArc {
 /// Every boundary arc of a sphere face whose edges are all circles on its
 /// sphere.
 #[derive(Debug, Clone)]
-pub(super) struct SphereTrim {
+pub struct SphereTrim {
     center: Point3,
     radius: f64,
     /// `1` when the face lies left of its loops looking down the outward
@@ -113,10 +117,11 @@ pub(super) struct SphereTrim {
 }
 
 impl SphereTrim {
-    /// The trim of `face`, whose shell lies left of its loops looking down
-    /// each face's effective normal when `shell_left`. `None` when an edge is
-    /// not a circle on the sphere or a domain is invalid.
-    pub(super) fn build(
+    /// The trim of `face`, whose shell lies left of its stored loops looking
+    /// down each face's stored surface normal when `shell_left`, reversed or
+    /// not. `None` when an edge is not a circle on the sphere or a domain is
+    /// invalid.
+    pub fn build(
         topo: &Topology,
         face: &Face,
         sphere: &SphericalSurface,
@@ -172,23 +177,22 @@ impl SphereTrim {
         if arcs.is_empty() {
             return Ok(None);
         }
-        let reversed = if face.is_reversed() { -1.0 } else { 1.0 };
         Ok(Some(Self {
             center: sphere.center(),
             radius: sphere.radius(),
-            sense: if shell_left { reversed } else { -reversed },
+            sense: if shell_left { 1.0 } else { -1.0 },
             arcs,
         }))
     }
 
     /// Whether `point` lies within `eps` of a boundary arc.
-    pub(super) fn near_boundary(&self, point: Point3, eps: f64) -> bool {
+    pub fn near_boundary(&self, point: Point3, eps: f64) -> bool {
         self.arcs.iter().any(|arc| arc.distance(point) <= eps)
     }
 
     /// Whether `point`, on the sphere, lies in the face; `None` when no walk
     /// decides it.
-    pub(super) fn contains(&self, point: Point3) -> Option<bool> {
+    pub fn contains(&self, point: Point3) -> Option<bool> {
         let p = (point - self.center).normalize().ok()?;
         // Tangent walk directions from fixed oblique references; a reference
         // nearly parallel to `p` gives no direction and is skipped.
@@ -292,11 +296,12 @@ impl SphereTrim {
     }
 }
 
-/// Whether the faces of a shell lie left of their loops looking down their
-/// effective normals, read off its planar faces: a loop's vector area points
-/// along the face's effective normal exactly when an outer loop winds the
-/// face on its left (an inner loop the other way). `None` when no planar
-/// loop measures it or two disagree (an inconsistently oriented shell).
+/// Whether the faces of a shell lie left of their stored loops looking down
+/// their stored surface normals, read off its planar faces: a loop's vector
+/// area points along the face's stored plane normal exactly when an outer
+/// loop winds the face on its left (an inner loop the other way), reversed or
+/// not (see the module documentation). `None` when no planar loop measures
+/// it or two disagree (an inconsistently oriented shell).
 pub(super) fn shell_winds_left(
     topo: &Topology,
     faces: &[FaceId],
@@ -305,7 +310,7 @@ pub(super) fn shell_winds_left(
     let mut verdict = None;
     for &face_id in faces {
         let face = topo.face(face_id)?;
-        let Some(normal) = face.effective_plane_normal() else {
+        let remus_topology::face::FaceSurface::Plane { normal, .. } = *face.surface() else {
             continue;
         };
         for (k, wire) in std::iter::once(face.outer_wire())

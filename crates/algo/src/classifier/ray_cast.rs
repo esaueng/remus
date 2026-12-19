@@ -1262,6 +1262,17 @@ fn wire_polygon(
     wire_polygon_arcs(topo, wire_id).map(|(verts, _)| verts)
 }
 
+/// Whether the faces of a solid lie left of their stored loops looking down
+/// their stored surface normals, read off its planar faces as the classifier
+/// reads its sphere trims ([`super::sphere_patch::shell_winds_left`]).
+/// `None` when no planar loop measures it, two disagree, or a loop cannot
+/// be read.
+pub fn faces_wind_left(topo: &Topology, faces: &[remus_topology::face::FaceId]) -> Option<bool> {
+    super::sphere_patch::shell_winds_left(topo, faces, |wire| wire_polygon(topo, wire))
+        .ok()
+        .flatten()
+}
+
 /// [`wire_polygon`] with, for each segment from `verts[i]` to the next
 /// vertex, the circle it is a chord of when its edge is a circular arc.
 fn wire_polygon_arcs(
