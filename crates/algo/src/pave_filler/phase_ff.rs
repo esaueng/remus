@@ -9057,7 +9057,11 @@ fn torus_cylinder_faces_meet_on_their_meridian_plane(
     } else {
         u_touch - PI
     };
-    let slack = tol.linear / (major - minor);
+    // A window end `δ` past the plane moves a point of the face at most
+    // `(R + r) δ` off it, the farthest radius from the axis; the inner
+    // equator's `R − r` would let a near-horn torus's window swing radians
+    // past the plane (#2514 review).
+    let slack = tol.linear / (major + minor);
     let shift = TAU * ((start - slack - lo) / TAU).ceil();
     Ok(hi + shift <= start + PI + slack)
 }
@@ -13331,6 +13335,117 @@ fn clip_line_to_polygon_general(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    /// A quarter torus band (`u` from 0 to π/2, so `y ≥ 0`) and a cylinder
+    /// of the tube's radius whose axis runs along `+y` through the core
+    /// circle at `u = 0` (a pipe leg on the band's end disc). The pair skips
+    /// the marcher only when the leg lies on the other side of the end plane
+    /// (`y ≤ 0`). A leg on the band's side crosses the band's interior,
+    /// also on a torus a hair from a horn (`R − r = 1e-8`), where reading
+    /// the window's slack at the inner equator (`tol / (R − r)`, 10 radians)
+    /// once let the same-side pair through (#2514 review).
+    #[test]
+    fn a_leg_on_the_bands_side_of_its_end_plane_is_marched() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::{CylindricalSurface, ToroidalSurface};
+        use remus_topology::face::Face;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        use std::f64::consts::{FRAC_PI_2, TAU};
+
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let major = 40.0;
+        // (minor radius, leg's axial range, whether the skip must be taken):
+        // a leg on the band's side is never skipped; one beyond the end
+        // plane is, on an ordinary torus. Near a horn the band's certified
+        // window widens past the plane (1.4e-3 rad), so the skip is not
+        // proven there and the pair is marched, which is no wrong answer.
+        let cases = [
+            (12.5, -2.0, 0.0, Some(true)),
+            (12.5, 0.0, 2.0, Some(false)),
+            (major - 1e-8, -2.0, 0.0, None),
+            (major - 1e-8, 0.0, 2.0, Some(false)),
+        ];
+        for (minor, v0, v1, expected) in cases {
+            {
+                let mut topo = Topology::new();
+                let torus =
+                    ToroidalSurface::with_axis_and_ref_dir(origin, major, minor, z, x).unwrap();
+                let closed = |topo: &mut Topology, c: Circle3D, forward: bool| {
+                    let v = topo.add_vertex(Vertex::new(c.evaluate(0.0), 1e-7));
+                    let mut edge = Edge::new(v, v, EdgeCurve::Circle(c));
+                    edge.set_trim(Some((0.0, TAU)));
+                    let e = topo.add_edge(edge);
+                    topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap())
+                };
+                let meridian = |u: f64| {
+                    let radial = x * u.cos() + y * u.sin();
+                    Circle3D::new_with_ref(origin + radial * major, radial.cross(z), minor, radial)
+                        .unwrap()
+                };
+                // The sense of the loops whose band is the quarter.
+                let mut band = None;
+                for forward in [true, false] {
+                    let outer = closed(&mut topo, meridian(0.0), forward);
+                    let inner = closed(&mut topo, meridian(FRAC_PI_2), !forward);
+                    let face = topo.add_face(Face::new(
+                        outer,
+                        vec![inner],
+                        FaceSurface::Torus(torus.clone()),
+                    ));
+                    if let Some((g0, g1)) = torus_extent::torus_u_gap(&topo, face, &torus).unwrap()
+                        && (g1 - g0 - 1.5 * std::f64::consts::PI).abs() < 1e-2
+                    {
+                        band = Some(face);
+                    }
+                }
+                let band = band.expect("one sense of the loops is the quarter band");
+                let foot = origin + x * major;
+                let cylinder = CylindricalSurface::new(foot, y, minor).unwrap();
+                let rim = |v: f64| Circle3D::new_with_ref(foot + y * v, y, minor, x).unwrap();
+                // Two rims joined by a seam used once each way, as a
+                // primitive's wall is.
+                let (c0, c1) = (rim(v0), rim(v1));
+                let s0 = topo.add_vertex(Vertex::new(c0.evaluate(0.0), 1e-7));
+                let s1 = topo.add_vertex(Vertex::new(c1.evaluate(0.0), 1e-7));
+                let mut bottom = Edge::new(s0, s0, EdgeCurve::Circle(c0));
+                bottom.set_trim(Some((0.0, TAU)));
+                let mut top = Edge::new(s1, s1, EdgeCurve::Circle(c1));
+                top.set_trim(Some((0.0, TAU)));
+                let (bottom, top) = (topo.add_edge(bottom), topo.add_edge(top));
+                let seam = topo.add_edge(Edge::new(s0, s1, EdgeCurve::Line));
+                let wall = topo.add_wire(
+                    Wire::new(
+                        vec![
+                            OrientedEdge::new(bottom, true),
+                            OrientedEdge::new(seam, true),
+                            OrientedEdge::new(top, false),
+                            OrientedEdge::new(seam, false),
+                        ],
+                        true,
+                    )
+                    .unwrap(),
+                );
+                let leg = topo.add_face(Face::new(wall, vec![], FaceSurface::Cylinder(cylinder)));
+                let tol = Tolerance::default();
+                for (fa, fb) in [(band, leg), (leg, band)] {
+                    let skipped =
+                        torus_cylinder_faces_meet_on_their_meridian_plane(&topo, fa, fb, tol)
+                            .unwrap();
+                    if let Some(expected) = expected {
+                        assert_eq!(
+                            skipped, expected,
+                            "minor {minor}, leg over y in [{v0}, {v1}]"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn opposed_torus_cylinder_end_planes_preserve_real_curves_and_overlap() {
