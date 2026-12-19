@@ -141,6 +141,251 @@ pub fn euler_characteristic(
     Ok(euler)
 }
 
+/// Return the material's Betti numbers (pieces, tunnels, enclosed voids).
+///
+/// The input must be a valid embedded solid with its voids represented by
+/// inner shells. Each face is a topological disk minus its inner loops, with
+/// periodic sides identified by seam edges. This reads the topology without
+/// validating the geometry or integrating the volume. The caller supplies
+/// the shell roles and correct placement of the voids. Separate components
+/// meeting at a certified common vertex count as connected.
+///
+/// # Errors
+///
+/// Missing topology propagates a lookup error. Inconsistent incidences,
+/// more than 4,096 outer component pairs and contacts that cannot be resolved
+/// from the component bounds and stored vertices return an unsupported result.
+pub fn solid_betti_numbers(
+    topo: &Topology,
+    solid: SolidId,
+) -> Result<[u64; 3], crate::OperationsError> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let body = topo.solid(solid)?;
+    if topo.is_empty_solid(solid) {
+        return Ok([0; 3]);
+    }
+    let mut seen_faces = BTreeSet::new();
+    let mut vertex_shells = BTreeMap::new();
+    let mut parts = Vec::new();
+    let mut tunnels = 0;
+    let mut voids = 0;
+    for (index, shell) in std::iter::once(body.outer_shell())
+        .chain(body.inner_shells().iter().copied())
+        .enumerate()
+    {
+        let faces = topo.shell(shell)?.faces();
+        if faces.is_empty() || faces.iter().any(|f| !seen_faces.insert(f.index())) {
+            return Err(betti_unsupported("empty shell or repeated face"));
+        }
+        let edges = explorer::edge_to_face_map_for_faces(topo, faces)?;
+        if edges.values().any(|uses| uses.len() != 2) {
+            return Err(betti_unsupported("every edge needs two uses in its shell"));
+        }
+        for component in face_connectivity_components(faces, &edges) {
+            let (v, e, f, holes) = component_counts(topo, &component)?;
+            let twice = 2 - (v - e + f - holes);
+            if twice < 0
+                || twice % 2 != 0
+                || !has_vertex_disks(topo, &component, index, &mut vertex_shells)?
+            {
+                return Err(betti_unsupported(
+                    "boundary is not a closed orientable surface",
+                ));
+            }
+            tunnels += twice.unsigned_abs() / 2;
+            if index == 0 {
+                parts.push(component);
+            } else {
+                voids += 1;
+            }
+        }
+    }
+    let (pieces, cycles) = betti_contacts(topo, &parts)?;
+    Ok([pieces, tunnels + cycles, voids])
+}
+
+fn betti_unsupported(reason: &str) -> crate::OperationsError {
+    crate::OperationsError::Unsupported {
+        operation: "solid_betti_numbers",
+        reason: reason.into(),
+    }
+}
+
+// At every corner link the two edge ends that leave the vertex, following
+// the face's effective orientation. A manifold vertex has a single cycle.
+// An end is identified by the edge *and* its side, including on a seam.
+fn has_vertex_disks(
+    topo: &Topology,
+    component: &[FaceId],
+    shell: usize,
+    owners: &mut std::collections::BTreeMap<usize, usize>,
+) -> Result<bool, TopologyError> {
+    use std::collections::BTreeMap;
+    let mut next = BTreeMap::new();
+    let mut first = BTreeMap::new();
+    for &fid in component {
+        let face = topo.face(fid)?;
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            let edges = topo.wire(wire)?.edges();
+            let Some(mut incoming) = edges.last() else {
+                return Ok(false);
+            };
+            for outgoing in edges {
+                let v = outgoing.oriented_start(topo.edge(outgoing.edge())?);
+                topo.vertex(v)?;
+                if owners
+                    .insert(v.index(), shell)
+                    .is_some_and(|owner| owner != shell)
+                {
+                    return Ok(false);
+                }
+                if incoming.oriented_end(topo.edge(incoming.edge())?) != v {
+                    return Ok(false);
+                }
+                let back = (incoming.edge().index(), !incoming.is_forward());
+                let forward = (outgoing.edge().index(), outgoing.is_forward());
+                let (a, b) = if face.is_reversed() {
+                    (forward, back)
+                } else {
+                    (back, forward)
+                };
+                first.entry(v.index()).or_insert(a);
+                if next.insert(a, b).is_some() {
+                    return Ok(false);
+                }
+                incoming = outgoing;
+            }
+        }
+    }
+    for start in first.into_values() {
+        let mut end = start;
+        loop {
+            let Some(successor) = next.remove(&end) else {
+                return Ok(false);
+            };
+            if successor == start {
+                break;
+            }
+            end = successor;
+        }
+    }
+    Ok(next.is_empty())
+}
+
+struct ComponentExtent {
+    bounds: remus_math::aabb::Aabb3,
+    vertices: Vec<Point3>,
+}
+
+impl ComponentExtent {
+    fn read(topo: &Topology, faces: &[FaceId]) -> Result<Self, crate::OperationsError> {
+        use remus_check::distance::face_bounds::face_bound;
+        let mut vertices = Vec::new();
+        let mut extra = Vec::new();
+        for &id in faces {
+            let face = topo.face(id)?;
+            let mut linear = matches!(face.surface(), FaceSurface::Plane { .. });
+            for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+            {
+                for oe in topo.wire(wire)?.edges() {
+                    let edge = topo.edge(oe.edge())?;
+                    linear &= matches!(edge.curve(), EdgeCurve::Line);
+                    let p = topo.vertex(oe.oriented_start(edge))?.point();
+                    if p.0.iter().any(|x| !x.is_finite()) {
+                        return Err(betti_unsupported("nonfinite component vertex"));
+                    }
+                    vertices.push(p);
+                }
+            }
+            // A linear planar patch attains each coordinate extreme at a
+            // vertex. Keep these exact endpoints for single-point contact.
+            if !linear {
+                let bound = face_bound(topo, id)?;
+                if !bound.prunable {
+                    return Err(betti_unsupported("unknown component extent"));
+                }
+                extra.extend([bound.aabb.min, bound.aabb.max]);
+            }
+        }
+        let bounds =
+            remus_math::aabb::Aabb3::try_from_points(vertices.iter().copied().chain(extra))
+                .ok_or_else(|| betti_unsupported("empty component"))?;
+        Ok(Self { bounds, vertices })
+    }
+
+    fn contact(&self, other: &Self) -> Result<Option<[u64; 3]>, crate::OperationsError> {
+        let (a, b) = (self.bounds, other.bounds);
+        if !a.intersects(b) {
+            return Ok(None);
+        }
+        let lo = std::array::from_fn::<_, 3, _>(|i| a.min.0[i].max(b.min.0[i]));
+        let hi = std::array::from_fn::<_, 3, _>(|i| a.max.0[i].min(b.max.0[i]));
+        let key = |x: [f64; 3]| x.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+        let vertex = |c: &Self| c.vertices.iter().any(|p| key(p.0) == key(lo));
+        if key(lo) == key(hi) && vertex(self) && vertex(other) {
+            return Ok(Some(key(lo)));
+        }
+        Err(betti_unsupported(
+            "component bounds overlap without a certified point contact",
+        ))
+    }
+}
+
+fn betti_contacts(
+    topo: &Topology,
+    parts: &[Vec<FaceId>],
+) -> Result<(u64, u64), crate::OperationsError> {
+    use std::collections::{BTreeMap, BTreeSet};
+    if parts.len() == 1 {
+        return Ok((1, 0));
+    }
+    // Bound pair work as in the outer component validation pass.
+    if parts.len().saturating_mul(parts.len().saturating_sub(1)) / 2 > 4096 {
+        return Err(betti_unsupported("component contact budget exceeded"));
+    }
+    let extents = parts
+        .iter()
+        .map(|faces| ComponentExtent::read(topo, faces))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut contacts = BTreeMap::<_, BTreeSet<usize>>::new();
+    for (i, a) in extents.iter().enumerate() {
+        for (j, b) in extents[..i].iter().enumerate() {
+            if let Some(point) = a.contact(b)? {
+                contacts.entry(point).or_default().extend([i, j]);
+            }
+        }
+    }
+    // Replace each contact node by a spanning star. Every edge that joins
+    // already connected pieces contributes one independent material cycle.
+    let mut graph = vec![Vec::new(); parts.len()];
+    let mut links = 0_u64;
+    for ids in contacts.values() {
+        let mut iter = ids.iter();
+        if let Some(&i) = iter.next() {
+            for &j in iter {
+                graph[i].push(j);
+                graph[j].push(i);
+                links += 1;
+            }
+        }
+    }
+    let mut seen = vec![false; parts.len()];
+    let mut pieces = 0_u64;
+    for i in 0..parts.len() {
+        if !seen[i] {
+            pieces += 1;
+            let mut stack = vec![i];
+            while let Some(j) = stack.pop() {
+                if !std::mem::replace(&mut seen[j], true) {
+                    stack.extend(&graph[j]);
+                }
+            }
+        }
+    }
+    Ok((pieces, links + pieces - parts.len() as u64))
+}
+
 /// Decompose a solid's faces into edge-connected components.
 ///
 /// Two faces belong to the same component when they share an edge. The
