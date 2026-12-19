@@ -1,8 +1,8 @@
 // Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Loft operation: create a solid by interpolating between profile faces.
 //!
-//! The loft connects two or more planar profiles by creating ruled (linear)
-//! surfaces between corresponding profile edges.
+//! [`loft()`] connects planar profiles with ruled surfaces. Native `loft_through`
+//! interpolates parallel circular sections with smooth sides.
 
 use remus_math::curves2d::{Curve2D, Line2D};
 use remus_math::nurbs::fitting::interpolate_with_params;
@@ -2483,6 +2483,11 @@ fn enter_profile_at(
     entered.set_reversed(face.is_reversed());
     Ok(topo.add_face(entered))
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod through;
+#[cfg(not(target_arch = "wasm32"))]
+pub use through::loft_through;
 
 mod guide;
 pub use guide::loft_with_guide;

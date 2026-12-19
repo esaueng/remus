@@ -203,6 +203,7 @@ use crate::types::SolidOperationDetailedResult;
 
 #[derive(Debug, Default, Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(test, derive(PartialEq))]
 enum HandSpec {
     #[default]
     Right,
@@ -220,50 +221,172 @@ impl From<HandSpec> for Hand {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(test, derive(PartialEq))]
 enum KindSpec {
     External,
     Internal,
     Rack,
 }
 
-/// The JSON gear specification (see the module docs).
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct GearSpec {
-    kind: KindSpec,
-    module: f64,
-    teeth: u32,
-    face_width: f64,
-    #[serde(default = "default_pressure_angle")]
-    pressure_angle: f64,
-    #[serde(default)]
-    profile_shift: f64,
-    #[serde(default)]
-    backlash: f64,
-    #[serde(default = "default_addendum")]
-    addendum: f64,
-    #[serde(default = "default_dedendum")]
-    dedendum: f64,
-    #[serde(default = "default_root_fillet")]
-    root_fillet: f64,
-    tolerance: Option<f64>,
-    bore_diameter: Option<f64>,
-    rim_diameter: Option<f64>,
-    back_depth: Option<f64>,
-    #[serde(default)]
-    origin: Option<[f64; 3]>,
-    #[serde(default)]
-    axis: Option<[f64; 3]>,
-    #[serde(default)]
-    x_direction: Option<[f64; 3]>,
-    #[serde(default)]
-    phase: f64,
-    #[serde(default)]
-    helix_angle: f64,
-    #[serde(default)]
-    hand: HandSpec,
-    #[serde(default)]
-    herringbone: bool,
+// The bindings always parse into a Value first. Share the object and tuple
+// readers across the gear family, keeping serde's own conversions for every
+// field. The derived struct readers remain the oracle in tests.
+trait ReadField {
+    fn read(&mut self, value: &Value) -> Result<(), serde_json::Error>;
+}
+
+impl<T: serde::de::DeserializeOwned> ReadField for Option<T> {
+    fn read(&mut self, value: &Value) -> Result<(), serde_json::Error> {
+        *self = Some(T::deserialize(value)?);
+        Ok(())
+    }
+}
+
+struct SpecName(&'static str);
+
+impl serde::de::Visitor<'_> for SpecName {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "struct {}", self.0)
+    }
+}
+
+fn read_fields(
+    spec: &Value,
+    name: &'static str,
+    keys: &'static [&'static str],
+    fields: &mut [&mut dyn ReadField],
+) -> Result<(), serde_json::Error> {
+    use serde::de::Error;
+    match spec {
+        Value::Object(map) => {
+            // Value has already resolved duplicate keys. Read in map order
+            // so the first bad value or unknown name wins before missing keys.
+            for (key, value) in map {
+                let Some(i) = keys.iter().position(|&k| k == key) else {
+                    return Err(Error::unknown_field(key, keys));
+                };
+                fields[i].read(value)?;
+            }
+        }
+        Value::Array(values) => {
+            for (slot, value) in fields.iter_mut().zip(values) {
+                slot.read(value)?;
+            }
+            if values.len() > fields.len() {
+                return Err(Error::invalid_length(
+                    values.len(),
+                    &"fewer elements in array",
+                ));
+            }
+        }
+        _ => return serde::Deserializer::deserialize_struct(spec, name, keys, SpecName(name)),
+    }
+    Ok(())
+}
+
+fn missing_field(spec: &Value, name: &str, key: &'static str, keys: &[&str]) -> serde_json::Error {
+    use serde::de::Error;
+    if spec.is_array() {
+        let count = keys.len();
+        let index = keys.iter().position(|&k| k == key).unwrap_or(count);
+        Error::invalid_length(
+            index,
+            &format!("struct {name} with {count} elements").as_str(),
+        )
+    } else {
+        Error::missing_field(key)
+    }
+}
+
+macro_rules! gear_spec {
+    (@key $field:ident) => { stringify!($field) };
+    (@key $field:ident $key:literal) => { $key };
+    (@default "default_pressure_angle") => { default_pressure_angle() };
+    (@default "default_shaft_angle") => { default_shaft_angle() };
+    (@default "default_addendum") => { default_addendum() };
+    (@default "default_dedendum") => { default_dedendum() };
+    (@default "default_root_fillet") => { default_root_fillet() };
+    (@finish $slot:ident $ty:ident $input:ident $error:expr, default = $func:tt) => {
+        $slot.unwrap_or_else(|| gear_spec!(@default $func))
+    };
+    (@finish $slot:ident $ty:ident $input:ident $error:expr, default) => {
+        $slot.unwrap_or_default()
+    };
+    // Without an explicit default serde accepts an absent Option in a
+    // map but requires its position (possibly null) in a sequence.
+    (@finish $slot:ident Option $input:ident $error:expr,) => {
+        if $input.is_array() { $slot.ok_or_else(|| $error)? } else { $slot.flatten() }
+    };
+    (@finish $slot:ident $ty:ident $input:ident $error:expr,) => {
+        $slot.ok_or_else(|| $error)?
+    };
+    ($(#[$doc:meta])* struct $name:ident {
+        $($(#[serde($default:ident $(= $func:tt)?)])?
+        $field:ident : $ty:ident $(<$inner:ty>)? $(=> $key:literal)?,)*
+    }) => {
+        $(#[$doc])*
+        #[derive(Debug)]
+        #[cfg_attr(test, derive(Deserialize, PartialEq))]
+        #[cfg_attr(test, serde(deny_unknown_fields, rename_all = "camelCase"))]
+        struct $name {
+            $($(#[cfg_attr(test, serde($default $(= $func)?))])?
+            $field: $ty $(<$inner>)?,)*
+        }
+
+        impl $name {
+            fn read(input: &Value) -> Result<Self, serde_json::Error> {
+                const KEYS: &[&str] = &[$(gear_spec!(@key $field $($key)?)),*];
+                $(let mut $field: Option<$ty $(<$inner>)?> = None;)*
+                read_fields(input, stringify!($name), KEYS, &mut [$(&mut $field),*])?;
+                Ok(Self {
+                    $($field: gear_spec!(@finish $field $ty input
+                        missing_field(input, stringify!($name), gear_spec!(@key $field $($key)?), KEYS),
+                        $($default $(= $func)?)?),)*
+                })
+            }
+        }
+    };
+}
+
+gear_spec! {
+    /// The JSON gear specification (see the module docs).
+    struct GearSpec {
+        kind: KindSpec,
+        module: f64,
+        teeth: u32,
+        face_width: f64 => "faceWidth",
+        #[serde(default = "default_pressure_angle")]
+        pressure_angle: f64 => "pressureAngle",
+        #[serde(default)]
+        profile_shift: f64 => "profileShift",
+        #[serde(default)]
+        backlash: f64,
+        #[serde(default = "default_addendum")]
+        addendum: f64,
+        #[serde(default = "default_dedendum")]
+        dedendum: f64,
+        #[serde(default = "default_root_fillet")]
+        root_fillet: f64 => "rootFillet",
+        tolerance: Option<f64>,
+        bore_diameter: Option<f64> => "boreDiameter",
+        rim_diameter: Option<f64> => "rimDiameter",
+        back_depth: Option<f64> => "backDepth",
+        #[serde(default)]
+        origin: Option<[f64; 3]>,
+        #[serde(default)]
+        axis: Option<[f64; 3]>,
+        #[serde(default)]
+        x_direction: Option<[f64; 3]> => "xDirection",
+        #[serde(default)]
+        phase: f64,
+        #[serde(default)]
+        helix_angle: f64 => "helixAngle",
+        #[serde(default)]
+        hand: HandSpec,
+        #[serde(default)]
+        herringbone: bool,
+    }
 }
 
 const fn default_pressure_angle() -> f64 {
@@ -320,34 +443,34 @@ impl GearSpec {
     }
 }
 
-/// The JSON bevel gear specification (see the module docs).
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct BevelGearSpec {
-    module: f64,
-    teeth: u32,
-    mate_teeth: u32,
-    face_width: f64,
-    #[serde(default = "default_shaft_angle")]
-    shaft_angle: f64,
-    #[serde(default = "default_pressure_angle")]
-    pressure_angle: f64,
-    #[serde(default = "default_addendum")]
-    addendum: f64,
-    #[serde(default = "default_dedendum")]
-    dedendum: f64,
-    #[serde(default)]
-    backlash: f64,
-    tolerance: Option<f64>,
-    bore_diameter: Option<f64>,
-    #[serde(default)]
-    origin: Option<[f64; 3]>,
-    #[serde(default)]
-    axis: Option<[f64; 3]>,
-    #[serde(default)]
-    x_direction: Option<[f64; 3]>,
-    #[serde(default)]
-    phase: f64,
+gear_spec! {
+    /// The JSON bevel gear specification (see the module docs).
+    struct BevelGearSpec {
+        module: f64,
+        teeth: u32,
+        mate_teeth: u32 => "mateTeeth",
+        face_width: f64 => "faceWidth",
+        #[serde(default = "default_shaft_angle")]
+        shaft_angle: f64 => "shaftAngle",
+        #[serde(default = "default_pressure_angle")]
+        pressure_angle: f64 => "pressureAngle",
+        #[serde(default = "default_addendum")]
+        addendum: f64,
+        #[serde(default = "default_dedendum")]
+        dedendum: f64,
+        #[serde(default)]
+        backlash: f64,
+        tolerance: Option<f64>,
+        bore_diameter: Option<f64> => "boreDiameter",
+        #[serde(default)]
+        origin: Option<[f64; 3]>,
+        #[serde(default)]
+        axis: Option<[f64; 3]>,
+        #[serde(default)]
+        x_direction: Option<[f64; 3]> => "xDirection",
+        #[serde(default)]
+        phase: f64,
+    }
 }
 
 const fn default_shaft_angle() -> f64 {
@@ -382,67 +505,67 @@ impl BevelGearSpec {
     }
 }
 
-/// The JSON worm specification (see the module docs).
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct WormSpec {
-    module: f64,
-    starts: u32,
-    diameter_factor: f64,
-    length: f64,
-    #[serde(default = "default_pressure_angle")]
-    pressure_angle: f64,
-    #[serde(default = "default_addendum")]
-    addendum: f64,
-    #[serde(default = "default_dedendum")]
-    dedendum: f64,
-    #[serde(default = "default_root_fillet")]
-    root_fillet: f64,
-    #[serde(default)]
-    backlash: f64,
-    #[serde(default)]
-    hand: HandSpec,
-    tolerance: Option<f64>,
-    bore_diameter: Option<f64>,
-    #[serde(default)]
-    origin: Option<[f64; 3]>,
-    #[serde(default)]
-    axis: Option<[f64; 3]>,
-    #[serde(default)]
-    x_direction: Option<[f64; 3]>,
-    #[serde(default)]
-    phase: f64,
+gear_spec! {
+    /// The JSON worm specification (see the module docs).
+    struct WormSpec {
+        module: f64,
+        starts: u32,
+        diameter_factor: f64 => "diameterFactor",
+        length: f64,
+        #[serde(default = "default_pressure_angle")]
+        pressure_angle: f64 => "pressureAngle",
+        #[serde(default = "default_addendum")]
+        addendum: f64,
+        #[serde(default = "default_dedendum")]
+        dedendum: f64,
+        #[serde(default = "default_root_fillet")]
+        root_fillet: f64 => "rootFillet",
+        #[serde(default)]
+        backlash: f64,
+        #[serde(default)]
+        hand: HandSpec,
+        tolerance: Option<f64>,
+        bore_diameter: Option<f64> => "boreDiameter",
+        #[serde(default)]
+        origin: Option<[f64; 3]>,
+        #[serde(default)]
+        axis: Option<[f64; 3]>,
+        #[serde(default)]
+        x_direction: Option<[f64; 3]> => "xDirection",
+        #[serde(default)]
+        phase: f64,
+    }
 }
 
-/// The JSON enveloping worm specification (see the module docs).
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct EnvelopingWormSpec {
-    module: f64,
-    starts: u32,
-    wheel_teeth: u32,
-    diameter_factor: f64,
-    length: f64,
-    #[serde(default = "default_pressure_angle")]
-    pressure_angle: f64,
-    #[serde(default = "default_addendum")]
-    addendum: f64,
-    #[serde(default = "default_dedendum")]
-    dedendum: f64,
-    #[serde(default)]
-    backlash: f64,
-    #[serde(default)]
-    hand: HandSpec,
-    tolerance: Option<f64>,
-    bore_diameter: Option<f64>,
-    #[serde(default)]
-    origin: Option<[f64; 3]>,
-    #[serde(default)]
-    axis: Option<[f64; 3]>,
-    #[serde(default)]
-    x_direction: Option<[f64; 3]>,
-    #[serde(default)]
-    phase: f64,
+gear_spec! {
+    /// The JSON enveloping worm specification (see the module docs).
+    struct EnvelopingWormSpec {
+        module: f64,
+        starts: u32,
+        wheel_teeth: u32 => "wheelTeeth",
+        diameter_factor: f64 => "diameterFactor",
+        length: f64,
+        #[serde(default = "default_pressure_angle")]
+        pressure_angle: f64 => "pressureAngle",
+        #[serde(default = "default_addendum")]
+        addendum: f64,
+        #[serde(default = "default_dedendum")]
+        dedendum: f64,
+        #[serde(default)]
+        backlash: f64,
+        #[serde(default)]
+        hand: HandSpec,
+        tolerance: Option<f64>,
+        bore_diameter: Option<f64> => "boreDiameter",
+        #[serde(default)]
+        origin: Option<[f64; 3]>,
+        #[serde(default)]
+        axis: Option<[f64; 3]>,
+        #[serde(default)]
+        x_direction: Option<[f64; 3]> => "xDirection",
+        #[serde(default)]
+        phase: f64,
+    }
 }
 
 impl EnvelopingWormSpec {
@@ -466,37 +589,37 @@ impl EnvelopingWormSpec {
     }
 }
 
-/// The JSON double-enveloping wheel specification (see the module docs).
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct EnvelopingWheelSpec {
-    module: f64,
-    starts: u32,
-    wheel_teeth: u32,
-    diameter_factor: f64,
-    length: f64,
-    #[serde(default = "default_pressure_angle")]
-    pressure_angle: f64,
-    #[serde(default = "default_addendum")]
-    addendum: f64,
-    #[serde(default = "default_dedendum")]
-    dedendum: f64,
-    #[serde(default)]
-    hand: HandSpec,
-    face_width: f64,
-    #[serde(default)]
-    backlash: f64,
-    outside_diameter: Option<f64>,
-    tolerance: Option<f64>,
-    bore_diameter: Option<f64>,
-    #[serde(default)]
-    origin: Option<[f64; 3]>,
-    #[serde(default)]
-    axis: Option<[f64; 3]>,
-    #[serde(default)]
-    x_direction: Option<[f64; 3]>,
-    #[serde(default)]
-    phase: f64,
+gear_spec! {
+    /// The JSON double-enveloping wheel specification (see the module docs).
+    struct EnvelopingWheelSpec {
+        module: f64,
+        starts: u32,
+        wheel_teeth: u32 => "wheelTeeth",
+        diameter_factor: f64 => "diameterFactor",
+        length: f64,
+        #[serde(default = "default_pressure_angle")]
+        pressure_angle: f64 => "pressureAngle",
+        #[serde(default = "default_addendum")]
+        addendum: f64,
+        #[serde(default = "default_dedendum")]
+        dedendum: f64,
+        #[serde(default)]
+        hand: HandSpec,
+        face_width: f64 => "faceWidth",
+        #[serde(default)]
+        backlash: f64,
+        outside_diameter: Option<f64> => "outsideDiameter",
+        tolerance: Option<f64>,
+        bore_diameter: Option<f64> => "boreDiameter",
+        #[serde(default)]
+        origin: Option<[f64; 3]>,
+        #[serde(default)]
+        axis: Option<[f64; 3]>,
+        #[serde(default)]
+        x_direction: Option<[f64; 3]> => "xDirection",
+        #[serde(default)]
+        phase: f64,
+    }
 }
 
 impl EnvelopingWheelSpec {
@@ -566,40 +689,40 @@ impl WormSpec {
     }
 }
 
-/// The JSON worm wheel specification (see the module docs).
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct WormWheelSpec {
-    module: f64,
-    starts: u32,
-    diameter_factor: f64,
-    teeth: u32,
-    face_width: f64,
-    #[serde(default = "default_pressure_angle")]
-    pressure_angle: f64,
-    #[serde(default = "default_addendum")]
-    addendum: f64,
-    #[serde(default = "default_dedendum")]
-    dedendum: f64,
-    #[serde(default = "default_root_fillet")]
-    root_fillet: f64,
-    #[serde(default)]
-    hand: HandSpec,
-    #[serde(default)]
-    backlash: f64,
-    tolerance: Option<f64>,
-    bore_diameter: Option<f64>,
-    #[serde(default)]
-    throated: bool,
-    outside_diameter: Option<f64>,
-    #[serde(default)]
-    origin: Option<[f64; 3]>,
-    #[serde(default)]
-    axis: Option<[f64; 3]>,
-    #[serde(default)]
-    x_direction: Option<[f64; 3]>,
-    #[serde(default)]
-    phase: f64,
+gear_spec! {
+    /// The JSON worm wheel specification (see the module docs).
+    struct WormWheelSpec {
+        module: f64,
+        starts: u32,
+        diameter_factor: f64 => "diameterFactor",
+        teeth: u32,
+        face_width: f64 => "faceWidth",
+        #[serde(default = "default_pressure_angle")]
+        pressure_angle: f64 => "pressureAngle",
+        #[serde(default = "default_addendum")]
+        addendum: f64,
+        #[serde(default = "default_dedendum")]
+        dedendum: f64,
+        #[serde(default = "default_root_fillet")]
+        root_fillet: f64 => "rootFillet",
+        #[serde(default)]
+        hand: HandSpec,
+        #[serde(default)]
+        backlash: f64,
+        tolerance: Option<f64>,
+        bore_diameter: Option<f64> => "boreDiameter",
+        #[serde(default)]
+        throated: bool,
+        outside_diameter: Option<f64> => "outsideDiameter",
+        #[serde(default)]
+        origin: Option<[f64; 3]>,
+        #[serde(default)]
+        axis: Option<[f64; 3]>,
+        #[serde(default)]
+        x_direction: Option<[f64; 3]> => "xDirection",
+        #[serde(default)]
+        phase: f64,
+    }
 }
 
 impl WormWheelSpec {
@@ -633,6 +756,7 @@ impl WormWheelSpec {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(test, derive(PartialEq))]
 enum CylinderKindSpec {
     External,
     Internal,
@@ -640,48 +764,49 @@ enum CylinderKindSpec {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(PartialEq))]
 enum FitSpec {
     #[default]
     KeepDiameter,
     Module,
 }
 
-/// The JSON specification for teeth on an existing cylinder (see the
-/// module docs).
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct CylinderGearSpec {
-    kind: CylinderKindSpec,
-    teeth: u32,
-    face_width: f64,
-    #[serde(default)]
-    fit: FitSpec,
-    module: Option<f64>,
-    #[serde(default = "default_pressure_angle")]
-    pressure_angle: f64,
-    #[serde(default)]
-    profile_shift: f64,
-    #[serde(default)]
-    backlash: f64,
-    #[serde(default = "default_addendum")]
-    addendum: f64,
-    #[serde(default = "default_dedendum")]
-    dedendum: f64,
-    #[serde(default = "default_root_fillet")]
-    root_fillet: f64,
-    tolerance: Option<f64>,
-    #[serde(default)]
-    offset: f64,
-    #[serde(default)]
-    x_direction: Option<[f64; 3]>,
-    #[serde(default)]
-    phase: f64,
-    #[serde(default)]
-    helix_angle: f64,
-    #[serde(default)]
-    hand: HandSpec,
-    #[serde(default)]
-    herringbone: bool,
+gear_spec! {
+    /// The JSON specification for teeth on an existing cylinder (see the
+    /// module docs).
+    struct CylinderGearSpec {
+        kind: CylinderKindSpec,
+        teeth: u32,
+        face_width: f64 => "faceWidth",
+        #[serde(default)]
+        fit: FitSpec,
+        module: Option<f64>,
+        #[serde(default = "default_pressure_angle")]
+        pressure_angle: f64 => "pressureAngle",
+        #[serde(default)]
+        profile_shift: f64 => "profileShift",
+        #[serde(default)]
+        backlash: f64,
+        #[serde(default = "default_addendum")]
+        addendum: f64,
+        #[serde(default = "default_dedendum")]
+        dedendum: f64,
+        #[serde(default = "default_root_fillet")]
+        root_fillet: f64 => "rootFillet",
+        tolerance: Option<f64>,
+        #[serde(default)]
+        offset: f64,
+        #[serde(default)]
+        x_direction: Option<[f64; 3]> => "xDirection",
+        #[serde(default)]
+        phase: f64,
+        #[serde(default)]
+        helix_angle: f64 => "helixAngle",
+        #[serde(default)]
+        hand: HandSpec,
+        #[serde(default)]
+        herringbone: bool,
+    }
 }
 
 impl CylinderGearSpec {
@@ -1184,7 +1309,7 @@ impl RemusKernel {
         spec: &Value,
     ) -> SolidOperationDetailedResult {
         let result = (|| -> Result<(u32, Map<String, Value>), StructuredWasmError> {
-            let spec = CylinderGearSpec::deserialize(spec).map_err(|error| {
+            let spec = CylinderGearSpec::read(spec).map_err(|error| {
                 StructuredWasmError::invalid_argument(format!("invalid gear spec: {error}"), None)
             })?;
             let (params, options) = spec.split()?;
@@ -1214,7 +1339,7 @@ impl RemusKernel {
         spec: &Value,
     ) -> SolidOperationDetailedResult {
         let result = (|| -> Result<(u32, Map<String, Value>), StructuredWasmError> {
-            let spec = BevelGearSpec::deserialize(spec).map_err(|error| {
+            let spec = BevelGearSpec::read(spec).map_err(|error| {
                 StructuredWasmError::invalid_argument(
                     format!("invalid bevel gear spec: {error}"),
                     None,
@@ -1248,7 +1373,7 @@ impl RemusKernel {
 
     pub(crate) fn make_worm_detailed_impl(&mut self, spec: &Value) -> SolidOperationDetailedResult {
         let result = (|| -> Result<(u32, Map<String, Value>), StructuredWasmError> {
-            let spec = WormSpec::deserialize(spec).map_err(|error| {
+            let spec = WormSpec::read(spec).map_err(|error| {
                 StructuredWasmError::invalid_argument(format!("invalid worm spec: {error}"), None)
             })?;
             let (params, placement) = spec.split();
@@ -1281,7 +1406,7 @@ impl RemusKernel {
         spec: &Value,
     ) -> SolidOperationDetailedResult {
         let result = (|| -> Result<(u32, Map<String, Value>), StructuredWasmError> {
-            let spec = EnvelopingWormSpec::deserialize(spec).map_err(|error| {
+            let spec = EnvelopingWormSpec::read(spec).map_err(|error| {
                 StructuredWasmError::invalid_argument(
                     format!("invalid enveloping worm spec: {error}"),
                     None,
@@ -1318,7 +1443,7 @@ impl RemusKernel {
         spec: &Value,
     ) -> SolidOperationDetailedResult {
         let result = (|| -> Result<(u32, Map<String, Value>), StructuredWasmError> {
-            let spec = EnvelopingWheelSpec::deserialize(spec).map_err(|error| {
+            let spec = EnvelopingWheelSpec::read(spec).map_err(|error| {
                 StructuredWasmError::invalid_argument(
                     format!("invalid enveloping worm wheel spec: {error}"),
                     None,
@@ -1357,7 +1482,7 @@ impl RemusKernel {
         spec: &Value,
     ) -> SolidOperationDetailedResult {
         let result = (|| -> Result<(u32, Map<String, Value>), StructuredWasmError> {
-            let spec = WormWheelSpec::deserialize(spec).map_err(|error| {
+            let spec = WormWheelSpec::read(spec).map_err(|error| {
                 StructuredWasmError::invalid_argument(
                     format!("invalid worm wheel spec: {error}"),
                     None,
@@ -1432,7 +1557,7 @@ impl RemusKernel {
 
     pub(crate) fn make_gear_detailed_impl(&mut self, spec: &Value) -> SolidOperationDetailedResult {
         let result = (|| -> Result<(u32, Map<String, Value>), StructuredWasmError> {
-            let spec = GearSpec::deserialize(spec).map_err(|error| {
+            let spec = GearSpec::read(spec).map_err(|error| {
                 StructuredWasmError::invalid_argument(format!("invalid gear spec: {error}"), None)
             })?;
             let (params, placement) = spec.split();

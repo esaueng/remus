@@ -36,9 +36,9 @@ fn refused(message: &str) -> CheckError {
 /// contribute once per incident face. Isolated touches may be omitted.
 ///
 /// Supports planar faces, qualified spherical trims, cylindrical and conical patches
-/// and ring tori with supported trims, plus whole bilinear and ruled
-/// quadratic Bézier patches and straight variable-radius fillet bands.
-/// Includes all cavity shells.
+/// and ring tori with supported trims, whole bilinear patches, ruled
+/// quadratic bands with qualified constant-u sections, and straight
+/// variable-radius fillet bands. Includes all cavity shells.
 ///
 /// # Errors
 ///
@@ -78,7 +78,7 @@ pub fn solid_ray_distances(
             let mut distances = Vec::new();
             for &index in candidates.iter().chain(&mandatory) {
                 let (id, surface, trim) = &faces[index];
-                ray.intersect(topo, *id, surface, |t| {
+                ray.intersect(topo, *id, surface, trim, |t| {
                     if !t.is_finite() {
                         return Err(refused("non-finite ray distance"));
                     }
@@ -187,6 +187,7 @@ impl Ray {
         topo: &Topology,
         id: FaceId,
         surface: &FaceSurface,
+        trim: &Trim<'_>,
         mut accept: impl FnMut(f64) -> Result<(), CheckError>,
     ) -> Result<(), CheckError> {
         let (o, d) = (self.origin, self.unit);
@@ -243,7 +244,12 @@ impl Ray {
                 ray_surface::ray_cone(o, d, c)
             }
             FaceSurface::Sphere(s) => ray_surface::ray_sphere(o, d, s),
-            FaceSurface::Nurbs(s) => return patches::intersect(self, s, accept),
+            FaceSurface::Nurbs(s) => {
+                let Trim::Patch(section) = trim else {
+                    return Err(refused("invalid patch trim"));
+                };
+                return patches::intersect(self, s, *section, accept);
+            }
         };
         for &hit in roots.iter() {
             if hit.kind == ContactKind::Transversal {
@@ -567,16 +573,16 @@ enum Trim<'a> {
     Chart(Box<PreparedFaceTrim<'a>>),
     Wall(Box<WallTrim>),
     TorusBand(Box<TorusBand>),
+    Sections(Box<torus_sections::Trim>),
     WholeTorus,
-    WholePatch,
+    Patch(Option<patches::Section>),
 }
 
 impl<'a> Trim<'a> {
     fn prepare(topo: &'a Topology, id: FaceId, surface: &FaceSurface) -> Result<Self, CheckError> {
         match surface {
             FaceSurface::Nurbs(s) => {
-                patches::qualify(topo, id, s)?;
-                return Ok(Self::WholePatch);
+                return patches::qualify(topo, id, s).map(Self::Patch);
             }
             FaceSurface::Plane { normal, d } => {
                 let trim = PlanarTrim::build(topo, id, *normal)?;
@@ -637,6 +643,9 @@ impl<'a> Trim<'a> {
                 if let Some(band) = TorusBand::read(topo, id, t)? {
                     return Ok(Self::TorusBand(Box::new(band)));
                 }
+                if let Some(trim) = torus_sections::Trim::read(topo, id, t)? {
+                    return Ok(Self::Sections(Box::new(trim)));
+                }
             }
             FaceSurface::Cone(c) => {
                 if let Some(wall) = WallTrim::read(
@@ -674,13 +683,14 @@ impl<'a> Trim<'a> {
             Self::Band(band) => Ok(band.contains(point)),
             Self::Chart(trim) => trim.contains(point),
             Self::Wall(wall) => return wall.contains(topo, point, distance, ray.unit),
+            Self::Sections(trim) => return trim.contains(point, distance, ray),
             Self::TorusBand(band) => {
                 let FaceSurface::Torus(t) = topo.face(id)?.surface() else {
                     return Err(refused("invalid torus band"));
                 };
                 return band.contains(t, point, distance, ray);
             }
-            Self::WholeTorus | Self::WholePatch => return Ok(true),
+            Self::WholeTorus | Self::Patch(_) => return Ok(true),
             Self::GreatCircles(trim) => {
                 let FaceSurface::Sphere(s) = topo.face(id)?.surface() else {
                     return Err(refused("invalid spherical trim"));
@@ -1455,28 +1465,44 @@ impl WallTrim {
             | EdgeCurve::Parabola(_)
             | EdgeCurve::Line => 0.0,
         };
+        WallPiece::append(&mut self.pieces, topo, id, self.origin, (a, b), fit)
+    }
+}
+
+impl WallPiece {
+    fn append(
+        out: &mut Vec<Self>,
+        topo: &Topology,
+        id: EdgeId,
+        origin: Point3,
+        (a, b): (f64, f64),
+        fit: f64,
+    ) -> Result<(), CheckError> {
+        let edge = topo.edge(id)?;
+        let (start, end) = (topo.vertex(edge.start())?, topo.vertex(edge.end())?);
+        let tol = edge.effective_tolerance(start.tolerance().max(end.tolerance()));
         let (first, last) = if a < b {
             (start.point(), end.point())
         } else {
             (end.point(), start.point())
         };
-        let pieces = wall_pieces(edge.curve(), self.origin, first, last, a.min(b), a.max(b))?;
+        let pieces = wall_pieces(edge.curve(), origin, first, last, a.min(b), a.max(b))?;
         let count = pieces.len();
         if count == 0 || !tol.is_finite() || tol < 0.0 {
             return Err(refused("invalid curved ray trim"));
         }
-        let mut joint = first - self.origin;
+        let mut joint = first - origin;
         for (i, mut control) in pieces.into_iter().enumerate() {
             let n = control.len() - 1;
             let next = if i + 1 == count {
-                last - self.origin
+                last - origin
             } else {
                 control[n].point
             };
             let gap = (joint - control[0].point)
                 .length()
                 .max((next - control[n].point).length());
-            let mut scale = self.origin.0.into_iter().map(f64::abs).fold(0., f64::max);
+            let mut scale = origin.0.into_iter().map(f64::abs).fold(0., f64::max);
             for c in &control {
                 if !c.point.length().is_finite() || !c.weight.is_normal() || c.weight <= 0.0 {
                     return Err(refused("invalid ray trim control"));
@@ -1497,7 +1523,7 @@ impl WallTrim {
             control[0].point = joint;
             control[n].point = next;
             joint = next;
-            self.pieces.push(WallPiece {
+            out.push(Self {
                 control,
                 edge: id,
                 error: rounding + gap + fit,
@@ -1505,7 +1531,9 @@ impl WallTrim {
         }
         Ok(())
     }
+}
 
+impl WallTrim {
     fn contains(
         &self,
         topo: &Topology,
@@ -1622,21 +1650,573 @@ impl Ruling {
         if depth >= MAX_BISECTIONS {
             return None;
         }
-        let mut work = control.to_vec();
-        let mut left = vec![*control.first()?];
-        let mut right = vec![*control.last()?];
-        for n in (1..control.len()).rev() {
-            for j in 0..n {
-                work[j] = work[j].blend(work[j + 1], 0.5, 0.5);
-            }
-            left.push(work[0]);
-            right.push(work[n - 1]);
-        }
+        let (left, right) = bisect_controls(control)?;
         // Traversal direction is immaterial to parity.
         Some(
             self.crosses(&left, error, angular, depth + 1)?
                 ^ self.crosses(&right, error, angular, depth + 1)?,
         )
+    }
+}
+
+/// Both halves start at the original endpoints and run to the midpoint.
+fn bisect_controls(control: &[Control]) -> Option<(Vec<Control>, Vec<Control>)> {
+    let mut work = control.to_vec();
+    let mut left = vec![*control.first()?];
+    let mut right = vec![*control.last()?];
+    for n in (1..control.len()).rev() {
+        for j in 0..n {
+            work[j] = work[j].blend(work[j + 1], 0.5, 0.5);
+        }
+        left.push(work[0]);
+        right.push(work[n - 1]);
+    }
+    Some((left, right))
+}
+
+/// Closed fitted sections on a ring torus. Work on a cylinder cut through
+/// a proved gap in azimuth, leaving the tube angle periodic. No sampled
+/// polygon or assumption that the section is a single-valued graph.
+mod torus_sections {
+    use super::{
+        CheckError, Control, EdgeCurve, FaceId, MAX_BISECTIONS, Point3, Ray, Tolerance, Topology,
+        ToroidalSurface, Vec3, WallPiece, bisect_controls, refused,
+    };
+    use remus_math::compact_sort::CompactSort;
+    use remus_topology::wire::OrientedEdge;
+    use std::f64::consts::{PI, TAU};
+
+    fn wrap(angle: f64) -> f64 {
+        (angle + PI).rem_euclid(TAU) - PI
+    }
+
+    struct Chart {
+        u: f64,
+        v: f64,
+        du: f64,
+        dv: f64,
+    }
+
+    impl Chart {
+        // Both projections (x,y) and (hypot(x,y)-R,z) are nonexpanding.
+        // A ball of radius b about the first control therefore subtends
+        // at most asin(b/r) in each chart. Charge the departure from the
+        // carrier too: distance to the tube is itself 1-Lipschitz.
+        fn enclose(t: &ToroidalSurface, p: Vec3, radius: f64, error: f64) -> Option<Self> {
+            let x = p.dot(t.x_axis());
+            let y = p.dot(t.y_axis());
+            let z = p.dot(t.z_axis());
+            let rho = x.hypot(y);
+            let radial = rho - t.major_radius();
+            let tube = radial.hypot(z);
+            let b = 2. * radius
+                + error
+                + (tube - t.minor_radius()).abs()
+                + 128. * f64::EPSILON * t.major_radius();
+            // Stay away from both projection poles, and keep even a
+            // straddling span clear of the opposite angle's branch cut.
+            if !b.is_finite() || b >= 0.5 * rho.min(tube) {
+                return None;
+            }
+            Some(Self {
+                u: y.atan2(x),
+                v: z.atan2(radial),
+                du: (b / rho).asin(),
+                dv: (b / tube).asin(),
+            })
+        }
+
+        fn hull(t: &ToroidalSurface, control: &[Control], error: f64) -> Option<Self> {
+            let p = control.first()?.point;
+            let radius = control
+                .iter()
+                .map(|c| (c.point - p).length())
+                .fold(0., f64::max);
+            Self::enclose(t, p, radius, error)
+        }
+
+        // Signed intersections with a constant-v line, regardless of u.
+        // Shared endpoints have identical half-open signs. Multiple roots
+        // and tangencies within the span cancel in the signed count.
+        fn step(&self, t: &ToroidalSurface, control: &[Control], v: f64) -> Option<i32> {
+            let a = wrap(self.v - v);
+            if a.abs() > self.dv {
+                return Some(0);
+            }
+            let p = control.last()?.point;
+            let r = p.dot(t.x_axis()).hypot(p.dot(t.y_axis())) - t.major_radius();
+            let b = wrap(p.dot(t.z_axis()).atan2(r) - v);
+            Some(i32::from(b > 0.) - i32::from(a > 0.))
+        }
+
+        fn crossings(
+            &self,
+            t: &ToroidalSurface,
+            control: &[Control],
+            error: f64,
+            hit: &Self,
+            depth: u32,
+        ) -> Option<i32> {
+            if wrap(self.v - hit.v).abs() > self.dv + hit.dv {
+                return Some(0);
+            }
+            let d = wrap(self.u - hit.u);
+            if d.abs() > self.du + hit.du {
+                return if d > 0. {
+                    self.step(t, control, hit.v)
+                } else {
+                    Some(0)
+                };
+            }
+            if depth >= MAX_BISECTIONS {
+                return None;
+            }
+            let (left, right) = bisect_controls(control)?;
+            let count =
+                |c: &[Control]| Self::hull(t, c, error)?.crossings(t, c, error, hit, depth + 1);
+            // The second half runs backwards.
+            Some(count(&left)? - count(&right)?)
+        }
+    }
+
+    // For positive rational weights the tangent is a positive combination
+    // of forward control differences: differentiate the quotient and pair
+    // Bernstein terms i < j (each coefficient contains j-i). Bound the
+    // chart differential on the whole convex hull. A common strict sign
+    // proves injectivity, including between the knots of a fitted rim.
+    fn directions(t: &ToroidalSurface, piece: &WallPiece) -> u8 {
+        use super::super::spherical_trim_math::{I, dot, sub, vector};
+        let local = |c: &Control| {
+            let p = vector(c.point).map(|v| {
+                v.add(I {
+                    lo: -piece.error,
+                    hi: piece.error,
+                })
+            });
+            [t.x_axis(), t.y_axis(), t.z_axis()].map(|axis| dot(p, vector(axis)))
+        };
+        let points: Vec<_> = piece.control.iter().map(local).collect();
+        let [x, y, z] = points.iter().fold(points[0], |bounds, p| {
+            std::array::from_fn(|i| I {
+                lo: bounds[i].lo.min(p[i].lo),
+                hi: bounds[i].hi.max(p[i].hi),
+            })
+        });
+        let square = |v: I| v.abs().mul(v.abs());
+        let rho2 = square(x).add(square(y));
+        if !rho2.finite() || rho2.lo <= 0. {
+            return 0;
+        }
+        let rho = I {
+            lo: rho2.lo.sqrt().next_down(),
+            hi: rho2.hi.sqrt().next_up(),
+        };
+        let r = rho.sub(I::point(t.major_radius()));
+        let tube2 = square(r).add(square(z));
+        if !tube2.finite() || tube2.lo <= 0. {
+            return 0;
+        }
+        // Scale both angle derivatives by the same positive rho² tube².
+        // Include diagonals so a right-angle join can be certified too.
+        points.windows(2).fold(u8::MAX, |mask, pair| {
+            let [dx, dy, dz] = sub(pair[1], pair[0]);
+            let du = x.mul(dy).sub(y.mul(dx)).mul(tube2);
+            let dv = r
+                .mul(rho)
+                .mul(dz)
+                .sub(z.mul(x.mul(dx).add(y.mul(dy))))
+                .mul(rho);
+            mask & [dv, du, du.add(dv), du.sub(dv)]
+                .into_iter()
+                .enumerate()
+                .fold(0, |bits, (i, d)| {
+                    let sign = u8::from(d.lo > 0.) | (u8::from(d.hi < 0.) << 1);
+                    bits | (sign << (2 * i))
+                })
+        })
+    }
+
+    struct Span {
+        chart: Chart,
+        piece: WallPiece,
+        depth: u32,
+        directions: u8,
+    }
+
+    // Bound both the number of generated spans and the work spent
+    // separating nearby pieces. Depth alone permits an exponential tree.
+    const MAX_SPANS: usize = 65_536;
+    const MAX_PAIRS: usize = 1_000_000;
+
+    impl Span {
+        fn append(
+            t: &ToroidalSurface,
+            piece: WallPiece,
+            depth: u32,
+            out: &mut Vec<Self>,
+        ) -> Option<()> {
+            if out.len() >= MAX_SPANS {
+                return None;
+            }
+            if let Some(chart) = Chart::hull(t, &piece.control, piece.error) {
+                let directions = directions(t, &piece);
+                if directions != 0 {
+                    out.push(Self {
+                        chart,
+                        piece,
+                        depth,
+                        directions,
+                    });
+                    return Some(());
+                }
+            }
+            if depth >= MAX_BISECTIONS {
+                return None;
+            }
+            let (left, mut right) = bisect_controls(&piece.control)?;
+            right.reverse();
+            for control in [left, right] {
+                Self::append(t, WallPiece { control, ..piece }, depth + 1, out)?;
+            }
+            Some(())
+        }
+    }
+
+    // At a join, a common increasing coordinate in the local lift proves
+    // that only the shared endpoint coincides. For every other pair prove
+    // disjointness modulo both periods, refining overlapping boxes as needed.
+    fn disjoint(t: &ToroidalSurface, a: &Span, b: &Span, budget: &mut usize) -> Option<()> {
+        *budget = budget.checked_sub(1)?;
+        if wrap(a.chart.u - b.chart.u).abs() > a.chart.du + b.chart.du
+            || wrap(a.chart.v - b.chart.v).abs() > a.chart.dv + b.chart.dv
+        {
+            return Some(());
+        }
+        let (a, b) = if a.chart.du + a.chart.dv >= b.chart.du + b.chart.dv {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        if a.depth >= MAX_BISECTIONS {
+            return None;
+        }
+        let (left, right) = bisect_controls(&a.piece.control)?;
+        for control in [left, right] {
+            let chart = Chart::hull(t, &control, a.piece.error)?;
+            let half = Span {
+                chart,
+                piece: WallPiece { control, ..a.piece },
+                depth: a.depth + 1,
+                directions: 0,
+            };
+            disjoint(t, &half, b, budget)?;
+        }
+        Some(())
+    }
+
+    fn simple(t: &ToroidalSurface, spans: &[Span], turn: i32, center: f64) -> Option<()> {
+        // One strictly monotone turn already gives an embedding in the
+        // periodic tube coordinate, regardless of the azimuth variation.
+        if turn.abs() == 1 && spans.iter().fold(3, |m, s| m & s.directions) != 0 {
+            return Some(());
+        }
+        let mut budget = MAX_PAIRS;
+        let mut order = Vec::with_capacity(spans.len());
+        for (i, s) in spans.iter().enumerate() {
+            if s.directions & spans[(i + 1) % spans.len()].directions == 0 {
+                return None;
+            }
+            let u = wrap(s.chart.u - center);
+            order.push((u - s.chart.du, u + s.chart.du, i));
+        }
+        order.compact_sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        for (k, &(_, hi, i)) in order.iter().enumerate() {
+            for &(lo, _, j) in &order[k + 1..] {
+                if lo > hi {
+                    break;
+                }
+                if i.abs_diff(j) != 1 && i.abs_diff(j) != spans.len() - 1 {
+                    disjoint(t, &spans[i], &spans[j], &mut budget)?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    struct Rim {
+        spans: Vec<Span>,
+        center: f64,
+        half: f64,
+        sense: i32,
+        turn: i32,
+    }
+
+    impl Rim {
+        fn read(
+            topo: &Topology,
+            t: &ToroidalSurface,
+            oe: OrientedEdge,
+        ) -> Result<Self, CheckError> {
+            let e = topo.edge(oe.edge())?;
+            let (a, b) = e
+                .strict_domain()
+                .map_err(crate::error::edge_domain_validation)?;
+            // The curve must close before endpoint adjustment. Otherwise a short retrace
+            // can disappear when both ends are replaced by one vertex.
+            // Full clamped splines interpolate their end poles. Exclude
+            // discontinuous interior knots for the same reason.
+            let EdgeCurve::NurbsCurve(curve) = e.curve() else {
+                return Err(refused("unsupported torus section"));
+            };
+            curve.validate()?;
+            let knots = curve.knots();
+            let poles = curve.control_points();
+            let p = curve.degree();
+            let (lo, hi) = curve.domain();
+            #[expect(clippy::float_cmp, reason = "Knot multiplicities are exact")]
+            if (a.min(b), a.max(b)) != (lo, hi)
+                || poles.first() != poles.last()
+                || knots[..=p].iter().any(|&x| x != lo)
+                || knots[poles.len()..].iter().any(|&x| x != hi)
+                || knots[p + 1] == lo
+                || knots[poles.len() - 1] == hi
+                || knots[p + 1..poles.len()]
+                    .windows(p + 1)
+                    .any(|w| w[0] == w[p])
+            {
+                return Err(refused("unresolved torus section closure"));
+            }
+            let tol = e.effective_tolerance(topo.vertex(e.start())?.tolerance());
+            let mut pieces = Vec::new();
+            WallPiece::append(&mut pieces, topo, oe.edge(), t.center(), (a, b), tol)?;
+            let sense = if (b > a) == oe.is_forward() { 1 } else { -1 };
+            let mut spans = Vec::new();
+            let mut turn = 0;
+            let (mut lo, mut hi) = (0_f64, 0_f64);
+            let mut base = None;
+            let unresolved = || refused("unresolved torus section simplicity");
+            for piece in pieces {
+                Span::append(t, piece, 0, &mut spans).ok_or_else(unresolved)?;
+            }
+            for Span { chart, piece, .. } in &spans {
+                let u = wrap(chart.u - *base.get_or_insert(chart.u));
+                lo = lo.min(u - chart.du);
+                hi = hi.max(u + chart.du);
+                turn += sense
+                    * chart
+                        .step(t, &piece.control, 0.)
+                        .ok_or_else(|| refused("empty torus section"))?;
+            }
+            // A single azimuth chart must contain the entire loop.
+            if hi - lo >= PI {
+                return Err(refused("unresolved torus section extent"));
+            }
+            let center = base.ok_or_else(|| refused("empty torus section"))? + (lo + hi) * 0.5;
+            simple(t, &spans, turn, center).ok_or_else(unresolved)?;
+            Ok(Self {
+                spans,
+                center,
+                half: (hi - lo) * 0.5,
+                sense,
+                turn,
+            })
+        }
+
+        fn winding(&self, t: &ToroidalSurface, hit: &Chart) -> Option<i32> {
+            if 2. * self.half + hit.du >= PI {
+                return None;
+            }
+            let mut count = 0;
+            for Span {
+                chart,
+                piece,
+                depth,
+                ..
+            } in &self.spans
+            {
+                count += chart.crossings(t, &piece.control, piece.error, hit, *depth)?;
+            }
+            Some(self.sense * count)
+        }
+
+        // Zero net turns alone could describe a retraced curve or the
+        // opposite side of a pocket. Require a witness with the correct
+        // signed winding. The mean direction only proposes the witness.
+        fn pocket(&self, t: &ToroidalSurface, hole: bool) -> bool {
+            let (mut y, mut x) = (0., 0.);
+            for Span { chart, .. } in &self.spans {
+                let (s, c) = chart.v.sin_cos();
+                y += s;
+                x += c;
+            }
+            let witness = Chart {
+                u: self.center,
+                v: y.atan2(x),
+                du: 0.,
+                dv: 0.,
+            };
+            self.turn == 0 && self.winding(t, &witness) == Some(if hole { -1 } else { 1 })
+        }
+    }
+
+    // A perforated whole torus has a fundamental polygon A B A^-1 B^-1.
+    // Require both complete seam cycles and their actual inverse uses.
+    fn paired_seams(
+        topo: &Topology,
+        t: &ToroidalSurface,
+        edges: &[OrientedEdge],
+    ) -> Result<bool, CheckError> {
+        use crate::distance::plane_trim::{CompleteConic, complete_conic_cycle};
+        if edges.len() < 4 || !edges.len().is_multiple_of(2) {
+            return Ok(false);
+        }
+        let (first, back) = edges.split_at(edges.len() / 2);
+        let start = first[0].oriented_start(topo.edge(first[0].edge())?);
+        let mut split = 0;
+        for oe in first {
+            split += 1;
+            if oe.oriented_end(topo.edge(oe.edge())?) == start {
+                break;
+            }
+        }
+        let (a, b) = first.split_at(split);
+        let mut meridians = 0;
+        for (cycle, inverse) in [(a, &back[..split]), (b, &back[split..])] {
+            let Some(CompleteConic::Circle(c)) =
+                complete_conic_cycle(topo, cycle.iter().copied(), true)?
+            else {
+                return Ok(false);
+            };
+            if cycle[0].oriented_start(topo.edge(cycle[0].edge())?) != start
+                || cycle
+                    .iter()
+                    .zip(inverse.iter().rev())
+                    .any(|(x, y)| x.edge() != y.edge() || x.is_forward() == y.is_forward())
+            {
+                return Ok(false);
+            }
+            if c.normal().dot(t.z_axis()).abs() <= Tolerance::new().angular {
+                meridians += 1;
+            } else if c.normal().cross(t.z_axis()).length() > Tolerance::new().angular {
+                return Ok(false);
+            }
+        }
+        Ok(meridians == 1)
+    }
+
+    pub(super) struct Trim {
+        torus: ToroidalSurface,
+        rims: Vec<Rim>,
+        full: bool,
+    }
+
+    impl Trim {
+        pub(super) fn read(
+            topo: &Topology,
+            id: FaceId,
+            t: &ToroidalSurface,
+        ) -> Result<Option<Self>, CheckError> {
+            let face = topo.face(id)?;
+            let mut rims = Vec::new();
+            let mut full = false;
+            for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+            {
+                let wire = topo.wire(wid)?;
+                let edges = wire.edges();
+                let [oe] = edges else {
+                    if wid != face.outer_wire()
+                        || face.inner_wires().is_empty()
+                        || !wire.is_closed()
+                        || !paired_seams(topo, t, edges)?
+                    {
+                        return Ok(None);
+                    }
+                    full = true;
+                    continue;
+                };
+                let edge = topo.edge(oe.edge())?;
+                if !wire.is_closed()
+                    || !edge.is_closed()
+                    || !matches!(edge.curve(), EdgeCurve::NurbsCurve(_))
+                {
+                    return Ok(None);
+                }
+                rims.push(Rim::read(topo, t, *oe)?);
+            }
+            if rims.is_empty() {
+                return Ok(None);
+            }
+            for (i, rim) in rims.iter().enumerate() {
+                if rims[..i]
+                    .iter()
+                    .any(|other| wrap(rim.center - other.center).abs() <= rim.half + other.half)
+                {
+                    return Err(refused("overlapping torus section extents"));
+                }
+            }
+            match rims.as_slice() {
+                [a, b] if !full && a.turn.abs() == 1 && a.turn == -b.turn => {
+                    if a.turn > 0 {
+                        rims.swap(0, 1);
+                    }
+                }
+                _ if (full || rims.len() == 1) && rims.iter().all(|r| r.pocket(t, full)) => {}
+                _ => return Err(refused("unresolved torus section winding")),
+            }
+            Ok(Some(Self {
+                torus: t.clone(),
+                rims,
+                full,
+            }))
+        }
+
+        pub(super) fn contains(
+            &self,
+            point: Point3,
+            distance: f64,
+            ray: &Ray,
+        ) -> Result<bool, CheckError> {
+            let t = &self.torus;
+            let p = point - t.center();
+            let radial = p - t.z_axis() * p.dot(t.z_axis());
+            let normal = (p - radial.normalize()? * t.major_radius()).normalize()?;
+            let error = 128.
+                * f64::EPSILON
+                * (distance
+                    + t.major_radius()
+                    + t.center().0.into_iter().map(f64::abs).fold(0., f64::max))
+                / normal.dot(ray.unit).abs();
+            let unresolved = || refused("unresolved torus section contact");
+            let hit = Chart::enclose(t, p, 0., error).ok_or_else(unresolved)?;
+            // With the material on the left, a -v rim enters the band
+            // along +u and a +v rim leaves it. Inside a rim's extent count
+            // toward its right edge, where the material side is known.
+            let mut local = None;
+            for rim in &self.rims {
+                if wrap(hit.u - rim.center).abs() <= rim.half + hit.du {
+                    if local.is_some() {
+                        return Err(unresolved());
+                    }
+                    let value = i32::from(self.full || rim.turn < 0)
+                        + rim.winding(t, &hit).ok_or_else(unresolved)?;
+                    local = Some(match value {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(unresolved()),
+                    });
+                }
+            }
+            if let Some(inside) = local {
+                return Ok(inside);
+            }
+            if let [start, end] = self.rims.as_slice()
+                && start.turn < 0
+            {
+                return Ok((hit.u - start.center).rem_euclid(TAU)
+                    < (end.center - start.center).rem_euclid(TAU));
+            }
+            Ok(self.full)
+        }
     }
 }
 
@@ -1799,12 +2379,12 @@ fn rational_wall_keeps_the_short_endpoint_factor() -> Result<(), CheckError> {
 /// fillets use degree (2,3) with triple spine knots. No surface projection
 /// or sampled trim is used to decide membership.
 mod patches {
-    use super::super::spherical_trim_math::{I, difference, dot, vector};
+    use super::super::spherical_trim_math::{I, difference, dot, norm1, scale, sub, vector};
     use super::{CheckError, EdgeCurve, FaceId, Ray, Tolerance, Topology, refused};
     use remus_geometry::convert::circle_to_nurbs_with_segments;
     use remus_math::curves2d::Curve2D;
     use remus_math::nurbs::{NurbsCurve, NurbsSurface};
-    use remus_math::vec::Point2;
+    use remus_math::vec::{Point2, Point3};
 
     // A row represented by the actual edge, in increasing surface v.
     // A shorter stored trim is not a whole row even on the same carrier.
@@ -1901,8 +2481,128 @@ mod patches {
                 })
     }
 
+    #[derive(Clone, Copy)]
+    pub(super) struct Section {
+        row: usize,
+        u: I,
+        end_error: [f64; 2],
+    }
+
+    fn junction(vertex: Point3, pole: Point3) -> bool {
+        let scale = vertex.0.into_iter().map(f64::abs).fold(1., f64::max);
+        let error = (vertex - pole).length();
+        error.is_finite() && error <= (64. * f64::EPSILON * scale).min(Tolerance::new().linear)
+    }
+
+    // A transverse plane split keeps the original surface but authors a
+    // complete interior iso-curve by interpolating corresponding poles.
+    // Invert that construction, including its rounding. Each coordinate
+    // is monotone in u, so binary search on positive float encodings finds
+    // the first fraction that reaches every target. Require exact replay.
+    fn section(
+        s: &NurbsSurface,
+        edge: &remus_topology::edge::Edge,
+        forward: bool,
+        vertices: [Point3; 2],
+    ) -> Option<(I, [f64; 2])> {
+        let EdgeCurve::NurbsCurve(c) = edge.curve() else {
+            return None;
+        };
+        let (a, b) = edge.strict_domain().ok()?;
+        if c.validate().is_err()
+            || c.degree() != 2
+            || c.control_points().len() != 3
+            || (a.min(b), a.max(b)) != c.domain()
+            || s.weights()[0] != s.weights()[1]
+        {
+            return None;
+        }
+        let reversed;
+        let c = if forward == (a < b) {
+            c
+        } else {
+            reversed = c.reversed();
+            &reversed
+        };
+        let poles = c.control_points();
+        if c.knots() != s.knots_v()
+            || c.weights() != s.weights()[0]
+            || !junction(vertices[0], poles[0])
+            || !junction(vertices[1], poles[2])
+        {
+            return None;
+        }
+        let pairs = s.control_points()[0]
+            .iter()
+            .zip(&s.control_points()[1])
+            .zip(poles);
+        let mut lo = 0;
+        let mut hi = 1_f64.to_bits();
+        while lo < hi {
+            let mid = lo.midpoint(hi);
+            if pairs.clone().any(|((&p, &q), &r)| {
+                let at = p + (q - p) * f64::from_bits(mid);
+                (0..3).any(|k| {
+                    if q.0[k] >= p.0[k] {
+                        at.0[k] < r.0[k]
+                    } else {
+                        at.0[k] > r.0[k]
+                    }
+                })
+            }) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let fraction = f64::from_bits(lo);
+        // Equal paired weights make u affine. Positive basis weights
+        // bound the entire section's displacement by the largest pole
+        // residual, and each ruling's advance in a common direction by
+        // the smallest pole advance. Charge rounded junctions too.
+        let delta = s.control_points()[1][0] - s.control_points()[0][0];
+        let k = (0..3).max_by(|&i, &j| delta.0[i].abs().total_cmp(&delta.0[j].abs()))?;
+        let mut advance = f64::INFINITY;
+        let mut error = 0_f64;
+        let junctions = [vertices[0], poles[1], vertices[1]];
+        for (((&p, &q), &r), vertex) in pairs.zip(junctions) {
+            let d = difference(q, p);
+            if !away(d[k]) || (d[k].lo > 0.) != (delta.0[k] > 0.) || p + (q - p) * fraction != r {
+                return None;
+            }
+            advance = advance.min(d[k].abs().lo);
+            let offset = scale(d, I::point(fraction));
+            for point in [r, vertex] {
+                error = error.max(norm1(sub(difference(point, p), offset)).hi);
+            }
+        }
+        if error > Tolerance::new().linear {
+            return None;
+        }
+        let radius = I::point(error).div_positive(advance).hi;
+        let u = I::point(fraction).add(I {
+            lo: -radius,
+            hi: radius,
+        });
+        // A rounded junction may displace the straight ruling in a
+        // transverse direction too. Its far endpoint is fixed, so the
+        // junction error bounds the displacement over the entire edge.
+        let end_error = [0, 1].map(|i| {
+            if vertices[i] == poles[i * 2] {
+                0.
+            } else {
+                error
+            }
+        });
+        (u.lo > 0. && u.hi < 1.).then_some((u, end_error))
+    }
+
     #[allow(clippy::float_cmp)] // Knot multiplicities must be exact.
-    pub(super) fn qualify(topo: &Topology, id: FaceId, s: &NurbsSurface) -> Result<(), CheckError> {
+    pub(super) fn qualify(
+        topo: &Topology,
+        id: FaceId,
+        s: &NurbsSurface,
+    ) -> Result<Option<Section>, CheckError> {
         let face = topo.face(id)?;
         let wire = topo.wire(face.outer_wire())?;
         let fail = || refused("unsupported ruled ray patch or trim");
@@ -1957,6 +2657,7 @@ mod patches {
         let uv = |(u, v): (usize, usize)| Point2::new(u as f64, v as f64);
         for start in 0..4 {
             'winding: for step in [1, 3] {
+                let mut cut = None;
                 for (i, oe) in wire.edges().iter().enumerate() {
                     let edge = topo.edge(oe.edge())?;
                     let next = wire.edges()[(i + 1) % 4];
@@ -1981,26 +2682,46 @@ mod patches {
                         }
                         continue;
                     }
-                    if vertex != pole {
-                        // Circular arcs can differ from the shared junction
-                        // by trig rounding. Still require the entire row net.
-                        let scale = vertex.0.into_iter().map(f64::abs).fold(1., f64::max);
-                        let error = (vertex - pole).length();
-                        let previous = wire.edges()[(i + 3) % 4];
-                        if !(matches!(edge.curve(), EdgeCurve::Circle(_))
-                            || matches!(topo.edge(previous.edge())?.curve(), EdgeCurve::Circle(_)))
-                            || !error.is_finite()
-                            || error > (64. * f64::EPSILON * scale).min(Tolerance::new().linear)
+                    if linear || from.0 != to.0 {
+                        if !matches!(edge.curve(), EdgeCurve::Line)
+                            || (linear && vertex != s.control_points()[from.0][from.1])
                         {
                             continue 'winding;
                         }
-                    }
-                    if linear || from.0 != to.0 {
-                        if !matches!(edge.curve(), EdgeCurve::Line) {
-                            continue 'winding;
+                    } else {
+                        // Each quadratic rim checks both corners, including
+                        // the one shared with the following straight ruling.
+                        let end = topo.vertex(oe.oriented_end(edge))?.point();
+                        let vertices = if from.1 < to.1 {
+                            [vertex, end]
+                        } else {
+                            [end, vertex]
+                        };
+                        let forward = oe.is_forward() == (from.1 < to.1);
+                        if row_matches(s, from.0, edge, forward) {
+                            let poles = &s.control_points()[from.0];
+                            let matches = |v, p| {
+                                v == p
+                                    || (matches!(edge.curve(), EdgeCurve::Circle(_))
+                                        && junction(v, p))
+                            };
+                            if !matches(vertices[0], poles[0]) || !matches(vertices[1], poles[last])
+                            {
+                                continue 'winding;
+                            }
+                        } else {
+                            if cut.is_some() || last != 2 {
+                                continue 'winding;
+                            }
+                            let Some((u, end_error)) = section(s, edge, forward, vertices) else {
+                                continue 'winding;
+                            };
+                            cut = Some(Section {
+                                row: from.0,
+                                u,
+                                end_error,
+                            });
                         }
-                    } else if !row_matches(s, from.0, edge, oe.is_forward() == (from.1 < to.1)) {
-                        continue 'winding;
                     }
                     if let Some(pc) = topo.pcurve_oriented(oe.edge(), id, oe.is_forward()) {
                         let Curve2D::Line(line) = pc.curve() else {
@@ -2017,7 +2738,7 @@ mod patches {
                         continue 'winding;
                     }
                 }
-                return Ok(());
+                return Ok(cut);
             }
         }
         Err(fail())
@@ -2091,6 +2812,7 @@ mod patches {
     fn span(
         rows: &[Row; 2],
         travel: I,
+        section: Option<Section>,
         endpoint: impl Fn(bool) -> bool,
         last_span: bool,
         accept: &mut impl FnMut(f64) -> Result<(), CheckError>,
@@ -2122,6 +2844,23 @@ mod patches {
                     for j in 0..2 {
                         if !(p[j].lo > 0. && q[j].hi < 0. || q[j].lo > 0. && p[j].hi < 0.) {
                             continue;
+                        }
+                        if let Some(cut) = section {
+                            // At a crossing the projected ruling is zero.
+                            // Both rows have exactly the same weight.
+                            let span = p[j].sub(q[j]);
+                            if !away(span) {
+                                continue;
+                            }
+                            let u = divide(p[j], span);
+                            let (hit, boundary) =
+                                if cut.row == 0 { (u, cut.u) } else { (cut.u, u) };
+                            if hit.hi < boundary.lo {
+                                continue 'cell;
+                            }
+                            if hit.lo <= boundary.hi {
+                                continue;
+                            }
                         }
                         let combine = |i: usize| q[j].mul(p[i]).sub(p[j].mul(q[i]));
                         let w = combine(3);
@@ -2432,6 +3171,7 @@ mod patches {
     pub(super) fn intersect(
         ray: &Ray,
         s: &NurbsSurface,
+        section: Option<Section>,
         mut accept: impl FnMut(f64) -> Result<(), CheckError>,
     ) -> Result<(), CheckError> {
         let d = vector(ray.scaled);
@@ -2464,6 +3204,40 @@ mod patches {
                 w,
             ]
         };
+        if let Some(cut) = section {
+            for (i, err) in cut.end_error.into_iter().enumerate() {
+                if err == 0. {
+                    continue;
+                }
+                // The dominant ray coordinate is strictly monotone. If the
+                // expanded endpoints both precede the origin, their entire
+                // convex hull is behind the ray.
+                if [0, 1].into_iter().all(|row| {
+                    let along = difference(s.control_points()[row][2 * i], ray.origin)[k];
+                    along.add(I { lo: -err, hi: err }).mul(d[k]).hi < 0.
+                }) {
+                    continue;
+                }
+                // Enclose the projected ruling and the displaced trim
+                // together. If their hull might meet the ray, the u clip
+                // alone cannot decide which side owns the crossing.
+                let [a, b] = [0, 1].map(|row| {
+                    let mut h = project(row, 2 * i);
+                    let band = I { lo: -err, hi: err };
+                    for (j, component) in h[..2].iter_mut().enumerate() {
+                        let l = (j + 1 + k) % 3;
+                        let slack = band.mul(d[k]).sub(band.mul(d[l]));
+                        *component = component.add(slack.mul(I::point(s.weights()[row][2 * i])));
+                    }
+                    h
+                });
+                if !away(det(a, b))
+                    && !(0..2).any(|j| a[j].lo.min(b[j].lo) > 0. || a[j].hi.max(b[j].hi) < 0.)
+                {
+                    return Err(refused("unresolved displaced ray ruling"));
+                }
+            }
+        }
         let degree = s.degree_v();
         let starts = (0..s.control_points()[0].len() - 1).step_by(degree);
         if s.degree_u() == 2 {
@@ -2511,7 +3285,7 @@ mod patches {
             let endpoint =
                 |end: bool| on_ruling(ray, s, if end { j + degree } else { j }) == Some(true);
             let last_span = j + degree + 1 == s.control_points()[0].len();
-            span(&rows, travel, endpoint, last_span, &mut accept)?;
+            span(&rows, travel, section, endpoint, last_span, &mut accept)?;
         }
         Ok(())
     }
@@ -2539,7 +3313,7 @@ fn ruled_internal_knot_is_one_crossing() -> Result<(), CheckError> {
     )?;
     let ray = Ray::new(Point3::new(-1., 0.25, 0.5), Vec3::new(1., 0., 0.))?;
     let mut hits = Vec::new();
-    patches::intersect(&ray, &s, |t| {
+    patches::intersect(&ray, &s, None, |t| {
         hits.push(t);
         Ok(())
     })?;
@@ -2563,7 +3337,7 @@ fn ruled_subdivision_preserves_both_interior_roots() -> Result<(), CheckError> {
     let d = Vec3::new(1., 1., 0.75);
     let ray = Ray::new(Point3::new(0., 0., -0.125), d)?;
     let mut hits = Vec::new();
-    patches::intersect(&ray, &s, |t| {
+    patches::intersect(&ray, &s, None, |t| {
         hits.push(t);
         Ok(())
     })?;
