@@ -206,6 +206,31 @@ fn a_straight_edge_through_a_cylinder_crosses_it_twice() {
         (xs[0] + root).abs() < 1e-12 && (xs[1] - root).abs() < 1e-12,
         "{xs:?}"
     );
+    // Shallow chords at `y = 0.99`, crossing at `x = ±√0.0199` where the
+    // cylinder's reading changes by only `1.4e-5` over four margins: one
+    // from outside to inside, and one through and back out.
+    let shallow = 0.0199_f64.sqrt();
+    let half = [Point3::new(-2.0, 0.99, 0.0), Point3::new(0.0, 0.99, 0.0)];
+    let found = crossings(&carrier, &half, margin, &side);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!((found[0].x() + shallow).abs() < 1e-12, "{found:?}");
+    let through = [Point3::new(-2.0, 0.99, 0.0), Point3::new(2.0, 0.99, 0.0)];
+    let mut xs: Vec<f64> = crossings(&carrier, &through, margin, &side)
+        .into_iter()
+        .map(Point3::x)
+        .collect();
+    xs.sort_by(f64::total_cmp);
+    assert_eq!(xs.len(), 2, "{xs:?}");
+    assert!(
+        (xs[0] + shallow).abs() < 1e-12 && (xs[1] - shallow).abs() < 1e-12,
+        "{xs:?}"
+    );
+    // A chord dipping into the cylinder by less than the margin is contact.
+    let graze = [
+        Point3::new(-2.0, 0.99995, 0.0),
+        Point3::new(2.0, 0.99995, 0.0),
+    ];
+    assert!(crossings(&carrier, &graze, margin, &side).is_empty());
     for line in [
         [Point3::new(1.0, 0.0, -2.0), Point3::new(1.0, 0.0, 2.0)],
         [Point3::new(-2.0, 1.5, 0.0), Point3::new(2.0, 1.5, 0.0)],
