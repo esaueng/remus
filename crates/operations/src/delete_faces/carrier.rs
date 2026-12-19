@@ -456,16 +456,21 @@ fn plane_parallel_cylinder(plane: &Plane, cylinder: &CylindricalSurface, eps: f6
     let foot = base - plane.normal * offset;
     let radius = cylinder.radius();
     let across = plane.normal.cross(axis);
-    if (offset.abs() - radius).abs() <= eps {
+    if offset.abs() > radius + eps {
+        return Vec::new();
+    }
+    // Half the gap between the two rulings. It is read from the gap itself,
+    // never from how far the plane is from tangency: a plane `δ` inside the
+    // tangent one cuts rulings `√(2 r δ)` apart, far more than `δ`. Only
+    // rulings within `eps` of each other are one tangent line.
+    let gap = (radius - offset.abs()) * (radius + offset.abs());
+    if gap <= eps * eps {
         return vec![Branch::Line {
             point: foot,
             direction: axis,
         }];
     }
-    if offset.abs() > radius {
-        return Vec::new();
-    }
-    let half = (radius * radius - offset * offset).sqrt();
+    let half = gap.sqrt();
     [1.0, -1.0]
         .into_iter()
         .map(|sign| Branch::Line {
@@ -617,7 +622,12 @@ fn quadratic(a: f64, b: f64, c: f64) -> Vec<f64> {
 
 /// Parameters along the line `origin + t·direction` (unit direction) where
 /// it meets `carrier`; `None` when the line lies on the carrier.
-fn line_hits(carrier: &Carrier, origin: Point3, direction: Vec3, eps: f64) -> Option<Vec<f64>> {
+pub(super) fn line_hits(
+    carrier: &Carrier,
+    origin: Point3,
+    direction: Vec3,
+    eps: f64,
+) -> Option<Vec<f64>> {
     if carrier.holds(origin, eps) && carrier.holds(origin + direction, eps) {
         return None;
     }
@@ -899,6 +909,39 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A plane `5e-8` inside the tangent one cuts the unit cylinder in two
+    /// rulings `±3.16e-4` apart, which are not one tangent line; a plane
+    /// within `eps` of tangency, either side, is.
+    #[test]
+    fn a_near_tangent_plane_cuts_a_cylinder_in_two_rulings() {
+        let tol = 1e-7;
+        let cyl = cylinder(1.0);
+        let near = plane([1.0, 0.0, 0.0], [1.0 - 5e-8, 0.0, 0.0]);
+        let found = branches(&near, &cyl, tol).unwrap();
+        let [Branch::Line { point: a, .. }, Branch::Line { point: b, .. }] = found.as_slice()
+        else {
+            panic!("expected two rulings, got {found:?}");
+        };
+        let half = (1.0_f64 - (1.0 - 5e-8) * (1.0 - 5e-8)).sqrt();
+        let mut ys = [a.y(), b.y()];
+        ys.compact_sort_by(f64::total_cmp);
+        assert!(
+            (ys[0] + half).abs() < 1e-12 && (ys[1] - half).abs() < 1e-12,
+            "{ys:?}"
+        );
+        on_both(&found, &near, &cyl);
+        for x in [1.0 - 1e-15, 1.0, 1.0 + 5e-8] {
+            let touch = plane([1.0, 0.0, 0.0], [x, 0.0, 0.0]);
+            let found = branches(&touch, &cyl, tol).unwrap();
+            assert!(
+                matches!(found.as_slice(), [Branch::Line { .. }]),
+                "x = {x}: {found:?}"
+            );
+        }
+        let miss = plane([1.0, 0.0, 0.0], [1.0 + 2e-7, 0.0, 0.0]);
+        assert!(branches(&miss, &cyl, tol).unwrap().is_empty());
     }
 
     #[test]
