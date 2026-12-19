@@ -136,3 +136,28 @@ fn circles_other_than_its_cross_sections_are_not_read() {
     assert!(!off(&topo, face, &circle, (0.0, TAU)));
     assert!(!off(&topo, face, &circle, (2.5, 2.5)));
 }
+
+/// A span starting a hair before the notch's side holds a sliver of the
+/// wall narrower than the band the reading leaves undecided (#2533 review:
+/// a plane boundary crossing collected `2e-7` before the wall's ruling, the
+/// two deduplicated as one point). It is not read as off; a start only
+/// rounding away from the ruling still is.
+#[test]
+fn a_sliver_of_wall_beside_an_end_keeps_the_span_on() {
+    for centre in [
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(1000.0, -700.0, 400.0),
+    ] {
+        for with_u in [true, false] {
+            let mut topo = Topology::new();
+            let (face, surface) = notched_wall(&mut topo, centre);
+            let circle = section(&surface, 8.0, with_u, R);
+            for sliver in [2e-7, 1e-6, 1e-5] {
+                assert!(!off(&topo, face, &circle, span(with_u, 2.0 - sliver, 3.0)));
+                assert!(!off(&topo, face, &circle, span(with_u, 2.0, 3.0 + sliver)));
+            }
+            assert!(off(&topo, face, &circle, span(with_u, 2.0 - 1e-13, 3.0)));
+            assert!(off(&topo, face, &circle, span(with_u, 2.0, 3.0 + 1e-13)));
+        }
+    }
+}
