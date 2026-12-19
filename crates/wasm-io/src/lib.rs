@@ -18,7 +18,7 @@
 pub mod error;
 
 use remus_io::arena_io::{self, DeserializedDocument};
-use remus_io::step::{StepReadResult, StepValidationOptions, StepWriteOptions};
+use remus_io::step::{StepEditOptions, StepReadResult, StepValidationOptions, StepWriteOptions};
 use remus_io::{ImportLimits, IoError};
 use remus_math::diagnostic::{DetailValue, ToDiagnostic};
 use remus_topology::Topology;
@@ -311,6 +311,15 @@ fn step_write_options_from_json(options: Option<&str>) -> Result<StepWriteOption
         None => Ok(StepWriteOptions::default()),
         Some(json) => serde_json::from_str(json).map_err(|error| {
             IoWasmError::invalid(format!("invalid STEP write options JSON: {error}"))
+        }),
+    }
+}
+
+fn step_edit_options_from_json(options: Option<&str>) -> Result<StepEditOptions, IoWasmError> {
+    match options {
+        None => Ok(StepEditOptions::default()),
+        Some(json) => serde_json::from_str(json).map_err(|error| {
+            IoWasmError::invalid(format!("invalid STEP edit options JSON: {error}"))
         }),
     }
 }
@@ -622,6 +631,21 @@ impl RemusIo {
         let text = utf8(data, "STEP")?;
         let mut topo = Topology::new();
         let result = remus_io::step::read_step_structure_with_limits(text, &mut topo, limits)?;
+        step_structure_result(&topo, &result, limits)
+    }
+
+    fn import_step_for_editing_impl(
+        data: &[u8],
+        options: Option<&str>,
+        max_input_bytes: Option<f64>,
+        max_entities: Option<f64>,
+    ) -> Result<StepImportResult, IoWasmError> {
+        let limits = import_limits_from(max_input_bytes, max_entities)?;
+        let options = step_edit_options_from_json(options)?;
+        let text = utf8(data, "STEP")?;
+        let mut topo = Topology::new();
+        let result =
+            remus_io::step::read_step_structure_for_editing(text, &mut topo, limits, options)?;
         step_structure_result(&topo, &result, limits)
     }
 
@@ -957,6 +981,35 @@ impl RemusIo {
         )?)
     }
 
+    /// Read a STEP file's solids for editing: `importStepStructure`'s solids,
+    /// product structure and presentation, with every solid's NURBS faces
+    /// and edges that are planes, cylinders, cones, spheres or tori (within
+    /// `max(1e-6, 1e-5 · size)` of the solid) rewritten as those carriers,
+    /// so recognition and direct edits read exact geometry.
+    ///
+    /// `options` is JSON `{"normalize": bool}` (default `true`; `false`
+    /// reads as `importStepStructure`). Each solid is normalized all or
+    /// nothing: `report.diagnostics` carries one
+    /// `step_elementary_normalized` entry per solid that changed (faces,
+    /// sampled faces, edges, the largest measured deviation and the
+    /// tolerance, in millimetres) and one
+    /// `step_elementary_normalization_refused` per solid left as read.
+    #[wasm_bindgen(js_name = "importStepForEditing")]
+    pub fn import_step_for_editing(
+        &self,
+        data: &[u8],
+        options: Option<String>,
+        max_input_bytes: Option<f64>,
+        max_entities: Option<f64>,
+    ) -> Result<StepImportResult, JsError> {
+        Ok(Self::import_step_for_editing_impl(
+            data,
+            options.as_deref(),
+            max_input_bytes,
+            max_entities,
+        )?)
+    }
+
     /// Read a STEP file's solids with bounded-healing diagnostics.
     #[wasm_bindgen(js_name = "importStepWithReport")]
     pub fn import_step_with_report(
@@ -1194,6 +1247,60 @@ mod tests {
         assert!(topo.attributes().solid(roots[4]).unwrap().color.is_some());
         assert!(RemusIo::import_step_structure_impl(input, Some(10.), None).is_err());
         assert!(RemusIo::import_step_structure_impl(&[0xff], None, None).is_err());
+    }
+
+    /// `importStepForEditing` reads the SolidWorks rational half cylinder
+    /// as an exact cylinder and says so; `{"normalize": false}` is the
+    /// structure import; malformed options are refused.
+    #[test]
+    fn step_import_for_editing_normalizes_by_default() {
+        let input = include_bytes!("../../io/tests/data/complex_rational_half_cylinder.step");
+        let kinds = |document: &[u8]| {
+            let mut topo = Topology::new();
+            let roots = arena_io::deserialize_solids(document, &mut topo).unwrap();
+            remus_topology::explorer::solid_faces(&topo, roots[0])
+                .unwrap()
+                .iter()
+                .map(|&face| topo.face(face).unwrap().surface().type_tag())
+                .collect::<Vec<_>>()
+        };
+
+        let edit = RemusIo::import_step_for_editing_impl(input, None, None, None).unwrap();
+        let report: serde_json::Value = serde_json::from_str(&edit.report()).unwrap();
+        let normalized: Vec<_> = report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|diagnostic| diagnostic["code"] == "step_elementary_normalized")
+            .collect();
+        assert_eq!(normalized.len(), 1, "{report}");
+        assert_eq!(normalized[0]["details"]["faces"], 1, "{report}");
+        assert!(kinds(&edit.solids()).contains(&"cylinder"));
+        assert!(!kinds(&edit.solids()).contains(&"nurbs"));
+        let volume = volumes(&edit.solids())[0];
+        assert!(
+            (volume - 6.0 * std::f64::consts::PI).abs() < 1e-9,
+            "{volume}"
+        );
+
+        let viewing = RemusIo::import_step_for_editing_impl(
+            input,
+            Some(r#"{"normalize":false}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        let structure = RemusIo::import_step_structure_impl(input, None, None).unwrap();
+        assert_eq!(viewing.solids(), structure.solids());
+        assert_eq!(viewing.report(), structure.report());
+        assert!(kinds(&viewing.solids()).contains(&"nurbs"));
+
+        for bad in [r#"{"normalise":false}"#, r#"{"normalize":1}"#, "not json"] {
+            assert!(
+                RemusIo::import_step_for_editing_impl(input, Some(bad), None, None).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     /// A small file whose report carries one diagnostic imports at a

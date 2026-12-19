@@ -3339,6 +3339,10 @@ pub fn convert_to_bspline(
     })
 }
 
+pub use remus_heal::custom::normalize::{
+    DeviationBound, NormalizationReport, NormalizeOptions, NormalizedFace, normalization_tolerance,
+};
+
 /// Recognize and replace NURBS surfaces and edges with their analytic
 /// (elementary) forms wherever possible.
 ///
@@ -3351,6 +3355,11 @@ pub fn convert_to_bspline(
 /// everything as B-splines) can be normalized back into the analytic
 /// forms that remus's intersection / blend / boolean operators
 /// handle most efficiently.
+///
+/// The browser kernel's `convertToElementary` calls this. For the all or
+/// nothing conversion with a per-face deviation report, use
+/// [`normalize_to_elementary`], which the native API and the STEP editing
+/// import run; the kernel keeps this two-pass path for its size budget.
 ///
 /// Hyperbola and Parabola curve types are recognized but cannot yet
 /// be stored as analytic `EdgeCurve` variants (no
@@ -3397,6 +3406,34 @@ pub fn convert_to_elementary(
             reason: format!("convert_to_elementary (edges) failed: {e}"),
         })?;
     Ok(surfaces + edges)
+}
+
+/// Rewrite the NURBS faces and edges of `solid` that are planes, cylinders,
+/// cones, spheres, tori, lines or conics as those exact carriers, all or
+/// nothing, and report each face's measured deviation.
+///
+/// The tolerance defaults to `max(1e-6, 1e-5 · size)` of the solid (see
+/// [`normalization_tolerance`]). Pcurves the
+/// conversion touches are rebuilt on their new carrier or dropped where the
+/// 3D edge is authoritative, faces keep their outward side, and every
+/// remaining pcurve passes the strict SameParameter check, or nothing
+/// changes.
+///
+/// # Errors
+///
+/// Returns [`crate::OperationsError::InvalidInput`] for an invalid
+/// tolerance or a failed check (nothing changed), and lookup errors for
+/// stale handles.
+pub fn normalize_to_elementary(
+    topo: &mut Topology,
+    solid: SolidId,
+    options: NormalizeOptions,
+) -> Result<NormalizationReport, crate::OperationsError> {
+    remus_heal::custom::normalize::normalize_to_elementary(topo, solid, options).map_err(|e| {
+        crate::OperationsError::InvalidInput {
+            reason: format!("normalize_to_elementary failed: {e}"),
+        }
+    })
 }
 
 #[cfg(test)]
