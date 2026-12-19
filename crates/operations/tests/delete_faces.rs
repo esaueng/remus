@@ -359,6 +359,22 @@ fn pad_holding_a_cavity_is_refused_unchanged() {
 }
 
 #[test]
+fn pad_over_a_cavity_crossing_its_foot_is_refused_unchanged() {
+    // The void runs from inside the block (z 19) up into the pad (z 20.005):
+    // restoring the top at z = 20 would leave it poking through, with only
+    // its lower vertices inside the body.
+    let mut topo = Topology::new();
+    let (solid, faces) = pad_with_void(&mut topo, [45.0, 25.0, 19.0], [55.0, 35.0, 20.005]);
+    let before = fingerprint(&topo, solid);
+    let error = refusal(delete_faces(&mut topo, solid, &faces));
+    assert!(
+        !matches!(error, DeleteFacesError::InvalidSelection { .. }),
+        "{error}"
+    );
+    assert_eq!(fingerprint(&topo, solid), before);
+}
+
+#[test]
 fn pad_deletes_keeping_a_cavity_in_the_block() {
     let mut topo = Topology::new();
     let (solid, faces) = pad_with_void(&mut topo, [45.0, 25.0, 5.0], [55.0, 35.0, 15.0]);

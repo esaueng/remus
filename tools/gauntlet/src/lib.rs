@@ -1330,6 +1330,7 @@ fn operations_diagnostic(error: &OperationsError) -> DiagnosticRecord {
         OperationsError::Blend(_)
         | OperationsError::ResizeBlend(_)
         | OperationsError::BlendCluster(_)
+        | OperationsError::DeleteFaces(_)
         | OperationsError::Geometry(_)
         | OperationsError::Heal(_)
         | OperationsError::Offset(_)

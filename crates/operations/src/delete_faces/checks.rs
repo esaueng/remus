@@ -16,10 +16,15 @@
 //!    margin of a face's boundary (a ten-thousandth of the part's diagonal)
 //!    is not counted. Curved result faces are not read here.
 //! 5. **Cavities.** Every inner shell of the result lies inside its outer
-//!    shell: a point of each is classified against the outer shell alone.
-//!    The routes carry a source's cavities over unchanged, and a closure that
-//!    pulls the outer boundary in (a pad holding a sealed void) could leave
-//!    one outside, still subtracting from the volume.
+//!    shell. The routes carry a source's cavities over unchanged, and a
+//!    closure that pulls the outer boundary in (a pad holding a sealed void)
+//!    could leave one outside or poking through. A cavity was disjoint from
+//!    every source outer face, so it is still disjoint from a result outer
+//!    face with the same exact content (`face_content_digest`); every other
+//!    result outer face must have a conservative box clear of the cavity's.
+//!    The cavity then meets no outer face, so one point of it classified
+//!    inside the outer shell alone places all of it inside. A cavity near a
+//!    changed face is refused even when it lies inside.
 
 use std::collections::BTreeSet;
 
@@ -33,6 +38,7 @@ use remus_topology::solid::{Solid, SolidId};
 use crate::OperationsError;
 use crate::copy::copy_solid_between_with_entity_map;
 use crate::error_payloads::DeleteFacesError;
+use crate::measure::{conservative_face_set_bounding_box, face_content_digest};
 
 /// Deflection of the check mesh, relative to the part's diagonal.
 const MESH_DEFLECTION: f64 = 2e-3;
@@ -163,28 +169,60 @@ pub(super) fn check(
     }
 
     intrusion(topo, result, diagonal * INTRUSION_MARGIN).map_err(|reason| failed(route, reason))?;
-    cavities_inside(topo, result, diagonal * MESH_DEFLECTION).map_err(|reason| failed(route, reason))
+    cavities_inside(topo, source, result, diagonal * MESH_DEFLECTION)
+        .map_err(|reason| failed(route, reason))
 }
 
-/// Every inner shell of `solid` lies inside its outer shell.
-///
-/// A source's cavities are disjoint from each other and from its outer
-/// shell, and no route touches them, so one point of each decides it: a
-/// vertex of its first face, classified against a copy of the outer shell
-/// alone. Anything but strictly inside refuses.
-fn cavities_inside(topo: &Topology, solid: SolidId, deflection: f64) -> Result<(), String> {
+/// Every inner shell of `result` lies inside its outer shell; see the
+/// module docs (check 5).
+fn cavities_inside(
+    topo: &Topology,
+    source: SolidId,
+    result: SolidId,
+    deflection: f64,
+) -> Result<(), String> {
     let read = |error: &dyn std::fmt::Display| format!("the cavity check could not run: {error}");
-    if topo.solid(solid).map_err(|e| read(&e))?.inner_shells().is_empty() {
+    let solid = topo.solid(result).map_err(|e| read(&e))?;
+    if solid.inner_shells().is_empty() {
         return Ok(());
     }
+    let tolerance = Tolerance::new().linear;
+    let outer_faces = topo
+        .shell(solid.outer_shell())
+        .map_err(|e| read(&e))?
+        .faces()
+        .to_vec();
+    let inner = solid.inner_shells().to_vec();
+
+    let source_outer = topo.solid(source).map_err(|e| read(&e))?.outer_shell();
+    let mut unchanged = BTreeSet::new();
+    for &face in topo.shell(source_outer).map_err(|e| read(&e))?.faces() {
+        unchanged.insert(face_content_digest(topo, face).map_err(|e| read(&e))?.0);
+    }
+    let mut changed = Vec::new();
+    for &face in &outer_faces {
+        if !unchanged.contains(&face_content_digest(topo, face).map_err(|e| read(&e))?.0) {
+            changed.push(conservative_face_set_bounding_box(topo, &[face]).map_err(|e| read(&e))?);
+        }
+    }
+    for &shell in &inner {
+        let faces = topo.shell(shell).map_err(|e| read(&e))?.faces().to_vec();
+        let reach = conservative_face_set_bounding_box(topo, &faces)
+            .map_err(|e| read(&e))?
+            .expanded(tolerance);
+        if changed.iter().any(|&bounds| bounds.intersects(reach)) {
+            return Err("a cavity of the result comes near a face the delete changed".into());
+        }
+    }
+
     let mut scratch = Topology::new();
-    let copied = copy_solid_between_with_entity_map(topo, &mut scratch, solid).map_err(|e| read(&e))?;
+    let copied =
+        copy_solid_between_with_entity_map(topo, &mut scratch, result).map_err(|e| read(&e))?;
     let copy = scratch.solid(copied.solid).map_err(|e| read(&e))?;
     let outer = copy.outer_shell();
-    let inner = copy.inner_shells().to_vec();
+    let copied_inner = copy.inner_shells().to_vec();
     let outer_only = scratch.add_solid(Solid::new(outer, Vec::new()));
-    let tolerance = Tolerance::new().linear;
-    for shell in inner {
+    for shell in copied_inner {
         let face = scratch
             .shell(shell)
             .map_err(|e| read(&e))?
