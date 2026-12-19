@@ -1262,8 +1262,8 @@ fn wire_polygon(
     wire_polygon_arcs(topo, wire_id).map(|(verts, _)| verts)
 }
 
-/// Whether the faces of a solid lie left of their loops looking down
-/// their effective normals, read off its planar faces as the classifier
+/// Whether the faces of a solid lie left of their stored loops looking down
+/// their stored surface normals, read off its planar faces as the classifier
 /// reads its sphere trims ([`super::sphere_patch::shell_winds_left`]).
 /// `None` when no planar loop measures it, two disagree, or a loop cannot
 /// be read.

@@ -646,6 +646,31 @@ fn perform_seeded(
     let faces_a = remus_topology::explorer::solid_faces(topo, solid_a)?;
     let faces_b = remus_topology::explorer::solid_faces(topo, solid_b)?;
 
+    // How each solid winds its faces' loops, which the sphere faces'
+    // hemispheres (the boxes below, the extents, the split-circle writer)
+    // and trims are read with; read only for a solid with a sphere face.
+    let winds = |faces: &[FaceId]| -> Result<Option<bool>, AlgoError> {
+        let mut any_sphere = false;
+        for &face in faces {
+            any_sphere |= matches!(topo.face(face)?.surface(), FaceSurface::Sphere(_));
+        }
+        Ok(any_sphere
+            .then(|| crate::classifier::faces_wind_left(topo, faces))
+            .flatten())
+    };
+    let winds_a = winds(&faces_a)?;
+    let winds_b = winds(&faces_b)?;
+    let mut windings = DetHashMap::default();
+    for (faces, left) in [(&faces_a, winds_a), (&faces_b, winds_b)] {
+        let Some(left) = left else { continue };
+        for &face in faces {
+            if matches!(topo.face(face)?.surface(), FaceSurface::Sphere(_)) {
+                windings.insert(face, left);
+            }
+        }
+    }
+    let _windings = SphereWindingScope::enter(windings);
+
     // Pre-compute face AABBs for rejection. A face of `a` whose conservative
     // box misses every face of `b` keeps that box instead: every pair it
     // forms is rejected either way (see `compute_face_bboxes_against`).
@@ -668,18 +693,6 @@ fn perform_seeded(
         .iter()
         .map(|&fb| topo.face(fb).map(|f| f.surface().clone()))
         .collect::<Result<_, _>>()?;
-    // How each solid winds its faces' loops, which the split-circle writer
-    // reads its sphere faces' trims with; read only for a solid with a
-    // sphere face.
-    let winds = |faces: &[FaceId], surfs: &[FaceSurface]| {
-        surfs
-            .iter()
-            .any(|surface| matches!(surface, FaceSurface::Sphere(_)))
-            .then(|| crate::classifier::faces_wind_left(topo, faces))
-            .flatten()
-    };
-    let winds_a = winds(&faces_a, &surfs_a);
-    let winds_b = winds(&faces_b, &surfs_b);
 
     // Pre-compute v-parameter bands for analytic surfaces (used by AA
     // intersection and the face extents), with what each band proves.
@@ -8636,14 +8649,55 @@ fn conic_arc_axis_extrema(curve: &EdgeCurve, t0: f64, t1: f64) -> Vec<Point3> {
     out
 }
 
+thread_local! {
+    /// The loop windings of the solids whose phase-FF pass is open on this
+    /// thread, by sphere face, innermost pass last (see
+    /// [`SphereWindingScope`]).
+    static SPHERE_WINDINGS: std::cell::RefCell<Vec<DetHashMap<FaceId, bool>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How the solids of one phase-FF pass wind their faces' loops, read by
+/// [`sphere_region_axis`] for their sphere faces while the scope is open: a
+/// sphere face's hemisphere is the side its solid winds its stored loops,
+/// which one loop cannot tell. A sphere face of a solid whose winding is
+/// not measured (no planar loop, or two that disagree) is absent.
+struct SphereWindingScope;
+
+impl SphereWindingScope {
+    fn enter(windings: DetHashMap<FaceId, bool>) -> Self {
+        SPHERE_WINDINGS.with(|stack| stack.borrow_mut().push(windings));
+        Self
+    }
+}
+
+impl Drop for SphereWindingScope {
+    fn drop(&mut self) {
+        SPHERE_WINDINGS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+/// Whether `face_id`'s solid winds its stored loops on their left, in the
+/// innermost open [`SphereWindingScope`]; `None` outside a scope or for a
+/// face of a solid whose winding is not measured.
+fn scoped_sphere_winding(face_id: FaceId) -> Option<bool> {
+    SPHERE_WINDINGS.with(|stack| stack.borrow().last().and_then(|w| w.get(&face_id).copied()))
+}
+
 /// Pole-side axis of a spherical face, from its boundary winding: the summed
 /// `(midpoint − center) × chord` over the outer wire points from the sphere
-/// center into the face's hemisphere, reversed or not: a reversed face keeps
-/// its stored loops, and the side they wind is read against the stored
-/// (outward) sphere normal, as the classifiers read it since remus#2305.
-/// Negating it for a reversed face picked the opposite hemisphere for a ball
-/// cut out of another (a hollow ball's cavity), so a plane through the cavity
-/// was never sectioned against it. Returns `None` when the wire is degenerate
+/// center into the face's hemisphere when its solid winds its faces on the
+/// left of their stored loops, reversed or not (a reversed face keeps its
+/// stored loops, and the side they wind is read against the stored outward
+/// sphere normal, as the classifiers read it since remus#2305), and away
+/// from it when the solid winds them on the right. The winding is the one
+/// the open [`SphereWindingScope`] measured for the face's solid; a face
+/// without one keeps the earlier reading (negated for a reversed face).
+/// Reading a measured left-wound reversed face that way picked the opposite
+/// hemisphere for a ball cut out of a block (a dimple, a cavity), so a plane
+/// through it was never sectioned against it. Returns `None` when the wire is degenerate
 /// or near-planar through the center, so the side is ambiguous. Shared by the
 /// broad-phase AABB and the section in-both filter so the two stay
 /// consistent.
@@ -8709,7 +8763,8 @@ fn sphere_region_axis(
     if scale < tol.linear * tol.linear || len < scale * tol.linear {
         return Ok(None);
     }
-    Ok(Some(axis * (1.0 / len)))
+    let left = scoped_sphere_winding(face_id).unwrap_or_else(|| !face.is_reversed());
+    Ok(Some(axis * (if left { 1.0 } else { -1.0 } / len)))
 }
 
 /// True when every edge of the face has zero spatial extent (a degenerate seam

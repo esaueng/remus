@@ -215,12 +215,40 @@ fn sphere_jointed_elbow_is_bored_whatever_the_fuse_order() {
     }
 }
 
+/// Rewinds every loop of `solid` the other way round, faces and carriers
+/// unchanged: the same solid wound on the right of its stored loops, as some
+/// analytic constructions wind theirs.
+fn rewind(topo: &mut Topology, solid: SolidId) {
+    use remus_topology::wire::{OrientedEdge, Wire};
+    for face in solid_faces(topo, solid).unwrap() {
+        let f = topo.face(face).unwrap();
+        let wires: Vec<_> = std::iter::once(f.outer_wire())
+            .chain(f.inner_wires().iter().copied())
+            .collect();
+        let mut rewound = Vec::with_capacity(wires.len());
+        for wire in wires {
+            let edges: Vec<OrientedEdge> = topo
+                .wire(wire)
+                .unwrap()
+                .edges()
+                .iter()
+                .rev()
+                .map(|oe| OrientedEdge::new(oe.edge(), !oe.is_forward()))
+                .collect();
+            rewound.push(topo.add_wire(Wire::new(edges, true).unwrap()));
+        }
+        let outer = rewound.remove(0);
+        topo.set_face_boundary_wires(face, outer, rewound).unwrap();
+    }
+}
+
 /// A block `20 × 20 × 10` (`z` from 0 to 10) dimpled by a ball of radius 6
 /// centred on its top, then cut by the half-space `x ≥ 2`. The dimple is a
 /// reversed sphere face bounded by one circle on the top; the cut's plane
 /// meets it in an arc of a circle the split-circle writer reads on the
 /// dimple's own trim, which must be read on its stored side (a reversed face
-/// lies left of its stored loops down its stored normal, as every face does).
+/// lies left of its stored loops down its stored normal, as every face does,
+/// in a solid wound on the left; on the right in one rewound the other way).
 /// The kept part is `12 × 20 × 10` less the ball's part below the top with
 /// `x < 2`: half of the ball less its cap past `x = 2` (height 4).
 #[test]
@@ -231,8 +259,10 @@ fn reversed_sphere_dimple_is_cut_across() {
     let volume = 2400.0 - dimple;
     for scale in [0.1, 1.0, 10.0] {
         for offset in [Vec3::new(0.0, 0.0, 0.0), Vec3::new(-400.0, 250.0, 90.0)] {
-            for swap in [false, true] {
-                let what = format!("dimple cut scale {scale} at {offset:?} swapped {swap}");
+            for (swap, right) in [(false, false), (true, false), (false, true), (true, true)] {
+                let what = format!(
+                    "dimple cut scale {scale} at {offset:?} swapped {swap} right-wound {right}"
+                );
                 let mut topo = Topology::new();
                 let block = make_box(&mut topo, 20.0, 20.0, 10.0).unwrap();
                 shift(&mut topo, block, Vec3::new(-10.0, -10.0, 0.0));
@@ -240,6 +270,13 @@ fn reversed_sphere_dimple_is_cut_across() {
                 shift(&mut topo, ball, Vec3::new(0.0, 0.0, 10.0));
                 let dimpled = boolean(&mut topo, BooleanOp::Cut, block, ball)
                     .unwrap_or_else(|e| panic!("{what}: dimple: {e}"));
+                if right {
+                    // The same part wound the other way: the dimple's
+                    // hemisphere is the side its rewound loops leave.
+                    rewind(&mut topo, dimpled);
+                    let report = validate_solid(&topo, dimpled).unwrap();
+                    assert!(report.is_valid(), "{what}: rewound: {:#?}", report.issues);
+                }
                 let tool = make_box(&mut topo, 20.0, 30.0, 30.0).unwrap();
                 shift(&mut topo, tool, Vec3::new(2.0, -15.0, -10.0));
                 let offset = offset * scale;
@@ -263,21 +300,44 @@ fn reversed_sphere_dimple_is_cut_across() {
                         z.mul_add(scale, offset.z()),
                     )
                 };
-                check(
-                    &what,
-                    &topo,
-                    body,
-                    [6, 0, 1, 0],
-                    volume * scale.powi(3),
-                    &[
-                        (at(-8.0, 0.0, 5.0), true), // the block
-                        (at(0.0, 0.0, 6.0), false), // the dimple
-                        (at(1.0, 0.0, 3.0), true),  // under it, by the cut
-                        (at(1.9, 0.0, 9.0), false), // the dimple at the cut
-                        (at(3.0, 0.0, 3.0), false), // cut away
-                        (at(-7.0, 0.0, 9.5), true), // beside the dimple
-                    ],
-                );
+                let probes = [
+                    (at(-8.0, 0.0, 5.0), true), // the block
+                    (at(0.0, 0.0, 6.0), false), // the dimple
+                    (at(1.0, 0.0, 3.0), true),  // under it, by the cut
+                    (at(1.9, 0.0, 9.0), false), // the dimple at the cut
+                    (at(3.0, 0.0, 3.0), false), // cut away
+                    (at(-7.0, 0.0, 9.5), true), // beside the dimple
+                ];
+                if right {
+                    // The boolean leaves a right-wound operand's result with
+                    // faces of both windings (so does a rewound box cut by a
+                    // box, no sphere in it), which validation reports. Its
+                    // material is still the part's: the volume and probes.
+                    let mass = mass_properties(&topo, body).unwrap().mass;
+                    let want = volume * scale.powi(3);
+                    assert!(
+                        (mass - want).abs() <= 1e-9 * want,
+                        "{what}: volume {mass} vs {want}"
+                    );
+                    for &(p, inside) in &probes {
+                        let got =
+                            classify_point(&topo, body, p, &ClassifyOptions::default()).unwrap();
+                        assert_eq!(
+                            got == PointClassification::Inside,
+                            inside,
+                            "{what}: probe {p:?} read {got:?}"
+                        );
+                    }
+                } else {
+                    check(
+                        &what,
+                        &topo,
+                        body,
+                        [6, 0, 1, 0],
+                        volume * scale.powi(3),
+                        &probes,
+                    );
+                }
             }
         }
     }
