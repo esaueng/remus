@@ -12538,6 +12538,63 @@ fn plane_span_off_outline(
     }))
 }
 
+/// Whether the span `(t0, t1)` of `circle` lies certainly off cylinder face
+/// `fid`: the circle a cross-section of the face's cylinder (its plane
+/// square to the axis, its centre on the axis and its radius the
+/// cylinder's, each within ten linear tolerances), the face read exactly by
+/// its rulings and coaxial arcs ([`RulingTrim`]), and the span's stretch of
+/// its level off the face there. `false` for a face that is not a cylinder,
+/// any other circle, a face that reading declines, a span whose chart sweep
+/// does not match its parameter's, and a stretch the reading cannot decide.
+///
+/// [`RulingTrim`]: crate::ruling_trim::RulingTrim
+fn cylinder_span_off_face(
+    topo: &Topology,
+    fid: FaceId,
+    circle: &remus_math::curves::Circle3D,
+    (t0, t1): (f64, f64),
+    tol: Tolerance,
+) -> Result<bool, AlgoError> {
+    use std::f64::consts::TAU;
+    let band = tol.linear * 10.0;
+    let face = topo.face(fid)?;
+    let FaceSurface::Cylinder(cylinder) = face.surface() else {
+        return Ok(false);
+    };
+    let axis = cylinder.axis();
+    let offset = circle.center() - cylinder.origin();
+    if circle.normal().cross(axis).length() > 1e-9
+        || (offset - axis * offset.dot(axis)).length() > band
+        || (circle.radius() - cylinder.radius()).abs() > band
+    {
+        return Ok(false);
+    }
+    let width = t1 - t0;
+    if !(width > 0.0 && width < TAU) {
+        return Ok(false);
+    }
+    let Some(trim) = crate::ruling_trim::RulingTrim::read(topo, face, tol) else {
+        return Ok(false);
+    };
+    let (u0, v) = cylinder.project_point(circle.evaluate(t0));
+    let (u1, _) = cylinder.project_point(circle.evaluate(t1));
+    // The chart's `u` turns about `x × y`; the circle's parameter about its
+    // normal.
+    let with_u = circle
+        .normal()
+        .dot(cylinder.x_axis().cross(cylinder.y_axis()))
+        > 0.0;
+    let (from, sweep) = if with_u {
+        (u0, (u1 - u0).rem_euclid(TAU))
+    } else {
+        (u1, (u0 - u1).rem_euclid(TAU))
+    };
+    if (sweep - width).abs() > 1e-9 {
+        return Ok(false);
+    }
+    Ok(trim.level_stretch_off(from, sweep, v, band))
+}
+
 /// Whether boundary/circle hits describe an inscribed polygon (the boundary
 /// is coincident with the section circle) rather than a small set of
 /// entry/exit crossings.
@@ -12763,8 +12820,15 @@ fn emit_split_circle_arcs(
     // duplicate for the rectangle). A plane face whose outline is lines and
     // circular arcs proves a span off it when the span's midpoint lies
     // outside and no outline carrier meets the circle within the span.
+    //
+    // A cylinder face's box is a necessary condition too: a cavity wall the
+    // slots of a fused tool cut into rulings spans the slots' gaps, so the
+    // cap circle's arcs across them would go to the wall where it has no
+    // material. A cylinder face read exactly by its rulings and coaxial arcs
+    // proves such a span of its own cross-section off it.
     let span_off_outline = |fid: FaceId, span: (f64, f64)| {
         plane_span_off_outline(topo, fid, circle, span, tol).unwrap_or(false)
+            || cylinder_span_off_face(topo, fid, circle, span, tol).unwrap_or(false)
     };
 
     // Pass 1: determine which arcs survive the AABB filter, *before*
@@ -16887,3 +16951,6 @@ mod plane_section_oracle_tests;
 
 #[cfg(test)]
 mod span_off_outline_tests;
+
+#[cfg(test)]
+mod cylinder_span_off_face_tests;

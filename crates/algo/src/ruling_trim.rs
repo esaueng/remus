@@ -322,6 +322,63 @@ impl RulingTrim {
         Some(levels.iter().filter(|&&level| level < v).count() % 2 == 1)
     }
 
+    /// Whether the stretch of level `v` running from chart angle `from` with
+    /// `u` through `sweep` lies off the face.
+    ///
+    /// Along a level the reading only changes at a ruling edge or an arc
+    /// end (the stops), so it is constant across each gap between them. The
+    /// stops within `band` plus the margin (as an angle, the chord it spans)
+    /// of each other are one stop, as the reading cannot tell them apart,
+    /// and those within it of the stretch's ends are its ends. The stretch
+    /// is off when the middle of every gap is decided off by
+    /// [`Self::contains`]. A stop between two gaps off the face carries no
+    /// material at this level either: a ruling used once has the face on one
+    /// side, one used once each way on both, and an arc's end lies off the
+    /// level. `false` when the stretch is no wider than twice that angle or
+    /// makes a whole turn, or a gap is too narrow to be read or is not
+    /// decided off.
+    #[must_use]
+    pub fn level_stretch_off(&self, from: f64, sweep: f64, v: f64, band: f64) -> bool {
+        let slack = 2.0 * ((band + self.margin) / (2.0 * self.radius)).min(1.0).asin();
+        if !(slack.is_finite() && sweep > 2.0 * slack && sweep < TAU) {
+            return false;
+        }
+        let arc_ends = self
+            .arcs
+            .iter()
+            .filter(|arc| arc.sweep < TAU)
+            .flat_map(|arc| [arc.start, arc.end]);
+        // Each stop's angle along the stretch; one just before its start is
+        // at its start.
+        let mut stops: Vec<f64> = self
+            .rulings
+            .iter()
+            .copied()
+            .chain(arc_ends)
+            .map(|stop| {
+                let along = wrap(stop - from);
+                if TAU - along <= slack { 0.0 } else { along }
+            })
+            .filter(|&along| along <= sweep)
+            .chain([0.0, sweep])
+            .collect();
+        stops.compact_sort_unstable_by(f64::total_cmp);
+        // The gaps between clusters of stops each closer than `slack` to the
+        // last.
+        let mut gaps = Vec::new();
+        let mut last = 0.0;
+        for &stop in &stops {
+            if stop - last > slack {
+                gaps.push((last, stop));
+            }
+            last = stop;
+        }
+        !gaps.is_empty()
+            && gaps.into_iter().all(|(low, high)| {
+                self.contains((wrap(from + 0.5 * (low + high)), v), band) == Some(false)
+            })
+    }
+
     /// A point on the face, decided by [`Self::contains`] at `band`: on the
     /// ruling midway across a gap between ruling edges and arc ends, at the
     /// middle of the longest stretch of the face along it. The gaps are
