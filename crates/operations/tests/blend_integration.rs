@@ -381,3 +381,205 @@ fn fillet_all_edges_of_a_many_edged_part() {
         "convex fillet must remove material: {volume_before} -> {volume_after}"
     );
 }
+
+/// A bicubic graph reproducing z = 5 + x/10 + y/20. The exact boolean
+/// exposes that plane as the mouth of a pocket or the foot of a boss.
+fn sloped_corner(pocket: bool, x: f64, y: f64, radius: f64, round: bool) {
+    check_sloped_corner(pocket, x, y, radius, round, false);
+}
+
+fn check_sloped_corner(pocket: bool, x: f64, y: f64, radius: f64, round: bool, split: bool) {
+    use remus_math::context::{FallbackPolicy, OperationContext};
+    use remus_math::mat::Mat4;
+    use remus_math::vec::Point3;
+    use remus_operations::blend_ops::fillet_cascade;
+    use remus_operations::boolean::{BooleanOp, boolean_with_context};
+    use remus_operations::measure::{mass_properties, solid_area_with_ruled_walls};
+    use remus_operations::primitives::make_height_field;
+    use remus_operations::transform::transform_solid;
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2};
+
+    fn edge_joins(topo: &Topology, id: EdgeId, a: Point3, b: Point3) -> bool {
+        let edge = topo.edge(id).unwrap();
+        let p = topo.vertex(edge.start()).unwrap().point();
+        let q = topo.vertex(edge.end()).unwrap().point();
+        (p - a).length() + (q - b).length() < 1e-8 || (p - b).length() + (q - a).length() < 1e-8
+    }
+    let mut topo = Topology::new();
+    let knots = [0., 0., 0., 0., 1., 1., 1., 1.];
+    let heights: Vec<Vec<_>> = (0..4)
+        .map(|i| {
+            (0..4)
+                .map(|j| 5. + 2. * f64::from(i) / 3. + f64::from(j) / 3.)
+                .collect()
+        })
+        .collect();
+    let base = make_height_field(&mut topo, [20., 20.], &knots, &knots, &heights).unwrap();
+    let y0 = if y <= 4. { 0. } else { 8. };
+    let (op, z, height, sign) = if pocket {
+        (BooleanOp::Cut, 2., 18., -1.)
+    } else {
+        (BooleanOp::Fuse, 1., 14., 1.)
+    };
+    let tool = make_box(&mut topo, 4., 4., height).unwrap();
+    transform_solid(&mut topo, tool, &Mat4::translation(8., y0, z)).unwrap();
+    let solid = boolean_with_context(
+        &mut topo,
+        op,
+        base,
+        tool,
+        &OperationContext::new().with_fallback(FallbackPolicy::ExactOnly),
+    )
+    .unwrap()
+    .solid;
+    let roof = |u: f64, v: f64| 5. + u / 10. + v / 20.;
+    let cap = if pocket { z } else { z + height };
+    let corner = Point3::new(x, y, cap);
+    let foot = Point3::new(x, y, roof(x, y));
+    let id = solid_edges(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&e| edge_joins(&topo, e, corner, foot))
+        .unwrap();
+    if split {
+        let other = Point3::new(x - 4., y, roof(x - 4., y));
+        let edge = solid_edges(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&edge| edge_joins(&topo, edge, foot, other))
+            .unwrap();
+        split_foot(&mut topo, solid, edge, foot + (other - foot) * 0.125);
+    }
+    let result = if round {
+        fillet_cascade(&mut topo, solid, &[id], radius)
+    } else {
+        chamfer_v2(&mut topo, solid, &[id], radius, radius)
+    }
+    .unwrap();
+    assert_eq!(result.succeeded, [id]);
+    let out = result.solid;
+    let sx = (10. - x).signum();
+    let sy = (y0 + 2. - y).signum();
+    let u = x + sx * radius;
+    let v = y + sy * radius;
+    let a = Point3::new(u, y, roof(u, y));
+    let b = Point3::new(x, v, roof(x, v));
+    let section = solid_edges(&topo, out)
+        .unwrap()
+        .into_iter()
+        .find(|&e| edge_joins(&topo, e, a, b))
+        .unwrap();
+    let section = topo.edge(section).unwrap();
+    if round {
+        let EdgeCurve::Ellipse(ellipse) = section.curve() else {
+            panic!("expected elliptic end")
+        };
+        let (lo, hi) = section.trim().unwrap();
+        let mid = ellipse.evaluate(f64::midpoint(lo, hi));
+        assert!((mid.z() - roof(mid.x(), mid.y())).abs() < 1e-9);
+        assert!(((mid.x() - u).hypot(mid.y() - v) - radius).abs() < 1e-9);
+    } else {
+        assert!(matches!(section.curve(), EdgeCurve::Line));
+    }
+
+    // Integrate the linear wall height over the removed footprint: a
+    // right triangle or a square minus a quarter disk. The first moments
+    // about the two sides are equal. Integrate along the new band as well.
+    let h = sign * (cap - roof(x, y));
+    let slope = -sign * (sx / 10. + sy / 20.);
+    let r = radius;
+    let (area, moment, band) = if round {
+        (
+            r * r * (1. - FRAC_PI_4),
+            r.powi(3) * (5. / 6. - FRAC_PI_4),
+            r * (FRAC_PI_2 * h + slope * r * (FRAC_PI_2 - 1.)),
+        )
+    } else {
+        (
+            r * r / 2.,
+            r.powi(3) / 6.,
+            SQRT_2 * r * (h + slope * r / 2.),
+        )
+    };
+    let mean = sign * (cap - roof(10., y0 + 2.));
+    let volume = 2600. + sign * (16. * mean - h * area - slope * moment);
+    let walls = 16. * mean - 2. * r * h - slope * r * r / 2. + band;
+    // Base, four slab walls, exposed roof, horizontal cap and the blended walls.
+    let surface = 400. + 520. + (400. - 16. + area) * 1.0125_f64.sqrt() + 16. - area + walls;
+    let actual = mass_properties(&topo, out).unwrap().mass;
+    assert!(
+        (actual - volume).abs() < 1e-8,
+        "volume {actual} vs {volume}"
+    );
+    let actual = solid_area_with_ruled_walls(&topo, out, 1e-4).unwrap();
+    assert!(
+        (actual - surface).abs() < 1e-8,
+        "area {actual} vs {surface}"
+    );
+}
+
+#[test]
+fn chamfer_follows_inclined_boss_foot_and_pocket_mouth() {
+    sloped_corner(false, 12., 8., 1.25, false);
+    sloped_corner(false, 12., 12., 1., false);
+    sloped_corner(false, 12., 0., 1., false);
+    sloped_corner(true, 12., 12., 1., false);
+}
+
+#[test]
+fn fillet_follows_inclined_boss_foot_and_pocket_mouth() {
+    sloped_corner(false, 12., 12., 1., true);
+    sloped_corner(false, 8., 4., 0.8, true);
+    sloped_corner(false, 8., 8., 1., true);
+    sloped_corner(true, 12., 12., 1., true);
+}
+
+fn split_foot(
+    topo: &mut Topology,
+    solid: remus_topology::solid::SolidId,
+    edge: EdgeId,
+    point: remus_math::vec::Point3,
+) {
+    use remus_topology::{
+        edge::Edge,
+        vertex::Vertex,
+        wire::{OrientedEdge, Wire},
+    };
+    let data = topo.edge(edge).unwrap();
+    let (start, end) = (data.start(), data.end());
+    let middle = topo.add_vertex(Vertex::new(point, 1e-7));
+    let left = topo.add_edge(Edge::new(start, middle, EdgeCurve::Line));
+    let right = topo.add_edge(Edge::new(middle, end, EdgeCurve::Line));
+    let mut uses = 0;
+    for face in solid_faces(topo, solid).unwrap() {
+        let data = topo.face(face).unwrap();
+        let mut ids = vec![data.outer_wire()];
+        ids.extend_from_slice(data.inner_wires());
+        let mut changed = false;
+        for id in &mut ids {
+            let mut edges = topo.wire(*id).unwrap().edges().to_vec();
+            if let Some(i) = edges.iter().position(|oe| oe.edge() == edge) {
+                let forward = edges[i].is_forward();
+                let pair = if forward {
+                    [left, right]
+                } else {
+                    [right, left]
+                };
+                edges.splice(i..=i, pair.map(|e| OrientedEdge::new(e, forward)));
+                *id = topo.add_wire(Wire::new(edges, true).unwrap());
+                changed = true;
+                uses += 1;
+            }
+        }
+        if changed {
+            topo.set_face_boundary_wires(face, ids[0], ids[1..].to_vec())
+                .unwrap();
+        }
+    }
+    assert_eq!(uses, 2);
+}
+
+#[test]
+fn inclined_contact_beyond_a_collinear_split() {
+    check_sloped_corner(false, 12., 12., 1., false, true);
+}

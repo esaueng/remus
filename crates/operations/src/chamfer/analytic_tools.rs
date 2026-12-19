@@ -696,6 +696,181 @@ fn orient_new_faces(
     Ok(())
 }
 
+/// Follow the boundary away from a ridge until it reaches the contact.
+/// A split of the same straight side is invisible only if the walk keeps
+/// moving forward on that side and retains the same neighboring carrier.
+fn contact_span(
+    topo: &Topology,
+    adjacency: &remus_topology::adjacency::AdjacencyIndex,
+    face: FaceId,
+    index: usize,
+    vertex: VertexId,
+    offset: Vec3,
+) -> Result<Option<Vec3>, OperationsError> {
+    let uses = topo.wire(topo.face(face)?.outer_wire())?.edges();
+    let origin = topo.vertex(vertex)?.point();
+    let first = uses[index];
+    let forward = first.oriented_start(topo.edge(first.edge())?) == vertex;
+    let mut cursor = vertex;
+    let mut initial = None;
+    let mut projection = 0.;
+    for step in 0..uses.len() {
+        let pos = if forward {
+            index + step
+        } else {
+            index + uses.len() - step
+        };
+        let oe = uses[pos % uses.len()];
+        let edge = topo.edge(oe.edge())?;
+        if !matches!(edge.curve(), EdgeCurve::Line) {
+            return Ok(None);
+        }
+        let (a, b) = (oe.oriented_start(edge), oe.oriented_end(edge));
+        let (from, to) = if forward { (a, b) } else { (b, a) };
+        if from != cursor {
+            return Ok(None);
+        }
+        let [a, b] = adjacency.faces_for_edge(oe.edge()) else {
+            return Ok(None);
+        };
+        let other = if *a == face { *b } else { *a };
+        let span = topo.vertex(to)?.point() - origin;
+        let next = span.dot(offset);
+        if !next.is_finite() || next <= projection {
+            return Ok(None);
+        }
+        if let Some((start, neighbor)) = initial {
+            if !same_carrier(topo, other, neighbor)
+                || span.cross(start).length() > Tolerance::new().linear * start.length()
+            {
+                return Ok(None);
+            }
+        } else {
+            initial = Some((span, other));
+        }
+        if next > offset.length_squared() {
+            return Ok(Some(span));
+        }
+        cursor = to;
+        projection = next;
+    }
+    Ok(None)
+}
+
+/// A local prism cut off square at the ridge vertices can leave part of
+/// its cap on a sloping boss foot, or add material above a pocket mouth.
+/// Instead use the triangular chip bounded by the supports, the bevel
+/// and the actual end planes. Only for a lone ridge with straight sides.
+fn sloped_chip(
+    topo: &mut Topology,
+    solid: SolidId,
+    edge: EdgeId,
+    supports: [FaceId; 2],
+    offsets: [Vec3; 2],
+    direction: Vec3,
+) -> Result<Option<SolidId>, OperationsError> {
+    let tol = Tolerance::new();
+    let adjacency = topo.build_adjacency(solid)?;
+    let data = topo.edge(edge)?;
+    let mut sections = [[Point3::new(0., 0., 0.); 3]; 2];
+    let mut tilted = false;
+    for (section, vertex) in sections.iter_mut().zip([data.start(), data.end()]) {
+        let p = topo.vertex(vertex)?.point();
+        section[0] = p;
+        let mut end = None;
+        for (i, face) in supports.into_iter().enumerate() {
+            let mut contact = None;
+            let uses = topo.wire(topo.face(face)?.outer_wire())?.edges();
+            for (index, oe) in uses.iter().enumerate() {
+                if oe.edge() == edge {
+                    continue;
+                }
+                let side = topo.edge(oe.edge())?;
+                if side.start() != vertex && side.end() != vertex {
+                    continue;
+                }
+                if contact.is_some() {
+                    return Ok(None);
+                }
+                // Intersect the offset rail with this finite side. Its
+                // projection perpendicular to the ridge must be the offset.
+                let offset = offsets[i];
+                let Some(span) = contact_span(topo, &adjacency, face, index, vertex, offset)?
+                else {
+                    return Ok(None);
+                };
+                let fraction = offset.length_squared() / span.dot(offset);
+                if !(fraction > 0. && fraction < 1.) {
+                    return Ok(None);
+                }
+                let along = span * fraction;
+                let shift = along.dot(direction);
+                if (along - direction * shift - offset).length() > tol.linear {
+                    return Ok(None);
+                }
+                tilted |= shift.abs() > tol.linear;
+                contact = Some(p + along);
+                let [a, b] = adjacency.faces_for_edge(oe.edge()) else {
+                    return Ok(None);
+                };
+                let other = if *a == face { *b } else { *a };
+                // One side can be a seam on a flush wall. The other
+                // must still supply a plane containing the whole section.
+                if !same_carrier(topo, face, other) {
+                    if end.is_some_and(|f| !same_carrier(topo, f, other)) {
+                        return Ok(None);
+                    }
+                    end = Some(other);
+                }
+            }
+            let Some(q) = contact else { return Ok(None) };
+            section[i + 1] = q;
+        }
+        let Some(end) = end else { return Ok(None) };
+        let FaceSurface::Plane { normal, d } = topo.face(end)?.surface() else {
+            return Ok(None);
+        };
+        if normal.dot(direction).abs() <= tol.angular
+            || section
+                .iter()
+                .any(|&q| (crate::dot_normal_point(*normal, q) - d).abs() > tol.linear)
+        {
+            return Ok(None);
+        }
+    }
+    if !tilted {
+        return Ok(None);
+    }
+    let [[a, b, c], [d, e, f]] = sections;
+    if (e - b).dot(direction) <= tol.linear || (f - c).dot(direction) <= tol.linear {
+        return Err(super::unsupported("chamfer contacts cross at the ends"));
+    }
+    // The two triangles face away from each other. The three side
+    // quadrilaterals follow corresponding vertices along the ridge.
+    let flip = (b - a).cross(c - a).dot(direction) < 0.;
+    let mut specs = Vec::new();
+    for mut vertices in [
+        vec![a, c, b],
+        vec![d, e, f],
+        vec![a, b, e, d],
+        vec![b, c, f, e],
+        vec![c, a, d, f],
+    ] {
+        if flip {
+            vertices.reverse();
+        }
+        let p = vertices[0];
+        let normal = (vertices[1] - p).cross(vertices[2] - p).normalize()?;
+        specs.push(crate::boolean::FaceSpec::Planar {
+            vertices,
+            normal,
+            d: crate::dot_normal_point(normal, p),
+            inner_wires: vec![],
+        });
+    }
+    crate::boolean::assemble_solid_mixed(topo, &specs, tol).map(Some)
+}
+
 fn make_tool(
     topo: &mut Topology,
     solid: SolidId,
@@ -832,7 +1007,21 @@ fn make_tool(
                     local: prism(topo, false)?,
                 });
             }
-            prism(topo, global)?
+            if !global
+                && seeds.len() == 1
+                && let Some(chip) = sloped_chip(
+                    topo,
+                    solid,
+                    edge,
+                    supports,
+                    [frames.into1 * distances[0], frames.into2 * distances[1]],
+                    direction,
+                )?
+            {
+                chip
+            } else {
+                prism(topo, global)?
+            }
         }
         EdgeCurve::Circle(circle) if analytic_rim(&surfaces, circle.normal()) => {
             let axis = circle.normal();

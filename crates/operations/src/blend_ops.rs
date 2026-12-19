@@ -1868,6 +1868,10 @@ impl ConvexMaterialGuard {
     }
 }
 
+// Share the guard and rollback code across engines. Dispatch once per
+// build attempt, outside the geometry loops, with the closure on the stack.
+type FilletAttempt<'a> = dyn Fn(&mut Topology) -> Result<BlendResult, OperationsError> + 'a;
+
 /// Run the common analytic result once, without cloning the input or ray
 /// classifying every selected edge. A newly NURBS result is rolled back and
 /// rebuilt with the pristine-input guard before it can be committed.
@@ -1876,7 +1880,7 @@ fn attempt_with_lazy_material_guard(
     solid: SolidId,
     edges: &[EdgeId],
     radius: f64,
-    build: impl Fn(&mut Topology) -> Result<BlendResult, OperationsError>,
+    build: &FilletAttempt<'_>,
 ) -> Result<BlendResult, OperationsError> {
     enum ProbeError {
         Build(OperationsError),
@@ -1887,7 +1891,7 @@ fn attempt_with_lazy_material_guard(
     // to rebuild under.
     if display_only_blends() {
         let pristine = preview_checks::active().then(|| topo.clone());
-        let result = transactional(topo, |t| build(t))?;
+        let result = transactional(topo, build)?;
         if let Some(pristine) = pristine {
             preview_checks::material(pristine, topo, solid, result.solid, edges, radius);
         }
@@ -1961,7 +1965,7 @@ fn fillet_group(
         // through to the walking builder, whose stitched planar assembly
         // handles those shapes. Each attempt is transactional, so the
         // fall-through starts from a clean arena.
-        match attempt_with_lazy_material_guard(topo, solid, edges, radius, |t| {
+        match attempt_with_lazy_material_guard(topo, solid, edges, radius, &|t| {
             planar_fillet_result(t, solid, edges, radius, false)
         }) {
             Ok(result) => return Ok(result),
@@ -1980,8 +1984,8 @@ fn fillet_group(
     // Preserve the fork's constant-radius compatibility route as the next
     // choice. Run it transactionally as well so a failed legacy attempt can
     // never contaminate the repaired concave fallback below.
-    let legacy_refusal = match attempt_with_lazy_material_guard(topo, solid, edges, radius, |t| {
-        walking_fillet(t, solid, edges, radius, |builder| {
+    let legacy_refusal = match attempt_with_lazy_material_guard(topo, solid, edges, radius, &|t| {
+        walking_fillet(t, solid, edges, radius, &|builder| {
             builder.add_edges(edges, radius);
         })
     }) {
@@ -2013,8 +2017,8 @@ fn fillet_group(
         return Err(legacy_refusal);
     }
 
-    attempt_with_lazy_material_guard(topo, solid, edges, radius, |t| {
-        walking_fillet(t, solid, edges, radius, |builder| {
+    attempt_with_lazy_material_guard(topo, solid, edges, radius, &|t| {
+        walking_fillet(t, solid, edges, radius, &|builder| {
             builder.add_edges_with_law(edges, remus_blend::radius_law::RadiusLaw::Constant(radius));
         })
     })
@@ -2034,7 +2038,7 @@ fn walking_fillet(
     solid: SolidId,
     edges: &[EdgeId],
     radius: f64,
-    configure: impl Fn(&mut FilletBuilder<'_>),
+    configure: &dyn Fn(&mut FilletBuilder<'_>),
 ) -> Result<BlendResult, OperationsError> {
     // A band that runs out at both ends has no stripe end or vertex blend to
     // stop a radius too large for the part; its clearance is read from the
@@ -2313,7 +2317,9 @@ pub fn fillet_v2(
     radius: f64,
 ) -> Result<BlendResult, OperationsError> {
     crate::measure::volume_memo::scoped(|| {
-        independent_hollow_fillet(topo, solid, |t| fillet_v2_attempts(t, solid, edges, radius))
+        independent_hollow_fillet(topo, solid, &|t| {
+            fillet_v2_attempts(t, solid, edges, radius)
+        })
     })
 }
 
@@ -2323,7 +2329,7 @@ pub fn fillet_v2(
 fn independent_hollow_fillet(
     topo: &mut Topology,
     solid: SolidId,
-    build: impl FnOnce(&mut Topology) -> Result<BlendResult, OperationsError>,
+    build: &FilletAttempt<'_>,
 ) -> Result<BlendResult, OperationsError> {
     if topo.solid(solid)?.inner_shells().is_empty() {
         return build(topo);
@@ -2509,7 +2515,7 @@ pub fn fillet_cascade(
     // attempt rebuilt under the material guard measures an identical result.
     crate::classify::mesh_memo::scoped(|| {
         crate::measure::volume_memo::scoped(|| {
-            independent_hollow_fillet(topo, solid, |topo| {
+            independent_hollow_fillet(topo, solid, &|topo| {
                 let refusal = match fillet_cascade_attempts(topo, solid, edges, radius) {
                     Ok(result) => return Ok(result),
                     Err(error) => error,
@@ -2586,8 +2592,8 @@ pub fn fillet_cascade_radii(
     }
     crate::classify::mesh_memo::scoped(|| {
         crate::measure::volume_memo::scoped(|| {
-            independent_hollow_fillet(topo, solid, |topo| {
-                attempt_with_lazy_material_guard(topo, solid, &edges, largest, |t| {
+            independent_hollow_fillet(topo, solid, &|topo| {
+                attempt_with_lazy_material_guard(topo, solid, &edges, largest, &|t| {
                     transactional(t, |t| {
                         let mut builder = FilletBuilder::new(t, solid);
                         for (set, radius) in sets {
@@ -3514,7 +3520,7 @@ fn fillet_cascade_engines(
         // Only here may a straight stripe that runs into a step close with a
         // section facet: the walking engine has already refused the
         // selection, so no result it would have produced is replaced.
-        let result = attempt_with_lazy_material_guard(t, solid, edges, radius, |t| {
+        let result = attempt_with_lazy_material_guard(t, solid, edges, radius, &|t| {
             planar_fillet_result(t, solid, edges, radius, true)
         })?;
         reject_open_shell(t, result.solid)?;
@@ -4514,7 +4520,7 @@ mod tests {
         let mut topo = Topology::new();
         let solid = crate::primitives::make_box(&mut topo, 2.0, 2.0, 2.0).unwrap();
         let builds = std::cell::Cell::new(0);
-        let result = attempt_with_lazy_material_guard(&mut topo, solid, &[], 0.2, |_| {
+        let result = attempt_with_lazy_material_guard(&mut topo, solid, &[], 0.2, &|_| {
             builds.set(builds.get() + 1);
             Ok(BlendResult {
                 solid,
@@ -4544,7 +4550,7 @@ mod tests {
         ])
         .unwrap();
         let builds = std::cell::Cell::new(0);
-        let result = attempt_with_lazy_material_guard(&mut topo, solid, &[], 0.2, |t| {
+        let result = attempt_with_lazy_material_guard(&mut topo, solid, &[], 0.2, &|t| {
             builds.set(builds.get() + 1);
             if builds.get() == 2 {
                 assert!(matches!(
@@ -4635,7 +4641,7 @@ mod tests {
                 .unwrap();
             let before = (serialize_solid(&topo, solid).unwrap(), live(&topo));
             let radius = 0.15 * scale;
-            let err = attempt_with_lazy_material_guard(&mut topo, solid, &[edge], radius, |t| {
+            let err = attempt_with_lazy_material_guard(&mut topo, solid, &[edge], radius, &|t| {
                 let mut builder = FilletBuilder::new(t, solid);
                 builder
                     .use_external_support_side()
