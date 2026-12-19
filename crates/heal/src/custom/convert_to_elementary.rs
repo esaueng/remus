@@ -14,7 +14,7 @@ use remus_geometry::convert::{
     RecognizedCurve, RecognizedSurface, recognize_curve, recognize_surface,
 };
 
-use super::curve_bounds::{refined_peak, trim_parameters, trim_poles};
+use super::curve_bounds::{refined_peak, trim_parameters, trim_poles, trimmed_piece_poles};
 use crate::HealError;
 
 pub(crate) type EdgeConversion = (EdgeId, EdgeCurve, Option<(f64, f64)>);
@@ -469,8 +469,8 @@ fn mapped_trim(
 
 /// Whether the trimmed source is the segment from `start` to `end`: every
 /// pole of the spans its trim meets within `tolerance` of the line (so the
-/// whole trimmed curve is, by the convex hull) and between its ends (so
-/// the curve never overshoots one), and the curve running along it from
+/// whole trimmed curve is, by the convex hull), the poles of the trimmed
+/// piece itself between its ends (so the curve never overshoots one), and the curve running along it from
 /// one end to the other without turning back, read at every knot and
 /// between.
 fn validate_line_conversion(
@@ -497,22 +497,41 @@ fn validate_line_conversion(
             "edge {edge_id:?} has a weight that is not positive"
         )));
     };
-    // Within the tolerance of the segment, not only of its line: no pole
-    // past either end, so the curve cannot overshoot an end and come back.
-    let slack = tolerance / length_squared.sqrt();
     for pole in poles {
-        let (residual, fraction) = off_line(pole);
+        let (residual, _) = off_line(pole);
         if !residual.is_finite() || residual > tolerance {
             return Err(HealError::UpgradeFailed(format!(
                 "edge {edge_id:?} line conversion pole residual {residual} exceeds tolerance {tolerance}"
             )));
         }
+    }
+    // Within the tolerance of the segment, not only of its line: no pole of
+    // the trimmed piece itself past either end, so the curve cannot
+    // overshoot an end and come back. (The spans' poles above also stand
+    // for curve outside the trim, so they say nothing about its ends.)
+    let Some(piece) = trimmed_piece_poles(source, (t0, t1)) else {
+        return Err(HealError::UpgradeFailed(format!(
+            "edge {edge_id:?} trimmed piece cannot be cut from its NURBS"
+        )));
+    };
+    // The split's convex combinations round each coordinate by a few units
+    // in the last place of the largest one.
+    let magnitude = piece
+        .iter()
+        .chain([&start, &end])
+        .map(|point| point.x().abs().max(point.y().abs()).max(point.z().abs()))
+        .fold(0.0_f64, f64::max);
+    let length = length_squared.sqrt();
+    let slack = (tolerance + 64.0 * f64::EPSILON * magnitude) / length;
+    for pole in piece {
+        let (_, fraction) = off_line(pole);
         if !fraction.is_finite() || fraction < -slack || fraction > 1.0 + slack {
             return Err(HealError::UpgradeFailed(format!(
                 "edge {edge_id:?} line conversion pole lies past an end of the segment"
             )));
         }
     }
+    let slack = tolerance / length;
     // Along the line: never back by more than the tolerance.
     let mut previous = f64::NEG_INFINITY;
     for t in trim_parameters(&EdgeCurve::NurbsCurve(source.clone()), (t0, t1)) {
@@ -1071,6 +1090,85 @@ mod tests {
             1e-7,
         )
         .unwrap_err();
+        assert!(error.to_string().contains("past an end"), "{error}");
+    }
+
+    fn line_check(
+        nurbs: &remus_math::nurbs::curve::NurbsCurve,
+        trim: (f64, f64),
+        from: f64,
+        to: f64,
+    ) -> Result<(), HealError> {
+        let mut topo = Topology::new();
+        let v0 = topo.add_vertex(Vertex::new(Point3::new(from, 0.0, 0.0), 1e-7));
+        let v1 = topo.add_vertex(Vertex::new(Point3::new(to, 0.0, 0.0), 1e-7));
+        let edge = topo.add_edge(Edge::new(v0, v1, EdgeCurve::Line));
+        validate_line_conversion(
+            edge,
+            nurbs,
+            trim,
+            Point3::new(from, 0.0, 0.0),
+            Point3::new(to, 0.0, 0.0),
+            1e-7,
+        )
+    }
+
+    #[test]
+    fn a_trimmed_piece_of_an_exact_line_is_converted() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        // The re-check's witness: a degree-one segment from x = 0 to 1
+        // trimmed to [0.25, 0.75]. Its span's poles lie past both ends of
+        // the trimmed segment; the trimmed piece's own do not.
+        let segment = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)],
+            vec![1.0; 2],
+        )
+        .unwrap();
+        line_check(&segment, (0.25, 0.75), 0.25, 0.75).unwrap();
+        line_check(&segment, (0.75, 0.25), 0.75, 0.25).unwrap();
+        // A quadratic running along x unevenly, trimmed inside one span,
+        // and placed far out.
+        let quadratic = |offset: f64| {
+            NurbsCurve::new(
+                2,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![
+                    Point3::new(offset, 0.0, 0.0),
+                    Point3::new(offset + 0.3, 0.0, 0.0),
+                    Point3::new(offset + 1.0, 0.0, 0.0),
+                ],
+                vec![1.0; 3],
+            )
+            .unwrap()
+        };
+        for offset in [0.0, 1e6] {
+            let curve = quadratic(offset);
+            let from = curve.evaluate(0.2).x();
+            let to = curve.evaluate(0.9).x();
+            line_check(&curve, (0.2, 0.9), from, to).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_overshoot_inside_a_trim_is_not_converted() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        // The overshooting quadratic's own span, trimmed short of the
+        // start: the overshoot near its end lies inside the trim.
+        let nurbs = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.001, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+            ],
+            vec![1.0; 3],
+        )
+        .unwrap();
+        let from = nurbs.evaluate(0.1).x();
+        let error = line_check(&nurbs, (0.1, 1.0), from, 1.0).unwrap_err();
         assert!(error.to_string().contains("past an end"), "{error}");
     }
 }

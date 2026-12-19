@@ -10,6 +10,7 @@
 //! golden-section search between its neighbours, so a narrow bump between
 //! samples is not missed as long as some sample sees its slope.
 
+use remus_math::MathError;
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::edge::EdgeCurve;
@@ -59,6 +60,38 @@ pub(super) fn trim_poles(curve: &NurbsCurve, (t0, t1): (f64, f64)) -> Option<Vec
         return None;
     }
     Some(poles[range].to_vec())
+}
+
+/// The poles of the trimmed curve itself: the curve split at each trim end
+/// strictly inside its domain (knot insertion, so each pole is a convex
+/// combination of the source's), keeping the piece between them. Unlike
+/// [`trim_poles`], none stands for curve past the trim, so their extent
+/// along a line is the trimmed curve's own (to rounding). `None` when a
+/// split fails or a weight of the piece is not positive and finite.
+pub(super) fn trimmed_piece_poles(curve: &NurbsCurve, (t0, t1): (f64, f64)) -> Option<Vec<Point3>> {
+    use remus_math::nurbs::knot_ops::curve_split;
+    let (low, high) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    let (domain_low, domain_high) = curve.domain();
+    if low >= high || low < domain_low || high > domain_high {
+        return None;
+    }
+    // A split refused as out of range lies within rounding of the piece's
+    // end, where the piece already ends at the trim.
+    let split = |piece: NurbsCurve, at: f64, keep_right: bool| match curve_split(&piece, at) {
+        Ok((left, right)) => Some(if keep_right { right } else { left }),
+        Err(MathError::ParameterOutOfRange { .. }) => Some(piece),
+        Err(_) => None,
+    };
+    let piece = split(curve.clone(), low, true)?;
+    let piece = split(piece, high, false)?;
+    if piece
+        .weights()
+        .iter()
+        .any(|weight| !weight.is_finite() || *weight <= 0.0)
+    {
+        return None;
+    }
+    Some(piece.control_points().to_vec())
 }
 
 /// Parameters reading `[t0, t1]`: its ends, every distinct knot strictly
@@ -221,6 +254,33 @@ pub(super) fn plane_offset_bound(
 mod tests {
     use super::*;
     use remus_math::curves::{Circle3D, Ellipse3D};
+
+    #[test]
+    fn the_trimmed_piece_poles_span_only_the_trim() {
+        let segment = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)],
+            vec![1.0; 2],
+        )
+        .unwrap();
+        for trim in [(0.25, 0.75), (0.75, 0.25)] {
+            let poles = trimmed_piece_poles(&segment, trim).unwrap();
+            let xs: Vec<f64> = poles.iter().map(|pole| pole.x()).collect();
+            assert_eq!(xs, vec![0.25, 0.75]);
+        }
+        // At the domain's ends and within rounding of them, nothing is cut.
+        assert_eq!(trimmed_piece_poles(&segment, (0.0, 1.0)).unwrap().len(), 2);
+        assert_eq!(
+            trimmed_piece_poles(&segment, (1e-17, 1.0 - 1e-17))
+                .unwrap()
+                .len(),
+            2
+        );
+        // A trim past the domain or of no length reads nothing.
+        assert!(trimmed_piece_poles(&segment, (-0.5, 0.5)).is_none());
+        assert!(trimmed_piece_poles(&segment, (0.5, 0.5)).is_none());
+    }
 
     fn tent(height: f64) -> NurbsCurve {
         // Degree one from (0, 0, 0) to (1, 0, 0) with a tent up to `height`
