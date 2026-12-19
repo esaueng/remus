@@ -2434,6 +2434,10 @@ mod bore_across_coplanar_strip_tests;
 mod tangent_cross_drill_tests;
 
 #[cfg(test)]
+#[path = "spoke_across_round_opening_tests.rs"]
+mod spoke_across_round_opening_tests;
+
+#[cfg(test)]
 #[path = "shelled_wall_notch_tests.rs"]
 mod shelled_wall_notch_tests;
 
