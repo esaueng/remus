@@ -437,14 +437,16 @@ pub enum DeleteFacesError {
         reason: String,
     },
     /// A kept face that borders the gap lies on a carrier the closure cannot
-    /// extend yet, and no other route removed the selection.
+    /// extend yet (a NURBS face, or one whose meeting with another kept
+    /// carrier has no closed form here), and no other route removed the
+    /// selection.
     #[error("kept face {face} is a {surface}, which the closure does not extend: {detail}")]
     UnsupportedNeighbour {
         /// Arena index of the kept face.
         face: usize,
         /// Its surface type tag.
         surface: &'static str,
-        /// The other routes' refusals.
+        /// Why the closure stopped, with the other routes' refusals.
         detail: String,
     },
     /// The deleted faces include a blend that consumed a face whole: the
