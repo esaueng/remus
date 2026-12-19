@@ -577,9 +577,12 @@ pub(super) fn curve_pieces(
             } else {
                 v
             };
-            let q = snap(Point2::new(unwrap(u, near.x()), v), within);
-            let near = snap(near, within);
-            if (q - near).length() <= 1e-4 && chart.contains(q, 1e-9) {
+            // Near the curve's own end before either is snapped, and in the
+            // chart once snapped.
+            let q = Point2::new(unwrap(u, near.x()), v);
+            let close = (q - near).length() <= 1e-4;
+            let (q, near) = (snap(q, within), snap(near, within));
+            if close && chart.contains(q, 1e-9) {
                 q
             } else {
                 near
@@ -1382,6 +1385,61 @@ mod tests {
         assert!(
             chart.contains(first, 1e-9) && first.x().min(TAU - first.x()) < 1e-6,
             "the start stays on the seam line: {first:?}"
+        );
+    }
+
+    /// A vertex farther than `1e-4` in the chart from the curve's own end is
+    /// not taken, even where snapping it onto the seam would bring it within
+    /// `1e-4`: a section from `u = 9.95e-5` keeps that start, its vertex at
+    /// `u = −9e-7` left aside.
+    #[test]
+    fn a_vertex_far_from_the_curve_end_is_not_snapped_into_reach() {
+        let r = 1.0_f64;
+        let carrier = ChartCarrier::Cylinder(
+            CylindricalSurface::with_ref_dir(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                r,
+                Vec3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let chart = PeriodicChart {
+            u_lo: 0.0,
+            u_hi: TAU,
+            v_lo: -20.0,
+            v_hi: 20.0,
+            periodic_u: true,
+            periodic_v: false,
+            v_angular: false,
+        };
+        let circle = remus_math::curves::Circle3D::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            r,
+        )
+        .unwrap();
+        let on = |u: f64| Point3::new(r * u.cos(), r * u.sin(), 0.0);
+        let (t0, t1) = (circle.project(on(9.95e-5)), circle.project(on(0.4)));
+        let curve = EdgeCurve::Circle(circle);
+        let pieces = curve_pieces(
+            &carrier,
+            &chart,
+            &CurveSpan {
+                curve: &curve,
+                t0,
+                t1,
+                start: on(-9e-7),
+                end: on(0.4),
+                pave_block_id: None,
+            },
+            1e-7,
+        );
+        assert!(pieces.is_some(), "the section is charted");
+        let first = pieces.unwrap()[0].poly[0];
+        assert!(
+            (first.x() - 9.95e-5).abs() < 1e-12,
+            "the start stays at the curve's own end: {first:?}"
         );
     }
 
