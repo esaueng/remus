@@ -226,8 +226,14 @@ fn revolution(
                 }
                 rims.push((circle.center(), circle.radius()));
             }
-            surface if wall.is_none() => wall = Some(surface),
-            _ => return Err(unresolved()),
+            surface @ (FaceSurface::Cylinder(_) | FaceSurface::Cone(_)) => {
+                if wall.replace(surface).is_some() {
+                    return Err(unresolved());
+                }
+            }
+            FaceSurface::Sphere(_) | FaceSurface::Nurbs(_) | FaceSurface::Torus(_) => {
+                return Err(unresolved());
+            }
         }
     }
     let (axis, x, y) = match wall {
@@ -238,7 +244,13 @@ fn revolution(
             }
             (c.axis(), c.x_axis(), c.y_axis())
         }
-        _ => return Err(unresolved()),
+        None
+        | Some(
+            FaceSurface::Sphere(_)
+            | FaceSurface::Nurbs(_)
+            | FaceSurface::Torus(_)
+            | FaceSurface::Plane { .. },
+        ) => return Err(unresolved()),
     };
     let &[(a, r), (b, s)] = rims.as_slice() else {
         return Err(unresolved());

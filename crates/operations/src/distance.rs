@@ -31,6 +31,7 @@ use remus_topology::face::FaceId;
 use remus_topology::solid::SolidId;
 
 mod material;
+pub(crate) use material::native_torus;
 #[cfg(test)]
 mod maximum_tests;
 pub use material::{material_distance, point_to_material_distance, points_to_material_distance};

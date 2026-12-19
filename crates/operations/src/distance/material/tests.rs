@@ -61,6 +61,56 @@ fn nested_hollow_boxes_and_contained_material() {
 }
 
 #[test]
+fn separated_balls_keep_equatorial_gaps_below_the_vertex_margin() {
+    // Even when the sum of the radii rounds to the centre distance,
+    // the axial endpoints can still resolve two distinct points.
+    for (ra, rb, dx) in [
+        (
+            9.601_022_491_146_22,
+            8.934_647_693_640_077,
+            18.535_670_184_786_298,
+        ),
+        (3.0, 1.0, 4.0_f64.next_up()),
+        (3.0, 1.0, 4.0 + 1e-10),
+    ] {
+        let mut t = Topology::new();
+        let a = make_sphere(&mut t, ra, 32).unwrap();
+        let b = make_sphere(&mut t, rb, 32).unwrap();
+        transform_solid(&mut t, b, &Mat4::translation(dx, 0.0, 0.0)).unwrap();
+        let gap = (dx - rb) - ra;
+        assert!(gap > 0.0);
+        for (first, second) in [(a, b), (b, a)] {
+            let result = material_distance(&t, first, second).unwrap();
+            assert_eq!(result.distance, gap);
+            assert_eq!((result.point_b - result.point_a).length(), gap);
+        }
+    }
+}
+
+#[test]
+fn unequal_balls_resolve_the_large_radius_rounding_band() {
+    let mut t = Topology::new();
+    let radius = 2.0_f64.powi(501);
+    let tiny = 2.0_f64.powi(452);
+    let a = make_sphere(&mut t, radius, 8).unwrap();
+    let b = make_sphere(&mut t, tiny, 8).unwrap();
+    transform_solid(&mut t, b, &Mat4::translation(0., 0., radius + 2. * tiny)).unwrap();
+    check(&t, a, b, tiny);
+}
+
+#[test]
+fn large_ball_pair_avoids_unscaled_squares() {
+    let mut t = Topology::new();
+    let a = make_sphere(&mut t, 1e150, 8).unwrap();
+    let b = make_sphere(&mut t, 1e150, 8).unwrap();
+    transform_solid(&mut t, b, &Mat4::translation(0., 0., 4e150)).unwrap();
+    for (first, second) in [(a, b), (b, a)] {
+        let hit = material_distance(&t, first, second).unwrap();
+        assert!((hit.distance / 2e150 - 1.).abs() < 1e-14);
+    }
+}
+
+#[test]
 fn spheres_from_containment_through_external_tangency() {
     for (delta, gap) in [
         (0.0, 0.0),

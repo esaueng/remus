@@ -173,6 +173,27 @@ pub fn draft(
     .0)
 }
 
+/// Taper a selection toward the pull direction by a positive acute angle.
+/// The section on the neutral plane is fixed. Use [`draft`] for signed angles.
+///
+/// # Errors
+/// Rejects a non-acute angle or empty selection and propagates draft errors.
+pub fn draft_inward(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    pull: Vec3,
+    neutral: Point3,
+    angle: f64,
+) -> Result<SolidId, OperationsError> {
+    if faces.is_empty() || !(angle > 0.0 && angle < std::f64::consts::FRAC_PI_2) {
+        return Err(OperationsError::InvalidInput {
+            reason: "inward draft requires faces and a positive acute angle".into(),
+        });
+    }
+    draft(topo, solid, faces, pull, neutral, -angle)
+}
+
 /// [`draft`] with face evolution.
 ///
 /// On a body the draft re-trims directly, every result face derives from

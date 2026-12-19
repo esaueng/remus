@@ -340,6 +340,39 @@ pub fn solid_surface_area(
     Ok(total)
 }
 
+/// Integrate the walls of a ruled solid, including extrusions with mixed
+/// spline and circular boundaries. For solids outside that family, use
+/// [`solid_surface_area`] with the supplied deflection.
+///
+/// # Errors
+/// Propagates missing topology, quadrature and tessellation failures.
+pub fn solid_area_with_ruled_walls(
+    topo: &Topology,
+    solid: SolidId,
+    deflection: f64,
+) -> Result<f64, crate::OperationsError> {
+    let mut ruled = false;
+    for id in collect_solid_face_ids(topo, solid)? {
+        match topo.face(id)?.surface() {
+            FaceSurface::Plane { .. } | FaceSurface::Cylinder(_) => {}
+            FaceSurface::Nurbs(s) if s.degree_u() == 1 && s.knots_u().len() == 4 => ruled = true,
+            FaceSurface::Nurbs(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_)
+            | FaceSurface::Cone(_) => return solid_surface_area(topo, solid, deflection),
+        }
+    }
+    if ruled {
+        Ok(remus_check::properties::solid_area(
+            topo,
+            solid,
+            &super::mass_properties_default_options(),
+        )?)
+    } else {
+        solid_surface_area(topo, solid, deflection)
+    }
+}
+
 /// Compute the total area of a first-class sheet body.
 ///
 /// # Errors

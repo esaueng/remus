@@ -613,6 +613,8 @@ enum RevEdge {
     Cone { apex: Point3, half_angle: f64 },
     /// Perpendicular line → flat disc/annulus cap (normal ±axis).
     Plane,
+    /// Meridian from a pole to a latitude. The only boundary is the rim.
+    PolarCap { center: Point3, radius: f64 },
     /// Circular arc clearing the axis → torus band.
     Torus {
         center: Point3,
@@ -655,7 +657,7 @@ struct RevolveConstruction {
 
 /// Classify one profile edge for the analytic full-revolution path, or `None`
 /// when the edge has no unambiguous closed-form revolution face (spline,
-/// axis-touching arc, sphere/spindle arc, degenerate cone angle).
+/// spindle arc, degenerate cone angle).
 fn classify_profile_edge(
     curve: &EdgeCurve,
     sp: Point3,
@@ -668,6 +670,27 @@ fn classify_profile_edge(
     let (r1, z1) = radial_axial(ep, axis_origin, axis);
     let s_on_axis = r0 < lin;
     let e_on_axis = r1 < lin;
+    // A meridian starting or ending at a pole sweeps a cap. Allow
+    // evaluation roundoff at the pole, but demand exact centre incidence.
+    if let EdgeCurve::Circle(c) = curve
+        && s_on_axis != e_on_axis
+    {
+        let (major, z) = radial_axial(c.center(), axis_origin, axis);
+        let radius = c.radius();
+        let bound = (64.0 * f64::EPSILON * radius).min(ANALYTIC_BAND_TOL_MM);
+        let (rp, zp) = if s_on_axis { (r0, z0) } else { (r1, z1) };
+        if major <= bound
+            && remus_math::analytic_intersection::certified_on_axis(c.center(), axis_origin, axis)
+            && rp <= bound
+            && ((zp - z).abs() - radius).abs() <= bound
+            && c.u_axis().cross(c.v_axis()).dot(axis).abs() * radius <= bound
+        {
+            return Some(RevEdge::PolarCap {
+                center: c.center(),
+                radius,
+            });
+        }
+    }
     // Arc edge → torus band (both ends must clear the axis; a closed circle
     // inside a multi-edge wire has no seam-able span).
     if let Some((center, radius)) = profile_arc_center_radius(curve, sp, ep) {
@@ -831,9 +854,14 @@ fn analytic_full_revolution_plan(
         // direction (the stored arc span) and then reversed to traversal order
         // — sampling with traversal endpoints directly would pick the CCW
         // complement of a reversed arc.
-        let interior = if matches!(class, RevEdge::Torus { .. }) {
+        let interior = if matches!(class, RevEdge::Torus { .. } | RevEdge::PolarCap { .. }) {
             let (t0, t1) =
                 crate::authoritative_edge_domain(edge, "analytic revolve profile sampling")?;
+            if matches!(class, RevEdge::PolarCap { .. }) && (t1 - t0).abs() >= PI {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason: "a meridian starting at a pole may not cross the opposite pole".into(),
+                });
+            }
             let mut pts: Vec<Point3> = [0.25, 0.5, 0.75]
                 .iter()
                 .map(|f| curve.evaluate_with_endpoints((t1 - t0).mul_add(*f, t0), ns, ne))
@@ -989,6 +1017,29 @@ fn build_analytic_revolution_recorded(
 
         match pe.class {
             RevEdge::OnAxis => {} // no face
+            RevEdge::PolarCap { center, radius } => {
+                use remus_math::surfaces::SphericalSurface;
+                let (rim, pole, effective_forward) = match (rim_circle[idx], rim_circle[next]) {
+                    (None, Some(rim)) => (rim, pe.sp, !ccw),
+                    (Some(rim), None) => (rim, pe.ep, ccw),
+                    _ => {
+                        return Err(crate::OperationsError::InvalidInput {
+                            reason: "a spherical cap must have one latitude rim".into(),
+                        });
+                    }
+                };
+                // In the natural chart a positive latitude bounds the north
+                // cap. Reversal changes the material side, never the cap.
+                let north = (pole - center).dot(axis) > 0.0;
+                let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, north)], true)?);
+                let surface =
+                    FaceSurface::Sphere(SphericalSurface::with_axis(center, radius, axis)?);
+                faces.push(topo.add_face(if north == effective_forward {
+                    Face::new(wire, vec![], surface)
+                } else {
+                    Face::new_reversed(wire, vec![], surface)
+                }));
+            }
             RevEdge::Plane => {
                 // A disc (one end on the axis) or an annulus (both ends off the
                 // axis, the smaller rim kept as a hole wound opposite the outer).
@@ -1173,9 +1224,11 @@ fn revolution_wall_surface(
             let nat = sfc.normal(u, v);
             Ok((FaceSurface::Torus(sfc), nat.dot(outward) < 0.0))
         }
-        RevEdge::Plane | RevEdge::OnAxis => Err(crate::OperationsError::InvalidInput {
-            reason: "revolution_wall_surface called on a non-wall edge".into(),
-        }),
+        RevEdge::Plane | RevEdge::PolarCap { .. } | RevEdge::OnAxis => {
+            Err(crate::OperationsError::InvalidInput {
+                reason: "revolution_wall_surface called on a non-wall edge".into(),
+            })
+        }
     }
 }
 
@@ -2206,6 +2259,115 @@ mod tests {
     use crate::test_utils::{assert_euler_genus0, euler_characteristic};
 
     use super::*;
+
+    #[test]
+    fn resolved_meridian_offset_is_not_a_spherical_cap() {
+        let axis = Vec3::new(0., 0., 1.);
+        let delta = 2.0_f64.powi(-46);
+        let circle = remus_math::curves::Circle3D::with_axes(
+            Point3::new(delta, 0., 0.),
+            Vec3::new(0., 1., 0.),
+            5.,
+            axis,
+            Vec3::new(1., 0., 0.),
+        )
+        .unwrap();
+        let rim = circle.evaluate(FRAC_PI_2);
+        assert!(
+            classify_profile_edge(
+                &EdgeCurve::Circle(circle),
+                Point3::new(0., 0., 5.),
+                rim,
+                Point3::new(0., 0., 0.),
+                axis,
+                1e-7
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn revolved_meridian_keeps_the_spherical_cap() {
+        use crate::classify::{PointClassification, classify_points};
+        use remus_math::curves::Circle3D;
+        let center = Point3::new(7.0, -3.0, 2.0);
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let radius = 5.0;
+        for sign in [-1.0, 1.0] {
+            for height in [1.0_f64, 5.0, 9.5] {
+                for reversed in [false, true] {
+                    let mut t = Topology::new();
+                    let pole = axis * sign;
+                    let normal = pole.cross(x);
+                    let circle = Circle3D::with_axes(center, normal, radius, pole, x).unwrap();
+                    let end = (1.0 - height / radius).acos();
+                    let p0 = circle.evaluate(0.0);
+                    let p1 = circle.evaluate(end);
+                    let p2 = center + pole * (radius - height);
+                    let [a, b, c] = [p0, p1, p2].map(|p| t.add_vertex(Vertex::new(p, 1e-7)));
+                    let mut arc = Edge::new(a, b, EdgeCurve::Circle(circle));
+                    arc.set_trim(Some((0.0, end)));
+                    let mut edges = [
+                        t.add_edge(arc),
+                        t.add_edge(Edge::new(b, c, EdgeCurve::Line)),
+                        t.add_edge(Edge::new(c, a, EdgeCurve::Line)),
+                    ];
+                    if reversed {
+                        edges.reverse();
+                    }
+                    let wire = Wire::new(
+                        edges
+                            .into_iter()
+                            .map(|e| OrientedEdge::new(e, !reversed))
+                            .collect(),
+                        true,
+                    )
+                    .unwrap();
+                    let wid = t.add_wire(wire);
+                    let face = t.add_face(Face::new(
+                        wid,
+                        vec![],
+                        FaceSurface::Plane {
+                            normal,
+                            d: dot_normal_point(normal, center),
+                        },
+                    ));
+                    let solid = revolve(&mut t, face, center, axis, 2.0 * PI).unwrap();
+                    let report = crate::validate::validate_solid(&t, solid).unwrap();
+                    assert!(
+                        report
+                            .issues
+                            .iter()
+                            .all(|i| i.severity != crate::validate::Severity::Error),
+                        "{:?}",
+                        report.issues
+                    );
+                    let v = crate::measure::mass_properties(&t, solid).unwrap().mass;
+                    let expected = PI * height * height * (radius - height / 3.0);
+                    assert!(
+                        (v - expected).abs() < 1e-8,
+                        "{v} vs {expected} at height {height}, sign {sign}, reversed {reversed}"
+                    );
+                    let z = radius - 0.5 * height;
+                    let r = (radius * radius - z * z).sqrt();
+                    let probes = [
+                        center + pole * z + x * (0.9 * r),
+                        center + pole * z + x * (1.1 * r),
+                        p2 - pole * 0.1,
+                    ];
+                    assert_eq!(
+                        classify_points(&t, solid, &probes, 1e-4, 1e-7).unwrap(),
+                        [
+                            PointClassification::Inside,
+                            PointClassification::Outside,
+                            PointClassification::Outside
+                        ]
+                    );
+                }
+            }
+        }
+    }
 
     /// Count mesh edges used by exactly one triangle (open boundary edges); 0 ⇒
     /// watertight.

@@ -23,8 +23,11 @@ use crate::CheckError;
 /// Qualify the native two-hemisphere representation as a complete sphere.
 /// Cropped spherical faces, holes, extra shells and incomplete ring traversals
 /// do not authorize a whole-carrier extremum.
+///
+/// # Errors
+/// Returns a topology error when a referenced entity cannot be resolved.
 #[allow(clippy::cast_precision_loss, clippy::float_cmp, clippy::too_many_lines)]
-pub(super) fn complete_sphere(
+pub fn complete_sphere(
     topo: &Topology,
     solid_id: SolidId,
 ) -> Result<Option<SphericalSurface>, CheckError> {

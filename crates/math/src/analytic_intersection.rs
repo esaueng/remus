@@ -5699,6 +5699,22 @@ pub fn sphere_power_at(point: Point3, center: Point3, offset: Vec3, radius: f64)
     Some(power.0.iter().sum())
 }
 
+/// True only when the stored point is proved to lie on the line, using
+/// the three exact components of the cross product with its direction.
+#[doc(hidden)]
+#[must_use]
+pub fn certified_on_axis(point: Point3, origin: Point3, direction: Vec3) -> bool {
+    direction.0.iter().all(|x| x.is_finite())
+        && direction.0.iter().any(|x| *x != 0.0)
+        && [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ]
+        .into_iter()
+        .all(|unit| axes_coplanarity(origin, direction, point, unit) == Some(true))
+}
+
 /// Whether the stored axis lines `o₁ + t·a₁` and `o₂ + t·a₂` lie in one
 /// plane: the scalar triple product `(o₂ − o₁)·(a₁ × a₂)` is exactly zero.
 ///

@@ -58,12 +58,71 @@ pub fn material_distance(
         return Ok(boundary);
     }
 
+    // A positive, certified boundary minimum for two spherical shells
+    // means they are complete and either nested or externally disjoint.
+    // The smaller ball's centre distinguishes the two, even when a rim
+    // vertex lies less than one linear tolerance from the other sphere.
+    if let (FaceSurface::Sphere(sa), FaceSurface::Sphere(sb)) =
+        (a.faces[0].surface(), b.faces[0].surface())
+    {
+        let (small, large) = if sa.radius() <= sb.radius() {
+            (sa, sb)
+        } else {
+            (sb, sa)
+        };
+        // Avoid unscaled squared products at extreme sizes. Only the
+        // narrow rounding band needs an exact sign.
+        let d = small.center() - large.center();
+        let separation = d.x().hypot(d.y()).hypot(d.z());
+        let gap = separation - large.radius();
+        let bound = 32.0 * f64::EPSILON * large.radius();
+        if gap.abs() > bound {
+            return Ok(if gap.is_sign_negative() {
+                common(small.center())
+            } else {
+                boundary
+            });
+        }
+        // At the exponent ceiling, bring the radius and the nearly
+        // equal separation below 2^480 before squaring. Preserve every
+        // stored coordinate through the power-of-two change of units.
+        let scale = if large.radius() > 2.0_f64.powi(480) {
+            2.0_f64.powi(-544)
+        } else {
+            1.0
+        };
+        let scaled = |p: Point3| {
+            let mut q = p;
+            for v in &mut q.0 {
+                let x = *v * scale;
+                if (x / scale).to_bits() != v.to_bits() {
+                    return Err(unresolved());
+                }
+                *v = x;
+            }
+            Ok(q)
+        };
+        let power = remus_math::analytic_intersection::sphere_power_at(
+            scaled(small.center())?,
+            scaled(large.center())?,
+            Vec3::new(0.0, 0.0, 0.0),
+            large.radius() * scale,
+        )
+        .ok_or_else(unresolved)?;
+        return Ok(if power <= 0.0 {
+            common(small.center())
+        } else {
+            boundary
+        });
+    }
+
     // Disjoint boundaries: membership is constant on each connected
     // component. Cover all components (including every cavity) by testing
     // their vertices. Overlap would put some boundary in the other body.
     for (source, target) in [(&a, &b), (&b, &a)] {
+        let triangles = target.triangles(topo)?;
         for &p in &source.vertices {
-            if target.contains_off_boundary(topo, p)? {
+            if inside_polyhedron(&triangles, p)? {
                 return Ok(common(p));
             }
         }
@@ -111,7 +170,9 @@ impl<'a> Body<'a> {
                         && t.minor_radius() > 0.0
                         && native_torus(topo, f)
                 }
-                _ => !f.is_reversed(),
+                FaceSurface::Cylinder(_) | FaceSurface::Sphere(_) | FaceSurface::Cone(_) => {
+                    !f.is_reversed()
+                }
             });
         Ok(Self {
             faces,
@@ -131,19 +192,6 @@ impl<'a> Body<'a> {
                 let (gap, _, margin) = constraint(face, p);
                 gap.is_finite() && gap < -margin
             })
-    }
-
-    // Called only after the global boundary solver has certified positive
-    // separation. That solver accepts complete spheres or planar polygons.
-    fn contains_off_boundary(&self, topo: &Topology, p: Point3) -> Result<bool, OperationsError> {
-        if let FaceSurface::Sphere(s) = self.faces[0].surface() {
-            let (gap, _, margin) = constraint(self.faces[0], p);
-            if !gap.is_finite() || gap.abs() <= margin || !s.radius().is_finite() {
-                return Err(unresolved());
-            }
-            return Ok(gap < 0.0);
-        }
-        inside_polyhedron(&self.triangles(topo)?, p)
     }
 
     fn triangles(&self, topo: &Topology) -> Result<Vec<[Point3; 3]>, OperationsError> {
@@ -186,7 +234,7 @@ fn inside_polyhedron(triangles: &[[Point3; 3]], p: Point3) -> Result<bool, Opera
 
 // A native torus has one fundamental polygon with two opposed pairs
 // of seam uses at a single vertex. A cropped patch is insufficient.
-fn native_torus(topo: &Topology, face: &Face) -> bool {
+pub fn native_torus(topo: &Topology, face: &Face) -> bool {
     let Ok(wire) = topo.wire(face.outer_wire()) else {
         return false;
     };
@@ -329,7 +377,10 @@ fn spine(body: &Body<'_>) -> Option<(Point3, Point3, f64)> {
                     });
                 return Some((origin + axis * lo, origin + axis * hi, c.radius()));
             }
-            _ => {}
+            FaceSurface::Plane { .. }
+            | FaceSurface::Torus(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Nurbs(_) => {}
         }
     }
     None
@@ -373,7 +424,7 @@ fn shared_interior(a: &Body<'_>, b: &Body<'_>) -> Option<Point3> {
                 FaceSurface::Cone(c) => {
                     return c.apex() + c.axis() * (midpoint - c.apex()).dot(c.axis());
                 }
-                _ => {}
+                FaceSurface::Plane { .. } | FaceSurface::Torus(_) | FaceSurface::Nurbs(_) => {}
             }
         }
         midpoint
