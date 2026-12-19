@@ -1,0 +1,269 @@
+//! The checks every route's result passes before it is returned.
+//!
+//! 1. **Validity.** The operations validator and the check crate's strict
+//!    validator both report no error.
+//! 2. **Mesh.** The result meshes closed and manifold at a deflection
+//!    relative to its size.
+//! 3. **Volume sign.** The wound edges, read on the source, say whether the
+//!    deleted faces bounded a cut (every wound edge convex: the rim of a
+//!    hole, pocket, slot or chamfer, whose deletion adds material) or a
+//!    growth (every wound edge concave: the foot of a boss or pad, whose
+//!    deletion removes material). When they agree, the volume must change that way.
+//! 4. **Intrusion.** No edge of the result crosses the interior of a planar
+//!    result face it does not bound. A face that grew across the gap could
+//!    pass through material the deleted faces hid; this reads that directly.
+//!    Edges are read as their sample polygons, and a crossing within a
+//!    margin of a face's boundary (a ten-thousandth of the part's diagonal)
+//!    is not counted. Curved result faces are not read here.
+
+use std::collections::BTreeSet;
+
+use remus_math::vec::{Point3, Vec3};
+use remus_topology::Topology;
+use remus_topology::edge::EdgeId;
+use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::solid::SolidId;
+
+use crate::OperationsError;
+use crate::error_payloads::DeleteFacesError;
+
+/// Deflection of the check mesh, relative to the part's diagonal.
+const MESH_DEFLECTION: f64 = 2e-3;
+
+/// Volume changes smaller than this fraction of the source volume carry no
+/// sign.
+const VOLUME_NOISE: f64 = 1e-9;
+
+/// Margin round a face's boundary within which an edge crossing it is not
+/// an intrusion, relative to the part's diagonal.
+const INTRUSION_MARGIN: f64 = 1e-4;
+
+/// Samples per curved edge in the intrusion check.
+const EDGE_SAMPLES: usize = 16;
+
+/// The volume change the wound edges call for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Expected {
+    /// The deleted faces bounded a cut: the volume grows.
+    Grows,
+    /// The deleted faces bounded a growth: the volume shrinks.
+    Shrinks,
+    /// The wound edges disagree or cannot be read.
+    Either,
+}
+
+fn failed(route: &'static str, reason: impl Into<String>) -> OperationsError {
+    DeleteFacesError::CheckFailed {
+        route,
+        reason: reason.into(),
+    }
+    .into()
+}
+
+/// Read the expected volume change from the edges between `selected` and
+/// the kept faces of the source.
+pub(super) fn expected_change(
+    topo: &Topology,
+    solid: SolidId,
+    selected: &BTreeSet<FaceId>,
+) -> Expected {
+    let Ok(relations) = crate::query::solid_edge_relations(topo, solid, None) else {
+        return Expected::Either;
+    };
+    let Ok(edge_faces) = remus_topology::explorer::edge_to_face_map(topo, solid) else {
+        return Expected::Either;
+    };
+    let (mut convex, mut concave, mut other) = (0usize, 0usize, 0usize);
+    for relation in &relations {
+        let Some(faces) = edge_faces.get(&relation.edge.index()) else {
+            continue;
+        };
+        let deleted = faces.iter().filter(|f| selected.contains(f)).count();
+        if deleted == 0 || deleted == faces.len() {
+            continue;
+        }
+        match relation.concavity {
+            crate::query::EdgeConcavity::Convex => convex += 1,
+            crate::query::EdgeConcavity::Concave => concave += 1,
+            _ => other += 1,
+        }
+    }
+    match (convex, concave, other) {
+        (c, 0, 0) if c > 0 => Expected::Grows,
+        (0, c, 0) if c > 0 => Expected::Shrinks,
+        _ => Expected::Either,
+    }
+}
+
+/// Run every check on `result`, built from `source` by `route`.
+pub(super) fn check(
+    topo: &Topology,
+    source: SolidId,
+    result: SolidId,
+    expected: Expected,
+    route: &'static str,
+) -> Result<(), OperationsError> {
+    let report = crate::validate::validate_solid(topo, result)?;
+    if !report.is_valid() {
+        return Err(failed(
+            route,
+            format!("the result has {} validation errors", report.error_count()),
+        ));
+    }
+    let strict = remus_check::validate::validate_solid(
+        topo,
+        result,
+        &remus_check::validate::ValidateOptions::default(),
+    )
+    .map_err(|error| failed(route, format!("strict validation could not run: {error}")))?;
+    if !strict.is_valid() {
+        return Err(failed(
+            route,
+            format!(
+                "the result has {} strict validation errors",
+                strict.error_count()
+            ),
+        ));
+    }
+    let diagonal = crate::verify_after::diagonal(topo, result).map_err(|d| failed(route, d.0))?;
+    crate::verify_after::sound(topo, result, diagonal * MESH_DEFLECTION, "the result")
+        .map_err(|d| failed(route, d.0))?;
+
+    if expected != Expected::Either {
+        let deflection = diagonal * MESH_DEFLECTION;
+        let before = crate::measure::solid_volume(topo, source, deflection)?;
+        let after = crate::measure::solid_volume(topo, result, deflection)?;
+        let change = after - before;
+        let noise = VOLUME_NOISE * before.abs();
+        let wrong = match expected {
+            Expected::Grows => change <= noise,
+            Expected::Shrinks => change >= -noise,
+            Expected::Either => false,
+        };
+        if wrong {
+            return Err(failed(
+                route,
+                format!(
+                    "the deleted faces bounded a {} but the volume changed by {change:e}",
+                    if expected == Expected::Grows {
+                        "cut"
+                    } else {
+                        "growth"
+                    }
+                ),
+            ));
+        }
+    }
+
+    intrusion(topo, result, diagonal * INTRUSION_MARGIN).map_err(|reason| failed(route, reason))
+}
+
+/// An edge of `solid` crossing the interior of a planar face it does not
+/// bound.
+fn intrusion(topo: &Topology, solid: SolidId, margin: f64) -> Result<(), String> {
+    let read =
+        |error: &dyn std::fmt::Display| format!("the intrusion check could not run: {error}");
+    let faces = remus_topology::explorer::solid_faces(topo, solid).map_err(|e| read(&e))?;
+    let edges = remus_topology::explorer::solid_edges(topo, solid).map_err(|e| read(&e))?;
+    let mut polylines: Vec<(EdgeId, Vec<Point3>, Point3, Point3)> = Vec::with_capacity(edges.len());
+    for &edge in &edges {
+        let count = if matches!(
+            topo.edge(edge).map_err(|e| read(&e))?.curve(),
+            remus_topology::edge::EdgeCurve::Line
+        ) {
+            2
+        } else {
+            EDGE_SAMPLES
+        };
+        let points =
+            crate::tessellate::sample_edge_fixed(topo, edge, count).map_err(|e| read(&e))?;
+        let (lo, hi) = bounds(&points);
+        polylines.push((edge, points, lo, hi));
+    }
+    for &face in &faces {
+        let data = topo.face(face).map_err(|e| read(&e))?;
+        let FaceSurface::Plane { normal, .. } = data.surface() else {
+            continue;
+        };
+        let Ok(normal) = normal.normalize() else {
+            continue;
+        };
+        let own: BTreeSet<EdgeId> = remus_topology::explorer::face_edges(topo, face)
+            .map_err(|e| read(&e))?
+            .into_iter()
+            .collect();
+        let mut boundary: Vec<Vec<Point3>> = Vec::new();
+        for wire in remus_topology::explorer::face_wires(topo, face).map_err(|e| read(&e))? {
+            boundary.push(crate::polygon::wire_polygon(topo, wire).map_err(|e| read(&e))?);
+        }
+        let all: Vec<Point3> = boundary.iter().flatten().copied().collect();
+        let Some(&anchor) = all.first() else {
+            continue;
+        };
+        let (lo, hi) = bounds(&all);
+        for (edge, points, elo, ehi) in &polylines {
+            if own.contains(edge) || !overlaps(lo, hi, *elo, *ehi, margin) {
+                continue;
+            }
+            for pair in points.windows(2) {
+                let (da, db) = (normal.dot(pair[0] - anchor), normal.dot(pair[1] - anchor));
+                if !((da > margin && db < -margin) || (da < -margin && db > margin)) {
+                    continue;
+                }
+                let t = da / (da - db);
+                let crossing = pair[0] + (pair[1] - pair[0]) * t;
+                if near_boundary(&boundary, crossing, margin) {
+                    continue;
+                }
+                let inside = remus_check::classify::surface_point_in_face(topo, face, crossing)
+                    .map_err(|e| read(&e))?;
+                if inside {
+                    return Err(format!(
+                        "edge {} passes through the interior of face {}",
+                        edge.index(),
+                        face.index()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bounds(points: &[Point3]) -> (Point3, Point3) {
+    let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for p in points {
+        lo = Point3::new(lo.x().min(p.x()), lo.y().min(p.y()), lo.z().min(p.z()));
+        hi = Point3::new(hi.x().max(p.x()), hi.y().max(p.y()), hi.z().max(p.z()));
+    }
+    (lo, hi)
+}
+
+fn overlaps(lo: Point3, hi: Point3, elo: Point3, ehi: Point3, margin: f64) -> bool {
+    elo.x() <= hi.x() + margin
+        && ehi.x() >= lo.x() - margin
+        && elo.y() <= hi.y() + margin
+        && ehi.y() >= lo.y() - margin
+        && elo.z() <= hi.z() + margin
+        && ehi.z() >= lo.z() - margin
+}
+
+/// Whether `point` lies within `margin` of a segment of the boundary
+/// polygons.
+fn near_boundary(boundary: &[Vec<Point3>], point: Point3, margin: f64) -> bool {
+    boundary.iter().any(|polygon| {
+        let n = polygon.len();
+        (0..n).any(|i| segment_distance(polygon[i], polygon[(i + 1) % n], point) <= margin)
+    })
+}
+
+fn segment_distance(a: Point3, b: Point3, p: Point3) -> f64 {
+    let ab: Vec3 = b - a;
+    let length = ab.dot(ab);
+    if length <= 0.0 {
+        return (p - a).length();
+    }
+    let t = ((p - a).dot(ab) / length).clamp(0.0, 1.0);
+    (p - (a + ab * t)).length()
+}

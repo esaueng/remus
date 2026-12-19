@@ -1,0 +1,331 @@
+//! Delete a set of faces from a solid and close the gap from the faces
+//! around it.
+//!
+//! [`delete_faces`] removes any set of faces of a solid's outer shell (a
+//! slot, a pocket, a hole, a boss, a blend group) and grows the kept faces
+//! around them until they close the solid again. It needs no history: the
+//! faces may come from an import.
+//!
+//! The closure is tried first, then the specialised routes, each in its own
+//! transaction:
+//!
+//! 1. [`DeleteRoute::Closure`]: the general closure of planar kept faces
+//!    (see the `closure` module): vertices on two kept planes slide along
+//!    their line to the next kept carrier, kept faces of one plane on either
+//!    side of the gap merge across it, and every ambiguity is refused rather
+//!    than resolved by choice.
+//! 2. [`DeleteRoute::BlendCluster`]: the selection is exactly a recognized
+//!    blend group, or a dependency-closed part of one, removed to its sharp
+//!    parent (curved supports included).
+//! 3. [`DeleteRoute::RemoveBlends`]: the selection is exactly one connected
+//!    group of analytic blend bands.
+//! 4. [`DeleteRoute::Defeature`]: the corner-extension and capping heal of
+//!    [`crate::defeature`].
+//!
+//! Every route's result passes the same checks (see the `checks` module):
+//! both validators, a closed manifold mesh, the volume change the wound
+//! edges call for, and no edge through a planar face's interior. When every
+//! route declines, the closure's typed refusal is returned (with the other
+//! routes' reasons in its detail where it names an unsupported neighbour),
+//! and the arena is as it was.
+//!
+//! The selection may hold several edge-connected components: each leaves
+//! its own wound loops and the closure reads them together. Faces of inner
+//! (cavity) shells cannot be selected.
+//!
+//! Tier: core (it edits the live session's solids and records their
+//! evolution).
+
+mod checks;
+mod closure;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeSet;
+
+use remus_topology::Topology;
+use remus_topology::face::FaceId;
+use remus_topology::journal::EntityKey;
+use remus_topology::solid::SolidId;
+use remus_topology::transaction::run_transacted;
+
+use crate::OperationsError;
+pub use crate::error_payloads::DeleteFacesError;
+use crate::evolution::EvolutionMap;
+
+/// The route that built a face-set delete's result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteRoute {
+    /// The general closure of planar kept faces.
+    Closure,
+    /// Removal of a recognized blend group (or a dependency-closed part of
+    /// one) to its sharp parent.
+    BlendCluster,
+    /// Removal of one connected group of analytic blend bands.
+    RemoveBlends,
+    /// The corner-extension and capping heal.
+    Defeature,
+}
+
+impl DeleteRoute {
+    /// Stable lowercase name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Closure => "closure",
+            Self::BlendCluster => "blend_cluster",
+            Self::RemoveBlends => "remove_blends",
+            Self::Defeature => "defeature",
+        }
+    }
+}
+
+/// The result of [`delete_faces`].
+#[derive(Debug, Clone)]
+pub struct DeleteFacesResult {
+    /// The new solid. The source solid is left in the arena unchanged.
+    pub solid: SolidId,
+    /// Face history: kept faces `modified` into the result face they became
+    /// (faces merged across the gap all name the one merged face), deleted
+    /// faces `deleted`.
+    pub evolution: EvolutionMap,
+    /// Edge and vertex history over the source solid: each source edge or
+    /// vertex and the result entity it became, or `None` when the delete
+    /// consumed it. Sorted by source.
+    pub boundary_history: Vec<(EntityKey, Option<EntityKey>)>,
+    /// The route that built the result.
+    pub route: DeleteRoute,
+}
+
+/// What the closure hands back before its checks.
+pub(crate) struct Closed {
+    pub(crate) solid: SolidId,
+    pub(crate) evolution: EvolutionMap,
+    pub(crate) boundary_history: Vec<(EntityKey, Option<EntityKey>)>,
+}
+
+/// Delete `faces` from `solid` and close the gap from the kept faces around
+/// them.
+///
+/// # Errors
+///
+/// [`DeleteFacesError::InvalidSelection`] for an empty selection, a face
+/// that is not on the solid's outer shell (a cavity face included), or a
+/// selection of every face; otherwise the closure's refusal when no route
+/// builds a result that passes the checks
+/// ([`DeleteFacesError::AmbiguousClosure`],
+/// [`DeleteFacesError::UnsupportedNeighbour`],
+/// [`DeleteFacesError::BlendConsumedFace`] or
+/// [`DeleteFacesError::CheckFailed`]). The arena is unchanged on error.
+pub fn delete_faces(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+) -> Result<DeleteFacesResult, OperationsError> {
+    let _span = crate::performance::span("delete_faces");
+    let selected = validate_selection(topo, solid, faces)?;
+    let expected = checks::expected_change(topo, solid, &selected);
+
+    let closure = run_transacted(topo, |topo| {
+        let closed = closure::close(topo, solid, &selected)?;
+        checks::check(topo, solid, closed.solid, expected, "closure")?;
+        Ok::<_, OperationsError>(closed)
+    });
+    let closure_error = match closure {
+        Ok(closed) => {
+            return Ok(DeleteFacesResult {
+                solid: closed.solid,
+                evolution: closed.evolution,
+                boundary_history: closed.boundary_history,
+                route: DeleteRoute::Closure,
+            });
+        }
+        Err(error) => error,
+    };
+
+    let mut declined: Vec<String> = Vec::new();
+    for route in [
+        DeleteRoute::BlendCluster,
+        DeleteRoute::RemoveBlends,
+        DeleteRoute::Defeature,
+    ] {
+        let attempt = run_transacted(topo, |topo| {
+            let result = run_route(topo, solid, &selected, route)?;
+            checks::check(topo, solid, result.solid, expected, route.as_str())?;
+            Ok::<_, OperationsError>(result)
+        });
+        match attempt {
+            Ok(result) => return Ok(result),
+            Err(error) => declined.push(format!("{}: {error}", route.as_str())),
+        }
+    }
+    Err(with_fallbacks(closure_error, &declined))
+}
+
+/// Add the other routes' reasons to a refusal that names an unsupported
+/// neighbour, which is where they explain the most.
+fn with_fallbacks(error: OperationsError, declined: &[String]) -> OperationsError {
+    match error {
+        OperationsError::DeleteFaces(DeleteFacesError::UnsupportedNeighbour {
+            face,
+            surface,
+            detail,
+        }) => {
+            let mut detail = detail;
+            if !declined.is_empty() {
+                if !detail.is_empty() {
+                    detail.push_str("; ");
+                }
+                detail.push_str("other routes declined (");
+                detail.push_str(&declined.join("; "));
+                detail.push(')');
+            }
+            DeleteFacesError::UnsupportedNeighbour {
+                face,
+                surface,
+                detail,
+            }
+            .into()
+        }
+        other => other,
+    }
+}
+
+fn invalid(reason: impl Into<String>) -> OperationsError {
+    DeleteFacesError::InvalidSelection {
+        reason: reason.into(),
+    }
+    .into()
+}
+
+fn validate_selection(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+) -> Result<BTreeSet<FaceId>, OperationsError> {
+    if faces.is_empty() {
+        return Err(invalid("no faces selected"));
+    }
+    let data = topo.solid(solid)?;
+    let outer: BTreeSet<FaceId> = topo
+        .shell(data.outer_shell())?
+        .faces()
+        .iter()
+        .copied()
+        .collect();
+    let mut cavity: BTreeSet<FaceId> = BTreeSet::new();
+    for &shell in data.inner_shells() {
+        cavity.extend(topo.shell(shell)?.faces().iter().copied());
+    }
+    let selected: BTreeSet<FaceId> = faces.iter().copied().collect();
+    for face in &selected {
+        if cavity.contains(face) {
+            return Err(invalid(format!(
+                "face {} bounds a cavity of the solid; only outer faces can be deleted",
+                face.index()
+            )));
+        }
+        if !outer.contains(face) {
+            return Err(invalid(format!(
+                "face {} is not a face of solid {}",
+                face.index(),
+                solid.index()
+            )));
+        }
+    }
+    if selected.len() == outer.len() {
+        return Err(invalid("the selection holds every face of the solid"));
+    }
+    Ok(selected)
+}
+
+fn decline(route: DeleteRoute, reason: impl Into<String>) -> OperationsError {
+    DeleteFacesError::CheckFailed {
+        route: route.as_str(),
+        reason: reason.into(),
+    }
+    .into()
+}
+
+/// Run one of the specialised routes, declining when it would delete other
+/// faces than the selection.
+fn run_route(
+    topo: &mut Topology,
+    solid: SolidId,
+    selected: &BTreeSet<FaceId>,
+    route: DeleteRoute,
+) -> Result<DeleteFacesResult, OperationsError> {
+    let faces: Vec<FaceId> = selected.iter().copied().collect();
+    let wanted: BTreeSet<usize> = selected.iter().map(|f| f.index()).collect();
+    match route {
+        DeleteRoute::Closure => Err(decline(route, "not a fallback route")),
+        DeleteRoute::BlendCluster => {
+            let seed = faces[0];
+            let cluster = crate::blend_cluster::recognize_blend_cluster(topo, solid, seed)?;
+            let mut members = Vec::new();
+            let mut covered: BTreeSet<FaceId> = BTreeSet::new();
+            for (index, member) in cluster.members.iter().enumerate() {
+                let inside = member.faces.iter().filter(|f| selected.contains(f)).count();
+                if inside == member.faces.len() {
+                    members.push(index);
+                    covered.extend(member.faces.iter().copied());
+                } else if inside != 0 {
+                    return Err(decline(
+                        route,
+                        "the selection splits a blend member's faces",
+                    ));
+                }
+            }
+            if covered != *selected {
+                return Err(decline(
+                    route,
+                    "the selection is not made of blend members of one group",
+                ));
+            }
+            let restoration = if members.len() == cluster.members.len() {
+                crate::blend_cluster::remove_blend_cluster(topo, solid, &cluster)?
+            } else {
+                crate::blend_cluster::remove_blend_members(topo, solid, &cluster, &members)?
+            };
+            Ok(DeleteFacesResult {
+                solid: restoration.solid,
+                evolution: restoration.evolution,
+                boundary_history: restoration.boundary_history,
+                route,
+            })
+        }
+        DeleteRoute::RemoveBlends => {
+            let removed = crate::remove_blends::remove_blends(topo, solid, &faces)?;
+            let deleted: BTreeSet<usize> = removed.evolution.deleted.iter().copied().collect();
+            if deleted != wanted {
+                return Err(decline(
+                    route,
+                    "the blend group is larger than the selection",
+                ));
+            }
+            Ok(DeleteFacesResult {
+                solid: removed.solid,
+                evolution: removed.evolution,
+                boundary_history: removed.boundary_history,
+                route,
+            })
+        }
+        DeleteRoute::Defeature => {
+            let (outcome, evolution) =
+                crate::defeature::defeature_with_history(topo, solid, &faces)?;
+            let deleted: BTreeSet<usize> = evolution.deleted.iter().copied().collect();
+            if deleted != wanted {
+                return Err(decline(
+                    route,
+                    "the heal deleted other faces than the selection",
+                ));
+            }
+            Ok(DeleteFacesResult {
+                solid: outcome.solid,
+                evolution,
+                boundary_history: outcome.boundary_history.unwrap_or_default(),
+                route,
+            })
+        }
+    }
+}

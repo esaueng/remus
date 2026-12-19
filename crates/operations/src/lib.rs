@@ -82,6 +82,7 @@ pub mod split;
 pub mod thicken;
 
 pub mod defeature;
+pub mod delete_faces;
 pub mod heal;
 pub mod sew;
 pub mod untrim;
@@ -582,6 +583,10 @@ pub enum OperationsError {
     #[error("blend cluster: {0}")]
     BlendCluster(#[from] error_payloads::BlendClusterError),
 
+    /// A face-set delete was refused.
+    #[error("delete faces: {0}")]
+    DeleteFaces(#[from] error_payloads::DeleteFacesError),
+
     /// A check (classification/validation/distance) error occurred.
     #[error("check: {0}")]
     Check(#[from] remus_check::CheckError),
@@ -672,6 +677,7 @@ impl OperationsError {
             Self::Offset(error) => error.refusal_kind(),
             Self::ResizeBlend(error) => error.refusal_kind(),
             Self::BlendCluster(error) => error.refusal_kind(),
+            Self::DeleteFaces(error) => error.refusal_kind(),
             Self::OffsetInterference { interference, .. } => interference.kind.refusal_kind(),
             Self::InvalidInput { .. } | Self::BodyClassMeasureMismatch { .. } => {
                 RefusalKind::InvalidInput
