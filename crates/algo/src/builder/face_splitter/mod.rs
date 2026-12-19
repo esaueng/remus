@@ -6271,7 +6271,17 @@ fn established_partition_holds(
         && partition_tiles_face(topo, face_id, parts)
 }
 
-/// A wire of some sub-face traverses one edge both ways.
+/// Some sub-face traverses one edge both ways, within one wire or across
+/// its wires.
+///
+/// Across wires it is an edge of the outline run back in a hole: the
+/// sub-face's material lies on both sides of it, so the edge divides
+/// nothing. The greedy walker leaves this when a section leaves a junction
+/// on both sides of the travel: a pin circle split into halves where it
+/// meets a straight section through its centre traced each half into the
+/// other half's region, and the disc between them became a hole running
+/// one half back (a pin whose axis lies in a slot's side plane, cut
+/// through a block's bottom face).
 fn subfaces_have_out_and_back(parts: &[SplitSubFace], tol: f64) -> bool {
     let q = 1.0 / tol.max(1e-9);
     #[allow(clippy::cast_possible_truncation)]
@@ -6295,18 +6305,15 @@ fn subfaces_have_out_and_back(parts: &[SplitSubFace], tol: f64) -> bool {
         }
     };
     parts.iter().any(|part| {
-        std::iter::once(&part.outer_wire)
-            .chain(part.inner_wires.iter())
-            .any(|wire| {
-                let seen: DetHashSet<_> = wire
-                    .iter()
-                    .map(|e| (key(e.start_3d), key(e.end_3d), key(mid(e))))
-                    .collect();
-                wire.iter().any(|e| {
-                    (e.start_3d - e.end_3d).length() > tol
-                        && seen.contains(&(key(e.end_3d), key(e.start_3d), key(mid(e))))
-                })
-            })
+        let wires = || std::iter::once(&part.outer_wire).chain(part.inner_wires.iter());
+        let seen: DetHashSet<_> = wires()
+            .flatten()
+            .map(|e| (key(e.start_3d), key(e.end_3d), key(mid(e))))
+            .collect();
+        wires().flatten().any(|e| {
+            (e.start_3d - e.end_3d).length() > tol
+                && seen.contains(&(key(e.end_3d), key(e.start_3d), key(mid(e))))
+        })
     })
 }
 

@@ -2452,3 +2452,7 @@ mod shelled_wall_notch_tests;
 #[cfg(test)]
 #[path = "post_into_bar_end_tests.rs"]
 mod post_into_bar_end_tests;
+
+#[cfg(test)]
+#[path = "pin_on_slot_side_plane_tests.rs"]
+mod pin_on_slot_side_plane_tests;
