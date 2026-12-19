@@ -197,7 +197,7 @@ fn a_straight_edge_through_a_cylinder_crosses_it_twice() {
     let chord = [Point3::new(-2.0, 0.25, 0.0), Point3::new(2.0, 0.25, 0.0)];
     let mut xs: Vec<f64> = crossings(&carrier, &chord, margin, &side)
         .into_iter()
-        .map(|p| p.x())
+        .map(Point3::x)
         .collect();
     xs.sort_by(f64::total_cmp);
     let root = 15.0_f64.sqrt() / 4.0;
