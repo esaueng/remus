@@ -75,6 +75,37 @@ fn direction_magnitude_does_not_change_the_sweep() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn round_screw_area_is_independent_of_mesh_deflection() {
+    // In cylindrical coordinates the ideal wall has radius R + r cos(t)
+    // and height r sin(t) + h φ, where h is the rise per radian. Its area
+    // element is r hypot(R + r cos(t), h sin(t)) dt dφ. Integrate over the
+    // circle by periodic trapezoids, independently of the NURBS chart.
+    for (radius, wire, pitch, turns) in [(3.5, 0.75, 3., 1.25), (1.75, 1., -6., 0.375)] {
+        let reference = |n: u32| {
+            let step = TAU / f64::from(n);
+            let sum: f64 = (0..n)
+                .map(|i| {
+                    let (sin, cos) = (f64::from(i) * step).sin_cos();
+                    (radius + wire * cos).hypot(pitch / TAU * sin)
+                })
+                .sum();
+            TAU * wire * wire + TAU * turns * wire * step * sum
+        };
+        let expected = reference(256);
+        assert!(rel(reference(128), expected) < 1e-13);
+        let mut t = Topology::new();
+        let profile = circle_face(&mut t, Point3::new(radius, 0., 1.), -Y, wire);
+        let solid = radial_screw(&mut t, profile, origin(), Z, X, pitch, turns, EPS).unwrap();
+        assert_valid(&t, solid, "round screw");
+        let area = |d| crate::measure::solid_area_with_ruled_walls(&t, solid, d).unwrap();
+        let measured = area(0.05);
+        assert!(rel(measured, expected) < 1e-9, "{measured} vs {expected}");
+        assert_eq!(measured.to_bits(), area(1e-5).to_bits());
+    }
+}
+
 #[test]
 fn tilted_frame_and_both_rise_directions() {
     let mut t = Topology::new();
@@ -278,6 +309,10 @@ fn descending_semicircle_and_unqualified_boundaries() {
     let solid = radial_screw(&mut t, face, origin(), Z, X, 2., 0.75, EPS).unwrap();
     assert_valid(&t, solid, "descending arc");
     assert!(rel(volume(&t, solid), 0.5 * PI * TAU * 7. * 0.75) < 1e-5);
+    // A partial arc produces a biquadratic wall too, but no closed band.
+    let area = crate::measure::solid_area_with_ruled_walls(&t, solid, 0.05).unwrap();
+    let mesh = crate::measure::solid_surface_area(&t, solid, 0.05).unwrap();
+    assert_eq!(area.to_bits(), mesh.to_bits());
     t.edge_mut(arc).unwrap().set_trim(None);
     assert!(radial_screw(&mut t, face, origin(), Z, X, 2., 0.75, EPS).is_err());
 
