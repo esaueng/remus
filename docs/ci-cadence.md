@@ -32,8 +32,8 @@ as Classify Changes finishes. Nothing waits for Repository Policy.
 | Tier | Jobs | Selected when |
 | --- | --- | --- |
 | always | Classify Changes, Repository Policy (the policy catalog, then a secrets scan of the run's new commits) | every run |
-| `heavy` | Test (operations, kernel, rest), Native tests (operations 1/6 to 6/6, kernel 1/1, rest 1/2 and 2/2), Doc Tests, Clippy (also links the examples and compiles the fuzz targets), Complexity Guards, Approximation Census, WASM without optional I/O, Software Rendering | a PR or `main` push whose diff is neither only docs and metadata (docs, `.claude/`, `.github/` outside `workflows/`) nor only the committed packages |
-| `wasm` | WASM Build & Validate, WASM runtime suites, W9 Preflight, WASM Size Gate (PRs only) | a heavy run whose diff touches a WASM-affecting path: anything under `crates/`, `xtask/` or `tools/vs-bench/`, the root manifests and toolchain, the WASM-related workflows and scripts |
+| `heavy` | Test (operations, kernel, rest), Native tests (operations 1/8 to 8/8, kernel 1/1, rest 1/2 and 2/2), Doc Tests, Clippy (also links the examples and compiles the fuzz targets), Complexity Guards, Approximation Census, WASM without optional I/O, Software Rendering | a PR or `main` push whose diff is neither only docs and metadata (docs, `.claude/`, `.github/` outside `workflows/`) nor only the committed packages |
+| `wasm` | WASM Compile (kernel, io), WASM Build & Validate, WASM runtime suites (4 parts each), W9 Preflight, WASM Size Gate (PRs only) | a heavy run whose diff touches a WASM-affecting path: anything under `crates/`, `xtask/` or `tools/vs-bench/`, the root manifests and toolchain, the WASM-related workflows and scripts |
 | `full` | MSRV (1.88 for all crates except the native gauntlet, 1.93 for the gauntlet), Cargo Deny (licenses, sources and the RustSec advisories) | a heavy run whose diff touches `Cargo.toml`, `Cargo.lock`, `deny.toml`, `clippy.toml`, `rust-toolchain.toml`, `.cargo/`, `.config/` or `.github/workflows/` |
 | `docs` | Documentation (rustdoc and the mdBook) | every heavy run, every merge group with a source change, and a diff that touches docs |
 
@@ -138,7 +138,7 @@ writes git-ignored harness files `tests/ci_harness_<n>.rs` in each package.
 Each harness includes that package's integration test files as modules, so a
 few dozen test binaries are linked instead of several hundred. Doc tests run
 in their own Doc Tests job. The Native tests jobs each run one partition of
-their group's archive with `ci_native.py run --shard <i> --total <n>`: six
+their group's archive with `ci_native.py run --shard <i> --total <n>`: eight
 for `operations`, one for `kernel`, two for `rest`. The split is by measured
 time, not by name: each partition deals the archive's tests out longest
 first to the least-loaded partition, using `.config/ci-test-durations.json`

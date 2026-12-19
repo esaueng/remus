@@ -38,12 +38,14 @@ class WorkflowTrustTests(unittest.TestCase):
         self.assertIn('GH_READ_TOKEN: ${{ github.token }}', text)
         self.assertIn('GH_TOKEN: ${{ steps.publisher.outputs.token }}', text)
 
-    def test_no_branch_prefix_or_tag_is_excluded_from_push_audits(self):
+    def test_only_merge_queue_branches_are_excluded_from_push_audits(self):
         text = (Path(__file__).parents[1] / 'workflows' / 'history-privacy-request.yml').read_text()
         events = text.split('permissions:', 1)[0]
-        self.assertIn('branches: ["**"]', events)
+        self.assertIn('branches: ["**", "!gh-readonly-queue/**"]', events)
         self.assertIn('tags: ["**"]', events)
         self.assertIn('  merge_group:', events)
         self.assertNotIn('  pull_request:', events)
         self.assertNotIn('paths', events)
         self.assertNotIn('ignore', events)
+        privileged = (Path(__file__).parents[1] / 'workflows' / 'history-privacy.yml').read_text()
+        self.assertIn("!startsWith(github.event.workflow_run.head_branch, 'gh-readonly-queue/')", privileged)

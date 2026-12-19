@@ -1,7 +1,15 @@
 // Modified for Remus by Esau Engineering. See NOTICE for attribution.
 mod wasm;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum WasmPackage {
+    /// The eagerly loaded kernel module (`remus-wasm`).
+    Kernel,
+    /// The lazy file-format translator module (`remus-wasm-io`).
+    Io,
+}
 
 #[derive(Parser)]
 #[command(name = "xtask", about = "remus build automation")]
@@ -27,6 +35,12 @@ enum Command {
         /// Local and integrity builds run both suites unless explicitly deferred.
         #[arg(long)]
         defer_package_tests: bool,
+
+        /// Build, merge, and validate only one package (used by CI to compile
+        /// both packages on separate runners). Skips lockstep versioning and
+        /// runtime tests.
+        #[arg(long, value_enum)]
+        only: Option<WasmPackage>,
     },
 
     /// Build and test both scoped npm tarballs without publishing.
@@ -43,11 +57,27 @@ enum Command {
 
 /// Build, merge, and validate every package, then run the consumer tests
 /// against the pair.
-fn build_packages(simd: bool, kernel_io: bool, defer_package_tests: bool) -> anyhow::Result<()> {
+fn build_packages(
+    simd: bool,
+    kernel_io: bool,
+    defer_package_tests: bool,
+    only: Option<WasmPackage>,
+) -> anyhow::Result<()> {
     wasm::check_tools()?;
     wasm::check_versions_match()?;
-    wasm::test_size_policy()?;
-    build_in_parallel(&wasm::packages(kernel_io), simd)?;
+    if only != Some(WasmPackage::Io) {
+        wasm::test_size_policy()?;
+    }
+    let all = wasm::packages(kernel_io);
+    let selected: &[wasm::PackageSpec] = match only {
+        None => &all,
+        Some(WasmPackage::Kernel) => &all[0..1],
+        Some(WasmPackage::Io) => &all[1..2],
+    };
+    build_in_parallel(selected, simd)?;
+    if only.is_some() {
+        return Ok(());
+    }
     wasm::version_packages()?;
     if defer_package_tests {
         println!(
@@ -106,9 +136,10 @@ fn main() -> anyhow::Result<()> {
             no_simd,
             kernel_io,
             defer_package_tests,
+            only,
         } => {
-            build_packages(!no_simd, kernel_io, defer_package_tests)?;
-            if defer_package_tests {
+            build_packages(!no_simd, kernel_io, defer_package_tests, only)?;
+            if only.is_some() || defer_package_tests {
                 println!("\nWASM build complete; package runtime tests are pending.");
             } else {
                 println!("\n✅ WASM build and package runtime tests complete.");
@@ -120,7 +151,7 @@ fn main() -> anyhow::Result<()> {
                 "use --dry-run locally, publish via the release workflow"
             );
             let tag = wasm::check_release_tag()?;
-            build_packages(!no_simd, false, false)?;
+            build_packages(!no_simd, false, false, None)?;
             wasm::pack_release(&tag)?;
         }
     }
@@ -130,7 +161,7 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Command};
+    use super::{Cli, Command, WasmPackage};
     use clap::Parser;
 
     #[test]
@@ -140,6 +171,7 @@ mod tests {
             cli.map(|cli| cli.command),
             Ok(Command::WasmBuild {
                 defer_package_tests: false,
+                only: None,
                 ..
             })
         ));
@@ -152,9 +184,32 @@ mod tests {
             cli.map(|cli| cli.command),
             Ok(Command::WasmBuild {
                 defer_package_tests: true,
+                only: None,
                 ..
             })
         ));
         assert!(Cli::try_parse_from(["xtask", "wasm-publish", "--defer-package-tests"]).is_err());
+    }
+
+    #[test]
+    fn single_package_build_flag_is_explicit_and_unavailable_to_publish() {
+        for (arg, expected) in [("kernel", WasmPackage::Kernel), ("io", WasmPackage::Io)] {
+            let cli = Cli::try_parse_from([
+                "xtask",
+                "wasm-build",
+                "--only",
+                arg,
+                "--defer-package-tests",
+            ]);
+            assert!(matches!(
+                cli.map(|cli| cli.command),
+                Ok(Command::WasmBuild {
+                    defer_package_tests: true,
+                    only: Some(pkg),
+                    ..
+                }) if pkg == expected
+            ));
+        }
+        assert!(Cli::try_parse_from(["xtask", "wasm-publish", "--only", "kernel"]).is_err());
     }
 }

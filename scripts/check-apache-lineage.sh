@@ -7,8 +7,9 @@ readonly UPSTREAM_AGPL_COMMIT="bd7d1ba7"
 readonly FORK_AGPL_MERGE="8fbaea57"
 
 for forbidden in "$UPSTREAM_AGPL_COMMIT" "$FORK_AGPL_MERGE"; do
-  if git cat-file -e "${forbidden}^{commit}" 2>/dev/null \
-    && git merge-base --is-ancestor "$forbidden" HEAD; then
+  # Avoid promisor fetches in partial clones when probing absent commits.
+  if GIT_NO_LAZY_FETCH=1 git cat-file -e "${forbidden}^{commit}" 2>/dev/null \
+    && GIT_NO_LAZY_FETCH=1 git merge-base --is-ancestor "$forbidden" HEAD; then
     echo "Apache lineage violation: forbidden commit $forbidden is an ancestor of HEAD"
     exit 1
   fi

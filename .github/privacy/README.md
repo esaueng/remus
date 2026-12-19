@@ -71,7 +71,10 @@ after use. An Actions-app check with the same name cannot satisfy either binding
 The protected History workflow publishes the authoritative identity verdict using
 pinned policy/code. The former unprivileged convenience workflow is retired;
 its App-bound verdict remains required. PR audits enter directly through
-`pull_request_target`; every branch/tag push and merge-group request is retained.
+`pull_request_target`; every non-queue branch/tag push and every merge-group
+request is retained (`gh-readonly-queue/**` branches are excluded from `push`
+audits because their `merge_group` event audits the exact queue candidate
+without triggering a duplicate all-refs push scan).
 Synthetic privacy regressions run inside the required Repository Policy job.
 Read-only metadata API requests use the contents-read Actions token, while only
 check publication uses the dedicated App token.
