@@ -1956,17 +1956,21 @@ pub fn fillet_rolling_ball_with_origins(
 
         let target_set: HashSet<usize> = filtered_edges.iter().map(|e| e.index()).collect();
         let mut vertex_fillet_edges: HashMap<usize, Vec<EdgeId>> = HashMap::default();
+        // A vertex becomes a corner on its second incident stripe. Keep that
+        // traversal order for patch emission: even a fixed-seed hash table
+        // changes iteration order when a fresh solid gets different arena
+        // indices, changing the order of the face integrals in mass properties.
+        let mut corner_order = Vec::new();
 
         for &edge_id in &filtered_edges {
             let edge = topo.edge(edge_id)?;
-            vertex_fillet_edges
-                .entry(edge.start().index())
-                .or_default()
-                .push(edge_id);
-            vertex_fillet_edges
-                .entry(edge.end().index())
-                .or_default()
-                .push(edge_id);
+            for vertex in [edge.start(), edge.end()] {
+                let incident = vertex_fillet_edges.entry(vertex.index()).or_default();
+                incident.push(edge_id);
+                if incident.len() == 2 {
+                    corner_order.push(vertex.index());
+                }
+            }
         }
 
         // Qualify the material side of every straight two-plane stripe once.
@@ -5612,11 +5616,11 @@ pub fn fillet_rolling_ball_with_origins(
         // For 3+ edges these points form a polygon closed by an analytic sphere cap;
         // for exactly 2 edges they form a four-sided patch that also picks up the
         // preserved point on the unfilleted edge (see the fillet_count == 2 branch).
-        for (&vi, contacts) in &vertex_contacts {
-            let fillet_count = vertex_fillet_edges.get(&vi).map_or(0, Vec::len);
-            if fillet_count < 2 {
+        for vi in corner_order {
+            let Some(contacts) = vertex_contacts.get(&vi) else {
                 continue;
-            }
+            };
+            let fillet_count = vertex_fillet_edges.get(&vi).map_or(0, Vec::len);
             // A foot corner closes with its horn torus, bounded by the two
             // stripes' end sections and the base arc; it never falls through
             // to the ball paths below.
