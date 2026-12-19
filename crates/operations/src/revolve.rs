@@ -1183,7 +1183,9 @@ fn build_analytic_revolution_recorded(
                     ),
                     (None, Some(rim_e)) => Wire::new(
                         vec![
-                            OrientedEdge::new(rim_e, rim_fwd),
+                            // The apex removes the start rim. The surviving
+                            // end rim keeps the same sense as on a frustum.
+                            OrientedEdge::new(rim_e, !rim_fwd),
                             OrientedEdge::new(pe.edge, !pe.forward),
                             OrientedEdge::new(pe.edge, pe.forward),
                         ],
