@@ -22,6 +22,8 @@
 
 pub(crate) mod boundary_plan;
 mod cone_chart;
+#[cfg(not(target_arch = "wasm32"))]
+mod display;
 #[cfg(test)]
 pub(crate) use cone_chart::chart_decisions;
 pub(crate) use cone_chart::chart_face;
@@ -54,6 +56,8 @@ use remus_topology::Topology;
 use remus_topology::face::FaceId;
 
 // Re-export all public items.
+#[cfg(not(target_arch = "wasm32"))]
+pub use display::{DisplayEdge, SolidDisplay, solid_display};
 pub use edge_sampling::edge_param_span;
 #[cfg(test)]
 pub(crate) use nonplanar::LADDERS as NARROW_BAND_LADDERS;
