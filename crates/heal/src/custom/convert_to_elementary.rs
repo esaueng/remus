@@ -483,7 +483,7 @@ fn validate_line_conversion(
 ) -> Result<(), HealError> {
     let chord = end - start;
     let length_squared = chord.dot(chord);
-    if !length_squared.is_finite() || length_squared <= 0.0 {
+    if !length_squared.is_normal() {
         return Err(HealError::UpgradeFailed(format!(
             "edge {edge_id:?} cannot convert a degenerate NURBS to Line"
         )));
@@ -495,7 +495,7 @@ fn validate_line_conversion(
     // Only the plain case is read: every number in the normal range and
     // each trim end on a knot or clear of every one. Anything else (a cut
     // a hair from a knot, a subnormal trim) stays a NURBS.
-    if let Err(reason) = plain_line_trim(source, (t0, t1)) {
+    if let Err(reason) = plain_line_trim(source, (t0, t1), tolerance) {
         return Err(HealError::UpgradeFailed(format!(
             "edge {edge_id:?} is not read as a line: {reason}"
         )));
@@ -527,7 +527,7 @@ fn validate_line_conversion(
     // cut and this reading rounded it: the rounding narrows the band, it
     // never widens it, so a curve off the line by more than the tolerance
     // is never taken for one.
-    let reach = tolerance - rounding - 64.0 * f64::EPSILON * magnitude;
+    let reach = tolerance - rounding - 64.0 * f64::EPSILON * magnitude - NORM_UNDERFLOW;
     if reach.is_nan() || reach <= 0.0 {
         return Err(HealError::UpgradeFailed(format!(
             "edge {edge_id:?} cannot be read as a line within tolerance {tolerance}: its poles round by {rounding} at magnitude {magnitude}"
@@ -577,14 +577,31 @@ fn validate_line_conversion(
     Ok(())
 }
 
-/// Whether a trimmed NURBS is the plain case the line check reads: every
+/// The least tolerance the line check reads: squares of distances below
+/// about `1e-154` underflow, so a tolerance this far above them leaves a
+/// fixed margin (`NORM_UNDERFLOW`) room to cover what a norm loses there.
+const PLAIN_LEAST_TOLERANCE: f64 = 1e-100;
+
+/// A bound on what a norm of three components loses when their squares
+/// underflow: each square below the normal range is off by at most the
+/// least normal, so the norm by at most `√(3 · MIN_POSITIVE)` < `1e-150`.
+const NORM_UNDERFLOW: f64 = 1e-150;
+
+/// Whether a trimmed NURBS is the plain case the line check reads: the
+/// tolerance far above the underflow range, every
 /// knot, weight, coordinate and trim end zero or in the normal range, and
 /// each trim end on a knot or at least a millionth of the domain from
 /// every one.
 fn plain_line_trim(
     source: &remus_math::nurbs::curve::NurbsCurve,
     (t0, t1): (f64, f64),
+    tolerance: f64,
 ) -> Result<(), &'static str> {
+    // Distances are read through their squares; a tolerance far above the
+    // range where those underflow keeps every loss there negligible.
+    if tolerance.is_nan() || tolerance < PLAIN_LEAST_TOLERANCE {
+        return Err("its tolerance lies too near the underflow range");
+    }
     let plain = |value: f64| value == 0.0 || value.is_normal();
     let numbers_plain = source.knots().iter().all(|&k| plain(k))
         && source.weights().iter().all(|&w| plain(w))
@@ -1372,6 +1389,44 @@ mod tests {
             error.to_string().contains("is not read as a line"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_distance_whose_square_underflows_is_not_read() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        // The eighth re-check's witness: the curve passes 1.06e-162 from
+        // the segment's start, past a 1e-162 tolerance, but the squares of
+        // that distance's components round to zero. A tolerance that near
+        // the underflow range is not the plain case.
+        let curve = |end: f64| {
+            NurbsCurve::new(
+                1,
+                vec![0.0, 0.0, 0.5, 1.0, 1.0],
+                vec![
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(-7.5e-163, 7.5e-163, 0.0),
+                    Point3::new(end, 0.0, 0.0),
+                ],
+                vec![1.0; 3],
+            )
+            .unwrap()
+        };
+        // As found (its chord's square subnormal too), and with a chord
+        // whose square is normal, so the tolerance alone refuses it.
+        line_check_at(&curve(1e-155), (0.0, 1.0), 0.0, 1e-155, 1e-162).unwrap_err();
+        let error = line_check_at(&curve(1e-150), (0.0, 1.0), 0.0, 1e-150, 1e-162).unwrap_err();
+        assert!(error.to_string().contains("underflow range"), "{error}");
+        // A segment whose squared length is subnormal is refused at any
+        // tolerance.
+        let short = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1e-155, 0.0, 0.0)],
+            vec![1.0; 2],
+        )
+        .unwrap();
+        let error = line_check_at(&short, (0.0, 1.0), 0.0, 1e-155, 1e-100).unwrap_err();
+        assert!(error.to_string().contains("degenerate"), "{error}");
     }
 
     #[test]
