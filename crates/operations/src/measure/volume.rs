@@ -746,7 +746,7 @@ fn edge_samples(curve: &EdgeCurve) -> u32 {
 /// its own boundary; planar faces integrate qualified polynomial boundaries exactly. The hammer holder reads 50245.22, the limit of ever
 /// finer meshes, where the clamp mesh reads 50241.71 (and the 32-chord outline
 /// its planar faces took before, 50245.53).
-fn qualified_face_integral_volume(
+pub fn qualified_face_integral_volume(
     topo: &Topology,
     solid: SolidId,
 ) -> Result<Option<f64>, crate::OperationsError> {

@@ -88,7 +88,47 @@ pub mod sew;
 pub mod untrim;
 
 pub mod classify;
-pub mod distance;
+/// Distance and material measurements between shapes.
+#[allow(
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::suboptimal_flops,
+    clippy::needless_range_loop,
+    clippy::cast_precision_loss,
+    clippy::doc_markdown,
+    clippy::module_name_repetitions,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation,
+    clippy::manual_let_else,
+    clippy::needless_pass_by_value,
+    clippy::imprecise_flops
+)]
+pub mod distance {
+    // The facade combines lower-level queries with a native operation
+    // that also needs the boolean engine (RFC 0007).
+    mod boundary;
+    mod material;
+    #[cfg(test)]
+    mod maximum_tests;
+    #[path = "../distance.rs"]
+    mod queries;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use crate::boolean::interference::solid_interference;
+    pub use boundary::{nearest_boundary_curvatures, solid_boundary_normals};
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) use material::interference::direct_interference;
+    pub(crate) use material::native_torus;
+    pub use material::{
+        material_distance, point_to_material_distance, points_to_material_distance,
+    };
+    pub use queries::{
+        DistanceResult, MaximumDistanceError, MaximumDistanceResult, point_to_edge, point_to_face,
+        point_to_solid_batch, point_to_solid_distance, solid_to_solid_distance,
+        solid_to_solid_maximum_distance, solid_to_solid_maximum_distance_with_context,
+    };
+    pub(crate) use queries::{point_in_polygon_3d, point_to_face_distance};
+}
 pub mod feature_recognition;
 pub mod measure;
 pub mod performance;

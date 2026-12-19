@@ -7,6 +7,8 @@
 
 pub mod assembly;
 mod fallback_rulings;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod interference;
 mod local_cut;
 mod material_witness;
 mod nary;
