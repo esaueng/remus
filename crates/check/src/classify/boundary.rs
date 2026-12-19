@@ -1239,6 +1239,8 @@ fn count_sphere_cap_crossings_with_trim(
 }
 
 mod cylinder_cap_band;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod ray_distances;
 pub(super) use cylinder_cap_band::{EllipticTrim, elliptic_trim_modes};
 /// Outward arithmetic for the qualified great-circle trim predicate.
 /// Unknown/overflowed arithmetic never decides a containment sign.

@@ -169,6 +169,40 @@ impl PlanarTrim {
         })
     }
 
+    /// A containment ray can graze an arc endpoint far from the query.
+    /// At the center of a sector *both* coordinate axes can do so.
+    /// Rebuild arc phases in perpendicular and oblique bases, keeping
+    /// the same algebraic tests and refusing any unresolved reading.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn retry_cap_contains(
+        &self,
+        topo: &Topology,
+        face_id: FaceId,
+        point: Point3,
+    ) -> Result<bool, CheckError> {
+        let Some((x, y)) = self.axes else {
+            return self.contains_cylinder_cap(point);
+        };
+        let face = topo.face(face_id)?;
+        let retry = |u: Vec3, v: Vec3| {
+            let other = Self {
+                normal: self.normal,
+                axes: Some((u, v)),
+                outer: build_loop(topo, face.outer_wire(), v)?,
+                holes: face
+                    .inner_wires()
+                    .iter()
+                    .map(|&hole| build_loop(topo, hole, v))
+                    .collect::<Result<_, _>>()?,
+            };
+            other.contains_cylinder_cap(point)
+        };
+        match retry(-y, x) {
+            Err(CheckError::DistanceFailed(_)) => retry(x * 0.6 + y * 0.8, y * 0.6 - x * 0.8),
+            result => result,
+        }
+    }
+
     /// Whether `point`, on the face's plane, lies in the face. The parity
     /// test visits the outer loop and every hole independently. Nested holes
     /// alternate void and material, so the point is in the face when an even

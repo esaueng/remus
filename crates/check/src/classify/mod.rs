@@ -6,6 +6,8 @@
 //! lies inside, outside, or on the boundary of a B-Rep solid.
 
 pub(crate) mod boundary;
+#[cfg(not(target_arch = "wasm32"))]
+pub use boundary::ray_distances::solid_ray_distances;
 pub use boundary::{PreparedFaceTrim, surface_point_in_face, torus_pole};
 pub mod cache;
 pub(crate) mod graze;
@@ -1064,6 +1066,21 @@ mod tests {
 
         let shell = topo.add_shell(Shell::new(vec![band, cap1, cap2]).unwrap());
         topo.add_solid(Solid::new(shell, vec![]))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ray_distances_clip_the_near_half_of_a_torus() {
+        let mut topo = Topology::new();
+        let solid = make_partial_torus_band(&mut topo, 6.0, 2.0, std::f64::consts::FRAC_PI_2);
+        // The diagonal crosses the complete carrier at 2, 6, 14 and 18.
+        // Only its positive quadrant is present.
+        let d = Vec3::new(1.0, 1.0, 0.0);
+        let start = Point3::new(0.0, 0.0, 0.0) - d.normalize().unwrap() * 10.0;
+        let hits = solid_ray_distances(&topo, solid, &[(start, d)]).unwrap();
+        assert_eq!(hits[0].len(), 2, "{hits:?}");
+        assert!((hits[0][0] - 14.0).abs() < 1e-10);
+        assert!((hits[0][1] - 18.0).abs() < 1e-10);
     }
 
     /// Regression: interior points of a partial-turn torus band read Outside.
