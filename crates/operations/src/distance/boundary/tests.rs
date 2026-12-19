@@ -378,8 +378,8 @@ fn finite_outlier_does_not_poison_planar_batch() {
 #[test]
 fn shallow_frustum_rim_uses_stored_edge_precision() {
     let mut t = Topology::new();
-    let s = make_cone(&mut t, 2.3, 2.3000002, 4.5).unwrap();
-    let points = [Point3::new(2.3, 0., 0.), Point3::new(0., 2.3000002, 4.5)];
+    let s = make_cone(&mut t, 2.3, 2.300_000_2, 4.5).unwrap();
+    let points = [Point3::new(2.3, 0., 0.), Point3::new(0., 2.300_000_2, 4.5)];
     assert_eq!(solid_boundary_normals(&t, &points, s).unwrap(), [None; 2]);
     assert_eq!(
         nearest_boundary_curvatures(&t, &points, s).unwrap(),
