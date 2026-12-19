@@ -3,8 +3,8 @@
 //! every boolean writes the live session.
 //!
 //! The native root causes and oracles are in
-//! `crates/operations/tests/regress_concentric_ball_shell.rs` (the bowl's
-//! hollow ball) and `regress_sphere_jointed_elbow.rs` (the sphere-jointed
+//! `crates/operations/tests/regress_concentric_ball_shell.rs` (the bowl)
+//! and `regress_sphere_jointed_elbow.rs` (the sphere-jointed
 //! pipe elbow). Here each plan must build through `executeBatch` and
 //! `executeBatchV2`, validate, mesh watertight, meet its closed form and
 //! classify its probes.
@@ -17,10 +17,11 @@ use serde_json::{Value, json};
 
 use super::batch_plan_support::Plan;
 
-/// `turned-bowl-0`'s first steps: a ball of radius 50 hollowed by one of
-/// radius 47.
+/// `turned-bowl-0`: a ball of radius 50 hollowed by one of radius 47, then
+/// opened above `z = 10` by a box.
 #[test]
-fn hollow_ball() {
+fn turned_bowl() {
+    let ball = |r: f64, h: f64| PI * (2.0 * r.powi(3) / 3.0 + r * r * h - h.powi(3) / 3.0);
     for v2 in [false, true] {
         let mut plan = Plan::new(v2);
         let shell = plan.run(&[
@@ -38,6 +39,23 @@ fn hollow_ball() {
                 ([0.0, 0.0, -48.5], true),
                 ([0.0, 0.0, 0.0], false),
                 ([0.0, 0.0, 51.0], false),
+            ],
+        );
+        let bowl = plan.run(&[
+            ("makeBox", json!({"width": 120, "height": 120, "depth": 70})),
+            ("translate", json!({"solid": "$3", "by": [-60, -60, 10]})),
+            ("cut", json!({"solidA": "$2", "solidB": "$3"})),
+        ]);
+        plan.check(
+            "bowl",
+            &bowl,
+            ball(50.0, 10.0) - ball(47.0, 10.0),
+            1e-9,
+            &[
+                ([0.0, 0.0, -48.5], true),
+                ([0.0, 48.0, 9.0], true),
+                ([0.0, 48.0, 11.0], false),
+                ([0.0, 0.0, 0.0], false),
             ],
         );
     }

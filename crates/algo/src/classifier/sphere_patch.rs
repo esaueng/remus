@@ -16,7 +16,10 @@
 //! inside out). No single loop says which side, so the side is read off the
 //! shell: in a consistently oriented shell every face lies on the same side
 //! of its stored loops, and a planar face measures that side exactly (its
-//! loop's vector area against its stored plane normal). From the query point, walk a great circle and find the
+//! loop's vector area against its stored plane normal). Each shell is read
+//! alone, since a solid's shells need not share a side; one with no planar
+//! face is read on the left (see [`ShellWinding::left`]). From the query
+//! point, walk a great circle and find the
 //! first boundary arc it crosses: the point is inside exactly when the walk
 //! leaves the face there. Every crossing is a closed-form circle-circle event
 //! on the sphere, so no chord approximates the boundary. A walk that meets a
@@ -28,11 +31,12 @@
 //! ray classifiers are separate until RFC 0008 merges them.
 
 use remus_math::compact_sort::CompactSort;
+use remus_math::det_hash::DetHashMap;
 use remus_math::surfaces::SphericalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
-use remus_topology::face::{Face, FaceId};
+use remus_topology::face::{Face, FaceId, FaceSurface};
 
 use crate::error::AlgoError;
 
@@ -296,21 +300,84 @@ impl SphereTrim {
     }
 }
 
+/// Which side of its stored loops a shell's faces lie on, looking down their
+/// stored surface normals (see the module documentation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellWinding {
+    /// Measured on the shell's planar loops: `true` on the left.
+    Measured(bool),
+    /// No planar loop of the shell measures it (a ball, a hollow ball's
+    /// cavity, a lens of two balls).
+    Unmeasured,
+    /// Two planar loops of the shell disagree.
+    Inconsistent,
+}
+
+impl ShellWinding {
+    /// The side a sphere face of the shell lies on, for the ray classifier's
+    /// trim and phase FF's hemisphere, `None` when it cannot be said. A
+    /// measured shell is read its way. An unmeasured one is read on the
+    /// left, the side every producer winds a shell on (primitives, boolean
+    /// results, which keep the loops of the faces they carry, and the STEP
+    /// reader, whose wires stay relative to the carrier): its loops alone
+    /// cannot tell one side from the other, and leaving its trim to the
+    /// polygon path flattens a lens's caps into their rim's plane. An
+    /// inconsistent shell is read on neither side.
+    pub const fn left(self) -> Option<bool> {
+        match self {
+            Self::Measured(left) => Some(left),
+            Self::Unmeasured => Some(true),
+            Self::Inconsistent => None,
+        }
+    }
+}
+
+/// The winding of every shell of `solid` holding a sphere face, keyed by its
+/// sphere faces. Each shell is read alone: a solid's shells need not share a
+/// winding, and one shell's planar faces say nothing of another's (a cavity
+/// with no planar face inside a box keeps its own reading).
+pub fn sphere_face_windings(
+    topo: &Topology,
+    solid: remus_topology::solid::SolidId,
+    windings: &mut DetHashMap<FaceId, ShellWinding>,
+) -> Result<(), AlgoError> {
+    let solid = topo.solid(solid)?;
+    for shell in std::iter::once(solid.outer_shell()).chain(solid.inner_shells().iter().copied()) {
+        let faces = topo.shell(shell)?.faces();
+        let mut spheres = Vec::new();
+        for &face_id in faces {
+            if matches!(topo.face(face_id)?.surface(), FaceSurface::Sphere(_)) {
+                spheres.push(face_id);
+            }
+        }
+        if spheres.is_empty() {
+            continue;
+        }
+        let winding = shell_winding(topo, faces, |wire| {
+            super::ray_cast::wire_polygon(topo, wire)
+        })?;
+        for &face_id in &spheres {
+            windings.insert(face_id, winding);
+        }
+    }
+    Ok(())
+}
+
 /// Whether the faces of a shell lie left of their stored loops looking down
 /// their stored surface normals, read off its planar faces: a loop's vector
 /// area points along the face's stored plane normal exactly when an outer
 /// loop winds the face on its left (an inner loop the other way), reversed or
-/// not (see the module documentation). `None` when no planar loop measures
-/// it or two disagree (an inconsistently oriented shell).
-pub(super) fn shell_winds_left(
+/// not (see the module documentation). Unmeasured when no planar loop
+/// measures it.
+fn shell_winding(
     topo: &Topology,
     faces: &[FaceId],
     loop_polygon: impl Fn(remus_topology::wire::WireId) -> Result<Vec<Point3>, AlgoError>,
-) -> Result<Option<bool>, AlgoError> {
+) -> Result<ShellWinding, AlgoError> {
     let mut verdict = None;
     for &face_id in faces {
         let face = topo.face(face_id)?;
-        let remus_topology::face::FaceSurface::Plane { normal, .. } = *face.surface() else {
+        let FaceSurface::Plane { normal, .. } = *face.surface() else {
             continue;
         };
         for (k, wire) in std::iter::once(face.outer_wire())
@@ -329,12 +396,12 @@ pub(super) fn shell_winds_left(
             let left = (along > 0.0) == (k == 0);
             match verdict {
                 None => verdict = Some(left),
-                Some(seen) if seen != left => return Ok(None),
+                Some(seen) if seen != left => return Ok(ShellWinding::Inconsistent),
                 Some(_) => {}
             }
         }
     }
-    Ok(verdict)
+    Ok(verdict.map_or(ShellWinding::Unmeasured, ShellWinding::Measured))
 }
 
 /// Twice the vector area of the closed polygon through `points`, fanned from
@@ -363,5 +430,65 @@ fn pseudo_angle(x: f64, y: f64) -> f64 {
         2.0 - y / (-x - y)
     } else {
         3.0 + x / (x - y)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use remus_math::vec::Vec3;
+    use remus_topology::Topology;
+    use remus_topology::face::FaceSurface;
+    use remus_topology::test_utils::{
+        make_cw_unit_square_face, make_unit_cube_manifold, make_unit_square_face,
+    };
+
+    use super::{ShellWinding, shell_winding};
+
+    fn winding(topo: &Topology, faces: &[remus_topology::face::FaceId]) -> ShellWinding {
+        shell_winding(topo, faces, |wire| {
+            super::super::ray_cast::wire_polygon(topo, wire)
+        })
+        .unwrap()
+    }
+
+    /// Each shell's winding is read from its own planar loops: a shell wound
+    /// left, one wound right and one mixing them are told apart, and a shell
+    /// with no planar loop is left unmeasured.
+    #[test]
+    fn shell_winding_reads_each_shell_alone() {
+        let mut topo = Topology::new();
+        let left = make_unit_square_face(&mut topo);
+        // The clockwise square with its plane normal turned to `+z`: the
+        // face lies right of its loop looking down its stored normal.
+        let right = make_cw_unit_square_face(&mut topo);
+        topo.face_mut(right)
+            .unwrap()
+            .set_surface(FaceSurface::Plane {
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                d: 0.0,
+            });
+        let cube = make_unit_cube_manifold(&mut topo);
+        let cube_faces = remus_topology::explorer::solid_faces(&topo, cube).unwrap();
+        assert_eq!(winding(&topo, &[left]), ShellWinding::Measured(true));
+        assert_eq!(winding(&topo, &[right]), ShellWinding::Measured(false));
+        assert_eq!(winding(&topo, &cube_faces), ShellWinding::Measured(true));
+        assert_eq!(winding(&topo, &[left, right]), ShellWinding::Inconsistent);
+        assert_eq!(winding(&topo, &[]), ShellWinding::Unmeasured);
+    }
+
+    /// A measured winding is read as measured, an unmeasured one on the
+    /// left every producer keeps, an inconsistent one on neither side.
+    #[test]
+    fn readings_of_each_winding() {
+        for (winding, left) in [
+            (ShellWinding::Measured(true), Some(true)),
+            (ShellWinding::Measured(false), Some(false)),
+            (ShellWinding::Unmeasured, Some(true)),
+            (ShellWinding::Inconsistent, None),
+        ] {
+            assert_eq!(winding.left(), left, "{winding:?}");
+        }
     }
 }
