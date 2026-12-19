@@ -11676,7 +11676,8 @@ struct Conic {
 /// lies outside it is none, and one whose interval meets either end's
 /// window is undecided, as is every root when the bound reaches a quarter
 /// of the radius. A line whose largest possible half chord is within
-/// `tol_linear` (at the larger radius) only touches the conic.
+/// `tol_linear` (at the larger radius along the longer axis) only touches
+/// the conic.
 ///
 /// Each crossing is returned as the conic's own parameters (the angle about
 /// its centre in the unit-circle frame of its axes, a circle's or an
@@ -11697,21 +11698,26 @@ fn conic_crossings(
     }
     let (u, v) = conic.axes;
     let (a, b) = conic.radii;
-    // The scaled chart reads coordinates as dot products, which is exact
-    // only for an orthonormal frame; curves built with explicit axes are not
-    // checked for one. A frame off by more than rounding is not read, and
-    // its departure is charged to every root's interval below.
-    let skew = (u.length() - 1.0)
-        .abs()
-        .max((v.length() - 1.0).abs())
-        .max(u.dot(v).abs());
+    // The chart's coordinates `(x, y)` solve `d = a x u + b y v` for an
+    // offset `d` in the conic's plane, through the inverse of the frame's
+    // Gram matrix, so the conic is the unit circle and `atan2(y, x)` its own
+    // parameter whatever the stored axes' lengths and angle (curves built
+    // with explicit axes are not checked for an orthonormal frame). Axes
+    // closer than 60° apart, or sizes that are not finite and positive, are
+    // not read.
+    let (uu, uv, vv) = (u.dot(u), u.dot(v), v.dot(v));
+    let det = uu.mul_add(vv, -(uv * uv));
     let sizes_ok = a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0;
-    if !skew.is_finite() || skew > 1e-9 || !sizes_ok {
+    if !sizes_ok || !det.is_finite() || det <= 0.75 * uu * vv {
         return None;
     }
     let scaled = |p: Point3| {
         let d = p - conic.center;
-        (d.dot(u) / a, d.dot(v) / b)
+        let (du, dv) = (d.dot(u), d.dot(v));
+        (
+            vv.mul_add(du, -(uv * dv)) / (det * a),
+            uu.mul_add(dv, -(uv * du)) / (det * b),
+        )
     };
     let (s, e) = (scaled(start), scaled(end));
     let (dx, dy) = (e.0 - s.0, e.1 - s.1);
@@ -11724,8 +11730,10 @@ fn conic_crossings(
     // each within `err` of its exact value.
     let h = s.0.mul_add(uy, -(s.1 * ux)).abs();
     let reach = s.0.abs() + s.1.abs() + e.0.abs() + e.1.abs();
-    let err = 8.0 * f64::EPSILON * (reach + 1.0) * (1.0 + reach / span)
-        + 8.0 * skew * (1.0 + a.max(b) / a.min(b)) * (reach + 1.0) * (1.0 + reach / span);
+    let err = 32.0 * f64::EPSILON * (reach + 1.0) * (1.0 + reach / span);
+    if !(reach.is_finite() && err.is_finite()) {
+        return None;
+    }
     if h - err >= 1.0 {
         return Some(Vec::new());
     }
@@ -11739,7 +11747,7 @@ fn conic_crossings(
         ((1.0 - h) * (1.0 + h)).sqrt()
     };
     let (half_lo, half_hi) = (half_chord(h + err), half_chord(h - err));
-    if half_hi * a.max(b) <= tol_linear {
+    if half_hi * a.max(b) * uu.max(vv).sqrt() <= tol_linear {
         return Some(Vec::new());
     }
     let along = -s.0.mul_add(ux, s.1 * uy);
@@ -13118,27 +13126,82 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_that_is_not_orthonormal_is_never_passed() {
+    fn a_frame_that_is_not_orthonormal_is_read_on_its_own_parameter() {
+        use remus_math::curves::{Circle3D, Ellipse3D};
+        let (o, z) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let crosses = |curve: EdgeCurve, trim: (f64, f64), a: Point3, b: Point3, tol: f64| {
+            let edge = hole_edge(curve, trim);
+            [(a, b), (b, a)]
+                .map(|(s, e)| segment_crosses_curved_hole_edge(s, e, &edge, &z_frame(), tol))
+        };
         // A "circle" whose stored u axis is twice too long traces an
-        // ellipse; its root at `π/6` lies at `x = √3`, which a chart reading
-        // dot products would place at `√3/4`, behind the segment.
-        let skewed = remus_math::curves::Circle3D::with_axes(
-            Point3::new(0.0, 0.0, 0.0),
-            Vec3::new(0.0, 0.0, 1.0),
+        // ellipse; its root at `π/6` lies at `x = √3`, not at `√3/4`.
+        let long_u = Circle3D::with_axes(
+            o,
+            z,
             1.0,
             Vec3::new(2.0, 0.0, 0.0),
             Vec3::new(0.0, 1.0, 0.0),
         )
         .unwrap();
-        let edge = hole_edge(EdgeCurve::Circle(skewed), (0.0, 1.0));
         let (a, b) = (Point3::new(0.75, 0.5, 0.0), Point3::new(2.0, 0.5, 0.0));
-        assert!(segment_crosses_curved_hole_edge(
-            a,
-            b,
-            &edge,
-            &z_frame(),
-            1e-9
-        ));
+        assert_eq!(
+            crosses(EdgeCurve::Circle(long_u.clone()), (0.0, 1.0), a, b, 1e-9),
+            [true; 2]
+        );
+        assert_eq!(
+            crosses(EdgeCurve::Circle(long_u), (1.0, 2.0), a, b, 1e-9),
+            [false; 2]
+        );
+        // Axes 5e-10 from square: the x axis crosses the circle at its
+        // parameter 0, inside a trim 2e-10 wide.
+        let leaning_v = Circle3D::with_axes(
+            o,
+            z,
+            1.0,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(5e-10, 1.0, 0.0),
+        )
+        .unwrap();
+        let (a, b) = (Point3::new(0.5, 0.0, 0.0), Point3::new(1.5, 0.0, 0.0));
+        assert_eq!(
+            crosses(EdgeCurve::Circle(leaning_v), (-1e-10, 1e-10), a, b, 1e-9),
+            [true; 2]
+        );
+        // A u axis 5e-10 long: the half chord along it is 1 + 5e-10, past
+        // a tolerance of 1.
+        let stretched = Circle3D::with_axes(
+            o,
+            z,
+            1.0,
+            Vec3::new(1.0 + 5e-10, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let (a, b) = (Point3::new(-3.0, 0.0, 0.0), Point3::new(3.0, 0.0, 0.0));
+        assert_eq!(
+            crosses(EdgeCurve::Circle(stretched), (-0.1, 0.1), a, b, 1.0),
+            [true; 2]
+        );
+        // Semi-axes 1e155 and 1e-155, whose ratio overflows: the minor axis
+        // crosses at `π/2`.
+        let thin = Ellipse3D::with_axes(
+            o,
+            z,
+            1e155,
+            1e-155,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let (a, b) = (
+            Point3::new(0.0, 0.5e-155, 0.0),
+            Point3::new(0.0, 1.5e-155, 0.0),
+        );
+        assert_eq!(
+            crosses(EdgeCurve::Ellipse(thin), (1.5, 1.6), a, b, 1e-160),
+            [true; 2]
+        );
     }
 
     #[test]
