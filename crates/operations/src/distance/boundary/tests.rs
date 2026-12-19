@@ -1,0 +1,406 @@
+#![allow(clippy::unwrap_used, clippy::float_cmp)]
+use super::*;
+use crate::boolean::{BooleanOp, boolean};
+use crate::primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
+use crate::transform::transform_solid;
+use remus_math::mat::Mat4;
+use remus_topology::explorer::{solid_edges, solid_faces};
+
+#[track_caller]
+fn normal(actual: Option<Vec3>, expected: Vec3) {
+    assert!(
+        (actual.unwrap() - expected).length() < 1e-11,
+        "{actual:?} vs {expected:?}"
+    );
+}
+#[track_caller]
+fn pair(actual: Option<[f64; 2]>, expected: [f64; 2]) {
+    for (a, b) in actual.unwrap().into_iter().zip(expected) {
+        assert!((a - b).abs() < 1e-11, "{actual:?} vs {expected:?}");
+    }
+}
+
+#[test]
+fn plane_cutoff_creases_and_separate_minima() {
+    let mut t = Topology::new();
+    let s = make_box(&mut t, 4.0, 4.0, 4.0).unwrap();
+    let limit = 10.0 * Tolerance::new().linear;
+    let p = [
+        Point3::new(1.0, 1.0, -limit),
+        Point3::new(1.0, 1.0, -limit.next_up()),
+        Point3::new(4.0, 4.0, 2.0),
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(5.0, 5.0, 2.0),
+        Point3::new(2.0, 2.0, 2.0),
+        Point3::new(0.0, limit / 20.0, 2.0),
+    ];
+    let n = solid_boundary_normals(&t, &p, s).unwrap();
+    normal(n[0], Vec3::new(0.0, 0.0, -1.0));
+    assert_eq!(&n[1..6], &[None; 5]);
+    normal(n[6], Vec3::new(-1.0, 0.0, 0.0));
+    let flat = Some([0.0; 2]);
+    assert_eq!(
+        nearest_boundary_curvatures(&t, &p, s).unwrap(),
+        [flat, flat, None, None, None, flat, flat]
+    );
+}
+
+#[test]
+fn cone_uses_the_projected_radius_and_the_angle_from_the_axis() {
+    let mut t = Topology::new();
+    let s = make_cone(&mut t, 6.0, 0.0, 8.0).unwrap();
+    let motion = Mat4::translation(-2.0, 7.0, 11.0) * Mat4::rotation_y(0.65);
+    transform_solid(&mut t, s, &motion).unwrap();
+    let p = [
+        Point3::new(3.0, 0.0, 4.0),
+        Point3::new(3.8, 0.0, 4.6),
+        Point3::new(2.2, 0.0, 3.4),
+        Point3::new(0.0, 0.0, 8.0),
+        Point3::new(0.0, 0.0, 10.0),
+        Point3::new(7.0, 0.0, -1.0),
+    ]
+    .map(|q| motion.mul_point(q));
+    let n = solid_boundary_normals(&t, &p, s).unwrap();
+    normal(n[0], p[1] - p[0]);
+    assert_eq!(&n[1..], &[None; 5]);
+    let k = nearest_boundary_curvatures(&t, &p, s).unwrap();
+    for &v in &k[..3] {
+        pair(v, [0.8 / 3.0, 0.0]);
+    }
+    assert_eq!(&k[3..], &[None; 3]);
+}
+
+#[test]
+fn truncated_cone_and_cylinder_end_at_their_rims() {
+    let mut t = Topology::new();
+    let s = make_cone(&mut t, 2.0, 5.0, 4.0).unwrap();
+    let p = [
+        Point3::new(0.5, 0.0, -2.0),
+        Point3::new(2.0, 0.0, 0.0),
+        Point3::new(3.5, 0.0, 2.0),
+    ];
+    let k = nearest_boundary_curvatures(&t, &p, s).unwrap();
+    assert_eq!(k[0], Some([0.0; 2]));
+    assert_eq!(k[1], None);
+    pair(k[2], [0.8 / 3.5, 0.0]);
+    let cyl = make_cylinder(&mut t, 2.0, 6.0).unwrap();
+    let p = [
+        Point3::new(2.0, 0.0, 3.0),
+        Point3::new(1.9, 0.0, 7.0),
+        Point3::new(3.0, 0.0, 7.0),
+        Point3::new(0.0, 0.0, 3.0),
+    ];
+    normal(
+        solid_boundary_normals(&t, &p, cyl).unwrap()[0],
+        Vec3::new(1.0, 0.0, 0.0),
+    );
+    assert_eq!(
+        nearest_boundary_curvatures(&t, &p, cyl).unwrap(),
+        [Some([0.5, 0.0]), Some([0.0; 2]), None, Some([0.5, 0.0])]
+    );
+    // Equal minima at the cap and wall, with different curvatures.
+    assert!(nearest_boundary_curvatures(&t, &[p[0], Point3::new(1.0, 0.0, 1.0)], cyl).is_err());
+}
+
+#[test]
+fn sphere_equator_poles_and_reversed_cavity() {
+    let mut t = Topology::new();
+    let outer = make_sphere(&mut t, 6.0, 8).unwrap();
+    let void = make_sphere(&mut t, 2.0, 8).unwrap();
+    let hollow = boolean(&mut t, BooleanOp::Cut, outer, void).unwrap();
+    assert_eq!(t.solid(hollow).unwrap().inner_shells().len(), 1);
+    let p = [
+        Point3::new(6.0, 0.0, 0.0),
+        Point3::new(0.0, 0.0, -6.0),
+        Point3::new(0.0, 0.0, 2.0),
+        Point3::new(2.1, 0.0, 0.0),
+    ];
+    let n = solid_boundary_normals(&t, &p, hollow).unwrap();
+    normal(n[0], Vec3::new(1.0, 0.0, 0.0));
+    normal(n[1], Vec3::new(0.0, 0.0, -1.0));
+    normal(n[2], Vec3::new(0.0, 0.0, -1.0));
+    assert_eq!(n[3], None);
+    let k = nearest_boundary_curvatures(&t, &p, hollow).unwrap();
+    assert_eq!(
+        k,
+        [
+            Some([1.0 / 6.0; 2]),
+            Some([1.0 / 6.0; 2]),
+            Some([-0.5; 2]),
+            Some([-0.5; 2])
+        ]
+    );
+}
+
+#[test]
+fn through_bore_excludes_the_cap_hole_and_inverts_the_wall() {
+    let mut t = Topology::new();
+    let blank = make_box(&mut t, 10.0, 10.0, 6.0).unwrap();
+    let tool = make_cylinder(&mut t, 2.0, 8.0).unwrap();
+    transform_solid(&mut t, tool, &Mat4::translation(5.0, 5.0, -1.0)).unwrap();
+    let s = boolean(&mut t, BooleanOp::Cut, blank, tool).unwrap();
+    let p = [
+        Point3::new(7.0, 5.0, 3.0),
+        Point3::new(6.0, 5.0, 5.9),
+        Point3::new(7.0, 5.0, 6.0),
+        Point3::new(6.0, 5.0, 6.0),
+        Point3::new(5.0, 5.0, 7.0),
+    ];
+    let n = solid_boundary_normals(&t, &p, s).unwrap();
+    normal(n[0], Vec3::new(-1.0, 0.0, 0.0));
+    assert_eq!(&n[1..], &[None; 4]);
+    let bore = Some([0.0, -0.5]);
+    assert_eq!(
+        nearest_boundary_curvatures(&t, &p, s).unwrap(),
+        [bore, bore, None, None, None]
+    );
+}
+
+#[test]
+fn tangent_join_shares_a_normal_but_has_two_curvatures() {
+    let mut t = Topology::new();
+    let blank = make_box(&mut t, 8.0, 8.0, 8.0).unwrap();
+    let edge = solid_edges(&t, blank)
+        .unwrap()
+        .into_iter()
+        .find(|&id| {
+            let e = t.edge(id).unwrap();
+            [e.start(), e.end()].iter().all(|&v| {
+                let p = t.vertex(v).unwrap().point();
+                p.x() == 0.0 && p.y() == 0.0
+            })
+        })
+        .unwrap();
+    let s = crate::blend_ops::fillet_v2(&mut t, blank, &[edge], 1.0)
+        .unwrap()
+        .solid;
+    let p = [
+        Point3::new(0.0, 1.0, 4.0),
+        Point3::new(1.0, 0.0, 4.0),
+        Point3::new(2.0, 1.0, 4.0),
+    ];
+    let n = solid_boundary_normals(&t, &p, s).unwrap();
+    normal(n[0], Vec3::new(-1.0, 0.0, 0.0));
+    normal(n[1], Vec3::new(0.0, -1.0, 0.0));
+    assert_eq!(n[2], None);
+    assert!(nearest_boundary_curvatures(&t, &p[..1], s).is_err());
+    pair(
+        nearest_boundary_curvatures(&t, &[Point3::new(-1.0, -1.0, 4.0)], s).unwrap()[0],
+        [1.0, 0.0],
+    );
+}
+
+#[test]
+fn torus_inner_outer_oblique_and_pinch() {
+    let mut t = Topology::new();
+    let s = make_torus(&mut t, 5.0, 2.0, 8).unwrap();
+    let p = [
+        Point3::new(3.0, 0.0, 0.0),
+        Point3::new(7.0, 0.0, 0.0),
+        Point3::new(8.0, 0.0, 4.0),
+    ];
+    let n = solid_boundary_normals(&t, &p, s).unwrap();
+    normal(n[0], Vec3::new(-1.0, 0.0, 0.0));
+    normal(n[1], Vec3::new(1.0, 0.0, 0.0));
+    let k = nearest_boundary_curvatures(&t, &p, s).unwrap();
+    pair(k[0], [0.5, -1.0 / 3.0]);
+    pair(k[1], [0.5, 1.0 / 7.0]);
+    pair(k[2], [0.5, 0.6 / 6.2]);
+    let spine = [Point3::new(5.0, 0.0, 0.0)];
+    assert_eq!(solid_boundary_normals(&t, &spine, s).unwrap(), [None]);
+    assert!(nearest_boundary_curvatures(&t, &spine, s).is_err());
+    // Preserve the seam vertex on the outer equator at x=7.
+    let id = solid_faces(&t, s).unwrap()[0];
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let horn = remus_math::surfaces::ToroidalSurface::new(origin, 3.5, 3.5).unwrap();
+    t.face_mut(id)
+        .unwrap()
+        .set_surface(FaceSurface::Torus(horn));
+    assert_eq!(solid_boundary_normals(&t, &[origin], s).unwrap(), [None]);
+    assert_eq!(
+        nearest_boundary_curvatures(&t, &[origin], s).unwrap(),
+        [None]
+    );
+}
+
+#[test]
+fn empty_and_nonfinite_batches() {
+    let mut t = Topology::new();
+    let s = make_box(&mut t, 1.0, 1.0, 1.0).unwrap();
+    let p = [Point3::new(1.0, 0.5, 0.5), Point3::new(0.0, f64::NAN, 0.0)];
+    assert!(solid_boundary_normals(&t, &[], s).unwrap().is_empty());
+    assert!(nearest_boundary_curvatures(&t, &[], s).unwrap().is_empty());
+    assert!(solid_boundary_normals(&t, &p, s).is_err());
+    assert!(nearest_boundary_curvatures(&t, &p, s).is_err());
+}
+
+#[test]
+fn nonunique_normals_inside_the_cutoff_and_freeform_refusals() {
+    let mut t = Topology::new();
+    let radius = 5.0 * Tolerance::new().linear;
+    let tiny = make_sphere(&mut t, radius, 8).unwrap();
+    let center = [Point3::new(0.0, 0.0, 0.0)];
+    assert!(solid_boundary_normals(&t, &center, tiny).is_err());
+    pair(
+        nearest_boundary_curvatures(&t, &center, tiny).unwrap()[0],
+        [radius.recip(); 2],
+    );
+
+    let ball = make_sphere(&mut t, 2.0, 8).unwrap();
+    transform_solid(&mut t, ball, &Mat4::scale(2.0, 1.0, 1.0)).unwrap();
+    let p = [Point3::new(4.0, 0.0, 0.0)];
+    assert!(matches!(
+        solid_boundary_normals(&t, &p, ball),
+        Err(OperationsError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        nearest_boundary_curvatures(&t, &p, ball),
+        Err(OperationsError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn cancelling_carrier_and_placement_refuse_instead_of_missing_the_boundary() {
+    let mut t = Topology::new();
+    let radius = 2.0_f64.powi(40);
+    let s = make_sphere(&mut t, radius, 8).unwrap();
+    transform_solid(&mut t, s, &Mat4::translation(radius, 0.0, 0.0)).unwrap();
+    // The origin is exactly on the sphere, but radius * sin(pi) alone
+    // exceeds the normal cutoff if the foot is reconstructed in world space.
+    let p = [Point3::new(0.0, 0.0, 0.0)];
+    assert!(solid_boundary_normals(&t, &p, s).is_err());
+    assert!(nearest_boundary_curvatures(&t, &p, s).is_err());
+}
+
+#[test]
+fn projection_selects_a_horn_pinch_even_away_from_the_origin() {
+    let mut t = Topology::new();
+    let s = make_torus(&mut t, 5.0, 2.0, 8).unwrap();
+    let id = solid_faces(&t, s).unwrap()[0];
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let horn = remus_math::surfaces::ToroidalSurface::new(origin, 3.5, 3.5).unwrap();
+    t.face_mut(id)
+        .unwrap()
+        .set_surface(FaceSurface::Torus(horn));
+    let points = [Point3::new(1e-8, 0.0, 0.0), Point3::new(-1e-8, 0.0, 0.0)];
+    assert_eq!(solid_boundary_normals(&t, &points, s).unwrap(), [None; 2]);
+    assert_eq!(
+        nearest_boundary_curvatures(&t, &points, s).unwrap(),
+        [None; 2]
+    );
+}
+
+#[test]
+fn projection_does_not_turn_a_nearby_side_into_a_crease() {
+    for (base, angle) in [
+        (0.0, 0.0),
+        (999_999.0, 0.0),
+        (999_999.0, std::f64::consts::FRAC_PI_6),
+    ] {
+        let mut t = Topology::new();
+        let s = make_box(&mut t, 1.0, 1.0, 1.0).unwrap();
+        let pose = Mat4::translation(0.0, 0.0, base) * Mat4::rotation_z(angle);
+        transform_solid(&mut t, s, &pose).unwrap();
+        let points = [
+            pose.mul_point(Point3::new(1e-9, 0.5, 1.0)),
+            pose.mul_point(Point3::new(0.0, 0.5, 1.0)),
+        ];
+        let n = solid_boundary_normals(&t, &points, s).unwrap();
+        normal(n[0], Vec3::new(0.0, 0.0, 1.0));
+        assert!(n[1].is_none());
+        assert_eq!(
+            nearest_boundary_curvatures(&t, &points, s).unwrap(),
+            [Some([0.0; 2]), None]
+        );
+    }
+}
+
+#[test]
+fn projection_keeps_other_normals_for_large_finite_queries() {
+    let mut t = Topology::new();
+    let s = make_sphere(&mut t, 1.0, 8).unwrap();
+    let points = [Point3::new(1e200, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)];
+    let n = solid_boundary_normals(&t, &points, s).unwrap();
+    assert!(n[0].is_none());
+    normal(n[1], Vec3::new(1.0, 0.0, 0.0));
+}
+
+#[test]
+fn shallow_cone_keeps_the_shared_rim_after_a_rigid_motion() {
+    let mut t = Topology::new();
+    let s = make_cone(&mut t, 2.3, 2.314, 4.5).unwrap();
+    let motion = Mat4::translation(2.5, 3.5, 6.5) * Mat4::rotation_y(0.27) * Mat4::rotation_x(0.52);
+    transform_solid(&mut t, s, &motion).unwrap();
+    let rim = (0..24)
+        .map(|i| {
+            let (sin, cos) = (f64::from(i) * std::f64::consts::TAU / 24.0).sin_cos();
+            motion.mul_point(Point3::new(2.3 * cos, 2.3 * sin, 0.0))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(solid_boundary_normals(&t, &rim, s).unwrap(), [None; 24]);
+    assert_eq!(
+        nearest_boundary_curvatures(&t, &rim, s).unwrap(),
+        [None; 24]
+    );
+}
+
+#[test]
+fn trimmed_spherical_boundary_excludes_the_unexposed_patch() {
+    for (op, sign) in [(BooleanOp::Fuse, 1.0), (BooleanOp::Cut, -1.0)] {
+        let mut t = Topology::new();
+        let blank = make_box(&mut t, 6.0, 6.0, 6.0).unwrap();
+        let ball = make_sphere(&mut t, 2.0, 8).unwrap();
+        transform_solid(&mut t, ball, &Mat4::translation(6.0, 6.0, 6.0)).unwrap();
+        let s = boolean(&mut t, op, blank, ball).unwrap();
+        let c = Point3::new(6.0, 6.0, 6.0);
+        let n = Vec3::new(1.0, 1.0, 1.0).normalize().unwrap();
+        let p = [c + n * (2.0 * sign), c - n * (2.0 * sign)];
+        let result = solid_boundary_normals(&t, &p, s).unwrap();
+        normal(result[0], n);
+        assert!(result[1].is_none());
+        pair(
+            nearest_boundary_curvatures(&t, &p[..1], s).unwrap()[0],
+            [sign / 2.0; 2],
+        );
+    }
+}
+
+#[test]
+fn finite_outlier_does_not_poison_planar_batch() {
+    let mut t = Topology::new();
+    let s = make_box(&mut t, 1., 1., 1.).unwrap();
+    let points = [Point3::new(1e200, 0.5, 0.5), Point3::new(1., 0.5, 0.5)];
+    let n = solid_boundary_normals(&t, &points, s).unwrap();
+    assert!(n[0].is_none());
+    normal(n[1], Vec3::new(1., 0., 0.));
+}
+
+#[test]
+fn shallow_frustum_rim_uses_stored_edge_precision() {
+    let mut t = Topology::new();
+    let s = make_cone(&mut t, 2.3, 2.300_000_2, 4.5).unwrap();
+    let points = [Point3::new(2.3, 0., 0.), Point3::new(0., 2.300_000_2, 4.5)];
+    assert_eq!(solid_boundary_normals(&t, &points, s).unwrap(), [None; 2]);
+    assert_eq!(
+        nearest_boundary_curvatures(&t, &points, s).unwrap(),
+        [None; 2]
+    );
+}
+
+#[test]
+fn axis_plane_keeps_a_representable_gap_by_the_upper_wall() {
+    let mut t = Topology::new();
+    let s = make_box(&mut t, 1., 1., 1.).unwrap();
+    transform_solid(&mut t, s, &Mat4::translation(0., 0., 999_999.)).unwrap();
+    let points = [
+        Point3::new(1.0 - 1e-15, 0.5, 1e6),
+        Point3::new(1., 0.5, 1e6),
+    ];
+    let n = solid_boundary_normals(&t, &points, s).unwrap();
+    normal(n[0], Vec3::new(0., 0., 1.));
+    assert!(n[1].is_none());
+    assert_eq!(
+        nearest_boundary_curvatures(&t, &points, s).unwrap(),
+        [Some([0.; 2]), None]
+    );
+}

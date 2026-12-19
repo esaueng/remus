@@ -18,6 +18,7 @@ use occlusion::Occlusion;
 mod occlusion;
 mod silhouette;
 
+pub(crate) use silhouette::same_carrier;
 pub use silhouette::{ProjectedSilhouettes, UnsupportedSilhouette, project_silhouettes};
 
 /// Hidden-line removal performs a point-in-solid query for every sampled

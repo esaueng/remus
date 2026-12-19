@@ -30,6 +30,8 @@ use remus_topology::Topology;
 use remus_topology::face::FaceId;
 use remus_topology::solid::SolidId;
 
+mod boundary;
+pub use boundary::{nearest_boundary_curvatures, solid_boundary_normals};
 mod material;
 pub(crate) use material::native_torus;
 #[cfg(test)]
