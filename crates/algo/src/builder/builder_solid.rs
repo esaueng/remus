@@ -1930,8 +1930,8 @@ fn revolved_strip_uv_polygon(topo: &Topology, face: &Face) -> Option<Vec<Point2>
     Some(polygon)
 }
 
-/// Robust outward-orientation test for a closed shell, independent of face
-/// curvature and wire winding.
+/// Robust outward-orientation test for a closed shell. Read a pair of
+/// spherical caps by its common rim. Other shells use the flux below.
 ///
 /// `signed_volume_of_shell` signs each face by its surface normal but integrates
 /// the magnitude over CORNER vertices only — a fan that
@@ -1946,6 +1946,9 @@ fn revolved_strip_uv_polygon(topo: &Topology, face: &Face) -> Option<Vec<Point2>
 /// yields negative and is still rejected. Returns `None` when no face yields a
 /// usable contribution so the caller falls back to the volume sign.
 fn shell_is_outward_oriented(topo: &Topology, faces: &[FaceId]) -> Option<bool> {
+    if let Some(outward) = sphere_pair_orientation(topo, faces) {
+        return Some(outward);
+    }
     let origin = Point3::new(0.0, 0.0, 0.0);
     // A sampled pocket rim and its adjoining wall may not match exactly.
     // Read them about the shell so that the residual cannot grow with placement.
@@ -2327,6 +2330,141 @@ fn perform_areas(topo: &Topology, shells: &[Vec<FaceId>]) -> (Vec<Vec<FaceId>>, 
     );
 
     (growth, holes)
+}
+
+/// Read a shell made of two spherical caps from the circle where they meet.
+/// Its corners can all lie in the circle's plane. Even the UV boxes can
+/// give a negative flux for an outward shell: a narrow cap crossing the
+/// longitude seam can have a box almost a full turn wide.
+///
+/// With radial normals on both spheres, the shell bounds their lens or
+/// their union. With one normal reversed, look at the unreversed sphere.
+/// Its cap toward the other centre is the part *inside* the other sphere.
+/// That cap's boundary turns positively about the axis toward that centre
+/// (the cap stays on the left). A difference keeps the opposite cap, so
+/// its turn is negative. Inverting the shell swaps which sphere we read.
+fn sphere_pair_orientation(topo: &Topology, faces: &[FaceId]) -> Option<bool> {
+    const ROUNDING: f64 = 256.0 * f64::EPSILON;
+    let mut carriers = Vec::new();
+    let mut uses: DetHashMap<EdgeId, Vec<(usize, bool)>> = DetHashMap::default();
+    for &fid in faces {
+        let face = topo.face(fid).ok()?;
+        let FaceSurface::Sphere(s) = face.surface() else {
+            return None;
+        };
+        if !face.inner_wires().is_empty() {
+            return None;
+        }
+        let key = (s.center(), s.radius(), face.is_reversed());
+        let index = carriers.iter().position(|&k| k == key).unwrap_or_else(|| {
+            carriers.push(key);
+            carriers.len() - 1
+        });
+        if index > 1 {
+            return None;
+        }
+        let wire = topo.wire(face.outer_wire()).ok()?;
+        remus_topology::validation::validate_wire_closed(wire, topo).ok()?;
+        for oe in wire.edges() {
+            uses.entry(oe.edge())
+                .or_default()
+                .push((index, oe.is_forward() != face.is_reversed()));
+        }
+    }
+    let &[(a, ra, rev_a), (b, rb, rev_b)] = carriers.as_slice() else {
+        return None;
+    };
+    let d = (b - a).length();
+    if !(d > (ra - rb).abs() && d < ra + rb) {
+        return None;
+    }
+    let axis = (b - a).normalize().ok()?;
+    let mut turn = 0.0;
+    let mut rim = None;
+    for (id, pair) in uses {
+        let &[(i, forward), (j, back)] = pair.as_slice() else {
+            return None;
+        };
+        if forward == back {
+            return None;
+        }
+        let edge = topo.edge(id).ok()?;
+        let EdgeCurve::Circle(circle) = edge.curve() else {
+            return None;
+        };
+        let (lo, hi) = edge.strict_domain().ok()?;
+        let n = circle.u_axis().cross(circle.v_axis());
+        // Only use circular trims on their incident spheres, including
+        // the internal seams. Bound the whole circle by the offset of its
+        // centre from the sphere axis and the error in its slant radius.
+        if (circle.u_axis().length_squared() - 1.0).abs() > ROUNDING
+            || (circle.v_axis().length_squared() - 1.0).abs() > ROUNDING
+            || circle.u_axis().dot(circle.v_axis()).abs() > ROUNDING
+            || (n - circle.normal()).length() > ROUNDING
+            || !circle.normal().length().is_finite()
+        {
+            return None;
+        }
+        for k in [i, j] {
+            let (center, radius, _) = carriers[k];
+            let offset = circle.center() - center;
+            let error =
+                offset.cross(n).length() + (offset.dot(n).hypot(circle.radius()) - radius).abs();
+            if !error.is_finite() || error > ROUNDING * radius {
+                return None;
+            }
+        }
+        for (t, vertex) in [(lo, edge.start()), (hi, edge.end())] {
+            let gap = (circle.evaluate(t) - topo.vertex(vertex).ok()?.point()).length();
+            if !gap.is_finite() || gap > ROUNDING * ra.max(rb) {
+                return None;
+            }
+        }
+        if i == j {
+            continue; // internal seam of a cap
+        }
+        // On B both the effective traversal and the axis reverse, so
+        // the sign is independent of which use we encountered first.
+        if n.cross(axis).length() > ROUNDING {
+            return None;
+        }
+        let traversal = if forward { hi - lo } else { lo - hi };
+        let positive = (traversal * n.dot(axis) > 0.0) == (i == 0);
+        let section = (circle.center(), circle.radius(), positive);
+        if rim.replace(section).is_some_and(|old| old != section) {
+            return None;
+        }
+        turn += traversal.abs();
+    }
+    // The split points are rounded in model coordinates. On a small
+    // section their angular error grows inversely with the rim radius.
+    // Check one turn in length units and decline unresolved rims.
+    let (center, rim_radius, positive) = rim?;
+    let band = ROUNDING * ra.max(rb);
+    if rim_radius <= 2.0 * band || (turn - TAU).abs() * rim_radius > band * TAU {
+        return None;
+    }
+    // A tiny error in the slant radius can hide a large radial error
+    // near tangency. Check the radical plane and the section radius
+    // independently. The factored triangle altitude avoids subtracting
+    // two nearly equal squares. Decline unresolved tangency gaps.
+    let sum = ra + rb;
+    let diff = (ra - rb).abs();
+    if sum - d <= band || d - diff <= band {
+        return None;
+    }
+    let axial = 0.5 * (d + (ra - rb) / d * sum);
+    let expected =
+        0.5 * (sum - d).sqrt() * (sum + d).sqrt() * ((d - diff) / d * (1.0 + diff / d)).sqrt();
+    let radial_budget = (32.0 * f64::EPSILON * ra.max(rb) * (ra.max(rb) / expected))
+        .min(remus_math::tolerance::Tolerance::new().linear);
+    if !((center - a - axis * axial).length() <= band
+        && expected > 0.0
+        && (expected - rim_radius).abs() <= radial_budget)
+    {
+        return None;
+    }
+    Some(if rev_a == rev_b { !rev_a } else { !positive })
 }
 
 /// The orientation of a shell that is one whole torus: `Some(true)` when it
@@ -7459,6 +7597,102 @@ mod tests {
         assert!(planar_loop_contains(&outer, hole[0], normal));
         assert!(!planar_loop_contains(&outer, disjoint[0], normal));
         assert!(planar_loop_area(&outer, normal) > planar_loop_area(&hole, normal));
+    }
+
+    #[test]
+    fn tiny_spherical_rim_requires_a_resolved_section_radius() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::SphericalSurface;
+        use remus_topology::{edge::Edge, vertex::Vertex, wire::Wire};
+
+        let read = |half: f64, radius: f64| {
+            let mut t = Topology::new();
+            let c = Circle3D::new(Point3::new(0., 0., 0.), Vec3::new(0., 0., 1.), radius).unwrap();
+            let v = t.add_vertex(Vertex::new(c.evaluate(0.), MERGE_TOL));
+            let mut e = Edge::new(v, v, EdgeCurve::Circle(c));
+            e.set_trim(Some((0., TAU)));
+            let e = t.add_edge(e);
+            let caps = [-half, half].map(|z| {
+                let w = t.add_wire(Wire::new(vec![OrientedEdge::new(e, z < 0.)], true).unwrap());
+                let s = SphericalSurface::new(Point3::new(0., 0., z), 1.).unwrap();
+                t.add_face(Face::new(w, vec![], FaceSurface::Sphere(s)))
+            });
+            sphere_pair_orientation(&t, &caps)
+        };
+        // Slant radii alone cannot distinguish this false rim from one
+        // more than a thousand times larger.
+        assert_eq!(read(1. - 2_f64.powi(-46), 1e-10), None);
+        let half = 1. - 2_f64.powi(-22);
+        let radius = ((1. - half) * (1. + half)).sqrt();
+        assert_eq!(read(half, radius), Some(true));
+        assert_eq!(read(half, radius + 4e-11), None);
+    }
+
+    #[test]
+    fn sphere_pair_orientation_distinguishes_cavities_and_declines_broken_rims() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::SphericalSurface;
+        use remus_topology::{edge::Edge, vertex::Vertex, wire::Wire};
+
+        // Radius-five spheres centred at z = ±3 meet at radius four.
+        // Reverse the parameter range too to test the stored traversal.
+        for descending in [false, true] {
+            let mut topo = Topology::new();
+            let circle =
+                Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 4.0).unwrap();
+            let vertex = topo.add_vertex(Vertex::new(circle.evaluate(0.0), MERGE_TOL));
+            let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(circle));
+            edge.set_trim(Some(if descending { (TAU, 0.0) } else { (0.0, TAU) }));
+            let edge = topo.add_edge(edge);
+            let mut cap = |z, positive, reversed| {
+                let wire = topo.add_wire(
+                    Wire::new(vec![OrientedEdge::new(edge, positive != descending)], true).unwrap(),
+                );
+                let sphere = SphericalSurface::new(Point3::new(0.0, 0.0, z), 5.0).unwrap();
+                let mut face = Face::new(wire, vec![], FaceSurface::Sphere(sphere));
+                face.set_reversed(reversed);
+                topo.add_face(face)
+            };
+            let lower = cap(-3.0, false, false);
+            let tool = cap(3.0, false, true);
+            let upper = cap(3.0, false, false);
+            let broken = cap(3.0, true, true);
+            let lens = cap(-3.0, true, false);
+            let off = cap(3.1, false, true);
+            for pair in [[lower, tool], [lens, upper]] {
+                assert_eq!(sphere_pair_orientation(&topo, &pair), Some(true));
+                for id in pair {
+                    let face = topo.face_mut(id).unwrap();
+                    face.set_reversed(!face.is_reversed());
+                }
+                assert_eq!(sphere_pair_orientation(&topo, &pair), Some(false));
+                for id in pair {
+                    let face = topo.face_mut(id).unwrap();
+                    face.set_reversed(!face.is_reversed());
+                }
+            }
+            assert_eq!(sphere_pair_orientation(&topo, &[lower, broken]), None);
+            assert_eq!(sphere_pair_orientation(&topo, &[lower, off]), None);
+            assert_eq!(sphere_pair_orientation(&topo, &[lower]), None);
+
+            // A shear preserves the cross product and both ends of
+            // this closed edge but its middle leaves the sphere.
+            let EdgeCurve::Circle(c) = topo.edge(edge).unwrap().curve() else {
+                unreachable!()
+            };
+            let skew = Circle3D::with_axes(
+                c.center(),
+                c.normal(),
+                c.radius(),
+                c.u_axis(),
+                c.v_axis() + c.u_axis(),
+            )
+            .unwrap();
+            topo.edge_mut(edge)
+                .unwrap()
+                .set_curve(EdgeCurve::Circle(skew));
+            assert_eq!(sphere_pair_orientation(&topo, &[lower, tool]), None);
+        }
     }
 
     #[test]
