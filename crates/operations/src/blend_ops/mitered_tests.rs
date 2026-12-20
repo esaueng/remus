@@ -542,6 +542,26 @@ fn crease_band_deviation(t: &Topology, solid: SolidId, rr: f64, room: bool) -> f
 /// The radii under the earlier rounds' that the crease regressions roll.
 const UNDER_THE_CREASE: [f64; 3] = [1., 1.9, 2. * (1. - 1e-6)];
 
+/// How far the volume rolled up the crease may fall short of
+/// [`crease_rolled_volume`]. The band is linear between its stations, so its
+/// contacts' chords lie inside the earlier rounds and its arcs inside the
+/// balls, and every span takes a little more than the balls do: spaced at
+/// the walker's sag the band took 2.1e-3 more (a ball just under the rounds'
+/// radius), past 1e-6 of the part's area (1.55e-3); laid down closer it
+/// takes at most 6.6e-4 more, in the box or the room, up the crease either
+/// way.
+const ROLLED_SHORTFALL: f64 = 8e-4;
+
+/// `kept`, the volume a crease fillet left of the box (or the air it left
+/// in the room), is the closed form's less at most [`ROLLED_SHORTFALL`].
+fn assert_rolled(kept: f64, rr: f64, case: &str) {
+    let rolled = crease_rolled_volume(rr);
+    assert!(
+        kept <= rolled + 1e-6 && rolled - kept < ROLLED_SHORTFALL,
+        "{case} {rr}: {kept} vs {rolled}"
+    );
+}
+
 #[test]
 fn upright_round_under_the_crease_radius_rolls_up_the_crease() {
     // The closed forms meet where the ball fills the crease.
@@ -554,19 +574,16 @@ fn upright_round_under_the_crease_radius_rolls_up_the_crease() {
         assert_eq!(result.engine, BlendEngine::Walking, "{rr}");
         let report = validate_solid(&t, result.solid, &ValidateOptions::default()).unwrap();
         assert!(report.is_valid(), "{rr}: {:?}", report.issues);
-        // The band is walked within the walker's sag of the swept balls,
-        // 1e-4 of the radius between contact chords: it lies within 2.7e-4
-        // of them (sampled) and holds 2.1e-3 less than they keep at most.
-        // Sections square to the upright, cut through the crease, held
-        // 0.16 to 0.23 less, the ball standing under the crease 0.11 less.
+        // The band is laid down within a quarter of the walker's sag of the
+        // swept balls, 2.5e-5 of the radius between stations at its contacts
+        // and across its arcs: it lies within 3.6e-5 of them (sampled), and
+        // holds at most `ROLLED_SHORTFALL` less than they keep. Sections
+        // square to the upright, cut through the crease, held 0.16 to 0.23
+        // less, the ball standing under the crease 0.11 less.
         let deviation = crease_band_deviation(&t, result.solid, rr, false);
-        assert!(deviation < 4e-4, "{rr}: {deviation}");
+        assert!(deviation < 1e-4, "{rr}: {deviation}");
         let volume = mass_properties(&t, result.solid).unwrap().mass;
-        let rolled = crease_rolled_volume(rr);
-        assert!(
-            (volume - rolled).abs() < 2.5e-3,
-            "{rr}: {volume} vs {rolled}"
-        );
+        assert_rolled(volume, rr, "box");
     }
 }
 
@@ -600,8 +617,7 @@ fn upright_round_under_the_crease_radius_rolls_either_way_up_it() {
             let report = validate_solid(&t, result.solid, &ValidateOptions::default()).unwrap();
             assert!(report.is_valid(), "{rr}: {:?}", report.issues);
             let volume = mass_properties(&t, result.solid).unwrap().mass;
-            let rolled = crease_rolled_volume(rr);
-            assert!((volume - rolled).abs() < 2.5e-3, "{cx} {cy} {rr}: {volume}");
+            assert_rolled(volume, rr, &format!("box corner ({cx}, {cy})"));
         }
     }
 }
@@ -710,10 +726,9 @@ fn room_twin_of_the_crease_rolls_up_its_crease() {
         let report = validate_solid(&t, result.solid, &ValidateOptions::default()).unwrap();
         assert!(report.is_valid(), "{rr}: {:?}", report.issues);
         let deviation = crease_band_deviation(&t, result.solid, rr, true);
-        assert!(deviation < 4e-4, "{rr}: {deviation}");
+        assert!(deviation < 1e-4, "{rr}: {deviation}");
         let air = 24. * 24. * 14. - mass_properties(&t, result.solid).unwrap().mass;
-        let rolled = crease_rolled_volume(rr);
-        assert!((air - rolled).abs() < 2.5e-3, "{rr}: {air} vs {rolled}");
+        assert_rolled(air, rr, "room");
     }
     // At the earlier radius the floor rounds are rebuilt after the upright's,
     // their walked ends 1.7e-4 from the octant the box closes in.

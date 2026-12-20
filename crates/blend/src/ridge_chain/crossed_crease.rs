@@ -30,6 +30,10 @@
 //! about that round's axis on it and the other wall until it reaches the
 //! lower round, where the crease starts.
 //!
+//! Those sections cost a few evaluations each, not a walker's solve, so
+//! they are laid down closer than the walker lays its own (see
+//! [`CLOSED_FORM_SAG`]).
+//!
 //! A ball of the rounds' radius or larger cannot roll on. At `R` it is the
 //! rounds' common canal sphere about `O`, which the rolling-ball engine
 //! builds exactly as the corner's octant; beyond `R` no ball touches either
@@ -47,6 +51,22 @@ use crate::BlendError;
 use crate::rail_chain::{SupportSeam, shared_vertex, turn};
 use crate::section::CircSection;
 use crate::spine::Spine;
+use crate::walker::section_arc;
+
+/// The part of the walker's [`MAX_SAG`] that the band laid down in closed
+/// form along the crease may sag off the true blend between stations, at
+/// its contacts and across its sections' arcs.
+///
+/// The band is linear between stations, so on every span its contacts' chords
+/// lie inside the rounds and its arcs inside the ball: the errors do not
+/// cancel along the crease, they add up over the quarter turn the contacts
+/// sweep round each round, and the gap the chords leave against the rounds'
+/// trims enters every measurement of the result. The walker's bound weighs
+/// that against a solve per section; these sections are closed form, so
+/// they are spaced at half its step, a quarter of its sag (a ball just under
+/// the rounds' radius came out 2.1e-3 short of the volume its balls keep at
+/// the walker's sag, 5e-4 at this one).
+const CLOSED_FORM_SAG: f64 = 0.25;
 
 /// The two rounds the ridge ends on, and where it reaches them.
 pub(super) struct Crease {
@@ -647,9 +667,12 @@ impl Crease {
     }
 
     /// The sections from the joint (`from`, left out) to the end of the
-    /// march, spaced as the walker spaces its own: steps of at most
-    /// [`MAX_STEP_FRACTION`] of the spine, turns of at most [`MAX_TURN`],
-    /// and contacts within [`MAX_SAG`] of the chord between stations.
+    /// march, spaced as the walker spaces its own, steps of at most
+    /// [`MAX_STEP_FRACTION`] of the spine and turns of at most [`MAX_TURN`],
+    /// but with the band between stations within [`CLOSED_FORM_SAG`] of
+    /// [`MAX_SAG`] of the section solved halfway: at its contacts and
+    /// across its arc ([`arc_sag`]), whose apex runs √2 times as fast as the
+    /// contacts where the crease starts.
     fn sections(
         &self,
         context: &MarchContext<'_>,
@@ -662,7 +685,7 @@ impl Crease {
         let span = context.span;
         let min_step = 1e-9 * length.max(1.0);
         let max_step = MAX_STEP_FRACTION * length;
-        let max_sag = MAX_SAG * size;
+        let max_sag = CLOSED_FORM_SAG * MAX_SAG * size;
         let halfway = |a: Point3, b: Point3| {
             Point3::new(
                 f64::midpoint(a.x(), b.x()),
@@ -686,6 +709,7 @@ impl Crease {
                 let mid = self.section(context, rounds, ball, f64::midpoint(d, next_d))?;
                 if (mid.p1 - halfway(current.p1, next.p1)).length() > max_sag
                     || (mid.p2 - halfway(current.p2, next.p2)).length() > max_sag
+                    || arc_sag(&current, &next, &mid) > max_sag
                 {
                     step *= 0.5;
                     continue;
@@ -698,6 +722,35 @@ impl Crease {
         }
         Ok(sections)
     }
+}
+
+/// How far the band linear between the sections `a` and `b` lies, halfway
+/// between them, from the section `mid` solved there: the largest distance,
+/// a quarter, half and three quarters along the arcs, between `mid`'s arc
+/// and the band's (each section's rational quadratic arc, its control
+/// columns averaged with their weights, as the band interpolates them).
+fn arc_sag(a: &CircSection, b: &CircSection, mid: &CircSection) -> f64 {
+    let column = |section: &CircSection| {
+        let (start, apex, end, weight) = section_arc(section);
+        [(start, 1.0), (apex, weight), (end, 1.0)]
+    };
+    let columns = [column(a), column(b), column(mid)];
+    let point = |of: &[usize], u: f64| {
+        let basis = [(1.0 - u) * (1.0 - u), 2.0 * u * (1.0 - u), u * u];
+        let mut sum = Vec3::new(0.0, 0.0, 0.0);
+        let mut weight = 0.0;
+        for &k in of {
+            for (&(point, w), b) in columns[k].iter().zip(basis) {
+                sum += Vec3::new(point.x(), point.y(), point.z()) * (w * b);
+                weight += w * b;
+            }
+        }
+        sum * (1.0 / weight)
+    };
+    [0.25, 0.5, 0.75]
+        .into_iter()
+        .map(|u| (point(&[2], u) - point(&[0, 1], u)).length())
+        .fold(0.0, f64::max)
 }
 
 fn handover_error(walked: &CircSection, exact: &CircSection, size: f64) -> Option<f64> {
@@ -757,7 +810,29 @@ fn roll_steps(reach: f64, join: f64, step: f64) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::roll_steps;
+    use super::{CircSection, Point3, arc_sag, roll_steps};
+
+    #[test]
+    fn straight_contact_rails_can_hide_a_bowed_arc() {
+        // A chord of length six on a radius-five circle stands one below
+        // the arc. At the middle station the same chord on a radius-3.75
+        // circle stands 1.5 below it. Both contact rails remain straight.
+        let section = |t, radius, depth: f64| CircSection {
+            p1: Point3::new(-3., 0., t),
+            p2: Point3::new(3., 0., t),
+            center: Point3::new(0., -depth, t),
+            radius,
+            uv1: (0., t),
+            uv2: (1., t),
+            t,
+        };
+        let a = section(0., 5., 4.);
+        let b = section(1., 5., 4.);
+        let straight = section(0.5, 5., 4.);
+        let bowed = section(0.5, 3.75, 2.25);
+        assert!(arc_sag(&a, &b, &straight) < 1e-12);
+        assert!((arc_sag(&a, &b, &bowed) - 0.5).abs() < 1e-12);
+    }
 
     #[test]
     fn a_ball_at_the_round_takes_no_step() {
