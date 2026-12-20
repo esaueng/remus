@@ -302,6 +302,106 @@ pub fn torus_uv(torus: &remus_math::surfaces::ToroidalSurface, point: Point3) ->
     }
 }
 
+/// Invert a point on the torus for trim containment.
+fn torus_contact_uv(torus: &remus_math::surfaces::ToroidalSurface, point: Point3) -> (f64, f64) {
+    // On a spindle the quartic also meets the sheet where the signed
+    // radius s = R + r cos(v) is negative. At either contact
+    // |p - centre|² = r² - R² + 2 R s. Recover the sign before projecting:
+    // the negative sheet uses the opposite meridian. Projecting both as
+    // positive folds the inner crossing into a rim fillet's outer trim.
+    if torus.major_radius() < torus.minor_radius() && spindle_residual(torus, point) < 0. {
+        return torus_inner_uv(torus, point);
+    }
+    torus_uv(torus, point)
+}
+
+// A point's world-coordinate rounding enters its squared distance with
+// coefficient 2*d. Charge the affected components only. An unresolved
+// sign is no evidence for switching away from the ordinary chart.
+fn spindle_residual(t: &remus_math::surfaces::ToroidalSurface, p: Point3) -> f64 {
+    let (major, minor) = (t.major_radius(), t.minor_radius());
+    let d = p - t.center();
+    let squared = d.length_squared();
+    let divider = (minor - major) * (minor + major);
+    let residual = squared - divider;
+    // Scale before summing so the bound cannot overflow on squares near MAX.
+    let storage = |delta: f64, x: f64| delta.abs() * (x.abs() * f64::EPSILON);
+    let placed = storage(d.x(), p.x()) + storage(d.y(), p.y()) + storage(d.z(), p.z());
+    let uncertainty = 2. * placed + 8. * (f64::EPSILON * squared + f64::EPSILON * divider);
+    if residual.abs() > uncertainty {
+        residual
+    } else {
+        0.
+    }
+}
+
+fn torus_inner_uv(torus: &remus_math::surfaces::ToroidalSurface, point: Point3) -> (f64, f64) {
+    let d = point - torus.center();
+    let x = torus.x_axis().dot(d);
+    let y = torus.y_axis().dot(d);
+    let z = torus.z_axis().dot(d);
+    let u = (-y).atan2(-x);
+    let v = z.atan2(-x.hypot(y) - torus.major_radius());
+    (
+        u.rem_euclid(std::f64::consts::TAU),
+        v.rem_euclid(std::f64::consts::TAU),
+    )
+}
+
+// A connected regular patch cannot cross from one sheet to the other
+// without meeting the singular axis. Read its chart at the sampled rim
+// point farthest from the sheet divider. A translated rim next to the axis
+// can round to the wrong side, so don't decide each vertex independently.
+fn inner_spindle_trim(
+    t: &remus_math::surfaces::ToroidalSurface,
+    trim: &FaceTrimData,
+    cache: Option<&FaceCache>,
+) -> bool {
+    let (major, minor) = (t.major_radius(), t.minor_radius());
+    if major >= minor {
+        return false;
+    }
+    if let Some(uv) = cache.and_then(|c| c.analytic_uv_trim.get()) {
+        return uv.inner_spindle;
+    }
+    let mut best = 0.0_f64;
+    for &p in trim.outer.iter().chain(trim.holes.iter().flatten()) {
+        let residual = spindle_residual(t, p);
+        if residual.abs() > best.abs() {
+            best = residual;
+        }
+    }
+    best < 0.
+}
+
+// Only the boundary prefilter consumes this distance. A distant query
+// should not pay for the trim, and a point close to both sheets still
+// needs the foot on the sheet of the face.
+pub(super) fn torus_face_distance(
+    topo: &Topology,
+    fid: FaceId,
+    t: &remus_math::surfaces::ToroidalSurface,
+    p: Point3,
+    tolerance: f64,
+    cache: Option<&FaceCache>,
+) -> Result<f64, CheckError> {
+    let (u, v) = t.project_point(p);
+    let outer = (p - t.evaluate(u, v)).length();
+    if t.major_radius() >= t.minor_radius() {
+        return Ok(outer);
+    }
+    let (u, v) = torus_inner_uv(t, p);
+    let inner = (p - t.evaluate(u, v)).length();
+    if outer.min(inner) >= tolerance {
+        return Ok(outer);
+    }
+    let on_inner = match cache.and_then(|c| c.analytic_uv_trim.get()) {
+        Some(uv) => uv.inner_spindle,
+        None => inner_spindle_trim(t, &FaceTrimData::build(topo, fid)?, None),
+    };
+    Ok(if on_inner { inner } else { outer })
+}
+
 /// Samples within this fraction of the loop's `v` extent of the pole are the
 /// pole itself; relative so it holds at any model scale.
 const POLE_REL_EPS: f64 = 1e-9;
@@ -843,6 +943,8 @@ type UvLoop = Vec<(f64, f64)>;
 /// [`count_analytic_crossings_with_trim`] builds them.
 #[derive(Debug, Clone)]
 struct AnalyticUvTrim {
+    /// The trim and off-surface boundary queries must use the same chart.
+    inner_spindle: bool,
     /// The outer loop in UV, or `None` for a full-surface face.
     uv_boundary: Option<UvLoop>,
     /// [`uv_loop_center`] of `uv_boundary`.
@@ -910,6 +1012,7 @@ impl AnalyticUvTrim {
                 .chain(&holes)
                 .any(|uv_loop| uv_loop_wraps(uv_loop, Some(std::f64::consts::TAU), v_period));
         Self {
+            inner_spindle: false,
             boundary_center: uv_boundary.as_deref().map(uv_loop_center),
             hole_centers: holes.iter().map(|hole| uv_loop_center(hole)).collect(),
             uv_boundary,
@@ -1109,7 +1212,7 @@ fn count_analytic_crossings_with_trim<F>(
     cache: Option<&FaceCache>,
     hits: &[Point3],
     project: F,
-    v_periodic: bool,
+    torus: Option<&remus_math::surfaces::ToroidalSurface>,
     u_pole: Option<f64>,
 ) -> Result<u32, CheckError>
 where
@@ -1126,17 +1229,24 @@ where
         owned_trim = FaceTrimData::build(topo, face_id)?;
         &owned_trim
     };
+    let build = || match torus {
+        Some(t) if inner_spindle_trim(t, trim_data, None) => {
+            let mut uv = AnalyticUvTrim::build(trim_data, &|p| torus_inner_uv(t, p), true, u_pole);
+            uv.inner_spindle = true;
+            uv
+        }
+        Some(t) => AnalyticUvTrim::build(trim_data, &|p| torus_uv(t, p), true, u_pole),
+        None => AnalyticUvTrim::build(trim_data, &project, false, u_pole),
+    };
     let owned_uv;
     let uv = if let Some(cache) = cache {
-        cache
-            .analytic_uv_trim
-            .get_or_init(|| AnalyticUvTrim::build(trim_data, &project, v_periodic, u_pole))
+        cache.analytic_uv_trim.get_or_init(build)
     } else {
-        owned_uv = AnalyticUvTrim::build(trim_data, &project, v_periodic, u_pole);
+        owned_uv = build();
         &owned_uv
     };
     let u_period = Some(std::f64::consts::TAU);
-    let v_period = v_periodic.then_some(std::f64::consts::TAU);
+    let v_period = torus.map(|_| std::f64::consts::TAU);
     let uv_boundary = &uv.uv_boundary;
     let holes = &uv.holes;
 
@@ -2377,7 +2487,7 @@ fn count_sphere_chart_crossings(
         cache,
         hits,
         |p| sphere.project_point(p),
-        false,
+        None,
         None,
     )
     .map(Some)
@@ -2656,7 +2766,7 @@ pub fn count_face_ray_crossings_cached(
                     cache,
                     points,
                     |p| cone.project_point(p),
-                    false,
+                    None,
                     Some(CONE_APEX_V),
                 )
             })
@@ -2707,8 +2817,8 @@ pub fn count_face_ray_crossings_cached(
                     trim,
                     cache,
                     points,
-                    |p| torus_uv(tor, p),
-                    true,
+                    |p| torus_contact_uv(tor, p),
+                    Some(tor),
                     torus_pole(tor),
                 )
             })
@@ -2751,7 +2861,7 @@ fn count_cylinder_hits(
         cache,
         hits,
         |p| cylinder.project_point(p),
-        false,
+        None,
         None,
     )
 }
@@ -2781,7 +2891,7 @@ pub fn analytic_uv_trim_contains(
             cache,
             &hits,
             |p| cone.project_point(p),
-            false,
+            None,
             Some(CONE_APEX_V),
         )?,
         FaceSurface::Torus(tor) => count_analytic_crossings_with_trim(
@@ -2790,8 +2900,14 @@ pub fn analytic_uv_trim_contains(
             Some(trim),
             cache,
             &hits,
-            |p| torus_uv(tor, p),
-            true,
+            |p| {
+                if inner_spindle_trim(tor, trim, cache) {
+                    torus_inner_uv(tor, p)
+                } else {
+                    torus_uv(tor, p)
+                }
+            },
+            Some(tor),
             torus_pole(tor),
         )?,
         FaceSurface::Plane { .. } | FaceSurface::Sphere(_) | FaceSurface::Nurbs(_) => {
@@ -3375,7 +3491,7 @@ fn surface_point_in_face_with(
             cache,
             &hits,
             |p| surface.project_point(p),
-            false,
+            None,
             Some(CONE_APEX_V),
         )?,
         FaceSurface::Torus(surface) => count_analytic_crossings_with_trim(
@@ -3384,8 +3500,8 @@ fn surface_point_in_face_with(
             trim,
             cache,
             &hits,
-            |p| torus_uv(surface, p),
-            true,
+            |p| torus_contact_uv(surface, p),
+            Some(surface),
             torus_pole(surface),
         )?,
         FaceSurface::Sphere(surface) => {
@@ -3439,6 +3555,146 @@ mod torus_pole_tests {
     use super::torus_pole;
     use remus_math::surfaces::ToroidalSurface;
     use remus_math::vec::Point3;
+
+    /// Both signs of the parallel radius have their own meridian. In
+    /// particular a negative radius reverses the azimuth by half a turn.
+    #[test]
+    fn spindle_contacts_invert_on_their_own_sheet() {
+        let torus = ToroidalSurface::with_axis(
+            Point3::new(4.0, -6.0, 7.0),
+            1.0,
+            3.0,
+            remus_math::vec::Vec3::new(2.0, -1.0, 3.0),
+        )
+        .unwrap();
+        for u in [0.4, 4.2] {
+            for v in [0.7, 2.5, 3.8, 5.6] {
+                let (a, b) = super::torus_contact_uv(&torus, torus.evaluate(u, v));
+                assert!((a - u).abs() < 1e-13 && (b - v).abs() < 1e-13);
+            }
+        }
+    }
+
+    #[test]
+    fn inner_spindle_patch_uses_the_same_sheet_for_trim_and_hits() {
+        use super::{EdgeCurve, FaceSurface, Topology};
+        use remus_math::curves::Circle3D;
+        use remus_topology::{
+            edge::Edge,
+            face::Face,
+            vertex::Vertex,
+            wire::{OrientedEdge, Wire},
+        };
+        use std::f64::consts::PI;
+        let mut topo = Topology::new();
+        let center = Point3::new(0., 0., 0.);
+        let t = ToroidalSurface::new(center, 2., 3.).unwrap();
+        // Four circular arcs bound a rectangle on the negative-radius sheet.
+        // Its azimuth interval straddles the seam at u = 0.
+        let corners = [
+            (-0.3, PI - 0.2),
+            (0.3, PI - 0.2),
+            (0.3, PI + 0.2),
+            (-0.3, PI + 0.2),
+        ];
+        let vertices = corners.map(|(u, v)| topo.add_vertex(Vertex::new(t.evaluate(u, v), 1e-7)));
+        let mut edges = Vec::new();
+        for (i, (u, v)) in corners.into_iter().enumerate() {
+            let j = (i + 1) % 4;
+            let radial = t.x_axis() * u.cos() + t.y_axis() * u.sin();
+            let (circle, domain) = if i % 2 == 0 {
+                let parallel = Circle3D::new_with_ref(
+                    center + t.z_axis() * (3. * v.sin()),
+                    t.z_axis(),
+                    -(2. + 3. * v.cos()),
+                    -t.x_axis(),
+                )
+                .unwrap();
+                (parallel, (u, corners[j].0))
+            } else {
+                let meridian = Circle3D::new_with_ref(
+                    center + radial * 2.,
+                    radial.cross(t.z_axis()),
+                    3.,
+                    radial,
+                )
+                .unwrap();
+                (meridian, (v, corners[j].1))
+            };
+            let mut edge = Edge::new(vertices[i], vertices[j], EdgeCurve::Circle(circle));
+            edge.set_trim(Some(domain));
+            edges.push(OrientedEdge::new(topo.add_edge(edge), true));
+        }
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        let p = t.evaluate(0., PI);
+        let opposite = t.evaluate(PI, PI);
+        let dir = t.x_axis();
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Torus(t)));
+        assert!(super::surface_point_in_face(&topo, face, p).unwrap());
+        assert!(!super::surface_point_in_face(&topo, face, opposite).unwrap());
+        assert_eq!(
+            super::count_face_ray_crossings(&topo, face, center - dir * 6., dir).unwrap(),
+            1
+        );
+        let trim = super::FaceTrimData::build(&topo, face).unwrap();
+        let cache = super::FaceCache::default();
+        assert_eq!(
+            super::analytic_uv_trim_contains(&topo, face, &trim, Some(&cache), p).unwrap(),
+            Some(true)
+        );
+        assert!(
+            super::surface_point_in_face_with(&topo, face, Some(&trim), Some(&cache), p).unwrap()
+        );
+        assert!(crate::classify::face_surface_distance(&topo, face, p, 1e-7).unwrap() < 1e-7);
+        // This point projects to the middle of the inner trim, but only
+        // the opposite sheet is actually within the boundary tolerance.
+        let outside = center - dir * (5.0 + 2e-8);
+        for prepared in [None, Some(&cache)] {
+            assert_eq!(
+                super::analytic_uv_trim_contains(&topo, face, &trim, prepared, outside).unwrap(),
+                Some(true)
+            );
+            assert!(
+                crate::classify::face_surface_distance_cached(&topo, face, outside, 1e-7, prepared)
+                    .unwrap()
+                    > 3.9
+            );
+            let near = p - dir * 2e-8;
+            assert!(
+                crate::classify::face_surface_distance_cached(&topo, face, near, 1e-7, prepared)
+                    .unwrap()
+                    < 1e-7
+            );
+        }
+    }
+
+    #[test]
+    fn large_finite_spindle_keeps_the_inner_equator() {
+        let t = ToroidalSurface::new(Point3::new(0., 0., 0.), 4e153, 1e154).unwrap();
+        let p = t.evaluate(0.4, std::f64::consts::PI);
+        let (u, v) = super::torus_contact_uv(&t, p);
+        assert!((u - 0.4).abs() < 1e-13);
+        assert!((v - std::f64::consts::PI).abs() < 1e-13);
+    }
+
+    #[test]
+    fn axial_translation_cannot_reverse_an_unresolved_outer_rim() {
+        let t = ToroidalSurface::new(Point3::new(0., 0., 10_000.), 2., 3.).unwrap();
+        let mut outer = Vec::new();
+        for (u, radius) in [(0., 1e-13_f64), (0.5, 1e-13), (0.5, 2e-13), (0., 2e-13)] {
+            let v = ((radius - 2.) / 3.).acos();
+            let p = t.evaluate(u, v);
+            assert!((p - t.center()).length_squared() < 5.);
+            let (contact_u, _) = super::torus_contact_uv(&t, p);
+            assert!((contact_u - u).cos() > 0.99);
+            outer.push(p);
+        }
+        let trim = super::FaceTrimData {
+            outer,
+            holes: vec![],
+        };
+        assert!(!super::inner_spindle_trim(&t, &trim, None));
+    }
 
     /// Only a torus whose radii are exactly equal has a pole. A ring torus a
     /// hair from horn keeps its inner equator: at major radius `1e6` and a
