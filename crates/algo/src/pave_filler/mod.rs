@@ -32,6 +32,10 @@ pub mod phase_ff_coplanar;
 pub mod phase_ve;
 pub mod phase_vf;
 pub mod phase_vv;
+// Certified crossings of right ruled walls (native phases EF and FF).
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) mod ruled_crossings;
 pub mod section_paves;
 
 #[cfg(test)]

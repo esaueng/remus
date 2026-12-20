@@ -372,6 +372,7 @@ Quick reference — find the right file for any task:
 | PCurves for split edges on their faces | `pave_filler/make_pcurves.rs` |
 | Deterministic work counters (complexity guards) | `perf.rs` |
 | Exact axis extremes of circle/ellipse arcs (broad-phase boxes) | `conic_bounds.rs` |
+| Native crossings of parallel spline prisms, level caps and whole right ruled walls | `pave_filler/ruled_crossings.rs`, `pave_filler/ruled_crossings/tests.rs`, `operations/tests/regress_parallel_spline_prisms.rs` |
 | The length tolerances a planar face's section vertices are held to, stated once for phase FF, the face splitter's welds and shell assembly (band, weld, separation distance), with every weld a later stage applies and the floor that keeps the separation over the fixed ones at any caller tolerance | `section_tolerance.rs` |
 | Independent-oracle tests for phase-FF exact-vs-refuse helpers (disc clip, one-hit graze, torus oval trim, one-rim notch) | `pave_filler/phase_ff/helper_oracle_tests.rs` |
 | Independent-oracle tests for the N-way region fuse (`fuse_n_regions_with_entity_evolution`): hand-counted unions, the store's caller maps, the store-agnostic lineage export, the per-source face tally, the pre-export gate and the typed refusals | `gfa/nary_oracle_tests.rs` |

@@ -618,6 +618,11 @@ fn check_edge_face_pairs(
         });
         carrier_gates.push(super::helpers::CarrierGate::of(&surface));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let right_walls: Vec<Option<super::ruled_crossings::RightWall>> = faces
+        .iter()
+        .map(|&fid| super::ruled_crossings::whole_right_wall(topo, fid, tol.linear))
+        .collect();
     // Every threshold the crossing scan compares a distance against is at
     // most 4 x linear tolerance (the tangent-contact trigger); gate at twice
     // that so float slack in the box arithmetic can never matter.
@@ -829,6 +834,22 @@ fn check_edge_face_pairs(
                 // rims crossing an imported tube went unpaved, #1242).
                 (FaceSurface::Torus(torus), _) if containments[face_idx].torus.is_some() => {
                     find_edge_torus_crossings(&curve, start_pos, end_pos, t0, t1, torus, tol)
+                }
+                // Match the level line and spline crossings used to clip
+                // the cap section in phase FF, including short chords.
+                #[cfg(not(target_arch = "wasm32"))]
+                (FaceSurface::Nurbs(_), None)
+                    if let Some(wall) = &right_walls[face_idx]
+                        && let Some(found) = super::ruled_crossings::profile_crossings(
+                            &curve,
+                            start_pos,
+                            end_pos,
+                            (t0, t1),
+                            wall,
+                            4.0 * tol.linear,
+                        ) =>
+                {
+                    found
                 }
                 (FaceSurface::Nurbs(_), None)
                 | (

@@ -795,6 +795,11 @@ fn perform_seeded(
             // the plane; the face keeps its NURBS carrier everywhere else.
             let plane_a = super::helpers::planar_nurbs_as_plane(surf_a, tol);
             let plane_b = super::helpers::planar_nurbs_as_plane(surf_b, tol);
+            // Sections of whole right ruled walls certified to lie on both
+            // faces: the rulings two parallel walls share, or a level cap's
+            // section cut to the cap. They skip the sampled filters below,
+            // whose boxes miss a profile's bulge between samples.
+            let mut certified_sections = None;
             let mut raw_curves = if let Some(exact) =
                 equal_cone_frustum_section(topo, fa, fb, surf_a, surf_b, tol)?
             {
@@ -808,6 +813,20 @@ fn perform_seeded(
                 tol,
             )? {
                 circles
+            } else if let Some(sections) = {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    level_face_wall_sections(topo, fa, fb, tol)
+                        .or_else(|| level_face_wall_sections(topo, fb, fa, tol))
+                        .or_else(|| parallel_right_wall_rulings(topo, fa, fb, tol))
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    None::<Vec<RawCurve>>
+                }
+            } {
+                certified_sections = Some(sections);
+                Vec::new()
             } else {
                 compute_raw_curves_banded(
                     plane_a.as_ref().unwrap_or(surf_a),
@@ -1129,6 +1148,12 @@ fn perform_seeded(
                     }
                 }
                 (exact, rest)
+            };
+            // Certified right-wall sections, written like the exact arcs.
+            let exact_arcs = {
+                let mut exact = exact_arcs;
+                exact.extend(certified_sections.unwrap_or_default());
+                exact
             };
             validate_raw_curve_collection("phase_ff exact-arc output", &exact_arcs)?;
             validate_raw_curve_collection("phase_ff exact-arc remainder", &raw_curves)?;
@@ -8562,6 +8587,15 @@ fn whole_carrier_nurbs_hull(
     if !reached.iter().all(|&hit| hit) {
         return Ok(None);
     }
+    // A right ruled wall's sections are certified against its whole carrier
+    // (see `super::ruled_crossings`): its pairs must not be rejected on a
+    // box that samples may leave short of a profile's bulge.
+    #[cfg(not(target_arch = "wasm32"))]
+    if super::ruled_crossings::whole_right_wall(topo, face_id, tol.linear).is_some() {
+        return Ok(super::helpers::finite_aabb(
+            nurbs.control_points().iter().flatten().copied(),
+        ));
+    }
     let (n_u, n_v) = nurbs_isect::span_adaptive_samples(nurbs, 9);
     let (n_u, n_v) = (n_u.min(MAX_BULGE_NODES), n_v.min(MAX_BULGE_NODES));
     let reach = boundary.expanded(tol.linear);
@@ -10660,6 +10694,112 @@ fn cylinder_cylinder_parallel_lines(
         });
     }
     Some(results)
+}
+
+/// Two whole right ruled walls (planar profiles extruded square to their
+/// planes, `extrude_preserving_curves`) with parallel axes meet only along
+/// the rulings over the crossings of their profiles: emit those exactly as
+/// lines over the heights both walls span. `None` leaves the pair to the
+/// general NURBS intersection (see [`super::ruled_crossings`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn parallel_right_wall_rulings(
+    topo: &Topology,
+    fa: FaceId,
+    fb: FaceId,
+    tol: Tolerance,
+) -> Option<Vec<RawCurve>> {
+    let wall_a = super::ruled_crossings::whole_right_wall(topo, fa, tol.linear)?;
+    let wall_b = super::ruled_crossings::whole_right_wall(topo, fb, tol.linear)?;
+    let rulings =
+        super::ruled_crossings::parallel_wall_rulings(&wall_a, &wall_b, 4.0 * tol.linear)?;
+    Some(
+        rulings
+            .into_iter()
+            .map(|(p0, p1)| RawCurve {
+                curve: EdgeCurve::Line,
+                bbox: Aabb3 {
+                    min: Point3::new(p0.x().min(p1.x()), p0.y().min(p1.y()), p0.z().min(p1.z())),
+                    max: Point3::new(p0.x().max(p1.x()), p0.y().max(p1.y()), p0.z().max(p1.z())),
+                },
+                t_range: (0.0, (p1 - p0).length()),
+                p_start: p0,
+                p_end: p1,
+            })
+            .collect(),
+    )
+}
+
+/// A planar face square to the rulings of a whole right ruled wall (a cap
+/// of a parallel prism) meets the wall in the wall's profile moved to the
+/// plane's height, cut to the face: the pieces inside its boundary, ended
+/// at the certified crossings that phase EF puts on that boundary (see
+/// [`super::ruled_crossings::level_region_sections`]). `fp` must be the
+/// planar face and `fw` the wall; `None` leaves the pair to the general
+/// intersection, including any boundary edge other than a line or a level
+/// NURBS curve.
+#[cfg(not(target_arch = "wasm32"))]
+fn level_face_wall_sections(
+    topo: &Topology,
+    fp: FaceId,
+    fw: FaceId,
+    tol: Tolerance,
+) -> Option<Vec<RawCurve>> {
+    let face = topo.face(fp).ok()?;
+    let FaceSurface::Plane { normal, d } = face.surface() else {
+        return None;
+    };
+    let wall = super::ruled_crossings::whole_right_wall(topo, fw, tol.linear)?;
+    let length = normal.length();
+    if length.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+        || normal.cross(wall.axis).length() > 1e-12 * length
+    {
+        return None;
+    }
+    let on_plane = *normal * (*d / (length * length));
+    let h = wall
+        .axis
+        .dot(Vec3::new(on_plane.x(), on_plane.y(), on_plane.z()));
+    let mut boundary = Vec::new();
+    for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oriented in topo.wire(wire_id).ok()?.edges() {
+            let edge = topo.edge(oriented.edge()).ok()?;
+            match edge.curve() {
+                EdgeCurve::Line => {
+                    let start = topo.vertex(edge.start()).ok()?.point();
+                    let end = topo.vertex(edge.end()).ok()?.point();
+                    boundary.push((
+                        super::ruled_crossings::segment_curve(start, end)?,
+                        (0.0, 1.0),
+                    ));
+                }
+                EdgeCurve::NurbsCurve(curve) => {
+                    boundary.push((curve.clone(), edge.strict_domain().ok()?));
+                }
+                EdgeCurve::Circle(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_) => return None,
+            }
+        }
+    }
+    let pieces =
+        super::ruled_crossings::level_region_sections(&wall, h, &boundary, 4.0 * tol.linear)?;
+    Some(
+        pieces
+            .into_iter()
+            .map(|(curve, (a, b))| {
+                let p_start = curve.evaluate(a);
+                let p_end = curve.evaluate(b);
+                RawCurve {
+                    bbox: nurbs_curve_bbox(&curve),
+                    curve: EdgeCurve::NurbsCurve(curve),
+                    t_range: (a, b),
+                    p_start,
+                    p_end,
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Qualify a complete native frustum wall; partial and edited trims keep the

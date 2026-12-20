@@ -5910,6 +5910,24 @@ fn loops_have_out_and_back(loops: &[Vec<OrientedPCurveEdge>], tol: f64) -> bool 
     false
 }
 
+/// Whether a loop of three or more edges runs one edge both ways: two of its
+/// edges are one curve traversed in opposite directions. A region of a
+/// subdivision runs each edge once, on one side; the angular walker emits
+/// both twins of a section in one loop when it has woven past a junction.
+#[cfg(not(target_arch = "wasm32"))]
+fn loops_run_both_twins(loops: &[Vec<OrientedPCurveEdge>], tol: f64) -> bool {
+    loops.iter().filter(|lp| lp.len() >= 3).any(|lp| {
+        lp.iter().enumerate().any(|(i, a)| {
+            (a.start_3d - a.end_3d).length() > tol
+                && lp[i + 1..].iter().any(|b| {
+                    (a.start_3d - b.end_3d).length() <= tol
+                        && (a.end_3d - b.start_3d).length() <= tol
+                        && loop_edges_coincide(a, b, tol)
+                })
+        })
+    })
+}
+
 /// Whether a loop is a straight section run out and back on itself and
 /// nothing else: two line pcurves, each the other reversed. It encloses no
 /// area; [`loops_have_out_and_back`] reads only loops of three or more
@@ -9735,6 +9753,54 @@ fn split_face_2d_impl(
         }
     }
 
+    // The same failure on a non-periodic NURBS face, where a section can end
+    // on another inside the face: a right ruled wall's level section cut to
+    // a cap ends on the ruling that crosses the cap's outline (or on a
+    // ruling another plane leaves whole). When that stem turns right of the
+    // walker's travel, the straight continuation it ranks last is the only
+    // way round the region, so the walk takes the stem and comes back over
+    // its twin, and one loop runs both twins of a section edge. The DCEL
+    // trace enumerates the subdivision; adopt it under the planar rescue's
+    // checks, loops read on their own pcurves.
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(surface, FaceSurface::Nurbs(_))
+        && !u_periodic
+        && !v_periodic
+        && original_inner_wires.is_empty()
+        && all_edges.len() > n_boundary_edges
+        && loops_run_both_twins(&loops, tol.linear)
+        && crate::pave_filler::ruled_crossings::whole_right_wall(topo, face_id, tol.linear)
+            .is_some()
+    {
+        let area_of = |lp: &[OrientedPCurveEdge]| signed_area_2d(&sample_wire_loop_uv(lp));
+        let boundary = &all_edges[..n_boundary_edges];
+        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, false, false);
+        let min_area = tol.linear * tol.linear;
+        let boundary_area = area_of(boundary);
+        let areas: Vec<f64> = dcel.iter().map(|lp| area_of(lp)).collect();
+        let wound_like_boundary = areas
+            .iter()
+            .all(|&area| area.abs() > min_area && (area > 0.0) == (boundary_area > 0.0));
+        // A subdivision's regions add up to the face (each section is read
+        // once each way, on its own pcurve).
+        let covers_the_face =
+            (areas.iter().sum::<f64>() - boundary_area).abs() <= 1e-6 * boundary_area.abs();
+        if boundary_area.abs() > min_area
+            && dcel.len() > loops.len()
+            && wound_like_boundary
+            && covers_the_face
+            && !loops_run_both_twins(&dcel, tol.linear)
+            && !loops_have_out_and_back(&dcel, tol.linear)
+            && !loops_have_line_slit(&dcel, tol.linear)
+            && !loops_orphan_boundary_edges(&dcel, boundary, tol.linear)
+            && !wire_loops_duplicate_cover(&dcel, tol.linear)
+            && !wire_loops_have_degenerate_area(&dcel, tol.linear)
+            && !wire_loops_self_cross(&dcel, tol.linear)
+        {
+            loops = dcel;
+        }
+    }
+
     // Holes-integrated planar arrangement. When `integrate_holes_plane` wove the
     // hole boundaries into `all_edges`, that list is a complete planar
     // subdivision (boundary + trimmed sections + split hole edges). With TWO OR
@@ -10956,6 +11022,62 @@ pub fn face_has_curved_lens_holes(topo: &Topology, face_id: FaceId) -> bool {
     })
 }
 
+/// A plane sub-face's interior sample read again from denser samples of its
+/// curved edges when the sample from eight samples per edge does not clear
+/// that polygon by twice the chords' measured deviation from their curves.
+///
+/// A thin region between two curved edges (the lens two nearly parallel
+/// spline prisms leave on a cap between neighbouring wall crossings, a few
+/// ten-thousandths wide) can be narrower than the sagitta of its chords: the
+/// polygon's interior then lies partly outside the region, its sample landed
+/// in the neighbouring material, and the lens was classified with it and left
+/// out of the shell. Each refinement quadruples the samples on every curved
+/// edge, up to 512; the first sample that clears its polygon by twice that
+/// polygon's measured deviation is taken. `None` when the first sample already
+/// clears it (it is kept as it was), when the wire has no curved edge, or when
+/// no refinement clears it.
+#[cfg(not(target_arch = "wasm32"))]
+fn plane_interior_clear_of_chords(
+    wire: &[OrientedPCurveEdge],
+    frame: &PlaneFrame,
+    sample: Point2,
+) -> Option<Point2> {
+    use super::classify_2d::{distance_to_polygon_boundary, point_in_polygon_2d};
+    // The refinement scans the whole polygon once per candidate chord; keep
+    // it to faces whose densest polygon stays small.
+    const MAX_POINTS: usize = 1 << 15;
+    let clears = |uv: Point2, pts: &[Point2], deviation: f64| {
+        point_in_polygon_2d(uv, pts) && distance_to_polygon_boundary(uv, pts) > 2.0 * deviation
+    };
+    // Cap the work before evaluating any new points. Each straight
+    // edge contributes one point and each curve contributes the full grid.
+    let curved = wire
+        .iter()
+        .filter(|edge| !matches!(edge.curve_3d, EdgeCurve::Line))
+        .count();
+    let fits =
+        |n: usize| (wire.len() - curved).saturating_add(curved.saturating_mul(n)) <= MAX_POINTS;
+    if curved == 0 || !fits(8) {
+        return None;
+    }
+    let (pts, deviation) = sampling::sample_wire_loop_uv_via_frame_measured(wire, frame, 8);
+    if deviation == 0.0 || clears(sample, &pts, deviation) {
+        return None;
+    }
+    for samples in [32, 128, 512] {
+        if !fits(samples) {
+            return None;
+        }
+        let (pts, deviation) =
+            sampling::sample_wire_loop_uv_via_frame_measured(wire, frame, samples);
+        let uv = sample_interior_point(&pts);
+        if clears(uv, &pts, deviation) {
+            return Some(uv);
+        }
+    }
+    None
+}
+
 /// Get a point guaranteed inside a sub-face's outer wire (in UV space),
 /// not inside any inner wire (hole), then evaluate it to 3D via the surface.
 #[allow(clippy::too_many_lines)]
@@ -10999,6 +11121,16 @@ pub fn interior_point_3d(sub_face: &SplitSubFace, frame: Option<&PlaneFrame>) ->
         sample_wire_loop_uv(&sub_face.outer_wire)
     };
     let mut interior_uv = sample_interior_point(&pts_2d);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (FaceSurface::Plane { .. }, Some(f)) = (&sub_face.surface, frame)
+        && sub_face.inner_wires.is_empty()
+        // Retry only cells with a spline trim. A purely analytic rim can
+        // be a tangent contact whose original material witness must stand.
+        && sub_face.outer_wire.iter().any(|edge| matches!(edge.curve_3d, EdgeCurve::NurbsCurve(_)))
+        && let Some(uv) = plane_interior_clear_of_chords(&sub_face.outer_wire, f, interior_uv)
+    {
+        interior_uv = uv;
+    }
 
     // Periodic lateral walls (cone/cylinder): the closed boundary circles
     // share a seam, and `sample_wire_loop_uv` can emit a lopsided uv polygon
@@ -13142,6 +13274,34 @@ mod tests {
 
     fn z_frame() -> PlaneFrame {
         PlaneFrame::from_normal_and_point(Vec3::new(0.0, 0.0, 1.0), Point3::new(0.0, 0.0, 0.0))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn plane_retry_caps_the_grid_before_sampling() {
+        let circle = remus_math::curves::Circle3D::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        // A point outside the circle forces a retry. The first grid fits
+        // exactly at 4096 arcs. At 1025 arcs the retry is already too large.
+        for (count, expected) in [(4097, 0), (4096, 8), (1025, 8)] {
+            let angle = |i: i32| std::f64::consts::TAU * f64::from(i) / f64::from(count);
+            let wire: Vec<_> = (0..count)
+                .map(|i| {
+                    let mut arc =
+                        hole_edge(EdgeCurve::Circle(circle.clone()), (angle(i), angle(i + 1)));
+                    arc.end_3d = circle.evaluate(angle(i + 1));
+                    arc
+                })
+                .collect();
+            sampling::LAST_MEASURED_GRID.set(0);
+            let p = plane_interior_clear_of_chords(&wire, &z_frame(), Point2::new(2.0, 0.0));
+            assert!(p.is_none());
+            assert_eq!(sampling::LAST_MEASURED_GRID.get(), expected, "{count} arcs");
+        }
     }
 
     #[test]
