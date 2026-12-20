@@ -332,8 +332,9 @@ fn collapse_pass(
     //    edge list shrinks by 1 for each match; rebuild via `Wire::new`
     //    + `*wire_mut = new_wire` (matches `merge_collinear_edges` pattern
     //    in `unify_same_domain`).
-    let plan_by_vertex: BTreeMap<VertexId, &CollapsePlan> =
-        plans.iter().map(|p| (p.vertex, p)).collect();
+    // Insertion avoids a dedicated bulk sort for vertex/plan pairs in WASM.
+    let mut plan_by_vertex = BTreeMap::new();
+    plan_by_vertex.extend(plans.iter().map(|p| (p.vertex, p)));
 
     // Track which vertices were actually consumed by at least one wire
     // rewrite — the plan-vertex count is the upper bound, but a vertex

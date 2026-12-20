@@ -178,3 +178,193 @@ fn g1_chain_around_corner_fillets_stays_in_its_band() {
         changed.first()
     );
 }
+
+/// At a closed rim, removing the two tight corner bands to make the
+/// larger fillet splits off the opposite run. A single pick must still
+/// roll the whole rim, including that run, for either material side.
+#[test]
+fn reordered_round_reaches_every_run_of_a_tangent_rim() {
+    use remus_math::mat::Mat4;
+    use remus_operations::boolean::{BooleanOp, boolean};
+    use remus_operations::classify::PointClassification::{Inside, Outside};
+    use remus_operations::transform::transform_solid;
+
+    let (w, d, h) = (24.0, 18.0, 9.0);
+    let (tight, r) = (0.75, 2.0);
+    for (pocket, left) in [(true, 5.0), (false, 5.0), (false, tight)] {
+        let mut t = Topology::new();
+        let mut body = make_box(&mut t, w, d, if pocket { h + 1.0 } else { h }).unwrap();
+        for (x, radius) in [(0.0, left), (w, tight)] {
+            let verticals = [0.0, d].map(|y| {
+                edge_where(&t, body, |a, b| {
+                    [a, b].iter().all(|p| (p.x() - x).hypot(p.y() - y) < 1e-7)
+                })
+            });
+            body = fillet_cascade(&mut t, body, &verticals, radius)
+                .unwrap()
+                .solid;
+        }
+        let stock = (w + 8.0) * (d + 8.0) * (h + 4.0);
+        if pocket {
+            let block = make_box(&mut t, w + 8.0, d + 8.0, h + 4.0).unwrap();
+            transform_solid(&mut t, block, &Mat4::translation(-4.0, -4.0, -4.0)).unwrap();
+            body = boolean(&mut t, BooleanOp::Cut, block, body).unwrap();
+        }
+        let z = |inset: f64| if pocket { inset } else { h - inset };
+        let seed = edge_where(&t, body, |a, b| {
+            [a, b].iter().all(|p| p.y().hypot(p.z() - z(0.0)) < 1e-7)
+        });
+        let result = fillet_cascade(&mut t, body, &[seed], r).unwrap();
+        assert_eq!(result.succeeded, [seed]);
+        let rounded = result.solid;
+        assert!(validate_solid(&t, rounded).unwrap().is_valid());
+
+        // Below the band the section is the original rounded rectangle.
+        // In the band it is the r-inset dilated by a disc whose radius
+        // follows a quarter circle. Integrate A + P*s + pi*s² in height.
+        let k = 1.0 - FRAC_PI_4;
+        let base = w * d - 2.0 * k * (left * left + tight * tight);
+        let (u, v) = (w - 2.0 * r, d - 2.0 * r);
+        let wide = (left - r).max(0.0);
+        let area = u * v - 2.0 * k * wide * wide;
+        let perimeter = 2.0 * (u + v) - 2.0 * (2.0 - FRAC_PI_2) * wide;
+        let prism =
+            base * (h - r) + area * r + perimeter * FRAC_PI_4 * r * r + 2.0 * PI * r.powi(3) / 3.0;
+        let expected = if pocket { stock - prism } else { prism };
+        let volume = solid_volume(&t, rounded, 0.001).unwrap();
+        assert!(
+            (volume - expected).abs() < 1e-6,
+            "{pocket} {left}: {volume} vs {expected}"
+        );
+
+        // Across each straight run, sample both sides of the analytic
+        // quarter circle and verify the unmodified wall beyond the band.
+        let mut points = Vec::new();
+        let mut sides = Vec::new();
+        for (depth, inset) in [
+            (0.1 * r, 0.3 * r),
+            (0.5 * r, 0.3 * r),
+            (0.1 * r, 1.2 * r),
+            (-0.1 * r, 1.2 * r),
+        ] {
+            let in_prism = if inset < r {
+                (r - depth).hypot(r - inset) < r
+            } else {
+                depth > 0.0
+            };
+            for (x, y) in [
+                (w / 2.0, depth),
+                (w - depth, d / 2.0),
+                (w / 2.0, d - depth),
+                (depth, d / 2.0),
+            ] {
+                points.push(Point3::new(x, y, z(inset)));
+                sides.push(if in_prism == pocket { Outside } else { Inside });
+            }
+        }
+        assert_eq!(
+            classify_points(&t, rounded, &points, 0.01, 1e-7).unwrap(),
+            sides
+        );
+    }
+}
+
+/// The wall at y = 12 runs under an overhang. It meets the top cap along
+/// the outside rim and again along a hole in the overhang. Restoring the
+/// tight corners lengthens the first segment but must never pick the second.
+#[test]
+fn reordered_round_keeps_the_other_wire_on_a_shared_wall_sharp() {
+    shared_wall_case(false);
+}
+
+#[test]
+fn reordered_round_leaves_unselected_spline_on_other_wire_sharp() {
+    shared_wall_case(true);
+}
+
+fn shared_wall_case(spline_hole: bool) {
+    use remus_math::mat::Mat4;
+    use remus_math::tolerance::Tolerance;
+    use remus_operations::boolean::{BooleanOp, boolean};
+    use remus_operations::classify::PointClassification::{Inside, Outside};
+    use remus_operations::heal::unify_faces;
+    use remus_operations::transform::transform_solid;
+
+    let mut t = Topology::new();
+    let mut body = make_box(&mut t, 60.0, 32.0, 14.0).unwrap();
+    // Undercut the front, notch the left end, pierce the remaining ledge.
+    for (x, y, z, w, d, h) in [
+        (-1.0, -1.0, -1.0, 62.0, 13.0, 7.0),
+        (-1.0, -1.0, 4.0, 31.0, 13.0, 12.0),
+        (40.0, 4.0, 4.0, 12.0, 8.0, 12.0),
+    ] {
+        let tool = make_box(&mut t, w, d, h).unwrap();
+        transform_solid(&mut t, tool, &Mat4::translation(x, y, z)).unwrap();
+        body = boolean(&mut t, BooleanOp::Cut, body, tool).unwrap();
+    }
+    unify_faces(&mut t, body).unwrap();
+    let tight = [(0.0, 12.0), (0.0, 32.0), (60.0, 0.0), (60.0, 32.0)];
+    let wide = [(30.0, 12.0), (30.0, 0.0)];
+    for (corners, radius) in [(&tight[..], 0.75), (&wide[..], 4.0)] {
+        let verticals: Vec<_> = corners
+            .iter()
+            .map(|&(x, y)| {
+                edge_where(&t, body, |a, b| {
+                    [a, b].iter().all(|p| (p.x() - x).hypot(p.y() - y) < 1e-7)
+                })
+            })
+            .collect();
+        body = fillet_cascade(&mut t, body, &verticals, radius)
+            .unwrap()
+            .solid;
+    }
+    assert!(validate_solid(&t, body).unwrap().is_valid());
+    let top = |x: f64, y: f64| {
+        edge_where(&t, body, |a, b| {
+            [a, b]
+                .iter()
+                .all(|p| (p.y() - y).hypot(p.z() - 14.0) < 1e-7)
+                && a.x().min(b.x()) < x
+                && a.x().max(b.x()) > x
+        })
+    };
+    let seed = top(30.0, 32.0);
+    let rim = top(14.0, 12.0);
+    let hole = top(46.0, 12.0);
+    if spline_hole {
+        use remus_math::nurbs::curve::NurbsCurve;
+        use remus_topology::edge::EdgeCurve;
+
+        let edge = t.edge(hole).unwrap();
+        let a = t.vertex(edge.start()).unwrap().point();
+        let b = t.vertex(edge.end()).unwrap().point();
+        let curve = NurbsCurve::new(1, vec![0., 0., 1., 1.], vec![a, b], vec![1., 1.]).unwrap();
+        let edge = t.edge_mut(hole).unwrap();
+        edge.set_curve(EdgeCurve::NurbsCurve(curve));
+        edge.set_trim(Some((0., 1.)));
+        assert!(validate_solid(&t, body).unwrap().is_valid());
+    }
+    let adj = t.build_adjacency(body).unwrap();
+    let pair = adj.faces_for_edge(rim);
+    assert_eq!(pair.len(), 2);
+    assert!(
+        pair.iter()
+            .all(|face| adj.faces_for_edge(hole).contains(face))
+    );
+    let chain =
+        remus_blend::g1_chain::expand_g1_chain(&t, body, &[seed], Tolerance::new()).unwrap();
+    assert!(chain.contains(&rim) && !chain.contains(&hole));
+
+    let result = fillet_cascade(&mut t, body, &[seed], 2.0).unwrap();
+    assert_eq!(result.succeeded, [seed]);
+    assert!(validate_solid(&t, result.solid).unwrap().is_valid());
+    let points = [14.0, 46.0].map(|x| Point3::new(x, 12.2, 13.8));
+    assert_eq!(
+        classify_points(&t, body, &points, 0.01, 1e-7).unwrap(),
+        [Inside, Inside]
+    );
+    assert_eq!(
+        classify_points(&t, result.solid, &points, 0.01, 1e-7).unwrap(),
+        [Outside, Inside]
+    );
+}

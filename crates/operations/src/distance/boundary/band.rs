@@ -84,6 +84,15 @@ impl Band {
                 }
             }
         }
+        // A setback may divide a cylindrical stripe end between several
+        // complete Bézier sides. Preparation verifies their incidence.
+        #[cfg(not(target_arch = "wasm32"))]
+        if rims.len() > 2 && matches!(face.surface(), FaceSurface::Cylinder(_)) {
+            if !face.inner_wires().is_empty() || lines.len() != 2 {
+                return Err(unsupported());
+            }
+            rims = joined_rims(&rims)?;
+        }
         // One complete rim can close only at the apex. Two partial
         // rims must describe the same angular interval, including the
         // choice of minor/major arc. On a valid band the two remaining
@@ -144,4 +153,56 @@ impl Band {
 
 fn wrap(angle: f64) -> f64 {
     (angle + PI).rem_euclid(TAU) - PI
+}
+
+// Join only consecutive, disjoint pieces of a minor arc. Unwrap about
+// the first arc centre at each level, so the cut at ±π is immaterial.
+#[cfg(not(target_arch = "wasm32"))]
+fn joined_rims(rims: &[(f64, f64, f64)]) -> Result<Vec<(f64, f64, f64)>, OperationsError> {
+    use remus_math::compact_sort::CompactSort;
+    let tol = Tolerance::new();
+    let mut joined: Vec<(f64, f64, f64)> = Vec::new();
+    let mut count = 0;
+    for &(level, centre, _) in rims {
+        if joined
+            .iter()
+            .any(|&(v, _, _)| (level - v).abs() <= tol.linear)
+        {
+            continue;
+        }
+        let mut pieces = Vec::new();
+        for &(v, m, h) in rims {
+            if (v - level).abs() <= tol.linear {
+                let mid = wrap(m - centre);
+                pieces.push((mid - h, mid + h));
+            }
+        }
+        count += pieces.len();
+        pieces.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+        let lo = pieces[0].0;
+        let hi = pieces[pieces.len() - 1].1;
+        if hi - lo >= PI
+            || pieces
+                .windows(2)
+                .any(|pair| (pair[0].1 - pair[1].0).abs() > tol.angular)
+        {
+            return Err(unsupported());
+        }
+        joined.push((level, centre + lo.midpoint(hi), (hi - lo) * 0.5));
+    }
+    if count != rims.len() || joined.len() != 2 {
+        return Err(unsupported());
+    }
+    Ok(joined)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn split_rim_must_cover_a_single_arc_across_the_seam() {
+    let mut arcs = [(0., PI - 0.25, 0.25), (0., -PI + 0.25, 0.25), (1., PI, 0.5)];
+    assert!(joined_rims(&arcs).is_ok_and(|r| r.len() == 2 && (r[0].2 - 0.5).abs() < 1e-14));
+    for shift in [-1e-6, 1e-6] {
+        arcs[1].1 = -PI + 0.25 + shift;
+        assert!(joined_rims(&arcs).is_err());
+    }
 }

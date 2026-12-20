@@ -26,7 +26,7 @@ use remus_blend::{BlendEngine, BlendResult};
 use remus_math::compact_sort::CompactSort;
 use remus_math::tolerance::Tolerance;
 use remus_topology::Topology;
-use remus_topology::edge::EdgeId;
+use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::FaceId;
 use remus_topology::solid::SolidId;
 
@@ -102,10 +102,12 @@ where
             .is_some_and(|(_, band)| !smaller_only || band < radius - tol.linear))
     };
     let mut seeds = Vec::new();
+    let mut removed = DetHashSet::default();
     for &edge in &chain {
         for &face in adjacency.faces_for_edge(edge) {
             if is_seed_band(face)? {
                 seeds.push(face);
+                removed.insert(edge);
             }
         }
     }
@@ -123,17 +125,66 @@ where
             selected_faces.push(face);
         }
     }
+    // Removing a corner band breaks a tangent rim into separate runs. A
+    // fresh expansion from just the pick on the sharp body can no longer
+    // reach the far side. Carry every surviving edge of a complete planar
+    // rim through the same support map. Open chains retain the picked-edge
+    // ordering (the earlier band may itself continue onto the next edge).
+    let members: DetHashSet<_> = chain.into_iter().collect();
+    let mut rim_edges = DetHashSet::default();
+    for face in distinct_faces(&selected_faces) {
+        let cap = topo.face(face)?;
+        if cap.effective_plane_normal().is_none() {
+            continue;
+        }
+        for wire in std::iter::once(cap.outer_wire()).chain(cap.inner_wires().iter().copied()) {
+            let rim = topo.wire(wire)?;
+            if !rim.is_closed()
+                || !rim.edges().iter().all(|oe| members.contains(&oe.edge()))
+                || !rim.edges().iter().any(|oe| removed.contains(&oe.edge()))
+            {
+                continue;
+            }
+            for oe in rim.edges() {
+                if !removed.contains(&oe.edge()) {
+                    rim_edges.insert(oe.edge());
+                    selected_faces.extend_from_slice(adjacency.faces_for_edge(oe.edge()));
+                }
+            }
+        }
+    }
+    let retained = distinct_edges(
+        edges
+            .iter()
+            .copied()
+            .chain(rim_edges.iter().copied())
+            .collect(),
+    );
     let mut selection = BlendMovePlan {
         radius,
         volume_effect: 0.0,
         support_pairs: support_pairs_for_edges(
             topo,
             solid,
-            edges,
+            &retained,
             &distinct_faces(&selected_faces),
         )?,
         band_faces: Vec::new(),
     };
+
+    // A wall can meet this cap again on another wire. Keep the pre-heal
+    // segments for pairs where the rim covers only part of the intersection.
+    // remap_plan changes face IDs in place, preserving pair indices.
+    let mut subsets = Vec::new();
+    if !rim_edges.is_empty() {
+        for (index, pair) in selection.support_pairs.iter().enumerate() {
+            let shared = shared_edges(topo, solid, pair.first, pair.second)?;
+            if shared.len() > pair.edge_count && shared.iter().any(|edge| rim_edges.contains(edge))
+            {
+                subsets.push((index, shared));
+            }
+        }
+    }
 
     // Remove one band group per pass, re-recognized on the current stage, so
     // seeds on a band already taken off simply drop out of the map. Adjacent
@@ -189,7 +240,14 @@ where
         Ok(result.solid)
     };
 
-    let selected_edges = resolve_support_pair_edges(topo, current, &selection)?;
+    let mut selected_edges = Vec::new();
+    for (index, before) in subsets.into_iter().rev() {
+        let pair = selection.support_pairs.remove(index);
+        let after = shared_edges(topo, current, pair.first, pair.second)?;
+        selected_edges.extend(resolve_rim_subset(topo, &before, &after, &retained, tol)?);
+    }
+    selected_edges.extend(resolve_support_pair_edges(topo, current, &selection)?);
+    let selected_edges = distinct_edges(selected_edges);
     current = stage(topo, current, &selected_edges, radius, &mut plans)?;
     // Largest first, so each rebuilt band only ever rolls across bands at
     // least its own size; one band per call, as the fillets would have been
@@ -214,6 +272,54 @@ where
         face_origins: None,
         engine: engine.unwrap_or(BlendEngine::RollingBall),
     }))
+}
+
+/// Removing a corner can extend a straight rim edge. Match in that
+/// direction: each sharp segment must contain exactly one original segment,
+/// with every original accounted for once, including the unselected ones.
+/// A circle carrier alone cannot distinguish arcs, so decline those here.
+fn resolve_rim_subset(
+    topo: &Topology,
+    before: &[EdgeId],
+    after: &[EdgeId],
+    retained: &[EdgeId],
+    tol: Tolerance,
+) -> Result<Vec<EdgeId>, OperationsError> {
+    use crate::blend_ops::SeedCarrier;
+
+    let ambiguous =
+        || reconstruction("could not uniquely match shared rim segments after corner removal");
+    if before.len() != after.len() {
+        return Err(ambiguous());
+    }
+    let mut matched = DetHashSet::default();
+    let mut selected = Vec::new();
+    for &edge in after {
+        let line = SeedCarrier::of(topo, edge);
+        let restored = topo.edge(edge)?;
+        let mut sources = before.iter().copied().filter(|&old| {
+            if let Some(line @ SeedCarrier::Line(..)) = &line {
+                return line.carries(topo, old, tol.linear);
+            }
+            // An untouched wire may use a spline even for a straight
+            // segment. Require the entire trimmed curve to be unchanged
+            // and never use this shortcut to select a new fillet edge.
+            !retained.contains(&old)
+                && topo.edge(old).is_ok_and(|original| {
+                    matches!((original.curve(), restored.curve()),
+                    (EdgeCurve::NurbsCurve(a), EdgeCurve::NurbsCurve(b))
+                    if a == b && original.trim().is_some() && original.trim() == restored.trim())
+                })
+        });
+        let source = sources.next().ok_or_else(ambiguous)?;
+        if sources.next().is_some() || !matched.insert(source) {
+            return Err(ambiguous());
+        }
+        if retained.contains(&source) {
+            selected.push(edge);
+        }
+    }
+    Ok(selected)
 }
 
 /// The band through `seed`, grown by every band of `others` with the same
