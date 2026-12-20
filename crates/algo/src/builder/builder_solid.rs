@@ -4878,6 +4878,31 @@ fn conics_share_support(a: &EdgeCurve, b: &EdgeCurve, tol: f64) -> bool {
     }
 }
 
+/// Whether a circle and an ellipse (in either order) are one curve: the same
+/// centre, plane and radius within `tol`, so the ellipse is a circle written
+/// as an ellipse.
+fn circle_is_ellipse(a: &EdgeCurve, b: &EdgeCurve, tol: f64) -> bool {
+    let ((EdgeCurve::Circle(circle), EdgeCurve::Ellipse(ellipse))
+    | (EdgeCurve::Ellipse(ellipse), EdgeCurve::Circle(circle))) = (a, b)
+    else {
+        return false;
+    };
+    // Align the unoriented planes. The chord between the unit normals
+    // times the radius bounds the displacement under that rotation.
+    // Charge translation, rotation and radius change to one length budget.
+    let n = circle.normal();
+    let m = ellipse.normal();
+    let chord = if n.dot(m) < 0.0 { n + m } else { n - m };
+    let radius_error = (ellipse.semi_major() - circle.radius())
+        .abs()
+        .max((ellipse.semi_minor() - circle.radius()).abs());
+    n.cross(m).length() <= 1e-9
+        && (circle.center() - ellipse.center()).length()
+            + circle.radius() * chord.x().hypot(chord.y()).hypot(chord.z())
+            + radius_error
+            <= tol
+}
+
 /// Where the NURBS arc refinement places vertex `p` on an edge with
 /// endpoints `(sp, ep)` and trim start and length `(t0, span)`: the closest of
 /// the `samples` (taken at `span / (samples.len() - 1)` steps), refined by a
@@ -6226,10 +6251,25 @@ fn merge_duplicate_edges(
                         EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_)
                     )
                 );
-                if (mixed_line_conic || mixed_line_nurbs || mixed_conic_nurbs)
+                // A circle and an ellipse sharing both ends bound a real lens
+                // unless the ellipse is that circle: a tilted cylinder's
+                // section by a plane (an ellipse) and the rim of its own cap
+                // (a circle) meet at two points when the cap dips through
+                // the plane, and the sliver between them is material.
+                let mixed_circle_ellipse = matches!(
+                    (canon_edge.curve(), dup_edge.curve()),
+                    (EdgeCurve::Circle(_), EdgeCurve::Ellipse(_))
+                        | (EdgeCurve::Ellipse(_), EdgeCurve::Circle(_))
+                );
+                if (mixed_line_conic
+                    || mixed_line_nurbs
+                    || mixed_conic_nurbs
+                    || mixed_circle_ellipse)
                     && unification_collapses_wire(topo, face_ids, &replacements, canonical, dup)?
                 {
-                    let fitted_copy = if mixed_line_nurbs {
+                    let fitted_copy = if mixed_circle_ellipse {
+                        circle_is_ellipse(canon_edge.curve(), dup_edge.curve(), tol)
+                    } else if mixed_line_nurbs {
                         let (line, spline) = if matches!(canon_edge.curve(), EdgeCurve::Line) {
                             (canon_edge, dup_edge)
                         } else {
@@ -7502,6 +7542,49 @@ mod tests {
 
     use super::*;
     use std::f64::consts::FRAC_PI_2;
+
+    /// A circle and an ellipse are one curve only when the ellipse is that
+    /// circle: a tilted cylinder's plane section (an ellipse) sharing both
+    /// ends with its cap's rim (a circle) bounds a lens of material, and the
+    /// duplicate-edge merge must keep both.
+    #[test]
+    fn a_circle_is_an_ellipse_only_when_it_is_that_circle() {
+        use remus_math::curves::{Circle3D, Ellipse3D};
+
+        let centre = Point3::new(3.0, -2.0, 1.0);
+        let normal = Vec3::new(0.0, 0.0, 1.0);
+        let circle = EdgeCurve::Circle(Circle3D::new(centre, normal, 4.6).unwrap());
+        let same = EdgeCurve::Ellipse(Ellipse3D::new(centre, normal, 4.6, 4.6).unwrap());
+        let section = EdgeCurve::Ellipse(Ellipse3D::new(centre, normal, 5.3, 4.6).unwrap());
+        let moved = EdgeCurve::Ellipse(
+            Ellipse3D::new(centre + Vec3::new(0.0, 0.0, 1e-3), normal, 4.6, 4.6).unwrap(),
+        );
+        let tilted = EdgeCurve::Ellipse(
+            Ellipse3D::new(
+                centre,
+                Vec3::new(0.0, 1e-6, 1.0).normalize().unwrap(),
+                4.6,
+                4.6,
+            )
+            .unwrap(),
+        );
+        assert!(circle_is_ellipse(&circle, &same, MERGE_TOL));
+        assert!(circle_is_ellipse(&same, &circle, MERGE_TOL));
+        for other in [&section, &moved, &tilted] {
+            assert!(!circle_is_ellipse(&circle, other, MERGE_TOL));
+            assert!(!circle_is_ellipse(other, &circle, MERGE_TOL));
+        }
+        assert!(!circle_is_ellipse(&circle, &circle, MERGE_TOL));
+
+        // These curves share the two ends of a diameter, yet the tilt
+        // separates their midpoints by 5e-7 model units.
+        let rim = EdgeCurve::Circle(Circle3D::new(centre, normal, 1000.0).unwrap());
+        let large = EdgeCurve::Ellipse(
+            Ellipse3D::new(centre, Vec3::new(0.0, 5e-10, 1.0), 1000.0, 1000.0).unwrap(),
+        );
+        assert!(!circle_is_ellipse(&rim, &large, MERGE_TOL));
+        assert!(!circle_is_ellipse(&large, &rim, MERGE_TOL));
+    }
 
     /// A whole torus is bounded by its exact reach, `R·|(x·e, y·e)| + r`
     /// along each axis `e`. A ring of radius 1e5 tilted by 1e-8 about x

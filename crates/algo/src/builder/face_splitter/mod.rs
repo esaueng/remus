@@ -11010,23 +11010,13 @@ pub fn interior_point_3d(sub_face: &SplitSubFace, frame: Option<&PlaneFrame>) ->
     // cavity face on a Cut). Snap v to the axial midpoint, which is interior
     // between the two bounding circles at the sampled u. Mirrors the
     // sphere-cap fix above.
+    // Prefer a clear local chord if the middle meets the boundary. See
+    // `axial_middle_sample`.
     if matches!(
         &sub_face.surface,
         FaceSurface::Cone(_) | FaceSurface::Cylinder(_)
-    ) && !pts_2d.is_empty()
-    {
-        let v_min = pts_2d.iter().map(|p| p.y()).fold(f64::INFINITY, f64::min);
-        let v_max = pts_2d
-            .iter()
-            .map(|p| p.y())
-            .fold(f64::NEG_INFINITY, f64::max);
-        let range = v_max - v_min;
-        if range > 1e-9 {
-            let margin = 0.05 * range;
-            if interior_uv.y() < v_min + margin || interior_uv.y() > v_max - margin {
-                interior_uv = Point2::new(interior_uv.x(), 0.5 * (v_min + v_max));
-            }
-        }
+    ) {
+        interior_uv = super::classify_2d::axial_middle_sample(interior_uv, &pts_2d);
     }
 
     // Sphere cap fix: sphere sub-faces with degenerate UV boundaries (thin
