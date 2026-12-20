@@ -3303,8 +3303,9 @@ fn tessellate_revolved_wall_stored(
     let band_handled = band == BandOutcome::Meshed;
     // A point-tipped cone has only one rim, so the two-rim band path
     // declines it. The apex fan also qualifies a connected full-turn
-    // mixed rim, preserving its shared side-wall section vertices.
-    let apex_handled = band_eligible
+    // mixed rim, preserving its shared side-wall section vertices, and an
+    // oblique section's conics winding once round the apex.
+    let apex_handled = !band_handled
         && tessellate_cone_apex_fan_shared(
             topo,
             face_data,

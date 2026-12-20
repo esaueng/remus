@@ -3029,6 +3029,26 @@ impl FaceExtent {
         }
     }
 
+    /// Whether `p` projects past either end of a cylinder or cone extent's
+    /// `v` band by more than `band`, with no margin credited. Only a caller
+    /// that has proved the band is the face's exact `v` range (see
+    /// [`revolved_rims::bounded_by_parallels_and_rulings`]) may read this as
+    /// off the face; any other extent answers `false`.
+    fn past_v_band(&self, p: Point3, band: f64) -> bool {
+        let Self::Analytic {
+            surface: surface @ (FaceSurface::Cylinder(_) | FaceSurface::Cone(_)),
+            v0,
+            v1,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        surface
+            .project_point(p)
+            .is_some_and(|(_, v)| v < *v0 - band || v > *v1 + band)
+    }
+
     /// Plane extents: is `p` inside the boundary polygon, or ON a boundary
     /// (outer or hole rim) within `band`? Unlike [`Self::contains`], NO
     /// margin credit is given to points genuinely outside — that band is
@@ -7026,6 +7046,9 @@ fn trim_ellipse_to_boundary_crossings_impl(
     // Walk consecutive crossing pairs (including the wrap-around segment).
     // Emit an arc for each interval the gate keeps.
     let plan = certificate.plan(&t_pts);
+    let exact_band =
+        revolved_rims::bounded_by_parallels_and_rulings(topo, analytic_face, analytic_surf, tol)
+            .is_ok_and(|exact| exact);
     let mut arcs = Vec::new();
     let mut kept_spans = Vec::new();
     let m = t_pts.len();
@@ -7043,7 +7066,16 @@ fn trim_ellipse_to_boundary_crossings_impl(
         } else {
             (ext_b, ext_a)
         };
-        let elsewhere = if !partner_extent.contains(mid) {
+        // The partner's rims and rulings were split points above, so when
+        // they are its whole boundary a span lies wholly on it or wholly
+        // past a rim, and its midpoint decides which against the exact
+        // band. The extent's margin (1 % of the band) would keep a span
+        // that runs past a rim from a crossing of the planar face's outline
+        // with the unbounded carrier, a piece of no face that the cone or
+        // cylinder face then cannot partition.
+        let elsewhere = if !partner_extent.contains(mid)
+            || (exact_band && partner_extent.past_v_band(mid, tol.linear * 10.0))
+        {
             plane_section_certificate::Elsewhere::Off
         } else if off_face(mid) || !plane_extent.contains(mid) {
             plane_section_certificate::Elsewhere::OffThePlane

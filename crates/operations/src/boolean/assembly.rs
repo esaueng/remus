@@ -2084,6 +2084,71 @@ pub(super) fn validate_boolean_result_with_tolerance(
     solid: SolidId,
     tolerance: remus_math::tolerance::Tolerance,
 ) -> Result<(), crate::OperationsError> {
+    validate_boolean_result_checked(topo, solid, tolerance, Lumps::One)
+}
+
+/// [`validate_boolean_result_with_tolerance`] for the multi-region
+/// acceptance, whose result may hold several lumps in its outer shell.
+///
+/// The pointed-cone topology check then excuses the outer shell's
+/// connectivity issue alone, and only once the outer shell's face components
+/// are proven disjoint pieces again here (at least two, none inside or
+/// crossing another). Any other issue, a disconnected cavity shell's among
+/// them, still refuses.
+pub(super) fn validate_disjoint_lumps_result(
+    topo: &Topology,
+    solid: SolidId,
+    tolerance: remus_math::tolerance::Tolerance,
+) -> Result<(), crate::OperationsError> {
+    validate_boolean_result_checked(topo, solid, tolerance, Lumps::ProvenDisjoint)
+}
+
+/// How many lumps the outer shell of a strictly validated result may hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lumps {
+    /// One connected outer shell, as the check crate requires.
+    One,
+    /// Several, once [`super::components_are_disjoint_pieces`] proves them
+    /// apart.
+    ProvenDisjoint,
+}
+
+/// The issues of a pointed-cone result's native validation that refuse it.
+///
+/// Under [`Lumps::ProvenDisjoint`] the outer shell's connectivity issue is
+/// dropped when, and only when, its face components are at least two and
+/// proven disjoint pieces; every other issue is kept.
+fn refusing_issues(
+    topo: &Topology,
+    solid: SolidId,
+    issues: Vec<remus_check::validate::ValidationIssue>,
+    lumps: Lumps,
+) -> Result<Vec<remus_check::validate::ValidationIssue>, crate::OperationsError> {
+    use remus_check::validate::{CheckId, EntityRef, Severity};
+    let outer = topo.solid(solid)?.outer_shell();
+    let excusable = |issue: &remus_check::validate::ValidationIssue| {
+        issue.check == CheckId::ShellConnected
+            && matches!(issue.entity, EntityRef::Shell(shell) if shell == outer)
+    };
+    let mut refusing: Vec<_> = issues
+        .into_iter()
+        .filter(|issue| issue.severity == Severity::Error)
+        .collect();
+    if lumps == Lumps::ProvenDisjoint && refusing.iter().any(excusable) {
+        let components = face_components(topo, solid);
+        if components.len() >= 2 && super::components_are_disjoint_pieces(topo, &components) {
+            refusing.retain(|issue| !excusable(issue));
+        }
+    }
+    Ok(refusing)
+}
+
+fn validate_boolean_result_checked(
+    topo: &Topology,
+    solid: SolidId,
+    tolerance: remus_math::tolerance::Tolerance,
+    lumps: Lumps,
+) -> Result<(), crate::OperationsError> {
     validate_boolean_result_lenient_with_tolerance(topo, solid, tolerance)?;
 
     // Unclosed wires and non-manifold edges are hard failures here: both
@@ -2177,6 +2242,9 @@ pub(super) fn validate_boolean_result_with_tolerance(
     // opening on the box floor was accepted as Exact with a self-crossing
     // wire. Check the native topology contract whenever the retained cone
     // reaches its apex; the regular fallback policy handles any refusal.
+    // A cut through the point leaves several lumps in the outer shell; only
+    // the multi-region acceptance may let them through, and only once they
+    // are proven disjoint (see [`refusing_issues`]).
     let has_apex = remus_topology::explorer::solid_faces(topo, solid)?
         .iter()
         .any(|&fid| {
@@ -2207,8 +2275,9 @@ pub(super) fn validate_boolean_result_with_tolerance(
                 ..Default::default()
             },
         )?;
-        if !report.is_valid() {
-            log::debug!("pointed-cone result rejected: {:?}", report.issues);
+        let refusing = refusing_issues(topo, solid, report.issues, lumps)?;
+        if !refusing.is_empty() {
+            log::debug!("pointed-cone result rejected: {refusing:?}");
             return Err(crate::OperationsError::InvalidInput {
                 reason: "pointed-cone boolean result violates native topology validation".into(),
             });
@@ -4085,6 +4154,8 @@ fn pcurve_binormal(
     perp * (1.0 / perp_len)
 }
 
+#[cfg(test)]
+mod lump_validation_tests;
 #[cfg(test)]
 mod span_tests;
 

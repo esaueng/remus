@@ -1110,12 +1110,21 @@ fn expand_cylinder_patch(
 /// for a fixed angle, so, as for the cylinder, the union of the arc's box at
 /// the two end slices is exact. Each slice is a ring of radius `v·cos a`
 /// centred `v·sin a` up the axis.
+///
+/// A cap holding the apex with no edge reaching it (the point of a cone an
+/// oblique cut leaves, see [`remus_check::util::cone_face_may_hold_apex`])
+/// spans the rulings from its rim to the apex, past the slant range of its
+/// boundary: the apex joins its box, which then holds every such ruling. A
+/// face that cannot be read counts as such a cap.
 fn expand_cone_patch(
     topo: &Topology,
     aabb: &mut Aabb3,
     face_id: FaceId,
     cone: &remus_math::surfaces::ConicalSurface,
 ) {
+    if remus_check::util::cone_face_may_hold_apex(topo, face_id).unwrap_or(true) {
+        aabb_include(aabb, cone.apex());
+    }
     let Some(mut domain) = ruled_patch_domain(topo, face_id, |p| cone.project_point(p)) else {
         return;
     };
@@ -1543,6 +1552,68 @@ mod tests {
         }
         assert!(nurbs_trim_samples_per_edge(NURBS_TRIM_SAMPLE_BUDGET + 1).is_none());
         assert!(nurbs_trim_samples_per_edge(usize::MAX).is_none());
+    }
+
+    /// The point of a pointed cone left above an oblique cut is one cone
+    /// face bounded by a closed ellipse, with no edge reaching the apex: the
+    /// face's box, the solid's box and the conservative box all reach the
+    /// apex, which the box of the face's boundary alone misses.
+    #[test]
+    fn cone_cap_boxes_reach_the_apex() {
+        use remus_math::mat::Mat4;
+        let mut topo = Topology::new();
+        let cone = crate::primitives::make_cone(&mut topo, 2.0, 0.0, 6.0).unwrap();
+        let side = 8.0;
+        let tool = crate::primitives::make_box(&mut topo, side, side, side).unwrap();
+        let (s, c) = 0.3_f64.sin_cos();
+        let (x, y, z) = ([c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c]);
+        let top = [0.4, 0.0, 3.0];
+        let o: [f64; 3] =
+            std::array::from_fn(|i| top[i] - side * z[i] - 0.5 * side * (x[i] + y[i]));
+        let frame = Mat4([
+            [x[0], y[0], z[0], o[0]],
+            [x[1], y[1], z[1], o[1]],
+            [x[2], y[2], z[2], o[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ]);
+        crate::transform::transform_solid(&mut topo, tool, &frame).unwrap();
+        let tip =
+            crate::boolean::boolean(&mut topo, crate::boolean::BooleanOp::Cut, cone, tool).unwrap();
+        let faces = remus_topology::explorer::solid_faces(&topo, tip).unwrap();
+        let (cap, apex) = faces
+            .iter()
+            .find_map(|&f| match topo.face(f).unwrap().surface() {
+                FaceSurface::Cone(cone) => Some((f, cone.apex())),
+                FaceSurface::Plane { .. }
+                | FaceSurface::Nurbs(_)
+                | FaceSurface::Cylinder(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_) => None,
+            })
+            .unwrap();
+        assert!(remus_check::util::cone_face_may_hold_apex(&topo, cap).unwrap());
+        assert!(
+            !face_set_vertex_bounding_box(&topo, &[cap])
+                .unwrap()
+                .contains_point(apex)
+        );
+        for (what, aabb) in [
+            ("face", face_set_bounding_box(&topo, &[cap]).unwrap()),
+            ("solid", solid_bounding_box(&topo, tip).unwrap()),
+            (
+                "conservative",
+                conservative_solid_bounding_box(&topo, tip).unwrap(),
+            ),
+            (
+                "conservative face set",
+                conservative_face_set_bounding_box(&topo, &faces).unwrap(),
+            ),
+        ] {
+            assert!(
+                aabb.contains_point(apex),
+                "{what} box {aabb:?} misses {apex:?}"
+            );
+        }
     }
 
     #[test]

@@ -26,7 +26,9 @@ pub(crate) use assembly::{
     assemble_solid_mixed_rewired, assemble_solid_mixed_with_history,
     assemble_solid_mixed_with_history_and_curves,
 };
-use assembly::{validate_boolean_result, validate_boolean_result_with_tolerance};
+use assembly::{
+    validate_boolean_result, validate_boolean_result_with_tolerance, validate_disjoint_lumps_result,
+};
 pub use nary::{
     NaryFuseRegion, NaryFuseResult, OperandDisposition, fuse_body_regions, fuse_regions,
 };
@@ -1247,12 +1249,18 @@ fn boolean_with_context_impl(
         && context.budgets == remus_math::context::WorkBudgets::default()
         && context.cancellation.is_none();
 
+    // An operand with a cone cap no edge reaches takes no exact route (see
+    // `holds_unreached_cone_apex`): the relation below refuses it or
+    // discloses the fallback, so none of the routes before it may run.
+    let unreached_apex = holds_unreached_cone_apex(topo, a) || holds_unreached_cone_apex(topo, b);
+
     // A straight drilled hole — through two parallel planar faces, or blind
     // into one — clear of the rest of the blank, is built by local surgery
     // instead of re-running the GFA over every face (see `local_cut`). It
     // proves its own cell and declines — changing nothing — for every other
     // pair.
     if op == BooleanOp::Cut
+        && !unreached_apex
         && let Some(result) = local_cut::try_local_hole(topo, a, b, tol)?
     {
         crate::performance::bump_boolean_route(crate::performance::BooleanRoute::LocalCutSuccess);
@@ -1261,7 +1269,9 @@ fn boolean_with_context_impl(
 
     // Opt-in: a boolean whose tool reaches only part of the blank runs the
     // GFA on that part and splices it back onto the rest (see `store_local`).
-    if let Some(result) = store_local::try_store_local_boolean(topo, op, a, b, context)? {
+    if !unreached_apex
+        && let Some(result) = store_local::try_store_local_boolean(topo, op, a, b, context)?
+    {
         return Ok(result);
     }
 
@@ -1276,7 +1286,9 @@ fn boolean_with_context_impl(
         let ca = try_build_analytic_classifier_with_tolerance(topo, a, tol);
         let cb = try_build_analytic_classifier_with_tolerance(topo, b, tol);
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(result) = polar::try_boolean(topo, op, [a, b], [ca.as_ref(), cb.as_ref()], tol)
+        if !unreached_apex
+            && let Some(result) =
+                polar::try_boolean(topo, op, [a, b], [ca.as_ref(), cb.as_ref()], tol)
         {
             return result;
         }
@@ -2170,7 +2182,7 @@ fn finish_boolean(
                     && closed_manifold
                     && operands_are_represented(topo, op, result, a, b, tol)
                     && result_within_operand_bounds(topo, op, result, a, b, tol)
-                    && validate_boolean_result_with_tolerance(topo, result, tol).is_ok()
+                    && validate_disjoint_lumps_result(topo, result, tol).is_ok()
                     && material_ok(topo)
                 {
                     refuse_tangent_line_contact(topo, op, a, b, result, context)?;
@@ -2205,7 +2217,7 @@ fn finish_boolean(
             }
             log::warn!(
                 "GFA result not accepted in {:.1}ms (faces={result_faces}, \
-                 validate={:?}), falling back",
+                 single-shell validation={:?}), falling back",
                 timer_elapsed_ms(gfa_start),
                 validate_boolean_result_with_tolerance(topo, result, tol).err()
             );
@@ -2714,7 +2726,14 @@ fn fuse_cluster_with_context(
             reason: "fuse_cluster requires a non-empty cluster".into(),
         });
     };
-    if cluster.len() >= 3 {
+    // A member with a cone cap no edge reaches takes the sequential fuse,
+    // whose every step refuses it or discloses the fallback (see
+    // `holds_unreached_cone_apex`); the single-pass arrangement would not.
+    if cluster.len() >= 3
+        && !cluster
+            .iter()
+            .any(|&solid| holds_unreached_cone_apex(topo, solid))
+    {
         // A dropped section chain in the single-pass arrangement declines to
         // the sequential fuse, whose every step carries the drop check.
         let drops = remus_algo::gfa::SectionDropScope::enter();
@@ -5233,7 +5252,14 @@ fn containment_hull(topo: &Topology, solid: SolidId) -> Option<Vec<Point3>> {
                 remus_geometry::bounds::surface::cylinder_slab_bounds(cylinder, lo, hi)
             }
             FaceSurface::Cone(cone) => {
-                let (lo, hi) = boundary_axial_range(topo, &edges, cone.apex(), cone.axis())?;
+                let (mut lo, mut hi) =
+                    boundary_axial_range(topo, &edges, cone.apex(), cone.axis())?;
+                // A cap holding the apex reaches past its boundary's range
+                // to the apex, at axial zero.
+                if remus_check::util::cone_face_may_hold_apex(topo, fid).unwrap_or(true) {
+                    lo = lo.min(0.0);
+                    hi = hi.max(0.0);
+                }
                 let axial_scale = cone.half_angle().sin();
                 remus_geometry::bounds::surface::cone_slab_bounds(
                     cone,
@@ -5258,6 +5284,26 @@ fn containment_hull(topo: &Topology, solid: SolidId) -> Option<Vec<Point3>> {
         points.extend(bound_corners(bound.aabb()));
     }
     (!points.is_empty()).then_some(points)
+}
+
+/// Whether a face of `solid` is a cone patch that may hold its apex while
+/// none of its edges reaches it (the point of a cone a plane cut off after
+/// the seam to the apex was cut away). The boolean engine bounds, charts
+/// and classifies a cone face by its boundary alone (its section boxes, its
+/// `v` band, its ray trims), which such a face breaks: the apex lies past
+/// every boundary sample. A pair holding one takes no exact route, so its
+/// boolean is refused or disclosed as approximate rather than built wrong.
+/// An unreadable face counts as holding one.
+fn holds_unreached_cone_apex(topo: &Topology, solid: SolidId) -> bool {
+    let Ok(faces) = remus_topology::explorer::solid_faces(topo, solid) else {
+        return true;
+    };
+    faces.into_iter().any(|fid| {
+        topo.face(fid).map_or(true, |face| {
+            matches!(face.surface(), FaceSurface::Cone(_))
+                && remus_check::util::cone_face_may_hold_apex(topo, fid).unwrap_or(true)
+        })
+    })
 }
 
 /// A strict gap between complete, finite geometry bounds proves that even
@@ -6234,6 +6280,8 @@ fn detect_trivial_relation(
         a_in_b,
         b_in_a,
         uncertified_carrier_relation: uncertified_carrier_pair
+            || holds_unreached_cone_apex(topo, a)
+            || holds_unreached_cone_apex(topo, b)
             || (!a_in_b
                 && !b_in_a
                 && (ambiguous_torus_enclosure(topo, a, b, cb, tol)
