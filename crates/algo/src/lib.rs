@@ -61,12 +61,3 @@ pub use pave_filler::curved_section_clip::{
 pub(crate) mod ds;
 pub(crate) mod pave_filler;
 pub(crate) mod periodic_chart;
-
-/// The order of this crate's hot `f64` sorts: `partial_cmp`, incomparable
-/// pairs (NaN) taken as equal. Passed as one function item, those sorts share
-/// one instantiation of the standard sort, where a closure at each call site
-/// compiled a copy of the sort apiece.
-#[allow(clippy::trivially_copy_pass_by_ref)] // `sort_by` passes references.
-pub(crate) fn partial_order(a: &f64, b: &f64) -> std::cmp::Ordering {
-    a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-}

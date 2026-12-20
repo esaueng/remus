@@ -179,11 +179,36 @@ pub mod tolerance;
 pub mod traits;
 pub mod vec;
 
-/// The order of this crate's hot `f64` sorts: `partial_cmp`, incomparable
-/// pairs (NaN) taken as equal. Passed as one function item, those sorts share
-/// one instantiation of the standard sort, where a closure at each call site
-/// compiled a copy of the sort apiece.
-#[allow(clippy::trivially_copy_pass_by_ref)] // `sort_by` passes references.
-pub(crate) fn partial_order(a: &f64, b: &f64) -> std::cmp::Ordering {
-    a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+/// Sorts `values` ascending in the order of the kernel's hot `f64` sorts.
+///
+/// Values compare by `partial_cmp`, incomparable pairs (NaN) taken as equal,
+/// in the standard stable sort (so equal values keep their order).
+///
+/// One non-generic function, so every crate's hot `f64` sorts share one
+/// instantiation of the standard sort, where a comparator in each crate
+/// compiled a copy of the sort apiece (release builds share no generic code
+/// between crates).
+#[inline(never)]
+pub fn sort_by_partial_order(values: &mut [f64]) {
+    // hot: the hot `f64` sorts of math, algo and operations (the measured
+    // call sites carry their own evidence).
+    #[allow(clippy::disallowed_methods)]
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+}
+
+/// Sorts `(key, index)` pairs by `key`, then by `index`.
+///
+/// Keys compare in `f64::total_cmp` order, ties broken by `index`: a total
+/// order under which only identical pairs compare equal, so the unstable
+/// sort's result is determined (it is the stable sort's).
+///
+/// One non-generic function, so the hot keyed-index sorts of math and check
+/// share one instantiation of the standard unstable sort, where each crate
+/// compiled a copy of its own.
+#[inline(never)]
+pub fn sort_keyed_indices(pairs: &mut [(f64, usize)]) {
+    // hot: the CDT's collinear-vertex hits and check's sampled-trim segment
+    // starts (their call sites carry the measured evidence).
+    #[allow(clippy::disallowed_methods)]
+    pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
 }

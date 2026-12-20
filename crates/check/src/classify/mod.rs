@@ -163,8 +163,13 @@ impl ClassifySource for OneShotSource<'_> {
 /// # Errors
 ///
 /// Returns an error if the source's topology lookups fail.
+///
+/// Takes the source as a trait object, so the loop compiles once for every
+/// source rather than once per source type; each source call does a whole
+/// boundary test or ray cast, far more than the indirect call.
+#[inline(never)]
 pub(crate) fn classify_point_with_source(
-    source: &impl ClassifySource,
+    source: &dyn ClassifySource,
     point: Point3,
     options: &ClassifyOptions,
 ) -> Result<PointClassification, CheckError> {

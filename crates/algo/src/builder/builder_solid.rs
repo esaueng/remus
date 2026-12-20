@@ -6187,8 +6187,9 @@ fn merge_duplicate_edges(
         // Deduplicate edge IDs (same edge may appear multiple times from different faces)
         let mut unique: Vec<EdgeId> = edge_ids.clone();
         // hot: 65,536+ calls in one criterion --test + native perf pass.
-        #[allow(clippy::disallowed_methods)]
-        unique.sort_by_key(|e| e.index());
+        // Equal handles are the same edge, so the shared unstable sort leaves
+        // the vector as the stable sort did.
+        remus_topology::edge::sort_edge_ids(&mut unique);
         unique.dedup();
 
         if unique.len() < 2 {
@@ -6682,8 +6683,9 @@ fn remove_doubled_faces(
             }
         }
         // hot: 19,079+ calls, n up to 368 in one criterion --test + native perf pass.
-        #[allow(clippy::disallowed_methods)]
-        key.sort_by_key(|e| e.index());
+        // Equal handles are the same edge, so the shared unstable sort leaves
+        // the vector as the stable sort did.
+        remus_topology::edge::sort_edge_ids(&mut key);
         groups.entry(key).or_default().push(fi);
     }
 

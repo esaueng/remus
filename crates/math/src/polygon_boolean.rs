@@ -494,8 +494,7 @@ fn split_polygon(
         // Snap-deduplicate parameters and clamp to the open interval.
         params.retain(|&t| t > 0.0 && t < 1.0);
         // hot: 4,096+ calls in one criterion --test + native perf pass.
-        #[allow(clippy::disallowed_methods)]
-        params.sort_by(crate::partial_order);
+        crate::sort_by_partial_order(&mut params);
         dedup_params(&mut params, a1, a2, tol);
 
         // Emit sub-edges between consecutive break points.

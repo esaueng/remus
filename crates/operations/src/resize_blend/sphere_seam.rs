@@ -874,9 +874,10 @@ pub(super) fn heal_cylinder_sphere_band(
     let live_edges: BTreeSet<_> = remus_topology::explorer::solid_edges(topo, sharp_solid)?
         .into_iter()
         .collect();
-    let live_vertices: BTreeSet<_> = remus_topology::explorer::solid_vertices(topo, sharp_solid)?
-        .into_iter()
-        .collect();
+    // By insertion: `BTreeSet::from_iter` would sort first, compiling a copy
+    // of the standard sort for vertex handles.
+    let mut live_vertices = BTreeSet::new();
+    live_vertices.extend(remus_topology::explorer::solid_vertices(topo, sharp_solid)?);
     let mut boundary_history = Vec::new();
     let edge_sources: BTreeMap<_, _> = copied
         .edge_map

@@ -2532,8 +2532,7 @@ fn sorted_edge_vertices(
     mut edge_ids: Vec<EdgeId>,
 ) -> Result<(Vec<VertexId>, Vec<EdgeId>), crate::OperationsError> {
     // hot: 5,120+ calls, ~559,000 n*log2(n) work in one criterion --test + native perf pass.
-    #[allow(clippy::disallowed_methods)]
-    edge_ids.sort_unstable();
+    remus_topology::edge::sort_edge_ids(&mut edge_ids);
     edge_ids.dedup();
     let mut vertex_ids = Vec::with_capacity(edge_ids.len().saturating_mul(2));
     for &eid in &edge_ids {

@@ -533,8 +533,7 @@ fn entries_by_start(segments: &[Segment], shifts: &[f64]) -> Vec<(usize, f64)> {
     // hot: once per sampled trim read, over every segment; the comparator
     // sort was most of a helical gear's certification. Keys are distinct
     // (the index breaks ties), so the unstable sort's order is determined.
-    #[allow(clippy::disallowed_methods)]
-    base.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+    remus_math::sort_keyed_indices(&mut base);
     let mut entries = Vec::with_capacity(base.len() * shifts.len());
     let mut cursors = vec![0_usize; shifts.len()];
     loop {

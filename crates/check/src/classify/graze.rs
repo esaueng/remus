@@ -122,8 +122,7 @@ impl BoundarySkeleton {
             }
         }
         // hot: 11,264+ calls, ~1,239,000 n*log2(n) work, n up to 120 in one criterion --test + native perf pass.
-        #[allow(clippy::disallowed_methods)]
-        ids.sort_unstable();
+        remus_topology::edge::sort_edge_ids(&mut ids);
         ids.dedup();
 
         // Unpadded boxes first: the margin scales with their union.
