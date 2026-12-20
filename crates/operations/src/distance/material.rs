@@ -15,6 +15,8 @@ mod convex;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod interference;
 mod point;
+#[cfg(not(target_arch = "wasm32"))]
+mod prism;
 mod revolved;
 pub use point::{point_to_material_distance, points_to_material_distance};
 
@@ -48,7 +50,17 @@ pub fn material_distance(
 ) -> Result<DistanceResult, OperationsError> {
     let a = Body::prepare(topo, solid_a)?;
     let b = Body::prepare(topo, solid_b)?;
-    prepared_distance(topo, solid_a, solid_b, &a, &b)
+    let result = prepared_distance(topo, solid_a, solid_b, &a, &b);
+    // Straight spline prisms (planar caps, freeform walls) have no certified
+    // boundary minimum. Only after that refusal, a proven common interior
+    // point settles overlap. Anything unproven keeps the original refusal.
+    #[cfg(not(target_arch = "wasm32"))]
+    if result.is_err()
+        && let Ok(Some(p)) = prism::shared_interior(topo, (solid_a, &a), (solid_b, &b))
+    {
+        return Ok(common(p));
+    }
+    result
 }
 
 fn prepared_distance(

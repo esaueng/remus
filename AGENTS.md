@@ -849,6 +849,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Differential geometry of oriented trimmed solid boundaries and finite ruled bands with circular rims | `distance/boundary.rs`, `distance/boundary/band.rs` |
 | Native boundary normals and curvature on regular rational Bézier patches and incident planes | `distance/boundary/bezier.rs`, `distance/boundary/bezier/proof.rs`, `distance/boundary/bezier/trim.rs`, `distance/boundary/bezier/tests.rs` |
 | Closed-material clearance, containment witnesses, and batched point projection | `distance/material.rs`, `distance/material/point.rs` |
+| Native material distance from a certified shared interior point of spline prisms | `distance/material/prism.rs`, `distance/material/prism/tests.rs` |
 | Material distance between complete cylinders, frusta and cones on parallel axes | `distance/material/revolved.rs` |
 | Certified gaps between separated balls, frustums and small convex polyhedra, and between a ball and a ring torus (native) | `distance/material/convex.rs` |
 | Native solid interference, material gap and shared volume | `distance/material/interference.rs`, `boolean/interference.rs`, `boolean/interference/tests.rs` |
