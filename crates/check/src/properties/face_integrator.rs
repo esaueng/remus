@@ -1592,6 +1592,73 @@ fn integrate_face_impl(
             }
             let full = ((0.0, std::f64::consts::TAU), (0.0, std::f64::consts::TAU));
             let project = |p| crate::classify::boundary::torus_uv(s, p);
+            // A perforated torus's paired parallel and meridian form the
+            // chart's seams. Near a horn pole the meridian's projected
+            // u is ill-conditioned. Its samples can
+            // widen the chart beyond one turn and prevent the pockets from
+            // being aligned. Use the two complete seam cycles to establish
+            // the exact chart, and project only the actual trimming loops.
+            if !face.inner_wires().is_empty()
+                && crate::classify::boundary::paired_horn_seams(
+                    topo,
+                    s,
+                    topo.wire(face.outer_wire())?,
+                )?
+            {
+                use std::f64::consts::PI;
+                // Cut the tube at the pole. A regular pocket cannot cross
+                // this cut. Keep each loop whole, including its junctions,
+                // so its curved limits match the complementary patch.
+                let mut uv = build_face_uv(
+                    topo,
+                    face_id,
+                    |p| {
+                        let (u, v) = project(p);
+                        (u, unwrap_angle(0., v))
+                    },
+                    Some(Outline::default()),
+                    true,
+                    true,
+                    false,
+                )?;
+                uv.align_pockets_u(full.0);
+                // A winding or collapsed wire may have been omitted. Every
+                // retained loop must close in this chart, including the
+                // last step which sequential unwrapping does not visit.
+                let regular = |pocket: &UvLoop| {
+                    let (Some(first), Some(last)) = (pocket.points.first(), pocket.points.last())
+                    else {
+                        return false;
+                    };
+                    (first.y() - last.y()).abs() < PI
+                        && (first.x() - last.x()).abs() < PI
+                        && pocket
+                            .points
+                            .iter()
+                            .all(|p| p.y().abs() < PI && (p.x() - pocket.u_center).abs() < PI)
+                };
+                if uv.pockets.len() != face.inner_wires().len()
+                    || !uv.pockets.iter().all(regular)
+                    || !separate_horn_pockets(topo, face, s)?
+                {
+                    return Err(CheckError::IntegrationFailed(
+                        "unresolved pocket on a perforated horn torus".into(),
+                    ));
+                }
+                return by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    integrate_with_trimming::<_, AREA_ONLY>(
+                        s,
+                        full.0,
+                        (-PI, PI),
+                        rule,
+                        sign,
+                        &uv,
+                        PatchScale::ANGULAR,
+                    )
+                );
+            }
             let ((mut u_range, mut v_range), outline) =
                 face_uv_bounds(topo, face_id, &project, true, true, full)?;
             // A torus is periodic in `v` as well, so the trimming boundary has
@@ -2904,7 +2971,7 @@ struct FaceUv {
 }
 
 impl FaceUv {
-    /// Place each sphere pocket within one turn of the integration window,
+    /// Place each pocket within one turn of the integration window,
     /// so the trim's neighbouring periodic images cover both sides of its cut.
     fn align_pockets_u(&mut self, u_bounds: (f64, f64)) {
         let center = f64::midpoint(u_bounds.0, u_bounds.1);
@@ -2917,6 +2984,86 @@ impl FaceUv {
             pocket.u_center = lifted;
         }
     }
+}
+
+/// Projecting to a horn torus preserves azimuth and the sign of axial
+/// height. Separate each pair of holes by the equator or by disjoint
+/// azimuth sectors. A sector narrower than half a turn is a convex cone:
+/// bounding the poles bounds a complete positive-weight rational spline.
+/// Touching, nested or unresolved holes must not be subtracted as a union.
+fn separate_horn_pockets(
+    topo: &Topology,
+    face: &Face,
+    t: &remus_math::surfaces::ToroidalSurface,
+) -> Result<bool, CheckError> {
+    use std::f64::consts::PI;
+    struct Sector {
+        upper: bool,
+        lower: bool,
+        azimuth: Option<(f64, f64)>,
+    }
+    if face.inner_wires().len() < 2 {
+        return Ok(true);
+    }
+    let mut sectors: Vec<Sector> = Vec::new();
+    for &id in face.inner_wires() {
+        let mut start = None;
+        let mut angular = true;
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut upper, mut lower) = (true, true);
+        for oe in topo.wire(id)?.edges() {
+            let e = topo.edge(oe.edge())?;
+            let EdgeCurve::NurbsCurve(curve) = e.curve() else {
+                return Ok(false);
+            };
+            curve.validate()?;
+            let tol = e
+                .effective_tolerance(topo.vertex(e.start())?.tolerance())
+                .max(topo.vertex(e.end())?.tolerance());
+            for &p in curve.control_points() {
+                let delta = p - t.center();
+                let height = delta.dot(t.z_axis());
+                let band = tol + 64. * f64::EPSILON * (delta.length() + t.major_radius());
+                upper &= height > band;
+                lower &= height < -band;
+                let (x, y) = (delta.dot(t.x_axis()), delta.dot(t.y_axis()));
+                let rho = x.hypot(y);
+                if !rho.is_finite() || !band.is_finite() || !height.is_finite() {
+                    return Ok(false);
+                }
+                // A pole on the axis invalidates only the angular proof.
+                // Keep checking heights over the entire control hull.
+                if rho <= band {
+                    angular = false;
+                    continue;
+                }
+                let angle = y.atan2(x);
+                let u = unwrap_angle(*start.get_or_insert(angle), angle);
+                let du = (band / rho).asin();
+                lo = lo.min(u - du);
+                hi = hi.max(u + du);
+            }
+        }
+        let azimuth =
+            (angular && hi >= lo && hi - lo < PI).then(|| (f64::midpoint(lo, hi), (hi - lo) * 0.5));
+        for other in &sectors {
+            if (upper && other.lower) || (lower && other.upper) {
+                continue;
+            }
+            let (Some((u, du)), Some((v, dv))) = (azimuth, other.azimuth) else {
+                return Ok(false);
+            };
+            if (unwrap_angle(u, v) - u).abs() <= du + dv {
+                return Ok(false);
+            }
+        }
+        sectors.push(Sector {
+            upper,
+            lower,
+            azimuth,
+        });
+    }
+    Ok(true)
 }
 
 /// Bring nonwrapping torus pockets into an already resolved one-period chart.
@@ -8256,6 +8403,47 @@ mod tests {
 
     use super::*;
     use remus_math::vec::{Point3, Vec3};
+
+    #[test]
+    fn horn_pocket_axis_pole_only_disables_angular_separation() {
+        use remus_math::{nurbs::curve::NurbsCurve, surfaces::ToroidalSurface};
+        use remus_topology::{
+            edge::Edge,
+            vertex::Vertex,
+            wire::{OrientedEdge, Wire},
+        };
+        // Isolate the control-hull proof. The middle pole is on the axis,
+        // but the curve itself never reaches it.
+        let mut topo = Topology::new();
+        let mut pocket = |z, next| {
+            let p = Point3::new(4., 0., z);
+            let curve = NurbsCurve::new(
+                3,
+                vec![0., 0., 0., 0., 1., 1., 1., 1.],
+                vec![p, Point3::new(0., 0., z), Point3::new(4., 1., next), p],
+                vec![1.; 4],
+            )
+            .unwrap();
+            let v = topo.add_vertex(Vertex::new(p, 1e-7));
+            let e = topo.add_edge(Edge::new(v, v, EdgeCurve::NurbsCurve(curve)));
+            topo.add_wire(Wire::new(vec![OrientedEdge::new(e, true)], true).unwrap())
+        };
+        let (outer, up, down, nearby) = (
+            pocket(0., 0.),
+            pocket(1., 1.),
+            pocket(-1., -1.),
+            pocket(1., 1.),
+        );
+        let after_axis = pocket(-1., 1.);
+        let t = ToroidalSurface::new(Point3::new(0., 0., 0.), 4., 4.).unwrap();
+        let separated = |second| {
+            let face = Face::new(outer, vec![up, second], FaceSurface::Torus(t.clone()));
+            separate_horn_pockets(&topo, &face, &t).unwrap()
+        };
+        assert!(separated(down));
+        assert!(!separated(nearby));
+        assert!(!separated(after_axis));
+    }
 
     // A many-span fitted loop away from the seam, shared by the face with
     // the hole and the patch filling it. Only the trim readers are tested.
