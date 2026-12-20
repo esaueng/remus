@@ -834,6 +834,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | The `u` window of a torus face that is a whole-tube band between two meridians (a circle swept round an arc: two closed meridian circles and one rail about the axis run once each way), read from the rail's own trim; its vertices all lie on one parallel, so the vertex-angle window read no `v` extent and the band measured zero (#2033); a meridian's lean off the axis's plane read as a length on the tube, so a centre rounded 2e8 out keeps the band | `measure/volume/torus_meridian_band.rs` |
 | Fan-read planar caps in `solid_volume`'s face integrals: a half cylinder whose caps' chord errors cancel in closure is declined by the fan bound (it read 1.347e-4 short), a narrow sector within the budget keeps its face integrals (tests) | `measure/volume/fan_chord_bound_tests.rs` |
 | Bitwise volume agreement with independent cylindrical boundary readings (native tests) | `measure/volume/exact_trim_reading_tests.rs` |
+| Volume of revolved circular segments against Pappus, including descending meridian trims (tests) | `measure/volume/semicircle_revolution_tests.rs` |
 | Bounded opt-in exact-content scalar memo for trimmed NURBS face areas | `measure/nurbs_area_memo.rs`, `measure/nurbs_area_memo/tests.rs` |
 | Affine sphere mass, moments, area and containment under placement, shear and reversed trims | `measure/affine_sphere_tests.rs` |
 | 128-bit exact content digest of a single face (handle-free; lets a consumer keep what it derived from faces an edit left untouched) | `measure/face_digest.rs` |

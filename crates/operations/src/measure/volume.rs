@@ -5191,15 +5191,7 @@ fn analytic_torus_signed_volume(
             {
                 let mid = match edge.curve() {
                     remus_topology::edge::EdgeCurve::Circle(circle) => {
-                        let ts = circle.project(sv.point());
-                        let te = circle.project(ev.point());
-                        let fwd = (te - ts).rem_euclid(std::f64::consts::TAU);
-                        let mid_t = if fwd <= std::f64::consts::PI {
-                            ts + fwd * 0.5
-                        } else {
-                            ts - (std::f64::consts::TAU - fwd) * 0.5
-                        };
-                        Some(circle.evaluate(mid_t))
+                        Some(circle_edge_midpoint(edge, circle, sv, ev))
                     }
                     remus_topology::edge::EdgeCurve::NurbsCurve(nc) => {
                         let (t0, t1) = nc.domain();
@@ -5312,6 +5304,59 @@ fn analytic_torus_signed_volume(
     let vol = torus_window_volume(tor, u_range, (v_min, v_max), reference);
 
     Ok(if face.is_reversed() { -vol } else { vol })
+}
+
+/// The middle of a circular edge's own arc.
+///
+/// A stored trim whose ends lie on the edge's two vertices (within their
+/// tolerances and placement roundoff) supplies the arc's middle.
+/// Without one the shorter arc between the vertices is taken. That guess
+/// cannot tell the two halves of a semicircle apart: a revolved profile's
+/// semicircular meridian, copied at the far end of a partial turn and run
+/// down from `π/2` to `−π/2`, ties at exactly `π`, and the forward half
+/// chosen put the middle on the tube's inner equator, so the torus window
+/// read the inner half of the tube (a half turn of a D-shaped profile
+/// measured 2204.8 against Pappus's 3983.0).
+fn circle_edge_midpoint(
+    edge: &remus_topology::edge::Edge,
+    circle: &remus_math::curves::Circle3D,
+    start: &remus_topology::vertex::Vertex,
+    end: &remus_topology::vertex::Vertex,
+) -> Point3 {
+    let (sp, ep) = (start.point(), end.point());
+    if let Some((t0, t1)) = edge.trim() {
+        let span = (t1 - t0).abs();
+        let tol = start
+            .tolerance()
+            .max(end.tolerance())
+            .max(remus_math::tolerance::Tolerance::new().linear);
+        // Allow for independent rounding at the present placement of
+        // the vertex and carrier. We do not know past transforms. Only
+        // extend the match while the whole allowance is a small fraction
+        // of the radius, so it cannot bridge a substantial arc.
+        let scale = |p: Point3| p.x().abs().max(p.y().abs()).max(p.z().abs());
+        let placement = scale(circle.center()).max(circle.radius());
+        let at = |t: f64, p: Point3| {
+            let rounding = 4.0 * f64::EPSILON * placement.max(scale(p));
+            let gap = (circle.evaluate(t) - p).length();
+            gap <= tol || (gap <= tol + rounding && tol + rounding < circle.radius() / 8.0)
+        };
+        if span > 0.0
+            && span < std::f64::consts::TAU
+            && ((at(t0, sp) && at(t1, ep)) || (at(t0, ep) && at(t1, sp)))
+        {
+            return circle.evaluate(f64::midpoint(t0, t1));
+        }
+    }
+    let ts = circle.project(sp);
+    let te = circle.project(ep);
+    let fwd = (te - ts).rem_euclid(std::f64::consts::TAU);
+    let mid_t = if fwd <= std::f64::consts::PI {
+        ts + fwd * 0.5
+    } else {
+        ts - (std::f64::consts::TAU - fwd) * 0.5
+    };
+    circle.evaluate(mid_t)
 }
 
 /// The closed-form divergence integral `(1/3)∬(P − reference)·n dA` over the
@@ -8504,6 +8549,9 @@ mod periodic_winding_tests;
 
 #[cfg(test)]
 mod crossing_cylinder_breakout_tests;
+
+#[cfg(test)]
+mod semicircle_revolution_tests;
 
 #[cfg(test)]
 mod line_circle_cone_tests {
