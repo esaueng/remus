@@ -113,6 +113,82 @@ fn unwrap_uv_boundary(
 /// apex, so the apex — where `u` is undefined — sits at `v = 0`.
 const CONE_APEX_V: f64 = 0.0;
 
+// A perforated whole torus has a fundamental polygon A B A^-1 B^-1.
+// Require both complete seam cycles and their actual inverse uses.
+fn paired_seams(
+    topo: &Topology,
+    t: &remus_math::surfaces::ToroidalSurface,
+    edges: &[remus_topology::wire::OrientedEdge],
+) -> Result<bool, CheckError> {
+    use crate::distance::plane_trim::{CompleteConic, complete_conic_cycle};
+    use remus_math::tolerance::Tolerance;
+    if edges.len() < 4 || !edges.len().is_multiple_of(2) {
+        return Ok(false);
+    }
+    let (first, back) = edges.split_at(edges.len() / 2);
+    let start = first[0].oriented_start(topo.edge(first[0].edge())?);
+    let mut split = 0;
+    for oe in first {
+        split += 1;
+        if oe.oriented_end(topo.edge(oe.edge())?) == start {
+            break;
+        }
+    }
+    let (a, b) = first.split_at(split);
+    let mut meridians = 0;
+    for (cycle, inverse) in [(a, &back[..split]), (b, &back[split..])] {
+        let Some(CompleteConic::Circle(c)) =
+            complete_conic_cycle(topo, cycle.iter().copied(), true)?
+        else {
+            return Ok(false);
+        };
+        if cycle[0].oriented_start(topo.edge(cycle[0].edge())?) != start
+            || cycle
+                .iter()
+                .zip(inverse.iter().rev())
+                .any(|(x, y)| x.edge() != y.edge() || x.is_forward() == y.is_forward())
+        {
+            return Ok(false);
+        }
+        if c.normal().dot(t.z_axis()).abs() <= Tolerance::new().angular {
+            meridians += 1;
+        } else if c.normal().cross(t.z_axis()).length() > Tolerance::new().angular {
+            return Ok(false);
+        }
+    }
+    Ok(meridians == 1)
+}
+
+/// Recognize the two doubled seam cycles of a perforated horn torus.
+/// A cyclic shift may start midway along a circle. Start the same
+/// complete-cycle test used by ray distances at a change of circles.
+pub fn paired_horn_seams(
+    topo: &Topology,
+    torus: &remus_math::surfaces::ToroidalSurface,
+    wire: &remus_topology::wire::Wire,
+) -> Result<bool, CheckError> {
+    let edges = wire.edges();
+    if torus_pole(torus).is_none() || !wire.is_closed() || edges.len() < 4 {
+        return Ok(false);
+    }
+    let EdgeCurve::Circle(first) = topo.edge(edges[0].edge())?.curve() else {
+        return Ok(false);
+    };
+    for (i, edge) in edges.iter().enumerate().skip(1) {
+        let EdgeCurve::Circle(circle) = topo.edge(edge.edge())?.curve() else {
+            return Ok(false);
+        };
+        if first.normal().dot(circle.normal()).abs()
+            <= remus_math::tolerance::Tolerance::new().angular
+        {
+            let mut cycles = edges.to_vec();
+            cycles.rotate_left(i);
+            return paired_seams(topo, torus, &cycles);
+        }
+    }
+    Ok(false)
+}
+
 /// A horn torus (major radius equal to the minor, a foot-corner fillet's
 /// patch) touches its own axis along its inner equator, `v = π`, where `u` is
 /// undefined: that equator is a pole as a cone's apex is.

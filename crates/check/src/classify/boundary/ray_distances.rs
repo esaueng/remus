@@ -1681,7 +1681,7 @@ fn bisect_controls(control: &[Control]) -> Option<(Vec<Control>, Vec<Control>)> 
 /// polygon or assumption that the section is a single-valued graph.
 mod torus_sections {
     use super::{
-        CheckError, Control, EdgeCurve, FaceId, MAX_BISECTIONS, Point3, Ray, Tolerance, Topology,
+        CheckError, Control, EdgeCurve, FaceId, MAX_BISECTIONS, Point3, Ray, Topology,
         ToroidalSurface, Vec3, WallPiece, bisect_controls, refused,
     };
     use remus_math::compact_sort::CompactSort;
@@ -2061,51 +2061,6 @@ mod torus_sections {
         }
     }
 
-    // A perforated whole torus has a fundamental polygon A B A^-1 B^-1.
-    // Require both complete seam cycles and their actual inverse uses.
-    fn paired_seams(
-        topo: &Topology,
-        t: &ToroidalSurface,
-        edges: &[OrientedEdge],
-    ) -> Result<bool, CheckError> {
-        use crate::distance::plane_trim::{CompleteConic, complete_conic_cycle};
-        if edges.len() < 4 || !edges.len().is_multiple_of(2) {
-            return Ok(false);
-        }
-        let (first, back) = edges.split_at(edges.len() / 2);
-        let start = first[0].oriented_start(topo.edge(first[0].edge())?);
-        let mut split = 0;
-        for oe in first {
-            split += 1;
-            if oe.oriented_end(topo.edge(oe.edge())?) == start {
-                break;
-            }
-        }
-        let (a, b) = first.split_at(split);
-        let mut meridians = 0;
-        for (cycle, inverse) in [(a, &back[..split]), (b, &back[split..])] {
-            let Some(CompleteConic::Circle(c)) =
-                complete_conic_cycle(topo, cycle.iter().copied(), true)?
-            else {
-                return Ok(false);
-            };
-            if cycle[0].oriented_start(topo.edge(cycle[0].edge())?) != start
-                || cycle
-                    .iter()
-                    .zip(inverse.iter().rev())
-                    .any(|(x, y)| x.edge() != y.edge() || x.is_forward() == y.is_forward())
-            {
-                return Ok(false);
-            }
-            if c.normal().dot(t.z_axis()).abs() <= Tolerance::new().angular {
-                meridians += 1;
-            } else if c.normal().cross(t.z_axis()).length() > Tolerance::new().angular {
-                return Ok(false);
-            }
-        }
-        Ok(meridians == 1)
-    }
-
     pub(super) struct Trim {
         torus: ToroidalSurface,
         rims: Vec<Rim>,
@@ -2129,7 +2084,7 @@ mod torus_sections {
                     if wid != face.outer_wire()
                         || face.inner_wires().is_empty()
                         || !wire.is_closed()
-                        || !paired_seams(topo, t, edges)?
+                        || !super::super::paired_seams(topo, t, edges)?
                     {
                         return Ok(None);
                     }

@@ -212,6 +212,17 @@ fn periodic_pocket_properties_survive_placement_and_scale() {
 fn cyclic_torus_seam_starts_preserve_the_pocket_measurement() {
     let mut topo = Topology::new();
     let solid = retained_cut(&mut topo, 1.0, false);
+    let expected = independent_cut_volume(2048);
+    check_seam_starts(&mut topo, solid, expected, expected * 1e-5, 0..16);
+}
+
+fn check_seam_starts(
+    topo: &mut Topology,
+    solid: SolidId,
+    expected: f64,
+    tolerance: f64,
+    starts: impl Iterator<Item = usize>,
+) {
     let shell = topo
         .shell(topo.solid(solid).unwrap().outer_shell())
         .unwrap()
@@ -225,8 +236,7 @@ fn cyclic_torus_seam_starts_preserve_the_pocket_measurement() {
     let face = topo.face(face_id).unwrap().clone();
     let uses = topo.wire(face.outer_wire()).unwrap().edges().to_vec();
     assert_eq!(uses.len(), 16);
-    let expected = independent_cut_volume(2048);
-    for start in 0..uses.len() {
+    for start in starts {
         let mut rotated = uses.clone();
         rotated.rotate_left(start);
         let outer = topo.add_wire(Wire::new(rotated, true).unwrap());
@@ -243,13 +253,13 @@ fn cyclic_torus_seam_starts_preserve_the_pocket_measurement() {
         let new_shell = topo.add_shell(Shell::new(faces).unwrap());
         let variant = topo.add_solid(Solid::new(new_shell, vec![]));
         assert!(
-            remus_operations::validate::validate_solid(&topo, variant)
+            remus_operations::validate::validate_solid(topo, variant)
                 .unwrap()
                 .is_valid()
         );
-        let measured = mass_properties(&topo, variant).unwrap().mass;
+        let measured = mass_properties(topo, variant).unwrap().mass;
         assert!(
-            (measured - expected).abs() < expected * 1e-5,
+            (measured - expected).abs() < tolerance,
             "start={start}, mass={measured}"
         );
     }
@@ -267,4 +277,274 @@ fn cylinder_and_sphere_closed_forms_remain_unchanged() {
         let measured = mass_properties(&topo, solid).unwrap().mass;
         assert!((measured - volume).abs() < volume * 1e-10);
     }
+}
+
+fn horn(topo: &mut Topology) -> SolidId {
+    use remus_math::vec::Vec3;
+    use remus_topology::{builder::make_circle_edge, wire::OrientedEdge};
+
+    let normal = Vec3::new(0., -1., 0.);
+    let c = make_circle_edge(topo, Point3::new(4., 0., 0.), normal, 4., 1e-7).unwrap();
+    let w = topo.add_wire(Wire::new(vec![OrientedEdge::new(c, true)], true).unwrap());
+    let f = topo.add_face(Face::new(w, vec![], FaceSurface::Plane { normal, d: 0. }));
+    remus_operations::revolve::revolve(
+        topo,
+        f,
+        Point3::new(0., 0., 0.),
+        Vec3::new(0., 0., 1.),
+        2. * PI,
+    )
+    .unwrap()
+}
+
+const TILT: f64 = 0.31;
+
+fn in_horn(x: f64, y: f64, z: f64) -> bool {
+    (x.hypot(y) - 4.).powi(2) + z * z < 16.
+}
+
+// Integrate chords along the drill axis over its unit disc. The mid-plane
+// lies inside the tube, the ends outside. Throughout the possible overlap
+// x > 0, and each ruling crosses the tube once on either side of the disc.
+fn horn_overlap(n: u32) -> (f64, remus_math::vec::Vec3) {
+    use remus_math::vec::Vec3;
+    let (s, c) = TILT.sin_cos();
+    let chord = |x: f64, y: f64| {
+        let end = |mut outside: f64| {
+            let mut inside = 0.;
+            for _ in 0..48 {
+                let t = f64::midpoint(inside, outside);
+                if in_horn(4. + c * x + s * t, 1. + y, c * t - s * x) {
+                    inside = t;
+                } else {
+                    outside = t;
+                }
+            }
+            inside
+        };
+        let (bottom, top) = (end(-8.), end(8.));
+        let mid = f64::midpoint(bottom, top);
+        (
+            top - bottom,
+            Vec3::new(4. + c * x + s * mid, 1. + y, c * mid - s * x),
+        )
+    };
+    // Simpson in radius, periodic trapezoids in azimuth.
+    let step = 1. / f64::from(n);
+    let mut volume = 0.;
+    let mut moment = Vec3::new(0., 0., 0.);
+    for i in 1..=n {
+        let r = step * f64::from(i);
+        let weight = if i == n {
+            1.
+        } else if i.is_multiple_of(2) {
+            2.
+        } else {
+            4.
+        };
+        for j in 0..n {
+            let (a, b) = (2. * PI * step * f64::from(j)).sin_cos();
+            let (length, center) = chord(r * a, r * b);
+            let dv = weight * r * length;
+            volume += dv;
+            moment += center * dv;
+        }
+    }
+    let scale = 2. * PI * step * step / 3.;
+    (volume * scale, moment * scale)
+}
+
+#[test]
+fn paired_horn_seams_keep_both_drill_pockets() {
+    use remus_math::vec::Vec3;
+    let (common, common_moment) = horn_overlap(64);
+    let (coarse, coarse_moment) = horn_overlap(32);
+    assert!((common - coarse).abs() < 1e-8);
+    assert!((common_moment - coarse_moment).length() < 1e-6);
+    let whole = 2. * PI * PI * 4_f64.powi(3);
+    let drill = 16. * PI;
+    let (s, c) = TILT.sin_cos();
+    for (index, pose) in [
+        Mat4::identity(),
+        Mat4::translation(7., -9., 3.) * Mat4::rotation_x(0.37) * Mat4::rotation_z(0.56),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut topo = Topology::new();
+        let a = horn(&mut topo);
+        let b = make_cylinder(&mut topo, 1., 16.).unwrap();
+        transform_solid(&mut topo, a, &pose).unwrap();
+        transform_solid(
+            &mut topo,
+            b,
+            &(pose
+                * Mat4::translation(4., 1., 0.)
+                * Mat4::rotation_y(TILT)
+                * Mat4::translation(0., 0., -8.)),
+        )
+        .unwrap();
+        for (left, right) in [(a, b), (b, a)] {
+            for (op, volume) in [
+                (BooleanOp::Fuse, whole + drill - common),
+                (BooleanOp::Intersect, common),
+                (
+                    BooleanOp::Cut,
+                    if left == a { whole } else { drill } - common,
+                ),
+            ] {
+                let result = boolean_with_context(
+                    &mut topo,
+                    op,
+                    left,
+                    right,
+                    &OperationContext::new().with_fallback(FallbackPolicy::ExactOnly),
+                )
+                .unwrap();
+                assert_eq!(result.quality, BooleanQuality::Exact);
+                let mut points = Vec::new();
+                let mut expected = Vec::new();
+                for x in [-3., 0.1, 2.1, 3.9, 5.5, 7.8] {
+                    for y in [-1.5, 0.6, 1.3, 2.2] {
+                        for z in [-5.1, -3.6, 0.2, 3.6, 5.1] {
+                            let torus = in_horn(x, y, z);
+                            let cylinder = (c * (x - 4.) - s * z).hypot(y - 1.) < 1.
+                                && (s * (x - 4.) + c * z).abs() < 8.;
+                            let inside = match op {
+                                BooleanOp::Fuse => torus || cylinder,
+                                BooleanOp::Intersect => torus && cylinder,
+                                BooleanOp::Cut if left == a => torus && !cylinder,
+                                BooleanOp::Cut => cylinder && !torus,
+                            };
+                            points.push(pose.mul_point(Point3::new(x, y, z)));
+                            expected.push(if inside {
+                                PointClassification::Inside
+                            } else {
+                                PointClassification::Outside
+                            });
+                        }
+                    }
+                }
+                let got = classify_points(&topo, result.solid, &points, 0.1, 1e-7).unwrap();
+                for ((p, g), e) in points.iter().zip(got).zip(expected) {
+                    assert_eq!(g, e, "{op:?} {left:?} {p:?}");
+                }
+                if index == 0 && op == BooleanOp::Fuse && left == a {
+                    check_seam_starts(&mut topo, result.solid, volume, 1e-4, [1, 6].into_iter());
+                    check_invalid_holes_refused(&mut topo, result.solid, a, b);
+                }
+                let props = mass_properties(&topo, result.solid).unwrap();
+                let mass = props.mass;
+                let drill_moment = Vec3::new(4., 1., 0.) * drill;
+                // The complete torus has zero first moment in this frame.
+                let moment = match op {
+                    BooleanOp::Intersect => common_moment,
+                    BooleanOp::Fuse => drill_moment - common_moment,
+                    BooleanOp::Cut if left == a => -common_moment,
+                    BooleanOp::Cut => drill_moment - common_moment,
+                };
+                let centroid = pose.mul_point(Point3::new(0., 0., 0.) + moment * volume.recip());
+                let origin = Point3::new(0., 0., 0.);
+                let residual =
+                    ((props.center - origin) * mass - (centroid - origin) * volume).length();
+                assert!(
+                    residual < 1e-3,
+                    "{op:?} {left:?} first moment error {residual}"
+                );
+                assert!(
+                    (mass - volume).abs() < 1e-4,
+                    "{op:?} {left:?}: {mass} vs {volume}"
+                );
+            }
+        }
+    }
+}
+
+// Replace the pockets by a single turn around the axis. This cannot
+// bound a pocket, and dropping it would silently measure a whole torus.
+fn check_invalid_holes_refused(topo: &mut Topology, solid: SolidId, a: SolidId, b: SolidId) {
+    use remus_check::properties::face_integrator::integrate_face;
+    use remus_topology::{builder::make_circle_edge, wire::OrientedEdge};
+    let face = remus_topology::explorer::solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .map(|id| topo.face(id).unwrap())
+        .find(|face| matches!(face.surface(), FaceSurface::Torus(_)))
+        .unwrap()
+        .clone();
+    // Revolve a second copy of a drilled pocket a small angle around
+    // the horn axis. Each loop closes by itself but the two loops cross.
+    let other = boolean_with_context(
+        topo,
+        BooleanOp::Fuse,
+        a,
+        b,
+        &OperationContext::new().with_fallback(FallbackPolicy::ExactOnly),
+    )
+    .unwrap()
+    .solid;
+    transform_solid(topo, other, &Mat4::rotation_z(0.04)).unwrap();
+    let shifted = remus_topology::explorer::solid_faces(topo, other)
+        .unwrap()
+        .into_iter()
+        .map(|id| topo.face(id).unwrap())
+        .find(|f| matches!(f.surface(), FaceSurface::Torus(_)))
+        .unwrap();
+    let crossed = Face::new(
+        face.outer_wire(),
+        vec![face.inner_wires()[0], shifted.inner_wires()[0]],
+        face.surface().clone(),
+    );
+    let crossed = topo.add_face(crossed);
+    assert!(matches!(
+        remus_check::properties::face_integrator::integrate_face(topo, crossed, 8),
+        Err(remus_check::CheckError::IntegrationFailed(_))
+    ));
+    // Move the other pair to the far side of the axis. Each half of
+    // the torus now has two disjoint pockets. The removed area doubles.
+    transform_solid(topo, other, &Mat4::rotation_z(PI - 0.04)).unwrap();
+    let opposite = remus_topology::explorer::solid_faces(topo, other)
+        .unwrap()
+        .into_iter()
+        .map(|id| topo.face(id).unwrap())
+        .find(|f| matches!(f.surface(), FaceSurface::Torus(_)))
+        .unwrap();
+    let mut both = face.inner_wires().to_vec();
+    both.extend_from_slice(opposite.inner_wires());
+    assert_eq!(both.len(), 4);
+    let four = topo.add_face(Face::new(face.outer_wire(), both, face.surface().clone()));
+    let two = topo.add_face(Face::new(
+        face.outer_wire(),
+        face.inner_wires().to_vec(),
+        face.surface().clone(),
+    ));
+    let area = integrate_face(topo, four, 8).unwrap().area;
+    let previous = integrate_face(topo, two, 8).unwrap().area;
+    let full = 4. * PI * PI * 16.;
+    assert!(area < previous && previous < full);
+    assert!(
+        (area - (2. * previous - full)).abs() < 1e-4,
+        "{area} {previous}"
+    );
+    let FaceSurface::Torus(torus) = face.surface() else {
+        unreachable!()
+    };
+    let edge = make_circle_edge(
+        topo,
+        torus.center(),
+        torus.z_axis(),
+        torus.major_radius() + torus.minor_radius(),
+        1e-7,
+    )
+    .unwrap();
+    let hole = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+    let invalid = topo.add_face(Face::new(
+        face.outer_wire(),
+        vec![hole],
+        face.surface().clone(),
+    ));
+    assert!(matches!(
+        remus_check::properties::face_integrator::integrate_face(topo, invalid, 8),
+        Err(remus_check::CheckError::IntegrationFailed(_))
+    ));
 }
