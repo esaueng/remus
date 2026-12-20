@@ -598,7 +598,32 @@ pub(super) fn orient_revolved_face_wires(
                 }
             }
         } else if let FaceSurface::Sphere(sphere) = &surface {
+            // An optional reading: an outer wire it cannot sample keeps the
+            // longitude chart below, as before.
+            let outer_axis = if inners.is_empty() {
+                None
+            } else {
+                sphere_great_circle_axis(topo, oriented_outer, sphere)
+                    .ok()
+                    .flatten()
+            };
             for &inner in &inners {
+                // A face bounded by one great circle is a closed hemisphere,
+                // and the orthographic chart along that circle's axis reads
+                // it exactly, its pole included: a hole runs against the
+                // outer wire there. The (longitude, latitude) chart folds at
+                // the pole a loop may pass through.
+                if let Some(axis) = outer_axis
+                    && let Some(area) = sphere_hemisphere_loop_area(topo, inner, sphere, axis)?
+                {
+                    if area > 0.0 {
+                        oriented_inners.push(reverse_wire(topo, inner)?);
+                        changed = true;
+                    } else {
+                        oriented_inners.push(inner);
+                    }
+                    continue;
+                }
                 // A hole runs against the chart, like a torus hole; the 3D
                 // oracle remains the fallback where the chart cannot read it.
                 if let Some(area) = sphere_wire_chart_area(topo, inner, sphere)? {
@@ -1239,6 +1264,105 @@ fn measure_revolved_wire_uv_area(
     Ok((area.abs() > remus_math::tolerance::Tolerance::new().relative * magnitude).then_some(area))
 }
 
+/// Samples along a wire, each edge as it is traversed.
+fn sampled_wire_points(topo: &Topology, wire_id: WireId) -> Result<Vec<Point3>, AlgoError> {
+    let mut points = Vec::new();
+    for oriented in topo.wire(wire_id)?.edges() {
+        let edge = topo.edge(oriented.edge())?;
+        let domain = edge.strict_domain().map_err(|error| {
+            AlgoError::AssemblyFailed(format!("cannot orient sphere wire: {error}"))
+        })?;
+        super::pcurve_compute::sample_edge_uniform(
+            edge.curve(),
+            topo.vertex(edge.start())?.point(),
+            topo.vertex(edge.end())?.point(),
+            domain,
+            32,
+            oriented.is_forward(),
+            &mut points,
+        );
+    }
+    Ok(points)
+}
+
+/// Vector area `½ Σ (pᵢ − c) × (pᵢ₊₁ − c)` of a closed polygon about `c`,
+/// and the polygon's length.
+fn vector_area(points: &[Point3], center: Point3) -> (Vec3, f64) {
+    let mut area = Vec3::new(0.0, 0.0, 0.0);
+    let mut length = 0.0;
+    for (i, &p) in points.iter().enumerate() {
+        let q = points[(i + 1) % points.len()];
+        area += (p - center).cross(q - center) * 0.5;
+        length += (q - p).length();
+    }
+    (area, length)
+}
+
+/// The unit axis of the great circle a sphere face's outer wire runs
+/// along, pointing the way the wire winds about it, or `None` when the wire
+/// leaves that circle by more than the linear tolerance (it is then no
+/// hemisphere's rim).
+fn sphere_great_circle_axis(
+    topo: &Topology,
+    wire_id: WireId,
+    sphere: &remus_math::surfaces::SphericalSurface,
+) -> Result<Option<Vec3>, AlgoError> {
+    let points = sampled_wire_points(topo, wire_id)?;
+    if points.len() < 3 {
+        return Ok(None);
+    }
+    let center = sphere.center();
+    let (area, _) = vector_area(&points, center);
+    let Ok(axis) = area.normalize() else {
+        return Ok(None);
+    };
+    // A great circle's chord polygon spans the whole disc; anything much
+    // smaller is a smaller loop that happens to be planar through nothing.
+    let radius = sphere.radius();
+    if area.length() < 0.5 * PI * radius * radius {
+        return Ok(None);
+    }
+    let tol = remus_math::tolerance::Tolerance::new().linear;
+    Ok(points
+        .iter()
+        .all(|&p| (p - center).dot(axis).abs() <= tol)
+        .then_some(axis))
+}
+
+/// Signed area of a wire projected along `axis`, the axis of the great
+/// circle bounding a hemisphere face, positive when it winds about `axis`
+/// like that rim does.
+///
+/// The projection maps a closed hemisphere one to one onto its disc, so a
+/// hole and the rim keep their relative winding there. `None` unless every
+/// sample lies in the closed hemisphere on the side of `axis`, the one the
+/// rim bounds, and off its rim somewhere, or when the area is within a
+/// tolerance band of the loop. A loop on the other side contradicts the
+/// rim's winding, which this chart cannot settle.
+fn sphere_hemisphere_loop_area(
+    topo: &Topology,
+    wire_id: WireId,
+    sphere: &remus_math::surfaces::SphericalSurface,
+    axis: Vec3,
+) -> Result<Option<f64>, AlgoError> {
+    let points = sampled_wire_points(topo, wire_id)?;
+    if points.len() < 3 {
+        return Ok(None);
+    }
+    let center = sphere.center();
+    let tol = remus_math::tolerance::Tolerance::new().linear;
+    let heights = points.iter().map(|&p| (p - center).dot(axis));
+    let (low, high) = heights.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| {
+        (lo.min(h), hi.max(h))
+    });
+    if low < -tol || high <= tol {
+        return Ok(None);
+    }
+    let (area, length) = vector_area(&points, center);
+    let area = area.dot(axis);
+    Ok((area.abs() > tol * length).then_some(area))
+}
+
 /// Signed area of a wire in a sphere's `(longitude, latitude)` chart,
 /// positive when the loop runs with the outward normal.
 ///
@@ -1256,25 +1380,10 @@ fn sphere_wire_chart_area(
     // Hole-free poles are the chart's only singularity; a sample this close
     // to one has no usable longitude.
     const POLE_GUARD: f64 = 1e-6;
-    let mut points = Vec::new();
-    for oriented in topo.wire(wire_id)?.edges() {
-        // A closed edge is read like any other: a one-edge disc rim is the
-        // loop the 3D fallback cannot sign, while a latitude circle or a
-        // tilted great circle winds the longitude and declines below.
-        let edge = topo.edge(oriented.edge())?;
-        let domain = edge.strict_domain().map_err(|error| {
-            AlgoError::AssemblyFailed(format!("cannot orient sphere wire: {error}"))
-        })?;
-        super::pcurve_compute::sample_edge_uniform(
-            edge.curve(),
-            topo.vertex(edge.start())?.point(),
-            topo.vertex(edge.end())?.point(),
-            domain,
-            32,
-            oriented.is_forward(),
-            &mut points,
-        );
-    }
+    // A closed edge is read like any other: a one-edge disc rim is the
+    // loop the 3D fallback cannot sign, while a latitude circle or a
+    // tilted great circle winds the longitude and declines below.
+    let points = sampled_wire_points(topo, wire_id)?;
     if points.len() < 3 {
         return Ok(None);
     }
@@ -10630,6 +10739,96 @@ mod tests {
         let edge = topo.edge(wire.edges()[0].edge()).unwrap();
         assert_eq!(edge.tolerance(), Some(5e-5));
         assert_eq!(edge.strict_domain().unwrap(), (0.0, 1.0));
+    }
+
+    /// The orthographic chart along a hemisphere's rim reads only holes on
+    /// the side the rim's winding bounds. A hole on the far side contradicts
+    /// that winding, and an outer wire the chart cannot sample is no reason
+    /// to fail: both keep the longitude chart, as before.
+    #[test]
+    fn hemisphere_chart_reads_only_holes_on_its_side() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::SphericalSurface;
+        use remus_topology::edge::Edge;
+        use remus_topology::vertex::Vertex;
+        use remus_topology::wire::Wire;
+
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let (centre, radius) = (Point3::new(3.0, -2.0, 5.0), 10.0);
+        let sphere = SphericalSurface::with_axis(centre, radius, z).unwrap();
+        // One closed circle edge, run counter-clockwise about its normal.
+        let ring = |topo: &mut Topology, circle: Circle3D, trimmed: bool| {
+            let v = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+            let mut edge = Edge::new(v, v, EdgeCurve::Circle(circle));
+            if trimmed {
+                edge.set_trim(Some((0.0, TAU)));
+            }
+            let e = topo.add_edge(edge);
+            topo.add_wire(Wire::new(vec![OrientedEdge::new(e, true)], true).unwrap())
+        };
+        // A cap of angular radius 0.3 about a direction 0.6 off a pole, its
+        // circle wound counter-clockwise about the outward normal there,
+        // like the rim: the wrong way for a hole.
+        let hole = |topo: &mut Topology, pole: f64| {
+            let dir = z * (pole * 0.6_f64.cos()) + x * 0.6_f64.sin();
+            let circle = Circle3D::with_axes(
+                centre + dir * (radius * 0.3_f64.cos()),
+                dir,
+                radius * 0.3_f64.sin(),
+                y,
+                dir.cross(y),
+            )
+            .unwrap();
+            ring(topo, circle, true)
+        };
+        let equator = Circle3D::with_axes(centre, z, radius, x, y).unwrap();
+
+        let mut topo = Topology::new();
+        let outer = ring(&mut topo, equator.clone(), true);
+        let axis = sphere_great_circle_axis(&topo, outer, &sphere)
+            .unwrap()
+            .unwrap();
+        assert!((axis - z).length() < 1e-12, "{axis:?}");
+        let north = hole(&mut topo, 1.0);
+        let south = hole(&mut topo, -1.0);
+        assert!(
+            sphere_hemisphere_loop_area(&topo, north, &sphere, axis)
+                .unwrap()
+                .is_some_and(|area| area > 0.0)
+        );
+        assert_eq!(
+            sphere_hemisphere_loop_area(&topo, south, &sphere, axis).unwrap(),
+            None
+        );
+        // The longitude chart still reads the far hole the right way: it
+        // runs with the outward normal there.
+        assert!(
+            sphere_wire_chart_area(&topo, south, &sphere)
+                .unwrap()
+                .is_some_and(|area| area > 0.0)
+        );
+
+        // An outer rim with no trim to sample: the hole is still reversed.
+        let mut topo = Topology::new();
+        let outer = ring(&mut topo, equator, false);
+        let north = hole(&mut topo, 1.0);
+        let face = topo.add_face(Face::new(outer, vec![north], FaceSurface::Sphere(sphere)));
+        orient_revolved_face_wires(
+            &mut topo,
+            &[SelectedFace {
+                face_id: face,
+                source_face: face,
+                reversed: false,
+            }],
+        )
+        .unwrap();
+        let inners = topo.face(face).unwrap().inner_wires();
+        assert_eq!(inners.len(), 1);
+        assert!(!topo.wire(inners[0]).unwrap().edges()[0].is_forward());
     }
 }
 

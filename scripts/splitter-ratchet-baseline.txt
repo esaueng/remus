@@ -30,3 +30,4 @@ raise mod.dispatch_returns.split_face_2d_impl +1 o-o2-3d torus meridian bands (a
 raise special_cases.entry_points +1 o-o2-3d torus meridian bands, until torus faces move onto the arrangement
 raise special_cases.pub_fns +1 o-o2-3d torus meridian bands, until torus faces move onto the arrangement
 raise special_cases.production_lines +338 o-o2-3d torus meridian bands, until torus faces move onto the arrangement
+raise special_cases.production_lines +67 o-o2-3d complete circles on a primitive hemisphere (a disc through the chart pole wound in the hemisphere's orthographic chart, equator lenses and narrow bands sampled by their arc orientation and clearance to cutting planes), until sphere faces move onto the arrangement
