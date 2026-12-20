@@ -1635,6 +1635,7 @@ fn integrate_face_impl(
                 partition_samples
                     .as_ref()
                     .map(|samples| (samples.outer.as_slice(), samples.outer_junctions.as_slice())),
+                None,
             )?;
             let (mut uv, align_polar_pockets) = build_face_uv_with_holes(
                 topo,
@@ -1647,6 +1648,7 @@ fn integrate_face_impl(
                 partition_samples
                     .as_ref()
                     .map(|samples| samples.holes.as_slice()),
+                None,
             )?;
             let winding = uv.boundary.u_winding();
             let (lo, hi) = uv.boundary.v_extent();
@@ -1698,125 +1700,30 @@ fn integrate_face_impl(
             {
                 return Ok(band);
             }
-            let full = ((0.0, std::f64::consts::TAU), (0.0, std::f64::consts::TAU));
-            let project = |p| crate::classify::boundary::torus_uv(s, p);
-            // A perforated torus's paired parallel and meridian form the
-            // chart's seams. Near a horn pole the meridian's projected
-            // u is ill-conditioned. Its samples can
-            // widen the chart beyond one turn and prevent the pockets from
-            // being aligned. Use the two complete seam cycles to establish
-            // the exact chart, and project only the actual trimming loops.
-            if !face.inner_wires().is_empty()
-                && crate::classify::boundary::paired_horn_seams(
-                    topo,
-                    s,
-                    topo.wire(face.outer_wire())?,
-                )?
-            {
-                use std::f64::consts::PI;
-                // Cut the tube at the pole. A regular pocket cannot cross
-                // this cut. Keep each loop whole, including its junctions,
-                // so its curved limits match the complementary patch.
-                let mut uv = build_face_uv(
+            // The finest level of trim samples the point budget allows, down
+            // to the default reading (see [`torus_trim_samples`]).
+            let mut level = torus_finest_level(topo, face)?;
+            loop {
+                let loops = torus_trim_samples(topo, face, level)?;
+                if level > TRIM_SAMPLES && loops.is_none() {
+                    level /= 2;
+                    continue;
+                }
+                match integrate_torus_trim(
+                    area_only,
                     topo,
                     face_id,
-                    |p| {
-                        let (u, v) = project(p);
-                        (u, unwrap_angle(0., v))
-                    },
-                    Some(Outline::default()),
-                    true,
-                    true,
-                    false,
-                )?;
-                uv.align_pockets_u(full.0);
-                // A winding or collapsed wire may have been omitted. Every
-                // retained loop must close in this chart, including the
-                // last step which sequential unwrapping does not visit.
-                let regular = |pocket: &UvLoop| {
-                    let (Some(first), Some(last)) = (pocket.points.first(), pocket.points.last())
-                    else {
-                        return false;
-                    };
-                    (first.y() - last.y()).abs() < PI
-                        && (first.x() - last.x()).abs() < PI
-                        && pocket
-                            .points
-                            .iter()
-                            .all(|p| p.y().abs() < PI && (p.x() - pocket.u_center).abs() < PI)
-                };
-                if uv.pockets.len() != face.inner_wires().len()
-                    || !uv.pockets.iter().all(regular)
-                    || !separate_horn_pockets(topo, face, s)?
-                {
-                    return Err(CheckError::IntegrationFailed(
-                        "unresolved pocket on a perforated horn torus".into(),
-                    ));
-                }
-                return by_area_mode!(
-                    area_only,
-                    AREA_ONLY,
-                    integrate_with_trimming::<_, AREA_ONLY>(
-                        s,
-                        full.0,
-                        (-PI, PI),
-                        rule,
-                        sign,
-                        &uv,
-                        PatchScale::ANGULAR,
-                    )
-                );
-            }
-            let ((mut u_range, mut v_range), outline) =
-                face_uv_bounds(topo, face_id, &project, true, true, full)?;
-            // A torus is periodic in `v` as well, so the trimming boundary has
-            // to be unwrapped on that axis too or a seam-crossing band lands in
-            // a different branch than the range above.
-            let mut uv = build_face_uv(topo, face_id, project, outline.clone(), true, true, false)?;
-            // A horn torus's patch that closes on its pole (a foot-corner
-            // fillet's apex, where `u` is undefined) runs along the inner
-            // equator there, as a pointed cone's trim runs along its apex.
-            if let Some(pole_v) = crate::classify::boundary::torus_pole(s)
-                && let Some(polar) = outline.and_then(|outline| {
-                    crate::classify::boundary::insert_pole_segments(
-                        &outline.points,
-                        pole_v,
-                        Some(std::f64::consts::TAU),
-                    )
-                })
-            {
-                uv.boundary = UvLoop::new(
-                    polar.into_iter().map(|(u, v)| Point2::new(u, v)).collect(),
-                    false,
-                    true,
-                );
-                uv.u_periodic = false;
-                let bounds = |axis: fn(Point2) -> f64| {
-                    uv.boundary
-                        .points
-                        .iter()
-                        .map(|&point| axis(point))
-                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
-                            (lo.min(x), hi.max(x))
-                        })
-                };
-                u_range = bounds(Point2::x);
-                v_range = bounds(Point2::y);
-            }
-            align_torus_pockets(&mut uv, (u_range, v_range), face.inner_wires().len())?;
-            by_area_mode!(
-                area_only,
-                AREA_ONLY,
-                integrate_with_trimming::<_, AREA_ONLY>(
                     s,
-                    u_range,
-                    v_range,
                     rule,
                     sign,
-                    &uv,
-                    PatchScale::ANGULAR,
-                )
-            )
+                    loops.as_deref(),
+                ) {
+                    Err(error) if level > TRIM_SAMPLES && is_trim_budget_error(&error) => {
+                        level /= 2;
+                    }
+                    result => return result,
+                }
+            }
         }
         FaceSurface::Nurbs(s) => {
             let rule = IntegrationRule {
@@ -2025,6 +1932,7 @@ fn nurbs_trimmed_bounds(
         prepared
             .as_ref()
             .map(|(points, junctions)| (points.as_slice(), junctions.as_slice())),
+        None,
     )
 }
 
@@ -2188,6 +2096,129 @@ const TRIM_SAMPLES: usize = 128;
 /// placing a hard upper bound on the superlinear portion of the work.
 const MAX_TRIM_POINTS: usize = 4096;
 
+/// Most samples a closed spline loop of a torus face is outlined with.
+const TORUS_LOOP_LIMIT: usize = 8 * TRIM_SAMPLES;
+
+/// The finest closed samples a trim loop of a torus face is read with.
+///
+/// A plane section of a ring torus is one closed spline. Where the plane
+/// passes just outside the inner equator it pinches to a waist a fraction
+/// of the tube wide, and in the `(u, v)` chart the loop runs out to two
+/// sharp tips facing each other across the `v` seam, which 128 even chords
+/// cut short. The fit places its spans by the section's turning, so a loop
+/// that is one closed spline takes two samples for each of its spans, in
+/// powers of two (keeping the default samples), between [`TRIM_SAMPLES`]
+/// and [`TORUS_LOOP_LIMIT`]; every other loop takes [`TRIM_SAMPLES`].
+///
+/// This reads the loop's own edge and nothing else, so every face the loop
+/// bounds asks for the same samples: the disc a section cuts from the tube
+/// and the face that has the section as a hole.
+fn torus_loop_samples(
+    topo: &Topology,
+    wire: remus_topology::wire::WireId,
+) -> Result<usize, CheckError> {
+    if let [oriented] = topo.wire(wire)?.edges() {
+        let edge = topo.edge(oriented.edge())?;
+        if let EdgeCurve::NurbsCurve(curve) = edge.curve()
+            && edge.is_closed()
+        {
+            let spans = curve.control_points().len().saturating_sub(curve.degree());
+            return Ok(TRIM_SAMPLES.max(
+                spans
+                    .next_power_of_two()
+                    .saturating_mul(2)
+                    .min(TORUS_LOOP_LIMIT),
+            ));
+        }
+    }
+    Ok(TRIM_SAMPLES)
+}
+
+/// The finest level [`torus_trim_samples`] can give `face`: the most
+/// samples [`torus_loop_samples`] asks for on any of its loops, and
+/// [`TRIM_SAMPLES`] on a face that is not a torus.
+fn torus_finest_level(topo: &Topology, face: &Face) -> Result<usize, CheckError> {
+    let mut level = TRIM_SAMPLES;
+    if matches!(face.surface(), FaceSurface::Torus(_)) {
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            level = level.max(torus_loop_samples(topo, wire)?);
+        }
+    }
+    Ok(level)
+}
+
+/// The closed samples of each trim loop of a torus face read at `level`:
+/// each loop's [`torus_loop_samples`], at most `level`. `None` keeps
+/// [`TRIM_SAMPLES`] everywhere: on a face that is not a torus, when no loop
+/// takes more at this level, or when the extra points do not fit the
+/// allowance [`check_trim_point_budget`] leaves after the default outlines.
+///
+/// A face reads every loop at one level. The torus arm of the integrator
+/// starts at [`torus_finest_level`] and halves the level while the extra
+/// points do not fit, or the trim passes [`MAX_TRIM_POINTS`] once its
+/// pockets are clipped into the chart's window ([`align_torus_pockets`]
+/// adds a point where a pocket crosses the window's edge). At
+/// [`TRIM_SAMPLES`] the default sampling fits whenever it did before.
+/// Only a point-budget error triggers another attempt at a coarser level.
+///
+/// What is and is not shown. A loop's finest samples depend on its own edge
+/// alone, so two faces that both read a loop at its finest read it alike,
+/// in one solid or in two. A face that reads below a loop's finest level
+/// (one with several refined loops: two waist sections of a `6 / 2` torus
+/// whose outer wire is sixteen seam circles fit the allowance exactly, and
+/// their clipped images pass the budget) reads that loop more coarsely than
+/// the disc the loop bounds does, and the two readings differ by the
+/// coarser level's sampling error: about `1e-3` of volume per waist at 512
+/// samples against 1024 there, `1.6e-2` at 128. Nothing here reads the other
+/// face, since the reading must depend on the face alone (the face cache
+/// keys on its content), so that two faces sharing a loop read it at the
+/// same level is not checked, whether they lie in one solid or in separate
+/// solids.
+fn torus_trim_samples(
+    topo: &Topology,
+    face: &Face,
+    level: usize,
+) -> Result<Option<Vec<(remus_topology::wire::WireId, usize)>>, CheckError> {
+    if !matches!(face.surface(), FaceSurface::Torus(_)) {
+        return Ok(None);
+    }
+    let mut samples = Vec::with_capacity(1 + face.inner_wires().len());
+    let mut extra = 0_usize;
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        let n = torus_loop_samples(topo, wire)?.min(level.max(TRIM_SAMPLES));
+        extra = extra.saturating_add(n - TRIM_SAMPLES);
+        samples.push((wire, n));
+    }
+    Ok((extra > 0 && extra <= check_trim_point_budget(topo, face)?).then_some(samples))
+}
+
+/// The closed samples `loops` gives `wire`, [`TRIM_SAMPLES`] when it names
+/// none.
+fn trim_loop_samples(
+    loops: Option<&[(remus_topology::wire::WireId, usize)]>,
+    wire: remus_topology::wire::WireId,
+) -> usize {
+    loops
+        .and_then(|loops| loops.iter().find(|(w, _)| *w == wire))
+        .map_or(TRIM_SAMPLES, |&(_, n)| n)
+}
+
+/// The refusal of a face whose trim passes [`MAX_TRIM_POINTS`].
+fn trim_budget_error() -> CheckError {
+    CheckError::IntegrationFailed(format!(
+        "face trim exceeds the {MAX_TRIM_POINTS}-point integration budget"
+    ))
+}
+
+/// Whether `error` is [`trim_budget_error`].
+fn is_trim_budget_error(error: &CheckError) -> bool {
+    matches!(
+        (error, trim_budget_error()),
+        (CheckError::IntegrationFailed(found), CheckError::IntegrationFailed(budget))
+            if *found == budget
+    )
+}
+
 /// Return the remaining allowance after charging the default outlines.
 fn check_trim_point_budget(topo: &Topology, face: &Face) -> Result<usize, CheckError> {
     let mut trim_points = 0_usize;
@@ -2202,13 +2233,153 @@ fn check_trim_point_budget(topo: &Topology, face: &Face) -> Result<usize, CheckE
             };
             trim_points = trim_points.saturating_add(samples);
             if trim_points > MAX_TRIM_POINTS {
-                return Err(CheckError::IntegrationFailed(format!(
-                    "face trim exceeds the {MAX_TRIM_POINTS}-point integration budget"
-                )));
+                return Err(trim_budget_error());
             }
         }
     }
     Ok(MAX_TRIM_POINTS - trim_points)
+}
+
+/// Integrate a torus face that is not a whole tube band, reading each trim
+/// loop with the closed samples `loops` gives it, [`TRIM_SAMPLES`] for every
+/// loop when it is `None`.
+#[allow(clippy::too_many_lines)]
+fn integrate_torus_trim(
+    area_only: bool,
+    topo: &Topology,
+    face_id: FaceId,
+    s: &remus_math::surfaces::ToroidalSurface,
+    rule: IntegrationRule<'_>,
+    sign: f64,
+    loops: Option<&[(remus_topology::wire::WireId, usize)]>,
+) -> Result<FaceContribution, CheckError> {
+    let face = topo.face(face_id)?;
+    let full = ((0.0, std::f64::consts::TAU), (0.0, std::f64::consts::TAU));
+    let project = |p| crate::classify::boundary::torus_uv(s, p);
+    // A perforated torus's paired parallel and meridian form the
+    // chart's seams. Near a horn pole the meridian's projected
+    // u is ill-conditioned. Its samples can
+    // widen the chart beyond one turn and prevent the pockets from
+    // being aligned. Use the two complete seam cycles to establish
+    // the exact chart, and project only the actual trimming loops.
+    if !face.inner_wires().is_empty()
+        && crate::classify::boundary::paired_horn_seams(topo, s, topo.wire(face.outer_wire())?)?
+    {
+        use std::f64::consts::PI;
+        // Cut the tube at the pole. A regular pocket cannot cross
+        // this cut. Keep each loop whole, including its junctions,
+        // so its curved limits match the complementary patch.
+        let (mut uv, _) = build_face_uv_with_holes(
+            topo,
+            face_id,
+            &|p| {
+                let (u, v) = project(p);
+                (u, unwrap_angle(0., v))
+            },
+            Some(Outline::default()),
+            true,
+            true,
+            WrappingHoles::Ignore,
+            None,
+            loops,
+        )?;
+        uv.align_pockets_u(full.0);
+        // A winding or collapsed wire may have been omitted. Every
+        // retained loop must close in this chart, including the
+        // last step which sequential unwrapping does not visit.
+        let regular = |pocket: &UvLoop| {
+            let (Some(first), Some(last)) = (pocket.points.first(), pocket.points.last()) else {
+                return false;
+            };
+            (first.y() - last.y()).abs() < PI
+                && (first.x() - last.x()).abs() < PI
+                && pocket
+                    .points
+                    .iter()
+                    .all(|p| p.y().abs() < PI && (p.x() - pocket.u_center).abs() < PI)
+        };
+        if uv.pockets.len() != face.inner_wires().len()
+            || !uv.pockets.iter().all(regular)
+            || !separate_horn_pockets(topo, face, s)?
+        {
+            return Err(CheckError::IntegrationFailed(
+                "unresolved pocket on a perforated horn torus".into(),
+            ));
+        }
+        return by_area_mode!(
+            area_only,
+            AREA_ONLY,
+            integrate_with_trimming::<_, AREA_ONLY>(
+                s,
+                full.0,
+                (-PI, PI),
+                rule,
+                sign,
+                &uv,
+                PatchScale::ANGULAR,
+            )
+        );
+    }
+    let ((mut u_range, mut v_range), outline) =
+        face_uv_bounds_with_outline(topo, face_id, &project, true, true, full, None, loops)?;
+    // A torus is periodic in `v` as well, so the trimming boundary has
+    // to be unwrapped on that axis too or a seam-crossing band lands in
+    // a different branch than the range above.
+    let (mut uv, _) = build_face_uv_with_holes(
+        topo,
+        face_id,
+        &project,
+        outline.clone(),
+        true,
+        true,
+        WrappingHoles::Ignore,
+        None,
+        loops,
+    )?;
+    // A horn torus's patch that closes on its pole (a foot-corner
+    // fillet's apex, where `u` is undefined) runs along the inner
+    // equator there, as a pointed cone's trim runs along its apex.
+    if let Some(pole_v) = crate::classify::boundary::torus_pole(s)
+        && let Some(polar) = outline.and_then(|outline| {
+            crate::classify::boundary::insert_pole_segments(
+                &outline.points,
+                pole_v,
+                Some(std::f64::consts::TAU),
+            )
+        })
+    {
+        uv.boundary = UvLoop::new(
+            polar.into_iter().map(|(u, v)| Point2::new(u, v)).collect(),
+            false,
+            true,
+        );
+        uv.u_periodic = false;
+        let bounds = |axis: fn(Point2) -> f64| {
+            uv.boundary
+                .points
+                .iter()
+                .map(|&point| axis(point))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                    (lo.min(x), hi.max(x))
+                })
+        };
+        u_range = bounds(Point2::x);
+        v_range = bounds(Point2::y);
+    }
+    align_torus_pockets(&mut uv, (u_range, v_range), face.inner_wires().len())?;
+    by_area_mode!(
+        area_only,
+        AREA_ONLY,
+        integrate_with_trimming::<_, AREA_ONLY>(
+            s,
+            u_range,
+            v_range,
+            rule,
+            sign,
+            &uv,
+            PatchScale::ANGULAR,
+        )
+    )
 }
 
 /// A second reading of the guard quantities for short cylindrical patches.
@@ -2621,9 +2792,7 @@ fn integrate_torus_tube_band(
         .len()
         .saturating_add(topo.wire(face.inner_wires()[0])?.edges().len());
     if edge_count.saturating_mul(TRIM_SAMPLES) > MAX_TRIM_POINTS {
-        return Err(CheckError::IntegrationFailed(format!(
-            "face trim exceeds the {MAX_TRIM_POINTS}-point integration budget"
-        )));
+        return Err(trim_budget_error());
     }
     let mut wires = Vec::with_capacity(2);
     for wire in [face.outer_wire(), face.inner_wires()[0]] {
@@ -3373,9 +3542,7 @@ fn align_torus_pockets(
             let image = torus_pocket_image(pocket, (u_shift, offset), bounds.1)?;
             point_count = point_count.saturating_add(image.points.len());
             if point_count > MAX_TRIM_POINTS {
-                return Err(CheckError::IntegrationFailed(format!(
-                    "face trim exceeds the {MAX_TRIM_POINTS}-point integration budget"
-                )));
+                return Err(trim_budget_error());
             }
             images.push(image);
         }
@@ -3454,21 +3621,29 @@ fn torus_pocket_image(
     offset: (f64, f64),
     v_range: (f64, f64),
 ) -> Result<UvLoop, CheckError> {
+    // Each point keeps the sampler's corner mark, so the image reads its
+    // curve between corners as the same loop reads it as an outline; a cut
+    // where the window clips it is a corner. A loop without provenance stays
+    // without it.
     let mut points: Vec<_> = pocket
         .points
         .iter()
-        .map(|p| {
-            Point2::new(
-                if offset.0 == 0.0 {
-                    p.x()
-                } else {
-                    p.x() + offset.0
-                },
-                if offset.1 == 0.0 {
-                    p.y()
-                } else {
-                    p.y() + offset.1
-                },
+        .enumerate()
+        .map(|(i, p)| {
+            (
+                Point2::new(
+                    if offset.0 == 0.0 {
+                        p.x()
+                    } else {
+                        p.x() + offset.0
+                    },
+                    if offset.1 == 0.0 {
+                        p.y()
+                    } else {
+                        p.y() + offset.1
+                    },
+                ),
+                pocket.corners.get(i).is_none_or(|corner| *corner),
             )
         })
         .collect();
@@ -3477,9 +3652,7 @@ fn torus_pocket_image(
         let mut clipped = Vec::new();
         let mut push = |point| {
             if clipped.len() == MAX_TRIM_POINTS {
-                return Err(CheckError::IntegrationFailed(format!(
-                    "face trim exceeds the {MAX_TRIM_POINTS}-point integration budget"
-                )));
+                return Err(trim_budget_error());
             }
             clipped.push(point);
             Ok(())
@@ -3491,23 +3664,28 @@ fn torus_pocket_image(
                 p.y() <= limit
             }
         };
-        let mut a = last;
-        for &b in &points {
+        let (mut a, _) = last;
+        for &(b, corner) in &points {
             if inside(a) != inside(b) {
                 let t = (limit - a.y()) / (b.y() - a.y());
-                push(Point2::new((b.x() - a.x()).fma(t, a.x()), limit))?;
+                push((Point2::new((b.x() - a.x()).fma(t, a.x()), limit), true))?;
             }
             if inside(b) {
-                push(b)?;
+                push((b, corner))?;
             }
             a = b;
         }
         points = clipped;
     }
+    let (points, corners): (Vec<_>, Vec<_>) = points.into_iter().unzip();
     Ok(UvLoop {
         points,
         u_center: pocket.u_center + offset.0,
-        corners: Vec::new(),
+        corners: if pocket.corners.is_empty() {
+            Vec::new()
+        } else {
+            corners
+        },
         lifted: pocket.lifted || offset.0 != 0.0 || offset.1 != 0.0,
     })
 }
@@ -3560,6 +3738,7 @@ where
             WrappingHoles::Ignore
         },
         None,
+        None,
     )
     .map(|(uv, _)| uv)
 }
@@ -3580,6 +3759,7 @@ fn build_face_uv_with_holes(
     v_periodic: bool,
     wrapping_holes: WrappingHoles,
     prepared_holes: Option<&[crate::util::JunctionPolygon]>,
+    loops: Option<&[(remus_topology::wire::WireId, usize)]>,
 ) -> Result<(FaceUv, bool), CheckError> {
     let to_loop = |pts: &[Point3]| {
         UvLoop::new(
@@ -3641,19 +3821,19 @@ fn build_face_uv_with_holes(
         None
     };
     // Prepared holes carry their sampler's junctions, as sampled ones do.
-    let hole_polygons = match prepared_holes {
-        Some(holes) => face
-            .inner_wires()
+    let hole_polygons = if let Some(holes) = prepared_holes {
+        face.inner_wires()
             .iter()
             .copied()
             .zip(holes.iter().cloned())
-            .collect(),
-        None => crate::util::face_hole_polygons_curve_sampled_with_junctions(
+            .collect()
+    } else {
+        crate::util::face_hole_polygons_curve_sampled_with_junctions(
             topo,
             face_id,
+            &|wire| trim_loop_samples(loops, wire),
             TRIM_SAMPLES,
-            TRIM_SAMPLES,
-        )?,
+        )?
     };
     for (wire, (hole, junctions)) in hole_polygons {
         let mut loop_ = to_loop(&hole);
@@ -4165,6 +4345,7 @@ fn face_uv_bounds(
         periodic_v,
         full_domain,
         None,
+        None,
     )
 }
 
@@ -4177,6 +4358,7 @@ fn face_uv_bounds_with_outline(
     periodic_v: bool,
     full_domain: UvBounds,
     prepared_outline: Option<(&[Point3], &[usize])>,
+    loops: Option<&[(remus_topology::wire::WireId, usize)]>,
 ) -> Result<BoundsAndOutline, CheckError> {
     let face = topo.face(face_id)?;
     let outer_has_edge = |curved: fn(&EdgeCurve) -> bool| -> Result<bool, CheckError> {
@@ -4211,8 +4393,14 @@ fn face_uv_bounds_with_outline(
         // would exceed the budget for the whole face. In that case
         // preserve the original grid and its usual acceptance check.
         const { assert!(crate::util::CYLINDER_LOOP_LIMIT <= MAX_TRIM_POINTS) }
-        let mut closed_samples =
-            crate::util::cylinder_loop_samples(topo, face, face.outer_wire(), TRIM_SAMPLES)?;
+        // A torus face's loops take the samples its integration level gives
+        // them (see [`torus_trim_samples`]), which already fit the budget.
+        let mut closed_samples = match loops {
+            Some(loops) => trim_loop_samples(Some(loops), face.outer_wire()),
+            None => {
+                crate::util::cylinder_loop_samples(topo, face, face.outer_wire(), TRIM_SAMPLES)?
+            }
+        };
         if closed_samples > TRIM_SAMPLES
             && !face.inner_wires().is_empty()
             && closed_samples - TRIM_SAMPLES > check_trim_point_budget(topo, face)?
@@ -8977,6 +9165,175 @@ mod tests {
         }
     }
 
+    /// A closed degree-one spline of `spans` spans, alone in its wire. Only
+    /// the trim planner reads it, which counts spans and budget points.
+    fn spline_loop(topo: &mut Topology, spans: u32) -> remus_topology::wire::WireId {
+        use remus_math::nurbs::curve::NurbsCurve;
+        use remus_topology::edge::Edge;
+        use remus_topology::vertex::Vertex;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        let mut points: Vec<_> = (0..spans)
+            .map(|i| {
+                let t = std::f64::consts::TAU * f64::from(i) / f64::from(spans);
+                Point3::new(6.0 + t.cos(), 0.0, t.sin())
+            })
+            .collect();
+        points.push(points[0]);
+        let knots = std::iter::once(0.0)
+            .chain((0..=spans).map(|i| f64::from(i) / f64::from(spans)))
+            .chain([1.0])
+            .collect();
+        let weights = vec![1.0; points.len()];
+        let v = topo.add_vertex(Vertex::new(points[0], 1e-7));
+        let curve = NurbsCurve::new(1, knots, points, weights).unwrap();
+        let e = topo.add_edge(Edge::new(v, v, EdgeCurve::NurbsCurve(curve)));
+        topo.add_wire(Wire::new(vec![OrientedEdge::new(e, true)], true).unwrap())
+    }
+
+    #[test]
+    fn torus_loop_samples_depend_on_the_loop_alone() {
+        let mut topo = Topology::new();
+        for (spans, samples) in [
+            (8, 128),
+            (64, 128),
+            (65, 256),
+            (86, 256),
+            (334, 1024),
+            (5000, 1024),
+        ] {
+            let wire = spline_loop(&mut topo, spans);
+            assert_eq!(
+                torus_loop_samples(&topo, wire).unwrap(),
+                samples,
+                "{spans} spans"
+            );
+        }
+    }
+
+    /// The level a torus face reads its loops at, against the allowance
+    /// [`check_trim_point_budget`] leaves: every refined loop at its own
+    /// finest samples while the extra points fit (an exact fit included),
+    /// fewer at a coarser level, and the default reading when no refined
+    /// level fits. Repeated hole wires exercise only the point budget.
+    #[test]
+    fn torus_trim_levels_fit_the_point_budget() {
+        use remus_math::surfaces::ToroidalSurface;
+        let mut topo = Topology::new();
+        let outer = spline_loop(&mut topo, 8);
+        let waist = spline_loop(&mut topo, 334);
+        let cap = spline_loop(&mut topo, 86);
+        let torus =
+            FaceSurface::Torus(ToroidalSurface::new(Point3::new(0., 0., 0.), 6., 2.).unwrap());
+        // The finest level that fits, as the integrator's torus arm finds it.
+        let chosen = |face: &Face| {
+            let mut level = torus_finest_level(&topo, face).unwrap();
+            loop {
+                if let Some(loops) = torus_trim_samples(&topo, face, level).unwrap() {
+                    return Some(loops);
+                }
+                if level <= TRIM_SAMPLES {
+                    return None;
+                }
+                level /= 2;
+            }
+        };
+        let counts = |loops: &[(remus_topology::wire::WireId, usize)]| {
+            loops.iter().map(|&(_, n)| n).collect::<Vec<_>>()
+        };
+
+        // A disc bounded by one waist reads it at its finest.
+        let disc = Face::new(waist, vec![], torus.clone());
+        assert_eq!(counts(&chosen(&disc).unwrap()), [1024]);
+
+        // 128 for the outer wire and each hole; 896 extra per waist at 1024.
+        for (waists, level) in [(1, 1024), (3, 1024), (4, 512), (7, 512), (8, 256)] {
+            let face = Face::new(outer, vec![waist; waists], torus.clone());
+            let loops = chosen(&face).unwrap();
+            assert_eq!(loops[0].1, TRIM_SAMPLES, "{waists} waists");
+            assert!(
+                loops[1..].iter().all(|&(_, n)| n == level),
+                "{waists} waists: {:?}",
+                counts(&loops)
+            );
+            let extra: usize = loops.iter().map(|&(_, n)| n - TRIM_SAMPLES).sum();
+            assert!(extra <= check_trim_point_budget(&topo, &face).unwrap());
+        }
+        // An outline read with 256 samples, three waists and three caps: the
+        // allowance 4096 - 7 * 128 = 3200 is exactly the extra 128 + 3 * 896
+        // + 3 * 128, and the face takes every loop at its finest. One cap
+        // more and the waists drop to 512; the caps keep their 256.
+        let face = Face::new(cap, vec![waist, waist, waist, cap, cap, cap], torus.clone());
+        assert_eq!(check_trim_point_budget(&topo, &face).unwrap(), 3200);
+        assert_eq!(
+            counts(&chosen(&face).unwrap()),
+            [256, 1024, 1024, 1024, 256, 256, 256]
+        );
+        let face = Face::new(
+            cap,
+            vec![waist, waist, waist, cap, cap, cap, cap],
+            torus.clone(),
+        );
+        assert_eq!(
+            counts(&chosen(&face).unwrap()),
+            [256, 512, 512, 512, 256, 256, 256, 256]
+        );
+        // Thirty holes leave 128 points: no refined level fits, and the
+        // face keeps the default reading.
+        let face = Face::new(outer, vec![waist; 30], torus);
+        assert!(chosen(&face).is_none());
+        // A face that is not a torus is never refined.
+        let plane = Face::new(
+            waist,
+            vec![],
+            FaceSurface::Plane {
+                normal: Vec3::new(0., 1., 0.),
+                d: 0.,
+            },
+        );
+        assert_eq!(torus_finest_level(&topo, &plane).unwrap(), TRIM_SAMPLES);
+        assert!(torus_trim_samples(&topo, &plane, 1024).unwrap().is_none());
+    }
+
+    #[test]
+    fn torus_pocket_images_keep_the_sampler_corner_marks() {
+        // A hole keeps its smooth span limits once moved into the window,
+        // as the same loop has them as an outline; the window's cuts are
+        // corners, and a loop without corner marks stays without them.
+        let marks = [true, false, false, true, false, false];
+        let mut pocket = UvLoop::new(
+            vec![
+                Point2::new(0.0, 0.0),
+                Point2::new(1.0, -0.5),
+                Point2::new(2.0, 0.0),
+                Point2::new(2.0, 1.0),
+                Point2::new(1.0, 1.5),
+                Point2::new(0.0, 1.0),
+            ],
+            false,
+            false,
+        );
+        pocket.corners = marks.to_vec();
+        let image = torus_pocket_image(&pocket, (0.5, 0.0), (-0.2, 1.2)).unwrap();
+        assert_eq!(image.corners.len(), image.points.len());
+        let mut cuts = 0;
+        for (point, &corner) in image.points.iter().zip(&image.corners) {
+            let source = pocket.points.iter().position(|p| {
+                (p.x() + 0.5 - point.x()).abs() < 1e-15 && (p.y() - point.y()).abs() < 1e-15
+            });
+            if let Some(i) = source {
+                assert_eq!(corner, marks[i], "point {i}");
+            } else {
+                assert!(corner, "a cut at {point:?} is a corner");
+                cuts += 1;
+            }
+        }
+        assert_eq!(cuts, 4);
+
+        pocket.corners.clear();
+        let image = torus_pocket_image(&pocket, (0.5, 0.0), (-0.2, 1.2)).unwrap();
+        assert!(image.corners.is_empty());
+    }
+
     #[test]
     fn torus_pocket_images_clip_to_a_narrower_window() {
         use std::f64::consts::TAU;
@@ -9202,10 +9559,13 @@ mod tests {
             ..FaceUv::default()
         };
         let before = format!("{uv:?}");
-        assert!(matches!(
-            align_torus_pockets(&mut uv, bounds, 1),
-            Err(CheckError::IntegrationFailed(_))
-        ));
+        // The torus arm reads this refusal as the budget's, and retries at a
+        // coarser level when its loops were refined.
+        let error = align_torus_pockets(&mut uv, bounds, 1).unwrap_err();
+        assert!(is_trim_budget_error(&error), "{error:?}");
+        assert!(!is_trim_budget_error(&CheckError::IntegrationFailed(
+            "unresolved pocket on a perforated horn torus".into()
+        )));
         assert_eq!(format!("{uv:?}"), before);
     }
 
