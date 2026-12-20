@@ -23,13 +23,15 @@ use super::helpers::{collect_solid_face_ids, collect_wire_positions};
 /// (`remus_check::properties::face_integrator::analytic_face_area`), with
 /// the order-8 Gauss quadrature of the trimmed domain as the fallback for
 /// boundaries the reduction does not qualify. Complete pole-to-pole NURBS
-/// patches also use surface quadrature. Other NURBS faces sum the triangle areas
+/// patches also use surface quadrature. Native builds additionally integrate
+/// complete rational ring tori and hemisphere caps after affine transforms.
+/// Other NURBS faces sum the triangle areas
 /// of the face's trimmed tessellation: the region bounded by the outer wire
 /// minus the inner wires, never the whole carrier patch.
 ///
 /// The result is deflection-independent on every path except the NURBS-face
 /// tessellation and the sampled planar fallback; both are documented at the
-/// functions that own them. The NURBS reading is an inscribed mesh, so it
+/// functions that own them. The tessellation is an inscribed mesh, so it
 /// converges to the exact trimmed area as `deflection` shrinks.
 ///
 /// The two quadrature paths go through the thread's face-integral cache
@@ -115,6 +117,13 @@ fn face_area_uncached(
         // The standalone per-face mesher skins the whole carrier patch, which
         // overhangs any trimmed face (a converted box face read 144 for 100).
         FaceSurface::Nurbs(surface) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if deflection.is_finite()
+                && deflection > 0.
+                && let Some(area) = affine_round::area(topo, face_id, surface)
+            {
+                return Ok(area);
+            }
             super::nurbs_area_memo::memoized(topo, face_id, surface, deflection, || {
                 let mesh = tessellate::tessellate_face_for_measurement(topo, face_id, deflection)?;
                 Ok(triangle_mesh_area(&mesh))
@@ -777,3 +786,9 @@ mod flat_loop_oracle_tests;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod spline_sweep;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod affine_round;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod affine_round_tests;

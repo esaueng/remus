@@ -717,6 +717,23 @@ fn collapsed_band_reads_the_face(
         && travel[0] * travel[1] < 0.0)
 }
 
+/// Whether a face is a complete affine image of a rational hemisphere.
+///
+/// The surface must collapse to a pole at one end and the single trim
+/// must traverse the entire opposite rim once. Returns `false` for other
+/// surfaces and when the control net or rim cannot be certified.
+///
+/// # Errors
+///
+/// Returns a topology error if the face cannot be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn nurbs_face_is_complete_cap(topo: &Topology, face: FaceId) -> Result<bool, CheckError> {
+    let FaceSurface::Nurbs(surface) = topo.face(face)?.surface() else {
+        return Ok(false);
+    };
+    Ok(crate::nurbs_cap::is_complete(topo, face, surface))
+}
+
 /// Whether a NURBS face is a whole full-turn band: closed in one parameter
 /// direction, bounded by two whole rims and one seam used each way.
 ///
