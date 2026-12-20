@@ -495,7 +495,7 @@ fn split_polygon(
         params.retain(|&t| t > 0.0 && t < 1.0);
         // hot: 4,096+ calls in one criterion --test + native perf pass.
         #[allow(clippy::disallowed_methods)]
-        params.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        params.sort_by(crate::partial_order);
         dedup_params(&mut params, a1, a2, tol);
 
         // Emit sub-edges between consecutive break points.

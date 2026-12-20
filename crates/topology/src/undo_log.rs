@@ -163,8 +163,45 @@ pub enum UndoRecord {
     /// State before a changed or unrelated full restore inside a live scope.
     /// This rare path preserves the outer scope's complete rollback contract.
     ForeignRestore {
-        old: Box<Topology>,
+        old: Box<dyn HeldTopology>,
     },
+}
+
+/// A topology a [`UndoRecord::ForeignRestore`] holds, dropped through a
+/// vtable. A `Box<Topology>` here makes the drop glue of [`Topology`] call
+/// itself, and every crate that drops a `Topology` instantiates its own copy
+/// of that glue: identical copies that WebAssembly optimizers cannot merge
+/// while each one calls itself. Behind the vtable they are identical and merge.
+///
+/// `Debug` is implemented on the trait object rather than required of it, so
+/// the vtable does not keep `Topology`'s formatting code alive.
+pub trait HeldTopology: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe {
+    /// The held topology.
+    fn topology(&self) -> &Topology;
+    /// A deep copy, as cloning a `Box<Topology>` makes.
+    fn clone_held(&self) -> Box<dyn HeldTopology>;
+}
+
+impl std::fmt::Debug for dyn HeldTopology {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.topology(), f)
+    }
+}
+
+impl HeldTopology for Topology {
+    fn topology(&self) -> &Topology {
+        self
+    }
+
+    fn clone_held(&self) -> Box<dyn HeldTopology> {
+        Box::new(self.clone())
+    }
+}
+
+impl Clone for Box<dyn HeldTopology> {
+    fn clone(&self) -> Self {
+        self.clone_held()
+    }
 }
 
 impl UndoRecord {
@@ -969,7 +1006,7 @@ impl Topology {
                         self.journal.restore_preserving_ids(&old);
                     }
                     (UndoRecord::ForeignRestore { old }, Some(limits)) => {
-                        self.restore_rollback_fields_below(&old, limits);
+                        self.restore_rollback_fields_below(old.topology(), limits);
                     }
                     (other, Some(limits)) => {
                         if other
@@ -1138,7 +1175,7 @@ impl Topology {
             UndoRecord::JournalCreated { .. } | UndoRecord::JournalReplace { .. } => {
                 // Handled by the rewind driver, never applied here.
             }
-            UndoRecord::ForeignRestore { old } => self.restore_rollback_fields(&old),
+            UndoRecord::ForeignRestore { old } => self.restore_rollback_fields(old.topology()),
         }
     }
 }

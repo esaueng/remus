@@ -4604,7 +4604,7 @@ fn window_borders(crossings: &[f64], crossings_ext: &[f64]) -> Vec<f64> {
         .collect();
     // hot: 21,846+ calls in one criterion --test + native perf pass.
     #[allow(clippy::disallowed_methods)]
-    borders.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    borders.sort_by(crate::partial_order);
     borders.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
     borders
 }
@@ -4955,7 +4955,7 @@ fn clip_line_to_face_extent(
 
     // hot: 16,384+ calls in one criterion --test + native perf pass.
     #[allow(clippy::disallowed_methods)]
-    crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    crossings.sort_by(crate::partial_order);
     // Opt-in probe: only emits with BK_CLIP set (see module docs).
     if std::env::var("BK_CLIP").is_ok() {
         log::debug!(
@@ -5274,7 +5274,7 @@ fn face_u_span(topo: &Topology, face: &remus_topology::face::Face) -> Option<f64
     }
     // hot: ~16k n*log2(n) work in one criterion --test + native perf pass.
     #[allow(clippy::disallowed_methods)]
-    us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    us.sort_by(crate::partial_order);
     let mut max_gap = TAU - (us[us.len() - 1] - us[0]);
     for w in us.windows(2) {
         max_gap = max_gap.max(w[1] - w[0]);
