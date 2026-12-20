@@ -905,6 +905,55 @@ struct SetbackCorner {
     reach: f64,
     /// Shared support and bisector for a square inset corner.
     inset_mitre: Option<(FaceId, (Vec3, f64))>,
+    /// Where a mitred corner whose walls lean steps off its mitre plane.
+    step: Option<MitreStepEnd>,
+}
+
+/// The step of an oblique mitre ([`crate::fillet::mitre::oblique_mitre`]) at
+/// one vertex: the lower stripe ends on the mitre plane at `kink` on its
+/// wall, and the upper stripe's end runs on from `kink` along its section by
+/// that wall to `foot` on the sharp edge, where its own wall contact ends.
+#[derive(Clone, Copy)]
+struct MitreStepEnd {
+    lower_edge: EdgeId,
+    upper_edge: EdgeId,
+    /// The face both stripes share.
+    cap: FaceId,
+    lower_wall: FaceId,
+    upper_wall: FaceId,
+    /// The lower wall's plane `(unit normal, n·p)`.
+    lower_plane: (Vec3, f64),
+    /// The mitre plane.
+    mitre: (Vec3, f64),
+    kink: Point3,
+    foot: Point3,
+}
+
+impl MitreStepEnd {
+    /// The points the lower wall takes in place of the vertex, in wire
+    /// order: the kink beside the lower stripe's edge, the foot beside the
+    /// sharp one.
+    fn lower_wall_corner(&self, prev_edge: usize, next_edge: usize) -> Option<[Point3; 2]> {
+        if prev_edge == self.lower_edge.index() {
+            Some([self.kink, self.foot])
+        } else if next_edge == self.lower_edge.index() {
+            Some([self.foot, self.kink])
+        } else {
+            None
+        }
+    }
+
+    /// The two halves of the upper stripe's end, in the order of its
+    /// contacts on `first` and on its other face: on the mitre plane from
+    /// the cap's contact to the kink, on the lower wall from the kink to the
+    /// foot.
+    fn upper_end_planes(&self, first: FaceId) -> [(Vec3, f64); 2] {
+        if first == self.cap {
+            [self.mitre, self.lower_plane]
+        } else {
+            [self.lower_plane, self.mitre]
+        }
+    }
 }
 
 /// Qualify a vertex where two straight stripes of one side meet and the
@@ -1098,6 +1147,7 @@ fn setback_corner(
     }
     // In the complementary solid a convex rim has the same geometry as
     // a pocket floor. Orient the wall normals into the common support.
+    let mut step = None;
     let inset_mitre = if side > 0.0 || mitered {
         crate::fillet::mitre::mitre_plane(
             cap_n,
@@ -1108,6 +1158,39 @@ fn setback_corner(
             dir_b,
             tol,
         )
+        .or_else(|| {
+            // Opted-in mitres also take a square turn whose walls lean.
+            let (plane, oblique) = crate::fillet::mitre::oblique_mitre(
+                cap_n * side,
+                wall_a_n * side,
+                wall_b_n * side,
+                center,
+                vertex,
+                [dir_a, dir_b],
+                dir_sharp,
+                sharp_len,
+                radius,
+                tol,
+            )
+            .filter(|_| mitered)?;
+            if let Some(oblique) = oblique {
+                let (edges, walls, normals) =
+                    ([*first, *second], [wall_a, wall_b], [wall_a_n, wall_b_n]);
+                let lower = oblique.lower;
+                step = Some(MitreStepEnd {
+                    lower_edge: edges[lower],
+                    upper_edge: edges[1 - lower],
+                    cap,
+                    lower_wall: walls[lower],
+                    upper_wall: walls[1 - lower],
+                    lower_plane: (normals[lower], dot_normal_point(normals[lower], vertex)),
+                    mitre: plane,
+                    kink: oblique.kink,
+                    foot: oblique.foot,
+                });
+            }
+            Some(plane)
+        })
         .map(|plane| (cap, plane))
     } else {
         None
@@ -1116,6 +1199,7 @@ fn setback_corner(
         center,
         reach,
         inset_mitre,
+        step,
     }))
 }
 
@@ -2120,6 +2204,7 @@ pub fn fillet_rolling_ball_with_origins(
         // sharp edge resumes at the ball's station on it.
         let mut inset_corners: HashMap<FaceId, Vec<_>> = HashMap::default();
         let mut setback_reach: HashMap<usize, f64> = HashMap::default();
+        let mut mitre_steps: HashMap<usize, MitreStepEnd> = HashMap::default();
         for (&vertex_index, incident_edges) in &vertex_fillet_edges {
             if let Some(corner) = setback_corner(
                 topo,
@@ -2135,6 +2220,9 @@ pub fn fillet_rolling_ball_with_origins(
             )? {
                 exact_corner_balls.insert(vertex_index, corner.center);
                 setback_reach.insert(vertex_index, corner.reach);
+                if let Some(step) = corner.step {
+                    mitre_steps.insert(vertex_index, step);
+                }
                 if let Some((floor, plane)) = corner.inset_mitre {
                     inset_corners
                         .entry(floor)
@@ -3955,6 +4043,24 @@ pub fn fillet_rolling_ball_with_origins(
             }
         }
 
+        // An oblique mitre's upper stripe ends its wall contact where it
+        // meets the sharp edge, not on the mitre plane; the lower stripe's
+        // wall contact ends at the kink, which the runout above found.
+        for (&vi, step) in &mitre_steps {
+            let at_kink = fillet_contact_map
+                .get(&(vi, step.lower_edge.index(), step.lower_wall.index()))
+                .is_some_and(|&contact| (contact - step.kink).length() <= tol.linear);
+            if !at_kink {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason: "oblique mitre: the lower stripe's wall contact misses its kink".into(),
+                });
+            }
+            fillet_contact_map.insert(
+                (vi, step.upper_edge.index(), step.upper_wall.index()),
+                step.foot,
+            );
+        }
+
         // Lone straight stripes ending at a convex four-plane corner (a
         // chamfered box's mitred corner) run out on two side planes at once;
         // see `split_runout`. Their end contacts replace the vertex-section
@@ -4843,6 +4949,19 @@ pub fn fillet_rolling_ball_with_origins(
                 // For fillet-adjacent vertices, use Phase 4's exact contact.
                 let vi = poly.vertex_ids[i].index();
                 let fi = face_id.index();
+                if let Some(points) = mitre_steps
+                    .get(&vi)
+                    .filter(|step| step.lower_wall == face_id)
+                    .and_then(|step| {
+                        step.lower_wall_corner(
+                            poly.wire_edge_ids[prev_i].index(),
+                            poly.wire_edge_ids[i].index(),
+                        )
+                    })
+                {
+                    new_verts.extend(points);
+                    continue;
+                }
                 if let Some(points) = split_runouts
                     .get(&vi)
                     .and_then(|split| split.side_corner(fi, pos, prev_pos, next_pos, tol))
@@ -4917,6 +5036,19 @@ pub fn fillet_rolling_ball_with_origins(
                         let pos = topo.vertex(ids[j])?.point();
                         let prev_pos = topo.vertex(ids[prev_j])?.point();
                         let next_pos = topo.vertex(ids[next_j])?.point();
+                        if let Some(points) = mitre_steps
+                            .get(&ids[j].index())
+                            .filter(|step| step.lower_wall == face_id)
+                            .and_then(|step| {
+                                step.lower_wall_corner(
+                                    oes[prev_j].edge().index(),
+                                    oes[j].edge().index(),
+                                )
+                            })
+                        {
+                            trimmed.extend(points);
+                            continue;
+                        }
                         if let Some(points) = split_runouts.get(&ids[j].index()).and_then(|split| {
                             split.side_corner(face_id.index(), pos, prev_pos, next_pos, tol)
                         }) {
@@ -5319,7 +5451,49 @@ pub fn fillet_rolling_ball_with_origins(
                     (edge.start(), contact1_start, contact2_start),
                     (edge.end(), contact1_end, contact2_end),
                 ] {
-                    if let Some(split) = split_runouts
+                    if let Some(step) = mitre_steps
+                        .get(&vertex.index())
+                        .filter(|step| step.upper_edge == edge_id)
+                    {
+                        // An oblique mitre's upper stripe: the mitre's
+                        // ellipse up to the kink, then its section by the
+                        // lower wall (a circle when that wall is square to
+                        // the stripe, which the assembly mints itself).
+                        let planes = step.upper_end_planes(f1);
+                        for (plane, a, b) in
+                            [(planes[0], start, step.kink), (planes[1], step.kink, end)]
+                        {
+                            let (_, va) = cylinder.project_point(a);
+                            let (_, vb) = cylinder.project_point(b);
+                            if let Some((curve, trim)) =
+                                cylinder_plane_ellipse(&cylinder, plane, a, b, tol)
+                            {
+                                analytic_boundary_curves.push(
+                                    crate::boolean::BoundaryCurveOverride {
+                                        start: a,
+                                        end: b,
+                                        curve,
+                                        trim,
+                                    },
+                                );
+                            } else if (va - vb).abs() > tol.linear {
+                                return Err(crate::OperationsError::InvalidInput {
+                                    reason: "oblique mitre end is neither a circle nor an \
+                                             ellipse of the stripe"
+                                        .into(),
+                                });
+                            }
+                        }
+                        let offset = step.kink - cylinder.origin();
+                        let axis = cylinder.axis();
+                        if ((offset - axis * offset.dot(axis)).length() - radius).abs() > tol.linear
+                        {
+                            return Err(crate::OperationsError::InvalidInput {
+                                reason: "oblique mitre kink is off the stripe".into(),
+                            });
+                        }
+                        kinks.push((start, end, step.kink));
+                    } else if let Some(split) = split_runouts
                         .get(&vertex.index())
                         .filter(|split| split.edge == edge_id.index())
                     {
@@ -5851,6 +6025,11 @@ pub fn fillet_rolling_ball_with_origins(
         // for exactly 2 edges they form a four-sided patch that also picks up the
         // preserved point on the unfilleted edge (see the fillet_count == 2 branch).
         for vi in corner_order {
+            // An oblique mitre needs no corner face: its stripes' ends and
+            // the lower wall's step close it.
+            if mitre_steps.contains_key(&vi) {
+                continue;
+            }
             let Some(contacts) = vertex_contacts.get(&vi) else {
                 continue;
             };

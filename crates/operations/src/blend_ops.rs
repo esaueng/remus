@@ -2705,9 +2705,16 @@ pub fn fillet_mitered(
 /// apply. Every selected junction must be a perpendicular pair of like
 /// convexity with a single sharp third edge.
 ///
+/// A turn whose walls are square to each other but lean off the face the
+/// runs share (a pocket's leaning end wall) is tried as a mitre too: the
+/// runs meet on their bisector up to where the lower one leaves its wall.
+/// When that mitre does not apply, the ordinary cascade builds the corner.
+///
 /// # Errors
-/// Propagates the selected construction's error. An infeasible mitre
-/// leaves the live topology unchanged and never retries a smooth corner.
+/// Propagates the selected construction's error. When every selected turn
+/// is rectangular, an infeasible mitre leaves the live topology unchanged
+/// and never retries a smooth corner. Selections that include an oblique
+/// turn can fall back to the ordinary cascade for the entire selection.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn fillet_cascade_mitered(
     topo: &mut Topology,
@@ -2719,11 +2726,33 @@ pub fn fillet_cascade_mitered(
         let seeds = dedup_seed_edges(edges);
         // A failed read cannot establish a mitre. Leave the ordinary
         // cascade in charge of its own diagnostics in that case.
-        if seeds.len() >= 2 && matches!(rectangular_turns(topo, solid, &seeds), Ok(true)) {
-            return fillet_mitered(topo, solid, &seeds, radius);
+        if seeds.len() >= 2 {
+            match rectangular_turns(topo, solid, &seeds) {
+                Ok(Turns::Rectangular) => return fillet_mitered(topo, solid, &seeds, radius),
+                // A refused oblique mitre leaves the topology as it was.
+                Ok(Turns::Oblique) => {
+                    if let Ok(result) = fillet_mitered(topo, solid, &seeds, radius) {
+                        return Ok(result);
+                    }
+                }
+                Ok(Turns::None) | Err(_) => {}
+            }
         }
     }
     fillet_cascade(topo, solid, edges, radius)
+}
+
+/// How the selected turns of [`fillet_cascade_mitered`] qualify.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turns {
+    /// Some turn is no square planar corner.
+    None,
+    /// Every turn's two runs and three faces are mutually square.
+    Rectangular,
+    /// Every turn's runs and walls are square to each other, but some wall
+    /// leans off the face both runs share.
+    Oblique,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2731,12 +2760,13 @@ fn rectangular_turns(
     topo: &Topology,
     solid: SolidId,
     seeds: &[EdgeId],
-) -> Result<bool, OperationsError> {
+) -> Result<Turns, OperationsError> {
     use remus_math::tolerance::Tolerance;
 
     if has_cavity_shells(topo, solid)? {
-        return Ok(false);
+        return Ok(Turns::None);
     }
+    let mut oblique = false;
     let tol = Tolerance::new();
     let adjacency = topo.build_adjacency(solid)?;
     let mut runs = DetHashMap::default();
@@ -2744,10 +2774,10 @@ fn rectangular_turns(
     for &id in seeds {
         let edge = topo.edge(id)?;
         let &[a, b] = adjacency.faces_for_edge(id) else {
-            return Ok(false);
+            return Ok(Turns::None);
         };
         if !matches!(edge.curve(), EdgeCurve::Line) || a == b {
-            return Ok(false);
+            return Ok(Turns::None);
         }
         let normal = |f| -> Result<_, OperationsError> {
             Ok(topo
@@ -2756,26 +2786,27 @@ fn rectangular_turns(
                 .and_then(|n| n.normalize().ok()))
         };
         let (Some(na), Some(nb)) = (normal(a)?, normal(b)?) else {
-            return Ok(false);
+            return Ok(Turns::None);
         };
         let (start, end) = (edge.start(), edge.end());
         let Ok(dir) = (topo.vertex(end)?.point() - topo.vertex(start)?.point()).normalize() else {
-            return Ok(false);
+            return Ok(Turns::None);
         };
         for (vertex, away) in [(start, dir), (end, -dir)] {
             let Some((prev, faces)) = runs.insert(vertex, (away, [(a, na), (b, nb)])) else {
                 continue;
             };
             if !corners.insert(vertex) || prev.dot(away).abs() > tol.angular {
-                return Ok(false);
+                return Ok(Turns::None);
             }
             // The unshared walls must lie on the same side of both
             // departing runs. Opposite signs mean a mixed-convexity pair.
             let [(f, n), (g, m)] = faces;
-            // An isolated ridge has no corner to qualify. At a turn
-            // both ridges must have mutually perpendicular supports.
+            // An isolated ridge has no corner to qualify. At a rectangular
+            // turn both ridges have mutually perpendicular supports; at an
+            // oblique one only the walls are square to each other.
             if na.dot(nb).abs() > tol.angular || n.dot(m).abs() > tol.angular {
-                return Ok(false);
+                oblique = true;
             }
             let (opposite, other) = if a == f {
                 (nb, m)
@@ -2786,16 +2817,16 @@ fn rectangular_turns(
             } else if b == g {
                 (na, n)
             } else {
-                return Ok(false);
+                return Ok(Turns::None);
             };
             if opposite.dot(other).abs() > tol.angular || prev.dot(opposite) * away.dot(other) <= 0.
             {
-                return Ok(false);
+                return Ok(Turns::None);
             }
         }
     }
     if corners.is_empty() {
-        return Ok(false);
+        return Ok(Turns::None);
     }
     let mut degree = DetHashMap::default();
     for (id, _) in adjacency.edge_faces_iter() {
@@ -2803,7 +2834,7 @@ fn rectangular_turns(
         for vertex in [edge.start(), edge.end()] {
             if corners.contains(&vertex) {
                 if !matches!(edge.curve(), EdgeCurve::Line) {
-                    return Ok(false);
+                    return Ok(Turns::None);
                 }
                 *degree.entry(vertex).or_insert(0usize) += 1;
             }
@@ -2811,8 +2842,16 @@ fn rectangular_turns(
     }
     // A G1 continuation would introduce a collinear or curved join.
     // Only expand after the cheap exclusions (including all-edge rounds).
-    Ok(corners.iter().all(|v| degree.get(v) == Some(&3))
+    if !(corners.iter().all(|v| degree.get(v) == Some(&3))
         && remus_blend::g1_chain::expand_g1_chain(topo, solid, seeds, tol)?.len() == seeds.len())
+    {
+        return Ok(Turns::None);
+    }
+    Ok(if oblique {
+        Turns::Oblique
+    } else {
+        Turns::Rectangular
+    })
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

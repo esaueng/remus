@@ -403,6 +403,20 @@ fn blend_one(
         (spine_start, spine_end)
     };
     let s_of = |d: f64| if ridge.reversed { length - d } else { d };
+    // A concave upright that leans and runs down onto a crease one side
+    // reaches early (a room's leaning end wall) starts under a cap that is
+    // not square to it. Only that family starts on an exact cylinder run cut
+    // by its cap (below); every other ridge keeps the start it had.
+    let oblique_cap = if ridge.concave && crease.as_ref().is_some_and(crossed_crease::Crease::leans)
+    {
+        let tangent = spine.tangent(topo, s_of(0.0))?;
+        start_cap(topo, adjacency, &ridge, v_start, original_faces)?.filter(|cap| {
+            let along = cap.plane.0.dot(tangent).abs();
+            1.0 - along > exact_runs::SQUARE && along >= exact_runs::MIN_ALONG
+        })
+    } else {
+        None
+    };
 
     let (march, crossings) = {
         let mut surfaces: [Vec<(FaceSurface, bool)>; 2] = [Vec::new(), Vec::new()];
@@ -575,6 +589,7 @@ fn blend_one(
                 radius,
                 touch,
                 from_start_only,
+                oblique_cap.is_some(),
             )?,
             RidgeBlend::Chamfer(_) => Vec::new(),
         };
@@ -656,6 +671,46 @@ fn blend_one(
     };
     let count = sections.len();
     let pieces = band_pieces(&runs, count);
+    // A band that starts on two planes against a planar cap not square to
+    // it (a leaning upright under a level top) runs on and is cut by the
+    // cap's plane: its contacts slide along their rulings onto the cap, and
+    // its start edge is the ellipse the cap cuts from the band's cylinder.
+    // The cut must stay on the faces it trims; otherwise the ridge is left
+    // to the routes it had before this family was recognised.
+    let oblique_start = match &oblique_cap {
+        None => None,
+        Some(cap) => {
+            let cut = match pieces.first() {
+                Some(piece) if piece.start == 0 && piece.end > 0 => piece
+                    .form
+                    .as_ref()
+                    .and_then(|form| form.oblique_cut(cap.plane, &sections[0]))
+                    .map(|cut| (piece.end, cut)),
+                _ => None,
+            };
+            let Some((end, (contacts, ellipse))) = cut else {
+                return Ok(None);
+            };
+            let ends = [sections[end].p1, sections[end].p2];
+            let walls = [ridge.sides[0].faces[0], ridge.sides[1].faces[0]];
+            if !cap.holds_cut(
+                topo,
+                v_start,
+                walls,
+                contacts,
+                ends,
+                sections[0].center,
+                [linear, touch],
+            )? {
+                return Ok(None);
+            }
+            Some((cap.plane, contacts, ellipse))
+        }
+    };
+    if let Some((_, [p1, p2], _)) = &oblique_start {
+        sections[0].p1 = *p1;
+        sections[0].p2 = *p2;
+    }
     // A walked piece beside an exact run leaves their shared circle along
     // the run's own tangent (`walked_band`), with contacts of its own; one
     // with no exact neighbour is built as before, on the band's contact
@@ -959,6 +1014,14 @@ fn blend_one(
     let end_tangent = spine.tangent(topo, s_of(length))?;
     let start_edge = if ridge.runs_out_at_both_ends() {
         None
+    } else if let Some((_, _, ellipse)) = &oblique_start {
+        Some(oblique_end_edge(
+            topo,
+            side_ends[1].0,
+            side_ends[0].0,
+            ellipse,
+            spine.evaluate(topo, s_of(0.0))?,
+        )?)
     } else {
         Some(
             end_edge(
@@ -1216,7 +1279,7 @@ fn blend_one(
             start_from.ok_or_else(trim_failure)?,
             side_ends[0].0,
             side_ends[1].0,
-            start_tangent,
+            oblique_start.map_or(start_tangent, |((normal, _), ..)| normal),
             [ridge.sides[0].faces[0], ridge.sides[1].faces[0]],
         ));
     }
@@ -1828,6 +1891,244 @@ fn detect(
     Ok(Some(ridge))
 }
 
+/// The cap a leaning upright's band starts under: a planar face, other
+/// than the sides' first faces, with a straight edge from the march's start
+/// vertex along each side's first face.
+struct StartCap {
+    /// Unit normal and offset of its plane.
+    plane: (Vec3, f64),
+    /// Its straight edge along side 0's first face, then side 1's, each as
+    /// the far end from the start vertex.
+    far: [Point3; 2],
+    /// Its other edges.
+    others: Vec<EdgeId>,
+}
+
+/// The one face, other than the sides' first faces, whose boundary passes
+/// through the march's start vertex `vertex`, when it is a [`StartCap`];
+/// `None` when there is not exactly one such face or it is no cap.
+///
+/// # Errors
+///
+/// Returns a topology lookup's error.
+fn start_cap(
+    topo: &Topology,
+    adjacency: &AdjacencyIndex,
+    ridge: &Ridge,
+    vertex: VertexId,
+    faces: &[FaceId],
+) -> Result<Option<StartCap>, BlendError> {
+    let mut found = None;
+    for &face in faces {
+        if ridge.sides.iter().any(|side| side.faces[0] == face) {
+            continue;
+        }
+        let data = topo.face(face)?;
+        let mut touches = false;
+        for &wire in std::iter::once(&data.outer_wire()).chain(data.inner_wires()) {
+            for oriented in topo.wire(wire)?.edges() {
+                let edge = topo.edge(oriented.edge())?;
+                touches |= edge.start() == vertex || edge.end() == vertex;
+            }
+        }
+        if touches && found.replace(face).is_some() {
+            return Ok(None);
+        }
+    }
+    let Some(face) = found else {
+        return Ok(None);
+    };
+    let data = topo.face(face)?;
+    let FaceSurface::Plane { normal, d } = data.surface() else {
+        return Ok(None);
+    };
+    let Ok(unit) = normal.normalize() else {
+        return Ok(None);
+    };
+    let mut far = [None; 2];
+    let mut others = Vec::new();
+    for &wire in std::iter::once(&data.outer_wire()).chain(data.inner_wires()) {
+        for oriented in topo.wire(wire)?.edges() {
+            let id = oriented.edge();
+            let edge = topo.edge(id)?;
+            let other = if edge.start() == vertex {
+                edge.end()
+            } else if edge.end() == vertex {
+                edge.start()
+            } else {
+                others.push(id);
+                continue;
+            };
+            let along: Vec<usize> = (0..2)
+                .filter(|&k| {
+                    adjacency
+                        .faces_for_edge(id)
+                        .contains(&ridge.sides[k].faces[0])
+                })
+                .collect();
+            let &[k] = along.as_slice() else {
+                return Ok(None);
+            };
+            if !matches!(edge.curve(), EdgeCurve::Line)
+                || far[k].replace(topo.vertex(other)?.point()).is_some()
+            {
+                return Ok(None);
+            }
+        }
+    }
+    let [Some(far0), Some(far1)] = far else {
+        return Ok(None);
+    };
+    Ok(Some(StartCap {
+        plane: (unit, d / normal.length()),
+        far: [far0, far1],
+        others,
+    }))
+}
+
+impl StartCap {
+    /// Whether a band cut by this cap stays on the faces it trims: each
+    /// contact `contacts[k]` lies strictly inside the cap's straight edge
+    /// along side `k` (from `vertex`), and before the run's end contact
+    /// `ends[k]` along the march (from the start section's centre `centre`
+    /// toward theirs); the straight contact between them crosses no edge of
+    /// side `k`'s wall `walls[k]` (it is read `margin` in from both ends,
+    /// where it meets the cap's edge and its handover); and no other edge of
+    /// the cap comes near the triangle of `vertex` and the two contacts,
+    /// which holds the cut's arc. Every clearance must pass `linear`; a
+    /// curved edge is read by a certified box.
+    ///
+    /// # Errors
+    ///
+    /// Returns a topology lookup's error.
+    #[allow(clippy::too_many_arguments)]
+    fn holds_cut(
+        &self,
+        topo: &Topology,
+        vertex: VertexId,
+        walls: [FaceId; 2],
+        contacts: [Point3; 2],
+        ends: [Point3; 2],
+        centre: Point3,
+        [linear, margin]: [f64; 2],
+    ) -> Result<bool, BlendError> {
+        let corner = topo.vertex(vertex)?.point();
+        let ends_centre = Point3::new(
+            f64::midpoint(ends[0].x(), ends[1].x()),
+            f64::midpoint(ends[0].y(), ends[1].y()),
+            f64::midpoint(ends[0].z(), ends[1].z()),
+        );
+        let Ok(onward) = (ends_centre - centre).normalize() else {
+            return Ok(false);
+        };
+        for k in 0..2 {
+            let run = self.far[k] - corner;
+            let length = run.length();
+            let offset = contacts[k] - corner;
+            let along = offset.dot(run) / length;
+            let off_line = (offset - run * (along / length)).length();
+            if off_line > linear
+                || along <= linear
+                || along >= length - linear
+                || (ends[k] - contacts[k]).dot(onward) <= linear
+            {
+                return Ok(false);
+            }
+        }
+        // The contacts run straight down each wall to the run's end.
+        for k in 0..2 {
+            let run = ends[k] - contacts[k];
+            let length = run.length();
+            if length <= 2.0 * margin {
+                return Ok(false);
+            }
+            let inset = run * (margin / length);
+            let (from, to) = (contacts[k] + inset, ends[k] - inset);
+            let data = topo.face(walls[k])?;
+            for &wire in std::iter::once(&data.outer_wire()).chain(data.inner_wires()) {
+                for oriented in topo.wire(wire)?.edges() {
+                    if !Self::clear_of(topo, oriented.edge(), &[from, to], linear)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        for &edge in &self.others {
+            if !Self::clear_of(topo, edge, &[corner, contacts[0], contacts[1]], linear)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether `edge` stays more than `linear` from the segment or triangle
+    /// with corners `points`: a straight edge from a segment by their exact
+    /// distance, anything else by a certified box.
+    ///
+    /// # Errors
+    ///
+    /// Returns a topology lookup's error.
+    fn clear_of(
+        topo: &Topology,
+        edge: EdgeId,
+        points: &[Point3],
+        linear: f64,
+    ) -> Result<bool, BlendError> {
+        let data = topo.edge(edge)?;
+        if let (EdgeCurve::Line, &[a, b]) = (data.curve(), points) {
+            let (distance, _, _) = remus_geometry::extrema::segment_segment_distance(
+                a,
+                b,
+                topo.vertex(data.start())?.point(),
+                topo.vertex(data.end())?.point(),
+            );
+            return Ok(distance > linear);
+        }
+        let region = remus_math::aabb::Aabb3::from_points(points.iter().copied()).expanded(linear);
+        let bound = crate::chamfer_clearance::edge_bound(topo, edge)?;
+        Ok(bound.is_prunable() && !bound.aabb().expanded(linear).intersects(region))
+    }
+}
+
+/// The start edge of a band cut by an oblique cap: the arc of `ellipse`
+/// from `from` to `to` that passes nearer `corner`, the sharp edge's end.
+///
+/// # Errors
+///
+/// Returns a topology lookup's error, or a curve edge that misses its
+/// vertices.
+fn oblique_end_edge(
+    topo: &mut Topology,
+    from: VertexId,
+    to: VertexId,
+    ellipse: &remus_math::curves::Ellipse3D,
+    corner: Point3,
+) -> Result<EdgeId, BlendError> {
+    use std::f64::consts::TAU;
+    let start = ellipse.project(topo.vertex(from)?.point());
+    let turn = (ellipse.project(topo.vertex(to)?.point()) - start).rem_euclid(TAU);
+    let miss = |delta: f64| (ellipse.evaluate(start + 0.5 * delta) - corner).length();
+    if miss(turn) <= miss(turn - TAU) {
+        return add_certified_curve_edge(
+            topo,
+            from,
+            to,
+            EdgeCurve::Ellipse(ellipse.clone()),
+            (start, start + turn),
+        );
+    }
+    // The arc runs against the ellipse's sense: trace the ellipse the other
+    // way round, so the trim ascends.
+    let reversed = ellipse.reversed();
+    add_certified_curve_edge(
+        topo,
+        from,
+        to,
+        EdgeCurve::Ellipse(reversed),
+        (-start, TAU - turn - start),
+    )
+}
+
 /// The nearest point of `face`'s outer boundary to `point`, when it lies
 /// within `tolerance`.
 fn boundary_foot(
@@ -1883,9 +2184,30 @@ fn seam_crossings(
     let func = &DynBlend(func);
     let MarchContext {
         topo,
-        ridge,
         spine,
         sides,
+        config,
+        ..
+    } = *context;
+    let walker = Walker::new(func, sides[0][0], sides[1][0], spine, topo, config);
+    seam_crossings_with(
+        context,
+        &|s, guess| walker.solve_section(s, guess),
+        sections,
+    )
+}
+
+/// [`seam_crossings`] with a section at a spine station solved by `solve`
+/// from an optional seed, built once for every blend function.
+fn seam_crossings_with(
+    context: &MarchContext<'_>,
+    solve: &dyn Fn(f64, Option<BlendParams>) -> Option<(BlendParams, CircSection)>,
+    sections: &mut Vec<CircSection>,
+) -> Result<[Vec<usize>; 2], BlendError> {
+    let MarchContext {
+        topo,
+        ridge,
+        spine,
         config,
         ..
     } = *context;
@@ -1896,7 +2218,6 @@ fn seam_crossings(
         interior.push(shared_vertex(topo, pair[0], pair[1])?);
     }
     let pick = |section: &CircSection, k: usize| if k == 0 { section.p1 } else { section.p2 };
-    let walker = Walker::new(func, sides[0][0], sides[1][0], spine, topo, config);
     let params_of = |section: &CircSection| BlendParams {
         u1: section.uv1.0,
         v1: section.uv1.1,
@@ -1988,9 +2309,8 @@ fn seam_crossings(
             let mut found = None;
             for _ in 0..BISECTIONS {
                 let mid = f64::midpoint(low.0, high);
-                let (_, section) = walker
-                    .solve_section(mid, Some(params_of(&low.1)))
-                    .or_else(|| walker.solve_section(mid, None))
+                let (_, section) = solve(mid, Some(params_of(&low.1)))
+                    .or_else(|| solve(mid, None))
                     .ok_or(BlendError::WalkingFailure {
                         edge: edges[0],
                         t: mid / length,
@@ -2347,4 +2667,130 @@ fn march(
         }
     }
     Ok(march)
+}
+
+#[cfg(test)]
+mod start_cap_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// A unit-normal cap in `z = 0` with straight edges from the origin
+    /// along x (side 0) and y (side 1), `length` long, two walls through
+    /// those edges (`y = 0` and `x = 0`, each a quad from the cap down to
+    /// `z = −10`), and an extra cap edge from `extra` when given.
+    fn cap(
+        topo: &mut Topology,
+        length: f64,
+        extra: Option<[Point3; 2]>,
+    ) -> (StartCap, VertexId, [FaceId; 2]) {
+        let point = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+        let corner = topo.add_vertex(Vertex::new(point(0.0, 0.0, 0.0), 1e-7));
+        let mut others = Vec::new();
+        if let Some([a, b]) = extra {
+            let a = topo.add_vertex(Vertex::new(a, 1e-7));
+            let b = topo.add_vertex(Vertex::new(b, 1e-7));
+            others.push(topo.add_edge(Edge::new(a, b, EdgeCurve::Line)));
+        }
+        let mut walls = Vec::new();
+        for along in [point(length, 0.0, 0.0), point(0.0, length, 0.0)] {
+            let below = |p: Point3| point(p.x(), p.y(), -10.0);
+            let quad = [
+                corner,
+                topo.add_vertex(Vertex::new(along, 1e-7)),
+                topo.add_vertex(Vertex::new(below(along), 1e-7)),
+                topo.add_vertex(Vertex::new(below(point(0.0, 0.0, 0.0)), 1e-7)),
+            ];
+            let edges = (0..4)
+                .map(|i| {
+                    let edge = Edge::new(quad[i], quad[(i + 1) % 4], EdgeCurve::Line);
+                    OrientedEdge::new(topo.add_edge(edge), true)
+                })
+                .collect();
+            let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+            let normal = if along.x() > 0.0 {
+                Vec3::new(0.0, 1.0, 0.0)
+            } else {
+                Vec3::new(1.0, 0.0, 0.0)
+            };
+            let surface = FaceSurface::Plane { normal, d: 0.0 };
+            walls.push(topo.add_face(Face::new(wire, Vec::new(), surface)));
+        }
+        let start = StartCap {
+            plane: (Vec3::new(0.0, 0.0, 1.0), 0.0),
+            far: [point(length, 0.0, 0.0), point(0.0, length, 0.0)],
+            others,
+        };
+        (start, corner, [walls[0], walls[1]])
+    }
+
+    /// Whether the cut whose contacts lie at `a` along x and `b` along y
+    /// holds, the run ending 5 down from each contact.
+    fn holds(topo: &Topology, cap: &(StartCap, VertexId, [FaceId; 2]), a: f64, b: f64) -> bool {
+        holds_to(topo, cap, [a, b], [5.0, 0.0])
+    }
+
+    /// [`holds`] with the run ending `drop` down from each contact, and the
+    /// march starting from a section centred `rise` over the cap.
+    fn holds_to(
+        topo: &Topology,
+        (start, corner, walls): &(StartCap, VertexId, [FaceId; 2]),
+        [a, b]: [f64; 2],
+        [drop, rise]: [f64; 2],
+    ) -> bool {
+        let contacts = [Point3::new(a, 0.0, 0.0), Point3::new(0.0, b, 0.0)];
+        let ends = contacts.map(|c| Point3::new(c.x(), c.y(), -drop));
+        let centre = Point3::new(a, b, rise);
+        start
+            .holds_cut(topo, *corner, *walls, contacts, ends, centre, [1e-7, 1e-5])
+            .unwrap()
+    }
+
+    #[test]
+    fn a_cut_holds_only_inside_the_caps_finite_edges() {
+        let mut topo = Topology::new();
+        let short = cap(&mut topo, 3.0, None);
+        assert!(holds(&topo, &short, 1.0, 1.2));
+        // A steep cap slides a contact ten past its three-unit edge, or back
+        // past the corner: the cut would leave the cap.
+        assert!(!holds(&topo, &short, 10.0, 1.2));
+        assert!(!holds(&topo, &short, 1.0, 3.0));
+        assert!(!holds(&topo, &short, -0.1, 1.2));
+        // A contact off the edge's line is off the cap.
+        let (start, corner, walls) = &short;
+        let contacts = [Point3::new(1.0, 0.0, 1e-3), Point3::new(0.0, 1.0, 0.0)];
+        let ends = contacts.map(|c| Point3::new(c.x(), c.y(), -5.0));
+        let centre = Point3::new(1.0, 1.0, 0.0);
+        assert!(
+            !start
+                .holds_cut(&topo, *corner, *walls, contacts, ends, centre, [1e-7, 1e-5])
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_cut_holds_only_before_the_runs_end() {
+        let mut topo = Topology::new();
+        let short = cap(&mut topo, 3.0, None);
+        assert!(holds_to(&topo, &short, [1.0, 1.0], [5.0, 0.0]));
+        // The march runs down from a section above the cap, which its
+        // contacts slide down onto, past where the run ends: the contacts
+        // would turn back.
+        assert!(!holds_to(&topo, &short, [1.0, 1.0], [-5.0, 10.0]));
+        // Or ends past its wall's lower edge, which its contact would cross.
+        assert!(!holds_to(&topo, &short, [1.0, 1.0], [12.0, 0.0]));
+    }
+
+    #[test]
+    fn a_cut_holds_only_clear_of_the_caps_other_edges() {
+        let mut topo = Topology::new();
+        // An edge of the cap (a hole's) crossing the corner's triangle.
+        let crossing = [Point3::new(0.2, 0.2, 0.0), Point3::new(0.4, 0.2, 0.0)];
+        let holed = cap(&mut topo, 3.0, Some(crossing));
+        assert!(!holds(&topo, &holed, 1.0, 1.0));
+        // One clear of it.
+        let clear = [Point3::new(2.0, 2.0, 0.0), Point3::new(2.5, 2.0, 0.0)];
+        let holed = cap(&mut topo, 3.0, Some(clear));
+        assert!(holds(&topo, &holed, 1.0, 1.0));
+    }
 }

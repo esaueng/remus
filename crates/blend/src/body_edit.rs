@@ -65,9 +65,14 @@ impl EditScope {
         topo: &Topology,
         input_faces: impl IntoIterator<Item = FaceId>,
     ) -> Result<Self, BlendError> {
+        Self::with_faces(topo, input_faces.into_iter().collect())
+    }
+
+    /// [`Self::new`] on the collected input faces, built once for every
+    /// caller's iterator.
+    fn with_faces(topo: &Topology, mut input_faces: Vec<FaceId>) -> Result<Self, BlendError> {
         // Arena order is part of rewrite ordering, regardless of the caller's
         // face order. All later allocations have indices above this prefix.
-        let mut input_faces: Vec<FaceId> = input_faces.into_iter().collect();
         input_faces.compact_sort_unstable_by_key(|face| face.index());
         input_faces.dedup();
         let mut input_vertices = DetHashSet::default();

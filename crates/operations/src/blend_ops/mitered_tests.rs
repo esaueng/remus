@@ -143,7 +143,7 @@ fn adjacent_post_feet_extend_past_the_sharp_edge() {
     });
     assert_eq!(edges.len(), 2);
     for r in [0.8, 2.] {
-        assert!(rectangular_turns(&t, body, &edges).unwrap());
+        assert!(rectangular_turns(&t, body, &edges).unwrap() == Turns::Rectangular);
         let result = fillet_mitered(&mut t, body, &edges, r).unwrap();
         // One extra square, two extended bands, and two flush end facets.
         check(
@@ -291,7 +291,7 @@ fn combined_cascade_selects_mitres_before_construction() {
         pair.reverse();
     }
     let contour = rim(&t, body, 8., |_| true);
-    assert!(rectangular_turns(&t, body, &contour).unwrap());
+    assert!(rectangular_turns(&t, body, &contour).unwrap() == Turns::Rectangular);
     let before = live_state(&t);
     assert!(fillet_cascade_mitered(&mut t, body, &contour, 3.).is_err());
     assert_eq!(live_state(&t), before);
@@ -305,7 +305,7 @@ fn combined_cascade_preserves_single_higher_order_and_oblique_rounds() {
     let triangle = prism(&mut t, &[(0., 0.), (12., 0.), (6., 8.)], 0., 8.);
     let oblique = rim(&t, triangle, 8., |_| true);
     for (body, edges) in [(bx, &all[..1]), (bx, &all[..]), (triangle, &oblique[..])] {
-        assert!(!rectangular_turns(&t, body, edges).unwrap());
+        assert!(rectangular_turns(&t, body, edges).unwrap() == Turns::None);
         let mut control = t.clone();
         let original = fillet_cascade(&mut control, body, edges, 1.);
         let routed = fillet_cascade_mitered(&mut t, body, edges, 1.);
@@ -542,6 +542,26 @@ fn crease_band_deviation(t: &Topology, solid: SolidId, rr: f64, room: bool) -> f
 /// The radii under the earlier rounds' that the crease regressions roll.
 const UNDER_THE_CREASE: [f64; 3] = [1., 1.9, 2. * (1. - 1e-6)];
 
+/// How far the volume rolled up the crease may fall short of
+/// [`crease_rolled_volume`]. The band is linear between its stations, so its
+/// contacts' chords lie inside the earlier rounds and its arcs inside the
+/// balls, and every span takes a little more than the balls do: spaced at
+/// the walker's sag the band took 2.1e-3 more (a ball just under the rounds'
+/// radius), past 1e-6 of the part's area (1.55e-3); laid down closer it
+/// takes at most 6.6e-4 more, in the box or the room, up the crease either
+/// way.
+const ROLLED_SHORTFALL: f64 = 8e-4;
+
+/// `kept`, the volume a crease fillet left of the box (or the air it left
+/// in the room), is the closed form's less at most [`ROLLED_SHORTFALL`].
+fn assert_rolled(kept: f64, rr: f64, case: &str) {
+    let rolled = crease_rolled_volume(rr);
+    assert!(
+        kept <= rolled + 1e-6 && rolled - kept < ROLLED_SHORTFALL,
+        "{case} {rr}: {kept} vs {rolled}"
+    );
+}
+
 #[test]
 fn upright_round_under_the_crease_radius_rolls_up_the_crease() {
     // The closed forms meet where the ball fills the crease.
@@ -554,19 +574,16 @@ fn upright_round_under_the_crease_radius_rolls_up_the_crease() {
         assert_eq!(result.engine, BlendEngine::Walking, "{rr}");
         let report = validate_solid(&t, result.solid, &ValidateOptions::default()).unwrap();
         assert!(report.is_valid(), "{rr}: {:?}", report.issues);
-        // The band is walked within the walker's sag of the swept balls,
-        // 1e-4 of the radius between contact chords: it lies within 2.7e-4
-        // of them (sampled) and holds 2.1e-3 less than they keep at most.
-        // Sections square to the upright, cut through the crease, held
-        // 0.16 to 0.23 less, the ball standing under the crease 0.11 less.
+        // The band is laid down within a quarter of the walker's sag of the
+        // swept balls, 2.5e-5 of the radius between stations at its contacts
+        // and across its arcs: it lies within 3.6e-5 of them (sampled), and
+        // holds at most `ROLLED_SHORTFALL` less than they keep. Sections
+        // square to the upright, cut through the crease, held 0.16 to 0.23
+        // less, the ball standing under the crease 0.11 less.
         let deviation = crease_band_deviation(&t, result.solid, rr, false);
-        assert!(deviation < 4e-4, "{rr}: {deviation}");
+        assert!(deviation < 1e-4, "{rr}: {deviation}");
         let volume = mass_properties(&t, result.solid).unwrap().mass;
-        let rolled = crease_rolled_volume(rr);
-        assert!(
-            (volume - rolled).abs() < 2.5e-3,
-            "{rr}: {volume} vs {rolled}"
-        );
+        assert_rolled(volume, rr, "box");
     }
 }
 
@@ -600,8 +617,7 @@ fn upright_round_under_the_crease_radius_rolls_either_way_up_it() {
             let report = validate_solid(&t, result.solid, &ValidateOptions::default()).unwrap();
             assert!(report.is_valid(), "{rr}: {:?}", report.issues);
             let volume = mass_properties(&t, result.solid).unwrap().mass;
-            let rolled = crease_rolled_volume(rr);
-            assert!((volume - rolled).abs() < 2.5e-3, "{cx} {cy} {rr}: {volume}");
+            assert_rolled(volume, rr, &format!("box corner ({cx}, {cy})"));
         }
     }
 }
@@ -710,10 +726,9 @@ fn room_twin_of_the_crease_rolls_up_its_crease() {
         let report = validate_solid(&t, result.solid, &ValidateOptions::default()).unwrap();
         assert!(report.is_valid(), "{rr}: {:?}", report.issues);
         let deviation = crease_band_deviation(&t, result.solid, rr, true);
-        assert!(deviation < 4e-4, "{rr}: {deviation}");
+        assert!(deviation < 1e-4, "{rr}: {deviation}");
         let air = 24. * 24. * 14. - mass_properties(&t, result.solid).unwrap().mass;
-        let rolled = crease_rolled_volume(rr);
-        assert!((air - rolled).abs() < 2.5e-3, "{rr}: {air} vs {rolled}");
+        assert_rolled(air, rr, "room");
     }
     // At the earlier radius the floor rounds are rebuilt after the upright's,
     // their walked ends 1.7e-4 from the octant the box closes in.
@@ -750,5 +765,388 @@ fn crossed_crease_survives_placement_and_scale() {
             let deviation = crease_band_deviation(&t, result.solid, 1., room);
             assert!(deviation < 4e-4, "{case}: {deviation}");
         }
+    }
+}
+
+/// A room whose end wall leans 6° (`s = 1`: its top toward the room's air,
+/// `s = −1`: away from it): a block less a wedge, the floor `z = 0`, the
+/// side wall `y = 0`, the end wall `nl · p = 0` square to the side wall, and
+/// the upright between the walls through the origin. Without `room`, the
+/// wedge itself, whose material is the room's air about that corner.
+fn leaning_room(t: &mut Topology, s: f64, room: bool) -> SolidId {
+    let (nl, up) = leaning_frame(s);
+    let placed = |t: &mut Topology, lo: [f64; 3], hi: [f64; 3]| {
+        let b = make_box(t, hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]).unwrap();
+        let shift = remus_math::mat::Mat4::translation(lo[0], lo[1], lo[2]);
+        crate::transform::transform_solid(t, b, &shift).unwrap();
+        b
+    };
+    let wedge = make_box(t, 60., 60., 60.).unwrap();
+    let o = up * -10.;
+    let frame = remus_math::mat::Mat4([
+        [nl.x(), 0., up.x(), o.x()],
+        [nl.y(), 1., up.y(), o.y()],
+        [nl.z(), 0., up.z(), o.z()],
+        [0., 0., 0., 1.],
+    ]);
+    crate::transform::transform_solid(t, wedge, &frame).unwrap();
+    let clip = placed(t, [-10., 0., 0.], [24., 24., 14.]);
+    let wedge =
+        crate::boolean::boolean(t, crate::boolean::BooleanOp::Intersect, wedge, clip).unwrap();
+    if !room {
+        return wedge;
+    }
+    let block = placed(t, [-4., -4., -4.], [20., 20., 10.]);
+    crate::boolean::boolean(t, crate::boolean::BooleanOp::Cut, block, wedge).unwrap()
+}
+
+/// The leaning end wall's unit normal into the air and the upright's
+/// direction.
+fn leaning_frame(s: f64) -> (Vec3, Vec3) {
+    let (sin, cos) = (6f64 * s).to_radians().sin_cos();
+    (Vec3::new(cos, 0., -sin), Vec3::new(sin, 0., cos))
+}
+
+fn nearest_edge(t: &Topology, solid: SolidId, p: Point3) -> EdgeId {
+    solid_edges(t, solid)
+        .unwrap()
+        .into_iter()
+        .map(|e| (crate::distance::point_to_edge(t, p, e).unwrap().distance, e))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap()
+        .1
+}
+
+/// Whether `q` near the leaning room's corner lies in its air once both
+/// floor edges are rounded at R2 and the rounds' fills meet as a union, and
+/// its distance from the material when it does, in closed form. A fill
+/// lies under its round's axis, between the contact lines' normal planes.
+fn leaning_air(s: f64, q: Point3) -> Option<f64> {
+    leaning_air_at(s, 2., q)
+}
+
+/// [`leaning_air`] with the floor edges rounded at `R`.
+#[allow(non_snake_case)]
+fn leaning_air_at(s: f64, R: f64, q: Point3) -> Option<f64> {
+    let (nl, _) = leaning_frame(s);
+    let v = Vec3::new(q.x(), q.y(), q.z());
+    let mut distance = q.y().min(q.z()).min(nl.dot(v));
+    // The side wall's round: its axis along x at y = z = R.
+    if q.y() <= R && q.z() <= R {
+        distance = distance.min(R - (q.y() - R).hypot(q.z() - R));
+    }
+    // The end wall's round: its axis along y where z = R and nl · p = R,
+    // its contacts toward −z and −nl.
+    let (wx, wz) = (q.x() - R * (1. - nl.z()) / nl.x(), q.z() - R);
+    let beta = -wx / nl.x();
+    if -wz - beta * nl.z() >= 0. && beta >= 0. {
+        distance = distance.min(R - wx.hypot(wz));
+    }
+    (distance > 0.).then_some(distance)
+}
+
+/// The leaning room's volume after both floor edges are rounded at R2, in
+/// closed form (`s = 1`, `s = −1`).
+const LEANING_FLOOR_ROUNDED: [f64; 2] = [4_207.143_876_193_992, 3_988.857_198_262_888_7];
+
+/// The volume and area of the leaning room once its upright is rounded
+/// after the floor edges, at `rr` 1 and 1.5 (`s = 1`, then `s = −1`): the
+/// exact solid the rolled balls leave, computed outside this kernel.
+const LEANING_UPRIGHT_ROUNDED: [(f64, f64, f64, f64); 4] = [
+    (1., 1., 4_209.148_272_674_289, 2_476.530_330_548_887),
+    (1., 1.5, 4_211.662_636_120_795_5, 2_474.605_085_414_329),
+    (-1., 1., 3_990.861_792_288_017_6, 2_442.565_555_109_337),
+    (-1., 1.5, 3_993.376_468_550_806_3, 2_440.639_864_514_525),
+];
+
+/// Round the leaning room's (or wedge's) floor edges at R2 with the
+/// oblique mitre.
+fn leaning_floor_rounded(t: &mut Topology, s: f64, room: bool) -> BlendResult {
+    let room = leaning_room(t, s, room);
+    let edges =
+        [Point3::new(10., 0., 0.), Point3::new(0., 10., 0.)].map(|p| nearest_edge(t, room, p));
+    fillet_cascade_mitered(t, room, &edges, 2.).unwrap()
+}
+
+#[test]
+fn leaning_floor_rounds_meet_in_an_oblique_mitre() {
+    // The room's floor edges are concave, the wedge's convex; about the
+    // corner both rounds' fills meet as one union, which the room gains and
+    // the wedge loses.
+    for (k, s) in [1., -1.].into_iter().enumerate() {
+        for room in [true, false] {
+            let case = format!("s={s} room={room}");
+            let mut t = Topology::new();
+            let first = leaning_floor_rounded(&mut t, s, room);
+            assert!(!first.is_partial, "{case}");
+            let report = validate_solid(&t, first.solid, &ValidateOptions::default()).unwrap();
+            assert!(report.is_valid(), "{case}: {:?}", report.issues);
+            let volume = mass_properties(&t, first.solid).unwrap().mass;
+            if room {
+                let closed = LEANING_FLOOR_ROUNDED[k];
+                assert!(
+                    (volume - closed).abs() < 1e-8,
+                    "{case}: {volume} vs {closed}"
+                );
+            }
+            for deflection in [0.05, 0.01] {
+                let audit = crate::tessellate::mesh_audit::audit_display_mesh(
+                    &t,
+                    first.solid,
+                    deflection,
+                    0.5,
+                );
+                assert!(
+                    audit.sound(deflection, volume),
+                    "{case} {deflection}: {audit:?}"
+                );
+            }
+            // About the corner, read away from the boundary.
+            let n = 12;
+            let at = |i: usize| 0.05 + 3.9 * (i as f64 + 0.5) / n as f64;
+            let steps = [
+                Vec3::new(0., 0., 0.),
+                Vec3::new(1e-2, 0., 0.),
+                Vec3::new(-1e-2, 0., 0.),
+                Vec3::new(0., 1e-2, 0.),
+                Vec3::new(0., -1e-2, 0.),
+                Vec3::new(0., 0., 1e-2),
+                Vec3::new(0., 0., -1e-2),
+            ];
+            let mut points = Vec::new();
+            let mut truth = Vec::new();
+            for i in 0..n * n * n {
+                let p = Point3::new(at(i % n) - 0.4, at(i / n % n), at(i / (n * n)));
+                let air = steps.map(|step| leaning_air(s, p + step).is_some());
+                if air.iter().all(|&a| a == air[0]) {
+                    points.push(p);
+                    truth.push(if air[0] == room { Outside } else { Inside });
+                }
+            }
+            assert!(points.len() > n * n * n / 2, "{case}");
+            let classes = classify_points(&t, first.solid, &points, 1e-4, 1e-7).unwrap();
+            for ((p, class), want) in points.iter().zip(classes).zip(truth) {
+                assert_eq!(class, want, "{case}: {p:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn leaning_upright_rounds_down_the_crease() {
+    for (s, rr, closed_volume, closed_area) in LEANING_UPRIGHT_ROUNDED {
+        let case = format!("s={s} rr={rr}");
+        let mut t = Topology::new();
+        let first = leaning_floor_rounded(&mut t, s, true);
+        let (nl, up) = leaning_frame(s);
+        let upright = nearest_edge(&t, first.solid, Point3::new(0., 0., 0.) + up * 6.);
+        let result = fillet_cascade_mitered(&mut t, first.solid, &[upright], rr).unwrap();
+        assert!(!result.is_partial, "{case}");
+        assert_eq!(result.engine, BlendEngine::Walking, "{case}");
+        let report = validate_solid(&t, result.solid, &ValidateOptions::default()).unwrap();
+        assert!(report.is_valid(), "{case}: {:?}", report.issues);
+        // The band is walked within the walker's sag of the rolled balls
+        // where it leaves the upright's round, as in the upright room.
+        let volume = mass_properties(&t, result.solid).unwrap().mass;
+        let area = solid_area_with_ruled_walls(&t, result.solid, 1e-4).unwrap();
+        assert!((volume - closed_volume).abs() < 2.5e-3, "{case}: {volume}");
+        assert!((area - closed_area).abs() < 1e-3, "{case}: {area}");
+        for deflection in [0.05, 0.01] {
+            let audit = crate::tessellate::mesh_audit::audit_display_mesh(
+                &t,
+                result.solid,
+                deflection,
+                0.5,
+            );
+            assert!(
+                audit.sound(deflection, closed_volume),
+                "{case} {deflection}: {audit:?}"
+            );
+        }
+        // Every point of the band is a contact of a ball of `rr` the first
+        // call's material touches without entering: its centre, `rr` along
+        // the outward normal, lies `rr` from that material. The upright's
+        // round is its exact cylinder; the rest is walked.
+        let (mesh, offsets) =
+            crate::tessellate::tessellate_solid_grouped_with_tolerance(&t, result.solid, 0.01, 0.1)
+                .unwrap();
+        let faces = remus_topology::explorer::solid_faces(&t, result.solid).unwrap();
+        let (mut cylinders, mut walked) = (0, 0);
+        let mut probes = Vec::new();
+        for (index, &f) in faces.iter().enumerate() {
+            let face = t.face(f).unwrap();
+            let exact = match face.surface() {
+                FaceSurface::Cylinder(c) if (c.radius() - rr).abs() < 1e-12 => true,
+                FaceSurface::Nurbs(_) => false,
+                FaceSurface::Plane { .. }
+                | FaceSurface::Cylinder(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_) => continue,
+            };
+            let mut worst = 0f64;
+            let (start, end) = (offsets[index] as usize / 3, offsets[index + 1] as usize / 3);
+            for tri in start..end {
+                let o = Point3::new(0., 0., 0.);
+                let c = [0, 1, 2].map(|k| mesh.positions[mesh.indices[3 * tri + k] as usize] - o);
+                let centroid = o + (c[0] + c[1] + c[2]) * (1. / 3.);
+                let (u, v) = face.surface().project_point(centroid).unwrap();
+                let p = face.surface().evaluate(u, v).unwrap();
+                let n = crate::query::effective_face_normal(&t, f, p).unwrap();
+                let reach = leaning_air(s, p + n * rr).unwrap_or(0.);
+                worst = worst.max((reach - rr).abs());
+                if tri % 16 == 0 && p.z() < 9.9 {
+                    probes.push((p + n * 2e-2, Outside));
+                    probes.push((p - n * 2e-2, Inside));
+                }
+            }
+            if exact {
+                cylinders += 1;
+                assert!(worst < 1e-9, "{case}: cylinder {worst}");
+            } else {
+                walked += 1;
+                assert!(worst < 7e-4, "{case}: walked band {worst}");
+            }
+        }
+        assert_eq!((cylinders, walked), (1, 1), "{case}");
+        // Across the upright, its quarter disc in closed form: the walls are
+        // square, so the round crosses their bisector rr (√2 − 1) out.
+        let across = (nl + Vec3::new(0., 1., 0.)).normalize().unwrap();
+        let fill = rr * (std::f64::consts::SQRT_2 - 1.);
+        for z in [3., 5., 7., 9.] {
+            let foot = Point3::new(0., 0., 0.) + up * (z / up.z());
+            probes.push((foot + across * (0.9 * fill), Inside));
+            probes.push((foot + across * (1.1 * fill), Outside));
+        }
+        let points: Vec<_> = probes.iter().map(|&(p, _)| p).collect();
+        let classes = classify_points(&t, result.solid, &points, 1e-4, 1e-7).unwrap();
+        for ((p, want), class) in probes.iter().zip(classes) {
+            assert_eq!(class, *want, "{case}: {p:?}");
+        }
+    }
+}
+
+#[test]
+fn leaning_floor_turns_fall_back_to_the_cascade_unchanged() {
+    // At R9.5 the oblique mitre of the room leaning one way finds no room
+    // under its upright: the mitre refuses with the live topology as it
+    // was, and the combined cascade then builds exactly what the ordinary
+    // cascade builds.
+    let mut t = Topology::new();
+    let room = leaning_room(&mut t, 1., true);
+    let edges =
+        [Point3::new(10., 0., 0.), Point3::new(0., 10., 0.)].map(|p| nearest_edge(&t, room, p));
+    assert!(rectangular_turns(&t, room, &edges).unwrap() == Turns::Oblique);
+    let before = live_state(&t);
+    assert!(fillet_mitered(&mut t, room, &edges, 9.5).is_err());
+    assert_eq!(live_state(&t), before);
+    let mut control = t.clone();
+    let original = fillet_cascade(&mut control, room, &edges, 9.5);
+    let routed = fillet_cascade_mitered(&mut t, room, &edges, 9.5);
+    match (original, routed) {
+        (Err(a), Err(b)) => {
+            assert_eq!(a.to_string(), b.to_string());
+            assert_eq!(live_state(&t), before);
+        }
+        (Ok(a), Ok(b)) => {
+            assert_eq!(a.engine, b.engine);
+            assert_eq!(a.is_partial, b.is_partial);
+            assert_eq!(
+                mass_properties(&control, a.solid).unwrap().mass.to_bits(),
+                mass_properties(&t, b.solid).unwrap().mass.to_bits()
+            );
+        }
+        (a, b) => assert_eq!(a.map(|r| r.engine).ok(), b.map(|r| r.engine).ok()),
+    }
+}
+
+#[test]
+fn walls_that_are_not_square_take_no_oblique_mitre() {
+    // A box sheared so its walls lean along the diagonal: the floor's two
+    // edges at the corner still turn square, but the walls are not square
+    // to each other. No mitre is defined there; the direct call refuses
+    // atomically and the cascade never routes it to one.
+    let mut t = Topology::new();
+    let b = make_box(&mut t, 10., 10., 10.).unwrap();
+    let shear = remus_math::mat::Mat4([
+        [1., 0., 0.1, 0.],
+        [0., 1., 0.1, 0.],
+        [0., 0., 1., 0.],
+        [0., 0., 0., 1.],
+    ]);
+    crate::transform::transform_solid(&mut t, b, &shear).unwrap();
+    let edges = [Point3::new(5., 0., 0.), Point3::new(0., 5., 0.)].map(|p| nearest_edge(&t, b, p));
+    assert!(rectangular_turns(&t, b, &edges).unwrap() == Turns::None);
+    for r in [1., 2.] {
+        let before = live_state(&t);
+        assert!(fillet_mitered(&mut t, b, &edges, r).is_err(), "{r}");
+        assert_eq!(live_state(&t), before, "{r}");
+    }
+}
+
+#[test]
+fn square_room_upright_stays_walked() {
+    // Only a leaning upright starts on an exact cylinder its cap cuts; the
+    // square room's upright keeps its walked band.
+    for rr in UNDER_THE_CREASE {
+        let mut t = Topology::new();
+        let (body, upright) = crease(&mut t, true);
+        let result = fillet_cascade(&mut t, body, &upright, rr).unwrap();
+        let exact = remus_topology::explorer::solid_faces(&t, result.solid)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| {
+                matches!(t.face(f).unwrap().surface(),
+                    FaceSurface::Cylinder(c) if (c.radius() - rr).abs() < 1e-9)
+            })
+            .count();
+        assert_eq!(exact, 0, "{rr}");
+    }
+}
+
+#[test]
+fn leaning_upright_refuses_where_its_contact_would_cross_a_notch() {
+    // A notch in the side wall's top, `x0` along from the room's corner
+    // (s = −1: the upright's top stands at x ≈ −1.05). At R1.5 the band's
+    // contact on that wall runs from the top edge 1.48 from the corner
+    // down its ruling, which drifts 0.105 along x per unit of drop: a notch
+    // from x = 0.5 down to z = 9 lies across it, one from x = 0.8 clear of
+    // it. Across, the band is refused with the topology unchanged (it was
+    // built through the notch); clear, it is built as without the notch.
+    let (s, rr) = (-1., 1.5);
+    let closed = LEANING_UPRIGHT_ROUNDED[3];
+    assert_eq!((closed.0, closed.1), (s, rr));
+    let rounded = closed.2 - LEANING_FLOOR_ROUNDED[1];
+    for x0 in [0.5, 0.8] {
+        let mut t = Topology::new();
+        let first = leaning_floor_rounded(&mut t, s, true);
+        let tool = make_box(&mut t, 2.2, 3., 2.).unwrap();
+        let place = remus_math::mat::Mat4::translation(x0, -2., 9.);
+        crate::transform::transform_solid(&mut t, tool, &place).unwrap();
+        let body =
+            crate::boolean::boolean(&mut t, crate::boolean::BooleanOp::Cut, first.solid, tool)
+                .unwrap();
+        let (_, up) = leaning_frame(s);
+        let upright = nearest_edge(&t, body, Point3::new(0., 0., 0.) + up * 6.);
+        let before = live_state(&t);
+        let volume = mass_properties(&t, body).unwrap().mass;
+        let result = fillet_cascade_mitered(&mut t, body, &[upright], rr);
+        if x0 < 0.8 {
+            assert!(result.is_err(), "{x0}");
+            assert_eq!(live_state(&t), before, "{x0}");
+            continue;
+        }
+        let result = result.unwrap();
+        assert!(!result.is_partial);
+        let report = validate_solid(&t, result.solid, &ValidateOptions::default()).unwrap();
+        assert!(report.is_valid(), "{x0}: {:?}", report.issues);
+        let after = mass_properties(&t, result.solid).unwrap().mass;
+        assert!(
+            (after - volume - rounded).abs() < 2.5e-3,
+            "{x0}: {}",
+            after - volume
+        );
+        let audit = crate::tessellate::mesh_audit::audit_display_mesh(&t, result.solid, 0.01, 0.5);
+        assert!(audit.sound(0.01, after), "{x0}: {audit:?}");
     }
 }

@@ -17,7 +17,7 @@
 //! band's straight run, the cylinder it had before the larger round was
 //! made, as part of one NURBS surface.
 
-use remus_math::curves::Circle3D;
+use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::surfaces::{CylindricalSurface, ToroidalSurface};
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -32,7 +32,10 @@ use crate::section::CircSection;
 
 /// Normals closer than this (as `1 − |cos|`) make a cylinder's axis square
 /// to a plane.
-const SQUARE: f64 = 1e-9;
+pub(super) const SQUARE: f64 = 1e-9;
+/// The least `|n · axis|` a cap may cut a run at: a flatter cut slides its
+/// contacts too far to read.
+pub(super) const MIN_ALONG: f64 = 1e-3;
 
 /// The closed form of one run.
 #[derive(Debug, Clone, Copy)]
@@ -44,7 +47,9 @@ pub(super) enum RunForm {
         /// Unit direction of that line, along the march.
         axis: Vec3,
         radius: f64,
-        /// Outward unit normals of side 0's and side 1's planes.
+        /// Unit normals of side 0's and side 1's planes, from the ball's
+        /// centre toward its contact: outward on a convex ridge, inward on a
+        /// concave one, whose ball rolls in the air.
         normals: [Vec3; 2],
         /// A point of the planes' common line: the sharp edge rounded.
         edge_point: Point3,
@@ -564,6 +569,47 @@ impl RunForm {
         Some(moved)
     }
 
+    /// A cylinder run's band cut by the plane `normal · x = offset` across
+    /// it, where that plane is not square to the run: the section's two
+    /// contacts slid along their rulings onto the plane, side 0's then side
+    /// 1's, and the ellipse the plane cuts from the band's cylinder. `None`
+    /// for a torus run, or a plane square to the run or along it.
+    pub(super) fn oblique_cut(
+        &self,
+        (normal, offset): (Vec3, f64),
+        section: &CircSection,
+    ) -> Option<([Point3; 2], Ellipse3D)> {
+        let Self::Cylinder {
+            origin,
+            axis,
+            radius,
+            ..
+        } = *self
+        else {
+            return None;
+        };
+        let normal = normal.normalize().ok()?;
+        let along = normal.dot(axis);
+        if 1.0 - along.abs() <= SQUARE || along.abs() < MIN_ALONG {
+            return None;
+        }
+        let at = |point: Point3| Vec3::new(point.x(), point.y(), point.z());
+        let onto = |point: Point3| point + axis * ((offset - normal.dot(at(point))) / along);
+        let contacts = [onto(section.p1), onto(section.p2)];
+        let minor = axis.cross(normal).normalize().ok()?;
+        let major = minor.cross(normal);
+        let ellipse = Ellipse3D::with_axes(
+            onto(origin),
+            normal,
+            radius / along.abs(),
+            radius,
+            major,
+            minor,
+        )
+        .ok()?;
+        Some((contacts, ellipse))
+    }
+
     /// The contact edge on side `k` from `from` to `to`, passing `through`
     /// (a contact of the run between them).
     pub(super) fn contact_edge(
@@ -646,9 +692,11 @@ fn oriented_plane(topo: &Topology, face: FaceId) -> Result<Option<(Vec3, f64)>, 
 /// The cylinder two planes are filleted on, when the ball touches both, and
 /// the levels of the spine's straight edge on their common line that carries
 /// `start`.
+#[allow(clippy::too_many_arguments)]
 fn cylinder_run(
     topo: &Topology,
     faces: [FaceId; 2],
+    concave: bool,
     spine_edges: &[EdgeId],
     sections: &[CircSection],
     start: usize,
@@ -675,12 +723,18 @@ fn cylinder_run(
     if (sections[start + 1].center - sections[start].center).dot(axis) < 0.0 {
         axis = -axis;
     }
+    // A convex ball's centre lies `radius` inside both planes, a concave
+    // one's `radius` outside them.
+    let (inset, toward) = if concave {
+        (-radius, -1.0)
+    } else {
+        (radius, 1.0)
+    };
     let form = RunForm::Cylinder {
-        // A convex ball's centre lies `radius` inside both planes.
-        origin: line_point(d0 - radius, d1 - radius),
+        origin: line_point(d0 - inset, d1 - inset),
         axis,
         radius,
-        normals: [n0, n1],
+        normals: [n0 * toward, n1 * toward],
         edge_point: line_point(d0, d1),
     };
     let here = form.level(sections[start].center);
@@ -807,18 +861,22 @@ fn torus_run(
     Ok(None)
 }
 
-/// The exact runs of a convex fillet march, in march order.
+/// The exact runs of a fillet march, in march order.
 ///
 /// A run starts where the march does or where a side hands over to its next
 /// face, while the ball touches two planes along their common straight edge
-/// or a plane and a cylinder square to it along their circle. It ends where
-/// either side next hands over or where the spine leaves that edge,
-/// whichever comes first; when no station lands on the edge's end, one is
-/// inserted there and `switches` shifted past it. Every section of a run
-/// must lie on its form within `tolerance` (a run that leaves the form
-/// before then is not one), and a run never reaches the march's last
-/// section. With `from_start_only`, only a run that starts the march is
-/// looked for. The caller puts the sections exactly on the forms.
+/// or, on a convex ridge, a plane and a cylinder square to it along their
+/// circle. It ends where either side next hands over or where the spine
+/// leaves that edge, whichever comes first; when no station lands on the
+/// edge's end, one is inserted there and `switches` shifted past it. Every
+/// section of a run must lie on its form within `tolerance` (a run that
+/// leaves the form before then is not one), and a run never reaches the
+/// march's last section. With `from_start_only`, only a run that starts the
+/// march is looked for. The caller puts the sections exactly on the forms.
+///
+/// A concave ridge has a run only with `concave_start` (a leaning upright
+/// that its oblique cap cuts), and then only a cylinder run that starts the
+/// march; every other concave march is walked throughout, as before.
 ///
 /// # Errors
 ///
@@ -833,13 +891,15 @@ pub(super) fn find(
     radius: f64,
     tolerance: f64,
     from_start_only: bool,
+    concave_start: bool,
 ) -> Result<Vec<ExactRun>, BlendError> {
     let mut runs = Vec::new();
-    if ridge.concave {
+    if ridge.concave && !concave_start {
         return Ok(runs);
     }
+    let start_only = from_start_only || ridge.concave;
     let mut cursor = 0;
-    while cursor + 2 < sections.len() && !(from_start_only && cursor > 0) {
+    while cursor + 2 < sections.len() && !(start_only && cursor > 0) {
         let next = switches
             .iter()
             .flatten()
@@ -855,6 +915,7 @@ pub(super) fn find(
         let found = match cylinder_run(
             topo,
             faces,
+            ridge.concave,
             spine_edges,
             sections,
             cursor,
@@ -862,6 +923,8 @@ pub(super) fn find(
             tolerance,
         )? {
             Some(found) => Some(found),
+            // Only a convex ridge has its torus runs here.
+            None if ridge.concave => None,
             None => torus_run(
                 topo,
                 faces,
