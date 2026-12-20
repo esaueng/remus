@@ -339,6 +339,162 @@ fn make_revolution_surface(
     )
 }
 
+/// The largest coordinate magnitude of `points`: the scale of their
+/// rounding when placed.
+fn largest_coordinate(points: &[Point3]) -> f64 {
+    points
+        .iter()
+        .flat_map(|p| p.0)
+        .fold(0.0_f64, |m, x| m.max(x.abs()))
+}
+
+/// How a meridian from a pole reads as a spherical cap about an axis.
+/// Ordered from best to worst, so a cap reads as its worst residual.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CapReading {
+    /// Every residual within the rounding of placing its points, and
+    /// within the band tolerance: the cap sweeps its sphere.
+    Certified,
+    /// Every residual within that rounding, but some past the band
+    /// tolerance: the coordinates are too large to tell a cap rounded
+    /// off its axis from an arc beside it.
+    Unresolved,
+    /// A residual past the rounding, or an arc out of the axis's plane:
+    /// no cap.
+    Off,
+}
+
+/// Read one residual against `rounding`, capped at the band tolerance.
+fn placed_residual(residual: f64, rounding: f64) -> CapReading {
+    if residual <= rounding.min(ANALYTIC_BAND_TOL_MM) {
+        CapReading::Certified
+    } else if residual <= rounding {
+        CapReading::Unresolved
+    } else {
+        CapReading::Off
+    }
+}
+
+/// Read a circular meridian with exactly one end (`sp` or `ep`) on the
+/// axis as a spherical cap, or `None` for any other arc.
+///
+/// A sketch placed in a rotated or translated frame rounds the centre
+/// and pole off the axis by a few units in the last place of their
+/// coordinates. The centre's distance from the line is measured without
+/// cancellation against `16ε` of its and the axis origin's coordinates;
+/// the pole, the centre's radial offset and the pole's height against
+/// `64ε` of the largest coordinate involved (or of the radius). Each is
+/// certified only within the band tolerance as well, so the sphere built
+/// departs from the swept arc by at most that, whatever the placement. A
+/// centre offset the coordinates resolve but within its allowance (up to
+/// sixteen units in their last place) still reads as rounding. Past the
+/// band tolerance and within the rounding the arc is unresolved.
+fn polar_cap_reading(
+    c: &remus_math::curves::Circle3D,
+    sp: Point3,
+    ep: Point3,
+    axis_origin: Point3,
+    axis: Vec3,
+    direction: Vec3,
+    lin: f64,
+) -> Option<CapReading> {
+    let (r0, z0) = radial_axial(sp, axis_origin, axis);
+    let (r1, z1) = radial_axial(ep, axis_origin, axis);
+    let (pole, rp, zp) = match (r0 < lin, r1 < lin) {
+        (true, false) => (sp, r0, z0),
+        (false, true) => (ep, r1, z1),
+        _ => return None,
+    };
+    let center = c.center();
+    let radius = c.radius();
+    let bound = (64.0 * f64::EPSILON * radius).min(ANALYTIC_BAND_TOL_MM);
+    let frame = frame_reading(c, axis);
+    if frame == CapReading::Off {
+        return Some(CapReading::Off);
+    }
+    let (major, z) = radial_axial(center, axis_origin, axis);
+    let rounding =
+        bound.max(64.0 * f64::EPSILON * largest_coordinate(&[center, pole, axis_origin]));
+    let centred =
+        if remus_math::analytic_intersection::certified_on_axis(center, axis_origin, direction) {
+            CapReading::Certified
+        } else {
+            placed_residual(
+                polar::axis_distance(center, axis_origin, direction),
+                16.0 * f64::EPSILON * largest_coordinate(&[center, axis_origin]),
+            )
+        };
+    Some(
+        [major, rp, ((zp - z).abs() - radius).abs()]
+            .into_iter()
+            .map(|residual| placed_residual(residual, rounding))
+            .fold(centred.max(frame), CapReading::max),
+    )
+}
+
+/// Check the length, orthogonality and tilt of a meridian's frame.
+/// A cap can have a pole exactly on the axis even if the other frame
+/// direction is stretched. Charge each residual at the circle radius.
+fn frame_reading(circle: &remus_math::curves::Circle3D, axis: Vec3) -> CapReading {
+    let radius = circle.radius();
+    let (u, v) = (circle.u_axis(), circle.v_axis());
+    let normal = u.cross(v);
+    [
+        u.length_squared() - 1.0,
+        v.length_squared() - 1.0,
+        u.dot(v),
+        normal.dot(axis),
+    ]
+    .into_iter()
+    .map(|w| placed_residual(w.abs() * radius, 64.0 * f64::EPSILON * radius))
+    .fold(CapReading::Certified, CapReading::max)
+}
+
+/// Whether a wire of `face` holds a meridian the segmented fallback would
+/// sweep as its chord: an arc that reads as a spherical cap, certified or
+/// unresolved, or a spherical band or half turn, certified
+/// ([`sphere_meridian`]) or unresolved ([`sphere_meridian_reading`]).
+fn holds_sphere_meridian(
+    topo: &Topology,
+    face: FaceId,
+    axis_origin: Point3,
+    direction: Vec3,
+) -> Result<bool, crate::OperationsError> {
+    let axis = direction.normalize()?;
+    let lin = Tolerance::new().linear;
+    let face_data = topo.face(face)?;
+    for wire in
+        std::iter::once(face_data.outer_wire()).chain(face_data.inner_wires().iter().copied())
+    {
+        for oe in topo.wire(wire)?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            if let EdgeCurve::Circle(c) = edge.curve() {
+                let sp = topo.vertex(edge.start())?.point();
+                let ep = topo.vertex(edge.end())?.point();
+                if matches!(
+                    polar_cap_reading(c, sp, ep, axis_origin, axis, direction, lin),
+                    Some(CapReading::Certified | CapReading::Unresolved)
+                ) || torus_meridian(edge, true, axis_origin, axis, direction)
+                    .is_some_and(|arc| arc.sphere.is_some())
+                    || sphere_meridian_reading(edge, c, axis_origin, axis, direction)
+                        == Some(CapReading::Unresolved)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The refusal to sweep a spherical meridian's chord.
+fn sphere_meridian_refusal() -> crate::OperationsError {
+    crate::OperationsError::Unsupported {
+        operation: "revolve",
+        reason: "cannot preserve the spherical cap meridian".into(),
+    }
+}
+
 /// Decompose a point into `(radial_distance, axial_coordinate)` relative to the
 /// revolution axis (a line through `axis_origin` with unit direction `axis`).
 fn radial_axial(p: Point3, axis_origin: Point3, axis: Vec3) -> (f64, f64) {
@@ -348,11 +504,14 @@ fn radial_axial(p: Point3, axis_origin: Point3, axis: Vec3) -> (f64, f64) {
 }
 
 /// A trimmed circle in a plane containing the sweep axis, clear of that
-/// axis. Its rotated copies are the exact meridians of a ring torus.
+/// axis. Its rotated copies are the exact meridians of a ring torus, or,
+/// with `sphere` set to the sphere's centre, of that sphere
+/// ([`sphere_meridian`]).
 struct TorusMeridian<'a> {
     circle: &'a remus_math::curves::Circle3D,
     range: (f64, f64),
     reverse_band: bool,
+    sphere: Option<Point3>,
 }
 
 fn torus_meridian(
@@ -360,6 +519,7 @@ fn torus_meridian(
     forward: bool,
     origin: Point3,
     axis: Vec3,
+    direction: Vec3,
 ) -> Option<TorusMeridian<'_>> {
     let EdgeCurve::Circle(circle) = edge.curve() else {
         return None;
@@ -367,8 +527,10 @@ fn torus_meridian(
     let offset = circle.center() - origin;
     let radial = offset - axis * offset.dot(axis);
     let normal = circle.u_axis().cross(circle.v_axis());
-    if radial.length() <= circle.radius() + ANALYTIC_BAND_TOL_MM
-        || normal.dot(axis).abs() > AXIS_IN_PLANE_DOT_TOL
+    if radial.length() <= circle.radius() + ANALYTIC_BAND_TOL_MM {
+        return sphere_meridian(edge, circle, forward, origin, axis, direction);
+    }
+    if normal.dot(axis).abs() > AXIS_IN_PLANE_DOT_TOL
         || normal.dot(radial).abs() > ANALYTIC_BAND_TOL_MM
     {
         return None;
@@ -384,7 +546,107 @@ fn torus_meridian(
         circle,
         range: (start, end),
         reverse_band: increasing == (end > start),
+        sphere: None,
     })
+}
+
+/// A trimmed circle centred on the sweep axis, in a plane holding it, whose
+/// arc stays on one side of the axis: from a pole to a latitude (a cap,
+/// read as [`polar_cap_reading`] certifies it), between two latitudes on
+/// one side (a band), or a half turn from pole to pole. Bands and half
+/// turns demand exact centre incidence, as the full-turn band does. Its
+/// rotated copies are meridians of the sphere centred at the centre's foot
+/// on the axis.
+fn sphere_meridian<'a>(
+    edge: &Edge,
+    circle: &'a remus_math::curves::Circle3D,
+    forward: bool,
+    origin: Point3,
+    axis: Vec3,
+    direction: Vec3,
+) -> Option<TorusMeridian<'a>> {
+    if sphere_meridian_reading(edge, circle, origin, axis, direction) != Some(CapReading::Certified)
+    {
+        return None;
+    }
+    let lin = Tolerance::new().linear;
+    let (a, b) = edge.strict_domain().ok()?;
+    let normal = circle.u_axis().cross(circle.v_axis());
+    let foot = |x: Point3| origin + axis * (x - origin).dot(axis);
+    // The radial direction of the arc's half-plane, read at its middle,
+    // stands for the torus's centre offset in the band's orientation.
+    let middle = circle.evaluate(f64::midpoint(a, b));
+    let radial = middle - foot(middle);
+    if radial.length() < lin {
+        return None;
+    }
+    let (start, end) = if forward { (a, b) } else { (b, a) };
+    let increasing = normal.dot(radial.cross(axis)) > 0.0;
+    Some(TorusMeridian {
+        circle,
+        range: (start, end),
+        reverse_band: increasing == (end > start),
+        sphere: Some(foot(circle.center())),
+    })
+}
+
+/// How an arc of `circle` reads as a [`sphere_meridian`], or `None` when
+/// it is no cap, band or half turn, or its frame is not orthonormal with
+/// the axis in its plane to within the rounding of a unit frame.
+///
+/// A cap reads as [`polar_cap_reading`]. A band or half turn is certified
+/// only by exact centre incidence. Without it, a centre within the
+/// rounding of placing it (`16ε` of its and the axis origin's coordinates,
+/// as a cap's centre is read) is unresolved: no sphere is swept, and the
+/// segmented fallback must not sweep the arc's chord either. So is an arc
+/// whose frame departs from orthonormal, or from holding the axis, by
+/// more than the band tolerance but within `64 ε` of the radius: a large
+/// sphere placed in a rotated frame.
+fn sphere_meridian_reading(
+    edge: &Edge,
+    circle: &remus_math::curves::Circle3D,
+    origin: Point3,
+    axis: Vec3,
+    direction: Vec3,
+) -> Option<CapReading> {
+    let lin = Tolerance::new().linear;
+    let radius = circle.radius();
+    let bound = (64.0 * f64::EPSILON * radius).min(ANALYTIC_BAND_TOL_MM);
+    let frame = frame_reading(circle, axis);
+    if frame == CapReading::Off {
+        return None;
+    }
+    let (a, b) = edge.strict_domain().ok()?;
+    let span = (b - a).abs();
+    let (p, q) = (circle.evaluate(a), circle.evaluate(b));
+    let (rp, zp) = radial_axial(p, origin, axis);
+    let (rq, zq) = radial_axial(q, origin, axis);
+    let foot = |x: Point3| origin + axis * (x - origin).dot(axis);
+    let center = circle.center();
+    let centred = || {
+        if radial_axial(center, origin, axis).0 <= bound
+            && remus_math::analytic_intersection::certified_on_axis(center, origin, direction)
+        {
+            return CapReading::Certified;
+        }
+        match placed_residual(
+            polar::axis_distance(center, origin, direction),
+            16.0 * f64::EPSILON * largest_coordinate(&[center, origin]),
+        ) {
+            CapReading::Off => CapReading::Off,
+            CapReading::Certified | CapReading::Unresolved => CapReading::Unresolved,
+        }
+    };
+    let reading = match (rp < lin, rq < lin) {
+        (true, true) => ((span - PI).abs() * radius <= 2.0 * lin).then(centred),
+        (false, false) => {
+            (span < PI && (p - foot(p)).dot(q - foot(q)) > 0.0 && (zq - zp).abs() > lin)
+                .then(centred)
+        }
+        _ if span < PI => polar_cap_reading(circle, p, q, origin, axis, direction, lin),
+        _ => None,
+    };
+    reading.map(|r| r.max(frame))
 }
 
 /// Build the surface for one revolution band.
@@ -592,6 +854,13 @@ fn revolution_torus_band(
     nurbs: &NurbsSurface,
     meridian: Option<TorusMeridian<'_>>,
 ) -> Result<Option<(FaceSurface, bool)>, remus_math::MathError> {
+    if let Some(arc) = &meridian
+        && let Some(center) = arc.sphere
+    {
+        // A meridian of a sphere centred on the axis sweeps that sphere.
+        let surface = remus_math::surfaces::SphericalSurface::with_axis(center, arc_radius, axis)?;
+        return Ok(Some((FaceSurface::Sphere(surface), arc.reverse_band)));
+    }
     let tol = ANALYTIC_BAND_TOL_MM;
     // Decompose the arc centre into its axial position and radial offset.
     let to_center = arc_center - axis_origin;
@@ -636,8 +905,13 @@ const fn next_ring_index(seg: usize, num_segs: usize, is_full: bool) -> usize {
 /// Data produced by revolving a single wire (outer or inner).
 struct WireRevolveData {
     ring_verts: Vec<Vec<VertexId>>,
-    arc_edges: Vec<Vec<remus_topology::edge::EdgeId>>,
+    /// The arc each vertex sweeps per segment; none where a point on the
+    /// axis stays one vertex.
+    arc_edges: Vec<Vec<Option<remus_topology::edge::EdgeId>>>,
     ring_edges: Vec<Vec<remus_topology::edge::EdgeId>>,
+    /// Whether profile edge `i` lies on the axis and stays one edge on
+    /// every ring, used as stored.
+    on_axis: Vec<bool>,
     input_oriented: Vec<OrientedEdge>,
     n: usize,
 }
@@ -705,6 +979,7 @@ struct RevolveConstruction {
 /// Classify one profile edge for the analytic full-revolution path, or `None`
 /// when the edge has no unambiguous closed-form revolution face (spline,
 /// spindle arc, degenerate cone angle).
+#[cfg(test)]
 fn classify_profile_edge(
     curve: &EdgeCurve,
     sp: Point3,
@@ -714,52 +989,74 @@ fn classify_profile_edge(
     direction: Vec3,
     lin: f64,
 ) -> Option<RevEdge> {
+    classify_profile_edge_in_frame(
+        curve,
+        sp,
+        ep,
+        (axis_origin, axis_origin),
+        axis,
+        direction,
+        lin,
+    )
+}
+
+/// [`classify_profile_edge`] charted from `origins.0`, with a spherical cap
+/// read against `origins.1` (see [`analytic_wire_revolution_plan`]).
+fn classify_profile_edge_in_frame(
+    curve: &EdgeCurve,
+    sp: Point3,
+    ep: Point3,
+    origins: (Point3, Point3),
+    axis: Vec3,
+    direction: Vec3,
+    lin: f64,
+) -> Option<RevEdge> {
+    let (axis_origin, cap_origin) = origins;
     let (r0, z0) = radial_axial(sp, axis_origin, axis);
     let (r1, z1) = radial_axial(ep, axis_origin, axis);
     let s_on_axis = r0 < lin;
     let e_on_axis = r1 < lin;
-    // A meridian sweeps a cap or a band. Allow evaluation roundoff at
-    // a pole, but demand exact centre incidence in either case.
+    // A meridian sweeps a cap or a band. A band demands exact centre
+    // incidence. A cap is read against the rounding of placing its
+    // points (`polar_cap_reading`), never past the band tolerance.
     if let EdgeCurve::Circle(c) = curve
         && !(s_on_axis && e_on_axis)
     {
-        let (major, z) = radial_axial(c.center(), axis_origin, axis);
         let radius = c.radius();
         let bound = (64.0 * f64::EPSILON * radius).min(ANALYTIC_BAND_TOL_MM);
-        if major <= bound
-            && remus_math::analytic_intersection::certified_on_axis(
-                c.center(),
-                axis_origin,
-                direction,
-            )
-            && c.u_axis().cross(c.v_axis()).dot(axis).abs() * radius <= bound
-        {
-            if !s_on_axis && !e_on_axis {
-                let a = sp - (axis_origin + axis * z0);
-                let b = ep - (axis_origin + axis * z1);
-                // The latitude rims replace the arc entirely, so check
-                // the evaluated frame as well as the stored radius.
-                let (u, v) = (c.u_axis(), c.v_axis());
-                if a.dot(b) > 0.0
-                    && (z1 - z0).abs() > lin
-                    && (u.length_squared() - 1.0).abs() * radius <= bound
-                    && (v.length_squared() - 1.0).abs() * radius <= bound
-                    && u.dot(v).abs() * radius <= bound
-                {
-                    return Some(RevEdge::SphereBand {
-                        center: c.center(),
-                        radius,
-                    });
-                }
-            } else {
-                let (rp, zp) = if s_on_axis { (r0, z0) } else { (r1, z1) };
-                if rp <= bound && ((zp - z).abs() - radius).abs() <= bound {
-                    return Some(RevEdge::PolarCap {
-                        center: c.center(),
-                        radius,
-                    });
-                }
+        if s_on_axis == e_on_axis {
+            // Both ends clear the axis: a band.
+            let (major, _) = radial_axial(c.center(), axis_origin, axis);
+            // The latitude rims replace the arc entirely, so check
+            // the evaluated frame as well as the stored radius.
+            let a = sp - (axis_origin + axis * z0);
+            let b = ep - (axis_origin + axis * z1);
+            let (u, v) = (c.u_axis(), c.v_axis());
+            if major <= bound
+                && remus_math::analytic_intersection::certified_on_axis(
+                    c.center(),
+                    axis_origin,
+                    direction,
+                )
+                && u.cross(v).dot(axis).abs() * radius <= bound
+                && a.dot(b) > 0.0
+                && (z1 - z0).abs() > lin
+                && (u.length_squared() - 1.0).abs() * radius <= bound
+                && (v.length_squared() - 1.0).abs() * radius <= bound
+                && u.dot(v).abs() * radius <= bound
+            {
+                return Some(RevEdge::SphereBand {
+                    center: c.center(),
+                    radius,
+                });
             }
+        } else if polar_cap_reading(c, sp, ep, cap_origin, axis, direction, lin)
+            == Some(CapReading::Certified)
+        {
+            return Some(RevEdge::PolarCap {
+                center: c.center(),
+                radius,
+            });
         }
     }
     // Arc edge → torus band (both ends must clear the axis; a closed circle
@@ -895,6 +1192,78 @@ fn analytic_full_revolution_plan(
     if !face_data.inner_wires().is_empty() {
         return Ok(None);
     }
+    analytic_wire_revolution_plan(
+        topo,
+        face,
+        face_data.outer_wire(),
+        axis_origin,
+        axis,
+        direction,
+    )
+}
+
+/// The full-turn plan of one wire of `face`, read as a profile on its own.
+///
+/// When the plan declines and the wire holds a certified spherical cap, it
+/// is read again in a frame at the foot of the cap's centre on the axis: an
+/// axis origin far along the axis otherwise dominates the chart of the
+/// profile (an on-axis pole read `1e5` along it lands across the axis by
+/// more than the linear tolerance). The cap itself is still read against
+/// the given origin, whose rounding it carries. Plans the given origin
+/// already accepts are unchanged.
+fn analytic_wire_revolution_plan(
+    topo: &Topology,
+    face: FaceId,
+    wire: remus_topology::wire::WireId,
+    axis_origin: Point3,
+    axis: Vec3,
+    direction: Vec3,
+) -> Result<Option<AnalyticFullRevolutionPlan>, crate::OperationsError> {
+    let plan = analytic_plan_in_frame(topo, face, wire, axis_origin, axis_origin, axis, direction)?;
+    if plan.is_some() {
+        return Ok(plan);
+    }
+    let lin = Tolerance::new().linear;
+    for oe in topo.wire(wire)?.edges() {
+        let edge = topo.edge(oe.edge())?;
+        if let EdgeCurve::Circle(c) = edge.curve() {
+            let sp = topo.vertex(edge.start())?.point();
+            let ep = topo.vertex(edge.end())?.point();
+            if polar_cap_reading(c, sp, ep, axis_origin, axis, direction, lin)
+                == Some(CapReading::Certified)
+            {
+                let foot = axis_origin + axis * (c.center() - axis_origin).dot(axis);
+                #[allow(clippy::float_cmp)] // The same frame was just read.
+                if foot == axis_origin {
+                    return Ok(None);
+                }
+                return analytic_plan_in_frame(
+                    topo,
+                    face,
+                    wire,
+                    foot,
+                    axis_origin,
+                    axis,
+                    direction,
+                );
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// [`analytic_wire_revolution_plan`] with the profile charted from
+/// `axis_origin` and its caps read against `cap_origin`, both on the axis.
+fn analytic_plan_in_frame(
+    topo: &Topology,
+    face: FaceId,
+    wire: remus_topology::wire::WireId,
+    axis_origin: Point3,
+    cap_origin: Point3,
+    axis: Vec3,
+    direction: Vec3,
+) -> Result<Option<AnalyticFullRevolutionPlan>, crate::OperationsError> {
+    let face_data = topo.face(face)?;
     // Planar profile with the axis lying in its plane (else not a clean
     // surface of revolution about this axis).
     let (normal, plane_d) = match face_data.surface() {
@@ -908,7 +1277,7 @@ fn analytic_full_revolution_plan(
     let tol = Tolerance::new();
     let lin = tol.linear;
 
-    let wire = topo.wire(face_data.outer_wire())?;
+    let wire = topo.wire(wire)?;
     let oriented: Vec<OrientedEdge> = wire.edges().to_vec();
     if oriented.len() < 2 {
         // A single closed circle is the torus fast path's job; a single open
@@ -921,6 +1290,7 @@ fn analytic_full_revolution_plan(
     // need not preserve collinearity. Use this frame for the whole profile
     // and its rims, so a remote axis origin cannot dominate the area test.
     let mut axis_origin = axis_origin;
+    let mut cap_origin = cap_origin;
     for oe in &oriented {
         let edge = topo.edge(oe.edge())?;
         if let EdgeCurve::Circle(c) = edge.curve()
@@ -933,6 +1303,7 @@ fn analytic_full_revolution_plan(
             && radial_axial(topo.vertex(edge.end())?.point(), c.center(), axis).0 >= lin
         {
             axis_origin = c.center();
+            cap_origin = axis_origin;
             break;
         }
     }
@@ -954,8 +1325,15 @@ fn analytic_full_revolution_plan(
         let curve = edge.curve().clone();
         let ns = topo.vertex(edge.start())?.point();
         let ne = topo.vertex(edge.end())?.point();
-        let Some(class) = classify_profile_edge(&curve, sp, ep, axis_origin, axis, direction, lin)
-        else {
+        let Some(class) = classify_profile_edge_in_frame(
+            &curve,
+            sp,
+            ep,
+            (axis_origin, cap_origin),
+            axis,
+            direction,
+            lin,
+        ) else {
             return Ok(None);
         };
         // Interior samples for arcs, taken in the curve's NATURAL start→end
@@ -1065,6 +1443,135 @@ fn analytic_full_revolution_plan(
     }))
 }
 
+/// A full turn of a holed profile whose wires hold a spherical meridian:
+/// the outer wire revolved exactly as a profile on its own (the analytic
+/// plan or a polar segment), each hole as a cavity shell. A hole must clear
+/// the axis and revolve exactly itself: lines and arcs, or one whole circle
+/// (a ring torus). Every plan is read before anything is built, so a
+/// decline adds nothing to `topo`.
+fn try_holed_sphere_revolution(
+    topo: &mut Topology,
+    face: FaceId,
+    axis_origin: Point3,
+    axis: Vec3,
+    direction: Vec3,
+) -> Result<Option<SolidId>, crate::OperationsError> {
+    enum Outer {
+        Analytic(AnalyticFullRevolutionPlan),
+        Segment(polar::Segment),
+    }
+    enum Cavity {
+        Analytic(AnalyticFullRevolutionPlan),
+        Ring(remus_math::surfaces::ToroidalSurface),
+    }
+    let face_data = topo.face(face)?;
+    let outer_wire = face_data.outer_wire();
+    let holes = face_data.inner_wires().to_vec();
+    let outer = if let Some(plan) =
+        analytic_wire_revolution_plan(topo, face, outer_wire, axis_origin, axis, direction)?
+    {
+        Outer::Analytic(plan)
+    } else if let Some(segment) = polar::wire_plan(topo, face, outer_wire, axis_origin, direction)?
+    {
+        Outer::Segment(segment)
+    } else {
+        return Ok(None);
+    };
+    let lin = Tolerance::new().linear;
+    let mut cavities = Vec::with_capacity(holes.len());
+    for hole in holes {
+        if let [oe] = topo.wire(hole)?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            let Some(arc) = torus_meridian(edge, true, axis_origin, axis, direction)
+                .filter(|arc| edge.start() == edge.end() && arc.sphere.is_none())
+            else {
+                return Ok(None);
+            };
+            let offset = arc.circle.center() - axis_origin;
+            let along = offset.dot(axis);
+            cavities.push(Cavity::Ring(
+                remus_math::surfaces::ToroidalSurface::with_axis(
+                    axis_origin + axis * along,
+                    (offset - axis * along).length(),
+                    arc.circle.radius(),
+                    axis,
+                )
+                .map_err(crate::OperationsError::Math)?,
+            ));
+            continue;
+        }
+        let Some(plan) =
+            analytic_wire_revolution_plan(topo, face, hole, axis_origin, axis, direction)?
+        else {
+            return Ok(None);
+        };
+        if plan.profile.iter().any(|pe| {
+            matches!(pe.class, RevEdge::OnAxis | RevEdge::PolarCap { .. })
+                || radial_axial(pe.sp, plan.origin, axis).0 < lin
+        }) {
+            return Ok(None);
+        }
+        cavities.push(Cavity::Analytic(plan));
+    }
+
+    let outer_faces = match outer {
+        Outer::Analytic(plan) => build_analytic_revolution_faces(
+            topo,
+            plan.origin,
+            axis,
+            plan.radial,
+            plan.ccw,
+            &plan.profile,
+            None,
+        )?,
+        Outer::Segment(segment) => polar::segment_faces(topo, segment)?,
+    };
+    let mut inner_shells = Vec::with_capacity(cavities.len());
+    for cavity in cavities {
+        let faces = match cavity {
+            // The other winding puts the material outside the hole.
+            Cavity::Analytic(plan) => build_analytic_revolution_faces(
+                topo,
+                plan.origin,
+                axis,
+                plan.radial,
+                !plan.ccw,
+                &plan.profile,
+                None,
+            )?,
+            Cavity::Ring(surface) => {
+                // The torus fast path's face, its fundamental polygon
+                // a → b → a⁻¹ → b⁻¹ run the other way and the face reversed.
+                let seam = surface.evaluate(0.0, 0.0);
+                let v0 = topo.add_vertex(Vertex::new(seam, lin));
+                let ea = topo.add_edge(Edge::new(v0, v0, EdgeCurve::Line));
+                let eb = topo.add_edge(Edge::new(v0, v0, EdgeCurve::Line));
+                let wire = topo.add_wire(
+                    Wire::new(
+                        vec![
+                            OrientedEdge::new(eb, true),
+                            OrientedEdge::new(ea, true),
+                            OrientedEdge::new(eb, false),
+                            OrientedEdge::new(ea, false),
+                        ],
+                        true,
+                    )
+                    .map_err(crate::OperationsError::Topology)?,
+                );
+                vec![topo.add_face(Face::new_reversed(
+                    wire,
+                    vec![],
+                    FaceSurface::Torus(surface),
+                ))]
+            }
+        };
+        inner_shells
+            .push(topo.add_shell(Shell::new(faces).map_err(crate::OperationsError::Topology)?));
+    }
+    let shell = topo.add_shell(Shell::new(outer_faces).map_err(crate::OperationsError::Topology)?);
+    Ok(Some(topo.add_solid(Solid::new(shell, inner_shells))))
+}
+
 /// Build the periodic faces for a classified analytic full revolution (see
 /// [`try_analytic_full_revolution`]). Returns the assembled solid.
 #[allow(clippy::too_many_lines)]
@@ -1079,7 +1586,7 @@ fn build_analytic_revolution(
     build_analytic_revolution_recorded(topo, axis_origin, axis, e_r, ccw, profile, None)
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn build_analytic_revolution_recorded(
     topo: &mut Topology,
     axis_origin: Point3,
@@ -1087,8 +1594,28 @@ fn build_analytic_revolution_recorded(
     e_r: Vec3,
     ccw: bool,
     profile: &[ProfileEdge],
-    mut construction: Option<&mut RevolveConstruction>,
+    construction: Option<&mut RevolveConstruction>,
 ) -> Result<SolidId, crate::OperationsError> {
+    let faces =
+        build_analytic_revolution_faces(topo, axis_origin, axis, e_r, ccw, profile, construction)?;
+    let shell = Shell::new(faces).map_err(crate::OperationsError::Topology)?;
+    let shell_id = topo.add_shell(shell);
+    Ok(topo.add_solid(Solid::new(shell_id, vec![])))
+}
+
+/// The faces of [`build_analytic_revolution_recorded`]. With `ccw` the
+/// other way round from the profile's winding they bound the material
+/// outside the swept profile: a cavity.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn build_analytic_revolution_faces(
+    topo: &mut Topology,
+    axis_origin: Point3,
+    axis: Vec3,
+    e_r: Vec3,
+    ccw: bool,
+    profile: &[ProfileEdge],
+    mut construction: Option<&mut RevolveConstruction>,
+) -> Result<Vec<FaceId>, crate::OperationsError> {
     use remus_topology::edge::EdgeId;
     let lin = Tolerance::new().linear;
     let n = profile.len();
@@ -1319,9 +1846,7 @@ fn build_analytic_revolution_recorded(
     if let Some(record) = construction {
         record.faces.clone_from(&faces);
     }
-    let shell = Shell::new(faces).map_err(crate::OperationsError::Topology)?;
-    let shell_id = topo.add_shell(shell);
-    Ok(topo.add_solid(Solid::new(shell_id, vec![])))
+    Ok(faces)
 }
 
 /// Build the analytic wall surface (cylinder/cone/torus) for one classified
@@ -2070,7 +2595,8 @@ fn revolve_impl(
             if analytic_profile {
                 let edge = topo.edge(edge_id)?;
                 if !matches!(edge.curve(), EdgeCurve::Line) {
-                    analytic_profile = torus_meridian(edge, true, axis_origin, axis).is_some();
+                    analytic_profile =
+                        torus_meridian(edge, true, axis_origin, axis, axis_direction).is_some();
                     has_meridian |= analytic_profile;
                 }
             }
@@ -2078,6 +2604,15 @@ fn revolve_impl(
     }
     let preserve_meridians = analytic_profile && has_meridian;
     refuse_crossing_profile(topo, face, tol.linear)?;
+    if !is_full
+        && !preserve_meridians
+        && holds_sphere_meridian(topo, face, axis_origin, axis_direction)?
+    {
+        // Every ring of a partial sweep keeps a spherical meridian only
+        // when the whole profile is lines and meridians. Otherwise the
+        // segmented sweep would chord it.
+        return Err(sphere_meridian_refusal());
+    }
 
     // Fast exact path: a revolution of a single circular profile that clears
     // the axis (or touches it on a qualified full turn) is a torus
@@ -2104,6 +2639,20 @@ fn revolve_impl(
     // replaces their arcs with endpoint chords.
     if is_full && let Some(solid) = polar::try_segment(topo, face, axis_origin, axis_direction)? {
         return Ok(solid);
+    }
+    if is_full && holds_sphere_meridian(topo, face, axis_origin, axis_direction)? {
+        if !inner_wire_ids.is_empty()
+            && let Some(solid) =
+                try_holed_sphere_revolution(topo, face, axis_origin, axis, axis_direction)?
+        {
+            return Ok(solid);
+        }
+        // The exact paths declined a spherical meridian: a cap's centre
+        // unresolved at this placement, a hole or another part of the
+        // profile they cannot build. The segmented fallback would sweep
+        // the arc's chord into a cone and silently lose the dome's
+        // material.
+        return Err(sphere_meridian_refusal());
     }
     if is_full
         && inner_wire_ids.is_empty()
@@ -2294,6 +2843,13 @@ fn revolve_impl(
         input_normal
     };
 
+    // A partial sweep of a spherical meridian keeps each point on the axis
+    // one vertex, and each edge along the axis one edge, on every ring: a
+    // sphere wedge then meets its pole at a vertex between two meridians,
+    // with no zero-length sweep arc there, and the caps meet along the axis
+    // with no zero-area band between them.
+    let collapse_axis =
+        preserve_meridians && holds_sphere_meridian(topo, face, axis_origin, axis_direction)?;
     let (num_segs, seg_angle) = arc_segmentation(angle);
     let num_boundaries = if is_full { num_segs } else { num_segs + 1 };
 
@@ -2331,7 +2887,7 @@ fn revolve_impl(
         let seam_point = if preserve_meridians && original_oriented.len() == 1 {
             let edge = topo.edge(original_oriented[0].edge())?;
             if edge.is_closed() {
-                torus_meridian(edge, true, axis_origin, axis)
+                torus_meridian(edge, true, axis_origin, axis, axis_direction)
                     .map(|arc| arc.circle.evaluate(arc.range.0))
             } else {
                 None
@@ -2381,20 +2937,67 @@ fn revolve_impl(
             for &vid in &ring_verts[0] {
                 // Rigid rotation preserves the source vertex's tolerance ball.
                 let vertex = topo.vertex(vid)?;
+                if collapse_axis && radial_axial(vertex.point(), axis_origin, axis).0 < tol.linear {
+                    ring.push(vid);
+                    continue;
+                }
                 let rotated = rotate_point(vertex.point(), axis_origin, axis, theta);
                 ring.push(topo.add_vertex(Vertex::new(rotated, vertex.tolerance())));
             }
             ring_verts.push(ring);
         }
 
-        let mut arc_edges: Vec<Vec<remus_topology::edge::EdgeId>> = Vec::with_capacity(num_segs);
+        let mut arc_edges: Vec<Vec<Option<remus_topology::edge::EdgeId>>> =
+            Vec::with_capacity(num_segs);
+
+        // A latitude bounding a spherical meridian's band sweeps an exact
+        // circle, so the sphere's trim is read on circles alone.
+        let mut sphere_rim = vec![false; n];
+        if preserve_meridians {
+            for (i, oe) in input_oriented.iter().enumerate() {
+                if torus_meridian(
+                    topo.edge(oe.edge())?,
+                    oe.is_forward(),
+                    axis_origin,
+                    axis,
+                    axis_direction,
+                )
+                .is_some_and(|arc| arc.sphere.is_some())
+                {
+                    sphere_rim[i] = true;
+                    sphere_rim[(i + 1) % n] = true;
+                }
+            }
+        }
 
         for seg in 0..num_segs {
             let next = next_ring_index(seg, num_segs, is_full);
             let mut seg_edges = Vec::with_capacity(n);
-            for (&start_vid, &end_vid) in ring_verts[seg].iter().zip(&ring_verts[next]) {
+            for (i, (&start_vid, &end_vid)) in
+                ring_verts[seg].iter().zip(&ring_verts[next]).enumerate()
+            {
+                if start_vid == end_vid {
+                    seg_edges.push(None);
+                    continue;
+                }
                 let start_pos = topo.vertex(start_vid)?.point();
                 let end_pos = topo.vertex(end_vid)?.point();
+                let (radius, z) = radial_axial(start_pos, axis_origin, axis);
+                if sphere_rim[i] && radius >= tol.linear {
+                    let rim =
+                        remus_math::curves::Circle3D::new(axis_origin + axis * z, axis, radius)?;
+                    let start = rim.project(start_pos);
+                    seg_edges.push(Some(add_certified_circle_edge(
+                        topo,
+                        start_vid,
+                        end_vid,
+                        rim,
+                        (start, start + seg_angle),
+                        rotate_point(start_pos, axis_origin, axis, seg_angle / 2.0),
+                        "partial sphere latitude",
+                    )?));
+                    continue;
+                }
                 if let Some(point) = seam_point {
                     #[allow(clippy::cast_precision_loss)]
                     let start_pos = rotate_point(point, axis_origin, axis, seg_angle * seg as f64);
@@ -2402,7 +3005,7 @@ fn revolve_impl(
                     let seam =
                         remus_math::curves::Circle3D::new(axis_origin + axis * z, axis, radius)?;
                     let start = seam.project(start_pos);
-                    seg_edges.push(add_certified_circle_edge(
+                    seg_edges.push(Some(add_certified_circle_edge(
                         topo,
                         start_vid,
                         end_vid,
@@ -2410,17 +3013,17 @@ fn revolve_impl(
                         (start, start + seg_angle),
                         rotate_point(start_pos, axis_origin, axis, seg_angle / 2.0),
                         "partial torus sweep seam",
-                    )?);
+                    )?));
                     continue;
                 }
                 let curve = make_arc_curve(start_pos, end_pos, axis_origin, axis, seg_angle)?;
-                seg_edges.push(add_certified_sweep_arc_edge(
+                seg_edges.push(Some(add_certified_sweep_arc_edge(
                     topo,
                     start_vid,
                     end_vid,
                     curve,
                     rotate_point(start_pos, axis_origin, axis, seg_angle / 2.0),
-                )?);
+                )?));
             }
             arc_edges.push(seg_edges);
         }
@@ -2432,6 +3035,14 @@ fn revolve_impl(
 
         let mut ring_edges: Vec<Vec<remus_topology::edge::EdgeId>> =
             Vec::with_capacity(num_boundaries);
+        let mut on_axis = vec![false; n];
+        for (i, oe) in input_oriented.iter().enumerate() {
+            on_axis[i] = collapse_axis
+                && matches!(topo.edge(oe.edge())?.curve(), EdgeCurve::Line)
+                && ring_verts[1..].iter().all(|ring| {
+                    ring[i] == ring_verts[0][i] && ring[(i + 1) % n] == ring_verts[0][(i + 1) % n]
+                });
+        }
         ring_edges.push(input_edge_ids);
 
         for (k, ring) in ring_verts.iter().enumerate().skip(1) {
@@ -2441,9 +3052,18 @@ fn revolve_impl(
             for (i, oe) in input_oriented.iter().enumerate() {
                 let start = ring[i];
                 let end = ring[(i + 1) % n];
+                if on_axis[i] {
+                    edges.push(oe.edge());
+                    continue;
+                }
                 if preserve_meridians
-                    && let Some(arc) =
-                        torus_meridian(topo.edge(oe.edge())?, oe.is_forward(), axis_origin, axis)
+                    && let Some(arc) = torus_meridian(
+                        topo.edge(oe.edge())?,
+                        oe.is_forward(),
+                        axis_origin,
+                        axis,
+                        axis_direction,
+                    )
                 {
                     let c = arc.circle;
                     let rotated = remus_math::curves::Circle3D::with_axes(
@@ -2454,12 +3074,21 @@ fn revolve_impl(
                         rotate_vec(c.v_axis(), axis, theta),
                     )?;
                     let mid = c.evaluate(f64::midpoint(arc.range.0, arc.range.1));
+                    // A sphere meridian runs up its stored trim on the
+                    // reversed circle: a half turn puts the last meridian on
+                    // the first's circle, and the mesher reads a descending
+                    // trim there as the rest of that circle.
+                    let (rotated, range) = if arc.sphere.is_some() && arc.range.0 > arc.range.1 {
+                        (rotated.reversed(), (-arc.range.0, -arc.range.1))
+                    } else {
+                        (rotated, arc.range)
+                    };
                     edges.push(add_certified_circle_edge(
                         topo,
                         start,
                         end,
                         rotated,
-                        arc.range,
+                        range,
                         rotate_point(mid, axis_origin, axis, theta),
                         "revolve torus meridian",
                     )?);
@@ -2474,6 +3103,7 @@ fn revolve_impl(
             ring_verts,
             arc_edges,
             ring_edges,
+            on_axis,
             input_oriented,
             n,
         })
@@ -2564,6 +3194,10 @@ fn revolve_impl(
 
             for i in 0..data.n {
                 let next_i = (i + 1) % data.n;
+                if data.on_axis[i] {
+                    // An edge along the axis sweeps no area.
+                    continue;
+                }
 
                 let fwd_seg = if seg == 0 {
                     data.input_oriented[i].is_forward()
@@ -2584,7 +3218,7 @@ fn revolve_impl(
                 let oe = &data.input_oriented[i];
                 let edge = topo.edge(oe.edge())?;
                 let meridian = if preserve_meridians {
-                    torus_meridian(edge, oe.is_forward(), axis_origin, axis)
+                    torus_meridian(edge, oe.is_forward(), axis_origin, axis, axis_direction)
                 } else {
                     None
                 };
@@ -2622,24 +3256,34 @@ fn revolve_impl(
                 // A reversed face flips every edge's effective traversal, so the
                 // wire must be built reversed too. Outside meridian sweeps keep
                 // the previous inner NURBS wire order.
+                // A point on the axis that stays one vertex sweeps no arc.
+                let arc = |index: usize, forward: bool| {
+                    data.arc_edges[seg][index].map(|edge| OrientedEdge::new(edge, forward))
+                };
                 let side_wire = if reversed || (inner && !preserve_meridians) {
                     Wire::new(
-                        vec![
-                            OrientedEdge::new(data.arc_edges[seg][i], true),
-                            OrientedEdge::new(data.ring_edges[next][i], fwd_next),
-                            OrientedEdge::new(data.arc_edges[seg][next_i], false),
-                            OrientedEdge::new(data.ring_edges[seg][i], !fwd_seg),
-                        ],
+                        [
+                            arc(i, true),
+                            Some(OrientedEdge::new(data.ring_edges[next][i], fwd_next)),
+                            arc(next_i, false),
+                            Some(OrientedEdge::new(data.ring_edges[seg][i], !fwd_seg)),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
                         true,
                     )
                 } else {
                     Wire::new(
-                        vec![
-                            OrientedEdge::new(data.ring_edges[seg][i], fwd_seg),
-                            OrientedEdge::new(data.arc_edges[seg][next_i], true),
-                            OrientedEdge::new(data.ring_edges[next][i], !fwd_next),
-                            OrientedEdge::new(data.arc_edges[seg][i], false),
-                        ],
+                        [
+                            Some(OrientedEdge::new(data.ring_edges[seg][i], fwd_seg)),
+                            arc(next_i, true),
+                            Some(OrientedEdge::new(data.ring_edges[next][i], !fwd_next)),
+                            arc(i, false),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
                         true,
                     )
                 }
@@ -2660,10 +3304,13 @@ fn revolve_impl(
     // End cap (top): rotated copy of the normalized profile.
     if !is_full {
         let last_ring = num_boundaries - 1;
+        // An edge along the axis is the profile's own, used as stored.
         let top_wire = Wire::new(
             outer.ring_edges[last_ring]
                 .iter()
-                .map(|&eid| OrientedEdge::new(eid, true))
+                .zip(&outer.on_axis)
+                .zip(&outer.input_oriented)
+                .map(|((&eid, &on_axis), oe)| OrientedEdge::new(eid, !on_axis || oe.is_forward()))
                 .collect(),
             true,
         )
