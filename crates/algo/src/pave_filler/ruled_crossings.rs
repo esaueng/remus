@@ -444,14 +444,18 @@ pub(crate) fn level_region_sections(
     if h <= wall.lo + slack || h >= wall.hi - slack {
         return None;
     }
-    let lift = wall.axis * (h - wall.lo);
+    // Use the stored generator of each pole. Under rigid placement their
+    // displacements can differ by an ulp. A single translated row would
+    // no longer be the surface iso-curve replayed by the ray classifier.
+    let u = (h - wall.lo) / (wall.hi - wall.lo);
     let level = NurbsCurve::new(
         wall.profile.degree(),
         wall.profile.knots().to_vec(),
         wall.profile
             .control_points()
             .iter()
-            .map(|&p| p + lift)
+            .zip(wall.far_profile.control_points())
+            .map(|(&p, &q)| p + (q - p) * u)
             .collect(),
         wall.profile.weights().to_vec(),
     )

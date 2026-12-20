@@ -297,6 +297,36 @@ fn a_level_region_holding_the_whole_profile_keeps_all_of_it() {
 }
 
 #[test]
+fn level_curve_follows_each_stored_generator() {
+    let profile = circle(0.0, 0.0, 0.0, 1.0);
+    let bottom = profile.control_points().to_vec();
+    let mut top: Vec<_> = bottom
+        .iter()
+        .map(|&p| p + Vec3::new(0.0, 0.0, 5.0))
+        .collect();
+    // One extra rounded coordinate in the far row, within the wall's
+    // placement allowance. The cut at four fifths must retain that step.
+    top[1] = Point3::new(1.0_f64.next_up(), 1.0, 5.0);
+    let surface = NurbsSurface::new(
+        1,
+        profile.degree(),
+        vec![0.0, 0.0, 1.0, 1.0],
+        profile.knots().to_vec(),
+        vec![bottom, top],
+        vec![profile.weights().to_vec(), profile.weights().to_vec()],
+    )
+    .unwrap();
+    let wall = right_wall(&surface).unwrap();
+    let pieces =
+        level_region_sections(&wall, 4.0, &rectangle(-2.0, -2.0, 2.0, 2.0, 4.0), 1e-7).unwrap();
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(
+        pieces[0].0.control_points()[1],
+        Point3::new(1.0_f64.next_up(), 1.0, 4.0)
+    );
+}
+
+#[test]
 fn level_regions_off_the_wall_or_tilted_decline() {
     let wall = circle_wall();
     // At or past a row of the wall: the general intersection decides.

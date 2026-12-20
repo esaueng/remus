@@ -11124,6 +11124,9 @@ pub fn interior_point_3d(sub_face: &SplitSubFace, frame: Option<&PlaneFrame>) ->
     #[cfg(not(target_arch = "wasm32"))]
     if let (FaceSurface::Plane { .. }, Some(f)) = (&sub_face.surface, frame)
         && sub_face.inner_wires.is_empty()
+        // Retry only cells with a spline trim. A purely analytic rim can
+        // be a tangent contact whose original material witness must stand.
+        && sub_face.outer_wire.iter().any(|edge| matches!(edge.curve_3d, EdgeCurve::NurbsCurve(_)))
         && let Some(uv) = plane_interior_clear_of_chords(&sub_face.outer_wire, f, interior_uv)
     {
         interior_uv = uv;
