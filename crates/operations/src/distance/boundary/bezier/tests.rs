@@ -389,3 +389,91 @@ fn equal_rounded_steps_do_not_prove_an_extrusion() {
     assert_eq!(poles[1][0] - poles[0][0], poles[1][1] - poles[0][1]);
     assert!(!linear_extrusion(&make(poles, weights)));
 }
+
+#[test]
+fn concentrated_parameter_speed_can_shrink_the_convex_neighbourhood() {
+    // (x,y)=(256u/(1+255u), v). At u=0 the nearest point is
+    // unique, but the second derivative of x² changes sign already
+    // at 1/510, inside the first 1/256 cell.
+    let knots = vec![0., 0., 1., 1.];
+    let s = NurbsSurface::new(
+        1,
+        1,
+        knots.clone(),
+        knots,
+        [0., 1.]
+            .map(|x| vec![Point3::new(x, 0., 0.), Point3::new(x, 1., 0.)])
+            .to_vec(),
+        vec![vec![1.; 2], vec![256.; 2]],
+    )
+    .unwrap();
+    let net = Net::new(&s);
+    assert!(net.regular());
+    let p = Point3::new(0., 0.5, 1e-8);
+    assert!(net.certify(p, 1.001e-8, Some([0., 0.5])));
+    assert!(!net.certify(p, 1.001e-8, None));
+
+    // Use the same rational patch on the box's top at z=1. This time
+    // the public query must locate the foot, including a constrained
+    // minimum exactly on the shared edge, without a supplied seed.
+    let mut t = Topology::new();
+    let solid = crate::primitives::make_box(&mut t, 1., 1., 1.).unwrap();
+    let up = Vec3::new(0., 0., 1.);
+    let top = solid_faces(&t, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&id| t.face(id).unwrap().effective_plane_normal() == Some(up))
+        .unwrap();
+    let poles = s
+        .control_points()
+        .iter()
+        .map(|row| row.iter().map(|&q| q + up).collect())
+        .collect();
+    let face = t.face_mut(top).unwrap();
+    face.set_surface(FaceSurface::Nurbs(s.with_control_points(poles).unwrap()));
+    face.set_reversed(false);
+    let near = Point3::new(0.01, 0.5, 1.);
+    let edge = Point3::new(0., 0.5, 1.);
+    let got = solid_boundary_normals(&t, &[near, edge, near + up * 1e-8], solid).unwrap();
+    assert_eq!(got[1], None);
+    for i in [0, 2] {
+        assert!((got[i].unwrap() - up).length() < 1e-12);
+    }
+}
+
+#[test]
+fn shallow_rational_cap_retains_curvature_after_translation() {
+    let z = 4096.;
+    let h = 1. / 8192.;
+    let w = 1.7;
+    let mut t = Topology::new();
+    let solid = crate::primitives::make_box(&mut t, 1., 1., z).unwrap();
+    let up = Vec3::new(0., 0., 1.);
+    let top = solid_faces(&t, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&id| t.face(id).unwrap().effective_plane_normal() == Some(up))
+        .unwrap();
+    let knots = vec![0., 0., 0., 1., 1., 1.];
+    let mut net = [0., 0.5, 1.]
+        .map(|x| [0., 0.5, 1.].map(|y| Point3::new(x, y, z)).to_vec())
+        .to_vec();
+    let mut weights = vec![vec![1.; 3]; 3];
+    net[1][1] = Point3::new(0.5, 0.5, z + h);
+    weights[1][1] = w;
+    let cap = NurbsSurface::new(2, 2, knots.clone(), knots, net, weights).unwrap();
+    let face = t.face_mut(top).unwrap();
+    face.set_surface(FaceSurface::Nurbs(cap));
+    face.set_reversed(false);
+    // B=4u(1-u)v(1-v), D=1+(w-1)B. Height over the base is
+    // hwB/D, so at the centre z_uu=z_vv=-2hw/D² and speeds are 1/D.
+    let p = Point3::new(0.5, 0.5, z + h * w / (3. + w));
+    let pair = nearest_boundary_curvatures(&t, &[p], solid).unwrap()[0].unwrap();
+    let expected = 2. * h * w;
+    for k in pair {
+        assert!(
+            (k - expected).abs() <= Tolerance::new().relative * expected,
+            "{pair:?}"
+        );
+    }
+}

@@ -68,22 +68,16 @@ pub fn nearest_boundary_curvatures(
         solid,
         None,
         |hit, _| {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let face = topo.face(hit.id)?;
+                if let FaceSurface::Nurbs(s) = face.surface() {
+                    return bezier::curvatures(s, hit, face.is_reversed());
+                }
+            }
             let report = surface_curvature(topo, hit.id, hit.u, hit.v)?;
             if !report.k1.is_finite() || !report.k2.is_finite() {
                 return Err(unresolved());
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if let FaceSurface::Nurbs(s) = topo.face(hit.id)?.surface()
-                && bezier::linear_extrusion(s)
-            {
-                // The ruling has exactly zero curvature. Recover the
-                // other eigenvalue from the oriented trace, avoiding
-                // the cancellation in mean ± half-split at a G2 join.
-                let trace = report.k1 + report.k2;
-                if !trace.is_finite() {
-                    return Err(unresolved());
-                }
-                return Ok([trace.max(0.), trace.min(0.)]);
             }
             Ok([report.k1, report.k2])
         },

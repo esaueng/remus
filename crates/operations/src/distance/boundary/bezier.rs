@@ -45,17 +45,71 @@ pub(super) fn prepare(topo: &Topology, patches: &mut [Patch]) -> Result<(), Oper
     Ok(())
 }
 
+// Error-free TwoDiff. Preparation bounds every pole against overflow.
+fn step(a: Point3, b: Point3) -> (Vec3, Vec3) {
+    let d = b - a;
+    let part = b - d;
+    (d, (b - (part + d)) + (part - a))
+}
+
+pub(super) fn curvatures(
+    s: &NurbsSurface,
+    hit: &Hit,
+    reversed: bool,
+) -> Result<[f64; 2], OperationsError> {
+    // Differentiate about the foot. In world coordinates the quotient
+    // rule subtracts large placement terms, enough to make the smaller
+    // curvature disagree across a smooth join. Translate each axis
+    // only if all its pole differences are exact. Losing a low bit
+    // could erase a real second difference on that axis.
+    let mut origin = hit.point;
+    for &pole in s.control_points().iter().flatten() {
+        let (_, tail) = step(origin, pole);
+        for (offset, residual) in origin.0.iter_mut().zip(tail.0) {
+            if residual != 0. {
+                *offset = 0.;
+            }
+        }
+    }
+    let net = s
+        .control_points()
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|&q| {
+                    let d = q - origin;
+                    Point3::new(d.x(), d.y(), d.z())
+                })
+                .collect()
+        })
+        .collect();
+    let local = s.with_control_points(net)?;
+    let k = remus_math::nurbs::curvature::surface_curvature(&local, hit.u, hit.v)?;
+    if !k.k1.is_finite() || !k.k2.is_finite() {
+        return Err(unresolved());
+    }
+    let pair = if reversed {
+        [-k.k2, -k.k1]
+    } else {
+        [k.k1, k.k2]
+    };
+    if linear_extrusion(s) {
+        // The ruling has exactly zero curvature. Recover the other
+        // eigenvalue from the oriented trace to avoid cancellation.
+        let trace = pair[0] + pair[1];
+        if !trace.is_finite() {
+            return Err(unresolved());
+        }
+        return Ok([trace.max(0.), trace.min(0.)]);
+    }
+    Ok(pair)
+}
+
 // Equal weights along an axis and one common control-point step
 // give S(u,v) = C(u) + v D (or the transpose) by Bernstein linear
 // precision. The mixed and axial second derivatives vanish identically.
-pub(super) fn linear_extrusion(s: &NurbsSurface) -> bool {
-    // Error-free TwoDiff: distinct exact steps can round to the same
-    // vector. Preparation already bounded every pole against overflow.
-    let step = |a: Point3, b: Point3| {
-        let d = b - a;
-        let part = b - d;
-        (d, (b - (part + d)) + (part - a))
-    };
+fn linear_extrusion(s: &NurbsSurface) -> bool {
+    // Distinct exact steps can round to the same vector.
     let points = s.control_points();
     let weights = s.weights();
     [(1, 0), (0, 1)].into_iter().any(|(du, dv)| {

@@ -254,20 +254,27 @@ impl Net {
     // Everywhere else prove separation by the positive-weight hull.
     pub(in super::super) fn certify(&self, p: Point3, limit: f64, foot: Option<[f64; 2]>) -> bool {
         let axes = if self.size[1] == 1 { 1 } else { 2 };
-        let region = foot.map(|uv| {
-            uv.map(|t| {
-                let k = (t * 256.).floor().min(255.);
-                [(k - 1.).max(0.) / 256., (k + 2.).min(256.) / 256.]
+        let Some(uv) = foot else {
+            return self.visit(&mut 4096, &|cell, _, _| cell.outside(p, limit));
+        };
+        // On a rapidly changing parameterization the Hessian can become
+        // indefinite only a fraction of a cell from the foot. Retry with
+        // a smaller rectangle, proving separation anew over its entire
+        // complement. Each attempt has its own bounded traversal: the
+        // first may spend its entire budget near a change of sign.
+        [256., 4096.].into_iter().any(|count: f64| {
+            let region = uv.map(|t| {
+                let k = (t * count).floor().min(count - 1.);
+                [(k - 1.).max(0.) / count, (k + 2.).min(count) / count]
+            });
+            self.visit(&mut 4096, &|cell, lo, hi| {
+                if (0..axes).all(|i| lo[i] < region[i][1] && hi[i] > region[i][0]) {
+                    (0..axes).all(|i| lo[i] >= region[i][0] && hi[i] <= region[i][1])
+                        && cell.positive(Some(p))
+                } else {
+                    cell.outside(p, limit)
+                }
             })
-        });
-        self.visit(&mut 4096, &|cell, lo, hi| {
-            if let Some(r) = region
-                && (0..axes).all(|i| lo[i] < r[i][1] && hi[i] > r[i][0])
-            {
-                (0..axes).all(|i| lo[i] >= r[i][0] && hi[i] <= r[i][1]) && cell.positive(Some(p))
-            } else {
-                cell.outside(p, limit)
-            }
         })
     }
 
