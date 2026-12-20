@@ -3878,6 +3878,171 @@ fn chamfer_v2_normalized(
     Err(refusal)
 }
 
+/// Chamfer a chain of edges with equal setback on both faces.
+///
+/// Follow each seed in both directions. At a junction take the closest
+/// continuation of the same convexity, up to `max_turn` radians inclusive.
+/// Exact ties prefer the lower edge ID. Convexity is read at the edge
+/// midpoint and must be consistent along the edge. Closed seeds stand alone.
+///
+/// # Errors
+/// Rejects empty or foreign selections, nonpositive or nonfinite distance,
+/// and turn limits outside 0 to π. Refuses unresolved tangents or material
+/// frames, and propagates the selected chamfer builder's errors.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn chamfer_angle_chain(
+    topo: &mut Topology,
+    solid: SolidId,
+    seeds: &[EdgeId],
+    distance: f64,
+    max_turn: f64,
+) -> Result<BlendResult, OperationsError> {
+    if !(distance.is_finite() && distance > 0.) {
+        return Err(OperationsError::InvalidInput {
+            reason: "chain chamfer distance must be finite and positive".into(),
+        });
+    }
+    let edges = chamfer_chain_edges(topo, solid, seeds, max_turn)?;
+    chamfer_v2_selection(topo, solid, &edges, distance, distance)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn chamfer_chain_edges(
+    topo: &Topology,
+    solid: SolidId,
+    seeds: &[EdgeId],
+    max_turn: f64,
+) -> Result<Vec<EdgeId>, OperationsError> {
+    use remus_math::vec::Vec3;
+    use remus_topology::vertex::VertexId;
+
+    let invalid = |reason: &str| OperationsError::InvalidInput {
+        reason: reason.into(),
+    };
+    let unresolved = |reason: &str| OperationsError::Unsupported {
+        operation: "chamfer_angle_chain",
+        reason: reason.into(),
+    };
+    if seeds.is_empty() || !(0.0..=std::f64::consts::PI).contains(&max_turn) {
+        return Err(invalid(
+            "expected seeds and a turn limit in [0, pi] radians",
+        ));
+    }
+    let adjacency = topo.build_adjacency(solid)?;
+    let mut incident: DetHashMap<VertexId, Vec<EdgeId>> = DetHashMap::default();
+    for (id, faces) in adjacency.edge_faces_iter() {
+        let edge = topo.edge(id)?;
+        if edge.is_closed() || matches!(faces, [a,b] if a == b) {
+            continue;
+        }
+        for end in [edge.start(), edge.end()] {
+            incident.entry(end).or_default().push(id);
+        }
+    }
+    let side = |id| -> Result<Option<bool>, OperationsError> {
+        let [a, b] = adjacency.faces_for_edge(id) else {
+            return Err(unresolved("chain requires a two-sided edge"));
+        };
+        // The generic evaluator uses a placeholder direction at a
+        // stationary spline point. Require a real tangent for convexity.
+        let edge = topo.edge(id)?;
+        if let EdgeCurve::NurbsCurve(n) = edge.curve() {
+            let (lo, hi) = edge
+                .strict_domain()
+                .map_err(|_| unresolved("missing chain edge domain"))?;
+            n.tangent(lo.midpoint(hi))
+                .map_err(|_| unresolved("cannot resolve chain tangent"))?;
+        }
+        let frame = remus_blend::query::edge_material_frames_at(topo, id, *a, *b)?
+            .ok_or_else(|| unresolved("cannot resolve edge material frames"))?;
+        match frame.concave() {
+            Some(kind) => Ok(Some(kind)),
+            None if frame.outward1.dot(frame.outward2) > 0.0
+                && frame.outward1.cross(frame.outward2).length()
+                    <= remus_math::tolerance::Tolerance::new().angular =>
+            {
+                Ok(None)
+            }
+            None => Err(unresolved("cannot resolve the edge convexity")),
+        }
+    };
+    // Tangent pointing away from this vertex, irrespective of edge storage.
+    let away = |id, end| -> Result<Vec3, OperationsError> {
+        let e = topo.edge(id)?;
+        let start = e.start() == end;
+        let (a, b) = e
+            .strict_domain()
+            .map_err(|_| unresolved("missing chain edge domain"))?;
+        let t = if start { a } else { b };
+        let v = match e.curve() {
+            EdgeCurve::NurbsCurve(n) => n.tangent(t),
+            EdgeCurve::Line => {
+                (topo.vertex(e.end())?.point() - topo.vertex(e.start())?.point()).normalize()
+            }
+            curve => curve
+                .tangent_with_endpoints(
+                    t,
+                    topo.vertex(e.start())?.point(),
+                    topo.vertex(e.end())?.point(),
+                )
+                .normalize(),
+        }
+        .map_err(|_| unresolved("cannot resolve chain tangent"))?;
+        Ok(if start == (a < b) { v } else { -v })
+    };
+
+    let mut ordered = Vec::new();
+    let mut included = DetHashSet::default();
+    let mut visited = DetHashSet::default();
+    for &seed in seeds {
+        if adjacency.faces_for_edge(seed).is_empty() {
+            return Err(invalid("chamfer seed does not belong to this solid"));
+        }
+        if included.insert(seed) {
+            ordered.push(seed);
+        }
+        let edge = topo.edge(seed)?;
+        if edge.is_closed() {
+            continue;
+        }
+        let Some(kind) = side(seed)? else {
+            return Err(invalid("a smooth seam has no chamfer convexity"));
+        };
+        for mut end in [edge.start(), edge.end()] {
+            let mut current = seed;
+            while visited.insert((current, end)) {
+                let incoming = -away(current, end)?;
+                let mut best: Option<(f64, EdgeId)> = None;
+                for &id in incident.get(&end).into_iter().flatten() {
+                    if id == current {
+                        continue;
+                    }
+                    let v = away(id, end)?;
+                    let turn = incoming.cross(v).length().atan2(incoming.dot(v));
+                    if turn <= max_turn
+                        && side(id)? == Some(kind)
+                        && best.is_none_or(|(angle, prev)| {
+                            turn.total_cmp(&angle)
+                                .then_with(|| id.index().cmp(&prev.index()))
+                                .is_lt()
+                        })
+                    {
+                        best = Some((turn, id));
+                    }
+                }
+                let Some((_, next)) = best else { break };
+                if included.insert(next) {
+                    ordered.push(next);
+                }
+                let e = topo.edge(next)?;
+                end = if end == e.start() { e.end() } else { e.start() };
+                current = next;
+            }
+        }
+    }
+    Ok(ordered)
+}
+
 /// [`chamfer_v2`] of the whole tangent-continuous chain through each seed.
 ///
 /// Picking one edge of a smooth outline — a block's bottom edge that runs on
@@ -4395,6 +4560,212 @@ mod tests {
         let face = remus_topology::builder::make_face_from_wire(topo, wire).unwrap();
         crate::extrude::extrude(topo, face, remus_math::vec::Vec3::new(0.0, 0.0, 1.0), depth)
             .unwrap()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn chamfer_chain_limits_turns_in_both_directions() {
+        let mut topo = Topology::new();
+        let p = |x, y| Point3::new(x, y, 0.);
+        let low = 4_f64.to_radians();
+        let high = 7_f64.to_radians();
+        let a = 4. * low.tan();
+        let b = 4. * high.tan();
+        let body = prism(
+            &mut topo,
+            &[
+                p(-4., a),
+                p(0., 0.),
+                p(4., 0.),
+                p(8., b),
+                p(8., 6.),
+                p(-4., 6.),
+            ],
+            3.,
+        );
+        let seed = edge_at(&topo, body, p(2., 0.));
+        let left = edge_at(&topo, body, p(-2., a / 2.));
+        let right = edge_at(&topo, body, p(6., b / 2.));
+        let limit = 5_f64.to_radians();
+        assert_eq!(
+            chamfer_chain_edges(&topo, body, &[seed], limit).unwrap(),
+            vec![seed, left]
+        );
+        assert_eq!(
+            chamfer_chain_edges(&topo, body, &[left, left], limit).unwrap(),
+            vec![left, seed]
+        );
+        assert_eq!(
+            chamfer_chain_edges(&topo, body, &[right], limit).unwrap(),
+            vec![right]
+        );
+        let all = chamfer_chain_edges(&topo, body, &[seed], 8_f64.to_radians()).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all.contains(&left) && all.contains(&right));
+        let count = topo.allocated_slot_count();
+        for angle in [-1., f64::NAN, f64::INFINITY, 4.] {
+            assert!(matches!(
+                chamfer_angle_chain(&mut topo, body, &[seed], 0.2, angle),
+                Err(OperationsError::InvalidInput { .. })
+            ));
+        }
+        assert_eq!(topo.allocated_slot_count(), count);
+        chamfer_angle_chain(&mut topo, body, &[seed], 0.2, 0.).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn chamfer_chain_ignores_opposite_convexity_and_rejects_foreign_seeds() {
+        let mut topo = Topology::new();
+        let p = |x, y| Point3::new(x, y, 0.);
+        let body = prism(
+            &mut topo,
+            &[
+                p(0., 0.),
+                p(8., 0.),
+                p(8., 3.),
+                p(3., 3.),
+                p(3., 8.),
+                p(0., 8.),
+            ],
+            4.,
+        );
+        let concave = edge_at(&topo, body, Point3::new(3., 3., 2.));
+        assert_eq!(
+            chamfer_chain_edges(&topo, body, &[concave], std::f64::consts::PI).unwrap(),
+            vec![concave]
+        );
+        let other = crate::primitives::make_box(&mut topo, 1., 1., 1.).unwrap();
+        let before = topo.allocated_slot_count();
+        assert!(matches!(
+            chamfer_angle_chain(&mut topo, other, &[concave], 0.1, 0.),
+            Err(OperationsError::InvalidInput { .. })
+        ));
+        assert_eq!(topo.allocated_slot_count(), before);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn chamfer_chain_uses_each_edge_once_on_a_rounded_rim() {
+        use std::f64::consts::PI;
+        let mut topo = Topology::new();
+        let block = crate::primitives::make_box(&mut topo, 20., 20., 20.).unwrap();
+        let verticals = [(0., 0.), (20., 0.), (20., 20.), (0., 20.)]
+            .map(|(x, y)| edge_at(&topo, block, Point3::new(x, y, 10.)));
+        let body = fillet_cascade(&mut topo, block, &verticals, 3.)
+            .unwrap()
+            .solid;
+        let seed = edge_at(&topo, body, Point3::new(10., 0., 20.));
+        let limit = PI / 36.;
+        let chain = chamfer_chain_edges(&topo, body, &[seed], limit).unwrap();
+        assert_eq!(chain.len(), 8);
+        let cut = chamfer_angle_chain(&mut topo, body, &[seed], 1., limit).unwrap();
+        let expected = (400. - (4. - PI) * 9.) * 20. - (28. + 3. * PI) + PI / 3.;
+        let volume = crate::measure::solid_volume(&topo, cut.solid, 0.01).unwrap();
+        assert!((volume - expected).abs() < 1e-8, "{volume} vs {expected}");
+
+        // Change the representation of a trim without changing its traversal.
+        let mut arcs = 0;
+        for &edge in &chain {
+            let data = topo.edge_mut(edge).unwrap();
+            if let EdgeCurve::Circle(c) = data.curve() {
+                let (a, b) = data.strict_domain().unwrap();
+                let backwards = c.reversed();
+                data.set_curve(EdgeCurve::Circle(backwards));
+                data.set_trim(Some((-a, -b)));
+                arcs += 1;
+            }
+        }
+        assert_eq!(arcs, 4);
+        assert_eq!(
+            chamfer_chain_edges(&topo, body, &[seed, chain[3]], limit).unwrap(),
+            chain
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn chamfer_chain_declines_a_stationary_spline_tangent() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        let mut topo = Topology::new();
+        let body = crate::primitives::make_box(&mut topo, 2., 2., 2.).unwrap();
+        let seed = edge_at(&topo, body, Point3::new(1., 0., 0.));
+        let next = edge_at(&topo, body, Point3::new(2., 1., 0.));
+        let p = Point3::new(2., 0., 0.);
+        let ascending = topo
+            .vertex(topo.edge(next).unwrap().start())
+            .unwrap()
+            .point()
+            == p;
+        let spline = NurbsCurve::new(
+            2,
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![p, p, Point3::new(2., 2., 0.)],
+            vec![1.; 3],
+        )
+        .unwrap();
+        assert!(spline.tangent(0.).is_err());
+        let edge = topo.edge_mut(next).unwrap();
+        edge.set_curve(EdgeCurve::NurbsCurve(spline));
+        edge.set_trim(Some(if ascending { (0., 1.) } else { (1., 0.) }));
+        let result = chamfer_chain_edges(&topo, body, &[seed], 5_f64.to_radians());
+        assert!(
+            matches!(&result,Err(OperationsError::Unsupported{reason,..}) if reason=="cannot resolve chain tangent"),
+            "{result:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn chamfer_chain_declines_a_stationary_midpoint() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        let mut topo = Topology::new();
+        let body = crate::primitives::make_box(&mut topo, 2., 2., 2.).unwrap();
+        let seed = edge_at(&topo, body, Point3::new(1., 0., 0.));
+        let edge = topo.edge(seed).unwrap();
+        let a = topo.vertex(edge.start()).unwrap().point();
+        let b = topo.vertex(edge.end()).unwrap().point();
+        let curve = NurbsCurve::new(
+            3,
+            vec![0., 0., 0., 0., 1., 1., 1., 1.],
+            vec![a, b, a, b],
+            vec![1.; 4],
+        )
+        .unwrap();
+        assert!(curve.tangent(0.).is_ok() && curve.tangent(1.).is_ok());
+        assert!(curve.tangent(0.5).is_err());
+        let edge = topo.edge_mut(seed).unwrap();
+        edge.set_curve(EdgeCurve::NurbsCurve(curve));
+        edge.set_trim(Some((0., 1.)));
+        let result = chamfer_chain_edges(&topo, body, &[seed], 5_f64.to_radians());
+        assert!(
+            matches!(&result,Err(OperationsError::Unsupported{reason,..}) if reason=="cannot resolve chain tangent"),
+            "{result:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn chamfer_chain_prefers_the_nearest_same_convexity_exit() {
+        let mut topo = Topology::new();
+        let origin = Point3::new(0., 0., 0.);
+        let seed_end = Point3::new(-4., 0., 0.);
+        let near = Point3::new(4., 0., 4. * 2_f64.to_radians().tan());
+        let far = Point3::new(4., 4. * 4_f64.to_radians().tan(), 0.);
+        for pair in [[far, near], [near, far]] {
+            let body = crate::primitives::make_convex_hull(
+                &mut topo,
+                &[seed_end, origin, pair[0], pair[1]],
+            )
+            .unwrap();
+            let mid = |p| origin + (p - origin) * 0.5;
+            let seed = edge_at(&topo, body, mid(seed_end));
+            let next = edge_at(&topo, body, mid(near));
+            assert_eq!(
+                chamfer_chain_edges(&topo, body, &[seed], 5_f64.to_radians()).unwrap(),
+                vec![seed, next]
+            );
+        }
     }
 
     /// Two parallel 60° edges 3r apart bound one floor face. Each band runs
