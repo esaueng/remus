@@ -1273,6 +1273,24 @@ fn integrate_face_impl(
                     cylinder_green::integrate::<AREA_ONLY>(topo, face, s, &rule, sign)
                 )?
             {
+                #[cfg(not(target_arch = "wasm32"))]
+                if !area_only
+                    && rule.adaptive.is_some()
+                    && rule.order == 8
+                    && cylinder_rectangle_agrees(
+                        topo,
+                        face,
+                        s,
+                        &uv,
+                        (u_range, v_range),
+                        rule.reference,
+                        sign,
+                        &reading.contribution,
+                    )
+                {
+                    rule.record_boundary_reading(reading.flux, reading.fitted);
+                    return Ok(reading.contribution);
+                }
                 // Only the sampled area and volume guard a full boundary
                 // reading. For native properties calls defer the remaining
                 // moments until disagreement. Fixed probes already request
@@ -2101,6 +2119,103 @@ fn check_trim_point_budget(topo: &Topology, face: &Face) -> Result<usize, CheckE
         }
     }
     Ok(MAX_TRIM_POINTS - trim_points)
+}
+
+/// A second reading of the guard quantities for short cylindrical patches.
+/// The boundary integrator reads the 3D curves. This check instead integrates
+/// the projected rectangle used by the sampler. The two must agree well inside
+/// the usual 1e-3 sampling budget. Any doubt restores the original quadrature.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn cylinder_rectangle_agrees(
+    topo: &Topology,
+    face: &Face,
+    s: &remus_math::surfaces::CylindricalSurface,
+    uv: &FaceUv,
+    bounds: UvBounds,
+    reference: Point3,
+    sign: f64,
+    exact: &FaceContribution,
+) -> bool {
+    if !face.inner_wires().is_empty()
+        || !uv.seamless_outer
+        || !matches!(trimmed_branch(uv, false), TrimmedBranch::Boundary)
+    {
+        return false;
+    }
+    let Ok(rim) = topo.wire(face.outer_wire()) else {
+        return false;
+    };
+    if !rim.is_closed() || rim.edges().len() != 4 {
+        return false;
+    }
+    let mut arcs = 0_u8;
+    for (i, oe) in rim.edges().iter().enumerate() {
+        let Ok(edge) = topo.edge(oe.edge()) else {
+            return false;
+        };
+        match edge.curve() {
+            EdgeCurve::Circle(_) => arcs |= 1 << i,
+            EdgeCurve::Line => {}
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return false,
+        }
+    }
+    if !matches!(arcs, 0b0101 | 0b1010) || !rectangle_outline(&uv.boundary.points, bounds) {
+        return false;
+    }
+
+    // Mean unit normal over the azimuth span is sinc(du/2) times
+    // the unit normal at its midpoint. The axial displacement is tangent.
+    let ((a, b), (lo, hi)) = bounds;
+    let half = (b - a) / 2.;
+    let r = s.radius();
+    let offset = s.origin() - reference;
+    let area = (b - a) * r * (hi - lo);
+    let normal = s.normal(a.midpoint(b), 0.);
+    let density = r + offset.dot(normal) * (half.sin() / half);
+    let volume = sign * area * density / 3.;
+    // A distant reference can magnify even the small admitted outline
+    // departures. Keep this shortcut local relative to the radius.
+    let scale = offset.length().max(lo.abs()).max(hi.abs());
+    area.is_finite()
+        && area > 0.
+        && volume.is_finite()
+        && scale <= 1e3 * r
+        && (exact.area - area).abs() <= 1e-8 * area
+        && (exact.volume - volume).abs() <= 1e-8 * volume.abs().max(area * r)
+}
+
+/// Check the *whole* closed walk in unit-square coordinates. Every
+/// segment lies on one side, the oriented area requires a complete turn,
+/// and total variation rules out extra turns and retracing.
+#[cfg(not(target_arch = "wasm32"))]
+fn rectangle_outline(points: &[Point2], ((a, b), (lo, hi)): UvBounds) -> bool {
+    const BAND: f64 = 1e-11;
+    let width = b - a;
+    let height = hi - lo;
+    if !(width > 0. && width <= std::f64::consts::PI && height > 0.) || points.len() < 4 {
+        return false;
+    }
+    let project = |p: Point2| ((p.x() - a) / width, (p.y() - lo) / height);
+    let (mut x, mut y) = project(points[points.len() - 1]);
+    let mut area = 0.;
+    let mut perimeter = 0.;
+    for &p in points {
+        let (u, v) = project(p);
+        let side = |x: f64, u: f64| {
+            x.abs().max(u.abs()) <= BAND || (1. - x).abs().max((1. - u).abs()) <= BAND
+        };
+        if !(side(x, u) || side(y, v)) || !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return false;
+        }
+        area += (u + x) * (v - y) * 0.5;
+        perimeter += (u - x).abs() + (v - y).abs();
+        (x, y) = (u, v);
+    }
+    (area.abs() - 1.).abs() <= 1e-10 && (perimeter - 4.).abs() <= 1e-9
 }
 
 /// The axial range `(v_lo, v_hi)` of a full-turn cylinder band: a face with
@@ -9515,6 +9630,81 @@ mod tests {
         assert!((measured.volume - area * 2.0 / 3.0).abs() < 1e-10);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rectangle_outline_checks_every_side_in_both_directions() {
+        let bounds = ((-0.75, 0.25), (-3., 2.));
+        let point = |u: f64, v: f64| Point2::new(u - 0.75, 5. * v - 3.);
+        let mut walk = vec![
+            point(0.5, 0.),
+            point(1., 0.),
+            point(1., 1.),
+            point(0., 1.),
+            point(0., 0.),
+        ];
+        assert!(rectangle_outline(&walk, bounds));
+        walk.reverse();
+        assert!(rectangle_outline(&walk, bounds));
+        walk[4] = point(0.5, 1e-5);
+        assert!(!rectangle_outline(&walk, bounds));
+        walk.pop();
+        let mut twice = walk.repeat(2);
+        assert!(!rectangle_outline(&twice, bounds));
+        twice[4..].reverse();
+        assert!(!rectangle_outline(&twice, bounds));
+        walk.insert(1, point(0., 0.8));
+        walk.insert(2, point(0., 0.2));
+        assert!(!rectangle_outline(&walk, bounds));
+        walk.swap(1, 2);
+        assert!(rectangle_outline(&walk, bounds));
+        walk.remove(0);
+        assert!(!rectangle_outline(&walk, bounds));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn oblique_rectangle_keeps_the_boundary_moments_in_both_senses() {
+        use remus_math::{curves::Circle3D, surfaces::CylindricalSurface};
+        let mut topo = Topology::new();
+        let origin = Point3::new(3., 5., -1.);
+        let axis = Vec3::new(0.6, 0.8, 0.);
+        let cylinder = CylindricalSurface::new(origin, axis, 2.).unwrap();
+        let face = patch_face(
+            &mut topo,
+            &[(5.8, 0.), (6.9, 0.), (6.9, 3.), (5.8, 3.)].map(|(u, v)| cylinder.evaluate(u, v)),
+            &[
+                Some(Circle3D::new(origin, axis, 2.).unwrap()),
+                None,
+                Some(Circle3D::new(origin + axis * 3., -axis, 2.).unwrap()),
+                None,
+            ],
+            FaceSurface::Cylinder(cylinder),
+        );
+        let options = PropertiesOptions {
+            gauss_order: 8,
+            ..PropertiesOptions::default()
+        };
+        for reversed in [false, true] {
+            topo.face_mut(face).unwrap().set_reversed(reversed);
+            for reference in [origin, Point3::new(-4., 1., 7.)] {
+                let full = integrate_face_fixed_about(&topo, face, 8, reference).unwrap();
+                NORMAL_EVALUATIONS.set(0);
+                let fast = integrate_face_about(&topo, face, &options, reference).unwrap();
+                assert_eq!(
+                    fields(&fast).map(f64::to_bits),
+                    fields(&full).map(f64::to_bits)
+                );
+                assert!((fast.area - 6.6).abs() < 1e-11);
+                assert_eq!(
+                    NORMAL_EVALUATIONS.get(),
+                    4 * cylinder_green::EDGE_PIECES
+                        * cylinder_green::EDGE_ORDER
+                        * cylinder_green::AXIAL_ORDER
+                );
+            }
+        }
+    }
+
     /// A quarter cylinder with either circular rims or deliberately chorded
     /// ones. The latter give a positive boundary reading, but its area fails
     /// the guard, so all of the sampled moments must be returned.
@@ -9577,6 +9767,14 @@ mod tests {
                     assert!(guarded_work > full_work);
                 } else {
                     assert!(guarded_work < full_work);
+                    if order == 8 {
+                        // Each of the four curves still contributes its
+                        // complete Green integral. No guard rows are sampled.
+                        let edge_work = cylinder_green::EDGE_PIECES
+                            * cylinder_green::EDGE_ORDER
+                            * cylinder_green::AXIAL_ORDER;
+                        assert_eq!(guarded_work, 4 * edge_work);
+                    }
                 }
             }
         }
