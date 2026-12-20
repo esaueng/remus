@@ -4500,7 +4500,7 @@ struct TrivialRelation {
 /// The native sphere representation is two complementary equator loops.
 /// Merely seeing spherical carriers would also accept arbitrary trimmed caps.
 #[allow(clippy::cast_precision_loss, clippy::float_cmp)] // Same-carrier equality is intentional.
-fn full_sphere_primitive(topo: &Topology, faces: &[FaceId]) -> bool {
+pub(crate) fn full_sphere_primitive(topo: &Topology, faces: &[FaceId]) -> bool {
     let [north, south] = faces else { return false };
     let (Ok(north), Ok(south)) = (topo.face(*north), topo.face(*south)) else {
         return false;

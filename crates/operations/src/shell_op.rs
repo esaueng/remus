@@ -418,37 +418,22 @@ fn shell_with_evolution_impl(
     // lumps was tried and reverted: the remover reports the thin valid
     // hollows (0.05–0.16, mesh shut) as outside its cell, so it would
     // blanket-refuse the qualified domain it is meant to protect.
-    let planar_fold_sources: HashSet<usize> = if open_faces.is_empty() {
-        crate::boolean::assembly::face_components(topo, solid)
-            .into_iter()
-            .filter(|component| {
-                component.iter().all(|face_id| {
-                    topo.face(*face_id)
-                        .is_ok_and(|face| face.inner_wires().is_empty())
+    let components = crate::boolean::assembly::face_components(topo, solid);
+    let planar_fold_sources: HashSet<usize> = components
+        .iter()
+        .filter(|component| {
+            component.iter().all(|id| {
+                topo.face(*id).is_ok_and(|face| {
+                    face.inner_wires().is_empty()
+                        && (open_faces.is_empty() || face.surface().is_planar())
                 })
             })
-            .flatten()
-            .filter(|face_id| {
-                topo.face(*face_id)
-                    .is_ok_and(|face| matches!(face.surface(), FaceSurface::Plane { .. }))
-            })
-            .map(remus_topology::arena::Id::index)
-            .collect()
-    } else {
-        crate::boolean::assembly::face_components(topo, solid)
-            .into_iter()
-            .filter(|component| {
-                component.iter().all(|face_id| {
-                    topo.face(*face_id).is_ok_and(|face| {
-                        matches!(face.surface(), FaceSurface::Plane { .. })
-                            && face.inner_wires().is_empty()
-                    })
-                })
-            })
-            .flatten()
-            .map(remus_topology::arena::Id::index)
-            .collect()
-    };
+        })
+        .flatten()
+        .copied()
+        .filter(|id| topo.face(*id).is_ok_and(|face| face.surface().is_planar()))
+        .map(remus_topology::arena::Id::index)
+        .collect();
 
     let open_set: HashSet<usize> = open_faces.iter().map(|f| f.index()).collect();
 
@@ -1038,6 +1023,11 @@ fn shell_with_evolution_impl(
             } else {
                 evolution.add_modified(src, out.index());
             }
+        }
+    }
+    for component in components {
+        if component.len() == 2 && !component.iter().any(|id| open_set.contains(&id.index())) {
+            restore_cavity_equator(topo, &component, &evolution, tol.linear)?;
         }
     }
     for opened in open_faces {
@@ -1874,6 +1864,89 @@ fn gate(
     }
 
     Ok(solid)
+}
+
+// The two halves of a hollow ball still meet on one complete equator.
+// Assembly shares their edges but its positional Surface specs give the
+// cavity straight chords. Restore the generating circle in a single walk,
+// preserving the stored partition and both faces' shared edge identities.
+fn restore_cavity_equator(
+    topo: &mut Topology,
+    sources: &[FaceId],
+    evolution: &crate::evolution::EvolutionMap,
+    tolerance: f64,
+) -> Result<(), crate::OperationsError> {
+    use crate::boolean::full_sphere_primitive;
+    use remus_topology::edge::EdgeCurve;
+
+    let [first, second] = sources else {
+        return Ok(());
+    };
+    if !full_sphere_primitive(topo, sources) {
+        return Ok(());
+    }
+    for &id in [first, second] {
+        let face = topo.face(id)?;
+        if face.is_reversed() || !face.inner_wires().is_empty() {
+            return Ok(());
+        }
+    }
+    let original = topo.wire(topo.face(*first)?.outer_wire())?.edges();
+    let EdgeCurve::Circle(reference) = topo.edge(original[0].edge())?.curve() else {
+        return Ok(()); // Legacy polygonal sphere.
+    };
+    let unresolved = || unsupported("the offset equator cannot retain its circular partition");
+    // Look up each generated half by its source, independent of the
+    // positions of other lumps or removed faces in the assembly.
+    let generated = |source: FaceId| {
+        let [id] = evolution.generated.get(&source.index())?.as_slice() else {
+            return None;
+        };
+        topo.face_id_from_index(*id)
+    };
+    let inner = generated(*first).ok_or_else(unresolved)?;
+    let mate = generated(*second).ok_or_else(unresolved)?;
+    let face = topo.face(inner)?;
+    let FaceSurface::Sphere(sphere) = face.surface() else {
+        return Err(unresolved());
+    };
+    let circle = remus_math::curves::Circle3D::with_axes(
+        sphere.center(),
+        reference.normal(),
+        sphere.radius(),
+        reference.u_axis(),
+        reference.v_axis(),
+    )?;
+    let target = topo.wire(face.outer_wire())?.edges();
+    if target.len() != original.len() {
+        return Err(unresolved());
+    }
+    let mut spans = Vec::with_capacity(target.len());
+    for (&source, &dest) in original.iter().zip(target) {
+        let (a, b) = crate::authoritative_edge_domain(topo.edge(source.edge())?, "sphere equator")?;
+        let span = if source.is_forward() == dest.is_forward() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let edge = topo.edge(dest.edge())?;
+        if !matches!(edge.curve(), EdgeCurve::Line)
+            || (circle.evaluate(span.0) - topo.vertex(edge.start())?.point()).length() > tolerance
+            || (circle.evaluate(span.1) - topo.vertex(edge.end())?.point()).length() > tolerance
+        {
+            return Err(unresolved());
+        }
+        spans.push((dest.edge(), span));
+    }
+    for (id, span) in spans {
+        let edge = topo.edge_mut(id)?;
+        edge.set_curve(EdgeCurve::Circle(circle.clone()));
+        edge.set_trim(Some(span));
+    }
+    if !full_sphere_primitive(topo, &[inner, mate]) {
+        return Err(unresolved());
+    }
+    Ok(())
 }
 
 /// Move only whole edge-connected components of generated faces. A rim
