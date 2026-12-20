@@ -839,6 +839,11 @@ pub fn supports_analytic_full_revolution(
     axis_direction: Vec3,
 ) -> Result<bool, crate::OperationsError> {
     let axis = axis_direction.normalize()?;
+    // Match the constructor's minimum direction check before reporting
+    // eligibility, including when a tiny direction can be normalized.
+    if Tolerance::new().approx_eq(axis_direction.length_squared(), 0.) {
+        return Ok(false);
+    }
     Ok(
         analytic_full_revolution_plan(topo, face, axis_origin, axis, true)?.is_some()
             || polar::plan(topo, face, axis_origin, axis_direction)?.is_some(),
@@ -1590,7 +1595,9 @@ fn profile_chart_is_ccw(pts: &[Point3], axis_origin: Point3, axis: Vec3) -> Opti
 /// # Errors
 ///
 /// Returns an error if the axis is zero-length, the angle is out of range, or a
-/// partial revolution is requested for a non-planar profile boundary.
+/// partial revolution is requested for a non-planar profile boundary. A full
+/// turn of a spline meridian closed by a chord is refused if the kernel
+/// cannot preserve the meridian.
 pub fn revolve(
     topo: &mut Topology,
     face: FaceId,
@@ -1821,10 +1828,21 @@ fn revolve_impl(
         return Ok(solid);
     }
 
-    // The segmented fallback sweeps endpoint chords. For a circular
-    // segment closed on the axis this would leave only the axis itself.
+    // Preserve complete polar meridians before the segmented fallback
+    // replaces their arcs with endpoint chords.
     if is_full && let Some(solid) = polar::try_segment(topo, face, axis_origin, axis_direction)? {
         return Ok(solid);
+    }
+    if is_full
+        && inner_wire_ids.is_empty()
+        && polar::spline_meridian(topo, topo.wire(input_wire_id)?.edges())?
+    {
+        // The segmented fallback would revolve chords instead of the
+        // supplied spline and could silently turn a dome into a cone.
+        return Err(crate::OperationsError::Unsupported {
+            operation: "revolve",
+            reason: "cannot preserve the full spline meridian".into(),
+        });
     }
 
     // Profile-plane normal for cap orientation and side-face winding. A planar
@@ -1850,6 +1868,50 @@ fn revolve_impl(
     };
     let oriented = topo.wire(input_wire_id)?.edges();
     let samples = profile_winding_samples(topo, oriented)?;
+    // A full turn of material on both sides of an in-plane axis sweeps
+    // overlapping interiors. Two opposite witnesses suffice for rejection.
+    // In particular an arc can bow across the axis between two poles even
+    // when its chord lies on the axis. Absence of a witness proves nothing.
+    if is_full
+        && let FaceSurface::Plane { normal, d } = topo.face(face)?.surface()
+        && normal.dot(axis).abs() <= 8. * f64::EPSILON
+        && (dot_normal_point(*normal, axis_origin) - *d).abs() <= tol.linear
+    {
+        let radial = axis.cross(*normal);
+        let (mut negative, mut positive) = (false, false);
+        let mut consider = |p: Point3| {
+            let delta = p - axis_origin;
+            let signed = radial.dot(delta);
+            let uncertainty = 32. * f64::EPSILON * delta.length();
+            if normal.dot(delta).abs() <= tol.linear + uncertainty {
+                negative |= signed < -tol.linear - uncertainty;
+                positive |= signed > tol.linear + uncertainty;
+            }
+        };
+        for &p in &samples {
+            consider(p);
+        }
+        // The extremal signed radii of a circular arc can lie between
+        // winding samples. Lift each stationary phase into the actual
+        // trim, independent of traversal and of its whole-turn offset.
+        for oe in oriented {
+            let edge = topo.edge(oe.edge())?;
+            if let EdgeCurve::Circle(c) = edge.curve() {
+                let (a, b) = crate::authoritative_edge_domain(edge, "revolve profile extrema")?;
+                let phase = radial.dot(c.v_axis()).atan2(radial.dot(c.u_axis()));
+                for t in [phase, phase + PI] {
+                    if (t - a.min(b)).rem_euclid(2. * PI) <= (b - a).abs() {
+                        consider(c.evaluate(t));
+                    }
+                }
+            }
+        }
+        if negative && positive {
+            return Err(crate::OperationsError::InvalidInput {
+                reason: "the profile crosses the axis of a full revolution".into(),
+            });
+        }
+    }
     let winding_points = if preserve_meridians {
         &samples
     } else {
@@ -3463,6 +3525,143 @@ mod tests {
             result.is_none(),
             "axis-straddling profile must defer to the segmented path"
         );
+        let counts = |t: &Topology| {
+            (
+                t.num_solids(),
+                t.num_faces(),
+                t.num_edges(),
+                t.num_vertices(),
+            )
+        };
+        let before = counts(&topo);
+        for z in [-1., 1.] {
+            assert!(matches!(
+                revolve(
+                    &mut topo,
+                    face,
+                    Point3::new(0., 0., 0.),
+                    Vec3::new(0., 0., z),
+                    2. * PI
+                ),
+                Err(crate::OperationsError::InvalidInput { .. })
+            ));
+            assert_eq!(counts(&topo), before);
+        }
+    }
+
+    #[test]
+    fn full_revolution_checks_a_circular_extremum_between_winding_samples() {
+        use remus_math::curves::Circle3D;
+        let origin = Point3::new(0., 0., 0.);
+        let x = Vec3::new(1., 0., 0.);
+        let z = Vec3::new(0., 0., 1.);
+        let (s, c) = (PI / 8.).sin_cos();
+        let u = -x * c - z * s;
+        let v = -x * s + z * c;
+        // The last two trims exclude the negative extremum, even
+        // when the rest of the underlying circle crosses the axis.
+        for (a, b, contains_minimum) in [
+            (0., PI, true),
+            (3. * PI, 2. * PI, true),
+            (FRAC_PI_2, PI, false),
+            (3. * PI, 2. * PI + FRAC_PI_2, false),
+        ] {
+            for offset in [0.99, 1.01] {
+                let circle =
+                    Circle3D::with_axes(origin + x * offset, u.cross(v), 1., u, v).unwrap();
+                let mut t = Topology::new();
+                let start = circle.evaluate(a);
+                let end = circle.evaluate(b);
+                let vertices = [
+                    start,
+                    end,
+                    Point3::new(3., 0., end.z()),
+                    Point3::new(3., 0., start.z()),
+                ]
+                .map(|p| t.add_vertex(Vertex::new(p, 1e-7)));
+                let mut arc = Edge::new(vertices[0], vertices[1], EdgeCurve::Circle(circle));
+                arc.set_trim(Some((a, b)));
+                let mut edges = vec![OrientedEdge::new(t.add_edge(arc), true)];
+                for i in 1..4 {
+                    let edge = t.add_edge(Edge::new(
+                        vertices[i],
+                        vertices[(i + 1) % 4],
+                        EdgeCurve::Line,
+                    ));
+                    edges.push(OrientedEdge::new(edge, true));
+                }
+                let wire = t.add_wire(Wire::new(edges, true).unwrap());
+                let f = t.add_face(Face::new(
+                    wire,
+                    vec![],
+                    FaceSurface::Plane {
+                        normal: x.cross(z),
+                        d: 0.,
+                    },
+                ));
+                let result = revolve(&mut t, f, origin, z, 2. * PI);
+                if contains_minimum && offset < 1. {
+                    assert!(
+                        matches!(result, Err(crate::OperationsError::InvalidInput { .. })),
+                        "{result:?}"
+                    );
+                    assert_eq!(t.num_solids(), 0);
+                    assert_eq!(t.num_faces(), 1);
+                } else {
+                    assert!(result.is_ok(), "{result:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_revolution_rejects_an_arc_across_the_axis_between_poles() {
+        use remus_math::curves::Circle3D;
+        let origin = Point3::new(0., 0., 0.);
+        let x = Vec3::new(1., 0., 0.);
+        let z = Vec3::new(0., 0., 1.);
+        for side in [-1., 1.] {
+            let mut t = Topology::new();
+            let vertices = [
+                origin - z * 2.,
+                origin + x * 4. - z * 2.,
+                origin + x * 4. + z * 2.,
+                origin + z * 2.,
+            ]
+            .map(|p| t.add_vertex(Vertex::new(p, 1e-7)));
+            let mut edges = Vec::new();
+            for i in 0..3 {
+                let edge = t.add_edge(Edge::new(vertices[i], vertices[i + 1], EdgeCurve::Line));
+                edges.push(OrientedEdge::new(edge, true));
+            }
+            let u = x * side;
+            let c = Circle3D::with_axes(origin - u * 1.5, u.cross(z), 2.5, u, z).unwrap();
+            let mut arc = Edge::new(vertices[3], vertices[0], EdgeCurve::Circle(c));
+            let angle = 0.6_f64.acos();
+            arc.set_trim(Some((angle, -angle)));
+            edges.push(OrientedEdge::new(t.add_edge(arc), true));
+            let wire = t.add_wire(Wire::new(edges, true).unwrap());
+            let f = t.add_face(Face::new(
+                wire,
+                vec![],
+                FaceSurface::Plane {
+                    normal: x.cross(z),
+                    d: 0.,
+                },
+            ));
+            let result = revolve(&mut t, f, origin, z, 2. * PI);
+            if side < 0. {
+                assert!(
+                    matches!(result, Err(crate::OperationsError::InvalidInput { .. })),
+                    "{result:?}"
+                );
+                assert_eq!(t.num_solids(), 0);
+                assert_eq!(t.num_faces(), 1);
+                assert_eq!(t.num_edges(), 4);
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+            }
+        }
     }
 
     #[test]
