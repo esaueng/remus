@@ -32,11 +32,22 @@ pub fn loft_through(topo: &mut Topology, profiles: &[FaceId]) -> Result<SolidId,
     if profiles.len() < 2 {
         return Err(invalid("at least two sections are required"));
     }
-    let axis = topo
+    let normal = topo
         .face(profiles[0])?
         .effective_plane_normal()
-        .ok_or_else(|| invalid("sections must be planar"))?
-        .normalize()?;
+        .ok_or_else(|| invalid("sections must be planar"))?;
+    // Keep a supplied unit frame verbatim. A second normalization can
+    // round its components in different directions, so an exact section
+    // along the original normal would no longer be parallel to the caps.
+    // Band projections still require a normalized vector. Multiplying a
+    // long axial displacement by a near-unit length twice can exceed the
+    // construction budget even for a straight cylinder.
+    let axis = normal.normalize()?;
+    let cap_normal = if (normal.length() - 1.).abs() <= 2. * f64::EPSILON {
+        normal
+    } else {
+        axis
+    };
     let mut sections = Vec::with_capacity(profiles.len());
     for &id in profiles {
         let mut next = section(topo, id, axis)?;
@@ -47,7 +58,7 @@ pub fn loft_through(topo: &mut Topology, profiles: &[FaceId]) -> Result<SolidId,
     }
     remus_topology::transaction::run_validated(
         topo,
-        |topo| build(topo, &sections, axis),
+        |topo| build(topo, &sections, axis, cap_normal),
         |topo, solid| validate_loft_result(topo, *solid),
     )
 }
@@ -261,6 +272,7 @@ fn build(
     topo: &mut Topology,
     sections: &[Section],
     axis: Vec3,
+    cap_normal: Vec3,
 ) -> Result<SolidId, OperationsError> {
     let mut faces = Vec::new();
     let mut previous: Vec<Rim> = Vec::new();
@@ -288,7 +300,7 @@ fn build(
         }
         if index == 0 || index == sections.len() - 1 {
             let top = index != 0;
-            let normal = if top { axis } else { -axis };
+            let normal = if top { cap_normal } else { -cap_normal };
             let mut wires = Vec::new();
             for (i, rim) in rims.iter().enumerate() {
                 let edge = OrientedEdge::new(rim.edge, top == (i == 0));
