@@ -136,13 +136,18 @@ fn boundary_span(
     let mut clamped = vec![lo; p + 1];
     clamped.extend_from_slice(interior);
     clamped.extend(std::iter::repeat_n(hi, p + 1));
-    NurbsCurve::new(
-        p,
-        clamped,
-        span.to_vec(),
-        vec![surface.weights()[0][0]; span.len()],
-    )
-    .ok()
+    // The clamped side starts at one of the net corners. The graph
+    // certificate makes the first corner distinct from every other one.
+    let first = row[0] == surface.control_points()[0][0];
+    let net = surface.weights();
+    let weights = if varies_u {
+        let col = if first { 0 } else { net[0].len() - 1 };
+        net[i..=j].iter().map(|r| r[col]).collect()
+    } else {
+        let index = if first { 0 } else { net.len() - 1 };
+        net[index][i..=j].to_vec()
+    };
+    NurbsCurve::new(p, clamped, span.to_vec(), weights).ok()
 }
 
 /// Coordinates defining the line must agree exactly, including on a

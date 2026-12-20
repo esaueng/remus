@@ -137,6 +137,29 @@ pub fn delete_faces(
 ) -> Result<DeleteFacesResult, OperationsError> {
     let _span = crate::performance::span("delete_faces");
     let selected = validate_selection(topo, solid, faces)?;
+    // Edge classification can intersect a ray with any source face,
+    // including a hidden span, before the closure checks the graph.
+    for face in remus_topology::explorer::solid_faces(topo, solid)? {
+        if let remus_topology::face::FaceSurface::Nurbs(s) = topo.face(face)?.surface() {
+            let scale = s.max_weight();
+            if s.weights()
+                .iter()
+                .flatten()
+                .any(|w| !(w / scale).is_normal())
+            {
+                let detail = "NURBS weights underflow during first-order evaluation";
+                if selected.contains(&face) {
+                    return Err(invalid(format!("face {}: {detail}", face.index())));
+                }
+                return Err(DeleteFacesError::UnsupportedNeighbour {
+                    face: face.index(),
+                    surface: "NURBS",
+                    detail: detail.into(),
+                }
+                .into());
+            }
+        }
+    }
     let expected = checks::expected_change(topo, solid, &selected);
 
     let closure = run_transacted(topo, |topo| {

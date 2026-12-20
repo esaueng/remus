@@ -182,22 +182,61 @@ fn continuous(knots: &[f64], degree: usize) -> bool {
         && (1..end).all(|i| knots[i] < knots[i + degree])
 }
 
-/// With equal positive weights the tensor basis separates. A coordinate
-/// constant across each row and strictly monotone down the rows is a
-/// strictly monotone function of u alone (its derivative control values
-/// all have the same strict sign). Likewise for columns and v. This proves
-/// injectivity even over the part of the surface hidden by the trim.
+/// Represent a positive finite binary64 as an odd mantissa and a power
+/// of two. The common exponent bias cancels in the cross products below.
+fn dyadic(x: f64) -> (u128, u32) {
+    let bits = x.to_bits();
+    let exponent = (bits >> 52) as u32;
+    let hidden = 1_u64 << 52;
+    let mantissa = (bits & (hidden - 1)) | if exponent == 0 { 0 } else { hidden };
+    let shift = mantissa.trailing_zeros();
+    (u128::from(mantissa >> shift), exponent.max(1) + shift)
+}
+
+/// Rank one iff `w[i,j] w[0,0] = w[i,0] w[0,j]` everywhere. Two 53-bit
+/// mantissas fit in 106 bits, so neither rounding nor exponent extremes
+/// can turn coupled weights into a certificate.
+fn separable(weights: &[Vec<f64>]) -> bool {
+    if !weights.iter().flatten().all(|w| w.is_finite() && *w > 0.) {
+        return false;
+    }
+    let product = |a: f64, b: f64| {
+        let (m, e) = dyadic(a);
+        let (n, f) = dyadic(b);
+        (m * n, e + f)
+    };
+    let first = &weights[0];
+    weights.iter().skip(1).all(|row| {
+        row.iter()
+            .zip(first)
+            .skip(1)
+            .all(|(&w, &v)| product(w, first[0]) == product(row[0], v))
+    })
+}
+
+/// With separable positive weights the normalized tensor basis factors
+/// into two rational bases. Each footprint coordinate depends on only
+/// one parameter. Strictly ordered controls stay strictly monotone:
+/// knot insertion to Bézier spans takes ordered convex combinations in
+/// homogeneous coordinates, and the rational Bernstein derivative has
+/// the sign of the pairwise control differences for positive weights.
+/// This proves injectivity even inside the removed trim.
 pub(super) fn graph(surface: &NurbsSurface) -> Option<([usize; 3], Aabb3)> {
     let hull = remus_geometry::bounds::surface::nurbs_surface_bounds(surface, None, None);
     if !hull.is_prunable() {
         return None;
     }
     let net = surface.control_points();
-    let weights = surface.weights();
-    let w = weights[0][0];
-    if !w.is_finite()
-        || w <= 0.
-        || !weights.iter().flatten().all(|v| v.to_bits() == w.to_bits())
+    // First-order evaluation scales every weight by the global maximum.
+    // Refuse ill-conditioned nets where a local span can lose its entire
+    // denominator or a control's contribution falls below unit roundoff.
+    let scale = surface.max_weight();
+    if !separable(surface.weights())
+        || surface
+            .weights()
+            .iter()
+            .flatten()
+            .any(|w| w / scale <= f64::EPSILON)
         || !continuous(surface.knots_u(), surface.degree_u())
         || !continuous(surface.knots_v(), surface.degree_v())
     {
@@ -238,4 +277,22 @@ fn patch_box(surface: &NurbsSurface, mut rim: Aabb3) -> Option<Aabb3> {
     rim.min.0[height] = bounds.min.0[height];
     rim.max.0[height] = bounds.max.0[height];
     Some(rim)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::separable;
+    #[test]
+    fn exact_rank_even_when_rounded_products_coincide() {
+        for w in [f64::from_bits(4), 1., 1e250] {
+            let mut weights = vec![vec![w, w], vec![w, w]];
+            assert!(separable(&weights));
+            weights[1][1] = w.next_up();
+            assert!(!separable(&weights));
+        }
+        // (1 + ulp)^2 and 1 + 2 ulps round to the same binary64.
+        let a = 1_f64.next_up();
+        assert!(!separable(&[vec![a, 1.], vec![a.next_up(), a]]));
+        assert!(separable(&[vec![1.5, 2.5], vec![4.5, 7.5]]));
+    }
 }

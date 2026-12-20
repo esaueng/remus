@@ -312,3 +312,76 @@ fn deleting_the_second_pocket_preserves_the_first_rim_and_its_pcurves() {
     let volume = solid_volume(&topo, result.solid, 0.01).unwrap();
     assert!((volume - 15_680.).abs() < 0.01, "volume {volume}");
 }
+
+#[test]
+fn rational_bilinear_pocket_restores_the_same_hidden_tent() {
+    let (mut topo, solid, roof, selected) = pocket(false, 13., false);
+    let FaceSurface::Nurbs(n) = topo.face(roof).unwrap().surface() else {
+        unreachable!()
+    };
+    // On a degree-one span these factors only reparameterize each
+    // ruling, leaving the physical bilinear patches and volume intact.
+    let weights = [1., 2., 3., 2., 1., 2.]
+        .map(|u| [2., 1., 2., 1., 2., 1.].map(|v| u * v).to_vec())
+        .to_vec();
+    let s = NurbsSurface::new(
+        1,
+        1,
+        n.knots_u().to_vec(),
+        n.knots_v().to_vec(),
+        n.control_points().to_vec(),
+        weights,
+    )
+    .unwrap();
+    topo.face_mut(roof)
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(s.clone()));
+    let out = delete_faces(&mut topo, solid, &selected).unwrap();
+    assert_eq!(out.route, DeleteRoute::Closure);
+    assert!(
+        solid_faces(&topo, out.solid)
+            .unwrap()
+            .iter()
+            .any(|&f| matches!(topo.face(f).unwrap().surface(),FaceSurface::Nurbs(n) if n==&s))
+    );
+    let volume = solid_volume(&topo, out.solid, 0.01).unwrap();
+    assert!((volume - 16_325.).abs() < 0.1, "volume {volume}");
+}
+
+#[test]
+fn refuses_a_hidden_span_that_loses_its_normalized_weights() {
+    let (mut topo, solid, roof, selected) = pocket(false, 13., false);
+    let FaceSurface::Nurbs(n) = topo.face(roof).unwrap().surface() else {
+        unreachable!()
+    };
+    let mut weights = vec![vec![1.; 6]; 6];
+    weights[0].fill(2_f64.powi(600));
+    weights[2].fill(2_f64.powi(-600));
+    weights[3].fill(2_f64.powi(-600));
+    let s = NurbsSurface::new(
+        1,
+        1,
+        n.knots_u().to_vec(),
+        n.knots_v().to_vec(),
+        n.control_points().to_vec(),
+        weights,
+    )
+    .unwrap();
+    assert_eq!((s.weights()[2][0] / s.max_weight()).to_bits(), 0);
+    topo.face_mut(roof)
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(s));
+    let before = serialize_solid(&topo, solid).unwrap();
+    let err = delete_faces(&mut topo, solid, &selected).unwrap_err();
+    assert!(matches!(
+        err,
+        OperationsError::DeleteFaces(DeleteFacesError::UnsupportedNeighbour { .. })
+    ));
+    assert_eq!(before, serialize_solid(&topo, solid).unwrap());
+    let err = delete_faces(&mut topo, solid, &[roof]).unwrap_err();
+    assert!(matches!(
+        err,
+        OperationsError::DeleteFaces(DeleteFacesError::InvalidSelection { .. })
+    ));
+    assert_eq!(before, serialize_solid(&topo, solid).unwrap());
+}
