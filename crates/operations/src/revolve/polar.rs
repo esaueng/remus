@@ -1,4 +1,4 @@
-//! Full turn of a circular segment about its chord. Neither pole sweeps
+//! Full turn of a meridian about its chord. Neither pole sweeps
 //! an edge. Each pair of neighbouring meridians bounds one disk.
 use super::ANALYTIC_BAND_TOL_MM;
 use crate::dot_normal_point;
@@ -40,9 +40,31 @@ fn axis_distance(p: Point3, origin: Point3, direction: Vec3) -> f64 {
 pub(super) struct Segment {
     lo: VertexId,
     hi: VertexId,
-    span: (f64, f64),
-    circle: Circle3D,
+    profile: NurbsCurve,
     axis: Vec3,
+}
+
+// One closing chord and one or two curved edges. Share this structural
+// gate with the fallback so a failed geometric proof cannot lose a span.
+pub(super) fn spline_meridian(
+    topo: &Topology,
+    edges: &[OrientedEdge],
+) -> Result<bool, crate::OperationsError> {
+    if !(2..=3).contains(&edges.len()) {
+        return Ok(false);
+    }
+    let mut lines = 0;
+    for oe in edges {
+        match topo.edge(oe.edge())?.curve() {
+            EdgeCurve::Line => lines += 1,
+            EdgeCurve::NurbsCurve(_) => (),
+            EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::Hyperbola(_) => return Ok(false),
+        }
+    }
+    Ok(lines == 1)
 }
 
 pub(super) fn plan(
@@ -56,12 +78,16 @@ pub(super) fn plan(
         return Ok(None);
     };
     let wire = topo.wire(f.outer_wire())?;
-    let [a, b] = wire.edges() else {
-        return Ok(None);
-    };
     if !f.inner_wires().is_empty() || !wire.is_closed() {
         return Ok(None);
     }
+    let edges = wire.edges();
+    if spline_meridian(topo, edges)? {
+        return conic_plan(topo, edges, *normal, *d, origin, direction);
+    }
+    let [a, b] = edges else {
+        return Ok(None);
+    };
     let (ea, eb) = (topo.edge(a.edge())?, topo.edge(b.edge())?);
     if a.oriented_start(ea) != b.oriented_end(eb) || b.oriented_start(eb) != a.oriented_end(ea) {
         return Ok(None);
@@ -112,8 +138,137 @@ pub(super) fn plan(
     Ok(Some(Segment {
         lo,
         hi,
-        span,
-        circle: c.clone(),
+        profile: meridian(c, span)?,
+        axis,
+    }))
+}
+
+// A pair of rational quadratic Béziers, either separate edges or
+// joined at a double knot. Traverse from the end of the axis chord.
+// Retain the entire control polygon: endpoint chords alone would turn
+// even an exact half ellipse into a double cone.
+fn conic_plan(
+    topo: &Topology,
+    edges: &[OrientedEdge],
+    normal: Vec3,
+    d: f64,
+    origin: Point3,
+    direction: Vec3,
+) -> Result<Option<Segment>, crate::OperationsError> {
+    let Some(index) = edges.iter().position(|oe| {
+        topo.edge(oe.edge())
+            .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Line))
+    }) else {
+        return Ok(None);
+    };
+    let chord = topo.edge(edges[index].edge())?;
+    crate::authoritative_edge_domain(chord, "polar chord")?;
+    let start = edges[index].oriented_end(chord);
+    let end = edges[index].oriented_start(chord);
+    let mut current = start;
+    let mut points = vec![topo.vertex(start)?.point()];
+    let mut weights = vec![1.];
+    for offset in 1..edges.len() {
+        let oe = &edges[(index + offset) % edges.len()];
+        let edge = topo.edge(oe.edge())?;
+        let EdgeCurve::NurbsCurve(curve) = edge.curve() else {
+            return Ok(None);
+        };
+        if oe.oriented_start(edge) != current || curve.degree() != 2 {
+            return Ok(None);
+        }
+        current = oe.oriented_end(edge);
+        let (a, b) = crate::authoritative_edge_domain(edge, "polar conic")?;
+        let (u, v) = curve.domain();
+        let k = curve.knots();
+        let spans = if edges.len() == 2 { 2 } else { 1 };
+        // Every knot equality and trim comparison is structural. Even
+        // a short omitted interval changes the represented locus.
+        if (a.min(b), a.max(b)) != (u, v)
+            || curve.validate().is_err()
+            || curve.control_points().len() != 2 * spans + 1
+            || k[..3] != [u; 3]
+            || k[k.len() - 3..] != [v; 3]
+            || (spans == 2 && !(u < k[3] && k[3..5] == [k[3]; 2] && k[3] < v))
+        {
+            return Ok(None);
+        }
+        let forward = oe.is_forward() == (a < b);
+        let at = |i| if forward { i } else { 2 * spans - i };
+        let cp = curve.control_points();
+        let w = curve.weights();
+        if cp[at(0)] != topo.vertex(oe.oriented_start(edge))?.point()
+            || cp[at(2 * spans)] != topo.vertex(current)?.point()
+        {
+            return Ok(None);
+        }
+        for i in (0..2 * spans).step_by(2) {
+            // In Bernstein form a positive rescaling of t/(1-t)
+            // multiplies successive weights by 1, r, r². Choose
+            // r = sqrt(w0/w2), then divide by w0 to splice with unit
+            // end weights. Keep well-conditioned spans only.
+            let weight = w[at(i + 1)] / w[at(i)].sqrt() / w[at(i + 2)].sqrt();
+            if !(0.5..=2.).contains(&weight) {
+                return Ok(None);
+            }
+            points.extend([cp[at(i + 1)], cp[at(i + 2)]]);
+            weights.extend([weight, 1.]);
+        }
+    }
+    if current != end {
+        return Ok(None);
+    }
+    let axis = direction.normalize()?;
+    let (p, q) = (points[0], points[4]);
+    let height = (q - p).dot(axis);
+    let z = (points[2] - p).dot(axis);
+    let radial = points[2] - p - axis * z;
+    let radius = radial.length();
+    let scale = height.abs().max(radius);
+    let bound = (128. * f64::EPSILON * scale).min(ANALYTIC_BAND_TOL_MM);
+    // Forming the poles only involves the axial displacement. The waist
+    // radius and the net's construction budget do not enter that error.
+    // A direction with a zero component fixes the corresponding coordinate
+    // exactly, even when the origin is translated far along the line.
+    let pole_bound = (8. * f64::EPSILON * height.abs()).min(ANALYTIC_BAND_TOL_MM);
+    #[allow(clippy::float_cmp)] // A fixed coordinate must match exactly, including signed zero.
+    let on_axis = |point: Point3| {
+        (0..3).all(|i| direction.0[i] != 0. || point.0[i] == origin.0[i])
+            && axis_distance(point, origin, direction) <= pole_bound
+    };
+    let lin = Tolerance::new().linear;
+    // Both control corners must be directly above/below the join
+    // and level with their respective poles. With positive weights
+    // this proves strict axial monotonicity, positive interior radius
+    // and a common tangent at the join. Equal half heights and middle
+    // weights cos(π/4) give a spheroid. No ellipse is fitted or assumed.
+    if !(radius > lin
+        && z * height.signum() > lin
+        && (height - z) * height.signum() > lin
+        && on_axis(p)
+        && on_axis(q)
+        && (normal.length() - 1.).abs() <= 128. * f64::EPSILON
+        && normal.dot(axis).abs() * scale <= bound
+        && points
+            .iter()
+            .all(|&pt| (dot_normal_point(normal, pt) - d).abs() <= bound)
+        && (points[1] - p - radial).length() <= bound
+        && (points[3] - q - radial).length() <= bound)
+    {
+        return Ok(None);
+    }
+    let (lo, hi) = if height > 0. {
+        (start, end)
+    } else {
+        points.reverse();
+        weights.reverse();
+        (end, start)
+    };
+    let curve = NurbsCurve::new(2, vec![0., 0., 0., 0.5, 0.5, 1., 1., 1.], points, weights)?;
+    Ok(Some(Segment {
+        lo,
+        hi,
+        profile: curve,
         axis,
     }))
 }
@@ -160,8 +315,7 @@ pub(super) fn try_segment(
     let Some(Segment {
         lo,
         hi,
-        span,
-        circle,
+        profile,
         axis,
     }) = plan(topo, face, origin, direction)?
     else {
@@ -172,7 +326,6 @@ pub(super) fn try_segment(
     let low = topo.vertex(lo)?.point();
     let high = topo.vertex(hi)?.point();
     let local = low + (high - low) * 0.5;
-    let profile = meridian(&circle, span)?;
     // The four cardinal directions are r, s, -r and -s, with s = axis × r.
     // Each intervening tangent intersection is the sum of its two
     // neighbouring directions. Build just eight rows, wrapping at the seam.
