@@ -1557,64 +1557,10 @@ pub fn surfaces_equivalent_pub(a: &FaceSurface, b: &FaceSurface) -> bool {
 }
 
 fn surfaces_equivalent(a: &FaceSurface, b: &FaceSurface) -> bool {
-    let tol = Tolerance::new();
-    let lin = tol.linear;
-    let ang = tol.angular;
-
-    match (a, b) {
-        (FaceSurface::Plane { normal: na, d: da }, FaceSurface::Plane { normal: nb, d: db }) => {
-            // Relaxed tolerance for plane comparison. Mesh boolean and face
-            // splitting create coplanar triangles whose normals differ by
-            // varying amounts from floating-point cross-product computation.
-            // 1e-4 radians (~0.006°) and 1e-3 mm are tight enough to avoid
-            // false merges while allowing mesh-derived coplanar faces to unify.
-            let plane_ang = 1e-4_f64;
-            let plane_lin = 1e-3_f64;
-            let dot = na.dot(*nb);
-            (dot.abs() - 1.0).abs() < plane_ang && (da - db * dot.signum()).abs() < plane_lin
-        }
-        (FaceSurface::Cylinder(ca), FaceSurface::Cylinder(cb)) => {
-            (ca.radius() - cb.radius()).abs() < lin
-                && ca.axis().dot(cb.axis()).abs() > 1.0 - ang
-                && {
-                    let d = cb.origin() - ca.origin();
-                    d.cross(ca.axis()).length_squared() < lin * lin
-                }
-        }
-        (FaceSurface::Cone(ca), FaceSurface::Cone(cb)) => {
-            (ca.half_angle() - cb.half_angle()).abs() < ang
-                && ca.axis().dot(cb.axis()).abs() > 1.0 - ang
-                && {
-                    let d = cb.apex() - ca.apex();
-                    d.dot(d) < lin * lin
-                }
-        }
-        (FaceSurface::Sphere(sa), FaceSurface::Sphere(sb)) => {
-            (sa.radius() - sb.radius()).abs() < lin && {
-                let d = sb.center() - sa.center();
-                d.dot(d) < lin * lin
-            }
-        }
-        (FaceSurface::Torus(ta), FaceSurface::Torus(tb)) => {
-            (ta.major_radius() - tb.major_radius()).abs() < lin
-                && (ta.minor_radius() - tb.minor_radius()).abs() < lin
-                && ta.z_axis().dot(tb.z_axis()).abs() > 1.0 - ang
-                && {
-                    let d = tb.center() - ta.center();
-                    d.dot(d) < lin * lin
-                }
-        }
-        // Different surface types are never equivalent.
-        (
-            FaceSurface::Plane { .. }
-            | FaceSurface::Cylinder(_)
-            | FaceSurface::Cone(_)
-            | FaceSurface::Sphere(_)
-            | FaceSurface::Torus(_)
-            | FaceSurface::Nurbs(_),
-            _,
-        ) => false,
-    }
+    // The heal crate's test, at the default tolerance: planes compare with
+    // the relaxed bounds mesh-derived coplanar faces need (1e-4 radians and
+    // 1e-3 mm, tight enough to avoid false merges).
+    remus_heal::analysis::surface::surfaces_equivalent(a, b, &Tolerance::new())
 }
 
 /// Check that two faces' normals point in the same direction at their shared edge.

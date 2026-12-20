@@ -756,6 +756,28 @@ pub fn nurbs_face_is_full_turn_band(topo: &Topology, face: FaceId) -> Result<boo
     )
 }
 
+/// Whether a NURBS face is its carrier's whole parameter rectangle.
+///
+/// This is the side-coverage witness the integrator itself takes: every edge
+/// of a single outer wire follows the carrier boundary and together they
+/// cover every noncollapsed side. A
+/// degree-(1, p) carrier takes the full-turn band witness instead.
+///
+/// Such a face (a walked blend band, rational quadratic sections joined
+/// linearly between stations) can be integrated over the whole
+/// rectangle with no trim. `false` for any other face, NURBS or not.
+///
+/// # Errors
+///
+/// Topology lookups, and an iso curve the carrier's own data cannot form.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn nurbs_face_is_natural_rectangle(topo: &Topology, face: FaceId) -> Result<bool, CheckError> {
+    let FaceSurface::Nurbs(s) = topo.face(face)?.surface() else {
+        return Ok(false);
+    };
+    natural_rectangle::is_complete(topo, face, s)
+}
+
 /// A ruled face's acceptance terms, separate from surface-area properties.
 pub struct RuledGuardVolumeTerm {
     /// Signed divergence-theorem volume contribution.
@@ -1797,7 +1819,18 @@ fn integrate_face_impl(
                 None => NurbsTrimProjector::new(s),
             };
             let project = nurbs_trim_projection(&projector);
-            let ((u_range, v_range), outline) = nurbs_trimmed_bounds(topo, face_id, s, &project)?;
+            // A trim through a pole reaches it at no one `u`: read it at the
+            // pole's `v`, and run the outline along the pole's whole side.
+            let poles = NurbsPoles::new(topo, face, s)?;
+            let project = |p: Point3| {
+                let (u, v) = project(p);
+                (u, poles.pole_v(p).unwrap_or(v))
+            };
+            let ((u_range, v_range), mut outline) =
+                nurbs_trimmed_bounds(topo, face_id, s, &project)?;
+            if let Some(outline) = &mut outline {
+                poles.open(outline);
+            }
             let scale = PatchScale {
                 u: knot_axis_patch_scale(s.knots_u(), full.0),
                 v: knot_axis_patch_scale(s.knots_v(), full.1),
@@ -1831,6 +1864,347 @@ fn integrate_face_impl(
                 )
             )
         }
+    }
+}
+
+/// The poles of a NURBS carrier, and which trim points are read on one.
+///
+/// Scope: a pole here is an end of `v` whose whole row of the net is one
+/// point (a surface of revolution's ends on its axis), on a carrier whose
+/// `u` is not periodic. A periodic `u` keeps its own seam handling, and a
+/// collapsed end of `u` is not read as a pole.
+struct NurbsPoles {
+    /// Each pole, with its `v`.
+    poles: Vec<(Point3, f64)>,
+    /// Distance within which any trim point is read on a pole, and on one
+    /// of `ends`.
+    tight: f64,
+    /// The points the trim sampler lays down for the boundary's ends at a
+    /// pole that state a looser tolerance, each with its pole's index.
+    ends: Vec<(Point3, usize)>,
+    /// The carrier's `u` domain: a chord from pole to pole runs along one
+    /// of its ends.
+    u_domain: (f64, f64),
+}
+
+impl NurbsPoles {
+    /// A row counts as one point when its poles agree within the linear
+    /// tolerance plus the rounding of the net's coordinates (`tight`), so a
+    /// placed or transformed copy keeps its poles wherever it lies. Any trim
+    /// point within `tight` of a pole is read on it.
+    ///
+    /// A boundary edge ending at a vertex that lies (within its own
+    /// tolerance) on a pole may reach the pole only within the larger of
+    /// the vertex's and the edge's stated tolerances. That reach is the
+    /// end's own: the points the sampler lays down there (the vertex, and
+    /// the edge's curve at that end of its trim) are read on the pole when
+    /// they lie within it, and nothing else is, so a loose end moves no
+    /// other corner or sample near either pole.
+    fn new(topo: &Topology, face: &Face, s: &NurbsSurface) -> Result<Self, CheckError> {
+        let net = s.control_points();
+        let size = net
+            .iter()
+            .flatten()
+            .flat_map(|p| p.0)
+            .fold(0.0_f64, |m, c| m.max(c.abs()));
+        let tight = remus_math::tolerance::Tolerance::new().linear + 64.0 * f64::EPSILON * size;
+        let (v0, v1) = s.domain_v();
+        let poles: Vec<(Point3, f64)> = match (net.first(), s.is_periodic_u()) {
+            (Some(row), false) => [(0, v0), (row.len().saturating_sub(1), v1)]
+                .into_iter()
+                .filter_map(|(j, v)| {
+                    let pole = *row.get(j)?;
+                    net.iter()
+                        .all(|r| r.get(j).is_some_and(|&q| (q - pole).length() <= tight))
+                        .then_some((pole, v))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut ends = Vec::new();
+        if !poles.is_empty() {
+            for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+                for oriented in topo.wire(wire)?.edges() {
+                    let edge = topo.edge(oriented.edge())?;
+                    let (start, end) = (edge.start(), edge.end());
+                    let (p, q) = (topo.vertex(start)?.point(), topo.vertex(end)?.point());
+                    let trim = edge.strict_domain().ok();
+                    for id in [start, end] {
+                        let vertex = topo.vertex(id)?;
+                        let stated = vertex.tolerance().max(edge.tolerance().unwrap_or(0.0));
+                        for (k, pole) in poles.iter().enumerate() {
+                            if (vertex.point() - pole.0).length() > tight + vertex.tolerance() {
+                                continue;
+                            }
+                            // Match the wire sampler's positional choice. A conic
+                            // can run opposite to the stored vertex order. Only the
+                            // nearer end may claim this vertex's pole allowance.
+                            let curve = trim.map(|(lo, hi)| {
+                                let eval = |t| edge.curve().evaluate_with_endpoints(t, p, q);
+                                let (a, b) = (eval(lo), eval(hi));
+                                let v = vertex.point();
+                                if (a - v).length_squared() > (b - v).length_squared() {
+                                    b
+                                } else {
+                                    a
+                                }
+                            });
+                            for laid in std::iter::once(vertex.point()).chain(curve) {
+                                let off = (laid - pole.0).length();
+                                if off > tight && off <= tight + stated {
+                                    ends.push((laid, k));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            poles,
+            tight,
+            ends,
+            u_domain: s.domain_u(),
+        })
+    }
+
+    /// The `v` of the pole `p` is read on, if any.
+    fn pole_v(&self, p: Point3) -> Option<f64> {
+        let near = |q: Point3| (p - q).length() <= self.tight;
+        self.poles
+            .iter()
+            .find(|q| near(q.0))
+            .or_else(|| {
+                let &(_, k) = self.ends.iter().find(|e| near(e.0))?;
+                self.poles.get(k)
+            })
+            .map(|q| q.1)
+    }
+
+    /// The pole an outline sample was read on (its `v` is the pole's own).
+    fn at(&self, (_, v): (f64, f64)) -> Option<usize> {
+        self.poles.iter().position(|q| q.1.to_bits() == v.to_bits())
+    }
+
+    /// The `u` of a step straight from one pole to the other. Only an edge
+    /// sampled by its ends alone steps so (a curve sampled along its length
+    /// leaves a pole by samples off it): a straight edge, or a chord along
+    /// one of the carrier's `u` sides (`natural_rectangle::outer_iso_edges`
+    /// lays none on a carrier with a collapsed side today). Where both ends
+    /// agree with a side's `u` within the chord tolerance, the step runs
+    /// along that side; otherwise it is read between them.
+    fn chord_u(&self, a: f64, b: f64) -> f64 {
+        let (u0, u1) = self.u_domain;
+        let tolerance = ISO_EDGE_PARAMETER_TOLERANCE * (u1 - u0).abs();
+        [u0, u1]
+            .into_iter()
+            .find(|&side| (a - side).abs() <= tolerance && (b - side).abs() <= tolerance)
+            .unwrap_or(0.5 * (a + b))
+    }
+
+    /// Replace each run of outline samples at one pole with the pole's side,
+    /// from the `u` the outline arrives at to the `u` it leaves by. Projected
+    /// to one `u`, the pole would cut the face's corners off along chords.
+    /// Samples at the two poles are separate runs even when consecutive: a
+    /// step from one pole straight to the other opens both runs to the
+    /// step's own `u` ([`Self::chord_u`]), so the outline keeps the wedge
+    /// between that step and the rest of the trim.
+    fn open(&self, outline: &mut Outline) {
+        let pts = &outline.points;
+        let n = pts.len();
+        let at: Vec<Option<usize>> = pts.iter().map(|&p| self.at(p)).collect();
+        let Some(first) = at.iter().position(Option::is_none) else {
+            return;
+        };
+        if at.iter().all(Option::is_none) {
+            return;
+        }
+        let junction: Vec<bool> = {
+            let mut junction = vec![false; n];
+            for &j in &outline.junctions {
+                if let Some(slot) = junction.get_mut(j) {
+                    *slot = true;
+                }
+            }
+            junction
+        };
+        let mut points = Vec::with_capacity(n + 4);
+        let mut junctions = Vec::with_capacity(outline.junctions.len() + 4);
+        // Walk once round from a sample off every pole, so no run wraps.
+        let mut i = 0;
+        while i < n {
+            let k = (first + i) % n;
+            let Some(pole) = at[k] else {
+                if junction[k] {
+                    junctions.push(points.len());
+                }
+                points.push(pts[k]);
+                i += 1;
+                continue;
+            };
+            let mut last = i;
+            while last + 1 < n && at[(first + last + 1) % n] == Some(pole) {
+                last += 1;
+            }
+            let (lo, hi) = (k, (first + last) % n);
+            let (before, after) = ((lo + n - 1) % n, (hi + 1) % n);
+            let arrive = match at[before] {
+                None => pts[before].0,
+                Some(_) => self.chord_u(pts[before].0, pts[lo].0),
+            };
+            let leave = match at[after] {
+                None => pts[after].0,
+                Some(_) => self.chord_u(pts[hi].0, pts[after].0),
+            };
+            let v = self.poles[pole].1;
+            // Both ends of the pole's side are corners of the outline.
+            junctions.push(points.len());
+            points.push((arrive, v));
+            if leave.to_bits() != arrive.to_bits() {
+                junctions.push(points.len());
+                points.push((leave, v));
+            }
+            i = last + 1;
+        }
+        outline.points = points;
+        if !outline.junctions.is_empty() {
+            outline.junctions = junctions;
+        }
+    }
+}
+
+#[cfg(test)]
+mod pole_outline_tests {
+    //! The outline a trim through a carrier's poles is read along.
+    #![allow(clippy::unwrap_used, clippy::float_cmp)]
+
+    use super::{NurbsPoles, Outline};
+    use remus_math::vec::Point3;
+
+    /// Poles at `v = ∓1` of a carrier over `u ∈ [0, 1]`.
+    fn poles() -> NurbsPoles {
+        NurbsPoles {
+            poles: vec![
+                (Point3::new(0., 0., -4.), -1.),
+                (Point3::new(0., 0., 4.), 1.),
+            ],
+            tight: 1e-7,
+            ends: Vec::new(),
+            u_domain: (0., 1.),
+        }
+    }
+
+    fn area(points: &[(f64, f64)]) -> f64 {
+        let n = points.len();
+        0.5 * (0..n)
+            .map(|k| {
+                let (a, b) = (points[k], points[(k + 1) % n]);
+                a.0 * b.1 - b.0 * a.1
+            })
+            .sum::<f64>()
+    }
+
+    /// The lune `[0, 1] × [−1, 1]` less the notch `[0, w] × [a, b]` cut from
+    /// its `u = 0` side, sampled along that side and round the notch, its
+    /// `u = 1` side one chord from the upper pole to the lower: each pole is
+    /// one sample, read near that side's `u`. Together the two pole samples
+    /// are no one run: each opens to its own `u` on the chord's side, and
+    /// the wedge between the notch and that side is kept.
+    #[test]
+    fn a_chord_from_pole_to_pole_keeps_its_wedge() {
+        let (w, a, b) = (0.4, -0.3, 0.5);
+        // The lower pole starts the `u = 0` side, read off the chord.
+        let mut points = vec![(1. - 2e-7, -1.)];
+        let mut junctions = vec![0];
+        // Up that side, round the notch, and on up to the upper pole: the
+        // samples of each edge from its start, short of its end.
+        for (from, to) in [
+            ((0., -1. + 1. / 16.), (0., a)),
+            ((0., a), (w, a)),
+            ((w, a), (w, b)),
+            ((w, b), (0., b)),
+            ((0., b), (0., 1.)),
+        ] {
+            if from.1 != -1. + 1. / 16. {
+                junctions.push(points.len());
+            }
+            for k in 0..16 {
+                let s = f64::from(k) / 16.;
+                points.push((from.0 + (to.0 - from.0) * s, from.1 + (to.1 - from.1) * s));
+            }
+        }
+        // The upper pole starts the chord, read near its side.
+        junctions.push(points.len());
+        points.push((1. - 3e-7, 1.));
+        let mut outline = Outline { points, junctions };
+        poles().open(&mut outline);
+        let expected = 2. - w * (b - a);
+        let got = area(&outline.points).abs();
+        assert!((got - expected).abs() < 1e-12, "{got} vs {expected}");
+        // Both ends of each pole's side are corners of the outline.
+        for corner in [(0., -1.), (1., -1.), (1., 1.), (0., 1.)] {
+            let at = outline.points.iter().position(|&p| p == corner).unwrap();
+            assert!(outline.junctions.contains(&at), "{corner:?}");
+        }
+        assert!(outline.junctions.iter().all(|&j| j < outline.points.len()));
+    }
+
+    /// A run of samples at one pole, read at whatever `u` (a trim passing
+    /// within reach of it), opens from the `u` it arrives at to the `u` it
+    /// leaves by; an outline off every pole, or all on them, is kept.
+    #[test]
+    fn a_pole_run_opens_between_its_neighbours() {
+        let mut outline = Outline {
+            points: vec![
+                (0.2, 0.),
+                (0.9, 1.),
+                (0.4, 1.),
+                (0.7, 1.),
+                (0.8, 0.),
+                (0.5, -0.5),
+            ],
+            junctions: Vec::new(),
+        };
+        poles().open(&mut outline);
+        assert_eq!(
+            outline.points,
+            [(0.2, 0.), (0.2, 1.), (0.8, 1.), (0.8, 0.), (0.5, -0.5)]
+        );
+        assert!(outline.junctions.is_empty());
+        for points in [
+            vec![(0.2, 0.), (0.8, 0.5), (0.5, 0.9)],
+            vec![(0.2, 1.), (0.8, -1.)],
+        ] {
+            let mut outline = Outline {
+                points: points.clone(),
+                junctions: vec![0],
+            };
+            poles().open(&mut outline);
+            assert_eq!(outline.points, points);
+            assert_eq!(outline.junctions, [0]);
+        }
+    }
+
+    /// A step between the poles away from both sides of `u` (no chord the
+    /// sampler lays down) is read at the middle of its ends.
+    #[test]
+    fn a_step_off_the_sides_is_read_between_its_ends() {
+        let mut outline = Outline {
+            points: vec![(0., 0.), (0.4, 1.), (0.6, -1.), (1., 0.)],
+            junctions: Vec::new(),
+        };
+        poles().open(&mut outline);
+        assert_eq!(
+            outline.points,
+            [
+                (0., 0.),
+                (0., 1.),
+                (0.5, 1.),
+                (0.5, -1.),
+                (1., -1.),
+                (1., 0.)
+            ]
+        );
     }
 }
 
@@ -4550,6 +4924,21 @@ fn face_uv_bounds_with_outline(
     }
 
     if matches!(face.surface(), FaceSurface::Sphere(_)) && v_max - v_min < 1e-9 {
+        return Ok((full_domain, outline));
+    }
+    // A tilted cylinder's single rim can project to slightly different
+    // heights. For a complete turn, use the same single-height test as
+    // trimmed_branch and take the far rim from face_boundary_v_extent.
+    // Closing the unwrapped outline gives its net winding even across
+    // the seam. Other carriers can extend beyond both rims.
+    if periodic_u
+        && matches!(face.surface(), FaceSurface::Cylinder(_))
+        && v_max - v_min <= 1e-9
+        && unwrap_turns(uvs[0].0 - uvs[uvs.len() - 1].0)
+            .abs()
+            .to_bits()
+            == 1.0_f64.to_bits()
+    {
         return Ok((full_domain, outline));
     }
     if u_min >= u_max || v_min >= v_max {

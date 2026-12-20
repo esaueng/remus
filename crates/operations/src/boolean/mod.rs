@@ -14,6 +14,7 @@ pub(crate) mod interference;
 mod local_cut;
 mod material_witness;
 mod nary;
+mod operand_extent;
 #[cfg(not(target_arch = "wasm32"))]
 mod polar;
 mod separation;
@@ -4234,7 +4235,10 @@ fn operands_are_represented(
                     let operand_diag = (ob.max - ob.min).length();
                     let local_margin = (diag.min(operand_diag) * 1e-6).max(tol.linear);
                     let grown = r_box.expanded(local_margin);
-                    grown.contains_point(ob.min) && grown.contains_point(ob.max)
+                    (grown.contains_point(ob.min) && grown.contains_point(ob.max))
+                        // The operand's hulls can leave a box its points stay
+                        // in: read them tighter before refusing.
+                        || operand_extent::operand_within(topo, operand, grown)
                 })
             })
         }

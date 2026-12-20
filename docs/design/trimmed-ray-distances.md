@@ -32,6 +32,20 @@ band by their traversal directions. A ray may cross both faces incident to
 a rim. A plane-side test on the rim circle distinguishes actual incidences
 from uncertain near misses.
 
+A spindle torus has two sheets. For major radius `R`, tube radius `r > R`
+and centre `c`, the sign of `|p - c|² - (r² - R²)` identifies the sheet
+at a regular point `p`. Bound this expression over each complete trimmed
+circular arc, including its interior extrema, edge tolerance and rounding.
+Require one sign across the boundary and a matching angular chart. Horn
+tori and trims that cannot establish a sheet are unsupported.
+
+For each isolated root, include the width of the root interval and the
+rounding of the reconstructed point in the sign test. A root on the other
+sheet is outside the face. Near the singular axis, discard an uncertain
+root only if the face's clearance excludes the whole interval. Otherwise
+refuse the batch. The native query prepares this chart locally so point
+classification and the browser kernel keep their existing behavior.
+
 A ruled surface needs all four trim sides, with either a bilinear net or
 complete degree-two Bézier spans across the rulings. Interval Newton
 isolates projected determinant roots and bounds each forward distance.

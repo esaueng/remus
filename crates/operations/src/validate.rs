@@ -724,6 +724,13 @@ fn outer_components_materially_overlap(
                 for (probe_ci, surface_ci, surface_box) in [(*ci_a, *ci_b, b), (*ci_b, *ci_a, a)] {
                     let diag = (surface_box.max - surface_box.min).length();
                     let deflection = (diag / 200.0).max(1e-4);
+                    // A vertex both components use is where they touch: it
+                    // lies on the other's surface, so its ray parity reads
+                    // only which side the fixed ray leaves by (one of two
+                    // equal cylinders' halves, touching at the section's two
+                    // tangent points, read as overlapping in one operand
+                    // order and not the other). Every other vertex is probed.
+                    let shared = component_vertex_indices(topo, &components[surface_ci])?;
                     let mut probes = Vec::new();
                     for &fid in &components[probe_ci] {
                         let face = topo.face(fid)?;
@@ -731,7 +738,11 @@ fn outer_components_materially_overlap(
                             .chain(face.inner_wires().iter().copied())
                         {
                             for oe in topo.wire(wid)?.edges() {
-                                probes.push(topo.vertex(topo.edge(oe.edge())?.start())?.point());
+                                let vid = topo.edge(oe.edge())?.start();
+                                if shared.binary_search(&vid.index()).is_ok() {
+                                    continue;
+                                }
+                                probes.push(topo.vertex(vid)?.point());
                             }
                         }
                     }
@@ -862,10 +873,10 @@ fn face_triangles(
     allowance: Option<usize>,
 ) -> Result<Option<Vec<[Point3; 3]>>, crate::OperationsError> {
     let mesh = match allowance {
-        None => crate::tessellate::tessellate_with_uvs(topo, face, deflection)?,
+        None => crate::tessellate::tessellate_within_trim(topo, face, deflection)?,
         Some(allowance) => {
             let (mesh, declined) = crate::tessellate::with_triangle_allowance(allowance, || {
-                crate::tessellate::tessellate_with_uvs(topo, face, deflection)
+                crate::tessellate::tessellate_within_trim(topo, face, deflection)
             });
             if declined {
                 return Ok(None);
@@ -873,10 +884,9 @@ fn face_triangles(
             mesh?
         }
     };
-    let pos = &mesh.mesh.positions;
+    let pos = &mesh.positions;
     Ok(Some(
-        mesh.mesh
-            .indices
+        mesh.indices
             .chunks_exact(3)
             .map(|tri| {
                 [
@@ -1484,14 +1494,14 @@ fn outer_components_internal_wall(
     // Interior samples of `face`: centroids of its own mesh triangles.
     let samples = |fid: FaceId, bbox: &remus_math::aabb::Aabb3| -> Option<Vec<Point3>> {
         let deflection = ((bbox.max - bbox.min).length() / 200.0).max(1e-4);
-        let mesh = crate::tessellate::tessellate_with_uvs(topo, fid, deflection).ok()?;
-        let tris: Vec<_> = mesh.mesh.indices.chunks_exact(3).collect();
+        let mesh = crate::tessellate::tessellate_within_trim(topo, fid, deflection).ok()?;
+        let tris: Vec<_> = mesh.indices.chunks_exact(3).collect();
         let stride = tris.len().div_ceil(MAX_SAMPLES_PER_FACE).max(1);
         Some(
             tris.iter()
                 .step_by(stride)
                 .map(|t| {
-                    let [a, b, c] = [0, 1, 2].map(|k| mesh.mesh.positions[t[k] as usize]);
+                    let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[t[k] as usize]);
                     Point3::new(
                         (a.x() + b.x() + c.x()) / 3.0,
                         (a.y() + b.y() + c.y()) / 3.0,
@@ -2001,6 +2011,8 @@ fn native_pcurve_use_issues(
 ///     certificates satisfy the existing parameter/range tolerance
 /// 14. **Loop containment**: a planar face's inner loops lie inside its outer
 ///     loop and do not cross each other (certified; touching loops pass)
+/// 15. **Cavity placement**: a cavity vertex proven outside the bounds of
+///     the outer shell is an error. This check alone cannot prove containment.
 ///
 /// # Errors
 ///
@@ -2363,6 +2375,26 @@ fn validate_solid_observed(
     }
 
     check_face_and_vertex_references(topo, solid, &faces, &all_edges, &mut issues)?;
+
+    // Cavity placement: a cavity shell must lie in the region the outer shell
+    // encloses. One proven to reach outside it (a `BREP_WITH_VOIDS` void beside
+    // its box) passes every check above, each shell being sound alone.
+    for outside in cavity_placement::cavities_outside(topo, solid, scaled_tol.linear)? {
+        let p = outside.point;
+        issues.push(ValidationIssue {
+            severity: Severity::Error,
+            description: format!(
+                "cavity shell {} lies outside the outer shell: its point ({}, {}, {}) is {} \
+                 outside the outer shell's certain bounding box (margin {})",
+                outside.shell.index(),
+                p.x(),
+                p.y(),
+                p.z(),
+                outside.gap,
+                outside.margin
+            ),
+        });
+    }
 
     // Orientation consistency: adjacent faces must traverse a shared edge in
     // opposite effective senses (is_forward XOR is_reversed). Edge-use
@@ -2801,9 +2833,9 @@ pub(crate) fn component_encloses_any_point(
     let mut crossings = vec![0usize; points.len()];
     let mut any_triangle = false;
     for &fid in faces {
-        let mesh = crate::tessellate::tessellate_with_uvs(topo, fid, deflection).ok()?;
-        let pos = &mesh.mesh.positions;
-        for tri in mesh.mesh.indices.chunks_exact(3) {
+        let mesh = crate::tessellate::tessellate_within_trim(topo, fid, deflection).ok()?;
+        let pos = &mesh.positions;
+        for tri in mesh.indices.chunks_exact(3) {
             let (a, b, c) = (
                 pos[tri[0] as usize],
                 pos[tri[1] as usize],
@@ -2848,9 +2880,9 @@ fn component_encloses_any_point_in_mesh_box(
         .ok()?;
     let mut triangles = Vec::new();
     for &fid in faces {
-        let mesh = crate::tessellate::tessellate_with_uvs(topo, fid, deflection).ok()?;
-        let pos = &mesh.mesh.positions;
-        for tri in mesh.mesh.indices.chunks_exact(3) {
+        let mesh = crate::tessellate::tessellate_within_trim(topo, fid, deflection).ok()?;
+        let pos = &mesh.positions;
+        for tri in mesh.indices.chunks_exact(3) {
             triangles.push([
                 pos[tri[0] as usize],
                 pos[tri[1] as usize],
@@ -2882,6 +2914,27 @@ fn component_encloses_any_point_in_mesh_box(
     Some(crossings.into_iter().any(|count| count % 2 == 1))
 }
 
+/// The arena indices of every vertex on `faces`' wires, sorted and unique.
+fn component_vertex_indices(
+    topo: &Topology,
+    faces: &[FaceId],
+) -> Result<Vec<usize>, crate::OperationsError> {
+    let mut indices = Vec::new();
+    for &fid in faces {
+        let face = topo.face(fid)?;
+        for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            for oe in topo.wire(wid)?.edges() {
+                let edge = topo.edge(oe.edge())?;
+                indices.push(edge.start().index());
+                indices.push(edge.end().index());
+            }
+        }
+    }
+    indices.compact_sort_unstable();
+    indices.dedup();
+    Ok(indices)
+}
+
 /// Any vertex position on `faces`, for use as a probe point.
 pub(crate) fn any_vertex_of(topo: &Topology, faces: &[FaceId]) -> Option<Point3> {
     for &fid in faces {
@@ -2896,6 +2949,8 @@ pub(crate) fn any_vertex_of(topo: &Topology, faces: &[FaceId]) -> Option<Point3>
     }
     None
 }
+
+mod cavity_placement;
 
 #[cfg(test)]
 mod tests;

@@ -190,6 +190,55 @@ pub fn tessellate_with_uvs_a(
     tessellate_with_uvs_floor(topo, face, deflection, angular_tol, false)
 }
 
+/// A face's mesh for reading where its material's boundary lies (strict
+/// validation's overlap veto), never for display.
+///
+/// It is [`tessellate_with_uvs`]'s mesh, except for a NURBS face with no
+/// inner wires. [`tessellate_with_uvs`] meshes such a face over its whole
+/// carrier, which can reach far past the face: a boolean cuts a ruled wall
+/// short, and its carrier runs on through the other components of the
+/// result. Here the face is triangulated inside its own boundary, as the
+/// solid path triangulates it. When that triangulation fails or holds no
+/// triangle, the carrier's mesh is returned as before.
+///
+/// # Errors
+///
+/// Returns an error if the face geometry cannot be tessellated.
+pub fn tessellate_within_trim(
+    topo: &Topology,
+    face: FaceId,
+    deflection: f64,
+) -> Result<super::TriangleMesh, crate::OperationsError> {
+    let face_data = topo.face(face)?;
+    if matches!(face_data.surface(), FaceSurface::Nurbs(_)) && face_data.inner_wires().is_empty() {
+        let mut mesh = super::TriangleMesh::default();
+        let trimmed = super::nonplanar::tessellate_nonplanar_cdt(
+            topo,
+            face,
+            face_data,
+            deflection,
+            remus_math::chord::DEFAULT_ANGULAR_TOL,
+            false,
+            false,
+            &remus_math::det_hash::DetHashMap::default(),
+            &mut mesh,
+            &mut super::PointMergeMap::default(),
+        );
+        if trimmed.is_ok() && !mesh.indices.is_empty() {
+            if face_data.is_reversed() {
+                for n in &mut mesh.normals {
+                    *n = -*n;
+                }
+                for tri in mesh.indices.chunks_exact_mut(3) {
+                    tri.swap(1, 2);
+                }
+            }
+            return Ok(mesh);
+        }
+    }
+    Ok(tessellate_with_uvs(topo, face, deflection)?.mesh)
+}
+
 /// Like [`tessellate_with_uvs_a`] with an explicit curvature-floor selector.
 ///
 /// `curvature_floor` keeps the legacy dense sampling on doubly-curved

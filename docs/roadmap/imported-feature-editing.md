@@ -2,6 +2,8 @@
 
 Status: approved 2026-12-18. Phases 0 and 1 landed (#2503, #2512).
 Phase 2's native slices landed (#2523, #2534, #2537). Phase 3 is in progress.
+Phase 4's first slice (per-face recognition with a whole-face bound, and
+the run-out fit fix) is in review.
 
 Goal: a user imports a STEP file into OpenZCAD, selects any face, and gets
 the feature it belongs to with its dimensions. They can then delete that
@@ -80,9 +82,15 @@ counts, each of which recurs elsewhere:
    ball, measured as distance from the ball-centre curve, worst in the
    middle of a section. A fresh Remus fillet of the sharp tee shows the same
    error: 5.7e-4 mm at R2, 4.2e-3 mm at R4 and 5.3e-2 mm at R10. The
-   recognizer accepts at most `1e-3 · R`, which is 0.01 mm at R10. The cause
-   is not established. Measured section centres sit about 0.1 mm off the
-   closed form near the seam's quarter points.
+   recognizer accepts at most `1e-3 · R`, which is 0.01 mm at R10.
+   Measured section centres sit about 0.1 mm off the closed form near the
+   seam's quarter points. The cause (Phase 4): the walk put the ball's
+   centre one radius along each support's normal projected into the section
+   plane, which is the rolling ball only while those normals lie in that
+   plane. On two crossing cylinders they tilt out of it, the two projected
+   centres disagree, and the band stands off the ball by about `R³`. Bands
+   that run out at both ends now walk the true rolling ball
+   (`RollingBallBlend`): a fresh R10 band lies within about 1.2e-3 mm.
 
 ### Fixture corpus
 
@@ -137,7 +145,11 @@ and run-out bands. The policy, approved by the owner on 2026-12-18:
     shown to the user before the edit runs. No edit keeps the old surface
     and builds on it.
 
-  Past `t₂` the face is not a blend; it can still be deleted as a face
+  These edit permissions apply once the feature and its contacts have
+  been verified. The Phase 4 per-face tier alone describes distance to
+  the candidate surface and cannot authorize an edit.
+
+  A bound above `t₂` leaves the candidate unproven. It can still be deleted as a face
   set (layer 2), which needs no recognition. Elementary normalization uses
   `max(1e-6, 1e-5 · size)` and the conditions in
   [layer 1](#1-elementary-normalization).
@@ -374,6 +386,13 @@ test, and sampled sections with certified branch counts and error bounds
 remain open.
 
 ### 3. Blend recognition from any source
+
+The first Phase 4 slice reads individual faces. It bounds the distance
+from the untrimmed surface to the full characteristic circles of a
+candidate rolling ball. A band can stop short of the contact lines or
+extend past them and still have a small bound. The support candidates
+come from samples. An edit that relies on the contact lines must
+separately verify those lines and which arc the band covers.
 
 Extend `blend_cluster` recognition beyond exact bands and Remus's stored
 sampled carriers:

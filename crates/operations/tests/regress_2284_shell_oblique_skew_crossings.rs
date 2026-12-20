@@ -77,16 +77,7 @@ impl Place {
         }
     }
 
-    /// The shell's assembler refuses these bodies turned and moved 5e5 away
-    /// at scale 1e3, before the cavity check runs, as it refuses the B369
-    /// skew bores there (#2279, open): the circle arcs of their bores' rims
-    /// land off their curves by more than the linear tolerance. Turned about
-    /// the origin ([`Place::Tilted`]) they reach the check at 1e3 too.
-    fn refused_before_the_gate(self, s: f64) -> Option<&'static str> {
-        (matches!(self, Self::Turned) && s > 1.0).then_some("open circle arc endpoints")
-    }
-
-    /// The assembler also refuses the ball over a roof turned and moved at
+    /// The assembler refuses the ball over a roof turned and moved at
     /// scales 1 and 1e3, and tilted at 1e3, at every thickness, before the
     /// cavity check runs: the shank's offset cylinder face gets a boundary
     /// it cannot place in its parameter space.
@@ -303,7 +294,7 @@ fn grooved_tube_refuses_just_past_contact_however_placed() {
                 let what = format!("grooved tube s={s} {place:?} t=contact+{past}");
                 let mut topo = Topology::new();
                 let body = grooved_tube(&mut topo, s, place);
-                assert_refused(&mut topo, body, t, place.refused_before_the_gate(s), &what);
+                assert_refused(&mut topo, body, t, None, &what);
             }
         }
     }
@@ -314,9 +305,6 @@ fn grooved_tube_refuses_just_past_contact_however_placed() {
 fn grooved_tube_hollows_up_to_contact_however_placed() {
     for s in SCALES {
         for place in PLACES {
-            if place.refused_before_the_gate(s).is_some() {
-                continue;
-            }
             for short in [1e-3, 1e-6, 0.0] {
                 let t = groove_contact() - short;
                 let what = format!("grooved tube s={s} {place:?} t=contact-{short}");
@@ -341,7 +329,7 @@ fn crossed_bores_refuse_just_past_contact_however_placed() {
                 let what = format!("crossed bores s={s} {place:?} t=0.1+{past}");
                 let mut topo = Topology::new();
                 let body = crossed_bores(&mut topo, s, place);
-                assert_refused(&mut topo, body, t, place.refused_before_the_gate(s), &what);
+                assert_refused(&mut topo, body, t, None, &what);
             }
         }
     }
@@ -352,9 +340,6 @@ fn crossed_bores_refuse_just_past_contact_however_placed() {
 fn crossed_bores_hollow_up_to_contact_however_placed() {
     for s in SCALES {
         for place in PLACES {
-            if place.refused_before_the_gate(s).is_some() {
-                continue;
-            }
             for short in [1e-3, 1e-6, 0.0] {
                 let t = BORES_CONTACT - short;
                 let what = format!("crossed bores s={s} {place:?} t=0.1-{short}");
@@ -430,7 +415,7 @@ fn every_body_hollows_past_contact_within_the_margin() {
                 let expected = ball_hollow_volume(t) * s.powi(3);
                 assert_hollow(&mut topo, body, t * s, s, expected, &what);
             }
-            if place.refused_before_the_gate(s).is_none() {
+            {
                 let t = groove_contact() + 1e-8;
                 let what = format!("grooved tube s={s} {place:?} t=contact+1e-8");
                 let mut topo = Topology::new();

@@ -734,8 +734,7 @@ fn try_build_box_classifier(
     }
     // hot: 65,536+ calls in one criterion --test + native perf pass.
     #[allow(clippy::disallowed_methods)]
-    let sort =
-        |v: &mut Vec<f64>| v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let sort = |v: &mut Vec<f64>| v.sort_by(crate::partial_order);
     sort(&mut x_vals);
     sort(&mut y_vals);
     sort(&mut z_vals);

@@ -2145,6 +2145,13 @@ fn walking_fillet(
             builder.with_runout_bands();
         }
         let result = builder.build()?;
+        // The clearance proof first: a radius too large for the part shows
+        // there by name (a contact past its support's end), where the
+        // postconditions would only see what the misplaced band did to the
+        // volume.
+        if runs_out {
+            runout_clearance::refuse_band_off_input(t, "fillet", solid, &result, radius)?;
+        }
         validate_complete_blend(
             t,
             "fillet",
@@ -2153,9 +2160,6 @@ fn walking_fillet(
             edges,
             BlendSize::Fillet { radius },
         )?;
-        if runs_out {
-            runout_clearance::refuse_band_off_input(t, "fillet", solid, &result, radius)?;
-        }
         Ok(result)
     };
     let refusal = match transactional(topo, |t| build(t, false)) {

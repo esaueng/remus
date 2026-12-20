@@ -34,110 +34,12 @@ impl QrResult {
     ///
     /// Panics if `data.len() < m * n`. This is a precondition invariant —
     /// callers within the GCS module always provide correctly-sized buffers.
-    #[allow(clippy::too_many_lines, clippy::missing_panics_doc)]
+    #[allow(clippy::missing_panics_doc)]
     pub fn factorize(data: &mut [f64], m: usize, n: usize) -> Self {
-        debug_assert!(
-            data.len() >= m * n,
-            "data length {} < m*n = {}",
-            data.len(),
-            m * n
-        );
-
-        let k = m.min(n);
-        let mut tau = vec![0.0; k];
-        let mut perm: Vec<usize> = (0..n).collect();
-
-        // Column norms for pivoting
-        let mut col_norms = vec![0.0; n];
-        for j in 0..n {
-            let mut s = 0.0;
-            for i in 0..m {
-                let v = data[i * n + j];
-                s += v * v;
-            }
-            col_norms[j] = s;
-        }
-
-        for step in 0..k {
-            // Column pivoting: find column with largest remaining norm
-            let mut best_col = step;
-            let mut best_norm = col_norms[step];
-            for j in (step + 1)..n {
-                if col_norms[j] > best_norm {
-                    best_norm = col_norms[j];
-                    best_col = j;
-                }
-            }
-
-            if best_col != step {
-                for i in 0..m {
-                    data.swap(i * n + step, i * n + best_col);
-                }
-                col_norms.swap(step, best_col);
-                perm.swap(step, best_col);
-            }
-
-            // Compute Householder reflector for column `step`, rows step..m
-            let mut norm_sq = 0.0;
-            for i in step..m {
-                let v = data[i * n + step];
-                norm_sq += v * v;
-            }
-
-            if norm_sq < 1e-300 {
-                tau[step] = 0.0;
-                continue;
-            }
-
-            let norm = norm_sq.sqrt();
-            let alpha = data[step * n + step];
-            let beta = if alpha >= 0.0 { -norm } else { norm };
-            tau[step] = (beta - alpha) / beta;
-            let scale = 1.0 / (alpha - beta);
-
-            for i in (step + 1)..m {
-                data[i * n + step] *= scale;
-            }
-            data[step * n + step] = beta;
-
-            // Apply reflector to remaining columns
-            for j in (step + 1)..n {
-                let mut dot = data[step * n + j];
-                for i in (step + 1)..m {
-                    dot += data[i * n + step] * data[i * n + j];
-                }
-                let t = tau[step] * dot;
-                data[step * n + j] -= t;
-                for i in (step + 1)..m {
-                    data[i * n + j] -= data[i * n + step] * t;
-                }
-            }
-
-            // Update remaining column norms (downdate).
-            // Periodic recomputation prevents accumulated rounding errors
-            // from corrupting pivot selection in large systems.
-            let recompute_interval = (k / 4).max(1);
-            let needs_recompute = (step + 1) % recompute_interval == 0;
-
-            for j in (step + 1)..n {
-                if needs_recompute {
-                    // Full recomputation from the sub-column below the diagonal
-                    let mut s = 0.0;
-                    for i in (step + 1)..m {
-                        let v = data[i * n + j];
-                        s += v * v;
-                    }
-                    col_norms[j] = s;
-                } else {
-                    let v = data[step * n + j];
-                    col_norms[j] -= v * v;
-                    if col_norms[j] < 0.0 {
-                        col_norms[j] = 0.0;
-                    }
-                }
-            }
-        }
-
+        let mut tau = Vec::new();
+        let mut perm = Vec::new();
+        let mut col_norms = Vec::new();
+        Self::factorize_reuse(data, m, n, &mut tau, &mut perm, &mut col_norms);
         Self {
             data: data.to_vec(),
             tau,

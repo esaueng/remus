@@ -796,8 +796,9 @@ fn perform_seeded(
             let plane_a = super::helpers::planar_nurbs_as_plane(surf_a, tol);
             let plane_b = super::helpers::planar_nurbs_as_plane(surf_b, tol);
             // Sections of whole right ruled walls certified to lie on both
-            // faces: the rulings two parallel walls share, or a level cap's
-            // section cut to the cap. They skip the sampled filters below,
+            // faces: the rulings two parallel walls share, a cap's section
+            // cut to the cap, or the fitted section of two skew walls cut at
+            // their rows. They skip the sampled filters below,
             // whose boxes miss a profile's bulge between samples.
             let mut certified_sections = None;
             let mut raw_curves = if let Some(exact) =
@@ -819,6 +820,7 @@ fn perform_seeded(
                     level_face_wall_sections(topo, fa, fb, tol)
                         .or_else(|| level_face_wall_sections(topo, fb, fa, tol))
                         .or_else(|| parallel_right_wall_rulings(topo, fa, fb, tol))
+                        .or_else(|| skew_right_wall_sections(topo, fa, fb, tol))
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
@@ -10729,14 +10731,58 @@ fn parallel_right_wall_rulings(
     )
 }
 
+/// Two whole right ruled walls whose axes are skew meet along the fitted
+/// section of their carriers, cut where either wall's rows cross the other
+/// (the crossings phase EF certifies for those row edges) and kept where it
+/// lies between both walls' rows (see
+/// [`super::ruled_crossings::skew_wall_sections`]). The fit is held to a
+/// sixteenth of the linear tolerance from both carriers at its measured
+/// points. `None` leaves the pair to the general NURBS intersection.
+#[cfg(not(target_arch = "wasm32"))]
+fn skew_right_wall_sections(
+    topo: &Topology,
+    fa: FaceId,
+    fb: FaceId,
+    tol: Tolerance,
+) -> Option<Vec<RawCurve>> {
+    let wall_a = super::ruled_crossings::whole_right_wall(topo, fa, tol.linear)?;
+    let wall_b = super::ruled_crossings::whole_right_wall(topo, fb, tol.linear)?;
+    let pieces = super::ruled_crossings::skew_wall_sections(
+        &wall_a,
+        &wall_b,
+        4.0 * tol.linear,
+        tol.linear / 16.0,
+    )?;
+    Some(
+        pieces
+            .into_iter()
+            .map(|(curve, (a, b))| {
+                let p_start = curve.evaluate(a);
+                let p_end = curve.evaluate(b);
+                RawCurve {
+                    bbox: nurbs_curve_bbox(&curve),
+                    curve: EdgeCurve::NurbsCurve(curve),
+                    t_range: (a, b),
+                    p_start,
+                    p_end,
+                }
+            })
+            .collect(),
+    )
+}
+
 /// A planar face square to the rulings of a whole right ruled wall (a cap
 /// of a parallel prism) meets the wall in the wall's profile moved to the
 /// plane's height, cut to the face: the pieces inside its boundary, ended
 /// at the certified crossings that phase EF puts on that boundary (see
-/// [`super::ruled_crossings::level_region_sections`]). `fp` must be the
+/// [`super::ruled_crossings::level_region_sections`]). A plane oblique to
+/// the rulings (a cap of a prism standing at an angle) meets it in the
+/// profile projected onto the plane along the axis, cut at the rows and the
+/// boundary the same way (see
+/// [`super::ruled_crossings::oblique_region_sections`]). `fp` must be the
 /// planar face and `fw` the wall; `None` leaves the pair to the general
-/// intersection, including any boundary edge other than a line or a level
-/// NURBS curve.
+/// intersection, including any boundary edge other than a line or a NURBS
+/// curve in the plane.
 #[cfg(not(target_arch = "wasm32"))]
 fn level_face_wall_sections(
     topo: &Topology,
@@ -10750,15 +10796,10 @@ fn level_face_wall_sections(
     };
     let wall = super::ruled_crossings::whole_right_wall(topo, fw, tol.linear)?;
     let length = normal.length();
-    if length.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
-        || normal.cross(wall.axis).length() > 1e-12 * length
-    {
+    if length.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return None;
     }
-    let on_plane = *normal * (*d / (length * length));
-    let h = wall
-        .axis
-        .dot(Vec3::new(on_plane.x(), on_plane.y(), on_plane.z()));
+    let level = normal.cross(wall.axis).length() <= 1e-12 * length;
     let mut boundary = Vec::new();
     for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         for oriented in topo.wire(wire_id).ok()?.edges() {
@@ -10782,8 +10823,21 @@ fn level_face_wall_sections(
             }
         }
     }
-    let pieces =
-        super::ruled_crossings::level_region_sections(&wall, h, &boundary, 4.0 * tol.linear)?;
+    let pieces = if level {
+        let on_plane = *normal * (*d / (length * length));
+        let h = wall
+            .axis
+            .dot(Vec3::new(on_plane.x(), on_plane.y(), on_plane.z()));
+        super::ruled_crossings::level_region_sections(&wall, h, &boundary, 4.0 * tol.linear)?
+    } else {
+        super::ruled_crossings::oblique_region_sections(
+            &wall,
+            *normal * (1.0 / length),
+            *d / length,
+            &boundary,
+            4.0 * tol.linear,
+        )?
+    };
     Some(
         pieces
             .into_iter()

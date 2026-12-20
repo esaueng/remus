@@ -58,10 +58,14 @@ translation(13s,−7s,9s) times Rx(0.37) times Rz(0.23).
 
 | Construction | Scale | Placement | Expected result |
 | --- | --- | --- | --- |
-| Translated twin | 1,1000 | Unrotated | Exact; 4 cells |
-| Mirror across x=3.5s | 0.001,1,1000 | Unrotated | Exact; 6 cells |
-| Translated twin | 0.001 | Unrotated | ExactOnlyUnattainable; 2 cells |
-| Either construction | 0.001,1,1000 | Rigid placement above | ExactOnlyUnattainable; 12 cells |
+| Translated twin | 1, 1000 | Both placements | Exact (8 cells) |
+| Mirror across x=3.5s | 0.001, 1, 1000 | Both placements | Exact (12 cells) |
+| Translated twin | 0.001 | Both placements | ExactOnlyUnattainable (4 cells) |
+
+The native test requires 20 exact results and four atomic refusals. Across
+the three packaged APIs this gives 60 exact results and 12 atomic refusals.
+The large rotated pairs now keep their axes aligned with the cap planes and
+must pass the same quantity, material and mesh checks as the unrotated pairs.
 
 Every refused cell pins that exact error and preserves arena counts and
 serialized operands. The packaged direct and both batch surfaces also check
@@ -70,12 +74,12 @@ v2 category/code. Allocated slot high-water marks remain monotonic: each new
 slot from a refused call must be a reserved tombstone, preserving the existing
 stale-handle contract. They do not accept arbitrary errors as successful tests.
 
-A clean rebuild of an immutable `ed34a9abe1a1cc9de62613d23350f91df44d74c5`
+For historical comparison, a clean rebuild of an immutable `ed34a9abe1a1cc9de62613d23350f91df44d74c5`
 archive executed this complete 24-cell matrix: eight incorrect exact
-successes and sixteen typed refusals, with no correct exact cell. The repair
-turns four wrong successes into correct exact results, four into atomic
+successes and sixteen typed refusals, with no correct exact cell. The original repair
+turned four wrong successes into correct exact results, four into atomic
 refusals, and six prior refusals into correct exact results. Ten prior
-refusals remain, with fourteen total refusals after the repair. A preliminary
+refusals remained, with fourteen total refusals after that first repair. A preliminary
 run that reused candidate Cargo fingerprints was identified and excluded
 from this baseline evidence.
 
@@ -87,9 +91,8 @@ through direct and both batch APIs. The 1% preview quantity allowance above
 belongs to the fuse matrix; complementary operators retain the strict fine
 quantity gates without a new coarse-preview accuracy promise.
 
-The tiny translated refusal still reaches an incomplete cone wire. Rotated
-cells have correct exact conic sections but unresolved coplanar bottom-cap
-partitioning. These limits, general cone–cone booleans, partial/holed bands,
+The tiny translated refusal still reaches an incomplete cone wire. This
+limit, general cone–cone booleans, partial/holed bands,
 and the broad X10 campaign exclusion remain open. This closes the literal
 F17 orientation witness, not the general X10 family or the 8.1 parent exit.
 

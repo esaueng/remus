@@ -297,20 +297,24 @@ pub(crate) fn profile_crossings(
     edge_wall_crossings(profile, range, wall, margin)
 }
 
-/// Every crossing of a level NURBS edge with a whole right wall, as
-/// `(t, point)` on the edge over `(t0, t1)`: the edge crosses the wall only
-/// where it crosses the wall's profile in plan, at its own height. `Some` of
-/// none when the edge is level clear of the wall's rows; `None` (the caller's
-/// general scan) when it is not level along the wall, lies within `margin` of
-/// a row's height, or crosses within `margin` of the wall's side rulings, or
-/// when the crossings cannot be certified.
+/// Every crossing of a NURBS edge with a whole right wall, as `(t, point)`
+/// on the edge over `(t0, t1)`: the wall is the cylinder over its profile
+/// along its axis, so the edge crosses its carrier exactly where it crosses
+/// the profile in plan, and the wall itself where that crossing's height lies
+/// between the rows. A level edge is read at its one height (`Some` of none
+/// when that is clear of the rows); any other edge crossing by crossing (see
+/// [`oblique_edge_wall_crossings`]). `None` (the caller's general scan) when a
+/// crossing lies within `margin` of a row's height or of the wall's side
+/// rulings, or the crossings cannot be certified.
 fn edge_wall_crossings(
     curve: &NurbsCurve,
     (t0, t1): (f64, f64),
     wall: &RightWall,
     margin: f64,
 ) -> Option<Vec<(f64, Point3)>> {
-    let (h, roundoff) = level_height(curve, wall.axis)?;
+    let Some((h, roundoff)) = level_height(curve, wall.axis) else {
+        return oblique_edge_wall_crossings(curve, (t0, t1), wall, margin);
+    };
     let slack = margin + roundoff + wall.roundoff;
     if h < wall.lo - slack || h > wall.hi + slack {
         return Some(Vec::new());
@@ -338,6 +342,53 @@ fn edge_wall_crossings(
             return None;
         }
         out.push((crossing.t, curve.evaluate(crossing.t)));
+    }
+    Some(out)
+}
+
+/// [`edge_wall_crossings`] for an edge that is not level along the wall:
+/// every certified plan crossing of the edge with the profile, kept when its
+/// height lies between the rows. `None` when a crossing's height lies within
+/// `margin` (and rounding) of a row's, or its plan position within `margin` of
+/// a side ruling, or the crossings cannot be certified.
+fn oblique_edge_wall_crossings(
+    curve: &NurbsCurve,
+    range: (f64, f64),
+    wall: &RightWall,
+    margin: f64,
+) -> Option<Vec<(f64, Point3)>> {
+    if curve.weights().iter().any(|&w| !(w > 0.0 && w.is_finite())) {
+        return None;
+    }
+    let roundoff = 64.0 * f64::EPSILON * magnitude(curve.control_points());
+    let slack = margin + roundoff + wall.roundoff;
+    let found = planar_crossings(
+        curve,
+        range,
+        &wall.profile,
+        wall.profile.domain(),
+        wall.axis,
+    )?;
+    let (s0, s1) = wall.profile.domain();
+    let sides = [wall.profile.evaluate(s0), wall.profile.evaluate(s1)];
+    let mut out = Vec::with_capacity(found.len());
+    for crossing in found {
+        let point = curve.evaluate(crossing.t);
+        let h = height(wall.axis, point);
+        if h < wall.lo - slack || h > wall.hi + slack {
+            continue;
+        }
+        if h <= wall.lo + slack || h >= wall.hi - slack {
+            return None;
+        }
+        let on_profile = wall.profile.evaluate(crossing.s);
+        if sides
+            .iter()
+            .any(|&q| plan_distance(wall.axis, q, on_profile) <= margin)
+        {
+            return None;
+        }
+        out.push((crossing.t, point));
     }
     Some(out)
 }
@@ -419,7 +470,8 @@ fn plan_distance(axis: Vec3, p: Point3, q: Point3) -> f64 {
 /// middle of each is read by the parity of a ray's certified crossings with
 /// the boundary. `None` (the caller's general intersection) when `h` is not
 /// strictly between the wall's rows, an edge is not level at `h`, a crossing
-/// lies within `margin` of a wall's side ruling or of a boundary vertex, or
+/// lies within `margin` of a wall's side ruling or of a boundary vertex,
+/// a kept ruling end lies within that margin of the boundary, or
 /// any crossing cannot be certified.
 pub(crate) fn level_region_sections(
     wall: &RightWall,
@@ -490,10 +542,213 @@ pub(crate) fn level_region_sections(
             wall.axis,
             margin,
         )? {
+            // Only the first and last cuts are side rulings. A cap edge
+            // can pass just beyond the ruling without crossing the profile.
+            for (end, side, point) in [(a, s0, sides[0]), (b, s1, sides[1])] {
+                if end.to_bits() == side.to_bits()
+                    && !clear_in_plan(point, boundary, &vertices, wall.axis, margin)?
+                {
+                    return None;
+                }
+            }
             out.push((level.clone(), (a, b)));
         }
     }
     Some(out)
+}
+
+/// The section of `wall` with a planar region oblique to its axis: the plane
+/// `normal · x = offset` (`normal` a unit vector) bounded by `boundary`
+/// (every edge of every wire, each a curve over its trim and lying in the
+/// plane), as `(curve, range)` pieces.
+///
+/// The plane meets the wall's carrier exactly in the profile projected onto
+/// it along the axis: control points `P_i + D (offset − n · P_i) / (n · D)`
+/// with the profile's own knots and weights, so the section shares the
+/// profile's parameter. Its height on the wall is affine in its points, so it
+/// enters and leaves the wall only where it crosses the plane's lines through
+/// the two rows, and leaves the region only where it crosses a boundary
+/// edge; both are crossings with the profile in plan (projected along the
+/// axis, a bijection of the plane), the boundary ones the very crossings
+/// phase EF certifies for those edges against this wall. The pieces between
+/// those cuts are each wholly in or out, read at their middles: by height
+/// between the rows and by the region's ray parity.
+///
+/// `None` (the caller's general intersection) when the plane is within about
+/// a milliradian of square to the axis or of parallel to it, a boundary edge
+/// leaves the plane, a cut lies within `margin` of a side ruling, a boundary
+/// vertex or a row, a kept piece's end on a side ruling lies within `margin`
+/// of a row or the boundary, or any crossing cannot be certified.
+pub(crate) fn oblique_region_sections(
+    wall: &RightWall,
+    normal: Vec3,
+    offset: f64,
+    boundary: &[(NurbsCurve, (f64, f64))],
+    margin: f64,
+) -> Option<Vec<(NurbsCurve, (f64, f64))>> {
+    let c = normal.dot(wall.axis);
+    let sine_sq = c.mul_add(-c, 1.0);
+    if boundary.is_empty() || !(c.abs() > 1e-3) || !(sine_sq > 1e-6) {
+        return None;
+    }
+    let mut slack = margin + wall.roundoff;
+    let mut vertices = Vec::with_capacity(2 * boundary.len());
+    for (curve, (t0, t1)) in boundary {
+        if curve.weights().iter().any(|&w| !(w > 0.0 && w.is_finite())) {
+            return None;
+        }
+        let roundoff = 64.0 * f64::EPSILON * magnitude(curve.control_points());
+        if curve
+            .control_points()
+            .iter()
+            .any(|&p| (height(normal, p) - offset).abs() > margin + roundoff + wall.roundoff)
+        {
+            return None;
+        }
+        slack = slack.max(margin + roundoff + wall.roundoff);
+        vertices.push(curve.evaluate(*t0));
+        vertices.push(curve.evaluate(*t1));
+    }
+    let section = NurbsCurve::new(
+        wall.profile.degree(),
+        wall.profile.knots().to_vec(),
+        wall.profile
+            .control_points()
+            .iter()
+            .map(|&p| p + wall.axis * ((offset - height(normal, p)) / c))
+            .collect(),
+        wall.profile.weights().to_vec(),
+    )
+    .ok()?;
+    let (s0, s1) = section.domain();
+    let sides = [wall.profile.evaluate(s0), wall.profile.evaluate(s1)];
+    let near_side = |s: f64| {
+        let on_profile = wall.profile.evaluate(s);
+        sides
+            .iter()
+            .any(|&q| plan_distance(wall.axis, q, on_profile) <= margin)
+    };
+    let near_vertex = |point: Point3| vertices.iter().any(|&q| (q - point).length() <= margin);
+    let mut cuts = vec![s0, s1];
+    // Where the section meets the rows: its crossings with the plane's lines
+    // at the rows' heights, straight lines in plan.
+    let along = normal.cross(wall.axis).normalize().ok()?;
+    for row in [wall.lo, wall.hi] {
+        let alpha = c.mul_add(-row, offset) / sine_sq;
+        let beta = c.mul_add(-offset, row) / sine_sq;
+        let foot = Point3::new(0.0, 0.0, 0.0) + normal * alpha + wall.axis * beta;
+        let reach = 2.0
+            * wall
+                .profile
+                .control_points()
+                .iter()
+                .map(|&q| plan_distance(wall.axis, q, foot))
+                .fold(margin, f64::max);
+        let line = segment_curve(foot - along * reach, foot + along * reach)?;
+        for crossing in planar_crossings(&wall.profile, (s0, s1), &line, (0.0, 1.0), wall.axis)? {
+            if near_side(crossing.t) || near_vertex(section.evaluate(crossing.t)) {
+                return None;
+            }
+            cuts.push(crossing.t);
+        }
+    }
+    // Where it meets the region's boundary, as phase EF reads each edge
+    // against the wall.
+    for (curve, range) in boundary {
+        for crossing in planar_crossings(
+            curve,
+            *range,
+            &wall.profile,
+            wall.profile.domain(),
+            wall.axis,
+        )? {
+            let point = section.evaluate(crossing.s);
+            if near_side(crossing.s) || near_vertex(point) {
+                return None;
+            }
+            let h = height(wall.axis, point);
+            if (h - wall.lo).abs() <= slack || (h - wall.hi).abs() <= slack {
+                return None;
+            }
+            cuts.push(crossing.s);
+        }
+    }
+    cuts.compact_sort_by(f64::total_cmp);
+    let mut out = Vec::new();
+    for pair in cuts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if !(a < b) {
+            return None;
+        }
+        let middle = section.evaluate(f64::midpoint(a, b));
+        let h = height(wall.axis, middle);
+        if h < wall.lo - slack || h > wall.hi + slack {
+            continue;
+        }
+        if h <= wall.lo + slack || h >= wall.hi - slack {
+            return None;
+        }
+        if region_holds(middle, boundary, &vertices, normal, margin)? {
+            // A kept piece ending on a side ruling ends where no cut was
+            // read: a row or boundary edge that meets the carrier just past
+            // the ruling, outside the profile's domain, is missed by the
+            // crossings above (and by phase EF), so the end must be clear
+            // of both by the margin, or the pair is left to the general
+            // intersection.
+            for end in [a, b] {
+                #[allow(clippy::float_cmp)] // The cut list holds `s0`, `s1` themselves.
+                let on_side = end == s0 || end == s1;
+                if on_side {
+                    let point = section.evaluate(end);
+                    let h = height(wall.axis, point);
+                    let clear = h > wall.lo + slack
+                        && h < wall.hi - slack
+                        && clear_in_plan(point, boundary, &vertices, wall.axis, margin)?;
+                    if !clear {
+                        return None;
+                    }
+                }
+            }
+            out.push((section.clone(), (a, b)));
+        }
+    }
+    Some(out)
+}
+
+/// Whether no point of `boundary` (each curve over its trim, with its trim
+/// ends among `vertices`) lies within `margin` of `p` in plan along `axis`:
+/// the square of half-width `margin` about `p` holds that disk, and a curve
+/// meets the square only by crossing one of its sides or by holding a vertex
+/// inside it. `None` when a side's crossings cannot be certified.
+fn clear_in_plan(
+    p: Point3,
+    boundary: &[(NurbsCurve, (f64, f64))],
+    vertices: &[Point3],
+    axis: Vec3,
+    margin: f64,
+) -> Option<bool> {
+    let (e1, e2) = frame(axis)?;
+    if vertices.iter().any(|&q| {
+        let d = q - p;
+        e1.dot(d).abs() <= margin && e2.dot(d).abs() <= margin
+    }) {
+        return Some(false);
+    }
+    let corners = [
+        p + e1 * margin + e2 * margin,
+        p - e1 * margin + e2 * margin,
+        p - e1 * margin - e2 * margin,
+        p + e1 * margin - e2 * margin,
+    ];
+    for i in 0..4 {
+        let side = segment_curve(corners[i], corners[(i + 1) % 4])?;
+        for (curve, range) in boundary {
+            if !planar_crossings(&side, (0.0, 1.0), curve, *range, axis)?.is_empty() {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// Whether `p`, in the plane of a level region, lies in it: the parity of a
@@ -1117,6 +1372,9 @@ fn merge(roots: &mut Vec<Root>, root: Root, base_a: &[Window], base_b: &[Window]
     roots.push(root);
     Some(())
 }
+
+mod skew;
+pub(crate) use skew::skew_wall_sections;
 
 #[cfg(test)]
 mod tests;

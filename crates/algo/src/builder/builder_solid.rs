@@ -4987,6 +4987,31 @@ fn conics_share_support(a: &EdgeCurve, b: &EdgeCurve, tol: f64) -> bool {
     }
 }
 
+/// Whether a circle and an ellipse (in either order) are one curve: the same
+/// centre, plane and radius within `tol`, so the ellipse is a circle written
+/// as an ellipse.
+fn circle_is_ellipse(a: &EdgeCurve, b: &EdgeCurve, tol: f64) -> bool {
+    let ((EdgeCurve::Circle(circle), EdgeCurve::Ellipse(ellipse))
+    | (EdgeCurve::Ellipse(ellipse), EdgeCurve::Circle(circle))) = (a, b)
+    else {
+        return false;
+    };
+    // Align the unoriented planes. The chord between the unit normals
+    // times the radius bounds the displacement under that rotation.
+    // Charge translation, rotation and radius change to one length budget.
+    let n = circle.normal();
+    let m = ellipse.normal();
+    let chord = if n.dot(m) < 0.0 { n + m } else { n - m };
+    let radius_error = (ellipse.semi_major() - circle.radius())
+        .abs()
+        .max((ellipse.semi_minor() - circle.radius()).abs());
+    n.cross(m).length() <= 1e-9
+        && (circle.center() - ellipse.center()).length()
+            + circle.radius() * chord.x().hypot(chord.y()).hypot(chord.z())
+            + radius_error
+            <= tol
+}
+
 /// Where the NURBS arc refinement places vertex `p` on an edge with
 /// endpoints `(sp, ep)` and trim start and length `(t0, span)`: the closest of
 /// the `samples` (taken at `span / (samples.len() - 1)` steps), refined by a
@@ -6076,6 +6101,31 @@ fn nurbs_is_conic_like(
     conic_fit::nurbs_certified_on_conic(&arc, curve, s0, s1, FIT_BAND)
 }
 
+/// A branch witness on the edge's stored trim, when available.
+fn merge_arc_midpoint(
+    topo: &Topology,
+    edge: &remus_topology::edge::Edge,
+) -> Result<Option<Point3>, AlgoError> {
+    let (t0, t1) = match edge.strict_domain() {
+        Ok(domain) => domain,
+        // Legacy edges may lack a trim. The caller decides whether
+        // a missing branch witness permits a merge.
+        Err(EdgeDomainError::Missing { .. }) => return Ok(None),
+        Err(error) => {
+            return Err(AlgoError::AssemblyFailed(format!(
+                "cannot merge curved edge with invalid range: {error}"
+            )));
+        }
+    };
+    let start = topo.vertex(edge.start())?.point();
+    let end = topo.vertex(edge.end())?.point();
+    Ok::<Option<Point3>, AlgoError>(Some(edge.curve().evaluate_with_endpoints(
+        t0 + (t1 - t0) * 0.5,
+        start,
+        end,
+    )))
+}
+
 /// Merge duplicate edges across selected faces by quantized endpoint position.
 ///
 /// For each group of edges with the same quantized start/end positions,
@@ -6193,32 +6243,8 @@ fn merge_duplicate_edges(
                     ) && is_wall_rim_edge(canon_edge)
                         && is_wall_rim_edge(dup_edge);
                     if !both_wall_rims {
-                        let midpoint = |edge: &remus_topology::edge::Edge| {
-                            let (t0, t1) = match edge.strict_domain() {
-                                Ok(domain) => domain,
-                                // Compatibility-only transients that predate stored
-                                // authority retain the historical support+endpoint
-                                // merge. Every new sphere section carries a strict
-                                // range and therefore takes the branch check below.
-                                Err(EdgeDomainError::Missing { .. }) => return Ok(None),
-                                Err(error) => {
-                                    return Err(AlgoError::AssemblyFailed(format!(
-                                        "cannot merge curved edge with invalid range: {error}"
-                                    )));
-                                }
-                            };
-                            let start = topo.vertex(edge.start())?.point();
-                            let end = topo.vertex(edge.end())?.point();
-                            Ok::<Option<Point3>, AlgoError>(Some(
-                                edge.curve().evaluate_with_endpoints(
-                                    t0 + (t1 - t0) * 0.5,
-                                    start,
-                                    end,
-                                ),
-                            ))
-                        };
-                        let canon_midpoint = midpoint(canon_edge)?;
-                        let dup_midpoint = midpoint(dup_edge)?;
+                        let canon_midpoint = merge_arc_midpoint(topo, canon_edge)?;
+                        let dup_midpoint = merge_arc_midpoint(topo, dup_edge)?;
                         if let (Some(canon_midpoint), Some(dup_midpoint)) =
                             (canon_midpoint, dup_midpoint)
                             && (canon_midpoint - dup_midpoint).length() > tol
@@ -6335,10 +6361,31 @@ fn merge_duplicate_edges(
                         EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_)
                     )
                 );
-                if (mixed_line_conic || mixed_line_nurbs || mixed_conic_nurbs)
+                // A circle and an ellipse sharing both ends bound a real lens
+                // unless the ellipse is that circle: a tilted cylinder's
+                // section by a plane (an ellipse) and the rim of its own cap
+                // (a circle) meet at two points when the cap dips through
+                // the plane, and the sliver between them is material.
+                let mixed_circle_ellipse = matches!(
+                    (canon_edge.curve(), dup_edge.curve()),
+                    (EdgeCurve::Circle(_), EdgeCurve::Ellipse(_))
+                        | (EdgeCurve::Ellipse(_), EdgeCurve::Circle(_))
+                );
+                if (mixed_line_conic
+                    || mixed_line_nurbs
+                    || mixed_conic_nurbs
+                    || mixed_circle_ellipse)
                     && unification_collapses_wire(topo, face_ids, &replacements, canonical, dup)?
                 {
-                    let fitted_copy = if mixed_line_nurbs {
+                    let fitted_copy = if mixed_circle_ellipse {
+                        // Even on identical carriers the two arcs can be
+                        // complementary. Require evidence of the same branch.
+                        circle_is_ellipse(canon_edge.curve(), dup_edge.curve(), tol)
+                            && matches!(
+                                (merge_arc_midpoint(topo, canon_edge)?, merge_arc_midpoint(topo, dup_edge)?),
+                                (Some(p), Some(q)) if (p - q).length() <= tol
+                            )
+                    } else if mixed_line_nurbs {
                         let (line, spline) = if matches!(canon_edge.curve(), EdgeCurve::Line) {
                             (canon_edge, dup_edge)
                         } else {
@@ -7611,6 +7658,49 @@ mod tests {
 
     use super::*;
     use std::f64::consts::FRAC_PI_2;
+
+    /// A circle and an ellipse are one curve only when the ellipse is that
+    /// circle: a tilted cylinder's plane section (an ellipse) sharing both
+    /// ends with its cap's rim (a circle) bounds a lens of material, and the
+    /// duplicate-edge merge must keep both.
+    #[test]
+    fn a_circle_is_an_ellipse_only_when_it_is_that_circle() {
+        use remus_math::curves::{Circle3D, Ellipse3D};
+
+        let centre = Point3::new(3.0, -2.0, 1.0);
+        let normal = Vec3::new(0.0, 0.0, 1.0);
+        let circle = EdgeCurve::Circle(Circle3D::new(centre, normal, 4.6).unwrap());
+        let same = EdgeCurve::Ellipse(Ellipse3D::new(centre, normal, 4.6, 4.6).unwrap());
+        let section = EdgeCurve::Ellipse(Ellipse3D::new(centre, normal, 5.3, 4.6).unwrap());
+        let moved = EdgeCurve::Ellipse(
+            Ellipse3D::new(centre + Vec3::new(0.0, 0.0, 1e-3), normal, 4.6, 4.6).unwrap(),
+        );
+        let tilted = EdgeCurve::Ellipse(
+            Ellipse3D::new(
+                centre,
+                Vec3::new(0.0, 1e-6, 1.0).normalize().unwrap(),
+                4.6,
+                4.6,
+            )
+            .unwrap(),
+        );
+        assert!(circle_is_ellipse(&circle, &same, MERGE_TOL));
+        assert!(circle_is_ellipse(&same, &circle, MERGE_TOL));
+        for other in [&section, &moved, &tilted] {
+            assert!(!circle_is_ellipse(&circle, other, MERGE_TOL));
+            assert!(!circle_is_ellipse(other, &circle, MERGE_TOL));
+        }
+        assert!(!circle_is_ellipse(&circle, &circle, MERGE_TOL));
+
+        // These curves share the two ends of a diameter, yet the tilt
+        // separates their midpoints by 5e-7 model units.
+        let rim = EdgeCurve::Circle(Circle3D::new(centre, normal, 1000.0).unwrap());
+        let large = EdgeCurve::Ellipse(
+            Ellipse3D::new(centre, Vec3::new(0.0, 5e-10, 1.0), 1000.0, 1000.0).unwrap(),
+        );
+        assert!(!circle_is_ellipse(&rim, &large, MERGE_TOL));
+        assert!(!circle_is_ellipse(&large, &rim, MERGE_TOL));
+    }
 
     /// A whole torus is bounded by its exact reach, `R·|(x·e, y·e)| + r`
     /// along each axis `e`. A ring of radius 1e5 tilted by 1e-8 about x
@@ -10213,6 +10303,50 @@ mod tests {
         spline: remus_math::nurbs::curve::NurbsCurve,
         spline_trim: (f64, f64),
     ) -> bool {
+        let (merged, declined) = two_arc_merge(
+            conic,
+            conic_trim,
+            EdgeCurve::NurbsCurve(spline),
+            spline_trim,
+        );
+        assert_eq!(!declined, merged, "declined pairs are reported");
+        merged
+    }
+
+    #[test]
+    fn duplicate_edge_merge_preserves_complementary_circle_ellipse_arcs() {
+        use remus_math::curves::Ellipse3D;
+        let ellipse = Ellipse3D::new_with_ref(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            5.0,
+            5.0,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let arc = EdgeCurve::Circle(quarter_circle(5.0));
+        let round = EdgeCurve::Ellipse(ellipse);
+        let first = (0.0, FRAC_PI_2);
+        // Both trims run from +X to +Y. Only the first follows the quarter circle.
+        for (trim, expected) in [(first, true), ((TAU, FRAC_PI_2), false)] {
+            assert_eq!(
+                two_arc_merge(arc.clone(), first, round.clone(), trim).0,
+                expected
+            );
+            assert_eq!(
+                two_arc_merge(round.clone(), trim, arc.clone(), first).0,
+                expected
+            );
+        }
+    }
+
+    // Whether the two edges merged and whether assembly reported a declined pair.
+    fn two_arc_merge(
+        conic: EdgeCurve,
+        conic_trim: (f64, f64),
+        second: EdgeCurve,
+        second_trim: (f64, f64),
+    ) -> (bool, bool) {
         use remus_topology::{edge::Edge, vertex::Vertex, wire::Wire};
         let (a, b) = match &conic {
             EdgeCurve::Circle(c) => (c.evaluate(conic_trim.0), c.evaluate(conic_trim.1)),
@@ -10227,8 +10361,8 @@ mod tests {
         let vb = topo.add_vertex(Vertex::new(b, 1e-7));
         let mut arc = Edge::new(va, vb, conic);
         arc.set_trim(Some(conic_trim));
-        let mut sp = Edge::new(va, vb, EdgeCurve::NurbsCurve(spline));
-        sp.set_trim(Some(spline_trim));
+        let mut sp = Edge::new(va, vb, second);
+        sp.set_trim(Some(second_trim));
         let arc_id = topo.add_edge(arc);
         let sp_id = topo.add_edge(sp);
         let wire = topo.add_wire(
@@ -10255,8 +10389,7 @@ mod tests {
             .wire(topo.face(faces[0]).unwrap().outer_wire())
             .unwrap();
         let merged = result.edges()[0].edge() == result.edges()[1].edge();
-        assert_eq!(declined.is_empty(), merged, "declined pairs are reported");
-        merged
+        (merged, !declined.is_empty())
     }
 
     /// Rational quadratic spans of the circle `|p| = r` in the xy plane

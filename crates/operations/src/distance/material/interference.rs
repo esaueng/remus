@@ -8,11 +8,15 @@ use crate::measure::{MASS_PROPERTIES_GAUSS_ORDER, faces_signed_volume};
 use remus_check::distance::complete_sphere;
 use remus_math::aabb::Aabb3;
 use remus_math::analytic_intersection::sphere_power_at;
+use remus_math::compact_sort::CompactSort;
 use remus_math::predicates::orient3d;
 use remus_math::surfaces::SphericalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::explorer::solid_faces;
 use std::f64::consts::PI;
+
+#[cfg(test)]
+mod tests;
 
 /// Resolve the pair directly or request an exact intersection. For identity
 /// the operand itself already represents the intersection.
@@ -61,7 +65,7 @@ pub fn direct_interference(
         // A common point on a separating coordinate plane proves contact,
         // including where the regularized boolean would have no solid.
         if (0..3).any(|i| x.max.0[i] <= y.min.0[i] || y.max.0[i] <= x.min.0[i])
-            || supporting_plane(topo, &left, &right)?
+            || supporting_plane(topo, (&left, x), (&right, y))?
         {
             return Ok(Some((0.0, 0.0)));
         }
@@ -79,34 +83,92 @@ pub fn direct_interference(
 // supporting plane rules out any positive volume. Use the sign of
 // the stored vertices, independent of rounded face normals. Testing
 // both strict sides also excludes degenerate fan triangles.
-fn supporting_plane(topo: &Topology, a: &Body<'_>, b: &Body<'_>) -> Result<bool, OperationsError> {
+fn supporting_plane(
+    topo: &Topology,
+    (a, x): (&Body<'_>, Aabb3),
+    (b, y): (&Body<'_>, Aabb3),
+) -> Result<bool, OperationsError> {
     let left = a.triangles(topo)?;
     let right = b.triangles(topo)?;
-    for [p, q, r] in left.into_iter().chain(right) {
-        let side = |body: &Body<'_>| {
-            let mut sign = 0;
-            for &v in &body.vertices {
-                let det = orient3d(p, q, r, v);
-                if !det.is_finite() {
-                    return 0;
-                }
-                if det == 0.0 {
-                    continue;
-                }
-                let next = if det < 0.0 { -1 } else { 1 };
-                if sign == -next {
-                    return 0;
-                }
-                sign = next;
-            }
-            sign
-        };
-        let first = side(a);
-        if first != 0 && side(b) == -first {
-            return Ok(true);
-        }
+    if left
+        .into_iter()
+        .chain(right)
+        .any(|plane| separates(plane, a, b))
+    {
+        return Ok(true);
     }
-    Ok(false)
+    Ok(separating_corners((a, x), (b, y)))
+}
+
+// Whether the plane through three stored points holds every vertex of one
+// body on its closed side and every vertex of the other on the opposite
+// closed side, each body with at least one vertex strictly off the plane.
+// The signs are exact, so the hulls of the vertices, which hold all the
+// material of a straight-edged polyhedron, share no interior point.
+fn separates([p, q, r]: [Point3; 3], a: &Body<'_>, b: &Body<'_>) -> bool {
+    let side = |body: &Body<'_>| {
+        let mut sign = 0;
+        for &v in &body.vertices {
+            let det = orient3d(p, q, r, v);
+            if !det.is_finite() {
+                return 0;
+            }
+            if det == 0.0 {
+                continue;
+            }
+            let next = if det < 0.0 { -1 } else { 1 };
+            if sign == -next {
+                return 0;
+            }
+            sign = next;
+        }
+        sign
+    };
+    let first = side(a);
+    first != 0 && side(b) == -first
+}
+
+/// Vertices of each body, nearest the other body's box first, tried as
+/// corners of a separating plane.
+const NEAR_VERTICES: usize = 8;
+
+// Placing two parts face to face rounds each stored vertex on its own, so
+// neither body need have a face whose fan triangle the other body's
+// vertices respect. A plane through any three stored vertices, of either
+// body or of both, certifies contact as exactly as a fan triangle does.
+// Should two vertex sets, neither flat, admit a separating plane, one
+// passes through three of their points (an extreme ray of the cone of
+// separating planes), so trying every triple of the vertices nearest the
+// contact finds it when its vertices are among them. Bodies of at most
+// `NEAR_VERTICES` vertices each (blocks, wedges) have every triple tried,
+// at most 560 planes: a pair of blocks refused here shares interior points
+// of its vertex hulls. Larger bodies try only their nearest vertices, so
+// a missed plane refuses. Nothing here widens a plane: material shared by
+// any margin, however thin, is never read as contact. Rounding that tilts
+// faces into each other leaves no separating plane, and the pair goes on
+// to the exact intersection, which measures it or refuses.
+fn separating_corners((a, x): (&Body<'_>, Aabb3), (b, y): (&Body<'_>, Aabb3)) -> bool {
+    let near = |body: &Body<'_>, other: Aabb3| {
+        let mut order: Vec<(f64, usize)> = body
+            .vertices
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (other.distance_squared_to_point(v), i))
+            .collect();
+        // The order only chooses which corners are tried; it decides nothing.
+        order.compact_sort_by(|s, t| s.0.total_cmp(&t.0).then(s.1.cmp(&t.1)));
+        order
+            .into_iter()
+            .take(NEAR_VERTICES)
+            .map(|(_, i)| body.vertices[i])
+            .collect::<Vec<_>>()
+    };
+    let corners = [near(a, y), near(b, x)].concat();
+    let n = corners.len();
+    (0..n).any(|i| {
+        (i + 1..n)
+            .any(|j| (j + 1..n).any(|k| separates([corners[i], corners[j], corners[k]], a, b)))
+    })
 }
 
 fn overlap(volume: f64) -> Result<(f64, f64), OperationsError> {

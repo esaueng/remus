@@ -440,7 +440,14 @@ pub(super) fn curve_pieces(
                 let raw = if axis == 0 { u } else { v };
                 unwrap_near(raw, anchor) - line
             };
-            let below = side(lo_t).is_sign_negative();
+            // The samples set the bracket's sides: the curve rises through
+            // the line when the earlier sample lies in the lower cell. A
+            // sample exactly on the line (a section whose parameter steps
+            // land on the seam) may project a rounding to either side of
+            // it; read from that projection, both ends could look alike and
+            // the crossing would close on the bracket's far end, a whole
+            // sample past the seam.
+            let below = ka < kb;
             for _ in 0..100 {
                 let mid = 0.5 * (lo_t + hi_t);
                 if side(mid).is_sign_negative() == below {

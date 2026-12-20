@@ -100,9 +100,11 @@ tilted.
 - The ball over a roof refuses at overlaps of 1.7e-7, 2e-7 and 4e-7 and
   hollows at 1e-7 and 1.3e-7 (margin 1.46e-7), at every scale and
   placement.
-- Some cells are refused by the assembler before the gate, typed: #2279's
-  arc tolerance for the groove and bores turned at 1e3, and "cylindrical
-  face boundary is diagonal" for the ball turned at 1 and 1e3 and tilted
+- The groove and bores turned at 1e3 now reach the cavity check. The
+  placement correction keeps their rim arcs within tolerance, so the
+  earlier #2279 assembly refusal no longer applies to those cells.
+- The assembler still reports a diagonal or degenerate cylindrical face
+  boundary before the gate for the ball turned at 1 and 1e3 and tilted
   at 1e3.
 
 Unit tests in `curve.rs` check that each crossing between two witnesses is
