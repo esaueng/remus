@@ -194,6 +194,57 @@ fn tilted_sections_interpolate_without_creases_or_twist() {
     check(&topo, solid, volume(2.0, 4.0, 3.0) + volume(4.0, 1.5, 8.0));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn varying_circular_sections_include_the_inner_loft_wall() {
+    let mut topo = Topology::new();
+    let height = 4.0;
+    let bore = 0.75;
+    let (a, b) = (2.0, 5.0);
+    let sections = [(0.0, a), (height, b)].map(|(z, r)| {
+        profile(
+            &mut topo,
+            Point3::new(0., 0., z),
+            Z,
+            r,
+            &[0.2, 2.1, 4.],
+            &[(0.0, bore)],
+        )
+    });
+    let solid = loft_through(&mut topo, &sections).unwrap();
+    // The meridian follows r(t) = a + (b-a) t² (3-2t). Its speed is
+    // symmetric, so the radius averages to (a+b)/2 along the profile.
+    // Simpson's rule here is independent of the surface integrator.
+    let speed = |t: f64| height.hypot(6. * (b - a) * t * (1. - t));
+    let steps = 1024;
+    let h = 1. / f64::from(steps);
+    let length: f64 = (0..steps)
+        .map(|i| {
+            let t = f64::from(i) * h;
+            (speed(t) + 4. * speed(t + h / 2.) + speed(t + h)) * h / 6.
+        })
+        .sum();
+    let caps = PI * (a * a + b * b - 2. * bore * bore);
+    let expected = caps + TAU * bore * height + PI * (a + b) * length;
+    let area = crate::measure::solid_area_with_ruled_walls(&topo, solid, 1e-4).unwrap();
+    assert!((area - expected).abs() < 1e-8, "{area} vs {expected}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn equal_circular_sections_have_the_area_of_their_cylinder() {
+    let mut topo = Topology::new();
+    let axis = Vec3::new(-4., 2., 1.).normalize().unwrap();
+    let origin = Point3::new(-3., 4., -5.);
+    let (radius, height) = (5., 8.5);
+    let sections =
+        [0., 2., height].map(|z| profile(&mut topo, origin + axis * z, axis, radius, &[z], &[]));
+    let solid = loft_through(&mut topo, &sections).unwrap();
+    let expected = TAU * radius * (height + radius);
+    let area = crate::measure::solid_area_with_ruled_walls(&topo, solid, 1e-4).unwrap();
+    assert!((area - expected).abs() < 1e-8, "{area} vs {expected}");
+}
+
 #[test]
 fn repeated_sections_are_an_extrusion_even_with_a_rational_rim() {
     let mut topo = Topology::new();
@@ -419,4 +470,16 @@ fn tiny_rises_cannot_round_a_tangent_to_a_crease() {
         build(&mut topo, &sections, axis, axis),
         Err(OperationsError::ExactOnlyUnattainable)
     ));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn circular_loft_with_steep_sides_still_measures() {
+    let mut topo = Topology::new();
+    let sections = [(0., 0.01), (0.1, 100.)]
+        .map(|(z, r)| profile(&mut topo, Point3::new(0., 0., z), Z, r, &[0.], &[]));
+    let solid = loft_through(&mut topo, &sections).unwrap();
+    let area = crate::measure::solid_area_with_ruled_walls(&topo, solid, 1e-10).unwrap();
+    let footprint = PI * 100. * 100.;
+    assert!(area > 2. * footprint && area < 2. * footprint + TAU * 100. * 0.1);
 }
