@@ -3835,27 +3835,40 @@ pub fn fillet_rolling_ball_with_origins(
                             (p + ld1 * radius, p + ld2 * radius)
                         };
                     if let Some(&plane) = planar_runout_planes.get(&(edge_id.index(), vid.index()))
-                        && let (Some((runout1, delta1)), Some((runout2, delta2))) = (
-                            intersect_contact_line_with_plane(
-                                contact1,
-                                p_end - p_start,
-                                plane,
-                                tol,
-                            ),
-                            intersect_contact_line_with_plane(
-                                contact2,
-                                p_end - p_start,
-                                plane,
-                                tol,
-                            ),
-                        )
-                        && (floor_mitres.contains(&edge_id.index())
-                            || mitre_runouts.contains(&(edge_id.index(), vid.index()))
-                            || ((0.0..=1.0).contains(&(t + delta1))
-                                && (0.0..=1.0).contains(&(t + delta2))))
                     {
-                        contact1 = runout1;
-                        contact2 = runout2;
+                        let mitre = floor_mitres.contains(&edge_id.index())
+                            || mitre_runouts.contains(&(edge_id.index(), vid.index()));
+                        // On a bevel one rail can already lie on the end plane.
+                        // Subtracting world plane offsets may put that station
+                        // just outside [0,1] and discard both contacts. Test the
+                        // zero advance locally at the end vertex in that case.
+                        let project = |contact: Point3| {
+                            let hit = intersect_contact_line_with_plane(
+                                contact,
+                                p_end - p_start,
+                                plane,
+                                tol,
+                            )?;
+                            if !mitre
+                                && !(0.0..=1.0).contains(&(t + hit.1))
+                                && (t == 0.0 || t.to_bits() == 1.0_f64.to_bits())
+                                && plane.0.dot(contact - p).abs()
+                                    <= tol.angular * (contact - p).length()
+                                && (hit.0 - contact).length() <= tol.linear
+                            {
+                                return Some((contact, 0.0));
+                            }
+                            Some(hit)
+                        };
+                        if let (Some((runout1, delta1)), Some((runout2, delta2))) =
+                            (project(contact1), project(contact2))
+                            && (mitre
+                                || ((0.0..=1.0).contains(&(t + delta1))
+                                    && (0.0..=1.0).contains(&(t + delta2))))
+                        {
+                            contact1 = runout1;
+                            contact2 = runout2;
+                        }
                     }
 
                     // At G1 junctions, keep the first edge's contacts.

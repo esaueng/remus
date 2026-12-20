@@ -29,6 +29,8 @@ use remus_topology::{
 use std::collections::{BTreeMap, BTreeSet};
 
 mod joined_sweeps;
+#[cfg(not(target_arch = "wasm32"))]
+mod rim;
 
 #[derive(Clone)]
 enum Origin {
@@ -113,6 +115,13 @@ fn build(
             return Ok(None);
         }
         work.insert(seed, [d1, d2]);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let [edge] = seeds
+        && d1.to_bits() == d2.to_bits()
+        && let Some(result) = rim::build(topo, solid, *edge, d1, &adjacency)?
+    {
+        return Ok(Some(result));
     }
     let mut tools = Vec::new();
     for (edge, distances) in work {
