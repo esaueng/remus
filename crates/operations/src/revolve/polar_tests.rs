@@ -835,3 +835,745 @@ fn polar_pair_equatorial_contact_is_independent_of_seam() {
         assert!((measure::mass_properties(&t, cut).unwrap().mass - full).abs() < 1e-8);
     }
 }
+
+/// A lemon (the inner sheet of a spindle torus) and an apple (its outer
+/// sheet) cut by a box square to the axis just past either pole. Every
+/// piece that keeps a pole is read along the pole's whole side.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn spindle_pieces_keeping_a_pole_conserve_material() {
+    use crate::boolean::{
+        BooleanOp::{Cut, Fuse, Intersect},
+        boolean,
+    };
+    use remus_math::mat::Mat4;
+    let (r, a, h, e) = (5_f64, 3_f64, 4_f64, 1e-2);
+    // π∫(√(r² − z²) − a)² dz, the lemon's slices.
+    let g = |z: f64| {
+        (r * r + a * a) * z
+            - z.powi(3) / 3.
+            - a * (z * (r * r - z * z).sqrt() + r * r * (z / r).asin())
+    };
+    let tilted = (
+        Point3::new(-2.5, 3.8, -2.),
+        Vec3::new(0.45, -0.6, -0.65),
+        Vec3::new(-0.7, -0.7, 0.16),
+    );
+    for (o, x, z) in [
+        (
+            Point3::new(0., 0., 0.),
+            Vec3::new(1., 0., 0.),
+            Vec3::new(0., 0., 1.),
+        ),
+        tilted,
+    ] {
+        let z = z.normalize().unwrap();
+        let x = (x - z * x.dot(z)).normalize().unwrap();
+        let y = z.cross(x);
+        for (d, sign) in [(-a, 1.), (-a, -1.), (a, 1.), (a, -1.)] {
+            let mut t = Topology::new();
+            let f = segment(&mut t, o, x, z, d, r, false);
+            let lemon = d < 0.;
+            let body = revolve(&mut t, f, o, z, 2. * PI).unwrap();
+            let z0 = if lemon { h - e } else { h + e };
+            let (zb, zt) = if sign > 0. { (z0, 9.) } else { (-9., -z0) };
+            let p = o - x * 9. - y * 9. + z * zb;
+            let m = Mat4(std::array::from_fn(|i| {
+                if i == 3 {
+                    [0., 0., 0., 1.]
+                } else {
+                    [x.0[i], y.0[i], z.0[i], p.0[i]]
+                }
+            }));
+            let block = crate::primitives::make_box(&mut t, 18., 18., zt - zb).unwrap();
+            crate::transform::transform_solid(&mut t, block, &m).unwrap();
+            let alpha = (r * r - d * d).sqrt().atan2(-d);
+            let full = 2. * PI * (d * (r * r * alpha + d * h) + 2. * h.powi(3) / 3.);
+            let part = if lemon {
+                PI * (g(h) - g(z0))
+            } else {
+                2. * PI * a * (r * r * (z0 / r).acos() - z0 * (r * r - z0 * z0).sqrt())
+            };
+            let cube = 18. * 18. * (zt - zb);
+            let mut cases = vec![
+                (Intersect, body, block, part),
+                (Cut, body, block, full - part),
+                (Cut, block, body, cube - part),
+            ];
+            if lemon {
+                cases.push((Fuse, body, block, full + cube - part));
+            }
+            for (op, lhs, rhs, expected) in cases {
+                let s = boolean(&mut t, op, lhs, rhs).unwrap();
+                let report = validate::validate_solid(&t, s).unwrap();
+                assert!(report.issues.is_empty(), "{op:?} d={d} {report:?}");
+                let mass = measure::mass_properties(&t, s).unwrap().mass;
+                assert!(
+                    (mass - expected).abs() < 1e-8 * full.max(expected),
+                    "{op:?} d={d} sign={sign}: {mass} vs {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// The spindle frames: plain, tilted, and tilted far from the origin.
+fn spindle_frames() -> [(Point3, Vec3, Vec3); 3] {
+    let tilt = |o: Point3| {
+        let z = Vec3::new(0.45, -0.6, -0.65).normalize().unwrap();
+        let x = Vec3::new(-0.7, -0.7, 0.16);
+        let x = (x - z * x.dot(z)).normalize().unwrap();
+        (o, x, z)
+    };
+    [
+        (
+            Point3::new(0., 0., 0.),
+            Vec3::new(1., 0., 0.),
+            Vec3::new(0., 0., 1.),
+        ),
+        tilt(Point3::new(-2.5, 3.8, -2.)),
+        tilt(Point3::new(4e5, -7e5, 3e5)),
+    ]
+}
+
+/// A quarter turn of the spindle `segment(.., d, r, ..)` turned about `z`
+/// through `o`, as built: its carrier and sense, the two meridian uses of its
+/// stored wire (each the carrier's own side, from pole to pole) with their
+/// longitudes, and its two pole vertices.
+struct Lune {
+    o: Point3,
+    x: Vec3,
+    y: Vec3,
+    z: Vec3,
+    d: f64,
+    r: f64,
+    /// Meridian parameter of the upper pole on the turned circle.
+    alpha: f64,
+    surface: FaceSurface,
+    reversed: bool,
+    uses: [OrientedEdge; 2],
+    angles: [f64; 2],
+    /// The pole (`±1` along `z`) the first use leaves.
+    start: f64,
+    /// Store the shifted arc opposite to the vertex order, as on a marched conic.
+    reverse_moved: bool,
+    /// The vertex at the lower and the upper pole.
+    poles: [remus_topology::vertex::VertexId; 2],
+}
+
+/// Where a notch is cut from one meridian of a [`Lune`]: the patch
+/// `[θ, θ ± width] × [lo, hi]` of longitude and meridian parameter, `θ` the
+/// longitude of the wire's use `meridian`, turned into the lune.
+#[derive(Clone, Copy, Debug)]
+struct Notch {
+    meridian: usize,
+    width: f64,
+    lo: f64,
+    hi: f64,
+}
+
+/// The vertices laid down for a notched lune, by the exact bits of their
+/// longitude and meridian parameter.
+type Laid = Vec<((u64, u64), remus_topology::vertex::VertexId)>;
+
+/// One arc of a notched lune's outline, from one parameter to another: the
+/// lune's own meridian `k`, another meridian at a longitude, or a parallel at
+/// a meridian parameter between two longitudes.
+#[derive(Clone, Copy)]
+enum Run {
+    Side(usize, f64, f64),
+    Meridian(f64, f64, f64),
+    Parallel(f64, f64, f64),
+}
+
+// Poles and laid vertices are matched by their exact parameters.
+#[allow(clippy::float_cmp)]
+impl Lune {
+    fn new(t: &mut Topology, o: Point3, x: Vec3, z: Vec3, d: f64, r: f64, quarter: usize) -> Self {
+        let y = z.cross(x);
+        let f = segment(t, o, x, z, d, r, false);
+        let body = revolve(t, f, o, z, 2. * PI).unwrap();
+        let face = t
+            .shell(t.solid(body).unwrap().outer_shell())
+            .unwrap()
+            .faces()[quarter];
+        let face = t.face(face).unwrap().clone();
+        let uses = t.wire(face.outer_wire()).unwrap().edges().to_vec();
+        assert_eq!(uses.len(), 2);
+        let mut angles = [0.; 2];
+        let mut start = 0.;
+        let mut poles = [None; 2];
+        for (k, used) in uses.iter().enumerate() {
+            let edge = t.edge(used.edge()).unwrap();
+            assert!(matches!(edge.curve(), EdgeCurve::NurbsCurve(_)));
+            let (a, b) = edge.strict_domain().unwrap();
+            let p = t.vertex(edge.start()).unwrap().point();
+            let q = t.vertex(edge.end()).unwrap().point();
+            let m = edge.curve().evaluate_with_endpoints(0.5 * (a + b), p, q) - o;
+            angles[k] = m.dot(y).atan2(m.dot(x));
+            for v in [edge.start(), edge.end()] {
+                let up = (t.vertex(v).unwrap().point() - o).dot(z) > 0.;
+                poles[usize::from(up)] = Some(v);
+            }
+            if k == 0 {
+                start = (t.vertex(used.oriented_start(edge)).unwrap().point() - o)
+                    .dot(z)
+                    .signum();
+            }
+        }
+        // The second meridian lies a quarter turn from the first.
+        angles[1] = angles[0] + (angles[1] - angles[0] + PI).rem_euclid(2. * PI) - PI;
+        assert!(((angles[1] - angles[0]).abs() - FRAC_PI_2).abs() < 1e-9);
+        Self {
+            o,
+            x,
+            y,
+            z,
+            d,
+            r,
+            alpha: (-d / r).acos(),
+            surface: face.surface().clone(),
+            reversed: face.is_reversed(),
+            uses: [uses[0], uses[1]],
+            angles,
+            start,
+            reverse_moved: false,
+            poles: poles.map(Option::unwrap),
+        }
+    }
+
+    /// `r [d φ + r sin φ]` from `lo` to `hi`: the area of the band between
+    /// those meridian parameters per unit of longitude.
+    fn band(&self, lo: f64, hi: f64) -> f64 {
+        let f = |phi: f64| self.d * phi + self.r * phi.sin();
+        self.r * (f(hi) - f(lo))
+    }
+
+    fn point(&self, theta: f64, phi: f64) -> Point3 {
+        let e = self.x * theta.cos() + self.y * theta.sin();
+        self.o + e * (self.d + self.r * phi.cos()) + self.z * (self.r * phi.sin())
+    }
+
+    fn meridian(&self, theta: f64) -> Circle3D {
+        let e = self.x * theta.cos() + self.y * theta.sin();
+        Circle3D::with_axes(self.o + e * self.d, e.cross(self.z), self.r, e, self.z).unwrap()
+    }
+
+    /// The parallel at meridian parameter `phi` (a circle about the axis).
+    fn parallel(&self, phi: f64) -> Circle3D {
+        let rho = self.d + self.r * phi.cos();
+        Circle3D::with_axes(
+            self.o + self.z * (self.r * phi.sin()),
+            self.z,
+            rho,
+            self.x,
+            self.y,
+        )
+        .unwrap()
+    }
+
+    /// The parameter of meridian use `k`'s own curve at meridian parameter
+    /// `phi`, by bisection on the curve's turn about its circle's centre.
+    fn side_parameter(&self, t: &Topology, k: usize, phi: f64) -> f64 {
+        let edge = t.edge(self.uses[k].edge()).unwrap();
+        let EdgeCurve::NurbsCurve(c) = edge.curve() else {
+            unreachable!()
+        };
+        let (a, b) = edge.strict_domain().unwrap();
+        let theta = self.angles[k];
+        let e = self.x * theta.cos() + self.y * theta.sin();
+        let centre = self.o + e * self.d;
+        let turn = |s: f64| {
+            let p = c.evaluate(s) - centre;
+            p.dot(self.z).atan2(p.dot(e))
+        };
+        let rising = turn(b) > turn(a);
+        let (mut lo, mut hi) = (a, b);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if (turn(mid) < phi) == rising {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+
+    /// The face on the lune's carrier and sense whose outer wire runs the
+    /// stored wire's way, with `notch` cut from it (`keep`), or the notch
+    /// alone. The lune's own meridians stay its carrier's sides (a whole
+    /// one as stored, a notched one in pieces of its own curve); the notch's
+    /// other sides are circles, its meridian moved `shift` towards the
+    /// lune's middle, stating twice that as its tolerance and its ends'.
+    fn face(&self, t: &mut Topology, notch: Option<Notch>, keep: bool, shift: f64) -> FaceId {
+        let pole = |sign: f64| sign * self.alpha;
+        let ends = [
+            (pole(self.start), pole(-self.start)),
+            (pole(-self.start), pole(self.start)),
+        ];
+        let mut uses = Vec::new();
+        let mut laid = Vec::new();
+        let mut path = Vec::new();
+        for (k, &(from, to)) in ends.iter().enumerate() {
+            let theta = self.angles[k];
+            match notch {
+                Some(n) if n.meridian == k => {
+                    let turn = (self.angles[1 - k] - theta).signum();
+                    let side = n.width.mul_add(turn, theta);
+                    let (near, far) = if from < to {
+                        (n.lo, n.hi)
+                    } else {
+                        (n.hi, n.lo)
+                    };
+                    if keep {
+                        path.extend([
+                            Run::Side(k, from, near),
+                            Run::Parallel(near, theta, side),
+                            Run::Meridian(side, near, far),
+                            Run::Parallel(far, side, theta),
+                            Run::Side(k, far, to),
+                        ]);
+                    } else {
+                        path.extend([
+                            Run::Side(k, near, far),
+                            Run::Parallel(far, theta, side),
+                            Run::Meridian(side, far, near),
+                            Run::Parallel(near, side, theta),
+                        ]);
+                    }
+                }
+                _ if keep => {
+                    // Flush what the notch put down before this use.
+                    for run in std::mem::take(&mut path) {
+                        self.lay(t, run, &mut uses, &mut laid, shift);
+                    }
+                    uses.push(self.uses[k]);
+                }
+                _ => {}
+            }
+        }
+        for run in path {
+            self.lay(t, run, &mut uses, &mut laid, shift);
+        }
+        let wire = t.add_wire(Wire::new(uses, true).unwrap());
+        let mut face = Face::new(wire, vec![], self.surface.clone());
+        face.set_reversed(self.reversed);
+        t.add_face(face)
+    }
+
+    /// Lay one run down as an edge used along it, unless it has no length.
+    /// Runs meet at the same `(longitude, meridian parameter)`: `laid` holds
+    /// the vertex put down at each.
+    fn lay(
+        &self,
+        t: &mut Topology,
+        run: Run,
+        uses: &mut Vec<OrientedEdge>,
+        laid: &mut Laid,
+        shift: f64,
+    ) {
+        let mut vertex = |t: &mut Topology, theta: f64, phi: f64| {
+            if phi.abs() == self.alpha {
+                return self.poles[usize::from(phi > 0.)];
+            }
+            let key = (theta.to_bits(), phi.to_bits());
+            if let Some(&(_, v)) = laid.iter().find(|(k, _)| *k == key) {
+                return v;
+            }
+            let v = t.add_vertex(Vertex::new(self.point(theta, phi), Tolerance::new().linear));
+            laid.push((key, v));
+            v
+        };
+        let (curve, a, b, va, vb) = match run {
+            Run::Side(k, a, b) => {
+                if a == b {
+                    return;
+                }
+                let edge = t.edge(self.uses[k].edge()).unwrap().clone();
+                let (sa, sb) = (self.side_parameter(t, k, a), self.side_parameter(t, k, b));
+                let theta = self.angles[k];
+                let (va, vb) = (vertex(t, theta, a), vertex(t, theta, b));
+                (edge.curve().clone(), sa, sb, va, vb)
+            }
+            Run::Meridian(theta, a, b) => {
+                if a == b {
+                    return;
+                }
+                let (va, vb) = (vertex(t, theta, a), vertex(t, theta, b));
+                let mut circle = self.meridian(theta);
+                if shift > 0. {
+                    // Into the lune, so a sample off the pole reads on
+                    // the face beside it, at the lune's middle longitude.
+                    let middle = 0.5 * (self.angles[0] + self.angles[1]);
+                    let inward = self.x * middle.cos() + self.y * middle.sin();
+                    circle = Circle3D::with_axes(
+                        circle.center() + inward * shift,
+                        circle.normal(),
+                        self.r,
+                        circle.u_axis(),
+                        circle.v_axis(),
+                    )
+                    .unwrap();
+                    for v in [va, vb] {
+                        t.vertex_mut(v).unwrap().set_tolerance(2. * shift).unwrap();
+                    }
+                }
+                (EdgeCurve::Circle(circle), a, b, va, vb)
+            }
+            Run::Parallel(phi, a, b) => {
+                // A parallel through a pole has no length.
+                if a == b || phi.abs() == self.alpha {
+                    return;
+                }
+                let (va, vb) = (vertex(t, a, phi), vertex(t, b, phi));
+                (EdgeCurve::Circle(self.parallel(phi)), a, b, va, vb)
+            }
+        };
+        let (s, e, lo, hi, forward) = if a < b {
+            (va, vb, a, b, true)
+        } else {
+            (vb, va, b, a, false)
+        };
+        let ends = (t.vertex(s).unwrap().point(), t.vertex(e).unwrap().point());
+        for (v, at) in [(ends.0, lo), (ends.1, hi)] {
+            let gap = v - curve.evaluate_with_endpoints(at, ends.0, ends.1);
+            assert!(
+                gap.length() < 1e-9 * (1. + self.o.0[0].abs()) + shift,
+                "{gap:?}"
+            );
+        }
+        let moved = shift > 0. && matches!(run, Run::Meridian(..));
+        let (s, e, forward) = if moved && self.reverse_moved {
+            (e, s, !forward)
+        } else {
+            (s, e, forward)
+        };
+        let mut edge = Edge::new(s, e, curve);
+        edge.set_trim(Some((lo, hi)));
+        if moved {
+            edge.set_tolerance(Some(2. * shift)).unwrap();
+        }
+        uses.push(OrientedEdge::new(t.add_edge(edge), forward));
+    }
+}
+
+/// Integrate a lune's quarter, the quarter less `notch` and the notch alone:
+/// the quarter less the notch has the area of its closed form (`band` per
+/// unit of longitude), and the two parts add up to the quarter in every
+/// moment. With `shift`, the notch's meridian is moved that far, within the
+/// tolerance it states; it moves the area by at most `shift` per unit of
+/// its length on each side.
+fn check_notched_lune(
+    frame: (Point3, Vec3, Vec3),
+    d: f64,
+    quarter: usize,
+    notch: Notch,
+    shift: f64,
+) {
+    use remus_check::properties::face_integrator::{FaceContribution, integrate_face};
+    let (o, x, z) = frame;
+    let mut t = Topology::new();
+    let lune = Lune::new(&mut t, o, x, z, d, 5., quarter);
+    let whole = lune.face(&mut t, None, true, 0.);
+    let kept = lune.face(&mut t, Some(notch), true, shift);
+    let cut = lune.face(&mut t, Some(notch), false, shift);
+    let read = |face| integrate_face(&t, face, 8).unwrap();
+    let quarter = 0.5 * PI * lune.band(-lune.alpha, lune.alpha);
+    let removed = notch.width * lune.band(notch.lo, notch.hi);
+    let (whole, kept, cut) = (read(whole), read(kept), read(cut));
+    let label = format!("{notch:?} d={d} at {o:?} shift={shift:e}");
+    assert!(
+        (whole.area.abs() - quarter).abs() < 1e-9 * quarter,
+        "{label}: {} vs {quarter}",
+        whole.area
+    );
+    // The trimmed rule's own resolution at order 8 is about 2e-9 here;
+    // a corner cut off along a chord, or a lost wedge, is far larger.
+    let moved = 2. * shift * lune.r * (notch.hi - notch.lo);
+    assert!(
+        (kept.area.abs() - (quarter - removed)).abs() < 1e-8 * quarter + moved,
+        "{label}: {} vs {}",
+        kept.area,
+        quarter - removed
+    );
+    let parts = |c: &FaceContribution| {
+        [
+            c.area,
+            c.volume,
+            c.volume_moment_x,
+            c.volume_moment_y,
+            c.volume_moment_z,
+        ]
+    };
+    // Each moment against the size it is of: area, then a length more for
+    // the volume and two for the first moments.
+    let size = (o - Point3::new(0., 0., 0.)).length() + lune.r;
+    let floors = [quarter, quarter * size, quarter * size * size];
+    let floors = [floors[0], floors[1], floors[2], floors[2], floors[2]];
+    let sums = parts(&whole).into_iter().zip(parts(&kept)).zip(parts(&cut));
+    for (((w, k), c), floor) in sums.zip(floors) {
+        assert!(
+            (k + c - w).abs() < 1e-8 * floor,
+            "{label}: {k} + {c} vs {w}"
+        );
+    }
+}
+
+/// A notch cut from one meridian of a lemon's (and an apple's) quarter turn
+/// leaves the other meridian whole from pole to pole, its carrier's own side:
+/// laid down as a chord, the outline steps from one pole straight to the
+/// other along it. Notches in the middle, a hair clear of a pole, within
+/// reach of it, reaching it, and reaching both.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn spindle_quarter_less_a_notch_keeps_its_whole_meridian() {
+    for frame in spindle_frames() {
+        for d in [-3., 3.] {
+            let a = (-d / 5_f64).acos();
+            for quarter in [0, 1] {
+                for meridian in [0, 1] {
+                    for (lo, hi) in [
+                        (-0.4, 0.5),
+                        (-a + 1e-3, 0.5),
+                        (-a + 1e-8, 0.5),
+                        (-a, 0.5),
+                        (-0.4, a),
+                        (-a, a),
+                    ] {
+                        let notch = Notch {
+                            meridian,
+                            width: 0.5,
+                            lo,
+                            hi,
+                        };
+                        check_notched_lune(frame, d, quarter, notch, 0.);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The notch's meridian reaching a pole moved off it by up to `1e-6`,
+/// within the tolerance it and the pole's vertex state: its samples still
+/// reach the pole there, wherever the part lies, and the outline opens along
+/// the pole rather than cutting the corner to a sample read at another `u`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn spindle_quarter_pole_within_a_stated_tolerance() {
+    for frame in spindle_frames() {
+        for d in [-3., 3.] {
+            let a = (-d / 5_f64).acos();
+            for meridian in [0, 1] {
+                for (lo, hi) in [(-a, 0.5), (-0.4, a)] {
+                    let notch = Notch {
+                        meridian,
+                        width: 0.5,
+                        lo,
+                        hi,
+                    };
+                    for shift in [3e-7, 1e-6] {
+                        check_notched_lune(frame, d, 0, notch, shift);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What states a loose tolerance at a spindle lune's pole: the pieces of
+/// the notched meridian that end on that pole alone, the lune's other
+/// (whole) meridian, or the pole's vertex.
+#[derive(Clone, Copy, Debug)]
+enum Loose {
+    Piece(usize),
+    Whole,
+    Pole(usize),
+}
+
+/// A lune of radius `0.1` whose boundary states `1e-2` (a tenth of the
+/// radius) where it reaches one pole, by a meridian edge or the pole's
+/// vertex, its geometry exact. That reach belongs to the ends that state
+/// it: a notch's corners and parallels within `1e-2` of either pole, none
+/// of them an end of those edges, are read where they lie. Every face reads
+/// bit for bit as it does with no loose tolerance stated, the face less the
+/// notch keeps its closed form, and the parts add up to the quarter.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn spindle_pole_reach_stays_with_the_stating_ends() {
+    use remus_check::properties::face_integrator::{FaceContribution, integrate_face};
+    let (r, loose, delta) = (0.1_f64, 1e-2_f64, 0.05_f64);
+    let parts = |c: &FaceContribution| {
+        [
+            c.area,
+            c.volume,
+            c.volume_moment_x,
+            c.volume_moment_y,
+            c.volume_moment_z,
+        ]
+    };
+    for (o, x, z) in spindle_frames().into_iter().take(2) {
+        for d in [-0.06, 0.06] {
+            let a = (-d / r).acos();
+            for meridian in [0, 1] {
+                for (lo, hi) in [(-a + delta, 0.), (0., a - delta), (-a + delta, a - delta)] {
+                    let notch = Notch {
+                        meridian,
+                        width: 0.5,
+                        lo,
+                        hi,
+                    };
+                    for how in [
+                        Loose::Piece(0),
+                        Loose::Piece(1),
+                        Loose::Whole,
+                        Loose::Pole(0),
+                        Loose::Pole(1),
+                    ] {
+                        let label = format!("{how:?} {notch:?} d={d} at {o:?}");
+                        let mut t = Topology::new();
+                        let lune = Lune::new(&mut t, o, x, z, d, r, 0);
+                        let faces = [
+                            lune.face(&mut t, None, true, 0.),
+                            lune.face(&mut t, Some(notch), true, 0.),
+                            lune.face(&mut t, Some(notch), false, 0.),
+                        ];
+                        let read = |t: &Topology| {
+                            faces.map(|face| parts(&integrate_face(t, face, 8).unwrap()))
+                        };
+                        let control = read(&t);
+                        let wire = t.face(faces[1]).unwrap().outer_wire();
+                        let other = lune.uses[1 - meridian].edge();
+                        let mut stating = Vec::new();
+                        match how {
+                            Loose::Piece(p) => {
+                                for used in t.wire(wire).unwrap().edges() {
+                                    let edge = t.edge(used.edge()).unwrap();
+                                    let ends = [edge.start(), edge.end()];
+                                    if used.edge() != other
+                                        && ends.contains(&lune.poles[p])
+                                        && !ends.contains(&lune.poles[1 - p])
+                                    {
+                                        stating.push(used.edge());
+                                    }
+                                }
+                                assert_eq!(stating.len(), 1, "{label}");
+                            }
+                            Loose::Whole => stating.push(other),
+                            Loose::Pole(p) => {
+                                t.vertex_mut(lune.poles[p])
+                                    .unwrap()
+                                    .set_tolerance(loose)
+                                    .unwrap();
+                            }
+                        }
+                        for e in stating {
+                            t.edge_mut(e).unwrap().set_tolerance(Some(loose)).unwrap();
+                        }
+                        let [whole, kept, cut] = read(&t);
+                        for (got, was) in [whole, kept, cut].iter().zip(&control) {
+                            for (g, w) in got.iter().zip(was) {
+                                assert_eq!(g.to_bits(), w.to_bits(), "{label}: {got:?} vs {was:?}");
+                            }
+                        }
+                        let quarter = 0.5 * PI * lune.band(-lune.alpha, lune.alpha);
+                        let removed = notch.width * lune.band(notch.lo, notch.hi);
+                        assert!(
+                            (whole[0].abs() - quarter).abs() < 1e-8 * quarter,
+                            "{label}: {} vs {quarter}",
+                            whole[0]
+                        );
+                        // The trimmed rule's own resolution beside a pole is
+                        // about 4e-8 here; a corner read on the pole moves
+                        // the area by 8e-4 of it.
+                        assert!(
+                            (kept[0].abs() - (quarter - removed)).abs() < 1e-7 * quarter,
+                            "{label}: {} vs {}",
+                            kept[0],
+                            quarter - removed
+                        );
+                        let size = (o - Point3::new(0., 0., 0.)).length() + r;
+                        let floors = [quarter, quarter * size, quarter * size * size];
+                        let floors = [floors[0], floors[1], floors[2], floors[2], floors[2]];
+                        for (k, floor) in floors.into_iter().enumerate() {
+                            let (w, kk, c) = (whole[k], kept[k], cut[k]);
+                            assert!(
+                                (kk + c - w).abs() < 1e-7 * floor,
+                                "{label}: {kk} + {c} vs {w}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reversing vertex storage keeps the same shifted curve and traversal.
+/// Compare both orders and check the area against the analytic lune.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shifted_pole_end_follows_the_arc_in_either_vertex_order() {
+    use remus_check::properties::face_integrator::integrate_face;
+    for (o, x, z) in spindle_frames().into_iter().take(2) {
+        for (r, d, shift) in [(5., -3., 3e-7), (0.1, -0.06, 1e-3), (0.1, 0.06, 1e-3)] {
+            let mut t = Topology::new();
+            let mut lune = Lune::new(&mut t, o, x, z, d, r, 0);
+            let a = lune.alpha;
+            for (lo, hi) in [(-a, a - 0.05), (-a + 0.05, a)] {
+                for meridian in [0, 1] {
+                    let notch = Notch {
+                        meridian,
+                        width: 0.5,
+                        lo,
+                        hi,
+                    };
+                    // The translated arc leaves a gap at the parallel.
+                    // Opposite half-open walks sample opposite sides of
+                    // that gap. Check exact conservation on the coincident
+                    // control and bound each displaced area by its sweep.
+                    for shift in [0., shift] {
+                        let readings = [false, true].map(|reverse| {
+                            lune.reverse_moved = reverse;
+                            [true, false].map(|keep| {
+                                let face = lune.face(&mut t, Some(notch), keep, shift);
+                                let c = integrate_face(&t, face, 8).unwrap();
+                                [
+                                    c.area,
+                                    c.volume,
+                                    c.volume_moment_x,
+                                    c.volume_moment_y,
+                                    c.volume_moment_z,
+                                ]
+                                .map(f64::to_bits)
+                            })
+                        });
+                        assert_eq!(readings[0], readings[1], "{notch:?}, {shift:e}");
+                        let quarter = 0.5 * PI * lune.band(-a, a);
+                        let removed = notch.width * lune.band(lo, hi);
+                        // Trim projection uses an absolute length tolerance.
+                        // Bound the swept strip on both sides of the meridian
+                        // in area units, including the projection of each end.
+                        let strip = 2. * (shift + Tolerance::new().linear) * r * (hi - lo);
+                        let area_error = 1e-8 * quarter + strip;
+                        let [kept, cut] = readings[0].map(|c| f64::from_bits(c[0]).abs());
+                        assert!(
+                            (kept - (quarter - removed)).abs() < area_error,
+                            "{notch:?}, {shift:e}: {kept} vs {}",
+                            quarter - removed
+                        );
+                        assert!(
+                            (cut - removed).abs() < area_error,
+                            "{notch:?}, {shift:e}: {cut} vs {removed}"
+                        );
+                        assert!(
+                            (kept + cut - quarter).abs() < area_error,
+                            "{notch:?}, {shift:e}: {kept} + {cut} vs {quarter}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
