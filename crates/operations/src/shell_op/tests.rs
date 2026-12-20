@@ -1960,3 +1960,96 @@ fn frustum_shell_refuses_collapse_and_uncertified_trims_atomically() {
         );
     }
 }
+
+#[test]
+fn closed_ball_keeps_a_circular_cavity_equator() {
+    use crate::classify::{
+        PointClassification::{Inside, OnBoundary, Outside},
+        classify_points,
+    };
+    use crate::primitives::make_sphere;
+    use crate::transform::transform_solid;
+    use remus_math::mat::Mat4;
+    use remus_topology::sphere_trim::circular_sphere_equator_partition;
+    let r = 3.788_845_655_967_647_6;
+    let wall = 0.849_708_978_419_801_8;
+    for (n, pose) in [
+        (32, Mat4::rotation_x(0.)),
+        (4, Mat4::rotation_x(0.45)),
+        (19, Mat4::translation(7., -9., 11.) * Mat4::rotation_y(0.73)),
+    ] {
+        let mut t = Topology::new();
+        let ball = make_sphere(&mut t, r, n).unwrap();
+        transform_solid(&mut t, ball, &pose).unwrap();
+        let s = shell(&mut t, ball, wall, &[]).unwrap();
+        let sample = [
+            Point3::new(
+                1.244_359_684_896_546,
+                -0.767_487_715_536_183_2,
+                1.031_081_130_932_766_3,
+            ),
+            Point3::new(0., 0., 0.),
+            Point3::new(0., r - wall, 0.),
+            Point3::new(r - wall * 0.5, 0., 0.),
+            Point3::new(0., 0., -r),
+            Point3::new(0., 0., 2. * r),
+        ]
+        .map(|p| pose.mul_point(p));
+        assert_eq!(
+            classify_points(&t, s, &sample, 0.01, 1e-7).unwrap(),
+            [Outside, Outside, OnBoundary, Inside, OnBoundary, Outside]
+        );
+        let [inner] = t.solid(s).unwrap().inner_shells() else {
+            panic!("one cavity")
+        };
+        let cavity = t.shell(*inner).unwrap();
+        assert_eq!(cavity.faces().len(), 2);
+        for &id in cavity.faces() {
+            let f = t.face(id).unwrap();
+            assert!(f.is_reversed());
+            let FaceSurface::Sphere(sphere) = f.surface() else {
+                panic!("expected sphere")
+            };
+            assert!((sphere.radius() - (r - wall)).abs() < 1e-12);
+            let edges = t.wire(f.outer_wire()).unwrap().edges();
+            assert_eq!(edges.len(), n);
+            assert!(circular_sphere_equator_partition(&t, sphere, edges, 1e-12));
+        }
+    }
+}
+
+#[test]
+fn sealed_ball_in_a_disjoint_shell_keeps_its_equator() {
+    use crate::primitives::{make_box, make_sphere};
+    use remus_math::mat::Mat4;
+    use remus_topology::{
+        explorer::solid_faces, shell::Shell, solid::Solid,
+        sphere_trim::circular_sphere_equator_partition,
+    };
+
+    let mut t = Topology::new();
+    let block = make_box(&mut t, 6., 6., 6.).unwrap();
+    let ball = make_sphere(&mut t, 4., 16).unwrap();
+    crate::transform::transform_solid(&mut t, ball, &Mat4::translation(15., 0., 0.)).unwrap();
+    let top = find_faces_by_normal(&t, block, Vec3::new(0., 0., 1.));
+    let mut faces = solid_faces(&t, block).unwrap();
+    faces.extend(solid_faces(&t, ball).unwrap());
+    let outer = t.add_shell(Shell::new(faces).unwrap());
+    let pair = t.add_solid(Solid::new(outer, vec![]));
+    for open in [&[][..], top.as_slice()] {
+        let s = shell(&mut t, pair, 0.5, open).unwrap();
+        let mut halves = 0;
+        for &cavity in t.solid(s).unwrap().inner_shells() {
+            for &id in t.shell(cavity).unwrap().faces() {
+                let f = t.face(id).unwrap();
+                if let FaceSurface::Sphere(sphere) = f.surface() {
+                    let edges = t.wire(f.outer_wire()).unwrap().edges();
+                    assert_eq!(edges.len(), 16);
+                    assert!(circular_sphere_equator_partition(&t, sphere, edges, 1e-12));
+                    halves += 1;
+                }
+            }
+        }
+        assert_eq!(halves, 2);
+    }
+}
