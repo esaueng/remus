@@ -30,3 +30,28 @@ the circular formula is unavailable. The control net, seams and all rim
 uses must agree before the height interpolation applies. Shared stations
 produce a single rim per loop. Material area includes the outer boundary
 and removes its holes.
+
+## Whole ellipsoids
+
+A solid with one shell of four rational biquadratic quadrants can be
+recognized as an affine image of the unit sphere. Each pair of adjacent
+patches must share a complete meridian with opposite traversal. The four
+patches must form one cycle between the same poles. Every control point,
+weight and knot interval is checked, including the intermediate rows.
+Knot spans must have a finite reciprocal and a representable interior.
+Any stored trim in parameter space must trace the entire meridian at
+the correct longitude. Lines and clamped splines with strictly monotone
+control ordinates are supported.
+The two meridian spans can have different parameter lengths.
+
+For the map `center + M p`, a plane normal `n` pulls back to `Mᵀ n`.
+Intersect the unit sphere with that plane and transform the circle back.
+The resulting two radius vectors need not be perpendicular. The area
+is π times the magnitude of their cross product. For curves, their
+combined Euclidean norm bounds the second derivative, so the chord
+budget covers the entire arc between each pair of samples. The budget
+also covers control residuals and coordinate rounding.
+
+This path declines poorly conditioned maps, unresolved contacts near
+tangency and requests below placement precision. Separate shells and
+partial trims remain subject to the existing section rules.

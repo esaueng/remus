@@ -31,6 +31,7 @@ fn unsupported(reason: &str) -> OperationsError {
 
 /// Material area in the plane through `origin` perpendicular to `normal`.
 ///
+/// Supports complete four-quadrant rational ellipsoids.
 /// Includes coplanar faces. A miss or isolated contact has zero area.
 /// Integrates lines and conics analytically, including holes and cavities.
 /// Qualified polynomial spline prisms also support area-only cuts transverse
@@ -47,6 +48,9 @@ pub fn solid_section_area(
     normal: Vec3,
 ) -> std::result::Result<f64, OperationsError> {
     let plane = Cut::new(origin, normal)?;
+    if let Some(section) = plane.ellipsoid(topo, solid)? {
+        return Ok(section.area());
+    }
     if let Some(section) = plane.half_torus(topo, solid)? {
         return section.area();
     }
@@ -95,6 +99,9 @@ pub fn solid_section_curves(
         });
     }
     let plane = Cut::new(origin, normal)?;
+    if let Some(section) = plane.ellipsoid(topo, solid)? {
+        return section.sample(tolerance);
+    }
     if let Some(section) = plane.half_torus(topo, solid)? {
         return section.sample(tolerance);
     }
