@@ -43,14 +43,14 @@
 //! 2. A centre segment is certified within `δ_C` of `C` at every point by
 //!    the Kantorovich theorem for the Gauss–Newton map of
 //!    `(s₁ − R, s₂ − R)`, with closed-form bounds on the supports'
-//!    derivatives ([`support`]). The unit tangent of `C` along the segment
+//!    derivatives. The unit tangent of `C` along the segment
 //!    is read as the interpolation of its end values, within a closed-form
 //!    bound on its second derivative.
 //! 3. A polynomial `σ(u, s)` places on that segment the centre each point
 //!    of the patch is compared with. The Bernstein coefficients of
 //!    `|P − W c(σ)|² − R² W²` and `(P − W c(σ)) · T(σ)` (`P/W` the patch in
 //!    homogeneous form) bound how far the patch lies from radius `R` and
-//!    from the plane square to `C` at that centre ([`bernstein`]). Together
+//!    from the plane square to `C` at that centre. Together
 //!    they bound the distance to the characteristic circle there. Every
 //!    choice of segment and `σ` gives a sound bound, so the least is kept.
 //!    The candidates are the segment between the centres solved at the
