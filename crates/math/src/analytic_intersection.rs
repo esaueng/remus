@@ -3324,8 +3324,12 @@ fn try_algebraic_intersection(
         (AnalyticSurface::Torus(t1), AnalyticSurface::Torus(t2)) => algebraic_torus_torus(t1, t2),
         (AnalyticSurface::Torus(t), AnalyticSurface::Cone(c))
         | (AnalyticSurface::Cone(c), AnalyticSurface::Torus(t)) => algebraic_torus_cone(t, c),
-        (AnalyticSurface::Cone(c), AnalyticSurface::Sphere(s))
-        | (AnalyticSurface::Sphere(s), AnalyticSurface::Cone(c)) => algebraic_cone_sphere(c, s),
+        (AnalyticSurface::Cone(c), AnalyticSurface::Sphere(s)) => {
+            algebraic_cone_sphere(c, s, v_range_a)
+        }
+        (AnalyticSurface::Sphere(s), AnalyticSurface::Cone(c)) => {
+            algebraic_cone_sphere(c, s, v_range_b)
+        }
         // Plane pairs: exact closed forms, never the marcher.
         (
             AnalyticSurface::Plane { normal: n1, d: d1 },
@@ -4277,12 +4281,60 @@ fn algebraic_torus_cone(
     Ok(Some(exact_rings_to_marched(&exacts)?))
 }
 
-/// Algebraic cone-sphere intersection for an axis-centred sphere (NURBS form
-/// for the general bounded path). Delegates to [`exact_cone_sphere`].
+/// A bounded cone starting at its apex can touch the sphere at that
+/// single point. Marching through the singularity can fit a tiny closed
+/// curve there, spuriously splitting a hemisphere. Otherwise retain the
+/// axis-centred rings or defer to the marcher.
 fn algebraic_cone_sphere(
     cone: &ConicalSurface,
     sphere: &SphericalSurface,
+    band: Option<(f64, f64)>,
 ) -> Result<Option<Vec<IntersectionCurve>>, MathError> {
+    if let Some((0.0, hi)) = band
+        && hi.is_finite()
+        && hi > 0.0
+        && let Some(power) = sphere_power_at(
+            cone.apex(),
+            sphere.center(),
+            Vec3::new(0.0, 0.0, 0.0),
+            sphere.radius(),
+        )
+    {
+        // With d = apex - centre and unit ruling g, sphere power along
+        // a ruling is power(apex) + 2v d·g + v². Bound d·g over all
+        // longitudes, reserving rounding in the unit frame, projection
+        // and trig. The opposite nappe need not be clear.
+        let d = cone.apex() - sphere.center();
+        let (sin, cos) = cone.half_angle().sin_cos();
+        let axial = d.dot(cone.axis()) * sin;
+        let spread = d.cross(cone.axis()).length() * cos + EXACT_SECTION_ANGULAR_EPS * d.length();
+        let lower = axial - spread;
+        if lower > 0.0 {
+            if power >= 0.0 {
+                return Ok(Some(Vec::new()));
+            }
+            // A real crossing wholly inside the corrector's stopping
+            // distance from the apex cannot be certified as a point.
+            if -power <= 2.0 * lower * CORRECTOR_STOP {
+                // Every ruling starts inside and moves outwards. Even
+                // the fastest one can still be inside at the trim end.
+                // Round the power gain up and reserve for the rounded
+                // magnitude of the expansion at the apex.
+                let upper = (axial + spread).next_up();
+                let gain = (hi * (2.0 * upper + hi).next_up()).next_up();
+                if gain < (-power * (1.0 - EXACT_SECTION_ANGULAR_EPS)).next_down() {
+                    return Ok(Some(Vec::new()));
+                }
+                return Err(MathError::ConvergenceFailure { iterations: 0 });
+            }
+        } else if power == 0.0 && axial + spread >= 0.0 {
+            // The second root -2 d·g can meet the singular apex. A
+            // march there cannot distinguish a point from a crossing.
+            // If all rulings enter the ball, the other root stays away
+            // from the apex and the ordinary section path still applies.
+            return Err(MathError::ConvergenceFailure { iterations: 0 });
+        }
+    }
     let Some(exacts) = exact_cone_sphere(cone, sphere)? else {
         return Ok(None);
     };
@@ -10568,6 +10620,69 @@ mod tests {
         )
         .unwrap();
         assert!(exact_torus_cone(&torus, &cone_off).unwrap().is_none());
+    }
+
+    #[test]
+    fn cone_sphere_apex_requires_a_one_sided_band_and_outgoing_rulings() {
+        let apex = Point3::new(1.0, 2.0, 3.0);
+        let cone = ConicalSurface::new(apex, Vec3::new(1.0, 2.0, 3.0), 1.0).unwrap();
+        // An oblique contact normal, with squared distance 3² + 4² = 5².
+        let sphere = SphericalSurface::new(Point3::new(1.0, -1.0, -1.0), 5.0).unwrap();
+        let wall = AnalyticSurface::Cone(&cone);
+        let ball = AnalyticSurface::Sphere(&sphere);
+        let band = Some((0.0, 12.0));
+        for (a, b, va, vb) in [(wall, ball, band, None), (ball, wall, None, band)] {
+            assert!(
+                intersect_analytic_analytic_bounded(a, b, 32, va, vb)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        // Negative v includes the other nappe, which cuts the sphere.
+        for range in [None, Some((-12.0, 0.0)), Some((-12.0, 12.0))] {
+            assert!(
+                algebraic_cone_sphere(&cone, &sphere, range)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // Turn the sphere towards the cone. The apex is still on the
+        // sphere and the second root now gives an ordinary section ring.
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let cone = ConicalSurface::new(apex, axis, std::f64::consts::FRAC_PI_4).unwrap();
+        let sphere = SphericalSurface::new(apex + axis * 2.0, 2.0).unwrap();
+        let rings = algebraic_cone_sphere(&cone, &sphere, band)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rings.len(), 1);
+        for p in &rings[0].points {
+            assert!((p.point.z() - 5.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn cone_sphere_apex_exit_beyond_trim_is_not_a_crossing() {
+        let cone = ConicalSurface::new(
+            Point3::new(0., 0., 0.),
+            Vec3::new(0., 0., 1.),
+            std::f64::consts::FRAC_PI_4,
+        )
+        .unwrap();
+        let sphere = SphericalSurface::new(Point3::new(0., 0., f64::EPSILON - 1.), 1.).unwrap();
+        let wall = AnalyticSurface::Cone(&cone);
+        let ball = AnalyticSurface::Sphere(&sphere);
+        // Along every ruling the exit is just under sqrt(2) eps.
+        for (hi, clear) in [(f64::EPSILON / 8., true), (f64::EPSILON * 2., false)] {
+            let band = Some((0., hi));
+            for (a, b, va, vb) in [(wall, ball, band, None), (ball, wall, None, band)] {
+                let result = intersect_analytic_analytic_bounded(a, b, 32, va, vb);
+                if clear {
+                    assert!(result.unwrap().is_empty());
+                } else {
+                    assert!(matches!(result, Err(MathError::ConvergenceFailure { .. })));
+                }
+            }
+        }
     }
 
     #[test]

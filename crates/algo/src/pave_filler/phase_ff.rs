@@ -9340,7 +9340,17 @@ fn sampled_v_range(
         // Sample 5 points to capture v-extremes on curved/closed edges
         for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
             let t = t0 + (t1 - t0) * frac;
-            let pt = edge.curve().evaluate_with_endpoints(t, sp, ep);
+            // At a cone apex the sign of the band endpoint selects the
+            // nappe. Reconstructing the seam end as sp + (ep - sp) can
+            // move it to either side of v = 0 after a translation.
+            let pt = if let (FaceSurface::Cone(cone), EdgeCurve::Line, 1.0) =
+                (surface, edge.curve(), t)
+                && ep == cone.apex()
+            {
+                ep
+            } else {
+                edge.curve().evaluate_with_endpoints(t, sp, ep)
+            };
             if let Some((_, v)) = surface.project_point(pt) {
                 v_min = v_min.min(v);
                 v_max = v_max.max(v);
