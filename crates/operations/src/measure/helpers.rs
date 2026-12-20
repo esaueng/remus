@@ -55,6 +55,149 @@ pub fn polar_patch(topo: &Topology, face: &Face) -> bool {
     })
 }
 
+/// A face of any trim, without holes, on the carrier of a [`polar_patch`]:
+/// a biquadratic net, one span in `u`, `u` not periodic, whose two ends of
+/// `v` each collapse to one pole, distinct, and whose every column is one
+/// rational circular arc short of a half turn about the line through the
+/// poles: square to it, centred on it, of the half angle `α` its weights
+/// state (one weight ratio `cos α` in every column, the end rows' weights
+/// equal), its ends at one radius `ρ` from it and `2ρ sin α` apart, and
+/// its middle control point where their tangents meet. All columns have
+/// the same start and end meridians in the same order. The weights alone
+/// certify no arc; the net is held to this in model units, within the
+/// rounding of its own coordinates, so the carrier is a sheet of revolution
+/// about the poles' axis. These are the pieces a cut leaves of a lemon or an apple (the
+/// sheets of a spindle torus turned from pole to pole), with a pole or
+/// without one: a cap, the rest of the body, a band between two parallels.
+///
+/// The face integrator reads such a trim on its carrier and runs the trim
+/// along a pole's whole side where it reaches one
+/// (`face_integrator::NurbsPoles`), which [`super::mass_properties`] already
+/// reads these faces by. Every edge must state its trim.
+pub fn polar_lune_face(topo: &Topology, face: &Face) -> bool {
+    let remus_topology::face::FaceSurface::Nurbs(s) = face.surface() else {
+        return false;
+    };
+    let rows = s.control_points();
+    let weights = s.weights();
+    if !face.inner_wires().is_empty()
+        || s.degree_u() != 2
+        || s.degree_v() != 2
+        || s.is_periodic_u()
+        || rows.len() != 3
+        || weights.len() != 3
+        || rows[0] == rows[2]
+    {
+        return false;
+    }
+    let (Some(&first), Some(&last)) = (rows[0].first(), rows[0].last()) else {
+        return false;
+    };
+    if first == last
+        || weights.iter().any(|w| w.len() != rows[0].len())
+        || !rows
+            .iter()
+            .all(|row| row.first() == Some(&first) && row.last() == Some(&last))
+    {
+        return false;
+    }
+    // One circular arc of the turn in every column: the middle weight a
+    // common fraction of the end weights, which agree.
+    let ratio = weights[1][0] / weights[0][0];
+    if !(ratio > 0.
+        && ratio < 1.
+        && (0..weights[0].len()).all(|j| {
+            weights[0][j] > 0.
+                && weights[2][j].to_bits() == weights[0][j].to_bits()
+                && (weights[1][j] / weights[0][j] - ratio).abs() <= 4. * f64::EPSILON
+        }))
+    {
+        return false;
+    }
+    let knots = s.knots_u();
+    if knots.len() != 6
+        || knots[..3].iter().any(|k| k.to_bits() != knots[0].to_bits())
+        || knots[3..].iter().any(|k| k.to_bits() != knots[5].to_bits())
+        || !revolves_about_poles(rows, ratio)
+    {
+        return false;
+    }
+    let Ok(wire) = topo.wire(face.outer_wire()) else {
+        return false;
+    };
+    wire.is_closed()
+        && wire.edges().iter().all(|oe| {
+            topo.edge(oe.edge())
+                .is_ok_and(|e| e.strict_domain().is_ok())
+        })
+}
+
+/// Whether every column `(P₀, P₁, P₂)` of a three-row net whose rows all
+/// start at one pole and end at another is the circular arc of half angle
+/// `α` (`cos α = ratio`) about the line through the poles: the three points
+/// at one height along it, `P₀` and `P₂` at one radius `ρ`, `2ρ sin α` apart,
+/// and `P₁` where the arc's end tangents meet (`2 cos²α · r₁ = r₀ + r₂` for
+/// the radial parts `rₖ`). Every comparison is a length, allowed the
+/// rounding of the net's coordinates (a placed copy keeps its reading), and
+/// some column must stand off the axis by more than that.
+fn revolves_about_poles(rows: &[Vec<Point3>], ratio: f64) -> bool {
+    let (Some(&a), Some(&b)) = (rows[0].first(), rows[0].last()) else {
+        return false;
+    };
+    let size = rows
+        .iter()
+        .flatten()
+        .flat_map(|p| p.0)
+        .fold(0.0_f64, |m, c| m.max(c.abs()));
+    let slack = 256.0 * f64::EPSILON * size;
+    let Ok(axis) = (b - a).normalize() else {
+        return false;
+    };
+    if (b - a).length() <= slack {
+        return false;
+    }
+    let sine = (1.0 - ratio * ratio).max(0.0).sqrt();
+    // Compare the end directions to the widest arc. A twist of a single
+    // column or reversing its turn preserves all the individual arc tests.
+    let split = |p: Point3| {
+        let along = (p - a).dot(axis);
+        (along, (p - a) - axis * along)
+    };
+    let Some((j, widest)) = rows[0]
+        .iter()
+        .enumerate()
+        .map(|(j, &p)| (j, split(p).1.length()))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+    else {
+        return false;
+    };
+    let Some(&last) = rows[2].get(j) else {
+        return false;
+    };
+    if !widest.is_finite() || widest <= 16.0 * slack {
+        return false;
+    }
+    let start = split(rows[0][j]).1;
+    let end = split(last).1;
+    let columns = rows[0].len();
+    (0..columns).all(|j| {
+        let (Some(&p0), Some(&p1), Some(&p2)) = (rows[0].get(j), rows[1].get(j), rows[2].get(j))
+        else {
+            return false;
+        };
+        let ((h0, r0), (h1, r1), (h2, r2)) = (split(p0), split(p1), split(p2));
+        let rho = r0.length();
+        let scale = rho / widest;
+        (h1 - h0).abs() <= slack
+            && (h2 - h0).abs() <= slack
+            && (r0 - start * scale).length() <= 4.0 * slack
+            && (r2 - end * scale).length() <= 4.0 * slack
+            && (r2.length() - rho).abs() <= slack
+            && ((r2 - r0).length() - 2.0 * rho * sine).abs() <= slack
+            && (r1 * (2.0 * ratio * ratio) - (r0 + r2)).length() <= 4.0 * slack
+    })
+}
+
 /// A pole-to-parallel patch built by splitting a complete polar
 /// sector. Both meridians and the entire remaining parallel are the
 /// exact rows and column. The integrator independently checks the wire.

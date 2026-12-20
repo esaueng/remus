@@ -3561,6 +3561,57 @@ fn solid_volume_uncached(
         return Ok(v);
     }
 
+    // A lemon or apple cut by planes: its pieces are planar faces and trims
+    // of its polar lunes. The whole-solid mesh opens at a pole a cut passes
+    // near, and its unchecked reading took a 1.85e-6 cap for the whole lemon
+    // (57.297); closed, it chords the meridians. The face integrals read the
+    // trims on their carriers, as `mass_properties` does, and a refusal of
+    // theirs is reported. A body of whole pole-to-pole patches, uncut, keeps
+    // its own route below.
+    if let Ok(shell) = topo.shell(topo.solid(solid)?.outer_shell())
+        && shell.faces().iter().any(|&id| {
+            topo.face(id)
+                .is_ok_and(|f| super::helpers::polar_lune_face(topo, f))
+        })
+        && {
+            let faces = remus_topology::explorer::solid_faces(topo, solid)?;
+            faces.iter().all(|&id| {
+                topo.face(id).is_ok_and(|f| {
+                    matches!(f.surface(), FaceSurface::Plane { .. })
+                        || super::helpers::polar_lune_face(topo, f)
+                })
+            }) && !faces.iter().all(|&id| {
+                topo.face(id)
+                    .is_ok_and(|f| super::helpers::polar_patch(topo, f))
+            })
+        }
+    {
+        if let Some(v) = qualified_face_integral_volume(topo, solid)? {
+            vol_trace(|| format!("planes and polar lune trims: qualified face integrals -> {v}"));
+            return Ok(v);
+        }
+        // Declined (a cap 1e-4 below a lemon's pole closes to 7.9e-5 of its
+        // area): its whole-solid mesh is read only where it lies within the
+        // body's box. Past it the mesher has skinned whole carriers instead of
+        // the trims (that cap meshed as the whole lemon, 57.2976 for
+        // 1.875e-12), and the body takes the exact fallback of an open mesh.
+        let why = "planes and polar lune trims";
+        let mesh = whole_solid_mesh(topo, solid, deflection)?;
+        let within = super::solid_bounding_box(topo, solid).is_ok_and(|aabb| {
+            let aabb = aabb.expanded(deflection.max(1e-9 * (aabb.max - aabb.min).length()));
+            mesh.positions.iter().all(|&p| aabb.contains_point(p))
+        });
+        if !within {
+            let v = open_mesh_exact_volume(topo, solid, why)?;
+            vol_trace(|| format!("{why}: mesh leaves the body's box -> exact fallback {v}"));
+            return Ok(v);
+        }
+        return match closed_mesh_or_exact_volume(topo, solid, &mesh, why)? {
+            Some(v) => Ok(v),
+            None => open_mesh_exact_volume(topo, solid, why),
+        };
+    }
+
     // For solids with faces that have inner wires (holes from boolean ops)
     // or reversed non-planar faces (inner walls from shell/boolean operations),
     // use direct per-face tessellation with signed-volume summation.

@@ -836,9 +836,41 @@ fn polar_pair_equatorial_contact_is_independent_of_seam() {
     }
 }
 
+/// The part of the spindle `segment(.., d, r, ..)` turned whole that lies
+/// above `z = z0` (`0 ≤ z0 < r`, past the poles only for an apple), in
+/// closed form: its volume, the area of the spindle's skin above the plane,
+/// and the area of the plane's section (a disc below the poles, a ring
+/// between the apple's two sheets above them).
+fn spindle_above(d: f64, r: f64, z0: f64) -> (f64, f64, f64) {
+    let h = (r * r - d * d).sqrt();
+    let s = |z: f64| (r * r - z * z).sqrt();
+    // π∫(d + s)² dz: discs out to the outer sheet.
+    let discs =
+        |z: f64| (d * d + r * r) * z - z.powi(3) / 3. + d * (z * s(z) + r * r * (z / r).asin());
+    // π∫(d + s)² − (d − s)² dz from `z` to `r`: rings between the sheets.
+    let rings = |z: f64| 2. * PI * d * (r * r * (z / r).acos() - z * s(z));
+    // 2π∫ρ r dt along the meridian `(d + r cos t, r sin t)`.
+    let skin = |t0: f64, t1: f64| 2. * PI * r * (d * (t1 - t0) + r * (t1.sin() - t0.sin()));
+    let t0 = (z0 / r).asin();
+    if z0 < h {
+        let above_poles = if d > 0. { rings(h) } else { 0. };
+        (
+            PI * (discs(h) - discs(z0)) + above_poles,
+            skin(t0, (-d / r).acos()),
+            PI * (d + s(z0)).powi(2),
+        )
+    } else {
+        (rings(z0), skin(t0, PI - t0), 4. * PI * d * s(z0))
+    }
+}
+
 /// A lemon (the inner sheet of a spindle torus) and an apple (its outer
 /// sheet) cut by a box square to the axis just past either pole. Every
-/// piece that keeps a pole is read along the pole's whole side.
+/// piece that keeps a pole is read along the pole's whole side, by the
+/// mass properties and by the volume and area measures alike: the measures
+/// once read a lemon's 1.85e-6 cap as the whole lemon (57.297) off an open
+/// mesh, and the skins 8.8e-4 (a lemon less its cap) and 2.8e-5 (an
+/// apple's ring above its pole) short off inscribed meshes.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn spindle_pieces_keeping_a_pole_conserve_material() {
@@ -848,12 +880,7 @@ fn spindle_pieces_keeping_a_pole_conserve_material() {
     };
     use remus_math::mat::Mat4;
     let (r, a, h, e) = (5_f64, 3_f64, 4_f64, 1e-2);
-    // π∫(√(r² − z²) − a)² dz, the lemon's slices.
-    let g = |z: f64| {
-        (r * r + a * a) * z
-            - z.powi(3) / 3.
-            - a * (z * (r * r - z * z).sqrt() + r * r * (z / r).asin())
-    };
+    let opts = measure::mass_properties_default_options();
     let tilted = (
         Point3::new(-2.5, 3.8, -2.),
         Vec3::new(0.45, -0.6, -0.65),
@@ -889,29 +916,464 @@ fn spindle_pieces_keeping_a_pole_conserve_material() {
             crate::transform::transform_solid(&mut t, block, &m).unwrap();
             let alpha = (r * r - d * d).sqrt().atan2(-d);
             let full = 2. * PI * (d * (r * r * alpha + d * h) + 2. * h.powi(3) / 3.);
-            let part = if lemon {
-                PI * (g(h) - g(z0))
-            } else {
-                2. * PI * a * (r * r * (z0 / r).acos() - z0 * (r * r - z0 * z0).sqrt())
-            };
+            let skin = 4. * PI * r * (alpha * d + h);
+            let (part, cap, lid) = spindle_above(d, r, z0);
+            if lemon {
+                // The slices of the test as first written.
+                let g = |z: f64| {
+                    (r * r + a * a) * z
+                        - z.powi(3) / 3.
+                        - a * (z * (r * r - z * z).sqrt() + r * r * (z / r).asin())
+                };
+                assert!((part - PI * (g(h) - g(z0))).abs() < 1e-12);
+            }
+            assert!((2. * spindle_above(d, r, 0.).0 - full).abs() < 1e-12 * full);
+            assert!((2. * spindle_above(d, r, 0.).1 - skin).abs() < 1e-12 * skin);
             let cube = 18. * 18. * (zt - zb);
+            let walls = 2. * (18. * 18. + 2. * 18. * (zt - zb));
             let mut cases = vec![
-                (Intersect, body, block, part),
-                (Cut, body, block, full - part),
-                (Cut, block, body, cube - part),
+                (Intersect, body, block, part, cap + lid),
+                (Cut, body, block, full - part, skin - cap + lid),
+                (Cut, block, body, cube - part, walls - lid + cap),
             ];
             if lemon {
-                cases.push((Fuse, body, block, full + cube - part));
+                cases.push((
+                    Fuse,
+                    body,
+                    block,
+                    full + cube - part,
+                    skin - cap + walls - lid,
+                ));
             }
-            for (op, lhs, rhs, expected) in cases {
+            for (op, lhs, rhs, expected, area) in cases {
                 let s = boolean(&mut t, op, lhs, rhs).unwrap();
                 let report = validate::validate_solid(&t, s).unwrap();
                 assert!(report.issues.is_empty(), "{op:?} d={d} {report:?}");
                 let mass = measure::mass_properties(&t, s).unwrap().mass;
+                let volume = measure::solid_volume(&t, s, 0.01).unwrap();
+                for (route, got) in [("mass", mass), ("volume", volume)] {
+                    assert!(
+                        (got - expected).abs() < 1e-8 * full.max(expected),
+                        "{route} {op:?} d={d} sign={sign}: {got} vs {expected}"
+                    );
+                }
+                let measured = measure::solid_surface_area(&t, s, 0.01).unwrap();
+                let integrated = remus_check::properties::solid_area(&t, s, &opts).unwrap();
+                for (route, got) in [("area", measured), ("check area", integrated)] {
+                    assert!(
+                        (got - area).abs() < 1e-6 * area,
+                        "{route} {op:?} d={d} sign={sign}: {got} vs {area}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Cuts of a lemon and an apple away from their poles, square to the axis
+/// (through the lemon, through an apple's ring above its pole), read on the
+/// measures' integral route like the cuts past a pole, also once the piece
+/// is turned and carried far from the origin. Every curved face of a piece
+/// is a trim of the spindle's lunes; a box face is not.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn spindle_cuts_away_from_the_poles_measure_on_their_trims() {
+    use crate::boolean::{
+        BooleanOp::{Cut, Intersect},
+        boolean,
+    };
+    use remus_math::mat::Mat4;
+    let r = 5_f64;
+    let far = Mat4::translation(1e5, -2e5, 7e4)
+        * crate::transform::rotation_degrees(Vec3::new(1., 2., 2.), 40., Point3::new(0., 0., 0.))
+            .unwrap();
+    for (k, (o, x, z)) in spindle_frames().into_iter().enumerate() {
+        let y = z.cross(x);
+        // Below the plane for the second frame: the other pole's side.
+        let sign = if k == 0 { 1. } else { -1. };
+        for (d, z0) in [(-3_f64, 1.5_f64), (-3., 3.), (3., 4.1), (3., 4.3)] {
+            let mut t = Topology::new();
+            let f = segment(&mut t, o, x, z, d, r, false);
+            let body = revolve(&mut t, f, o, z, 2. * PI).unwrap();
+            let (zb, zt) = if sign > 0. { (z0, 9.) } else { (-9., -z0) };
+            let p = o - x * 9. - y * 9. + z * zb;
+            let m = Mat4(std::array::from_fn(|i| {
+                if i == 3 {
+                    [0., 0., 0., 1.]
+                } else {
+                    [x.0[i], y.0[i], z.0[i], p.0[i]]
+                }
+            }));
+            let block = crate::primitives::make_box(&mut t, 18., 18., zt - zb).unwrap();
+            crate::transform::transform_solid(&mut t, block, &m).unwrap();
+            let (full, skin, _) = spindle_above(d, r, 0.);
+            let (full, skin) = (2. * full, 2. * skin);
+            let (part, cap, lid) = spindle_above(d, r, z0);
+            for (op, expected, area) in [
+                (Intersect, part, cap + lid),
+                (Cut, full - part, skin - cap + lid),
+            ] {
+                // The far placement can already fail in the exact Boolean.
+                // Still measure every result it produces. Both original
+                // frames must build and are also measured after placement.
+                let s = match boolean(&mut t, op, body, block) {
+                    Err(crate::OperationsError::ExactOnlyUnattainable) if k == 2 => continue,
+                    result => result.unwrap(),
+                };
+                for id in remus_topology::explorer::solid_faces(&t, s).unwrap() {
+                    let face = t.face(id).unwrap();
+                    assert_eq!(
+                        crate::measure::helpers::polar_lune_face(&t, face),
+                        !matches!(face.surface(), FaceSurface::Plane { .. })
+                    );
+                }
+                for placed in [false, true] {
+                    if placed {
+                        crate::transform::transform_solid(&mut t, s, &far).unwrap();
+                    }
+                    let volume = measure::solid_volume(&t, s, 0.01).unwrap();
+                    let mass = measure::mass_properties(&t, s).unwrap().mass;
+                    for got in [volume, mass] {
+                        assert!(
+                            (got - expected).abs() < 1e-8 * full,
+                            "{op:?} d={d} z0={z0} placed={placed}: {got} vs {expected}"
+                        );
+                    }
+                    let measured = measure::solid_surface_area(&t, s, 0.01).unwrap();
+                    assert!(
+                        (measured - area).abs() < 1e-6 * area,
+                        "{op:?} d={d} z0={z0} placed={placed}: {measured} vs {area}"
+                    );
+                }
+            }
+            for id in remus_topology::explorer::solid_faces(&t, block).unwrap() {
+                assert!(!crate::measure::helpers::polar_lune_face(
+                    &t,
+                    t.face(id).unwrap()
+                ));
+            }
+        }
+    }
+}
+
+/// A change to one control point of a net, by row and column.
+type NetEdit<'a> = dyn Fn(usize, usize, Point3) -> Point3 + 'a;
+
+/// Each turned lune of a lemon and an apple is a sheet of revolution about
+/// its poles' axis, as built and placed far from the origin. A net with the
+/// same weights, knots, poles and wire whose columns are no longer circular
+/// arcs about that axis (the middle row moved off the arcs' tangents along
+/// the axis or out of it, the last row stretched out of the radius or turned
+/// past the weights' angle, the whole net stretched across the axis) is not:
+/// weights alone certify no arc.
+#[test]
+fn polar_lune_carriers_are_held_to_arcs_about_the_poles() {
+    use remus_math::mat::Mat4;
+    let far = Mat4::translation(1e5, -2e5, 7e4)
+        * crate::transform::rotation_degrees(Vec3::new(1., 2., 2.), 40., Point3::new(0., 0., 0.))
+            .unwrap();
+    for (o, x, z) in spindle_frames() {
+        for d in [-3_f64, 3.] {
+            let mut t = Topology::new();
+            let f = segment(&mut t, o, x, z, d, 5., false);
+            let body = revolve(&mut t, f, o, z, 2. * PI).unwrap();
+            for placed in [false, true] {
+                if placed {
+                    crate::transform::transform_solid(&mut t, body, &far).unwrap();
+                }
+                for id in remus_topology::explorer::solid_faces(&t, body).unwrap() {
+                    let face = t.face(id).unwrap();
+                    assert!(crate::measure::helpers::polar_patch(&t, face));
+                    assert!(
+                        crate::measure::helpers::polar_lune_face(&t, face),
+                        "d={d} placed={placed}"
+                    );
+                    let FaceSurface::Nurbs(s) = face.surface() else {
+                        unreachable!()
+                    };
+                    let rows = s.control_points();
+                    let (a, b) = (rows[0][0], *rows[0].last().unwrap());
+                    let axis = (b - a).normalize().unwrap();
+                    let m = rows[0].len() / 2;
+                    let radial = |p: Point3| (p - a) - axis * (p - a).dot(axis);
+                    let out = radial(rows[0][m]).normalize().unwrap();
+                    let side = axis.cross(out);
+                    let rebuilt = |edit: &NetEdit<'_>| {
+                        let net: Vec<Vec<Point3>> = (0..3)
+                            .map(|i| (0..rows[i].len()).map(|j| edit(i, j, rows[i][j])).collect())
+                            .collect();
+                        let surface = remus_math::nurbs::NurbsSurface::new(
+                            2,
+                            2,
+                            s.knots_u().to_vec(),
+                            s.knots_v().to_vec(),
+                            net,
+                            s.weights().to_vec(),
+                        )
+                        .unwrap();
+                        Face::new(face.outer_wire(), vec![], FaceSurface::Nurbs(surface))
+                    };
+                    let unchanged = rebuilt(&|_, _, p| p);
+                    assert!(crate::measure::helpers::polar_lune_face(&t, &unchanged));
+                    // The radius at which a column of the last row stands.
+                    let rho = |p: Point3| radial(p).length();
+                    let edits: [(&str, &NetEdit<'_>); 7] = [
+                        ("one arc twisted about the axis", &|_, j, p| {
+                            if j != m {
+                                return p;
+                            }
+                            let r = radial(p);
+                            let (sin, cos) = 1e-3_f64.sin_cos();
+                            p + r * (cos - 1.0) + axis.cross(r) * sin
+                        }),
+                        ("one arc turns the other way", &|_, j, p| {
+                            if j == m {
+                                p - side * (2.0 * radial(p).dot(side))
+                            } else {
+                                p
+                            }
+                        }),
+                        ("middle row along the axis", &|i, j, p| {
+                            if i == 1 && j == m { p + axis * 1e-3 } else { p }
+                        }),
+                        ("middle row out of the axis", &|i, j, p| {
+                            if i == 1 && j == m { p + out * 1e-3 } else { p }
+                        }),
+                        ("last row out of the radius", &|i, j, p| {
+                            if i == 2 && j == m {
+                                p + radial(p) * (1e-3 / rho(p))
+                            } else {
+                                p
+                            }
+                        }),
+                        ("last row past the angle", &|i, j, p| {
+                            if i == 2 && j == m { p + side * 1e-3 } else { p }
+                        }),
+                        ("whole net stretched across the axis", &|_, _, p| {
+                            p + out * (radial(p).dot(out) * 0.25)
+                        }),
+                    ];
+                    for (what, edit) in edits {
+                        assert!(
+                            !crate::measure::helpers::polar_lune_face(&t, &rebuilt(edit)),
+                            "{what}: d={d} placed={placed}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The part of the spindle `segment(.., d, r, ..)` turned whole that lies
+/// above the plane `z = z0 + x tan θ` (`0 < θ < π/2`) of its frame, by
+/// adaptive Simpson quadrature of closed-form slices: its volume (each
+/// slice of the disc, or of the apple's ring past its poles, on the side
+/// `x < (z − z0) / tan θ`) and the area of its skin there (each parallel's
+/// arc on that side).
+fn spindle_above_oblique(d: f64, r: f64, z0: f64, theta: f64) -> (f64, f64) {
+    fn simpson(
+        f: &dyn Fn(f64) -> f64,
+        a: f64,
+        b: f64,
+        fa: f64,
+        fm: f64,
+        fb: f64,
+        depth: u32,
+    ) -> f64 {
+        let m = 0.5 * (a + b);
+        let (lm, rm) = (f(0.5 * (a + m)), f(0.5 * (m + b)));
+        let whole = (b - a) / 6. * (fa + 4. * fm + fb);
+        let halves = (b - a) / 12. * (fa + 4. * lm + 2. * fm + 4. * rm + fb);
+        // Stop at the rounding of the samples (no deeper split helps) or
+        // well below the measures' own accuracy.
+        let noise = (1e-13 + 64. * f64::EPSILON * (fa.abs() + 4. * fm.abs() + fb.abs())) * (b - a);
+        if depth == 0 || (halves - whole).abs() <= noise {
+            halves + (halves - whole) / 15.
+        } else {
+            simpson(f, a, m, fa, lm, fm, depth - 1) + simpson(f, m, b, fm, rm, fb, depth - 1)
+        }
+    }
+    let integrate = |f: &dyn Fn(f64) -> f64, a: f64, b: f64| {
+        // Many first cells, so no kink hides between the first samples.
+        let n = 512_u32;
+        (0..n)
+            .map(|k| {
+                let at = |k: u32| a + (b - a) * f64::from(k) / f64::from(n);
+                let (lo, hi) = (at(k), at(k + 1));
+                simpson(f, lo, hi, f(lo), f(0.5 * (lo + hi)), f(hi), 30)
+            })
+            .sum::<f64>()
+    };
+    let tan = theta.tan();
+    let h = (r * r - d * d).sqrt();
+    // Area of the disc of radius `rho` on the side `x < c`.
+    let disc = |rho: f64, c: f64| {
+        if rho <= 0. || c <= -rho {
+            0.
+        } else if c >= rho {
+            PI * rho * rho
+        } else {
+            PI * rho * rho - (rho * rho * (c / rho).acos() - c * (rho * rho - c * c).sqrt())
+        }
+    };
+    let top = if d > 0. { r } else { h };
+    let volume = integrate(
+        &|z: f64| {
+            let s = (r * r - z * z).max(0.).sqrt();
+            let c = (z - z0) / tan;
+            let inner = if d > 0. && z.abs() > h { d - s } else { 0. };
+            disc(d + s, c) - disc(inner, c)
+        },
+        -top,
+        top,
+    );
+    let alpha = (-d / r).acos();
+    let skin = integrate(
+        &|t: f64| {
+            let rho = d + r * t.cos();
+            if rho <= 0. {
+                return 0.;
+            }
+            let c = (r * t.sin() - z0) / tan;
+            let off = (c / rho).clamp(-1., 1.).acos();
+            rho * r * (2. * PI - 2. * off)
+        },
+        -alpha,
+        alpha,
+    );
+    (volume, skin)
+}
+
+/// A lemon and an apple cut square to their axis a hair past a pole (a cap
+/// 1e-4 tall below the lemon's, a ring 1e-4 above the apple's) and by
+/// planes oblique to it near and through a pole. Every piece the boolean
+/// builds is read by `solid_volume`, `mass_properties` and its lune trims'
+/// `face_area` against closed-form slices (the oblique ones by adaptive
+/// quadrature), and the whole bodies keep their whole-patch readings. The
+/// thin lemon cap once read as the whole lemon (57.2976 for 1.875e-12): its
+/// face integrals close to only 7.9e-5 of its area and decline, and the
+/// whole-solid mesh at its deflection skinned the whole carriers. It reads
+/// within 1 % (the pole's linear tolerance is 6e-4 of its slant height).
+/// Square cuts in the plain frame must build; the exact booleans refuse
+/// every oblique cut today, and the thin lemon cap in the tilted frame, so
+/// those are measured once they build.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn spindle_thin_and_oblique_cuts_measure_on_their_trims() {
+    use crate::boolean::{
+        BooleanOp::{Cut, Intersect},
+        boolean,
+    };
+    use remus_math::mat::Mat4;
+    let r = 5_f64;
+    // The oblique reference tends to the square closed form as θ → 0.
+    for (d, z0) in [(-3_f64, 3.5_f64), (3., 4.5), (3., 2.)] {
+        let (v, a) = spindle_above_oblique(d, r, z0, 1e-9);
+        let (cv, ca, _) = spindle_above(d, r, z0);
+        assert!(
+            (v - cv).abs() < 1e-7 * cv && (a - ca).abs() < 1e-7 * ca,
+            "{v} {cv} {a} {ca}"
+        );
+    }
+    for (k, (o, x, z)) in spindle_frames().into_iter().enumerate() {
+        let y = z.cross(x);
+        for d in [-3_f64, 3.] {
+            let h = (r * r - d * d).sqrt();
+            let (full, skin, _) = spindle_above(d, r, 0.);
+            let (full, skin) = (2. * full, 2. * skin);
+            // The whole body: its patches' own route, and its lunes' areas.
+            {
+                let mut t = Topology::new();
+                let f = segment(&mut t, o, x, z, d, r, false);
+                let body = revolve(&mut t, f, o, z, 2. * PI).unwrap();
+                let volume = measure::solid_volume(&t, body, 0.01).unwrap();
                 assert!(
-                    (mass - expected).abs() < 1e-8 * full.max(expected),
-                    "{op:?} d={d} sign={sign}: {mass} vs {expected}"
+                    (volume - full).abs() < 1e-8 * full,
+                    "whole d={d}: {volume} vs {full}"
                 );
+                let area = measure::solid_surface_area(&t, body, 0.01).unwrap();
+                assert!(
+                    (area - skin).abs() < 1e-8 * skin,
+                    "whole d={d}: {area} vs {skin}"
+                );
+            }
+            // (z0, θ, volume and skin above the plane); θ = 0 is square.
+            let thin = if d < 0. { h - 1e-4 } else { h + 1e-4 };
+            let (v, a, _) = spindle_above(d, r, thin);
+            let mut cuts = vec![(thin, 0_f64, v, a)];
+            // A lemon's tip is a cone 37° off the plane square to its axis: a
+            // shallower plane through its pole only touches it.
+            let oblique: &[(f64, f64)] = if d < 0. {
+                &[(h - 0.05, 20.), (h, 60.), (h + 0.05, 60.)]
+            } else {
+                &[(h - 0.05, 20.), (h, 20.), (h, 60.)]
+            };
+            for &(z0, degrees) in oblique {
+                let (v, a) = spindle_above_oblique(d, r, z0, degrees.to_radians());
+                cuts.push((z0, degrees.to_radians(), v, a));
+            }
+            for (z0, theta, part, cap) in cuts {
+                let must_build = k == 0 && theta < 1e-12;
+                let mut t = Topology::new();
+                let f = segment(&mut t, o, x, z, d, r, false);
+                let body = revolve(&mut t, f, o, z, 2. * PI).unwrap();
+                // The box's own frame: its bottom on the plane through `z0`
+                // on the axis, tilted by θ about `y`.
+                let ex = x * theta.cos() + z * theta.sin();
+                let ez = z * theta.cos() - x * theta.sin();
+                let p = o + z * z0 - ex * 15. - y * 15.;
+                let m = Mat4(std::array::from_fn(|i| {
+                    if i == 3 {
+                        [0., 0., 0., 1.]
+                    } else {
+                        [ex.0[i], y.0[i], ez.0[i], p.0[i]]
+                    }
+                }));
+                let block = crate::primitives::make_box(&mut t, 30., 30., 30.).unwrap();
+                crate::transform::transform_solid(&mut t, block, &m).unwrap();
+                for (op, expected, lunes) in
+                    [(Intersect, part, cap), (Cut, full - part, skin - cap)]
+                {
+                    let case = format!("{op:?} d={d} z0={z0} θ={theta}");
+                    let s = match boolean(&mut t, op, body, block) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            assert!(!must_build, "{case}: {e}");
+                            continue;
+                        }
+                    };
+                    let report = validate::validate_solid(&t, s).unwrap();
+                    assert!(report.issues.is_empty(), "{case} {report:?}");
+                    // The thin lemon cap is read to the pole's tolerance;
+                    // everything else to the integrals' own accuracy.
+                    let (volume_tol, area_tol) = if expected < 1e-9 {
+                        (1e-2, 1e-3)
+                    } else {
+                        (1e-7, 1e-6)
+                    };
+                    let volume = measure::solid_volume(&t, s, 0.01).unwrap();
+                    let mass = measure::mass_properties(&t, s).unwrap().mass;
+                    for (route, got) in [("volume", volume), ("mass", mass)] {
+                        assert!(
+                            (got - expected).abs() < volume_tol * expected,
+                            "{route} {case}: {got} vs {expected}"
+                        );
+                    }
+                    let mut curved = 0.;
+                    for id in remus_topology::explorer::solid_faces(&t, s).unwrap() {
+                        let face = t.face(id).unwrap();
+                        if matches!(face.surface(), FaceSurface::Plane { .. }) {
+                            continue;
+                        }
+                        assert!(crate::measure::helpers::polar_lune_face(&t, face), "{case}");
+                        curved += measure::face_area(&t, id, 0.01).unwrap();
+                    }
+                    assert!(
+                        (curved - lunes).abs() < area_tol * lunes,
+                        "area {case}: {curved} vs {lunes}"
+                    );
+                }
             }
         }
     }
