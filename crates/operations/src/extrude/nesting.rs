@@ -12,9 +12,18 @@ pub(super) fn containment_error(
     face: FaceId,
     linear: f64,
 ) -> Option<crate::OperationsError> {
+    labelled_containment_error(topo, face, linear, "extrude profile")
+}
+
+fn labelled_containment_error(
+    topo: &Topology,
+    face: FaceId,
+    linear: f64,
+    label: &str,
+) -> Option<crate::OperationsError> {
     face_loop_containment_defect(topo, face, linear).map(|defect| {
         crate::OperationsError::InvalidInput {
-            reason: format!("extrude profile: {defect}"),
+            reason: format!("{label}: {defect}"),
         }
     })
 }
@@ -27,7 +36,20 @@ pub(super) fn check_boundaries(
     normal: Vec3,
     linear: f64,
 ) -> Result<(), crate::OperationsError> {
-    if let Some(error) = containment_error(topo, face, linear) {
+    check_profile_boundaries(topo, face, normal, linear, "extrude profile")
+}
+
+/// [`check_boundaries`] for another sweep of a planar profile, with its
+/// errors named by `label`. Trims must already be authoritative.
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn check_profile_boundaries(
+    topo: &Topology,
+    face: FaceId,
+    normal: Vec3,
+    linear: f64,
+    label: &str,
+) -> Result<(), crate::OperationsError> {
+    if let Some(error) = labelled_containment_error(topo, face, linear, label) {
         return Err(error);
     }
     let data = topo.face(face)?;
@@ -37,6 +59,7 @@ pub(super) fn check_boundaries(
     }
     let mut spans = Vec::with_capacity(capacity);
     let mut boxes = Vec::with_capacity(capacity);
+    let arc_label = format!("{label} arc");
     for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
         let edges = topo.wire(wire)?.edges();
         for (index, oe) in edges.iter().enumerate() {
@@ -58,7 +81,7 @@ pub(super) fn check_boundaries(
                     (Span::Line(a, b, continuation), Aabb3::from_points([a, b]))
                 }
                 EdgeCurve::Circle(c) => {
-                    let (a, b) = super::source_curve_domain(edge, "extrude profile arc")?;
+                    let (a, b) = super::source_curve_domain(edge, &arc_label)?;
                     (
                         Span::Arc(ArcSpan {
                             c,
@@ -107,7 +130,7 @@ pub(super) fn check_boundaries(
     };
     if invalid {
         return Err(crate::OperationsError::InvalidInput {
-            reason: "extrude profile contains crossing or retraced edges".into(),
+            reason: format!("{label} contains crossing or retraced edges"),
         });
     }
     Ok(())

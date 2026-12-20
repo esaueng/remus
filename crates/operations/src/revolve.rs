@@ -1691,7 +1691,9 @@ fn profile_chart_is_ccw(pts: &[Point3], axis_origin: Point3, axis: Vec3) -> Opti
 /// Returns an error if the axis is zero-length, the angle is out of range, or a
 /// partial revolution is requested for a non-planar profile boundary. A full
 /// turn of a spline meridian closed by a chord is refused if the kernel
-/// cannot preserve the meridian.
+/// cannot preserve the meridian. A planar profile whose line and arc
+/// boundaries are proven to cross or retrace each other, or with a hole
+/// reaching outside its outline, is invalid input.
 pub fn revolve(
     topo: &mut Topology,
     face: FaceId,
@@ -1730,8 +1732,9 @@ pub struct RevolveEntityEvolution {
 ///
 /// # Errors
 ///
-/// Returns an input error for invalid axis/angle, a typed unsupported error
-/// outside the declared history domain, or the construction/validation error.
+/// Returns an input error for invalid axis/angle or a profile proven to
+/// cross itself, a typed unsupported error outside the declared history
+/// domain, or the construction/validation error.
 pub fn revolve_with_entity_evolution(
     topo: &mut Topology,
     face: FaceId,
@@ -1766,6 +1769,14 @@ pub fn revolve_with_entity_evolution(
                 .into(),
         };
         let full = angle_radians >= 2.0f64.mul_add(PI, -tolerance.angular);
+        // A full-turn planar hole-free straight-edge profile is in the
+        // declared domain whatever the planner reads from it: one proven to
+        // cross itself (a bowtie whose lobes cancel to zero area included)
+        // is invalid input, as on the legacy entry. Lines are read from
+        // their vertices, so no domain needs normalizing first.
+        if full && straight_planar_hole_free(topo, face)? {
+            refuse_crossing_profile(topo, face, tolerance.linear)?;
+        }
         let Some(plan) =
             analytic_full_revolution_plan(topo, face, axis_origin, axis, axis_direction, full)?
         else {
@@ -1834,6 +1845,87 @@ pub fn revolve_with_entity_evolution(
     })
 }
 
+/// Holes that cross, or lie outside the outline, leave the nesting
+/// uncertified; a nested profile is refused as unsupported. Either refusal
+/// yields to a proof that the boundary bounds no region, read on the trims
+/// the construction would normalize (the caller's transaction rolls them
+/// back). Without that proof, or with domains that cannot be normalized,
+/// the refusal stands.
+fn invalid_or_refusal(
+    topo: &mut Topology,
+    face: FaceId,
+    refusal: crate::OperationsError,
+) -> crate::OperationsError {
+    if !matches!(refusal, crate::OperationsError::Unsupported { .. }) {
+        return refusal;
+    }
+    let Ok(data) = topo.face(face) else {
+        return refusal;
+    };
+    let wires: Vec<_> = std::iter::once(data.outer_wire())
+        .chain(data.inner_wires().iter().copied())
+        .collect();
+    let mut edges = Vec::new();
+    for wire in wires {
+        let Ok(wire) = topo.wire(wire) else {
+            return refusal;
+        };
+        edges.extend(wire.edges().iter().map(OrientedEdge::edge));
+    }
+    for edge in edges {
+        if crate::normalize_legacy_edge_domain(topo, edge, "revolve raw profile edge").is_err() {
+            return refusal;
+        }
+    }
+    match refuse_crossing_profile(topo, face, Tolerance::new().linear) {
+        Err(invalid @ crate::OperationsError::InvalidInput { .. }) => invalid,
+        Ok(()) | Err(_) => refusal,
+    }
+}
+
+/// A planar face with no holes whose outline is lines alone: the history
+/// entry's declared profile domain, before any planner reading.
+fn straight_planar_hole_free(
+    topo: &Topology,
+    face: FaceId,
+) -> Result<bool, crate::OperationsError> {
+    let data = topo.face(face)?;
+    if !matches!(data.surface(), FaceSurface::Plane { .. }) || !data.inner_wires().is_empty() {
+        return Ok(false);
+    }
+    for oe in topo.wire(data.outer_wire())?.edges() {
+        if !matches!(topo.edge(oe.edge())?.curve(), EdgeCurve::Line) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A planar boundary proven to cross or retrace itself, or a hole reaching
+/// outside the outline, bounds no region to sweep. Read on the
+/// authoritative trims, before any path builds from them; contacts and
+/// curves the check cannot resolve are left to the construction.
+fn refuse_crossing_profile(
+    topo: &Topology,
+    face: FaceId,
+    linear: f64,
+) -> Result<(), crate::OperationsError> {
+    match topo.face(face)?.surface() {
+        FaceSurface::Plane { normal, .. } => crate::extrude::nesting::check_profile_boundaries(
+            topo,
+            face,
+            *normal,
+            linear,
+            "revolve profile",
+        ),
+        FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => Ok(()),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn revolve_impl(
     topo: &mut Topology,
@@ -1842,7 +1934,9 @@ fn revolve_impl(
     axis_direction: Vec3,
     angle_radians: f64,
 ) -> Result<SolidId, crate::OperationsError> {
-    crate::extrude::nesting::refuse_nested_profile(topo, face, "revolution")?;
+    if let Err(refusal) = crate::extrude::nesting::refuse_nested_profile(topo, face, "revolution") {
+        return Err(invalid_or_refusal(topo, face, refusal));
+    }
     let tol = Tolerance::new();
 
     if tol.approx_eq(axis_direction.length_squared(), 0.0) {
@@ -1904,6 +1998,7 @@ fn revolve_impl(
         }
     }
     let preserve_meridians = analytic_profile && has_meridian;
+    refuse_crossing_profile(topo, face, tol.linear)?;
 
     // Fast exact path: a revolution of a single circular profile that clears
     // the axis (or touches it on a qualified full turn) is a torus
@@ -3855,20 +3950,34 @@ mod tests {
                 let mut t = Topology::new();
                 let start = circle.evaluate(a);
                 let end = circle.evaluate(b);
-                let vertices = [
-                    start,
-                    end,
-                    Point3::new(3., 0., end.z()),
-                    Point3::new(3., 0., start.z()),
-                ]
-                .map(|p| t.add_vertex(Vertex::new(p, 1e-7)));
+                let mut points = vec![start, end];
+                // The arcs without the minimum rise above their upper end:
+                // close the profile over them, not back across them at
+                // that end's height.
+                if contains_minimum {
+                    points.push(Point3::new(3., 0., end.z()));
+                    points.push(Point3::new(3., 0., start.z()));
+                } else if end.z() < start.z() {
+                    points.push(Point3::new(3., 0., end.z()));
+                    points.push(Point3::new(3., 0., 1.5));
+                    points.push(Point3::new(start.x(), 0., 1.5));
+                } else {
+                    points.push(Point3::new(end.x(), 0., 1.5));
+                    points.push(Point3::new(3., 0., 1.5));
+                    points.push(Point3::new(3., 0., start.z()));
+                }
+                let vertices: Vec<_> = points
+                    .into_iter()
+                    .map(|p| t.add_vertex(Vertex::new(p, 1e-7)))
+                    .collect();
+                let n = vertices.len();
                 let mut arc = Edge::new(vertices[0], vertices[1], EdgeCurve::Circle(circle));
                 arc.set_trim(Some((a, b)));
                 let mut edges = vec![OrientedEdge::new(t.add_edge(arc), true)];
-                for i in 1..4 {
+                for i in 1..n {
                     let edge = t.add_edge(Edge::new(
                         vertices[i],
-                        vertices[(i + 1) % 4],
+                        vertices[(i + 1) % n],
                         EdgeCurve::Line,
                     ));
                     edges.push(OrientedEdge::new(edge, true));
@@ -5231,5 +5340,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod crossing_tests;
 #[cfg(test)]
 mod polar_tests;
