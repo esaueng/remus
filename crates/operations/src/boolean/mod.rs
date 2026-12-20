@@ -6,6 +6,8 @@
 //! invalid results.
 
 pub mod assembly;
+#[cfg(not(target_arch = "wasm32"))]
+mod box_fuse;
 mod fallback_rulings;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod interference;
@@ -1252,6 +1254,9 @@ fn boolean_with_context_impl(
         return Ok(result);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut fuse_boxes = None;
+
     // Detect A⊂B or B⊂A (including A=B) and handle directly. A positive
     // containment result requires an analytic classifier for the containing
     // operand; AABB enclosure alone is only a necessary condition.
@@ -1463,9 +1468,25 @@ fn boolean_with_context_impl(
                 max: b_max,
             }),
         ) = (ca.as_ref(), cb.as_ref())
-            && let Some(result) = box_pair_shortcut(topo, op, *a_min, *a_max, *b_min, *b_max, tol)?
         {
-            return Ok(result);
+            if let Some(result) = box_pair_shortcut(topo, op, *a_min, *a_max, *b_min, *b_max, tol)?
+            {
+                return Ok(result);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if op == BooleanOp::Fuse {
+                use remus_math::aabb::Aabb3;
+                fuse_boxes = Some([
+                    Aabb3 {
+                        min: *a_min,
+                        max: *a_max,
+                    },
+                    Aabb3 {
+                        min: *b_min,
+                        max: *b_max,
+                    },
+                ]);
+            }
         }
 
         // Box-sphere intersect shortcut: when one input classifies as an
@@ -1648,11 +1669,6 @@ fn boolean_with_context_impl(
         return Ok(merged);
     }
 
-    let algo_op = match op {
-        BooleanOp::Fuse => remus_algo::bop::BooleanOp::Fuse,
-        BooleanOp::Cut => remus_algo::bop::BooleanOp::Cut,
-        BooleanOp::Intersect => remus_algo::bop::BooleanOp::Intersect,
-    };
     // Recognise flat NURBS walls/edges as analytic planes/lines so the engine's
     // face-face intersections take the exact plane×plane path (the tool's
     // rounded-rect extrude emits straight cavity walls as planar B-splines).
@@ -1723,19 +1739,54 @@ fn boolean_with_context_impl(
              running the boolean without the analytic-recognition pre-pass"
         );
     }
-    let (gfa_a, gfa_b) = (a, b);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(boxes) = fuse_boxes {
+        return box_fuse::attempt(topo, [a, b], boxes, context, |topo, clipped| {
+            finish_boolean(topo, op, [a, b], context, opts, used_fallback, clipped)
+        });
+    }
+    finish_boolean(topo, op, [a, b], context, opts, used_fallback, None)
+}
+
+// The native box candidate and the general solver share the complete
+// acceptance path. Only the latter may proceed to secondary strategies.
+#[allow(clippy::too_many_lines)]
+fn finish_boolean(
+    topo: &mut Topology,
+    op: BooleanOp,
+    [a, b]: [SolidId; 2],
+    context: &remus_math::context::OperationContext,
+    opts: &BooleanOptions,
+    used_fallback: &mut bool,
+    clipped: Option<SolidId>,
+) -> Result<SolidId, crate::OperationsError> {
+    let tol = context.tolerance;
+    let algo_op = match op {
+        BooleanOp::Fuse => remus_algo::bop::BooleanOp::Fuse,
+        BooleanOp::Cut => remus_algo::bop::BooleanOp::Cut,
+        BooleanOp::Intersect => remus_algo::bop::BooleanOp::Intersect,
+    };
     let gfa_start = timer_now();
-    crate::performance::bump_boolean_route(crate::performance::BooleanRoute::GeneralGfa);
     // This call's dropped section chains (see `SectionDropScope`).
     let drops = remus_algo::gfa::SectionDropScope::enter();
     let exact_attempt = remus_topology::transaction::RollbackSnapshot::capture(topo);
-    match remus_algo::gfa::boolean_with_context(topo, algo_op, gfa_a, gfa_b, context) {
+    let candidate = clipped.map_or_else(
+        || {
+            crate::performance::bump_boolean_route(crate::performance::BooleanRoute::GeneralGfa);
+            remus_algo::gfa::boolean_with_context(topo, algo_op, a, b, context)
+        },
+        Ok,
+    );
+    match candidate {
         Ok(result) => {
             if let Err(error) = require_chart_certificates(&drops) {
                 // Reject and rewind the uncertified EXACT candidate. The
                 // caller's disclosed mesh policy remains available; neither
                 // the rejected topology nor its Exact quality can escape.
                 exact_attempt.restore(topo);
+                if clipped.is_some() {
+                    return Err(error);
+                }
                 let remus_math::context::FallbackPolicy::AllowApproximate { budget } =
                     context.fallback
                 else {
@@ -2130,6 +2181,9 @@ fn boolean_with_context_impl(
         }
     }
 
+    if clipped.is_some() {
+        return Err(crate::OperationsError::ExactOnlyUnattainable);
+    }
     context.check_cancelled()?;
 
     // When the input solid carries multiple disjoint pieces (a previous
