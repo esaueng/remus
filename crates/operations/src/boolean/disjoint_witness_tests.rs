@@ -125,3 +125,106 @@ fn vertex_box_refutation_matches_the_sampled_witness() {
     assert!(!sampled_witness(&topo, drum, behind_seam, margin));
     assert!(sampled_witness(&topo, lumps, between, margin));
 }
+
+#[test]
+fn separating_plane_uses_the_entire_polyhedron_hull() {
+    use super::torus_polyhedron_separated;
+    use crate::primitives::make_torus;
+    use remus_algo::classifier::try_build_analytic_classifier;
+    use remus_math::tolerance::Tolerance;
+    use remus_math::vec::Point3;
+    use remus_topology::explorer::solid_vertices;
+
+    for (rot, oblique) in [(Mat4::identity(), false), (Mat4::rotation_z(0.6), true)] {
+        let mut topo = Topology::new();
+        let ring = make_torus(&mut topo, 6., 2., 32).unwrap();
+        let slab = make_box(&mut topo, 2., 2., 2.).unwrap();
+        transform_solid(&mut topo, slab, &(rot * Mat4::translation(8., 0., 0.))).unwrap();
+        let torus = try_build_analytic_classifier(&topo, ring).unwrap();
+        let planes = try_build_analytic_classifier(&topo, slab).unwrap();
+        assert_eq!(
+            matches!(
+                planes,
+                remus_algo::classifier::AnalyticClassifier::ConvexPolyhedron { .. }
+            ),
+            oblique
+        );
+        let nearest = solid_vertices(&topo, slab)
+            .unwrap()
+            .into_iter()
+            .find(|&v| {
+                (topo.vertex(v).unwrap().point() - rot.mul_point(Point3::new(8., 0., 0.))).length()
+                    < 1e-12
+            })
+            .unwrap();
+        // Keep the suggested plane fixed: convex classification can accept a
+        // vertex beyond it. Regularized contact stops at the linear tolerance.
+        let tol = Tolerance::new().linear;
+        for (depth, separated) in [
+            (0., true),
+            (0.5 * tol, true),
+            (2. * tol, false),
+            (5. * tol, false),
+        ] {
+            topo.vertex_mut(nearest)
+                .unwrap()
+                .set_point(rot.mul_point(Point3::new(8. - depth, 0., 0.)));
+            assert_eq!(
+                torus_polyhedron_separated(&topo, ring, slab, &torus, &planes, tol),
+                separated,
+                "{depth}"
+            );
+            assert_eq!(
+                torus_polyhedron_separated(&topo, slab, ring, &planes, &torus, tol),
+                separated,
+                "{depth}"
+            );
+        }
+    }
+}
+
+// The wall at x = 8 - 2e-5 cuts the torus. Its four stored vertices
+// lie beyond x = 8, each within its own tolerance of the wall.
+#[test]
+fn torus_support_accounts_for_loose_planar_vertices() {
+    use super::torus_polyhedron_separated;
+    use crate::primitives::make_torus;
+    use remus_algo::classifier::try_build_analytic_classifier;
+    use remus_math::tolerance::Tolerance;
+    use remus_math::vec::Vec3;
+    use remus_topology::explorer::solid_vertices;
+
+    // Check both an explicit tolerance and an understated one.
+    for declared in [1e-4, 1e-7] {
+        let mut topo = Topology::new();
+        let ring = make_torus(&mut topo, 6., 2., 32).unwrap();
+        let slab = make_box(&mut topo, 2., 2., 2.).unwrap();
+        transform_solid(&mut topo, slab, &Mat4::translation(8. - 2e-5, -1., -1.)).unwrap();
+        // Place the planes first. A later transform would anchor a
+        // plane to a displaced vertex and remove the intended mismatch.
+        let rot = Mat4::rotation_z(0.6);
+        let mut moved = Vec::new();
+        for id in solid_vertices(&topo, slab).unwrap() {
+            let p = topo.vertex(id).unwrap().point();
+            if p.x() < 9. {
+                moved.push((id, rot.mul_point(p + Vec3::new(5e-5, 0., 0.))));
+            }
+        }
+        assert_eq!(moved.len(), 4);
+        transform_solid(&mut topo, slab, &rot).unwrap();
+        for (id, point) in moved {
+            let vertex = topo.vertex_mut(id).unwrap();
+            vertex.set_point(point);
+            vertex.set_tolerance(declared).unwrap();
+        }
+        let torus = try_build_analytic_classifier(&topo, ring).unwrap();
+        let planes = try_build_analytic_classifier(&topo, slab).unwrap();
+        let tol = Tolerance::new().linear;
+        assert!(!torus_polyhedron_separated(
+            &topo, ring, slab, &torus, &planes, tol
+        ));
+        assert!(!torus_polyhedron_separated(
+            &topo, slab, ring, &planes, &torus, tol
+        ));
+    }
+}

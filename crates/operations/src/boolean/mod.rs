@@ -1498,6 +1498,14 @@ fn boolean_with_context_impl(
         {
             return Ok(topo.add_empty_solid());
         }
+        // The same witness for a complete torus: a polyhedron face plane the
+        // torus clears, touching included (a slab tangent to its equator).
+        if op == BooleanOp::Intersect
+            && let (Some(ca), Some(cb)) = (&ca, &cb)
+            && torus_polyhedron_separated(topo, a, b, ca, cb, tol.linear)
+        {
+            return Ok(topo.add_empty_solid());
+        }
 
         // Box-sphere intersect shortcut: when one input classifies as an
         // axis-aligned `Box` and the other as a `Sphere`, the Intersect
@@ -3018,6 +3026,95 @@ fn boolean_with_evolution_impl(
     let evo = crate::evolution::build_evolution_by_geometry(&input_faces, &output_faces);
 
     Ok((result, evo))
+}
+
+/// A whole torus and a polyhedron have no regularized common volume if
+/// some face direction separates them. Use the complete hull as in
+/// `polyhedra_separated`: a suggested plane may cut the solid slightly.
+/// The torus's support about its centre in unit direction n is
+/// R |n × axis| + r. Charge local rounding against the existing linear
+/// contact allowance. An inconclusive reading leaves the builder in charge.
+fn torus_polyhedron_separated(
+    topo: &Topology,
+    a: SolidId,
+    b: SolidId,
+    ca: &remus_algo::classifier::AnalyticClassifier,
+    cb: &remus_algo::classifier::AnalyticClassifier,
+    linear: f64,
+) -> bool {
+    use remus_algo::classifier::AnalyticClassifier::{Box, ConvexPolyhedron, Torus};
+    let (ring, polyhedron, classifier) = match (ca, cb) {
+        (Torus { .. }, Box { .. } | ConvexPolyhedron { .. }) => (a, b, cb),
+        (Box { .. } | ConvexPolyhedron { .. }, Torus { .. }) => (b, a, ca),
+        _ => return false,
+    };
+    if !full_torus_primitive(topo, ring)
+        || !qualified_convex_container(topo, polyhedron, classifier)
+        // The support comparison below allows one linear tolerance.
+        // A loose trim can hide the wall behind its stored vertices.
+        || !max_entity_tolerance(topo, polyhedron).is_some_and(|t| t <= linear)
+    {
+        return false;
+    }
+    let Some(hull) = containment_hull(topo, polyhedron) else {
+        return false;
+    };
+    let Ok(faces) = remus_topology::explorer::solid_faces(topo, ring) else {
+        return false;
+    };
+    let [fid] = faces.as_slice() else {
+        return false;
+    };
+    let Ok(face) = topo.face(*fid) else {
+        return false;
+    };
+    let FaceSurface::Torus(torus) = face.surface() else {
+        return false;
+    };
+    let (axis, major, minor) = (torus.z_axis(), torus.major_radius(), torus.minor_radius());
+    let unit = |v: Vec3| (v.length_squared() - 1.).abs() <= 16. * f64::EPSILON;
+    if hull.is_empty() || !unit(axis) || !(minor > 0. && minor < major && major.is_finite()) {
+        return false;
+    }
+    let clears = |n: Vec3, d: f64| {
+        if !unit(n) {
+            return false;
+        }
+        let support = major * n.cross(axis).length() + minor;
+        // Require the outward plane itself to clear the ring as well.
+        // Vertices stored inside their face can otherwise hide a cut,
+        // even if their declared tolerances are small.
+        let center = torus.center() - Point3::new(0., 0., 0.);
+        let scale = center.length() + d.abs() + major + minor;
+        let margin = linear - 32. * f64::EPSILON * scale;
+        let gap = n.dot(center) - d - support;
+        if !(gap.is_finite() && margin >= 0. && gap >= -margin) {
+            return false;
+        }
+        hull.iter().all(|&p| {
+            let delta = torus.center() - p;
+            let scale = delta.length().max(major + minor).max(1.);
+            let margin = linear - 32. * f64::EPSILON * scale;
+            let gap = n.dot(delta) - support;
+            gap.is_finite() && margin.is_finite() && margin >= 0. && gap >= -margin
+        })
+    };
+    let Ok(faces) = remus_topology::explorer::solid_faces(topo, polyhedron) else {
+        return false;
+    };
+    faces.into_iter().any(|id| {
+        let Ok(face) = topo.face(id) else {
+            return false;
+        };
+        let FaceSurface::Plane { normal, d } = face.surface() else {
+            return false;
+        };
+        if face.is_reversed() {
+            clears(-*normal, -*d)
+        } else {
+            clears(*normal, *d)
+        }
+    })
 }
 
 /// Extend the regularized intersection test in `aabbs_separated` to
