@@ -361,7 +361,6 @@ pub fn max_column_norm(pattern: &SparsePattern, values: &[f64]) -> f64 {
 /// miss returns `false` so the caller falls back to dense for exact rank.
 /// Used for final-rank analysis where the threshold is the single global
 /// `1e-10·max_over_blocks` (PERF-S02 policy), not the block's own scale.
-#[allow(clippy::too_many_lines)]
 pub fn sparse_full_rank_with_threshold(
     pattern: &SparsePattern,
     values: &[f64],
@@ -375,162 +374,25 @@ pub fn sparse_full_rank_with_threshold(
     if values.iter().take(pattern.nnz).any(|v| !v.is_finite()) {
         return false;
     }
-    let mut rows: Vec<BTreeMap<usize, f64>> = Vec::with_capacity(m);
-    for i in 0..m {
-        let mut map = BTreeMap::new();
-        let start = pattern.row_ptr[i];
-        let end = pattern.row_ptr[i + 1];
-        for k in start..end {
-            let col = pattern.col_idx[k];
-            let v = values[k];
-            if v != 0.0 {
-                map.insert(col, v);
-            }
-        }
-        rows.push(map);
-    }
-    let bw = pattern.band;
-    for k in 0..n {
-        let needs_swap = match rows.get(k).and_then(|r| r.get(&k).copied()) {
-            Some(v) => v.abs() < TINY,
-            None => true,
-        };
-        if needs_swap {
-            let hi = ((k as u64 + bw as u64 + 1)
-                .saturating_mul(m as u64)
-                .saturating_add(n as u64 - 1)
-                / n.max(1) as u64) as usize;
-            let hi = hi.min(m).saturating_add(1).min(m);
-            let mut swap_with: Option<usize> = None;
-            for i in (k + 1)..hi {
-                if let Some(r) = rows.get(i)
-                    && let Some(&v) = r.get(&k)
-                    && v.abs() >= TINY
-                {
-                    swap_with = Some(i);
-                    break;
-                }
-            }
-            if let Some(i) = swap_with {
-                rows.swap(k, i);
-            } else {
-                return false;
-            }
-        }
-        let Some(akk) = rows.get(k).and_then(|r| r.get(&k).copied()) else {
-            return false;
-        };
-        if akk.abs() < TINY {
-            return false;
-        }
-        let hi = ((k as u64 + bw as u64 + 1)
-            .saturating_mul(m as u64)
-            .saturating_add(n as u64 - 1)
-            / n.max(1) as u64) as usize;
-        let hi = hi.min(m).saturating_add(1).min(m);
-        let mut targets: Vec<usize> = Vec::new();
-        for i in (k + 1)..hi {
-            if let Some(r) = rows.get(i)
-                && let Some(&v) = r.get(&k)
-                && v.abs() >= TINY
-            {
-                targets.push(i);
-            }
-        }
-        for i in targets {
-            let a = rows.get(k).and_then(|r| r.get(&k).copied()).unwrap_or(0.0);
-            let b = rows.get(i).and_then(|r| r.get(&k).copied()).unwrap_or(0.0);
-            let r_norm = a.hypot(b);
-            if r_norm < TINY {
-                continue;
-            }
-            let c = a / r_norm;
-            let s = b / r_norm;
-            let mut cols: Vec<usize> = Vec::new();
-            if let Some(rk) = rows.get(k) {
-                for &j in rk.keys() {
-                    if j > k {
-                        cols.push(j);
-                    }
-                }
-            }
-            if let Some(ri) = rows.get(i) {
-                for &j in ri.keys() {
-                    if j > k {
-                        cols.push(j);
-                    }
-                }
-            }
-            cols.sort_unstable();
-            cols.dedup();
-            for j in cols {
-                let ak = rows.get(k).and_then(|r| r.get(&j).copied()).unwrap_or(0.0);
-                let ai = rows.get(i).and_then(|r| r.get(&j).copied()).unwrap_or(0.0);
-                let nk = c * ak + s * ai;
-                let ni = -s * ak + c * ai;
-                if let Some(rk) = rows.get_mut(k) {
-                    if nk == 0.0 {
-                        rk.remove(&j);
-                    } else {
-                        rk.insert(j, nk);
-                    }
-                }
-                if let Some(ri) = rows.get_mut(i) {
-                    if ni == 0.0 {
-                        ri.remove(&j);
-                    } else {
-                        ri.insert(j, ni);
-                    }
-                }
-            }
-            if let Some(rk) = rows.get_mut(k) {
-                rk.insert(k, r_norm);
-            }
-            if let Some(ri) = rows.get_mut(i) {
-                ri.remove(&k);
-            }
-        }
-    }
-    for k in 0..n {
-        let d = rows.get(k).and_then(|r| r.get(&k).copied()).unwrap_or(0.0);
-        // Fail closed on NaN: partial_cmp returns None, which != Greater, so NaN falls back.
-        if d.abs().partial_cmp(&threshold) != Some(Ordering::Greater) {
-            return false;
-        }
-    }
-    true
+    givens_reduce(pattern, values, threshold, None).is_some()
 }
 
-/// Solve `min ||J h + r||` via banded Givens QR.
+/// Banded Givens reduction of `J` to upper-triangular row maps, shared by
+/// [`sparse_full_rank_with_threshold`] and [`sparse_givens_solve`].
 ///
-/// Returns `Some(h)` only for full column rank under the global
-/// `1e-10·max_col_norm` policy; any tiny pivot, nonfinite input/output, or
-/// structural miss returns `None` so the caller falls back to dense with
-/// identical diagnostics. Row swaps (smallest suitable row, deterministic)
-/// handle extra rows whose pivot starts below `k`; column order is never
-/// permuted (bounded slice requires `m >= n` banded alignment).
+/// Row swaps (smallest suitable row, deterministic) and rotations are applied
+/// to `qtb` as well when it is given. Returns the reduced rows only when
+/// every diagonal passes `|Rkk| > threshold`; any tiny pivot, structural
+/// miss or failed gate returns `None`.
 #[allow(clippy::too_many_lines)]
-pub fn sparse_givens_solve(
+fn givens_reduce(
     pattern: &SparsePattern,
     values: &[f64],
-    neg_rhs: &[f64],
-) -> Option<Vec<f64>> {
+    threshold: f64,
+    mut qtb: Option<&mut [f64]>,
+) -> Option<Vec<BTreeMap<usize, f64>>> {
     let m = pattern.m;
     let n = pattern.n;
-    if m < n || m == 0 || n == 0 || neg_rhs.len() < m || values.len() < pattern.nnz {
-        return None;
-    }
-    if neg_rhs.iter().take(m).any(|v| !v.is_finite())
-        || values.iter().take(pattern.nnz).any(|v| !v.is_finite())
-    {
-        return None;
-    }
-    let global = max_column_norm(pattern, values);
-    if !global.is_finite() || global < TINY {
-        return None;
-    }
-    let threshold = RANK_TOL * global;
-
     // R as ordered row maps (deterministic, sorted keys).
     let mut rows: Vec<BTreeMap<usize, f64>> = Vec::with_capacity(m);
     for i in 0..m {
@@ -546,7 +408,6 @@ pub fn sparse_givens_solve(
         }
         rows.push(map);
     }
-    let mut qtb: Vec<f64> = neg_rhs[..m].to_vec();
 
     let bw = pattern.band;
     for k in 0..n {
@@ -572,11 +433,10 @@ pub fn sparse_givens_solve(
                     break;
                 }
             }
-            if let Some(i) = swap_with {
-                rows.swap(k, i);
+            let i = swap_with?;
+            rows.swap(k, i);
+            if let Some(qtb) = qtb.as_deref_mut() {
                 qtb.swap(k, i);
-            } else {
-                return None;
             }
         }
         let akk = rows.get(k).and_then(|r| r.get(&k).copied())?;
@@ -654,10 +514,12 @@ pub fn sparse_givens_solve(
             if let Some(ri) = rows.get_mut(i) {
                 ri.remove(&k);
             }
-            let qk = qtb[k];
-            let qi = qtb[i];
-            qtb[k] = c * qk + s * qi;
-            qtb[i] = -s * qk + c * qi;
+            if let Some(qtb) = qtb.as_deref_mut() {
+                let qk = qtb[k];
+                let qi = qtb[i];
+                qtb[k] = c * qk + s * qi;
+                qtb[i] = -s * qk + c * qi;
+            }
         }
     }
 
@@ -669,6 +531,40 @@ pub fn sparse_givens_solve(
             return None;
         }
     }
+    Some(rows)
+}
+
+/// Solve `min ||J h + r||` via banded Givens QR.
+///
+/// Returns `Some(h)` only for full column rank under the global
+/// `1e-10·max_col_norm` policy; any tiny pivot, nonfinite input/output, or
+/// structural miss returns `None` so the caller falls back to dense with
+/// identical diagnostics. Row swaps (smallest suitable row, deterministic)
+/// handle extra rows whose pivot starts below `k`; column order is never
+/// permuted (bounded slice requires `m >= n` banded alignment).
+pub fn sparse_givens_solve(
+    pattern: &SparsePattern,
+    values: &[f64],
+    neg_rhs: &[f64],
+) -> Option<Vec<f64>> {
+    let m = pattern.m;
+    let n = pattern.n;
+    if m < n || m == 0 || n == 0 || neg_rhs.len() < m || values.len() < pattern.nnz {
+        return None;
+    }
+    if neg_rhs.iter().take(m).any(|v| !v.is_finite())
+        || values.iter().take(pattern.nnz).any(|v| !v.is_finite())
+    {
+        return None;
+    }
+    let global = max_column_norm(pattern, values);
+    if !global.is_finite() || global < TINY {
+        return None;
+    }
+    let threshold = RANK_TOL * global;
+
+    let mut qtb: Vec<f64> = neg_rhs[..m].to_vec();
+    let rows = givens_reduce(pattern, values, threshold, Some(&mut qtb))?;
 
     // Back-substitution (upper-triangular, band-limited).
     let mut h = vec![0.0_f64; n];
@@ -776,7 +672,7 @@ impl SparseWorkspace {
 /// (banded Givens) differ. Returns `None` when any iteration needs dense
 /// fallback (tiny pivot, nonfinite, structural miss) so the caller reruns
 /// dense from the same start with identical diagnostics.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn solve_dogleg_sparse<F, J>(
     params: &mut [f64],
     residual_fill: &mut F,
@@ -791,6 +687,33 @@ where
     F: FnMut(&[f64], &mut Vec<f64>),
     J: FnMut(&[f64], &mut [f64]),
 {
+    dogleg_sparse(
+        params,
+        residual_fill,
+        jacobian_fill_sparse,
+        pattern,
+        max_iter,
+        tol,
+        workspace,
+        stats,
+    )
+}
+
+/// The loop of [`solve_dogleg_sparse`], compiled once for every caller's
+/// closures: each solve calls them through a vtable a few times per
+/// iteration, where a generic loop was a copy of the solver per call site.
+#[inline(never)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn dogleg_sparse(
+    params: &mut [f64],
+    residual_fill: &mut dyn FnMut(&[f64], &mut Vec<f64>),
+    jacobian_fill_sparse: &mut dyn FnMut(&[f64], &mut [f64]),
+    pattern: &SparsePattern,
+    max_iter: usize,
+    tol: f64,
+    workspace: &mut SparseWorkspace,
+    stats: &mut SolveStats,
+) -> Option<SolveResult> {
     let n = params.len();
     let m = pattern.m;
     if n == 0 || m == 0 || n != pattern.n {

@@ -2676,19 +2676,6 @@ impl RemusKernel {
             validate_finite(value, name)?;
         }
         validate_positive(deflection, "deflection")?;
-        for (v, name) in [
-            (origin_x, "origin_x"),
-            (origin_y, "origin_y"),
-            (origin_z, "origin_z"),
-            (dir_x, "dir_x"),
-            (dir_y, "dir_y"),
-            (dir_z, "dir_z"),
-            (x_axis_x, "x_axis_x"),
-            (x_axis_y, "x_axis_y"),
-            (x_axis_z, "x_axis_z"),
-        ] {
-            validate_finite(v, name)?;
-        }
         let solid_id = self.resolve_solid(solid)?;
         let result = remus_operations::projection::project_edges(
             &self.topo,

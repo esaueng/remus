@@ -4856,68 +4856,40 @@ pub fn sphere_cone_chamfer(
     }))
 }
 
-/// Fillet between two cylinders with **parallel axes**, intersecting in
-/// a pair of straight lines (not circles). The rolling-ball blend is an
-/// exact cylinder around an axis parallel to the original cylinder axes.
-///
-/// This is the only cylinder × cylinder configuration with a clean
-/// closed-form blend — perpendicular or oblique-axis cylinders intersect
-/// in a 4th-degree curve and require the walker.
-///
-/// Handles all four convex/concave combinations via per-face
-/// `signed_offset_i = ±1`.
-///
-/// # Geometry
-///
-/// Place cyl1 axis = +z through origin (axis-aligned in cyl1's frame).
-/// cyl2 axis is parallel; project its origin offset onto the perpendicular
-/// plane to get displacement vector `d_perp` of length `D`. The two cyls
-/// intersect when `|r1 − r2| < D < r1 + r2`; their intersection consists
-/// of two straight lines parallel to the cyl axes at perpendicular
-/// position
-///   x_spine = (r1² − r2² + D²) / (2D)   along d_perp from cyl1 axis,
-///   y_spine = ±√(r1² − x_spine²)        perpendicular to both.
-///
-/// With `Q1 = r1 + s1·r`, `Q2 = r2 + s2·r`, the rolling-ball position
-/// follows the same algebra:
-///   x_ball = (Q1² − Q2² + D²) / (2D),
-///   y_ball = sign(spine_y) · √(Q1² − x_ball²).
-///
-/// The fillet surface is the cylinder of radius `r` around the ball
-/// trajectory line `(x_ball, y_ball, z)`. Cyl1-side contact line at
-/// `(R1·x_ball/Q1, R1·y_ball/Q1, z)`, cyl2-side at `(D + R2·(x_ball−D)/Q2,
-/// R2·y_ball/Q2, z)`.
-///
-/// # Returns
-///
-/// `Ok(None)` (walker fallback) when:
-///   - cylinder axes aren't parallel (general cyl-cyl is non-analytic),
-///   - cylinders don't intersect (`D ≤ |r1−r2|` or `D ≥ r1+r2`),
-///   - effective radii collapse (`Q_i ≤ tol`),
-///   - the spine isn't on one of the two intersection lines, or
-///   - the spine is degenerate.
-///
-/// # Errors
-///
-/// Returns `BlendError` if topology lookups or NURBS construction fails.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub fn cylinder_cylinder_fillet(
-    cyl1: &remus_math::surfaces::CylindricalSurface,
-    cyl2: &remus_math::surfaces::CylindricalSurface,
+/// The shared frame of two cylinders on parallel axes that cross along a
+/// straight spine: the faces' senses, radii, the common axis, the in-plane
+/// frame from the first axis toward the second, and where the spine runs.
+struct ParallelCylinders {
+    s1: f64,
+    s2: f64,
+    r1: f64,
+    r2: f64,
+    a_cyl: Vec3,
+    o1: Point3,
+    big_d: f64,
+    x_hat: Vec3,
+    y_hat: Vec3,
+    x_spine: f64,
+    y_spine: f64,
+    y_sign: f64,
+    spine_len: f64,
+    p_spine_sample: Point3,
+}
+
+/// The prologue of [`cylinder_cylinder_fillet`] and
+/// [`cylinder_cylinder_chamfer`]: `None` unless the cylinders' axes are
+/// parallel, they cross, and `spine` runs along one of their crossing lines.
+fn parallel_cylinders(
+    cyl1: &CylindricalSurface,
+    cyl2: &CylindricalSurface,
     spine: &Spine,
     topo: &Topology,
-    radius: f64,
     face1: FaceId,
     face2: FaceId,
-) -> Result<Option<StripeResult>, BlendError> {
-    use remus_math::surfaces::CylindricalSurface;
-
+) -> Result<Option<ParallelCylinders>, BlendError> {
     let tol_lin = ANALYTIC_TOL_LIN;
     let tol_ang = ANALYTIC_TOL_ANG;
 
-    if radius <= tol_lin {
-        return Ok(None);
-    }
     let s1: f64 = if topo.face(face1)?.is_reversed() {
         -1.0
     } else {
@@ -5003,6 +4975,103 @@ pub fn cylinder_cylinder_fillet(
         return Ok(None);
     };
     let y_sign = if y_spine >= 0.0 { 1.0 } else { -1.0 };
+
+    Ok(Some(ParallelCylinders {
+        s1,
+        s2,
+        r1,
+        r2,
+        a_cyl,
+        o1,
+        big_d,
+        x_hat,
+        y_hat,
+        x_spine,
+        y_spine,
+        y_sign,
+        spine_len,
+        p_spine_sample,
+    }))
+}
+
+/// Fillet between two cylinders with **parallel axes**, intersecting in
+/// a pair of straight lines (not circles). The rolling-ball blend is an
+/// exact cylinder around an axis parallel to the original cylinder axes.
+///
+/// This is the only cylinder × cylinder configuration with a clean
+/// closed-form blend — perpendicular or oblique-axis cylinders intersect
+/// in a 4th-degree curve and require the walker.
+///
+/// Handles all four convex/concave combinations via per-face
+/// `signed_offset_i = ±1`.
+///
+/// # Geometry
+///
+/// Place cyl1 axis = +z through origin (axis-aligned in cyl1's frame).
+/// cyl2 axis is parallel; project its origin offset onto the perpendicular
+/// plane to get displacement vector `d_perp` of length `D`. The two cyls
+/// intersect when `|r1 − r2| < D < r1 + r2`; their intersection consists
+/// of two straight lines parallel to the cyl axes at perpendicular
+/// position
+///   x_spine = (r1² − r2² + D²) / (2D)   along d_perp from cyl1 axis,
+///   y_spine = ±√(r1² − x_spine²)        perpendicular to both.
+///
+/// With `Q1 = r1 + s1·r`, `Q2 = r2 + s2·r`, the rolling-ball position
+/// follows the same algebra:
+///   x_ball = (Q1² − Q2² + D²) / (2D),
+///   y_ball = sign(spine_y) · √(Q1² − x_ball²).
+///
+/// The fillet surface is the cylinder of radius `r` around the ball
+/// trajectory line `(x_ball, y_ball, z)`. Cyl1-side contact line at
+/// `(R1·x_ball/Q1, R1·y_ball/Q1, z)`, cyl2-side at `(D + R2·(x_ball−D)/Q2,
+/// R2·y_ball/Q2, z)`.
+///
+/// # Returns
+///
+/// `Ok(None)` (walker fallback) when:
+///   - cylinder axes aren't parallel (general cyl-cyl is non-analytic),
+///   - cylinders don't intersect (`D ≤ |r1−r2|` or `D ≥ r1+r2`),
+///   - effective radii collapse (`Q_i ≤ tol`),
+///   - the spine isn't on one of the two intersection lines, or
+///   - the spine is degenerate.
+///
+/// # Errors
+///
+/// Returns `BlendError` if topology lookups or NURBS construction fails.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn cylinder_cylinder_fillet(
+    cyl1: &remus_math::surfaces::CylindricalSurface,
+    cyl2: &remus_math::surfaces::CylindricalSurface,
+    spine: &Spine,
+    topo: &Topology,
+    radius: f64,
+    face1: FaceId,
+    face2: FaceId,
+) -> Result<Option<StripeResult>, BlendError> {
+    let tol_lin = ANALYTIC_TOL_LIN;
+    let tol_ang = ANALYTIC_TOL_ANG;
+
+    if radius <= tol_lin {
+        return Ok(None);
+    }
+    let Some(ParallelCylinders {
+        s1,
+        s2,
+        r1,
+        r2,
+        a_cyl,
+        o1,
+        big_d,
+        x_hat,
+        y_hat,
+        y_sign,
+        spine_len,
+        p_spine_sample,
+        ..
+    }) = parallel_cylinders(cyl1, cyl2, spine, topo, face1, face2)?
+    else {
+        return Ok(None);
+    };
 
     let q1 = r1 + s1 * radius;
     let q2 = r2 + s2 * radius;
@@ -5927,82 +5996,25 @@ pub fn cylinder_cylinder_chamfer(
     if d1 <= tol_lin || d2 <= tol_lin {
         return Ok(None);
     }
-    let s1: f64 = if topo.face(face1)?.is_reversed() {
-        -1.0
-    } else {
-        1.0
-    };
-    let s2: f64 = if topo.face(face2)?.is_reversed() {
-        -1.0
-    } else {
-        1.0
-    };
-
-    let r1 = cyl1.radius();
-    let r2 = cyl2.radius();
-    let a1 = cyl1.axis();
-    let a2 = cyl2.axis();
-
-    // Cylinder axes must be parallel.
-    if a1.dot(a2).abs() < 1.0 - tol_ang {
-        return Ok(None);
-    }
-    let a_cyl = a1;
-
-    // Perpendicular displacement between cyl axes.
-    let o1 = cyl1.origin();
-    let o2 = cyl2.origin();
-    let d_axes = o2 - o1;
-    let d_axes_v = Vec3::new(d_axes.x(), d_axes.y(), d_axes.z());
-    let perp = d_axes_v - a_cyl * d_axes_v.dot(a_cyl);
-    let big_d = perp.length();
-    if big_d <= tol_lin {
-        return Ok(None);
-    }
-    if big_d <= (r1 - r2).abs() + tol_lin || big_d >= r1 + r2 - tol_lin {
-        return Ok(None);
-    }
-
-    let x_hat = perp * (1.0 / big_d);
-    let y_hat = a_cyl.cross(x_hat).normalize()?;
-
-    // Spine intersection lines.
-    let x_spine = (r1 * r1 - r2 * r2 + big_d * big_d) / (2.0 * big_d);
-    let y_spine_sq = r1 * r1 - x_spine * x_spine;
-    if y_spine_sq <= tol_lin * tol_lin {
-        return Ok(None);
-    }
-    let y_spine_abs = y_spine_sq.sqrt();
-
-    // Spine-line validation.
-    let edges = spine.edges();
-    if edges.len() == 1 {
-        let e = topo.edge(edges[0])?;
-        if e.start() == e.end() {
-            return Ok(None);
-        }
-    }
-    let spine_len = spine.length();
-    if spine_len < tol_lin {
-        return Ok(None);
-    }
-    let p_spine_sample = spine.evaluate(topo, 0.0)?;
-    let to_sample = p_spine_sample - o1;
-    let to_sample_v = Vec3::new(to_sample.x(), to_sample.y(), to_sample.z());
-    let sample_x = to_sample_v.dot(x_hat);
-    let sample_y = to_sample_v.dot(y_hat);
-    let spine_match_tol = tol_lin * 1e3;
-    if (sample_x - x_spine).abs() > spine_match_tol {
-        return Ok(None);
-    }
-    let y_spine = if (sample_y - y_spine_abs).abs() < spine_match_tol {
-        y_spine_abs
-    } else if (sample_y + y_spine_abs).abs() < spine_match_tol {
-        -y_spine_abs
-    } else {
+    let Some(ParallelCylinders {
+        s1,
+        s2,
+        r1,
+        r2,
+        a_cyl,
+        o1,
+        big_d,
+        x_hat,
+        y_hat,
+        x_spine,
+        y_spine,
+        y_sign,
+        spine_len,
+        p_spine_sample,
+    }) = parallel_cylinders(cyl1, cyl2, spine, topo, face1, face2)?
+    else {
         return Ok(None);
     };
-    let y_sign = if y_spine >= 0.0 { 1.0 } else { -1.0 };
 
     let p_spine_start = p_spine_sample;
     let p_spine_end = spine.evaluate(topo, spine_len)?;
