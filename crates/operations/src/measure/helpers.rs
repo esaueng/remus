@@ -13,6 +13,48 @@ use remus_topology::edge::EdgeCurve;
 use remus_topology::face::{Face, FaceId};
 use remus_topology::solid::SolidId;
 
+/// A complete biquadratic patch between poles. Require the two distinct
+/// full meridian rows as edges. The face integrator independently checks
+/// the closed wire, clamping and full boundary coverage before integrating.
+pub(super) fn polar_patch(topo: &Topology, face: &Face) -> bool {
+    let remus_topology::face::FaceSurface::Nurbs(s) = face.surface() else {
+        return false;
+    };
+    let rows = s.control_points();
+    if !face.inner_wires().is_empty()
+        || s.degree_u() != 2
+        || s.degree_v() != 2
+        || rows.len() != 3
+        || rows[0] == rows[2]
+        || rows[0].first() == rows[0].last()
+        || !rows
+            .iter()
+            .all(|row| row.first() == rows[0].first() && row.last() == rows[0].last())
+    {
+        return false;
+    }
+    let Ok(wire) = topo.wire(face.outer_wire()) else {
+        return false;
+    };
+    if wire.edges().len() != 2 || !wire.is_closed() {
+        return false;
+    }
+    [0, 2].into_iter().all(|i| {
+        wire.edges().iter().any(|oe| {
+            topo.edge(oe.edge()).is_ok_and(|e| {
+                let EdgeCurve::NurbsCurve(c) = e.curve() else {
+                    return false;
+                };
+                c.degree() == 2
+                    && c.knots() == s.knots_v()
+                    && c.weights() == s.weights()[i]
+                    && c.control_points() == rows[i]
+                    && e.strict_domain().ok() == Some(s.domain_v())
+            })
+        })
+    })
+}
+
 /// Collect deduplicated vertex positions from a solid.
 pub(super) fn collect_solid_vertex_points(
     topo: &Topology,

@@ -22,6 +22,8 @@ use remus_topology::wire::{OrientedEdge, Wire};
 
 use crate::dot_normal_point;
 
+mod polar;
+
 /// Minimum radial distance threshold for non-degenerate arcs.
 const MIN_RADIAL_LEN: f64 = 1e-12;
 
@@ -837,7 +839,10 @@ pub fn supports_analytic_full_revolution(
     axis_direction: Vec3,
 ) -> Result<bool, crate::OperationsError> {
     let axis = axis_direction.normalize()?;
-    Ok(analytic_full_revolution_plan(topo, face, axis_origin, axis, true)?.is_some())
+    Ok(
+        analytic_full_revolution_plan(topo, face, axis_origin, axis, true)?.is_some()
+            || polar::plan(topo, face, axis_origin, axis_direction)?.is_some(),
+    )
 }
 
 fn analytic_full_revolution_plan(
@@ -1774,6 +1779,12 @@ fn revolve_impl(
     // periodic face per profile edge (cylinder/cone/torus walls + planar disc
     // caps), matching the primitives — instead of the segmented NURBS bands.
     if let Some(solid) = try_analytic_full_revolution(topo, face, axis_origin, axis, is_full)? {
+        return Ok(solid);
+    }
+
+    // The segmented fallback sweeps endpoint chords. For a circular
+    // segment closed on the axis this would leave only the axis itself.
+    if is_full && let Some(solid) = polar::try_segment(topo, face, axis_origin, axis_direction)? {
         return Ok(solid);
     }
 
@@ -4601,3 +4612,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod polar_tests;

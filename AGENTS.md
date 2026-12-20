@@ -688,6 +688,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Mesh boolean (co-refinement) | `mesh_boolean.rs` |
 | Robust triangle-triangle intersection: the narrow phase shared by mesh co-refinement and validation's component-overlap check; `triangles_cross`, triangles crossing through each other deeper than a given depth (contact excluded), for the overlap veto | `triangle_intersection.rs` |
 | Extrude, Revolve, Sweep, Loft, Pipe | `extrude.rs`, `revolve.rs`, `sweep.rs`, `loft.rs`, `pipe.rs` |
+| Full revolution of a circular segment about its chord, including major arcs and both poles | `revolve/polar.rs`, `revolve/polar_tests.rs` |
 | Curve-preserving planar extrusion with analytic or spline boundaries | `extrude/preserve.rs`, `extrude/preserve/tests.rs` |
 | Planar line-and-bend path sweep and section reach | `exact_sweep/planar_path.rs`, `exact_sweep/planar_path/tests.rs` |
 | Smooth spline sweep with rotation-minimizing transport, arc-length twist and residual-controlled NURBS walls (native) | `exact_sweep/spline_path.rs`, `exact_sweep/spline_path/transport.rs`, `exact_sweep/spline_path/tests.rs` |
