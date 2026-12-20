@@ -39,6 +39,10 @@ mod oblique_arc;
 #[cfg(test)]
 mod retained_support_tests;
 mod rolling_ball;
+#[cfg(not(target_arch = "wasm32"))]
+mod setback;
+#[cfg(not(target_arch = "wasm32"))]
+pub use setback::{fillet_setback, fillet_setback_g2};
 #[cfg(test)]
 mod tests;
 mod vertex_snap;

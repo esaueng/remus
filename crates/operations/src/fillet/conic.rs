@@ -19,13 +19,25 @@ use remus_topology::{
     wire::{OrientedEdge, Wire},
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod equal_area;
 #[cfg(test)]
 mod tests;
 
 #[derive(Clone, Copy)]
 enum Blend {
-    Conic { setback: f64, rho: f64 },
-    G2 { offset: f64, center: f64 },
+    Conic {
+        setback: f64,
+        rho: f64,
+    },
+    G2 {
+        offset: f64,
+        center: f64,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    EqualArea {
+        offset: f64,
+    },
 }
 
 impl Blend {
@@ -33,6 +45,8 @@ impl Blend {
         match self {
             Self::Conic { .. } => "fillet_conic",
             Self::G2 { .. } => "fillet_g2",
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::EqualArea { .. } => "fillet_setback_g2",
         }
     }
 }
@@ -104,6 +118,16 @@ pub fn fillet_g2(
         ));
     }
     build(topo, solid, edges, Blend::G2 { offset, center })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn equal_area_g2(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    offset: f64,
+) -> Result<SolidId, OperationsError> {
+    build(topo, solid, edges, Blend::EqualArea { offset })
 }
 
 fn build(
@@ -329,18 +353,22 @@ fn trim(corners: &[Corner], normal: Vec3, blend: Blend) -> Result<Vec<Section>, 
     // both contact distances before trimming their common support.
     let mut reach = vec![0.; n];
     for (i, c) in corners.iter().enumerate().filter(|(_, c)| c.selected) {
-        reach[i] = match blend {
-            Blend::Conic { setback, .. } => setback,
-            Blend::G2 { offset, .. } => {
-                let l = (corners[(i + n - 1) % n].point - c.point).normalize()?;
-                let r = (corners[(i + 1) % n].point - c.point).normalize()?;
-                let d = offset * ((l + r).length() / (l - r).length());
-                if !d.is_finite() || d <= TOL.linear {
-                    return Err(invalid("unresolved G2 setback"));
-                }
-                d
+        let offset = match blend {
+            Blend::Conic { setback, .. } => {
+                reach[i] = setback;
+                continue;
             }
+            Blend::G2 { offset, .. } => offset,
+            #[cfg(not(target_arch = "wasm32"))]
+            Blend::EqualArea { offset } => offset,
+        };
+        let l = (corners[(i + n - 1) % n].point - c.point).normalize()?;
+        let r = (corners[(i + 1) % n].point - c.point).normalize()?;
+        let d = offset * ((l + r).length() / (l - r).length());
+        if !d.is_finite() || d <= TOL.linear {
+            return Err(invalid("unresolved G2 setback"));
         }
+        reach[i] = d;
     }
     let mut sections = Vec::with_capacity(n);
     let mut hulls = Vec::<[Point3; 3]>::new();
@@ -412,6 +440,10 @@ fn profile(
                     vec![1., rho / (1. - rho), 1.],
                 )?,
                 Blend::G2 { center, .. } => g2_section(poles, center)?,
+                #[cfg(not(target_arch = "wasm32"))]
+                Blend::EqualArea { offset } => {
+                    g2_section(poles, equal_area::center(poles, offset)?)?
+                }
             };
             let end = topo.add_vertex(Vertex::new(poles[2], TOL.linear));
             let mut arc = Edge::new(from, end, EdgeCurve::NurbsCurve(curve));
@@ -435,7 +467,10 @@ fn profile(
 // bisector. The radius is |b-a|² / |a+b-2p| times u (5+3u)² /
 // (16 (1+u) (2+u)). The last factor grows strictly from zero to
 // infinity and lies between 9u/16 and 25u/32.
-fn g2_section([a, p, b]: [Point3; 3], center: f64) -> Result<NurbsCurve, OperationsError> {
+pub(super) fn g2_section(
+    [a, p, b]: [Point3; 3],
+    center: f64,
+) -> Result<NurbsCurve, OperationsError> {
     let unresolved = || OperationsError::Unsupported {
         operation: "fillet_g2",
         reason: "could not resolve section contacts and curvature".into(),
@@ -471,6 +506,19 @@ fn g2_section([a, p, b]: [Point3; 3], center: f64) -> Result<NurbsCurve, Operati
         vec![a, arm(a), p, p, arm(b), b],
         vec![1., weight, 0.1, 0.1, weight, 1.],
     )?;
+    qualify_g2_section(&curve, [a, p, b], center)?;
+    Ok(curve)
+}
+
+pub(super) fn qualify_g2_section(
+    curve: &NurbsCurve,
+    [a, p, b]: [Point3; 3],
+    center: f64,
+) -> Result<(), OperationsError> {
+    let unresolved = || OperationsError::Unsupported {
+        operation: "fillet_g2",
+        reason: "could not resolve section contacts and curvature".into(),
+    };
     for (t, axis) in [(0., p - a), (1., b - p)] {
         let curvature = curve.curvature(t)?;
         if !curvature.is_finite()
@@ -484,5 +532,5 @@ fn g2_section([a, p, b]: [Point3; 3], center: f64) -> Result<NurbsCurve, Operati
     if !measured.is_finite() || (measured - center).abs() > TOL.linear.min(center * TOL.relative) {
         return Err(unresolved());
     }
-    Ok(curve)
+    Ok(())
 }

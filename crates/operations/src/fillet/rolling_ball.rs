@@ -6808,7 +6808,7 @@ fn sphere_cap_on_ball(
 /// near contacts — so a corner stationed off its tangent ball keeps the
 /// approximating patch it had.
 #[allow(clippy::too_many_arguments)]
-fn build_two_edge_corner_exact(
+pub(super) fn build_two_edge_corner_exact(
     p: Point3,
     near1: Point3,
     far: Point3,
