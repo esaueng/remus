@@ -1428,8 +1428,9 @@ fn try_circle_revolution_torus(
     let tol = Tolerance::new();
     // The axis must lie in the profile plane (perpendicular to its normal),
     // else the swept surface is not a torus of revolution.
+    let plane_band = tol.linear * 100.0;
     if normal.dot(axis).abs() > AXIS_IN_PLANE_DOT_TOL
-        || (dot_normal_point(normal, axis_origin) - plane_d).abs() > tol.linear * 100.0
+        || (dot_normal_point(normal, axis_origin) - plane_d).abs() > plane_band
     {
         return Ok(None);
     }
@@ -1438,7 +1439,17 @@ fn try_circle_revolution_torus(
     let to_center = center - axis_origin;
     let along = to_center.dot(axis);
     let major_radius = (to_center - axis * along).length();
-    let (torus_center, major_radius) = if major_radius <= radius + tol.linear {
+    // A rounded projection cannot establish a ring or a crossing when
+    // its error reaches the radial gap. For partial turns, include the
+    // roundoff of subtraction, projection and norm in the refusal band.
+    // This never establishes tangency: that still requires exact power.
+    let radial_band = if is_full {
+        tol.linear
+    } else {
+        tol.linear
+            .max(16. * f64::EPSILON * (to_center.length() + radius))
+    };
+    let (torus_center, major_radius, horn) = if major_radius <= radius + radial_band {
         // A full circle tangent to the axis closes at a single pole. A
         // near ring has a real inner equator, even within linear tolerance.
         // For a coordinate axis the orthogonal foot can be read exactly
@@ -1448,29 +1459,40 @@ fn try_circle_revolution_torus(
                 v.0[k].abs().to_bits() == 1_f64.to_bits() && (0..3).all(|i| i == k || v.0[i] == 0.)
             })
         };
-        let (Some(k), Some(j)) = (coordinate_axis(axis), coordinate_axis(circ_normal)) else {
-            return Ok(None);
-        };
         // A tangent distance alone cannot distinguish a meridian from
         // a parallel circle whose plane misses the axis.
-        let mut pole = axis_origin;
-        pole.0[k] = center.0[k];
-        if !is_full
-            || j == k
-            || coordinate_axis(normal) != Some(j)
-            || center.0[j] - pole.0[j] != 0.
-            || dot_normal_point(normal, center) - plane_d != 0.
-            || edge.strict_domain().is_err()
-            || remus_math::analytic_intersection::sphere_power_at(
-                center,
-                pole,
-                Vec3::new(0., 0., 0.),
-                radius,
-            ) != Some(0.)
-        {
+        let qualified = coordinate_axis(axis)
+            .zip(coordinate_axis(circ_normal))
+            .and_then(|(k, j)| {
+                let mut pole = axis_origin;
+                pole.0[k] = center.0[k];
+                (j != k
+                    && coordinate_axis(normal) == Some(j)
+                    && center.0[j] - pole.0[j] == 0.
+                    && dot_normal_point(normal, center) - plane_d == 0.
+                    && edge.strict_domain().is_ok()
+                    && remus_math::analytic_intersection::sphere_power_at(
+                        center,
+                        pole,
+                        Vec3::new(0., 0., 0.),
+                        radius,
+                    ) == Some(0.))
+                .then_some(pole)
+            });
+        let Some(pole) = qualified else {
+            // Within the tolerance band a partial turn reads as neither a
+            // ring nor a crossing, and the chorded fallback would inscribe
+            // the circle, losing ~2% of the material while validating.
+            if !is_full
+                && (major_radius - radius).abs() <= radial_band
+                && circ_normal.dot(axis).abs() <= AXIS_IN_PLANE_DOT_TOL
+                && circ_normal.dot(to_center).abs() <= radial_band.max(plane_band)
+            {
+                return Err(partial_horn_refusal("tangency is not exactly qualified"));
+            }
             return Ok(None);
-        }
-        if angle < 2. * PI {
+        };
+        if is_full && angle < 2. * PI {
             // A partial horn needs two disc caps meeting at the pole.
             // A snapped full-turn face cannot represent that boundary.
             return Err(crate::OperationsError::Unsupported {
@@ -1478,9 +1500,31 @@ fn try_circle_revolution_torus(
                 reason: "partial horn revolution within angular snap".into(),
             });
         }
-        (pole, radius)
+        (pole, radius, true)
     } else {
-        (axis_origin + axis * along, major_radius)
+        // A partial turn retains the original rim. The loose face-plane
+        // test above cannot certify a meridian: near the inner equator
+        // even a small lateral displacement can move the rim off the torus.
+        // Rotate the circle about its centre into an axis-parallel plane.
+        // This moves its points by at most twice r times the sine of the
+        // tilt. Let d be the offset of that plane, X the in-plane centre
+        // distance, R = hypot(X,d), and |q| <= r the signed radial step.
+        // The squared radii hypot(X+q,d)^2 and (R+q)^2 differ by at most
+        // 2r d²/(R+X). Both radii are >= R-r, so the discrepancy in
+        // radius is at most d²/(R-r), small on an ordinary ring.
+        if !is_full {
+            let tilt = circ_normal.dot(axis).abs();
+            let offset =
+                circ_normal.dot(to_center - axis * along) / circ_normal.cross(axis).length();
+            let bound = offset * offset / (major_radius - radius) + 2. * radius * tilt;
+            if !bound.is_finite() || bound > tol.linear {
+                return Err(crate::OperationsError::Unsupported {
+                    operation: "revolve",
+                    reason: "partial ring revolution needs a meridian circle".into(),
+                });
+            }
+        }
+        (axis_origin + axis * along, major_radius, false)
     };
     let surface =
         remus_math::surfaces::ToroidalSurface::with_axis(torus_center, major_radius, radius, axis)
@@ -1518,11 +1562,21 @@ fn try_circle_revolution_torus(
     let (t0, t1) = crate::authoritative_edge_domain(edge, "partial torus start rim")?;
     let p0 = topo.vertex(profile_vid)?.point();
     let (seam_r, seam_z) = radial_axial(p0, axis_origin, axis);
-    if seam_r < tol.linear {
-        return Ok(None); // profile vertex on the axis — cannot seam
+    if seam_r < tol.linear || (horn && seam_r <= topo.vertex(profile_vid)?.tolerance()) {
+        // A horn seam must resolve the axis outside the vertex's
+        // tolerance ball. Chording it would lose material.
+        return if horn {
+            Err(partial_horn_refusal("the profile vertex lies on the pole"))
+        } else {
+            Ok(None)
+        };
     }
     let p1 = rotate_point(p0, axis_origin, axis, angle);
-    let v1 = topo.add_vertex(Vertex::new(p1, topo.vertex(profile_vid)?.tolerance()));
+    let vertex_tol = topo.vertex(profile_vid)?.tolerance();
+    if horn && (p1 - p0).length() <= 2. * vertex_tol {
+        return Err(partial_horn_refusal("unresolved seam endpoints"));
+    }
+    let v1 = topo.add_vertex(Vertex::new(p1, vertex_tol));
     let end_center = rotate_point(center, axis_origin, axis, angle);
     let end_normal = rotate_vec(circ_normal, axis, angle);
     let end_circle = remus_math::curves::Circle3D::new(end_center, end_normal, radius)
@@ -1594,6 +1648,15 @@ fn try_circle_revolution_torus(
 
     let shell_id = topo.add_shell(Shell::new(faces).map_err(crate::OperationsError::Topology)?);
     Ok(Some(topo.add_solid(Solid::new(shell_id, vec![]))))
+}
+
+/// A partial turn of a circle tangent to its axis that cannot be built as
+/// an exact horn wedge. Its chorded revolution would silently lose material.
+fn partial_horn_refusal(why: &str) -> crate::OperationsError {
+    crate::OperationsError::Unsupported {
+        operation: "revolve",
+        reason: format!("partial revolution of a circle tangent to the axis: {why}"),
+    }
 }
 
 /// Use the same traversal samples for the cap normal and the radial chart.
@@ -3453,12 +3516,13 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+            // A partial turn has no exact reading of that near tangency.
+            assert!(matches!(
+                try_circle_revolution_torus(&mut t, f, origin, axis, PI, false),
+                Err(crate::OperationsError::Unsupported { .. })
+            ));
         }
-        assert!(
-            try_circle_revolution_torus(&mut t, f, Point3::new(0., 0., 0.), axis, PI, false)
-                .unwrap()
-                .is_none()
-        );
+        assert_eq!(t.num_solids(), 0);
         // A mismatched face plane can contain the axis even though the
         // circle plane misses it. The centre distance is still exactly 2.
         let offset = Point3::new(2., 2., 0.);
@@ -3470,11 +3534,13 @@ mod tests {
                 d: 2.,
             },
         ));
-        assert!(
-            try_circle_revolution_torus(&mut t, tilted, offset, axis, 2. * PI, true)
-                .unwrap()
-                .is_none()
-        );
+        for (angle, full) in [(2. * PI, true), (PI, false)] {
+            assert!(
+                try_circle_revolution_torus(&mut t, tilted, offset, axis, angle, full)
+                    .unwrap()
+                    .is_none()
+            );
+        }
         assert_eq!(t.num_solids(), 0);
     }
 
