@@ -1281,8 +1281,8 @@ impl Cut {
         let [(_, axis, _), (_, opposite, _)] = caps.as_slice() else {
             return Err(refuse());
         };
-        // The stored cap normal is the axis used for the control net.
-        // Its sign cancels in the projection onto that axis.
+        // Compare the supplied plane against the stored cap directions
+        // before any normalization. A slight tilt can cut a cap in half.
         let axis = *axis;
         if axis != -*opposite
             || !axis.0.into_iter().all(f64::is_finite)
@@ -1319,9 +1319,27 @@ impl Cut {
         let height = |id, c: &Circle3D| {
             self.loft_height(cap_stations.get(&id).copied().unwrap_or_else(|| c.center()))
         };
+        // Older lofts used the stored cap normal for all projections.
+        // A loft that kept the original unit frame on its caps used the
+        // normalized vector for its control rows. Require one convention
+        // to reproduce every wall, including both rims and the seam.
+        let replay = |direction| {
+            walls
+                .iter()
+                .map(|&(face, surface)| loft_band(topo, face, surface, direction))
+                .collect::<Result<Vec<_>>>()
+        };
+        let bands = replay(axis).or_else(|err| {
+            if (axis.length() - 1.).abs() <= 2. * f64::EPSILON {
+                let unit = axis.normalize()?;
+                if unit != axis {
+                    return replay(unit);
+                }
+            }
+            Err(err)
+        })?;
         let mut limits = Limits::default();
-        for (face, surface) in walls {
-            let [start, end] = loft_band(topo, face, surface, axis)?;
+        for [start, end] in bands {
             let a = loft_circle(topo, start.edge())?;
             let b = loft_circle(topo, end.edge())?;
             let delta = b.center() - a.center();
@@ -1398,11 +1416,40 @@ impl Cut {
             .sum::<f64>()
             * (4.0 * f64::EPSILON);
         let refuse = || unsupported("unresolved loft station");
-        if !round.is_finite() || round > Tolerance::new().linear {
+        if !round.is_finite() {
             return Err(refuse());
         }
-
-        self.plane_residual(center)
+        let residual = self.plane_residual(center)?;
+        if round > Tolerance::new().linear {
+            // An axial cut has just one subtraction and a scaling. An
+            // exact difference and product contribute no rounding even
+            // on a very tall band. Keep the model resolution check on
+            // the stored coordinates as well as on the displacement.
+            let mut axes = self
+                .supplied_normal
+                .0
+                .into_iter()
+                .enumerate()
+                .filter(|&(_, n)| n != 0.);
+            let (i, n) = axes.next().ok_or_else(refuse)?;
+            let (c, o) = (center.0[i], self.origin.0[i]);
+            let h = c - o;
+            let tail = if c.abs() >= o.abs() {
+                (c - h) - o
+            } else {
+                c - (h + o)
+            };
+            if axes.next().is_some()
+                || [c, o, h]
+                    .into_iter()
+                    .any(|x| x.abs().next_up() - x.abs() > Tolerance::new().linear)
+                || tail != 0.
+                || h.mul_add(n, -residual) != 0.
+            {
+                return Err(refuse());
+            }
+        }
+        Ok(residual)
     }
 }
 
@@ -2260,6 +2307,18 @@ fn common_root(
         }
     }
     Err(unresolved())
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn exact_axial_arithmetic_still_requires_resolved_coordinates() {
+    let z = Vec3::new(0., 0., 1.);
+    let cut = Cut::new(Point3::new(0., 0., 0.), z).unwrap();
+    assert!(matches!(
+        cut.loft_height(Point3::new(0., 0., 2.0_f64.powi(30))),
+        Err(crate::OperationsError::Unsupported { .. })
+    ));
 }
 
 #[cfg(test)]
