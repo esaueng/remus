@@ -1288,11 +1288,32 @@ fn integrate_face_impl(
                         TrimmedBranch::Boundary | TrimmedBranch::Strands | TrimmedBranch::WiderThanOneTurn(_)
                     );
                 #[cfg(not(target_arch = "wasm32"))]
-                let sampled = sample(if guard_only {
-                    MomentRequest::VolumeAreaAndFlux
+                let sampled = if guard_only && s.axis().0.iter().filter(|&&v| v != 0.).count() > 1 {
+                    // The sampled guard never supplies the returned flux. A
+                    // disagreement below re-reads the full rule as before.
+                    with_trimmed_domain((u_range, v_range), &uv, None, &|(u, v), trim| {
+                        integrate_cylinder_guard::<false>(
+                            s,
+                            u,
+                            v,
+                            IntegrationRule {
+                                moments: MomentRequest::VolumeAreaAndFlux,
+                                flux: None,
+                                ..rule
+                            },
+                            sign,
+                            trim,
+                            PatchScale::ANGULAR,
+                        )
+                    })?
                 } else {
-                    rule.moments
-                })?;
+                    // Aligned cylinders already replay a constant row efficiently.
+                    sample(if guard_only {
+                        MomentRequest::VolumeAreaAndFlux
+                    } else {
+                        rule.moments
+                    })?
+                };
                 let exact = reading.contribution;
                 let scale = sampled.area.max(f64::MIN_POSITIVE);
                 let agrees = (exact.area - sampled.area).abs() <= 1e-3 * scale
@@ -6284,6 +6305,71 @@ impl RepeatedSpanNodes {
     }
 }
 
+/// The sampled guard of a cylinder boundary reading consumes only area and
+/// signed volume. At fixed longitude the normal, Jacobian and Gauss weights
+/// repeat across the axial cells. Keep the two sums in sample order, even
+/// when the rounded density also repeats.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+fn cylinder_guard_window(
+    normals: &mut CylinderRowNormal,
+    acc: &mut Accumulator,
+    surface: &remus_math::surfaces::CylindricalSurface,
+    (u, weight, scale): (f64, f64, f64),
+    (start, width, cells): (f64, f64, usize),
+    gauss: &[GaussPoint],
+    reference: Point3,
+    scratch: &mut DerivativeScratch,
+) -> bool {
+    // Use the ordinary cached row for short spans, as in add_window.
+    if cells * gauss.len() < 6 {
+        return false;
+    }
+    let half = width / 2.0;
+    let mid = |i: usize| width.fma(i as f64, start) + half;
+    let first = half.fma(gauss[0].x, mid(0));
+    let last = half.fma(gauss[gauss.len() - 1].x, mid(cells - 1));
+    if !u.is_finite() || !first.is_finite() || !last.is_finite() || width < 0.0 {
+        return false;
+    }
+    let (point, du, dv) = surface.point_and_partials_with_scratch(u, first, scratch);
+    let (normal, length) = normals.normal(u, du, dv);
+    let (sin, cos) = scratch.sin_cos_u(u);
+    let offset = |v| surface.point_and_normal_trig(sin, cos, v).0 - reference;
+    let mut terms = [(0.0, 0.0); remus_math::quadrature::MAX_ORDER];
+    let terms = &mut terms[..gauss.len()];
+    let weights = || gauss.iter().map(|gp| weight * gp.w * scale * half);
+    if let Some(density) =
+        CylinderRowNormal::constant_density(point - reference, offset(last), normal)
+    {
+        for (term, w) in terms.iter_mut().zip(weights()) {
+            *term = (w * length, w * density / 3.0);
+        }
+        for _ in 0..cells {
+            for &(area, volume) in terms.iter() {
+                acc.area += area;
+                acc.vol += volume;
+            }
+        }
+    } else {
+        // An oblique axis can change the rounded dot product at every
+        // node. Form the point on the original carrier before subtracting
+        // the reference, without translating the carrier or regrouping.
+        for (term, w) in terms.iter_mut().zip(weights()) {
+            *term = (w * length, w);
+        }
+        for i in 0..cells {
+            let middle = mid(i);
+            for (&(area, w), gp) in terms.iter().zip(gauss) {
+                let p = offset(half.fma(gp.x, middle));
+                acc.area += area;
+                acc.vol += w * p.dot(normal) / 3.0;
+            }
+        }
+    }
+    true
+}
+
 /// Consecutive longitudes of a spherical polygon often span the same
 /// latitudes. Keep one window of Gauss weights and trigonometric values.
 /// Key the exact inputs to the node calculation, including signed zeros.
@@ -6349,6 +6435,10 @@ macro_rules! quadrature_sample {
         carrier
     }};
     (cylinder; adaptive $surface:ident) => { $surface };
+    (guard; window $nodes:ident, $area:ident, $($args:expr),+) => {
+        cylinder_guard_window(&mut $nodes, $($args),+)
+    };
+    (guard; $($args:tt)*) => { quadrature_sample!(cylinder; $($args)*) };
     (sphere; init $nodes:ident) => {
         let mut $nodes = LatitudeNodes::default();
     };
@@ -6658,6 +6748,13 @@ fn $name<$($generic)* const AREA_ONLY: bool>(
 
 define_parametric_integrator!(integrate_parametric, fresh);
 define_parametric_integrator!(integrate_cylinder_parametric, cylinder);
+#[cfg(not(target_arch = "wasm32"))]
+define_parametric_integrator!(
+    integrate_cylinder_guard,
+    guard,
+    [],
+    remus_math::surfaces::CylindricalSurface
+);
 #[cfg(not(target_arch = "wasm32"))]
 define_parametric_integrator!(
     integrate_sphere_parametric,
@@ -10577,6 +10674,101 @@ mod cylinder_row_tests {
                     assert!(REUSED_AXIAL_SPANS.with(Cell::get) > 0);
                     assert_eq!(bits(&fresh.0), bits(&reused.0));
                     assert_eq!(fresh.1.0.map(f64::to_bits), reused.1.0.map(f64::to_bits));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn guard_defers_short_spans_and_reuses_the_longitude_normal() {
+        let center = Point3::new(1., 2., 3.);
+        let cylinder = CylindricalSurface::new(center, Vec3::new(0.3, -0.4, 0.8), 3.).unwrap();
+        let mut normals = CylinderRowNormal::default();
+        let mut acc = Accumulator::default();
+        let mut scratch = DerivativeScratch::new();
+        let u = 0.7_f64;
+        NORMAL_EVALUATIONS.with(|count| count.set(0));
+        assert!(!cylinder_guard_window(
+            &mut normals,
+            &mut acc,
+            &cylinder,
+            (u, 1., 1.),
+            (0., 0.01, 1),
+            gauss_legendre_points(1),
+            center,
+            &mut scratch
+        ));
+        assert!(normals.cached.is_none());
+        assert_eq!(NORMAL_EVALUATIONS.with(Cell::get), 0);
+        assert_eq!((acc.area, acc.vol), (0., 0.));
+        for start in [0., 2.] {
+            assert!(cylinder_guard_window(
+                &mut normals,
+                &mut acc,
+                &cylinder,
+                (u, 1., 1.),
+                (start, 0.2, 5),
+                gauss_legendre_points(8),
+                center,
+                &mut scratch
+            ));
+            assert_eq!(NORMAL_EVALUATIONS.with(Cell::get), 1);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cylinder_guard_matches_full_samples_with_constant_and_varying_density() {
+        let polygon = |points: &[(f64, f64)]| {
+            UvLoop::new(
+                points.iter().map(|&(u, v)| Point2::new(u, v)).collect(),
+                false,
+                false,
+            )
+        };
+        let outer = polygon(&[(0., -8.), (1., -8.), (1., 12.), (0., 12.)]);
+        let holes = [polygon(&[(0.2, 0.1), (0.8, 0.4), (0.4, 11.99)])];
+        for axis in [Vec3::new(0., 0., 1.), Vec3::new(0.3, -0.4, 0.8)] {
+            for scale in [1e-4, 1., 1e5] {
+                let center = Point3::new(13. * scale, -7. * scale, 5. * scale);
+                let cylinder = CylindricalSurface::new(center, axis, 3. * scale).unwrap();
+                for order in [1, 3, 5, 8, 12, 20] {
+                    let options = PropertiesOptions {
+                        gauss_order: order,
+                        ..PropertiesOptions::default()
+                    };
+                    let rule = IntegrationRule {
+                        order,
+                        adaptive: Some(&options),
+                        knots: None,
+                        reference: center + Vec3::new(1., -2., 3.),
+                        moments: MomentRequest::VolumeAreaAndFlux,
+                        ruled_guard: false,
+                        flux: None,
+                        cone_apex: None,
+                        boundary: None,
+                    };
+                    let trim = UvTrim::new(Some(&outer), &holes, &[], false);
+                    let read = |guard: bool| {
+                        let integrate = if guard {
+                            integrate_cylinder_guard::<false>
+                        } else {
+                            integrate_parametric::<CylindricalSurface, false>
+                        };
+                        let c = integrate(
+                            &cylinder,
+                            (0., 1.),
+                            (-8., 12.),
+                            rule,
+                            -1.,
+                            &trim,
+                            PatchScale::ANGULAR,
+                        )
+                        .unwrap();
+                        [c.area, c.volume].map(f64::to_bits)
+                    };
+                    assert_eq!(read(true), read(false));
                 }
             }
         }
