@@ -366,9 +366,12 @@ pub fn solid_surface_area(
 /// Integrate ruled walls, whole bicubic patches and complete circular loft bands.
 ///
 /// Native builds also integrate complete circular screw bands by Gauss quadrature
-/// on the stored surface, including its fitted rise, and complete spline
-/// sweeps with circular profile edges and full cubic loft bands between
-/// circular sections by adaptive knot-span quadrature.
+/// on the stored surface, including its fitted rise. Adaptive knot-span
+/// quadrature covers full cubic loft bands between circular sections and
+/// qualified spline sweeps with straight and circular profile edges, including
+/// walls trimmed by cap rounds or chamfers. The trimmed area subtracts the
+/// strips along projected contact curves and includes the adjoining complete
+/// blend bands.
 ///
 /// Include the planar sides under a curved roof. Use surface quadrature for the
 /// complete solid in these cases, so the side integrals use the same roof
