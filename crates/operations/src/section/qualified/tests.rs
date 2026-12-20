@@ -1963,3 +1963,877 @@ fn ellipsoid_requires_evaluable_knot_spans() {
         Err(OperationsError::Unsupported { .. })
     ));
 }
+
+/// A circle of radius `r` about `(major, 0, z0)` in the plane `y = 0`,
+/// turned by `quarter` exact quarter turns about the `z` axis and revolved
+/// about it through `angle`. With `major == r` it is a horn wedge whose two
+/// disc caps touch at the pole `(0, 0, z0)`. The revolution qualifies a
+/// horn only in coordinate planes, so the turns are exact.
+fn revolved_circle(
+    t: &mut Topology,
+    major: f64,
+    r: f64,
+    z0: f64,
+    quarter: usize,
+    angle: f64,
+) -> SolidId {
+    use remus_topology::edge::Edge;
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+    let (c, s) = [(1., 0.), (0., 1.), (-1., 0.), (0., -1.)][quarter % 4];
+    let circle = Circle3D::with_axes(
+        Point3::new(major * c, major * s, z0),
+        Vec3::new(s, -c, 0.),
+        r,
+        Vec3::new(c, s, 0.),
+        Z,
+    )
+    .unwrap();
+    let vertex = t.add_vertex(Vertex::new(circle.evaluate(0.3), 1e-7));
+    let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(circle));
+    edge.set_trim(Some((0.3, 0.3 + TAU)));
+    let edge = t.add_edge(edge);
+    let wire = t.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+    let (normal, d) = remus_topology::builder::wire_plane(t, wire).unwrap();
+    let face = t.add_face(Face::new(wire, vec![], FaceSurface::Plane { normal, d }));
+    crate::revolve::revolve(t, face, O, Z, angle).unwrap()
+}
+
+/// Material area of a horn wedge about the `z` axis through `(0, 0, z0)`,
+/// tube radius `r`, sector `0 < φ < angle` from `+x` toward `+y` (no
+/// sector at all from `2π` on), in the plane `n · (p - (0, 0, z0)) = h`.
+/// Independent of the section code: the plane is sliced at heights `ζ`
+/// along the axis, each slice a line whose length inside the annulus
+/// `|ρ - r| ≤ √(r² - ζ²)` and the sector is exact, and the lengths are
+/// integrated adaptively. The slices lie `1/m` apart in the plane.
+fn horn_wedge_oracle(r: f64, angle: f64, n: Vec3, h: f64) -> f64 {
+    fn adaptive(f: &dyn Fn(f64) -> f64, a: f64, b: f64, tol: f64, depth: u32) -> f64 {
+        let rule = remus_math::quadrature::gauss_kronrod_points(7);
+        let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
+        let (mut fine, mut coarse) = (0., 0.);
+        for (i, node) in rule.kronrod.iter().enumerate() {
+            let value = f(mid + half * node.x);
+            fine += node.w * value;
+            if i % 2 == 1 {
+                coarse += rule.gauss[i / 2].w * value;
+            }
+        }
+        if depth >= 18 || (depth >= 2 && ((fine - coarse) * half).abs() <= tol * half) {
+            return fine * half;
+        }
+        adaptive(f, a, mid, tol, depth + 1) + adaptive(f, mid, b, tol, depth + 1)
+    }
+    let m = n.x().hypot(n.y());
+    let (u, v) = ((n.x() / m, n.y() / m), (-n.y() / m, n.x() / m));
+    let length = |zeta: f64| {
+        let d = (h - n.z() * zeta) / m;
+        let w = ((r - zeta.abs()) * (r + zeta.abs())).max(0.).sqrt();
+        let (lo, hi) = (r - w, r + w);
+        if hi * hi <= d * d {
+            return 0.;
+        }
+        let (near, far) = ((lo * lo - d * d).max(0.).sqrt(), (hi * hi - d * d).sqrt());
+        let mut cuts = vec![-far, -near, near, far];
+        // Where the line crosses the two boundary rays of the sector.
+        for ray in [0., angle] {
+            let (c, s) = (ray.cos(), ray.sin());
+            let toward = c * u.0 + s * u.1;
+            if angle < TAU && toward * d > 0. {
+                let t = d / toward * (c * v.0 + s * v.1);
+                if t.abs() < far {
+                    cuts.push(t);
+                }
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.windows(2)
+            .filter(|pair| {
+                let t = 0.5 * (pair[0] + pair[1]);
+                let (x, y) = (d * u.0 + t * v.0, d * u.1 + t * v.1);
+                let rho = x.hypot(y);
+                let phi = y.atan2(x).rem_euclid(TAU);
+                rho > lo && rho < hi && (angle >= TAU || phi < angle)
+            })
+            .map(|pair| pair[1] - pair[0])
+            .sum::<f64>()
+    };
+    // The slice length is smooth between the heights where the line
+    // touches either circle of the annulus, crosses a ray where it meets
+    // one, or passes the axis; each such height is found by bisection and
+    // the pieces between them integrated with a cosine substitution, which
+    // takes out the square-root ends.
+    let d = move |zeta: f64| (h - n.z() * zeta) / m;
+    let w = move |zeta: f64| ((r - zeta.abs()) * (r + zeta.abs())).max(0.).sqrt();
+    let mut events: Vec<Box<dyn Fn(f64) -> f64>> = vec![
+        Box::new(d),
+        Box::new(move |zeta| d(zeta).abs() - (r + w(zeta))),
+        Box::new(move |zeta| d(zeta).abs() - (r - w(zeta))),
+    ];
+    for ray in [0., angle] {
+        let toward = ray.cos() * u.0 + ray.sin() * u.1;
+        if angle < TAU && toward != 0. {
+            events.push(Box::new(move |zeta| {
+                (d(zeta) / toward).abs() - (r + w(zeta))
+            }));
+            events.push(Box::new(move |zeta| {
+                (d(zeta) / toward).abs() - (r - w(zeta))
+            }));
+        }
+    }
+    let samples = 4096;
+    let mut breaks = vec![-r, r];
+    for event in &events {
+        let at = |i: usize| -r + 2. * r * i as f64 / samples as f64;
+        for i in 0..samples {
+            let (mut a, mut b) = (at(i), at(i + 1));
+            let (fa, fb) = (event(a), event(b));
+            if fa == 0. {
+                breaks.push(a);
+            }
+            if fa * fb < 0. {
+                for _ in 0..200 {
+                    let c = 0.5 * (a + b);
+                    if event(c) * fa > 0. {
+                        a = c;
+                    } else {
+                        b = c;
+                    }
+                }
+                breaks.push(0.5 * (a + b));
+            }
+        }
+    }
+    breaks.sort_by(f64::total_cmp);
+    breaks
+        .windows(2)
+        .filter(|pair| pair[1] > pair[0])
+        .map(|pair| {
+            let (mid, half) = (0.5 * (pair[0] + pair[1]), 0.5 * (pair[1] - pair[0]));
+            let smooth = |t: f64| length(mid - half * t.cos()) * half * t.sin();
+            adaptive(&smooth, 0., PI, 1e-14 * r * r, 0)
+        })
+        .sum::<f64>()
+        / m
+}
+
+/// Points along every exported chord lie on the plane and within the
+/// tolerance of the wedge's boundary: the horn tube inside the sector,
+/// or one of the two caps' planes, inside its disc.
+fn assert_horn_wedge_chords(
+    pieces: &[Vec<Point3>],
+    place: &Mat4,
+    (r, z0, angle): (f64, f64, f64),
+    (p, n): (Point3, Vec3),
+    budget: f64,
+) {
+    let back = place.inverse().unwrap();
+    for piece in pieces {
+        assert!(piece.len() >= 2);
+        for pair in piece.windows(2) {
+            for s in [0., 0.25, 0.5, 0.75, 1.] {
+                let world = pair[0] + (pair[1] - pair[0]) * s;
+                assert!((world - p).dot(n).abs() < 1e-9, "{world:?} off the plane");
+                let q = back.mul_point(world);
+                let (x, y, z) = (q.x(), q.y(), q.z() - z0);
+                let rho = x.hypot(y);
+                let phi = y.atan2(x).rem_euclid(TAU);
+                let tube = ((rho - r).hypot(z) - r).abs();
+                let start = y.abs();
+                let end = (x * angle.sin() - y * angle.cos()).abs();
+                let disc = |radial: f64| (radial - r).hypot(z) <= r + budget;
+                let sector = phi <= angle + budget / rho.max(budget)
+                    || phi >= TAU - budget / rho.max(budget);
+                if tube <= budget + 1e-12 && sector {
+                    continue;
+                }
+                let on_start = start <= 1e-9 && disc(x);
+                let on_end = end <= 1e-9 && disc(x * angle.cos() + y * angle.sin());
+                assert!(
+                    on_start || on_end,
+                    "{q:?}: {tube} from the tube, {start} and {end} from the caps"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn horn_wedge_square_cuts_are_annular_sectors() {
+    for angle in [0.5 * PI, PI, 1.5 * PI] {
+        for (r, z0) in [(1.25, 2.), (3.5, -1.)] {
+            let mut topo = Topology::new();
+            let body = revolved_circle(&mut topo, r, r, z0, 0, angle);
+            for h in [0.3 * r, -0.7 * r, 0.95 * r] {
+                let width = (r * r - h * h).sqrt();
+                let p = Point3::new(0.2, -0.4, z0 + h);
+                check(&topo, body, p, Z, 2. * angle * r * width);
+                let budget = 1e-4;
+                let pieces = solid_section_curves(&topo, body, p, Z, budget).unwrap();
+                assert_eq!(pieces.len(), 4);
+                for piece in pieces.iter().filter(|piece| piece.len() > 2) {
+                    for pair in piece.windows(2) {
+                        // Each chord's ends lie on R ± w, its middle inside
+                        // that circle by at most the budget.
+                        let mid = pair[0] + (pair[1] - pair[0]) * 0.5;
+                        let radius = pair[0].x().hypot(pair[0].y());
+                        let sag = radius - mid.x().hypot(mid.y());
+                        assert!(((radius - r).abs() - width).abs() < 1e-9);
+                        assert!((pair[1].x().hypot(pair[1].y()) - radius).abs() < 1e-9);
+                        assert!((0. ..=budget).contains(&sag), "{sag}");
+                        let phi = mid.y().atan2(mid.x()).rem_euclid(TAU);
+                        assert!(phi < angle);
+                    }
+                }
+            }
+            check(&topo, body, Point3::new(0., 0., z0 + 1.01 * r), Z, 0.);
+        }
+    }
+}
+
+#[test]
+fn oblique_horn_wedges_match_independent_slices() {
+    let normals = [
+        Vec3::new(0.3, -0.5, 0.81),
+        Vec3::new(-0.9, 0.2, 0.37),
+        // Parallel to the axis, and parallel to the first cap.
+        Vec3::new(0.6, 0.8, 0.),
+        Vec3::new(0., 1., 0.),
+        Vec3::new(0.12, 0.05, -0.99),
+    ];
+    let place = Mat4::translation(3.8, -4.1, 2.9)
+        * Mat4::rotation_z(0.9)
+        * Mat4::rotation_x(-1.1)
+        * Mat4::rotation_y(0.4);
+    let (r, z0) = (1.6, 0.7);
+    let pole = Point3::new(0., 0., z0);
+    for angle in [0.5 * PI, PI, 1.5 * PI] {
+        let mut topo = Topology::new();
+        let body = revolved_circle(&mut topo, r, r, z0, 0, angle);
+        let mut placed = Topology::new();
+        let moved = revolved_circle(&mut placed, r, r, z0, 0, angle);
+        transform_solid(&mut placed, moved, &place).unwrap();
+        let mut hit = 0;
+        for normal in normals {
+            let n = normal.normalize().unwrap();
+            for offset in [Vec3::new(0.9, 1.1, 0.4), Vec3::new(-1.3, 0.6, -0.5)] {
+                let p = pole + offset * r;
+                let expected = horn_wedge_oracle(r, angle, n, (p - pole).dot(n));
+                hit += usize::from(expected > 0.);
+                check(&topo, body, p, n, expected);
+                let world = place.mul_point(p);
+                let toward = place.mul_point(p + n) - world;
+                let area = solid_section_area(&placed, moved, world, toward).unwrap();
+                assert!(
+                    (area - expected).abs() <= 1e-9 * expected.max(1.),
+                    "θ {angle}, {n:?}, {offset:?}: placed {area} against {expected}"
+                );
+                for budget in [1e-2, 1e-5] {
+                    let pieces = solid_section_curves(&placed, moved, world, toward, budget);
+                    assert_horn_wedge_chords(
+                        &pieces.unwrap(),
+                        &place,
+                        (r, z0, angle),
+                        (world, toward.normalize().unwrap()),
+                        budget,
+                    );
+                }
+            }
+        }
+        assert!(hit >= 5, "θ {angle}: only {hit} cuts meet the wedge");
+    }
+}
+
+#[test]
+fn complementary_horn_wedges_fill_the_whole_horn() {
+    let (r, z0) = (1.3, -0.4);
+    let pole = Point3::new(0., 0., z0);
+    for (start, quarters) in [(0_usize, 1_u32), (0, 2), (1, 3), (3, 2), (2, 1)] {
+        let angle = 0.5 * PI * f64::from(quarters);
+        let next = start + usize::try_from(quarters).unwrap();
+        let mut topo = Topology::new();
+        let first = revolved_circle(&mut topo, r, r, z0, start, angle);
+        let second = revolved_circle(&mut topo, r, r, z0, next, TAU - angle);
+        for (normal, offset) in [
+            (Vec3::new(0.2, 0.7, 0.4), Vec3::new(0.3, 0.2, 0.1)),
+            (Vec3::new(-0.5, 0.1, 0.6), Vec3::new(-0.6, -0.4, 0.3)),
+        ] {
+            let n = normal.normalize().unwrap();
+            let p = pole + offset * r;
+            let h = (p - pole).dot(n);
+            let whole = horn_wedge_oracle(r, TAU, n, h);
+            let a = solid_section_area(&topo, first, p, n).unwrap();
+            let b = solid_section_area(&topo, second, p, n).unwrap();
+            assert!(a > 0. && b > 0., "{start}+{quarters}: {a} and {b}");
+            assert!(
+                (a + b - whole).abs() <= 1e-9 * whole,
+                "{start}+{quarters}: {a} + {b} against {whole}"
+            );
+            // The oracle's sector starts at +x: turn the cut back instead.
+            let (sin, cos) = (-0.5 * PI * f64::from(u32::try_from(start).unwrap())).sin_cos();
+            let turned = Vec3::new(n.x() * cos - n.y() * sin, n.x() * sin + n.y() * cos, n.z());
+            let alone = horn_wedge_oracle(r, angle, turned, h);
+            assert!(
+                (a - alone).abs() <= 1e-9 * whole,
+                "{start}+{quarters}: {a} against {alone}"
+            );
+        }
+    }
+}
+
+#[test]
+fn horn_wedge_inside_a_box_keeps_its_section() {
+    let (r, z0, angle) = (1.4, 0.3, 1.5 * PI);
+    let mut topo = Topology::new();
+    let wedge = revolved_circle(&mut topo, r, r, z0, 0, angle);
+    let tool = make_box(&mut topo, 24., 24., 24.).unwrap();
+    transform_solid(&mut topo, tool, &Mat4::translation(-12., -12., -12.)).unwrap();
+    let body = boolean(&mut topo, BooleanOp::Intersect, wedge, tool).unwrap();
+    let n = Vec3::new(0.4, -0.3, 0.6).normalize().unwrap();
+    let p = Point3::new(0.1, -0.2, z0 + 0.3);
+    let expected = horn_wedge_oracle(r, angle, n, (p - Point3::new(0., 0., z0)).dot(n));
+    assert!(expected > 0.);
+    check(&topo, body, p, n, expected);
+}
+
+#[test]
+fn horn_wedge_refuses_unresolved_cuts_and_false_topology() {
+    let (r, z0, angle) = (1.25, 2., 0.5 * PI);
+    let pole = Point3::new(0., 0., z0);
+    let reject = |label: &str, t: &Topology, body, p, n| {
+        let area = solid_section_area(t, body, p, n);
+        assert!(
+            matches!(area, Err(OperationsError::Unsupported { .. })),
+            "{label}: {area:?}"
+        );
+        assert!(
+            solid_section_curves(t, body, p, n, 0.01).is_err(),
+            "{label}"
+        );
+    };
+    let mut topo = Topology::new();
+    let body = revolved_circle(&mut topo, r, r, z0, 0, angle);
+    // Through the pole along the axis, or within rounding of it, and cuts
+    // set off the pole by more than the storage of their points.
+    reject(
+        "pole along the axis plane",
+        &topo,
+        body,
+        pole,
+        Vec3::new(1., 1., 0.),
+    );
+    reject(
+        "pole nearly along the axis plane",
+        &topo,
+        body,
+        pole,
+        Vec3::new(1., 1., 1e-7),
+    );
+    reject(
+        "just off the pole",
+        &topo,
+        body,
+        pole + Vec3::new(1e-13, 0., 0.),
+        Vec3::new(1., 0.4, 0.2),
+    );
+    reject(
+        "just above the pole",
+        &topo,
+        body,
+        pole + Z * 1e-14,
+        Vec3::new(0.3, -0.2, 0.9),
+    );
+    // Tangent to the tube's top, and square to the axis only within rounding.
+    reject("tube top", &topo, body, pole + Z * r, Z);
+    reject("nearly square", &topo, body, pole + Z * 0.5, Z + X * 2e-15);
+    // Tangent to the tube's outer wall within the sector.
+    let side = Vec3::new(1., 1., 0.).normalize().unwrap();
+    reject("outer wall", &topo, body, pole + side * (2. * r), side);
+    let n = Vec3::new(0.3, 0.4, 0.8).normalize().unwrap();
+    let p = pole + Vec3::new(0.5, 0.6, 0.2);
+    assert!(solid_section_area(&topo, body, p, n).unwrap() > 0.);
+
+    let faces = topo
+        .shell(topo.solid(body).unwrap().outer_shell())
+        .unwrap()
+        .faces()
+        .to_vec();
+    let wall = faces
+        .iter()
+        .copied()
+        .find(|&id| matches!(topo.face(id).unwrap().surface(), FaceSurface::Torus(_)))
+        .unwrap();
+    let cap = faces
+        .iter()
+        .copied()
+        .find(|&id| matches!(topo.face(id).unwrap().surface(), FaceSurface::Plane { .. }))
+        .unwrap();
+    let seam = topo
+        .wire(topo.face(wall).unwrap().outer_wire())
+        .unwrap()
+        .edges()
+        .iter()
+        .find(|oe| !topo.edge(oe.edge()).unwrap().is_closed())
+        .unwrap()
+        .edge();
+    let rim = topo
+        .wire(topo.face(cap).unwrap().outer_wire())
+        .unwrap()
+        .edges()[0]
+        .edge();
+
+    // The seam's complementary arc claims the other sector.
+    let (a, b) = topo.edge(seam).unwrap().trim().unwrap();
+    topo.edge_mut(seam).unwrap().set_trim(Some((a, b - TAU)));
+    reject("seam complement", &topo, body, p, n);
+    topo.edge_mut(seam).unwrap().set_trim(Some((a, b)));
+    // A cap that claims the other side of its disc.
+    topo.face_mut(cap).unwrap().set_reversed(true);
+    reject("reversed cap", &topo, body, p, n);
+    topo.face_mut(cap).unwrap().set_reversed(false);
+    // A cap plane leaning off the axis.
+    let (normal, d) = match topo.face(cap).unwrap().surface() {
+        FaceSurface::Plane { normal, d } => (*normal, *d),
+        _ => unreachable!(),
+    };
+    let lean = (normal + Z * 1e-6).normalize().unwrap();
+    topo.face_mut(cap)
+        .unwrap()
+        .set_surface(FaceSurface::Plane { normal: lean, d });
+    reject("displaced cap", &topo, body, p, n);
+    // Keep the pole on the plane so the lean itself must disqualify it.
+    topo.face_mut(cap).unwrap().set_surface(FaceSurface::Plane {
+        normal: lean,
+        d: dot_normal_point(lean, pole),
+    });
+    reject("leaning cap", &topo, body, p, n);
+    topo.face_mut(cap)
+        .unwrap()
+        .set_surface(FaceSurface::Plane { normal, d });
+    // A rim without its own domain: refused before any shell is read.
+    let trim = topo.edge(rim).unwrap().trim();
+    topo.edge_mut(rim).unwrap().set_trim(None);
+    assert!(matches!(
+        solid_section_area(&topo, body, p, n),
+        Err(OperationsError::InvalidInput { .. })
+    ));
+    assert!(solid_section_curves(&topo, body, p, n, 0.01).is_err());
+    topo.edge_mut(rim).unwrap().set_trim(trim);
+    assert!(solid_section_area(&topo, body, p, n).unwrap() > 0.);
+
+    // A partial ring is no horn: it keeps the half-ring reader's refusal.
+    let mut ring = Topology::new();
+    let solid = revolved_circle(&mut ring, 2.5, 1.25, z0, 0, PI);
+    reject(
+        "ring wedge",
+        &ring,
+        solid,
+        Point3::new(0.5, 0.6, z0 + 0.2),
+        n,
+    );
+}
+
+/// Material area of a horn wedge as in [`horn_wedge_oracle`], in a plane
+/// through the pole that does not hold the axis. Independent of the
+/// section code: projected along the axis the section is the region
+/// `ρ ≤ 2r / (1 + k(φ)²)` over the sector, where the plane rises by
+/// `-ρ k(φ)` at azimuth `φ`, and the projection scales area by `|n_z|`.
+fn horn_pole_oracle(r: f64, angle: f64, n: Vec3) -> f64 {
+    fn adaptive(f: &dyn Fn(f64) -> f64, a: f64, b: f64, depth: u32) -> f64 {
+        let rule = remus_math::quadrature::gauss_kronrod_points(7);
+        let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
+        let (mut fine, mut coarse) = (0., 0.);
+        for (i, node) in rule.kronrod.iter().enumerate() {
+            let value = f(mid + half * node.x);
+            fine += node.w * value;
+            if i % 2 == 1 {
+                coarse += rule.gauss[i / 2].w * value;
+            }
+        }
+        if depth >= 20 || (depth >= 3 && ((fine - coarse) * half).abs() <= 1e-15 * half) {
+            return fine * half;
+        }
+        adaptive(f, a, mid, depth + 1) + adaptive(f, mid, b, depth + 1)
+    }
+    let n = n.normalize().unwrap();
+    let k = |phi: f64| (n.x() * phi.cos() + n.y() * phi.sin()) / n.z();
+    let inverse = |phi: f64| (1. + k(phi).powi(2)).powi(-2);
+    2. * r * r / n.z().abs() * adaptive(&inverse, 0., angle, 0)
+}
+
+/// The exported pieces of a cut through a horn wedge's pole, against the
+/// same projected description in the wedge's own frame: every reference
+/// point of the polar arc and both cap chords lies within `budget` of the
+/// pieces, which join into one loop with the material on one side whose
+/// polygon area is within `budget` times its perimeter of `area`.
+fn assert_horn_pole_loop(
+    pieces: &[Vec<Point3>],
+    place: &Mat4,
+    (r, z0, angle): (f64, f64, f64),
+    (local, n): (Vec3, Vec3),
+    budget: f64,
+    area: f64,
+) {
+    let local = local.normalize().unwrap();
+    let k = |phi: f64| (local.x() * phi.cos() + local.y() * phi.sin()) / local.z();
+    let at = |phi: f64, t: f64| {
+        let rho = t * 2. * r / (1. + k(phi).powi(2));
+        place.mul_point(Point3::new(
+            rho * phi.cos(),
+            rho * phi.sin(),
+            z0 - rho * k(phi),
+        ))
+    };
+    let distance = |q: Point3| {
+        let mut best = f64::INFINITY;
+        for piece in pieces {
+            for pair in piece.windows(2) {
+                let d = pair[1] - pair[0];
+                let s = ((q - pair[0]).dot(d) / d.dot(d)).clamp(0., 1.);
+                best = best.min((pair[0] + d * s - q).length());
+            }
+        }
+        best
+    };
+    for i in 0..=64 {
+        let s = f64::from(i) / 64.;
+        for q in [at(angle * s, 1.), at(0., s), at(angle, s)] {
+            let d = distance(q);
+            assert!(d <= budget + 1e-9, "{q:?} is {d} from the pieces");
+        }
+    }
+    let mut signed = 0.;
+    let mut perimeter = 0.;
+    let anchor = place.mul_point(Point3::new(0., 0., z0));
+    for piece in pieces {
+        let end = *piece.last().unwrap();
+        let starts = pieces
+            .iter()
+            .filter(|other| (end - other[0]).length() < 1e-12);
+        assert_eq!(starts.count(), 1, "{end:?} starts no single piece");
+        for pair in piece.windows(2) {
+            signed += 0.5 * (pair[0] - anchor).cross(pair[1] - anchor).dot(n);
+            perimeter += (pair[1] - pair[0]).length();
+        }
+    }
+    assert!(
+        (signed.abs() - area).abs() <= budget * perimeter + 1e-9 * area,
+        "polygon {signed} against {area}, perimeter {perimeter}"
+    );
+}
+
+#[test]
+fn horn_wedge_cuts_through_the_pole_have_closed_forms() {
+    let normals = [
+        Vec3::new(0.3, -0.2, 0.9),
+        Vec3::new(-0.9, 0.2, 0.37),
+        Vec3::new(0.12, 0.05, -0.99),
+        // Steep: within six degrees of holding the axis.
+        Vec3::new(0.6, -0.8, 0.1),
+        // Square to the axis, and within a thousandth of it.
+        Z,
+        Vec3::new(1e-3, -2e-3, 1.),
+    ];
+    let place = Mat4::translation(3.8, -4.1, 2.9)
+        * Mat4::rotation_z(0.9)
+        * Mat4::rotation_x(-1.1)
+        * Mat4::rotation_y(0.4);
+    let (r, z0) = (1.6, 0.7);
+    let pole = Point3::new(0., 0., z0);
+    for angle in [0.5 * PI, PI, 1.5 * PI] {
+        let mut topo = Topology::new();
+        let body = revolved_circle(&mut topo, r, r, z0, 0, angle);
+        let mut placed = Topology::new();
+        let moved = revolved_circle(&mut placed, r, r, z0, 0, angle);
+        transform_solid(&mut placed, moved, &place).unwrap();
+        for normal in normals {
+            let n = normal.normalize().unwrap();
+            let expected = horn_pole_oracle(r, angle, n);
+            if n.x().hypot(n.y()) > 1e-6 {
+                let slices = horn_wedge_oracle(r, angle, n, 0.);
+                assert!(
+                    (slices - expected).abs() <= 1e-9 * expected,
+                    "θ {angle}, {n:?}: slices {slices} against {expected}"
+                );
+            }
+            if n == Z {
+                assert!((expected - 2. * r * r * angle).abs() <= 1e-12 * expected);
+            }
+            // The pole itself, and another point of the same plane.
+            let along = n.cross(if n == Z { X } else { Z }).normalize().unwrap();
+            for p in [pole, pole + along * 0.7] {
+                check(&topo, body, p, n, expected);
+                let pieces = solid_section_curves(&topo, body, p, n, 1e-4).unwrap();
+                let id = Mat4::identity();
+                assert_horn_wedge_chords(&pieces, &id, (r, z0, angle), (p, n), 1e-4);
+                assert_horn_pole_loop(&pieces, &id, (r, z0, angle), (n, n), 1e-4, expected);
+            }
+            let world = place.mul_point(pole);
+            let toward = place.mul_point(pole + n) - world;
+            let unit = toward.normalize().unwrap();
+            for direction in [toward, -toward * 3.] {
+                let area = solid_section_area(&placed, moved, world, direction).unwrap();
+                assert!(
+                    (area - expected).abs() <= 1e-10 * expected,
+                    "θ {angle}, {n:?}: placed {area} against {expected}"
+                );
+                for budget in [1e-2, 1e-5] {
+                    let pieces =
+                        solid_section_curves(&placed, moved, world, direction, budget).unwrap();
+                    assert_eq!(pieces.len(), 3);
+                    assert_horn_wedge_chords(
+                        &pieces,
+                        &place,
+                        (r, z0, angle),
+                        (world, unit),
+                        budget,
+                    );
+                    assert_horn_pole_loop(
+                        &pieces,
+                        &place,
+                        (r, z0, angle),
+                        (n, unit),
+                        budget,
+                        expected,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn complementary_horn_wedges_split_their_pole_sections() {
+    let (r, z0) = (1.3, -0.4);
+    let pole = Point3::new(0., 0., z0);
+    for (start, quarters) in [(0_usize, 1_u32), (1, 2), (3, 3)] {
+        let angle = 0.5 * PI * f64::from(quarters);
+        let next = start + usize::try_from(quarters).unwrap();
+        let mut topo = Topology::new();
+        let first = revolved_circle(&mut topo, r, r, z0, start, angle);
+        let second = revolved_circle(&mut topo, r, r, z0, next, TAU - angle);
+        for normal in [Vec3::new(0.2, 0.7, 0.4), Vec3::new(-0.5, 0.1, -0.6)] {
+            let n = normal.normalize().unwrap();
+            let whole = horn_pole_oracle(r, TAU, n);
+            let a = solid_section_area(&topo, first, pole, n).unwrap();
+            let b = solid_section_area(&topo, second, pole, n).unwrap();
+            assert!(
+                (a + b - whole).abs() <= 1e-10 * whole,
+                "{start}+{quarters}: {a} + {b} against {whole}"
+            );
+        }
+    }
+}
+
+/// Six captured cuts that were refused: a horn wedge revolved in its
+/// own frame through a quarter, half or three-quarter turn, placed by
+/// that frame and intersected with an enclosing box, cut through the
+/// frame's origin as supplied (the pole, or one coordinate unit away).
+/// Each entry: frame origin, x, y, z; radius; sweep; cut origin; normal.
+type CapturedPoleCut = (
+    [f64; 3],
+    [f64; 3],
+    [f64; 3],
+    [f64; 3],
+    f64,
+    f64,
+    [f64; 3],
+    [f64; 3],
+);
+#[allow(clippy::unreadable_literal)]
+const CAPTURED_POLE_CUTS: [CapturedPoleCut; 6] = [
+    (
+        [3.8405582790236164, 4.085446214533166, -3.950416729854359],
+        [
+            0.9903973927260064,
+            0.13404989486809238,
+            -0.033817601443362606,
+        ],
+        [
+            -0.06423925632739352,
+            0.22961697729076913,
+            -0.9711587726455205,
+        ],
+        [
+            -0.12241863595070879,
+            0.9640055339186097,
+            0.23602332119149583,
+        ],
+        1.4192891085604868,
+        0.5 * PI,
+        [3.8405582790236164, 4.085446214533166, -3.950416729854359],
+        [0.9015311779772319, 0.4060780516109894, 0.1494729110401188],
+    ),
+    (
+        [-2.5380490744077235, 2.054067190647486, 3.288647948634704],
+        [
+            -0.7701361302895973,
+            -0.5672197486141927,
+            0.29180832339845386,
+        ],
+        [
+            -0.06697389815262866,
+            -0.38303465774797707,
+            -0.9213028535341306,
+        ],
+        [0.6343538742601056, -0.7290721553769162, 0.25699991141098066],
+        3.3569528444442156,
+        PI,
+        [-2.5380490744077235, 2.0540671906474866, 3.288647948634704],
+        [-0.7074004839490748, 0.3494422936594053, 0.6143896473010173],
+    ),
+    (
+        [4.098697570837311, -0.5285625996505559, -1.5493824380242485],
+        [0.7984916716228048, 0.5454917252643406, 0.2546562938887476],
+        [0.5978071166639632, -0.6686124037037096, -0.4422489173298985],
+        [
+            -0.07097676813533933,
+            0.5053674220620893,
+            -0.8599802713454427,
+        ],
+        1.1507099512900953,
+        4.71238898038469,
+        [4.098697570837311, -0.5285625996505559, -1.5493824380242482],
+        [
+            -0.8435716110740024,
+            0.054316927629757664,
+            0.5342626773066566,
+        ],
+    ),
+    (
+        [4.448360383435402, -3.5054950344131397, 0.36962966212503634],
+        [0.062731050271151, 0.9326507475211048, -0.35528495391756065],
+        [0.13041873939114673, 0.3452730943341771, 0.9293962786371198],
+        [0.9894724694237342, -0.104637820491576, -0.09997579094596021],
+        1.5192989251320146,
+        0.5 * PI,
+        [4.448360383435402, -3.5054950344131397, 0.36962966212503634],
+        [0.11302163650973629, -0.586598540031139, -0.8019527807258962],
+    ),
+    (
+        [-4.4570295158162025, 1.9348778708342955, -3.0669664499281577],
+        [0.5383371848078358, 0.4797681771815789, -0.6928315607830225],
+        [
+            -0.39087231653409776,
+            -0.5861995423141424,
+            -0.7096399994067119,
+        ],
+        [-0.7466002328022957, 0.6528342766388381, -0.1280449125307319],
+        2.872648833289232,
+        PI,
+        [-4.4570295158162025, 1.9348778708342955, -3.0669664499281577],
+        [0.8988329125224859, 0.07112278271987654, 0.4324823061635314],
+    ),
+    (
+        [1.0637729951387271, 1.4833993172710684, 3.392857518845437],
+        [-0.7367202380181732, 0.5127298926544489, -0.4408529778429583],
+        [0.41758677546220707, 0.8577628694345635, 0.29977348911880153],
+        [0.5318501441698806, 0.03675482278478892, -0.8460404878896377],
+        2.111255326006238,
+        4.71238898038469,
+        [1.0637729951387271, 1.4833993172710684, 3.392857518845437],
+        [
+            0.4262431896058394,
+            -0.8813645632834186,
+            -0.20374800588685343,
+        ],
+    ),
+];
+
+#[test]
+fn captured_pole_cuts_of_boxed_horn_wedges() {
+    use remus_topology::edge::Edge;
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+    let point = |v: [f64; 3]| Point3::new(v[0], v[1], v[2]);
+    let vector = |v: [f64; 3]| Vec3::new(v[0], v[1], v[2]);
+    for (i, &(o, x, y, z, r, angle, origin, normal)) in CAPTURED_POLE_CUTS.iter().enumerate() {
+        let mut topo = Topology::new();
+        let circle =
+            Circle3D::with_axes(Point3::new(r, 0., 0.), Vec3::new(0., -1., 0.), r, X, Z).unwrap();
+        let vertex = topo.add_vertex(Vertex::new(circle.evaluate(0.), 1e-7));
+        let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(circle));
+        edge.set_trim(Some((0., TAU)));
+        let edge = topo.add_edge(edge);
+        let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+        let (pn, d) = remus_topology::builder::wire_plane(&topo, wire).unwrap();
+        let face = topo.add_face(Face::new(
+            wire,
+            vec![],
+            FaceSurface::Plane { normal: pn, d },
+        ));
+        let wedge = crate::revolve::revolve(&mut topo, face, O, Z, angle).unwrap();
+        let place = Mat4([
+            [x[0], y[0], z[0], o[0]],
+            [x[1], y[1], z[1], o[1]],
+            [x[2], y[2], z[2], o[2]],
+            [0., 0., 0., 1.],
+        ]);
+        transform_solid(&mut topo, wedge, &place).unwrap();
+        let tool = make_box(&mut topo, 24., 24., 24.).unwrap();
+        transform_solid(
+            &mut topo,
+            tool,
+            &(place * Mat4::translation(-12., -12., -12.)),
+        )
+        .unwrap();
+        let body = boolean(&mut topo, BooleanOp::Intersect, wedge, tool).unwrap();
+
+        let (p, n) = (point(origin), vector(normal));
+        let unit = n.normalize().unwrap();
+        let local = Vec3::new(
+            unit.dot(vector(x)),
+            unit.dot(vector(y)),
+            unit.dot(vector(z)),
+        );
+        let expected = horn_pole_oracle(r, angle, local);
+        let slices = horn_wedge_oracle(r, angle, local, 0.);
+        assert!(
+            (slices - expected).abs() <= 1e-9 * expected,
+            "{i}: {slices}"
+        );
+        check(&topo, body, p, n, expected);
+        for budget in [1e-3, 1e-6] {
+            let pieces = solid_section_curves(&topo, body, p, -n, budget).unwrap();
+            assert_horn_wedge_chords(&pieces, &place, (r, 0., angle), (p, unit), budget);
+            assert_horn_pole_loop(
+                &pieces,
+                &place,
+                (r, 0., angle),
+                (local, unit),
+                budget,
+                expected,
+            );
+        }
+    }
+}
+
+#[test]
+fn mirrored_horn_pole_with_distant_cut_origin() {
+    let (r, z0, angle) = (2., 0.5, 1.5 * PI);
+    let mut topo = Topology::new();
+    let body = revolved_circle(&mut topo, r, r, z0, 0, angle);
+    let place = Mat4::scale(1., -1., 1.);
+    transform_solid(&mut topo, body, &place).unwrap();
+    let local = Vec3::new(0.25, -0.5, 1.);
+    let expected = horn_pole_oracle(r, angle, local.normalize().unwrap());
+    // Both origins specify the same plane. The large products in the
+    // signed height at the second origin cancel exactly.
+    for x in [0., 1024.] {
+        let origin = place.mul_point(Point3::new(x, 0.5 * x, z0));
+        let normal = Vec3::new(0.25, 0.5, 1.);
+        for direction in [normal, -normal] {
+            let area = solid_section_area(&topo, body, origin, direction).unwrap();
+            assert!((area - expected).abs() <= 1e-10 * expected);
+            let budget = 1e-5;
+            let pieces = solid_section_curves(&topo, body, origin, direction, budget).unwrap();
+            assert_horn_pole_loop(
+                &pieces,
+                &place,
+                (r, z0, angle),
+                (local, direction.normalize().unwrap()),
+                budget,
+                area,
+            );
+        }
+    }
+}
