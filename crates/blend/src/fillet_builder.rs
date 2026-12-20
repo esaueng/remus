@@ -29,6 +29,7 @@ use crate::builder_utils::{
     refuse_non_line_rim_neighbors, refuse_non_line_rim_run_neighbors, rim_wire,
     surface_ref_or_adapter, wall_band_obstruction, wire_radial_extremum,
 };
+use crate::closed_walk::cross_drill::EndPolicy;
 use crate::corner;
 use crate::g1_chain;
 use crate::radius_law::RadiusLaw;
@@ -201,7 +202,7 @@ impl<'a> FilletBuilder<'a> {
 
         let mut succeeded: Vec<EdgeId> = Vec::new();
         let mut failed: Vec<(EdgeId, BlendError)> = Vec::new();
-        let mut stripe_results: Vec<StripeResult> = Vec::new();
+        let mut stripe_results = Vec::new();
 
         // Blend whole G1 ridgelines, not the individual edges the caller
         // happened to name. A tangent-continuous run that is split into
@@ -383,10 +384,11 @@ impl<'a> FilletBuilder<'a> {
                 &laws[*law_idx],
                 external_support_side,
             ) {
-                Ok(sr) => {
+                Ok(prepared) => {
+                    let sr = &prepared.result;
                     touched_faces.insert(sr.stripe.face1);
                     touched_faces.insert(sr.stripe.face2);
-                    stripe_results.push(sr);
+                    stripe_results.push(prepared);
                     succeeded.extend(requested.iter().copied());
                 }
                 // A radius the geometry cannot accommodate is a verdict on the
@@ -499,8 +501,8 @@ impl<'a> FilletBuilder<'a> {
         // a loose control hull of an already installed bore contact can
         // block the cap even though the entire fitted curve clears it.
         let mut cap_walls = HashSet::new();
-        for sr in &stripe_results {
-            let s = &sr.stripe;
+        for item in &stripe_results {
+            let s = &item.result.stripe;
             if matches!(s.surface, FaceSurface::Torus(_)) {
                 for (wall, cap) in [(s.face1, s.face2), (s.face2, s.face1)] {
                     if matches!(topo.face(cap)?.surface(), FaceSurface::Plane { .. })
@@ -513,21 +515,15 @@ impl<'a> FilletBuilder<'a> {
         }
         let mut ordered = Vec::with_capacity(stripe_results.len());
         let mut after_caps = Vec::new();
-        for sr in &stripe_results {
-            let s = &sr.stripe;
-            if s.spine.is_closed()
-                && matches!(s.surface, FaceSurface::Nurbs(_))
-                && ((cap_walls.contains(&s.face1)
-                    && crate::closed_walk::cross_drill::transverse(topo, s.face1, s.face2)?)
-                    || (cap_walls.contains(&s.face2)
-                        && crate::closed_walk::cross_drill::transverse(topo, s.face2, s.face1)?))
-            {
-                after_caps.push(sr);
+        for item in &stripe_results {
+            if item.after_caps(topo, &cap_walls)? {
+                after_caps.push(item);
             } else {
-                ordered.push(sr);
+                ordered.push(item);
             }
         }
-        for sr in ordered.into_iter().chain(after_caps) {
+        for item in ordered.into_iter().chain(after_caps) {
+            let sr = &item.result;
             if let Some(rim) = closed_rim_info(topo, &sr.stripe)? {
                 match assemble_closed_rim(topo, &sr.stripe, &rim, &mut face_replacements) {
                     Ok(band) => {
@@ -565,14 +561,7 @@ impl<'a> FilletBuilder<'a> {
                     }
                 }
             } else if closed_walking_rim_info(topo, &sr.stripe)? {
-                let stripe = &sr.stripe;
-                for (face, other) in [(stripe.face1, stripe.face2), (stripe.face2, stripe.face1)] {
-                    if let Some(&current) = face_replacements.get(&face) {
-                        crate::closed_walk::cross_drill::recheck_ends(
-                            topo, stripe, current, other,
-                        )?;
-                    }
-                }
+                item.recheck_ends(topo, &face_replacements)?;
                 match assemble_closed_walking_rim(topo, &sr.stripe, &mut face_replacements) {
                     Ok(band) => {
                         blend_face_ids.push(band);
@@ -3018,6 +3007,55 @@ fn recognize_closed_cylinder_cone_torus(
     Ok(Some(torus))
 }
 
+// Keep the construction's end assumptions with its result through
+// scheduling and assembly, including when a cap has replaced a wall.
+struct PreparedStripe {
+    result: StripeResult,
+    policy: EndPolicy,
+}
+
+impl PreparedStripe {
+    fn after_caps(&self, topo: &Topology, walls: &HashSet<FaceId>) -> Result<bool, BlendError> {
+        let s = &self.result.stripe;
+        Ok(s.spine.is_closed()
+            && matches!(s.surface, FaceSurface::Nurbs(_))
+            && ((walls.contains(&s.face1)
+                && crate::closed_walk::cross_drill::transverse(
+                    topo,
+                    s.face1,
+                    s.face2,
+                    self.policy,
+                )?)
+                || (walls.contains(&s.face2)
+                    && crate::closed_walk::cross_drill::transverse(
+                        topo,
+                        s.face2,
+                        s.face1,
+                        self.policy,
+                    )?)))
+    }
+
+    fn recheck_ends(
+        &self,
+        topo: &Topology,
+        replacements: &DetHashMap<FaceId, FaceId>,
+    ) -> Result<(), BlendError> {
+        let s = &self.result.stripe;
+        for (face, other) in [(s.face1, s.face2), (s.face2, s.face1)] {
+            if let Some(&current) = replacements.get(&face) {
+                crate::closed_walk::cross_drill::recheck_ends(
+                    topo,
+                    s,
+                    current,
+                    other,
+                    self.policy,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Compute a stripe for a single edge using the adjacency index.
 ///
 /// # Errors
@@ -3031,7 +3069,7 @@ fn compute_stripe_for_spine(
     spine: Spine,
     law: &RadiusLaw,
     external_support_side: bool,
-) -> Result<StripeResult, BlendError> {
+) -> Result<PreparedStripe, BlendError> {
     // Every edge on a G1 chain shares one face pair (that is what makes it a
     // ridgeline), so the first edge speaks for the whole spine.
     let edge_id = spine.edges().first().copied().ok_or(BlendError::Topology(
@@ -3125,7 +3163,10 @@ fn compute_stripe_for_spine(
             face1,
             face2,
         )? {
-            return Ok(result);
+            return Ok(PreparedStripe {
+                result,
+                policy: EndPolicy::BoreOnly,
+            });
         }
     }
 
@@ -3137,21 +3178,24 @@ fn compute_stripe_for_spine(
     {
         log::debug!(
             target: "remus_approx",
-            "fillet: transverse bore rolling-ball sections (measured NURBS fit)"
+            "fillet: transverse cylinder rolling-ball sections (measured NURBS fit)"
         );
-        return Ok(StripeResult {
-            stripe: Stripe {
-                spine,
-                surface: FaceSurface::Nurbs(fit.surface),
-                pcurve1: fit.pcurve1,
-                pcurve2: fit.pcurve2,
-                contact1: fit.contact1,
-                contact2: fit.contact2,
-                face1,
-                face2,
-                sections: fit.sections,
+        return Ok(PreparedStripe {
+            result: StripeResult {
+                stripe: Stripe {
+                    spine,
+                    surface: FaceSurface::Nurbs(fit.surface),
+                    pcurve1: fit.pcurve1,
+                    pcurve2: fit.pcurve2,
+                    contact1: fit.contact1,
+                    contact2: fit.contact2,
+                    face1,
+                    face2,
+                    sections: fit.sections,
+                },
+                new_edges: Vec::new(),
             },
-            new_edges: Vec::new(),
+            policy: EndPolicy::TransverseFit,
         });
     }
 
@@ -3249,9 +3293,12 @@ fn compute_stripe_for_spine(
         sections,
     };
 
-    Ok(StripeResult {
-        stripe,
-        new_edges: Vec::new(),
+    Ok(PreparedStripe {
+        result: StripeResult {
+            stripe,
+            new_edges: Vec::new(),
+        },
+        policy: EndPolicy::BoreOnly,
     })
 }
 
@@ -4526,6 +4573,62 @@ mod tests {
     }
 
     #[test]
+    fn generic_walk_keeps_its_end_policy_through_cap_scheduling_and_recheck() {
+        use remus_math::curves::{Circle3D, Ellipse3D};
+        use remus_math::surfaces::CylindricalSurface;
+        let mut topo = Topology::new();
+        let solid = make_unit_cube_manifold(&mut topo);
+        let adjacency = AdjacencyIndex::build(&topo, solid).unwrap();
+        let edge = remus_topology::explorer::solid_edges(&topo, solid).unwrap()[0];
+        let spine = Spine::from_single_edge(&topo, edge).unwrap();
+        let law = RadiusLaw::Custom(Box::new(|t| 0.1 + 0.05 * t * t));
+        let mut item = compute_stripe_for_spine(&topo, &adjacency, spine, &law, false).unwrap();
+
+        // Exercise the generic result on a closed branch with an oblique
+        // stock end. Only the supports, closure and surface kind enter
+        // scheduling. The circular-end check would reject the ellipse
+        // before inspecting either contact curve.
+        let mut ring = |curve: EdgeCurve, p| {
+            let v = topo.add_vertex(Vertex::new(p, 1e-7));
+            let mut edge = Edge::new(v, v, curve);
+            edge.set_trim(Some((0., std::f64::consts::TAU)));
+            let e = topo.add_edge(edge);
+            topo.add_wire(Wire::new(vec![OrientedEdge::new(e, true)], true).unwrap())
+        };
+        let x = Vec3::new(1., 0., 0.);
+        let z = Vec3::new(0., 0., 1.);
+        let origin = Point3::new(0., 0., 0.);
+        let oblique = Ellipse3D::new(origin + x * 15., x + z, 6. * 2f64.sqrt(), 6.).unwrap();
+        let end = ring(EdgeCurve::Ellipse(oblique.clone()), oblique.evaluate(0.));
+        let cap = Circle3D::new(origin + z * 14., z, 3.).unwrap();
+        let rim = ring(EdgeCurve::Circle(cap.clone()), cap.evaluate(0.));
+        let stock = CylindricalSurface::new(origin, x, 6.).unwrap();
+        let wall = topo.add_face(Face::new(end, vec![rim], FaceSurface::Cylinder(stock)));
+        let branch = topo.add_face(Face::new(
+            rim,
+            vec![],
+            FaceSurface::Cylinder(CylindricalSurface::new(origin, z, 3.).unwrap()),
+        ));
+        let ring_edge = topo.wire(rim).unwrap().edges()[0].edge();
+        let stripe = &mut item.result.stripe;
+        stripe.spine = Spine::from_single_edge(&topo, ring_edge).unwrap();
+        stripe.face1 = wall;
+        stripe.face2 = branch;
+        let walls = HashSet::from([wall]);
+        let mut replacements = DetHashMap::default();
+        let new_wall = topo.add_face(topo.face(wall).unwrap().clone());
+        replacements.insert(wall, new_wall);
+        assert!(!item.after_caps(&topo, &walls).unwrap());
+        item.recheck_ends(&topo, &replacements).unwrap();
+
+        item.policy = EndPolicy::TransverseFit;
+        assert!(item.after_caps(&topo, &walls).unwrap());
+        assert!(
+            matches!(item.recheck_ends(&topo,&replacements),Err(BlendError::TrimmingFailure{face}) if face==new_wall)
+        );
+    }
+
+    #[test]
     fn stripe_walk_preserves_custom_law_instead_of_linearizing_endpoints() {
         let mut topo = Topology::new();
         let solid = make_unit_cube_manifold(&mut topo);
@@ -4534,7 +4637,9 @@ mod tests {
         let spine = Spine::from_single_edge(&topo, edge).unwrap();
         let law = RadiusLaw::Custom(Box::new(|t| 0.1 + 0.05 * t * t));
 
-        let result = compute_stripe_for_spine(&topo, &adjacency, spine, &law, false).unwrap();
+        let result = compute_stripe_for_spine(&topo, &adjacency, spine, &law, false)
+            .unwrap()
+            .result;
         let interior = result
             .stripe
             .sections
