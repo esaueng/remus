@@ -20,6 +20,7 @@ pub(crate) mod sphere_rim_resize;
 mod verify_after_tests;
 mod wall_boolean;
 mod wall_witness;
+use crate::boundary_evolution::CollectEntityMap;
 use radial_clearance::coaxial_sweep_is_radially_disjoint;
 
 use remus_math::compact_sort::CompactSort;
@@ -924,7 +925,23 @@ pub(crate) fn exact_face_evolution(
     result: SolidId,
     pairs: impl IntoIterator<Item = (usize, FaceId)>,
 ) -> Result<EvolutionMap, crate::OperationsError> {
-    let map: std::collections::BTreeMap<_, _> = pairs.into_iter().collect();
+    checked_face_evolution(
+        topo,
+        source_faces,
+        result,
+        pairs.into_iter().collect_entity_map(),
+    )
+}
+
+// Share the checks and history construction across the different iterators
+// used by face moves. Only collecting the pairs depends on the iterator.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn checked_face_evolution(
+    topo: &Topology,
+    source_faces: &[FaceId],
+    result: SolidId,
+    map: BTreeMap<usize, FaceId>,
+) -> Result<EvolutionMap, crate::OperationsError> {
     let source: std::collections::BTreeSet<_> =
         source_faces.iter().map(|face| face.index()).collect();
     let result_faces = solid_faces(topo, result)?;

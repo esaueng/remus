@@ -24,6 +24,7 @@
 //! else is left alone. Every join and rebuild runs in a private arena; only
 //! an accepted build is copied into the caller's.
 
+use crate::boundary_evolution::CollectEntityMap;
 use remus_math::compact_sort::CompactSort;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
@@ -213,7 +214,7 @@ fn rebuild_privately(
         .edge_map
         .iter()
         .map(|(&source, copied)| (copied.index(), source))
-        .collect();
+        .collect_entity_map();
     // Copy edges that carry source edges other than their own copy's.
     let mut carried: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let Some(&first) = copy.edge_map.get(&refused.index()) else {

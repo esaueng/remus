@@ -4,6 +4,7 @@
 //! Removing a face leaves a gap in the shell. [`defeature`] closes that gap
 //! exactly, or refuses; it never returns a shell it could not close.
 
+use crate::boundary_evolution::CollectEntityMap;
 use remus_math::compact_sort::CompactSort;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -210,7 +211,7 @@ fn defeature_inner(
         .iter()
         .enumerate()
         .map(|(pos, f)| (f.index(), pos))
-        .collect();
+        .collect_entity_map();
 
     let mut removed = vec![false; all_faces.len()];
     for f in faces_to_remove {
@@ -1127,7 +1128,7 @@ fn extended_boundary_history(
             (targets.len() == 1 && !unknown.contains(&source))
                 .then(|| (source, *targets.first().unwrap_or(&source)))
         })
-        .collect();
+        .collect_entity_map();
     let mut history = Vec::new();
     for source in source_vertices {
         if !declared.contains(&source) {

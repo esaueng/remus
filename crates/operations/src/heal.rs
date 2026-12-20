@@ -750,7 +750,8 @@ fn isolate_repair_faces(
 ) -> Result<(), crate::OperationsError> {
     use std::collections::{BTreeMap, BTreeSet};
     let shells = solid_shell_ids(topo, solid)?;
-    let own: BTreeSet<_> = shells.iter().copied().collect();
+    let mut own = BTreeSet::new();
+    own.extend(shells.iter().copied());
     let mut foreign_shells = BTreeSet::new();
     for (id, other) in topo.solids().iter() {
         if id != solid {
