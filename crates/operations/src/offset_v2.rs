@@ -9,6 +9,8 @@ use remus_topology::solid::SolidId;
 use crate::OperationsError;
 use crate::evolution::EvolutionMap;
 
+mod drilled_growth;
+
 /// Map an `OffsetError` to the most appropriate `OperationsError` variant,
 /// preserving structured error information where possible.
 fn map_offset_error(e: OffsetError, operation: &'static str, distance: f64) -> OperationsError {
@@ -583,6 +585,10 @@ fn smooth_growth(
 
 /// Grow material outward by a positive distance with rounded convex joints.
 ///
+/// An orthogonal block drilled through by circular holes that the growth
+/// narrows is built in closed form (rounded rims, narrowed bores); every
+/// other solid goes through [`offset_solid_arc_v2`].
+///
 /// # Errors
 /// Rejects non-positive distances and propagates [`offset_solid_arc_v2`] errors.
 pub fn grow_solid(
@@ -593,6 +599,16 @@ pub fn grow_solid(
     if !distance.is_finite() || distance <= 0.0 {
         return Err(OperationsError::InvalidInput {
             reason: "outward growth requires a finite positive distance".into(),
+        });
+    }
+    if let Some(block) = drilled_growth::recognize(topo, solid, distance) {
+        return remus_topology::transaction::run_transacted(topo, |topo| {
+            // Cutting the cap wires reuses faces of the intermediate rounded
+            // block. Only the finished shell belongs in the caller's arena.
+            let mut work = Topology::new();
+            let grown = drilled_growth::build(&mut work, &block, distance)?;
+            let result = crate::copy::copy_solid_between(&work, topo, grown)?;
+            validate_offset_postcondition(topo, "arc offset", result, Some(distance), Some(solid))
         });
     }
     offset_solid_arc_v2(topo, solid, distance)
