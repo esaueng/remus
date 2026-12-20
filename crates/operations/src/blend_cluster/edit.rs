@@ -1417,7 +1417,7 @@ pub fn move_faces_through_neighbor_group(
         absorbed: Vec::new(),
     };
     let work = std::mem::take(&mut group.work);
-    let (work, built) = build_move_with(&group, work, distance, Gate::current(), |restoration| {
+    let (work, built) = build_move_with(&group, work, distance, Gate::current(), &|restoration| {
         selected
             .iter()
             .map(|&face| image_on(restoration, face))
@@ -1446,7 +1446,7 @@ pub(super) fn build_move(
     distance: f64,
     gate: Gate,
 ) -> Result<(Topology, Built), OperationsError> {
-    build_move_with(group, work, distance, gate, |restoration| {
+    build_move_with(group, work, distance, gate, &|restoration| {
         Ok(vec![if restoration.solid == group.restoration.solid {
             face
         } else {
@@ -1463,7 +1463,7 @@ fn build_move_with(
     mut work: Topology,
     distance: f64,
     gate: Gate,
-    moved: impl Fn(&SharpRestoration) -> Result<Vec<FaceId>, OperationsError>,
+    moved: &dyn Fn(&SharpRestoration) -> Result<Vec<FaceId>, OperationsError>,
 ) -> Result<(Topology, Built), OperationsError> {
     let built = with_cut_arcs(group, &mut work, |work, restoration| {
         let faces = moved(restoration)?;

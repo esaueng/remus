@@ -459,7 +459,7 @@ fn rebuild(
             (outline, corner.edge_high),
             (section, corner_upper),
         ];
-        let wire = oriented_loop(topo, &loop_edges, |p| {
+        let wire = oriented_loop(topo, &loop_edges, &|p| {
             let radial = plan(p - corner.seam_axis);
             let centre = corner.seam_axis
                 + radial.normalize().unwrap_or(corner.toward_edge) * outline_radius;
@@ -498,7 +498,7 @@ fn rebuild(
             (rim_high, end_upper),
             (*start_section, start_upper),
         ],
-        |p| {
+        &|p| {
             let radial = plan(p - low_center);
             let centre =
                 low_center + radial.normalize().unwrap_or(reference) * (boss_radius - radius);
@@ -770,7 +770,7 @@ fn edge_point(topo: &Topology, edge: EdgeId, at: f64) -> Result<Point3, BlendErr
 fn oriented_loop(
     topo: &mut Topology,
     edges: &[(EdgeId, VertexId); 4],
-    outward: impl Fn(Point3) -> Vec3,
+    outward: &dyn Fn(Point3) -> Vec3,
 ) -> Result<remus_topology::wire::WireId, BlendError> {
     let mut oriented = Vec::with_capacity(edges.len());
     for &(edge, leaving) in edges {
@@ -865,7 +865,7 @@ mod tests {
                 (rim_high, b_lip),
                 (a_section, a_lip),
             ],
-            |p| {
+            &|p| {
                 let radial = p - low;
                 let radial = radial - axis * radial.dot(axis);
                 let centre = low + radial.normalize().unwrap() * 4.0;

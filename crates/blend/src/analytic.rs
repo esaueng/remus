@@ -4343,9 +4343,6 @@ pub fn sphere_cylinder_chamfer(
     face_sphere: FaceId,
     face_cyl: FaceId,
 ) -> Result<Option<StripeResult>, BlendError> {
-    use remus_math::surfaces::ConicalSurface;
-    use std::f64::consts::PI;
-
     let tol_lin = ANALYTIC_TOL_LIN;
     let tol_ang = ANALYTIC_TOL_ANG;
 
@@ -4436,119 +4433,22 @@ pub fn sphere_cylinder_chamfer(
     let r_cyl = r_c;
     let z_cyl = a_spine - spine_sign * s_cyl * d2;
 
-    // Chamfer line P_sph → P_cyl in (r, axial) coords.
-    let dr = r_cyl - r_sph;
-    let dz = z_cyl - z_sph;
-    if dr.abs() <= tol_lin || dz.abs() <= tol_lin {
-        return Ok(None);
-    }
-
-    // Apex on cyl axis at the line's r=0 intersection.
-    let z_apex = z_sph - r_sph * dz / dr;
-    let mid_z = 0.5 * (z_sph + z_cyl);
-    let chamfer_axis = if mid_z > z_apex { cyl_axis } else { -cyl_axis };
-    let r_avg = 0.5 * (r_sph + r_cyl);
-    let cone_half_angle = ((mid_z - z_apex).abs() / r_avg).atan();
-    if cone_half_angle <= 1e-3 || cone_half_angle >= std::f64::consts::FRAC_PI_2 - 1e-3 {
-        return Ok(None);
-    }
-
-    let chamfer_apex_pos = c_s + cyl_axis * z_apex;
-
-    // Build chamfer cone using the cyl frame as ref dir.
-    // `cyl.x_axis()` is always perpendicular to `cyl_axis` by
-    // construction, so we don't need a fallback to `cyl_y`.
-    let ref_dir = cyl.x_axis();
-    let chamfer_cone =
-        ConicalSurface::with_ref_dir(chamfer_apex_pos, chamfer_axis, cone_half_angle, ref_dir)?;
-
-    let spine_plane_center = c_s + cyl_axis * a_spine;
-    let perp_y = cyl_axis.cross(ref_dir).normalize()?;
-    let u_at = |p: Point3| {
-        let v = p - spine_plane_center;
-        perp_y.dot(v).atan2(ref_dir.dot(v))
-    };
-    let u_start = u_at(p_spine_sample);
-    let u_end = if is_closed_spine {
-        u_start + 2.0 * PI
-    } else {
-        let p_spine_end = spine.evaluate(topo, spine_len)?;
-        let u_end_raw = u_at(p_spine_end);
-        if u_end_raw > u_start {
-            u_end_raw
-        } else {
-            u_end_raw + 2.0 * PI
-        }
-    };
-
-    let sph_contact_center = c_s + cyl_axis * z_sph;
-    let contact_sph_circle = remus_math::curves::Circle3D::with_axes(
-        sph_contact_center,
-        cyl_axis,
-        r_sph,
-        ref_dir,
-        perp_y,
-    )?;
-    let cyl_contact_center = c_s + cyl_axis * z_cyl;
-    let contact_cyl_circle = remus_math::curves::Circle3D::with_axes(
-        cyl_contact_center,
-        cyl_axis,
-        r_cyl,
-        ref_dir,
-        perp_y,
-    )?;
-    let contact_sph = circle_arc_to_nurbs(&contact_sph_circle, u_start, u_end)?;
-    let contact_cyl = circle_arc_to_nurbs(&contact_cyl_circle, u_start, u_end)?;
-
-    // PCurves on each surface, derived in the surface's own u frame.
-    let sample_sph = contact_sph_circle.evaluate(u_start);
-    let (u_sph_start, v_sph) = ParametricSurface::project_point(sph, sample_sph);
-    let pcurve_sph = Curve2D::Line(Line2D::new(
-        remus_math::vec::Point2::new(u_sph_start, v_sph),
-        remus_math::vec::Vec2::new(u_end - u_start, 0.0),
-    )?);
-    let sample_cyl = contact_cyl_circle.evaluate(u_start);
-    let u_cyl_start = ParametricSurface::project_point(cyl, sample_cyl).0;
-    let v_cyl = cyl_v_at_point(cyl, sample_cyl);
-    let pcurve_cyl = Curve2D::Line(Line2D::new(
-        remus_math::vec::Point2::new(u_cyl_start, v_cyl),
-        remus_math::vec::Vec2::new(u_end - u_start, 0.0),
-    )?);
-
-    let p_sph_at = |u: f64| contact_sph_circle.evaluate(u);
-    let p_cyl_at = |u: f64| contact_cyl_circle.evaluate(u);
-    let section_at = |u: f64, t: f64| {
-        let p1 = p_sph_at(u);
-        let p2 = p_cyl_at(u);
-        let mid = midpoint_3d(p1, p2);
-        CircSection {
-            p1,
-            p2,
-            center: mid,
-            radius: (p1 - p2).length() * 0.5,
-            uv1: (u_sph_start + (u - u_start), v_sph),
-            uv2: (u_cyl_start + (u - u_start), v_cyl),
-            t,
-        }
-    };
-    let section_start = section_at(u_start, 0.0);
-    let section_end = section_at(u_end, 1.0);
-
-    let stripe = Stripe {
-        spine: spine.clone(),
-        surface: FaceSurface::Cone(chamfer_cone),
-        pcurve1: pcurve_sph,
-        pcurve2: pcurve_cyl,
-        contact1: contact_sph,
-        contact2: contact_cyl,
-        face1: face_sphere,
-        face2: face_cyl,
-        sections: vec![section_start, section_end],
-    };
-    Ok(Some(StripeResult {
-        stripe,
-        new_edges: Vec::new(),
-    }))
+    coaxial_sphere_chamfer(
+        sph,
+        &|p| {
+            (
+                ParametricSurface::project_point(cyl, p).0,
+                cyl_v_at_point(cyl, p),
+            )
+        },
+        spine,
+        topo,
+        [face_sphere, face_cyl],
+        (c_s, cyl_axis, cyl.x_axis()),
+        a_spine,
+        (is_closed_spine, spine_len, p_spine_sample),
+        [(r_sph, z_sph), (r_cyl, z_cyl)],
+    )
 }
 
 /// Chamfer between a sphere and a cone whose axis passes through the
@@ -4609,9 +4509,6 @@ pub fn sphere_cone_chamfer(
     face_sphere: FaceId,
     face_cone: FaceId,
 ) -> Result<Option<StripeResult>, BlendError> {
-    use remus_math::surfaces::ConicalSurface;
-    use std::f64::consts::PI;
-
     let tol_lin = ANALYTIC_TOL_LIN;
     let tol_ang = ANALYTIC_TOL_ANG;
 
@@ -4739,37 +4636,74 @@ pub fn sphere_cone_chamfer(
         return Ok(None);
     }
 
-    // Chamfer line from sphere-contact to cone-contact in (r, z).
-    let dr = r_cone - r_sph;
-    let dz = z_cone - z_sph;
+    coaxial_sphere_chamfer(
+        sph,
+        &|p| ParametricSurface::project_point(cone, p),
+        spine,
+        topo,
+        [face_sphere, face_cone],
+        (c_s, cone_axis, cone.x_axis()),
+        spine_z,
+        (is_closed_spine, spine_len, p_spine_sample),
+        [(r_sph, z_sph), (r_cone, z_cone)],
+    )
+}
+
+/// The cone band of [`sphere_cylinder_chamfer`] and [`sphere_cone_chamfer`]
+/// once both contacts are known: the chamfer line from the sphere's contact
+/// `(r_sph, z_sph)` to the other support's `(r_other, z_other)`, in
+/// `(radius, axial)` about the sphere centre `c_s` along `axis`, swept round
+/// the axis over the spine (closed, or from `p_spine_sample` to its end).
+/// `ref_dir` is the other support's frame direction across the axis,
+/// `spine_axial` the spine's axial level and `other_uv` the other support's
+/// parameters at a point on it. `None` for a degenerate chamfer line or cone.
+///
+/// # Errors
+///
+/// Returns `BlendError` if topology lookups or NURBS construction fails.
+#[allow(clippy::too_many_arguments)]
+fn coaxial_sphere_chamfer(
+    sph: &remus_math::surfaces::SphericalSurface,
+    other_uv: &dyn Fn(Point3) -> (f64, f64),
+    spine: &Spine,
+    topo: &Topology,
+    [face_sphere, face_other]: [FaceId; 2],
+    (c_s, axis, ref_dir): (Point3, Vec3, Vec3),
+    spine_axial: f64,
+    (is_closed_spine, spine_len, p_spine_sample): (bool, f64, Point3),
+    [(r_sph, z_sph), (r_other, z_other)]: [(f64, f64); 2],
+) -> Result<Option<StripeResult>, BlendError> {
+    use remus_math::surfaces::ConicalSurface;
+    use std::f64::consts::PI;
+
+    let tol_lin = ANALYTIC_TOL_LIN;
+
+    // Chamfer line P_sph → P_other in (r, axial) coords.
+    let dr = r_other - r_sph;
+    let dz = z_other - z_sph;
     if dr.abs() <= tol_lin || dz.abs() <= tol_lin {
         return Ok(None);
     }
 
-    // Apex of chamfer cone on axis at line P_sph→P_cone extrapolated to r=0.
-    let z_apex_chamfer = z_sph - r_sph * dz / dr;
-    let mid_z = 0.5 * (z_sph + z_cone);
-    let chamfer_axis = if mid_z > z_apex_chamfer {
-        cone_axis
-    } else {
-        -cone_axis
-    };
-    let r_avg = 0.5 * (r_sph + r_cone);
-    let cone_half_angle = ((mid_z - z_apex_chamfer).abs() / r_avg).atan();
+    // Apex on the axis at the line's r=0 intersection.
+    let z_apex = z_sph - r_sph * dz / dr;
+    let mid_z = 0.5 * (z_sph + z_other);
+    let chamfer_axis = if mid_z > z_apex { axis } else { -axis };
+    let r_avg = 0.5 * (r_sph + r_other);
+    let cone_half_angle = ((mid_z - z_apex).abs() / r_avg).atan();
     if cone_half_angle <= 1e-3 || cone_half_angle >= std::f64::consts::FRAC_PI_2 - 1e-3 {
         return Ok(None);
     }
 
-    let chamfer_apex_pos = c_s + cone_axis * z_apex_chamfer;
+    let chamfer_apex_pos = c_s + axis * z_apex;
 
-    // Build chamfer cone using cone's frame as ref dir (cone.x_axis()
-    // is always perpendicular to cone_axis).
-    let ref_dir = cone.x_axis();
+    // Build the chamfer cone in the other support's frame: its `x_axis()`
+    // is always perpendicular to its axis.
     let chamfer_cone =
         ConicalSurface::with_ref_dir(chamfer_apex_pos, chamfer_axis, cone_half_angle, ref_dir)?;
 
-    let spine_plane_center = c_s + cone_axis * spine_z;
-    let perp_y = cone_axis.cross(ref_dir).normalize()?;
+    let spine_plane_center = c_s + axis * spine_axial;
+    let perp_y = axis.cross(ref_dir).normalize()?;
     let u_at = |p: Point3| {
         let v = p - spine_plane_center;
         perp_y.dot(v).atan2(ref_dir.dot(v))
@@ -4787,44 +4721,39 @@ pub fn sphere_cone_chamfer(
         }
     };
 
-    let sph_contact_center = c_s + cone_axis * z_sph;
-    let contact_sph_circle = remus_math::curves::Circle3D::with_axes(
-        sph_contact_center,
-        cone_axis,
-        r_sph,
-        ref_dir,
-        perp_y,
-    )?;
-    let cone_contact_center = c_s + cone_axis * z_cone;
-    let contact_cone_circle = remus_math::curves::Circle3D::with_axes(
-        cone_contact_center,
-        cone_axis,
-        r_cone,
+    let sph_contact_center = c_s + axis * z_sph;
+    let contact_sph_circle =
+        remus_math::curves::Circle3D::with_axes(sph_contact_center, axis, r_sph, ref_dir, perp_y)?;
+    let other_contact_center = c_s + axis * z_other;
+    let contact_other_circle = remus_math::curves::Circle3D::with_axes(
+        other_contact_center,
+        axis,
+        r_other,
         ref_dir,
         perp_y,
     )?;
     let contact_sph = circle_arc_to_nurbs(&contact_sph_circle, u_start, u_end)?;
-    let contact_cone = circle_arc_to_nurbs(&contact_cone_circle, u_start, u_end)?;
+    let contact_other = circle_arc_to_nurbs(&contact_other_circle, u_start, u_end)?;
 
-    // PCurves on each surface — derive u in surface's own frame.
+    // PCurves on each surface, derived in the surface's own u frame.
     let sample_sph = contact_sph_circle.evaluate(u_start);
     let (u_sph_start, v_sph) = ParametricSurface::project_point(sph, sample_sph);
     let pcurve_sph = Curve2D::Line(Line2D::new(
         remus_math::vec::Point2::new(u_sph_start, v_sph),
         remus_math::vec::Vec2::new(u_end - u_start, 0.0),
     )?);
-    let sample_cone = contact_cone_circle.evaluate(u_start);
-    let (u_cone_start, v_cone) = ParametricSurface::project_point(cone, sample_cone);
-    let pcurve_cone = Curve2D::Line(Line2D::new(
-        remus_math::vec::Point2::new(u_cone_start, v_cone),
+    let sample_other = contact_other_circle.evaluate(u_start);
+    let (u_other_start, v_other) = other_uv(sample_other);
+    let pcurve_other = Curve2D::Line(Line2D::new(
+        remus_math::vec::Point2::new(u_other_start, v_other),
         remus_math::vec::Vec2::new(u_end - u_start, 0.0),
     )?);
 
     let p_sph_at = |u: f64| contact_sph_circle.evaluate(u);
-    let p_cone_at = |u: f64| contact_cone_circle.evaluate(u);
+    let p_other_at = |u: f64| contact_other_circle.evaluate(u);
     let section_at = |u: f64, t: f64| {
         let p1 = p_sph_at(u);
-        let p2 = p_cone_at(u);
+        let p2 = p_other_at(u);
         let mid = midpoint_3d(p1, p2);
         CircSection {
             p1,
@@ -4832,7 +4761,7 @@ pub fn sphere_cone_chamfer(
             center: mid,
             radius: (p1 - p2).length() * 0.5,
             uv1: (u_sph_start + (u - u_start), v_sph),
-            uv2: (u_cone_start + (u - u_start), v_cone),
+            uv2: (u_other_start + (u - u_start), v_other),
             t,
         }
     };
@@ -4843,11 +4772,11 @@ pub fn sphere_cone_chamfer(
         spine: spine.clone(),
         surface: FaceSurface::Cone(chamfer_cone),
         pcurve1: pcurve_sph,
-        pcurve2: pcurve_cone,
+        pcurve2: pcurve_other,
         contact1: contact_sph,
-        contact2: contact_cone,
+        contact2: contact_other,
         face1: face_sphere,
-        face2: face_cone,
+        face2: face_other,
         sections: vec![section_start, section_end],
     };
     Ok(Some(StripeResult {

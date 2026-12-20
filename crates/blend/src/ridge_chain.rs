@@ -2169,11 +2169,28 @@ fn seam_crossings<F: BlendFunction>(
 ) -> Result<[Vec<usize>; 2], BlendError> {
     let MarchContext {
         topo,
-        ridge,
         spine,
         sides,
         config,
         ..
+    } = *context;
+    let walker = Walker::new(func, sides[0][0], sides[1][0], spine, topo, config);
+    seam_crossings_with(
+        context,
+        &|s, guess| walker.solve_section(s, guess),
+        sections,
+    )
+}
+
+/// [`seam_crossings`] with a section at a spine station solved by `solve`
+/// from an optional seed, built once for every blend function.
+fn seam_crossings_with(
+    context: &MarchContext<'_>,
+    solve: &dyn Fn(f64, Option<BlendParams>) -> Option<(BlendParams, CircSection)>,
+    sections: &mut Vec<CircSection>,
+) -> Result<[Vec<usize>; 2], BlendError> {
+    let MarchContext {
+        topo, ridge, spine, ..
     } = *context;
     let edges = spine.edges();
     let length = spine.length();
@@ -2182,7 +2199,6 @@ fn seam_crossings<F: BlendFunction>(
         interior.push(shared_vertex(topo, pair[0], pair[1])?);
     }
     let pick = |section: &CircSection, k: usize| if k == 0 { section.p1 } else { section.p2 };
-    let walker = Walker::new(func, sides[0][0], sides[1][0], spine, topo, config);
     let params_of = |section: &CircSection| BlendParams {
         u1: section.uv1.0,
         v1: section.uv1.1,
@@ -2243,9 +2259,8 @@ fn seam_crossings<F: BlendFunction>(
             let mut found = None;
             for _ in 0..BISECTIONS {
                 let mid = f64::midpoint(low.0, high);
-                let (_, section) = walker
-                    .solve_section(mid, Some(params_of(&low.1)))
-                    .or_else(|| walker.solve_section(mid, None))
+                let (_, section) = solve(mid, Some(params_of(&low.1)))
+                    .or_else(|| solve(mid, None))
                     .ok_or(BlendError::WalkingFailure {
                         edge: edges[0],
                         t: mid / length,

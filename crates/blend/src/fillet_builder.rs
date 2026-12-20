@@ -3329,9 +3329,21 @@ fn walked_band<F: crate::blend_func::BlendFunction>(
     topo: &Topology,
     radius: f64,
 ) -> Result<WalkedBand, BlendError> {
-    let spine = walker.spine();
     let start = walker.find_start(0.0)?;
-    let mut walk_result = walker.walk(start, 0.0, spine.length())?;
+    let walk_result = walker.walk(start, 0.0, walker.spine().length())?;
+    band_from_walk(walker, walk_result, supports, topo, radius)
+}
+
+/// [`walked_band`] once `walker` has walked: the band through `walk_result`,
+/// built once for every blend function.
+fn band_from_walk(
+    walker: &dyn crate::walker::Stations,
+    mut walk_result: crate::walker::WalkResult,
+    supports: [(&dyn remus_math::traits::ParametricSurface, &FaceSurface); 2],
+    topo: &Topology,
+    radius: f64,
+) -> Result<WalkedBand, BlendError> {
+    let spine = walker.spine();
     let [(ps1, surf1), (ps2, surf2)] = supports;
 
     // A closed walk returns to its first station. Close it exactly: the band
@@ -4009,9 +4021,9 @@ fn orient_plane_surface(
 /// Build a degree-1 NURBS curve from section contact points.
 pub(crate) fn sections_to_contact_curve(
     sections: &[crate::section::CircSection],
-    pick: impl Fn(&crate::section::CircSection) -> remus_math::vec::Point3,
+    pick: fn(&crate::section::CircSection) -> remus_math::vec::Point3,
 ) -> Result<remus_math::nurbs::curve::NurbsCurve, BlendError> {
-    let pts: Vec<remus_math::vec::Point3> = sections.iter().map(&pick).collect();
+    let pts: Vec<remus_math::vec::Point3> = sections.iter().map(pick).collect();
     if pts.len() < 2 {
         return Err(BlendError::Math(remus_math::MathError::EmptyInput));
     }
