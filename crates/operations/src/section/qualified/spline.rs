@@ -1,7 +1,10 @@
 //! Area only, for a single loop of polynomial Bézier spans swept along
 //! a common vector. Read the complete boundary made by the preserving
-//! extrusion, without relying on face order or construction history.
+//! extrusion, or what a boolean leaves of it (rims trimmed to part of
+//! their span, possibly split into several edges, on iso-rows of their
+//! walls), without relying on face order or construction history.
 
+use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::quadrature::{MAX_ORDER, gauss_legendre_points};
 use remus_topology::validation::{validate_face_loops, validate_shell_closed};
 
@@ -62,7 +65,9 @@ impl Cut {
         }
         // The preserving builder stores both rims along the profile.
         // The base cap traverses them backwards and the far cap forwards.
-        let [base, top] = if first.is_forward() { [b, a] } else { [a, b] };
+        let ascending = traversal(first.is_forward(), topo.edge(first.edge())?.trim())
+            .is_some_and(|(start, end)| end > start);
+        let [base, top] = if ascending { [b, a] } else { [a, b] };
         let axis = top.1;
         if !axis.length().is_finite()
             || (axis.length() - 1.).abs() > 32. * f64::EPSILON
@@ -92,11 +97,16 @@ impl Cut {
             }
         }
 
+        // A rim is one polynomial Bézier span used over a subinterval of
+        // its domain: the whole span from the preserving builder, or the
+        // part a boolean kept. Its direction is the order in which the
+        // wire passes its trim, whichever of the edge's use and its trim
+        // encodes it.
         let mut rims = BTreeMap::new();
         let mut scale = 0_f64;
-        for (cap, forward) in [(base, false), (top, true)] {
+        for (cap, top) in [(base, false), (top, true)] {
             let edges = topo.wire(cap.0.outer_wire())?.edges();
-            if cap.0.is_reversed() || edges.len() != walls.len() {
+            if cap.0.is_reversed() || edges.len() < walls.len() {
                 return Err(refuse());
             }
             for oe in edges {
@@ -106,15 +116,19 @@ impl Cut {
                 };
                 let n = c.degree() + 1;
                 let (u, v) = c.domain();
-                if oe.is_forward() != forward
+                let Some((start, end)) = traversal(oe.is_forward(), edge.trim()) else {
+                    return Err(refuse());
+                };
+                let (lo, hi) = (start.min(end), start.max(end));
+                if (end > start) != top
                     || edge.is_closed()
                     || !(1..=MAX_ORDER).contains(&c.degree())
                     || c.control_points().len() != n
                     || c.is_rational()
-                    || edge.trim() != Some((u, v))
+                    || !(u <= lo && lo < hi && hi <= v)
                     || c.knots()[..n].iter().any(|t| t.to_bits() != u.to_bits())
                     || c.knots()[n..].iter().any(|t| t.to_bits() != v.to_bits())
-                    || rims.insert(oe.edge(), (forward, c)).is_some()
+                    || rims.insert(oe.edge(), (top, c, (lo, hi))).is_some()
                 {
                     return Err(refuse());
                 }
@@ -130,6 +144,32 @@ impl Cut {
         if error > Tolerance::new().linear {
             return Err(refuse());
         }
+        // What a trimmed end may lie off its vertex: the tolerance the
+        // vertex states, never more than the linear tolerance nor less
+        // than rounding. Ends of a whole span keep the builder's test.
+        let allowance = |id| -> Result<f64> {
+            let t = topo.vertex(id)?.tolerance().min(Tolerance::new().linear);
+            Ok(if t.is_finite() { t.max(error) } else { error })
+        };
+        // Every disagreement measured beyond rounding, summed rather than
+        // the largest kept: trimmed ends off their vertices, gaps and
+        // overlaps between the edges of one rim, and trimmed pieces off
+        // the common sweep.
+        let mut charged = 0_f64;
+        // The stored corners of each cap, where a parallel cut touches it.
+        let mut corners = [Vec::new(), Vec::new()];
+        for (points, cap) in corners.iter_mut().zip([base, top]) {
+            for oe in topo.wire(cap.0.outer_wire())?.edges() {
+                // Follow the wire. Adjacent rims can share a stored start.
+                let edge = topo.edge(oe.edge())?;
+                let vertex = if oe.is_forward() {
+                    edge.start()
+                } else {
+                    edge.end()
+                };
+                points.push(topo.vertex(vertex)?.point());
+            }
+        }
         let mut sweep = None;
         let mut spans = Vec::new();
         for (wall, s) in walls {
@@ -137,64 +177,211 @@ impl Cut {
             let [u0, u1, u2, u3] = s.knots_u() else {
                 return Err(refuse());
             };
+            let rows = s.control_points();
             if !wall.is_reversed()
-                || edges.len() != 4
-                || s.control_points().len() != 2
+                || edges.len() < 4
+                || rows.len() != 2
+                || s.is_rational()
                 || u0.to_bits() != u1.to_bits()
                 || u2.to_bits() != u3.to_bits()
                 || u1 >= u2
             {
                 return Err(refuse());
             }
-            // Walk the wall from the base rim in the native surface
-            // orientation: decreasing v, increasing u, increasing v,
-            // decreasing u. The two rulings are shared with its neighbours.
-            let i = edges
-                .iter()
-                .position(|oe| rims.get(&oe.edge()).is_some_and(|r| !r.0))
+            // The wall translates its first row along one generator.
+            let step = |k: usize| rows[1][k] - rows[0][k];
+            if (0..rows[0].len()).any(|k| (step(k) - step(0)).length() > error)
+                || step(0).length() <= error
+            {
+                return Err(refuse());
+            }
+            // Walk the wall from the start of its base rim in the native
+            // surface orientation: decreasing v, increasing u, increasing
+            // v, decreasing u. Either rim may be split into several edges
+            // of its span. The two rulings are shared with its neighbours.
+            let role = |k: usize| rims.get(&edges[k % edges.len()].edge()).map(|r| r.0);
+            let first = (0..edges.len())
+                .find(|&k| role(k) == Some(false) && role(k + edges.len() - 1) != Some(false))
                 .ok_or_else(refuse)?;
-            let at = |j: usize| edges[(i + j) % 4];
-            for (j, cap) in [base, top].into_iter().enumerate() {
-                let oe = at(2 * j);
-                let (forward, c) = rims.remove(&oe.edge()).ok_or_else(refuse)?;
-                let edge = topo.edge(oe.edge())?;
-                let pts = c.control_points();
-                if forward != (j == 1)
-                    || oe.is_forward() != forward
-                    || s.degree_v() != c.degree()
-                    || s.knots_v() != c.knots()
-                    || s.weights()[j] != c.weights()
-                    || s.control_points()[j] != pts
-                    || pts
-                        .iter()
-                        .any(|&p| (dot_normal_point(cap.1, p) - cap.2).abs() > error)
-                    || !coincident(topo.vertex(edge.start())?.point(), pts[0], error)
-                    || !coincident(topo.vertex(edge.end())?.point(), pts[c.degree()], error)
-                    || !matches!(topo.edge(at(2 * j + 1).edge())?.curve(), EdgeCurve::Line)
-                    || at(2 * j + 1).is_forward() != (j == 0)
-                {
+            let mut chains = [Vec::new(), Vec::new()];
+            let mut k = first;
+            for (j, chain) in chains.iter_mut().enumerate() {
+                while role(k) == Some(j == 1) {
+                    chain.push(edges[k % edges.len()]);
+                    k += 1;
+                }
+                let ruling = topo.edge(edges[k % edges.len()].edge())?;
+                if chain.is_empty() || !matches!(ruling.curve(), EdgeCurve::Line) {
                     return Err(refuse());
                 }
+                k += 1;
             }
-            let rows = s.control_points();
-            for (&p, &q) in rows[0].iter().zip(&rows[1]) {
+            if k != first + edges.len() {
+                return Err(refuse());
+            }
+            let mut limit = f64::INFINITY;
+            for oe in chains.iter().flatten() {
+                let edge = topo.edge(oe.edge())?;
+                limit = limit
+                    .min(allowance(edge.start())?)
+                    .min(allowance(edge.end())?);
+            }
+            let mut heads = Vec::with_capacity(2);
+            let mut sides = Vec::with_capacity(2);
+            let mut stored = true;
+            for (j, (cap, chain)) in [base, top].into_iter().zip(chains).enumerate() {
+                let mut head: Option<(&NurbsCurve, f64)> = None;
+                let mut reach: Option<(f64, f64)> = None;
+                for oe in chain {
+                    let (top_rim, c, (lo, hi)) = rims.remove(&oe.edge()).ok_or_else(refuse)?;
+                    let edge = topo.edge(oe.edge())?;
+                    let pts = c.control_points();
+                    let (u, v) = c.domain();
+                    let (start, end) =
+                        traversal(oe.is_forward(), edge.trim()).ok_or_else(refuse)?;
+                    // The rim is an iso-row of the wall: every pole lies at
+                    // one fraction of its generator from the first row.
+                    // A rim on a stored row is that row exactly, as the
+                    // preserving builder makes it; any other lies on a
+                    // row resolvably between them, as a boolean's cap.
+                    let along = pts[0] - rows[0][0];
+                    let level = along.dot(step(0)) / step(0).dot(step(0));
+                    let height = step(0).length();
+                    let on_row = rows.iter().any(|r| r.as_slice() == pts);
+                    let (base_curve, _) = *head.get_or_insert((c, level));
+                    if top_rim != (j == 1)
+                        || (end > start) != top_rim
+                        || s.degree_v() != c.degree()
+                        || s.knots_v() != c.knots()
+                        || !level.is_finite()
+                        || !(on_row || (level * height > error && (1. - level) * height > error))
+                        || pts
+                            .iter()
+                            .enumerate()
+                            .any(|(k, &p)| !coincident(rows[0][k] + step(k) * level, p, error))
+                        || pts
+                            .iter()
+                            .zip(base_curve.control_points())
+                            .any(|(&p, &q)| !coincident(p, q, error))
+                        || pts
+                            .iter()
+                            .any(|&p| (dot_normal_point(cap.1, p) - cap.2).abs() > error)
+                    {
+                        return Err(refuse());
+                    }
+                    // Each end is an end of the span, whose stored pole is
+                    // its vertex as the builder makes it, or a trimmed end.
+                    // A trimmed end lies on its vertex within the vertex's
+                    // tolerance, and resolvably off both ends of the span:
+                    // nearer than that it cannot be told from a whole span
+                    // with a corrupt trim, so it is refused.
+                    let (t0, t1) = edge.trim().ok_or_else(refuse)?;
+                    let ends = [pts[0], pts[c.degree()]];
+                    let mut piece = None;
+                    for (id, t) in [(edge.start(), t0), (edge.end(), t1)] {
+                        let at = topo.vertex(id)?.point();
+                        if same(t, u) || same(t, v) {
+                            if !coincident(at, ends[usize::from(same(t, v))], error) {
+                                return Err(refuse());
+                            }
+                            continue;
+                        }
+                        let poles = piece.get_or_insert_with(|| sub_span(pts, (u, v), (lo, hi)));
+                        let q = if same(t, lo) {
+                            poles[0]
+                        } else {
+                            poles[poles.len() - 1]
+                        };
+                        let room = allowance(id)?;
+                        let gap = (at - q).length();
+                        if !within(gap, room) || ends.iter().any(|&e| (q - e).length() <= room) {
+                            return Err(refuse());
+                        }
+                        charged += gap;
+                    }
+                    // Consecutive edges of one rim leave out, or cover
+                    // twice, at most the span between their trims, which
+                    // is no longer than its control polygon. Each edge
+                    // ends strictly further along the rim than the one
+                    // before it, whichever way the cap passes the rim.
+                    let onward = |a: f64, b: f64| if top_rim { b > a } else { b < a };
+                    reach = Some(match reach {
+                        None => (start, end),
+                        Some((from, to)) => {
+                            let skipped = sub_span(
+                                base_curve.control_points(),
+                                base_curve.domain(),
+                                (to.min(start), to.max(start)),
+                            );
+                            let gap: f64 = skipped.windows(2).map(|w| (w[1] - w[0]).length()).sum();
+                            if !within(gap, limit) || !onward(to, end) {
+                                return Err(refuse());
+                            }
+                            charged += gap;
+                            (from, end)
+                        }
+                    });
+                }
+                let (Some((c, level)), Some((from, to))) = (head, reach) else {
+                    return Err(refuse());
+                };
+                if !(if j == 1 { to > from } else { to < from }) {
+                    return Err(refuse());
+                }
+                let (lo, hi) = (from.min(to), from.max(to));
+                let (u, v) = c.domain();
+                stored &= lo.to_bits() == u.to_bits() && hi.to_bits() == v.to_bits();
+                sides.push(sub_span(c.control_points(), (u, v), (lo, hi)));
+                heads.push((c, level));
+            }
+            let [(low, low_level), (high, high_level)] =
+                <[_; 2]>::try_from(heads).map_err(|_| refuse())?;
+            let [bottom, top_piece] = <[_; 2]>::try_from(sides).map_err(|_| refuse())?;
+            // The stored rims are one translate of the other, pole by
+            // pole, by the sweep every wall shares, at the builder's
+            // rounding whether or not the rims are trimmed.
+            if low_level >= high_level {
+                return Err(refuse());
+            }
+            for (&p, &q) in low.control_points().iter().zip(high.control_points()) {
                 if !coincident(p + *sweep.get_or_insert(q - p), q, error) {
                     return Err(refuse());
                 }
             }
-            spans.push((&rows[0], &rows[1]));
+            // Pieces cut from the stored spans span the same rulings when
+            // the top piece is the base piece moved by that sweep. Trims
+            // read independently may differ; what they differ by is held
+            // to the vertices' tolerance and charged.
+            if !stored {
+                let mut worst = 0_f64;
+                for (&p, &q) in bottom.iter().zip(&top_piece) {
+                    let gap = (p + sweep.ok_or_else(refuse)? - q).length();
+                    if !within(gap, limit) {
+                        return Err(refuse());
+                    }
+                    worst = worst.max(gap);
+                }
+                charged += worst;
+            }
+            spans.push((bottom, top_piece, stored));
+        }
+        if !rims.is_empty() {
+            return Err(refuse());
         }
         let sweep = sweep.ok_or_else(refuse)?;
         let rise = axis.dot(sweep);
+        let error = error + charged;
+        if error > Tolerance::new().linear {
+            return Err(refuse());
+        }
         if rise <= Tolerance::new().linear || rise <= 1e6 * error {
             return Err(refuse());
         }
         let origin = spans[0].0[0];
         let center = origin
-            + spans
-                .iter()
-                .fold(Vec3::new(0., 0., 0.), |sum, (p, _)| sum + (p[0] - origin))
-                * (1. / spans.len() as f64);
+            + spans.iter().fold(Vec3::new(0., 0., 0.), |sum, (p, _, _)| {
+                sum + (p[0] - origin)
+            }) * (1. / spans.len() as f64);
         let mut turn = 0.;
         let mut pieces = Vec::new();
         // Compute the two cap predicates independently in the original
@@ -210,12 +397,17 @@ impl Cut {
             let mut near = sign * self.plane_residual(center)?;
             let anchor = spans[0].1[0];
             let far_center = anchor
-                + spans
-                    .iter()
-                    .fold(Vec3::new(0., 0., 0.), |sum, (_, q)| sum + (q[0] - anchor))
-                    * (1. / spans.len() as f64);
+                + spans.iter().fold(Vec3::new(0., 0., 0.), |sum, (_, q, _)| {
+                    sum + (q[0] - anchor)
+                }) * (1. / spans.len() as f64);
             let mut far = sign * self.plane_residual(far_center)?;
-            for (bottom, top) in &spans {
+            // Only stored points: the poles of whole spans and every
+            // vertex of each cap. A trimmed piece's poles are computed and
+            // may round off the plane through its stored vertex.
+            for (bottom, top, stored) in &spans {
+                if !stored {
+                    continue;
+                }
                 if near > 0. && self.plane_residual(bottom[0])? == 0. {
                     near = 0.;
                 }
@@ -223,13 +415,23 @@ impl Cut {
                     far = 0.;
                 }
             }
+            for &p in &corners[0] {
+                if near > 0. && self.plane_residual(p)? == 0. {
+                    near = 0.;
+                }
+            }
+            for &q in &corners[1] {
+                if far < 0. && self.plane_residual(q)? == 0. {
+                    far = 0.;
+                }
+            }
             Some((near, far))
         } else {
             None
         };
-        for (bottom, top) in spans {
+        for (bottom, top, _) in spans {
             let mut piece = Vec::new();
-            for (&p, &q) in bottom.iter().zip(top) {
+            for (&p, &q) in bottom.iter().zip(&top) {
                 let (low, high) = if let Some(bounds) = parallel {
                     bounds
                 } else {
@@ -298,6 +500,52 @@ impl Cut {
 
 fn coincident(a: Point3, b: Point3, error: f64) -> bool {
     (a - b).length() <= error
+}
+
+/// Whether a measured gap is a number no larger than its bound.
+fn within(gap: f64, bound: f64) -> bool {
+    gap <= bound
+}
+
+/// Whether two parameters are the same value, either zero matching the
+/// other as the stored trims are compared by value.
+fn same(a: f64, b: f64) -> bool {
+    a.to_bits() == b.to_bits() || (a == 0. && b == 0.)
+}
+
+/// The curve parameters at which a use of an edge starts and ends.
+fn traversal(forward: bool, trim: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    let (s, e) = trim?;
+    (s.is_finite() && e.is_finite()).then_some(if forward { (s, e) } else { (e, s) })
+}
+
+/// Poles of a polynomial Bézier span over `[lo, hi]` within its domain
+/// `[u, v]`, read from the blossom. A whole span keeps its stored poles.
+fn sub_span(poles: &[Point3], (u, v): (f64, f64), (lo, hi): (f64, f64)) -> Vec<Point3> {
+    if lo.to_bits() == u.to_bits() && hi.to_bits() == v.to_bits() {
+        return poles.to_vec();
+    }
+    let degree = poles.len() - 1;
+    let (s, t) = ((lo - u) / (v - u), (hi - u) / (v - u));
+    let mut work = [[0.; 3]; MAX_ORDER + 1];
+    (0..=degree)
+        .map(|k| {
+            for (w, p) in work.iter_mut().zip(poles) {
+                *w = p.0;
+            }
+            // Blossom at k copies of `t` and degree - k copies of `s`.
+            for level in 0..degree {
+                let x = if level < degree - k { s } else { t };
+                for j in 0..degree - level {
+                    let next = work[j + 1];
+                    for (a, b) in work[j].iter_mut().zip(next) {
+                        *a = *a * (1. - x) + b * x;
+                    }
+                }
+            }
+            Point3::new(work[0][0], work[0][1], work[0][2])
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -399,6 +647,9 @@ fn clipped(piece: &[Pole], axis: Vec3, frame: Option<(Vec3, Vec3)>, depth: u8) -
 }
 
 #[cfg(test)]
+mod trimmed_tests;
+
+#[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::super::{solid_section_area, solid_section_curves};
@@ -416,9 +667,9 @@ mod tests {
         wire::{OrientedEdge, Wire},
     };
 
-    const X: Vec3 = Vec3::new(1., 0., 0.);
-    const Z: Vec3 = Vec3::new(0., 0., 1.);
-    const O: Point3 = Point3::new(0., 0., 0.);
+    pub(super) const X: Vec3 = Vec3::new(1., 0., 0.);
+    pub(super) const Z: Vec3 = Vec3::new(0., 0., 1.);
+    pub(super) const O: Point3 = Point3::new(0., 0., 0.);
 
     fn prism(curves: Vec<NurbsCurve>, z: Vec3) -> (Topology, SolidId) {
         let mut t = Topology::new();
@@ -446,7 +697,7 @@ mod tests {
 
     // Between y = ±(1-x²) for -1 <= x <= 1. The two halves have
     // independent, non-unit parameter domains.
-    fn lens(o: Point3, x: Vec3, z: Vec3, weight: f64) -> (Topology, SolidId) {
+    pub(super) fn lens(o: Point3, x: Vec3, z: Vec3, weight: f64) -> (Topology, SolidId) {
         let y = z.cross(x);
         let curves = [(-5., -2., 1.), (3., 8., -1.)].map(|(u, v, s)| {
             NurbsCurve::new(
@@ -460,7 +711,7 @@ mod tests {
         prism(curves.to_vec(), z)
     }
 
-    fn check(t: &Topology, id: SolidId, o: Point3, n: Vec3, expected: f64) {
+    pub(super) fn check(t: &Topology, id: SolidId, o: Point3, n: Vec3, expected: f64) {
         for normal in [n, n * (-7.)] {
             let area = solid_section_area(t, id, o, normal).unwrap();
             assert!((area - expected).abs() < 1e-11, "{area} vs {expected}");
