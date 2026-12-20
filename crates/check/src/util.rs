@@ -671,7 +671,8 @@ pub fn face_hole_polygons_sampled(
 pub(crate) type JunctionPolygon = (Vec<Point3>, Vec<usize>);
 
 /// Sample each hole with its wire ID and the edge junctions reported by
-/// [`wire_polygon_curve_sampled_with_junctions`].
+/// [`wire_polygon_curve_sampled_with_junctions`], each closed edge of a hole
+/// taking `closed_samples` of its wire.
 ///
 /// # Errors
 ///
@@ -679,7 +680,7 @@ pub(crate) type JunctionPolygon = (Vec<Point3>, Vec<usize>);
 pub(crate) fn face_hole_polygons_curve_sampled_with_junctions(
     topo: &Topology,
     face_id: FaceId,
-    closed_samples: usize,
+    closed_samples: &dyn Fn(remus_topology::wire::WireId) -> usize,
     open_samples: usize,
 ) -> Result<Vec<(remus_topology::wire::WireId, JunctionPolygon)>, CheckError> {
     let face = topo.face(face_id)?;
@@ -688,7 +689,7 @@ pub(crate) fn face_hole_polygons_curve_sampled_with_junctions(
         let (poly, junctions) = wire_polygon_curve_sampled_with_junctions(
             topo,
             wire_id,
-            closed_samples,
+            closed_samples(wire_id),
             open_samples,
             &[],
         )?;
