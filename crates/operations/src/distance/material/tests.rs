@@ -719,3 +719,318 @@ fn revolved_tips_far_apex_cannot_hide_a_tilted_cap() {
         );
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod separated {
+    use super::{
+        Body, Mat4, Point3, SolidId, Topology, Vec3, convex, cube, hollow, make_box, make_cone,
+        make_cylinder, make_sphere, make_torus, material_distance, transform_solid,
+    };
+    use crate::distance::point_to_solid_distance;
+    // Certified convex pairs and a ball beside a ring torus. Each case is
+    // checked in both operand orders, with witnesses on their own material.
+
+    fn placed(t: &mut Topology, id: SolidId, motion: &Mat4) -> SolidId {
+        transform_solid(t, id, motion).unwrap();
+        id
+    }
+
+    fn ball_at(t: &mut Topology, radius: f64, c: Point3) -> SolidId {
+        let id = make_sphere(t, radius, 8).unwrap();
+        placed(t, id, &Mat4::translation(c.x(), c.y(), c.z()))
+    }
+
+    #[track_caller]
+    fn check_witnessed(t: &Topology, a: SolidId, b: SolidId, expected: f64, tolerance: f64) {
+        for (first, second) in [(a, b), (b, a)] {
+            let hit = material_distance(t, first, second).unwrap();
+            assert!(
+                (hit.distance - expected).abs() <= tolerance,
+                "{hit:?} vs {expected}"
+            );
+            assert_eq!(hit.distance, (hit.point_b - hit.point_a).length());
+            for (p, id) in [(hit.point_a, first), (hit.point_b, second)] {
+                let on = point_to_solid_distance(t, p, id).unwrap();
+                assert!(on.distance < 1e-9, "{p:?} is {} off its solid", on.distance);
+            }
+        }
+    }
+
+    /// Contact or overlap is zero or a refusal, never a positive gap.
+    #[track_caller]
+    fn never_apart(t: &Topology, a: SolidId, b: SolidId) {
+        for (first, second) in [(a, b), (b, a)] {
+            if let Ok(hit) = material_distance(t, first, second) {
+                assert_eq!(hit.distance, 0.0, "{hit:?}");
+            }
+        }
+    }
+
+    fn motions() -> [Mat4; 2] {
+        [
+            Mat4::identity(),
+            Mat4::translation(37.0, -12.5, 8.25) * Mat4::rotation_x(0.61) * Mat4::rotation_z(-1.3),
+        ]
+    }
+
+    #[test]
+    fn ball_beside_a_cube_face_edge_and_corner() {
+        let r = 1.5;
+        let unit = |v: Vec3| v.normalize().unwrap();
+        for motion in motions() {
+            for gap in [2.0, 1e-3, 1e-6] {
+                for (foot, normal) in [
+                    (Point3::new(1.2, 2.5, 4.0), Vec3::new(0.0, 0.0, 1.0)),
+                    (Point3::new(4.0, 1.7, 4.0), unit(Vec3::new(1.0, 0.0, 0.4))),
+                    (Point3::new(4.0, 4.0, 4.0), unit(Vec3::new(0.3, 1.0, 0.8))),
+                ] {
+                    let mut t = Topology::new();
+                    let cube = make_box(&mut t, 4.0, 4.0, 4.0).unwrap();
+                    let ball = ball_at(&mut t, r, foot + normal * (r + gap));
+                    placed(&mut t, cube, &motion);
+                    placed(&mut t, ball, &motion);
+                    check_witnessed(&t, cube, ball, gap, 1e-10);
+                    let hit = material_distance(&t, cube, ball).unwrap();
+                    assert!((hit.point_a - motion.mul_point(foot)).length() < 1e-9);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ball_touching_or_entering_a_cube_is_never_apart() {
+        for motion in motions() {
+            for gap in [0.0, -1e-9, -1e-3, -0.5] {
+                for normal in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 1.0, 1.0)] {
+                    let normal = normal.normalize().unwrap();
+                    let foot = if normal.x() > 0.0 {
+                        Point3::new(4.0, 4.0, 4.0)
+                    } else {
+                        Point3::new(2.0, 2.0, 4.0)
+                    };
+                    let mut t = Topology::new();
+                    let cube = make_box(&mut t, 4.0, 4.0, 4.0).unwrap();
+                    let ball = ball_at(&mut t, 1.0, foot + normal * (1.0 + gap));
+                    placed(&mut t, cube, &motion);
+                    placed(&mut t, ball, &motion);
+                    never_apart(&t, cube, ball);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn notched_and_hollow_blocks_are_not_read_as_their_hulls() {
+        use crate::boolean::{BooleanOp, boolean};
+        let mut t = Topology::new();
+        let block = make_box(&mut t, 4.0, 4.0, 4.0).unwrap();
+        let notch = make_box(&mut t, 2.0, 6.0, 2.0).unwrap();
+        placed(&mut t, notch, &Mat4::translation(2.0, -1.0, 2.0));
+        let l_block = boolean(&mut t, BooleanOp::Cut, block, notch).unwrap();
+        // In the notch: one unit from both of its walls, inside the hull.
+        let ball = ball_at(&mut t, 0.5, Point3::new(3.5, 2.0, 3.5));
+        for (first, second) in [(l_block, ball), (ball, l_block)] {
+            if let Ok(hit) = material_distance(&t, first, second) {
+                assert!((hit.distance - 1.0).abs() < 1e-10, "{hit:?}");
+            }
+        }
+        // In a cavity: three units from every wall, inside the outer box.
+        let shell = hollow(&mut t, 10.0, 0.0);
+        let inner = ball_at(&mut t, 1.0, Point3::new(5.0, 5.0, 5.0));
+        for (first, second) in [(shell, inner), (inner, shell)] {
+            if let Ok(hit) = material_distance(&t, first, second) {
+                assert!((hit.distance - 3.0).abs() < 1e-10, "{hit:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ball_in_a_ring_torus_hole_and_beside_its_tube() {
+        for motion in motions() {
+            for gap in [1.5, 1e-3, 1e-6] {
+                let mut t = Topology::new();
+                let ring = make_torus(&mut t, 5.0, 1.0, 8).unwrap();
+                let ball = ball_at(&mut t, 4.0 - gap, Point3::new(0.0, 0.0, 0.0));
+                placed(&mut t, ring, &motion);
+                placed(&mut t, ball, &motion);
+                check_witnessed(&t, ring, ball, gap, 1e-10);
+            }
+            for (centre, radius, expected) in [
+                (Point3::new(1.0, 0.0, 0.0), 2.5, 0.5),
+                (Point3::new(0.0, 0.0, 4.0), 1.0, 41.0_f64.sqrt() - 2.0),
+                (Point3::new(-9.0, 0.0, 0.0), 1.0, 2.0),
+                (Point3::new(3.0, 4.0, 3.5), 0.5, 2.0),
+            ] {
+                let mut t = Topology::new();
+                let ring = make_torus(&mut t, 5.0, 1.0, 8).unwrap();
+                let ball = ball_at(&mut t, radius, centre);
+                placed(&mut t, ring, &motion);
+                placed(&mut t, ball, &motion);
+                check_witnessed(&t, ring, ball, expected, 1e-10);
+            }
+            // Filling the hole, then reaching into the tube.
+            for radius in [4.0, 4.0 + 1e-9, 4.5] {
+                let mut t = Topology::new();
+                let ring = make_torus(&mut t, 5.0, 1.0, 8).unwrap();
+                let ball = ball_at(&mut t, radius, Point3::new(0.0, 0.0, 0.0));
+                placed(&mut t, ring, &motion);
+                placed(&mut t, ball, &motion);
+                never_apart(&t, ring, ball);
+            }
+        }
+    }
+
+    #[test]
+    fn cone_apex_above_a_box() {
+        // Half angle atan(2/5); a tilt under its complement keeps the apex lowest.
+        for motion in motions() {
+            for tilt in [0.0, 0.3, 0.9] {
+                for gap in [2.0, 1e-2, 1e-5] {
+                    let mut t = Topology::new();
+                    let cone = make_cone(&mut t, 0.0, 2.0, 5.0).unwrap();
+                    placed(
+                        &mut t,
+                        cone,
+                        &(Mat4::translation(0.5, -0.25, gap) * Mat4::rotation_y(tilt)),
+                    );
+                    let slab = make_box(&mut t, 20.0, 20.0, 10.0).unwrap();
+                    placed(&mut t, slab, &Mat4::translation(-10.0, -10.0, -10.0));
+                    placed(&mut t, cone, &motion);
+                    placed(&mut t, slab, &motion);
+                    check_witnessed(&t, cone, slab, gap, 1e-10);
+                    let hit = material_distance(&t, cone, slab).unwrap();
+                    let apex = motion.mul_point(Point3::new(0.5, -0.25, gap));
+                    assert!((hit.point_a - apex).length() < 1e-9, "{hit:?}");
+                }
+            }
+            // Touching, and tilted past the side so the wall dips below.
+            for (tilt, gap) in [(0.3, 0.0), (1.3, 1e-3), (0.0, -1e-3)] {
+                let mut t = Topology::new();
+                let cone = make_cone(&mut t, 0.0, 2.0, 5.0).unwrap();
+                placed(
+                    &mut t,
+                    cone,
+                    &(Mat4::translation(0.5, -0.25, gap) * Mat4::rotation_y(tilt)),
+                );
+                let slab = make_box(&mut t, 20.0, 20.0, 10.0).unwrap();
+                placed(&mut t, slab, &Mat4::translation(-10.0, -10.0, -10.0));
+                placed(&mut t, cone, &motion);
+                placed(&mut t, slab, &motion);
+                never_apart(&t, cone, slab);
+            }
+        }
+    }
+
+    #[test]
+    fn ball_beside_a_rod_side_rim_and_cap() {
+        let unit = |v: Vec3| v.normalize().unwrap();
+        for motion in motions() {
+            for gap in [1.0, 1e-4, 1e-6] {
+                for (foot, normal) in [
+                    (Point3::new(1.0, 0.0, 2.0), Vec3::new(1.0, 0.0, 0.0)),
+                    (Point3::new(0.3, 0.2, 4.0), Vec3::new(0.0, 0.0, 1.0)),
+                    (
+                        Point3::new(0.6, -0.8, 0.0),
+                        unit(Vec3::new(0.6, -0.8, -1.3)),
+                    ),
+                ] {
+                    let mut t = Topology::new();
+                    let rod = make_cylinder(&mut t, 1.0, 4.0).unwrap();
+                    let ball = ball_at(&mut t, 0.5, foot + normal * (0.5 + gap));
+                    placed(&mut t, rod, &motion);
+                    placed(&mut t, ball, &motion);
+                    check_witnessed(&t, rod, ball, gap, 1e-10);
+                }
+            }
+            let mut t = Topology::new();
+            let rod = make_cylinder(&mut t, 1.0, 4.0).unwrap();
+            let ball = ball_at(&mut t, 0.5, Point3::new(1.5, 0.0, 2.0));
+            placed(&mut t, rod, &motion);
+            placed(&mut t, ball, &motion);
+            never_apart(&t, rod, ball);
+        }
+    }
+
+    #[test]
+    fn rods_standing_and_lying_above_a_box() {
+        for motion in motions() {
+            for gap in [1.0, 1e-3, 1e-6] {
+                for lying in [false, true] {
+                    let mut t = Topology::new();
+                    let rod = make_cylinder(&mut t, 1.0, 4.0).unwrap();
+                    let pose = if lying {
+                        Mat4::translation(-2.0, 0.5, 1.0 + gap)
+                            * Mat4::rotation_y(std::f64::consts::FRAC_PI_2)
+                    } else {
+                        Mat4::translation(0.5, 0.5, gap)
+                    };
+                    placed(&mut t, rod, &pose);
+                    let slab = make_box(&mut t, 20.0, 20.0, 10.0).unwrap();
+                    placed(&mut t, slab, &Mat4::translation(-10.0, -10.0, -10.0));
+                    placed(&mut t, rod, &motion);
+                    placed(&mut t, slab, &motion);
+                    check_witnessed(&t, rod, slab, gap, 1e-10);
+                }
+            }
+        }
+    }
+
+    // A rod end rim and a box edge determine a diagonal gap. Neither the rod
+    // axis nor a single box normal is the separating direction at the minimum.
+    #[test]
+    fn rod_rim_to_box_edge() {
+        for motion in motions() {
+            let mut t = Topology::new();
+            let block = make_box(&mut t, 4.0, 4.0, 4.0).unwrap();
+            let rod = make_cylinder(&mut t, 1.0, 4.0).unwrap();
+            placed(&mut t, rod, &Mat4::translation(6.0, 2.0, 5.0));
+            placed(&mut t, block, &motion);
+            placed(&mut t, rod, &motion);
+            check_witnessed(&t, block, rod, 2.0_f64.sqrt(), 1e-10);
+            for (a, b) in [(block, rod), (rod, block)] {
+                let (volume, gap) = crate::distance::solid_interference(&t, a, b).unwrap();
+                assert_eq!(volume, 0.0);
+                assert!((gap - 2.0_f64.sqrt()).abs() < 1e-10);
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_and_distant_ball_gaps() {
+        for (scale, offset) in [(1e-3, 0.0), (1e3, 0.0), (1.0, 1e6)] {
+            let mut t = Topology::new();
+            let block = cube(&mut t, 4.0 * scale, offset);
+            let ball = ball_at(
+                &mut t,
+                scale,
+                Point3::new(
+                    offset + 2.0 * scale,
+                    offset + 2.0 * scale,
+                    offset + 5.5 * scale,
+                ),
+            );
+            check_witnessed(&t, block, ball, 0.5 * scale, 1e-9);
+        }
+    }
+
+    #[test]
+    fn hulls_do_not_certify_notches_or_cavities_even_at_positive_clearance() {
+        use crate::boolean::{BooleanOp, boolean};
+        let mut t = Topology::new();
+        let block = make_box(&mut t, 4.0, 4.0, 4.0).unwrap();
+        let notch = make_box(&mut t, 2.0, 6.0, 2.0).unwrap();
+        placed(&mut t, notch, &Mat4::translation(2.0, -1.0, 2.0));
+        let l_block = boolean(&mut t, BooleanOp::Cut, block, notch).unwrap();
+        let shell = hollow(&mut t, 10.0, 0.0);
+        let ball = ball_at(&mut t, 1.0, Point3::new(-4.0, 2.0, 2.0));
+        let sphere = Body::prepare(&t, ball).unwrap();
+        for id in [l_block, shell] {
+            let body = Body::prepare(&t, id).unwrap();
+            assert!(
+                convex::separated_pair(&t, (id, &body), (ball, &sphere))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}

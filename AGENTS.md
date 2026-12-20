@@ -848,6 +848,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Native boundary normals and curvature on regular rational Bézier patches and incident planes | `distance/boundary/bezier.rs`, `distance/boundary/bezier/proof.rs`, `distance/boundary/bezier/trim.rs`, `distance/boundary/bezier/tests.rs` |
 | Closed-material clearance, containment witnesses, and batched point projection | `distance/material.rs`, `distance/material/point.rs` |
 | Material distance between complete cylinders, frusta and cones on parallel axes | `distance/material/revolved.rs` |
+| Certified gaps between separated balls, frustums and small convex polyhedra, and between a ball and a ring torus (native) | `distance/material/convex.rs` |
 | Native solid interference, material gap and shared volume | `distance/material/interference.rs`, `boolean/interference.rs`, `boolean/interference/tests.rs` |
 | Independent global maximum-distance oracles (tests) | `distance/maximum_tests.rs` |
 | Tessellation | `tessellate/` (mod, face, planar, nonplanar, nurbs, solid, edge_sampling, mesh_ops, tests, tests/face_cache, tests/mesh_oracles, tests/mutation_oracles) |

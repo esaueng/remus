@@ -11,6 +11,8 @@ use remus_topology::face::{Face, FaceSurface};
 use remus_topology::solid::SolidId;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod convex;
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) mod interference;
 mod point;
 mod revolved;
@@ -71,7 +73,19 @@ fn prepared_distance(
     if let Some(p) = shared_interior(a, b) {
         return Ok(common(p));
     }
-    let boundary = solid_to_solid_distance(topo, solid_a, solid_b)?;
+    // Curved convex pairs, and a ball beside a ring torus, have certified
+    // closed-form or support-function minima the boundary search lacks.
+    // The general refusal stands wherever that certificate does not close.
+    let boundary = match solid_to_solid_distance(topo, solid_a, solid_b) {
+        Ok(boundary) => boundary,
+        Err(error) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(hit) = convex::separated_pair(topo, (solid_a, a), (solid_b, b))? {
+                return Ok(hit);
+            }
+            return Err(error);
+        }
+    };
     if boundary.distance == 0.0 {
         return Ok(boundary);
     }

@@ -1,0 +1,431 @@
+//! Certified gaps between separated convex bodies, and between a ball and
+//! a complete ring torus.
+//!
+//! A complete ball, a certified frustum (see `revolved`) and a convex
+//! polytope each have an exact nearest-point map and support function.
+//! Candidate witnesses come from the nearest-point maps. A support-function
+//! bound then proves that no closer pair exists: along any unit direction
+//! `u`, every point of `a` lies at or beyond `min u·a` and every point of
+//! `b` at or below `max u·b`, so their difference bounds the gap from
+//! below. A pair is returned only when that bound is positive and meets
+//! the witnesses' distance within rounding. Contact, overlap and any pair
+//! the bound cannot close keep the general route, which refuses them.
+
+use super::revolved::{Frustum, ROUNDING, clamp, magnitude, meridian, witnessed};
+use super::{Body, DistanceResult, FaceSurface, OperationsError, Point3, SolidId, Topology, Vec3};
+use remus_math::surfaces::ToroidalSurface;
+use remus_topology::edge::EdgeCurve;
+
+/// A convex polytope: the intersection of its faces' outward half-spaces,
+/// which is also the hull of its vertices.
+struct Polytope {
+    /// Unit outward normal and offset: `n·x <= d` inside.
+    planes: Vec<(Vec3, f64)>,
+    vertices: Vec<Point3>,
+    edges: Vec<(Point3, Point3)>,
+    scale: f64,
+}
+
+/// The witness search projects onto every face and edge from a seed per
+/// face, so it is kept to small polytopes.
+const MAX_FACES: usize = 64;
+
+enum Shape {
+    Ball { centre: Point3, radius: f64 },
+    Frustum(Frustum),
+    Polytope(Polytope),
+}
+
+fn origin() -> Point3 {
+    Point3::new(0.0, 0.0, 0.0)
+}
+
+/// Strictly above the bound; false for NaN.
+fn above(x: f64, bound: f64) -> bool {
+    x > bound
+}
+
+fn unit(v: Vec3) -> Option<Vec3> {
+    let length = v.length();
+    (length.is_finite() && length > 0.0).then(|| v * (1.0 / length))
+}
+
+impl Polytope {
+    /// Certify a body as a convex polytope from its own planes.
+    ///
+    /// Every face is a plane bounded by straight edges, and every vertex of
+    /// the body lies on the inner side of every face plane. A closed shell
+    /// on the boundary of that intersection of half-spaces covers all of
+    /// it, so the body is the intersection. Each plane must also leave some
+    /// vertex strictly inside, so a flat or folded shell is never taken for
+    /// a solid.
+    fn certify(topo: &Topology, body: &Body<'_>) -> Result<Option<Self>, OperationsError> {
+        if !body.supports_interior || !(4..=MAX_FACES).contains(&body.faces.len()) {
+            return Ok(None);
+        }
+        let reach = body
+            .vertices
+            .iter()
+            .map(|&p| magnitude(p))
+            .fold(0.0, f64::max);
+        let scale = 2.0 * reach;
+        let band = ROUNDING * scale;
+        if !band.is_finite() || scale == 0.0 {
+            return Ok(None);
+        }
+        let mut planes = Vec::with_capacity(body.faces.len());
+        let mut seen = std::collections::BTreeSet::new();
+        let mut edges = Vec::new();
+        for face in &body.faces {
+            let FaceSurface::Plane { normal, d } = face.surface() else {
+                return Ok(None);
+            };
+            if !face.inner_wires().is_empty() {
+                return Ok(None);
+            }
+            let length = normal.length();
+            if !length.is_finite() || length == 0.0 || !d.is_finite() {
+                return Ok(None);
+            }
+            let (mut n, mut offset) = (*normal * (1.0 / length), d / length);
+            if face.is_reversed() {
+                (n, offset) = (-n, -offset);
+            }
+            let wire = topo.wire(face.outer_wire())?;
+            if !wire.is_closed() || wire.edges().len() < 3 {
+                return Ok(None);
+            }
+            for oe in wire.edges() {
+                let edge = topo.edge(oe.edge())?;
+                if !matches!(edge.curve(), EdgeCurve::Line) {
+                    return Ok(None);
+                }
+                let (start, end) = (
+                    topo.vertex(edge.start())?.point(),
+                    topo.vertex(edge.end())?.point(),
+                );
+                // Each face's own corners lie on its plane.
+                if [start, end]
+                    .iter()
+                    .any(|&p| (n.dot(p - origin()) - offset).abs() > band)
+                {
+                    return Ok(None);
+                }
+                if seen.insert(oe.edge().index()) {
+                    edges.push((start, end));
+                }
+            }
+            planes.push((n, offset));
+        }
+        for &(n, offset) in &planes {
+            let mut deepest = f64::INFINITY;
+            for &p in &body.vertices {
+                let gap = n.dot(p - origin()) - offset;
+                if !gap.is_finite() || gap > band {
+                    return Ok(None);
+                }
+                deepest = deepest.min(gap);
+            }
+            if deepest >= -band {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Self {
+            planes,
+            vertices: body.vertices.clone(),
+            edges,
+            scale,
+        }))
+    }
+
+    fn inside(&self, p: Point3, band: f64) -> bool {
+        self.planes
+            .iter()
+            .all(|&(n, d)| n.dot(p - origin()) - d <= band)
+    }
+
+    /// The nearest point lies inside a facet, on an edge or at a vertex.
+    /// A projection onto a face plane counts only where it lies in every
+    /// other half-space, so the facet's split into faces is irrelevant.
+    fn nearest(&self, p: Point3) -> Point3 {
+        if self.inside(p, 0.0) {
+            return p;
+        }
+        let band = ROUNDING * (self.scale + magnitude(p));
+        let mut best = (f64::INFINITY, p);
+        let mut consider = |q: Point3| {
+            let d = (q - p).length();
+            if d < best.0 {
+                best = (d, q);
+            }
+        };
+        for &(n, d) in &self.planes {
+            let gap = n.dot(p - origin()) - d;
+            if gap > 0.0 {
+                let q = p - n * gap;
+                if self.inside(q, band) {
+                    consider(q);
+                }
+            }
+        }
+        for &(s, e) in &self.edges {
+            let span = e - s;
+            let t = ((p - s).dot(span) / span.length_squared()).clamp(0.0, 1.0);
+            consider(if t.is_finite() { s + span * t } else { s });
+        }
+        best.1
+    }
+}
+
+impl Shape {
+    fn certify(
+        topo: &Topology,
+        id: SolidId,
+        body: &Body<'_>,
+    ) -> Result<Option<Self>, OperationsError> {
+        if !body.supports_interior {
+            return Ok(None);
+        }
+        if let Some(s) = remus_check::distance::complete_sphere(topo, id)? {
+            return Ok(Some(Self::Ball {
+                centre: s.center(),
+                radius: s.radius(),
+            }));
+        }
+        if let Some(f) = Frustum::certify(topo, body)? {
+            return Ok(Some(Self::Frustum(f)));
+        }
+        Ok(Polytope::certify(topo, body)?.map(Self::Polytope))
+    }
+
+    fn scale(&self) -> f64 {
+        match self {
+            Self::Ball { centre, radius } => magnitude(*centre) + radius,
+            Self::Frustum(f) => f.scale,
+            Self::Polytope(p) => p.scale,
+        }
+    }
+
+    /// A point of the material, to seed the witness search.
+    fn hint(&self) -> Point3 {
+        match self {
+            Self::Ball { centre, .. } => *centre,
+            Self::Frustum(f) => f.centres[0] + (f.centres[1] - f.centres[0]) * 0.5,
+            Self::Polytope(p) => {
+                let first = p.vertices[0];
+                let sum = p
+                    .vertices
+                    .iter()
+                    .fold(Vec3::new(0.0, 0.0, 0.0), |s, &v| s + (v - first));
+                first + sum * (1.0 / p.vertices.len() as f64)
+            }
+        }
+    }
+
+    fn nearest(&self, p: Point3) -> Point3 {
+        match self {
+            Self::Ball { centre, radius } => {
+                let v = p - *centre;
+                let length = v.length();
+                if length <= *radius || !length.is_finite() {
+                    p
+                } else {
+                    *centre + v * (radius / length)
+                }
+            }
+            Self::Frustum(f) => {
+                let v = p - f.centres[0];
+                let station = v.dot(f.axis);
+                let radial = v - f.axis * station;
+                let rho = radial.length();
+                let direction = unit(radial)
+                    .or_else(|| unit(f.x_axis - f.axis * f.x_axis.dot(f.axis)))
+                    .unwrap_or(f.x_axis);
+                let q = clamp([station, rho], &meridian([0.0, f.height], f.radii, 0.0));
+                f.centres[0] + f.axis * q[0] + direction * q[1]
+            }
+            Self::Polytope(body) => body.nearest(p),
+        }
+    }
+
+    /// `min u·x` over the material, for a unit `u`.
+    fn lowest(&self, u: Vec3) -> f64 {
+        match self {
+            Self::Ball { centre, radius } => u.dot(*centre - origin()) - radius,
+            Self::Frustum(f) => {
+                let across = (u - f.axis * u.dot(f.axis)).length();
+                (0..2)
+                    .map(|i| u.dot(f.centres[i] - origin()) - f.radii[i] * across)
+                    .fold(f64::INFINITY, f64::min)
+            }
+            Self::Polytope(p) => p
+                .vertices
+                .iter()
+                .map(|&v| u.dot(v - origin()))
+                .fold(f64::INFINITY, f64::min),
+        }
+    }
+
+    /// A point of the material attaining `min u·x`.
+    fn lowest_point(&self, u: Vec3) -> Point3 {
+        match self {
+            Self::Ball { centre, radius } => *centre - u * *radius,
+            Self::Frustum(f) => {
+                let across = u - f.axis * u.dot(f.axis);
+                let inward = unit(across).unwrap_or(Vec3::new(0.0, 0.0, 0.0));
+                let at = |i: usize| f.centres[i] - inward * f.radii[i];
+                if u.dot(at(0) - at(1)) <= 0.0 {
+                    at(0)
+                } else {
+                    at(1)
+                }
+            }
+            Self::Polytope(p) => p
+                .vertices
+                .iter()
+                .copied()
+                .min_by(|x, y| u.dot(*x - origin()).total_cmp(&u.dot(*y - origin())))
+                .unwrap_or_else(origin),
+        }
+    }
+
+    /// Directions along which a face or cap may realize the gap, pointing
+    /// away from this body for `sign` +1 and towards it for -1.
+    fn directions(&self, sign: f64) -> Vec<Vec3> {
+        match self {
+            Self::Ball { .. } => Vec::new(),
+            Self::Frustum(f) => vec![f.axis, -f.axis],
+            Self::Polytope(p) => p.planes.iter().map(|&(n, _)| n * sign).collect(),
+        }
+    }
+}
+
+/// The certified gap between two separated solids, if this route covers
+/// the pair. Two balls, two polytopes and two frustums keep their own
+/// routes; a ball and a complete ring torus are settled in closed form.
+pub(super) fn separated_pair(
+    topo: &Topology,
+    (id_a, a): (SolidId, &Body<'_>),
+    (id_b, b): (SolidId, &Body<'_>),
+) -> Result<Option<DistanceResult>, OperationsError> {
+    let shape_a = Shape::certify(topo, id_a, a)?;
+    let shape_b = Shape::certify(topo, id_b, b)?;
+    match (&shape_a, &shape_b) {
+        (Some(Shape::Ball { .. }), Some(Shape::Ball { .. }))
+        | (Some(Shape::Polytope(_)), Some(Shape::Polytope(_)))
+        | (Some(Shape::Frustum(_)), Some(Shape::Frustum(_))) => Ok(None),
+        (Some(x), Some(y)) => Ok(convex_pair(x, y)),
+        (Some(Shape::Ball { centre, radius }), None) => Ok(torus(b)
+            .and_then(|t| ball_torus(*centre, *radius, t))
+            .and_then(|(pa, pb)| witnessed(pa, pb).ok())),
+        (None, Some(Shape::Ball { centre, radius })) => Ok(torus(a)
+            .and_then(|t| ball_torus(*centre, *radius, t))
+            .and_then(|(pb, pa)| witnessed(pa, pb).ok())),
+        _ => Ok(None),
+    }
+}
+
+/// A complete native ring torus, as certified when the body was prepared.
+fn torus<'a>(body: &'a Body<'_>) -> Option<&'a ToroidalSurface> {
+    match (body.supports_interior, body.faces.as_slice()) {
+        (true, [face]) => match face.surface() {
+            FaceSurface::Torus(t) => Some(t),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Nurbs(_)
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// The nearest points of a ball and a solid ring torus, ball first.
+///
+/// The torus is every point within its minor radius of its core circle.
+/// A ball whose centre lies farther than both radii from the core misses
+/// it, and the gap is that excess, along the line from the centre to its
+/// nearest core point (any core point when the centre is on the axis).
+fn ball_torus(centre: Point3, radius: f64, t: &ToroidalSurface) -> Option<(Point3, Point3)> {
+    let core = t.center() + super::tube_offset(t, centre);
+    let w = centre - core;
+    let reach = w.length();
+    let scale = magnitude(centre) + radius + magnitude(t.center()) + t.major_radius();
+    let band = ROUNDING * scale;
+    let gap = reach - t.minor_radius() - radius;
+    if !band.is_finite() || !above(gap, 4.0 * band) {
+        return None;
+    }
+    let u = unit(w)?;
+    Some((centre - u * radius, core + u * t.minor_radius()))
+}
+
+/// Witnesses from the nearest-point maps, then the support-function bound.
+fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
+    let band = ROUNDING * (a.scale() + b.scale());
+    if !band.is_finite() {
+        return None;
+    }
+    // Directions from `b` towards `a`.
+    let mut directions: Vec<Vec3> = a.directions(-1.0);
+    directions.extend(b.directions(1.0));
+    // Refine a seed by alternating projections; keep the closest pair.
+    let refine = |mut pa: Point3| {
+        let mut pb = b.nearest(pa);
+        for _ in 0..16 {
+            let next_a = a.nearest(pb);
+            let next_b = b.nearest(next_a);
+            let moved = (next_a - pa).length() + (next_b - pb).length();
+            (pa, pb) = (next_a, next_b);
+            if !above(moved, band) {
+                break;
+            }
+        }
+        (pa, pb)
+    };
+    let mut found = Vec::new();
+    match (a, b) {
+        // The nearest point to a ball's centre fixes the pair exactly, and
+        // the line through the centre is the well conditioned direction.
+        (_, Shape::Ball { centre, .. }) => {
+            let pa = a.nearest(*centre);
+            directions.extend(unit(pa - *centre));
+            found.push((pa, b.nearest(pa)));
+        }
+        (Shape::Ball { centre, .. }, _) => {
+            let pb = b.nearest(*centre);
+            directions.extend(unit(*centre - pb));
+            found.push((a.nearest(pb), pb));
+        }
+        _ => {
+            // Extreme points facing each other along each direction, from
+            // either side: a face or cap realizing the gap closes in one
+            // projection. Every refined pair proposes its own direction.
+            let mut seeds = vec![a.hint()];
+            for &u in &directions {
+                seeds.push(a.lowest_point(u));
+                seeds.push(a.nearest(b.lowest_point(-u)));
+            }
+            found.extend(seeds.into_iter().map(refine));
+            directions.extend(found.iter().filter_map(|&(pa, pb)| unit(pa - pb)));
+        }
+    }
+    let (upper, pa, pb) = found
+        .into_iter()
+        .map(|(pa, pb)| ((pb - pa).length(), pa, pb))
+        .filter(|(d, _, _)| d.is_finite())
+        .min_by(|x, y| x.0.total_cmp(&y.0))?;
+    if !above(upper, 4.0 * band) {
+        return None;
+    }
+    // Along any unit `u` from `b` towards `a`, the gap is at least
+    // `min u·a - max u·b`.
+    let lower = directions
+        .iter()
+        .map(|&u| a.lowest(u) + b.lowest(-u))
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !above(lower, band) || (upper - lower).abs() > 4.0 * band {
+        return None;
+    }
+    witnessed(pa, pb).ok()
+}

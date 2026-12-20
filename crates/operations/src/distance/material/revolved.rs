@@ -22,17 +22,17 @@ type P2 = [f64; 2];
 
 // Scale floating point allowances by the magnitudes involved, but
 // keep carrier and cap residuals within the geometric tolerance.
-const ROUNDING: f64 = 256.0 * f64::EPSILON;
+pub(super) const ROUNDING: f64 = 256.0 * f64::EPSILON;
 
-struct Frustum {
+pub(super) struct Frustum {
     /// Rim centres, lower station first.
-    centres: [Point3; 2],
-    radii: [f64; 2],
-    height: f64,
-    axis: Vec3,
-    x_axis: Vec3,
+    pub(super) centres: [Point3; 2],
+    pub(super) radii: [f64; 2],
+    pub(super) height: f64,
+    pub(super) axis: Vec3,
+    pub(super) x_axis: Vec3,
     /// World magnitude plus extent: the scale of every rounding here.
-    scale: f64,
+    pub(super) scale: f64,
 }
 
 struct Rim {
@@ -42,7 +42,7 @@ struct Rim {
     outward: Option<Vec3>,
 }
 
-fn magnitude(p: Point3) -> f64 {
+pub(super) fn magnitude(p: Point3) -> f64 {
     p.x().abs().max(p.y().abs()).max(p.z().abs())
 }
 
@@ -51,7 +51,10 @@ impl Frustum {
     /// wall and on its cap's plane within the rounding of their stored
     /// numbers, and every outward normal must point away from the material.
     #[allow(clippy::too_many_lines)]
-    fn certify(topo: &Topology, body: &Body<'_>) -> Result<Option<Self>, OperationsError> {
+    pub(super) fn certify(
+        topo: &Topology,
+        body: &Body<'_>,
+    ) -> Result<Option<Self>, OperationsError> {
         // `supports_interior` excludes cavities, reversed curved faces and
         // freeform faces. A frustum has its wall and at most two caps.
         if !body.supports_interior || !(2..=3).contains(&body.faces.len()) {
@@ -313,7 +316,10 @@ pub(super) fn parallel_pair(
     }
 }
 
-fn witnessed(point_a: Point3, point_b: Point3) -> Result<DistanceResult, OperationsError> {
+pub(super) fn witnessed(
+    point_a: Point3,
+    point_b: Point3,
+) -> Result<DistanceResult, OperationsError> {
     let distance = (point_b - point_a).length();
     if !distance.is_finite() || !point_a.0.iter().chain(&point_b.0).all(|x| x.is_finite()) {
         return Err(unresolved());
@@ -327,7 +333,7 @@ fn witnessed(point_a: Point3, point_b: Point3) -> Result<DistanceResult, Operati
 
 /// Counterclockwise meridian section, both sides of the axis. A rim of
 /// radius zero contributes one vertex.
-fn meridian(stations: [f64; 2], radii: [f64; 2], offset: f64) -> Vec<P2> {
+pub(super) fn meridian(stations: [f64; 2], radii: [f64; 2], offset: f64) -> Vec<P2> {
     let mut polygon = Vec::with_capacity(4);
     for q in [
         [stations[0], offset - radii[0]],
@@ -419,7 +425,7 @@ fn closest_pair(a: &[P2], b: &[P2]) -> (P2, P2) {
 }
 
 /// The polygon itself when inside, else its nearest boundary point.
-fn clamp(v: P2, polygon: &[P2]) -> P2 {
+pub(super) fn clamp(v: P2, polygon: &[P2]) -> P2 {
     if depth(v, polygon) >= 0.0 {
         return v;
     }
