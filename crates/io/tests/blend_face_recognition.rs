@@ -112,11 +112,17 @@ fn cylinder_radius(topo: &Topology, face: FaceId) -> Option<f64> {
     }
 }
 
-/// The largest angle between a NURBS face's normal and a cylinder carrier
-/// of the solid that its boundary lies on (within 1e-3), sampled just inside
-/// each side of its parameter rectangle, leaving out the first and last
-/// hundredth along it (where a run-out tip's normal is not defined).
-fn sampled_contact_angle(topo: &Topology, solid: SolidId, face: FaceId) -> f64 {
+/// The largest angle between a NURBS face's normal and the cylinder carrier
+/// along its two rail sides (the opposite sides whose samples lie within
+/// 1e-3 of a cylinder, never the collapsed spine ends), leaving out points
+/// whose section chord across the band is within `tip_width` (the run-out
+/// tip exemption). Returns `(angle, width)` at that worst sample.
+fn sampled_contact_angle(
+    topo: &Topology,
+    solid: SolidId,
+    face: FaceId,
+    tip_width: f64,
+) -> (f64, f64) {
     let FaceSurface::Nurbs(surface) = topo.face(face).unwrap().surface() else {
         panic!("not a NURBS face");
     };
@@ -131,16 +137,59 @@ fn sampled_contact_angle(topo: &Topology, solid: SolidId, face: FaceId) -> f64 {
     let ((u0, u1), (v0, v1)) = (surface.domain_u(), surface.domain_v());
     let inset = 1e-6;
     let mut largest = 0.0_f64;
-    for side in 0..4 {
-        for k in 1..=98 {
-            let t = f64::from(k) / 99.0;
-            let (u, v) = match side {
-                0 => (u0 + inset * (u1 - u0), v0 + t * (v1 - v0)),
-                1 => (u1 - inset * (u1 - u0), v0 + t * (v1 - v0)),
-                2 => (u0 + t * (u1 - u0), v0 + inset * (v1 - v0)),
-                _ => (u0 + t * (u1 - u0), v1 - inset * (v1 - v0)),
+    let mut width_at = 0.0_f64;
+    // Pick the parameter direction whose two opposite boundary sides both
+    // track a cylinder carrier across interior samples.
+    let eval_side = |section_is_u: bool, at_end: bool, t: f64| -> (f64, f64, f64, f64) {
+        if section_is_u {
+            let u = if at_end {
+                u1 - inset * (u1 - u0)
+            } else {
+                u0 + inset * (u1 - u0)
             };
+            let opp = if at_end { u0 } else { u1 };
+            let v = v0 + t * (v1 - v0);
+            (u, v, opp, v)
+        } else {
+            let v = if at_end {
+                v1 - inset * (v1 - v0)
+            } else {
+                v0 + inset * (v1 - v0)
+            };
+            let opp = if at_end { v0 } else { v1 };
+            let u = u0 + t * (u1 - u0);
+            (u, v, u, opp)
+        }
+    };
+    let side_tracks_cylinder = |section_is_u: bool, at_end: bool| -> bool {
+        cylinders.iter().any(|cyl| {
+            [0.25, 0.5, 0.75].into_iter().all(|t| {
+                let (u, v, _, _) = eval_side(section_is_u, at_end, t);
+                let p = surface.evaluate(u, v);
+                let (cu, cv) = cyl.project_point(p);
+                (cyl.evaluate(cu, cv) - p).length() < 1e-3
+            })
+        })
+    };
+    let section_is_u = if side_tracks_cylinder(true, false) && side_tracks_cylinder(true, true) {
+        true
+    } else if side_tracks_cylinder(false, false) && side_tracks_cylinder(false, true) {
+        false
+    } else {
+        panic!(
+            "face {} does not track cylinders on opposite rail sides",
+            face.index()
+        );
+    };
+    for at_end in [false, true] {
+        for k in 1..=198 {
+            let t = f64::from(k) / 199.0;
+            let (u, v, opp_u, opp_v) = eval_side(section_is_u, at_end, t);
             let point = surface.evaluate(u, v);
+            let width = (surface.evaluate(opp_u, opp_v) - point).length();
+            if width <= tip_width {
+                continue;
+            }
             let Ok(normal) = surface.normal(u, v) else {
                 continue;
             };
@@ -148,12 +197,16 @@ fn sampled_contact_angle(topo: &Topology, solid: SolidId, face: FaceId) -> f64 {
                 let (cu, cv) = cylinder.project_point(point);
                 if (cylinder.evaluate(cu, cv) - point).length() < 1e-3 {
                     let cos = normal.dot(cylinder.normal(cu, cv)).abs().min(1.0);
-                    largest = largest.max(cos.acos());
+                    let angle = cos.acos();
+                    if angle > largest {
+                        largest = angle;
+                        width_at = width;
+                    }
                 }
             }
         }
     }
-    largest
+    (largest, width_at)
 }
 
 /// The tee filleted along its outer seam at `r`, then written to STEP and
@@ -291,10 +344,19 @@ fn every_hammer_holder_nurbs_face_is_read_or_refused_by_name() {
                             ..
                         } => {
                             // The reader's witness and an independent
-                            // sample both see the side turn past the limit.
+                            // sample on the two rail sides strictly outside
+                            // the exempt run-out tip both see the side turn
+                            // past the limit.
                             assert!(angle > limit, "{refusal}");
-                            let sampled = sampled_contact_angle(&topo, solid, refusal.face);
-                            println!("  sampled contact angle {sampled:.4}");
+                            let tip_width =
+                                remus_operations::blend_face::BlendFaceLimits::for_radius(radius)
+                                    .recognized;
+                            let (sampled, width) =
+                                sampled_contact_angle(&topo, solid, refusal.face, tip_width);
+                            println!(
+                                "  sampled rail angle {sampled:.4} rad at section width {width:.3} mm (tip {tip_width:.3})"
+                            );
+                            assert!(width > tip_width, "turn inside exempt tip");
                             not_tangent.push((radius, sampled));
                         }
                         _ => other_refusals += 1,

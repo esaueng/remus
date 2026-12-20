@@ -113,7 +113,9 @@
 //! a face again, as blend-group recognition does once per seed, costs
 //! nothing; the reading is the one a fresh read returns.
 //!
-//! Tier: core (read-only analysis of live topology; no binding yet).
+//! Tier: `native` in `blend_cluster` (read-only analysis of live topology;
+//! browser-kernel integration is deferred while the kernel sits near its
+//! 6.00 MiB gzip limit).
 
 // `!(x > 0.0)` is meant: a NaN fails the test and the face is refused.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -197,10 +199,11 @@ pub struct BlendFaceRail {
 pub struct BlendFaceReading {
     /// The face.
     pub face: FaceId,
-    /// The two supports the ball rolls on: the neighbours on the carrier
-    /// along the face's first section side, then those along its last (one
-    /// carrier may be split into several faces). `rails` holds the
-    /// certificate of each side against its carrier.
+    /// The two supports the ball rolls on: every neighbour of the face on
+    /// the carrier sampled along its first section side, then every
+    /// neighbour on the carrier sampled along its last (one carrier may be
+    /// split into several faces). `rails` holds the certificate of each
+    /// side against its carrier.
     pub supports: [Vec<FaceId>; 2],
     /// The radius (measured from section samples; every bound is proven for
     /// exactly this radius).
@@ -258,10 +261,10 @@ pub enum BlendFaceRefusalReason {
     /// The section rows give no radius (they are straight, or centres on the
     /// supports cannot be solved).
     NoRadius,
-    /// The proven bound to the blend's arcs is past the approximate tier:
-    /// the face lies farther than `t₂` from them somewhere (off the canal
-    /// surface, on its far arc, or past a contact), or the bound could not
-    /// be brought within `t₂` by splitting (it is an upper bound).
+    /// The proven bound to the full characteristic circles is past the
+    /// approximate tier: the face lies farther than `t₂` from them
+    /// somewhere, or the bound could not be brought within `t₂` by
+    /// splitting (it is an upper bound).
     NotWithinBound {
         /// The measured radius.
         radius: f64,
@@ -592,10 +595,10 @@ fn read_face(
         return Ok(refusal(face, BlendFaceRefusalReason::NoRadius));
     };
     let limits = BlendFaceLimits::for_radius(radius);
-    // A side seen turning off its support is refused before anything is
-    // proven: no bound can then certify it.
+    // A side seen turning off its support outside any exempt run-out tip is
+    // refused before anything is proven: no bound can then certify it.
     for i in 0..2 {
-        let angle = band.witnessed_turn(i);
+        let angle = band.witnessed_turn(i, limits);
         if angle > TANGENT_ANGLE {
             return Ok(refusal(
                 face,
@@ -757,6 +760,9 @@ struct RailTally {
     reach: f64,
     positive: bool,
     negative: bool,
+    /// Total spine length of sub-pieces whose undecided normal was exempted
+    /// as stationary, capped at a tiny multiple of the linear tolerance.
+    exempt_length: f64,
 }
 
 impl RailTally {
@@ -1000,11 +1006,12 @@ impl Band<'_> {
     /// (where a run-out band turns off), leaving out samples where the
     /// section collapses or the normal is not defined, and counting only
     /// angles clear of rounding. A witness, never a bound: `0` when none.
-    fn witnessed_turn(&self, i: usize) -> f64 {
+    fn witnessed_turn(&self, i: usize, limits: BlendFaceLimits) -> f64 {
         let ((a0, a1), (t0, t1)) = self.domains();
         let side = if i == 0 { a0 } else { a1 };
         let across = if i == 0 { a1 } else { a0 };
         let scale = net_scale(self.surface);
+        let tip_width = limits.recognized.max(1e-6 * scale);
         let support = self.layout.supports[i];
         let ends = [1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2];
         let fractions = (1..TURN_SAMPLES)
@@ -1020,7 +1027,7 @@ impl Band<'_> {
                 (t, side)
             };
             let point = self.surface.evaluate(u, v);
-            if (self.at(across, t) - point).length() <= 1e-6 * scale {
+            if (self.at(across, t) - point).length() <= tip_width {
                 continue;
             }
             // Only a well-conditioned normal witnesses anything: not where a
@@ -1363,11 +1370,15 @@ impl Band<'_> {
         } else {
             0
         };
-        // Rows running along the spine by less than the linear tolerance
-        // stand still: the normal `P_a × P_s` vanishes there and says
-        // nothing of the face's turn, which the neighbouring pieces' edges
-        // hold within that tolerance. Their angle is left out.
-        let still = 2.0 * extent(&net).0 <= Tolerance::new().linear;
+        // Pieces whose rows run along the spine by less than the linear
+        // tolerance and whose normal is undecided (e.g. a repeated column
+        // where `P_s` vanishes) have their angle left out, up to a small
+        // total exempt length per rail (`10 * linear`). A decided bad angle
+        // (`piece.sin.is_finite()`) is never exempted by splitting.
+        let span_len = 2.0 * extent(&net).0;
+        let linear = Tolerance::new().linear;
+        let still = span_len <= linear
+            && (step.depth == 0 || tally.exempt_length + span_len <= 10.0 * linear);
         let unturned = |piece: RailPiece| RailPiece {
             sin: 0.0,
             sign: 0.0,
@@ -1375,7 +1386,10 @@ impl Band<'_> {
         };
         match found {
             Some(piece) if score <= 1.0 => tally.add(piece),
-            Some(piece) if still && piece.sin > TANGENT_ANGLE.sin() => tally.add(unturned(piece)),
+            Some(piece) if still && !piece.sin.is_finite() => {
+                tally.exempt_length += span_len;
+                tally.add(unturned(piece));
+            }
             // A stalled piece stands only on a decided angle; one whose
             // bound says nothing (past a right angle) splits on toward
             // where the normal is read, or stands still.
@@ -1440,12 +1454,24 @@ impl Band<'_> {
             return Ok(());
         }
         let mut best = Turn::Undecided;
+        let mut certified_count = 0usize;
+        let mut wrong_count = 0usize;
         for (certified, sigma) in self.candidates(&net, radius, stations) {
+            // Only candidates whose own distance bound certifies this net
+            // (and keeps the centre well inside the ball's radius) may
+            // decide which side of the face the centre lies on.
+            let Some((full, _)) = patch_bound(&net, &certified, &sigma, radius) else {
+                continue;
+            };
+            if !(full <= limits.approximate && full < 0.5 * radius) {
+                continue;
+            }
             let Some(f) = frame(&net, &certified, &sigma) else {
                 continue;
             };
+            certified_count += 1;
             match rails::turn(&f, &certified, expected) {
-                Turn::Wrong => return Err(Turn::Wrong),
+                Turn::Wrong => wrong_count += 1,
                 Turn::Strict => {
                     best = Turn::Strict;
                     break;
@@ -1453,6 +1479,9 @@ impl Band<'_> {
                 Turn::Weak => best = Turn::Weak,
                 Turn::Undecided => {}
             }
+        }
+        if best == Turn::Undecided && certified_count > 0 && wrong_count == certified_count {
+            return Err(Turn::Wrong);
         }
         match best {
             Turn::Strict => *strict = true,
@@ -1902,7 +1931,7 @@ fn frame(net: &Net, certified: &Certified, sigma: &Poly) -> Option<Frame> {
         d,
         w_min,
         w_max,
-        placement: 8.0 * (depth + 4.0) * f64::EPSILON * mag,
+        placement: 8.0 * (depth + 4.0) * f64::EPSILON * mag * (w_max / w_min),
     })
 }
 

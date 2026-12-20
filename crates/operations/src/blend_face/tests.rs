@@ -666,4 +666,74 @@ fn a_bounded_round_joins_its_group_and_removal_refuses_it() {
         );
         assert_eq!(topo.allocated_slot_count(), before);
     }
+    // Subset removal, band resize, support move, prepared edit and draft
+    // all fail closed on a bounded member with the arena unchanged.
+    let cluster = recognize_blend_cluster(&topo, solid, band).unwrap();
+    let support = reading.supports[0][0];
+    let before = topo.allocated_slot_count();
+    let err =
+        crate::blend_cluster::remove_blend_members(&mut topo, solid, &cluster, &[0]).unwrap_err();
+    assert!(matches!(
+        err,
+        OperationsError::BlendCluster(crate::blend_cluster::BlendClusterError::NoSharpForm {
+            kind: crate::RefusalKind::Unsupported,
+            ..
+        })
+    ));
+    assert_eq!(topo.allocated_slot_count(), before);
+
+    assert!(
+        crate::blend_cluster::resize_band_through_group(
+            &mut topo,
+            solid,
+            band,
+            reading.radius,
+            reading.radius * 0.8,
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(topo.allocated_slot_count(), before);
+
+    assert!(
+        crate::blend_cluster::move_faces_through_group(&mut topo, solid, &[support], 0.5)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(topo.allocated_slot_count(), before);
+
+    let err =
+        crate::blend_cluster::PreparedGroupEdit::prepare_band(&topo, solid, band, reading.radius)
+            .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            OperationsError::BlendCluster(crate::blend_cluster::BlendClusterError::NotPrepared {
+                kind: crate::RefusalKind::Unsupported,
+                ..
+            })
+        ),
+        "{err}"
+    );
+    assert_eq!(topo.allocated_slot_count(), before);
+
+    let err = crate::draft::draft(
+        &mut topo,
+        solid,
+        &[support],
+        remus_math::vec::Vec3::new(0.0, 0.0, 1.0),
+        remus_math::vec::Point3::new(0.0, 0.0, 0.0),
+        5.0_f64.to_radians(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            OperationsError::Unsupported { .. }
+                | OperationsError::UnsupportedEdit { .. }
+                | OperationsError::BlendCluster(_)
+        ),
+        "{err}"
+    );
+    assert_eq!(topo.allocated_slot_count(), before);
 }

@@ -108,7 +108,7 @@ pub(super) fn rail(
     let contact = |end: usize, centre| centre - certified.g[i][end] * radius;
     let (q0, q1) = (contact(0, certified.c0), contact(1, certified.c1));
     let clear = support.reach(q0)?.min(support.reach(q1)?)
-        - lift * 0.5f64.mul_add((q1 - q0).length(), certified.delta_c)
+        - lift * 0.5f64.mul_add((certified.c1 - certified.c0).length(), certified.delta_c)
         - reach;
     if !(clear > 0.0) {
         return None;

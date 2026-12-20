@@ -286,9 +286,10 @@ fn remove_members(
     freshness: Freshness<'_>,
     arcs: RestoredArcs,
 ) -> Result<SharpRestoration, OperationsError> {
-    // A member read within a bound has no exact image to remove it to: it
-    // fails closed here, for every route that removes a group (edits,
-    // drafts, face deletion), before anything is planned.
+    // A cluster containing any member read only within a bound has no exact
+    // image to remove to (even when removing a subset of it): fail closed
+    // here, for every route that removes a group (edits, drafts, face
+    // deletion), before anything is planned.
     if let Some(member) = cluster
         .members
         .iter()

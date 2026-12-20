@@ -443,12 +443,12 @@ ellipses, so `SharpCarrier::Ellipse` belongs with Phase 5, where removal
 with no closed form and stay refused.
 
 Corpus findings from 4b: the hammer holder's four R8 rounds lie within `t₁`
-of their rolling balls but turn off their cylinders by up to about 0.07 rad
-near their run-out tips, over half a millimetre or more of rail, and are
-refused as not tangent (4a's sampled check passed them). The R10 tee's bands
-run about 0.1 mm past their contacts (arc bound 0.167, inside the
-allowance) and read approximate. The Gentle-Gecko fillet and the OpenZCAD
-NURBS plate recognize as before.
+of their rolling balls but turn off their cylinders by up to 0.073 rad on
+their rail sides at section widths 0.042–0.045 mm (strictly outside the
+0.010 mm `t₁` tip exemption), and are refused as not tangent (4a's sampled
+check passed them). The R10 tee's bands run about 0.1 mm past their contacts
+(arc bound 0.167, inside the allowance) and read approximate. The
+Gentle-Gecko fillet and the OpenZCAD NURBS plate recognize as before.
 
 Extend `blend_cluster` recognition beyond exact bands and Remus's stored
 sampled carriers:
