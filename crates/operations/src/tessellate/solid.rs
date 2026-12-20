@@ -601,6 +601,136 @@ pub fn tessellate_face_for_measurement(
     .map(|(mesh, _, _)| mesh)
 }
 
+/// A torus face that is a periodic band, a piece of the tube between two
+/// cuts across it, meshed alone by the band mesher the solid path takes for
+/// it ([`tessellate_torus_notch_band`]), on the face's own boundary plan.
+///
+/// The band's two boundary loops each wind the tube once and the ring not at
+/// all, so in the chart one of them is a hole that winds a period: the chart
+/// triangulation cannot bound it and refuses it, though the face is sound.
+/// The face qualifies only when it has exactly one inner wire, and the shared
+/// samples of each wire, read in the order the wire runs them, step strictly
+/// one way round the tube (so the mesher's tube-sorted rings are the wires'
+/// own chains) through one whole turn, the two loops opposite ways (they bound
+/// one band), with no net turn round the ring. `None` for any other face, and
+/// when the mesher declines: the caller keeps its chart path and its refusals.
+pub(super) fn tessellate_torus_band_face(
+    topo: &Topology,
+    face_id: FaceId,
+    deflection: f64,
+    angular_tol: f64,
+    circle_floor: bool,
+) -> Result<Option<TriangleMesh>, crate::OperationsError> {
+    use std::f64::consts::{PI, TAU};
+    let face = topo.face(face_id)?;
+    let FaceSurface::Torus(torus) = face.surface() else {
+        return Ok(None);
+    };
+    let [inner] = face.inner_wires() else {
+        return Ok(None);
+    };
+    if torus.major_radius() <= torus.minor_radius() {
+        return Ok(None);
+    }
+    for id in [face.outer_wire(), *inner] {
+        let wire = topo.wire(id)?;
+        if !wire.is_closed() {
+            return Ok(None);
+        }
+        let edges = wire.edges();
+        for (oe, next) in edges.iter().zip(edges.iter().cycle().skip(1)) {
+            if oe.oriented_end(topo.edge(oe.edge())?)
+                != next.oriented_start(topo.edge(next.edge())?)
+            {
+                return Ok(None);
+            }
+        }
+    }
+    let faces = [face_id];
+    let edge_face_map = remus_topology::explorer::edge_to_face_map_for_faces(topo, &faces)?;
+    let edge_indices: Vec<usize> = edge_face_map.keys().copied().collect();
+    // A non-band face may still admit the existing chart triangulation
+    // even when it cannot use the shared boundary plan.
+    let Ok(mut plan) = build_boundary_plan(
+        topo,
+        &edge_face_map,
+        &faces,
+        &edge_indices,
+        None,
+        deflection,
+        angular_tol,
+        circle_floor,
+        None,
+    ) else {
+        return Ok(None);
+    };
+
+    // Net turns (round the ring, round the tube) of one wire's samples, or
+    // `None` when a step does not go the same way round the tube as the
+    // others (a step within rounding of zero included).
+    let turns = |wire_id| -> Result<Option<(f64, f64)>, crate::OperationsError> {
+        let wrap = |d: f64| d - TAU * ((d + PI) / TAU).floor();
+        let mut gids: Vec<u32> = Vec::new();
+        for oe in topo.wire(wire_id)?.edges() {
+            let Some(chain) = plan.edge_chains.get(&oe.edge().index()) else {
+                return Ok(None);
+            };
+            if oe.is_forward() {
+                gids.extend(chain.iter().copied());
+            } else {
+                gids.extend(chain.iter().rev().copied());
+            }
+        }
+        gids.dedup();
+        if gids.len() > 1 && gids.first() == gids.last() {
+            gids.pop();
+        }
+        if gids.len() < 3 {
+            return Ok(None);
+        }
+        let uv: Vec<(f64, f64)> = gids
+            .iter()
+            .map(|&g| torus.project_point(plan.merged.positions[g as usize]))
+            .collect();
+        let (mut ring, mut tube, mut sign) = (0.0, 0.0, 0.0_f64);
+        for (i, &(u, v)) in uv.iter().enumerate() {
+            let (nu, nv) = uv[(i + 1) % uv.len()];
+            let dv = wrap(nv - v);
+            if dv == 0.0 || dv * sign < 0.0 {
+                return Ok(None);
+            }
+            sign = dv.signum();
+            tube += dv;
+            ring += wrap(nu - u);
+        }
+        Ok(Some((ring, tube)))
+    };
+    let (Some(outer), Some(inner)) = (turns(face.outer_wire())?, turns(*inner)?) else {
+        return Ok(None);
+    };
+    let whole_turn = |t: f64| (t.abs() - TAU).abs() <= 1e-6;
+    if !(whole_turn(outer.1)
+        && whole_turn(inner.1)
+        && outer.1 * inner.1 < 0.0
+        && outer.0.abs() <= 1e-6
+        && inner.0.abs() <= 1e-6)
+    {
+        return Ok(None);
+    }
+    if !tessellate_torus_notch_band(
+        topo,
+        face,
+        deflection,
+        angular_tol,
+        &plan.edge_chains,
+        &mut plan.merged,
+        &mut plan.point_to_global,
+    )? {
+        return Ok(None);
+    }
+    Ok(Some(plan.merged))
+}
+
 /// Tessellate a first-class sheet body into a merged, boundary-preserving
 /// triangle mesh using the default angular tolerance.
 ///

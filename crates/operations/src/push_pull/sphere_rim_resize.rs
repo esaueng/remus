@@ -1142,7 +1142,7 @@ fn rebuild(
     crate::replace_surface::register_fresh_pcurves_where(
         topo,
         &affected,
-        |edge, face, forward| stored.contains(&(edge, face, forward)),
+        &|edge, face, forward| stored.contains(&(edge, face, forward)),
     )?;
 
     // Every rebuilt rim edge lies on both carriers.
