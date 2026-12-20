@@ -2080,6 +2080,7 @@ fn bounded_read(
 /// imported band, so there a face no exact or measured read proves stays
 /// unrecognized, failing closed as before.
 #[cfg(target_arch = "wasm32")]
+#[allow(clippy::unnecessary_wraps)] // Matches the native `bounded_read` signature.
 fn bounded_read(
     _topo: &Topology,
     _solid: SolidId,

@@ -1377,8 +1377,7 @@ impl Band<'_> {
         // (`piece.sin.is_finite()`) is never exempted by splitting.
         let span_len = 2.0 * extent(&net).0;
         let linear = Tolerance::new().linear;
-        let still = span_len <= linear
-            && (step.depth == 0 || tally.exempt_length + span_len <= 10.0 * linear);
+        let still = span_len <= linear && tally.exempt_length + span_len <= 10.0 * linear;
         let unturned = |piece: RailPiece| RailPiece {
             sin: 0.0,
             sign: 0.0,
