@@ -317,9 +317,7 @@ pub(crate) fn face_surface_distance_cached(
             Ok((point - on_surface).length())
         }
         FaceSurface::Torus(tor) => {
-            let (u, v) = tor.project_point(point);
-            let on_surface = tor.evaluate(u, v);
-            Ok((point - on_surface).length())
+            boundary::torus_face_distance(topo, fid, tor, point, tolerance, cache)
         }
         FaceSurface::Nurbs(surface) => {
             // Newton has no unique longitude at a pole. A clamped
