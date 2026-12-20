@@ -8689,6 +8689,23 @@ fn unreachable_default_mesh() -> TriangleMesh {
     TriangleMesh::default()
 }
 
+/// Projection of the snap grid onto one axis, modulo 4096 cells. A clear
+/// bit proves the whole plane is empty. Aliases only cost an extra probe
+/// of the original grid, including for negative cell coordinates.
+#[cfg(not(target_arch = "wasm32"))]
+struct SnapAxis([u64; 64]);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SnapAxis {
+    fn mark(&mut self, cell: i64) {
+        self.0[((cell >> 6) & 63) as usize] |= 1 << (cell & 63);
+    }
+
+    fn may_contain(&self, cell: i64) -> bool {
+        self.0[((cell >> 6) & 63) as usize] & (1 << (cell & 63)) != 0
+    }
+}
+
 /// Snap-based fallback tessellation for non-planar faces.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tessellate_nonplanar_snap(
@@ -8815,12 +8832,27 @@ pub(super) fn tessellate_nonplanar_snap(
     let inv_cell = 1.0 / snap_tol;
     let mut snap_grid: DetHashMap<(i64, i64, i64), Vec<u32>> =
         DetHashMap::with_capacity_and_hasher(snap_targets.len(), remus_math::det_hash::DetState);
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut axes = [const { SnapAxis([0; 64]) }; 3];
     for &(target_pos, gid) in &snap_targets {
         let cx = (target_pos.x() * inv_cell).round() as i64;
         let cy = (target_pos.y() * inv_cell).round() as i64;
         let cz = (target_pos.z() * inv_cell).round() as i64;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            axes[0].mark(cx);
+            axes[1].mark(cy);
+            axes[2].mark(cz);
+        }
         snap_grid.entry((cx, cy, cz)).or_default().push(gid);
     }
+
+    #[cfg(target_arch = "wasm32")]
+    let full_scan = true;
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    let full_scan = super::tests::mesh_passes::FULL_SNAP.get();
+    #[cfg(all(not(test), not(target_arch = "wasm32")))]
+    let full_scan = false;
 
     for (i, &pos) in face_mesh.positions.iter().enumerate() {
         let cx = (pos.x() * inv_cell).round() as i64;
@@ -8828,24 +8860,53 @@ pub(super) fn tessellate_nonplanar_snap(
         let cz = (pos.z() * inv_cell).round() as i64;
         let mut best_gid = None;
         let mut best_dist = snap_tol;
-        // Check 3x3x3 neighborhood for snap matches.
-        for dx in -1_i64..=1 {
-            for dy in -1_i64..=1 {
-                for dz in -1_i64..=1 {
-                    if let Some(gids) = snap_grid.get(&(cx + dx, cy + dy, cz + dz)) {
-                        for &gid in gids {
-                            let target_pos = merged.positions[gid as usize];
-                            let dist = (pos - target_pos).length();
-                            if dist < best_dist {
-                                best_dist = dist;
-                                best_gid = Some(gid);
-                            }
-                        }
+        let mut visit = |x, y, z| {
+            if let Some(gids) = snap_grid.get(&(x, y, z)) {
+                for &gid in gids {
+                    let target_pos = merged.positions[gid as usize];
+                    let dist = (pos - target_pos).length();
+                    if dist < best_dist {
+                        best_dist = dist;
+                        best_gid = Some(gid);
+                    }
+                }
+            }
+        };
+        // The original traversal remains the browser path and the
+        // independent native test reference for equal-distance ties.
+        if full_scan {
+            for dx in -1_i64..=1 {
+                for dy in -1_i64..=1 {
+                    for dz in -1_i64..=1 {
+                        visit(cx + dx, cy + dy, cz + dz);
                     }
                 }
             }
         }
-
+        #[cfg(not(target_arch = "wasm32"))]
+        if !full_scan {
+            // Most grid vertices are far from every boundary sample. Prune
+            // empty planes but retain the exact cell and gid order for ties.
+            let xs = [cx - 1, cx, cx + 1];
+            let ys = [cy - 1, cy, cy + 1];
+            let zs = [cz - 1, cz, cz + 1];
+            for x in xs {
+                if !axes[0].may_contain(x) {
+                    continue;
+                }
+                for y in ys {
+                    if !axes[1].may_contain(y) {
+                        continue;
+                    }
+                    for z in zs {
+                        if !axes[2].may_contain(z) {
+                            continue;
+                        }
+                        visit(x, y, z);
+                    }
+                }
+            }
+        }
         if let Some(gid) = best_gid {
             local_to_global.push(gid);
         } else {
