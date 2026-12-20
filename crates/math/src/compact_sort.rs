@@ -81,17 +81,23 @@ pub trait CompactSort<T> {
 
 impl<T> CompactSort<T> for [T] {
     #[inline]
-    fn compact_sort_by<F>(&mut self, mut compare: F)
+    fn compact_sort_by<F>(&mut self, compare: F)
     where
         F: FnMut(&T, &T) -> Ordering,
     {
         if self.len() < 2 {
             return;
         }
-        let mut order = Order::new(self.len());
-        let items: &[T] = self;
-        order.sort(&mut |a, b| compare(&items[a], &items[b]));
-        apply_permutation(self, order.as_mut_slice());
+        #[cfg(any(target_arch = "wasm32", test))]
+        shared::sort_by_indices(self, compare, true);
+        #[cfg(not(any(target_arch = "wasm32", test)))]
+        {
+            let mut compare = compare;
+            let mut order = Order::new(self.len());
+            let items: &[T] = self;
+            order.sort(&mut |a, b| compare(&items[a], &items[b]));
+            apply_permutation(self, order.as_mut_slice());
+        }
     }
 
     #[inline]
@@ -112,10 +118,15 @@ impl<T> CompactSort<T> for [T] {
             insertion_sort(self, &mut compare);
             return;
         }
-        let mut order = Order::new(self.len());
-        let items: &[T] = self;
-        order.sort_unstable(&mut |a, b| compare(&items[a], &items[b]));
-        apply_permutation(self, order.as_mut_slice());
+        #[cfg(any(target_arch = "wasm32", test))]
+        shared::sort_by_indices(self, compare, false);
+        #[cfg(not(any(target_arch = "wasm32", test)))]
+        {
+            let mut order = Order::new(self.len());
+            let items: &[T] = self;
+            order.sort_unstable(&mut |a, b| compare(&items[a], &items[b]));
+            apply_permutation(self, order.as_mut_slice());
+        }
     }
 
     #[inline]
@@ -194,7 +205,10 @@ impl Order {
             &mut self.inline[..self.len]
         }
     }
+}
 
+#[cfg(not(any(target_arch = "wasm32", test)))]
+impl Order {
     /// Stable-sort the indices under `compare`, after which entry `k` is the
     /// index of the element that belongs at position `k`.
     ///
@@ -213,6 +227,60 @@ impl Order {
         // The one shared unstable instantiation behind CompactSort.
         #[allow(clippy::disallowed_methods)]
         self.as_mut_slice().sort_unstable_by(|&a, &b| compare(a, b));
+    }
+}
+
+// Exercise the WASM implementation in native unit tests. Native production
+// sorts keep the direct permutation call, which matters on short slices.
+#[cfg(any(target_arch = "wasm32", test))]
+mod shared {
+    use super::{Order, Ordering, apply_permutation};
+
+    #[inline]
+    pub(super) fn sort_by_indices<T, F>(items: &mut [T], compare: F, stable: bool)
+    where
+        F: FnMut(&T, &T) -> Ordering,
+    {
+        sort_indices(items.len(), &mut SliceSort { items, compare }, stable);
+    }
+
+    // Keep the order buffer, its stack/heap choice and cleanup in one function
+    // across all element and comparator types. Comparisons already dispatch
+    // indirectly. The only additional dispatch is once per permutation, never
+    // once per swap. Short unstable sorts still bypass this path altogether.
+    trait IndexSort {
+        fn compare(&mut self, a: usize, b: usize) -> Ordering;
+        fn apply(&mut self, order: &mut [usize]);
+    }
+
+    struct SliceSort<'a, T, F> {
+        items: &'a mut [T],
+        compare: F,
+    }
+
+    impl<T, F: FnMut(&T, &T) -> Ordering> IndexSort for SliceSort<'_, T, F> {
+        fn compare(&mut self, a: usize, b: usize) -> Ordering {
+            (self.compare)(&self.items[a], &self.items[b])
+        }
+
+        fn apply(&mut self, order: &mut [usize]) {
+            apply_permutation(self.items, order);
+        }
+    }
+
+    #[inline(never)]
+    fn sort_indices(len: usize, target: &mut dyn IndexSort, stable: bool) {
+        let mut buffer = Order::new(len);
+        let order = buffer.as_mut_slice();
+        // One shared instantiation of each standard sort behind CompactSort.
+        if stable {
+            #[allow(clippy::disallowed_methods)]
+            order.sort_by(|&a, &b| target.compare(a, b));
+        } else {
+            #[allow(clippy::disallowed_methods)]
+            order.sort_unstable_by(|&a, &b| target.compare(a, b));
+        }
+        target.apply(order);
     }
 }
 
@@ -278,6 +346,51 @@ mod tests {
         apply_permutation(&mut items, &mut order);
         assert_eq!(items, ['c', 'a', 'b', 'e', 'd']);
         assert_eq!(order, [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn shared_order_preserves_comparisons_and_tie_order() {
+        // The old path sorted indices, including for unstable sorts above
+        // the insertion cutoff. Sorting the payload directly would not be
+        // an oracle for the order of equal keys on the unstable path.
+        for len in [
+            SHORT_UNSTABLE_LEN + 1,
+            INLINE_LEN - 1,
+            INLINE_LEN,
+            INLINE_LEN + 1,
+            64,
+            257,
+        ] {
+            let input: Vec<_> = (0..len).map(|i| ((i * 11) % 7, i)).collect();
+            for stable in [true, false] {
+                let mut expected_trace = Vec::new();
+                let mut order: Vec<_> = (0..len).collect();
+                let compare = |&a: &usize, &b: &usize| {
+                    expected_trace.push((a, b));
+                    input[a].0.cmp(&input[b].0)
+                };
+                if stable {
+                    order.sort_by(compare);
+                } else {
+                    order.sort_unstable_by(compare);
+                }
+                let expected: Vec<_> = order.iter().map(|&i| input[i]).collect();
+
+                let mut actual = input.clone();
+                let mut trace = Vec::new();
+                let compare = |a: &(usize, usize), b: &(usize, usize)| {
+                    trace.push((a.1, b.1));
+                    a.0.cmp(&b.0)
+                };
+                if stable {
+                    actual.compact_sort_by(compare);
+                } else {
+                    actual.compact_sort_unstable_by(compare);
+                }
+                assert_eq!(trace, expected_trace);
+                assert_eq!(actual, expected);
+            }
+        }
     }
 
     proptest! {

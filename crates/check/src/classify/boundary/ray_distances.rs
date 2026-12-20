@@ -37,9 +37,9 @@ fn refused(message: &str) -> CheckError {
 ///
 /// Supports planar faces, qualified spherical trims, cylindrical and conical patches
 /// and ring tori with supported trims, whole bilinear patches, ruled
-/// quadratic bands with qualified constant-u sections, and straight
-/// variable-radius fillet bands and complete rational Bézier patches
-/// with qualified boundary curves. Includes all cavity shells.
+/// quadratic bands with qualified constant-u sections, straight variable-radius
+/// fillet bands, smooth circular loft bands and complete rational Bézier
+/// patches with qualified boundary curves. Includes all cavity shells.
 ///
 /// # Errors
 ///
@@ -2378,7 +2378,8 @@ fn rational_wall_keeps_the_short_endpoint_factor() -> Result<(), CheckError> {
 
 /// Whole degree-(1,1) loft quads and degree-(1,2) bands. Each quadratic
 /// span is a Bézier patch (double interior knots). Straight variable
-/// fillets use degree (2,3) with triple spine knots. Higher-order charts
+/// fillets use degree (2,3) with triple spine knots. Circular lofts use
+/// degree (3,2) with double quarter-turn knots. Other higher-order charts
 /// have a single clamped span in each direction. No surface projection
 /// or sampled trim is used to decide membership.
 mod patches {
@@ -2768,6 +2769,100 @@ mod patches {
         ))
     }
 
+    // A smooth circular loft has four quadratic arcs around the band and
+    // a single cubic in height. The two uses of its seam must account for
+    // both ends of the angular parameter, including the rounded last pole.
+    fn circular_loft(topo: &Topology, id: FaceId, s: &NurbsSurface) -> Result<bool, CheckError> {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        let wire = topo.wire(topo.face(id)?.outer_wire())?;
+        let [end, down, start, up] = wire.edges() else {
+            return Ok(false);
+        };
+        if !clamped(3, s.knots_u())
+            || s.control_points()[0].len() != 9
+            || !end.is_forward()
+            || down.is_forward()
+            || start.is_forward()
+            || !up.is_forward()
+            || down.edge() != up.edge()
+            || wire.edges().iter().any(|oe| {
+                topo.pcurve_oriented(oe.edge(), id, oe.is_forward())
+                    .is_some()
+            })
+        {
+            return Ok(false);
+        }
+        let seam = topo.edge(up.edge())?;
+        let EdgeCurve::NurbsCurve(rail) = seam.curve() else {
+            return Ok(false);
+        };
+        let a = topo.edge(start.edge())?;
+        let b = topo.edge(end.edge())?;
+        let (EdgeCurve::Circle(first), EdgeCurve::Circle(last)) = (a.curve(), b.curve()) else {
+            return Ok(false);
+        };
+        let net = s.control_points();
+        if seam.start() != a.start()
+            || seam.end() != b.start()
+            || seam.is_closed()
+            || seam.trim() != Some((0., 1.))
+            || rail.validate().is_err()
+            || rail.degree() != 3
+            || rail.knots() != s.knots_u()
+            || rail.weights() != [1.; 4]
+            || first.normal() != last.normal()
+            || first.u_axis() != last.u_axis()
+            || first.v_axis() != last.v_axis()
+            || s.weights().iter().any(|w| w != &s.weights()[0])
+            || net.iter().enumerate().any(|(i, row)| {
+                row[0] != rail.control_points()[i]
+                    || norm1(difference(row[0], row[8])).hi > Tolerance::tight().linear
+            })
+        {
+            return Ok(false);
+        }
+        for (r, edge, circle) in [(0, a, first), (3, b, last)] {
+            if !edge.is_closed()
+                || edge.trim() != Some((0., TAU))
+                || circle.radius() <= Tolerance::new().linear
+                || topo.vertex(edge.start())?.point() != net[r][0]
+                || !row_matches(s, r, edge, true)
+            {
+                return Ok(false);
+            }
+            // Replaying the conversion checks every knot, pole and weight.
+            // Also bound its discrepancy from the analytic trim over the
+            // whole arc, for the ray clearance test used by complete charts.
+            for i in 0..4 {
+                let j = 2 * i;
+                let origin = net[r][j];
+                let t = i as f64 * FRAC_PI_2;
+                let Some(edge) = arc(circle, t, t + FRAC_PI_2, origin) else {
+                    return Ok(false);
+                };
+                let side = [j, j + 1, j + 2].map(|k| pole(net[r][k], s.weights()[r][k], origin));
+                if deviation(&side, &edge, 1.) > Tolerance::tight().linear {
+                    return Ok(false);
+                }
+            }
+        }
+        // loft_through moves each end row axially by a third of the
+        // rise. The circle frame may have normalized the axis again.
+        let axis = first.normal();
+        let step = axis * ((net[3][0] - net[0][0]).dot(axis) / 3.);
+        let length = step.length();
+        let tol = Tolerance::new();
+        let error = (tol.angular * length).min(tol.linear);
+        Ok(length.is_finite()
+            && length > tol.linear / 3.
+            && (0..9).all(|j| {
+                (net[1][j] - net[0][j] - step).length() <= error
+                    && (net[3][j] - net[2][j] - step).length() <= error
+                    && ((net[2][j] - net[1][j] - step).dot(axis)).abs() <= tol.linear
+                    && (net[2][j] - net[1][j]).dot(step) > 0.
+            }))
+    }
+
     // Walk each isocurve once. A side may be represented by consecutive
     // trims of the same carrier, but they must tile its domain exactly.
     #[allow(clippy::float_cmp)] // Exact adjacency of stored trim parameters.
@@ -2902,6 +2997,9 @@ mod patches {
         let fail = || refused("unsupported ruled ray patch or trim");
         if !face.inner_wires().is_empty() || !wire.is_closed() || s.validate().is_err() {
             return Err(fail());
+        }
+        if (s.degree_u(), s.degree_v()) == (3, 2) && circular_loft(topo, id, s)? {
+            return Ok(Domain::Complete);
         }
         // A single quadratic-by-cubic chart may also be a stripe.
         // The full 3D rim certificate requires absent pcurves, so it
@@ -3329,7 +3427,7 @@ mod patches {
         [du.mul(I::point(m as f64)), dv.mul(I::point(n as f64))]
     }
 
-    // Give each span one unit of parameter. A triple knot shares an
+    // Give each span one unit of parameter. Adjacent spans share an
     // entire column, so the projected polynomials are continuous there.
     // Enclose values and one-sided derivatives over *all* pieces of a
     // cell: a crossing on a station can then be isolated in its interior.
@@ -3587,16 +3685,24 @@ mod patches {
                 // One bound for the side to the stored curve, one
                 // more for that curve to its sewn endpoints.
                 let e = I::point(2. * Tolerance::tight().linear);
-                let p = &spans[0];
+                // Check both whole rims and both seam uses. Interior
+                // span joins are not trims and may contain crossings.
+                let component = |k, cell| enclose(&spans, cell, |p, uv| [component(p, k, uv)])[0];
+                let domain = [
+                    I { lo: 0., hi: 1. },
+                    I {
+                        lo: 0.,
+                        hi: spans.len() as f64,
+                    },
+                ];
                 for axis in 0..2 {
-                    for side in [0., 1.] {
-                        let mut line = [I { lo: 0., hi: 1. }; 2];
+                    for side in [0., domain[axis].hi] {
+                        let mut line = domain;
                         line[axis] = I::point(side);
                         let padded = |j: usize, cell| {
                             let l = (j + 1 + k) % 3;
-                            let error =
-                                e.mul(d[k].abs().add(d[l].abs())).mul(component(p, 3, cell));
-                            component(p, j, cell).add(I {
+                            let error = e.mul(d[k].abs().add(d[l].abs())).mul(component(3, cell));
+                            component(j, cell).add(I {
                                 lo: -error.hi,
                                 hi: error.hi,
                             })
@@ -3608,9 +3714,8 @@ mod patches {
                             // A rim behind the origin cannot clip a forward
                             // root. Bound the signed travel of this subarc
                             // and allow √3 times its per-axis uncertainty.
-                            let w = component(p, 3, cell);
-                            w.lo > 0.
-                                && travel.add(divide(component(p, 2, cell), w)).hi < -2. * e.hi
+                            let w = component(3, cell);
+                            w.lo > 0. && travel.add(divide(component(2, cell), w)).hi < -2. * e.hi
                         };
                         if !clear_cut(line, 1 - axis, &excludes, &mut 128) {
                             return Err(refused("unresolved Bézier ray boundary"));
