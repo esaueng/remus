@@ -3,6 +3,7 @@
 use super::native_torus;
 use crate::OperationsError;
 use remus_check::analyze::curvature::surface_curvature;
+use remus_math::aabb::Aabb3;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::edge::EdgeCurve;
@@ -111,6 +112,7 @@ struct Patch {
     id: FaceId,
     band: Option<Band>,
     whole_sphere: bool,
+    plane_bounds: Option<Aabb3>,
     #[cfg(not(target_arch = "wasm32"))]
     extra: Option<bezier::Geometry>,
 }
@@ -145,6 +147,7 @@ fn prepare(topo: &Topology, solid: SolidId) -> Result<Vec<Patch>, OperationsErro
                 id: first,
                 band: None,
                 whole_sphere,
+                plane_bounds: None,
                 #[cfg(not(target_arch = "wasm32"))]
                 extra: None,
             });
@@ -156,27 +159,41 @@ fn prepare(topo: &Topology, solid: SolidId) -> Result<Vec<Patch>, OperationsErro
                 FaceSurface::Plane { .. } => {
                     #[cfg(not(target_arch = "wasm32"))]
                     let mut extra = None;
+                    let mut has_arc = false;
+                    let mut valid_domains = true;
                     for wid in
                         std::iter::once(f.outer_wire()).chain(f.inner_wires().iter().copied())
                     {
                         for oe in topo.wire(wid)?.edges() {
+                            let edge = topo.edge(oe.edge())?;
                             #[cfg(not(target_arch = "wasm32"))]
-                            if matches!(topo.edge(oe.edge())?.curve(), EdgeCurve::NurbsCurve(_)) {
+                            if matches!(edge.curve(), EdgeCurve::NurbsCurve(_)) {
                                 extra = Some(bezier::Geometry::Plane);
+                                valid_domains = false;
                                 continue;
                             }
-                            if !matches!(
-                                topo.edge(oe.edge())?.curve(),
-                                EdgeCurve::Line | EdgeCurve::Circle(_)
-                            ) {
+                            if !matches!(edge.curve(), EdgeCurve::Line | EdgeCurve::Circle(_)) {
                                 return Err(unsupported());
                             }
+                            has_arc |=
+                                matches!(edge.curve(), EdgeCurve::Circle(_)) && !edge.is_closed();
+                            valid_domains &= edge.strict_domain().is_ok();
                         }
                     }
+                    // Coplanar ledges can share a wall contact's support
+                    // plane without reaching it. Their parity rays may graze
+                    // an arc end or even admit a spurious distant foot.
+                    let plane_bounds = if has_arc && valid_domains {
+                        let bound = remus_check::distance::face_bounds::face_bound(topo, id)?;
+                        bound.prunable.then_some(bound.aabb)
+                    } else {
+                        None
+                    };
                     planes.push(Patch {
                         id,
                         band: None,
                         whole_sphere,
+                        plane_bounds,
                         #[cfg(not(target_arch = "wasm32"))]
                         extra,
                     });
@@ -208,6 +225,7 @@ fn prepare(topo: &Topology, solid: SolidId) -> Result<Vec<Patch>, OperationsErro
                 id,
                 band,
                 whole_sphere,
+                plane_bounds: None,
                 #[cfg(not(target_arch = "wasm32"))]
                 extra: None,
             });
@@ -238,6 +256,21 @@ struct Hit {
 }
 
 impl Patch {
+    fn out_of_reach(
+        &self,
+        topo: &Topology,
+        p: Point3,
+        upper: f64,
+    ) -> Result<bool, OperationsError> {
+        let reach = upper + Tolerance::new().linear;
+        Ok(
+            plane_lower_bound(topo.face(self.id)?.surface(), p).is_some_and(|gap| gap > reach)
+                || self
+                    .plane_bounds
+                    .is_some_and(|bounds| !bounds.expanded(reach).contains_point(p)),
+        )
+    }
+
     fn project(&self, topo: &Topology, p: Point3) -> Result<Hit, OperationsError> {
         let id = self.id;
         let surface = topo.face(id)?.surface();
@@ -441,6 +474,7 @@ fn query<T: Copy>(
                 return Ok(None);
             }
             hits.clear();
+            let mut unresolved_planes = Vec::new();
             let mut upper = cutoff.unwrap_or(f64::INFINITY);
             #[cfg(not(target_arch = "wasm32"))]
             let mut deferred = Vec::new();
@@ -448,9 +482,7 @@ fn query<T: Copy>(
                 // Visit curved patches first. A plane farther away than
                 // an actual witness cannot contribute, even if a trim
                 // ray on that plane would meet an unresolved arc end.
-                if plane_lower_bound(topo.face(patch.id)?.surface(), p)
-                    .is_some_and(|gap| gap > upper + Tolerance::new().linear)
-                {
+                if patch.out_of_reach(topo, p, upper)? {
                     continue;
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -470,9 +502,31 @@ fn query<T: Copy>(
                     }
                     continue;
                 }
-                let hit = patch.project(topo, p)?;
+                let hit = match (patch.project(topo, p), patch.plane_bounds) {
+                    (Ok(hit), Some(bounds))
+                        if !bounds
+                            .expanded(Tolerance::new().linear)
+                            .contains_point(hit.point) =>
+                    {
+                        unresolved_planes.push((patch, unresolved()));
+                        continue;
+                    }
+                    (Ok(hit), _) => hit,
+                    (Err(err), Some(_)) => {
+                        unresolved_planes.push((patch, err));
+                        continue;
+                    }
+                    (Err(err), None) => return Err(err),
+                };
                 upper = upper.min(hit.distance);
                 hits.push((patch, hit));
+            }
+            // An earlier arc may have no usable parity ray. Only the final
+            // witness can prove it too far away, independently of shell order.
+            for (patch, err) in unresolved_planes {
+                if !patch.out_of_reach(topo, p, upper)? {
+                    return Err(err);
+                }
             }
             // An unresolved side (e.g. a cylindrical patch seen from
             // its axis) need not win. Discard it only if its entire

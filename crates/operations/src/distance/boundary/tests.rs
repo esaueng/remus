@@ -404,3 +404,165 @@ fn axis_plane_keeps_a_representable_gap_by_the_upper_wall() {
         [Some([0.; 2]), None]
     );
 }
+
+// The top round is larger than the four upright rounds. At z = 8 - 2.1
+// the straight walls meet their bands tangentially, and four small planar
+// ledges close the corners in that very same plane.
+#[test]
+fn remote_corner_ledges_do_not_mask_wall_contacts() {
+    use crate::blend_ops::fillet_cascade;
+
+    let mut t = Topology::new();
+    let blank = make_box(&mut t, 12., 10., 8.).unwrap();
+    let upright: Vec<_> = solid_edges(&t, blank)
+        .unwrap()
+        .into_iter()
+        .filter(|&id| {
+            let e = t.edge(id).unwrap();
+            t.vertex(e.start()).unwrap().point().z() != t.vertex(e.end()).unwrap().point().z()
+        })
+        .collect();
+    let base = fillet_cascade(&mut t, blank, &upright, 0.7).unwrap().solid;
+    let top: Vec<_> = solid_edges(&t, base)
+        .unwrap()
+        .into_iter()
+        .filter(|&id| {
+            let e = t.edge(id).unwrap();
+            matches!(e.curve(), EdgeCurve::Line)
+                && [e.start(), e.end()]
+                    .iter()
+                    .all(|&v| t.vertex(v).unwrap().point().z() == 8.)
+        })
+        .collect();
+    let r = 2.1;
+    let z = 8. - r;
+    let s = fillet_cascade(&mut t, base, &top, r).unwrap().solid;
+
+    // At x = 12 the in-plane ray grazes the ends of the remote ledge
+    // arcs. That unresolved reading used to abort the entire batch.
+    let walls = [
+        Point3::new(0., 5., z),
+        Point3::new(12., 5., z),
+        Point3::new(6., 0., z),
+        Point3::new(6., 10., z),
+    ];
+    let n = solid_boundary_normals(&t, &walls, s).unwrap();
+    normal(n[0], Vec3::new(-1., 0., 0.));
+    normal(n[1], Vec3::new(1., 0., 0.));
+    normal(n[2], Vec3::new(0., -1., 0.));
+    normal(n[3], Vec3::new(0., 1., 0.));
+
+    // The ledge itself must still participate. On x = y the sphere's
+    // equator meets the ledge at x = r - r / sqrt(2), a genuine crease.
+    let a = r - r / std::f64::consts::SQRT_2;
+    let corner = [Point3::new(0.45, 0.45, z), Point3::new(a, a, z)];
+    let n = solid_boundary_normals(&t, &corner, s).unwrap();
+    normal(n[0], Vec3::new(0., 0., 1.));
+    assert_eq!(n[1], None);
+    assert_eq!(
+        nearest_boundary_curvatures(&t, &corner, s).unwrap(),
+        [Some([0.; 2]), None]
+    );
+}
+
+#[test]
+fn remote_arc_before_the_nearest_plane() {
+    use remus_math::curves::Circle3D;
+    use remus_topology::edge::Edge;
+    use remus_topology::face::Face;
+    use remus_topology::shell::Shell;
+    use remus_topology::solid::Solid;
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    // Split the bottom of a box into a half disk and its complement.
+    // The top point projects onto the extension of the disk's diameter.
+    let mut t = Topology::new();
+    let s = make_box(&mut t, 32., 32., 19.5).unwrap();
+    let mut faces = solid_faces(&t, s).unwrap();
+    let z = Vec3::new(0., 0., 1.);
+    let bottom = faces.remove(
+        faces
+            .iter()
+            .position(|&id| t.face(id).unwrap().effective_plane_normal() == Some(-z))
+            .unwrap(),
+    );
+    let top = faces.remove(
+        faces
+            .iter()
+            .position(|&id| t.face(id).unwrap().effective_plane_normal() == Some(z))
+            .unwrap(),
+    );
+    let floor = t.face(bottom).unwrap().clone();
+    let center = Point3::new(16., 16., 0.);
+    let c = Circle3D::new(center, -z, 1.).unwrap();
+    let p = center + c.u_axis() * 3. + z * 19.5;
+    let a = t.add_vertex(Vertex::new(center + c.u_axis(), 1e-7));
+    let b = t.add_vertex(Vertex::new(center - c.u_axis(), 1e-7));
+    let mut arc = Edge::new(a, b, EdgeCurve::Circle(c));
+    arc.set_trim(Some((0., std::f64::consts::PI)));
+    let rim = t.add_edge(arc);
+    let chord = t.add_edge(Edge::new(b, a, EdgeCurve::Line));
+    let wire = |forward| {
+        Wire::new(
+            vec![
+                OrientedEdge::new(rim, forward),
+                OrientedEdge::new(chord, forward),
+            ],
+            true,
+        )
+        .unwrap()
+    };
+    let inside = t.add_wire(wire(true));
+    let outside = t.add_wire(wire(false));
+    let disk = t.add_face(Face::new(inside, vec![], floor.surface().clone()));
+    let mut surround = Face::new(floor.outer_wire(), vec![outside], floor.surface().clone());
+    surround.set_reversed(floor.is_reversed());
+    faces.push(t.add_face(surround));
+    faces.insert(0, top);
+    faces.insert(0, disk);
+    let shell = t.add_shell(Shell::new(faces).unwrap());
+    let split = t.add_solid(Solid::new(shell, vec![]));
+    let patches = prepare(&t, split).unwrap();
+    assert_eq!(patches[0].id, disk);
+    assert!(matches!(
+        patches[0].project(&t, p),
+        Err(OperationsError::Check(
+            remus_check::CheckError::DistanceFailed(_)
+        ))
+    ));
+    for _ in 0..2 {
+        assert_eq!(
+            nearest_boundary_curvatures(&t, &[p], split).unwrap(),
+            [Some([0.; 2])]
+        );
+        t.shell_mut(shell).unwrap().faces_mut().swap(0, 1);
+    }
+
+    // After rotation, the disk's box overlaps the search range but
+    // its supporting plane is ten units away. The top wins at 9.5.
+    let turn = Mat4::rotation_x(std::f64::consts::FRAC_PI_4);
+    transform_solid(&mut t, split, &turn).unwrap();
+    let q = turn.mul_point(p - z * 9.5);
+    let patches = prepare(&t, split).unwrap();
+    assert!(
+        patches[0]
+            .plane_bounds
+            .unwrap()
+            .expanded(9.5)
+            .contains_point(q)
+    );
+    assert!(matches!(
+        patches[0].project(&t, q),
+        Err(OperationsError::Check(
+            remus_check::CheckError::DistanceFailed(_)
+        ))
+    ));
+    for _ in 0..2 {
+        assert_eq!(
+            nearest_boundary_curvatures(&t, &[q], split).unwrap(),
+            [Some([0.; 2])]
+        );
+        t.shell_mut(shell).unwrap().faces_mut().swap(0, 1);
+    }
+}
