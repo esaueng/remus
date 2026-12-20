@@ -318,7 +318,9 @@ fn transpose_roof(topo: &mut Topology, solid: SolidId) {
         n.knots_v().to_vec(),
         n.knots_u().to_vec(),
         transposed,
-        vec![vec![1.; net.len()]; net[0].len()],
+        (0..net[0].len())
+            .map(|j| n.weights().iter().map(|r| r[j]).collect())
+            .collect(),
     )
     .unwrap();
     topo.reverse_face_boundaries(&[roof]).unwrap();
@@ -385,4 +387,92 @@ fn refuses_a_hidden_corner_or_an_inward_control_in_a_later_span() {
         ));
         assert_eq!(before, serialize_solid(&topo, solid).unwrap());
     }
+}
+
+fn rational_notch(reverse: bool, perturb: bool) -> (Topology, SolidId) {
+    let (mut topo, solid) = curved_notch(3., reverse);
+    let roof = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&f| matches!(topo.face(f).unwrap().surface(), FaceSurface::Nurbs(_)))
+        .unwrap();
+    let FaceSurface::Nurbs(n) = topo.face(roof).unwrap().surface() else {
+        unreachable!()
+    };
+    let mut weights: Vec<Vec<f64>> = (0..7)
+        .map(|i| {
+            [1., 2., 1., 2., 3.]
+                .map(|v| if i == 3 { 2. * v } else { v })
+                .to_vec()
+        })
+        .collect();
+    if perturb {
+        weights[3][1] = weights[3][1].next_up();
+    }
+    let s = NurbsSurface::new(
+        2,
+        1,
+        n.knots_u().to_vec(),
+        n.knots_v().to_vec(),
+        n.control_points().to_vec(),
+        weights,
+    )
+    .unwrap();
+    topo.face_mut(roof)
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(s));
+    (topo, solid)
+}
+
+#[test]
+fn step_rational_notch_keeps_the_actual_boundary_weights() {
+    for (reverse, transpose) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (native, source) = rational_notch(reverse, false);
+        let mut topo = Topology::new();
+        let solid = read_step(&write_step(&native, &[source]).unwrap(), &mut topo).unwrap()[0];
+        if transpose {
+            transpose_roof(&mut topo, solid);
+        }
+        let selected = selection(&topo, solid);
+        let out = delete_faces(&mut topo, solid, &selected).unwrap();
+        assert_eq!(out.route, DeleteRoute::Closure);
+        let (edge, curve) = solid_edges(&topo, out.solid)
+            .unwrap()
+            .into_iter()
+            .find_map(|e| {
+                if let remus_topology::edge::EdgeCurve::NurbsCurve(c) =
+                    topo.edge(e).unwrap().curve()
+                {
+                    Some((topo.edge(e).unwrap(), c))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(edge.strict_domain().unwrap(), (0.25, 0.75));
+        assert_eq!(
+            curve.evaluate(0.25),
+            topo.vertex(edge.start()).unwrap().point()
+        );
+        assert_eq!(
+            curve.evaluate(0.75),
+            topo.vertex(edge.end()).unwrap().point()
+        );
+        let w = if reverse { 3. } else { 1. };
+        assert_eq!(curve.weights(), &[w, 2. * w, w]);
+        assert_eq!(curve.evaluate(0.5), Point3::new(20., 0., 12.));
+    }
+}
+
+#[test]
+fn one_ulp_of_weight_coupling_refuses_without_mutation() {
+    let (mut topo, solid) = rational_notch(false, true);
+    let selected = selection(&topo, solid);
+    let old = serialize_solid(&topo, solid).unwrap();
+    let err = delete_faces(&mut topo, solid, &selected).unwrap_err();
+    assert!(matches!(
+        err,
+        OperationsError::DeleteFaces(DeleteFacesError::UnsupportedNeighbour { .. })
+    ));
+    assert_eq!(old, serialize_solid(&topo, solid).unwrap());
 }
