@@ -1548,3 +1548,157 @@ fn half_ring_regular_folds_meet_tight_deflection() {
         }
     }
 }
+
+fn sphere_pair(t: &mut Topology, r: f64, q: f64, d: Vec3, op: BooleanOp) -> SolidId {
+    let a = make_sphere(t, r, 16).unwrap();
+    let b = make_sphere(t, q, 16).unwrap();
+    transform_solid(t, b, &Mat4::translation(d.x(), d.y(), d.z())).unwrap();
+    boolean(t, op, a, b).unwrap()
+}
+
+#[test]
+fn sphere_pair_shared_rim_and_parallel_disks() {
+    // A transverse pair splits the shared circle at hemisphere seams.
+    // Along the pole axis it is a single edge, also used as a hole.
+    for axis in [X, Z] {
+        for (op, left, rim, right) in [
+            (BooleanOp::Intersect, 9., 16., 9.),
+            (BooleanOp::Fuse, 21., 16., 21.),
+            (BooleanOp::Cut, 12., 0., 0.),
+        ] {
+            let mut t = Topology::new();
+            let s = sphere_pair(&mut t, 5., 5., axis * 6., op);
+            for (x, disk) in [(2., left), (3., rim), (4., right)] {
+                check(&t, s, O + axis * x, axis, PI * disk);
+            }
+        }
+    }
+}
+
+#[test]
+fn sphere_pair_oblique_and_offset_sections() {
+    let mid = O + X * 3.;
+    let oblique = X * 3. + Z * 4.;
+    // Each disk loses the squared plane offset from its squared radius.
+    // Two equal disks with half separation x cut off two equal segments.
+    for (p, n, r2, x) in [
+        (mid, oblique, 25. - 1.8 * 1.8, 2.4_f64),
+        (O + Z * 3., Z, 16., 3.),
+        (O + Z * 4.5, Z, 4.75, 3.),
+    ] {
+        let y = (r2 - x * x).max(0.).sqrt();
+        let lens = 2. * (r2 * y.atan2(x) - x * y);
+        for (op, expected) in [
+            (BooleanOp::Intersect, lens),
+            (BooleanOp::Fuse, 2. * PI * r2 - lens),
+            (BooleanOp::Cut, PI * r2 - lens),
+        ] {
+            let mut t = Topology::new();
+            let s = sphere_pair(&mut t, 5., 5., X * 6., op);
+            check(&t, s, p, n, expected);
+        }
+    }
+}
+
+#[test]
+fn sphere_pair_shallow_lens_and_chords() {
+    // Half the common chord is h. Expanding asin(h/r) - h/r * cos(asin(h/r))
+    // avoids subtracting two nearly equal terms in the reference area.
+    let d = 10. - 2e-6;
+    let h = ((10. - d) * (10. + d) * 0.25_f64).sqrt();
+    let expected = 4. * h.powi(3) / 15. * (1. + 0.3 * (h / 5.).powi(2));
+    let mut t = Topology::new();
+    let s = sphere_pair(&mut t, 5., 5., X * d, BooleanOp::Intersect);
+    for n in [Z, -Z] {
+        let area = solid_section_area(&t, s, O, n).unwrap();
+        assert!((area / expected - 1.).abs() < 1e-7);
+        let tolerance = 1e-9;
+        let arcs = solid_section_curves(&t, s, O, n, tolerance).unwrap();
+        assert_eq!(arcs.len(), 2);
+        for arc in arcs {
+            let center = if arc[arc.len() / 2].x() > d / 2. {
+                O
+            } else {
+                O + X * d
+            };
+            for pair in arc.windows(2) {
+                let m = pair[0] + (pair[1] - pair[0]) * 0.5;
+                assert!(((pair[0] - center).length() - 5.).abs() < 1e-12);
+                assert!(((m - center).length() - 5.).abs() <= tolerance);
+            }
+        }
+        assert!(solid_section_curves(&t, s, O, n, 1e-18).is_err());
+    }
+}
+
+#[test]
+fn sphere_pair_unequal_radii_and_displaced_plane() {
+    // In the meridian the common half-chord is 4, with offsets 3 and 0.
+    // The lens consists of a small segment and a semicircle.
+    let mut t = Topology::new();
+    let s = sphere_pair(&mut t, 5., 4., X * 3., BooleanOp::Intersect);
+    let displacement = Mat4::translation(123., -234., 345.);
+    transform_solid(&mut t, s, &displacement).unwrap();
+    let center = Point3::new(123., -234., 345.);
+    check(
+        &t,
+        s,
+        center + X * 500.,
+        Z,
+        25. * 0.6_f64.acos() - 12. + 8. * PI,
+    );
+    check(&t, s, center + X * 3., X, 16. * PI);
+    check(&t, s, center + X * 4., X, 9. * PI);
+}
+
+#[test]
+fn sphere_pair_charges_trim_disagreement_to_the_chord_budget() {
+    let mut t = Topology::new();
+    let s = sphere_pair(&mut t, 5., 5., X * 6., BooleanOp::Intersect);
+    let mut count = 0;
+    for id in remus_topology::explorer::solid_edges(&t, s).unwrap() {
+        let edge = t.edge_mut(id).unwrap();
+        if let EdgeCurve::Circle(c) = edge.curve()
+            && (c.radius() - 4.).abs() < 1e-12
+        {
+            let moved =
+                Circle3D::new_with_ref(c.center(), c.normal(), c.radius() + 5e-8, c.u_axis())
+                    .unwrap();
+            let trim = edge.strict_domain().unwrap();
+            edge.set_curve(EdgeCurve::Circle(moved));
+            edge.set_trim(Some(trim));
+            count += 1;
+        }
+    }
+    assert!(count > 0);
+    for normal in [Z, -Z] {
+        let pieces = solid_section_curves(&t, s, O, normal, 1e-3).unwrap();
+        assert_eq!(pieces.len(), 2);
+        // Emitted pieces share the same pair of endpoints, in either order.
+        for p in [pieces[0].first().unwrap(), pieces[0].last().unwrap()] {
+            assert!(pieces[1].first() == Some(p) || pieces[1].last() == Some(p));
+        }
+        assert!(matches!(
+            solid_section_curves(&t, s, O, normal, 1e-9),
+            Err(OperationsError::Unsupported { reason, .. })
+                if reason == "section join exceeds deflection budget"
+        ));
+    }
+}
+
+#[test]
+fn sphere_pair_refuses_ambiguous_trim() {
+    let mut t = Topology::new();
+    let s = sphere_pair(&mut t, 5., 5., X * 6., BooleanOp::Fuse);
+    let reject = |t: &Topology, p, n| {
+        assert!(solid_section_area(t, s, p, n).is_err());
+        assert!(solid_section_curves(t, s, p, n, 0.01).is_err());
+    };
+    // Two disks touch at a branch point. A tiny tilt through the rim
+    // centre must not be read as a coincident plane either.
+    reject(&t, O + Z * 4., Z);
+    reject(&t, O + X * 3., X + Z * 1e-16);
+    let face = t.shell(t.solid(s).unwrap().outer_shell()).unwrap().faces()[0];
+    t.face_mut(face).unwrap().set_reversed(true);
+    reject(&t, O, Z);
+}
