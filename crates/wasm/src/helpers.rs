@@ -37,14 +37,14 @@ pub fn silhouettes_json(
     let unsupported: Vec<serde_json::Value> = result
         .unsupported
         .iter()
-        .map(|u| serde_json::json!({ "face": face_id_to_u32(u.face), "surface": u.surface }))
+        .map(|u| crate::json_out::json_object!({ "face": face_id_to_u32(u.face), "surface": u.surface }))
         .collect();
     let approximate: Vec<u32> = result
         .approximate
         .iter()
         .map(|&face| face_id_to_u32(face))
         .collect();
-    serde_json::json!({
+    crate::json_out::json_object!({
         "visible": flatten(&result.visible),
         "hidden": flatten(&result.hidden),
         "unsupported": unsupported,
@@ -731,7 +731,7 @@ pub fn serialize_feature(f: &remus_operations::feature_recognition::Feature) -> 
             faces,
             diameter,
             through,
-        } => serde_json::json!({
+        } => crate::json_out::json_object!({
             "type": "hole",
             "faces": faces.iter().map(|f| face_id_to_u32(*f)).collect::<Vec<_>>(),
             "diameter": diameter,
@@ -741,18 +741,18 @@ pub fn serialize_feature(f: &remus_operations::feature_recognition::Feature) -> 
             face,
             adjacent,
             angle,
-        } => serde_json::json!({
+        } => crate::json_out::json_object!({
             "type": "chamfer",
             "face": face_id_to_u32(*face),
             "adjacent": [face_id_to_u32(adjacent.0), face_id_to_u32(adjacent.1)],
             "angle": angle,
         }),
-        Feature::FilletLike { face, area } => serde_json::json!({
+        Feature::FilletLike { face, area } => crate::json_out::json_object!({
             "type": "filletLike",
             "face": face_id_to_u32(*face),
             "area": area,
         }),
-        Feature::Pocket { floor, walls } => serde_json::json!({
+        Feature::Pocket { floor, walls } => crate::json_out::json_object!({
             "type": "pocket",
             "floor": face_id_to_u32(*floor),
             "walls": walls.iter().map(|f| face_id_to_u32(*f)).collect::<Vec<_>>(),
@@ -762,14 +762,14 @@ pub fn serialize_feature(f: &remus_operations::feature_recognition::Feature) -> 
             pattern_type,
             count,
             spacing,
-        } => serde_json::json!({
+        } => crate::json_out::json_object!({
             "type": "pattern",
             "featureIndices": feature_indices,
             "patternType": format!("{pattern_type:?}").to_lowercase(),
             "count": count,
             "spacing": spacing,
         }),
-        _ => serde_json::json!({ "type": "unknown" }),
+        _ => crate::json_out::json_object!({ "type": "unknown" }),
     }
 }
 

@@ -123,8 +123,9 @@
 //! with a chamfered or runout end, above 2e-4 with plain ends) refuses with
 //! `thread:tolerance-too-loose`, since no export could read the body back.
 
+use crate::json_out::PutJson as _;
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use tsify::Tsify as _;
 use wasm_bindgen::prelude::*;
 
@@ -265,14 +266,18 @@ impl ThreadSpec {
 
 fn end_json(end: ThreadEndGeometry) -> Value {
     match end {
-        ThreadEndGeometry::Plain => json!({ "kind": "plain" }),
-        ThreadEndGeometry::Chamfer { length } => json!({ "kind": "chamfer", "length": length }),
-        ThreadEndGeometry::Runout { length } => json!({ "kind": "runout", "length": length }),
+        ThreadEndGeometry::Plain => crate::json_out::json_object!({ "kind": "plain" }),
+        ThreadEndGeometry::Chamfer { length } => {
+            crate::json_out::json_object!({ "kind": "chamfer", "length": length })
+        }
+        ThreadEndGeometry::Runout { length } => {
+            crate::json_out::json_object!({ "kind": "runout", "length": length })
+        }
     }
 }
 
 fn geometry_json(geometry: &ThreadGeometry) -> Value {
-    json!({
+    crate::json_out::json_object!({
         "kind": match geometry.kind {
             ThreadKind::External => "external",
             ThreadKind::Internal => "internal",
@@ -298,28 +303,17 @@ fn geometry_json(geometry: &ThreadGeometry) -> Value {
 
 fn outcome_details(outcome: &ThreadOutcome) -> Map<String, Value> {
     let mut details = Map::new();
-    details.insert("quality".into(), Value::from("approximate"));
-    details.insert(
-        "approximated".into(),
-        Value::from("helical thread surfaces"),
-    );
-    details.insert(
-        "deviationBound".into(),
-        Value::from(outcome.deviation_bound),
-    );
-    details.insert(
-        "spansAlongAxis".into(),
-        Value::from(outcome.spans_along_axis),
-    );
-    details.insert("spansPerFlank".into(), Value::from(outcome.spans_per_flank));
-    details.insert("geometry".into(), geometry_json(&outcome.geometry));
-    details.insert(
-        "faceRoles".into(),
-        Value::Array(
+    details.put("quality", "approximate");
+    details.put("approximated", "helical thread surfaces");
+    details.put("deviationBound", outcome.deviation_bound);
+    details.put("spansAlongAxis", outcome.spans_along_axis);
+    details.put("spansPerFlank", outcome.spans_per_flank);
+    details.put("geometry", geometry_json(&outcome.geometry));
+    details.put("faceRoles", Value::Array(
             outcome
                 .face_roles
                 .iter()
-                .map(|(face, role)| json!({ "face": face_id_to_u32(*face), "role": role.name() }))
+                .map(|(face, role)| crate::json_out::json_object!({ "face": face_id_to_u32(*face), "role": role.name() }))
                 .collect(),
         ),
     );

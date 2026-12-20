@@ -1,4 +1,4 @@
-//! Full affine images of rational hemispheres. Their only rim is a line
+//! Complete polar sectors and full affine images of rational hemispheres. Their only rim is a line
 //! in parameter space: it can neither bound a UV polygon nor choose which
 //! side to fill. The carrier already ends at the pole. Prove that the
 //! complete wire traces its other end exactly once, without projection.
@@ -200,7 +200,89 @@ fn rim_turn(topo: &Topology, face: FaceId, frame: &Frame) -> Option<f64> {
     Some(total)
 }
 
+/// A polar sector has two whole meridians and, for each end that
+/// does not collapse to a point, one whole parallel. Projecting a pole
+/// to any single longitude clips a corner off that parameter rectangle.
+/// Require the actual clamped rows/columns, including weights and trims.
+pub fn polar_sector(topo: &Topology, face: FaceId, s: &NurbsSurface) -> bool {
+    let rows = s.control_points();
+    if s.degree_u() != 2
+        || s.degree_v() != 2
+        || rows.len() != 3
+        || !quadratic_arcs(s.knots_u())
+        || !quadratic_arcs(s.knots_v())
+        || rows[0] == rows[2]
+        || s.validate_weights().is_err()
+    {
+        return false;
+    }
+    let n = rows[0].len() - 1;
+    let collapsed = [0, n].map(|j| rows.iter().all(|r| r[j] == rows[0][j]));
+    if !collapsed.contains(&true)
+        || rows[0][0] == rows[0][n]
+        || rows[2][0] == rows[2][n]
+        || [0, n]
+            .into_iter()
+            .any(|j| rows[0][j] == rows[2][j] && rows[1][j] != rows[0][j])
+    {
+        return false;
+    }
+    let Ok(f) = topo.face(face) else { return false };
+    let Ok(wire) = topo.wire(f.outer_wire()) else {
+        return false;
+    };
+    if !f.inner_wires().is_empty()
+        || !wire.is_closed()
+        || wire.edges().len() != 2 + usize::from(collapsed[0] != collapsed[1])
+        || remus_topology::validation::validate_wire_closed(wire, topo).is_err()
+    {
+        return false;
+    }
+    let matches = |row: bool, index: usize| {
+        let (knots, len) = if row {
+            (s.knots_v(), n + 1)
+        } else {
+            (s.knots_u(), 3)
+        };
+        wire.edges().iter().any(|oe| {
+            let Ok(e) = topo.edge(oe.edge()) else {
+                return false;
+            };
+            let EdgeCurve::NurbsCurve(c) = e.curve() else {
+                return false;
+            };
+            let Ok((a, b)) = e.strict_domain() else {
+                return false;
+            };
+            let (lo, hi) = c.domain();
+            let points = c.control_points();
+            c.degree() == 2
+                && c.knots() == knots
+                && points.len() == len
+                && (a.min(b), a.max(b)) == (lo, hi)
+                && topo
+                    .vertex(e.start())
+                    .is_ok_and(|v| v.point() == points[if a < b { 0 } else { len - 1 }])
+                && topo
+                    .vertex(e.end())
+                    .is_ok_and(|v| v.point() == points[if a < b { len - 1 } else { 0 }])
+                && (0..len).all(|k| {
+                    let (i, j) = if row { (index, k) } else { (k, index) };
+                    points[k] == rows[i][j]
+                        && c.weights()[k].to_bits() == s.weights()[i][j].to_bits()
+                })
+        })
+    };
+    matches(true, 0)
+        && matches(true, 2)
+        && (collapsed[0] || matches(false, 0))
+        && (collapsed[1] || matches(false, n))
+}
+
 pub fn is_complete(topo: &Topology, face: FaceId, s: &NurbsSurface) -> bool {
+    if polar_sector(topo, face, s) {
+        return true;
+    }
     if s.degree_u() != 2
         || s.degree_v() != 2
         || !s.is_periodic_u()

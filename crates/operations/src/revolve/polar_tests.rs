@@ -585,3 +585,253 @@ fn control_polygon_alone_does_not_qualify_a_spline() {
     );
     assert!(!supports_analytic_full_revolution(&t, profile, origin, z).unwrap());
 }
+
+fn turned(t: &mut Topology, o: Point3, x: Vec3, z: Vec3, r: f64, h: f64) -> SolidId {
+    let f = conics(
+        t,
+        [
+            o - z * h,
+            o - z * h + x * r,
+            o + x * r,
+            o + z * h + x * r,
+            o + z * h,
+        ],
+        [1., QUARTER, 1., QUARTER, 1.],
+        x.cross(z),
+        false,
+        false,
+    );
+    revolve(t, f, o, z, 2. * PI).unwrap()
+}
+
+#[test]
+fn complete_sectors_keep_the_full_longitude_at_both_poles() {
+    use remus_check::classify::{
+        ClassifyOptions, PointClassification, PreparedSolid, classify_point,
+    };
+    let mut t = Topology::new();
+    let o = Point3::new(-4.93, -1.63, 4.67);
+    let z = Vec3::new(0.01548, -0.99559, 0.09254).normalize().unwrap();
+    let x = Vec3::new(-0.62618, -0.08181, -0.77537);
+    let x = (x - z * x.dot(z)).normalize().unwrap();
+    let s = turned(&mut t, o, x, z, 6., 3.);
+    let prepared = PreparedSolid::prepare(&t, s).unwrap();
+    let opts = ClassifyOptions::default();
+    for (p, want) in [
+        (
+            Point3::new(-3.917, -4.715, 3.847),
+            PointClassification::Outside,
+        ),
+        (
+            Point3::new(-4.721, -5.278, 3.958),
+            PointClassification::Outside,
+        ),
+        (o + z * 2.99, PointClassification::Inside),
+        (o - z * 2.99, PointClassification::Inside),
+    ] {
+        if want == PointClassification::Outside {
+            assert!((p - o).dot(z) > 3.);
+        }
+        assert_eq!(prepared.classify_point(p, &opts).unwrap(), want);
+        assert_eq!(classify_point(&t, s, p, &opts).unwrap(), want);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn polar_caps_conserve_material_in_both_orders() {
+    use crate::boolean::{
+        BooleanOp::{Cut, Fuse, Intersect},
+        boolean,
+    };
+    use remus_math::mat::Mat4;
+    let x = Vec3::new(1., 2., 0.).normalize().unwrap();
+    let z = Vec3::new(2., -1., 3.).normalize().unwrap();
+    let y = z.cross(x);
+    for (r, h, q) in [
+        (5., 2.5, -0.27),
+        (2.5, 5., 0.999_999),
+        (3.5, 3.5, 0.),
+        (2.5, 5., 0.7),
+    ] {
+        for (o, x, y, z) in [
+            (
+                Point3::new(0., 0., 0.),
+                Vec3::new(1., 0., 0.),
+                Vec3::new(0., 1., 0.),
+                Vec3::new(0., 0., 1.),
+            ),
+            (Point3::new(-7., 3., 8.), x, y, z),
+        ] {
+            let mut t = Topology::new();
+            let a = turned(&mut t, o, x, z, r, h);
+            let p = o - x * 8. - y * 8. + z * (q * h);
+            let m = Mat4(std::array::from_fn(|i| {
+                if i == 3 {
+                    [0., 0., 0., 1.]
+                } else {
+                    [x.0[i], y.0[i], z.0[i], p.0[i]]
+                }
+            }));
+            let b = crate::primitives::make_box(&mut t, 16., 16., 8.).unwrap();
+            crate::transform::transform_solid(&mut t, b, &m).unwrap();
+            let full = 4. * PI * r * r * h / 3.;
+            let cap = PI * r * r * h * (1. - q).powi(2) * (2. + q) / 3.;
+            let block = 16. * 16. * 8.;
+            for (op, lhs, rhs, expected) in [
+                (Intersect, a, b, cap),
+                (Intersect, b, a, cap),
+                (Cut, a, b, full - cap),
+                (Cut, b, a, block - cap),
+                (Fuse, a, b, full + block - cap),
+            ] {
+                let s = boolean(&mut t, op, lhs, rhs).unwrap();
+                let report = validate::validate_solid(&t, s).unwrap();
+                assert!(report.issues.is_empty(), "{op:?} q={q} {report:?}");
+                assert_eq!(validate::solid_betti_numbers(&t, s).unwrap(), [1, 0, 0]);
+                let mass = measure::mass_properties(&t, s).unwrap();
+                let volume = measure::solid_volume(&t, s, 0.01).unwrap();
+                for actual in [mass.mass, volume] {
+                    assert!(
+                        (actual - expected).abs() < 1e-9 * expected + 1e-12,
+                        "{op:?} q={q} {actual} vs {expected}"
+                    );
+                }
+                if op == Intersect {
+                    use remus_check::classify::{
+                        ClassifyOptions, PointClassification, PreparedSolid,
+                    };
+                    let prepared = PreparedSolid::prepare(&t, s).unwrap();
+                    let options = ClassifyOptions::default();
+                    let mid = o + z * (h * (1. + q) * 0.5);
+                    assert_eq!(
+                        prepared.classify_point(mid, &options).unwrap(),
+                        PointClassification::Inside,
+                        "q={q} mid"
+                    );
+                    assert_eq!(
+                        prepared.classify_point(o + z * h, &options).unwrap(),
+                        PointClassification::OnBoundary,
+                        "q={q} pole"
+                    );
+                    // First moment from integrating z times the disk area.
+                    let first = PI * r * r * h * h * (1. - q * q).powi(2) / 4.;
+                    assert!(((mass.center - o) * mass.mass - z * first).length() < 1e-8);
+                    if r.to_bits() == h.to_bits() {
+                        let expected = 2. * PI * r * r * (1. - q) + PI * r * r * (1. - q * q);
+                        let area = measure::solid_surface_area(&t, s, 0.01).unwrap();
+                        assert!((area - expected).abs() < 1e-8, "{area} vs {expected}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn separating_polar_hulls_distinguish_contacts_from_penetration() {
+    use crate::boolean::{
+        BooleanOp::{Cut, Fuse, Intersect},
+        boolean,
+    };
+    let mut t = Topology::new();
+    let o = Point3::new(2., -4., 7.);
+    let x = Vec3::new(1., 2., 0.).normalize().unwrap();
+    let z = Vec3::new(2., -1., 3.).normalize().unwrap();
+    let a = turned(&mut t, o, x, z, 5., 2.);
+    let full = 4. * PI * 25. * 2. / 3.;
+    for shift in [z * 4., x * 10.] {
+        let b = turned(&mut t, o + shift, x, z, 5., 2.);
+        let union = boolean(&mut t, Fuse, a, b).unwrap();
+        let report = validate::validate_solid(&t, union).unwrap();
+        assert!(report.issues.is_empty(), "{report:?}");
+        assert!((measure::mass_properties(&t, union).unwrap().mass - 2. * full).abs() < 1e-8);
+        let intersection = boolean(&mut t, Intersect, b, a).unwrap();
+        assert!(t.is_empty_solid(intersection));
+        let cut = boolean(&mut t, Cut, b, a).unwrap();
+        assert!((measure::mass_properties(&t, cut).unwrap().mass - full).abs() < 1e-8);
+        let overlapping = turned(&mut t, o + shift * 0.99, x, z, 5., 2.);
+        let faces = |s| remus_topology::explorer::solid_faces(&t, s).unwrap();
+        assert!(validate::polar_hull_overlap(&t, &faces(a), &faces(overlapping)).unwrap() > 0.01);
+    }
+    let (sin, cos) = 0.61_f64.sin_cos();
+    let b = turned(&mut t, o, x * cos + z.cross(x) * sin, z, 5., 2.);
+    for op in [Fuse, Intersect] {
+        let s = boolean(&mut t, op, a, b).unwrap();
+        assert_eq!(validate::solid_betti_numbers(&t, s).unwrap(), [1, 0, 0]);
+        assert!((measure::mass_properties(&t, s).unwrap().mass - full).abs() < 1e-8);
+    }
+    assert!(matches!(
+        boolean(&mut t, Cut, a, b),
+        Err(crate::OperationsError::EmptyResult { .. })
+    ));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn polar_pair_rejects_inconsistent_meridian_uses() {
+    use crate::boolean::{BooleanOp::Intersect, boolean};
+    let mut t = Topology::new();
+    let o = Point3::new(0., 0., 0.);
+    let x = Vec3::new(1., 0., 0.);
+    let z = Vec3::new(0., 0., 1.);
+    let a = turned(&mut t, o, x, z, 5., 2.);
+    let b = turned(&mut t, o, x, z, 5., 2.);
+    let shell = t.solid(a).unwrap().outer_shell();
+    let first = t.shell(shell).unwrap().faces()[0];
+    t.reverse_face_boundaries(&[first]).unwrap();
+    remus_topology::validation::validate_shell_closed(t.shell(shell).unwrap(), &t).unwrap();
+    assert!(
+        !remus_check::validate::shell::check_shell_orientation(&t, shell)
+            .unwrap()
+            .is_empty()
+    );
+    let before = remus_topology::topology::live_state(&t);
+    for (left, right) in [(a, b), (b, a)] {
+        assert!(matches!(
+            boolean(&mut t, Intersect, left, right),
+            Err(crate::OperationsError::InvalidInput { .. })
+        ));
+        assert_eq!(remus_topology::topology::live_state(&t), before);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn polar_pair_equatorial_contact_is_independent_of_seam() {
+    use crate::boolean::{
+        BooleanOp::{Cut, Fuse, Intersect},
+        boolean,
+    };
+    let mut t = Topology::new();
+    let o = Point3::new(0., 0., 0.);
+    let z = Vec3::new(0., 0., 1.);
+    let x = Vec3::new(1., 1., 0.).normalize().unwrap();
+    let a = turned(&mut t, o, x, z, 5., 2.);
+    let b = turned(&mut t, o + Vec3::new(10., 0., 0.), x, z, 5., 2.);
+    let overlap = turned(&mut t, o + Vec3::new(9.99, 0., 0.), x, z, 5., 2.);
+    let faces = |s| remus_topology::explorer::solid_faces(&t, s).unwrap();
+    assert!(validate::polar_hull_overlap(&t, &faces(a), &faces(overlap)).unwrap() > 0.009);
+    assert!(
+        validate::polar_hull_overlap(&t, &faces(a), &faces(b))
+            .unwrap()
+            .abs()
+            < 2e-13
+    );
+    let full = 4. * PI * 25. * 2. / 3.;
+    for (left, right) in [(a, b), (b, a)] {
+        let union = boolean(&mut t, Fuse, left, right).unwrap();
+        assert!(
+            validate::validate_solid(&t, union)
+                .unwrap()
+                .issues
+                .is_empty()
+        );
+        assert!((measure::mass_properties(&t, union).unwrap().mass - 2. * full).abs() < 1e-8);
+        let intersection = boolean(&mut t, Intersect, left, right).unwrap();
+        assert!(t.is_empty_solid(intersection));
+        let cut = boolean(&mut t, Cut, left, right).unwrap();
+        assert!((measure::mass_properties(&t, cut).unwrap().mass - full).abs() < 1e-8);
+    }
+}

@@ -1,6 +1,7 @@
 //! Intersections of analytic carriers with qualified trims.
 
 mod half_torus;
+mod sphere_trim;
 
 use remus_geometry::convert::circle_to_nurbs;
 use remus_math::nurbs::surface::NurbsSurface;
@@ -715,26 +716,56 @@ impl Cut {
 }
 
 impl Cut {
+    // Cuts the sphere patches of a shell. Returns whether its planar faces
+    // bounded by one circle may be read as sphere discs (`sphere_disk`),
+    // which only the single-sphere rim partition below has checked.
     pub(super) fn sphere(
         &self,
         topo: &Topology,
         faces: &[FaceId],
         sphere: &SphericalSurface,
         limits: &mut Limits,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let refuse = || unsupported("expected complementary spherical hemispheres");
-        if faces.iter().any(|&id| {
-            topo.face(id)
-                .is_ok_and(|f| matches!(f.surface(), FaceSurface::Plane { .. }))
-        }) {
-            return self.clipped_sphere(topo, faces, sphere, limits);
-        }
+        // Each route below reads one layout whole. The rim routes need one
+        // sphere with planes, or two spheres alone; anything else, such as
+        // several spheres or spheres beside both planes and cylinder walls
+        // after chained booleans, is cut patch by patch on its own carrier.
+        let mut carriers: Vec<&SphericalSurface> = Vec::new();
+        let (mut planes, mut others) = (false, false);
         for &id in faces {
-            if let FaceSurface::Sphere(other) = topo.face(id)?.surface()
-                && other.center() != sphere.center()
-            {
-                return self.sphere_pair(topo, faces, [sphere, other], limits);
+            match topo.face(id)?.surface() {
+                FaceSurface::Sphere(s) => {
+                    if !carriers.iter().any(|c| {
+                        c.center() == s.center() && c.radius().to_bits() == s.radius().to_bits()
+                    }) {
+                        carriers.push(s);
+                    }
+                }
+                FaceSurface::Plane { .. } => planes = true,
+                FaceSurface::Cylinder(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Torus(_)
+                | FaceSurface::Nurbs(_) => others = true,
             }
+        }
+        if others || carriers.len() > 2 {
+            return self.trimmed_spheres(topo, faces, limits).map(|()| false);
+        }
+        if planes {
+            if carriers.len() == 1 {
+                self.clipped_sphere(topo, faces, sphere, limits)?;
+                return Ok(true);
+            }
+            return self.trimmed_spheres(topo, faces, limits).map(|()| false);
+        }
+        if let [first, second] = carriers[..] {
+            if first.center() == second.center() {
+                return self.trimmed_spheres(topo, faces, limits).map(|()| false);
+            }
+            return self
+                .sphere_pair(topo, faces, [first, second], limits)
+                .map(|()| false);
         }
         if faces.len() != 2 {
             return Err(refuse());
@@ -780,7 +811,7 @@ impl Cut {
             )?;
             limits.push(Span::conic(&Conic::Circle(circle), 0.0, TAU), BOTH);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(super) fn torus(
@@ -841,7 +872,7 @@ impl Cut {
         let band = match cylinder::axial_band(topo, face, cylinder, tol) {
             Ok(band) => band,
             Err(crate::OperationsError::Unsupported { .. }) => {
-                let trim = CylinderTrim::read(topo, face, cylinder)?;
+                let trim = CarrierTrim::read(topo, face, Carrier::Cylinder(cylinder))?;
                 if self.partial_cap(topo, face, cylinder, limits)? {
                     return Ok(());
                 }
@@ -1738,18 +1769,63 @@ fn loft_band(
 // In either case a bounded face starts outside at the bottom of a ruling.
 // As in analytic_intersection::CYL_CYL_FIT_TARGET. This bounds the search
 // for the exact crossing. It never increases the section join tolerance.
+// The marcher fits sphere-cylinder sections ten thousand times tighter.
 const CYLINDER_FIT: f64 = 1e-6;
 
-struct CylinderTrim<'a> {
-    wall: &'a CylindricalSurface,
+// A carrier whose implicit F = (|radial|² - r²)/2 has the radial vector as
+// its gradient and a Hessian of norm one: an orthogonal projection for a
+// cylinder, the identity for a sphere. The fitted-trim bounds rely on both.
+#[derive(Clone, Copy)]
+enum Carrier<'a> {
+    Cylinder(&'a CylindricalSurface),
+    Sphere(&'a SphericalSurface),
+}
+
+impl Carrier<'_> {
+    fn origin(self) -> Point3 {
+        match self {
+            Self::Cylinder(c) => c.origin(),
+            Self::Sphere(s) => s.center(),
+        }
+    }
+
+    fn radius(self) -> f64 {
+        match self {
+            Self::Cylinder(c) => c.radius(),
+            Self::Sphere(s) => s.radius(),
+        }
+    }
+
+    // The gradient of F at a vector from the origin.
+    fn radial(self, v: Vec3) -> Vec3 {
+        match self {
+            Self::Cylinder(c) => v - c.axis() * v.dot(c.axis()),
+            Self::Sphere(_) => v,
+        }
+    }
+
+    // A vector with the radial vector's dot products, for the Bernstein
+    // bound. A cylinder keeps its rotated radial vector.
+    fn rotated_radial(self, v: Vec3) -> Vec3 {
+        match self {
+            Self::Cylinder(c) => v.cross(c.axis()),
+            Self::Sphere(_) => v,
+        }
+    }
+}
+
+// The trim of a cylinder or sphere face, cut by planes in space.
+struct CarrierTrim<'a> {
+    wall: Carrier<'a>,
     pieces: Vec<TrimPiece<'a>>,
     extent: f64,
     gap: f64,
 }
 
 // Positive-weight Bezier controls in homogeneous coordinates relative to
-// the cylinder origin. The only fitted trims admitted are intersections
-// shared with a second cylinder. Their points are never section endpoints.
+// the carrier origin. The only fitted trims admitted are intersections
+// shared with a second cylinder or sphere. Their points are never section
+// endpoints.
 #[derive(Clone, Copy)]
 struct Control {
     v: Vec3,
@@ -1775,17 +1851,19 @@ impl Control {
 
 struct TrimPiece<'a> {
     edge_end: bool,
+    // Whether the net runs the way the face's stored wire uses its edge.
+    along: bool,
     uncertainty: Option<f64>,
     net: Vec<Control>,
-    other: Option<&'a CylindricalSurface>,
+    other: Option<Carrier<'a>>,
 }
 
 fn unresolved() -> crate::OperationsError {
-    unsupported("unresolved cylindrical trim crossing")
+    unsupported("unresolved section trim crossing")
 }
 
-impl<'a> CylinderTrim<'a> {
-    fn read(topo: &'a Topology, face: &Face, wall: &'a CylindricalSurface) -> Result<Self> {
+impl<'a> CarrierTrim<'a> {
+    fn read(topo: &'a Topology, face: &Face, wall: Carrier<'a>) -> Result<Self> {
         let mut uses = HashMap::new();
         for id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
             let wire = topo.wire(id)?;
@@ -1821,7 +1899,7 @@ impl<'a> CylinderTrim<'a> {
             let edge = topo.edge(id)?;
             let a = topo.vertex(edge.start())?.point();
             let b = topo.vertex(edge.end())?.point();
-            let (lo, hi) = crate::authoritative_edge_domain(edge, "cylindrical trim")?;
+            let (lo, hi) = crate::authoritative_edge_domain(edge, "section trim")?;
             let curve = edge.curve();
             let tol = Tolerance::new().linear;
             for (t, p) in [(lo, a), (hi, b)] {
@@ -1833,15 +1911,24 @@ impl<'a> CylinderTrim<'a> {
             }
             let base = wall.origin();
             let start = trim.pieces.len();
+            // Circles and lines run from the start vertex to the end vertex.
+            let mut forward = true;
             match curve {
                 EdgeCurve::Line => {
-                    if (a - b).cross(wall.axis()).length() > tol || (a - b).length() <= tol {
+                    let Carrier::Cylinder(cylinder) = wall else {
+                        return Err(unresolved());
+                    };
+                    if (a - b).cross(cylinder.axis()).length() > tol || (a - b).length() <= tol {
                         return Err(unresolved());
                     }
                     trim.add(vec![Control::unit(a - base), Control::unit(b - base)], None)?;
                 }
                 EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => {
-                    if bits != 3 && edge.is_closed() && matches!(curve, EdgeCurve::Circle(_)) {
+                    if bits != 3
+                        && edge.is_closed()
+                        && matches!(curve, EdgeCurve::Circle(_))
+                        && matches!(wall, Carrier::Cylinder(_))
+                    {
                         full_rims += 1;
                     }
                     if (hi - lo).abs() > TAU + Tolerance::new().angular {
@@ -1884,7 +1971,7 @@ impl<'a> CylinderTrim<'a> {
                 }
                 EdgeCurve::NurbsCurve(c) => {
                     if neighbours.is_none() {
-                        neighbours = Some(cylinder_neighbours(topo, face)?);
+                        neighbours = Some(carrier_neighbours(topo, face)?);
                     }
                     let other = neighbours
                         .as_ref()
@@ -1892,6 +1979,7 @@ impl<'a> CylinderTrim<'a> {
                         .and_then(|c| *c)
                         .ok_or_else(unresolved)?;
                     trim.spline(c, lo.min(hi), lo.max(hi), other)?;
+                    forward = lo < hi;
                 }
                 EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return Err(unresolved()),
             }
@@ -1900,6 +1988,9 @@ impl<'a> CylinderTrim<'a> {
             if bits == 3 {
                 trim.pieces.truncate(start);
             } else {
+                for piece in &mut trim.pieces[start..] {
+                    piece.along = (bits == 1) == forward;
+                }
                 trim.pieces[start..]
                     .last_mut()
                     .ok_or_else(unresolved)?
@@ -1925,7 +2016,7 @@ impl<'a> CylinderTrim<'a> {
         c: &remus_math::nurbs::NurbsCurve,
         lo: f64,
         hi: f64,
-        other: &'a CylindricalSurface,
+        other: Carrier<'a>,
     ) -> Result<()> {
         c.validate()?;
         let knots = c.knots();
@@ -1978,7 +2069,7 @@ impl<'a> CylinderTrim<'a> {
         Ok(())
     }
 
-    fn add(&mut self, net: Vec<Control>, other: Option<&'a CylindricalSurface>) -> Result<()> {
+    fn add(&mut self, net: Vec<Control>, other: Option<Carrier<'a>>) -> Result<()> {
         for c in &net {
             let extent = c.point().length();
             if !extent.is_finite() || c.w <= 0. {
@@ -1993,9 +2084,9 @@ impl<'a> CylinderTrim<'a> {
         } else {
             Tolerance::new().linear
         };
-        let residual = |wall: &CylindricalSurface| {
+        let residual = |wall: Carrier<'_>| {
             carrier_residual(&net, self.wall.origin() - wall.origin(), wall, band, 0)
-                .ok_or_else(|| unsupported("trim leaves cylindrical carrier"))
+                .ok_or_else(|| unsupported("trim leaves its carrier"))
         };
         let first = residual(self.wall)?;
         let uncertainty = match other {
@@ -2007,11 +2098,14 @@ impl<'a> CylinderTrim<'a> {
             other,
             uncertainty,
             edge_end: false,
+            along: true,
         });
         Ok(())
     }
 
-    fn crossings(&self, cut: &Cut) -> Result<Vec<Point3>> {
+    // Each crossing carries the sign of the plane normal's component along
+    // the stored wire there. Bracketing proves that sign at the root.
+    fn crossings(&self, cut: &Cut) -> Result<Vec<(Point3, f64)>> {
         let base = self.wall.origin();
         let h = cut.planar_height(base)?;
         let guard = cut.height_roundoff(base) + 128. * f64::EPSILON * self.extent;
@@ -2024,7 +2118,12 @@ impl<'a> CylinderTrim<'a> {
         for piece in &self.pieces {
             let mut roots = Vec::new();
             let Some(uncertainty) = piece.uncertainty else {
-                let reach = node_reach(self.wall, piece.other.ok_or_else(unresolved)?)?;
+                let (Carrier::Cylinder(wall), Some(Carrier::Cylinder(other))) =
+                    (self.wall, piece.other)
+                else {
+                    return Err(unresolved());
+                };
+                let reach = node_reach(wall, other)?;
                 let bound = guard + self.gap + reach;
                 let away = |sign: f64| {
                     piece
@@ -2051,16 +2150,19 @@ impl<'a> CylinderTrim<'a> {
             if piece.edge_end && joint.is_some() {
                 return Err(unresolved());
             }
-            for v in roots {
+            for (v, direction) in roots {
                 let p = if let Some(other) = piece.other {
                     common_root(self.wall, other, cut.normal, v, h)?
                 } else {
                     base + v
                 };
-                if hits.iter().any(|&q: &Point3| (q - p).length() <= tol) {
+                if hits
+                    .iter()
+                    .any(|&(q, _): &(Point3, f64)| (q - p).length() <= tol)
+                {
                     return Err(unresolved());
                 }
-                hits.push(p);
+                hits.push((p, if piece.along { direction } else { -direction }));
             }
         }
         if !hits.len().is_multiple_of(2) {
@@ -2074,13 +2176,14 @@ impl<'a> CylinderTrim<'a> {
     // A different interior point is equally decisive if this ray meets a
     // knot or a vertex. No probes are used to discover section intervals.
     fn contains(&self, p: Point3) -> Result<bool> {
-        let base = self.wall.origin();
-        let axis = self.wall.axis();
+        let wall = self.cylinder()?;
+        let base = wall.origin();
+        let axis = wall.axis();
         let tangent = axis.cross(p - base);
         let plane = Cut::new(base, tangent)?;
         let mut above = 0;
         let mut total = 0;
-        for hit in self.crossings(&plane)? {
+        for (hit, _) in self.crossings(&plane)? {
             if axis.cross(hit - base).dot(tangent) > 0. {
                 let h = (hit - p).dot(axis);
                 if h.abs() <= Tolerance::new().linear {
@@ -2098,15 +2201,23 @@ impl<'a> CylinderTrim<'a> {
         Ok(above % 2 == 1)
     }
 
+    fn cylinder(&self) -> Result<&'a CylindricalSurface> {
+        match self.wall {
+            Carrier::Cylinder(c) => Ok(c),
+            Carrier::Sphere(_) => Err(unresolved()),
+        }
+    }
+
     fn clip(&self, cut: &Cut, limits: &mut Limits) -> Result<()> {
-        let axis = self.wall.axis();
-        let base = self.wall.origin();
+        let wall = self.cylinder()?;
+        let axis = wall.axis();
+        let base = wall.origin();
         let axial = cut.normal.dot(axis);
         let tol = Tolerance::new().linear;
-        let hits = self.crossings(cut)?;
+        let hits: Vec<_> = self.crossings(cut)?.into_iter().map(|(p, _)| p).collect();
         if axial.abs() <= 32. * f64::EPSILON {
             let offset = -cut.planar_height(base)?;
-            let r = self.wall.radius();
+            let r = wall.radius();
             let round = cut.height_roundoff(base) + 32. * f64::EPSILON * self.extent;
             if (offset.abs() - r).abs() <= round {
                 return Err(unresolved());
@@ -2155,7 +2266,7 @@ impl<'a> CylinderTrim<'a> {
         if (cut.height_roundoff(base) + 32. * f64::EPSILON * self.extent) / axial.abs() > tol {
             return Err(unresolved());
         }
-        let curve = cut.cylinder_conic(self.wall, axial)?;
+        let curve = cut.cylinder_conic(wall, axial)?;
         let full = Span::conic(&curve, 0., TAU);
         let arc = full.arc.as_ref().ok_or_else(unresolved)?;
         let mut angles = Vec::new();
@@ -2198,10 +2309,10 @@ impl<'a> CylinderTrim<'a> {
 
 // Only another use in this shell can supply the second equation of a
 // fitted intersection. Unrelated bodies can coexist in the same arena.
-fn cylinder_neighbours<'a>(
+fn carrier_neighbours<'a>(
     topo: &'a Topology,
     face: &Face,
-) -> Result<HashMap<EdgeId, Option<&'a CylindricalSurface>>> {
+) -> Result<HashMap<EdgeId, Option<Carrier<'a>>>> {
     let mut shells = topo.shells().iter().filter(|(_, shell)| {
         shell
             .faces()
@@ -2219,10 +2330,10 @@ fn cylinder_neighbours<'a>(
             continue;
         }
         let wall = match neighbour.surface() {
-            FaceSurface::Cylinder(c) => Some(c),
+            FaceSurface::Cylinder(c) => Some(Carrier::Cylinder(c)),
+            FaceSurface::Sphere(s) => Some(Carrier::Sphere(s)),
             FaceSurface::Plane { .. }
             | FaceSurface::Nurbs(_)
-            | FaceSurface::Sphere(_)
             | FaceSurface::Cone(_)
             | FaceSurface::Torus(_) => None,
         };
@@ -2255,7 +2366,7 @@ fn split_net(net: &[Control]) -> (Vec<Control>, Vec<Control>) {
 fn carrier_residual(
     net: &[Control],
     delta: Vec3,
-    wall: &CylindricalSurface,
+    wall: Carrier<'_>,
     band: f64,
     depth: u32,
 ) -> Option<f64> {
@@ -2270,7 +2381,7 @@ fn carrier_residual(
     let mut radial = [Vec3::new(0., 0., 0.); 4];
     let mut extent = r + delta.length();
     for (i, c) in net.iter().enumerate() {
-        radial[i] = (delta + c.point()).cross(wall.axis());
+        radial[i] = wall.rotated_radial(delta + c.point());
         extent = extent.max(c.point().length());
     }
     let round = 128. * f64::EPSILON * extent;
@@ -2313,15 +2424,14 @@ fn carrier_residual(
 // into itself. Its radius also bounds the change in any unit plane height.
 fn fit_reach(
     net: &[Control],
-    a: &CylindricalSurface,
-    b: &CylindricalSurface,
+    a: Carrier<'_>,
+    b: Carrier<'_>,
     first: f64,
     second: f64,
 ) -> Option<f64> {
     let delta = a.origin() - b.origin();
-    let radial = |p: Vec3, c: &CylindricalSurface| p - c.axis() * p.dot(c.axis());
-    let x = |c: Control| radial(c.point(), a);
-    let y = |c: Control| radial(c.point() + delta, b);
+    let x = |c: Control| a.radial(c.point());
+    let y = |c: Control| b.radial(c.point() + delta);
     let direction = x(net[0]).cross(y(net[0])).normalize().ok()?;
     let mut lower = f64::INFINITY;
     let mut extent = delta.length();
@@ -2374,7 +2484,7 @@ fn trim_roots(
     guard: f64,
     depth: u32,
     joint: &mut Option<(Vec3, f64)>,
-    hits: &mut Vec<Vec3>,
+    hits: &mut Vec<(Vec3, f64)>,
 ) -> Result<()> {
     let height = |c: Control| c.v.dot(normal) + c.w * h;
     let n = net.len() - 1;
@@ -2429,7 +2539,7 @@ fn trim_roots(
                 high = t;
             }
         }
-        hits.push(p.point());
+        hits.push((p.point(), direction));
         return Ok(());
     }
     let (left, right) = split_net(net);
@@ -2442,15 +2552,9 @@ fn trim_roots(
 // The inverse rows below map the two residuals back into the plane.
 // On the fit ball, the frozen Newton map must be a contraction into
 // itself, proving existence and uniqueness before accepting a correction.
-fn common_root(
-    a: &CylindricalSurface,
-    b: &CylindricalSurface,
-    n: Vec3,
-    v: Vec3,
-    h: f64,
-) -> Result<Point3> {
+fn common_root(a: Carrier<'_>, b: Carrier<'_>, n: Vec3, v: Vec3, h: f64) -> Result<Point3> {
     let delta = a.origin() - b.origin();
-    let radial = |v: Vec3, c: &CylindricalSurface| v - c.axis() * v.dot(c.axis());
+    let radial = |v: Vec3, c: Carrier<'_>| c.radial(v);
     let mut p = v - n * (h + n.dot(v));
     let x = radial(p, a);
     let y = radial(p + delta, b);
@@ -2511,8 +2615,8 @@ fn transverse_root_at_fitted_knot_with_cancelling_poles() {
     let y = Vec3::new(0., 1., 0.);
     let wall = CylindricalSurface::new(o, Vec3::new(0., 0., 1.), 2.).unwrap();
     let other = CylindricalSurface::new(o, Vec3::new(1., 0., 0.), 1.5).unwrap();
-    let mut trim = CylinderTrim {
-        wall: &wall,
+    let mut trim = CarrierTrim {
+        wall: Carrier::Cylinder(&wall),
         pieces: Vec::new(),
         extent: 0.,
         gap: 0.,
@@ -2531,13 +2635,13 @@ fn transverse_root_at_fitted_knot_with_cancelling_poles() {
             vec![1.; 7],
         )
         .unwrap();
-        trim.spline(&c, 0., 1., &other).unwrap();
+        trim.spline(&c, 0., 1., Carrier::Cylinder(&other)).unwrap();
         trim.pieces.last_mut().unwrap().edge_end = true;
     }
     for n in [y, -y] {
         let hits = trim.crossings(&Cut::new(o + y * h, n).unwrap()).unwrap();
         assert_eq!(hits.len(), 2);
-        for (p, x) in hits.into_iter().zip([-2., 2.]) {
+        for ((p, _), x) in hits.into_iter().zip([-2., 2.]) {
             assert!((p - Point3::new(x, h, 1.5)).length() < 1e-12);
         }
     }

@@ -190,9 +190,34 @@ impl Net {
         dot(nearest, nearest).0 > (limit * limit).next_up()
     }
 
+    // A thin cell pointing diagonally across the axes can overlap
+    // the query in every coordinate. Try a separating plane normal
+    // to the offset from its long meridian. The direction is only
+    // a proposal. Check the whole homogeneous hull with intervals.
+    fn separated(&self, p: Point3, limit: f64) -> bool {
+        let approx = |pole: Pole| Vec3::new(pole[0].0, pole[1].0, pole[2].0) * pole[3].0.recip();
+        let a = approx(self.poles[0]);
+        let v = approx(self.poles[self.size[1] - 1]) - a;
+        let delta = p - self.origin - a;
+        if v.dot(v) == 0. {
+            return false;
+        }
+        let Ok(n) = (delta - v * (v.dot(delta) / v.dot(v))).normalize() else {
+            return false;
+        };
+        let axis = n.0.map(Range::exact);
+        let gap = Range::exact(limit) * Range::exact(dot(axis, axis).1.sqrt().next_up());
+        let offset: Vector =
+            std::array::from_fn(|i| Range::exact(p.0[i]) - Range::exact(self.origin.0[i]));
+        self.poles.iter().all(|q| {
+            let residual = std::array::from_fn(|i| offset[i] * q[3] - q[i]);
+            dot(residual, axis).0 > (gap * q[3]).1
+        })
+    }
+
     // Differentiate X = w S once and twice. Use the same test on the
     // Gram matrix (regularity) and the Hessian of |S-p|²/2 (uniqueness).
-    fn positive(&self, query: Option<Point3>) -> bool {
+    fn positive(&self, query: Option<Point3>, tip: bool) -> bool {
         let x = self.position();
         let w = self.hull()[3];
         let nets = [self.difference(0), self.difference(1)];
@@ -209,7 +234,24 @@ impl Net {
         let tangent = nets
             .each_ref()
             .map(|net| derivative(net).map(|a| a.over(w)));
-        let [u, v] = tangent;
+        let [mut u, v] = tangent;
+        if tip {
+            // At a collapsed last column the numerator X, measured
+            // from the pole, vanishes at v=1. Divide out (1-v) on
+            // the cell touching it. For a quadratic the remaining
+            // linear numerator has coefficients X0, 2 X1. Elevate
+            // back to degree two so it shares the original weights.
+            // Its u derivative is S_u/(1-v), with the same direction
+            // everywhere short of the pole.
+            let mut scaled = self.clone();
+            for row in scaled.poles.chunks_exact_mut(3) {
+                for j in 0..3 {
+                    row[2][j] = row[1][j] * Range::exact(2.);
+                    row[1][j] = row[0][j].half_sum(row[2][j]);
+                }
+            }
+            u = scaled.tangent_u();
+        }
         let cross: Vector = std::array::from_fn(|i| {
             let j = (i + 1) % 3;
             let k = (i + 2) % 3;
@@ -244,8 +286,35 @@ impl Net {
         det.0 > 0.
     }
 
+    fn tangent_u(&self) -> Vector {
+        let x = self.position();
+        let w = self.hull()[3];
+        let d = self.difference(0).hull();
+        std::array::from_fn(|i| (d[i] - x[i] * d[3]).over(w))
+    }
+
+    // The trim certificate has accounted for the three nonconstant
+    // sides. An isolated pole may have no regular parameterization,
+    // but the entire open chart must still be regular. The nearest
+    // point proof below continues to require a positive Hessian on
+    // the original (unscaled) net around every accepted foot.
+    pub(super) fn regular_to_tip(s: &NurbsSurface) -> bool {
+        let p = s.control_points();
+        if s.degree_v() != 2 || !p.iter().all(|row| row[2] == p[0][2]) {
+            return false;
+        }
+        let net = Self::from_poles(
+            p[0][2],
+            [s.degree_u() + 1, 3],
+            p.iter().flatten().zip(s.weights().iter().flatten()),
+        );
+        net.visit(&mut 8192, &|cell, _, hi| {
+            cell.positive(None, hi[1].to_bits() == 1f64.to_bits())
+        })
+    }
+
     pub(super) fn regular(&self) -> bool {
-        self.visit(&mut 8192, &|cell, _, _| cell.positive(None))
+        self.visit(&mut 8192, &|cell, _, _| cell.positive(None, false))
     }
 
     // Use a union of whole dyadic cells forming one rectangle around
@@ -270,9 +339,9 @@ impl Net {
             self.visit(&mut 4096, &|cell, lo, hi| {
                 if (0..axes).all(|i| lo[i] < region[i][1] && hi[i] > region[i][0]) {
                     (0..axes).all(|i| lo[i] >= region[i][0] && hi[i] <= region[i][1])
-                        && cell.positive(Some(p))
+                        && cell.positive(Some(p), false)
                 } else {
-                    cell.outside(p, limit)
+                    cell.outside(p, limit) || cell.separated(p, limit)
                 }
             })
         })

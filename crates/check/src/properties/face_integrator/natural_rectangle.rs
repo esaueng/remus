@@ -855,6 +855,13 @@ pub(super) fn is_complete(
         && points
             .iter()
             .all(|row| row[0] == points[0][0] && row[n - 1] == points[0][n - 1]);
+    // A full biquadratic triangle has two meridians and one
+    // transverse edge. A constant last column needs no fourth edge.
+    let tip = wire.edges().len() == 3
+        && s.degree_v() == 2
+        && n == 3
+        && points.iter().all(|row| row[2] == points[0][2])
+        && points[0][0] != points[2][0];
     if !polar && s.is_periodic_u() {
         return Ok(false);
     }
@@ -941,7 +948,20 @@ pub(super) fn is_complete(
                     }
                 }
                 EdgeCurve::Circle(circle)
-                    if side >= 2 && circular_section_matches(curve, circle, range, tolerance) =>
+                    if (side >= 2 || tip)
+                        && circular_section_matches(curve, circle, range, tolerance) =>
+                {
+                    claims.push((side, curve.domain()));
+                }
+                EdgeCurve::Line
+                    if tip
+                        && side == 2
+                        && curve.control_points()[1]
+                            == points[0][0] + (points[2][0] - points[0][0]) * 0.5
+                        && ((curve.control_points()[0] == start
+                            && curve.control_points()[2] == end)
+                            || (curve.control_points()[0] == end
+                                && curve.control_points()[2] == start)) =>
                 {
                     claims.push((side, curve.domain()));
                 }
@@ -968,6 +988,9 @@ pub(super) fn is_complete(
             _ => return Ok(false),
         };
         coverage[claim.0].push(claim.1);
+    }
+    if tip {
+        coverage[3].push(iso[3].domain());
     }
     if polar {
         return Ok(coverage[0] == [iso[0].domain()] && coverage[1] == [iso[1].domain()]);

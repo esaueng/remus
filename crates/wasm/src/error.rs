@@ -5,6 +5,7 @@
 //! `wasm-bindgen` provides a blanket `impl<E: Error> From<E> for JsError`,
 //! any `WasmError` can be converted to `JsError` automatically via `?`.
 
+use crate::json_out::PutJson as _;
 use remus_math::diagnostic::{FailureCategory, ToDiagnostic};
 use remus_operations::{OperationsError, RefusalKind};
 use serde_json::{Map, Value};
@@ -198,10 +199,7 @@ impl StructuredWasmError {
     /// error's diagnostic, giving v2 consumers the fine-grained code
     /// alongside the coarse wire code.
     fn with_kernel_diagnostic(mut self, source: &impl ToDiagnostic) -> Self {
-        self.details.insert(
-            "kernelCode".to_string(),
-            Value::from(source.diagnostic().code()),
-        );
+        self.details.put("kernelCode", source.diagnostic().code());
         self
     }
 
@@ -248,25 +246,17 @@ impl StructuredWasmError {
         if unsupported {
             structured.category = FailureCategory::Unsupported.as_str();
         }
-        structured
-            .details
-            .insert("kernelCode".to_string(), Value::from(code));
+        structured.details.put("kernelCode", code);
         if let Some(chain) = chain {
             // Edge handles are arena indices: the caller can select these
             // directly and chamfer the whole chain.
-            structured
-                .details
-                .insert("chainEdges".to_string(), Value::from(chain));
+            structured.details.put("chainEdges", chain);
         }
         if let Some((requested, available)) = overflow {
             // An overflow's measured limit, as data: the radius asked for and
             // the width the support face has where the band would leave it.
-            structured
-                .details
-                .insert("requestedRadius".to_string(), Value::from(requested));
-            structured
-                .details
-                .insert("availableRadius".to_string(), Value::from(available));
+            structured.details.put("requestedRadius", requested);
+            structured.details.put("availableRadius", available);
         }
         structured.with_refusal_kind(if boundary_unproved {
             RefusalKind::Unproven
@@ -302,9 +292,7 @@ impl StructuredWasmError {
             json.push(value);
         }
         structured.message = format!("{} ({})", structured.message, described.join("; "));
-        structured
-            .details
-            .insert("sites".to_string(), Value::Array(json));
+        structured.details.put("sites", Value::Array(json));
         structured
     }
 
@@ -353,16 +341,14 @@ impl StructuredWasmError {
     /// (which agents read) and as `details.hint`.
     pub(crate) fn with_hint(mut self, hint: String) -> Self {
         self.message = format!("{}. {hint}", self.message.trim_end_matches('.'));
-        self.details.insert("hint".to_string(), Value::from(hint));
+        self.details.put("hint", hint);
         self
     }
 
     pub(crate) fn invalid_argument(message: impl Into<String>, argument: Option<&str>) -> Self {
         let mut error = Self::new(WasmErrorCode::InvalidArgument, message);
         if let Some(argument) = argument {
-            error
-                .details
-                .insert("argument".to_string(), Value::from(argument));
+            error.details.put("argument", argument);
         }
         error
     }
@@ -370,12 +356,8 @@ impl StructuredWasmError {
     pub(crate) fn invalid_json(error: &serde_json::Error) -> Self {
         let mut structured =
             Self::new(WasmErrorCode::InvalidJson, format!("invalid JSON: {error}"));
-        structured
-            .details
-            .insert("line".to_string(), Value::from(error.line()));
-        structured
-            .details
-            .insert("column".to_string(), Value::from(error.column()));
+        structured.details.put("line", error.line());
+        structured.details.put("column", error.column());
         structured
     }
 
@@ -386,15 +368,9 @@ impl StructuredWasmError {
         actual: usize,
     ) -> Self {
         let mut error = Self::new(WasmErrorCode::BatchLimitExceeded, message);
-        error
-            .details
-            .insert("resource".to_string(), Value::from(resource));
-        error
-            .details
-            .insert("limit".to_string(), Value::from(limit));
-        error
-            .details
-            .insert("actual".to_string(), Value::from(actual));
+        error.details.put("resource", resource);
+        error.details.put("limit", limit);
+        error.details.put("actual", actual);
         error
     }
 
@@ -403,9 +379,7 @@ impl StructuredWasmError {
             WasmErrorCode::MissingOperation,
             "missing or invalid 'op' field",
         );
-        error
-            .details
-            .insert("operationIndex".to_string(), Value::from(operation_index));
+        error.details.put("operationIndex", operation_index);
         error
     }
 
@@ -414,9 +388,7 @@ impl StructuredWasmError {
             WasmErrorCode::UnknownOperation,
             format!("unknown operation: {operation}"),
         );
-        error
-            .details
-            .insert("operation".to_string(), Value::from(operation));
+        error.details.put("operation", operation);
         error
     }
 
@@ -437,10 +409,9 @@ impl StructuredWasmError {
     pub(crate) fn exact_only_unattainable(message: impl Into<String>) -> Self {
         let mut structured = Self::operation_failed(message);
         structured.category = FailureCategory::QualityRefused.as_str();
-        structured.details.insert(
-            "kernelCode".to_string(),
-            Value::from("exact_only_unattainable"),
-        );
+        structured
+            .details
+            .put("kernelCode", "exact_only_unattainable");
         structured
     }
 
@@ -492,15 +463,9 @@ impl StructuredWasmError {
         actual: usize,
     ) -> Self {
         let mut error = Self::new(WasmErrorCode::ResourceLimitExceeded, message);
-        error
-            .details
-            .insert("resource".to_string(), Value::from(resource));
-        error
-            .details
-            .insert("limit".to_string(), Value::from(limit));
-        error
-            .details
-            .insert("actual".to_string(), Value::from(actual));
+        error.details.put("resource", resource);
+        error.details.put("limit", limit);
+        error.details.put("actual", actual);
         error
     }
 
@@ -513,17 +478,14 @@ impl StructuredWasmError {
         operation_index: usize,
         operation: &str,
     ) -> Self {
-        self.details
-            .insert("operationIndex".to_string(), Value::from(operation_index));
-        self.details
-            .insert("operation".to_string(), Value::from(operation));
+        self.details.put("operationIndex", operation_index);
+        self.details.put("operation", operation);
         self.with_edit_context(operation)
     }
 
     /// Attach operation context for a direct method, which has no batch index.
     pub(crate) fn with_direct_operation(mut self, operation: &'static str) -> Self {
-        self.details
-            .insert("operation".to_string(), Value::from(operation));
+        self.details.put("operation", operation);
         self.with_edit_context(operation)
     }
 
@@ -539,8 +501,7 @@ impl StructuredWasmError {
             .get("kernelCode")
             .and_then(Value::as_str)
             .map_or_else(|| self.code.as_str().to_string(), str::to_string);
-        self.details
-            .insert("message".to_string(), Value::from(self.message));
+        self.details.put("message", self.message);
         (code, self.category, self.details)
     }
 
@@ -611,12 +572,8 @@ impl From<WasmError> for StructuredWasmError {
         match error {
             WasmError::InvalidHandle { entity, index } => {
                 let mut structured = Self::new(WasmErrorCode::InvalidHandle, message);
-                structured
-                    .details
-                    .insert("entity".to_string(), Value::from(entity));
-                structured
-                    .details
-                    .insert("index".to_string(), Value::from(index));
+                structured.details.put("entity", entity);
+                structured.details.put("index", index);
                 structured
             }
             WasmError::InvalidInput { .. } => Self::invalid_argument(message, None),
@@ -624,9 +581,7 @@ impl From<WasmError> for StructuredWasmError {
                 location, problem, ..
             } => {
                 let mut structured = Self::invalid_argument(message, Some(&location));
-                structured
-                    .details
-                    .insert("problem".to_string(), Value::from(problem.as_str()));
+                structured.details.put("problem", problem.as_str());
                 structured
             }
             WasmError::LinkedSketch(error) => Self::from(error),
@@ -695,13 +650,9 @@ impl From<remus_topology::TopologyError> for StructuredWasmError {
             remus_topology::TopologyError::AppendOnlyGuardTrip { .. } => ("topology", None),
         };
         let mut structured = Self::new(WasmErrorCode::TopologyError, message);
-        structured
-            .details
-            .insert("entity".to_string(), Value::from(entity));
+        structured.details.put("entity", entity);
         if let Some(index) = index {
-            structured
-                .details
-                .insert("index".to_string(), Value::from(index));
+            structured.details.put("index", index);
         }
         structured.with_kernel_diagnostic(kernel)
     }
@@ -777,21 +728,15 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
             }
             remus_operations::OperationsError::BlendCluster(error) => {
                 let mut structured = Self::operation_failed(message);
-                structured
-                    .details
-                    .insert("kernelCode".to_string(), Value::from(error.code()));
+                structured.details.put("kernelCode", error.code());
                 if let remus_operations::blend_cluster::BlendClusterError::DiameterUnbuildable {
                     diameter,
                     cause,
                     ..
                 } = error
                 {
-                    structured
-                        .details
-                        .insert("requestedDiameter".to_string(), Value::from(diameter));
-                    structured
-                        .details
-                        .insert("reason".to_string(), Value::from(cause.code()));
+                    structured.details.put("requestedDiameter", diameter);
+                    structured.details.put("reason", cause.code());
                 }
                 structured
             }
@@ -805,13 +750,8 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
             // `blend_failure` attaches too.
             remus_operations::OperationsError::PostconditionFailed { error_count, .. } => {
                 let mut structured = Self::operation_failed(message);
-                structured.details.insert(
-                    "kernelCode".to_string(),
-                    Value::from("postcondition-failed"),
-                );
-                structured
-                    .details
-                    .insert("errorCount".to_string(), Value::from(error_count));
+                structured.details.put("kernelCode", "postcondition-failed");
+                structured.details.put("errorCount", error_count);
                 structured
             }
             // Same wire code as the untyped inside-out refusal it replaces
@@ -824,16 +764,10 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
                 ..
             } => {
                 let mut structured = Self::invalid_argument(message, Some("distance"));
-                structured
-                    .details
-                    .insert("kernelCode".to_string(), Value::from("offset_collapsed"));
-                structured
-                    .details
-                    .insert("distance".to_string(), Value::from(distance));
+                structured.details.put("kernelCode", "offset_collapsed");
+                structured.details.put("distance", distance);
                 if let Some(thickness) = thickness {
-                    structured
-                        .details
-                        .insert("thickness".to_string(), Value::from(thickness));
+                    structured.details.put("thickness", thickness);
                 }
                 structured
             }
@@ -856,37 +790,25 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
                 } else {
                     Self::invalid_argument(message, Some("distance"))
                 };
-                structured.details.insert(
-                    "kernelCode".to_string(),
-                    Value::from(if unproven {
+                structured.details.put(
+                    "kernelCode",
+                    if unproven {
                         "offset_separation_unproven"
                     } else {
                         "offset_fold_unresolved"
-                    }),
+                    },
                 );
-                structured
-                    .details
-                    .insert("kind".to_string(), Value::from(interference.kind.code()));
-                structured
-                    .details
-                    .insert("distance".to_string(), Value::from(distance));
-                structured
-                    .details
-                    .insert("shell".to_string(), Value::from(interference.shell));
+                structured.details.put("kind", interference.kind.code());
+                structured.details.put("distance", distance);
+                structured.details.put("shell", interference.shell);
                 if let Some(other) = interference.other_shell {
-                    structured
-                        .details
-                        .insert("otherShell".to_string(), Value::from(other));
+                    structured.details.put("otherShell", other);
                 }
                 if let Some(available) = interference.available {
-                    structured
-                        .details
-                        .insert("available".to_string(), Value::from(available));
+                    structured.details.put("available", available);
                 }
                 if !unproven {
-                    structured
-                        .details
-                        .insert("required".to_string(), Value::from(interference.required));
+                    structured.details.put("required", interference.required);
                 }
                 structured
             }
@@ -896,16 +818,11 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
             // the move bindings (`MoveInput::refusal`).
             remus_operations::OperationsError::AmbiguousRimChamfer(band) => {
                 let mut structured = Self::unsupported(message);
-                structured.details.insert(
-                    "kernelCode".to_string(),
-                    Value::from("ambiguous_rim_chamfer"),
-                );
                 structured
                     .details
-                    .insert("capSetback".to_string(), Value::from(band.cap_setback));
-                structured
-                    .details
-                    .insert("wallSetback".to_string(), Value::from(band.wall_setback));
+                    .put("kernelCode", "ambiguous_rim_chamfer");
+                structured.details.put("capSetback", band.cap_setback);
+                structured.details.put("wallSetback", band.wall_setback);
                 structured
             }
             // A declared move-face / replace-surface capability boundary
@@ -922,29 +839,19 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
                 },
             ) => {
                 let mut structured = Self::unsupported(message);
-                structured.details.insert(
-                    "kernelCode".to_string(),
-                    Value::from("unsupported_move_face"),
-                );
                 structured
                     .details
-                    .insert("reason".to_string(), Value::from(cause.code()));
+                    .put("kernelCode", "unsupported_move_face");
+                structured.details.put("reason", cause.code());
                 if let remus_offset::UnsupportedMoveCause::UnsupportedNeighbor {
                     selected_surface_type,
                     ..
                 } = cause
                 {
-                    structured.details.insert(
-                        "surfaceType".to_string(),
-                        Value::from(selected_surface_type),
-                    );
-                    structured
-                        .details
-                        .insert("neighborSurfaceType".to_string(), Value::from(surface_type));
+                    structured.details.put("surfaceType", selected_surface_type);
+                    structured.details.put("neighborSurfaceType", surface_type);
                 } else {
-                    structured
-                        .details
-                        .insert("surfaceType".to_string(), Value::from(surface_type));
+                    structured.details.put("surfaceType", surface_type);
                 }
                 structured
             }
@@ -958,9 +865,7 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
                 remus_offset::OffsetError::TopologyChange { .. },
             ) => {
                 let mut structured = Self::unsupported(message);
-                structured
-                    .details
-                    .insert("kernelCode".to_string(), Value::from("topology_change"));
+                structured.details.put("kernelCode", "topology_change");
                 structured
             }
             remus_operations::OperationsError::Unsupported {
@@ -977,10 +882,9 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
             } => {
                 let mut structured = Self::operation_failed(message);
                 structured.category = FailureCategory::Unsupported.as_str();
-                structured.details.insert(
-                    "kernelCode".to_string(),
-                    Value::from("revolve_history_unsupported"),
-                );
+                structured
+                    .details
+                    .put("kernelCode", "revolve_history_unsupported");
                 structured
             }
             remus_operations::OperationsError::Topology(error) => Self::from(error),
@@ -1011,22 +915,13 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
             } => {
                 let mut structured = Self::operation_failed(message);
                 structured.category = FailureCategory::Unsupported.as_str();
-                structured.details.insert(
-                    "kernelCode".to_string(),
-                    Value::from("pattern_instances_overlap"),
-                );
                 structured
                     .details
-                    .insert("firstInstance".to_string(), Value::from(first));
-                structured
-                    .details
-                    .insert("secondInstance".to_string(), Value::from(second));
-                structured
-                    .details
-                    .insert("overlapVolume".to_string(), Value::from(overlap_volume));
-                structured
-                    .details
-                    .insert("threshold".to_string(), Value::from(threshold));
+                    .put("kernelCode", "pattern_instances_overlap");
+                structured.details.put("firstInstance", first);
+                structured.details.put("secondInstance", second);
+                structured.details.put("overlapVolume", overlap_volume);
+                structured.details.put("threshold", threshold);
                 structured
             }
             remus_operations::OperationsError::BodyClassMeasureMismatch {
@@ -1035,19 +930,12 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
                 actual,
             } => {
                 let mut structured = Self::invalid_argument(message, None);
-                structured.details.insert(
-                    "kernelCode".to_string(),
-                    Value::from("body_class_measure_mismatch"),
-                );
                 structured
                     .details
-                    .insert("operation".to_string(), Value::from(operation));
-                structured
-                    .details
-                    .insert("expected".to_string(), Value::from(expected));
-                structured
-                    .details
-                    .insert("actual".to_string(), Value::from(actual));
+                    .put("kernelCode", "body_class_measure_mismatch");
+                structured.details.put("operation", operation);
+                structured.details.put("expected", expected);
+                structured.details.put("actual", actual);
                 structured
             }
             remus_operations::OperationsError::BodyClassOperationUnsupported {
@@ -1056,16 +944,11 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
             } => {
                 let mut structured = Self::operation_failed(message);
                 structured.category = FailureCategory::Unsupported.as_str();
-                structured.details.insert(
-                    "kernelCode".to_string(),
-                    Value::from("body_class_operand_unsupported"),
-                );
                 structured
                     .details
-                    .insert("operation".to_string(), Value::from(operation));
-                structured
-                    .details
-                    .insert("actual".to_string(), Value::from(actual));
+                    .put("kernelCode", "body_class_operand_unsupported");
+                structured.details.put("operation", operation);
+                structured.details.put("actual", actual);
                 structured
             }
             remus_operations::OperationsError::BodyValidationFailed {
@@ -1073,16 +956,11 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
                 error_count,
             } => {
                 let mut structured = Self::new(WasmErrorCode::TopologyError, message);
-                structured.details.insert(
-                    "kernelCode".to_string(),
-                    Value::from("body_validation_failed"),
-                );
                 structured
                     .details
-                    .insert("bodyClass".to_string(), Value::from(body_class));
-                structured
-                    .details
-                    .insert("errorCount".to_string(), Value::from(error_count));
+                    .put("kernelCode", "body_validation_failed");
+                structured.details.put("bodyClass", body_class);
+                structured.details.put("errorCount", error_count);
                 structured
             }
             remus_operations::OperationsError::HealingValidationFailed {
@@ -1092,25 +970,21 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
             } => {
                 let mut structured = Self::new(WasmErrorCode::TopologyError, message);
                 structured.category = FailureCategory::InvalidTopology.as_str();
-                structured.details.insert(
-                    "kernelCode".to_string(),
-                    Value::from("healing_validation_failed"),
-                );
-                structured.details.insert(
-                    "operationsErrorCount".to_string(),
-                    Value::from(operations_errors),
-                );
                 structured
                     .details
-                    .insert("checkErrorCount".to_string(), Value::from(check_errors));
-                structured.details.insert(
-                    "repairs".to_string(),
+                    .put("kernelCode", "healing_validation_failed");
+                structured
+                    .details
+                    .put("operationsErrorCount", operations_errors);
+                structured.details.put("checkErrorCount", check_errors);
+                structured.details.put(
+                    "repairs",
                     Value::Array(
                         healing
                             .changes()
                             .into_iter()
                             .map(|change| {
-                                serde_json::json!({
+                                crate::json_out::json_object!({
                                     "kind": change.kind.code(),
                                     "count": change.count,
                                 })
@@ -1126,21 +1000,18 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
                 ..
             } => {
                 let mut structured = Self::operation_failed(message);
-                structured.details.insert(
-                    "kernelCode".to_string(),
-                    Value::from("healing_verification_unavailable"),
-                );
                 structured
                     .details
-                    .insert("validator".to_string(), Value::from(validator));
-                structured.details.insert(
-                    "repairs".to_string(),
+                    .put("kernelCode", "healing_verification_unavailable");
+                structured.details.put("validator", validator);
+                structured.details.put(
+                    "repairs",
                     Value::Array(
                         healing
                             .changes()
                             .into_iter()
                             .map(|change| {
-                                serde_json::json!({
+                                crate::json_out::json_object!({
                                     "kind": change.kind.code(),
                                     "count": change.count,
                                 })
@@ -1157,20 +1028,17 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
             } => {
                 let mut structured = Self::operation_failed(message);
                 structured.category = FailureCategory::Unsupported.as_str();
-                structured.details.insert(
-                    "kernelCode".to_string(),
-                    Value::from("healing_repair_refused"),
-                );
                 structured
                     .details
-                    .insert("refusalCount".to_string(), Value::from(refusal_count));
-                structured.details.insert(
-                    "repairs".to_string(),
+                    .put("kernelCode", "healing_repair_refused");
+                structured.details.put("refusalCount", refusal_count);
+                structured.details.put(
+                    "repairs",
                     Value::Array(
                         actions
                             .into_iter()
                             .map(|action| {
-                                serde_json::json!({
+                                crate::json_out::json_object!({
                                     "kind": action.kind.code(),
                                     "count": action.count,
                                 })
@@ -1178,13 +1046,13 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
                             .collect(),
                     ),
                 );
-                structured.details.insert(
-                    "refusals".to_string(),
+                structured.details.put(
+                    "refusals",
                     Value::Array(
                         refusals
                             .into_iter()
                             .map(|refusal| {
-                                serde_json::json!({
+                                crate::json_out::json_object!({
                                     "kind": refusal.kind.code(),
                                     "count": refusal.count,
                                 })
@@ -1201,24 +1069,20 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
             } => {
                 let mut structured = Self::new(WasmErrorCode::TopologyError, message);
                 structured.category = FailureCategory::InvalidTopology.as_str();
-                structured.details.insert(
-                    "kernelCode".to_string(),
-                    Value::from("healing_validation_failed"),
-                );
-                structured.details.insert(
-                    "operationsErrorCount".to_string(),
-                    Value::from(operations_errors),
-                );
                 structured
                     .details
-                    .insert("checkErrorCount".to_string(), Value::from(check_errors));
-                structured.details.insert(
-                    "repairs".to_string(),
+                    .put("kernelCode", "healing_validation_failed");
+                structured
+                    .details
+                    .put("operationsErrorCount", operations_errors);
+                structured.details.put("checkErrorCount", check_errors);
+                structured.details.put(
+                    "repairs",
                     Value::Array(
                         actions
                             .into_iter()
                             .map(|action| {
-                                serde_json::json!({
+                                crate::json_out::json_object!({
                                     "kind": action.kind.code(),
                                     "count": action.count,
                                 })
@@ -1234,20 +1098,17 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
                 ..
             } => {
                 let mut structured = Self::operation_failed(message);
-                structured.details.insert(
-                    "kernelCode".to_string(),
-                    Value::from("healing_verification_unavailable"),
-                );
                 structured
                     .details
-                    .insert("validator".to_string(), Value::from(validator));
-                structured.details.insert(
-                    "repairs".to_string(),
+                    .put("kernelCode", "healing_verification_unavailable");
+                structured.details.put("validator", validator);
+                structured.details.put(
+                    "repairs",
                     Value::Array(
                         actions
                             .into_iter()
                             .map(|action| {
-                                serde_json::json!({
+                                crate::json_out::json_object!({
                                     "kind": action.kind.code(),
                                     "count": action.count,
                                 })
@@ -1296,14 +1157,10 @@ impl From<remus_algo::error::AlgoError> for StructuredWasmError {
         let diagnostic = error.diagnostic();
         let mut structured = Self::operation_failed(error.to_string());
         structured.category = diagnostic.category().as_str();
-        structured
-            .details
-            .insert("kernelCode".to_string(), Value::from(diagnostic.code()));
+        structured.details.put("kernelCode", diagnostic.code());
         // The N-ary fuse refusal's cause is part of its wire contract.
         if let remus_algo::error::AlgoError::UnsupportedNaryFuse { cause, .. } = &error {
-            structured
-                .details
-                .insert("reason".to_string(), Value::from(cause.code()));
+            structured.details.put("reason", cause.code());
         }
         structured
     }
@@ -1321,9 +1178,7 @@ impl From<remus_io::IoError> for StructuredWasmError {
             remus_io::IoError::ParseError { .. } => Self::invalid_argument(message, None),
             remus_io::IoError::InvalidValidationProperties { code, .. } => {
                 let mut structured = Self::invalid_argument(message, None);
-                structured
-                    .details
-                    .insert("kernelCode".to_string(), Value::from(code));
+                structured.details.put("kernelCode", code);
                 structured
             }
             remus_io::IoError::InvalidTopology { .. } => {
@@ -1559,7 +1414,7 @@ fn describe_blend_site(
                 "vertex {handle} is at {}{meeting}",
                 short_point(position.x(), position.y(), position.z())
             );
-            let value = serde_json::json!({
+            let value = crate::json_out::json_object!({
                 "kind": "vertex",
                 "vertex": handle,
                 "position": point_json(*position),
@@ -1587,7 +1442,7 @@ fn describe_blend_site(
                 short_point(start.x(), start.y(), start.z()),
                 short_point(end.x(), end.y(), end.z()),
             );
-            let value = serde_json::json!({
+            let value = crate::json_out::json_object!({
                 "kind": "edge",
                 "edge": handle,
                 "curve": curve,
@@ -1616,7 +1471,7 @@ fn describe_blend_site(
                 short_point(min.x(), min.y(), min.z()),
                 short_point(max.x(), max.y(), max.z())
             );
-            let value = serde_json::json!({
+            let value = crate::json_out::json_object!({
                 "kind": "face",
                 "face": handle,
                 "surface": surface,

@@ -230,6 +230,9 @@ fn reordered_round_reaches_every_run_of_a_tangent_rim() {
         let perimeter = 2.0 * (u + v) - 2.0 * (2.0 - FRAC_PI_2) * wide;
         let prism =
             base * (h - r) + area * r + perimeter * FRAC_PI_4 * r * r + 2.0 * PI * r.powi(3) / 3.0;
+        let turns = if wide > 0. { 2. } else { 4. };
+        let extra = turns * turn_extra_volume(r, tight);
+        let prism = prism + extra;
         let expected = if pocket { stock - prism } else { prism };
         let volume = solid_volume(&t, rounded, 0.001).unwrap();
         assert!(
@@ -367,4 +370,345 @@ fn shared_wall_case(spline_hole: bool) {
         classify_points(&t, result.solid, &points, 0.01, 1e-7).unwrap(),
         [Outside, Inside]
     );
+}
+
+/// The profile turns through a quarter circle between two straight runs.
+/// Removing its tight arc must not disconnect the run beyond the turn from
+/// the picked one, or that run gets the profile radius instead of the pick's.
+#[test]
+fn reordered_round_preserves_both_runs_of_an_open_extruded_profile() {
+    open_profile(false, false);
+}
+
+#[test]
+fn reordered_round_preserves_runs_across_split_arc() {
+    open_profile(true, false);
+}
+
+#[test]
+fn reordered_round_preserves_runs_on_a_reflected_extrusion() {
+    open_profile(false, true);
+    open_profile(true, true);
+}
+
+fn open_profile(split: bool, reflected: bool) {
+    use remus_math::curves::Circle3D;
+    use remus_math::vec::Vec3;
+    use remus_operations::classify::PointClassification::{Inside, Outside};
+    use remus_operations::extrude::extrude_preserving_curves;
+    use remus_topology::builder::{make_planar_face_from_wire, make_polygon_wire};
+    use remus_topology::edge::EdgeCurve;
+
+    let (w, d, h, rho, r) = (18., 16., 9., 0.75, 2.);
+    let mut t = Topology::new();
+    let mut points = [(0., 0.), (w - rho, 0.), (w, rho), (w, d), (0., d)]
+        .map(|(x, y)| Point3::new(x, y, 0.))
+        .to_vec();
+    if split {
+        let delta = rho * FRAC_PI_4.cos();
+        points.insert(2, Point3::new(w - rho + delta, rho - delta, 0.));
+    }
+    let wire = make_polygon_wire(&mut t, &points, 1e-7).unwrap();
+    let up = Vec3::new(0., 0., 1.);
+    let circle = Circle3D::with_axes(
+        Point3::new(w - rho, rho, 0.),
+        up,
+        rho,
+        Vec3::new(1., 0., 0.),
+        Vec3::new(0., 1., 0.),
+    )
+    .unwrap();
+    let cuts: &[f64] = if split {
+        &[-FRAC_PI_2, -FRAC_PI_4, 0.]
+    } else {
+        &[-FRAC_PI_2, 0.]
+    };
+    for (i, pair) in cuts.windows(2).enumerate() {
+        let arc = t.wire(wire).unwrap().edges()[i + 1].edge();
+        let edge = t.edge_mut(arc).unwrap();
+        edge.set_curve(EdgeCurve::Circle(circle.clone()));
+        edge.set_trim(Some((pair[0], pair[1])));
+    }
+    if split {
+        // Put the seam of the cap wire between the two arcs.
+        let mut rim = t.wire(wire).unwrap().clone();
+        rim.edges_mut().rotate_left(2);
+        t.replace_boundary_wire(wire, rim).unwrap();
+    }
+    let face = make_planar_face_from_wire(&mut t, wire).unwrap();
+    let mut body = extrude_preserving_curves(&mut t, face, up, h).unwrap();
+    if split {
+        // A split between distinct faces on the same cylinder stops G1
+        // expansion. Merge the walls while retaining both cap arcs.
+        assert_eq!(
+            remus_operations::heal::unify_faces(&mut t, body).unwrap(),
+            1
+        );
+        // The sweep must stand on its own, without shared sketch edges.
+        body = remus_operations::copy::copy_solid(&mut t, body).unwrap();
+    }
+    if reflected {
+        // Reflect across the midplane. The profile and all probes stay
+        // fixed in space while the traversal of every wire reverses.
+        body = remus_operations::mirror::mirror(&mut t, body, Point3::new(0., 0., h / 2.), up)
+            .unwrap();
+    }
+    for (front, top) in [(true, true), (false, true), (true, false), (false, false)] {
+        let depth = |inset: f64| if top { h - inset } else { inset };
+        let seed = edge_where(&t, body, |a, b| {
+            [a, b].iter().all(|p| {
+                let distance = if front { p.y() } else { p.x() - w };
+                distance.hypot(p.z() - depth(0.)) < 1e-7
+            })
+        });
+        let chain = remus_blend::g1_chain::expand_g1_chain(
+            &t,
+            body,
+            &[seed],
+            remus_math::tolerance::Tolerance::new(),
+        )
+        .unwrap();
+        assert_eq!(chain.len(), if split { 4 } else { 3 });
+        let result = fillet_cascade(&mut t, body, &[seed], r).unwrap();
+        assert_eq!(result.succeeded, [seed]);
+        assert!(validate_solid(&t, result.solid).unwrap().is_valid());
+
+        // Below the band the original profile survives. The band adds
+        // the inset rectangle, two quarter cylinders and the smooth turn.
+        let base = (w * d - rho * rho * (1. - FRAC_PI_4)) * (h - r);
+        let band = (w - r) * (d - r) * r
+            + (w + d - 2. * r) * FRAC_PI_4 * r * r
+            + PI * r.powi(3) / 6.
+            + turn_extra_volume(r, rho);
+        let volume = solid_volume(&t, result.solid, 0.001).unwrap();
+        assert!(
+            (volume - base - band).abs() < 1e-6,
+            "got {volume}, expected {} diff {}",
+            base + band,
+            volume - base - band
+        );
+
+        // Both straight sections are quarter circles about the inset
+        // lines. Bracket them radially, well clear of the corner patch.
+        let mut probes = Vec::new();
+        let mut expected = Vec::new();
+        for i in 1..8 {
+            let (sin, cos) = (f64::from(i) * FRAC_PI_2 / 8.).sin_cos();
+            for (radius, side) in [(r - 1e-5, Inside), (r + 1e-5, Outside)] {
+                let inset = r - radius * cos;
+                let z = depth(r - radius * sin);
+                probes.extend([
+                    Point3::new(w / 2., inset, z),
+                    Point3::new(w - inset, d / 2., z),
+                ]);
+                expected.extend([side, side]);
+            }
+        }
+        // The other two cap edges do not belong to the chain.
+        probes.extend([
+            Point3::new(0.1, d / 2., depth(0.1)),
+            Point3::new(w / 2., d - 0.1, depth(0.1)),
+        ]);
+        expected.extend([Inside, Inside]);
+        assert_eq!(
+            classify_points(&t, result.solid, &probes, 0.01, 1e-7).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn loose_cap_does_not_change_reordered_picked_edge() {
+    picked_edge_with_loose_cap(false);
+    picked_edge_with_loose_cap(true);
+}
+
+fn picked_edge_with_loose_cap(reflected: bool) {
+    use remus_operations::classify::PointClassification::{Inside, Outside};
+    let (w, d, h, rho, r) = (18., 16., 9., 0.75, 2.);
+    let mut t = Topology::new();
+    let block = make_box(&mut t, w, d, h).unwrap();
+    let corner = edge_where(&t, block, |a, b| {
+        [a, b].iter().all(|p| (p.x() - w).hypot(p.y()) < 1e-7)
+    });
+    let body = fillet_cascade(&mut t, block, &[corner], rho).unwrap().solid;
+    let body = if reflected {
+        remus_operations::mirror::mirror(
+            &mut t,
+            body,
+            Point3::new(0., 0., h / 2.),
+            remus_math::vec::Vec3::new(0., 0., 1.),
+        )
+        .unwrap()
+    } else {
+        body
+    };
+    let seed = edge_where(&t, body, |a, b| {
+        [a, b].iter().all(|p| p.y().hypot(p.z() - h) < 1e-7)
+    });
+    let first = fillet_cascade(&mut t, body, &[seed], r).unwrap().solid;
+    let cap = solid_faces(&t, body)
+        .unwrap()
+        .into_iter()
+        .find(|&f| {
+            t.face(f)
+                .unwrap()
+                .effective_plane_normal()
+                .is_some_and(|n| n.z() > 0.99)
+        })
+        .unwrap();
+    t.add_face(t.face(cap).unwrap().clone());
+    let second = fillet_cascade(&mut t, body, &[seed], r).unwrap().solid;
+    // The large radius belongs on the front. Rebuilding the vertical
+    // corner carries its smaller radius around onto the right edge.
+    let probes = [
+        Point3::new(w / 2., 0.35, h - 0.35),
+        Point3::new(w - 0.35, d / 2., h - 0.35),
+    ];
+    for rounded in [first, second] {
+        assert!(validate_solid(&t, rounded).unwrap().is_valid());
+        assert_eq!(
+            classify_points(&t, rounded, &probes, 0.01, 1e-7).unwrap(),
+            [Outside, Inside]
+        );
+    }
+    assert!(
+        (solid_volume(&t, first, 0.001).unwrap() - solid_volume(&t, second, 0.001).unwrap()).abs()
+            < 1e-6
+    );
+}
+
+/// The extra area over the ball at height z is the difference
+/// between the two spandrels times 1 - (z/r)², integrated to r.
+fn turn_extra_volume(r: f64, rho: f64) -> f64 {
+    (1. - FRAC_PI_4) * (r * r - rho * rho) * (2. * r / 3.)
+}
+
+/// Along the bisector of a rounded wedge the corner section is an
+/// ellipse. Its horizontal semiaxis reaches the old outline, farther
+/// than the pivoting ball; its vertical semiaxis is the new radius.
+/// At the foot the old ball and ledge instead turned through 90°.
+#[test]
+fn tight_turn_sections_have_their_ellipse_normals() {
+    use remus_check::classify::solid_ray_distances;
+    use remus_math::{curves::Circle3D, vec::Vec3};
+    use remus_operations::classify::PointClassification::{Inside, Outside};
+    use remus_operations::distance::solid_boundary_normals;
+    use remus_operations::extrude::extrude_preserving_curves;
+    use remus_topology::builder::{make_planar_face_from_wire, make_polygon_wire};
+    use remus_topology::edge::EdgeCurve;
+
+    for (angle, rho) in [(FRAC_PI_2, 0.3), (PI / 3., 0.89)] {
+        let (w, h, r) = (10., 6., 1.);
+        let mut t = Topology::new();
+        let up = Vec3::new(0., 0., 1.);
+        let side = Vec3::new(angle.cos(), angle.sin(), 0.);
+        let inset = (angle / 2.).tan();
+        let corner = Point3::new(w, 0., 0.);
+        let points = [
+            Point3::new(0., 0., 0.),
+            Point3::new(w - rho * inset, 0., 0.),
+            corner + side * (rho * inset),
+            corner + side * 6.,
+            Point3::new(0., (6. + w * angle.cos()) / angle.sin(), 0.),
+        ];
+        let wire = make_polygon_wire(&mut t, &points, 1e-7).unwrap();
+        let arc = t.wire(wire).unwrap().edges()[1].edge();
+        let circle = Circle3D::with_axes(
+            Point3::new(w - rho * inset, rho, 0.),
+            up,
+            rho,
+            Vec3::new(1., 0., 0.),
+            Vec3::new(0., 1., 0.),
+        )
+        .unwrap();
+        let edge = t.edge_mut(arc).unwrap();
+        edge.set_curve(EdgeCurve::Circle(circle));
+        edge.set_trim(Some((-FRAC_PI_2, angle - FRAC_PI_2)));
+        let face = make_planar_face_from_wire(&mut t, wire).unwrap();
+        let body = extrude_preserving_curves(&mut t, face, up, h).unwrap();
+        let pick = edge_where(&t, body, |a, b| {
+            [a, b].iter().all(|p| p.y().hypot(p.z() - h) < 1e-7)
+        });
+        let rounded = fillet_cascade(&mut t, body, &[pick], r).unwrap().solid;
+        assert!(validate_solid(&t, rounded).unwrap().is_valid());
+        assert!(welded_mesh_quality(&tessellate_solid(&t, rounded, 0.01).unwrap()).is_watertight());
+
+        let center = Point3::new(w - r * inset, r, h - r);
+        let radial = Vec3::new((angle / 2.).sin(), -(angle / 2.).cos(), 0.);
+        let major = rho + (r - rho) / (angle / 2.).cos();
+        let mut samples = vec![(center + radial * major - up * 1e-5, radial)];
+        for theta in [1e-5_f64, 0.1, 0.5, 1.0, 1.5] {
+            let (sin, cos) = theta.sin_cos();
+            let p = center + radial * (major * cos) + up * (r * sin);
+            let n = (radial * (r * cos) + up * (major * sin))
+                .normalize()
+                .unwrap();
+            samples.push((p, n));
+        }
+        // Beside the arc the narrow flanks continue the cylinders.
+        for along in [Vec3::new(1., 0., 0.), -side] {
+            let out = if along.x() > 0. {
+                Vec3::new(0., -1., 0.)
+            } else {
+                side.cross(up)
+            };
+            for theta in [0.1_f64, 1.52] {
+                let (sin, cos) = theta.sin_cos();
+                let n = out * cos + up * sin;
+                samples.push((center + n * r + along * (0.4 * (r - rho) * inset * cos), n));
+            }
+        }
+        // Bracket the analytic surface from both material sides,
+        // including the sliver between the turn and the old ball.
+        let probes = samples
+            .iter()
+            .flat_map(|&(p, n)| [p - n * 1e-4, p + n * 1e-4])
+            .collect::<Vec<_>>();
+        let sides = classify_points(&t, rounded, &probes, 0.01, 1e-7).unwrap();
+        for (i, pair) in sides.chunks_exact(2).enumerate() {
+            assert_eq!(
+                pair,
+                [Inside, Outside],
+                "sample {:?} at turn {angle}",
+                samples[i]
+            );
+        }
+        let rays = samples
+            .iter()
+            .map(|&(p, n)| (p + n * r, -n))
+            .collect::<Vec<_>>();
+        let hits = solid_ray_distances(&t, rounded, &rays).unwrap();
+        let mut feet = vec![];
+        for (&(p, n), hits) in samples.iter().zip(hits) {
+            assert!((hits[0] - r).abs() < 1e-9, "{hits:?} at {p:?}");
+            feet.push(p + n * (r - hits[0]));
+        }
+        let normals = solid_boundary_normals(&t, &feet, rounded).unwrap();
+        for ((p, n), got) in samples.into_iter().zip(normals) {
+            assert!(
+                (got.unwrap() - n).length() < 1e-9,
+                "{got:?} vs {n:?} at {p:?}"
+            );
+        }
+
+        // The collapsed side is a geometric claim about every pole.
+        // Moving just its middle control must invalidate both trim proofs.
+        let id = solid_faces(&t, rounded)
+            .unwrap()
+            .into_iter()
+            .find(|&f| matches!(t.face(f).unwrap().surface(), FaceSurface::Nurbs(_)))
+            .unwrap();
+        let FaceSurface::Nurbs(s) = t.face(id).unwrap().surface() else {
+            unreachable!()
+        };
+        let mut net = s.control_points().to_vec();
+        net[1][2] = net[1][2] + up * 0.01;
+        let changed = s.with_control_points(net).unwrap();
+        t.face_mut(id)
+            .unwrap()
+            .set_surface(FaceSurface::Nurbs(changed));
+        assert!(solid_boundary_normals(&t, &feet, rounded).is_err());
+        assert!(solid_ray_distances(&t, rounded, &rays).is_err());
+    }
 }

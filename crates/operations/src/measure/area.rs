@@ -23,13 +23,15 @@ use super::helpers::{collect_solid_face_ids, collect_wire_positions};
 /// (`remus_check::properties::face_integrator::analytic_face_area`), with
 /// the order-8 Gauss quadrature of the trimmed domain as the fallback for
 /// boundaries the reduction does not qualify. Complete pole-to-pole NURBS
-/// patches also use surface quadrature. Other NURBS faces sum the triangle areas
+/// patches also use surface quadrature. Native builds additionally integrate
+/// complete rational ring tori and hemisphere caps after affine transforms.
+/// Other NURBS faces sum the triangle areas
 /// of the face's trimmed tessellation: the region bounded by the outer wire
 /// minus the inner wires, never the whole carrier patch.
 ///
 /// The result is deflection-independent on every path except the NURBS-face
 /// tessellation and the sampled planar fallback; both are documented at the
-/// functions that own them. The NURBS reading is an inscribed mesh, so it
+/// functions that own them. The tessellation is an inscribed mesh, so it
 /// converges to the exact trimmed area as `deflection` shrinks.
 ///
 /// The two quadrature paths go through the thread's face-integral cache
@@ -104,17 +106,29 @@ fn face_area_uncached(
             remus_check::properties::face_cache::analytic_face_area_memoized(topo, face_id, 8)?
                 .abs(),
         ),
-        FaceSurface::Nurbs(_) if super::helpers::polar_patch(topo, face) => Ok(
-            remus_check::properties::face_integrator::integrate_face_area(
-                topo,
-                face_id,
-                super::MASS_PROPERTIES_GAUSS_ORDER,
-            )?
-            .abs(),
-        ),
+        FaceSurface::Nurbs(_)
+            if super::helpers::polar_patch(topo, face)
+                || super::helpers::polar_cap_patch(topo, face) =>
+        {
+            Ok(
+                remus_check::properties::face_integrator::integrate_face_area(
+                    topo,
+                    face_id,
+                    super::MASS_PROPERTIES_GAUSS_ORDER,
+                )?
+                .abs(),
+            )
+        }
         // The standalone per-face mesher skins the whole carrier patch, which
         // overhangs any trimmed face (a converted box face read 144 for 100).
         FaceSurface::Nurbs(surface) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if deflection.is_finite()
+                && deflection > 0.
+                && let Some(area) = affine_round::area(topo, face_id, surface)
+            {
+                return Ok(area);
+            }
             super::nurbs_area_memo::memoized(topo, face_id, surface, deflection, || {
                 let mesh = tessellate::tessellate_face_for_measurement(topo, face_id, deflection)?;
                 Ok(triangle_mesh_area(&mesh))
@@ -349,11 +363,15 @@ pub fn solid_surface_area(
     Ok(total)
 }
 
-/// Integrate ruled walls and whole polynomial bicubic patches.
+/// Integrate ruled walls, whole bicubic patches and complete circular loft bands.
 ///
 /// Native builds also integrate complete circular screw bands by Gauss quadrature
-/// on the stored surface, including its fitted rise, and complete spline
-/// sweeps with circular profile edges by adaptive knot-span quadrature.
+/// on the stored surface, including its fitted rise. Adaptive knot-span
+/// quadrature covers full cubic loft bands between circular sections and
+/// qualified spline sweeps with straight and circular profile edges, including
+/// walls trimmed by cap rounds or chamfers. The trimmed area subtracts the
+/// strips along projected contact curves and includes the adjoining complete
+/// blend bands.
 ///
 /// Include the planar sides under a curved roof. Use surface quadrature for the
 /// complete solid in these cases, so the side integrals use the same roof
@@ -387,7 +405,7 @@ pub fn solid_area_with_ruled_walls(
             FaceSurface::Nurbs(s) if circular_sweep_band(topo, id, s)? => {
                 quadrature = true;
             }
-            FaceSurface::Nurbs(s) if whole_bicubic_patch(topo, id, s) => {
+            FaceSurface::Nurbs(s) if whole_cubic_patch(topo, id, s) => {
                 // The norm of the Jacobian need not be polynomial, even on
                 // one span. Request the knot-aligned adaptive rule. Convert
                 // chord deflection to a relative target in the patch's units.
@@ -612,11 +630,53 @@ fn translating_a_circle_along_a_quadratic_is_not_a_screw() -> Result<(), crate::
     Ok(())
 }
 
-/// Only switch rules on a full polynomial patch. A cubic support alone
-/// says nothing about its trim. Require the four directed linear pcurves
-/// to visit the corners of the carrier in order, in either direction.
-/// The integrator still reads and qualifies the actual 3D boundary.
-fn whole_bicubic_patch(
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn circular_loft_with_a_short_rim_is_not_a_complete_band() -> Result<(), crate::OperationsError> {
+    use remus_math::vec::Vec3;
+    use remus_topology::builder::make_circle_edge;
+    use remus_topology::edge::EdgeCurve;
+    use remus_topology::face::Face;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    let mut topo = Topology::new();
+    let normal = Vec3::new(0., 0., 1.);
+    let mut sections = Vec::new();
+    for d in [0., 3.] {
+        let edge = make_circle_edge(&mut topo, Point3::new(0., 0., d), normal, 2., 1e-7)?;
+        let rim = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true)?);
+        sections.push(topo.add_face(Face::new(rim, vec![], FaceSurface::Plane { normal, d })));
+    }
+    let solid = crate::loft::loft_through(&mut topo, &sections)?;
+    let mut checked = 0;
+    for id in collect_solid_face_ids(&topo, solid)? {
+        let face = topo.face(id)?;
+        let FaceSurface::Nurbs(s) = face.surface().clone() else {
+            continue;
+        };
+        assert!(whole_cubic_patch(&topo, id, &s));
+        let rim = topo
+            .wire(face.outer_wire())?
+            .edges()
+            .iter()
+            .map(OrientedEdge::edge)
+            .find(|&e| {
+                topo.edge(e)
+                    .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Circle(_)))
+            })
+            .ok_or(crate::OperationsError::ExactOnlyUnattainable)?;
+        topo.edge_mut(rim)?
+            .set_trim(Some((0., std::f64::consts::PI)));
+        assert!(!whole_cubic_patch(&topo, id, &s));
+        checked += 1;
+    }
+    assert_eq!(checked, 1);
+    Ok(())
+}
+
+/// A full cubic loft band or a polynomial bicubic patch. The degree
+/// alone says nothing about how much of the carrier the face uses.
+fn whole_cubic_patch(
     topo: &Topology,
     id: FaceId,
     surface: &remus_math::nurbs::NurbsSurface,
@@ -624,6 +684,35 @@ fn whole_bicubic_patch(
     use remus_math::curves2d::Curve2D;
     use remus_math::vec::Point2;
 
+    // A circular loft has a single cubic span along its rise and a
+    // rational circle across it. Verify both complete rims and both
+    // uses of the same seam against the actual control net.
+    #[cfg(not(target_arch = "wasm32"))]
+    if surface.degree_u() == 3
+        && surface.control_points().len() == 4
+        && surface.degree_v() == 2
+        && surface.is_periodic_v()
+    {
+        use remus_check::properties::face_integrator::nurbs_face_is_full_turn_band;
+        use remus_topology::edge::EdgeCurve;
+
+        let Ok(wire) = topo.face(id).and_then(|f| topo.wire(f.outer_wire())) else {
+            return false;
+        };
+        return wire
+            .edges()
+            .iter()
+            .filter(|oe| {
+                topo.edge(oe.edge())
+                    .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Circle(_)))
+            })
+            .count()
+            == 2
+            && nurbs_face_is_full_turn_band(topo, id).unwrap_or(false);
+    }
+
+    // For polynomial roofs require the four directed linear pcurves
+    // to visit the corners of the carrier in order, in either direction.
     if surface.degree_u() != 3
         || surface.degree_v() != 3
         || surface
@@ -777,3 +866,9 @@ mod flat_loop_oracle_tests;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod spline_sweep;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod affine_round;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod affine_round_tests;

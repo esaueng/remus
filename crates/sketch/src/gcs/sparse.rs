@@ -73,7 +73,7 @@
 //! Patterns are built from [`crate::gcs::components::constraint_param_indices`]
 //! (the exhaustive structural contract — unions over rows, never a numeric
 //! observation) with sorted columns and CSR row pointers in arena order.
-//! Union-find ordering, `BTreeMap` grouping and sorted factorizations keep
+//! Union-find ordering, first-use grouping and sorted factorizations keep
 //! repeated builds identical. All workspaces are solve-local (PERF-S03
 //! style): sized per call, reused across iterations, dropped after — never
 //! retained across solves, so no stale-factor reuse (PERF-S05 remains

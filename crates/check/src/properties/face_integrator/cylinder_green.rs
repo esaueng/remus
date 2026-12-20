@@ -51,6 +51,7 @@
 //! `du/dt` is the edge velocity projected on `∂P/∂u`. No `u` unwrapping is
 //! needed: `u` enters only through the periodic surface point.
 
+mod exact_readings;
 mod fitted_readings;
 pub use fitted_readings::with_fitted_edge_readings;
 use remus_math::nurbs::curve::NurbsCurve;
@@ -96,6 +97,7 @@ const FITTED_CONVERGENCE: f64 = 1e-9;
 const CLOSURE_ALLOWANCE_MARGIN: f64 = 2.0;
 
 /// A face's reading on its own boundary.
+#[derive(Clone)]
 pub(super) struct GreenReading {
     pub(super) contribution: FaceContribution,
     /// The vector area `∫ n dA` from the same quadrature points.
@@ -245,7 +247,11 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     rule: &IntegrationRule<'_>,
     sign: f64,
 ) -> Result<Option<GreenReading>, CheckError> {
-    integrate_boundary(topo, face, cylinder, rule, sign, AREA_ONLY)
+    // The reading does not depend on the rule's order: within an operation
+    // that keeps exact-trim readings, a second order reads the first's.
+    exact_readings::read(topo, face, cylinder, rule, sign, AREA_ONLY, || {
+        integrate_boundary(topo, face, cylinder, rule, sign, AREA_ONLY)
+    })
 }
 
 // Select the edge accumulator after the shared domain and orientation checks.

@@ -317,11 +317,20 @@ pub(crate) fn face_surface_distance_cached(
             Ok((point - on_surface).length())
         }
         FaceSurface::Torus(tor) => {
-            let (u, v) = tor.project_point(point);
-            let on_surface = tor.evaluate(u, v);
-            Ok((point - on_surface).length())
+            boundary::torus_face_distance(topo, fid, tor, point, tolerance, cache)
         }
         FaceSurface::Nurbs(surface) => {
+            // Newton has no unique longitude at a pole. A clamped
+            // sector corner is itself a surface point, including there.
+            if surface.degree_u() == 2 && surface.control_points().len() == 3 {
+                let row = &surface.control_points()[0];
+                let gap = (point - row[0])
+                    .length()
+                    .min((point - row[row.len() - 1]).length());
+                if gap < tolerance && crate::nurbs_cap::polar_sector(topo, fid, surface) {
+                    return Ok(gap);
+                }
+            }
             let projection = match cache {
                 Some(cache) => remus_math::nurbs::projection::project_point_to_surface_with_grid(
                     surface,
@@ -374,6 +383,11 @@ pub(crate) fn face_trim_contains(
     cache: Option<&boundary::FaceCache>,
     point: Point3,
 ) -> Result<bool, CheckError> {
+    if let FaceSurface::Nurbs(s) = topo.face(fid)?.surface()
+        && crate::nurbs_cap::polar_sector(topo, fid, s)
+    {
+        return Ok(true);
+    }
     if let Some(inside) = boundary::analytic_uv_trim_contains(topo, fid, trim, cache, point)? {
         return Ok(inside);
     }
@@ -416,6 +430,11 @@ fn is_on_boundary(
                 continue;
             }
             let surface = topo.face(fid)?.surface();
+            if let FaceSurface::Nurbs(s) = surface
+                && crate::nurbs_cap::polar_sector(topo, fid, s)
+            {
+                return Ok(true);
+            }
             if trim_is_uv_decided(surface) || matches!(surface, FaceSurface::Sphere(_)) {
                 let trim = boundary::FaceTrimData::build(topo, fid)?;
                 if face_trim_contains(topo, fid, &trim, None, point)? {

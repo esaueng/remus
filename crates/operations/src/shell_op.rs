@@ -25,8 +25,10 @@ use std::collections::{HashMap, HashSet};
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
+use remus_topology::edge::EdgeId;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
+use remus_topology::vertex::VertexId;
 use remus_topology::wire::OrientedEdge;
 
 use crate::boolean::{FaceSpec, assemble_solid_mixed_with_history};
@@ -277,7 +279,8 @@ impl ShellOutcomeWithEvolution {
 ///
 /// Returns [`crate::OperationsError::InvalidInput`] if `thickness` is
 /// non-positive, if a face in `open_faces` is not part of the solid, or if
-/// the offset would collapse a sphere through its own centre.
+/// the offset would collapse a sphere through its own centre, or if
+/// opposing planes of a convex opening leave no room for the hollow.
 ///
 /// Returns [`crate::OperationsError::Unsupported`] when the hollow body has
 /// no exact construction: a kept NURBS face, an opened face that is not planar, a free boundary
@@ -486,7 +489,7 @@ fn shell_with_evolution_impl(
     // gate: exact miter vertices sit at 0–5e-8 absolute across those scales,
     // while oblique/curved–curved miter misses sit at 0.0009–0.72 (thin through
     // thick). Never a fraction of the wall.
-    let carrier_bound: f64 = {
+    let diag = {
         let mut min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
         let mut max = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         let mut any = false;
@@ -506,9 +509,15 @@ fn shell_with_evolution_impl(
                 }
             }
         }
-        let diag = if any { (max - min).length() } else { thickness };
-        tol.linear.max(tol.relative * diag.max(thickness))
+        if any { (max - min).length() } else { thickness }
     };
+    let carrier_bound = tol.linear.max(tol.relative * diag.max(thickness));
+    if !open_set.is_empty()
+        && components.len() == 1
+        && planar_fold_sources.len() == face_verts.len()
+    {
+        check_open_wall_clearance(topo, &face_verts, &open_set, thickness, diag, tol)?;
+    }
 
     let mut result_specs: Vec<FaceSpec> = Vec::new();
     // In step with `result_specs`: which input face each spec derives from,
@@ -540,32 +549,23 @@ fn shell_with_evolution_impl(
     // One precise outer position per key: the quantized reconstruction alone
     // carries up to half a grid step (5e-8) of error, the whole budget.
     let mut outer_rep: HashMap<(i64, i64, i64), Point3> = HashMap::new();
+    let mut collapsing_fillets = Vec::new();
 
     for (&(fid, ref verts), holes) in face_verts.iter().zip(&face_holes) {
         let face = topo.face(fid)?;
         let is_open = open_set.contains(&fid.index());
         let concave = face.is_reversed();
 
-        // A convex fillet whose radius the thickness swallows does not offset
-        // to a smaller fillet — it collapses to a sharp edge where the two
-        // NEIGHBOURING offset surfaces meet. Its own normal is useless for
-        // that: at each tangent vertex it equals the neighbour's normal, so
-        // the miter sees one direction, offsets perpendicular only, and the
-        // neighbours overshoot past each other by (thickness - radius) instead
-        // of meeting. Feeding every vertex of the collapsing face BOTH extreme
-        // normals puts the miter on the intersection of the two offset
-        // surfaces, which is exactly the sharp corner.
-        let collapsing = match face.surface() {
-            FaceSurface::Cylinder(cyl) => {
-                !face.is_reversed() && cyl.radius() - thickness <= tol.linear
+        // A swallowed fillet's own normal at a tangency duplicates the
+        // wall normal. Keep both extremes for the general strip miter, and
+        // resolve prismatic fillets once both wall planes are known.
+        let extreme_normals = if let FaceSurface::Cylinder(cyl) = face.surface()
+            && !concave
+            && cyl.radius() - thickness <= tol.linear
+        {
+            if holes.is_empty() && !is_open {
+                collapsing_fillets.push((fid, verts));
             }
-            FaceSurface::Plane { .. }
-            | FaceSurface::Cone(_)
-            | FaceSurface::Sphere(_)
-            | FaceSurface::Torus(_)
-            | FaceSurface::Nurbs(_) => false,
-        };
-        let extreme_normals = if collapsing {
             extreme_face_normals(&face_surface_normals(face, verts))
         } else {
             None
@@ -677,6 +677,29 @@ fn shell_with_evolution_impl(
         inner_pos.insert(key, inner);
     }
 
+    // Collapse both tangencies together in the shared position map, so
+    // the cap and the two walls acquire the very same sharp edge endpoints.
+    // Remember which end of which cylinder each collapsed vertex came
+    // from. Equal coordinates alone do not prove a vanishing cap seam.
+    let mut sharp_vertices = HashMap::new();
+    let mut incidence = FilletIncidence::new();
+    for (fid, verts) in collapsing_fillets {
+        if let Some(ends) = collapsed_fillet_corners(
+            topo,
+            fid,
+            verts,
+            |p| vertex_contributors.get(&quantize_pt(p)).map(Vec::as_slice),
+            &mut incidence,
+            thickness,
+            tol,
+        )? {
+            for (&v, (end, rim)) in verts.iter().zip(ends) {
+                sharp_vertices.insert(quantize_pt(v), (fid, rim));
+                inner_pos.insert(quantize_pt(v), end);
+            }
+        }
+    }
+
     // ─── Phase 3: Outer faces — the non-open faces, kept as-is ─────────────
     //
     // "As-is" means copied, not re-described. Rebuilding them from a list of
@@ -735,6 +758,37 @@ fn shell_with_evolution_impl(
             .collect();
         match face.surface() {
             FaceSurface::Plane { normal, .. } => {
+                // A disappearing arc may close, but a straight wall edge
+                // meeting it must keep its direction. A cavity inverted in
+                // both transverse directions still has the expected winding.
+                if !sharp_vertices.is_empty() {
+                    let rim_at = |p| sharp_vertices.get(&quantize_pt(p));
+                    // A cap can be partitioned by a chord with both ends on
+                    // one certified rim. Only its outer fragment survives
+                    // when that entire rim collapses to a point.
+                    if let Some(rim) = outer_verts.first().and_then(|&p| rim_at(p))
+                        && outer_verts.iter().all(|&p| rim_at(p) == Some(rim))
+                    {
+                        if !holes.is_empty() {
+                            return Err(unsupported("a vanishing cap fragment contains a hole"));
+                        }
+                        continue;
+                    }
+                    for oe in topo.wire(face.outer_wire())?.edges() {
+                        let edge = topo.edge(oe.edge())?;
+                        if !matches!(edge.curve(), remus_topology::edge::EdgeCurve::Line) {
+                            continue;
+                        }
+                        let a = topo.vertex(edge.start())?.point();
+                        let b = topo.vertex(edge.end())?.point();
+                        let (ra, rb) = (rim_at(a), rim_at(b));
+                        if ra != rb && (displaced(b) - displaced(a)).dot(b - a) <= 0.0 {
+                            return Err(unsupported(
+                                "a wall edge at a collapsed fillet vanished or reversed",
+                            ));
+                        }
+                    }
+                }
                 // The planar flip is the reversed winding about the negated
                 // normal — needed exactly when the passed normal IS the
                 // negated one (a convex source). A concave source's effective
@@ -774,9 +828,9 @@ fn shell_with_evolution_impl(
                     cyl.radius() - thickness
                 };
                 if new_radius <= tol.linear {
-                    // A swallowed convex fillet collapses to a sharp chamfer
-                    // strip joining the neighbouring offset walls. Its
-                    // vertices already carry the extreme-normal miter above.
+                    // A prismatic fillet now has just two distinct ends and
+                    // leaves no face. Keep the existing strip construction
+                    // for other junctions whose vertices remain distinct.
                     let wire = topo.wire(face.outer_wire())?;
                     let mut strip: Vec<Point3> = Vec::new();
                     for oe in wire.edges() {
@@ -1253,6 +1307,73 @@ fn shell_with_evolution_impl(
     let quality = quality_of(&sampled, approximation);
     finish_shell(topo, solid, evolution, tol.linear, &planar_fold_sources)
         .map(|(solid, evolution)| (solid, evolution, quality))
+}
+
+/// A convex opening needs space between each pair of opposite planes.
+/// Moving both pairs of side walls past one another can leave the rim
+/// nested and its winding unchanged, even though the hollow vanished.
+fn check_open_wall_clearance(
+    topo: &Topology,
+    faces: &[(FaceId, Vec<Point3>)],
+    opened: &HashSet<usize>,
+    thickness: f64,
+    diagonal: f64,
+    tol: Tolerance,
+) -> Result<(), crate::OperationsError> {
+    // Bound this optional convexity test as for rim nesting. Inputs outside
+    // the proof continue through the existing fold checks.
+    let vertices = faces.iter().map(|(_, v)| v.len()).sum::<usize>();
+    if faces.len().saturating_mul(vertices) > MAX_RIM_CONTAINMENT_WORK {
+        return Ok(());
+    }
+    let mut planes = Vec::with_capacity(faces.len());
+    for (id, points) in faces {
+        let face = topo.face(*id)?;
+        let (FaceSurface::Plane { normal, .. }, Some(&p)) = (face.surface(), points.first()) else {
+            return Ok(());
+        };
+        for oe in topo.wire(face.outer_wire())?.edges() {
+            if !matches!(
+                topo.edge(oe.edge())?.curve(),
+                remus_topology::edge::EdgeCurve::Line
+            ) {
+                return Ok(());
+            }
+        }
+        let n = if face.is_reversed() {
+            -*normal
+        } else {
+            *normal
+        };
+        if faces
+            .iter()
+            .flat_map(|(_, v)| v)
+            .any(|&q| n.dot(q - p) > tol.linear)
+        {
+            return Ok(());
+        }
+        let inset = if opened.contains(&id.index()) {
+            0.
+        } else {
+            thickness
+        };
+        planes.push((n, p, inset * n.length()));
+    }
+    for (index, &(n, p, a)) in planes.iter().enumerate() {
+        for &(m, q, b) in &planes[..index] {
+            // At any cavity point x the combined available depth is
+            // n·(p-x) + m·(q-x) = n·(p-q) + (n+m)·(q-x).
+            // Bound the second term over the entire solid, so a slightly
+            // tilted wall can never be mistaken for an exactly parallel one.
+            let upper = n.dot(p - q) + (n + m).length() * diagonal;
+            if a + b > 0. && upper <= a + b {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason: "shell thickness leaves no room between opposing walls".into(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A disk normal to the cone axis and the corresponding cavity rim.
@@ -2056,6 +2177,317 @@ fn sort_edges_into_loops(
 mod cavity_crossing;
 #[cfg(test)]
 mod tests;
+
+/// Tangent wall or transverse cap in outward orientation. Keep the stored
+/// plane constant to check the intersection independently of the cylinder.
+#[derive(Clone, Copy)]
+struct FilletPlane {
+    id: FaceId,
+    normal: Vec3,
+    d: f64,
+    offset: f64,
+}
+
+impl FilletPlane {
+    fn from_source(source: &Contributor, thickness: f64) -> Option<Self> {
+        let (surface, reversed, open, id) = source;
+        let FaceSurface::Plane { normal, d } = *surface else {
+            return None;
+        };
+        let (normal, d) = if *reversed {
+            (-normal, -d)
+        } else {
+            (normal, d)
+        };
+        Some(Self {
+            id: *id,
+            normal,
+            d,
+            offset: if *open { 0.0 } else { thickness },
+        })
+    }
+
+    fn residual(self, p: Point3) -> f64 {
+        (dot_normal_point(self.normal, p) - self.d + self.offset).abs()
+    }
+}
+
+/// Start on the first offset wall and walk in its intersection with the
+/// offset cap until we reach the second wall. The divisor is a signed sine:
+/// unlike 1 + n·m, it retains precision even close to antiparallel walls.
+fn sharp_fillet_corner(
+    p: Point3,
+    a: FilletPlane,
+    b: FilletPlane,
+    cap: FilletPlane,
+    tol: Tolerance,
+) -> Result<Point3, crate::OperationsError> {
+    let direction = cap.normal.cross(a.normal);
+    let sine = direction.dot(b.normal);
+    let refuse = || unsupported("cannot resolve the offset planes of a collapsed fillet");
+    if sine.abs() <= tol.angular {
+        return Err(refuse());
+    }
+    let anchor = p - a.normal * a.offset - cap.normal * cap.offset;
+    let step = (b.d - dot_normal_point(b.normal, anchor) - b.offset) / sine;
+    let corner = anchor + direction * step;
+    if [a, b, cap]
+        .iter()
+        .all(|plane| plane.residual(corner) <= tol.linear)
+    {
+        Ok(corner)
+    } else {
+        Err(refuse())
+    }
+}
+
+// Cache each incident face once. A long partitioned cap can touch many rounds.
+type FilletIncidence = HashMap<FaceId, HashMap<VertexId, Option<(EdgeId, EdgeId)>>>;
+
+/// The contributors share a position key, which alone does not imply that
+/// they meet. Follow the incoming-to-outgoing edge pairs in effective face
+/// orientation. They must form one closed cycle through every contributor.
+fn connected_fillet_fan(
+    topo: &Topology,
+    incidence: &mut FilletIncidence,
+    vertex: VertexId,
+    sources: &[Contributor],
+    is_cap: impl Fn(FaceId) -> bool,
+    cap: FilletPlane,
+    tol: Tolerance,
+) -> Result<bool, crate::OperationsError> {
+    let mut start = None;
+    let mut links = HashMap::new();
+    for &(_, reversed, _, id) in sources {
+        if let std::collections::hash_map::Entry::Vacant(slot) = incidence.entry(id) {
+            let face = topo.face(id)?;
+            let mut pairs = HashMap::new();
+            for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+            {
+                let wire = topo.wire(wire)?;
+                let edges = wire.edges();
+                for (k, &out) in edges.iter().enumerate() {
+                    let prev = edges[(k + edges.len() - 1) % edges.len()];
+                    let v = out.oriented_start(topo.edge(out.edge())?);
+                    let pair = if reversed {
+                        (out.edge(), prev.edge())
+                    } else {
+                        (prev.edge(), out.edge())
+                    };
+                    let valid = wire.is_closed()
+                        && prev.oriented_end(topo.edge(prev.edge())?) == v
+                        && out.oriented_end(topo.edge(out.edge())?) != v;
+                    pairs
+                        .entry(v)
+                        .and_modify(|p| *p = None)
+                        .or_insert_with(|| valid.then_some(pair));
+                }
+            }
+            slot.insert(pairs);
+        }
+        let Some(&Some((from, to))) = incidence[&id].get(&vertex) else {
+            return Ok(false);
+        };
+        if !is_cap(id) {
+            start = Some(from);
+        }
+        if links.insert(from, (to, is_cap(id))).is_some() {
+            return Ok(false);
+        }
+    }
+    let Some(start) = start else {
+        return Ok(false);
+    };
+    let mut edge = start;
+    let mut previous_cap = false;
+    while let Some((next, on_cap)) = links.remove(&edge) {
+        // The offset rebuilds internal partition edges as straight lines.
+        // Only accept a line in the common plane, never chord a curved seam.
+        if previous_cap && on_cap {
+            let seam = topo.edge(edge)?;
+            let a = topo.vertex(seam.start())?.point();
+            let b = topo.vertex(seam.end())?.point();
+            if !(matches!(seam.curve(), remus_topology::edge::EdgeCurve::Line)
+                && (a - b).length() > tol.linear
+                && (dot_normal_point(cap.normal, a) - cap.d).abs() <= tol.linear
+                && (dot_normal_point(cap.normal, b) - cap.d).abs() <= tol.linear)
+            {
+                return Ok(false);
+            }
+        }
+        previous_cap = on_cap;
+        edge = next;
+    }
+    Ok(edge == start && links.is_empty())
+}
+
+/// The two generators separate the two circular rims. A rim can have any
+/// number of splits, including a split across the wire's start. Collapse
+/// every vertex of a qualified run to its one shared wall intersection.
+fn collapsed_fillet_corners<'a>(
+    topo: &Topology,
+    fid: FaceId,
+    verts: &[Point3],
+    contributors: impl Fn(Point3) -> Option<&'a [Contributor]>,
+    incidence: &mut FilletIncidence,
+    thickness: f64,
+    tol: Tolerance,
+) -> Result<Option<Vec<(Point3, usize)>>, crate::OperationsError> {
+    use remus_topology::edge::EdgeCurve;
+    let face = topo.face(fid)?;
+    let FaceSurface::Cylinder(cyl) = face.surface() else {
+        return Ok(None);
+    };
+    let edges = topo.wire(face.outer_wire())?.edges();
+    if edges.len() != verts.len() || verts.len() < 4 {
+        return Ok(None);
+    }
+    let axis = cyl.axis();
+    let count = verts.len();
+    let mut generators = (0..count).filter(|&i| {
+        let delta = verts[(i + 1) % count] - verts[i];
+        delta.cross(axis).length() <= tol.linear && delta.dot(axis).abs() > tol.linear
+    });
+    let (Some(i), Some(j), None) = (generators.next(), generators.next(), generators.next()) else {
+        return Ok(None);
+    };
+    let junction = |p: Point3| {
+        let mut wall = None;
+        let mut cap = None;
+        let delta = p - cyl.origin();
+        let radial = delta - axis * delta.dot(axis);
+        let sources = contributors(p)?;
+        for source in sources {
+            let Some(plane) = FilletPlane::from_source(source, thickness) else {
+                continue;
+            };
+            let normal = plane.normal;
+            if plane.offset > 0.0
+                && normal.dot(axis).abs() <= tol.angular
+                && (normal * cyl.radius() - radial).length() <= tol.linear
+            {
+                wall = Some(plane);
+            } else if normal.cross(axis).length() <= tol.angular {
+                cap = Some(plane);
+            }
+        }
+        Some((wall?, cap))
+    };
+    let [
+        Some((a, low)),
+        Some((b, low_end)),
+        Some((c, high)),
+        Some((d, high_end)),
+    ] = [i + 1, j, (j + 1) % count, i].map(|k| junction(verts[k]))
+    else {
+        return Ok(None);
+    };
+    // One transverse plane at each end identifies a candidate. Check every
+    // other contributor below, even when a partition misses this plane.
+    let (Some(low), Some(high)) = (low.or(low_end), high.or(high_end)) else {
+        return Ok(None);
+    };
+    let refuse = || unsupported("inconsistent rim of a collapsed fillet");
+    if a.id != d.id
+        || b.id != c.id
+        || low.id == high.id
+        || !matches!(topo.edge(edges[i].edge())?.curve(), EdgeCurve::Line)
+        || !matches!(topo.edge(edges[j].edge())?.curve(), EdgeCurve::Line)
+    {
+        return Err(refuse());
+    }
+    let mut ends = vec![(verts[0], 0); count];
+    for (start, end, first, second, cap) in [(i + 1, j, a, b, low), (j + 1, i + count, c, d, high)]
+    {
+        let p = verts[start % count];
+        let q = verts[end % count];
+        let centre = p - first.normal * cyl.radius();
+        if !(start < end
+            && (centre - (q - second.normal * cyl.radius())).length() <= tol.linear
+            && (dot_normal_point(first.normal, p) - first.d).abs() <= tol.linear
+            && (dot_normal_point(second.normal, q) - second.d).abs() <= tol.linear
+            && (dot_normal_point(cap.normal, q) - cap.d).abs() <= tol.linear)
+        {
+            return Err(refuse());
+        }
+        let corner = sharp_fillet_corner(p, first, second, cap, tol)?;
+        let mut sweep = 0.0;
+        for k in start..=end {
+            let idx = k % count;
+            let oe = edges[idx];
+            let edge = topo.edge(oe.edge())?;
+            let sources = contributors(verts[idx]).ok_or_else(refuse)?;
+            let wall = if k == start {
+                Some(first.id)
+            } else if k == end {
+                Some(second.id)
+            } else {
+                None
+            };
+            // Apart from the cylinder and the endpoint wall, the entire fan
+            // must be one transverse plane, kept or opened as a whole.
+            let vertex = oe.oriented_start(edge);
+            let is_cap = |id| id != fid && Some(id) != wall;
+            if sources.len() < 2 + usize::from(wall.is_some())
+                || !connected_fillet_fan(topo, incidence, vertex, sources, is_cap, cap, tol)?
+            {
+                return Err(refuse());
+            }
+            // A wall that merely touches this vertex cannot supply the
+            // tangent plane. It must share the cylinder's straight edge.
+            if let Some(id) = wall {
+                let generator = if k == start {
+                    edges[(idx + count - 1) % count].edge()
+                } else {
+                    oe.edge()
+                };
+                if !incidence[&id][&vertex].is_some_and(|(a, b)| a == generator || b == generator) {
+                    return Err(refuse());
+                }
+            }
+            for source in sources {
+                if !is_cap(source.3) {
+                    continue;
+                }
+                let part = FilletPlane::from_source(source, thickness).ok_or_else(refuse)?;
+                if !(source.2 == (cap.offset == 0.0)
+                    && part.normal.cross(axis).length() <= tol.angular
+                    && (part.normal - cap.normal).length() <= tol.angular
+                    && (part.d - cap.d).abs() <= tol.linear
+                    && (dot_normal_point(part.normal, verts[idx]) - part.d).abs() <= tol.linear
+                    && part.residual(corner) <= tol.linear)
+                {
+                    return Err(refuse());
+                }
+            }
+            ends[idx] = (corner, start);
+            if k == end {
+                break;
+            }
+            let EdgeCurve::Circle(circle) = edge.curve() else {
+                return Err(refuse());
+            };
+            let (u, v) = edge.strict_domain().map_err(|_| refuse())?;
+            let (u, v) = if oe.is_forward() { (u, v) } else { (v, u) };
+            let angle = (u - v) * circle.normal().dot(cap.normal);
+            if !(angle > 0.0
+                && circle.normal().cross(axis).length() <= tol.angular
+                && (circle.radius() - cyl.radius()).abs() <= tol.linear
+                && (circle.center() - centre).length() <= tol.linear
+                && (dot_normal_point(cap.normal, verts[idx]) - cap.d).abs() <= tol.linear
+                && (circle.evaluate(u) - verts[idx]).length() <= tol.linear
+                && (circle.evaluate(v) - verts[(idx + 1) % count]).length() <= tol.linear)
+            {
+                return Err(refuse());
+            }
+            sweep += angle;
+        }
+        if sweep > std::f64::consts::PI {
+            return Err(refuse());
+        }
+    }
+    Ok(Some(ends))
+}
 
 /// Outward normals of `face` at each of `verts`, honouring the reversal flag.
 fn face_surface_normals(face: &remus_topology::face::Face, verts: &[Point3]) -> Vec<Vec3> {

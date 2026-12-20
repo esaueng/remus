@@ -17,6 +17,7 @@ mod fused_arithmetic;
 mod handles;
 mod helpers;
 pub mod holed_face;
+mod json_out;
 pub mod kernel;
 mod logging;
 pub mod panics;

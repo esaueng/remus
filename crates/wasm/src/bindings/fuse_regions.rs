@@ -24,7 +24,7 @@ fn result_json(result: &NaryFuseResult, solids: &[u32]) -> serde_json::Value {
         .regions
         .iter()
         .map(|region| {
-            serde_json::json!({
+            crate::json_out::json_object!({
                 "solid": solid_id_to_u32(region.solid),
                 "operands": indices(&region.operands),
                 "faceOperands": indices(&region.face_operands),
@@ -37,24 +37,24 @@ fn result_json(result: &NaryFuseResult, solids: &[u32]) -> serde_json::Value {
         .iter()
         .zip(solids)
         .map(|(disposition, &solid)| match disposition {
-            OperandDisposition::Preserved { region } => serde_json::json!({
+            OperandDisposition::Preserved { region } => crate::json_out::json_object!({
                 "solid": solid,
                 "disposition": "preserved",
                 "regions": [index_u32(*region)],
             }),
-            OperandDisposition::Contributes { regions } => serde_json::json!({
+            OperandDisposition::Contributes { regions } => crate::json_out::json_object!({
                 "solid": solid,
                 "disposition": "contributes",
                 "regions": indices(regions),
             }),
-            OperandDisposition::Absorbed { regions } => serde_json::json!({
+            OperandDisposition::Absorbed { regions } => crate::json_out::json_object!({
                 "solid": solid,
                 "disposition": "absorbed",
                 "regions": indices(regions),
             }),
         })
         .collect();
-    serde_json::json!({
+    crate::json_out::json_object!({
         "compound": compound_id_to_u32(result.compound),
         "regions": regions,
         "operands": operands,

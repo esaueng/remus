@@ -451,3 +451,179 @@ fn nonzero_latitude_selects_the_directed_small_or_large_cap() {
         }
     }
 }
+
+/// The cap of the sphere of radius `r` about the origin's `z` axis over
+/// `[x0, x1] × [y0, y1]` (every corner inside the disc of radius `r`):
+/// its area and its vector area `∫ n dA`, in closed form. The area is the
+/// corner sum of `r (x asin(y / √(r² − x²)) + y asin(x / √(r² − y²)) −
+/// r atan(xy / (r √(r² − x² − y²))))`, whose mixed derivative is the area
+/// element `r / √(r² − x² − y²)`; the vector area of the graph
+/// `f = √(r² − x² − y²)` is `(−∫∫ f_x, −∫∫ f_y, (x1 − x0)(y1 − y0))`, each
+/// side a closed-form chord integral.
+fn rectangle_cap(r: f64, [x0, x1, y0, y1]: [f64; 4]) -> (f64, Vec3) {
+    let corner = |x: f64, y: f64| {
+        r * (x * (y / (r * r - x * x).sqrt()).asin() + y * (x / (r * r - y * y).sqrt()).asin()
+            - r * (x * y / (r * (r * r - x * x - y * y).sqrt())).atan())
+    };
+    let area = corner(x1, y1) - corner(x0, y1) - corner(x1, y0) + corner(x0, y0);
+    // ∫ √(c² − t²) dt from a to b, c² = r² less the fixed coordinate's square.
+    let chord = |fixed: f64, a: f64, b: f64| {
+        let c2 = r * r - fixed * fixed;
+        let c = c2.sqrt();
+        let f = |t: f64| 0.5 * (t * (c2 - t * t).sqrt() + c2 * (t / c).asin());
+        f(b) - f(a)
+    };
+    let flux = Vec3::new(
+        chord(x0, y0, y1) - chord(x1, y0, y1),
+        chord(y0, x0, x1) - chord(y1, x0, x1),
+        (x1 - x0) * (y1 - y0),
+    );
+    (area, flux)
+}
+
+/// A northern hemisphere less the cap a box standing on its pole cuts out:
+/// a hole of four arcs of the walls' circles winding the axis, the pole 0.016
+/// radii inside one wall (a ball cut by an axial post). Read against
+/// [`rectangle_cap`], in and over the trim budget (its equator one circle,
+/// or 32 arcs), from every start of the hole's wire.
+///
+/// Over the budget the partition samples must carry each arc's junction as
+/// the in-budget sampler does: without them the hole read on its chords
+/// alone, 4.4e-5 of its area short near the pole, and a 32-segment ball less
+/// a post measured 1.26e-3 low (`a ∖ b`, R 9.23). A hole closed at the pole
+/// reads `u` from its first sample, up to two periods from the cap's window:
+/// it must be moved by whole periods to the window before its vertices break
+/// `u`, or a 3-radian cell crosses the rim's kinks (the area 7.6e-4 of the
+/// cap off at order 8, 2.3e-4 at order 20).
+#[test]
+fn polar_hole_reads_its_arcs_wherever_its_wire_starts() {
+    // The box's footprint in radii: x across the pole, the pole close to
+    // the `y0` wall.
+    let rect = [-0.168_207, 0.279_195, -0.016_321, 0.431_081];
+    for count in [1, 32] {
+        for start in 0..4 {
+            for radius in [0.01, 100.0] {
+                for placed in [false, true] {
+                    let what = format!(
+                        "{count} equator arcs, start {start}, radius {radius}, placed {placed}"
+                    );
+                    polar_hole_case(count, start, radius, placed, rect, &what);
+                }
+            }
+        }
+    }
+}
+
+/// One case of [`polar_hole_reads_its_arcs_wherever_its_wire_starts`].
+fn polar_hole_case(
+    count: usize,
+    start: usize,
+    radius: f64,
+    placed: bool,
+    rect: [f64; 4],
+    what: &str,
+) {
+    let m = if placed {
+        Mat4::translation(10.0 * radius, -7.0 * radius, 3.0 * radius)
+            * Mat4::rotation_x(0.37)
+            * Mat4::rotation_z(0.23)
+    } else {
+        Mat4::identity()
+    };
+    let (mut topo, face, center, axis) = fixture(radius, 0.0, None, true, count, placed);
+    let [x0, x1, y0, y1] = rect.map(|c| c * radius);
+    let top = |x: f64, y: f64| Point3::new(x, y, (radius * radius - x * x - y * y).sqrt());
+    // Clockwise seen from the pole: the hole runs against the equator.
+    let corners = [top(x0, y0), top(x0, y1), top(x1, y1), top(x1, y0)];
+    let walls = [
+        Point3::new(x0, 0.0, 0.0),
+        Point3::new(0.0, y1, 0.0),
+        Point3::new(x1, 0.0, 0.0),
+        Point3::new(0.0, y0, 0.0),
+    ];
+    let vertices: Vec<_> = corners
+        .iter()
+        .map(|&p| topo.add_vertex(Vertex::new(m.mul_point(p), 1e-7 * radius)))
+        .collect();
+    let mut uses: Vec<_> = (0..4)
+        .map(|i| {
+            let (a, b, c) = (corners[i], corners[(i + 1) % 4], walls[i]);
+            let circle = Circle3D::new(
+                m.mul_point(c),
+                direction(m, (a - c).cross(b - c)),
+                (a - c).length(),
+            )
+            .unwrap();
+            let t0 = circle.project(m.mul_point(a));
+            let mut t1 = circle.project(m.mul_point(b));
+            if t1 <= t0 {
+                t1 += TAU;
+            }
+            let mut edge = Edge::new(
+                vertices[i],
+                vertices[(i + 1) % 4],
+                EdgeCurve::Circle(circle),
+            );
+            edge.set_trim(Some((t0, t1)));
+            OrientedEdge::new(topo.add_edge(edge), true)
+        })
+        .collect();
+    uses.rotate_left(start);
+    let hole = topo.add_wire(Wire::new(uses, true).unwrap());
+    let outer = topo.face(face).unwrap().outer_wire();
+    topo.set_face_boundary_wires(face, outer, vec![hole])
+        .unwrap();
+
+    let over = super::super::check_trim_point_budget(&topo, topo.face(face).unwrap()).is_err();
+    assert_eq!(over, count > 1, "{what}");
+    if over {
+        let samples = prepared(&topo, face).unwrap();
+        let n = super::super::TRIM_SAMPLES;
+        assert_eq!(samples.outer_junctions, [0], "{what}");
+        assert_eq!(samples.holes.len(), 1, "{what}");
+        assert_eq!(samples.holes[0].1, [0, n, 2 * n, 3 * n], "{what}");
+    }
+
+    let (cap, cap_flux) = rectangle_cap(radius, [x0, x1, y0, y1]);
+    let area = 2.0 * PI * radius * radius - cap;
+    let local_flux = Vec3::new(0.0, 0.0, PI * radius * radius) - cap_flux;
+    let flux = direction(m, Vec3::new(1.0, 0.0, 0.0)) * local_flux.x()
+        + direction(m, Vec3::new(0.0, 1.0, 0.0)) * local_flux.y()
+        + axis * local_flux.z();
+    // About the pole, `(p − pole) · n = r (1 − n · axis)`.
+    let pole = center + axis * radius;
+    let volume = radius * (area - local_flux.z()) / 3.0;
+    // A thousandth of the error either defect left.
+    let bound = 2e-7 * cap;
+    for order in [8, 16, 20] {
+        let (reading, vector_area) =
+            super::super::integrate_face_fixed_flux_about(&topo, face, order, pole).unwrap();
+        assert!(
+            (reading.area - area).abs() <= bound,
+            "{what}, order {order}: area {} vs {area}",
+            reading.area
+        );
+        assert!(
+            (reading.volume - volume).abs() <= bound * radius,
+            "{what}, order {order}: volume {} vs {volume}",
+            reading.volume
+        );
+        assert!(
+            (vector_area.unwrap() - flux).length() <= bound,
+            "{what}, order {order}: vector area {vector_area:?} vs {flux:?}"
+        );
+    }
+    let reading = super::super::integrate_face_about(
+        &topo,
+        face,
+        &super::super::PropertiesOptions::default(),
+        pole,
+    )
+    .unwrap();
+    assert!(
+        (reading.area - area).abs() <= bound && (reading.volume - volume).abs() <= bound * radius,
+        "{what}: default rule area {} vs {area}, volume {} vs {volume}",
+        reading.area,
+        reading.volume
+    );
+}

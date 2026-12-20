@@ -23,6 +23,7 @@
 
 #![allow(clippy::missing_errors_doc)]
 
+use crate::json_out::PutJson as _;
 use serde_json::{Map, Value};
 use tsify::Tsify as _;
 use wasm_bindgen::prelude::*;
@@ -88,55 +89,52 @@ pub fn parse_transform_matrix_json(value: &serde_json::Value) -> Result<Mat4, St
 /// Render a [`TransformReport`] into the envelope's details map.
 pub fn report_details(report: &TransformReport) -> Map<String, Value> {
     let mut details = Map::new();
-    details.insert(
-        "quality".into(),
-        Value::from(match report.quality {
+    details.put(
+        "quality",
+        match report.quality {
             remus_operations::transform::TransformQuality::Exact => QUALITY_EXACT,
             remus_operations::transform::TransformQuality::Approximate => QUALITY_APPROXIMATE,
-        }),
+        },
     );
-    details.insert("determinant".into(), Value::from(report.determinant));
-    details.insert(
-        "orientationReversed".into(),
-        Value::from(report.orientation_reversed),
-    );
-    details.insert("similarity".into(), Value::from(report.similarity));
-    details.insert(
-        "carrierChanges".into(),
+    details.put("determinant", report.determinant);
+    details.put("orientationReversed", report.orientation_reversed);
+    details.put("similarity", report.similarity);
+    details.put(
+        "carrierChanges",
         report
             .face_changes
             .iter()
             .map(|change| {
-                serde_json::json!({
+                crate::json_out::json_object!({
                     "face": face_id_to_u32(change.face),
                     "from": change.from,
                     "to": change.to,
                     "method": change.method.as_str(),
                 })
             })
-            .collect(),
+            .collect::<Value>(),
     );
-    details.insert(
-        "edgeChanges".into(),
+    details.put(
+        "edgeChanges",
         report
             .edge_changes
             .iter()
             .map(|change| {
-                serde_json::json!({
+                crate::json_out::json_object!({
                     "edge": edge_id_to_u32(change.edge),
                     "from": change.from,
                     "to": change.to,
                 })
             })
-            .collect(),
+            .collect::<Value>(),
     );
-    details.insert(
-        "fittedFaces".into(),
+    details.put(
+        "fittedFaces",
         report
             .fitted_faces
             .iter()
             .map(|fit| {
-                serde_json::json!({
+                crate::json_out::json_object!({
                     "face": face_id_to_u32(fit.face),
                     "from": fit.from,
                     "method": fit.method,
@@ -146,12 +144,9 @@ pub fn report_details(report: &TransformReport) -> Map<String, Value> {
                     "checkPoints": fit.check_points,
                 })
             })
-            .collect(),
+            .collect::<Value>(),
     );
-    details.insert(
-        "controlPoints".into(),
-        Value::from(report.control_points_total),
-    );
+    details.put("controlPoints", report.control_points_total);
     details
 }
 
@@ -313,7 +308,7 @@ fn enrich_exact_only_refusal(
         return error.with_detail(
             "fittedFaces",
             Value::Array(vec![
-                serde_json::json!({"face": face_id_to_u32(face), "from": "sphere"}),
+                crate::json_out::json_object!({"face": face_id_to_u32(face), "from": "sphere"}),
             ]),
         );
     }
@@ -337,7 +332,7 @@ fn enrich_exact_only_refusal(
             )
         })
         .map(|plan| {
-            serde_json::json!({
+            crate::json_out::json_object!({
                 "face": face_id_to_u32(plan.face),
                 "from": plan.from,
             })

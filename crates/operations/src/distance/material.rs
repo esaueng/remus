@@ -13,6 +13,7 @@ use remus_topology::solid::SolidId;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod interference;
 mod point;
+mod revolved;
 pub use point::{point_to_material_distance, points_to_material_distance};
 
 #[cfg(test)]
@@ -61,6 +62,11 @@ fn prepared_distance(
                 return Ok(common(p));
             }
         }
+    }
+    // Cylinders, frustums and cones on parallel axes have a closed-form
+    // minimum. Settle them before the iterative interior search.
+    if let Some(hit) = revolved::parallel_pair(topo, a, b)? {
+        return Ok(hit);
     }
     if let Some(p) = shared_interior(a, b) {
         return Ok(common(p));
