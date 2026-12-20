@@ -1088,6 +1088,36 @@ fn cone_boundary_or_sampled<const AREA_ONLY: bool>(
     Ok(sampled)
 }
 
+/// A sector's two rulings arrive at the same apex at distinct longitudes.
+/// Projecting that vertex to a single arbitrary u clips part of the sector
+/// or adds a wedge outside it.
+fn is_cone_sector(topo: &Topology, face: &Face, apex: Point3) -> Result<bool, CheckError> {
+    let edges = topo.wire(face.outer_wire())?.edges();
+    if edges.len() != 3 || !face.inner_wires().is_empty() {
+        return Ok(false);
+    }
+    let mut rulings = 0;
+    for oe in edges {
+        let edge = topo.edge(oe.edge())?;
+        match edge.curve() {
+            EdgeCurve::Line
+                if topo.vertex(edge.start())?.point() == apex
+                    || topo.vertex(edge.end())?.point() == apex =>
+            {
+                rulings += 1;
+            }
+            EdgeCurve::Circle(_) if !edge.is_closed() => {}
+            EdgeCurve::Line
+            | EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return Ok(false),
+        }
+    }
+    Ok(rulings == 2)
+}
+
 /// Whether the spherical face consists of two nested native circular sections
 /// that the face integrator measures in the cuts' own frames.
 ///
@@ -1400,7 +1430,7 @@ fn integrate_face_impl(
             // Keep the apex as a pole segment in this single chart. A second
             // shortest-step unwrap collapses that segment and integrates the
             // whole rectangular cone band, including the side-wall notch.
-            if polar_notch {
+            if polar_notch || is_cone_sector(topo, face, s.apex())? {
                 if let Some(polar) = outline.and_then(|outline| {
                     crate::classify::boundary::insert_pole_segments(
                         &outline.points,

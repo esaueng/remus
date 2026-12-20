@@ -66,8 +66,8 @@ fn is_cone_rim_chord(surface: &FaceSurface, start: Point3, end: Point3, deflecti
 /// LOCALLY at the requested deflection instead of pulled from the solid
 /// tessellation's shared edge pool, so the `tessellate(topo, face, defl)`
 /// route (which feeds `classify_point`'s meshes) gets the same watertight
-/// wavy-band handling as the solid path. Returns `Ok(None)` when the face is
-/// not a two-full-winding-rim band; the caller falls back.
+/// wavy-band handling as the solid path. Also accepts a cone with a
+/// single rim fanning to the apex. Otherwise the caller falls back.
 pub(super) fn tessellate_band_face_local(
     topo: &Topology,
     face_data: &remus_topology::face::Face,
@@ -142,6 +142,12 @@ pub(super) fn tessellate_band_face_local(
         by_vertex.entry(sv).or_default().push(j);
         by_vertex.entry(ev).or_default().push(j);
     }
+    // A lone open arc can be a sector rim. The fan checks both rulings
+    // and their common apex before emitting any triangles.
+    let sector = wire.edges().len() == 3
+        && matches!(face_data.surface(), FaceSurface::Cone(_))
+        && matches!(curved.as_slice(), [(id, a, b)] if a != b
+            && matches!(topo.edge(*id)?.curve(), EdgeCurve::Circle(_)));
     let mut used = vec![false; curved.len()];
     let mut cycles: Vec<Vec<usize>> = Vec::new();
     for start in 0..curved.len() {
@@ -168,7 +174,7 @@ pub(super) fn tessellate_band_face_local(
             cycle.push(next);
             closed = at == origin;
         }
-        if !closed {
+        if !closed && !sector {
             return Ok(None);
         }
         cycles.push(cycle);
@@ -189,14 +195,21 @@ pub(super) fn tessellate_band_face_local(
                         reason: "cone face mesh exceeds index capacity".into(),
                     }
                 })?;
-                let id = *points
-                    .entry(point_merge_key(point, MERGE_GRID))
-                    .or_insert_with(|| {
-                        mesh.positions.push(point);
-                        let (u, v) = project(point);
-                        mesh.normals.push(surf_normal(u, v));
-                        next
-                    });
+                // Sampled endpoints are the exact topological vertices.
+                // A grid weld could collapse adjacent samples on a small
+                // sector, causing the fan to decline and the UV box to leak.
+                let key = if sector {
+                    let [x, y, z] = point.0.map(|v| v.to_bits().cast_signed());
+                    (x, y, z)
+                } else {
+                    point_merge_key(point, MERGE_GRID)
+                };
+                let id = *points.entry(key).or_insert_with(|| {
+                    mesh.positions.push(point);
+                    let (u, v) = project(point);
+                    mesh.normals.push(surf_normal(u, v));
+                    next
+                });
                 ids.push(id);
             }
             pool.insert(oriented.edge().index(), ids);
@@ -880,7 +893,8 @@ pub(super) fn tessellate_cone_apex_fan_shared(
 
     // A connected, monotone full-turn rim can include exact rational
     // side-wall sections. Its generators still fan to the same apex.
-    // Distinct sector generators and reversing rims must decline.
+    // A sector has an open circular rim and two distinct rulings to
+    // the same apex. Keep the shared arc order and leave that fan open.
     let wire = topo.wire(face_data.outer_wire())?;
     let mut seam_edge_indices = Vec::new();
     let mut rim = Vec::new();
@@ -922,16 +936,24 @@ pub(super) fn tessellate_cone_apex_fan_shared(
         }
         rim.extend(ordered.into_iter().skip(usize::from(!rim.is_empty())));
     }
-    if seam_uses.len() != 2
-        || seam_uses[0].edge() != seam_uses[1].edge()
-        || seam_uses[0].is_forward() == seam_uses[1].is_forward()
-    {
+    let [first, second] = seam_uses.as_slice() else {
         return Ok(false);
+    };
+    let sector = first.edge() != second.edge();
+    if sector {
+        if wire.edges().len() != 3
+            || needs_winding_check
+            || rim.len() < 2
+            || rim.first() == rim.last()
+        {
+            return Ok(false);
+        }
+    } else {
+        if first.is_forward() == second.is_forward() || rim.len() < 4 || rim.first() != rim.last() {
+            return Ok(false);
+        }
+        rim.pop();
     }
-    if rim.len() < 4 || rim.first() != rim.last() {
-        return Ok(false);
-    }
-    rim.pop();
     if rim.iter().any(|&g| (g as usize) >= merged.positions.len()) {
         return Ok(false);
     }
@@ -993,17 +1015,34 @@ pub(super) fn tessellate_cone_apex_fan_shared(
         return Ok(false);
     }
 
-    // Order the rim by its angle around the cone axis so consecutive pairs are
-    // adjacent on the circle. The ids are distinct, so an unstable sort is both
-    // equivalent and cheaper (no merge buffer, less codegen).
-    // ties: rim vertices at one angle tie, and their order picks the consecutive pairs.
-    #[allow(clippy::disallowed_methods)]
-    rim.sort_unstable_by(|&a, &b| {
-        let ua = cone.project_point(merged.positions[a as usize]).0;
-        let ub = cone.project_point(merged.positions[b as usize]).0;
-        ua.partial_cmp(&ub).unwrap_or(std::cmp::Ordering::Equal)
-    });
-
+    if sector {
+        // Each end must be joined directly to the tip. An intermediate
+        // sample on a ruling would leave a T-junction on the neighbour.
+        let other = |edge: &OrientedEdge| match *edge_global_indices
+            .get(&edge.edge().index())?
+            .as_slice()
+        {
+            [a, b] if a == apex_gid => Some(b),
+            [a, b] if b == apex_gid => Some(a),
+            _ => None,
+        };
+        let ends = (other(first), other(second));
+        let (start, end) = (rim.first().copied(), rim.last().copied());
+        if ends != (start, end) && ends != (end, start) {
+            return Ok(false);
+        }
+    } else {
+        // Order the rim by its angle around the cone axis so consecutive pairs are
+        // adjacent on the circle. The ids are distinct, so an unstable sort is both
+        // equivalent and cheaper (no merge buffer, less codegen).
+        // ties: rim vertices at one angle tie, and their order picks the consecutive pairs.
+        #[allow(clippy::disallowed_methods)]
+        rim.sort_unstable_by(|&a, &b| {
+            let ua = cone.project_point(merged.positions[a as usize]).0;
+            let ub = cone.project_point(merged.positions[b as usize]).0;
+            ua.partial_cmp(&ub).unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
     // Emit default-oriented (non-reversed) triangles, matching the convention
     // of `tessellate_analytic`; `tessellate_face_with_shared_edges` applies the
     // face's `is_reversed` flip afterwards.
@@ -1012,7 +1051,7 @@ pub(super) fn tessellate_cone_apex_fan_shared(
     // failure this path exists to prevent.
     let n = rim.len();
     let mut tris: Vec<u32> = Vec::with_capacity(n * 3);
-    for i in 0..n {
+    for i in 0..(n - usize::from(sector)) {
         let (a, b, c) = (rim[i], rim[(i + 1) % n], apex_gid);
         let (pa, pb, pc) = (
             merged.positions[a as usize],
