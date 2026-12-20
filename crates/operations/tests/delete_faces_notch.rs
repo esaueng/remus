@@ -189,24 +189,33 @@ fn transposed_roof_on_a_reversed_face_keeps_the_shared_edge_orientation() {
 // A quadratic span between two double knots. The peak at the open
 // boundary is hidden in the cut. Its height falls linearly to zero at y=10.
 fn curved_notch(bow: f64, reverse: bool) -> (Topology, SolidId) {
+    quadratic_notch(&[(20., bow)], &[], reverse)
+}
+
+fn quadratic_notch(interior: &[(f64, f64)], knots: &[f64], reverse: bool) -> (Topology, SolidId) {
     let (mut topo, solid) = notch(10., 0., false);
     let roof = solid_faces(&topo, solid)
         .unwrap()
         .into_iter()
         .find(|&f| matches!(topo.face(f).unwrap().surface(), FaceSurface::Nurbs(_)))
         .unwrap();
-    let xs = [0., 5., 10., 20., 30., 35., 40.];
+    let mut xs = vec![(0., 0.), (5., 0.), (10., 0.)];
+    xs.extend_from_slice(interior);
+    xs.extend([(30., 0.), (35., 0.), (40., 0.)]);
+    let mut u = vec![0., 0., 0., 0.25, 0.25];
+    u.extend_from_slice(knots);
+    u.extend([0.75, 0.75, 1., 1., 1.]);
     let mut net: Vec<Vec<_>> = xs
         .iter()
-        .enumerate()
-        .map(|(i, &x)| {
+        .map(|&(x, bow)| {
             [0., 10., 20., 30., 40.]
                 .into_iter()
-                .map(|y| Point3::new(x, y, if i == 3 && y < 1. { 10. + bow } else { 10. }))
+                .map(|y| Point3::new(x, y, if y < 1. { 10. + bow } else { 10. }))
                 .collect()
         })
         .collect();
     if reverse {
+        u = u.into_iter().rev().map(|k| 1. - k).collect();
         net.reverse();
         for row in &mut net {
             row.reverse();
@@ -215,10 +224,10 @@ fn curved_notch(bow: f64, reverse: bool) -> (Topology, SolidId) {
     let s = NurbsSurface::new(
         2,
         1,
-        vec![0., 0., 0., 0.25, 0.25, 0.75, 0.75, 1., 1., 1.],
+        u,
         vec![0., 0., 0.25, 0.5, 0.75, 1., 1.],
         net,
-        vec![vec![1.; 5]; 7],
+        vec![vec![1.; 5]; xs.len()],
     )
     .unwrap();
     topo.face_mut(roof)
@@ -316,4 +325,64 @@ fn transpose_roof(topo: &mut Topology, solid: SolidId) {
     let face = topo.face_mut(roof).unwrap();
     face.set_surface(FaceSurface::Nurbs(surface));
     face.set_reversed(!face.is_reversed());
+}
+
+#[test]
+fn step_notch_preserves_nonuniform_spans_and_their_parameter_direction() {
+    for (reverse, transpose) in [(false, false), (true, false), (false, true), (true, true)] {
+        // Greville abscissae give x linear in the parameter. The two
+        // heights make different quadratics on either side of the knot.
+        let (native, source) = quadratic_notch(&[(12.5, 1.), (22.5, 3.)], &[0.375], reverse);
+        let mut topo = Topology::new();
+        let solid = read_step(&write_step(&native, &[source]).unwrap(), &mut topo).unwrap()[0];
+        if transpose {
+            transpose_roof(&mut topo, solid);
+        }
+        let selected = selection(&topo, solid);
+        let out = delete_faces(&mut topo, solid, &selected).unwrap();
+        assert_eq!(out.route, DeleteRoute::Closure);
+        let curves = solid_edges(&topo, out.solid)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| {
+                if let remus_topology::edge::EdgeCurve::NurbsCurve(c) =
+                    topo.edge(e).unwrap().curve()
+                {
+                    Some(c)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(curves.len(), 1);
+        let c = curves[0];
+        let k = if reverse { 0.625 } else { 0.375 };
+        assert_eq!(c.knots(), &[0.25, 0.25, 0.25, k, 0.75, 0.75, 0.75]);
+        assert_eq!(c.evaluate(k), Point3::new(15., 0., 11.5));
+        // Each interior quadratic basis integrates to 1/3 of the full
+        // width. The bow falls to zero linearly over depth 10.
+        let volume = solid_volume(&topo, out.solid, 0.001).unwrap();
+        assert!(
+            (volume - (16_000. + 20. * (1. + 3.) / 3. * 5.)).abs() < 0.2,
+            "{volume}"
+        );
+    }
+}
+
+#[test]
+fn refuses_a_hidden_corner_or_an_inward_control_in_a_later_span() {
+    for (interior, knots) in [
+        (vec![(15., 1.), (20., 4.), (25., 1.)], vec![0.5, 0.5]),
+        (vec![(12.5, 1.), (22.5, -12.)], vec![0.375]),
+    ] {
+        let (mut topo, solid) = quadratic_notch(&interior, &knots, false);
+        let selected = selection(&topo, solid);
+        let before = serialize_solid(&topo, solid).unwrap();
+        let error = delete_faces(&mut topo, solid, &selected).unwrap_err();
+        assert!(matches!(
+            error,
+            OperationsError::DeleteFaces(DeleteFacesError::UnsupportedNeighbour { .. })
+        ));
+        assert_eq!(before, serialize_solid(&topo, solid).unwrap());
+    }
 }

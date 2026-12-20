@@ -347,6 +347,16 @@ remaining boundary stays straight and the span bows away from the
 planar cut. Copy its controls and parameter interval directly from the
 clamped surface. No fitting or extension is involved.
 
+#### Phase 3d. Recovering a smooth multi-span boundary
+
+Tier: core (rewrites both face boundaries and records one shared edge).
+
+Between two interpolating shoulder knots, keep every internal knot,
+its multiplicity and the corresponding control points. Clamp only the
+two ends. Require at least C¹ continuity at internal knots so an unseen
+corner cannot disappear inside one edge. Apply the same hull test to
+all spans, including those away from the shoulders.
+
 Other partial rims, general rational or rotated supports outside this graph
 test, and sampled sections with certified branch counts and error bounds
 remain open.
