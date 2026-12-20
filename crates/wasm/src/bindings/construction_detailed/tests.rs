@@ -749,6 +749,31 @@ fn open_spline_profile_refuses_chorded_revolution() {
 }
 
 #[test]
+fn exact_revolution_of_a_circular_segment_requires_the_full_turn_about_its_chord() {
+    for center in [-3., 3.] {
+        let mut kernel = RemusKernel::new();
+        let arc = kernel
+            .make_circle_arc_3d(0., 0., -4., 0., 0., 4., center, 0., 0., 0., -1., 0.)
+            .unwrap();
+        let chord = kernel.make_line_edge(0., 0., 4., 0., 0., -4.).unwrap();
+        let wire = kernel.make_wire(vec![arc, chord], true).unwrap();
+        let face = kernel.make_planar_face_from_wire(wire).unwrap();
+        let before = counts(&kernel);
+        for (ox, angle) in [(0., 180.), (1e-10, 360.)] {
+            let refusal =
+                envelope(kernel.revolve_detailed_impl(face, ox, 0., 0., 0., 0., 1., angle));
+            assert_eq!(refusal["code"], "exact_only_unattainable", "{refusal}");
+            assert_eq!(counts(&kernel), before);
+        }
+        let full = envelope(kernel.revolve_detailed_impl(face, 0., 0., 0., 0., 0., 1., 360.));
+        let solid = assert_exact_success(&full, "revolve");
+        let section = 25. * 4_f64.atan2(-center) + center * 4.;
+        let expected = std::f64::consts::TAU * (center * section + 128. / 3.);
+        assert!((volume(&kernel, solid, 0.01) - expected).abs() < 1e-9 * expected);
+    }
+}
+
+#[test]
 fn analytic_arc_profile_keeps_exact_full_revolution() {
     let mut kernel = RemusKernel::new();
     let face = analytic_arc_profile_face(&mut kernel);

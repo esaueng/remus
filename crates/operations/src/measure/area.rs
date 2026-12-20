@@ -22,7 +22,8 @@ use super::helpers::{collect_solid_face_ids, collect_wire_positions};
 /// faces reduce their area to exact boundary integrals of their edges
 /// (`remus_check::properties::face_integrator::analytic_face_area`), with
 /// the order-8 Gauss quadrature of the trimmed domain as the fallback for
-/// boundaries the reduction does not qualify. NURBS faces sum the triangle areas
+/// boundaries the reduction does not qualify. Complete pole-to-pole NURBS
+/// patches also use surface quadrature. Other NURBS faces sum the triangle areas
 /// of the face's trimmed tessellation: the region bounded by the outer wire
 /// minus the inner wires, never the whole carrier patch.
 ///
@@ -102,6 +103,14 @@ fn face_area_uncached(
         | FaceSurface::Torus(_) => Ok(
             remus_check::properties::face_cache::analytic_face_area_memoized(topo, face_id, 8)?
                 .abs(),
+        ),
+        FaceSurface::Nurbs(_) if super::helpers::polar_patch(topo, face) => Ok(
+            remus_check::properties::face_integrator::integrate_face_area(
+                topo,
+                face_id,
+                super::MASS_PROPERTIES_GAUSS_ORDER,
+            )?
+            .abs(),
         ),
         // The standalone per-face mesher skins the whole carrier patch, which
         // overhangs any trimmed face (a converted box face read 144 for 100).
