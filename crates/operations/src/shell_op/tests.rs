@@ -180,6 +180,91 @@ fn shell_open_top() {
 }
 
 #[test]
+fn open_shell_requires_room_between_all_opposing_walls() {
+    use crate::primitives::make_box;
+    use remus_math::mat::Mat4;
+    let mut topo = Topology::new();
+    let up = Vec3::new(0., 0., 1.);
+    for (w, d, h, t) in [
+        // Both pairs of side walls cross and the floor rises past the opening.
+        (
+            6.553_092_719_288_192,
+            4.526_565_423_850_819,
+            3.201_104_312_269_773_5,
+            3.473_912_045_568_288,
+        ),
+        (6.5, 4.5, 3.2, 3.5),
+        (6.5, 4.5, 9., 3.5),
+        (6.5, 4.5, 9., 2.25),
+        (6.5, 4.5, 1., 1.25),
+    ] {
+        let solid = make_box(&mut topo, w, d, h).unwrap();
+        let top = find_faces_by_normal(&topo, solid, up);
+        let counts = |topo: &Topology| {
+            (
+                topo.num_vertices(),
+                topo.num_edges(),
+                topo.num_wires(),
+                topo.num_faces(),
+                topo.num_shells(),
+                topo.num_solids(),
+            )
+        };
+        let before = counts(&topo);
+        let result = shell(&mut topo, solid, t, &top);
+        assert!(
+            matches!(result, Err(crate::OperationsError::InvalidInput { .. })),
+            "{w} × {d} × {h}, wall {t}: {result:?}"
+        );
+        assert_eq!(counts(&topo), before);
+    }
+
+    let body = make_box(&mut topo, 6.5, 4.5, 3.2).unwrap();
+    let top = find_faces_by_normal(&topo, body, up);
+    let placement =
+        Mat4::translation(-23., 17., 5.) * Mat4::rotation_x(0.8) * Mat4::rotation_y(-0.4);
+    crate::transform::transform_solid(&mut topo, body, &placement).unwrap();
+    assert!(matches!(
+        shell(&mut topo, body, 3.5, &top),
+        Err(crate::OperationsError::InvalidInput { .. })
+    ));
+    let thin = shell(&mut topo, body, 2.24, &top).unwrap();
+    let volume = crate::measure::solid_volume(&topo, thin, 0.01).unwrap();
+    assert!((volume - (6.5 * 4.5 * 3.2 - 2.02 * 0.02 * 0.96)).abs() < 1e-5);
+
+    // Removing both end faces leaves no floor. Thickness can exceed the height.
+    let solid = make_box(&mut topo, 6.5, 4.5, 1.).unwrap();
+    let mut ends = find_faces_by_normal(&topo, solid, up);
+    ends.extend(find_faces_by_normal(&topo, solid, -up));
+    let sleeve = shell(&mut topo, solid, 1.25, &ends).unwrap();
+    let volume = crate::measure::solid_volume(&topo, sleeve, 0.01).unwrap();
+    assert!((volume - (6.5 * 4.5 - 4. * 2.)).abs() < 1e-9);
+}
+
+#[test]
+fn nearly_opposite_shell_walls_use_the_available_span() {
+    let mut topo = Topology::new();
+    let body = crate::primitives::make_box(&mut topo, 4.5, 10., 6.).unwrap();
+    let top = find_faces_by_normal(&topo, body, Vec3::new(0., 0., 1.));
+    let left = find_faces_by_normal(&topo, body, Vec3::new(-1., 0., 0.))[0];
+    // A small tilt of a stored normal keeps every vertex on the support
+    // within its tolerance. Only the X walls run out of room.
+    topo.face_mut(left)
+        .unwrap()
+        .set_surface(FaceSurface::Plane {
+            normal: Vec3::new(-1., 2e-17, 0.),
+            d: 0.,
+        });
+    assert!(matches!(
+        shell(&mut topo, body, 2.5, &top),
+        Err(crate::OperationsError::InvalidInput { .. })
+    ));
+    let valid = shell(&mut topo, body, 2., &top).unwrap();
+    let volume = crate::measure::solid_volume(&topo, valid, 0.01).unwrap();
+    assert!((volume - (4.5 * 10. * 6. - 0.5 * 6. * 4.)).abs() < 1e-8);
+}
+
+#[test]
 fn shell_volume_decrease() {
     let mut topo = Topology::new();
     let cube = make_unit_cube_manifold(&mut topo);

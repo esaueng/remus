@@ -279,7 +279,8 @@ impl ShellOutcomeWithEvolution {
 ///
 /// Returns [`crate::OperationsError::InvalidInput`] if `thickness` is
 /// non-positive, if a face in `open_faces` is not part of the solid, or if
-/// the offset would collapse a sphere through its own centre.
+/// the offset would collapse a sphere through its own centre, or if
+/// opposing planes of a convex opening leave no room for the hollow.
 ///
 /// Returns [`crate::OperationsError::Unsupported`] when the hollow body has
 /// no exact construction: a kept NURBS face, an opened face that is not planar, a free boundary
@@ -488,7 +489,7 @@ fn shell_with_evolution_impl(
     // gate: exact miter vertices sit at 0–5e-8 absolute across those scales,
     // while oblique/curved–curved miter misses sit at 0.0009–0.72 (thin through
     // thick). Never a fraction of the wall.
-    let carrier_bound: f64 = {
+    let diag = {
         let mut min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
         let mut max = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         let mut any = false;
@@ -508,9 +509,15 @@ fn shell_with_evolution_impl(
                 }
             }
         }
-        let diag = if any { (max - min).length() } else { thickness };
-        tol.linear.max(tol.relative * diag.max(thickness))
+        if any { (max - min).length() } else { thickness }
     };
+    let carrier_bound = tol.linear.max(tol.relative * diag.max(thickness));
+    if !open_set.is_empty()
+        && components.len() == 1
+        && planar_fold_sources.len() == face_verts.len()
+    {
+        check_open_wall_clearance(topo, &face_verts, &open_set, thickness, diag, tol)?;
+    }
 
     let mut result_specs: Vec<FaceSpec> = Vec::new();
     // In step with `result_specs`: which input face each spec derives from,
@@ -1300,6 +1307,73 @@ fn shell_with_evolution_impl(
     let quality = quality_of(&sampled, approximation);
     finish_shell(topo, solid, evolution, tol.linear, &planar_fold_sources)
         .map(|(solid, evolution)| (solid, evolution, quality))
+}
+
+/// A convex opening needs space between each pair of opposite planes.
+/// Moving both pairs of side walls past one another can leave the rim
+/// nested and its winding unchanged, even though the hollow vanished.
+fn check_open_wall_clearance(
+    topo: &Topology,
+    faces: &[(FaceId, Vec<Point3>)],
+    opened: &HashSet<usize>,
+    thickness: f64,
+    diagonal: f64,
+    tol: Tolerance,
+) -> Result<(), crate::OperationsError> {
+    // Bound this optional convexity test as for rim nesting. Inputs outside
+    // the proof continue through the existing fold checks.
+    let vertices = faces.iter().map(|(_, v)| v.len()).sum::<usize>();
+    if faces.len().saturating_mul(vertices) > MAX_RIM_CONTAINMENT_WORK {
+        return Ok(());
+    }
+    let mut planes = Vec::with_capacity(faces.len());
+    for (id, points) in faces {
+        let face = topo.face(*id)?;
+        let (FaceSurface::Plane { normal, .. }, Some(&p)) = (face.surface(), points.first()) else {
+            return Ok(());
+        };
+        for oe in topo.wire(face.outer_wire())?.edges() {
+            if !matches!(
+                topo.edge(oe.edge())?.curve(),
+                remus_topology::edge::EdgeCurve::Line
+            ) {
+                return Ok(());
+            }
+        }
+        let n = if face.is_reversed() {
+            -*normal
+        } else {
+            *normal
+        };
+        if faces
+            .iter()
+            .flat_map(|(_, v)| v)
+            .any(|&q| n.dot(q - p) > tol.linear)
+        {
+            return Ok(());
+        }
+        let inset = if opened.contains(&id.index()) {
+            0.
+        } else {
+            thickness
+        };
+        planes.push((n, p, inset * n.length()));
+    }
+    for (index, &(n, p, a)) in planes.iter().enumerate() {
+        for &(m, q, b) in &planes[..index] {
+            // At any cavity point x the combined available depth is
+            // n·(p-x) + m·(q-x) = n·(p-q) + (n+m)·(q-x).
+            // Bound the second term over the entire solid, so a slightly
+            // tilted wall can never be mistaken for an exactly parallel one.
+            let upper = n.dot(p - q) + (n + m).length() * diagonal;
+            if a + b > 0. && upper <= a + b {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason: "shell thickness leaves no room between opposing walls".into(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A disk normal to the cone axis and the corresponding cavity rim.
