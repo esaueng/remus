@@ -750,6 +750,22 @@ pub fn qualified_face_integral_volume(
     topo: &Topology,
     solid: SolidId,
 ) -> Result<Option<f64>, crate::OperationsError> {
+    // A cylinder face read on its exact trims does not depend on the order,
+    // so every order (and the refinement pass) shares one reading of it.
+    #[cfg(target_arch = "wasm32")]
+    {
+        read_face_integral_volume(topo, solid)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    remus_check::properties::face_integrator::with_fitted_edge_readings(|| {
+        read_face_integral_volume(topo, solid)
+    })
+}
+
+fn read_face_integral_volume(
+    topo: &Topology,
+    solid: SolidId,
+) -> Result<Option<f64>, crate::OperationsError> {
     let faces = remus_topology::explorer::solid_faces(topo, solid)?;
     for &fid in &faces {
         if let Some(class) = gauss_unqualified_face(topo, fid)? {
@@ -6237,6 +6253,9 @@ mod point_edge_cap_tests;
 
 #[cfg(test)]
 mod fan_chord_bound_tests;
+
+#[cfg(test)]
+mod exact_trim_reading_tests;
 
 /// B56: the mesh sums are taken about a local reference point. The public
 /// routes are covered in `tests/regress_b56_volume_local_reference.rs`; these
