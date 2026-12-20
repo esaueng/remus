@@ -2159,3 +2159,263 @@ fn tensor_rim_certificate_handles_degree_elevated_quadratic() {
     let hits = solid_ray_distances(&topo, solid, &[(pt, Z)]).unwrap();
     check(&hits[0], &[1.1875]);
 }
+
+#[test]
+fn diagonal_rays_distinguish_a_g2_setback_gap_from_a_shared_edge() {
+    let mut topo = Topology::new();
+    let corner = Point3::new(
+        13.943_538_504_655_073,
+        14.609_261_870_423_804,
+        15.338_791_809_615_696,
+    );
+    let block = make_box(&mut topo, corner.x(), corner.y(), corner.z()).unwrap();
+    let edges: Vec<_> = solid_edges(&topo, block)
+        .unwrap()
+        .into_iter()
+        .filter(|&id| {
+            let edge = topo.edge(id).unwrap();
+            [edge.start(), edge.end()]
+                .iter()
+                .any(|&v| topo.vertex(v).unwrap().point() == corner)
+        })
+        .collect();
+    let setback = 3.896_056_351_087_249;
+    let solid = remus_operations::fillet::fillet_setback_g2(
+        &mut topo,
+        block,
+        &edges,
+        1.347_381_286_136_876_4,
+        setback,
+    )
+    .unwrap();
+
+    // The sewn curve starts at the middle of the z stripe and ends on
+    // the diagonal. The two charts must store the very same rim.
+    let seam = solid_edges(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find_map(|id| {
+            let EdgeCurve::NurbsCurve(c) = topo.edge(id).unwrap().curve() else {
+                return None;
+            };
+            let start = corner - c.evaluate(0.);
+            let end = corner - c.evaluate(1.);
+            ((start.z() - setback).abs() < 1e-12
+                && (start.x() - start.y()).abs() < 1e-12
+                && (end.z() - end.x()).abs() < 1e-12
+                && (end.z() - end.y()).abs() < 1e-12)
+                .then_some(c)
+        })
+        .unwrap();
+    // Midpoints of neighbouring diagonal rays across the corner. The
+    // last two origins differ from exact symmetry by a few ulps.
+    let dir = Vec3::new(-1., -1., -1.) * (1. / 3f64.sqrt());
+    let across = Vec3::new(1., -1., 0.) * 0.5_f64.sqrt();
+    let along = Vec3::new(1., 1., -2.) * (1. / 6_f64.sqrt());
+    let step = |i: f64| 0.9 * setback * (2. * i / 23. - 1.);
+    let rays = [14., 15., 16., 17., 18., 19., 20.].map(|j| {
+        let at = |i| corner - dir * 2. + (across * step(i) + along * step(j));
+        let a = at(11.);
+        let b = at(12.);
+        (
+            Point3::new(
+                a.x().midpoint(b.x()),
+                a.y().midpoint(b.y()),
+                a.z().midpoint(b.z()),
+            ),
+            dir,
+        )
+    });
+    // Differences x-y here are exact by Sterbenz. The first five
+    // lines are in a plane separating the deliberately gapped nets. Each rim
+    // has a pole strictly on its own side, hence by positivity of the
+    // Bernstein basis neither open rim meets those lines.
+    let plane = |p: Point3| p.x() - p.y();
+    let offset = plane(corner);
+    let mut sides = Vec::new();
+    let mut gap_topo = topo.clone();
+    for id in solid_faces(&topo, solid).unwrap() {
+        let FaceSurface::Nurbs(s) = topo.face(id).unwrap().surface() else {
+            continue;
+        };
+        let mut net = s.control_points().to_vec();
+        let rim = &net[s.degree_u()];
+        if rim[0] != seam.control_points()[0] || rim.last() != seam.control_points().last() {
+            continue;
+        }
+        assert_eq!(rim, seam.control_points());
+        let sign = (plane(net[0][0]) - offset).signum();
+        // Reproduce the old independent rounding by reflecting the
+        // displaced pole across the diagonal in the opposite chart.
+        // Endpoints and the stored edge stay unchanged.
+        let last = rim.len() - 1;
+        for p in &mut net[s.degree_u()][1..last] {
+            if sign * (plane(*p) - offset) < 0. {
+                *p = Point3::new(p.y() + offset, p.x() - offset, p.z());
+            }
+        }
+        let rim = &net[s.degree_u()];
+        assert!(
+            net.iter()
+                .flatten()
+                .all(|&p| sign * (plane(p) - offset) >= 0.)
+        );
+        assert!(rim.iter().any(|&p| sign * (plane(p) - offset) > 0.));
+        sides.push(sign);
+        gap_topo
+            .face_mut(id)
+            .unwrap()
+            .set_surface(FaceSurface::Nurbs(s.with_control_points(net).unwrap()));
+    }
+    assert_eq!(sides.len(), 2);
+    assert!(sides[0] * sides[1] < 0.);
+    for ray in &rays[..5] {
+        assert_eq!(plane(ray.0).to_bits(), offset.to_bits());
+        assert!(solid_ray_distances(&gap_topo, solid, &[*ray]).is_err());
+    }
+    let hits = solid_ray_distances(&topo, solid, &rays).unwrap();
+    assert_eq!(hits.len(), rays.len());
+    let clear = solid_ray_distances(&gap_topo, solid, &rays[5..]).unwrap();
+    assert_eq!(clear.len(), 2);
+    for ((o, _), ts) in rays
+        .into_iter()
+        .zip(hits)
+        .chain(rays[5..].iter().copied().zip(clear))
+    {
+        // Independently bisect the edge in the ray plane z-x=constant.
+        let (mut lo, mut hi) = (0., 1.);
+        for _ in 0..55 {
+            let mid = (lo + hi) * 0.5;
+            let d = seam.evaluate(mid) - o;
+            if d.z() < d.x() {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let entry = (seam.evaluate(lo) - o).length();
+        assert!((o + dir * entry - seam.evaluate(lo)).length() < 1e-12);
+        check(&ts, &[entry, o.x().min(o.z()) * 3f64.sqrt()]);
+    }
+}
+
+// Two charts of z=(x-offset)², split at x=offset. Share the edge
+// and both of its vertices, with one use in each direction.
+fn joined_parabola(offset: f64) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let knots = vec![0., 0., 0., 1., 1., 1.];
+    let [a, b] = [
+        [(-1., 1.), (-0.5, 0.), (0., 0.)],
+        [(0., 0.), (0.5, 0.), (1., 1.)],
+    ]
+    .map(|row| {
+        let points = row
+            .map(|(x, z)| {
+                [0., 0.5, 1.]
+                    .map(|y| Point3::new(offset + x, y, z))
+                    .to_vec()
+            })
+            .to_vec();
+        let (s, _) = bezier_face(
+            &mut topo,
+            knots.clone(),
+            knots.clone(),
+            points,
+            vec![vec![1.; 3]; 3],
+        );
+        solid_faces(&topo, s).unwrap()[0]
+    });
+    let left = topo.face(a).unwrap().outer_wire();
+    let right = topo.face(b).unwrap().outer_wire();
+    let seam = topo.wire(left).unwrap().edges()[1].edge();
+    let edge = topo.edge(seam).unwrap();
+    let (start, end) = (edge.start(), edge.end());
+    let mut edges = topo.wire(right).unwrap().edges().to_vec();
+    let (bottom, top) = (edges[0].edge(), edges[2].edge());
+    topo.edge_mut(bottom).unwrap().set_start(start);
+    topo.edge_mut(top).unwrap().set_start(end);
+    edges[3] = OrientedEdge::new(seam, false);
+    let joined = topo.add_wire(Wire::new(edges, true).unwrap());
+    topo.set_face_boundary_wires(b, joined, vec![]).unwrap();
+    let shell = topo.add_shell(Shell::new(vec![a, b]).unwrap());
+    let solid = topo.add_solid(Solid::new(shell, vec![]));
+    (topo, solid)
+}
+
+#[test]
+fn sewn_parabola_keeps_transverse_roots_and_refuses_tangency() {
+    let (topo, solid) = joined_parabola(0.);
+    for x in [-1e-5, -1e-11, 0., 1e-11, 1e-5] {
+        let down = (Point3::new(x, 0.5, 1.), -Z);
+        let miss = (Point3::new(x, -1e-6, 1.), -Z);
+        let hits = solid_ray_distances(&topo, solid, &[down, miss]).unwrap();
+        check(&hits[0], &[1. - x * x]);
+        check(&hits[1], &[]);
+    }
+    // z=x/2 crosses the seam and then the right chart at x=1/2.
+    let d = X + Z * 0.5;
+    let ray = (Point3::new(-1., 0.5, -0.5), d);
+    let hits = solid_ray_distances(&topo, solid, &[ray]).unwrap();
+    check(&hits[0], &[d.length(), 1.5 * d.length()]);
+    for ambiguous in [
+        (Point3::new(-1., 0.5, 0.), X),
+        (Point3::new(0., 0., 1.), -Z),
+    ] {
+        assert!(solid_ray_distances(&topo, solid, &[ambiguous]).is_err());
+    }
+}
+
+#[test]
+fn nearby_or_unpaired_parabola_rims_do_not_certify_a_crossing() {
+    let (mut topo, solid) = joined_parabola(0.);
+    let faces = solid_faces(&topo, solid).unwrap();
+    let ray = (Point3::new(0., 0.5, 1.), -Z);
+    let single = topo.add_shell(Shell::new(vec![faces[0]]).unwrap());
+    let sheet = topo.add_solid(Solid::new(single, vec![]));
+    assert!(solid_ray_distances(&topo, sheet, &[ray]).is_err());
+
+    // Still inside the chart's tight side certificate, but the second
+    // surface now has a real gap to the edge at its middle pole.
+    let FaceSurface::Nurbs(s) = topo.face(faces[1]).unwrap().surface() else {
+        unreachable!()
+    };
+    let mut net = s.control_points().to_vec();
+    net[0][1] = net[0][1] + X * 1e-11;
+    let displaced = s.with_control_points(net).unwrap();
+    topo.face_mut(faces[1])
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(displaced));
+    assert!(solid_ray_distances(&topo, solid, &[ray]).is_err());
+    let away = (Point3::new(-0.5, 0.5, 1.), -Z);
+    check(
+        &solid_ray_distances(&topo, solid, &[away]).unwrap()[0],
+        &[0.75],
+    );
+}
+
+#[test]
+fn one_ulp_seam_displacement_does_not_weld_two_charts() {
+    let ray = (Point3::new(1., 0.5, 1.), -Z);
+    for x in [1., 1.0_f64.next_down(), 1.0_f64.next_up()] {
+        let (mut topo, solid) = joined_parabola(1.);
+        let right = solid_faces(&topo, solid).unwrap()[1];
+        let FaceSurface::Nurbs(s) = topo.face(right).unwrap().surface() else {
+            unreachable!()
+        };
+        let mut net = s.control_points().to_vec();
+        net[0][1] = Point3::new(x, 0.5, 0.);
+        let displaced = s.with_control_points(net).unwrap();
+        topo.face_mut(right)
+            .unwrap()
+            .set_surface(FaceSurface::Nurbs(displaced));
+        let result = solid_ray_distances(&topo, solid, &[ray]);
+        // At y=1/2 the right rim is halfway from 1 to x. Moving
+        // left gives a second root in the right interior, moving right
+        // opens a gap. Neither admits a continuous joined proof.
+        if x.to_bits() == 1_f64.to_bits() {
+            check(&result.unwrap()[0], &[1.]);
+        } else {
+            assert!(result.is_err(), "x={x:?}, {result:?}");
+        }
+    }
+}

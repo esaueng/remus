@@ -15,6 +15,7 @@ use remus_math::surfaces::ToroidalSurface;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point2, Point3, Vec3};
 use remus_topology::Topology;
+use remus_topology::adjacency::AdjacencyIndex;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
 use remus_topology::explorer::solid_faces;
 use remus_topology::face::{FaceId, FaceSurface};
@@ -72,28 +73,43 @@ pub fn solid_ray_distances(
     }
     let bvh = Bvh::build(&bounds);
     let mut candidates = Vec::new();
+    let mut adjacency = None;
     rays.iter()
         .map(|&(origin, direction)| {
             let ray = Ray::new(origin, direction)?;
             bvh.query_ray_into(origin, ray.unit, &mut candidates);
             let mut distances = Vec::new();
+            let mut accept = |t: f64, face: Option<(FaceId, &Trim<'_>)>| {
+                if !t.is_finite() {
+                    return Err(refused("non-finite ray distance"));
+                }
+                if t > 0.0 {
+                    let point = origin + ray.unit * t;
+                    if !point.0.into_iter().all(f64::is_finite) {
+                        return Err(refused("non-finite ray hit"));
+                    }
+                    if let Some((id, trim)) = face
+                        && !trim.contains(topo, id, point, t, &ray)?
+                    {
+                        return Ok(());
+                    }
+                    distances.push(t);
+                }
+                Ok(())
+            };
+            let mut seams = Vec::new();
             for &index in candidates.iter().chain(&mandatory) {
                 let (id, surface, trim) = &faces[index];
-                ray.intersect(topo, *id, surface, trim, |t| {
-                    if !t.is_finite() {
-                        return Err(refused("non-finite ray distance"));
-                    }
-                    if t > 0.0 {
-                        let point = origin + ray.unit * t;
-                        if !point.0.into_iter().all(f64::is_finite) {
-                            return Err(refused("non-finite ray hit"));
-                        }
-                        if trim.contains(topo, *id, point, t, &ray)? {
-                            distances.push(t);
-                        }
-                    }
-                    Ok(())
+                ray.intersect(topo, *id, surface, trim, &mut seams, |t| {
+                    accept(t, Some((*id, trim)))
                 })?;
+            }
+            if !seams.is_empty() {
+                let index = match &adjacency {
+                    Some(index) => index,
+                    None => adjacency.insert(AdjacencyIndex::build(topo, solid)?),
+                };
+                patches::joined_hits(index, seams, |t| accept(t, None))?;
             }
             distances.compact_sort_unstable_by(f64::total_cmp);
             Ok(distances)
@@ -189,6 +205,7 @@ impl Ray {
         id: FaceId,
         surface: &FaceSurface,
         trim: &Trim<'_>,
+        seams: &mut Vec<patches::Seam>,
         mut accept: impl FnMut(f64) -> Result<(), CheckError>,
     ) -> Result<(), CheckError> {
         let (o, d) = (self.origin, self.unit);
@@ -249,7 +266,10 @@ impl Ray {
                 let Trim::Patch(section) = trim else {
                     return Err(refused("invalid patch trim"));
                 };
-                return patches::intersect(self, s, *section, accept);
+                if let Some(rim) = patches::intersect(self, s, *section, accept)? {
+                    seams.push(rim.bind(topo, id, s, self)?);
+                }
+                return Ok(());
             }
         };
         for &hit in roots.iter() {
@@ -2384,7 +2404,9 @@ fn rational_wall_keeps_the_short_endpoint_factor() -> Result<(), CheckError> {
 /// or sampled trim is used to decide membership.
 mod patches {
     use super::super::spherical_trim_math::{I, difference, dot, norm1, scale, sub, vector};
-    use super::{CheckError, EdgeCurve, FaceId, Ray, Tolerance, Topology, refused};
+    use super::{
+        AdjacencyIndex, CheckError, EdgeCurve, EdgeId, FaceId, Ray, Tolerance, Topology, refused,
+    };
     use remus_geometry::convert::circle_to_nurbs_with_segments;
     use remus_math::curves2d::Curve2D;
     use remus_math::nurbs::{NurbsCurve, NurbsSurface};
@@ -3594,12 +3616,179 @@ mod patches {
         Ok(())
     }
 
+    fn unresolved() -> CheckError {
+        refused("unresolved Bézier ray boundary")
+    }
+
+    // Only one side of a complete single-span patch could meet the ray.
+    // Defer the whole patch so other roots on it are still counted once.
+    pub(super) struct Rim {
+        dominant: usize,
+        axis: usize,
+        high: bool,
+        span: TensorSpan,
+        travel: I,
+    }
+
+    pub(super) struct Seam {
+        face: FaceId,
+        edge: EdgeId,
+        exact: bool,
+        span: TensorSpan,
+        travel: I,
+    }
+
+    impl Rim {
+        pub(super) fn bind(
+            self,
+            topo: &Topology,
+            face: FaceId,
+            s: &NurbsSurface,
+            ray: &Ray,
+        ) -> Result<Seam, CheckError> {
+            // Put the rim at v=0, running in increasing edge parameter.
+            // A nearby interior root may be less than an ulp of 1
+            // from the rim, so solve from zero on separate charts.
+            let mut span = if self.axis == 0 {
+                (0..self.span[0].len())
+                    .map(|i| self.span.iter().map(|row| row[i]).collect())
+                    .collect()
+            } else {
+                self.span
+            };
+            if self.high {
+                for row in &mut span {
+                    row.reverse();
+                }
+            }
+            let last = span[0].len() - 1;
+            let side = |i| {
+                let j = if self.high { last } else { 0 };
+                let (u, v) = if self.axis == 0 { (j, i) } else { (i, j) };
+                (s.control_points()[u][v], s.weights()[u][v])
+            };
+            let mut found = None;
+            for oe in topo.wire(topo.face(face)?.outer_wire())?.edges() {
+                let edge = topo.edge(oe.edge())?;
+                let EdgeCurve::NurbsCurve(c) = edge.curve() else {
+                    continue;
+                };
+                if c.degree() + 1 != span.len()
+                    || edge.strict_domain().ok() != Some((0., 1.))
+                    || topo.vertex(edge.start())?.point() != side(0).0
+                    || topo.vertex(edge.end())?.point() != side(span.len() - 1).0
+                {
+                    continue;
+                }
+                // Same basis and weights. Only adjacent rounding of a
+                // coordinate is allowed, within the existing side proof.
+                let mut exact = true;
+                for (i, &q) in c.control_points().iter().enumerate() {
+                    let (p, w) = side(i);
+                    if c.weights()[i].to_bits() != w.to_bits()
+                        || norm1(difference(p, q)).hi > Tolerance::tight().linear
+                        || (0..3).any(|k| q.0[k] < p.0[k].next_down() || q.0[k] > p.0[k].next_up())
+                    {
+                        return Err(unresolved());
+                    }
+                    exact &= p == q;
+                }
+                if found.replace((oe.edge(), exact)).is_some() {
+                    return Err(unresolved());
+                }
+            }
+            let (edge, exact) = found.ok_or_else(unresolved)?;
+            // A rim can miss a ray by less than the rounding error in
+            // either projected product. Enclose their exact difference
+            // before multiplying by the weight, on this column only.
+            let k = self.dominant;
+            let d = ray.scaled.0;
+            let o = ray.origin.0;
+            for (i, row) in span.iter_mut().enumerate() {
+                let (p, w) = side(i);
+                for (j, value) in row[0][..2].iter_mut().enumerate() {
+                    if away(*value) {
+                        continue;
+                    }
+                    let l = (k + j + 1) % 3;
+                    let mut terms = super::Terms::default();
+                    for (x, y) in [(p.0[l], d[k]), (-o[l], d[k]), (-p.0[k], d[l]), (o[k], d[l])] {
+                        terms.product(x, y).ok_or_else(unresolved)?;
+                    }
+                    *value = terms
+                        .0
+                        .into_iter()
+                        .fold(I::point(0.), |a, x| a.add(I::point(x)))
+                        .mul(I::point(w));
+                }
+            }
+            Ok(Seam {
+                face,
+                edge,
+                exact,
+                span,
+                travel: self.travel,
+            })
+        }
+    }
+
+    pub(super) fn joined_hits(
+        adjacency: &AdjacencyIndex,
+        mut seams: Vec<Seam>,
+        mut accept: impl FnMut(f64) -> Result<(), CheckError>,
+    ) -> Result<(), CheckError> {
+        while let Some(mut a) = seams.pop() {
+            let at = seams
+                .iter()
+                .position(|b| b.edge == a.edge)
+                .ok_or_else(unresolved)?;
+            let mut b = seams.swap_remove(at);
+            if adjacency.faces_for_edge(a.edge).len() != 2
+                || a.face == b.face
+                || !(a.exact || b.exact)
+            {
+                return Err(unresolved());
+            }
+            if !a.exact || !b.exact {
+                // Different rims do not define a continuous map.
+                // Require both rims, including the actual edge, to lie
+                // strictly on the same side of a plane through the ray.
+                // Positive Bernstein weights then separate the entire
+                // intervening band. Solve each original span separately.
+                let clear = (0..2).any(|k| {
+                    let mut poles = a.span.iter().chain(&b.span).map(|row| row[0][k]);
+                    poles.clone().all(|x| x.lo > 0.) || poles.all(|x| x.hi < 0.)
+                });
+                if !clear {
+                    return Err(unresolved());
+                }
+                for seam in [a, b] {
+                    tensor_hits(&[seam.span], |_| false, seam.travel, &mut accept)?;
+                }
+                continue;
+            }
+            // Both columns exactly equal the authored edge. Align only
+            // the travel origins, preserving each span's own controls.
+            for left in &mut a.span {
+                left.reverse();
+            }
+            let shift = b.travel.sub(a.travel);
+            for right in &mut b.span {
+                for h in right {
+                    h[2] = h[2].add(shift.mul(h[3]));
+                }
+            }
+            tensor_hits(&[a.span, b.span], |_| false, a.travel, &mut accept)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn intersect(
         ray: &Ray,
         s: &NurbsSurface,
         domain: Domain,
         mut accept: impl FnMut(f64) -> Result<(), CheckError>,
-    ) -> Result<(), CheckError> {
+    ) -> Result<Option<Rim>, CheckError> {
         let section = match domain {
             Domain::Band(cut) => cut,
             Domain::Complete => None,
@@ -3695,6 +3884,7 @@ mod patches {
                         hi: spans.len() as f64,
                     },
                 ];
+                let mut rim = None;
                 for axis in 0..2 {
                     for side in [0., domain[axis].hi] {
                         let mut line = domain;
@@ -3718,9 +3908,21 @@ mod patches {
                             w.lo > 0. && travel.add(divide(component(2, cell), w)).hi < -2. * e.hi
                         };
                         if !clear_cut(line, 1 - axis, &excludes, &mut 128) {
-                            return Err(refused("unresolved Bézier ray boundary"));
+                            if spans.len() != 1 || rim.is_some() {
+                                return Err(unresolved());
+                            }
+                            rim = Some((axis, side > 0.));
                         }
                     }
+                }
+                if let Some((axis, high)) = rim {
+                    return Ok(Some(Rim {
+                        dominant: k,
+                        axis,
+                        high,
+                        span: spans.into_iter().next().ok_or_else(unresolved)?,
+                        travel,
+                    }));
                 }
             }
             let corner_on_ray = |[u, v]: [I; 2]| {
@@ -3745,7 +3947,8 @@ mod patches {
                     })
                 })
             };
-            return tensor_hits(&spans, corner_on_ray, travel, &mut accept);
+            tensor_hits(&spans, corner_on_ray, travel, &mut accept)?;
+            return Ok(None);
         }
         for j in starts {
             let rows = [0, 1].map(|r| {
@@ -3769,7 +3972,7 @@ mod patches {
             let last_span = j + degree + 1 == s.control_points()[0].len();
             span(&rows, travel, section, endpoint, last_span, &mut accept)?;
         }
-        Ok(())
+        Ok(None)
     }
 }
 
