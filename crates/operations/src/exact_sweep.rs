@@ -3726,6 +3726,7 @@ fn sweep_chain(
 }
 
 mod planar_path;
+pub(crate) mod spline_path;
 mod translational;
 
 pub use planar_path::{PlanarPathSegment, PlanarSection, sweep_planar_path};
