@@ -69,7 +69,8 @@ use remus_topology::wire::{OrientedEdge, Wire};
 
 use crate::analytic::edge_material_frames_at;
 use crate::blend_func::{
-    BallChordChamferBlend, BlendFunction, BlendParams, ConstRadBlend, RollingBallBlend,
+    BallChordChamferBlend, BlendContext, BlendFunction, BlendParams, ConstRadBlend,
+    RollingBallBlend,
 };
 use crate::body_edit::EditScope;
 use crate::builder_utils::{
@@ -1848,11 +1849,12 @@ fn outward_normal(topo: &Topology, face: FaceId, point: Point3) -> Option<Vec3> 
 /// [`BlendError::TrimmingFailure`] when such a seam is not crossed exactly
 /// once, a walking failure when its section does not solve, or a topology
 /// lookup failure.
-fn seam_crossings<F: BlendFunction>(
+fn seam_crossings(
     context: &MarchContext<'_>,
-    func: &F,
+    func: &dyn BlendFunction,
     sections: &mut Vec<CircSection>,
 ) -> Result<[Vec<usize>; 2], BlendError> {
+    let func = &DynBlend(func);
     let MarchContext {
         topo,
         ridge,
@@ -2008,6 +2010,53 @@ fn seam_crossings<F: BlendFunction>(
     Ok(crossings)
 }
 
+/// A blend function behind a pointer, which the march and the seam search
+/// hand their walkers.
+///
+/// Both are large and walk three blend kinds (the section-plane and rolling
+/// ball fillets and the ball-chord chamfer); through this one type they, and
+/// the walker they drive, are compiled once for all of them instead of once
+/// per kind, which keeps the browser kernel's code small. The functions'
+/// arithmetic is unchanged: each call is forwarded as is, and every one of
+/// them already reaches its supports through `dyn` surfaces.
+struct DynBlend<'a>(&'a dyn BlendFunction);
+
+impl BlendFunction for DynBlend<'_> {
+    fn validate_context(&self, ctx: &BlendContext) -> Result<(), BlendError> {
+        self.0.validate_context(ctx)
+    }
+
+    fn value(
+        &self,
+        surf1: &dyn ParametricSurface,
+        surf2: &dyn ParametricSurface,
+        params: &BlendParams,
+        ctx: &BlendContext,
+    ) -> [f64; 4] {
+        self.0.value(surf1, surf2, params, ctx)
+    }
+
+    fn jacobian(
+        &self,
+        surf1: &dyn ParametricSurface,
+        surf2: &dyn ParametricSurface,
+        params: &BlendParams,
+        ctx: &BlendContext,
+    ) -> [[f64; 4]; 4] {
+        self.0.jacobian(surf1, surf2, params, ctx)
+    }
+
+    fn section(
+        &self,
+        surf1: &dyn ParametricSurface,
+        surf2: &dyn ParametricSurface,
+        params: &BlendParams,
+        ctx: &BlendContext,
+    ) -> CircSection {
+        self.0.section(surf1, surf2, params, ctx)
+    }
+}
+
 /// What the march needs besides the blend function.
 #[derive(Clone, Copy)]
 struct MarchContext<'a> {
@@ -2027,11 +2076,12 @@ struct MarchContext<'a> {
 /// Walk the ball from the march's start to its end, handing each side over
 /// to its next face where the contact crosses onto it.
 #[allow(clippy::too_many_lines)]
-fn march<F: BlendFunction>(
+fn march(
     context: &MarchContext<'_>,
-    func: &F,
+    func: &dyn BlendFunction,
     size: f64,
 ) -> Result<March, BlendError> {
+    let func = &DynBlend(func);
     let MarchContext {
         topo,
         ridge,
