@@ -3,6 +3,7 @@
 
 use crate::MathError;
 use crate::aabb::Aabb3;
+use crate::nurbs::PlainCache;
 use crate::nurbs::basis;
 use crate::vec::{Point3, Vec3};
 
@@ -25,8 +26,9 @@ pub struct NurbsCurve {
     /// common factor cannot destabilize the perspective divide. The curve is
     /// immutable after construction, so the cache never goes stale; it is
     /// filled in `new` and lazily after deserialization.
+    /// Never dropped: it owns no memory (see [`PlainCache`]).
     #[cfg_attr(feature = "serde", serde(skip))]
-    max_weight: std::sync::OnceLock<f64>,
+    max_weight: PlainCache<f64>,
 }
 
 impl PartialEq for NurbsCurve {
@@ -89,7 +91,7 @@ impl NurbsCurve {
             knots: knots.into(),
             control_points: control_points.into(),
             weights: weights.into(),
-            max_weight: std::sync::OnceLock::new(),
+            max_weight: PlainCache::default(),
         };
         let _ = curve.max_weight();
         Ok(curve)
@@ -1207,7 +1209,7 @@ mod weight_cache_tests {
         let r = a.reversed();
         assert_eq!(r.max_weight().to_bits(), a.max_weight().to_bits());
         let mut b = a.clone();
-        b.max_weight = std::sync::OnceLock::new();
+        b.max_weight = PlainCache::default();
         assert_eq!(a, b);
         let d_a = a.derivatives(0.3, 2);
         let d_b = b.derivatives(0.3, 2);
@@ -1226,7 +1228,7 @@ mod eval_stack_oracle_tests;
 mod borrowed_validation_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::Arc;
 
     fn raw() -> NurbsCurve {
         NurbsCurve {
@@ -1234,7 +1236,7 @@ mod borrowed_validation_tests {
             knots: Arc::new(vec![0., 0., 1., 1.]),
             control_points: Arc::new(vec![Point3::new(0., 0., 0.), Point3::new(1., 2., 3.)]),
             weights: Arc::new(vec![1., 2.]),
-            max_weight: OnceLock::new(),
+            max_weight: PlainCache::default(),
         }
     }
 
