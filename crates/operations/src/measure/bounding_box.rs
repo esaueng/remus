@@ -1584,7 +1584,11 @@ mod tests {
             .iter()
             .find_map(|&f| match topo.face(f).unwrap().surface() {
                 FaceSurface::Cone(cone) => Some((f, cone.apex())),
-                _ => None,
+                FaceSurface::Plane { .. }
+                | FaceSurface::Nurbs(_)
+                | FaceSurface::Cylinder(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_) => None,
             })
             .unwrap();
         assert!(remus_check::util::cone_face_may_hold_apex(&topo, cap).unwrap());

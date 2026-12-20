@@ -1153,7 +1153,11 @@ pub fn cone_face_may_hold_apex(topo: &Topology, face_id: FaceId) -> Result<bool,
     let face = topo.face(face_id)?;
     match face.surface() {
         FaceSurface::Cone(cone) => cone_wire_may_hold_apex(topo, face.outer_wire(), cone),
-        _ => Ok(false),
+        FaceSurface::Plane { .. }
+        | FaceSurface::Nurbs(_)
+        | FaceSurface::Cylinder(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => Ok(false),
     }
 }
 
