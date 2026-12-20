@@ -16,6 +16,7 @@ mod material_witness;
 mod nary;
 #[cfg(not(target_arch = "wasm32"))]
 mod polar;
+mod separation;
 mod store_local;
 mod tangent_contact;
 mod types;
@@ -1307,6 +1308,14 @@ fn boolean_with_context_impl(
                     BooleanOp::Intersect => Ok(topo.add_empty_solid()),
                 };
             }
+            // Separated along a plane, or by a torus's hole or a spherical
+            // cavity, by a clear gap the world boxes cannot show (see
+            // `separation`): the common material is empty.
+            #[cfg(not(target_arch = "wasm32"))]
+            if op == BooleanOp::Intersect && separation::interiors_disjoint(topo, a, b, tol.linear)
+            {
+                return Ok(topo.add_empty_solid());
+            }
             let remus_math::context::FallbackPolicy::AllowApproximate { budget } = context.fallback
             else {
                 return Err(crate::OperationsError::ExactOnlyUnattainable);
@@ -1632,6 +1641,18 @@ fn boolean_with_context_impl(
         if let Some((a_box, b_box)) = bb_a.zip(bb_b)
             && aabbs_separated(&a_box, &b_box, tol.linear)
         {
+            return Ok(topo.add_empty_solid());
+        }
+        // Operands apart by a clear gap the boxes cannot show (along an
+        // oblique plane, in a torus's hole, in a spherical cavity) have an
+        // empty intersection. The pipeline below cannot prove that: an
+        // assembly that selects no faces only reports its own
+        // classification. The certificate is a lower bound past the
+        // tolerance and both operands' stored uncertainty, so touching or
+        // nearly touching operands keep this path (see `separation`).
+        #[cfg(not(target_arch = "wasm32"))]
+        if separation::interiors_disjoint(topo, a, b, tol.linear) {
+            log::debug!("Intersect short-circuited: operands are certified apart");
             return Ok(topo.add_empty_solid());
         }
     }
@@ -3089,8 +3110,24 @@ fn polyhedra_separated(
         };
         let (a_lo, a_hi) = span(&x);
         let (b_lo, b_hi) = span(&y);
-        if a_hi - b_lo < margin || b_hi - a_lo < margin {
-            return true;
+        let gap = (b_lo - a_hi).max(a_lo - b_hi);
+        if gap > -margin {
+            // The contact band only covers the usual boundary tolerance.
+            // Charge the measured offsets too, even when a trim understates
+            // its tolerance. Leave loose operands to the wider hull check.
+            let mut allowance = margin;
+            for solid in [a, b] {
+                if !max_entity_tolerance(topo, solid).is_some_and(|t| t <= linear) {
+                    return false;
+                }
+                let Some(off) = separation::planar_deviation(topo, solid) else {
+                    return false;
+                };
+                allowance -= off;
+            }
+            if gap > -allowance {
+                return true;
+            }
         }
     }
     false

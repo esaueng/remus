@@ -2855,11 +2855,14 @@ fn faces_on_own_carriers(topo: &Topology, solid: SolidId, axis: usize, r: f64) -
 /// face on the blank's own carriers), and the fuse the
 /// two lumps, valid, at every scale down to
 /// `1e-4`, either side of the tangency, through the exact-only and the
-/// default plain boolean, with the operands unchanged. The empty
-/// intersection is refused atomically, as at full scale. Before, at `7e-4`
-/// and `1e-4` the neck where the carriers touch refused every operation.
+/// default plain boolean, with the operands unchanged. The intersection, in
+/// either order, is the empty solid with nothing else added: the operands
+/// are certified apart by a clear gap past the tolerance (it was refused
+/// atomically before that certificate). Before, at `7e-4` and `1e-4` the
+/// neck where the carriers touch refused every operation.
 #[test]
 fn trimmed_clear_of_the_contact_every_operation_reads_its_lumps() {
+    let mut empty_intersections = 0;
     for scale in [1.0, 1e-2, 7e-4, 1e-4] {
         for dy in [-3e-8, 3e-8, 2e-7] {
             let mut topo = Topology::new();
@@ -2884,6 +2887,7 @@ fn trimmed_clear_of_the_contact_every_operation_reads_its_lumps() {
                         Some((lumps[0].0 + lumps[1].0, lumps[0].1 + lumps[1].1, true)),
                     ),
                     (BooleanOp::Intersect, bar, drill, None),
+                    (BooleanOp::Intersect, drill, bar, None),
                 ] {
                     let label = format!("scale {scale}, dy {dy}, {op:?}, exact-only {exact}");
                     let before = live_counts(&topo);
@@ -2946,6 +2950,19 @@ fn trimmed_clear_of_the_contact_every_operation_reads_its_lumps() {
                             );
                             assert_eq!(got.2, valid, "{label}: valid");
                         }
+                        (Ok(solid), None) => {
+                            // Newly proven: the operands are apart by
+                            // `0.0351` times the scale, far past the
+                            // tolerance, along an oblique plane. Nothing but
+                            // the empty sentinel (one shell, one solid) is
+                            // added.
+                            assert!(topo.is_empty_solid(solid), "{label}: not empty");
+                            let mut grown = before;
+                            grown[4] += 1;
+                            grown[5] += 1;
+                            assert_eq!(live_counts(&topo), grown, "{label}: the arena changed");
+                            empty_intersections += 1;
+                        }
                         (Err(OperationsError::ExactOnlyUnattainable), None) if exact => {
                             assert_eq!(live_counts(&topo), before, "{label}: the arena changed");
                         }
@@ -2965,6 +2982,10 @@ fn trimmed_clear_of_the_contact_every_operation_reads_its_lumps() {
             }
         }
     }
+    // Every intersection, at every scale and placement, in both orders and
+    // under both policies, is the certified empty solid: none falls back to
+    // the refusal arms above.
+    assert_eq!(empty_intersections, 4 * 3 * 2 * 2);
     // The invariant sees a section: the drill less the bar trimmed to
     // `x ≥ 6.8` alone, which crosses it, keeps edges on the bar's wall.
     let mut topo = Topology::new();
