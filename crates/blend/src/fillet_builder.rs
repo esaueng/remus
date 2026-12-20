@@ -793,7 +793,8 @@ impl<'a> FilletBuilder<'a> {
 /// Whether a wire lies in the arc edge's plane: every vertex of every use
 /// sits within one blend radius of the plane through the arc's start point
 /// spanned by its circle normal (`make_end_arc` always mints circles, so a
-/// line arc refuses here).
+/// line arc refuses here). An ellipse is an oblique cap's cut, which lies in
+/// that cap's plane: every vertex must lie in the ellipse's own plane.
 ///
 /// `stitch_end` searches the live body wires for a corner run through the
 /// spine-end vertex; without a plane gate it matches wall wires that merely
@@ -811,6 +812,9 @@ fn wire_in_arc_plane(
     let start_point = topo.vertex(arc_edge.start())?.point();
     // A chamfer closes its end with a straight chord: the end plane is the
     // spine's normal plane through it.
+    // How far a cap vertex may stand off the arc's plane: as far as the
+    // material the circle's section plane may reach, or, for an oblique
+    // cap's ellipse, which lies in the cap's own plane, not at all.
     let (normal, radius) = match arc_edge.curve() {
         EdgeCurve::Circle(circle) => (circle.normal(), circle.radius()),
         EdgeCurve::Line => {
@@ -820,10 +824,11 @@ fn wire_in_arc_plane(
             let end_point = topo.vertex(arc_edge.end())?.point();
             (normal, (end_point - start_point).length())
         }
-        EdgeCurve::NurbsCurve(_)
-        | EdgeCurve::Ellipse(_)
-        | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Ok(false),
+        // An oblique cap's cut across a fillet cylinder.
+        EdgeCurve::Ellipse(ellipse) => (ellipse.normal(), 0.0),
+        EdgeCurve::NurbsCurve(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            return Ok(false);
+        }
     };
     for oe in oes {
         let edge = topo.edge(oe.edge())?;
@@ -4246,6 +4251,43 @@ mod tests {
             edge.curve()
                 .evaluate_with_endpoints(f64::midpoint(range.0, range.1), start, end);
         assert!((midpoint - selected_midpoint).length() < 1e-12);
+    }
+
+    #[test]
+    fn an_oblique_caps_ellipse_takes_only_wires_in_its_plane() {
+        // A quarter of the ellipse an oblique cap cuts from a fillet cylinder
+        // (semi-axes 4 and 1) in the plane z = 0. A wire in that plane is its
+        // cap; one whose vertices stand 0.5 off it, well within the major
+        // radius, is some other face's and must not take the arc.
+        let mut topo = Topology::new();
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let ellipse =
+            remus_math::curves::Ellipse3D::with_axes(Point3::new(0.0, 0.0, 0.0), z, 4.0, 1.0, x, y)
+                .unwrap();
+        let from = topo.add_vertex(Vertex::new(Point3::new(4.0, 0.0, 0.0), 1e-7));
+        let to = topo.add_vertex(Vertex::new(Point3::new(0.0, 1.0, 0.0), 1e-7));
+        let arc = crate::builder_utils::add_certified_curve_edge(
+            &mut topo,
+            from,
+            to,
+            EdgeCurve::Ellipse(ellipse),
+            (0.0, std::f64::consts::FRAC_PI_2),
+        )
+        .unwrap();
+        let wire = |topo: &mut Topology, height: f64| {
+            let corner = topo.add_vertex(Vertex::new(Point3::new(4.0, 1.0, height), 1e-7));
+            [
+                topo.add_edge(Edge::new(from, corner, EdgeCurve::Line)),
+                topo.add_edge(Edge::new(corner, to, EdgeCurve::Line)),
+            ]
+            .map(|edge| OrientedEdge::new(edge, true))
+        };
+        let on = wire(&mut topo, 0.0);
+        let off = wire(&mut topo, 0.5);
+        assert!(wire_in_arc_plane(&topo, &on, arc, z).unwrap());
+        assert!(!wire_in_arc_plane(&topo, &off, arc, z).unwrap());
     }
 
     #[test]

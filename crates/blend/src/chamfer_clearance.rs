@@ -9,7 +9,7 @@ use remus_topology::{
     edge::{EdgeCurve, EdgeId},
 };
 
-fn edge_bound(topo: &Topology, id: EdgeId) -> Result<FiniteBound, BlendError> {
+pub fn edge_bound(topo: &Topology, id: EdgeId) -> Result<FiniteBound, BlendError> {
     let edge = topo.edge(id)?;
     let (a, b) = edge.strict_domain().map_err(|e| BlendError::InvalidInput {
         reason: format!("chamfer obstacle lacks parameter authority: {e}"),
