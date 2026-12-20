@@ -417,6 +417,41 @@ pub(super) fn quantize_point(p: Point3, resolution: f64) -> (i64, i64, i64) {
     )
 }
 
+#[derive(Clone, Copy)]
+enum AssemblyGrid {
+    Relative(f64),
+    #[cfg(not(target_arch = "wasm32"))]
+    Shared(f64),
+}
+
+impl AssemblyGrid {
+    fn key(self, p: Point3) -> (i64, i64, i64) {
+        match self {
+            Self::Relative(scale) => quantize_point(p, scale),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Shared(step) => {
+                // The cell width is a power of two. When the spacing of
+                // representable coordinates reaches that width every point
+                // is already on the grid. Store the rounded coordinate's
+                // bits, so a distant cell never saturates an integer index.
+                let cell = |v: f64| {
+                    let x = if v.abs() >= step / f64::EPSILON {
+                        v
+                    } else {
+                        (v / step).round() * step
+                    };
+                    if x == 0. {
+                        0
+                    } else {
+                        i64::from_ne_bytes(x.to_ne_bytes())
+                    }
+                };
+                (cell(p.x()), cell(p.y()), cell(p.z()))
+            }
+        }
+    }
+}
+
 /// Compute a scale-relative spatial-hash resolution from a set of vertex positions.
 ///
 /// Uses the bounding-box diagonal of the input points scaled by 1e-7 to keep
@@ -488,7 +523,7 @@ struct CopyMaps<'a> {
     /// along (a blend stripe's end sections), so it takes the arc rather
     /// than a chord across it.
     boundary_curves: &'a [BoundaryCurveOverride],
-    resolution: f64,
+    resolution: AssemblyGrid,
     tol: Tolerance,
 }
 
@@ -499,7 +534,7 @@ fn copy_vertex(
     maps: &mut CopyMaps<'_>,
 ) -> Result<VertexId, crate::OperationsError> {
     let p = topo.vertex(source)?.point();
-    let key = quantize_point(p, maps.resolution);
+    let key = maps.resolution.key(p);
     if let Some(&existing) = maps.vertex_map.get(&key) {
         return Ok(existing);
     }
@@ -613,7 +648,7 @@ fn build_polygon_wire(
     let vert_ids: Vec<VertexId> = positions
         .iter()
         .map(|p| {
-            let key = quantize_point(*p, maps.resolution);
+            let key = maps.resolution.key(*p);
             *maps
                 .vertex_map
                 .entry(key)
@@ -768,7 +803,7 @@ fn rewire_existing_face(
             }
             WireSpan::Joined { start, end } => {
                 let mut vertex_at = |topo: &mut Topology, p: Point3| {
-                    let key = quantize_point(p, maps.resolution);
+                    let key = maps.resolution.key(p);
                     *maps
                         .vertex_map
                         .entry(key)
@@ -830,7 +865,7 @@ fn build_inner_wires(
     inner_wire_specs: &[Vec<Point3>],
     vertex_map: &mut HashMap<(i64, i64, i64), VertexId>,
     edge_map: &mut HashMap<(usize, usize), EdgeId>,
-    resolution: f64,
+    resolution: AssemblyGrid,
     tol: Tolerance,
 ) -> Result<Vec<WireId>, crate::OperationsError> {
     let mut inner_wire_ids = Vec::with_capacity(inner_wire_specs.len());
@@ -843,7 +878,7 @@ fn build_inner_wires(
         let iw_vert_ids: Vec<VertexId> = iw_verts
             .iter()
             .map(|p| {
-                let key = quantize_point(*p, resolution);
+                let key = resolution.key(*p);
                 *vertex_map
                     .entry(key)
                     .or_insert_with(|| topo.add_vertex(Vertex::new(*p, tol.linear)))
@@ -1031,6 +1066,57 @@ pub(crate) fn assemble_solid_mixed_rewired(
             reason: "a restated outer wire needs a verbatim copy of its face".into(),
         });
     }
+    assemble_solid_mixed_traced(topo, face_specs, boundary_curves, rewired, tol, false, None)
+}
+
+/// For constructions that supply the same point on both sides of each seam.
+/// Keep the cell diagonal below the linear tolerance even on long solids.
+/// The caller must verify the resulting vertex count against its construction.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn assemble_solid_mixed_with_shared_vertices(
+    topo: &mut Topology,
+    face_specs: &[FaceSpec],
+    boundary_curves: &[BoundaryCurveOverride],
+    tol: Tolerance,
+) -> Result<MixedAssemblyResult, crate::OperationsError> {
+    assemble_solid_mixed_traced(
+        topo,
+        face_specs,
+        boundary_curves,
+        &RewiredOuters::default(),
+        tol,
+        false,
+        Some(AssemblyGrid::Shared(
+            (tol.linear * 0.5).log2().floor().exp2(),
+        )),
+    )
+}
+
+pub(crate) fn assemble_solid_mixed_with_boundary_history(
+    topo: &mut Topology,
+    face_specs: &[FaceSpec],
+    tol: Tolerance,
+) -> Result<MixedAssemblyResult, crate::OperationsError> {
+    assemble_solid_mixed_traced(
+        topo,
+        face_specs,
+        &[],
+        &RewiredOuters::default(),
+        tol,
+        true,
+        None,
+    )
+}
+
+fn assemble_solid_mixed_traced(
+    topo: &mut Topology,
+    face_specs: &[FaceSpec],
+    boundary_curves: &[BoundaryCurveOverride],
+    rewired: &RewiredOuters,
+    tol: Tolerance,
+    capture_boundaries: bool,
+    resolution: Option<AssemblyGrid>,
+) -> Result<MixedAssemblyResult, crate::OperationsError> {
     if boundary_curves.iter().any(|curve| {
         curve
             .start
@@ -1046,25 +1132,6 @@ pub(crate) fn assemble_solid_mixed_rewired(
             reason: "boundary override endpoints must be finite".into(),
         });
     }
-    assemble_solid_mixed_traced(topo, face_specs, boundary_curves, rewired, tol, false)
-}
-
-pub(crate) fn assemble_solid_mixed_with_boundary_history(
-    topo: &mut Topology,
-    face_specs: &[FaceSpec],
-    tol: Tolerance,
-) -> Result<MixedAssemblyResult, crate::OperationsError> {
-    assemble_solid_mixed_traced(topo, face_specs, &[], &RewiredOuters::default(), tol, true)
-}
-
-fn assemble_solid_mixed_traced(
-    topo: &mut Topology,
-    face_specs: &[FaceSpec],
-    boundary_curves: &[BoundaryCurveOverride],
-    rewired: &RewiredOuters,
-    tol: Tolerance,
-    capture_boundaries: bool,
-) -> Result<MixedAssemblyResult, crate::OperationsError> {
     // Pre-allocate topology arenas based on expected output size.
     // Typical face → ~2 unique vertices, ~3 edges, 1 wire, 1 face.
     let n = face_specs.len();
@@ -1101,14 +1168,16 @@ fn assemble_solid_mixed_traced(
         }
     }
 
-    let resolution = vertex_merge_resolution(
-        face_specs
-            .iter()
-            .flat_map(FaceSpec::vertices)
-            .copied()
-            .chain(existing_points.iter().copied()),
-        tol,
-    );
+    let resolution = resolution.unwrap_or_else(|| {
+        AssemblyGrid::Relative(vertex_merge_resolution(
+            face_specs
+                .iter()
+                .flat_map(FaceSpec::vertices)
+                .copied()
+                .chain(existing_points.iter().copied()),
+            tol,
+        ))
+    });
 
     let mut vertex_map: HashMap<(i64, i64, i64), VertexId> =
         HashMap::with_capacity_and_hasher(face_specs.len() * 4, DetState);
@@ -1256,7 +1325,7 @@ fn assemble_solid_mixed_traced(
                 let vert_ids: Vec<VertexId> = verts
                     .iter()
                     .map(|p| {
-                        let key = quantize_point(*p, resolution);
+                        let key = resolution.key(*p);
                         *vertex_map
                             .entry(key)
                             .or_insert_with(|| topo.add_vertex(Vertex::new(*p, tol.linear)))
@@ -1362,7 +1431,7 @@ fn assemble_solid_mixed_traced(
                 let vert_ids: Vec<VertexId> = verts
                     .iter()
                     .map(|p| {
-                        let key = quantize_point(*p, resolution);
+                        let key = resolution.key(*p);
                         *vertex_map
                             .entry(key)
                             .or_insert_with(|| topo.add_vertex(Vertex::new(*p, tol.linear)))
@@ -1500,7 +1569,7 @@ fn assemble_solid_mixed_traced(
                 let vert_ids: Vec<VertexId> = verts
                     .iter()
                     .map(|p| {
-                        let key = quantize_point(*p, resolution);
+                        let key = resolution.key(*p);
                         *vertex_map
                             .entry(key)
                             .or_insert_with(|| topo.add_vertex(Vertex::new(*p, tol.linear)))
@@ -1629,7 +1698,7 @@ fn assemble_solid_mixed_traced(
                 let vert_ids: Vec<VertexId> = verts
                     .iter()
                     .map(|p| {
-                        let key = quantize_point(*p, resolution);
+                        let key = resolution.key(*p);
                         *vertex_map
                             .entry(key)
                             .or_insert_with(|| topo.add_vertex(Vertex::new(*p, tol.linear)))
@@ -1756,9 +1825,7 @@ fn assemble_solid_mixed_traced(
                     .map(|points| {
                         points
                             .iter()
-                            .map(|&point| {
-                                vertex_map.get(&quantize_point(point, resolution)).copied()
-                            })
+                            .map(|&point| vertex_map.get(&resolution.key(point)).copied())
                             .collect()
                     })
                     .collect()
