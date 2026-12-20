@@ -509,7 +509,7 @@ Quick reference — find the right file for any task:
 | Ray-surface intersection (all types + solvers) | `classify/ray_surface.rs` |
 | UV boundary polygon, containment tests | `classify/boundary.rs` |
 | Cone apex enclosure for bounds and classification (`cone_face_may_hold_apex`), cap winding and holes | `util.rs`, `classify/boundary/cone_cap_tests.rs` |
-| Native batch all-hit ray distances on trimmed analytic solids, including cavities and shared rims | `classify/boundary/ray_distances.rs`, `operations/tests/trimmed_ray_distances.rs` |
+| Native batch all-hit ray distances on trimmed analytic solids, including cavities and shared rims, and on polynomial ruled spline walls trimmed by lines and splines on them (spline prism booleans) | `classify/boundary/ray_distances.rs`, `operations/tests/trimmed_ray_distances.rs` |
 | Trim membership of a point on a face's carrier: one-shot `surface_point_in_face`, and `PreparedFaceTrim` reading the trim once for repeated queries against one face (same answers) | `classify/boundary.rs` |
 | Point-in-solid classification (ray casting) | `classify/mod.rs` |
 | Winding number classifier | `classify/winding.rs` |

@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use remus_check::classify::solid_ray_distances;
+use remus_math::compact_sort::CompactSort;
 use remus_math::curves::{Ellipse3D, Hyperbola3D, Parabola3D};
 use remus_math::mat::Mat4;
 use remus_math::nurbs::NurbsCurve;
@@ -2846,4 +2847,586 @@ fn spindle_patch_across_the_axis_or_a_horn_torus_is_refused() {
     let (topo, solid) = iso_patch(&spindle, [0.4, 1.9], [PI - 0.5, PI + 0.5]);
     let axial = [(Point3::new(0., 0., -5.), Z)];
     assert!(solid_ray_distances(&topo, solid, &axial).is_err());
+}
+
+// Trimmed polynomial spline prisms: the kernel-bench `spline-prisms`
+// family extrudes closed uniform cubic profiles along z and combines two
+// of them. Every wall is a degree (1, 3) patch on its own profile span;
+// booleans trim the walls by rows at the other prism's caps and by the
+// rulings where the walls cross.
+
+fn periodic_profile(ctrl: &[[f64; 2]], z: f64) -> NurbsCurve {
+    let n = ctrl.len();
+    NurbsCurve::new(
+        3,
+        (0..n + 4).map(|i| i as f64).collect(),
+        ctrl.iter().map(|p| Point3::new(p[0], p[1], z)).collect(),
+        vec![1.; n],
+    )
+    .unwrap()
+}
+
+/// One Bézier edge per profile span, as the benchmark adapter writes the
+/// profile, extruded along z.
+fn spline_prism(topo: &mut Topology, ctrl: &[[f64; 2]], z0: f64, h: f64) -> SolidId {
+    use remus_math::nurbs::decompose::curve_to_bezier_segments;
+    let pieces = curve_to_bezier_segments(&periodic_profile(ctrl, z0)).unwrap();
+    let vertices: Vec<_> = pieces
+        .iter()
+        .map(|c| topo.add_vertex(Vertex::new(c.evaluate(c.domain().0), 1e-7)))
+        .collect();
+    let count = pieces.len();
+    let mut edges = Vec::new();
+    for (i, c) in pieces.into_iter().enumerate() {
+        let domain = c.domain();
+        let next = vertices[(i + 1) % count];
+        let mut edge =
+            Edge::with_tolerance(vertices[i], next, EdgeCurve::NurbsCurve(c), Some(1e-7));
+        edge.set_trim(Some(domain));
+        edges.push(OrientedEdge::new(topo.add_edge(edge), true));
+    }
+    let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+    let (normal, d) = remus_topology::builder::wire_plane(topo, wire).unwrap();
+    let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Plane { normal, d }));
+    extrude_preserving_curves(topo, face, Z, h).unwrap()
+}
+
+/// Material of the prism along the whole line `o + t d` (`d` unit), from
+/// the profile polynomial alone: sign changes of its cross product with
+/// the projected direction, refined by bisection, clipped to the slab.
+fn prism_intervals(ctrl: &[[f64; 2]], z0: f64, h: f64, o: Point3, d: Vec3) -> Vec<(f64, f64)> {
+    let curve = periodic_profile(ctrl, 0.);
+    let (lo, hi) = curve.domain();
+    let side = |s: f64| {
+        let p = curve.evaluate(s);
+        (p.x() - o.x()) * d.y() - (p.y() - o.y()) * d.x()
+    };
+    let mut crossings = Vec::new();
+    let steps = 4096;
+    for i in 0..steps {
+        let mut a = (hi - lo).mul_add(i as f64 / steps as f64, lo);
+        let mut b = (hi - lo).mul_add((i + 1) as f64 / steps as f64, lo);
+        let fa = side(a);
+        if fa * side(b) >= 0. {
+            assert!(fa != 0., "probe ray through a sample");
+            continue;
+        }
+        for _ in 0..80 {
+            let m = a.midpoint(b);
+            if (side(m) < 0.) == (fa < 0.) {
+                a = m;
+            } else {
+                b = m;
+            }
+        }
+        let p = curve.evaluate(a.midpoint(b));
+        let planar = d.x().hypot(d.y());
+        crossings.push(((p.x() - o.x()) * d.x() + (p.y() - o.y()) * d.y()) / (planar * planar));
+    }
+    crossings.compact_sort_by(f64::total_cmp);
+    assert!(crossings.len() % 2 == 0);
+    let slab = if d.z() == 0. {
+        if !(z0..=z0 + h).contains(&o.z()) {
+            return Vec::new();
+        }
+        (f64::NEG_INFINITY, f64::INFINITY)
+    } else {
+        let [a, b] = [z0, z0 + h].map(|z| (z - o.z()) / d.z());
+        (a.min(b), a.max(b))
+    };
+    crossings
+        .chunks(2)
+        .filter_map(|c| {
+            let (a, b) = (c[0].max(slab.0), c[1].min(slab.1));
+            (a < b).then_some((a, b))
+        })
+        .collect()
+}
+
+/// Forward boundary crossings of the set where `keep` holds.
+fn boundary(a: &[(f64, f64)], b: &[(f64, f64)], keep: impl Fn(bool, bool) -> bool) -> Vec<f64> {
+    let mut cuts: Vec<f64> = a.iter().chain(b).flat_map(|&(x, y)| [x, y]).collect();
+    cuts.compact_sort_by(f64::total_cmp);
+    let within = |set: &[(f64, f64)], t: f64| set.iter().any(|&(x, y)| x < t && t < y);
+    let inside = |t: f64| keep(within(a, t), within(b, t));
+    let mut hits = Vec::new();
+    for (i, &c) in cuts.iter().enumerate() {
+        let before = if i == 0 {
+            c - 1.
+        } else {
+            cuts[i - 1].midpoint(c)
+        };
+        let after = cuts.get(i + 1).map_or(c + 1., |&next| c.midpoint(next));
+        if c > 0. && inside(before) != inside(after) {
+            hits.push(c);
+        }
+    }
+    hits
+}
+
+/// Deterministic rays aimed near `center` from well outside the parts.
+fn probe_rays(count: usize, center: Point3, mut state: u64) -> Vec<(Point3, Vec3)> {
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 11) as f64 / (1_u64 << 53) as f64
+    };
+    let mut rays = Vec::new();
+    for _ in 0..count {
+        let theta = std::f64::consts::TAU * next();
+        let z = 1.6f64.mul_add(next(), -0.8);
+        let r = z.mul_add(-z, 1.).sqrt();
+        let d = Vec3::new(r * theta.cos(), r * theta.sin(), z);
+        let aim = center
+            + Vec3::new(
+                3f64.mul_add(next(), -1.5),
+                3f64.mul_add(next(), -1.5),
+                2f64.mul_add(next(), -1.),
+            );
+        rays.push((aim - d * 20., d));
+    }
+    rays
+}
+
+struct PrismPair {
+    a: &'static [[f64; 2]],
+    b: &'static [[f64; 2]],
+    b_z0: f64,
+    h: f64,
+}
+
+// The three refused cases of focused runs 1 and 37, as the adapter read
+// them: both frames are the world frame, `a` stands on z = 0.
+#[allow(clippy::unreadable_literal)] // Verbatim replay values.
+const SEED_7B2C: PrismPair = PrismPair {
+    a: &[
+        [3.1400945445178894, 0.0],
+        [2.389860079401794, 1.535869813923942],
+        [1.3763528769849425, 3.0137924114891335],
+        [-0.4545393949609349, 3.161390932742787],
+        [-2.3389325949389566, 2.69927210693947],
+        [-3.0122917155283857, 0.884488652137896],
+        [-3.6998837590899947, -1.0863838924612148],
+        [-2.7780441672349623, -3.2060338757470377],
+        [-0.6175023034761249, -4.294822857598472],
+        [1.581694135861133, -3.463427049607789],
+        [2.662651351150616, -1.7111821191890315],
+        [3.1400945445178894, 0.0],
+        [2.389860079401794, 1.535869813923942],
+        [1.3763528769849425, 3.0137924114891335],
+    ],
+    b: &[
+        [3.139937541099032, 0.03140042209870488],
+        [2.3743821452313787, 1.5596912235591855],
+        [1.346146638095904, 3.0274050225031517],
+        [-0.4861300506121512, 3.156687546319969],
+        [-2.3658079204767213, 2.6757482083295763],
+        [-3.020985841305067, 0.8543220129646499],
+        [-3.6888351085821176, -1.1233277946659401],
+        [-2.745845461762952, -3.2336535540563967],
+        [-0.5745239158424887, -4.3007830383633205],
+        [1.6162487450744993, -3.447437201954158],
+        [2.6796297556887896, -1.6844704910575623],
+        [3.139937541099032, 0.03140042209870488],
+        [2.3743821452313787, 1.5596912235591855],
+        [1.346146638095904, 3.0274050225031517],
+    ],
+    b_z0: -1.7850132614131873,
+    h: 5.223149433776643,
+};
+
+#[allow(clippy::unreadable_literal)] // Verbatim replay values.
+const SEED_37E2: PrismPair = PrismPair {
+    a: &[
+        [3.4931768826066425, 0.0],
+        [2.7089575526032963, 1.740941307863565],
+        [1.6000326027779588, 3.503582690909124],
+        [-0.48198235393277455, 3.3522609049014434],
+        [-2.353426553690813, 2.7159990270151804],
+        [-2.7843140431521807, 0.8175483677298191],
+        [-2.7991223092331654, -0.8218964669656758],
+        [-2.7645868904855746, -3.190503350479406],
+        [-0.4424345582687363, -3.0771999442711713],
+        [1.7167463168705208, -3.759150076083944],
+        [3.191001318599363, -2.050732025556499],
+        [3.4931768826066425, 0.0],
+        [2.7089575526032963, 1.740941307863565],
+        [1.6000326027779588, 3.503582690909124],
+    ],
+    b: &[
+        [3.531513271326004, -0.004890441110340463],
+        [2.7472939413226576, 1.7360508667532244],
+        [1.6383689914973203, 3.4986922497987836],
+        [-0.4436459652134131, 3.347370463791103],
+        [-2.3150901649714517, 2.71110858590484],
+        [-2.7459776544328194, 0.8126579266194787],
+        [-2.760785920513804, -0.8267869080760162],
+        [-2.7262505017662133, -3.1953937915897463],
+        [-0.40409816954937483, -3.0820903853815116],
+        [1.7550827055898823, -3.7640405171942843],
+        [3.229337707318724, -2.0556224666668395],
+        [3.531513271326004, -0.004890441110340463],
+        [2.7472939413226576, 1.7360508667532244],
+        [1.6383689914973203, 3.4986922497987836],
+    ],
+    b_z0: -0.9160806715221326,
+    h: 7.413927316269237,
+};
+
+#[allow(clippy::unreadable_literal)] // Verbatim replay values.
+const SEED_26D1: PrismPair = PrismPair {
+    a: &[
+        [5.048357980901969, 0.0],
+        [2.754893339071577, 2.7548933390715766],
+        [3.4653650590392775e-16, 5.659370622537044],
+        [-2.947003906638618, 2.9470039066386184],
+        [-4.610368474918611, 5.646072995698942e-16],
+        [-3.1697229702255667, -3.169722970225566],
+        [-7.367314050974753e-16, -4.010578971887603],
+        [3.555571217106116, -3.555571217106117],
+        [5.048357980901969, 0.0],
+        [2.754893339071577, 2.7548933390715766],
+        [3.4653650590392775e-16, 5.659370622537044],
+    ],
+    b: &[
+        [5.048105565106399, 0.05048273842022982],
+        [2.7272071213083704, 2.7823040697966133],
+        [-0.056592763001649136, 5.6590876563639805],
+        [-2.9763261055727246, 2.9173870097696764],
+        [-4.610137958415846, -0.0461029163582817],
+        [-3.1378677839800337, -3.201261186815503],
+        [0.04010512129238879, -4.010378444610078],
+        [3.5909485596055646, -3.5198383204479238],
+        [5.048105565106399, 0.05048273842022982],
+        [2.7272071213083704, 2.7823040697966133],
+        [-0.056592763001649136, 5.6590876563639805],
+    ],
+    b_z0: 0.5148841497066732,
+    h: 4.994210590289658,
+};
+
+/// Whether a point in each operand is in a boolean result.
+type Keep = fn(bool, bool) -> bool;
+
+#[test]
+fn spline_prism_booleans_keep_every_trimmed_wall_crossing() {
+    use remus_math::context::{FallbackPolicy, OperationContext};
+    use remus_operations::boolean::boolean_with_context;
+    let exact = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    let ops: [(BooleanOp, Keep); 3] = [
+        (BooleanOp::Fuse, |a, b| a || b),
+        (BooleanOp::Intersect, |a, b| a && b),
+        (BooleanOp::Cut, |a, b| a && !b),
+    ];
+    for (seed, pair) in [SEED_7B2C, SEED_37E2, SEED_26D1].iter().enumerate() {
+        let center = Point3::new(0., 0., 0.5 * pair.h);
+        let rays = probe_rays(48, center, 0x5eed + seed as u64);
+        let mut topo = Topology::new();
+        let a = spline_prism(&mut topo, pair.a, 0., pair.h);
+        // A whole wall on a span whose knots are not the unit interval
+        // is no longer an unsupported patch either.
+        let alone = solid_ray_distances(&topo, a, &rays).unwrap();
+        for (hits, &(o, d)) in alone.iter().zip(&rays) {
+            check(
+                hits,
+                &boundary(&prism_intervals(pair.a, 0., pair.h, o, d), &[], |a, _| a),
+            );
+        }
+        let mut crossings = 0;
+        for (op, keep) in ops {
+            let mut topo = Topology::new();
+            let a = spline_prism(&mut topo, pair.a, 0., pair.h);
+            let b = spline_prism(&mut topo, pair.b, pair.b_z0, pair.h);
+            let solid = boolean_with_context(&mut topo, op, a, b, &exact)
+                .unwrap()
+                .solid;
+            let hits = solid_ray_distances(&topo, solid, &rays).unwrap();
+            for (hits, &(o, d)) in hits.iter().zip(&rays) {
+                let a = prism_intervals(pair.a, 0., pair.h, o, d);
+                let b = prism_intervals(pair.b, pair.b_z0, pair.h, o, d);
+                check(hits, &boundary(&a, &b, keep));
+                crossings += hits.len();
+            }
+        }
+        assert!(crossings > 3 * rays.len(), "seed {seed}: {crossings}");
+    }
+}
+
+/// A lens of two parabolic cubic spans `y = ±(1 - x²)`, written with the
+/// adapter's span knots, extruded over z ∈ [0, 2], and a box poking
+/// through its lower wall over |x| ≤ 1/4, y ∈ [-1.5, -0.5], z ∈ [-1, 1].
+fn notched_lens(topo: &mut Topology, op: BooleanOp) -> SolidId {
+    let third = 1. / 3.;
+    let spans = [
+        [
+            xy(-1., 0.),
+            xy(-third, -4. * third),
+            xy(third, -4. * third),
+            xy(1., 0.),
+        ],
+        [
+            xy(1., 0.),
+            xy(third, 4. * third),
+            xy(-third, 4. * third),
+            xy(-1., 0.),
+        ],
+    ];
+    let corners = [
+        topo.add_vertex(Vertex::new(xy(-1., 0.), 1e-7)),
+        topo.add_vertex(Vertex::new(xy(1., 0.), 1e-7)),
+    ];
+    let mut edges = Vec::new();
+    for (i, poles) in spans.into_iter().enumerate() {
+        let k = 3. + i as f64;
+        let curve = NurbsCurve::new(
+            3,
+            vec![k, k, k, k, k + 1., k + 1., k + 1., k + 1.],
+            poles.to_vec(),
+            vec![1.; 4],
+        )
+        .unwrap();
+        let mut edge = Edge::new(corners[i], corners[1 - i], EdgeCurve::NurbsCurve(curve));
+        edge.set_trim(Some((k, k + 1.)));
+        edges.push(OrientedEdge::new(topo.add_edge(edge), true));
+    }
+    let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+    let (normal, d) = remus_topology::builder::wire_plane(topo, wire).unwrap();
+    let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Plane { normal, d }));
+    let lens = extrude_preserving_curves(topo, face, Z, 2.).unwrap();
+    let block = make_box(topo, 0.5, 1., 2.).unwrap();
+    transform_solid(topo, block, &Mat4::translation(-0.25, -1.5, -1.)).unwrap();
+    boolean(topo, op, lens, block).unwrap()
+}
+
+/// Rays across the notched lens with their closed-form distances.
+fn notch_rays() -> Vec<((Point3, Vec3), Vec<f64>)> {
+    // y = -0.95 meets the lower wall at x = ±w, inside the box's
+    // footprint: below z = 1 the box replaces the wall, above it not.
+    let w = 0.05_f64.sqrt();
+    let y = Vec3::new(0., 1., 0.);
+    let up = Vec3::new(1., 0., 1.);
+    let shallow = Vec3::new(1., 0., 0.4);
+    vec![
+        ((Point3::new(-2., -0.95, 0.5), X), vec![1.75, 2.25]),
+        ((Point3::new(-2., -0.95, 1.5), X), vec![2. - w, 2. + w]),
+        // Beside the box side x = 1/4: both walls, at y = ∓(1 - x²).
+        ((Point3::new(0.3, -3., 0.5), y), vec![2.09, 3.91]),
+        // Over the notch: the box bottom y = -1.5, then the upper wall.
+        ((Point3::new(0.2, -3., 0.5), y), vec![1.5, 3.96]),
+        ((Point3::new(0.2, -3., 1.5), y), vec![2.04, 3.96]),
+        // From inside the box up through its top row, which the lens
+        // hides, to the lower wall above the notch at z = 0.9 + w + 0.21.
+        (
+            (Point3::new(-0.21, -0.95, 0.9), up),
+            vec![(w + 0.21) * up.length()],
+        ),
+        // The same wall point lower down is in the notch: the box side.
+        (
+            (Point3::new(-0.21, -0.95, 0.5), shallow),
+            vec![0.46 * shallow.length()],
+        ),
+    ]
+}
+
+#[test]
+fn notched_spline_wall_keeps_material_outside_the_notch_only() {
+    let mut topo = Topology::new();
+    let solid = notched_lens(&mut topo, BooleanOp::Fuse);
+    let (rays, expected): (Vec<_>, Vec<_>) = notch_rays().into_iter().unzip();
+    let hits = solid_ray_distances(&topo, solid, &rays).unwrap();
+    for (hits, expected) in hits.iter().zip(&expected) {
+        check(hits, expected);
+    }
+    // A rigid placement leaves no coordinate of the frame exact.
+    let rotation = Mat4::rotation_x(0.4) * Mat4::rotation_z(0.9);
+    let placement = Mat4::translation(3., -2., 5.) * rotation;
+    transform_solid(&mut topo, solid, &placement).unwrap();
+    let moved: Vec<_> = rays
+        .iter()
+        .map(|&(o, d)| {
+            let d = rotation.mul_point(Point3::new(d.x(), d.y(), d.z()));
+            (placement.mul_point(o), Vec3::new(d.x(), d.y(), d.z()))
+        })
+        .collect();
+    let hits = solid_ray_distances(&topo, solid, &moved).unwrap();
+    for (hits, expected) in hits.iter().zip(&expected) {
+        check(hits, expected);
+    }
+}
+
+/// The lens's lower wall, which the box splits into three faces about the
+/// notch, alone as a shell of those faces.
+fn lower_lens_wall(
+    topo: &mut Topology,
+    solid: SolidId,
+) -> (SolidId, Vec<remus_topology::face::FaceId>) {
+    let faces: Vec<_> = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&f| match topo.face(f).unwrap().surface() {
+            FaceSurface::Nurbs(s) => s.control_points().iter().flatten().any(|p| p.y() < -1.),
+            _ => false,
+        })
+        .collect();
+    assert_eq!(faces.len(), 3);
+    let shell = topo.add_shell(Shell::new(faces.clone()).unwrap());
+    (topo.add_solid(Solid::new(shell, vec![])), faces)
+}
+
+#[test]
+fn trimmed_spline_wall_refuses_hits_within_its_band_and_off_patch_trims() {
+    let mut topo = Topology::new();
+    let solid = notched_lens(&mut topo, BooleanOp::Fuse);
+    let y = Vec3::new(0., 1., 0.);
+    // The notch's side is the wall's ruling x = 1/4 for z in [0, 1].
+    let near = |dx: f64| (Point3::new(0.25 + dx, -3., 0.5), y);
+    let hits = solid_ray_distances(&topo, solid, &[near(1e-6), near(-1e-6)]).unwrap();
+    let x: f64 = 0.25 + 1e-6;
+    check(&hits[0], &[2. + x * x, 4. - x * x]);
+    let x: f64 = 0.25 - 1e-6;
+    check(&hits[1], &[1.5, 4. - x * x]);
+    for dx in [1e-9, -1e-9] {
+        let err = solid_ray_distances(&topo, solid, &[near(dx)]).unwrap_err();
+        assert!(err.to_string().contains("extrusion ray trim"), "{err}");
+    }
+
+    // The lone wall: hits beside and above the notch only.
+    let (wall, faces) = lower_lens_wall(&mut topo, solid);
+    let lone = |topo: &Topology| {
+        solid_ray_distances(
+            topo,
+            wall,
+            &[
+                (Point3::new(0.3, -3., 0.5), y),
+                (Point3::new(0.2, -3., 0.5), y),
+                (Point3::new(0.2, -3., 1.5), y),
+            ],
+        )
+    };
+    let hits = lone(&topo).unwrap();
+    check(&hits[0], &[2.09]);
+    check(&hits[1], &[]);
+    check(&hits[2], &[2.04]);
+
+    // A row 1e-5 above its iso-curve, a corner pushed off the wall and
+    // unequal weights each leave the wall without a certified chart.
+    let refused = |topo: &Topology| {
+        let err = lone(topo).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unsupported ruled ray patch or trim"),
+            "{err}"
+        );
+    };
+    // The row z = 1 bounds the wall piece above the notch.
+    let is_row = |topo: &Topology, e| match topo.edge(e).unwrap().curve() {
+        EdgeCurve::NurbsCurve(c) => c
+            .control_points()
+            .iter()
+            .all(|p| (p.z() - 1.).abs() < 1e-12),
+        _ => false,
+    };
+    let (face, row) = faces
+        .iter()
+        .find_map(|&f| {
+            let outer = topo.face(f).unwrap().outer_wire();
+            topo.wire(outer)
+                .unwrap()
+                .edges()
+                .iter()
+                .map(OrientedEdge::edge)
+                .find(|&e| is_row(&topo, e))
+                .map(|e| (f, e))
+        })
+        .unwrap();
+    // Setting a curve clears the trim, so keep it.
+    let replace = |topo: &mut Topology, e, c: NurbsCurve| {
+        let edge = topo.edge_mut(e).unwrap();
+        let trim = edge.trim();
+        edge.set_curve(EdgeCurve::NurbsCurve(c));
+        edge.set_trim(trim);
+    };
+    let EdgeCurve::NurbsCurve(original) = topo.edge(row).unwrap().curve().clone() else {
+        unreachable!();
+    };
+    let lifted = NurbsCurve::new(
+        original.degree(),
+        original.knots().to_vec(),
+        original
+            .control_points()
+            .iter()
+            .map(|&p| p + Z * 1e-5)
+            .collect(),
+        original.weights().to_vec(),
+    )
+    .unwrap();
+    replace(&mut topo, row, lifted);
+    refused(&topo);
+    replace(&mut topo, row, original);
+    lone(&topo).unwrap();
+
+    let corner = topo.edge(row).unwrap().start();
+    let at = topo.vertex(corner).unwrap().point();
+    topo.vertex_mut(corner)
+        .unwrap()
+        .set_point(at + Vec3::new(0., -1e-5, 0.));
+    refused(&topo);
+    topo.vertex_mut(corner).unwrap().set_point(at);
+    lone(&topo).unwrap();
+
+    // The notch's side is a ruling the boolean wrote as a cubic spline;
+    // pushed 1e-5 off the wall between its ends, it leaves the chart.
+    let side = faces
+        .iter()
+        .flat_map(|&f| {
+            let outer = topo.face(f).unwrap().outer_wire();
+            topo.wire(outer).unwrap().edges().to_vec()
+        })
+        .map(|oe| oe.edge())
+        .find(|&e| match topo.edge(e).unwrap().curve() {
+            EdgeCurve::NurbsCurve(c) => c
+                .control_points()
+                .iter()
+                .all(|p| (p.x() - 0.25).abs() < 1e-9),
+            _ => false,
+        })
+        .unwrap();
+    let EdgeCurve::NurbsCurve(ruling) = topo.edge(side).unwrap().curve().clone() else {
+        unreachable!();
+    };
+    let mut poles = ruling.control_points().to_vec();
+    let middle = poles.len() / 2 - 1;
+    poles[middle] = poles[middle] + Vec3::new(0., -1e-5, 0.);
+    let bowed = NurbsCurve::new(
+        ruling.degree(),
+        ruling.knots().to_vec(),
+        poles,
+        ruling.weights().to_vec(),
+    )
+    .unwrap();
+    replace(&mut topo, side, bowed);
+    refused(&topo);
+    replace(&mut topo, side, ruling);
+    lone(&topo).unwrap();
+
+    let FaceSurface::Nurbs(s) = topo.face(face).unwrap().surface().clone() else {
+        unreachable!();
+    };
+    let mut weights = s.weights().to_vec();
+    weights[0][1] *= 1.5;
+    weights[1][1] *= 1.5;
+    let rational = NurbsSurface::new(
+        s.degree_u(),
+        s.degree_v(),
+        s.knots_u().to_vec(),
+        s.knots_v().to_vec(),
+        s.control_points().to_vec(),
+        weights,
+    )
+    .unwrap();
+    topo.face_mut(face)
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(rational));
+    refused(&topo);
 }

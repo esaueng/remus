@@ -40,8 +40,10 @@ fn refused(message: &str) -> CheckError {
 /// ring tori with supported trims, spindle torus patches bounded by parallels
 /// and meridians and certified to lie on one sheet, whole bilinear patches, ruled
 /// quadratic bands with qualified constant-u sections, straight variable-radius
-/// fillet bands, smooth circular loft bands and complete rational Bézier
-/// patches with qualified boundary curves. Includes all cavity shells.
+/// fillet bands, smooth circular loft bands, complete rational Bézier
+/// patches with qualified boundary curves, and polynomial ruled walls of
+/// cubic or higher degree trimmed by lines and splines lying on them, as
+/// spline profiles are extruded and cut. Includes all cavity shells.
 ///
 /// # Errors
 ///
@@ -270,10 +272,14 @@ impl Ray {
             }
             FaceSurface::Sphere(s) => ray_surface::ray_sphere(o, d, s),
             FaceSurface::Nurbs(s) => {
-                let Trim::Patch(section) = trim else {
-                    return Err(refused("invalid patch trim"));
+                let section = match trim {
+                    Trim::Patch(section) => *section,
+                    // Every root on the whole patch; the chart trim
+                    // keeps those inside the face.
+                    Trim::Prism(_) => patches::Domain::Band(None),
+                    _ => return Err(refused("invalid patch trim")),
                 };
-                if let Some(rim) = patches::intersect(self, s, *section, accept)? {
+                if let Some(rim) = patches::intersect(self, s, section, accept)? {
                     seams.push(rim.bind(topo, id, s, self)?);
                 }
                 return Ok(());
@@ -605,13 +611,23 @@ enum Trim<'a> {
     Sections(Box<torus_sections::Trim>),
     WholeTorus,
     Patch(patches::Domain),
+    Prism(Box<patches::Prism>),
 }
 
 impl<'a> Trim<'a> {
     fn prepare(topo: &'a Topology, id: FaceId, surface: &FaceSurface) -> Result<Self, CheckError> {
         match surface {
             FaceSurface::Nurbs(s) => {
-                return patches::qualify(topo, id, s).map(Self::Patch);
+                // A ruled spline wall trimmed by lines and splines on it
+                // is read in its own chart when no stricter reading of
+                // the whole patch applies.
+                return match patches::qualify(topo, id, s) {
+                    Ok(domain) => Ok(Self::Patch(domain)),
+                    Err(error) => match patches::Prism::read(topo, id, s)? {
+                        Some(prism) => Ok(Self::Prism(Box::new(prism))),
+                        None => Err(error),
+                    },
+                };
             }
             FaceSurface::Plane { normal, d } => {
                 let trim = PlanarTrim::build(topo, id, *normal)?;
@@ -735,6 +751,7 @@ impl<'a> Trim<'a> {
                 return band.contains(t, point, distance, ray);
             }
             Self::WholeTorus | Self::Patch(_) => return Ok(true),
+            Self::Prism(prism) => return prism.contains(topo, point, distance, ray),
             Self::GreatCircles(trim) => {
                 let FaceSurface::Sphere(s) = topo.face(id)?.surface() else {
                     return Err(refused("invalid spherical trim"));
@@ -2588,14 +2605,17 @@ fn spindle_sheet_is_read_from_the_whole_root_window() -> Result<(), CheckError> 
 /// have a single clamped span in each direction. No surface projection
 /// or sampled trim is used to decide membership.
 mod patches {
-    use super::super::spherical_trim_math::{I, difference, dot, norm1, scale, sub, vector};
+    use super::super::spherical_trim_math::{
+        I, V, cross, difference, dot, norm1, scale, sub, vector,
+    };
     use super::{
         AdjacencyIndex, CheckError, EdgeCurve, EdgeId, FaceId, Ray, Tolerance, Topology, refused,
     };
     use remus_geometry::convert::circle_to_nurbs_with_segments;
     use remus_math::curves2d::Curve2D;
     use remus_math::nurbs::{NurbsCurve, NurbsSurface};
-    use remus_math::vec::{Point2, Point3};
+    use remus_math::vec::{Point2, Point3, Vec3};
+    use remus_topology::vertex::VertexId;
 
     // A row represented by the actual edge, in increasing surface v.
     // A shorter stored trim is not a whole row even on the same carrier.
@@ -3979,6 +3999,729 @@ mod patches {
             tensor_hits(&[a.span, b.span], |_| false, a.travel, &mut accept)?;
         }
         Ok(())
+    }
+
+    fn hull(a: I, b: I) -> I {
+        I {
+            lo: a.lo.min(b.lo),
+            hi: a.hi.max(b.hi),
+        }
+    }
+
+    fn hull2(a: [I; 2], b: [I; 2]) -> [I; 2] {
+        [hull(a[0], b[0]), hull(a[1], b[1])]
+    }
+
+    // Widen by a Euclidean distance seen through a unit functional. The
+    // stored frame vectors are unit to rounding, so allow a little more.
+    fn pad(x: I, r: f64) -> I {
+        let r = (r * (1. + 1e-12)).next_up();
+        I {
+            lo: (x.lo - r).next_down(),
+            hi: (x.hi + r).next_up(),
+        }
+    }
+
+    /// The chart of a polynomial ruled patch `S(u, v) = C(v) + u D(v)`:
+    /// degree one across with knots `[0, 0, 1, 1]`, equal weights, and
+    /// Bézier-form spans along, one chart unit per span as for the
+    /// tensor solver. Two linear functionals read it: `g = e·(P - A₀)`
+    /// along the profile and `H = n·(P - A₀)` along the rulings, where
+    /// `n` is the first ruling's direction and `e` the profile chord
+    /// square to it. On the patch `g = G(v) + u e·D(v)` and `H = h(v) +
+    /// u n·D(v)`. With a positive hodograph of `G` and positive `n·D`
+    /// this is a perturbed triangular map. A Lipschitz bound proves it
+    /// one to one for |u| ≤ 2, `G` continued linearly past both ends.
+    struct Chart {
+        anchor: Point3,
+        // e, n and m = e × n.
+        frame: [Vec3; 3],
+        degree: usize,
+        spans: usize,
+        breaks: Vec<f64>,
+        // The three functionals of the first row's poles and of the
+        // sweeps D_i = B_i - A_i, by functional.
+        position: [Vec<I>; 3],
+        sweep: [Vec<I>; 3],
+        // Least slopes of G at its two ends, in chart units.
+        slopes: [f64; 2],
+        // Hull of e·D, the profile drift along a ruling.
+        drift: I,
+        // A point P with e·(P - Q) = n·(P - Q) = 0 is |P - Q| at most
+        // this many times |m·(P - Q)|.
+        normal: f64,
+        // Chart widths of the model tolerance, across and along.
+        reach: [f64; 2],
+    }
+
+    impl Chart {
+        #[allow(clippy::float_cmp)] // Knot multiplicities must be exact.
+        fn read(s: &NurbsSurface) -> Option<Self> {
+            let p = s.degree_v();
+            let rows = s.control_points();
+            let weight = s.weights()[0][0];
+            if s.validate().is_err()
+                || s.degree_u() != 1
+                || s.knots_u() != [0., 0., 1., 1.]
+                || p == 0
+                || p > MAX_DEGREE
+                || rows.len() != 2
+                || !weight.is_normal()
+                || weight <= 0.
+                || s.weights()
+                    .iter()
+                    .flatten()
+                    .any(|w| w.to_bits() != weight.to_bits())
+            {
+                return None;
+            }
+            let last = rows[0].len() - 1;
+            let knots = s.knots_v();
+            if last == 0 || !last.is_multiple_of(p) || knots.len() != last + p + 2 {
+                return None;
+            }
+            let spans = last / p;
+            // Clamped with every interior knot of full multiplicity.
+            let breaks: Vec<f64> = (0..=spans).map(|j| knots[p * j + p]).collect();
+            let group = |i: usize| (i.max(p) - p).div_ceil(p).min(spans);
+            if knots
+                .iter()
+                .enumerate()
+                .any(|(i, &k)| k != breaks[group(i)])
+                || breaks
+                    .windows(2)
+                    .any(|b| b[0] >= b[1] || !(b[1] - b[0]).is_finite())
+            {
+                return None;
+            }
+            let anchor = rows[0][0];
+            let n = (rows[1][0] - anchor).normalize().ok()?;
+            let chord = rows[0][last] - anchor;
+            let e = (chord - n * chord.dot(n)).normalize().ok()?;
+            let m = e.cross(n).normalize().ok()?;
+            let frame = [e, n, m];
+            let functional = |f: Vec3, x: V| dot(vector(f), x);
+            let position = frame.map(|f| {
+                rows[0]
+                    .iter()
+                    .map(|&a| functional(f, difference(a, anchor)))
+                    .collect::<Vec<_>>()
+            });
+            let sweep = frame.map(|f| {
+                rows[0]
+                    .iter()
+                    .zip(&rows[1])
+                    .map(|(&a, &b)| functional(f, difference(b, a)))
+                    .collect::<Vec<_>>()
+            });
+            let steps = |c: &[I]| c.windows(2).map(|w| w[1].sub(w[0])).collect::<Vec<_>>();
+            let degree = I::point(p as f64);
+            let lipschitz = |c: &[I]| {
+                steps(c)
+                    .into_iter()
+                    .fold(I::point(0.), |a, d| hull(a, d.abs()))
+                    .mul(degree)
+                    .hi
+            };
+            let rise = steps(&position[0]);
+            let least = rise.iter().map(|d| d.lo).fold(f64::INFINITY, f64::min);
+            let across = sweep[1].iter().map(|d| d.lo).fold(f64::INFINITY, f64::min);
+            if least <= 0. || across <= 0. || !least.is_finite() || !across.is_finite() {
+                return None;
+            }
+            let slope = |d: I| d.mul(degree).lo;
+            let slopes = [slope(rise[0]), slope(rise[last - 1])];
+            let k = I::point(least).mul(degree).lo;
+            let drift = sweep[0].iter().fold(sweep[0][0], |a, &d| hull(a, d));
+            // |Δu| n·D ≤ (L_h + 2 L_nD)|Δv| and k|Δv| ≤ E|Δu| + 2 L_eD|Δv|.
+            let lean = I::point(lipschitz(&position[1]))
+                .add(I::point(2. * lipschitz(&sweep[1])))
+                .mul(drift.abs())
+                .div_positive(across)
+                .add(I::point(2. * lipschitz(&sweep[0])));
+            if !lean.finite() || slopes.iter().any(|&x| x <= 0.) || k <= 2. * lean.hi {
+                return None;
+            }
+            let en = cross(vector(e), vector(n));
+            let normal = (norm1(en).hi / dot(vector(m), en).lo).next_up();
+            if !normal.is_finite() || normal <= 0. {
+                return None;
+            }
+            let reach = [
+                (Tolerance::new().linear / across).next_up(),
+                (Tolerance::new().linear / k).next_up(),
+            ];
+            Some(Self {
+                anchor,
+                frame,
+                degree: p,
+                spans,
+                breaks,
+                position,
+                sweep,
+                slopes,
+                drift,
+                normal,
+                reach,
+            })
+        }
+
+        // Enclose one coefficient polynomial over chart values clamped to
+        // the patch, span by span as the tensor solver does.
+        fn poly(&self, c: &[I], v: I) -> I {
+            let n = self.spans as f64;
+            let v = I {
+                lo: v.lo.clamp(0., n),
+                hi: v.hi.clamp(0., n),
+            };
+            let first = (v.lo as usize).min(self.spans - 1);
+            let last = (v.hi as usize).min(self.spans - 1);
+            let local = |j: usize| {
+                let t = I {
+                    lo: (v.lo - j as f64).max(0.),
+                    hi: (v.hi - j as f64).min(1.),
+                };
+                bezier(self.degree, t, |i| c[j * self.degree + i])
+            };
+            (first + 1..=last).fold(local(first), |a, j| hull(a, local(j)))
+        }
+
+        // G, continued linearly past both ends with its least end slopes.
+        fn along(&self, v: I) -> I {
+            let g = &self.position[0];
+            let n = self.spans as f64;
+            let line = |base: I, from: f64, at: f64, slope: f64| {
+                base.add(I::point(at).sub(I::point(from)).mul(I::point(slope)))
+            };
+            let mut parts = Vec::with_capacity(3);
+            if v.lo < 0. {
+                let [a, b] = [v.lo, v.hi.min(0.)].map(|x| line(g[0], 0., x, self.slopes[0]));
+                parts.push(hull(a, b));
+            }
+            if v.hi > n {
+                let end = g[g.len() - 1];
+                let [a, b] = [v.lo.max(n), v.hi].map(|x| line(end, n, x, self.slopes[1]));
+                parts.push(hull(a, b));
+            }
+            if v.hi >= 0. && v.lo <= n {
+                parts.push(self.poly(g, v));
+            }
+            parts.into_iter().reduce(hull).unwrap_or(I::point(f64::NAN))
+        }
+
+        // The functionals of the patch over a chart box. Away from the
+        // patch the sweep terms hold their end values.
+        fn image(&self, [u, v]: [I; 2]) -> [I; 3] {
+            let [_, h, k] = &self.position;
+            let [ge, he, ke] = &self.sweep;
+            [
+                self.along(v).add(u.mul(self.poly(ge, v))),
+                self.poly(h, v).add(u.mul(self.poly(he, v))),
+                self.poly(k, v).add(u.mul(self.poly(ke, v))),
+            ]
+        }
+
+        fn coordinates(&self, p: Point3) -> [I; 3] {
+            let d = difference(p, self.anchor);
+            self.frame.map(|f| dot(vector(f), d))
+        }
+
+        // Every chart point with |u| ≤ 2 whose image lies in the box.
+        fn invert(&self, [g, h]: [I; 2]) -> Option<[I; 2]> {
+            let target = g.sub(I { lo: -2., hi: 2. }.mul(self.drift));
+            if !target.finite() || !h.finite() {
+                return None;
+            }
+            let below = |v: f64| self.along(I::point(v)).hi < target.lo;
+            let above = |v: f64| self.along(I::point(v)).lo > target.hi;
+            let (start, end) = (-1., self.spans as f64 + 1.);
+            if !below(start) || !above(end) {
+                return None;
+            }
+            // Monotone bisection keeps one certified end of each bracket.
+            let bisect = |test: &dyn Fn(f64) -> bool| {
+                let (mut a, mut b) = (start, end);
+                for _ in 0..128 {
+                    let mid = a.midpoint(b);
+                    if mid <= a || mid >= b {
+                        break;
+                    }
+                    if test(mid) {
+                        a = mid;
+                    } else {
+                        b = mid;
+                    }
+                }
+                (a, b)
+            };
+            let v = I {
+                lo: bisect(&below).0,
+                hi: bisect(&|v| !above(v)).1,
+            };
+            let across = self.poly(&self.sweep[1], v);
+            if across.lo <= 0. {
+                return None;
+            }
+            let u = divide(h.sub(self.poly(&self.position[1], v)), across);
+            (u.finite() && u.lo >= -2. && u.hi <= 2.).then_some([u, v])
+        }
+
+        // Chart a point near the patch, with its certified distance.
+        fn place(&self, [g, h, k]: [I; 3]) -> Option<([I; 2], f64)> {
+            let chart = self.invert([g, h])?;
+            let off = k.sub(self.image(chart)[2]).abs().hi * self.normal;
+            off.is_finite().then(|| (chart, off.next_up()))
+        }
+
+        // The box of every projection of a set within `off` of its image.
+        fn widen(&self, [g, h, _]: [I; 3], off: f64) -> Option<[I; 2]> {
+            self.invert([pad(g, off), pad(h, off)])
+        }
+
+        // Chart coordinate of a parameter of a curve on the v basis.
+        fn knot(&self, t: f64) -> Option<I> {
+            let b = &self.breaks;
+            if !(b[0] <= t && t <= b[self.spans]) {
+                return None;
+            }
+            let j = (0..self.spans).rev().find(|&j| b[j] <= t)?;
+            let width = I::point(b[j + 1]).sub(I::point(b[j]));
+            if !away(width) {
+                return None;
+            }
+            let x = divide(I::point(t).sub(I::point(b[j])), width).add(I::point(j as f64));
+            let j = j as f64;
+            Some(I {
+                lo: x.lo.max(j),
+                hi: x.hi.min(j + 1.),
+            })
+        }
+    }
+
+    struct Piece {
+        bound: [I; 2],
+        ends: [usize; 2],
+        edge: EdgeId,
+    }
+
+    /// A trim of a polynomial ruled patch read in its own chart. Every
+    /// boundary point is charted by projecting along `e × n`, widened by
+    /// its certified distance from the patch so that any nearby
+    /// projection shares the box. Rows are read as iso-u curves on the
+    /// patch's own basis; straight edges, and other equal-weight splines
+    /// by the hulls of their span pieces, must lie on the patch within
+    /// the model tolerance, and every spline must end within it of its
+    /// vertices. A hit is decided by parity along one of the four chart
+    /// axes, using only boxes that the cast clears or spans.
+    pub(super) struct Prism {
+        chart: Chart,
+        vertices: Vec<(VertexId, [I; 2])>,
+        pieces: Vec<Piece>,
+    }
+
+    impl Prism {
+        pub(super) fn read(
+            topo: &Topology,
+            id: FaceId,
+            s: &NurbsSurface,
+        ) -> Result<Option<Self>, CheckError> {
+            // Linear and quadratic walls keep the band solver's own
+            // verdict, which demands exact junctions at its corners.
+            if !tensor_chart(s) {
+                return Ok(None);
+            }
+            let Some(chart) = Chart::read(s) else {
+                return Ok(None);
+            };
+            let mut prism = Self {
+                chart,
+                vertices: Vec::new(),
+                pieces: Vec::new(),
+            };
+            let face = topo.face(id)?;
+            let mut ends = Vec::new();
+            for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+            {
+                let wire = topo.wire(wire)?;
+                let Some(last) = wire.edges().last() else {
+                    return Ok(None);
+                };
+                let mut previous = last.oriented_end(topo.edge(last.edge())?);
+                for oe in wire.edges() {
+                    let edge = topo.edge(oe.edge())?;
+                    if !wire.is_closed() || oe.oriented_start(edge) != previous {
+                        return Ok(None);
+                    }
+                    previous = oe.oriented_end(edge);
+                    let Some(piece) = prism.piece(topo, s, oe.edge(), &mut ends)? else {
+                        return Ok(None);
+                    };
+                    prism.pieces.push(piece);
+                }
+            }
+            // A row's ends and its vertices join inside the vertex box.
+            for (index, end) in ends {
+                let vertex = &mut prism.vertices[index].1;
+                *vertex = hull2(*vertex, end);
+            }
+            let chart = &prism.chart;
+            let n = chart.spans as f64;
+            let inside = |b: &[I; 2]| {
+                b[0].lo >= -chart.reach[0]
+                    && b[0].hi <= 1. + chart.reach[0]
+                    && b[1].lo >= -chart.reach[1]
+                    && b[1].hi <= n + chart.reach[1]
+            };
+            for piece in &mut prism.pieces {
+                let [a, b] = piece.ends.map(|i| prism.vertices[i].1);
+                piece.bound = hull2(piece.bound, hull2(a, b));
+                // The face must not leave the patch the solver covers.
+                if !inside(&piece.bound) {
+                    return Ok(None);
+                }
+            }
+            Ok((!prism.pieces.is_empty()).then_some(prism))
+        }
+
+        fn vertex(&mut self, topo: &Topology, id: VertexId) -> Result<Option<usize>, CheckError> {
+            if let Some(i) = self.vertices.iter().position(|(v, _)| *v == id) {
+                return Ok(Some(i));
+            }
+            let at = self.chart.coordinates(topo.vertex(id)?.point());
+            let Some(chart) = self
+                .chart
+                .place(at)
+                .filter(|&(_, off)| off <= Tolerance::new().linear)
+                .and_then(|(_, off)| self.chart.widen(at, off))
+            else {
+                return Ok(None);
+            };
+            self.vertices.push((id, chart));
+            Ok(Some(self.vertices.len() - 1))
+        }
+
+        fn piece(
+            &mut self,
+            topo: &Topology,
+            s: &NurbsSurface,
+            id: EdgeId,
+            ends: &mut Vec<(usize, [I; 2])>,
+        ) -> Result<Option<Piece>, CheckError> {
+            let edge = topo.edge(id)?;
+            let (Some(start), Some(end)) = (
+                self.vertex(topo, edge.start())?,
+                self.vertex(topo, edge.end())?,
+            ) else {
+                return Ok(None);
+            };
+            let chart = &self.chart;
+            let tolerance = Tolerance::new().linear;
+            let bound = match edge.curve() {
+                EdgeCurve::Line => {
+                    // The image of a segment is the segment of the images.
+                    let [a, b] = [edge.start(), edge.end()]
+                        .map(|v| topo.vertex(v).map(|v| chart.coordinates(v.point())));
+                    let (a, b) = (a?, b?);
+                    let span: [I; 3] = std::array::from_fn(|i| hull(a[i], b[i]));
+                    let Some(bound) = chart
+                        .place(span)
+                        .filter(|&(_, off)| off <= tolerance)
+                        .and_then(|(_, off)| chart.widen(span, off))
+                    else {
+                        return Ok(None);
+                    };
+                    bound
+                }
+                EdgeCurve::NurbsCurve(c) => {
+                    let Ok((a, b)) = edge.strict_domain() else {
+                        return Ok(None);
+                    };
+                    let Some((bound, [first, second])) =
+                        chart.row(s, c, (a, b)).or_else(|| chart.spline(c, (a, b)))
+                    else {
+                        return Ok(None);
+                    };
+                    // The stored trim runs from the start vertex, and each
+                    // end of the curve must meet its vertex.
+                    for (t, v) in [(a, edge.start()), (b, edge.end())] {
+                        let at = difference(topo.vertex(v)?.point(), chart.anchor);
+                        if !curve_point(c, chart.anchor, t)
+                            .is_some_and(|x| norm1(sub(x, at)).hi <= tolerance)
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    ends.push((start, first));
+                    ends.push((end, second));
+                    bound
+                }
+                EdgeCurve::Circle(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_) => return Ok(None),
+            };
+            Ok(Some(Piece {
+                bound,
+                ends: [start, end],
+                edge: id,
+            }))
+        }
+
+        pub(super) fn contains(
+            &self,
+            topo: &Topology,
+            point: Point3,
+            distance: f64,
+            ray: &Ray,
+        ) -> Result<bool, CheckError> {
+            let scale = point
+                .0
+                .into_iter()
+                .chain(ray.origin.0)
+                .map(f64::abs)
+                .fold(distance.abs(), f64::max);
+            // The ray solvers accept a travel enclosed within the model
+            // tolerance; the hit point adds its own rounding.
+            let reach = 0.5 * Tolerance::new().linear + 32. * f64::EPSILON * scale;
+            let hit = self
+                .chart
+                .widen(self.chart.coordinates(point), reach)
+                .ok_or_else(|| refused("unresolved extrusion ray trim"))?;
+            for (axis, ahead) in [(0, true), (0, false), (1, true), (1, false)] {
+                if let Some(inside) = self.cast(hit, axis, ahead) {
+                    return Ok(inside);
+                }
+            }
+            // Only an exact incidence on a straight edge witnesses the
+            // closed face. A row has no exact side inside its band.
+            for piece in &self.pieces {
+                if matches!(topo.edge(piece.edge)?.curve(), EdgeCurve::Line)
+                    && super::edge::point_to_edge(topo, point, piece.edge)?.0 == 0.
+                {
+                    return Ok(true);
+                }
+            }
+            Err(refused("unresolved extrusion ray trim contact"))
+        }
+
+        // Parity along a chart axis from every point of the hit box. Each
+        // piece is a connected curve inside its box, between its two
+        // vertex boxes. A piece wholly beyond the hit with both ends off
+        // the slab crosses the cast an odd number of times exactly when
+        // its ends lie on opposite sides. Any other contact abstains.
+        fn cast(&self, hit: [I; 2], axis: usize, ahead: bool) -> Option<bool> {
+            let other = 1 - axis;
+            let mut inside = false;
+            for piece in &self.pieces {
+                let b = piece.bound;
+                if b[other].hi < hit[other].lo || b[other].lo > hit[other].hi {
+                    continue;
+                }
+                let (behind, beyond) = if ahead {
+                    (b[axis].hi < hit[axis].lo, b[axis].lo > hit[axis].hi)
+                } else {
+                    (b[axis].lo > hit[axis].hi, b[axis].hi < hit[axis].lo)
+                };
+                if behind {
+                    continue;
+                }
+                if !beyond {
+                    return None;
+                }
+                let side = |i: usize| {
+                    let v = self.vertices[i].1[other];
+                    if v.hi < hit[other].lo {
+                        Some(false)
+                    } else if v.lo > hit[other].hi {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                };
+                inside ^= side(piece.ends[0])? != side(piece.ends[1])?;
+            }
+            Some(inside)
+        }
+    }
+
+    impl Chart {
+        // An iso-u row on the patch's own basis: the chart box of its
+        // trimmed run and of its two ends, in stored trim order.
+        #[allow(clippy::float_cmp)] // The basis must be the patch's own.
+        fn row(
+            &self,
+            s: &NurbsSurface,
+            c: &NurbsCurve,
+            (a, b): (f64, f64),
+        ) -> Option<([I; 2], [[I; 2]; 2])> {
+            let rows = s.control_points();
+            let weight = c.weights().first().copied()?;
+            if c.validate().is_err()
+                || c.degree() != self.degree
+                || c.knots() != s.knots_v()
+                || c.control_points().len() != rows[0].len()
+                || !weight.is_normal()
+                || weight <= 0.
+                || c.weights().iter().any(|w| w.to_bits() != weight.to_bits())
+            {
+                return None;
+            }
+            let poles = c.control_points();
+            let n = self.frame[1];
+            let level = n.dot(poles[0] - rows[0][0]) / n.dot(rows[1][0] - rows[0][0]);
+            if !level.is_finite() {
+                return None;
+            }
+            let u = I::point(level);
+            // Equal weights on both sides: the row is within the largest
+            // pole residual of the patch's own iso-curve at this level.
+            let residual = poles
+                .iter()
+                .zip(&rows[0])
+                .zip(&rows[1])
+                .map(|((&q, &a0), &b0)| {
+                    let sweep = difference(b0, a0);
+                    norm1(sub(difference(q, a0), scale(sweep, u))).hi
+                })
+                .fold(0., f64::max);
+            if residual > Tolerance::new().linear {
+                return None;
+            }
+            let [va, vb] = [self.knot(a)?, self.knot(b)?];
+            // The closest patch point of a row point is within twice the
+            // residual of the iso-curve point at its parameter.
+            let off = 2. * residual;
+            let run = self.widen(self.image([u, hull(va, vb)]), off)?;
+            let first = self.widen(self.image([u, va]), off)?;
+            let second = self.widen(self.image([u, vb]), off)?;
+            Some((run, [first, second]))
+        }
+    }
+
+    // De Boor's algorithm with one argument per level: the blossom of a
+    // polynomial curve's span j at those arguments, relative to `origin`.
+    fn blossom(c: &NurbsCurve, origin: Point3, j: usize, args: &[f64]) -> Option<V> {
+        let (p, knots) = (c.degree(), c.knots());
+        let mut d: Vec<V> = (0..=p)
+            .map(|i| difference(c.control_points()[j - p + i], origin))
+            .collect();
+        for r in 1..=p {
+            let x = I::point(args[r - 1]);
+            for i in (r..=p).rev() {
+                let k = j - p + i;
+                let width = I::point(knots[k + p + 1 - r]).sub(I::point(knots[k]));
+                if !away(width) {
+                    return None;
+                }
+                let alpha = divide(x.sub(I::point(knots[k])), width);
+                let keep = I::point(1.).sub(alpha);
+                d[i] = std::array::from_fn(|q| d[i - 1][q].mul(keep).add(d[i][q].mul(alpha)));
+            }
+        }
+        Some(d[p])
+    }
+
+    // The point of an equal-weight curve at a parameter of its domain.
+    #[allow(clippy::float_cmp)] // Knot spans are read exactly.
+    fn curve_point(c: &NurbsCurve, origin: Point3, t: f64) -> Option<V> {
+        let (p, knots) = (c.degree(), c.knots());
+        let last = c.control_points().len().checked_sub(1)?;
+        let weight = c.weights().first().copied()?;
+        if c.validate().is_err()
+            || p == 0
+            || knots.len() != last + p + 2
+            || c.weights().iter().any(|w| w.to_bits() != weight.to_bits())
+            || !(knots[p] <= t && t <= knots[last + 1])
+        {
+            return None;
+        }
+        let j = (p..=last)
+            .rev()
+            .find(|&j| knots[j] <= t && knots[j] < knots[j + 1])?;
+        blossom(c, origin, j, &vec![t; p])
+    }
+
+    impl Chart {
+        // Any other polynomial curve lying on the patch: each piece of a
+        // knot span is inside the hull of its Bézier poles, taken as
+        // blossoms of the span. A piece is charted once that hull lies
+        // within the model tolerance of the patch, halving it until it
+        // does. Returns the chart box of the trimmed run and of its two
+        // ends, in stored trim order.
+        #[allow(clippy::float_cmp)] // Knot spans are read exactly.
+        fn spline(&self, c: &NurbsCurve, (a, b): (f64, f64)) -> Option<([I; 2], [[I; 2]; 2])> {
+            const DEPTH: u32 = 10;
+            const BUDGET: usize = 1 << 12;
+            let p = c.degree();
+            let poles = c.control_points();
+            let knots = c.knots();
+            let weight = c.weights().first().copied()?;
+            let last = poles.len().checked_sub(1)?;
+            if c.validate().is_err()
+                || p == 0
+                || p > MAX_DEGREE
+                || knots.len() != poles.len() + p + 1
+                || !weight.is_normal()
+                || weight <= 0.
+                || c.weights().iter().any(|w| w.to_bits() != weight.to_bits())
+            {
+                return None;
+            }
+            let (lo, hi) = (a.min(b), a.max(b));
+            if !(knots[p] <= lo && lo < hi && hi <= knots[last + 1]) {
+                return None;
+            }
+            let blossom = |j: usize, args: &[f64]| blossom(c, self.anchor, j, args);
+            let functionals = |x: V| self.frame.map(|f| dot(vector(f), x));
+            let tolerance = Tolerance::new().linear;
+            let point = |t: f64| -> Option<[I; 2]> {
+                let at = functionals(curve_point(c, self.anchor, t)?);
+                let (_, off) = self.place(at).filter(|&(_, off)| off <= tolerance)?;
+                self.widen(at, off)
+            };
+            let mut run: Option<[I; 2]> = None;
+            let mut work = 0;
+            let mut stack = Vec::new();
+            for j in p..=last {
+                let (s0, s1) = (knots[j].max(lo), knots[j + 1].min(hi));
+                if knots[j] < knots[j + 1] && s0 < s1 {
+                    stack.push((j, s0, s1, 0));
+                }
+            }
+            stack.reverse();
+            while let Some((j, s0, s1, depth)) = stack.pop() {
+                work += 1;
+                if work > BUDGET {
+                    return None;
+                }
+                let mut boxed: Option<[I; 3]> = None;
+                for i in 0..=p {
+                    let args: Vec<f64> = (0..p).map(|r| if r < i { s1 } else { s0 }).collect();
+                    let f = functionals(blossom(j, &args)?);
+                    boxed = Some(match boxed {
+                        None => f,
+                        Some(old) => std::array::from_fn(|q| hull(old[q], f[q])),
+                    });
+                }
+                let boxed = boxed?;
+                match self.place(boxed) {
+                    Some((_, off)) if off <= tolerance => {
+                        let chart = self.widen(boxed, off)?;
+                        run = Some(run.map_or(chart, |r| hull2(r, chart)));
+                    }
+                    _ => {
+                        let mid = s0.midpoint(s1);
+                        if depth >= DEPTH || mid <= s0 || mid >= s1 {
+                            return None;
+                        }
+                        stack.push((j, mid, s1, depth + 1));
+                        stack.push((j, s0, mid, depth + 1));
+                    }
+                }
+            }
+            let [first, second] = [a, b].map(point);
+            Some((run?, [first?, second?]))
+        }
     }
 
     pub(super) fn intersect(
