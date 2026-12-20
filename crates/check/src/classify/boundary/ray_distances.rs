@@ -1210,7 +1210,20 @@ fn prepare_chart(trim: &PreparedFaceTrim<'_>, surface: &FaceSurface) -> Result<(
     let uv = trim.cache.analytic_uv_trim.get_or_init(|| {
         // The containment queries read a torus in the chart of its sheet.
         if let FaceSurface::Torus(t) = surface {
-            return super::torus_uv_trim(t, &trim.trim, super::torus_pole(t));
+            let inner = super::inner_spindle_trim(t, &trim.trim, None);
+            let chart = if inner {
+                super::torus_inner_uv
+            } else {
+                super::torus_uv
+            };
+            let mut uv = super::AnalyticUvTrim::build(
+                &trim.trim,
+                &|p| chart(t, p),
+                true,
+                super::torus_pole(t),
+            );
+            uv.inner_spindle = inner;
+            return uv;
         }
         super::AnalyticUvTrim::build(
             &trim.trim,
