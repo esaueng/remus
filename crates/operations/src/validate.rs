@@ -2001,6 +2001,8 @@ fn native_pcurve_use_issues(
 ///     certificates satisfy the existing parameter/range tolerance
 /// 14. **Loop containment**: a planar face's inner loops lie inside its outer
 ///     loop and do not cross each other (certified; touching loops pass)
+/// 15. **Cavity placement**: a cavity vertex proven outside the bounds of
+///     the outer shell is an error. This check alone cannot prove containment.
 ///
 /// # Errors
 ///
@@ -2363,6 +2365,26 @@ fn validate_solid_observed(
     }
 
     check_face_and_vertex_references(topo, solid, &faces, &all_edges, &mut issues)?;
+
+    // Cavity placement: a cavity shell must lie in the region the outer shell
+    // encloses. One proven to reach outside it (a `BREP_WITH_VOIDS` void beside
+    // its box) passes every check above, each shell being sound alone.
+    for outside in cavity_placement::cavities_outside(topo, solid, scaled_tol.linear)? {
+        let p = outside.point;
+        issues.push(ValidationIssue {
+            severity: Severity::Error,
+            description: format!(
+                "cavity shell {} lies outside the outer shell: its point ({}, {}, {}) is {} \
+                 outside the outer shell's certain bounding box (margin {})",
+                outside.shell.index(),
+                p.x(),
+                p.y(),
+                p.z(),
+                outside.gap,
+                outside.margin
+            ),
+        });
+    }
 
     // Orientation consistency: adjacent faces must traverse a shared edge in
     // opposite effective senses (is_forward XOR is_reversed). Edge-use
@@ -2896,6 +2918,8 @@ pub(crate) fn any_vertex_of(topo: &Topology, faces: &[FaceId]) -> Option<Point3>
     }
     None
 }
+
+mod cavity_placement;
 
 #[cfg(test)]
 mod tests;
