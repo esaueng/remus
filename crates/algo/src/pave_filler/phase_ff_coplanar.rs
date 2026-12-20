@@ -1112,8 +1112,7 @@ fn clip_section_to_polygon(
     ts.push(0.0);
     ts.push(1.0);
     // hot: 32,768+ calls in one criterion --test + native perf pass.
-    #[allow(clippy::disallowed_methods)]
-    ts.sort_by(crate::partial_order);
+    remus_math::sort_by_partial_order(&mut ts);
     ts.dedup_by(|x, y| (*x - *y).abs() < 1e-9);
 
     // Keep disconnected interior intervals separate. Even when both endpoints

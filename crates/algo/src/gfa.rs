@@ -1524,19 +1524,21 @@ fn section_pairs_by_incidence(
     incident_sources: &std::collections::BTreeMap<usize, (usize, usize)>,
     lineage: &EntityLineage,
 ) -> std::collections::BTreeMap<usize, (usize, usize)> {
-    let intersected: std::collections::BTreeMap<(usize, usize), (usize, usize)> = lineage
-        .section_origins
-        .values()
-        .map(|&(a, b)| ((a.min(b), a.max(b)), (a, b)))
-        .collect();
-    incident_sources
-        .iter()
-        .filter_map(|(&edge, &(a, b))| {
-            intersected
-                .get(&(a.min(b), a.max(b)))
-                .map(|&pair| (edge, pair))
-        })
-        .collect()
+    // Built by insertion, not `collect`: `BTreeMap::from_iter` sorts first,
+    // and that sort compiled a copy of the standard sort for each element
+    // type. A repeated key keeps its last value either way.
+    let mut intersected: std::collections::BTreeMap<(usize, usize), (usize, usize)> =
+        std::collections::BTreeMap::new();
+    for &(a, b) in lineage.section_origins.values() {
+        intersected.insert((a.min(b), a.max(b)), (a, b));
+    }
+    let mut pairs = std::collections::BTreeMap::new();
+    for (&edge, &(a, b)) in incident_sources {
+        if let Some(&pair) = intersected.get(&(a.min(b), a.max(b))) {
+            pairs.insert(edge, pair);
+        }
+    }
+    pairs
 }
 
 /// The input source faces of the two result faces each result edge bounds.

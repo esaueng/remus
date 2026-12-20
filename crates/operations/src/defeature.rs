@@ -452,9 +452,10 @@ fn heal_by_capping(
     let edges: BTreeSet<_> = remus_topology::explorer::solid_edges(topo, result)?
         .into_iter()
         .collect();
-    let vertices: BTreeSet<_> = remus_topology::explorer::solid_vertices(topo, result)?
-        .into_iter()
-        .collect();
+    // By insertion: `BTreeSet::from_iter` would sort first, compiling a copy
+    // of the standard sort for vertex handles.
+    let mut vertices = BTreeSet::new();
+    vertices.extend(remus_topology::explorer::solid_vertices(topo, result)?);
     let boundary_history = copied
         .edge_map
         .into_iter()
@@ -1074,10 +1075,13 @@ fn extended_boundary_history(
     OperationsError,
 > {
     use remus_topology::journal::EntityKey;
-    let live_vertices: BTreeSet<_> =
-        remus_topology::explorer::solid_vertices(topo, assembly.solid)?
-            .into_iter()
-            .collect();
+    // By insertion: `BTreeSet::from_iter` would sort first, compiling a copy
+    // of the standard sort for vertex handles.
+    let mut live_vertices = BTreeSet::new();
+    live_vertices.extend(remus_topology::explorer::solid_vertices(
+        topo,
+        assembly.solid,
+    )?);
     let live_edges: BTreeSet<_> = remus_topology::explorer::solid_edges(topo, assembly.solid)?
         .into_iter()
         .collect();

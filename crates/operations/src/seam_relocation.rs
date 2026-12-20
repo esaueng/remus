@@ -90,10 +90,14 @@ pub fn relocate_torn_seams(
     }
     let moved_vertices: BTreeSet<VertexId> = moved_vertices(topo, faces)?;
     let copy = crate::copy::copy_solid_with_entity_map(topo, solid)?;
-    let moved_on_copy: BTreeSet<VertexId> = moved_vertices
-        .iter()
-        .filter_map(|vertex| copy.vertex_map.get(&vertex.index()).copied())
-        .collect();
+    // By insertion: `BTreeSet::from_iter` would sort first, compiling a copy
+    // of the standard sort for vertex handles.
+    let mut moved_on_copy: BTreeSet<VertexId> = BTreeSet::new();
+    moved_on_copy.extend(
+        moved_vertices
+            .iter()
+            .filter_map(|vertex| copy.vertex_map.get(&vertex.index()).copied()),
+    );
     let mut splits = Vec::new();
     for seam in torn {
         let (Some(&face), Some(&edge)) = (

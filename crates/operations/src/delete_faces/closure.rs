@@ -439,7 +439,10 @@ fn analyse(
         .into());
     }
     let wound_set: BTreeSet<EdgeId> = wounds.iter().map(|w| w.edge).collect();
-    let wound_vertices: BTreeSet<VertexId> = wounds.iter().map(|w| w.from).collect();
+    // By insertion: `BTreeSet::from_iter` would sort first, compiling a copy
+    // of the standard sort for vertex handles.
+    let mut wound_vertices: BTreeSet<VertexId> = BTreeSet::new();
+    wound_vertices.extend(wounds.iter().map(|w| w.from));
 
     // Do this before classifying any carrier. An entire inner rim can
     // disappear without needing any carrier-carrier intersection.

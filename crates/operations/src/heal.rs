@@ -668,13 +668,12 @@ fn apply_edge_repairs(
         }
     }
     if !moved.is_empty() {
-        let owned_wires: BTreeSet<_> = topo
-            .faces()
-            .iter()
-            .flat_map(|(_, face)| {
-                std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
-            })
-            .collect();
+        // Filled by insertion: `BTreeSet::from_iter` sorts first, compiling
+        // a copy of the standard sort for wire handles used nowhere else.
+        let mut owned_wires = BTreeSet::new();
+        owned_wires.extend(topo.faces().iter().flat_map(|(_, face)| {
+            std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+        }));
         for (wid, wire) in topo.wires().iter() {
             if !owned_wires.contains(&wid) {
                 shared.extend(

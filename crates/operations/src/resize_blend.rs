@@ -713,8 +713,7 @@ fn face_edges(topo: &Topology, face: FaceId) -> Result<Vec<EdgeId>, OperationsEr
         edges.extend(topo.wire(wire)?.edges().iter().map(OrientedEdge::edge));
     }
     // hot: 1,024+ calls in one criterion --test + native perf pass.
-    #[allow(clippy::disallowed_methods)]
-    edges.sort_unstable_by_key(|edge| edge.index());
+    remus_topology::edge::sort_edge_ids(&mut edges);
     edges.dedup();
     Ok(edges)
 }
@@ -723,7 +722,7 @@ fn distinct_faces(faces: &[FaceId]) -> Vec<FaceId> {
     let mut result = faces.to_vec();
     // hot: 4,608+ calls in one criterion --test + native perf pass.
     #[allow(clippy::disallowed_methods)]
-    result.sort_unstable_by_key(|face| face.index());
+    result.sort_unstable();
     result.dedup();
     result
 }

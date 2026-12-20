@@ -14,6 +14,22 @@ use crate::vertex::VertexId;
 /// Typed handle for an [`Edge`] stored in an [`Arena`](crate::Arena).
 pub type EdgeId = arena::Id<Edge>;
 
+/// Sorts edge handles ascending by index, the order of [`EdgeId`]'s `Ord`.
+///
+/// One non-generic function, so the hot edge-handle sorts of every crate
+/// share one instantiation of the standard unstable sort, where each crate
+/// compiled a copy of its own (release builds share no generic code between
+/// crates). Handles of equal index are the same edge, so the unstable sort's
+/// order among equal handles is unobservable.
+#[inline(never)]
+pub fn sort_edge_ids(ids: &mut [EdgeId]) {
+    // hot: the edge-handle sorts of heal's sewing, check's graze skeleton and
+    // operations' transform and blend edits (their call sites carry the
+    // measured evidence).
+    #[allow(clippy::disallowed_methods)]
+    ids.sort_unstable();
+}
+
 /// Failure to obtain an authoritative parameter range for an edge.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]

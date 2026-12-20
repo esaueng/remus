@@ -67,6 +67,7 @@ use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
 use crate::OperationsError;
 use crate::boolean::{FaceSpec, assemble_solid_mixed_with_history};
+use crate::boundary_evolution::CollectEntityMap;
 use crate::dot_normal_point;
 use crate::evolution::EvolutionMap;
 
@@ -1095,7 +1096,7 @@ fn half_space_half(
         .modified
         .iter()
         .map(|(&src, out)| (src, out))
-        .collect();
+        .collect_entity_map();
     for (src, outputs) in sources {
         for &out in outputs {
             if src == cap.index() {

@@ -1321,8 +1321,7 @@ pub fn intersect_plane_torus(
             let median_spacing = {
                 let mut spac: Vec<f64> = pts.windows(2).map(|w| (w[1] - w[0]).length()).collect();
                 // hot: n up to 149, ~18k n*log2(n) work in one criterion --test + native perf pass.
-                #[allow(clippy::disallowed_methods)]
-                spac.sort_by(crate::partial_order);
+                crate::sort_by_partial_order(&mut spac);
                 spac.get(spac.len() / 2).copied().unwrap_or(0.0)
             };
             // Wrap when the closing gap is within ~2 point-spacings (measured

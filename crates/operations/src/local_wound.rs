@@ -1297,9 +1297,10 @@ fn heal_cylinder_plane_band_sphere_end_impl(
         .iter()
         .map(|vertex| vertex.index())
         .collect();
-    let live_vertices: BTreeSet<_> = remus_topology::explorer::solid_vertices(topo, healed)?
-        .into_iter()
-        .collect();
+    // By insertion: `BTreeSet::from_iter` would sort first, compiling a copy
+    // of the standard sort for vertex handles.
+    let mut live_vertices = BTreeSet::new();
+    live_vertices.extend(remus_topology::explorer::solid_vertices(topo, healed)?);
     let mut copied_vertices: Vec<_> = copied.vertex_map.into_iter().collect();
     copied_vertices.compact_sort_unstable_by_key(|(source, _)| *source);
     for (source, copied_vertex) in copied_vertices {

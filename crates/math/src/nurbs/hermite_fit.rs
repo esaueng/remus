@@ -64,6 +64,28 @@ pub fn fit_cubic_hermite(
     tolerance: f64,
     max_spans: usize,
 ) -> Result<HermiteFit, MathError> {
+    fit_cubic_hermite_dyn(
+        &sample,
+        t0,
+        t1,
+        fourth_derivative_bound,
+        tolerance,
+        max_spans,
+    )
+}
+
+/// [`fit_cubic_hermite`] behind one non-generic body: the fit compiles once
+/// rather than once per sampler at every call site (the samplers cost far
+/// more than the indirect call).
+#[inline(never)]
+fn fit_cubic_hermite_dyn(
+    sample: &dyn Fn(f64) -> (Point3, Vec3),
+    t0: f64,
+    t1: f64,
+    fourth_derivative_bound: f64,
+    tolerance: f64,
+    max_spans: usize,
+) -> Result<HermiteFit, MathError> {
     if !t0.is_finite() || !t1.is_finite() || t1 <= t0 {
         return Err(MathError::ParameterOutOfRange {
             value: t1,
