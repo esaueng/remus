@@ -3590,10 +3590,21 @@ fn solid_volume_uncached(
                 FaceSurface::Plane { .. } | FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
             )
         })
-        && let Some(volume) = exact_analytic_face_volume(topo, solid, deflection, true)
     {
-        vol_trace(|| format!("plane/cylinder/cone exact faces -> {volume}"));
-        return Ok(volume);
+        if let Some(volume) = exact_analytic_face_volume(topo, solid, deflection, true) {
+            vol_trace(|| format!("plane/cylinder/cone exact faces -> {volume}"));
+            return Ok(volume);
+        }
+        // A sealed cavity's reversed wall is no longer in the outer shell
+        // that selects direct integration above. When a placed cylinder's
+        // trims decline the closed form, try the qualified shell integrals
+        // before chording both walls on the mesh.
+        if !topo.solid(solid)?.inner_shells().is_empty()
+            && let Some(volume) = qualified_face_integral_volume(topo, solid)?
+        {
+            vol_trace(|| format!("cavity shell face integrals -> {volume}"));
+            return Ok(volume);
+        }
     }
 
     // A body of planar caps and whole full-turn NURBS bands (an in-place

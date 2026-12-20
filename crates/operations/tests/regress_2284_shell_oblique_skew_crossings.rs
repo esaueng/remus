@@ -27,8 +27,8 @@
 //! The curves are now searched exactly (`cavity_crossing/curve.rs`), sphere
 //! faces included. Each body refuses typed just past its contact, with the
 //! source unchanged, at scales 1e-3 (the ball, 1e-2), 1 and 1e3, in place,
-//! moved, turned and tilted; at and just short of the contact it hollows strictly valid beyond
-//! B368, closed, and at the closed-form mass.
+//! moved, turned and tilted. At and just short of contact, the hollow is
+//! strictly valid, closed, and at the closed-form mass.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
 
@@ -265,9 +265,8 @@ fn assert_refused(
     assert_eq!(before, after, "{what}: the refusal changed the source");
 }
 
-/// The hollow is strictly valid beyond B368 (the disconnected-shell report
-/// every closed `shell` result carries), closed at three deflections, and
-/// of mass `expected` to 1e-9.
+/// The hollow is strictly valid, closed at three deflections, and of mass
+/// `expected` to 1e-9.
 fn assert_hollow(topo: &mut Topology, body: SolidId, t: f64, s: f64, expected: f64, what: &str) {
     let hollow = shell(topo, body, t, &[]).expect(what);
     let errors: Vec<String> = validate_solid(topo, hollow)
@@ -276,7 +275,6 @@ fn assert_hollow(topo: &mut Topology, body: SolidId, t: f64, s: f64, expected: f
         .into_iter()
         .filter(|i| i.severity == Severity::Error)
         .map(|i| i.description)
-        .filter(|d| !d.starts_with("shell is disconnected"))
         .collect();
     assert!(errors.is_empty(), "{what}: {errors:?}");
     let bb = solid_bounding_box(topo, hollow).unwrap();

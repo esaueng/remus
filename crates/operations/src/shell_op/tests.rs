@@ -59,8 +59,101 @@ fn shell_closed_box() {
     let s = topo.solid(result).unwrap();
     let sh = topo.shell(s.outer_shell()).unwrap();
 
-    // 6 outer + 6 inner = 12 faces (no rim faces since no openings).
-    assert_eq!(sh.faces().len(), 12, "closed shell should have 12 faces");
+    assert_eq!(sh.faces().len(), 6);
+    assert_eq!(s.inner_shells().len(), 1);
+    assert_eq!(topo.shell(s.inner_shells()[0]).unwrap().faces().len(), 6);
+    assert_eq!(
+        remus_topology::explorer::solid_faces(&topo, result)
+            .unwrap()
+            .len(),
+        12
+    );
+}
+
+#[test]
+fn closed_hollows_have_inward_cavities_and_subtract_their_moments() {
+    use crate::measure::{mass_properties, shell_signed_volume};
+    use crate::primitives::{make_box, make_cylinder, make_sphere};
+    use remus_io::arena_io::serialize_solid;
+    use std::f64::consts::PI;
+
+    // Similar concentric solids with half-extent r = 4 outside, 3 inside.
+    // Volume is k r³ and each principal moment is c times volume times r².
+    let mut topo = Topology::new();
+    for (source, center, k, factors) in [
+        (
+            make_box(&mut topo, 8.0, 8.0, 8.0).unwrap(),
+            Point3::new(4.0, 4.0, 4.0),
+            8.0,
+            [2.0 / 3.0; 3],
+        ),
+        (
+            make_cylinder(&mut topo, 4.0, 8.0).unwrap(),
+            Point3::new(0.0, 0.0, 4.0),
+            2.0 * PI,
+            [7.0 / 12.0, 7.0 / 12.0, 0.5],
+        ),
+        (
+            make_sphere(&mut topo, 4.0, 32).unwrap(),
+            Point3::new(0.0, 0.0, 0.0),
+            4.0 * PI / 3.0,
+            [0.4; 3],
+        ),
+    ] {
+        let before = serialize_solid(&topo, source).unwrap();
+        let hollow = shell(&mut topo, source, 1.0, &[]).unwrap();
+        assert_eq!(serialize_solid(&topo, source).unwrap(), before);
+        let report = crate::validate::validate_solid(&topo, hollow).unwrap();
+        assert!(report.is_valid(), "{report:?}");
+        let body = topo.solid(hollow).unwrap();
+        assert_eq!(body.inner_shells().len(), 1);
+        let outer = shell_signed_volume(&topo, body.outer_shell(), 8).unwrap();
+        let inner = shell_signed_volume(&topo, body.inner_shells()[0], 8).unwrap();
+        assert!((outer - k * 64.0).abs() < 1e-9 * outer);
+        assert!((inner + k * 27.0).abs() < 1e-9 * -inner);
+        let props = mass_properties(&topo, hollow).unwrap();
+        assert!((props.mass - k * (64.0 - 27.0)).abs() < 1e-9 * props.mass);
+        assert!((props.center - center).length() < 1e-9);
+        for (actual, factor) in props.inertia[..3].iter().zip(factors) {
+            let expected = factor * k * (4.0_f64.powi(5) - 3.0_f64.powi(5));
+            assert!((actual - expected).abs() < 1e-9 * expected, "{props:?}");
+        }
+        assert!(props.inertia[3..].iter().all(|p| p.abs() < 1e-9));
+    }
+}
+
+#[test]
+fn only_sealed_lumps_get_inner_shells() {
+    use crate::primitives::make_box;
+    use remus_math::mat::Mat4;
+    use remus_topology::explorer::solid_faces;
+    use remus_topology::shell::Shell;
+    use remus_topology::solid::Solid;
+
+    let mut topo = Topology::new();
+    let left = make_box(&mut topo, 4.0, 4.0, 4.0).unwrap();
+    let right = make_box(&mut topo, 4.0, 4.0, 4.0).unwrap();
+    crate::transform::transform_solid(&mut topo, right, &Mat4::translation(10.0, 0.0, 0.0))
+        .unwrap();
+    let top = find_faces_by_normal(&topo, left, Vec3::new(0.0, 0.0, 1.0));
+    let mut faces = solid_faces(&topo, left).unwrap();
+    faces.extend(solid_faces(&topo, right).unwrap());
+    let outer = topo.add_shell(Shell::new(faces).unwrap());
+    let pair = topo.add_solid(Solid::new(outer, vec![]));
+    for (open, cavities, outer_count) in [(&[][..], 2, 12), (top.as_slice(), 1, 17)] {
+        let hollow = shell(&mut topo, pair, 0.5, open).unwrap();
+        let report = crate::validate::validate_solid(&topo, hollow).unwrap();
+        assert!(report.is_valid(), "{report:?}");
+        let body = topo.solid(hollow).unwrap();
+        assert_eq!(
+            topo.shell(body.outer_shell()).unwrap().faces().len(),
+            outer_count
+        );
+        assert_eq!(body.inner_shells().len(), cavities);
+        for &cavity in body.inner_shells() {
+            assert_eq!(topo.shell(cavity).unwrap().faces().len(), 6);
+        }
+    }
 }
 
 #[test]
@@ -77,6 +170,7 @@ fn shell_open_top() {
     let sh = topo.shell(s.outer_shell()).unwrap();
 
     // 5 outer + 5 inner + 1 annular rim = 11 faces
+    assert!(s.inner_shells().is_empty());
     assert_eq!(sh.faces().len(), 11, "open-top shell should have 11 faces");
 
     // Check volume accuracy: 1 - 0.8*0.8*0.9 = 0.424
@@ -1450,6 +1544,7 @@ fn shell_excises_fully_collapsed_l_bracket_inner_prism() {
     let mut topo = Topology::new();
     let bracket = l_bracket(&mut topo, 1.0, Point3::new(0.0, 0.0, 0.0));
     let (result, evolution) = shell_with_evolution(&mut topo, bracket, 0.6, &[]).unwrap();
+    assert!(topo.solid(result).unwrap().inner_shells().is_empty());
 
     let faces = remus_topology::explorer::solid_faces(&topo, result).unwrap();
     assert_eq!(

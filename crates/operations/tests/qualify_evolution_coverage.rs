@@ -202,7 +202,8 @@ fn shell_evolution_is_total() {
     assert!(map.deleted.is_empty(), "no faces were opened");
     assert!(map.unresolved.is_empty(), "a closed hollow has no rim");
 
-    let outputs: BTreeSet<usize> = outer_faces(&topo, hollow)
+    let outputs: BTreeSet<usize> = remus_topology::explorer::solid_faces(&topo, hollow)
+        .unwrap()
         .iter()
         .map(|f| f.index())
         .collect();

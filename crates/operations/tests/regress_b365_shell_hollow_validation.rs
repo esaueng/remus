@@ -21,9 +21,8 @@
 //!
 //! Fix: the gate runs the strict validator, with the generated inner skin
 //! declared as cavity, read as a cavity shell would be: exempt only from the
-//! veto on one outer component nested inside another, which reports every
-//! correct closed hollow as a disconnected shell because `shell` stores the
-//! cavity skin in the outer shell. Neither body has a cavity at those
+//! veto on one outer component nested inside another. The result stores
+//! each sealed cavity in its own shell. Neither body has a cavity at those
 //! thicknesses that this construction can build, so both now refuse typed
 //! with the source unchanged. Thicknesses where the wall is wider than twice
 //! the thickness still build, valid and closed, against closed-form volumes.
@@ -112,16 +111,13 @@ fn classify(topo: &Topology, solid: SolidId, p: Point3) -> PointClassification {
     classify_point(topo, solid, p, &ClassifyOptions::default()).unwrap()
 }
 
-/// Strict errors other than the disconnected-shell report every closed
-/// `shell` result carries, its cavity skin being stored in the outer shell.
-fn strict_errors_beyond_disconnection(topo: &Topology, solid: SolidId) -> Vec<String> {
+fn strict_errors(topo: &Topology, solid: SolidId) -> Vec<String> {
     validate_solid(topo, solid)
         .unwrap()
         .issues
         .into_iter()
         .filter(|i| i.severity == Severity::Error)
         .map(|i| i.description)
-        .filter(|d| !d.starts_with("shell is disconnected"))
         .collect()
 }
 
@@ -219,7 +215,7 @@ fn pocket_hollows_exactly_short_of_the_crossing() {
                 let body = pocket(&mut topo, s, at);
                 let hollow = shell(&mut topo, body, t * s, &[]).expect(&what);
                 assert!(validate_solid_relaxed(&topo, hollow).unwrap().is_valid());
-                let errors = strict_errors_beyond_disconnection(&topo, hollow);
+                let errors = strict_errors(&topo, hollow);
                 assert!(errors.is_empty(), "{what}: {errors:?}");
                 assert_closed_mesh(&topo, hollow, &what);
 
@@ -289,7 +285,7 @@ fn fused_boxes_refuse_past_half_the_arm_and_hollow_below_it() {
         let mut topo = Topology::new();
         let body = fused_boxes(&mut topo);
         let hollow = shell(&mut topo, body, t, &[]).expect(&what);
-        let errors = strict_errors_beyond_disconnection(&topo, hollow);
+        let errors = strict_errors(&topo, hollow);
         assert!(errors.is_empty(), "{what}: {errors:?}");
         assert_closed_mesh(&topo, hollow, &what);
         let v = solid_volume(&topo, hollow, 1e-3).unwrap();
