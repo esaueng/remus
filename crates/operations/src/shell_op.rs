@@ -461,6 +461,22 @@ fn shell_with_evolution_impl(
         }
     }
 
+    // A complete frustum has circular intersections at both ends. Keep
+    // those exact curves out of the sampled boundary / miter path.
+    if let [a, b, c] = all_face_ids.as_slice() {
+        for (wall, caps) in [(*a, [*b, *c]), (*b, [*c, *a]), (*c, [*a, *b])] {
+            if matches!(topo.face(wall)?.surface(), FaceSurface::Cone(_))
+                && topo.face(caps[0])?.surface().is_planar()
+                && topo.face(caps[1])?.surface().is_planar()
+            {
+                let (body, evolution) =
+                    shell_frustum(topo, solid, wall, caps, thickness, &open_set)?;
+                return finish_shell(topo, body, evolution, tol.linear, &planar_fold_sources)
+                    .map(|(body, evolution)| (body, evolution, ShellQuality::Exact));
+            }
+        }
+    }
+
     // Collect face vertex data (samples curved edges for proper polygons).
     // A face's holes are collected alongside its boundary: they are part of
     // the face, they move with it, and dropping them here is what filled a
@@ -1247,6 +1263,232 @@ fn shell_with_evolution_impl(
     let quality = quality_of(&sampled, approximation);
     finish_shell(topo, solid, evolution, tol.linear, &planar_fold_sources)
         .map(|(solid, evolution)| (solid, evolution, quality))
+}
+
+/// A disk normal to the cone axis and the corresponding cavity rim.
+struct FrustumEnd {
+    cap: FaceId,
+    rim: OrientedEdge,
+    radial: Vec3,
+    center: Point3,
+    radius: f64,
+    opened: bool,
+}
+
+/// The generator angle is measured from the radial plane. At axial
+/// distance z from the apex the signed normal coordinate is
+/// r sin(a) - z cos(a). Intersect its level -thickness with the moved
+/// cap (or the original cap for an opening).
+fn frustum_end(
+    topo: &Topology,
+    cone: &remus_math::surfaces::ConicalSurface,
+    cap: FaceId,
+    high: bool,
+    thickness: f64,
+    opened: bool,
+) -> Result<FrustumEnd, crate::OperationsError> {
+    use std::f64::consts::TAU;
+    let refuse = || unsupported("expected a coaxial full disk on the positive cone nappe");
+    let face = topo.face(cap)?;
+    let FaceSurface::Plane { normal, d } = *face.surface() else {
+        return Err(refuse());
+    };
+    let [rim] = topo.wire(face.outer_wire())?.edges() else {
+        return Err(refuse());
+    };
+    let edge = topo.edge(rim.edge())?;
+    let remus_topology::edge::EdgeCurve::Circle(circle) = edge.curve() else {
+        return Err(refuse());
+    };
+    let (a, b) = crate::authoritative_edge_domain(edge, "frustum rim")?;
+    let point = topo.vertex(edge.start())?.point();
+    let axis = cone.axis();
+    let outward = if high { axis } else { -axis };
+    let delta = circle.center() - cone.apex();
+    let z = delta.dot(axis);
+    let (sin, cos) = cone.half_angle().sin_cos();
+    let tol = Tolerance::new();
+    // Only accept roundoff, and refuse placements where even that would
+    // consume the linear tolerance. Include tilt over the whole disk.
+    let eps = 128.0 * f64::EPSILON;
+    let scale =
+        (circle.center() - Point3::new(0.0, 0.0, 0.0)).length() + delta.length() + circle.radius();
+    let bound = eps * scale;
+    if !(edge.is_closed()
+        && ((b - a).abs() - TAU).abs() <= eps * TAU
+        && (circle.evaluate(a) - point).length() <= bound
+        && (circle.evaluate(b) - point).length() <= bound
+        && (normal - outward).length() <= eps
+        && circle.normal().cross(axis).length() <= eps
+        && rim.is_forward() == ((b - a) * normal.dot(circle.normal()) > 0.0)
+        && (dot_normal_point(normal, circle.center()) - d).abs() <= bound
+        && z > 0.0
+        && (delta - axis * z).length() <= bound
+        && (circle.radius() * sin - z * cos).abs() <= bound
+        && bound < tol.linear
+        && circle.radius() > tol.linear)
+    {
+        return Err(refuse());
+    }
+    let dz = if opened {
+        0.0
+    } else if high {
+        -thickness
+    } else {
+        thickness
+    };
+    let center = circle.center() + axis * dz;
+    let radius = circle.radius() + (dz * cos - thickness) / sin;
+    if !radius.is_finite() || radius <= tol.linear + bound {
+        return Err(unsupported("the frustum cavity reaches the cone axis"));
+    }
+    Ok(FrustumEnd {
+        cap,
+        rim: *rim,
+        radial: (point - circle.center()).normalize()?,
+        center,
+        radius,
+        opened,
+    })
+}
+
+/// Each cap must share its circle with the wall in the opposite
+/// direction. The remaining two uses must retrace one generator.
+fn validate_frustum_seam(
+    topo: &Topology,
+    wall: FaceId,
+    low: &FrustumEnd,
+    high: &FrustumEnd,
+) -> Result<(), crate::OperationsError> {
+    use remus_topology::edge::EdgeCurve;
+    let refuse = || unsupported("expected two rims joined by one shared generator seam");
+    let edges = topo.wire(topo.face(wall)?.outer_wire())?.edges();
+    let i = edges
+        .iter()
+        .position(|e| e.edge() == low.rim.edge())
+        .ok_or_else(refuse)?;
+    if edges.len() != 4 {
+        return Err(refuse());
+    }
+    let [first, up, second, down] = std::array::from_fn(|k| edges[(i + k) % 4]);
+    let seam = topo.edge(up.edge())?;
+    if first.is_forward() == low.rim.is_forward()
+        || second.edge() != high.rim.edge()
+        || second.is_forward() == high.rim.is_forward()
+        || up.edge() != down.edge()
+        || up.is_forward() == down.is_forward()
+        || !matches!(seam.curve(), EdgeCurve::Line)
+        || seam.is_closed()
+        || up.oriented_start(seam) != topo.edge(first.edge())?.start()
+        || up.oriented_end(seam) != topo.edge(second.edge())?.start()
+        || (low.radial - high.radial).length() > Tolerance::new().angular
+    {
+        return Err(refuse());
+    }
+    crate::authoritative_edge_domain(seam, "frustum generator")?;
+    Ok(())
+}
+
+fn shell_frustum(
+    topo: &mut Topology,
+    solid: SolidId,
+    wall: FaceId,
+    mut caps: [FaceId; 2],
+    thickness: f64,
+    open: &HashSet<usize>,
+) -> Result<(SolidId, crate::evolution::EvolutionMap), crate::OperationsError> {
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::face::Face;
+    use remus_topology::wire::Wire;
+    let refuse = || unsupported("expected a complete frustum with a shared generator seam");
+    if open.contains(&wall.index()) {
+        return Err(unsupported("only planar faces can be opened"));
+    }
+    for id in [wall, caps[0], caps[1]] {
+        let face = topo.face(id)?;
+        if face.is_reversed()
+            || !face.inner_wires().is_empty()
+            || !topo.wire(face.outer_wire())?.is_closed()
+            || remus_topology::validation::validate_face_loops(topo, id).is_err()
+        {
+            return Err(refuse());
+        }
+    }
+    let FaceSurface::Cone(cone) = topo.face(wall)?.surface() else {
+        return Err(refuse());
+    };
+    let axis = cone.axis();
+    if topo
+        .face(caps[0])?
+        .effective_plane_normal()
+        .is_some_and(|n| n.dot(axis) > 0.0)
+    {
+        caps.swap(0, 1);
+    }
+    let end =
+        |id: FaceId, high| frustum_end(topo, cone, id, high, thickness, open.contains(&id.index()));
+    let (low, high) = (end(caps[0], false)?, end(caps[1], true)?);
+    validate_frustum_seam(topo, wall, &low, &high)?;
+
+    let tol = Tolerance::new();
+    // Radius varies linearly. Two positive radii and strictly ordered
+    // planes therefore certify the entire cavity, including both rims.
+    let inner_apex = cone.apex() + axis * (thickness / cone.half_angle().cos());
+    let inner = remus_math::surfaces::ConicalSurface::new(inner_apex, axis, cone.half_angle())?;
+    if (high.center - low.center).dot(axis) <= tol.linear {
+        return Err(unsupported("the frustum cavity caps meet or cross"));
+    }
+    let copy = crate::copy::copy_solid_with_entity_map(topo, solid)?;
+    let shell = topo.solid(copy.solid)?.outer_shell();
+    let mut faces = topo.shell(shell)?.faces().to_vec();
+    let mut evolution = crate::evolution::EvolutionMap::exact();
+    evolution.add_modified(wall.index(), copy.face_map[&wall.index()].index());
+    let mut add_end = |end: &FrustumEnd, forward: bool| -> Result<_, crate::OperationsError> {
+        let edge = remus_topology::builder::make_circle_edge_with_ref(
+            topo, end.center, axis, end.radius, low.radial, tol.linear,
+        )?;
+        let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, forward)], true)?);
+        let source = end.cap.index();
+        let outer = copy.face_map[&source];
+        if end.opened {
+            let boundary = topo.face(outer)?.outer_wire();
+            topo.set_face_boundary_wires(outer, boundary, vec![wire])?;
+            evolution.add_deleted(source);
+            evolution.add_unresolved(outer.index(), vec![source]);
+        } else {
+            let normal = if forward { axis } else { -axis };
+            let plane = FaceSurface::Plane {
+                normal,
+                d: dot_normal_point(normal, end.center),
+            };
+            let cap = topo.add_face(Face::new(wire, vec![], plane));
+            faces.push(cap);
+            evolution.add_modified(source, outer.index());
+            evolution.add_generated(source, cap.index());
+        }
+        Ok(edge)
+    };
+    let bottom = add_end(&low, true)?;
+    let top = add_end(&high, false)?;
+    let seam = topo.add_edge(Edge::new(
+        topo.edge(bottom)?.start(),
+        topo.edge(top)?.start(),
+        EdgeCurve::Line,
+    ));
+    let wire = topo.add_wire(Wire::new(
+        vec![
+            OrientedEdge::new(bottom, true),
+            OrientedEdge::new(seam, true),
+            OrientedEdge::new(top, false),
+            OrientedEdge::new(seam, false),
+        ],
+        true,
+    )?);
+    let inside = topo.add_face(Face::new_reversed(wire, vec![], FaceSurface::Cone(inner)));
+    evolution.add_generated(wall.index(), inside.index());
+    faces.push(inside);
+    *topo.shell_mut(shell)? = remus_topology::shell::Shell::new(faces)?;
+    Ok((copy.solid, evolution))
 }
 
 /// Largest distance from `points` to `carrier`, via projection + evaluation.
