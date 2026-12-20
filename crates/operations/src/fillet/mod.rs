@@ -28,6 +28,8 @@
 //! giving mathematically exact G1 continuity with both adjacent faces.
 
 pub(crate) mod arc_torus;
+mod conic;
+mod face_round;
 mod foot_torus;
 mod geometry;
 mod helpers;
@@ -42,6 +44,8 @@ mod tests;
 mod vertex_snap;
 
 pub(crate) use crate::tessellate::surface_normal::face_surface_normal_at;
+pub use conic::{fillet_conic, fillet_g2};
+pub use face_round::{fillet_faces, full_round};
 pub use remus_blend::radius_law::StandardRadiusLaw as FilletRadiusLaw;
 pub use remus_blend::radius_law::StationBlend as FilletStationBlend;
 #[allow(deprecated)]
