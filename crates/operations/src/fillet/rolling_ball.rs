@@ -2833,6 +2833,19 @@ pub fn fillet_rolling_ball_with_origins(
             }
         }
 
+        // The other outward wall of a selected, convex, straight two-plane
+        // stripe. Unknown and concave sides do not certify an inward trim.
+        let convex_wall = |edge: EdgeId, support: usize| -> Option<Vec3> {
+            if *planar_edge_sides.get(&edge.index())? >= 0.0 {
+                return None;
+            }
+            let wall = edge_to_faces
+                .get(&edge.index())?
+                .iter()
+                .find(|face| face.index() != support)?;
+            face_polygons.get(&wall.index())?.normal.normalize().ok()
+        };
+
         // Phase 2d: Detect adjacent fillet overlap on planar faces.
         // When two target edges share a vertex on a common planar face, the rolling
         // ball on each edge creates a contact setback along the other edge from that
@@ -2887,6 +2900,38 @@ pub fn fillet_rolling_ball_with_origins(
                 let e_len = e_vec.length();
                 if e_len < tol.linear {
                     continue;
+                }
+
+                // Across one *unselected* straight edge, Phase 2b only checks
+                // each stripe separately. If the walls at its ends face
+                // directly away from each other, each contact consumes one
+                // radius along the span. Beyond equality the remaining edge
+                // runs backwards, even though the shell can still close.
+                // Inclined walls can have smaller setbacks or swallow a face.
+                let span = poly.wire_edge_ids[next_i];
+                let opposite = poly.wire_edge_ids[next_next_i];
+                if !target_set.contains(&span.index())
+                    && target_set.contains(&opposite.index())
+                    && matches!(topo.edge(span)?.curve(), EdgeCurve::Line)
+                    && let Some(left) = convex_wall(edge_id, face_key)
+                    && let Some(right) = convex_wall(opposite, face_key)
+                {
+                    let across = poly.positions[next_next_i] - poly.positions[next_i];
+                    let width = across.length();
+                    let max_radius = 0.5 * width;
+                    if radius > max_radius
+                        && !tol.approx_eq(radius, max_radius)
+                        && let Ok(axis) = across.normalize()
+                        && (left + axis).length() <= tol.angular
+                        && (right - axis).length() <= tol.angular
+                        && poly.normal.dot(axis).abs() <= tol.angular
+                    {
+                        return Err(remus_blend::BlendError::RadiusTooLarge {
+                            edge: edge_id,
+                            max_radius,
+                        }
+                        .into());
+                    }
                 }
 
                 // Setback from start vertex if the previous polygon edge is a target.
