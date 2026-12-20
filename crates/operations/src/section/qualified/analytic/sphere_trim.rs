@@ -1,5 +1,7 @@
 //! Sphere faces trimmed by circles and by fitted sections shared with
 //! cylinders, cut through the same certified crossings as a cylinder trim.
+//! A shell may hold patches of several spheres beside planes and walls, as
+//! chained booleans leave it; each patch is cut on its own carrier.
 //!
 //! A stored sphere loop runs with its patch on the left looking down the
 //! carrier's outward normal, whether or not the face is reversed (see
@@ -19,25 +21,29 @@
 
 use super::{
     BOTH, CarrierTrim, Circle3D, Conic, Cut, FaceId, FaceSurface, Limits, Point3, Result, Span,
-    SphericalSurface, TAU, Tolerance, Topology, unsupported,
+    TAU, Tolerance, Topology, unsupported,
 };
 use super::{Carrier, CompactSort, EdgeId};
 
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod chain_tests;
+
 fn unresolved() -> crate::OperationsError {
     unsupported("unresolved spherical trim crossing")
 }
 
 impl Cut {
-    /// Sections of a shell whose faces are patches of one sphere and
-    /// cylinder walls. Only the sphere patches are cut here.
-    pub(super) fn trimmed_sphere(
+    /// Sections of a shell whose faces are patches of one or more spheres,
+    /// planes and cylinder walls. Only the sphere patches are cut here,
+    /// each on its own carrier's section circle; the planes and walls are
+    /// cut by their own readers.
+    pub(super) fn trimmed_spheres(
         &self,
         topo: &Topology,
         faces: &[FaceId],
-        sphere: &SphericalSurface,
         limits: &mut Limits,
     ) -> Result<()> {
         if !rims_agree(topo, faces)? {
@@ -48,34 +54,28 @@ impl Cut {
             let face = topo.face(id)?;
             match face.surface() {
                 FaceSurface::Sphere(s) => {
-                    if s.center() != sphere.center()
-                        || s.radius().to_bits() != sphere.radius().to_bits()
-                    {
-                        return Err(unresolved());
-                    }
-                    trims.push(CarrierTrim::read(topo, face, Carrier::Sphere(s))?);
+                    trims.push((s, CarrierTrim::read(topo, face, Carrier::Sphere(s))?));
                 }
-                FaceSurface::Cylinder(_) => {}
-                FaceSurface::Plane { .. }
-                | FaceSurface::Cone(_)
-                | FaceSurface::Torus(_)
-                | FaceSurface::Nurbs(_) => return Err(unresolved()),
+                FaceSurface::Plane { .. } | FaceSurface::Cylinder(_) => {}
+                FaceSurface::Cone(_) | FaceSurface::Torus(_) | FaceSurface::Nurbs(_) => {
+                    return Err(unresolved());
+                }
             }
         }
-        let h = self.planar_height(sphere.center())?;
-        let r = sphere.radius();
-        if !h.is_finite() || !r.is_finite() {
-            return Err(unresolved());
-        }
-        if h.abs() >= r {
-            return Ok(());
-        }
-        let circle = Circle3D::new(
-            sphere.center() - self.normal * h,
-            self.normal,
-            ((r - h.abs()) * (r + h.abs())).sqrt(),
-        )?;
-        for trim in &trims {
+        for (sphere, trim) in &trims {
+            let h = self.planar_height(sphere.center())?;
+            let r = sphere.radius();
+            if !h.is_finite() || !r.is_finite() {
+                return Err(unresolved());
+            }
+            if h.abs() >= r {
+                continue;
+            }
+            let circle = Circle3D::new(
+                sphere.center() - self.normal * h,
+                self.normal,
+                ((r - h.abs()) * (r + h.abs())).sqrt(),
+            )?;
             trim.clip_sphere(self, &circle, limits)?;
         }
         Ok(())

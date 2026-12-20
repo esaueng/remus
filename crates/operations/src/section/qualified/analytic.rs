@@ -716,34 +716,56 @@ impl Cut {
 }
 
 impl Cut {
+    // Cuts the sphere patches of a shell. Returns whether its planar faces
+    // bounded by one circle may be read as sphere discs (`sphere_disk`),
+    // which only the single-sphere rim partition below has checked.
     pub(super) fn sphere(
         &self,
         topo: &Topology,
         faces: &[FaceId],
         sphere: &SphericalSurface,
         limits: &mut Limits,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let refuse = || unsupported("expected complementary spherical hemispheres");
-        if faces.iter().any(|&id| {
-            topo.face(id)
-                .is_ok_and(|f| matches!(f.surface(), FaceSurface::Plane { .. }))
-        }) {
-            return self.clipped_sphere(topo, faces, sphere, limits);
-        }
+        // Each route below reads one layout whole. The rim routes need one
+        // sphere with planes, or two spheres alone; anything else, such as
+        // several spheres or spheres beside both planes and cylinder walls
+        // after chained booleans, is cut patch by patch on its own carrier.
+        let mut carriers: Vec<&SphericalSurface> = Vec::new();
+        let (mut planes, mut others) = (false, false);
         for &id in faces {
-            if let FaceSurface::Sphere(other) = topo.face(id)?.surface()
-                && other.center() != sphere.center()
-            {
-                return self.sphere_pair(topo, faces, [sphere, other], limits);
+            match topo.face(id)?.surface() {
+                FaceSurface::Sphere(s) => {
+                    if !carriers.iter().any(|c| {
+                        c.center() == s.center() && c.radius().to_bits() == s.radius().to_bits()
+                    }) {
+                        carriers.push(s);
+                    }
+                }
+                FaceSurface::Plane { .. } => planes = true,
+                FaceSurface::Cylinder(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Torus(_)
+                | FaceSurface::Nurbs(_) => others = true,
             }
         }
-        // Sphere patches against cylinder walls: their shared rims are
-        // circles or fitted sections, crossed by certified roots.
-        if faces.iter().any(|&id| {
-            topo.face(id)
-                .is_ok_and(|f| matches!(f.surface(), FaceSurface::Cylinder(_)))
-        }) {
-            return self.trimmed_sphere(topo, faces, sphere, limits);
+        if others || carriers.len() > 2 {
+            return self.trimmed_spheres(topo, faces, limits).map(|()| false);
+        }
+        if planes {
+            if carriers.len() == 1 {
+                self.clipped_sphere(topo, faces, sphere, limits)?;
+                return Ok(true);
+            }
+            return self.trimmed_spheres(topo, faces, limits).map(|()| false);
+        }
+        if let [first, second] = carriers[..] {
+            if first.center() == second.center() {
+                return self.trimmed_spheres(topo, faces, limits).map(|()| false);
+            }
+            return self
+                .sphere_pair(topo, faces, [first, second], limits)
+                .map(|()| false);
         }
         if faces.len() != 2 {
             return Err(refuse());
@@ -789,7 +811,7 @@ impl Cut {
             )?;
             limits.push(Span::conic(&Conic::Circle(circle), 0.0, TAU), BOTH);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(super) fn torus(
