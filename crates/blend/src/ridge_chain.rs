@@ -83,6 +83,7 @@ use crate::trimmer::{self, CutPiece};
 use crate::walker::{Walker, WalkerConfig, approximate_blend_surface_linear_v, section_arc};
 use crate::{BlendError, BlendFaceOrigins, BlendResult};
 
+mod crossed_crease;
 mod exact_runs;
 mod join_certificate;
 
@@ -211,7 +212,9 @@ pub fn blend_all(
             };
             // Only the fillet's lune is qualified for a band that runs out at
             // both ends; a chamfer there keeps the routes it had before.
-            if matches!(blend, RidgeBlend::Chamfer(_)) && ridge.runs_out_at_both_ends() {
+            if matches!(blend, RidgeBlend::Chamfer(_))
+                && (ridge.runs_out_at_both_ends() || ridge.concave)
+            {
                 return Ok(None);
             }
         }
@@ -374,6 +377,18 @@ fn blend_one(
     let spine_edges = spine.edges();
     let length = spine.length();
     let size = blend.size();
+    // A fillet that runs up onto the crease between two earlier rounds of
+    // one radius whose axes cross has its sections there in closed form.
+    let crease = match blend {
+        RidgeBlend::Fillet(radius) => {
+            let crease = crossed_crease::locate(topo, adjacency, &ridge, spine)?;
+            if let Some(crease) = &crease {
+                crease.admit(radius, spine_edges[0])?;
+            }
+            crease
+        }
+        RidgeBlend::Chamfer(_) => None,
+    };
     let (spine_start, spine_end) = chain_ends(topo, spine_edges)?;
     let (v_start, v_end) = if ridge.reversed {
         (spine_end, spine_start)
@@ -484,7 +499,12 @@ fn blend_one(
                 crossings,
             )
         } else {
-            (run(&context)?, [Vec::new(), Vec::new()])
+            let march = if let (Some(crease), RidgeBlend::Fillet(radius)) = (&crease, blend) {
+                crease.march(&context, radius, size, run)?
+            } else {
+                run(&context)?
+            };
+            (march, [Vec::new(), Vec::new()])
         }
     };
     let mut sections = march.sections;
@@ -1733,14 +1753,16 @@ fn detect(
         }
     }
     // A concave chain over earlier bands (a notch edge into a mitred convex
-    // pair) is rebuilt exactly by the cascade; only a convex one is a ridge.
-    // A chain that runs out at both ends has no exact rebuild, either way.
+    // pair) is rebuilt exactly by the cascade; only a convex one is a ridge,
+    // but for the one below. A chain that runs out at both ends has no exact
+    // rebuild, either way.
     let Some(concave) = concave else {
         return Ok(None);
     };
-    if concave && !both_ends {
-        return Ok(None);
-    }
+    // The one concave ridge that runs out at one end is the room around a
+    // box's rounded corner: a concave upright running onto the crease of two
+    // rounds that hold the air, checked once the sides are known.
+    let concave_crease = concave && !both_ends;
 
     // Otherwise it runs out at one end, so it has nowhere else to stop; the
     // march starts from the other end.
@@ -1780,12 +1802,16 @@ fn detect(
     let [side_a, side_b]: [Side; 2] = sides
         .try_into()
         .map_err(|_| BlendError::TrimmingFailure { face: faces[0][0] })?;
-    Ok(Some(Ridge {
+    let ridge = Ridge {
         sides: [side_a, side_b],
         concave,
         reversed,
         run_out,
-    }))
+    };
+    if concave_crease && crossed_crease::locate(topo, adjacency, &ridge, spine)?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(ridge))
 }
 
 /// The nearest point of `face`'s outer boundary to `point`, when it lies
