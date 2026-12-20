@@ -782,6 +782,8 @@ fn perform_seeded(
             {
                 continue;
             }
+            // Pointed cone faces ending at one apex: see the function.
+            refuse_cones_sharing_an_apex(surf_a, surf_b, [v_range_a, v_range_b], tol)?;
             // A NURBS carrier whose control net is coplanar IS a plane, and
             // the analytic arm cuts it exactly: a plane converted to a
             // bilinear patch met a peg cylinder through the marcher in an arc
@@ -10452,6 +10454,75 @@ fn plane_analytic_intersection(
     Ok(results)
 }
 
+/// Refuses two pointed cone faces ending at one apex, unless they lie on one
+/// nappe of one carrier.
+///
+/// Every section of such a pair passes through the singular apex, which
+/// the marcher cannot start from, and it found nothing: a boolean of two
+/// sectors of one ball then classified every face whole (`a ∩ b` read as
+/// `b`). Writing the shared rulings in its place does not help. The face
+/// splitter cannot close a loop through a pointed cone's apex, so those
+/// booleans were refused, or came back wrong when the rims stood at
+/// different reaches (`a ∖ b` read as `a`). Pairs that meet only at the apex
+/// (one nested in the other, apart, or tip to tip) have an empty section,
+/// yet faces about the shared apex are still classified wrongly: nested
+/// sectors' `a ∖ b` read as `a`, and apart sectors' union read as one of
+/// them. Coaxial pairs, which [`analytic_intersection::exact_cone_cone`]
+/// reads as an empty section, fail the same way. Whether the result is
+/// right depends on the operation and the operand order, which this stage
+/// does not know, so each pair is refused as
+/// [`AlgoError::IntersectionFailed`] and the boolean never returns a solid
+/// built from it.
+///
+/// The sampled generator interval tells us which side of the tip the face
+/// occupies. At far placements, separately stored tips and seam vertices
+/// can differ by a few coordinate ulps. Include that uncertainty only when
+/// deciding to refuse a pair. It never establishes carrier equivalence.
+fn refuse_cones_sharing_an_apex(
+    surf_a: &FaceSurface,
+    surf_b: &FaceSurface,
+    bands: [Option<(f64, f64)>; 2],
+    tol: Tolerance,
+) -> Result<(), AlgoError> {
+    let (FaceSurface::Cone(c1), FaceSurface::Cone(c2)) = (surf_a, surf_b) else {
+        return Ok(());
+    };
+    let placement = |p: Point3| p.x().abs().max(p.y().abs()).max(p.z().abs());
+    let storage = 2.0 * f64::EPSILON * placement(c1.apex()).max(placement(c2.apex()));
+    let gap = (c2.apex() - c1.apex()).length();
+    if !gap.is_finite() || gap > tol.linear + storage {
+        return Ok(());
+    }
+    // Cone projection divides the axial offset by sin(half_angle).
+    let nappe = |band: Option<(f64, f64)>, half: f64| {
+        let near = tol.linear + storage / half.sin().abs();
+        match band {
+            Some((lo, hi)) if lo.abs() <= near && hi > near => Some((1.0, hi)),
+            Some((lo, hi)) if hi.abs() <= near && lo < -near => Some((-1.0, -lo)),
+            _ => None,
+        }
+    };
+    let (Some((n1, r1)), Some((n2, r2))) = (
+        nappe(bands[0], c1.half_angle()),
+        nappe(bands[1], c2.half_angle()),
+    ) else {
+        return Ok(());
+    };
+    // A cosine threshold alone can hide an axis tilt of order sqrt(tol.angular).
+    // Also bound the chord between oriented axes and the resulting drift at the rims.
+    let tilt = (c1.axis() * n1 - c2.axis() * n2).length();
+    let spread = (c1.half_angle() - c2.half_angle()).abs();
+    if tilt <= tol.angular
+        && gap + (tilt + spread) * r1.max(r2) <= tol.linear
+        && crate::builder::same_domain::surfaces_same_domain(surf_a, surf_b, tol).is_some()
+    {
+        return Ok(());
+    }
+    Err(AlgoError::IntersectionFailed(
+        "cone faces sharing an apex: no section through the apex can be built".into(),
+    ))
+}
+
 /// Intersect a plane parallel to a cylinder's axis with the cylinder.
 ///
 /// When the plane normal is perpendicular to the cylinder axis the contact is
@@ -16964,3 +17035,139 @@ mod span_off_outline_tests;
 
 #[cfg(test)]
 mod cylinder_span_off_face_tests;
+
+#[cfg(test)]
+mod shared_apex_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    use remus_math::surfaces::ConicalSurface;
+    use remus_math::vec::{Point3, Vec3};
+    use remus_topology::face::FaceSurface;
+
+    use super::{AlgoError, refuse_cones_sharing_an_apex};
+
+    use remus_math::tolerance::Tolerance;
+    /// A face from the apex out to `v = 5`, and one on the other nappe.
+    const UP: Option<(f64, f64)> = Some((0.0, 5.0));
+    const DOWN: Option<(f64, f64)> = Some((-5.0, 0.0));
+
+    fn apex() -> Point3 {
+        Point3::new(1.0, 2.0, 3.0)
+    }
+
+    /// A cone on `apex` with its axis `s` from `z` in the `x z` plane, and
+    /// `half` its half-angle from the radial plane.
+    fn cone_at(apex: Point3, s: f64, half: f64) -> FaceSurface {
+        FaceSurface::Cone(
+            ConicalSurface::new(apex, Vec3::new(s.sin(), 0.0, s.cos()), half).unwrap(),
+        )
+    }
+
+    fn cone(s: f64, half: f64) -> FaceSurface {
+        cone_at(apex(), s, half)
+    }
+
+    fn refused(a: &FaceSurface, b: &FaceSurface, bands: [Option<(f64, f64)>; 2]) -> bool {
+        let refused = |result| {
+            matches!(result, Err(AlgoError::IntersectionFailed(m))
+                if m.starts_with("cone faces sharing an apex"))
+        };
+        let forward = refused(refuse_cones_sharing_an_apex(
+            a,
+            b,
+            bands,
+            Tolerance::default(),
+        ));
+        let back = refused(refuse_cones_sharing_an_apex(
+            b,
+            a,
+            [bands[1], bands[0]],
+            Tolerance::default(),
+        ));
+        assert_eq!(forward, back, "the reading depends on the operand order");
+        forward
+    }
+
+    /// Half-angles 0.6 and 0.8 put the rulings `0.971` and `0.771` from the
+    /// axes. Every separation is refused: crossing (0.2 to 1.742), touching
+    /// along a ruling at either end, nested, apart, tip to tip, nearly
+    /// parallel (under the coaxial test and above it) and coaxial, and
+    /// coaxial cones of one half-angle on opposite nappes.
+    #[test]
+    fn pointed_cones_on_one_apex_are_refused_at_every_separation() {
+        let touch = (FRAC_PI_2 - 0.6) + (FRAC_PI_2 - 0.8);
+        for s in [
+            1.0,
+            0.25,
+            1.7,
+            touch,
+            0.2,
+            0.1,
+            touch + 0.2,
+            PI - 1e-3,
+            PI,
+            5e-4,
+            1e-6,
+            0.0,
+        ] {
+            assert!(refused(&cone(0.0, 0.6), &cone(s, 0.8), [UP, UP]), "s {s}");
+        }
+        // Equal half-angles, nearly parallel axes: they cross along
+        // two rulings, and are refused too.
+        for s in [5e-4, 2e-5, 1e-5, 1e-6] {
+            assert!(refused(&cone(0.0, 0.6), &cone(s, 0.6), [UP, UP]), "s {s}");
+        }
+        // One face on each nappe: tip to tip about one axis, or crossing.
+        assert!(refused(&cone(0.0, 0.6), &cone(0.0, 0.6), [UP, DOWN]));
+        assert!(refused(&cone(0.0, 0.6), &cone(PI - 1.0, 0.8), [UP, DOWN]));
+        // Apexes within the tolerance.
+        let near = apex() + Vec3::new(0.0, 5e-8, 0.0);
+        assert!(refused(&cone(0.0, 0.6), &cone_at(near, 1.0, 0.8), [UP, UP]));
+    }
+
+    #[test]
+    fn placement_uncertainty_can_refuse_but_never_proves_coincidence() {
+        let p = Point3::new(1e9, 0.0, 0.0);
+        let q = Point3::new(1e9_f64.next_up(), 0.0, 0.0);
+        let a = cone_at(p, 0.0, 0.6);
+        let rounded = Some((-2e-7, 5.0));
+        assert!(refused(&a, &cone_at(q, 0.7, 0.6), [rounded, UP]));
+        assert!(refused(&a, &cone_at(q, 0.0, 0.6), [rounded, UP]));
+        assert!(!refused(&a, &a, [rounded, UP]));
+        let long = Some((0.0, 1e7));
+        assert!(refused(&a, &cone_at(p, 5e-13, 0.6), [long, long]));
+    }
+
+    /// Pairs the reading leaves to the established path: two faces of one
+    /// nappe (the stored axes either way round), apexes apart, a face that
+    /// does not end at its apex, a face straddling it, a missing band, and
+    /// a cone against another carrier.
+    #[test]
+    fn other_pairs_keep_the_established_path() {
+        let kept = |a: &FaceSurface, b: &FaceSurface, bands| {
+            !refused(a, b, bands)
+                && refuse_cones_sharing_an_apex(a, b, bands, Tolerance::default()).is_ok()
+        };
+        let c = cone(0.3, 0.6);
+        assert!(kept(&c, &cone(0.3, 0.6), [UP, UP]));
+        assert!(kept(&c, &cone(0.3 + PI, 0.6), [UP, DOWN]));
+        assert!(kept(&c, &cone(0.3, 0.6 + 1e-13), [UP, UP]));
+        let apart = cone_at(apex() + Vec3::new(0.0, 0.0, 0.1), 1.0, 0.8);
+        assert!(kept(&c, &apart, [UP, UP]));
+        for band in [
+            Some((1.0, 5.0)),
+            Some((-1.0, 5.0)),
+            Some((-5.0, -1.0)),
+            None,
+        ] {
+            assert!(kept(&c, &cone(1.0, 0.8), [UP, band]), "{band:?}");
+        }
+        let plane = FaceSurface::Plane {
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            d: 3.0,
+        };
+        assert!(kept(&c, &plane, [UP, None]));
+    }
+}
