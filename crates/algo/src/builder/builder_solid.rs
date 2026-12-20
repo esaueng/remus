@@ -5992,6 +5992,31 @@ fn nurbs_is_conic_like(
     conic_fit::nurbs_certified_on_conic(&arc, curve, s0, s1, FIT_BAND)
 }
 
+/// A branch witness on the edge's stored trim, when available.
+fn merge_arc_midpoint(
+    topo: &Topology,
+    edge: &remus_topology::edge::Edge,
+) -> Result<Option<Point3>, AlgoError> {
+    let (t0, t1) = match edge.strict_domain() {
+        Ok(domain) => domain,
+        // Legacy edges may lack a trim. The caller decides whether
+        // a missing branch witness permits a merge.
+        Err(EdgeDomainError::Missing { .. }) => return Ok(None),
+        Err(error) => {
+            return Err(AlgoError::AssemblyFailed(format!(
+                "cannot merge curved edge with invalid range: {error}"
+            )));
+        }
+    };
+    let start = topo.vertex(edge.start())?.point();
+    let end = topo.vertex(edge.end())?.point();
+    Ok::<Option<Point3>, AlgoError>(Some(edge.curve().evaluate_with_endpoints(
+        t0 + (t1 - t0) * 0.5,
+        start,
+        end,
+    )))
+}
+
 /// Merge duplicate edges across selected faces by quantized endpoint position.
 ///
 /// For each group of edges with the same quantized start/end positions,
@@ -6109,32 +6134,8 @@ fn merge_duplicate_edges(
                     ) && is_wall_rim_edge(canon_edge)
                         && is_wall_rim_edge(dup_edge);
                     if !both_wall_rims {
-                        let midpoint = |edge: &remus_topology::edge::Edge| {
-                            let (t0, t1) = match edge.strict_domain() {
-                                Ok(domain) => domain,
-                                // Compatibility-only transients that predate stored
-                                // authority retain the historical support+endpoint
-                                // merge. Every new sphere section carries a strict
-                                // range and therefore takes the branch check below.
-                                Err(EdgeDomainError::Missing { .. }) => return Ok(None),
-                                Err(error) => {
-                                    return Err(AlgoError::AssemblyFailed(format!(
-                                        "cannot merge curved edge with invalid range: {error}"
-                                    )));
-                                }
-                            };
-                            let start = topo.vertex(edge.start())?.point();
-                            let end = topo.vertex(edge.end())?.point();
-                            Ok::<Option<Point3>, AlgoError>(Some(
-                                edge.curve().evaluate_with_endpoints(
-                                    t0 + (t1 - t0) * 0.5,
-                                    start,
-                                    end,
-                                ),
-                            ))
-                        };
-                        let canon_midpoint = midpoint(canon_edge)?;
-                        let dup_midpoint = midpoint(dup_edge)?;
+                        let canon_midpoint = merge_arc_midpoint(topo, canon_edge)?;
+                        let dup_midpoint = merge_arc_midpoint(topo, dup_edge)?;
                         if let (Some(canon_midpoint), Some(dup_midpoint)) =
                             (canon_midpoint, dup_midpoint)
                             && (canon_midpoint - dup_midpoint).length() > tol
@@ -6268,7 +6269,13 @@ fn merge_duplicate_edges(
                     && unification_collapses_wire(topo, face_ids, &replacements, canonical, dup)?
                 {
                     let fitted_copy = if mixed_circle_ellipse {
+                        // Even on identical carriers the two arcs can be
+                        // complementary. Require evidence of the same branch.
                         circle_is_ellipse(canon_edge.curve(), dup_edge.curve(), tol)
+                            && matches!(
+                                (merge_arc_midpoint(topo, canon_edge)?, merge_arc_midpoint(topo, dup_edge)?),
+                                (Some(p), Some(q)) if (p - q).length() <= tol
+                            )
                     } else if mixed_line_nurbs {
                         let (line, spline) = if matches!(canon_edge.curve(), EdgeCurve::Line) {
                             (canon_edge, dup_edge)
@@ -10187,6 +10194,50 @@ mod tests {
         spline: remus_math::nurbs::curve::NurbsCurve,
         spline_trim: (f64, f64),
     ) -> bool {
+        let (merged, declined) = two_arc_merge(
+            conic,
+            conic_trim,
+            EdgeCurve::NurbsCurve(spline),
+            spline_trim,
+        );
+        assert_eq!(!declined, merged, "declined pairs are reported");
+        merged
+    }
+
+    #[test]
+    fn duplicate_edge_merge_preserves_complementary_circle_ellipse_arcs() {
+        use remus_math::curves::Ellipse3D;
+        let ellipse = Ellipse3D::new_with_ref(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            5.0,
+            5.0,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let arc = EdgeCurve::Circle(quarter_circle(5.0));
+        let round = EdgeCurve::Ellipse(ellipse);
+        let first = (0.0, FRAC_PI_2);
+        // Both trims run from +X to +Y. Only the first follows the quarter circle.
+        for (trim, expected) in [(first, true), ((TAU, FRAC_PI_2), false)] {
+            assert_eq!(
+                two_arc_merge(arc.clone(), first, round.clone(), trim).0,
+                expected
+            );
+            assert_eq!(
+                two_arc_merge(round.clone(), trim, arc.clone(), first).0,
+                expected
+            );
+        }
+    }
+
+    // Whether the two edges merged and whether assembly reported a declined pair.
+    fn two_arc_merge(
+        conic: EdgeCurve,
+        conic_trim: (f64, f64),
+        second: EdgeCurve,
+        second_trim: (f64, f64),
+    ) -> (bool, bool) {
         use remus_topology::{edge::Edge, vertex::Vertex, wire::Wire};
         let (a, b) = match &conic {
             EdgeCurve::Circle(c) => (c.evaluate(conic_trim.0), c.evaluate(conic_trim.1)),
@@ -10201,8 +10252,8 @@ mod tests {
         let vb = topo.add_vertex(Vertex::new(b, 1e-7));
         let mut arc = Edge::new(va, vb, conic);
         arc.set_trim(Some(conic_trim));
-        let mut sp = Edge::new(va, vb, EdgeCurve::NurbsCurve(spline));
-        sp.set_trim(Some(spline_trim));
+        let mut sp = Edge::new(va, vb, second);
+        sp.set_trim(Some(second_trim));
         let arc_id = topo.add_edge(arc);
         let sp_id = topo.add_edge(sp);
         let wire = topo.add_wire(
@@ -10229,8 +10280,7 @@ mod tests {
             .wire(topo.face(faces[0]).unwrap().outer_wire())
             .unwrap();
         let merged = result.edges()[0].edge() == result.edges()[1].edge();
-        assert_eq!(declined.is_empty(), merged, "declined pairs are reported");
-        merged
+        (merged, !declined.is_empty())
     }
 
     /// Rational quadratic spans of the circle `|p| = r` in the xy plane
