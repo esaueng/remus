@@ -3307,10 +3307,38 @@ pub fn fillet_rolling_ball_with_origins(
         // Replace angle heuristics at qualified N-way corners with the exact
         // common-ball station. This is identical to R at an orthogonal box
         // corner and differs materially at an oblique pyramid apex.
+        //
+        // Where a face's angle at the vertex is obtuse enough, the ball's
+        // centre projects onto an edge at or behind the vertex: that stripe's
+        // centreline meets the ball past the edge's end, and its end section
+        // lies outside the edge's span (a skewed parallelepiped). At a fully
+        // rounded vertex, every edge of its fan selected, every face there is
+        // trimmed between two stripe contacts, so the stripe runs on along its
+        // straight edge to that station and all stripes end on the ball's
+        // tangency points. Elsewhere such a station keeps the angle estimate.
+        let mut full_ball_corners = HashSet::default();
         for (&vertex_index, &center) in &exact_corner_balls {
             let Some(incident_edges) = vertex_fillet_edges.get(&vertex_index) else {
                 continue;
             };
+            let fully_rounded = {
+                let mut faces: Vec<usize> = vertex_faces
+                    .get(&vertex_index)
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .map(|face| face.index())
+                    .collect();
+                faces.compact_sort_by_key(|face| *face);
+                faces.dedup();
+                let mut edges: Vec<usize> = incident_edges.iter().map(|e| e.index()).collect();
+                edges.compact_sort_by_key(|edge| *edge);
+                edges.dedup();
+                // A closed fan of k faces has k edges.
+                faces.len() >= 3 && faces.len() == edges.len()
+            };
+            if fully_rounded {
+                full_ball_corners.insert(vertex_index);
+            }
             for &edge_id in incident_edges {
                 let edge = topo.edge(edge_id)?;
                 let start = topo.vertex(edge.start())?.point();
@@ -3324,7 +3352,7 @@ pub fn fillet_rolling_ball_with_origins(
                     continue;
                 };
                 let setback = (center - vertex).dot(away);
-                if setback > tol.linear {
+                if setback > tol.linear || fully_rounded {
                     setback_map.insert((edge_id.index(), vertex_index), setback);
                 }
             }
@@ -3618,28 +3646,33 @@ pub fn fillet_rolling_ball_with_origins(
                            edge_len: f64,
                            setback_map: &HashMap<(usize, usize), f64>|
          -> (f64, f64) {
-            let fraction = |sb: f64| -> f64 {
-                if edge_len > tol.linear {
-                    (sb / edge_len).clamp(0.0, 0.49)
-                } else {
-                    0.0
+            let fraction = |vertex: VertexId| {
+                if edge_len <= tol.linear {
+                    return 0.0;
                 }
-            };
-            let setback = |vertex: VertexId| {
-                setback_map
+                let setback = setback_map
                     .get(&(edge_id.index(), vertex.index()))
                     .copied()
-                    .unwrap_or(0.0)
+                    .unwrap_or(0.0);
+                let fraction = setback / edge_len;
+                // The overlap check already compared the two signed stations.
+                // Clipping a fully rounded end to either the vertex or the
+                // midpoint would pull the stripe off its corner ball.
+                if full_ball_corners.contains(&vertex.index()) {
+                    fraction
+                } else {
+                    fraction.clamp(0.0, 0.49)
+                }
             };
             (
                 handover_fractions
                     .get(&(edge_id.index(), start.index()))
                     .copied()
-                    .unwrap_or_else(|| fraction(setback(start))),
+                    .unwrap_or_else(|| fraction(start)),
                 handover_fractions
                     .get(&(edge_id.index(), end.index()))
                     .copied()
-                    .unwrap_or_else(|| 1.0 - fraction(setback(end))),
+                    .unwrap_or_else(|| 1.0 - fraction(end)),
             )
         };
 
