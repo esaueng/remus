@@ -1702,3 +1702,264 @@ fn sphere_pair_refuses_ambiguous_trim() {
     t.face_mut(face).unwrap().set_reversed(true);
     reject(&t, O, Z);
 }
+
+// An affine image of the unit sphere, assembled from four closed
+// longitude intervals. Nonuniform knots change the parameter speed.
+fn ellipsoid(topo: &mut Topology, radii: [f64; 3]) -> SolidId {
+    use remus_math::nurbs::{curve::NurbsCurve, surface::NurbsSurface};
+    use remus_topology::{
+        edge::Edge,
+        shell::Shell,
+        vertex::Vertex,
+        wire::{OrientedEdge, Wire},
+    };
+    let x = X * radii[0];
+    let y = Vec3::new(0., radii[1], 0.);
+    let z = Z * radii[2];
+    let points = |v: Vec3| vec![O - z, O - z + v, O + v, O + z + v, O + z];
+    let vectors = [x, y, -x, -y];
+    let k = vec![0., 0., 0., 0.35, 0.35, 1., 1., 1.];
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let a = vec![1., w, 1., w, 1.];
+    let low = topo.add_vertex(Vertex::new(O - z, 1e-7));
+    let high = topo.add_vertex(Vertex::new(O + z, 1e-7));
+    let rails = vectors.map(|v| {
+        let c = NurbsCurve::new(2, k.clone(), points(v), a.clone()).unwrap();
+        let mut edge = Edge::new(low, high, EdgeCurve::NurbsCurve(c));
+        edge.set_trim(Some((0., 1.)));
+        topo.add_edge(edge)
+    });
+    let mut faces = Vec::new();
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        let s = NurbsSurface::new(
+            2,
+            2,
+            vec![0., 0., 0., 1., 1., 1.],
+            k.clone(),
+            vec![
+                points(vectors[i]),
+                points(vectors[i] + vectors[j]),
+                points(vectors[j]),
+            ],
+            vec![a.clone(), a.iter().map(|p| p * w).collect(), a.clone()],
+        )
+        .unwrap();
+        let wire = topo.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(rails[j], true),
+                    OrientedEdge::new(rails[i], false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+        faces.push(topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(s))));
+    }
+    faces.rotate_left(1);
+    faces.swap(0, 2);
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    topo.add_solid(Solid::new(shell, vec![]))
+}
+
+#[test]
+fn ellipsoid_cuts_follow_the_full_affine_image() {
+    let mut topo = Topology::new();
+    let body = ellipsoid(&mut topo, [6., 4., 3.]);
+    check(&topo, body, O, Z, 24. * PI);
+    check(&topo, body, O + X * 3., X, 9. * PI);
+    check(&topo, body, O + Z * 4., Z, 0.);
+    let n = X + Z * 2.;
+    let p = O + X * 3.;
+    let expected = PI * 72. * 5.0_f64.sqrt() / 72.0_f64.sqrt() * (1. - 9. / 72.);
+    check(&topo, body, p, n, expected);
+    let pieces = solid_section_curves(&topo, body, p, n, 0.0001).unwrap();
+    assert_eq!(pieces.len(), 1);
+    let equation = |p: Point3| (p.x() / 6.).powi(2) + (p.y() / 4.).powi(2) + (p.z() / 3.).powi(2);
+    for segment in pieces[0].windows(2) {
+        let a = segment[0];
+        let b = segment[1];
+        assert!((equation(a) - 1.).abs() < 1e-12);
+        let mid = a + (b - a) * 0.5;
+        let q = equation(mid);
+        // A radial line in the cut plane through the ellipse centre.
+        let center = Point3::new(1.5, 0., 0.75);
+        let lambda = ((1. - 0.125) / (q - 0.125)).sqrt();
+        assert!((mid - center).length() * (lambda - 1.) < 0.0001);
+    }
+}
+
+#[test]
+fn ellipsoid_sections_require_complete_rims_and_unchanged_middle_controls() {
+    let mut topo = Topology::new();
+    let body = ellipsoid(&mut topo, [3., 3., 6.]);
+    check(&topo, body, O + Z * 3., Z, 6.75 * PI);
+    let face = topo
+        .shell(topo.solid(body).unwrap().outer_shell())
+        .unwrap()
+        .faces()[0];
+    let f = topo.face(face).unwrap();
+    let FaceSurface::Nurbs(s) = f.surface() else {
+        unreachable!()
+    };
+    let mut rows = s.control_points().to_vec();
+    rows[1][2] = rows[1][2] + X * 1e-4;
+    let altered = s.with_control_points(rows).unwrap();
+    let rail = topo.wire(f.outer_wire()).unwrap().edges()[0].edge();
+    let mut short = topo.clone();
+    short.edge_mut(rail).unwrap().set_trim(Some((0., 0.99)));
+    topo.face_mut(face)
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(altered));
+    for bad in [&topo, &short] {
+        assert!(matches!(
+            solid_section_area(bad, body, O, Z),
+            Err(OperationsError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            solid_section_curves(bad, body, O, Z, 0.001),
+            Err(OperationsError::Unsupported { .. })
+        ));
+    }
+}
+
+#[test]
+fn placed_ellipsoid_preserves_sections_and_refuses_unresolved_limits() {
+    let mut topo = Topology::new();
+    let body = ellipsoid(&mut topo, [6., 6., 3.]);
+    let turn = Mat4::rotation_y(0.47);
+    let shift = Mat4::translation(35., -123., 25.);
+    transform_solid(&mut topo, body, &turn).unwrap();
+    transform_solid(&mut topo, body, &shift).unwrap();
+    let n = turn.mul_point(O + Z) - O;
+    let origin = shift.mul_point(O);
+    check(&topo, body, origin + n * 1.5, n, 27. * PI);
+    check(&topo, body, origin + n * 3.1, n, 0.);
+    assert!(matches!(
+        solid_section_area(&topo, body, origin + n * 3., n),
+        Err(OperationsError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        solid_section_curves(&topo, body, origin, n, 1e-16),
+        Err(OperationsError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn ellipsoid_cannot_ignore_a_bowed_face_trim() {
+    use remus_math::{
+        curves2d::{Curve2D, Line2D, NurbsCurve2D},
+        vec::{Point2, Vec2},
+    };
+    use remus_topology::pcurve::PCurve;
+
+    let mut topo = Topology::new();
+    let body = ellipsoid(&mut topo, [3., 3., 6.]);
+    let id = topo
+        .shell(topo.solid(body).unwrap().outer_shell())
+        .unwrap()
+        .faces()[0];
+    let wire = topo.face(id).unwrap().outer_wire();
+    let edge = topo.wire(wire).unwrap().edges()[0].edge();
+    let start = Point2::new(1., 0.);
+    let line = Line2D::new(start, Vec2::new(0., 1.)).unwrap();
+    topo.set_pcurve_oriented(edge, id, true, PCurve::new(Curve2D::Line(line), 0., 1.))
+        .unwrap();
+    check(&topo, body, O, Z, 9. * PI);
+    for weight in [1., 1.5 * f64::EPSILON] {
+        let straight = NurbsCurve2D::new(
+            2,
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![start, Point2::new(1., 0.5), Point2::new(1., 1.)],
+            vec![weight; 3],
+        )
+        .unwrap();
+        topo.set_pcurve_oriented(
+            edge,
+            id,
+            true,
+            PCurve::new(Curve2D::Nurbs(straight), 0., 1.),
+        )
+        .unwrap();
+        check(&topo, body, O, Z, 9. * PI);
+    }
+    let collapsed = NurbsCurve2D::new(
+        2,
+        vec![0., 0., 0., 1., 1., 1.],
+        vec![start, Point2::new(1., 0.5), Point2::new(1., 1.)],
+        vec![1e-20; 3],
+    )
+    .unwrap();
+    assert_eq!(collapsed.evaluate(1.), start);
+    topo.set_pcurve_oriented(
+        edge,
+        id,
+        true,
+        PCurve::new(Curve2D::Nurbs(collapsed), 0., 1.),
+    )
+    .unwrap();
+    assert!(matches!(
+        solid_section_area(&topo, body, O, Z),
+        Err(OperationsError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        solid_section_curves(&topo, body, O, Z, 0.01),
+        Err(OperationsError::Unsupported { .. })
+    ));
+    let bow = NurbsCurve2D::new(
+        2,
+        vec![0., 0., 0., 1., 1., 1.],
+        vec![start, Point2::new(0.5, 0.5), Point2::new(1., 1.)],
+        vec![1.; 3],
+    )
+    .unwrap();
+    topo.set_pcurve_oriented(edge, id, true, PCurve::new(Curve2D::Nurbs(bow), 0., 1.))
+        .unwrap();
+    assert!(matches!(
+        solid_section_area(&topo, body, O, Z),
+        Err(OperationsError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        solid_section_curves(&topo, body, O, Z, 0.01),
+        Err(OperationsError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn ellipsoid_requires_evaluable_knot_spans() {
+    use remus_math::nurbs::surface::NurbsSurface;
+    let mut topo = Topology::new();
+    let body = ellipsoid(&mut topo, [3., 3., 6.]);
+    let id = topo
+        .shell(topo.solid(body).unwrap().outer_shell())
+        .unwrap()
+        .faces()[0];
+    let FaceSurface::Nurbs(s) = topo.face(id).unwrap().surface() else {
+        unreachable!()
+    };
+    let end = 1e-310;
+    let collapsed = NurbsSurface::new(
+        2,
+        2,
+        vec![0., 0., 0., end, end, end],
+        s.knots_v().to_vec(),
+        s.control_points().to_vec(),
+        s.weights().to_vec(),
+    )
+    .unwrap();
+    // Evaluating this carrier directly would overflow the first basis
+    // division and trip the evaluator's debug assertion.
+    assert!(end.recip().is_infinite());
+    topo.face_mut(id)
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(collapsed));
+    assert!(matches!(
+        solid_section_area(&topo, body, O, Z),
+        Err(OperationsError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        solid_section_curves(&topo, body, O, Z, 0.01),
+        Err(OperationsError::Unsupported { .. })
+    ));
+}

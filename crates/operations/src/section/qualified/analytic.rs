@@ -2542,3 +2542,297 @@ fn transverse_root_at_fitted_knot_with_cancelling_poles() {
         }
     }
 }
+
+// A plane cuts the affine image of a unit sphere in the image of a
+// circle. Its two radius vectors need not be perpendicular. Keep them
+// as vectors for the Jacobian and bound chord error by their joint norm.
+pub(super) struct EllipsoidCut {
+    center: Point3,
+    a: Vec3,
+    b: Vec3,
+    uncertainty: f64,
+}
+
+impl EllipsoidCut {
+    pub(super) fn area(&self) -> f64 {
+        std::f64::consts::PI * self.a.cross(self.b).length()
+    }
+
+    pub(super) fn sample(&self, tolerance: f64) -> Result<Vec<Vec<Point3>>> {
+        if self.a == Vec3::new(0., 0., 0.) {
+            return Ok(Vec::new());
+        }
+        // The second derivative is -a cos(t) - b sin(t). Subtract the
+        // model and evaluation bounds before spending the chord budget.
+        let budget = tolerance - self.uncertainty;
+        let radius = self.a.length().hypot(self.b.length());
+        let count = (TAU * (radius / (8. * budget)).sqrt()).ceil().max(4.);
+        if budget <= 0. || count > super::MAX_CHORD_SEGMENTS as f64 {
+            return Err(unsupported(
+                "ellipsoid section exceeds chord or precision budget",
+            ));
+        }
+        let mut points = Vec::with_capacity(count as usize + 1);
+        for i in 0..count as usize {
+            let (sin, cos) = (TAU * (i as f64 / count)).sin_cos();
+            points.push(self.center + self.a * cos + self.b * sin);
+        }
+        points.push(points[0]);
+        Ok(vec![points])
+    }
+}
+
+// A 3D rail cannot certify a conflicting trim in parameter space.
+// For a clamped spline with positive weights, monotone ordinates give
+// a monotone trace. Reject internal breaks, folds and shortened domains.
+#[allow(clippy::float_cmp)] // Clamped knots and isoparametric poles require exact identity.
+fn whole_meridian(pc: &remus_topology::pcurve::PCurve, u: f64, (v0, v1): (f64, f64)) -> bool {
+    use remus_math::{curves2d::Curve2D, vec::Point2};
+    let (p, q) = (Point2::new(u, v0), Point2::new(u, v1));
+    let (a, b) = (pc.t_start(), pc.t_end());
+    let complete = |r, s| (r, s) == (p, q) || (r, s) == (q, p);
+    match pc.curve() {
+        Curve2D::Line(line) => {
+            line.tangent(a).x() == 0. && complete(pc.evaluate(a), pc.evaluate(b))
+        }
+        Curve2D::Nurbs(n) => {
+            let poles = n.control_points();
+            let k = n.knots();
+            let d = n.degree();
+            let (lo, hi) = n.domain();
+            let last = poles.len() - 1;
+            let rising = poles[0] == p;
+            // NurbsCurve2D returns its first pole when the weight sum
+            // falls below EPSILON. Keep the entire positive-weight
+            // convex combination clear of this cutoff and overflow.
+            let scale = u.abs().max(v0.abs()).max(v1.abs()).max(1.);
+            // Allow for rounding at every basis recursion level and
+            // in the final positive sum, relative to the cutoff.
+            let levels = f64::from(u32::try_from(d + 1).unwrap_or(u32::MAX));
+            let roundoff = 64. * levels * f64::EPSILON;
+            let safe_weights = (f64::EPSILON / (1. - roundoff))..=(f64::MAX / 2. / scale);
+            d > 0
+                && ((a, b) == (lo, hi) || (b, a) == (lo, hi))
+                && k[..=d].iter().all(|&v| v == lo)
+                && k[poles.len()..].iter().all(|&v| v == hi)
+                && k[1..k.len() - 1]
+                    .windows(d + 1)
+                    .all(|span| span[0] < span[d])
+                && k.windows(2)
+                    .all(|w| w[0] == w[1] || (w[1] - w[0]).is_normal())
+                && n.weights().iter().all(|w| safe_weights.contains(w))
+                && complete(poles[0], poles[last])
+                && poles.iter().all(|pt| pt.x() == u)
+                && poles.windows(2).all(|w| {
+                    if rising {
+                        w[0].y() < w[1].y()
+                    } else {
+                        w[0].y() > w[1].y()
+                    }
+                })
+        }
+        Curve2D::Circle(_) | Curve2D::Ellipse(_) => false,
+    }
+}
+
+// Each quadrant must use the two complete meridians of its carrier.
+// Edge identity then gives a single cycle, independent of shell order.
+fn polar_quadrant(topo: &Topology, id: FaceId) -> Option<(EdgeId, EdgeId, &NurbsSurface)> {
+    let f = topo.face(id).ok()?;
+    let FaceSurface::Nurbs(s) = f.surface() else {
+        return None;
+    };
+    let w = topo.wire(f.outer_wire()).ok()?;
+    let [a, b] = w.edges() else { return None };
+    if !w.is_closed()
+        || f.is_reversed()
+        || !f.inner_wires().is_empty()
+        || a.is_forward() == b.is_forward()
+        || a.edge() == b.edge()
+        || s.degree_u() != 2
+        || s.degree_v() != 2
+        || s.control_points().len() != 3
+        || s.control_points()[0].len() != 5
+    {
+        return None;
+    }
+    let (left, right) = if a.is_forward() {
+        (b.edge(), a.edge())
+    } else {
+        (a.edge(), b.edge())
+    };
+    for (i, rail) in [(0, left), (2, right)] {
+        let e = topo.edge(rail).ok()?;
+        let EdgeCurve::NurbsCurve(c) = e.curve() else {
+            return None;
+        };
+        if let Some(pc) = topo.pcurve_oriented(rail, id, rail == right) {
+            let (u0, u1) = s.domain_u();
+            if !whole_meridian(pc, if rail == left { u0 } else { u1 }, s.domain_v()) {
+                return None;
+            }
+        }
+        if e.strict_domain().ok()? != s.domain_v()
+            || c.degree() != 2
+            || c.knots() != s.knots_v()
+            || c.weights() != s.weights()[i]
+            || c.control_points() != s.control_points()[i]
+        {
+            return None;
+        }
+    }
+    // The two v quarters may have different speeds. Require complete
+    // Bezier spans with a double internal knot and clamped ends.
+    let ku = s.knots_u();
+    let kv = s.knots_v();
+    // Basis evaluation divides by each nonempty span. Require finite
+    // reciprocals and a representable interior before using the net.
+    let usable = |a: f64, b: f64| {
+        let span = b - a;
+        let mid = a.midpoint(b);
+        span.is_finite() && span.recip().is_finite() && a < mid && mid < b
+    };
+    if !usable(ku[0], ku[5])
+        || !usable(kv[0], kv[3])
+        || !usable(kv[3], kv[7])
+        || ku != [ku[0], ku[0], ku[0], ku[5], ku[5], ku[5]]
+        || kv != [kv[0], kv[0], kv[0], kv[3], kv[3], kv[7], kv[7], kv[7]]
+    {
+        return None;
+    }
+    Some((left, right, s))
+}
+
+impl Cut {
+    /// Recognize the tensor product by its entire control net. A matching
+    /// equator, two poles or a set of sampled points alone cannot qualify it.
+    pub(super) fn ellipsoid(
+        &self,
+        topo: &Topology,
+        solid: super::SolidId,
+    ) -> Result<Option<EllipsoidCut>> {
+        let body = topo.solid(solid)?;
+        if !body.inner_shells().is_empty() {
+            return Ok(None);
+        }
+        let shell = topo.shell(body.outer_shell())?;
+        let [f0, f1, f2, f3] = shell.faces() else {
+            return Ok(None);
+        };
+        if shell.body_class() != super::BodyClass::Solid {
+            return Ok(None);
+        }
+        let Some(first) = polar_quadrant(topo, *f0) else {
+            return Ok(None);
+        };
+        let [Some(second), Some(third), Some(fourth)] =
+            [*f1, *f2, *f3].map(|id| polar_quadrant(topo, id))
+        else {
+            return Ok(None);
+        };
+        let mut pieces = [first, second, third, fourth];
+        for i in 1..4 {
+            let Some(j) = (i..4).find(|&j| pieces[j].0 == pieces[i - 1].1) else {
+                return Ok(None);
+            };
+            pieces.swap(i, j);
+        }
+        let initial = topo.edge(first.0)?;
+        if pieces[3].1 != first.0 || initial.start() == initial.end() {
+            return Ok(None);
+        }
+        let net = first.2.control_points();
+        let bottom = net[0][0];
+        let top = net[0][4];
+        let z = (top - bottom) * 0.5;
+        let center = bottom + z;
+        let x = net[0][2] - center;
+        let y = net[2][2] - center;
+        let scale = (x.length_squared() + y.length_squared() + z.length_squared()).sqrt();
+        let det = x.cross(y).dot(z);
+        let linear = Tolerance::new().linear;
+        // Poorly conditioned maps magnify small trim and evaluation errors.
+        if !(scale.is_finite() && scale > linear && det > 1e-3 * scale.powi(3)) {
+            return Ok(None);
+        }
+        let placement = center.0.into_iter().map(f64::abs).fold(scale, f64::max);
+        let rounding = 64. * f64::EPSILON * placement;
+        if rounding > linear {
+            return Ok(None);
+        }
+        for (id, pole) in [(initial.start(), bottom), (initial.end(), top)] {
+            let v = topo.vertex(id)?;
+            if (v.point() - pole).length() > v.tolerance().min(linear) {
+                return Ok(None);
+            }
+        }
+        let mut error = 0.0_f64;
+        let equator = [x, y, -x, -y];
+        let weight = std::f64::consts::FRAC_1_SQRT_2;
+        for (i, (left, _, s)) in pieces.iter().enumerate() {
+            let rail = topo.edge(*left)?;
+            if rail.start() != initial.start()
+                || rail.end() != initial.end()
+                || pieces[..i].iter().any(|p| p.0 == *left)
+            {
+                return Ok(None);
+            }
+            let a = equator[i];
+            let b = equator[(i + 1) % 4];
+            for (j, vec) in [a, a + b, b].into_iter().enumerate() {
+                let row = [bottom, bottom + vec, center + vec, top + vec, top];
+                for (k, p) in row.into_iter().enumerate() {
+                    let expected = match (j % 2, k % 2) {
+                        (0, 0) => 1.,
+                        (1, 1) => weight * weight,
+                        _ => weight,
+                    };
+                    let dw = (s.weights()[j][k] - expected).abs();
+                    let residual = (s.control_points()[j][k] - p).length();
+                    if !(dw <= 4. * f64::EPSILON && residual <= rounding) {
+                        return Ok(None);
+                    }
+                    // Positive weights >= 1/2. Bound the change in the
+                    // weighted average by pole error and weight perturbation.
+                    error = error.max(residual + 8. * scale * dw);
+                }
+            }
+        }
+        crate::preflight_face_edge_domains(topo, shell.faces(), "solid section")?;
+        let map = |v: Vec3| x * v.x() + y * v.y() + z * v.z();
+        let normal = Vec3::new(x.dot(self.normal), y.dot(self.normal), z.dot(self.normal));
+        let extent = normal.length();
+        let height = -self.planar_height(center)?;
+        let gap = extent - height.abs();
+        let uncertainty = error + rounding + self.height_roundoff(center);
+        if !height.is_finite() || !uncertainty.is_finite() {
+            return Err(unsupported("unresolved ellipsoid displacement"));
+        }
+        if gap < -uncertainty {
+            return Ok(Some(EllipsoidCut {
+                center,
+                a: Vec3::new(0., 0., 0.),
+                b: Vec3::new(0., 0., 0.),
+                uncertainty,
+            }));
+        }
+        if gap <= uncertainty {
+            return Err(unsupported("unresolved ellipsoid section at tangency"));
+        }
+        // Pull the plane back to the unit sphere, then map the circular
+        // section to world space. Use the smaller gap to avoid 1-h² loss.
+        let n = normal.normalize()?;
+        let basis = Circle3D::new(center, n, 1.)?;
+        let radius = (gap / extent * (1. + height.abs() / extent)).sqrt();
+        let propagated = uncertainty * (1. + 2. * scale / (extent * radius));
+        if !propagated.is_finite() || propagated > linear {
+            return Err(unsupported("unresolved ellipsoid section placement"));
+        }
+        Ok(Some(EllipsoidCut {
+            center: center + map(n) * (height / extent),
+            a: map(basis.u_axis()) * radius,
+            b: map(basis.v_axis()) * radius,
+            uncertainty: propagated,
+        }))
+    }
+}
