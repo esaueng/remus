@@ -1396,6 +1396,194 @@ fn offset_circle_loft_keeps_crossings_in_different_spans() {
     check(&hits[2], &[]);
 }
 
+fn smooth_loft(topo: &mut Topology, axis: Vec3, stations: &[(Point3, f64)]) -> SolidId {
+    use remus_topology::builder::make_circle_edge;
+    let profiles: Vec<_> = stations
+        .iter()
+        .map(|&(center, radius)| {
+            let rim = make_circle_edge(topo, center, axis, radius, 1e-9).unwrap();
+            let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, true)], true).unwrap());
+            let d = (center - Point3::new(0., 0., 0.)).dot(axis);
+            topo.add_face(Face::new(
+                wire,
+                vec![],
+                FaceSurface::Plane { normal: axis, d },
+            ))
+        })
+        .collect();
+    remus_operations::loft::loft_through(topo, &profiles).unwrap()
+}
+
+#[test]
+fn smooth_loft_crosses_quarter_turn_knots_and_both_sides_of_a_station() {
+    let mut topo = Topology::new();
+    let solid = smooth_loft(
+        &mut topo,
+        Z,
+        &[
+            (Point3::new(0., 0., 0.), 3.),
+            (Point3::new(0., 0., 4.), 1.),
+            (Point3::new(0., 0., 8.), 3.),
+        ],
+    );
+    let chord = |z| (Point3::new(-5., 0., z), X * 7.);
+    let hits = solid_ray_distances(
+        &topo,
+        solid,
+        &[
+            chord(1.),
+            chord(4. - 1e-8),
+            chord(4. + 1e-8),
+            (Point3::new(2., 0., -1.), Z),
+            (Point3::new(2., 0., 4.), Z),
+            (Point3::new(-5., 2.7, 1.), X),
+        ],
+    )
+    .unwrap();
+    // At quarter height 3t² - 2t³ = 5/32. Both crossings are
+    // angular knots. Neither the knots nor nearby rims add hits.
+    let r = 3. - 2. * 5. / 32.;
+    check(&hits[0], &[5. - r, 5. + r]);
+    check(&hits[1], &[4., 6.]);
+    check(&hits[2], &[4., 6.]);
+    check(&hits[3], &[1., 3., 7., 9.]);
+    check(&hits[4], &[2., 4.]);
+    check(&hits[5], &[]);
+    for ambiguous in [
+        chord(4.),
+        chord(4_f64.next_up()),
+        // Only the last quarter of the rim is close in front of the ray.
+        (Point3::new(0., 0.5, 4. + 1e-11), X),
+        (Point3::new(0., -4., 2.), Vec3::new(0., 1., 0.)),
+        (Point3::new(2., -4., 2.), Vec3::new(0., 1., 0.)),
+    ] {
+        assert!(solid_ray_distances(&topo, solid, &[chord(1.), ambiguous]).is_err());
+    }
+}
+
+#[test]
+fn smooth_loft_tilted_displaced_sections_follow_the_cubic() {
+    let mut topo = Topology::new();
+    let axis = Vec3::new(0.36, -0.48, 0.8);
+    let x = Vec3::new(0.8, 0.6, 0.);
+    let y = axis.cross(x);
+    let a = Point3::new(-8., 11., 7.);
+    let b = a + x * 2. - y + axis * 8.;
+    let solid = smooth_loft(&mut topo, axis, &[(a, 2.), (b, 4.)]);
+    let center = a + (x * 2. - y) * (27. / 32.) + axis * 6.;
+    let radius = 2. + 2. * 27. / 32.;
+    let hits = solid_ray_distances(
+        &topo,
+        solid,
+        &[
+            (center - x * 6. + y * (0.6 * radius), x),
+            (center, -x),
+            (center + y * (radius + 0.01), x),
+        ],
+    )
+    .unwrap();
+    check(&hits[0], &[6. - 0.8 * radius, 6. + 0.8 * radius]);
+    check(&hits[1], &[radius]);
+    check(&hits[2], &[]);
+}
+
+#[test]
+fn smooth_loft_oblique_ray_crosses_one_band_three_times() {
+    let mut topo = Topology::new();
+    let solid = smooth_loft(
+        &mut topo,
+        Z,
+        &[(Point3::new(0., 0., 0.), 2.), (Point3::new(0., 0., 4.), 4.)],
+    );
+    // At height 4t the radius minus x is -4(t-1/4)(t-1/2)(t-3/4).
+    // The ray enters through the bottom disk, then crosses the same
+    // angular knot three times before missing the top disk.
+    let p = Point3::new(1.625, 0., 0.);
+    let d = Vec3::new(2.75, 0., 4.);
+    let hits = solid_ray_distances(&topo, solid, &[(p - d, d)]).unwrap();
+    check(&hits[0], &[1., 1.25, 1.5, 1.75].map(|t| t * d.length()));
+}
+
+#[test]
+fn smooth_loft_requires_complete_rims_seam_and_cubic_rails() {
+    let mut topo = Topology::new();
+    let solid = smooth_loft(
+        &mut topo,
+        Z,
+        &[(Point3::new(0., 0., 0.), 2.), (Point3::new(1., 0., 4.), 4.)],
+    );
+    let face = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&id| matches!(topo.face(id).unwrap().surface(), FaceSurface::Nurbs(_)))
+        .unwrap();
+    let wall = topo.face(face).unwrap();
+    let FaceSurface::Nurbs(surface) = wall.surface().clone() else {
+        unreachable!()
+    };
+    let wire = topo.wire(wall.outer_wire()).unwrap();
+    let rim = wire.edges()[0].edge();
+    let seam = wire.edges()[1].edge();
+    // Qualification must precede even a decisive box miss.
+    let miss = [(Point3::new(20., 0., 0.), X)];
+    check(&solid_ray_distances(&topo, solid, &miss).unwrap()[0], &[]);
+    for edge in [rim, seam] {
+        let (a, b) = topo.edge(edge).unwrap().strict_domain().unwrap();
+        topo.edge_mut(edge)
+            .unwrap()
+            .set_trim(Some((a, b.next_down())));
+        assert!(solid_ray_distances(&topo, solid, &miss).is_err());
+        topo.edge_mut(edge).unwrap().set_trim(Some((a, b)));
+    }
+    let EdgeCurve::NurbsCurve(rail) = topo.edge(seam).unwrap().curve().clone() else {
+        unreachable!()
+    };
+    let mut points = rail.control_points().to_vec();
+    points[1] = points[1] + X * 0.01;
+    let bent = NurbsCurve::new(3, rail.knots().to_vec(), points, rail.weights().to_vec()).unwrap();
+    topo.edge_mut(seam)
+        .unwrap()
+        .set_curve(EdgeCurve::NurbsCurve(bent));
+    topo.edge_mut(seam).unwrap().set_trim(Some((0., 1.)));
+    assert!(solid_ray_distances(&topo, solid, &miss).is_err());
+    topo.edge_mut(seam)
+        .unwrap()
+        .set_curve(EdgeCurve::NurbsCurve(rail));
+    topo.edge_mut(seam).unwrap().set_trim(Some((0., 1.)));
+    check(&solid_ray_distances(&topo, solid, &miss).unwrap()[0], &[]);
+    let mut net = surface.control_points().to_vec();
+    net[2][5] = net[2][5] + X * 0.01;
+    let bulge = surface.with_control_points(net).unwrap();
+    let mut knots = surface.knots_v().to_vec();
+    knots[7] = 0.7;
+    let broken_join = NurbsSurface::new(
+        3,
+        2,
+        surface.knots_u().to_vec(),
+        knots,
+        surface.control_points().to_vec(),
+        surface.weights().to_vec(),
+    )
+    .unwrap();
+    let mut weights = surface.weights().to_vec();
+    weights[1][5] *= 1.01;
+    let reweighted = NurbsSurface::new(
+        3,
+        2,
+        surface.knots_u().to_vec(),
+        surface.knots_v().to_vec(),
+        surface.control_points().to_vec(),
+        weights,
+    )
+    .unwrap();
+    for malformed in [bulge, broken_join, reweighted] {
+        topo.face_mut(face)
+            .unwrap()
+            .set_surface(FaceSurface::Nurbs(malformed));
+        assert!(solid_ray_distances(&topo, solid, &miss).is_err());
+    }
+}
+
 #[test]
 fn oblique_rays_recover_known_quadratic_wall_points() {
     for w in [1., 2.] {
