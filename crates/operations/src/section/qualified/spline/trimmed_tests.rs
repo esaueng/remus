@@ -379,7 +379,11 @@ fn shift_one_wall(t: &mut Topology, id: SolidId, o: Point3, z: Vec3, shift: Vec3
         .map(OrientedEdge::edge)
         .find(|&e| match t.edge(e).unwrap().curve() {
             EdgeCurve::NurbsCurve(c) => (c.control_points()[0] - o).dot(z) > 1.,
-            _ => false,
+            EdgeCurve::Line
+            | EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => false,
         })
         .unwrap();
     if let FaceSurface::Nurbs(s) = face.surface() {
