@@ -406,7 +406,8 @@ fn turned_blocks_meeting_face_to_face_are_in_contact_or_refused() {
         }
     }
     // Many such placements keep a separating plane (about half of these).
-    assert!(certified.iter().all(|&n| n > 0), "{certified:?}");
+    assert!(certified[0] > 0, "no contact confirmed for equal blocks");
+    assert!(certified[1] > 0, "no contact confirmed for unequal blocks");
 }
 
 #[test]
