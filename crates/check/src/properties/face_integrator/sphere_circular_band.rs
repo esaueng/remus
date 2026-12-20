@@ -394,6 +394,16 @@ impl Arc {
             && (self.height - other.height).abs() <= 64.0 * f64::EPSILON
     }
 
+    // Unit-sphere height on the left of this complete rim. The
+    // radius retains the small difference from the pole.
+    fn cap_height(&self) -> f64 {
+        if self.height > 0.0 {
+            self.radial * self.radial / (1.0 + self.height)
+        } else {
+            1.0 - self.height
+        }
+    }
+
     fn full(&self) -> bool {
         (self.sweep - TAU).abs() <= 128.0 * f64::EPSILON * TAU
     }
@@ -429,10 +439,19 @@ fn arcs(
         let (u, v) = (c.u_axis(), c.v_axis());
         let axis = u.cross(v).normalize().ok()? * (b - a).signum();
         let centre = (c.center() - sphere.center()) * scale;
-        let height = centre.dot(axis);
-        let radial = ((1.0 - height) * (1.0 + height)).sqrt();
+        // Recover the larger coordinate from the smaller one. Close to a
+        // pole one ulp in the axial offset can exceed the entire join
+        // budget after conversion to a small radius. Check the adjustment
+        // against the stored circle in the original length scale below.
+        let axial = centre.dot(axis);
+        let rho = c.radius() * scale;
+        let (height, radial) = if axial.abs() > FRAC_1_SQRT_2 {
+            (((1.0 - rho) * (1.0 + rho)).sqrt().copysign(axial), rho)
+        } else {
+            (axial, ((1.0 - axial) * (1.0 + axial)).sqrt())
+        };
         let frame_error = (u.dot(u) - 1.0).abs() + (v.dot(v) - 1.0).abs() + 2.0 * u.dot(v).abs();
-        let departure = centre.cross(axis).length() + (radial - c.radius() * scale).abs();
+        let departure = centre.cross(axis).length() + (radial - rho).abs() + (height - axial).abs();
         if !(radial > 0.0 && frame_error <= 64.0 * f64::EPSILON && departure <= roundoff) {
             return None;
         }
@@ -497,13 +516,13 @@ pub(super) fn circular_patch(
     let placement = sphere.center().0.iter().fold(radius, |m, x| m.max(x.abs()));
     let roundoff = (32.0 * f64::EPSILON * placement / radius).min(1e-10);
     let mut boundary = arcs(topo, face.outer_wire(), sphere, roundoff)?;
-    let mut area = match (boundary.as_slice(), face.inner_wires()) {
+    let area = match (boundary.as_slice(), face.inner_wires()) {
         ([rim], []) if rim.full() => {
             // Preserve the existing latitude rule for aligned rings.
             if rim.axis.cross(sphere.z_axis()).length() <= 64.0 * f64::EPSILON {
                 return None;
             }
-            TAU
+            TAU * rim.cap_height()
         }
         ([a, b], []) => {
             // Two distinct transverse intersections and less than one turn
@@ -525,7 +544,7 @@ pub(super) fn circular_patch(
             if ab * ba <= 0.0 {
                 return None;
             }
-            TAU - ab - ba
+            TAU - ab - ba - a.height * a.sweep - b.height * b.sweep
         }
         ([outer], [hole]) if outer.full() => {
             // The dedicated band rule owns single-edge pairs, including
@@ -547,18 +566,37 @@ pub(super) fn circular_patch(
             {
                 return None;
             }
+            // The two oriented caps overlap in the band. Subtract
+            // the complementary cap from the smaller cap to avoid
+            // subtracting nearly complete turns near either pole.
+            let (small, large) = if outer.height >= rim.height {
+                (outer, rim)
+            } else {
+                (rim, outer)
+            };
+            let width = if small.height > 0.0 {
+                small.cap_height() - large.radial * large.radial / (1.0 - large.height)
+            } else {
+                -outer.height - rim.height
+            };
             boundary.append(&mut inner);
-            0.0
+            TAU * width
         }
         _ => return None,
     };
-    for arc in &boundary {
-        area -= arc.height * arc.sweep;
+    // A small lens loses accuracy twice: the turn and curvature sums
+    // almost cancel, then the area and flux terms cancel in the volume.
+    // On the unit sphere a cap of height h has solid angle TAU*h and
+    // volume PI*h²*(1-h/3). The direction of a short rim is sensitive
+    // to position errors divided by its radius. Keep that noise three
+    // orders below h², or defer to the existing local integration frame.
+    // Use the same screen for the complementary patch and area queries.
+    let mut margin = (1e5 * roundoff).max(1e-6);
+    if let [a, b] = boundary.as_slice()
+        && face.inner_wires().is_empty()
+    {
+        margin = margin.max(TAU * (1e3 * roundoff / a.radial.min(b.radial)).sqrt());
     }
-    // Do not subtract nearly equal curvature and turn sums for a
-    // sliver (or its complement). Keep at least five orders between
-    // placement noise in a unit-sphere height and the solid angle.
-    let margin = (1e5 * roundoff).max(1e-6);
     if !(margin..2.0 * TAU - margin).contains(&area) {
         return None;
     }
@@ -569,7 +607,14 @@ pub(super) fn circular_patch(
     if !area_only {
         let offset = sphere.center() - rule.reference;
         let moments = boundary_moments(&boundary, area);
-        let flux = moments[0][0] * (radius * radius);
+        let flux = if boundary.len() == 1 || !face.inner_wires().is_empty() {
+            // Each complete rim contributes its signed projected disk.
+            boundary.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, rim| {
+                sum + rim.axis * (PI * (rim.radial * radius).powi(2))
+            })
+        } else {
+            moments[0][0] * (radius * radius)
+        };
         acc.vol = radius.mul_add(acc.area, offset.dot(flux)) / 3.0;
         rule.record_flux(flux * sign);
         if rule.moments == MomentRequest::Full {

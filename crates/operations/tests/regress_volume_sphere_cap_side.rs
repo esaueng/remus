@@ -389,43 +389,113 @@ fn sphere_lens_keeps_its_volume_far_from_the_origin() {
     );
 }
 
+fn split_circle(
+    topo: &mut Topology,
+    circle: &remus_math::curves::Circle3D,
+    n: u32,
+) -> remus_topology::wire::WireId {
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::vertex::Vertex;
+
+    let phase = |i| 2. * PI * f64::from(i) / f64::from(n);
+    let verts = (0..n)
+        .map(|i| topo.add_vertex(Vertex::new(circle.evaluate(phase(i)), 1e-9)))
+        .collect::<Vec<_>>();
+    let edges = (0..n)
+        .map(|i| {
+            let mut e = Edge::new(
+                verts[i as usize],
+                verts[((i + 1) % n) as usize],
+                EdgeCurve::Circle(circle.clone()),
+            );
+            e.set_trim(Some((phase(i), phase(i + 1))));
+            OrientedEdge::new(topo.add_edge(e), true)
+        })
+        .collect();
+    topo.add_wire(Wire::new(edges, true).unwrap())
+}
+
+#[test]
+fn a_shallow_two_rim_band_preserves_volume_about_the_pole() {
+    use remus_check::properties::face_integrator::integrate_face_fixed_about;
+    use remus_math::curves::Circle3D;
+    let origin = Point3::new(0., 0., 0.);
+    let axis = Vec3::new(0.6, 0., 0.8);
+    let tilt = 1e-4_f64;
+    let inner = axis * tilt.cos() + Vec3::new(0., 1., 0.) * tilt.sin();
+    let (h, k) = (5e-7_f64, 2e-7_f64);
+    let rim = |n: Vec3, z: f64, sense: f64| {
+        Circle3D::new(origin + n * (1. - z), n * sense, (z * (2. - z)).sqrt()).unwrap()
+    };
+    let mut topo = Topology::new();
+    let outer = split_circle(&mut topo, &rim(axis, h, 1.), 64);
+    let hole = split_circle(&mut topo, &rim(inner, k, -1.), 4);
+    let sphere = SphericalSurface::new(origin, 1.).unwrap();
+    let face = topo.add_face(Face::new(outer, vec![hole], FaceSurface::Sphere(sphere)));
+    let m = integrate_face_fixed_about(&topo, face, 8, origin + axis).unwrap();
+    let loss = 2. * (tilt / 2.).sin().powi(2);
+    let expected = PI / 3. * (h * h - k * k - loss * k * (2. - k));
+    assert!((m.area - 2. * PI * (h - k)).abs() < 1e-16);
+    assert!(
+        (m.volume - expected).abs() < 1e-6 * expected,
+        "{} vs {expected}",
+        m.volume
+    );
+}
+
 #[test]
 fn a_partitioned_oblique_rim_has_the_same_area_and_flux() {
     use remus_check::properties::face_integrator::{integrate_face, integrate_face_area};
     use remus_math::curves::Circle3D;
-    use remus_topology::edge::{Edge, EdgeCurve};
-    use remus_topology::vertex::Vertex;
-
     let origin = Point3::new(0., 0., 0.);
     let axis = Vec3::new(0.6, 0., 0.8);
     let r: f64 = 5.;
-    let height = 2.;
-    let circle = Circle3D::new(origin + axis * (r - height), axis, 4.).unwrap();
-    let expected = 2. * PI * r * height;
-    for n in [4_u32, 64] {
-        let mut topo = Topology::new();
-        let phase = |i| 2. * PI * f64::from(i) / f64::from(n);
-        let verts = (0..n)
-            .map(|i| topo.add_vertex(Vertex::new(circle.evaluate(phase(i)), 1e-9)))
-            .collect::<Vec<_>>();
-        let edges = (0..n)
-            .map(|i| {
-                let mut e = Edge::new(
-                    verts[i as usize],
-                    verts[((i + 1) % n) as usize],
-                    EdgeCurve::Circle(circle.clone()),
-                );
-                e.set_trim(Some((phase(i), phase(i + 1))));
-                OrientedEdge::new(topo.add_edge(e), true)
-            })
-            .collect();
-        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
-        let sphere = SphericalSurface::new(origin, r).unwrap();
-        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Sphere(sphere)));
-        let full = integrate_face(&topo, face, 8).unwrap();
-        let area = integrate_face_area(&topo, face, 8).unwrap();
-        assert!((full.area - expected).abs() < 1e-10);
-        assert!((area - expected).abs() < 1e-10);
-        assert!((full.volume - r * expected / 3.).abs() < 1e-10);
+    for height in [2.0_f64, 5e-5] {
+        let rho = (height * (2. * r - height)).sqrt();
+        let circle = Circle3D::new(origin + axis * (r - height), axis, rho).unwrap();
+        let expected = 2. * PI * r * height;
+        for n in [4_u32, 64] {
+            let mut topo = Topology::new();
+            let wire = split_circle(&mut topo, &circle, n);
+            let sphere = SphericalSurface::new(origin, r).unwrap();
+            let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Sphere(sphere)));
+            let full = integrate_face(&topo, face, 8).unwrap();
+            let area = integrate_face_area(&topo, face, 8).unwrap();
+            assert!((full.area - expected).abs() < 1e-10);
+            assert!((area - expected).abs() < 1e-10);
+            assert!((full.volume - r * expected / 3.).abs() < 1e-10);
+        }
+    }
+}
+
+#[test]
+fn tiny_tilted_lens_preserves_the_cap_volume_scale() {
+    let (r, s, d) = (
+        16.947_156_662_805_704,
+        8.908_054_247_249_326,
+        25.855_202_002_000_78,
+    );
+    let place = Mat4::translation(62., 86., 74.) * Mat4::rotation_z(0.72) * Mat4::rotation_y(-0.82);
+    let mut topo = Topology::new();
+    let a = make_sphere(&mut topo, r, 16).unwrap();
+    let b = make_sphere(&mut topo, s, 16).unwrap();
+    transform_solid(&mut topo, b, &Mat4::translation(d, 0., 0.)).unwrap();
+    for solid in [a, b] {
+        transform_solid(&mut topo, solid, &place).unwrap();
+    }
+    // Factored heights avoid subtracting two nearly equal ball volumes.
+    let cap = |r: f64, s: f64| {
+        let h = (r + s - d) * (d + s - r) / (2. * d);
+        PI * h * h * (r - h / 3.)
+    };
+    let expected = cap(r, s) + cap(s, r);
+    for (left, right) in [(a, b), (b, a)] {
+        let mut copy = topo.clone();
+        let solid = boolean(&mut copy, BooleanOp::Intersect, left, right).unwrap();
+        let mass = mass_properties(&copy, solid).unwrap().mass;
+        assert!(
+            (mass - expected).abs() < expected * 1e-3,
+            "{mass} vs {expected}"
+        );
     }
 }
