@@ -3616,14 +3616,22 @@ fn solid_volume_uncached(
     // keep the mesh, which costs them less than per-face integration. The
     // certified reading stands only when every guard of
     // [`qualified_face_integral_volume`] holds; a declined one keeps the mesh.
-    if (solid_is_caps_and_full_turn_bands(topo, solid)? || solid_is_swept_windows(topo, solid)?)
+    // The same holds for a shell of pole-to-pole patches, each with
+    // both whole meridians and no missing trim at either collapsed end.
+    if (solid_is_caps_and_full_turn_bands(topo, solid)?
+        || solid_is_swept_windows(topo, solid)?
+        || (!faces.is_empty()
+            && faces.iter().all(|&id| {
+                topo.face(id)
+                    .is_ok_and(|f| super::helpers::polar_patch(topo, f))
+            })))
         && let Some(volume) = crate::performance::timed("volume.face-integrals", || {
             qualified_face_integral_volume(topo, solid)
         })?
     {
         vol_trace(|| {
             format!(
-                "caps with full-turn bands or swept windows: qualified face integrals -> {volume}"
+                "full-turn bands, swept windows or polar patches: qualified face integrals -> {volume}"
             )
         });
         return Ok(volume);

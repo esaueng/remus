@@ -24,6 +24,7 @@ pub use sphere_seam::{
     ReblendPolicy, ReblendQuality, ReblendedResize, resize_cylindrical_face_reblended,
 };
 
+use crate::boundary_evolution::CollectEntityMap;
 use remus_math::compact_sort::CompactSort;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -283,17 +284,7 @@ pub(crate) fn resize_blend_with_entity_evolution(
             "resized band does not have total one-to-one face history",
         ));
     }
-    let face_map = map
-        .modified
-        .iter()
-        .map(|(&source, outputs)| {
-            let [output] = outputs.as_slice() else {
-                return None;
-            };
-            topo.face_id_from_index(*output)
-                .map(|target| (source, target))
-        })
-        .collect::<Option<BTreeMap<_, _>>>()
+    let face_map = crate::boundary_evolution::modified_face_map(topo, &map)
         .ok_or_else(|| reconstruction("resized band has ambiguous face history"))?;
     let pairs = construction_boundary_pairs(topo, solid, result.solid, &face_map)?;
     if pairs.is_empty() {
@@ -2138,7 +2129,7 @@ fn remove_rebuild_suffix(
                 &construction_map
                     .iter()
                     .map(|(&source, &target)| (source, target))
-                    .collect(),
+                    .collect_entity_map(),
             )?
         } else {
             Vec::new()

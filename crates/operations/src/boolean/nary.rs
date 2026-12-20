@@ -16,6 +16,7 @@
 //!
 //! [`fuse_solids`]: crate::compound_ops::fuse_solids
 
+use crate::boundary_evolution::CollectEntityMap;
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_algo::error::{AlgoError, NaryFuseRefusal};
@@ -436,7 +437,7 @@ fn fuse_group(
         .iter()
         .enumerate()
         .map(|(position, &operand)| (operand, position))
-        .collect();
+        .collect_entity_map();
     let local_pairs: Vec<(usize, usize)> = pairs
         .iter()
         .filter_map(|&(i, j)| Some((*local.get(&i)?, *local.get(&j)?)))

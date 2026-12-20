@@ -15,6 +15,7 @@
 //! reconstruction's construction records; this module never pairs entities by
 //! distance or nearest geometry.
 
+use crate::boundary_evolution::CollectEntityKeys;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use remus_topology::Topology;
@@ -391,17 +392,23 @@ fn validate_boundary_history(
     let source_boundaries: BTreeSet<_> = crate::evolution::solid_entity_keys(topo, source)?
         .into_iter()
         .filter(|key| key.kind != EntityKind::Face)
-        .collect();
+        .collect_entity_keys();
     let result_boundaries: BTreeSet<_> = crate::evolution::solid_entity_keys(topo, result)?
         .into_iter()
         .filter(|key| key.kind != EntityKind::Face)
-        .collect();
-    let recorded_sources: BTreeSet<_> = history.iter().map(|(source, _)| *source).collect();
-    let recorded_targets: BTreeSet<_> = history.iter().filter_map(|(_, target)| *target).collect();
+        .collect_entity_keys();
+    let recorded_sources: BTreeSet<_> = history
+        .iter()
+        .map(|(source, _)| *source)
+        .collect_entity_keys();
+    let recorded_targets: BTreeSet<_> = history
+        .iter()
+        .filter_map(|(_, target)| *target)
+        .collect_entity_keys();
     let deleted_sources: BTreeSet<_> = history
         .iter()
         .filter_map(|(source, target)| target.is_none().then_some(*source))
-        .collect();
+        .collect_entity_keys();
     if recorded_sources != source_boundaries
         || recorded_targets != result_boundaries
         || history.iter().any(|(source, target)| {

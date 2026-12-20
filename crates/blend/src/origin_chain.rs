@@ -42,7 +42,8 @@ impl BlendFaceOrigins {
         for &(from, to) in &next.survived {
             images.entry(from.index()).or_default().push(to);
         }
-        let removed: BTreeSet<usize> = next.deleted.iter().map(|face| face.index()).collect();
+        let mut removed = BTreeSet::new();
+        removed.extend(next.deleted.iter().map(|face| face.index()));
         // Where `next` took a face of this record's result: its images, or
         // none when it was removed. `None` when `next` says nothing of it.
         let follow = |face: FaceId| -> Option<&[FaceId]> {
@@ -135,7 +136,8 @@ impl BlendFaceOrigins {
             .extend(next.created_unattributed.iter().copied());
         // One origin per result face: a carried face is not also a new one,
         // and a new face is built once.
-        let mut claimed: BTreeSet<usize> = out.survived.iter().map(|(_, to)| to.index()).collect();
+        let mut claimed = BTreeSet::new();
+        claimed.extend(out.survived.iter().map(|(_, to)| to.index()));
         let built = out
             .created
             .iter()
