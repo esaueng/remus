@@ -2664,6 +2664,124 @@ pub fn fillet_mitered(
     })
 }
 
+/// Use elliptical mitres on rectangular two-edge turns and the ordinary
+/// [fillet_cascade] for other constant-radius selections.
+///
+/// The radius is in model units. The expanded selection must consist of
+/// straight planar ridges on a solid without cavity shells for mitres to
+/// apply. Every selected junction must be a perpendicular pair of like
+/// convexity with a single sharp third edge.
+///
+/// # Errors
+/// Propagates the selected construction's error. An infeasible mitre
+/// leaves the live topology unchanged and never retries a smooth corner.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fillet_cascade_mitered(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<BlendResult, OperationsError> {
+    if edges.len() >= 2 && radius.is_finite() && radius > 0. {
+        let seeds = dedup_seed_edges(edges);
+        // A failed read cannot establish a mitre. Leave the ordinary
+        // cascade in charge of its own diagnostics in that case.
+        if seeds.len() >= 2 && matches!(rectangular_turns(topo, solid, &seeds), Ok(true)) {
+            return fillet_mitered(topo, solid, &seeds, radius);
+        }
+    }
+    fillet_cascade(topo, solid, edges, radius)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn rectangular_turns(
+    topo: &Topology,
+    solid: SolidId,
+    seeds: &[EdgeId],
+) -> Result<bool, OperationsError> {
+    use remus_math::tolerance::Tolerance;
+
+    if has_cavity_shells(topo, solid)? {
+        return Ok(false);
+    }
+    let tol = Tolerance::new();
+    let adjacency = topo.build_adjacency(solid)?;
+    let mut runs = DetHashMap::default();
+    let mut corners = DetHashSet::default();
+    for &id in seeds {
+        let edge = topo.edge(id)?;
+        let &[a, b] = adjacency.faces_for_edge(id) else {
+            return Ok(false);
+        };
+        if !matches!(edge.curve(), EdgeCurve::Line) || a == b {
+            return Ok(false);
+        }
+        let normal = |f| -> Result<_, OperationsError> {
+            Ok(topo
+                .face(f)?
+                .effective_plane_normal()
+                .and_then(|n| n.normalize().ok()))
+        };
+        let (Some(na), Some(nb)) = (normal(a)?, normal(b)?) else {
+            return Ok(false);
+        };
+        let (start, end) = (edge.start(), edge.end());
+        let Ok(dir) = (topo.vertex(end)?.point() - topo.vertex(start)?.point()).normalize() else {
+            return Ok(false);
+        };
+        for (vertex, away) in [(start, dir), (end, -dir)] {
+            let Some((prev, faces)) = runs.insert(vertex, (away, [(a, na), (b, nb)])) else {
+                continue;
+            };
+            if !corners.insert(vertex) || prev.dot(away).abs() > tol.angular {
+                return Ok(false);
+            }
+            // The unshared walls must lie on the same side of both
+            // departing runs. Opposite signs mean a mixed-convexity pair.
+            let [(f, n), (g, m)] = faces;
+            // An isolated ridge has no corner to qualify. At a turn
+            // both ridges must have mutually perpendicular supports.
+            if na.dot(nb).abs() > tol.angular || n.dot(m).abs() > tol.angular {
+                return Ok(false);
+            }
+            let (opposite, other) = if a == f {
+                (nb, m)
+            } else if a == g {
+                (nb, n)
+            } else if b == f {
+                (na, m)
+            } else if b == g {
+                (na, n)
+            } else {
+                return Ok(false);
+            };
+            if opposite.dot(other).abs() > tol.angular || prev.dot(opposite) * away.dot(other) <= 0.
+            {
+                return Ok(false);
+            }
+        }
+    }
+    if corners.is_empty() {
+        return Ok(false);
+    }
+    let mut degree = DetHashMap::default();
+    for (id, _) in adjacency.edge_faces_iter() {
+        let edge = topo.edge(id)?;
+        for vertex in [edge.start(), edge.end()] {
+            if corners.contains(&vertex) {
+                if !matches!(edge.curve(), EdgeCurve::Line) {
+                    return Ok(false);
+                }
+                *degree.entry(vertex).or_insert(0usize) += 1;
+            }
+        }
+    }
+    // A G1 continuation would introduce a collinear or curved join.
+    // Only expand after the cheap exclusions (including all-edge rounds).
+    Ok(corners.iter().all(|v| degree.get(v) == Some(&3))
+        && remus_blend::g1_chain::expand_g1_chain(topo, solid, seeds, tol)?.len() == seeds.len())
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod mitered_tests;
 

@@ -33,3 +33,19 @@ length. Each inset corner subtracts the overlap ∫w² dz = (5/3 − π/2)r³
 and each extended corner adds it. These signed volumes and points on
 both sides of the crease distinguish the construction from a spherical
 corner with a ledge or a horn torus.
+
+## Choosing the corner convention in a single call
+
+The native `blend_ops::fillet_cascade_mitered` selects the elliptical mitre
+before building geometry. The whole expanded selection must consist of
+straight planar ridges with at least one rectangular turn. Each such turn
+must have two selected edges of the same convexity and exactly one sharp
+edge at a trihedral vertex. An inset turn and an extended turn can occur
+on the same contour. The two outgoing directions have equal signs against
+the opposite wall normals precisely when both edges turn the same way on
+the common plane.
+
+Other selections, including all-edge box rounds, curved chains and bodies
+with cavity shells, retain the ordinary cascade. Once the operation has
+selected mitres, a clearance or trim failure is final. The caller never
+receives a smooth corner as a fallback for an infeasible mitre.

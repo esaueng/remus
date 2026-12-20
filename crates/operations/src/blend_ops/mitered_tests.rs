@@ -109,6 +109,15 @@ fn closed_rims_trim_at_both_outside_and_reflex_turns() {
                 classify_points(&t, result.solid, &points, 1e-4, 1e-7).unwrap(),
                 [Outside, Inside]
             );
+            let routed = fillet_cascade_mitered(&mut t, body, &edges, r).unwrap();
+            check(
+                &t,
+                body,
+                routed.solid,
+                count,
+                4. * square(r) - length * run(r),
+                (FRAC_PI_2 - 2.) * length * r + 4. * (3. - PI) * r * r,
+            );
             let default = fillet_cascade(&mut t, body, &edges, r).unwrap();
             assert_eq!(
                 classify_points(&t, default.solid, &points, 1e-4, 1e-7).unwrap(),
@@ -134,6 +143,7 @@ fn adjacent_post_feet_extend_past_the_sharp_edge() {
     });
     assert_eq!(edges.len(), 2);
     for r in [0.8, 2.] {
+        assert!(rectangular_turns(&t, body, &edges).unwrap());
         let result = fillet_mitered(&mut t, body, &edges, r).unwrap();
         // One extra square, two extended bands, and two flush end facets.
         check(
@@ -258,5 +268,100 @@ fn pocket_opening_extends_and_floor_trims_back() {
             sign * 40. * run(r) - 4. * square(r),
             (FRAC_PI_2 - 2.) * 40. * r + sign * 4. * (3. - PI) * r * r,
         );
+    }
+}
+
+#[test]
+fn combined_cascade_selects_mitres_before_construction() {
+    let mut t = Topology::new();
+    let body = make_box(&mut t, 12., 6., 8.).unwrap();
+    let mut pair = rim(&t, body, 8., |p| p.x().abs() < 1e-8 || p.y().abs() < 1e-8);
+    assert_eq!(pair.len(), 2);
+    let r = 1.25;
+    for _ in 0..2 {
+        let result = fillet_cascade_mitered(&mut t, body, &[pair[0], pair[1], pair[0]], r).unwrap();
+        check(
+            &t,
+            body,
+            result.solid,
+            1,
+            square(r) - 18. * run(r),
+            (FRAC_PI_2 - 2.) * 18. * r + (3. - PI) * r * r - 2. * run(r),
+        );
+        pair.reverse();
+    }
+    let contour = rim(&t, body, 8., |_| true);
+    assert!(rectangular_turns(&t, body, &contour).unwrap());
+    let before = live_state(&t);
+    assert!(fillet_cascade_mitered(&mut t, body, &contour, 3.).is_err());
+    assert_eq!(live_state(&t), before);
+}
+
+#[test]
+fn combined_cascade_preserves_single_higher_order_and_oblique_rounds() {
+    let mut t = Topology::new();
+    let bx = make_box(&mut t, 12., 6., 8.).unwrap();
+    let all = solid_edges(&t, bx).unwrap();
+    let triangle = prism(&mut t, &[(0., 0.), (12., 0.), (6., 8.)], 0., 8.);
+    let oblique = rim(&t, triangle, 8., |_| true);
+    for (body, edges) in [(bx, &all[..1]), (bx, &all[..]), (triangle, &oblique[..])] {
+        assert!(!rectangular_turns(&t, body, edges).unwrap());
+        let mut control = t.clone();
+        let original = fillet_cascade(&mut control, body, edges, 1.);
+        let routed = fillet_cascade_mitered(&mut t, body, edges, 1.);
+        if let Err(error) = original {
+            assert_eq!(body, triangle);
+            assert_eq!(routed.err().map(|e| e.to_string()), Some(error.to_string()));
+        } else {
+            let a = original.unwrap();
+            let b = routed.unwrap();
+            assert_eq!(a.engine, b.engine);
+            assert_eq!(
+                mass_properties(&control, a.solid).unwrap().mass.to_bits(),
+                mass_properties(&t, b.solid).unwrap().mass.to_bits()
+            );
+        }
+    }
+}
+
+#[test]
+fn isolated_oblique_ridge_does_not_change_a_rectangular_turn() {
+    let mut t = Topology::new();
+    let body = prism(
+        &mut t,
+        &[(0., 0.), (15., 0.), (15., 12.), (12., 15.), (0., 15.)],
+        0.,
+        8.,
+    );
+    let mut edges = rim(&t, body, 8., |p| p.x().abs() < 1e-8 || p.y().abs() < 1e-8);
+    assert_eq!(edges.len(), 2);
+    let oblique = solid_edges(&t, body)
+        .unwrap()
+        .into_iter()
+        .find(|&id| {
+            let e = t.edge(id).unwrap();
+            [e.start(), e.end()].into_iter().all(|v| {
+                let p = t.vertex(v).unwrap().point();
+                (p.x() - 15.).abs() < 1e-8 && (p.y() - 12.).abs() < 1e-8
+            })
+        })
+        .unwrap();
+    edges.push(oblique);
+    for _ in 0..2 {
+        let rounded = fillet_cascade_mitered(&mut t, body, &edges, 1.).unwrap();
+        assert!(!rounded.is_partial);
+        assert_eq!(rounded.succeeded.len(), 3);
+        let creases = solid_edges(&t, rounded.solid)
+            .unwrap()
+            .into_iter()
+            .filter(|&e| matches!(t.edge(e).unwrap().curve(), EdgeCurve::Ellipse(_)))
+            .count();
+        assert_eq!(creases, 1);
+        assert!(
+            validate_solid(&t, rounded.solid, &ValidateOptions::default())
+                .unwrap()
+                .is_valid()
+        );
+        edges.reverse();
     }
 }
