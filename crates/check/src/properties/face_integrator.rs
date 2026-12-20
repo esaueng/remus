@@ -4823,8 +4823,15 @@ fn accumulate_adaptive_nurbs_green_spans(
     let controls = nc.control_points();
     let (nc, origin) = if matches!(nc.degree(), 2 | 5)
         && controls.len() == nc.degree() + 1
-        && controls.first() != controls.last()
-    {
+        // On an axis a collapsed edge can have distinct 3D endpoints
+        // solely from rounding along the face normal. The Newell frame
+        // also rounds. Require a projected chord resolved against the
+        // local control polygon before changing the evaluation frame.
+        && controls.first().zip(controls.last()).is_some_and(|(&a, &b)| {
+            let chord = b - a;
+            let span = controls.iter().map(|&p| (p - a).length()).fold(0., f64::max);
+            chord.dot(e1).abs().max(chord.dot(e2).abs()) > POINT_HULL_ROUNDINGS * f64::EPSILON * span
+        }) {
         let anchor = |axis: fn(Point3) -> f64| {
             // A zero reference coordinate subtracts every finite shift
             // exactly. It need not pull a distant rim back to zero.
