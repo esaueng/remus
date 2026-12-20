@@ -260,7 +260,13 @@ impl ShellOutcomeWithEvolution {
 /// Carries every face's inner wires onto both skins, so a body
 /// with a bore comes back with the bore.
 ///
-/// If `open_faces` is non-empty, those faces are removed from both the outer
+/// Each sealed cavity is stored in its own inner shell. Modifiers that
+/// require a single shell, including the basic fillet and chamfer entry
+/// points, refuse such solids. For a round on a clear exterior edge,
+/// [`crate::blend_ops::fillet_cascade`] can carry the cavity through.
+///
+/// If `open_faces`
+/// is non-empty, those faces are removed from both the outer
 /// and inner shells, and the wall they expose is rimmed with one annular face
 /// per nested pair of boundary loops in the opened face's plane.
 ///
@@ -1567,12 +1573,10 @@ fn point_in_loop(poly: &[Point3], p: Point3, u: Vec3, v: Vec3) -> bool {
 /// result must then pass the strict validator, which checks what the relaxed
 /// form skips: every edge-connected component closed and Euler-consistent,
 /// shell orientation, and a planar face's inner loops inside its outer loop
-/// with the winding their nesting requires. A closed hollow keeps its cavity
-/// skin in the outer shell, as a second component of it, so `cavity_skin`
-/// (the generated inner faces) is declared as cavity: the validator reads it
-/// as it reads a cavity shell, exempt only from the veto on one outer
-/// component nested inside another (see
-/// [`crate::validate::validate_solid_with_cavity_faces`]).
+/// with the winding their nesting requires. The assembler still holds both
+/// skins in one shell here. Validate the generated components as cavities
+/// before moving them into their own shells, so the combined signed volume
+/// and each skin's orientation are both checked.
 ///
 /// Those are the checks a cavity skin that crosses itself fails. Each inner
 /// face is built from the miter positions of its own vertices and knows
@@ -1589,7 +1593,7 @@ fn point_in_loop(poly: &[Point3], p: Point3, u: Vec3, v: Vec3) -> bool {
 /// across a web thinner than twice the thickness (B369). That crossing is
 /// refused by [`cavity_crossing::refuse_crossing_cavity_faces`].
 fn gate(
-    topo: &Topology,
+    topo: &mut Topology,
     solid: SolidId,
     cavity_skin: &[FaceId],
 ) -> Result<SolidId, crate::OperationsError> {
@@ -1618,6 +1622,7 @@ fn gate(
         )));
     }
     cavity_crossing::refuse_crossing_cavity_faces(topo, cavity_skin)?;
+    store_closed_cavities(topo, solid, cavity_skin)?;
 
     let volume = crate::measure::solid_volume(topo, solid, VOLUME_DEFLECTION)?;
     if !volume.is_finite() || volume <= 0.0 {
@@ -1627,6 +1632,40 @@ fn gate(
     }
 
     Ok(solid)
+}
+
+/// Move only whole edge-connected components of generated faces. A rim
+/// joins the skins of an opened lump, but another lump may still be sealed.
+/// Keep the assembled faces and their winding so evolution and all shared
+/// edge uses survive the change of shell.
+fn store_closed_cavities(
+    topo: &mut Topology,
+    solid: SolidId,
+    cavity_skin: &[FaceId],
+) -> Result<(), crate::OperationsError> {
+    use remus_topology::shell::Shell;
+
+    if cavity_skin.is_empty() {
+        return Ok(());
+    }
+    let generated: HashSet<_> = cavity_skin.iter().copied().collect();
+    let mut moved = HashSet::new();
+    for mut component in crate::boolean::assembly::face_components(topo, solid) {
+        if component.iter().all(|f| generated.contains(f)) {
+            // Match the order used for each declared cavity's signed volume.
+            component.compact_sort_unstable_by_key(|f| f.index());
+            moved.extend(component.iter().copied());
+            let inner = topo.add_shell(Shell::new(component)?);
+            topo.solid_mut(solid)?.add_inner_shell(inner);
+        }
+    }
+    if !moved.is_empty() {
+        let outer = topo.solid(solid)?.outer_shell();
+        let mut faces = topo.shell(outer)?.faces().to_vec();
+        faces.retain(|f| !moved.contains(f));
+        *topo.shell_mut(outer)? = Shell::new(faces)?;
+    }
+    Ok(())
 }
 
 /// Sort oriented edges into connected loops.
