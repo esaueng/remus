@@ -23,7 +23,9 @@ use super::helpers::{collect_solid_face_ids, collect_wire_positions};
 /// (`remus_check::properties::face_integrator::analytic_face_area`), with
 /// the order-8 Gauss quadrature of the trimmed domain as the fallback for
 /// boundaries the reduction does not qualify. Complete pole-to-pole NURBS
-/// patches also use surface quadrature. Native builds additionally integrate
+/// patches also use surface quadrature, and so do trims of their carriers
+/// without holes (the pieces a cut leaves of a lemon or an apple), unless
+/// the integrator declines the trim. Native builds additionally integrate
 /// complete rational ring tori and hemisphere caps after affine transforms.
 /// Other NURBS faces sum the triangle areas
 /// of the face's trimmed tessellation: the region bounded by the outer wire
@@ -108,7 +110,8 @@ fn face_area_uncached(
         ),
         FaceSurface::Nurbs(_)
             if super::helpers::polar_patch(topo, face)
-                || super::helpers::polar_cap_patch(topo, face) =>
+                || super::helpers::polar_cap_patch(topo, face)
+                || super::helpers::polar_lune_face(topo, face) =>
         {
             Ok(
                 remus_check::properties::face_integrator::integrate_face_area(
