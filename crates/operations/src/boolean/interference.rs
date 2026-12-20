@@ -13,7 +13,14 @@ mod tests;
 /// Shared volume and minimum material gap, in that order (native only).
 ///
 /// Inputs must be valid, oriented, closed solids. Contact alone returns
-/// `(0, 0)`. A solid contained in material contributes its entire volume.
+/// `(0, 0)`. For straight-edged polyhedra at zero boundary distance, a
+/// separating coordinate plane or a plane through three stored vertices
+/// certifies contact. The latter uses exact orientation signs. For larger
+/// bodies the additional search tries at most eight vertices per body,
+/// checking each candidate plane against all vertices.
+/// Rounding a rotated placement can leave a thin overlap. Without a
+/// separation proof the operation attempts an exact intersection and can
+/// return an error. A solid contained in material contributes its entire volume.
 /// Inside a void, clearance is measured to the nearest material boundary.
 ///
 /// Supports straight-edged polyhedra and complete balls. Other intersections

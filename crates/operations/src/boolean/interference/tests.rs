@@ -1,6 +1,6 @@
-#![allow(clippy::unwrap_used, clippy::float_cmp)]
+#![allow(clippy::unwrap_used, clippy::float_cmp, clippy::panic)]
 
-use super::{BooleanOp, SolidId, Topology, boolean};
+use super::{BooleanOp, OperationsError, SolidId, Topology, boolean};
 use crate::compound_ops::merge_disjoint_solids;
 use crate::distance::{material_distance, solid_interference, solid_to_solid_distance};
 use crate::primitives::{make_box, make_cylinder, make_sphere, make_torus};
@@ -253,4 +253,196 @@ fn tangency_on_large_cylinder_is_independent_of_rounded_wall_foot() {
             assert_eq!(solid_interference(&t, a, b).unwrap(), (0., 4. - radius));
         }
     }
+}
+
+// A rigid placement as an assembly writes it: the turn, then the part's own
+// offset carried by the turn and added to the slot's position.
+fn turned(angles: [f64; 3], slot: [f64; 3], offset: [f64; 3]) -> Mat4 {
+    let [x, y, z] = slot;
+    let [u, v, w] = offset;
+    Mat4::translation(x, y, z)
+        * Mat4::rotation_z(angles[0])
+        * Mat4::rotation_y(angles[1])
+        * Mat4::rotation_x(angles[2])
+        * Mat4::translation(u, v, w)
+}
+
+const TURNS: [[f64; 3]; 8] = [
+    [0.43, -0.87, 1.91],
+    [2.71, 0.35, -0.62],
+    [-1.18, 1.27, 0.08],
+    [0.97, 2.21, -2.83],
+    [-2.49, -0.51, 1.37],
+    [1.61, -1.94, 0.74],
+    [0.19, 0.66, -1.52],
+    [-0.83, 2.97, 2.18],
+];
+
+// Material that is really shared, however thin, is never read as contact:
+// the pair reports its volume or is refused, the same in either order.
+#[track_caller]
+fn never_contact(t: &Topology, a: SolidId, b: SolidId, expected: Option<f64>) {
+    let before = (t.cache_identity(), t.mutation_ticks());
+    let (ab, ba) = (solid_interference(t, a, b), solid_interference(t, b, a));
+    assert_eq!((t.cache_identity(), t.mutation_ticks()), before);
+    match (ab, ba) {
+        (Ok(x), Ok(y)) => {
+            assert_eq!(x, y);
+            assert!(x.0 > 0. && x.1 == 0., "{x:?}");
+            if let Some(volume) = expected {
+                assert!(
+                    (x.0 - volume).abs() <= 1e-7 * volume,
+                    "{x:?} against {volume}"
+                );
+            }
+        }
+        (
+            Err(OperationsError::ExactOnlyUnattainable),
+            Err(OperationsError::ExactOnlyUnattainable),
+        ) => {}
+        // For a long beam the distance qualifier can reject the boundary
+        // before the exact Boolean is attempted. Require the same cause.
+        (
+            Err(OperationsError::Check(remus_check::CheckError::DistanceFailed(x))),
+            Err(OperationsError::Check(remus_check::CheckError::DistanceFailed(y))),
+        ) if x == y && x.starts_with("a certified solid boundary minimum requires") => {}
+        (x, y) => panic!("{x:?} against {y:?}"),
+    }
+}
+
+#[test]
+fn thin_shared_material_is_never_contact() {
+    // Each pair once read as contact, its shared slab within a band of 64
+    // roundings of the largest coordinate.
+    let mut t = Topology::new();
+    let unit = make_box(&mut t, 1., 1., 1.).unwrap();
+    for depth in [1e-14, 1e-15, 2.0_f64.powi(-52)] {
+        let b = block(&mut t, [1.; 3], [1. - depth, 0., 0.]);
+        never_contact(&t, unit, b, Some(1. - (1. - depth)));
+    }
+    // A beam 4e5 long ending 5e-9 inside a unit block at the origin.
+    let beam = block(&mut t, [4e5, 1., 1.], [-4e5 + 5e-9, 0., 0.]);
+    never_contact(&t, unit, beam, Some(4e5 + (-4e5 + 5e-9)));
+    let beam = block(&mut t, [4e5, 1., 1.], [1. - 5e-9, 0., 0.]);
+    never_contact(&t, unit, beam, Some(1. - (1. - 5e-9)));
+    // Plates 4e5 wide sharing a 5e-9 slab: 800 cubic units.
+    let low = make_box(&mut t, 4e5, 4e5, 1.).unwrap();
+    let high = block(&mut t, [4e5, 4e5, 1.], [0., 0., 1. - 5e-9]);
+    never_contact(&t, low, high, Some(4e5 * 4e5 * (1. - (1. - 5e-9))));
+    // Turned blocks pushed into each other past their roundings.
+    for angles in TURNS {
+        for depth in [1e-13, 1e-12, 5e-9] {
+            let slot = [60., 30., 90.];
+            let mut t = Topology::new();
+            let a = make_box(&mut t, 3., 3., 3.).unwrap();
+            let b = make_box(&mut t, 3., 3., 3.).unwrap();
+            transform_solid(&mut t, a, &turned(angles, slot, [0.; 3])).unwrap();
+            transform_solid(&mut t, b, &turned(angles, slot, [3. - depth, 0., 0.])).unwrap();
+            never_contact(&t, a, b, None);
+        }
+    }
+}
+
+// Contact certified exactly, a gap the rounded placement left, or a
+// refusal. Never shared material: rounding that tilts the faces into each
+// other shares a sliver no exact reading measures, so the pair is refused.
+// Returns whether contact was certified.
+#[track_caller]
+fn contact_or_refused(t: &Topology, a: SolidId, b: SolidId, magnitude: f64) -> bool {
+    let before = (t.cache_identity(), t.mutation_ticks());
+    let (ab, ba) = (solid_interference(t, a, b), solid_interference(t, b, a));
+    assert_eq!((t.cache_identity(), t.mutation_ticks()), before);
+    match (ab, ba) {
+        (Ok(x), Ok(y)) => {
+            assert_eq!(x, y);
+            let (volume, gap) = x;
+            let band = 64. * f64::EPSILON * magnitude;
+            assert_eq!(volume, 0.);
+            assert!((0. ..=band).contains(&gap), "gap {gap} past {band}");
+            let distance = material_distance(t, a, b).unwrap().distance;
+            assert!((distance - gap).abs() <= band, "{distance} against {gap}");
+            gap == 0.
+        }
+        (Err(x), Err(y)) => {
+            for e in [x, y] {
+                assert!(matches!(e, OperationsError::ExactOnlyUnattainable), "{e:?}");
+            }
+            false
+        }
+        (x, y) => panic!("{x:?} against {y:?}"),
+    }
+}
+
+#[test]
+fn turned_blocks_meeting_face_to_face_are_in_contact_or_refused() {
+    // Rounding both placements leaves the shared faces a few units in the
+    // last place apart, either way. Where a plane through stored corners
+    // separates them the contact is exact; otherwise they are refused.
+    // Certified contacts of equal and of unequal blocks.
+    let mut certified = [0_usize; 2];
+    for scale in [1e-3, 1e-1, 1., 10.] {
+        let slots = [
+            [0.; 3],
+            [90. * scale, 60. * scale, 30.],
+            [-1e5, 3e4, 7e4],
+            [3e7, -1e7, 2e7],
+        ];
+        for slot in slots {
+            for angles in TURNS {
+                let mut t = Topology::new();
+                let s = 3. * scale;
+                let a = make_box(&mut t, s, s, s).unwrap();
+                let b = make_box(&mut t, s, s, s).unwrap();
+                transform_solid(&mut t, a, &turned(angles, slot, [0.; 3])).unwrap();
+                transform_solid(&mut t, b, &turned(angles, slot, [s, 0., 0.])).unwrap();
+                let magnitude = slot.iter().fold(10. * scale, |m: f64, x| m.max(x.abs()));
+                certified[0] += usize::from(contact_or_refused(&t, a, b, magnitude));
+                // Unequal blocks sharing part of a face.
+                let c = make_box(&mut t, 2. * scale, 5. * scale, scale).unwrap();
+                let at = [-2. * scale, -scale, 0.5 * scale];
+                transform_solid(&mut t, c, &turned(angles, slot, at)).unwrap();
+                certified[1] += usize::from(contact_or_refused(&t, a, c, magnitude));
+            }
+        }
+    }
+    // Many such placements keep a separating plane (about half of these).
+    assert!(certified.iter().all(|&n| n > 0), "{certified:?}");
+}
+
+#[test]
+fn turned_blocks_keep_a_resolved_gap_or_overlap() {
+    for angles in TURNS {
+        for (shift, volume, gap) in [(1e-4, 0., 1e-4), (-1e-3, 9e-3, 0.), (-1., 9., 0.)] {
+            let mut t = Topology::new();
+            let a = make_box(&mut t, 3., 3., 3.).unwrap();
+            let b = make_box(&mut t, 3., 3., 3.).unwrap();
+            let slot = [60., 30., 90.];
+            transform_solid(&mut t, a, &turned(angles, slot, [0.; 3])).unwrap();
+            transform_solid(&mut t, b, &turned(angles, slot, [3. + shift, 0., 0.])).unwrap();
+            let (v, g) = solid_interference(&t, a, b).unwrap();
+            assert_eq!(solid_interference(&t, b, a).unwrap(), (v, g));
+            assert!((v - volume).abs() <= 1e-9 * 27., "{v} against {volume}");
+            assert!((g - gap).abs() <= 1e-9 * 3., "{g} against {gap}");
+            assert_eq!(v > 0., volume > 0.);
+            assert_eq!(g > 0., gap > 0.);
+        }
+    }
+}
+
+#[test]
+fn turned_block_on_a_hollow_block_is_in_contact_or_refused() {
+    let mut certified = 0;
+    for angles in TURNS {
+        let mut t = Topology::new();
+        let outer = make_box(&mut t, 10., 10., 10.).unwrap();
+        let void = block(&mut t, [6.; 3], [2.; 3]);
+        let hollow = boolean(&mut t, BooleanOp::Cut, outer, void).unwrap();
+        let lid = block(&mut t, [4., 4., 1.], [3., 3., 10.]);
+        let slot = [-30., 45., 15.];
+        for id in [hollow, lid] {
+            transform_solid(&mut t, id, &turned(angles, slot, [0.; 3])).unwrap();
+        }
+        certified += usize::from(contact_or_refused(&t, hollow, lid, 60.));
+    }
+    assert!(certified > 0);
 }
