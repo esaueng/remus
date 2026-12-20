@@ -38,7 +38,7 @@ TIERS: dict[str, list[str]] = {
     "remus-tessellate": ["tessellate"],
     "remus-measure": [
         "measure", "distance", "classify", "validate", "query",
-        "feature_recognition", "projection", "triangle_intersection",
+        "feature_recognition", "blend_face", "projection", "triangle_intersection",
     ],
     "remus-construct": [
         "primitives", "extrude", "revolve", "sweep", "loft", "pipe", "helix",
