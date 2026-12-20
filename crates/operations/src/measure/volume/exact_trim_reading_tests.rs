@@ -96,3 +96,98 @@ fn bores_and_oblique_rims_read_as_afresh() {
         "{volume} against {expected}"
     );
 }
+
+/// The volume guard reads each rounded face at two orders and keeps what
+/// does not depend on the order. A box rounded on every edge (eight ball
+/// corners), on its four upright edges, and on one edge, at radii 2 and 1,
+/// placed far out and scaled, keeps its rounds and reads its closed-form
+/// volume, the same on every later read.
+#[test]
+fn rounded_box_volumes_read_their_closed_form() {
+    use crate::blend_ops::fillet_cascade_mitered;
+    use crate::primitives::make_box;
+    use crate::transform::transform_solid;
+    use std::f64::consts::FRAC_PI_4;
+
+    type Pick = fn(Point3, Point3) -> bool;
+    let run = |r: f64| (1. - FRAC_PI_4) * r * r;
+
+    let (a, b, c) = (20., 10., 8.);
+    // Every edge: the box shrunk by `r`, grown back by `r` (slabs on the
+    // faces, quarter cylinders on the edges, eighth balls at the corners).
+    let all = |r: f64| {
+        let (x, y, z) = (a - 2. * r, b - 2. * r, c - 2. * r);
+        x * y * z
+            + 2. * r * (x * y + y * z + x * z)
+            + PI * r * r * (x + y + z)
+            + 4. / 3. * PI * r.powi(3)
+    };
+    let upright = |r: f64| a * b * c - 4. * run(r) * c;
+    let single = |r: f64| a * b * c - run(r) * a;
+    let picks: [(&str, Pick); 3] = [
+        ("all", |_, _| true),
+        ("upright", |p, q| {
+            (p.x() - q.x()).abs() < 1e-6 && (p.y() - q.y()).abs() < 1e-6
+        }),
+        // The edge along x at y = z = 0.
+        ("single", |p, q| {
+            (p.y() - q.y()).abs() < 1e-6
+                && (p.z() - q.z()).abs() < 1e-6
+                && p.y().abs() < 1e-6
+                && p.z().abs() < 1e-6
+        }),
+    ];
+    for r in [2., 1.] {
+        for (name, pick) in picks {
+            for (scale, shift) in [(1., 0.), (1., 1e3), (0.01, 0.), (100., -5e4)] {
+                let case = format!("{name} R{r} scale {scale} shift {shift}");
+                let mut t = Topology::new();
+                let body = make_box(&mut t, a, b, c).unwrap();
+                let edges: Vec<_> = solid_edges(&t, body)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|&id| {
+                        let e = t.edge(id).unwrap();
+                        let p = t.vertex(e.start()).unwrap().point();
+                        let q = t.vertex(e.end()).unwrap().point();
+                        pick(p, q)
+                    })
+                    .collect();
+                assert_eq!(
+                    edges.len(),
+                    match name {
+                        "all" => 12,
+                        "upright" => 4,
+                        _ => 1,
+                    },
+                    "{case}"
+                );
+                let frame =
+                    Mat4::translation(shift, 2. * shift, -shift) * Mat4::scale(scale, scale, scale);
+                transform_solid(&mut t, body, &frame).unwrap();
+                let result = fillet_cascade_mitered(&mut t, body, &edges, r * scale).unwrap();
+                assert!(!result.is_partial, "{case}");
+                let want = match name {
+                    "all" => all(r),
+                    "upright" => upright(r),
+                    _ => single(r),
+                } * scale.powi(3);
+                let shared = shared_and_fresh_agree(&t, result.solid, &case);
+                let first = solid_volume(&t, result.solid, 0.1 * scale).unwrap();
+                assert!(
+                    ((first - want) / want).abs() < 1e-9,
+                    "{case}: {first} vs {want}"
+                );
+                // The public query may use a different analytic sum. Compare
+                // each sum to the formula, and compare the same integral
+                // with and without reuse bit for bit in shared_and_fresh_agree.
+                assert!(
+                    ((shared - want) / want).abs() < 1e-9,
+                    "{case}: integral {shared} vs {want}"
+                );
+                let again = solid_volume(&t, result.solid, 0.1 * scale).unwrap();
+                assert_eq!(again.to_bits(), first.to_bits(), "{case}");
+            }
+        }
+    }
+}

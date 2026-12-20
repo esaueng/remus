@@ -75,6 +75,7 @@ mod parametric_split_oracle_tests;
 mod periodic_nurbs_trim;
 #[cfg(test)]
 pub(super) mod point_edge_tests;
+mod prepared_trims;
 #[cfg(test)]
 mod seamless_wrap_tests;
 mod smooth_trim;
@@ -3970,14 +3971,15 @@ struct UvTrim<'a> {
     band_rule: BandRule,
     /// Whether `u` is periodic on this surface.
     u_periodic: bool,
-    /// Segment indexes for the loops above, built once per trim (O06).
-    index: TrimIndex,
+    /// Segment indexes for the loops above, built once per trim (O06), or
+    /// shared with an earlier trim of the same loops (`prepared_trims`).
+    index: prepared_trims::Shared<TrimIndex>,
     /// For an untrimmed knot-aligned domain: the fewest `u` cells it is cut
     /// into, 0 for no floor (see [`Self::with_min_u_cells`]).
     min_u_cells: usize,
     /// The limits the error-controlled rule reads, certified on first use
-    /// (see `smooth_trim`).
-    curves: std::cell::OnceCell<smooth_trim::TrimCurves>,
+    /// (see `smooth_trim`), shared as `index` is.
+    curves: prepared_trims::Shared<std::cell::OnceCell<smooth_trim::TrimCurves>>,
 }
 
 /// [`IntervalIndex`]es for one loop: crossing segments by `u` and winding
@@ -4022,11 +4024,12 @@ impl<'a> UvTrim<'a> {
         bands: &'a [UvLoop],
         u_periodic: bool,
     ) -> Self {
-        let index = TrimIndex {
-            outer: outer.map(LoopIndex::patch).unwrap_or_default(),
-            pockets: pockets.iter().map(LoopIndex::patch).collect(),
-            bands: bands.iter().map(LoopIndex::band).collect(),
-        };
+        let (index, curves) =
+            prepared_trims::prepare(outer, pockets, bands, u_periodic, || TrimIndex {
+                outer: outer.map(LoopIndex::patch).unwrap_or_default(),
+                pockets: pockets.iter().map(LoopIndex::patch).collect(),
+                bands: bands.iter().map(LoopIndex::band).collect(),
+            });
         Self {
             outer,
             pockets,
@@ -4035,7 +4038,7 @@ impl<'a> UvTrim<'a> {
             u_periodic,
             index,
             min_u_cells: 0,
-            curves: std::cell::OnceCell::new(),
+            curves,
         }
     }
 

@@ -191,16 +191,19 @@ pub(crate) fn register_fresh_pcurves(
     topo: &mut Topology,
     faces: &[FaceId],
 ) -> Result<(), OperationsError> {
-    register_fresh_pcurves_where(topo, faces, |_, _, _| true)
+    register_fresh_pcurves_where(topo, faces, &|_, _, _| true)
 }
 
 /// [`register_fresh_pcurves`] for only the coedges `(edge, face, forward)`
 /// that `rebuilt` accepts; every other coedge on `faces` keeps its stored
 /// p-curve (or its absence) exactly as it was.
+///
+/// `rebuilt` is borrowed as a trait object so the callers share one copy of
+/// this function: it is asked once per edge use, beside the p-curve fit.
 pub(crate) fn register_fresh_pcurves_where(
     topo: &mut Topology,
     faces: &[FaceId],
-    rebuilt: impl Fn(remus_topology::edge::EdgeId, FaceId, bool) -> bool,
+    rebuilt: &dyn Fn(remus_topology::edge::EdgeId, FaceId, bool) -> bool,
 ) -> Result<(), OperationsError> {
     for &face_id in faces {
         let face = topo.face(face_id)?;

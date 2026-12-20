@@ -1696,7 +1696,12 @@ fn profile_winding_samples(
 /// Traversal winding in the (radial, axial) chart about `axis`, or `None`
 /// for a degenerate polygon. Use the farthest-off-axis sample for the radial
 /// basis, matching [`try_analytic_full_revolution`].
-fn profile_chart_is_ccw(pts: &[Point3], axis_origin: Point3, axis: Vec3) -> Option<bool> {
+fn profile_chart_is_ccw(
+    pts: &[Point3],
+    axis_origin: Point3,
+    axis: Vec3,
+    local_chart: bool,
+) -> Option<bool> {
     let mut e_r: Option<Vec3> = None;
     let mut best_r = 0.0_f64;
     for &p in pts {
@@ -1710,10 +1715,18 @@ fn profile_chart_is_ccw(pts: &[Point3], axis_origin: Point3, axis: Vec3) -> Opti
     }
     let e_r = e_r?; // None when the whole profile is on the axis.
 
+    // For a holed full turn each loop needs a resolved winding. Translate
+    // after selecting the radial basis so a small loop, or an origin far
+    // along the axis, cannot set the area threshold by its placement.
+    let chart_origin = if local_chart {
+        *pts.first()?
+    } else {
+        axis_origin
+    };
     let chart: Vec<(f64, f64)> = pts
         .iter()
         .map(|p| {
-            let v = *p - axis_origin;
+            let v = *p - chart_origin;
             (v.dot(e_r), v.dot(axis))
         })
         .collect();
@@ -2040,7 +2053,10 @@ fn revolve_impl(
     // ring of a partial sweep, including the shared end-cap boundary.
     // Keep a mixed freeform profile on its existing construction until
     // every curved boundary can be carried to the cap without chording.
-    let mut analytic_profile = !is_full;
+    // The analytic full-turn path takes no holes, so a holed full turn
+    // also sweeps here; carry its meridians on every ring the same way,
+    // rather than revolving the chords between their split points.
+    let mut analytic_profile = !is_full || !inner_wire_ids.is_empty();
     let mut has_meridian = false;
     for wire_id in std::iter::once(input_wire_id).chain(inner_wire_ids.iter().copied()) {
         let edge_ids: Vec<_> = topo
@@ -2269,7 +2285,9 @@ fn revolve_impl(
     // from this same shoelace sign; the segmented path builds faces straight
     // from traversal order, so normalize the traversal itself instead. A
     // degenerate chart leaves the traversal alone.
-    let flip_traversal = profile_chart_is_ccw(&samples, axis_origin, axis).unwrap_or(false);
+    let flip_traversal =
+        profile_chart_is_ccw(&samples, axis_origin, axis, is_full && preserve_meridians)
+            .unwrap_or(false);
     let input_normal = if flip_traversal {
         -input_normal
     } else {
@@ -2289,7 +2307,19 @@ fn revolve_impl(
         // its supplied winding. Its wall then uses the same traversal rule.
         let flip_traversal = if preserve_meridians && wire_id != input_wire_id {
             let points = profile_winding_samples(topo, &original_oriented)?;
-            !crate::winding::is_cw_winding(&points, &input_normal)
+            if is_full {
+                // The outer loop was normalized to clockwise in the radial
+                // chart. A full turn has no cap normal, and a complete circle
+                // on a spline plane may have only one stored vertex.
+                !profile_chart_is_ccw(&points, axis_origin, axis, true).ok_or_else(|| {
+                    crate::OperationsError::Unsupported {
+                        operation: "revolve",
+                        reason: "unresolved meridian hole winding".into(),
+                    }
+                })?
+            } else {
+                !crate::winding::is_cw_winding(&points, &input_normal)
+            }
         } else {
             flip_traversal
         };
@@ -5408,5 +5438,7 @@ mod tests {
 
 #[cfg(test)]
 mod crossing_tests;
+#[cfg(test)]
+mod holed_turn_tests;
 #[cfg(test)]
 mod polar_tests;
