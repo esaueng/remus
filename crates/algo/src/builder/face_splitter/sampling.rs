@@ -39,10 +39,48 @@ pub(super) fn sample_wire_loop_uv_via_frame_closed(
     frame: &super::super::plane_frame::PlaneFrame,
     closed_samples: usize,
 ) -> Vec<Point2> {
-    use remus_topology::edge::EdgeCurve;
-    const CURVE_SAMPLES: usize = 8;
+    sample_wire_loop_uv_via_frame_counts(wire, frame, 8, closed_samples, None)
+}
 
-    let mut pts = Vec::with_capacity(wire.len() * CURVE_SAMPLES);
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    pub(super) static LAST_MEASURED_GRID: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`sample_wire_loop_uv_via_frame`] with `samples` points on every curved
+/// edge, open or closed, and how far the curves stray from the polygon's
+/// chords: the largest distance, over every chord of a curved edge, from the
+/// curve's point at the chord's middle parameter to the chord. That distance
+/// is measured, not bounded; it is zero for a wire with no curved edge.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn sample_wire_loop_uv_via_frame_measured(
+    wire: &[OrientedPCurveEdge],
+    frame: &super::super::plane_frame::PlaneFrame,
+    samples: usize,
+) -> (Vec<Point2>, f64) {
+    #[cfg(test)]
+    LAST_MEASURED_GRID.set(samples);
+    let mut deviation = 0.0;
+    let pts =
+        sample_wire_loop_uv_via_frame_counts(wire, frame, samples, samples, Some(&mut deviation));
+    (pts, deviation)
+}
+
+/// The plane-face loop sampler behind [`sample_wire_loop_uv_via_frame`]:
+/// `open_samples` points on each open curved edge, `closed_samples` on each
+/// closed one, and (when asked) the chords' measured deviation from their
+/// curves.
+fn sample_wire_loop_uv_via_frame_counts(
+    wire: &[OrientedPCurveEdge],
+    frame: &super::super::plane_frame::PlaneFrame,
+    open_samples: usize,
+    closed_samples: usize,
+    mut deviation: Option<&mut f64>,
+) -> Vec<Point2> {
+    use remus_topology::edge::EdgeCurve;
+
+    // Dense refinement can have many more straight edges than curves.
+    let mut pts = Vec::with_capacity(wire.len() * open_samples.min(8));
     for e in wire {
         // The vertex too goes through the frame: a section's stored
         // `start_uv` can be in its pcurve's own frame, and mixing the two
@@ -64,15 +102,32 @@ pub(super) fn sample_wire_loop_uv_via_frame_closed(
         let n = if (e.start_3d - e.end_3d).length() < 1e-10 {
             closed_samples
         } else {
-            CURVE_SAMPLES
+            open_samples
         };
         #[allow(clippy::cast_precision_loss)]
-        let mut samples: Vec<Point2> = (1..n)
-            .map(|k| {
-                let t = (t1 - t0).mul_add(k as f64 / n as f64, t0);
-                frame.project(e.curve_3d.evaluate_with_endpoints(t, s3, e3))
-            })
-            .collect();
+        let at = |k: f64| {
+            frame.project(e.curve_3d.evaluate_with_endpoints(
+                (t1 - t0).mul_add(k / n as f64, t0),
+                s3,
+                e3,
+            ))
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let mut samples: Vec<Point2> = (1..n).map(|k| at(k as f64)).collect();
+        if let Some(worst) = deviation.as_deref_mut() {
+            let first = frame.project(s3);
+            let last = frame.project(e3);
+            for k in 0..n {
+                let a = if k == 0 { first } else { samples[k - 1] };
+                let b = if k + 1 == n { last } else { samples[k] };
+                #[allow(clippy::cast_precision_loss)]
+                let middle = at(k as f64 + 0.5);
+                *worst = worst.max(super::super::classify_2d::distance_to_polygon_boundary(
+                    middle,
+                    &[a, b],
+                ));
+            }
+        }
         if !e.forward {
             samples.reverse();
         }

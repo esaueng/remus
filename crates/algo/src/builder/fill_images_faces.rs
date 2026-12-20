@@ -4678,6 +4678,17 @@ fn clip_line_to_face_extent(
         return None;
     }
 
+    // Only a complete right extrusion has both profile chords at known,
+    // constant levels perpendicular to a ruling. On other carriers even a
+    // distant chord on the opposite side can have an interior nearest point
+    // at an unrelated height (for example on an obliquely capped cylinder).
+    #[cfg(not(target_arch = "wasm32"))]
+    let level_ruling = matches!(face.surface(), FaceSurface::Nurbs(_))
+        && crate::pave_filler::ruled_crossings::whole_right_wall(topo, face_id, tol)
+            .is_some_and(|wall| line_dir.cross(wall.axis).length() <= tol.min(1e-12 * line_len));
+    #[cfg(target_arch = "wasm32")]
+    let level_ruling = false;
+
     // Find all intersection parameters (t) of the section line with boundary segments.
     // The section line is: P(t) = line_start + t * line_dir, t in [0, 1].
     let mut crossings: Vec<f64> = Vec::new();
@@ -4697,6 +4708,35 @@ fn clip_line_to_face_extent(
         // out when the arc genuinely does. Arcs the line misses contribute
         // nothing (the lip-cut sections that graze a corner chord keep working).
         if let Some((curve, asp, aep, closed, trim, _)) = &boundary_arcs[seg_idx] {
+            // A cylinder ruling cuts a transverse ellipse's plane once.
+            // When that point is on the ellipse, use only its trimmed arc.
+            // Projecting the other arcs' chords can introduce extra heights,
+            // even with the historical coordinate-plane projection.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let (FaceSurface::Cylinder(cyl), EdgeCurve::Ellipse(el), Some((a, b))) =
+                (face.surface(), curve, *trim)
+                && line_dir.cross(cyl.axis()).length() <= tol.min(1e-12 * line_len)
+                && line_dir.dot(el.normal()).abs() > 1e-12 * line_len
+                && (el.evaluate(a) - *asp).length() <= tol
+                && (el.evaluate(b) - *aep).length() <= tol
+            {
+                let t = (el.center() - line_start).dot(el.normal()) / line_dir.dot(el.normal());
+                let p = line_start + line_dir * t;
+                let angle = el.project(p);
+                if (el.evaluate(angle) - p).length() <= tol {
+                    let inside = (angle - a.min(b)).rem_euclid(std::f64::consts::TAU)
+                        <= (a - b).abs()
+                        || (p - *asp).length() <= tol
+                        || (p - *aep).length() <= tol;
+                    if inside && (-1.0..=2.0).contains(&t) {
+                        crossings_ext.push(t);
+                        if (-1e-9..=1.0 + 1e-9).contains(&t) {
+                            crossings.push(t);
+                        }
+                    }
+                    continue;
+                }
+            }
             // Intersect the arc with the EXTENDED line, not just the segment: a
             // section whose FF-clipped endpoint lies in the sliver between a
             // convex arc and its chord (the slot walls crossing a socket-edge
@@ -4757,7 +4797,19 @@ fn clip_line_to_face_extent(
 
         let d = *seg_start - line_start;
 
-        let (t, s) = if az >= ax && az >= ay {
+        // A right wall's ruling can miss the profile chord by its sagitta.
+        // Read that level at the common perpendicular, independent of the
+        // coordinate projection. Keep the normal path for all other chords.
+        let normal_len2 = normal.length_squared();
+        let (t, s) = if level_ruling
+            && boundary_arcs[seg_idx].is_some()
+            && d.dot(normal).abs() > tol * normal_len2.sqrt()
+        {
+            (
+                d.cross(seg_dir).dot(normal) / normal_len2,
+                d.cross(line_dir).dot(normal) / normal_len2,
+            )
+        } else if az >= ax && az >= ay {
             let det = line_dir.x() * seg_dir.y() - line_dir.y() * seg_dir.x();
             if det.abs() < parallel_tol {
                 continue;
@@ -7137,6 +7189,157 @@ mod tests {
             uses(&counter_clockwise),
             "a counter-clockwise quarter annulus stays"
         );
+    }
+
+    /// The opposite rim's chords have their closest points inside those
+    /// chords too. They cannot extend a ruling to the far side's height.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cylinder_ruling_stops_at_its_own_oblique_rim() {
+        use remus_math::surfaces::CylindricalSurface;
+        use std::f64::consts::{FRAC_PI_4, TAU};
+
+        let mut topo = Topology::new();
+        let o = Point3::new(0., 0., 0.);
+        let z = Vec3::new(0., 0., 1.);
+        let x = Vec3::new(1., 0., 0.);
+        let lower = Circle3D::new_with_ref(o, z, 5., x).unwrap();
+        let upper =
+            Ellipse3D::new_with_ref(o + z * 10., z - x * 0.5, 5. * 1.25_f64.sqrt(), 5., x).unwrap();
+        let step = TAU / 16.;
+        let corner = |i: i32| (f64::from(i) - 0.5) * step;
+        let mut edges = Vec::new();
+        let mut chain = |curve: EdgeCurve, high: bool| {
+            let point = |i| {
+                if high {
+                    upper.evaluate(corner(i))
+                } else {
+                    lower.evaluate(corner(i))
+                }
+            };
+            let start = topo.add_vertex(Vertex::new(point(0), 1e-7));
+            let mut a = start;
+            let mut row = Vec::new();
+            for i in 0..16 {
+                let b = if i == 15 {
+                    start
+                } else {
+                    topo.add_vertex(Vertex::new(point(i + 1), 1e-7))
+                };
+                let mut e = Edge::new(a, b, curve.clone());
+                e.set_trim(Some((corner(i), corner(i + 1))));
+                row.push(OrientedEdge::new(topo.add_edge(e), !high));
+                a = b;
+            }
+            if high {
+                row.reverse();
+            }
+            (start, row)
+        };
+        let (bottom, base) = chain(EdgeCurve::Circle(lower.clone()), false);
+        let (top, cap) = chain(EdgeCurve::Ellipse(upper.clone()), true);
+        let seam = topo.add_edge(Edge::new(bottom, top, EdgeCurve::Line));
+        edges.extend(base);
+        edges.push(OrientedEdge::new(seam, true));
+        edges.extend(cap);
+        edges.push(OrientedEdge::new(seam, false));
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        let cylinder = CylindricalSurface::new(o, z, 5.).unwrap();
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Cylinder(cylinder)));
+        let angle = 3. * FRAC_PI_4;
+        let foot = lower.evaluate(angle);
+        let clipped =
+            clip_line_to_face_extent(&topo, face, foot - z, foot + z * 15., 1e-7, false).unwrap();
+        assert_eq!(clipped.len(), 1);
+        assert!((clipped[0].0 - foot).length() < 1e-7);
+        assert!(
+            (clipped[0].1 - upper.evaluate(angle)).length() < 1e-7,
+            "{clipped:?}"
+        );
+    }
+
+    /// A straight section along a prism wall's ruling, clipped against the
+    /// wall's boundary, ends where the ruling meets the wall's bottom and top
+    /// profile edges however the prism is placed. The ruling misses those
+    /// edges' chords by their sagitta, so a crossing read in a coordinate
+    /// plane moved with the placement (a turned spline prism's ruling came
+    /// out 0.0147 short of the cap it had to split).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wall_ruling_clips_to_its_profile_edges_in_any_placement() {
+        use remus_math::mat::Mat4;
+        use remus_math::nurbs::curve::NurbsCurve;
+        use remus_math::nurbs::surface::NurbsSurface;
+        let height = 2.0;
+        // One cubic span bulging 0.75 off its chord, and the wall over it.
+        let poles = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+            Point3::new(2.0, 1.0, 0.0),
+            Point3::new(3.0, 0.0, 0.0),
+        ];
+        let ruling = Point3::new(1.5, 0.75, 0.0);
+        let rise = Vec3::new(0.0, 0.0, height);
+        let placements = [
+            Mat4::rotation_x(0.0),
+            Mat4::rotation_x(0.7) * Mat4::rotation_y(1.2) * Mat4::rotation_z(0.3),
+            Mat4::rotation_z(2.1) * Mat4::rotation_x(-1.9),
+            Mat4::rotation_y(0.45) * Mat4::rotation_x(0.2),
+        ];
+        for (k, m) in placements.iter().enumerate() {
+            let place = |p: Point3| {
+                let q = m.mul_point(p);
+                Point3::new(q.x() - 41.1, q.y() + 5.99, q.z() + 19.1)
+            };
+            let lift = |p: Point3| place(p + rise);
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            let curve = |f: &dyn Fn(Point3) -> Point3| {
+                NurbsCurve::new(3, knots.clone(), poles.map(f).to_vec(), vec![1.0; 4]).unwrap()
+            };
+            let (bottom, top) = (curve(&place), curve(&lift));
+            let surface = NurbsSurface::new(
+                1,
+                3,
+                vec![0.0, 0.0, 1.0, 1.0],
+                knots.clone(),
+                vec![poles.map(place).to_vec(), poles.map(lift).to_vec()],
+                vec![vec![1.0; 4], vec![1.0; 4]],
+            )
+            .unwrap();
+            let mut topo = Topology::new();
+            let corners = [
+                place(poles[0]),
+                place(poles[3]),
+                lift(poles[3]),
+                lift(poles[0]),
+            ]
+            .map(|p| topo.add_vertex(Vertex::new(p, 1e-7)));
+            let mut edge = |a: usize, b: usize, curve: EdgeCurve| {
+                let mut edge = Edge::new(corners[a], corners[b], curve);
+                edge.set_trim(Some((0.0, 1.0)));
+                topo.add_edge(edge)
+            };
+            let uses = vec![
+                OrientedEdge::new(edge(0, 1, EdgeCurve::NurbsCurve(bottom)), true),
+                OrientedEdge::new(edge(1, 2, EdgeCurve::Line), true),
+                OrientedEdge::new(edge(3, 2, EdgeCurve::NurbsCurve(top)), false),
+                OrientedEdge::new(edge(0, 3, EdgeCurve::Line), false),
+            ];
+            let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+            let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface)));
+            let below = place(ruling - rise * 0.5);
+            let above = place(ruling + rise * 1.5);
+            let clipped = clip_line_to_face_extent(&topo, face, below, above, 1e-7, false)
+                .expect("the ruling is kept");
+            assert_eq!(clipped.len(), 1, "placement {k}: {clipped:?}");
+            let (start, end) = clipped[0];
+            assert!(
+                (start - place(ruling)).length() < 1e-9 && (end - lift(ruling)).length() < 1e-9,
+                "placement {k}: clipped to {start:?}..{end:?}, not {:?}..{:?}",
+                place(ruling),
+                lift(ruling)
+            );
+        }
     }
 
     #[test]
