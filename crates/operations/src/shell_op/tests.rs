@@ -1803,3 +1803,160 @@ fn shell_accepts_reversed_planar_walls() {
         );
     }
 }
+
+#[test]
+fn frustum_shells_have_exact_parallel_walls_and_subtract_cavity_mass() {
+    use remus_math::mat::Mat4;
+    for (bottom, top) in [(7.0, 4.0), (4.0, 7.0)] {
+        for placement in [
+            Mat4::identity(),
+            Mat4::translation(-23.0, 17.0, 5.0) * Mat4::rotation_x(0.8) * Mat4::rotation_y(-0.4),
+        ] {
+            for (open_bottom, open_top) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                check_frustum_shell(bottom, top, 6.0, 0.7, open_bottom, open_top, &placement);
+            }
+        }
+    }
+}
+
+fn check_frustum_shell(
+    bottom: f64,
+    top: f64,
+    height: f64,
+    thickness: f64,
+    open_bottom: bool,
+    open_top: bool,
+    placement: &remus_math::mat::Mat4,
+) {
+    use crate::measure::{mass_properties, shell_signed_volume, solid_volume};
+    use remus_check::properties::analytic::cone_props;
+    use remus_io::arena_io::serialize_solid;
+    use remus_topology::edge::EdgeCurve;
+    use remus_topology::explorer::solid_edges;
+
+    let mut topo = Topology::new();
+    let body = crate::primitives::make_cone(&mut topo, bottom, top, height).unwrap();
+    let mut opened = Vec::new();
+    for (open, sign) in [(open_bottom, -1.0), (open_top, 1.0)] {
+        if open {
+            opened.extend(find_faces_by_normal(&topo, body, Vec3::new(0.0, 0.0, sign)));
+        }
+    }
+    crate::transform::transform_solid(&mut topo, body, placement).unwrap();
+    let before = serialize_solid(&topo, body).unwrap();
+    let run = shell_outcome_with_evolution(&mut topo, body, thickness, &opened, None).unwrap();
+    assert_eq!(serialize_solid(&topo, body).unwrap(), before);
+    assert_eq!(run.outcome.quality, ShellQuality::Exact);
+    let result = run.outcome.solid;
+    let history = run.evolution;
+    assert_eq!(history.modified.len(), 3 - opened.len());
+    assert_eq!(history.generated.len(), 3 - opened.len());
+    assert_eq!(history.unresolved.len(), opened.len());
+    for cap in opened {
+        assert!(history.deleted.contains(&cap.index()));
+    }
+    let report = crate::validate::validate_solid(&topo, result).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    assert_eq!(same_sense_pair_count(&topo, result), 0);
+    let mesh = crate::tessellate::tessellate_solid(&topo, result, 0.01).unwrap();
+    assert_eq!(crate::tessellate::boundary_edge_count(&mesh), 0);
+    assert_eq!(crate::tessellate::non_manifold_edge_count(&mesh), 0);
+    let edges = solid_edges(&topo, result).unwrap();
+    assert_eq!(edges.len(), 6);
+    let mut cones = Vec::new();
+    for id in remus_topology::explorer::solid_faces(&topo, result).unwrap() {
+        let face = topo.face(id).unwrap();
+        if let FaceSurface::Cone(cone) = face.surface() {
+            cones.push((cone, face.is_reversed()));
+        }
+    }
+    let [(outside, false), (inside, true)] = cones.as_slice() else {
+        panic!("expected an outward and an inward conical wall");
+    };
+    let p = outside.evaluate(0.7, 1.0);
+    let normal = outside.normal(0.7, 1.0);
+    let offset = (inside.apex() - p).dot(normal);
+    assert!((offset + thickness).abs() < 1e-10);
+    assert!((outside.half_angle() - inside.half_angle()).abs() < 1e-12);
+    let slope = (top - bottom) / height;
+    let inset = thickness * slope.hypot(1.0);
+    let z0 = if open_bottom { 0.0 } else { thickness };
+    let z1 = if open_top { height } else { height - thickness };
+    let r0 = bottom + slope * z0 - inset;
+    let r1 = bottom + slope * z1 - inset;
+    for (z, r) in [(0.0, bottom), (height, top), (z0, r0), (z1, r1)] {
+        let center = placement.mul_point(Point3::new(0.0, 0.0, z));
+        assert!(edges.iter().any(|&id| matches!(topo.edge(id).unwrap().curve(),
+            EdgeCurve::Circle(c) if (c.center() - center).length() < 1e-10 && (c.radius() - r).abs() < 1e-10)));
+    }
+    let outer = cone_props(bottom, top, height);
+    let void = cone_props(r0, r1, z1 - z0);
+    let expected = outer.mass - void.mass;
+    let center_z = (outer.mass * outer.center.z() - void.mass * (z0 + void.center.z())) / expected;
+    let center = placement.mul_point(Point3::new(0.0, 0.0, center_z));
+    let cavities = topo.solid(result).unwrap().inner_shells();
+    assert_eq!(cavities.len(), usize::from(!open_bottom && !open_top));
+    for &shell in cavities {
+        assert!(
+            (shell_signed_volume(&topo, shell, 8).unwrap() + void.mass).abs() < 1e-9 * void.mass
+        );
+    }
+    let measured = solid_volume(&topo, result, 0.01).unwrap();
+    assert!(
+        (measured - expected).abs() < 1e-9 * expected,
+        "{measured} vs {expected}"
+    );
+    let props = mass_properties(&topo, result).unwrap();
+    assert!(
+        (props.mass - expected).abs() < 1e-9 * expected,
+        "{props:?} vs {expected}"
+    );
+    assert!(
+        (props.center - center).length() < 1e-9,
+        "{props:?} vs {center:?}"
+    );
+}
+
+#[test]
+fn frustum_shell_refuses_collapse_and_uncertified_trims_atomically() {
+    use remus_io::arena_io::serialize_solid;
+    for (radius, height, thickness, open_top, damage) in [
+        (4.0, 2.0, 1.0, false, false), // meeting caps
+        (4.0, 2.0, 2.1, true, false),  // retained cap beyond the opening
+        (1.0, 8.0, 1.0, true, false),  // opening reaches the axis
+        (1.0, 8.0, 0.1, false, true),  // shortened rim trim
+    ] {
+        let mut topo = Topology::new();
+        let body = crate::primitives::make_cone(&mut topo, 5.0, radius, height).unwrap();
+        let top = find_faces_by_normal(&topo, body, Vec3::new(0.0, 0.0, 1.0))[0];
+        if damage {
+            let rim = topo
+                .wire(topo.face(top).unwrap().outer_wire())
+                .unwrap()
+                .edges()[0]
+                .edge();
+            topo.edge_mut(rim)
+                .unwrap()
+                .set_trim(Some((0.0, std::f64::consts::PI)));
+        }
+        let before = serialize_solid(&topo, body).unwrap();
+        let counts = (topo.num_faces(), topo.num_edges(), topo.num_vertices());
+        let opened = if open_top { vec![top] } else { vec![] };
+        let err = shell(&mut topo, body, thickness, &opened).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::OperationsError::Unsupported { .. }
+                    | crate::OperationsError::InvalidInput { .. }
+            ),
+            "{err}"
+        );
+        assert_eq!(serialize_solid(&topo, body).unwrap(), before);
+        assert_eq!(
+            counts,
+            (topo.num_faces(), topo.num_edges(), topo.num_vertices())
+        );
+    }
+}
