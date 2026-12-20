@@ -18,6 +18,8 @@ use super::{Accumulator, FaceContribution, IntegrationRule, MomentRequest};
 use crate::CheckError;
 
 mod rational_rim;
+#[cfg(test)]
+mod tests;
 
 /// Maximum radial projection in units of sphere radius, in addition to
 /// the edge's own tolerance and the section pair's disk defect budget.
@@ -524,6 +526,15 @@ pub(super) fn circular_patch(
             }
             TAU * rim.cap_height()
         }
+        ([a, b], []) if a.full() && b.full() => {
+            // One wire runs round both complete rims through the vertex
+            // they share: a hole whose circle touches the outer rim from
+            // inside at one of its vertices, spliced into the outer wire.
+            // It bounds the same difference of caps as the hole would.
+            cap_difference(a, b, roundoff)
+                .or_else(|| cap_difference(b, a, roundoff))?
+                .0
+        }
         ([a, b], []) => {
             // Two distinct transverse intersections and less than one turn
             // per arc imply a simple loop. Exclude nearly tangent corners.
@@ -547,40 +558,20 @@ pub(super) fn circular_patch(
             TAU - ab - ba - a.height * a.sweep - b.height * b.sweep
         }
         ([outer], [hole]) if outer.full() => {
-            // The dedicated band rule owns single-edge pairs, including
-            // its disk-defect and thin-band decisions.
-            if topo.wire(face.outer_wire()).ok()?.edges().len() == 1
+            let mut inner = arcs(topo, *hole, sphere, roundoff)?;
+            let [rim] = inner.as_slice() else { return None };
+            let (area, clearance) = cap_difference(outer, rim, roundoff)?;
+            // The dedicated band rule owns single-edge pairs clear of each
+            // other, including its disk-defect and thin-band decisions. It
+            // declines a hole touching the rim from inside, read here.
+            if clearance > 64.0 * roundoff
+                && topo.wire(face.outer_wire()).ok()?.edges().len() == 1
                 && topo.wire(*hole).ok()?.edges().len() == 1
             {
                 return None;
             }
-            let mut inner = arcs(topo, *hole, sphere, roundoff)?;
-            let [rim] = inner.as_slice() else { return None };
-            let separation = outer.axis.cross(rim.axis).length();
-            let alignment = -outer.axis.dot(rim.axis);
-            if !rim.full()
-                || separation <= 64.0 * f64::EPSILON
-                || -alignment >= -rim.height - 64.0 * roundoff
-                || -rim.height * alignment - rim.radial * separation
-                    <= outer.height + 64.0 * roundoff
-            {
-                return None;
-            }
-            // The two oriented caps overlap in the band. Subtract
-            // the complementary cap from the smaller cap to avoid
-            // subtracting nearly complete turns near either pole.
-            let (small, large) = if outer.height >= rim.height {
-                (outer, rim)
-            } else {
-                (rim, outer)
-            };
-            let width = if small.height > 0.0 {
-                small.cap_height() - large.radial * large.radial / (1.0 - large.height)
-            } else {
-                -outer.height - rim.height
-            };
             boundary.append(&mut inner);
-            TAU * width
+            area
         }
         _ => return None,
     };
@@ -594,6 +585,7 @@ pub(super) fn circular_patch(
     let mut margin = (1e5 * roundoff).max(1e-6);
     if let [a, b] = boundary.as_slice()
         && face.inner_wires().is_empty()
+        && !a.full()
     {
         margin = margin.max(TAU * (1e3 * roundoff / a.radial.min(b.radial)).sqrt());
     }
@@ -607,7 +599,7 @@ pub(super) fn circular_patch(
     if !area_only {
         let offset = sphere.center() - rule.reference;
         let moments = boundary_moments(&boundary, area);
-        let flux = if boundary.len() == 1 || !face.inner_wires().is_empty() {
+        let flux = if boundary.iter().all(Arc::full) {
             // Each complete rim contributes its signed projected disk.
             boundary.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, rim| {
                 sum + rim.axis * (PI * (rim.radial * radius).powi(2))
@@ -643,6 +635,43 @@ pub(super) fn circular_patch(
         }
     }
     Some(acc.finish(sign))
+}
+
+/// Solid angle on the unit sphere of the outer rim's cap less the cap
+/// beyond `rim`, a complete circle whose cap lies in the outer cap, and the
+/// height of `rim`'s lowest point along the outer axis above the outer rim.
+/// That height must be no lower than the outer rim: a rim touching the outer
+/// rim from inside (a cut whose circle passes through the pole and grazes
+/// the equator) still bounds the difference of the two caps, so only a rim
+/// certainly crossing out past the rims' rounding is declined.
+fn cap_difference(outer: &Arc, rim: &Arc, roundoff: f64) -> Option<(f64, f64)> {
+    let separation = outer.axis.cross(rim.axis).length();
+    let alignment = -outer.axis.dot(rim.axis);
+    if !outer.full()
+        || !rim.full()
+        || separation <= 64.0 * f64::EPSILON
+        || -alignment >= -rim.height - 64.0 * roundoff
+    {
+        return None;
+    }
+    let clearance = -rim.height * alignment - rim.radial * separation - outer.height;
+    if clearance < -64.0 * roundoff {
+        return None;
+    }
+    // The two oriented caps overlap in the band. Subtract
+    // the complementary cap from the smaller cap to avoid
+    // subtracting nearly complete turns near either pole.
+    let (small, large) = if outer.height >= rim.height {
+        (outer, rim)
+    } else {
+        (rim, outer)
+    };
+    let width = if small.height > 0.0 {
+        small.cap_height() - large.radial * large.radial / (1.0 - large.height)
+    } else {
+        -outer.height - rim.height
+    };
+    Some((TAU * width, clearance))
 }
 
 /// Unit-sphere integrals of n_i^k n for k = 0..3. For homogeneous f of

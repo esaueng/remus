@@ -762,6 +762,73 @@ pub fn qualified_face_integral_volume(
     })
 }
 
+/// A spherical cap closed by a disk can have a single vertex at the
+/// circle seam. Only use a geometric scale in this case: the
+/// orientation threshold deliberately measures vertex extent alone.
+/// For a disk and cap sharing a full circle the ball diameter bounds their size.
+/// All boundary, quadrature and flux checks still apply.
+fn single_rim_volume_floor(topo: &Topology, solid: SolidId, faces: &[FaceId]) -> Option<f64> {
+    let [a, b] = faces else { return None };
+    if !topo.solid(solid).ok()?.inner_shells().is_empty() {
+        return None;
+    }
+    let (a, b) = (topo.face(*a).ok()?, topo.face(*b).ok()?);
+    let ((FaceSurface::Plane { normal, d }, FaceSurface::Sphere(sphere))
+    | (FaceSurface::Sphere(sphere), FaceSurface::Plane { normal, d })) = (a.surface(), b.surface())
+    else {
+        return None;
+    };
+    let rim = |face: &remus_topology::face::Face| {
+        let wire = topo.wire(face.outer_wire()).ok()?;
+        let [oe] = wire.edges() else { return None };
+        (wire.is_closed() && face.inner_wires().is_empty())
+            .then_some((oe.edge(), oe.is_forward() != face.is_reversed()))
+    };
+    let (edge_id, forward) = rim(a)?;
+    if rim(b)? != (edge_id, !forward) {
+        return None;
+    }
+    let edge = topo.edge(edge_id).ok()?;
+    let EdgeCurve::Circle(circle) = edge.curve() else {
+        return None;
+    };
+    if !edge.is_closed() {
+        return None;
+    }
+    // For a closed circle strict_domain requires a full turn and numeric
+    // closure, including the rounding of a turn anchored away from zero.
+    let (t0, t1) = edge.strict_domain().ok()?;
+
+    // Check the whole section against the stored tolerance. Projection
+    // through longitude and latitude loses precision at a pole. Moving
+    // the rim centre onto the normal through the ball centre costs its
+    // lateral offset and leaves a constant distance to the ball centre.
+    let seam = topo.vertex(edge.start()).ok()?;
+    let tol = edge.tolerance().unwrap_or_else(|| seam.tolerance());
+    let r = circle.radius();
+    let c = circle.center();
+    let delta = c - sphere.center();
+    let height = delta.dot(circle.normal());
+    let lateral = (delta - circle.normal() * height).length();
+    let sphere_gap = lateral + (height.hypot(r) - sphere.radius()).abs();
+    let center_gap = (normal.dot(Vec3::new(c.x(), c.y(), c.z())) - *d).abs();
+    let tilt = normal
+        .dot(circle.u_axis())
+        .hypot(normal.dot(circle.v_axis()));
+    let plane_gap = (center_gap + r * tilt) / normal.length();
+    if !(tol.is_finite()
+        && sphere_gap <= tol
+        && plane_gap <= tol
+        && [t0, t1]
+            .into_iter()
+            .all(|t| (circle.evaluate(t) - seam.point()).length() <= tol.max(seam.tolerance())))
+    {
+        return None;
+    }
+    let floor = (2.0 * sphere.radius()).powi(3) * 1e-9;
+    (floor.is_finite() && floor > 0.0).then_some(floor)
+}
+
 fn read_face_integral_volume(
     topo: &Topology,
     solid: SolidId,
@@ -773,10 +840,12 @@ fn read_face_integral_volume(
             return Ok(None);
         }
     }
-    let Some(floor) = negligible_volume(topo, solid) else {
+    let Some(floor) =
+        negligible_volume(topo, solid).or_else(|| single_rim_volume_floor(topo, solid, &faces))
+    else {
         return Ok(None);
     };
-    // `negligible_volume` is the diagonal cubed times 1e-9.
+    // Both floors are the cube of a length times the same relative epsilon.
     let extent = (floor / 1e-9).cbrt();
     if !crate::performance::timed("volume.boundary-support", || {
         boundary_lies_on_faces(topo, &faces, BOUNDARY_GAP * extent)
@@ -7686,6 +7755,90 @@ mod face_integral_certificate_tests {
     use super::*;
     use crate::primitives::make_box;
     use remus_topology::shell::Shell;
+
+    #[test]
+    fn single_rim_scale_requires_opposite_uses_of_one_closed_section() {
+        use remus_math::{curves::Circle3D, surfaces::SphericalSurface};
+        use remus_topology::{
+            edge::Edge,
+            face::Face,
+            solid::Solid,
+            vertex::Vertex,
+            wire::{OrientedEdge, Wire},
+        };
+        use std::f64::consts::TAU;
+        let mut topo = Topology::new();
+        let center = Point3::new(0., 0., 0.);
+        let normal = Vec3::new(0., 0., 1.);
+        let circle = Circle3D::new(center, normal, 2.).unwrap();
+        let start = 1.72_f64;
+        let end = start + TAU;
+        assert!(end - start > TAU);
+        let seam = topo.add_vertex(Vertex::new(circle.evaluate(start), 1e-7));
+        let mut rim = Edge::new(seam, seam, EdgeCurve::Circle(circle));
+        rim.set_trim(Some((start, end)));
+        let other = topo.add_edge(rim.clone());
+        let edge = topo.add_edge(rim);
+        let mut face = |surface, id, forward| {
+            let wire =
+                topo.add_wire(Wire::new(vec![OrientedEdge::new(id, forward)], true).unwrap());
+            topo.add_face(Face::new(wire, vec![], surface))
+        };
+        let cap = face(
+            FaceSurface::Sphere(SphericalSurface::new(center, 2.).unwrap()),
+            edge,
+            true,
+        );
+        let plane = FaceSurface::Plane {
+            normal: -normal,
+            d: 0.,
+        };
+        let disk = face(plane.clone(), edge, false);
+        // The same geometry on a different edge is not a shared rim.
+        let other_disk = face(plane, other, false);
+        let separate_shell = topo.add_shell(Shell::new(vec![cap, other_disk]).unwrap());
+        let separate = topo.add_solid(Solid::new(separate_shell, vec![]));
+        assert!(single_rim_volume_floor(&topo, separate, &[cap, other_disk]).is_none());
+
+        let shell = topo.add_shell(Shell::new(vec![cap, disk]).unwrap());
+        let solid = topo.add_solid(Solid::new(shell, vec![]));
+        let scale = |t: &Topology| single_rim_volume_floor(t, solid, &[cap, disk]);
+        assert!(negligible_volume(&topo, solid).is_none());
+        assert!(scale(&topo).is_some());
+        // The plane still contains the rim in both cases. The ball has
+        // either shifted sideways or changed radius beyond the allowance.
+        for (origin, radius) in [(Point3::new(1e-5, 0., 0.), 2.), (center, 2. + 1e-5)] {
+            topo.face_mut(cap).unwrap().set_surface(FaceSurface::Sphere(
+                SphericalSurface::new(origin, radius).unwrap(),
+            ));
+            assert!(scale(&topo).is_none());
+        }
+        topo.face_mut(cap).unwrap().set_surface(FaceSurface::Sphere(
+            SphericalSurface::new(center, 2.).unwrap(),
+        ));
+        assert!(scale(&topo).is_some());
+        topo.face_mut(disk).unwrap().set_reversed(true);
+        assert!(scale(&topo).is_none());
+        topo.face_mut(disk).unwrap().set_reversed(false);
+        topo.face_mut(disk)
+            .unwrap()
+            .set_surface(FaceSurface::Plane {
+                normal: -normal,
+                d: 1e-5,
+            });
+        assert!(scale(&topo).is_none());
+        topo.face_mut(disk)
+            .unwrap()
+            .set_surface(FaceSurface::Plane {
+                normal: -normal,
+                d: 0.,
+            });
+        assert!(scale(&topo).is_some());
+        topo.edge_mut(edge)
+            .unwrap()
+            .set_trim(Some((start, end - 1e-6)));
+        assert!(scale(&topo).is_none());
+    }
 
     #[test]
     fn a_closed_shell_measures_and_an_open_one_declines() {
