@@ -354,6 +354,140 @@ impl BlendFunction for ConstRadBlend {
     }
 }
 
+/// Constant-radius fillet whose sections are the rolling ball's own
+/// characteristic circles.
+///
+/// [`ConstRadBlend`] puts its ball centre at `P + R · npn`, the support
+/// normal projected into the plane square to the spine. That is the ball
+/// tangent to the supports' *section curves* in that plane, which is the
+/// rolling ball only while the support normals at the contacts lie in the
+/// plane: two planes along their edge, a plane and a cylinder square to it
+/// along their circle. Where the contacts stand off a curved spine on curved
+/// supports (two cylinders crossing, the pipe tee's seam) the normals tilt
+/// out of the plane, the two projected centres disagree with the true ones
+/// and the band stands off the rolling ball by an error growing about as
+/// `R³` (0.053 at R10 on a Ø30 tee).
+///
+/// Here the centre is `P + R · n` from each side with the unprojected unit
+/// normals, so the ball touches both supports, and the section plane only
+/// picks which ball of the family a station holds (the contacts' midpoint
+/// lies on it). The arc through the two contacts about that centre lies in
+/// the plane of the two normals, the plane square to the centre curve: the
+/// characteristic circle the ball sweeps. Supports must give unit normals
+/// pointing towards the ball, as [`ConstRadBlend`]'s do.
+#[derive(Debug, Clone)]
+pub struct RollingBallBlend {
+    /// Ball radius.
+    pub radius: f64,
+}
+
+impl RollingBallBlend {
+    /// The unit normal of `surface` at `(u, v)`, or zero where it has none.
+    fn unit_normal(surface: &dyn ParametricSurface, u: f64, v: f64) -> Vec3 {
+        let normal = surface.normal(u, v);
+        let length = normal.length();
+        if length.is_finite() && length > 1e-15 {
+            normal * (1.0 / length)
+        } else {
+            Vec3::new(0.0, 0.0, 0.0)
+        }
+    }
+
+    /// Central difference of the unit normal along `(du, dv)`, per unit
+    /// parameter.
+    fn normal_derivative(
+        surface: &dyn ParametricSurface,
+        u: f64,
+        v: f64,
+        du: f64,
+        dv: f64,
+    ) -> Vec3 {
+        let plus = Self::unit_normal(surface, u + du, v + dv);
+        let minus = Self::unit_normal(surface, u - du, v - dv);
+        let h2 = 2.0 * du.hypot(dv);
+        if h2 < 1e-30 {
+            return Vec3::new(0.0, 0.0, 0.0);
+        }
+        (plus - minus) * (1.0 / h2)
+    }
+}
+
+impl BlendFunction for RollingBallBlend {
+    fn value(
+        &self,
+        surf1: &dyn ParametricSurface,
+        surf2: &dyn ParametricSurface,
+        params: &BlendParams,
+        ctx: &BlendContext,
+    ) -> [f64; 4] {
+        let p1 = surf1.evaluate(params.u1, params.v1);
+        let p2 = surf2.evaluate(params.u2, params.v2);
+        let n1 = Self::unit_normal(surf1, params.u1, params.v1);
+        let n2 = Self::unit_normal(surf2, params.u2, params.v2);
+        let mid = Point3::new(
+            f64::midpoint(p1.x(), p2.x()),
+            f64::midpoint(p1.y(), p2.y()),
+            f64::midpoint(p1.z(), p2.z()),
+        );
+        let f1 = ctx.nplan.dot(mid - ctx.guide_point);
+        let c1 = p1 + n1 * self.radius;
+        let c2 = p2 + n2 * self.radius;
+        [f1, c1.x() - c2.x(), c1.y() - c2.y(), c1.z() - c2.z()]
+    }
+
+    fn jacobian(
+        &self,
+        surf1: &dyn ParametricSurface,
+        surf2: &dyn ParametricSurface,
+        params: &BlendParams,
+        ctx: &BlendContext,
+    ) -> [[f64; 4]; 4] {
+        let r = self.radius;
+        let h = 1e-7;
+        let du1 = surf1.partial_u(params.u1, params.v1);
+        let dv1 = surf1.partial_v(params.u1, params.v1);
+        let du2 = surf2.partial_u(params.u2, params.v2);
+        let dv2 = surf2.partial_v(params.u2, params.v2);
+        let col0 = du1 + Self::normal_derivative(surf1, params.u1, params.v1, h, 0.0) * r;
+        let col1 = dv1 + Self::normal_derivative(surf1, params.u1, params.v1, 0.0, h) * r;
+        let col2 = -(du2 + Self::normal_derivative(surf2, params.u2, params.v2, h, 0.0) * r);
+        let col3 = -(dv2 + Self::normal_derivative(surf2, params.u2, params.v2, 0.0, h) * r);
+        let nplan = ctx.nplan;
+        [
+            [
+                0.5 * nplan.dot(du1),
+                0.5 * nplan.dot(dv1),
+                0.5 * nplan.dot(du2),
+                0.5 * nplan.dot(dv2),
+            ],
+            [col0.x(), col1.x(), col2.x(), col3.x()],
+            [col0.y(), col1.y(), col2.y(), col3.y()],
+            [col0.z(), col1.z(), col2.z(), col3.z()],
+        ]
+    }
+
+    fn section(
+        &self,
+        surf1: &dyn ParametricSurface,
+        surf2: &dyn ParametricSurface,
+        params: &BlendParams,
+        ctx: &BlendContext,
+    ) -> CircSection {
+        let p1 = surf1.evaluate(params.u1, params.v1);
+        let p2 = surf2.evaluate(params.u2, params.v2);
+        let n1 = Self::unit_normal(surf1, params.u1, params.v1);
+        CircSection {
+            p1,
+            p2,
+            center: p1 + n1 * self.radius,
+            radius: self.radius,
+            uv1: (params.u1, params.v1),
+            uv2: (params.u2, params.v2),
+            t: ctx.t,
+        }
+    }
+}
+
 /// Variable-radius fillet blend function.
 ///
 /// Delegates to the [`ConstRadBlend`] math with the radius evaluated from

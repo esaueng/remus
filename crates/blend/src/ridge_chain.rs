@@ -47,7 +47,11 @@
 //! periodic seam (the branch wall's ruling) stands on the chain, the contact
 //! crosses it: the seam is split there and the face is cut in two pieces
 //! either side of it. Several such chains meet only at their run-out
-//! vertices, so they need no vertex blend.
+//! vertices, so they need no vertex blend. A fillet along such a chain is
+//! walked as a true rolling ball ([`RollingBallBlend`]: both contacts one
+//! radius along their faces' unit normals from one centre), since the
+//! section-plane form of the other walks drifts off the ball as the faces
+//! turn tangent toward the run-out ends.
 
 use remus_math::compact_sort::CompactSort;
 use remus_math::nurbs::curve::NurbsCurve;
@@ -64,7 +68,9 @@ use remus_topology::vertex::{Vertex, VertexId};
 use remus_topology::wire::{OrientedEdge, Wire};
 
 use crate::analytic::edge_material_frames_at;
-use crate::blend_func::{BallChordChamferBlend, BlendFunction, BlendParams, ConstRadBlend};
+use crate::blend_func::{
+    BallChordChamferBlend, BlendFunction, BlendParams, ConstRadBlend, RollingBallBlend,
+};
 use crate::body_edit::EditScope;
 use crate::builder_utils::{
     FlippedNormalSurface, PlaneAdapter, add_certified_curve_edge, recurve_certified_edge,
@@ -442,7 +448,14 @@ fn blend_one(
             s_of: &s_of,
             span: length,
         };
+        // A band that runs out at both ends rolls on curved supports away
+        // from its spine (the tee's two walls), where only the true rolling
+        // ball keeps the band on the ball's surface: the projected-normal
+        // section stands off it by an error growing as `R³`.
         let run = |context: &MarchContext<'_>| match blend {
+            RidgeBlend::Fillet(radius) if ridge.runs_out_at_both_ends() => {
+                march(context, &RollingBallBlend { radius }, size)
+            }
             RidgeBlend::Fillet(radius) => march(context, &ConstRadBlend { radius }, size),
             RidgeBlend::Chamfer(distance) => {
                 march(context, &BallChordChamferBlend { distance }, size)
@@ -470,7 +483,7 @@ fn blend_one(
             sections.extend(forward.sections.into_iter().skip(1));
             let crossings = match blend {
                 RidgeBlend::Fillet(radius) => {
-                    seam_crossings(&context, &ConstRadBlend { radius }, &mut sections)?
+                    seam_crossings(&context, &RollingBallBlend { radius }, &mut sections)?
                 }
                 RidgeBlend::Chamfer(distance) => {
                     seam_crossings(&context, &BallChordChamferBlend { distance }, &mut sections)?
@@ -1910,6 +1923,37 @@ fn seam_crossings<F: BlendFunction>(
             let Some((i, _)) = bracket else {
                 return Err(failure());
             };
+            // A walked section whose contact already lies on the seam (within
+            // the walk's own tolerance) is the crossing: the contact is split
+            // there. Bisecting would only find that section again, and a copy
+            // inserted beside it is a zero-length span of the contacts and a
+            // zero-width strip of the band, whose duplicated samples fold the
+            // face's mesh. A symmetric part's middle section lies on a seam
+            // through its plane of symmetry (an equal tee's branch ruling).
+            let inner = 1..sections.len() - 1;
+            let mut on_seam: Option<(usize, f64)> = None;
+            for j in [i, i + 1] {
+                if !inner.contains(&j) {
+                    continue;
+                }
+                let gap = distance(&sections[j])?;
+                if gap <= config.tol_3d && on_seam.is_none_or(|(_, best)| gap < best) {
+                    on_seam = Some((j, gap));
+                }
+            }
+            if let Some((at, _)) = on_seam {
+                let (_, foot, _) =
+                    trimmer::closest_on_oriented_edge(topo, seam.edge, pick(&sections[at], k))?;
+                if k == 0 {
+                    sections[at].p1 = foot;
+                } else {
+                    sections[at].p2 = foot;
+                }
+                if !crossings[k].contains(&at) {
+                    crossings[k].push(at);
+                }
+                continue;
+            }
             let mut low = (sections[i].t * length, sections[i].clone());
             let mut high = sections[i + 1].t * length;
             let below = offset(&low.1)? < 0.0;

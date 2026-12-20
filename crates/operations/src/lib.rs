@@ -51,6 +51,7 @@ pub mod mesh_boolean;
 
 pub(crate) mod affine_blend_caps;
 pub mod blend_cluster;
+pub mod blend_face;
 pub(crate) mod blend_material;
 pub mod blend_ops;
 pub mod chamfer;
