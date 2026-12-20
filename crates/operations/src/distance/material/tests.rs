@@ -399,3 +399,323 @@ fn large_oblique_ball_contact_keeps_its_exact_witness() {
         }
     }
 }
+
+// A solid of revolution about the local z axis: `(r0, r1, height)` placed
+// by `motion` after a local translation `(x, 0, z)`.
+type Revolved = (f64, f64, f64);
+
+fn revolved(t: &mut Topology, (r0, r1, h): Revolved, x: f64, z: f64, motion: &Mat4) -> SolidId {
+    let id = if r0 == r1 {
+        make_cylinder(t, r0, h).unwrap()
+    } else {
+        make_cone(t, r0, r1, h).unwrap()
+    };
+    transform_solid(t, id, &(*motion * Mat4::translation(x, 0.0, z))).unwrap();
+    id
+}
+
+// Independent membership: the local point lies within `slack` of the
+// solid `{0 <= z <= h, rho <= r0 + (r1 - r0) z / h}`.
+fn holds(local: Point3, (r0, r1, h): Revolved, x: f64, z: f64, slack: f64) -> bool {
+    let (px, pz) = (local.x() - x, local.z() - z);
+    let rho = px.hypot(local.y());
+    let station = pz.clamp(0.0, h);
+    (pz - station).abs() <= slack && rho <= r0 + (r1 - r0) * station / h + slack
+}
+
+#[track_caller]
+fn parallel_case(a: Revolved, b: Revolved, x: f64, z: f64, expected: f64, tolerance: f64) {
+    let motions = [
+        Mat4::translation(0.0, 0.0, 0.0),
+        Mat4::translation(12.5, -31.0, 7.25) * Mat4::rotation_x(0.83) * Mat4::rotation_z(-1.1),
+        Mat4::translation(1.0e6, -2.0e6, 5.0e5) * Mat4::rotation_y(2.4),
+    ];
+    for (k, motion) in motions.iter().enumerate() {
+        let mut t = Topology::new();
+        let first = revolved(&mut t, a, 0.0, 0.0, motion);
+        let second = revolved(&mut t, b, x, z, motion);
+        let back = motion.inverse().unwrap();
+        // Far placements round every stored coordinate at their own scale.
+        let slack = if k == 2 { 1e-8 } else { 1e-12 };
+        let allowed = tolerance.max(if k == 2 { 1e-8 } else { 0.0 });
+        for swap in [false, true] {
+            let (ida, idb) = if swap {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            let hit = material_distance(&t, ida, idb).unwrap();
+            assert!(
+                (hit.distance - expected).abs() <= allowed,
+                "{a:?} {b:?} x={x} z={z} motion {k}: {hit:?} against {expected}"
+            );
+            assert_eq!((hit.point_b - hit.point_a).length(), hit.distance);
+            let (pa, pb) = if swap {
+                (hit.point_b, hit.point_a)
+            } else {
+                (hit.point_a, hit.point_b)
+            };
+            assert!(holds(back.mul_point(pa), a, 0.0, 0.0, slack), "{hit:?}");
+            assert!(holds(back.mul_point(pb), b, x, z, slack), "{hit:?}");
+            if hit.distance == 0.0 {
+                assert_eq!(hit.point_a, hit.point_b);
+            }
+        }
+    }
+}
+
+#[test]
+fn parallel_rods_from_overlap_through_clearance() {
+    // Cartesian products: the lateral and axial gaps add in quadrature.
+    let (a, b) = ((1.5, 1.5, 4.0), (0.75, 0.75, 4.0));
+    for x in [0.0, 1.0, 2.25 - 1e-6, 2.25, 2.25 + 1e-6, 3.0, 7.5] {
+        for z in [0.0, 2.0, 4.0, 4.0 + 1e-7, 5.5, -6.0] {
+            let lateral = (x - 2.25_f64).max(0.0);
+            let axial = (z - 4.0_f64).max(-z - 4.0).max(0.0);
+            parallel_case(a, b, x, z, lateral.hypot(axial), 1e-12);
+        }
+    }
+}
+
+#[test]
+fn parallel_rods_straddle_line_contact() {
+    // Lines of contact within, at and past the arithmetic of their placement.
+    for (ra, rb) in [(3.255_416_9, 0.885_034_1), (2.503_6, 2.440_3), (1.0, 2.0)] {
+        for delta in [-1e-9, -1e-12, 0.0, 1e-12, 1e-9] {
+            let x = ra + rb + delta;
+            parallel_case((ra, ra, 5.8), (rb, rb, 8.1), x, 0.2, delta.max(0.0), 1e-13);
+        }
+        // Internal contact: the narrow rod runs along the wide rod's wall.
+        parallel_case((ra + rb, ra + rb, 5.8), (rb, rb, 3.0), ra, 1.0, 0.0, 1e-13);
+    }
+}
+
+#[test]
+fn coaxial_cylinders_measure_their_axial_gap() {
+    for (a, b, z, expected) in [
+        ((1.5, 1.5, 2.0), (2.0, 2.0, 6.0), 4.0, 2.0),
+        ((1.0, 1.0, 4.0), (3.5, 3.5, 3.0), 5.0, 1.0),
+        ((1.0, 1.0, 3.0), (8.0, 8.0, 3.0), -3.0, 0.0),
+        ((7.5, 7.5, 12.0), (6.0, 6.0, 2.0), -4.0, 2.0),
+        ((1.0, 1.0, 4.0), (3.5, 3.5, 3.0), 0.5, 0.0),
+        ((7.0, 7.0, 8.0), (1.0, 1.0, 2.0), 3.0, 0.0),
+    ] {
+        parallel_case(a, b, 0.0, z, expected, 1e-12);
+    }
+}
+
+#[test]
+fn coaxial_cones_and_cylinders_measure_their_axial_gap() {
+    // From the qualification suite: frustums, pointed cones either way up.
+    for (a, b, z, expected) in [
+        ((6.0, 3.0, 4.0), (0.5, 0.5, 3.0), 7.0, 3.0),
+        ((6.0, 4.0, 7.0), (2.0, 2.0, 5.0), 7.0, 0.0),
+        ((1.0, 0.0, 5.0), (3.5, 3.5, 5.0), 7.0, 2.0),
+        ((0.0, 3.0, 6.0), (8.0, 8.0, 4.0), 7.0, 1.0),
+        ((0.0, 8.0, 3.0), (8.0, 8.0, 12.0), 8.0, 5.0),
+        ((4.0, 3.0, 5.0), (2.0, 2.0, 3.0), -4.0, 1.0),
+        ((5.0, 7.0, 3.0), (7.5, 7.5, 4.0), -4.0, 0.0),
+        ((0.3, 0.8, 0.3), (0.3, 0.3, 0.2), -0.4, 0.2),
+        ((2.0, 0.0, 4.0), (1.0, 0.0, 2.0), 4.0 + 1e-7, 1e-7),
+        ((2.0, 0.0, 4.0), (0.0, 1.0, 2.0), 3.0, 0.0),
+    ] {
+        parallel_case(a, b, 0.0, z, expected, 1e-12);
+    }
+}
+
+#[test]
+fn frustum_beside_a_parallel_rod() {
+    // Meridian polygon `(0, +-2), (4, +-1)` against a rod of radius 0.5.
+    let frustum = (2.0, 1.0, 4.0);
+    // Perpendicular to the slant from the rod's lower corner `(1, 2.5)`.
+    parallel_case(
+        frustum,
+        (0.5, 0.5, 2.0),
+        3.0,
+        1.0,
+        3.0 / 17.0_f64.sqrt(),
+        1e-12,
+    );
+    // The wide rim faces the rod's wall.
+    parallel_case(frustum, (0.5, 0.5, 4.0), 3.0, 0.0, 0.5, 1e-12);
+    // Corner to corner: `(4, 1)` against `(5, 3.5)`.
+    parallel_case(
+        frustum,
+        (0.5, 0.5, 2.0),
+        4.0,
+        5.0,
+        1.0_f64.hypot(2.5),
+        1e-12,
+    );
+    // Above the narrow rim within its radius: the axial gap.
+    parallel_case(frustum, (0.5, 0.5, 2.0), 1.2, 4.5, 0.5, 1e-12);
+    // Overlapping the slant.
+    parallel_case(frustum, (0.5, 0.5, 2.0), 2.0, 1.0, 0.0, 0.0);
+}
+
+fn faces_of(t: &Topology, id: SolidId) -> Vec<remus_topology::face::FaceId> {
+    solid_faces(t, id).unwrap()
+}
+
+#[test]
+fn rim_trims_and_cap_orientation_are_read_from_the_solid() {
+    let separated = |t: &mut Topology| {
+        let a = make_cylinder(t, 1.0, 4.0).unwrap();
+        let b = make_cylinder(t, 0.5, 4.0).unwrap();
+        transform_solid(t, b, &Mat4::translation(4.0, 0.0, 1.0)).unwrap();
+        (a, b)
+    };
+    // A full turn trimmed the other way round reads alike.
+    let mut t = Topology::new();
+    let (a, b) = separated(&mut t);
+    for fid in faces_of(&t, a) {
+        let face = t.face(fid).unwrap();
+        if matches!(face.surface(), FaceSurface::Plane { .. }) {
+            let eid = t.wire(face.outer_wire()).unwrap().edges()[0].edge();
+            let (s, e) = t.edge(eid).unwrap().strict_domain().unwrap();
+            t.edge_mut(eid).unwrap().set_trim(Some((e, s)));
+        }
+    }
+    check(&t, a, b, 2.5);
+
+    // The same cap stored reversed, with its plane's normal negated.
+    let mut t = Topology::new();
+    let (a, b) = separated(&mut t);
+    for fid in faces_of(&t, a) {
+        if let FaceSurface::Plane { normal, d } = t.face(fid).unwrap().surface().clone() {
+            let face = t.face_mut(fid).unwrap();
+            face.set_surface(FaceSurface::Plane {
+                normal: -normal,
+                d: -d,
+            });
+            face.set_reversed(true);
+        }
+    }
+    check(&t, a, b, 2.5);
+
+    // A cap facing into its own material is no frustum: no closed form.
+    let mut t = Topology::new();
+    let (a, b) = separated(&mut t);
+    let cap = faces_of(&t, a)
+        .into_iter()
+        .find(|&f| matches!(t.face(f).unwrap().surface(), FaceSurface::Plane { .. }))
+        .unwrap();
+    t.face_mut(cap).unwrap().set_reversed(true);
+    for (first, second) in [(a, b), (b, a)] {
+        assert!(material_distance(&t, first, second).is_err());
+    }
+}
+
+#[test]
+fn tilted_cavities_and_unequal_rims_keep_the_general_route() {
+    // A residual tilt far above rounding is not a parallel pair.
+    let mut t = Topology::new();
+    let a = make_cylinder(&mut t, 1.0, 4.0).unwrap();
+    let b = make_cylinder(&mut t, 0.5, 4.0).unwrap();
+    transform_solid(
+        &mut t,
+        b,
+        &(Mat4::translation(4.0, 0.0, 0.0) * Mat4::rotation_x(1e-9)),
+    )
+    .unwrap();
+    for (first, second) in [(a, b), (b, a)] {
+        assert!(material_distance(&t, first, second).is_err());
+    }
+
+    // A rod inside another's cavity is never measured to the outer wall.
+    let mut t = Topology::new();
+    let a = make_cylinder(&mut t, 4.0, 10.0).unwrap();
+    let void = make_cylinder(&mut t, 3.0, 8.0).unwrap();
+    transform_solid(&mut t, void, &Mat4::translation(0.0, 0.0, 1.0)).unwrap();
+    let shell = t.solid(void).unwrap().outer_shell();
+    t.solid_mut(a).unwrap().add_inner_shell(shell);
+    let rod = make_cylinder(&mut t, 1.0, 2.0).unwrap();
+    transform_solid(&mut t, rod, &Mat4::translation(0.5, 0.0, 4.0)).unwrap();
+    for (first, second) in [(a, rod), (rod, a)] {
+        assert!(material_distance(&t, first, second).is_err());
+    }
+
+    // A cap circle off the wall's radius certifies nothing.
+    let mut t = Topology::new();
+    let a = make_cylinder(&mut t, 1.0, 4.0).unwrap();
+    let b = make_cylinder(&mut t, 0.5, 4.0).unwrap();
+    transform_solid(&mut t, b, &Mat4::translation(4.0, 0.0, 0.0)).unwrap();
+    for fid in faces_of(&t, a) {
+        if let FaceSurface::Cylinder(c) = t.face(fid).unwrap().surface().clone() {
+            let wider =
+                remus_math::surfaces::CylindricalSurface::new(c.origin(), c.axis(), 1.01).unwrap();
+            t.face_mut(fid)
+                .unwrap()
+                .set_surface(FaceSurface::Cylinder(wider));
+        }
+    }
+    for (first, second) in [(a, b), (b, a)] {
+        assert!(material_distance(&t, first, second).is_err());
+    }
+}
+
+#[test]
+fn revolved_tips_resolve_axial_gaps_even_for_narrow_cones() {
+    // Offsetting the axis a little still leaves the tips closest.
+    // Check both witness positions after rotation and far translation.
+    parallel_case(
+        (0.05, 0., 10.),
+        (0., 0.05, 10.),
+        1e-7,
+        10. + 1e-5,
+        1e-5_f64.hypot(1e-7),
+        1e-12,
+    );
+    for (x, gap) in [(0., 1e-11), (1e6, 1e-5)] {
+        let mut t = Topology::new();
+        let z = 10. + gap;
+        let a = revolved(&mut t, (0.05, 0., 10.), x, 0., &Mat4::identity());
+        let b = revolved(&mut t, (0., 0.05, 10.), x, z, &Mat4::identity());
+        for (first, second) in [(a, b), (b, a)] {
+            let hit = material_distance(&t, first, second).unwrap();
+            assert!((hit.distance - (z - 10.)).abs() < 1e-14, "{hit:?}");
+        }
+    }
+}
+
+#[test]
+fn revolved_tips_far_apex_cannot_hide_a_tilted_cap() {
+    let mut t = Topology::new();
+    let a = make_cone(&mut t, 1., 1. + 1e-8, 1.).unwrap();
+    let b = revolved(&mut t, (1., 1., 1.), 0., 4., &Mat4::identity());
+    check(&t, a, b, 3.);
+    let cap = faces_of(&t, a)
+        .into_iter()
+        .find(|&id| {
+            matches!(
+                t.face(id).unwrap().surface(), FaceSurface::Plane { d, .. } if *d == 0.
+            )
+        })
+        .unwrap();
+    let face = t.face_mut(cap).unwrap();
+    let FaceSurface::Plane { normal, d } = face.surface().clone() else {
+        unreachable!()
+    };
+    face.set_surface(FaceSurface::Plane {
+        normal: (normal + Vec3::new(1e-6, 0., 0.)).normalize().unwrap(),
+        d,
+    });
+    for (first, second) in [(a, b), (b, a)] {
+        assert!(material_distance(&t, first, second).is_err());
+    }
+    // Change only the offset of the original plane. Inspect the
+    // certificate directly, independently of the general distance path.
+    t.face_mut(cap).unwrap().set_surface(FaceSurface::Plane {
+        normal,
+        d: d + 1e-6,
+    });
+    let left = Body::prepare(&t, a).unwrap();
+    let right = Body::prepare(&t, b).unwrap();
+    for (first, second) in [(&left, &right), (&right, &left)] {
+        assert!(
+            super::revolved::parallel_pair(&t, first, second)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
