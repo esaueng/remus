@@ -236,3 +236,196 @@ fn an_equatorial_dome_is_measured_above_its_rim() {
         }
     }
 }
+
+/// Each result has its own oracle. Conservation alone can hide opposite
+/// errors in the two readings of the same circular section.
+fn check_pair(topo: &Topology, a: SolidId, b: SolidId, av: f64, bv: f64, common: f64) {
+    for (x, y, xv) in [(a, b, av), (b, a, bv)] {
+        for (op, expected) in [
+            (BooleanOp::Intersect, common),
+            (BooleanOp::Fuse, av + bv - common),
+            (BooleanOp::Cut, xv - common),
+        ] {
+            let mut t = topo.clone();
+            let result = boolean(&mut t, op, x, y).unwrap();
+            assert_volume(&t, result, expected, &format!("{x:?} {op:?} {y:?}"));
+        }
+    }
+}
+
+#[test]
+fn oblique_sphere_sections_preserve_volume_in_both_orders() {
+    let r: f64 = 3.5;
+    let ball = 4.0 * PI * r.powi(3) / 3.0;
+    // A 32-piece equator plus a hole also exercises the partition
+    // recovery path above the ordinary trim sampling budget.
+    for (segments, place) in [
+        (32, Mat4::identity()),
+        (
+            16,
+            Mat4::translation(-7.0, 2.0, 11.0) * Mat4::rotation_x(0.34),
+        ),
+    ] {
+        let mut topo = Topology::new();
+        let a = make_sphere(&mut topo, r, segments).unwrap();
+        transform_solid(&mut topo, a, &place).unwrap();
+        let tilt = place * Mat4::rotation_z(0.7) * Mat4::rotation_y(0.83);
+
+        // Plane clipping a cap split by the stored equator. Moving the
+        // plane to the pole must also preserve the circular boundary.
+        for d in [1.0, r * 0.83_f64.cos()] {
+            let b = make_box(&mut topo, 14.0, 14.0, 14.0).unwrap();
+            transform_solid(&mut topo, b, &(tilt * Mat4::translation(-7.0, -7.0, d))).unwrap();
+            let h = r - d;
+            let cap = PI * h * h * (r - h / 3.0);
+            check_pair(&topo, a, b, ball, 14.0_f64.powi(3), cap);
+
+            // Integrate the disks at axial station z independently of
+            // the boundary integral, including all mixed inertia terms.
+            let mut t = topo.clone();
+            let result = boolean(&mut t, BooleanOp::Intersect, a, b).unwrap();
+            let props = mass_properties(&t, result).unwrap();
+            let expected_area = 2.0 * PI * r * h + PI * (r - d) * (r + d);
+            let area: f64 = remus_topology::explorer::solid_faces(&t, result)
+                .unwrap()
+                .into_iter()
+                .map(|face| {
+                    remus_check::properties::face_integrator::integrate_face_area(&t, face, 8)
+                        .unwrap()
+                })
+                .sum();
+            assert!(
+                (area - expected_area).abs() < 1e-9 * r * r,
+                "{area} vs {expected_area}"
+            );
+            let centre = tilt.mul_point(Point3::new(0.0, 0.0, 0.0));
+            let axis = tilt.mul_point(Point3::new(0.0, 0.0, 1.0)) - centre;
+            let z_bar = PI * (r * r - d * d).powi(2) / (4.0 * cap);
+            assert!((props.center - (centre + axis * z_bar)).length() < 1e-9 * r);
+            let axial = |z: f64| PI * (r * r * z.powi(3) / 3.0 - z.powi(5) / 5.0);
+            let radial = |z: f64| {
+                PI / 4.0 * (r.powi(4) * z - 2.0 * r * r * z.powi(3) / 3.0 + z.powi(5) / 5.0)
+            };
+            let zz = axial(r) - axial(d) - cap * z_bar * z_bar;
+            let xx = radial(r) - radial(d);
+            for (i, row) in props.matrix_of_inertia().iter().enumerate() {
+                for (j, &got) in row.iter().enumerate() {
+                    let expected =
+                        if i == j { xx + zz } else { 0.0 } + (xx - zz) * axis.0[i] * axis.0[j];
+                    assert!(
+                        (got - expected).abs() < 1e-9 * cap * r * r,
+                        "I[{i},{j}] {got} vs {expected}"
+                    );
+                }
+            }
+        }
+
+        // A central bore leaves a napkin ring of height 2z. Its two
+        // patches have a split great circle and a tilted circular hole.
+        let bore = 1.4;
+        let b = make_cylinder(&mut topo, bore, 14.0).unwrap();
+        transform_solid(&mut topo, b, &(tilt * Mat4::translation(0.0, 0.0, -7.0))).unwrap();
+        let z = (r * r - bore * bore).sqrt();
+        check_pair(
+            &topo,
+            a,
+            b,
+            ball,
+            PI * bore * bore * 14.0,
+            ball - 4.0 * PI * z.powi(3) / 3.0,
+        );
+    }
+}
+
+#[test]
+fn sphere_lens_keeps_its_volume_far_from_the_origin() {
+    let (r, s) = (9.470_262_541_821_26_f64, 7.252_971_928_803_256_f64);
+    let place = Mat4([
+        [
+            0.802_363_461_244_599_8,
+            -0.181_876_235_969_075_07,
+            0.568_448_687_965_155_8,
+            -8_626.195_617_618_08,
+        ],
+        [
+            -0.513_711_948_626_386_6,
+            -0.695_310_097_777_354_1,
+            0.502_636_948_271_142_6,
+            19_599.241_797_850_435,
+        ],
+        [
+            0.303_830_396_599_922_95,
+            -0.695_316_404_752_949_9,
+            -0.651_323_412_279_464_9,
+            26_848.301_545_999_8,
+        ],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    let other = Point3::new(
+        -8_622.592_740_430_784,
+        19_596.935_061_377_57,
+        26_849.665_844_921_16,
+    );
+    let offset = other - place.mul_point(Point3::new(0.0, 0.0, 0.0));
+    let d = offset.length();
+    let lens =
+        PI * (r + s - d).powi(2) * (d * d + 2.0 * d * (r + s) - 3.0 * (r - s).powi(2)) / (12.0 * d);
+    let mut topo = Topology::new();
+    let a = make_sphere(&mut topo, r, 16).unwrap();
+    let b = make_sphere(&mut topo, s, 16).unwrap();
+    transform_solid(&mut topo, a, &place).unwrap();
+    let mut second = place;
+    for (row, x) in second.0.iter_mut().zip(other.0) {
+        row[3] = x;
+    }
+    transform_solid(&mut topo, b, &second).unwrap();
+    check_pair(
+        &topo,
+        a,
+        b,
+        4.0 * PI * r.powi(3) / 3.0,
+        4.0 * PI * s.powi(3) / 3.0,
+        lens,
+    );
+}
+
+#[test]
+fn a_partitioned_oblique_rim_has_the_same_area_and_flux() {
+    use remus_check::properties::face_integrator::{integrate_face, integrate_face_area};
+    use remus_math::curves::Circle3D;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::vertex::Vertex;
+
+    let origin = Point3::new(0., 0., 0.);
+    let axis = Vec3::new(0.6, 0., 0.8);
+    let r: f64 = 5.;
+    let height = 2.;
+    let circle = Circle3D::new(origin + axis * (r - height), axis, 4.).unwrap();
+    let expected = 2. * PI * r * height;
+    for n in [4_u32, 64] {
+        let mut topo = Topology::new();
+        let phase = |i| 2. * PI * f64::from(i) / f64::from(n);
+        let verts = (0..n)
+            .map(|i| topo.add_vertex(Vertex::new(circle.evaluate(phase(i)), 1e-9)))
+            .collect::<Vec<_>>();
+        let edges = (0..n)
+            .map(|i| {
+                let mut e = Edge::new(
+                    verts[i as usize],
+                    verts[((i + 1) % n) as usize],
+                    EdgeCurve::Circle(circle.clone()),
+                );
+                e.set_trim(Some((phase(i), phase(i + 1))));
+                OrientedEdge::new(topo.add_edge(e), true)
+            })
+            .collect();
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        let sphere = SphericalSurface::new(origin, r).unwrap();
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Sphere(sphere)));
+        let full = integrate_face(&topo, face, 8).unwrap();
+        let area = integrate_face_area(&topo, face, 8).unwrap();
+        assert!((full.area - expected).abs() < 1e-10);
+        assert!((area - expected).abs() < 1e-10);
+        assert!((full.volume - r * expected / 3.).abs() < 1e-10);
+    }
+}

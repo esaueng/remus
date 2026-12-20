@@ -1138,6 +1138,21 @@ fn integrate_face_impl(
                     );
                 }
                 partition_samples = sphere_latitude::partition_samples(topo, face, sphere)?;
+                // The equator coalescer leaves tilted small circles split.
+                // Their boundary integral needs at most two circular runs,
+                // with no sample grid, irrespective of the partition count.
+                if partition_samples.is_none()
+                    && let Some(exact) = sphere_circular_band::circular_patch(
+                        topo,
+                        face,
+                        sphere,
+                        rule,
+                        if face.is_reversed() { -1.0 } else { 1.0 },
+                        area_only,
+                    )
+                {
+                    return Ok(exact);
+                }
             }
             // A full-turn cylinder band whose rims arrive in many arcs (a
             // collar beside flush gear teeth, its rim split at every tip)
@@ -1462,6 +1477,13 @@ fn integrate_face_impl(
                     AREA_ONLY,
                     sphere_iso_trim::integrate::<AREA_ONLY>(topo, face, s, rule, sign)
                 )?
+            {
+                return Ok(exact);
+            }
+            // A partition already within budget after coalescing may
+            // still be a circular patch. Read its native arcs directly.
+            if let Some(exact) =
+                sphere_circular_band::circular_patch(topo, face, s, rule, sign, area_only)
             {
                 return Ok(exact);
             }
