@@ -770,6 +770,14 @@ fn contact_span(
 /// its cap on a sloping boss foot, or add material above a pocket mouth.
 /// Instead use the triangular chip bounded by the supports, the bevel
 /// and the actual end planes. Only for a lone ridge with straight sides.
+///
+/// A concave ridge's chip is added material: at each end it first tries to
+/// run on until it meets the plane of the face its supports' sides lead to
+/// (the next wall continued), as [`concave_sections`] reads and proves it,
+/// rather than stopping square to the ridge and leaving a wedge proud of or
+/// short of that wall when the wall is not square to the ridge. Where that
+/// reading does not qualify, the ridge is read below as before, which for
+/// most concave ridges keeps the square-ended prism.
 fn sloped_chip(
     topo: &mut Topology,
     solid: SolidId,
@@ -777,9 +785,16 @@ fn sloped_chip(
     supports: [FaceId; 2],
     offsets: [Vec3; 2],
     direction: Vec3,
+    concave: bool,
 ) -> Result<Option<SolidId>, OperationsError> {
     let tol = Tolerance::new();
     let adjacency = topo.build_adjacency(solid)?;
+    if concave
+        && let Some(sections) =
+            concave_sections(topo, solid, &adjacency, edge, supports, offsets, direction)?
+    {
+        return chip_solid(topo, sections, direction).map(Some);
+    }
     let data = topo.edge(edge)?;
     let mut sections = [[Point3::new(0., 0., 0.); 3]; 2];
     let mut tilted = false;
@@ -850,10 +865,21 @@ fn sloped_chip(
     if !tilted {
         return Ok(None);
     }
-    let [[a, b, c], [d, e, f]] = sections;
+    let [[_, b, c], [_, e, f]] = sections;
     if (e - b).dot(direction) <= tol.linear || (f - c).dot(direction) <= tol.linear {
         return Err(super::unsupported("chamfer contacts cross at the ends"));
     }
+    chip_solid(topo, sections, direction).map(Some)
+}
+
+/// The chip between two end sections `[ridge, rail 1, rail 2]`, whose
+/// rails run forward along `direction`.
+fn chip_solid(
+    topo: &mut Topology,
+    sections: [[Point3; 3]; 2],
+    direction: Vec3,
+) -> Result<SolidId, OperationsError> {
+    let [[a, b, c], [d, e, f]] = sections;
     // The two triangles face away from each other. The three side
     // quadrilaterals follow corresponding vertices along the ridge.
     let flip = (b - a).cross(c - a).dot(direction) < 0.;
@@ -877,7 +903,262 @@ fn sloped_chip(
             inner_wires: vec![],
         });
     }
-    crate::boolean::assemble_solid_mixed(topo, &specs, tol).map(Some)
+    crate::boolean::assemble_solid_mixed(topo, &specs, Tolerance::new())
+}
+
+/// The end sections of a concave ridge's chip run on to the next walls'
+/// planes ([`concave_end_section`]), or `None` where that reading does not
+/// qualify and the caller keeps its square-ended reading: an end it cannot
+/// read, both ends square to the ridge (the prism is then the same chip),
+/// rails that would cross or meet (a ridge shorter than the turn of the
+/// walls either side takes up at the setbacks), or a footprint that is
+/// not clear.
+///
+/// The chip is material fused onto its two supports and, at each end, onto
+/// the plane of the end face. Only its corners are placed on those faces,
+/// so its whole footprint on each carrier (on a support, the quadrilateral
+/// between the ridge and the rail; at an end, the triangle of the section)
+/// must be clear: no boundary of a face on that carrier may meet it, short
+/// of the lines the chip shares with the body (the ridge, and the sides
+/// the ends lie along). Otherwise the chip would cover a hole, slot or
+/// pocket mouth in that face, or run past its material, and the fuse
+/// would seal or fill it.
+fn concave_sections(
+    topo: &Topology,
+    solid: SolidId,
+    adjacency: &remus_topology::adjacency::AdjacencyIndex,
+    edge: EdgeId,
+    supports: [FaceId; 2],
+    offsets: [Vec3; 2],
+    direction: Vec3,
+) -> Result<Option<[[Point3; 3]; 2]>, OperationsError> {
+    let tol = Tolerance::new();
+    let data = topo.edge(edge)?;
+    let mut sections = [[Point3::new(0., 0., 0.); 3]; 2];
+    let mut ends = [supports[0]; 2];
+    let mut tilted = false;
+    for (k, vertex) in [data.start(), data.end()].into_iter().enumerate() {
+        let Some((section, shifted, end)) =
+            concave_end_section(topo, adjacency, edge, vertex, supports, offsets, direction)?
+        else {
+            return Ok(None);
+        };
+        sections[k] = section;
+        ends[k] = end;
+        tilted |= shifted;
+    }
+    if !tilted {
+        return Ok(None);
+    }
+    let [start, end] = sections;
+    if (0..3).any(|j| (end[j] - start[j]).dot(direction) <= tol.linear) {
+        return Ok(None);
+    }
+    let faces = solid_faces(topo, solid)?;
+    for (i, support) in supports.into_iter().enumerate() {
+        // Ridge, end, rail, start: the rail is where the bevel meets the
+        // support, so a boundary even touching it is in the way.
+        let footprint = [start[0], end[0], end[i + 1], start[i + 1]];
+        let margins = [tol.linear, tol.linear, -tol.linear, tol.linear];
+        if !footprint_clear(topo, &faces, support, &footprint, &margins)? {
+            return Ok(None);
+        }
+    }
+    for (section, end) in sections.into_iter().zip(ends) {
+        // Along the first support, across the bevel, along the second.
+        let margins = [tol.linear, -tol.linear, tol.linear];
+        if !footprint_clear(topo, &faces, end, &section, &margins)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(sections))
+}
+
+/// Whether no boundary edge of a face of `faces` on the plane of `carrier`
+/// meets the convex planar polygon `footprint`, each side moved in by its
+/// margin (out, for a negative one). Lines are clipped exactly; a curve is
+/// clear only when a bound on it (its circle, its ellipse's major circle or
+/// the hull of its positive-weight control points) lies wholly outside one
+/// side; any other curve is in the way.
+fn footprint_clear(
+    topo: &Topology,
+    faces: &[FaceId],
+    carrier: FaceId,
+    footprint: &[Point3],
+    margins: &[f64],
+) -> Result<bool, OperationsError> {
+    let n = footprint.len();
+    let (mut sum, mut count) = (Vec3::new(0., 0., 0.), 0.0);
+    for &p in footprint {
+        sum += p - footprint[0];
+        count += 1.0;
+    }
+    let inside = footprint[0] + sum * (1.0 / count);
+    let normal = (footprint[1] - footprint[0]).cross(footprint[2] - footprint[0]);
+    let mut sides = Vec::with_capacity(n);
+    for (k, &margin) in margins.iter().enumerate() {
+        let (a, b) = (footprint[k], footprint[(k + 1) % n]);
+        let mut inward = normal.cross(b - a).normalize()?;
+        if inward.dot(inside - a) < 0. {
+            inward = -inward;
+        }
+        sides.push((a, inward, margin));
+    }
+    for &face in faces {
+        if !same_carrier(topo, face, carrier) {
+            continue;
+        }
+        let data = topo.face(face)?;
+        for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
+            for oe in topo.wire(wire)?.edges() {
+                if !edge_outside(topo, oe.edge(), &sides)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `edge` misses the convex region `sides` bounds: each side a
+/// point, its inward unit normal and the least inward distance of the
+/// region. See [`footprint_clear`].
+fn edge_outside(
+    topo: &Topology,
+    edge: EdgeId,
+    sides: &[(Point3, Vec3, f64)],
+) -> Result<bool, OperationsError> {
+    let data = topo.edge(edge)?;
+    if matches!(data.curve(), EdgeCurve::Line) {
+        let a = topo.vertex(data.start())?.point();
+        let b = topo.vertex(data.end())?.point();
+        let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+        for &(origin, inward, margin) in sides {
+            let fa = inward.dot(a - origin) - margin;
+            let fb = inward.dot(b - origin) - margin;
+            if !(fa.is_finite() && fb.is_finite()) {
+                return Ok(false);
+            }
+            if fa < 0. && fb < 0. {
+                return Ok(true);
+            }
+            if fa < 0. {
+                lo = lo.max(fa / (fa - fb));
+            } else if fb < 0. {
+                hi = hi.min(fa / (fa - fb));
+            }
+        }
+        return Ok(lo > hi);
+    }
+    for &(origin, inward, margin) in sides {
+        let reach = match data.curve() {
+            EdgeCurve::Circle(circle) => inward.dot(circle.center() - origin) + circle.radius(),
+            EdgeCurve::Ellipse(ellipse) => {
+                inward.dot(ellipse.center() - origin)
+                    + ellipse.semi_major().max(ellipse.semi_minor())
+            }
+            EdgeCurve::NurbsCurve(curve) if curve.weights().iter().all(|&w| w > 0.) => curve
+                .control_points()
+                .iter()
+                .map(|&p| inward.dot(p - origin))
+                .fold(f64::NEG_INFINITY, f64::max),
+            EdgeCurve::Line
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return Ok(false),
+        };
+        if reach < margin {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The end section of a concave ridge's chip at `vertex`: the vertex and,
+/// on each support, the point where the rail `offsets[i]` from the ridge
+/// crosses the plane of the end face; whether either point lies off the
+/// plane square to the ridge there; and the end face.
+///
+/// The end face is the face across each support's other side at the
+/// vertex, in the wire that carries the ridge (a ridge on a hole's rim
+/// included); both supports must lead to the same plane, or one of them
+/// to its own carrier (a seam). That side lies on both its support and the
+/// end plane, so the crossing is on the side's line: along the side where
+/// the side runs toward the rail, on its continuation where it runs away.
+/// Either way the point must lie on its support face; [`concave_sections`]
+/// proves the rest of the chip's footprint.
+fn concave_end_section(
+    topo: &Topology,
+    adjacency: &remus_topology::adjacency::AdjacencyIndex,
+    edge: EdgeId,
+    vertex: VertexId,
+    supports: [FaceId; 2],
+    offsets: [Vec3; 2],
+    direction: Vec3,
+) -> Result<Option<([Point3; 3], bool, FaceId)>, OperationsError> {
+    let tol = Tolerance::new();
+    let p = topo.vertex(vertex)?.point();
+    let mut end = None;
+    for face in supports {
+        let data = topo.face(face)?;
+        let mut wires =
+            std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied());
+        let Some(wire) = wires.find(|&w| {
+            topo.wire(w)
+                .is_ok_and(|w| w.edges().iter().any(|oe| oe.edge() == edge))
+        }) else {
+            return Ok(None);
+        };
+        let mut side = None;
+        for oe in topo.wire(wire)?.edges() {
+            if oe.edge() == edge {
+                continue;
+            }
+            let data = topo.edge(oe.edge())?;
+            if data.start() != vertex && data.end() != vertex {
+                continue;
+            }
+            if side.is_some() || !matches!(data.curve(), EdgeCurve::Line) {
+                return Ok(None);
+            }
+            side = Some(oe.edge());
+        }
+        let Some(side) = side else { return Ok(None) };
+        let [a, b] = adjacency.faces_for_edge(side) else {
+            return Ok(None);
+        };
+        let other = if *a == face { *b } else { *a };
+        if !same_carrier(topo, face, other) {
+            if end.is_some_and(|f| !same_carrier(topo, f, other)) {
+                return Ok(None);
+            }
+            end = Some(other);
+        }
+    }
+    let Some(end) = end else { return Ok(None) };
+    let FaceSurface::Plane { normal, d } = topo.face(end)?.surface() else {
+        return Ok(None);
+    };
+    let across = normal.dot(direction);
+    if across.abs() <= tol.angular || (crate::dot_normal_point(*normal, p) - d).abs() > tol.linear {
+        return Ok(None);
+    }
+    let mut section = [p; 3];
+    let mut shifted = false;
+    for (i, (support, offset)) in supports.into_iter().zip(offsets).enumerate() {
+        let shift = -normal.dot(offset) / across;
+        if !shift.is_finite() {
+            return Ok(None);
+        }
+        let q = p + offset + direction * shift;
+        let on = remus_check::distance::point_to_face(topo, q, support)?;
+        if !on.is_some_and(|(distance, _)| distance <= tol.linear) {
+            return Ok(None);
+        }
+        shifted |= shift.abs() > tol.linear;
+        section[i + 1] = q;
+    }
+    Ok(Some((section, shifted, end)))
 }
 
 fn make_tool(
@@ -1025,6 +1306,7 @@ fn make_tool(
                     supports,
                     [frames.into1 * distances[0], frames.into2 * distances[1]],
                     direction,
+                    concave,
                 )?
             {
                 chip

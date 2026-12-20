@@ -52,6 +52,15 @@ pub use projection::{
 pub use surface::{DerivativeScratch, FirstOrderAxis, NurbsSurface};
 pub use surface_fitting::interpolate_surface;
 
+/// A lazily filled cache of a value with no drop glue (`f64`, `bool`), which
+/// is never dropped.
+///
+/// Dropping such a cell frees nothing. Suppressing the drop lets the WASM
+/// kernel share more of the code for dropping NURBS and topology values
+/// across crates. Only use this for values without a destructor or owned
+/// resources.
+pub(crate) type PlainCache<T> = std::mem::ManuallyDrop<std::sync::OnceLock<T>>;
+
 /// Reject control points carrying a non-finite coordinate.
 ///
 /// A NaN or infinite control point produces geometry that evaluates to NaN

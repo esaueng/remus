@@ -453,20 +453,33 @@ pub(super) fn tessellate_with_uvs_floor(
             // torus trimmed by curves that are not its iso-circles (a corner
             // blend cut by a neighbouring round) is not that box, so the
             // sweep skins far more than the face; triangulate inside the
-            // actual wire, as the solid path does, against a local pool.
-            let mut mesh = super::TriangleMesh::default();
-            super::nonplanar::tessellate_nonplanar_cdt(
+            // actual wire, as the solid path does, against a local pool. A
+            // periodic band (a tube piece between two cuts across it) bounds
+            // no chart polygon; it is meshed by the solid path's band mesher.
+            let mut mesh = if let Some(band) = super::solid::tessellate_torus_band_face(
                 topo,
                 face,
-                face_data,
                 deflection,
                 angular_tol,
                 curvature_floor,
-                false,
-                &remus_math::det_hash::DetHashMap::default(),
-                &mut mesh,
-                &mut super::PointMergeMap::default(),
-            )?;
+            )? {
+                band
+            } else {
+                let mut mesh = super::TriangleMesh::default();
+                super::nonplanar::tessellate_nonplanar_cdt(
+                    topo,
+                    face,
+                    face_data,
+                    deflection,
+                    angular_tol,
+                    curvature_floor,
+                    false,
+                    &remus_math::det_hash::DetHashMap::default(),
+                    &mut mesh,
+                    &mut super::PointMergeMap::default(),
+                )?;
+                mesh
+            };
             let uvs = mesh
                 .positions
                 .iter()

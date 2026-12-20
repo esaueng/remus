@@ -7,16 +7,16 @@ use remus_math::curves::Circle3D;
 use std::f64::consts::TAU;
 
 #[derive(Clone, Copy)]
-enum Seg {
+pub(super) enum Seg {
     Line([f64; 2], [f64; 2]),
     Arc([f64; 2], f64, f64, f64),
 }
 
 /// The profile plane: `x` runs out from the axis, `y` along it.
-struct Sketch {
-    origin: Point3,
-    x: Vec3,
-    y: Vec3,
+pub(super) struct Sketch {
+    pub(super) origin: Point3,
+    pub(super) x: Vec3,
+    pub(super) y: Vec3,
 }
 
 impl Sketch {
@@ -27,7 +27,7 @@ impl Sketch {
 
 /// One shared vertex per join; arcs on circles in the sketch plane, a
 /// clockwise one on the mirrored circle so its trim still rises.
-fn sketch_loop(
+pub(super) fn sketch_loop(
     t: &mut Topology,
     s: &Sketch,
     segs: &[Seg],
@@ -82,7 +82,7 @@ fn sketch_loop(
     t.add_wire(Wire::new(edges, true).unwrap())
 }
 
-fn profile(t: &mut Topology, s: &Sketch, loops: &[Vec<Seg>], raw: bool) -> FaceId {
+pub(super) fn profile(t: &mut Topology, s: &Sketch, loops: &[Vec<Seg>], raw: bool) -> FaceId {
     let wires: Vec<_> = loops.iter().map(|l| sketch_loop(t, s, l, raw)).collect();
     let (normal, d) = remus_topology::builder::wire_plane(t, wires[0]).unwrap();
     t.add_face(Face::new(
@@ -92,7 +92,7 @@ fn profile(t: &mut Topology, s: &Sketch, loops: &[Vec<Seg>], raw: bool) -> FaceI
     ))
 }
 
-fn line(a: [f64; 2], b: [f64; 2]) -> Seg {
+pub(super) fn line(a: [f64; 2], b: [f64; 2]) -> Seg {
     Seg::Line(a, b)
 }
 
@@ -147,7 +147,7 @@ fn simple(which: usize, k: f64) -> Vec<Vec<Seg>> {
     }
 }
 
-fn sketches() -> Vec<Sketch> {
+pub(super) fn sketches() -> Vec<Sketch> {
     // Rotate a 3-4-5 basis out of plane, then try a distant axial placement.
     let x = Vec3::new(0.8, -0.6, 0.);
     let y = Vec3::new(0.48, 0.64, 0.6);

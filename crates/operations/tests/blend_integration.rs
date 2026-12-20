@@ -583,3 +583,434 @@ fn split_foot(
 fn inclined_contact_beyond_a_collinear_split() {
     check_sloped_corner(false, 12., 12., 1., false, true);
 }
+
+/// Concave eave chamfers between a house wall and a roof's underside. The
+/// expected bodies are read from exact plane intersections and the
+/// divergence theorem, independent of the kernel.
+mod eave {
+    use remus_math::context::{FallbackPolicy, OperationContext};
+    use remus_math::mat::Mat4;
+    use remus_math::vec::Point3;
+    use remus_operations::blend_ops::chamfer_v2;
+    use remus_operations::boolean::{BooleanOp, boolean_with_context};
+    use remus_operations::classify::{PointClassification, classify_point};
+    use remus_operations::measure::{mass_properties, solid_area_with_ruled_walls};
+    use remus_operations::primitives::make_box;
+    use remus_operations::transform::transform_solid;
+    use remus_topology::Topology;
+    use remus_topology::edge::EdgeId;
+    use remus_topology::explorer::{solid_edges, solid_faces};
+    use remus_topology::solid::SolidId;
+
+    type V = [f64; 3];
+
+    fn add(a: V, b: V) -> V {
+        [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+    }
+    fn sub(a: V, b: V) -> V {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    }
+    fn mul(a: V, k: f64) -> V {
+        [a[0] * k, a[1] * k, a[2] * k]
+    }
+    fn dot(a: V, b: V) -> f64 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+    fn cross(a: V, b: V) -> V {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    }
+    fn unit(a: V) -> V {
+        mul(a, 1.0 / dot(a, a).sqrt())
+    }
+    /// The point on three planes `(n, n·x)`, by Cramer's rule.
+    fn meet(p: [(V, f64); 3]) -> V {
+        let det = dot(p[0].0, cross(p[1].0, p[2].0));
+        let sum = add(
+            add(
+                mul(cross(p[1].0, p[2].0), p[0].1),
+                mul(cross(p[2].0, p[0].0), p[1].1),
+            ),
+            mul(cross(p[0].0, p[1].0), p[2].1),
+        );
+        mul(sum, 1.0 / det)
+    }
+    /// A planar polygon's vector area.
+    fn vector_area(f: &[V]) -> V {
+        (1..f.len() - 1).fold([0.0; 3], |a, k| {
+            add(a, mul(cross(sub(f[k], f[0]), sub(f[k + 1], f[0])), 0.5))
+        })
+    }
+    fn area(f: &[V]) -> f64 {
+        dot(vector_area(f), vector_area(f)).sqrt()
+    }
+    /// A closed polyhedron's volume from its faces, all wound one way.
+    fn volume(faces: &[Vec<V>]) -> f64 {
+        faces
+            .iter()
+            .map(|f| dot(f[0], vector_area(f)) / 3.0)
+            .sum::<f64>()
+            .abs()
+    }
+    fn point(a: V) -> Point3 {
+        Point3::new(a[0], a[1], a[2])
+    }
+
+    /// How the chamfer's chip is expected to end.
+    #[derive(Clone, Copy, Debug)]
+    pub enum Ends {
+        /// On the planes of the two walls either side of the eave, as an
+        /// end face continued bounds a chamfer that ends at its vertex.
+        Walls,
+        /// Square to the eave at its vertices: the fallback for ends the
+        /// walls do not qualify.
+        Square,
+    }
+
+    /// A slab roof, turned `tilt` about the x axis through (0, 0, 3), its
+    /// underside meeting a house whose four walls cross z = 3 at `corners`
+    /// (clockwise from above) and lean out by `lean`. The eave `eave` is
+    /// the concave edge between wall `eave` and the underside.
+    pub struct House {
+        pub tilt: f64,
+        pub corners: [[f64; 2]; 4],
+        pub lean: [f64; 4],
+        pub eave: usize,
+        /// A blind box pocket `[min, max]` cut into the house before the
+        /// roof is fused, with the volume it removes and the area it adds.
+        pub pocket: Option<([f64; 3], [f64; 3], f64, f64)>,
+    }
+
+    struct Body {
+        topo: Topology,
+        solid: SolidId,
+        eave: EdgeId,
+        walls: Vec<(V, f64)>,
+        /// The ends of the eave.
+        span: [V; 2],
+        /// The underside's normal, out of the roof.
+        az: V,
+        volume: f64,
+        area: f64,
+    }
+
+    fn build(house: &House) -> Body {
+        let (s, c) = house.tilt.sin_cos();
+        let (ax, ay, az) = ([1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]);
+        let pivot = [0.0, 0.0, 3.0];
+        let walls: Vec<(V, f64)> = (0..4)
+            .map(|i| {
+                let (p, q) = (house.corners[i], house.corners[(i + 1) % 4]);
+                let e = unit([q[0] - p[0], q[1] - p[1], 0.0]);
+                let (sl, cl) = house.lean[i].sin_cos();
+                let n = [-e[1] * cl, e[0] * cl, sl];
+                (n, dot(n, [p[0], p[1], 3.0]))
+            })
+            .collect();
+        let floor = ([0.0, 0.0, -1.0], 0.0);
+        let under = (az, dot(az, pivot));
+
+        let mut topo = Topology::new();
+        let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+        let place = |o: V, x: V, y: V, z: V| {
+            Mat4([
+                [x[0], y[0], z[0], o[0]],
+                [x[1], y[1], z[1], o[1]],
+                [x[2], y[2], z[2], o[2]],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+        };
+        // The roof: x', y' ∈ [−8, 8], z' ∈ [3, 6] in its own axes.
+        let roof = make_box(&mut topo, 16.0, 16.0, 3.0).unwrap();
+        let origin = add(pivot, add(mul(ax, -8.0), mul(ay, -8.0)));
+        transform_solid(&mut topo, roof, &place(origin, ax, ay, az)).unwrap();
+        let mut body = make_box(&mut topo, 60.0, 60.0, 4.5).unwrap();
+        transform_solid(&mut topo, body, &Mat4::translation(-30.0, -30.0, 0.0)).unwrap();
+        for &(n, k) in &walls {
+            let z = mul(n, -1.0);
+            let x = unit(cross(z, [0.0, 0.0, 1.0]));
+            let y = cross(z, x);
+            let o = add(mul(n, k), mul(add(x, y), -30.0));
+            let half = make_box(&mut topo, 60.0, 60.0, 60.0).unwrap();
+            transform_solid(&mut topo, half, &place(o, x, y, z)).unwrap();
+            body = boolean_with_context(&mut topo, BooleanOp::Intersect, body, half, &context)
+                .unwrap()
+                .solid;
+        }
+        if let Some((min, max, _, _)) = house.pocket {
+            let size = sub(max, min);
+            let pocket = make_box(&mut topo, size[0], size[1], size[2]).unwrap();
+            transform_solid(
+                &mut topo,
+                pocket,
+                &Mat4::translation(min[0], min[1], min[2]),
+            )
+            .unwrap();
+            body = boolean_with_context(&mut topo, BooleanOp::Cut, body, pocket, &context)
+                .unwrap()
+                .solid;
+        }
+        let solid = boolean_with_context(&mut topo, BooleanOp::Fuse, roof, body, &context)
+            .unwrap()
+            .solid;
+
+        // The house below the underside, and the joined body.
+        let bottom: Vec<V> = (0..4)
+            .map(|i| meet([walls[(i + 3) % 4], walls[i], floor]))
+            .collect();
+        let top: Vec<V> = (0..4)
+            .map(|i| meet([walls[(i + 3) % 4], walls[i], under]))
+            .collect();
+        let mut hexahedron = vec![
+            vec![bottom[3], bottom[2], bottom[1], bottom[0]],
+            vec![top[0], top[1], top[2], top[3]],
+        ];
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            hexahedron.push(vec![bottom[i], bottom[j], top[j], top[i]]);
+        }
+        let (pocket_volume, pocket_area) = house.pocket.map_or((0.0, 0.0), |p| (p.2, p.3));
+        let volume = 768.0 + volume(&hexahedron) - pocket_volume;
+        let area = 704.0 - area(&hexahedron[1])
+            + area(&hexahedron[0])
+            + hexahedron[2..].iter().map(|f| area(f)).sum::<f64>()
+            + pocket_area;
+
+        let span = [top[house.eave], top[(house.eave + 1) % 4]];
+        let eave = solid_edges(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&id| joins(&topo, id, span[0], span[1]))
+            .expect("the eave");
+        Body {
+            topo,
+            solid,
+            eave,
+            walls,
+            span,
+            az,
+            volume,
+            area,
+        }
+    }
+
+    fn joins(topo: &Topology, id: EdgeId, a: V, b: V) -> bool {
+        let edge = topo.edge(id).unwrap();
+        let p = topo.vertex(edge.start()).unwrap().point();
+        let q = topo.vertex(edge.end()).unwrap().point();
+        let gap = |p: Point3, a: V| (p - point(a)).length();
+        gap(p, a) + gap(q, b) < 1e-8 || gap(p, b) + gap(q, a) < 1e-8
+    }
+
+    fn has_vertex(topo: &Topology, solid: SolidId, a: V) -> bool {
+        solid_edges(topo, solid).unwrap().into_iter().any(|id| {
+            let edge = topo.edge(id).unwrap();
+            [edge.start(), edge.end()]
+                .into_iter()
+                .any(|v| (topo.vertex(v).unwrap().point() - point(a)).length() < 1e-8)
+        })
+    }
+
+    /// The chip the chamfer adds: the eave and the lines `wall` down the
+    /// wall and `out` along the underside, square to it, each cut at both
+    /// ends by the planes `ends` reads. Its faces, the eave's at the ends
+    /// first.
+    fn chip(body: &Body, house: &House, wall: f64, out: f64, ends: Ends) -> [Vec<V>; 5] {
+        let [start, end] = body.span;
+        let u = unit(sub(end, start));
+        let n0 = body.walls[house.eave].0;
+        let mut down = unit(cross(u, n0));
+        if dot(down, body.az) > 0.0 {
+            down = mul(down, -1.0);
+        }
+        let mut along = unit(cross(u, body.az));
+        if dot(along, n0) < 0.0 {
+            along = mul(along, -1.0);
+        }
+        let planes = match ends {
+            Ends::Walls => [
+                body.walls[(house.eave + 3) % 4],
+                body.walls[(house.eave + 1) % 4],
+            ],
+            Ends::Square => [(u, dot(u, start)), (u, dot(u, end))],
+        };
+        let line = |p: V| planes.map(|(n, k)| add(p, mul(u, (k - dot(n, p)) / dot(n, u))));
+        let e = line(start);
+        let w = line(add(start, mul(down, wall)));
+        let o = line(add(start, mul(along, out)));
+        [
+            vec![e[0], o[0], w[0]],
+            vec![e[1], w[1], o[1]],
+            vec![e[0], e[1], o[1], o[0]],
+            vec![e[0], w[0], w[1], e[1]],
+            vec![w[0], o[0], o[1], w[1]],
+        ]
+    }
+
+    /// Chamfer the eave by `d` and check the result is the body with the
+    /// chip `ends` reads added, whichever support `chamfer_v2` sets each
+    /// distance on, with any pocket left open.
+    pub fn check(house: &House, d: [f64; 2], ends: Ends) {
+        let mut body = build(house);
+        let (solid, eave) = (body.solid, body.eave);
+        let result = chamfer_v2(&mut body.topo, solid, &[eave], d[0], d[1]).unwrap();
+        assert_eq!(result.succeeded, [eave]);
+        let out = result.solid;
+        let topo = &body.topo;
+        assert!(
+            remus_operations::validate::validate_solid(topo, out)
+                .unwrap()
+                .is_valid()
+        );
+        // The chip whose bevel the result carries.
+        let chips: Vec<_> = [(d[0], d[1]), (d[1], d[0])]
+            .into_iter()
+            .map(|(wall, out)| chip(&body, house, wall, out, ends))
+            .filter(|chip| {
+                // The bevel's corners: the eave's own ends may be gone,
+                // where an end of the chip lies flush with a next wall.
+                chip[4].iter().all(|&p| has_vertex(topo, out, p))
+            })
+            .collect();
+        let Some(chip) = chips.first() else {
+            panic!("no {ends:?} chip of {d:?} on the result")
+        };
+        let want_volume = body.volume + volume(chip);
+        let want_area = body.area + area(&chip[4]) + area(&chip[0]) + area(&chip[1])
+            - area(&chip[2])
+            - area(&chip[3]);
+        let volume = mass_properties(topo, out).unwrap().mass;
+        assert!(
+            (volume - want_volume).abs() < 1e-8,
+            "volume {volume} vs {want_volume}"
+        );
+        let area = solid_area_with_ruled_walls(topo, out, 1e-4).unwrap();
+        assert!(
+            (area - want_area).abs() < 1e-8,
+            "area {area} vs {want_area}"
+        );
+        // A pocket stays open: no cavity, and its middle is air.
+        assert!(topo.solid(out).unwrap().inner_shells().is_empty());
+        if let Some((min, max, _, _)) = house.pocket {
+            let middle = point(mul(add(min, max), 0.5));
+            assert_eq!(
+                classify_point(topo, out, middle, 0.01, 1e-7).unwrap(),
+                PointClassification::Outside
+            );
+        }
+    }
+
+    /// Chamfer the eave by `d` and check it is refused with the body as it
+    /// was: same faces, valid, same volume.
+    pub fn check_refused(house: &House, d: [f64; 2]) {
+        let mut body = build(house);
+        let (solid, eave) = (body.solid, body.eave);
+        let faces = solid_faces(&body.topo, solid).unwrap();
+        let before = mass_properties(&body.topo, solid).unwrap().mass;
+        assert!(chamfer_v2(&mut body.topo, solid, &[eave], d[0], d[1]).is_err());
+        assert_eq!(solid_faces(&body.topo, solid).unwrap(), faces);
+        assert!(
+            remus_operations::validate::validate_solid(&body.topo, solid)
+                .unwrap()
+                .is_valid()
+        );
+        let after = mass_properties(&body.topo, solid).unwrap().mass;
+        assert!((after - before).abs() < 1e-12, "{after} vs {before}");
+        assert!(
+            (after - body.volume).abs() < 1e-8,
+            "{after} vs {}",
+            body.volume
+        );
+    }
+}
+
+const RECT: [[f64; 2]; 4] = [[-4.4, -3.0], [-4.4, 3.0], [1.6, 3.0], [1.6, -3.0]];
+
+fn house(tilt: f64, corners: [[f64; 2]; 4], lean: [f64; 4], eave: usize) -> eave::House {
+    eave::House {
+        tilt: tilt.to_radians(),
+        corners,
+        lean: lean.map(f64::to_radians),
+        eave,
+        pocket: None,
+    }
+}
+
+/// A concave eave between a house wall and a roof's underside, ending on
+/// walls that are not square to it (leaning, under a tilted roof, or on a
+/// skewed footprint), is chamfered up to those walls' planes on both sides
+/// of the house, with equal or unequal setbacks; a square-ended eave keeps
+/// its planar bevel.
+#[test]
+fn chamfer_of_a_concave_eave_ends_on_the_next_walls() {
+    use eave::{Ends, check};
+    let skew = [[-4.0, -3.0], [-4.6, 3.0], [2.0, 3.4], [1.5, -2.8]];
+    for eave in [0, 2] {
+        check(&house(0.0, RECT, [0.0; 4], eave), [0.8, 0.8], Ends::Square);
+        let leaning = house(5.5, RECT, [4.0, -4.0, 4.0, -4.0], eave);
+        check(&leaning, [0.8, 0.8], Ends::Walls);
+        check(&leaning, [0.8, 0.5], Ends::Walls);
+        let leaning = house(-3.0, RECT, [-4.0, 4.0, -4.0, 4.0], eave);
+        check(&leaning, [0.8, 0.8], Ends::Walls);
+        check(&leaning, [0.4, 0.9], Ends::Walls);
+        check(
+            &house(-3.0, skew, [-5.0, 6.0, -3.0, 2.0], eave),
+            [0.6, 0.6],
+            Ends::Walls,
+        );
+    }
+}
+
+/// An eave 1 long whose walls either side turn away from it at 135°: run
+/// on to those walls' planes, a 0.8 chamfer's rail along the underside
+/// would cross itself. The chamfer keeps its square ends there, as it
+/// did before it ran on to the next walls, and runs on to them where the
+/// rails do not cross.
+#[test]
+fn chamfer_of_a_short_concave_eave_whose_rails_would_cross_ends_square() {
+    use eave::{Ends, check};
+    let trapezoid = [[-3.5, -1.0], [-0.5, 2.0], [0.5, 2.0], [3.5, -1.0]];
+    let flat = house(0.0, trapezoid, [0.0; 4], 1);
+    check(&flat, [0.8, 0.8], Ends::Square);
+    check(&flat, [0.6, 0.8], Ends::Square);
+    check(&flat, [0.4, 0.4], Ends::Walls);
+    let tilted = house(2.0, trapezoid, [0.0; 4], 1);
+    check(&tilted, [0.8, 0.8], Ends::Square);
+}
+
+/// A blind pocket in the eave wall past the eave's end, under a wall that
+/// leans out: the chip run on to that wall would cover the pocket's mouth
+/// and seal it. The chamfer keeps its square end there, clear of the
+/// pocket, which stays open; with the pocket on the far side of the house
+/// the eave still runs on to the leaning wall.
+#[test]
+fn chamfer_of_a_concave_eave_keeps_clear_of_a_pocket_past_its_end() {
+    use eave::{Ends, check};
+    // Wall 1 (y = 3) leans out 20°, so the eave wall x = −4.4 runs on past
+    // y = 3 below the eave: to y = 3 + tan 20° (3 − z).
+    let mut leaning = house(0.0, RECT, [0.0, 20.0, 0.0, 0.0], 0);
+    let (min, max) = ([-5.4, 3.05, 1.7], [-4.1, 3.25, 2.1]);
+    let (wide, high, deep) = (max[1] - min[1], max[2] - min[2], 0.3);
+    let pocket = (min, max, wide * high * deep, 2.0 * deep * (wide + high));
+    leaning.pocket = Some(pocket);
+    check(&leaning, [1.5, 1.5], Ends::Square);
+    check(&leaning, [1.2, 1.5], Ends::Square);
+    // A chip short of the pocket still runs on to the leaning wall.
+    check(&leaning, [0.5, 0.5], Ends::Walls);
+    // The same pocket by the far eave of the house is out of the chip's way.
+    let mut far = house(0.0, RECT, [0.0, 20.0, 0.0, 0.0], 0);
+    far.pocket = Some(([1.3, 3.05, 1.7], [2.6, 3.25, 2.1], pocket.2, pocket.3));
+    check(&far, [1.5, 1.5], Ends::Walls);
+}
+
+/// A setback longer than the eave's wall is refused with the body as it
+/// was, on a house whose next walls lean.
+#[test]
+fn oversized_concave_eave_chamfer_is_refused_atomically() {
+    let leaning = house(0.0, RECT, [0.0, 20.0, 0.0, -10.0], 0);
+    eave::check_refused(&leaning, [3.5, 4.0]);
+    eave::check_refused(&leaning, [0.8, 9.0]);
+}
