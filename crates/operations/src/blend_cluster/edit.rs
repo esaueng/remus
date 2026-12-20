@@ -1660,7 +1660,7 @@ fn group_fillet_as_is(
         return Ok(None);
     }
     // The one group the chain runs into.
-    let mut recognizer = super::Recognizer::new(work, &adjacency);
+    let mut recognizer = super::Recognizer::new(work, Some(solid), &adjacency);
     let mut cluster: Option<(BlendCluster, SharpErrors)> = None;
     for &face in &touched {
         if cluster

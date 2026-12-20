@@ -3,7 +3,8 @@
 Status: approved 2026-12-18. Phases 0 and 1 landed (#2503, #2512).
 Phase 2's native slices landed (#2523, #2534, #2537). Phase 3 is in progress.
 Phase 4's first slice (per-face recognition with a whole-face bound, and
-the run-out fit fix) is in review.
+the run-out fit fix) landed (#2723). Phase 4b (certified contacts, arc
+coverage and convexity; bounded members in blend groups) is in review.
 
 Goal: a user imports a STEP file into OpenZCAD, selects any face, and gets
 the feature it belongs to with its dimensions. They can then delete that
@@ -387,12 +388,67 @@ remain open.
 
 ### 3. Blend recognition from any source
 
-The first Phase 4 slice reads individual faces. It bounds the distance
-from the untrimmed surface to the full characteristic circles of a
-candidate rolling ball. A band can stop short of the contact lines or
-extend past them and still have a small bound. The support candidates
-come from samples. An edit that relies on the contact lines must
-separately verify those lines and which arc the band covers.
+The first Phase 4 slice (4a) reads individual faces. It bounds the
+distance from the untrimmed surface to the full characteristic circles of
+a candidate rolling ball. The support candidates come from samples.
+
+Phase 4b certifies the rest of the face's reading over the whole
+untrimmed domain, on the Bézier patches the bound was proven on:
+
+- **Contacts.** Each side of the band next to a support: every point lies
+  within `reach` of the contact rail `c − R gᵢ(c)`, its offset from the
+  support's carrier is bounded, and so is the angle between the face's
+  normal and the support's. An offset past `t₂` is refused (`OffSupport`),
+  an angle past 0.03 rad is refused (`NotTangent`), a stop short of the
+  contact is reported on the rail.
+- **Arc coverage.** A second bound, to the blend's own arc between the
+  contacts rather than the full circle: a far arc, or sections running past
+  a contact by more than the tangency allowance `R sin 0.03`, are refused
+  (`OffArc`); a smaller overshoot is reported (`arc_bound`).
+- **Convexity.** The side of the centre is certified across the face; a
+  face that meets its supports from opposite sides or folds over its arc is
+  refused (`NotABlend`).
+
+Two pieces are left out and stated: run-out tips no wider than `t₁`, where
+the face has no normal, and rail pieces whose rows move along the spine by
+less than the linear tolerance (a stationary column), whose angle is not
+read. A side seen turning off its support at a sample is refused before
+anything is proven. Not certified: that the face covers the canal surface
+(the bound is one-way), or anything about its trim.
+
+`blend_cluster` takes such a face as a bounded member
+(`BlendMemberForm::BoundedRollingBall`, with its bound and tier) where no
+exact or measured read proves it. It rolls on its certified supports and
+continues only into another bounded face of the same supports and radius.
+Removing a group refuses a bounded member, typed (`NoSharpForm`,
+`Unsupported`), so every edit through a group (resize, move, draft,
+prepared edits, delete by group) fails closed on it until Phase 5. Faces are
+read one at a time, so a face that is neither proven nor bounded refuses
+only the groups that reach it. Each face's bounded read is kept per thread
+while the topology is unchanged, so recognizing from every face of a part
+reads each face once.
+
+Tier: the bounded read is `native` for now; recognition stays `core`.
+Linked into the browser kernel it adds about 38 KiB gzip (105 KiB raw),
+past the 6.00 MiB gzip hard limit, and certifying a large imported band
+takes seconds (about 9 s for each R10 tee band in the optimized test
+build). In the browser such a face stays unrecognized and fails closed, as
+before. Bringing it to the browser needs the code made smaller and a faster
+read, or a lazy module that returns readings to the kernel.
+
+Crossing cylinders (the tee) still refuse with `NoSharpForm`: their sharp
+edge has no carrier in `SharpCarrier`. For equal radii it is two exact half
+ellipses, so `SharpCarrier::Ellipse` belongs with Phase 5, where removal
+(resize as delete plus rebuild) first reads it; unequal radii give a quartic
+with no closed form and stay refused.
+
+Corpus findings from 4b: the hammer holder's four R8 rounds lie within `t₁`
+of their rolling balls but turn off their cylinders by up to about 0.07 rad
+near their run-out tips, over half a millimetre or more of rail, and are
+refused as not tangent (4a's sampled check passed them). The R10 tee's bands
+run about 0.1 mm past their contacts (arc bound 0.167, inside the
+allowance) and read approximate. The Gentle-Gecko fillet and the OpenZCAD
+NURBS plate recognize as before.
 
 Extend `blend_cluster` recognition beyond exact bands and Remus's stored
 sampled carriers:

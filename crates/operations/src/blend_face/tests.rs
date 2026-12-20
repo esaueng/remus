@@ -622,3 +622,48 @@ fn a_face_of_another_solid_is_invalid_input() {
         "{error:?}"
     );
 }
+
+/// A round whose sections are conics (its middle weight off `1/√2`) is
+/// neither an exact nor a measured blend, but is read within a bound: the
+/// group of either plane it rolls on takes it as a bounded member, reports
+/// its bound, and every removal of the group refuses it, typed, leaving the
+/// arena unchanged.
+#[test]
+fn a_bounded_round_joins_its_group_and_removal_refuses_it() {
+    use crate::blend_cluster::{
+        BlendMemberForm, Convexity, recognize_blend_cluster, remove_blend_cluster,
+    };
+    let (mut topo, solid, band, _, _) = nurbs_round(0.0, 0.75);
+    let reading = recognize_blend_face(&topo, solid, band).unwrap().unwrap();
+    for seed in std::iter::once(band).chain(reading.supports.iter().flatten().copied()) {
+        let cluster = recognize_blend_cluster(&topo, solid, seed).unwrap();
+        assert_eq!(cluster.members.len(), 1, "seed {}", seed.index());
+        let member = &cluster.members[0];
+        assert_eq!(member.faces, vec![band]);
+        assert_eq!(member.convexity, Convexity::Convex);
+        assert!((member.radius - reading.radius).abs() < 1e-12);
+        assert_eq!(
+            member.form,
+            BlendMemberForm::BoundedRollingBall {
+                deviation_bound: reading.bound(),
+                tier: reading.tier,
+            }
+        );
+        assert!(!cluster.is_exact());
+        let before = topo.allocated_slot_count();
+        let error = remove_blend_cluster(&mut topo, solid, &cluster).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                OperationsError::BlendCluster(
+                    crate::blend_cluster::BlendClusterError::NoSharpForm {
+                        kind: crate::RefusalKind::Unsupported,
+                        ..
+                    }
+                )
+            ),
+            "{error}"
+        );
+        assert_eq!(topo.allocated_slot_count(), before);
+    }
+}

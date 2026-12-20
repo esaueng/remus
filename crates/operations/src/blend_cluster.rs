@@ -75,6 +75,19 @@
 //!   ([`BlendMemberKind::ChamferCorner`]). Its tangent edges are joints into
 //!   the next stripe of its chain. Chamfers are re-cut after every fillet.
 //!
+//! - **Bounded rolling-ball bands**: a NURBS face the measured reads above
+//!   refuse but [`crate::blend_face`] reads, with a whole-face bound, as a
+//!   rolling ball between two certified supports (an imported run-out band)
+//!   ([`BlendMemberForm::BoundedRollingBall`]). It rolls on those supports,
+//!   continues only into another such face of its supports and radius, and
+//!   is otherwise read like any member. It is not exact: removing the group
+//!   (and so every edit through it) refuses it, typed, until bounded edits
+//!   exist; recognition alone reports it with its bound. Only a group that
+//!   reaches such a face is affected: each face is read on its own, so a
+//!   face that is neither proven nor bounded refuses only the groups that
+//!   reach it. Native only for now: the browser kernel does not carry the
+//!   certificates, so there such a face stays unrecognized, as before.
+//!
 //! A face the group reaches that looks like a blend but fails these checks is
 //! a typed refusal ([`BlendClusterError::UnrecognizedMember`]), never silently
 //! dropped from the group. Read-only: the topology is not changed.
@@ -251,6 +264,17 @@ pub enum BlendMemberForm {
     Plane,
     /// An exact cone (a chamfer stripe along a circular edge).
     Cone,
+    /// A NURBS face read by [`crate::blend_face`] within a whole-face bound
+    /// of a rolling ball between its supports. Not exact: removal and every
+    /// edit through the group refuse it.
+    BoundedRollingBall {
+        /// The proven one-way bound (model units): the larger of the face's
+        /// distance from the rolling ball's canal surface and its rails'
+        /// offsets from their supports.
+        deviation_bound: f64,
+        /// The tier that bound falls in.
+        tier: crate::blend_face::BlendFaceTier,
+    },
     /// A sampled circular-section carrier, recognized by measurement.
     SampledSections {
         /// Stored rolling stations.
@@ -268,7 +292,16 @@ impl BlendMemberForm {
     /// Whether the member lies on an exact analytic carrier.
     #[must_use]
     pub const fn is_exact(self) -> bool {
-        !matches!(self, Self::SampledSections { .. })
+        !matches!(
+            self,
+            Self::SampledSections { .. } | Self::BoundedRollingBall { .. }
+        )
+    }
+
+    /// Whether the member was read within a bound, not proven or measured.
+    #[must_use]
+    pub const fn is_bounded(self) -> bool {
+        matches!(self, Self::BoundedRollingBall { .. })
     }
 }
 
@@ -493,7 +526,7 @@ pub(crate) fn subtends_half_turn(
         | FaceSurface::Cone(_)
         | FaceSurface::Sphere(_) => return Ok(false),
     };
-    Recognizer::new(topo, adjacency).half_turn_or_more(face, &form)
+    Recognizer::new(topo, None, adjacency).half_turn_or_more(face, &form)
 }
 
 /// Recognize the dependent blend group of `seed`.
@@ -535,7 +568,7 @@ pub(super) fn recognize(
     }
     within_envelope(topo, solid, seed)?;
     let adjacency = topo.build_adjacency(solid)?;
-    let mut recognizer = Recognizer::new(topo, &adjacency);
+    let mut recognizer = Recognizer::new(topo, Some(solid), &adjacency);
     let start = recognizer.start(seed)?;
     let members = recognizer.close(start)?;
     assemble(&mut recognizer, seed, &members)
@@ -565,6 +598,17 @@ enum Form {
         canal: SampledCanal,
         angle_tolerance: f64,
     },
+    /// A NURBS face [`crate::blend_face`] read: its radius, the faces each
+    /// rail was certified on (ascending), its convexity, its bound and tier.
+    /// Never built in the browser kernel, where the bounded read is left out.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Bounded {
+        radius: f64,
+        supports: [Vec<FaceId>; 2],
+        convex: bool,
+        bound: f64,
+        tier: crate::blend_face::BlendFaceTier,
+    },
     /// An equal-distance chamfer of the sharp edge `sharp` between its two
     /// supports, set back `distance` on each; `conical` for a cone stripe.
     /// What recognition certified is kept for assembly to reuse, never
@@ -587,6 +631,7 @@ impl Form {
             Self::Cylinder { radius, .. } | Self::Sphere { radius, .. } => *radius,
             Self::Torus { minor, .. } => *minor,
             Self::Sampled { canal, .. } => canal.radius,
+            Self::Bounded { radius, .. } => *radius,
             Self::Chamfer { distance, .. } => *distance,
         }
     }
@@ -596,6 +641,7 @@ impl Form {
             Self::Sampled {
                 angle_tolerance, ..
             } => *angle_tolerance,
+            Self::Bounded { .. } => crate::blend_face::BLEND_FACE_TANGENT_ANGLE,
             Self::Cylinder { .. }
             | Self::Torus { .. }
             | Self::Sphere { .. }
@@ -606,6 +652,7 @@ impl Form {
     fn distance_tolerance(&self) -> f64 {
         match self {
             Self::Sampled { canal, .. } => SAMPLED_DEVIATION_FRACTION * canal.radius,
+            Self::Bounded { bound, .. } => *bound,
             Self::Cylinder { .. }
             | Self::Torus { .. }
             | Self::Sphere { .. }
@@ -731,6 +778,9 @@ enum Entry {
 
 struct Recognizer<'a> {
     topo: &'a Topology,
+    /// The solid `adjacency` indexes, for bounded reads (none when only
+    /// carrier shapes are asked).
+    solid: Option<SolidId>,
     adjacency: &'a AdjacencyIndex,
     facts: BTreeMap<FaceId, Entry>,
     /// Each sampled carrier's measured read, made once per recognition (or
@@ -738,18 +788,23 @@ struct Recognizer<'a> {
     /// thousands of times, and re-reading it for each query was most of a
     /// recognition's time.
     carriers: std::cell::RefCell<BTreeMap<FaceId, CarrierRead<'a>>>,
+    /// Each NURBS face's bounded read ([`crate::blend_face`]) where its
+    /// measured read fails, made once per recognition.
+    bounded: std::cell::RefCell<BTreeMap<FaceId, Result<Form, String>>>,
 }
 
 /// A face's measured carrier read, or why it does not read.
 type CarrierRead<'a> = Result<std::rc::Rc<MeasuredCarrier<'a>>, String>;
 
 impl<'a> Recognizer<'a> {
-    fn new(topo: &'a Topology, adjacency: &'a AdjacencyIndex) -> Self {
+    fn new(topo: &'a Topology, solid: Option<SolidId>, adjacency: &'a AdjacencyIndex) -> Self {
         Self {
             topo,
+            solid,
             adjacency,
             facts: BTreeMap::new(),
             carriers: std::cell::RefCell::new(BTreeMap::new()),
+            bounded: std::cell::RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -895,12 +950,29 @@ impl<'a> Recognizer<'a> {
                         angle_tolerance,
                     })
                 }
-                Err(error) => Err(Some(error)),
+                Err(error) => match self.bounded(face)? {
+                    Ok(form) => Ok(form),
+                    Err(refusal) => Err(Some(format!("{error}; {refusal}"))),
+                },
             },
             // Planes and cones carry no rolling-ball radius; a future
             // variant declines explicitly rather than by a wildcard.
             FaceSurface::Plane { .. } | FaceSurface::Cone(_) => Err(None),
         })
+    }
+
+    /// The bounded read of a NURBS face whose measured read failed, or why
+    /// it does not read.
+    fn bounded(&self, face: FaceId) -> Result<Result<Form, String>, OperationsError> {
+        if let Some(known) = self.bounded.borrow().get(&face) {
+            return Ok(known.clone());
+        }
+        let read = match self.solid {
+            Some(solid) => bounded_read(self.topo, solid, self.adjacency, face)?,
+            None => Err("no solid to read it in".into()),
+        };
+        self.bounded.borrow_mut().insert(face, read.clone());
+        Ok(read)
     }
 
     /// Whether a cylinder or torus face subtends at least a half turn in its
@@ -925,7 +997,10 @@ impl<'a> Recognizer<'a> {
                         let height = offset.dot(*axis);
                         height.atan2(radial(offset, *axis).length() - major)
                     }
-                    Form::Sphere { .. } | Form::Sampled { .. } | Form::Chamfer { .. } => {
+                    Form::Sphere { .. }
+                    | Form::Sampled { .. }
+                    | Form::Bounded { .. }
+                    | Form::Chamfer { .. } => {
                         return Ok(false);
                     }
                 };
@@ -962,7 +1037,22 @@ impl<'a> Recognizer<'a> {
                 None => Entry::Plain,
             },
             Err(Some(reason)) => Entry::Freeform(reason),
-            Ok(form) => Entry::Shaped(Box::new(self.facts_of(face, form)?)),
+            Ok(form) => {
+                let facts = self.facts_of(face, form)?;
+                // A sampled carrier its measurements do not prove may still
+                // be read within a bound.
+                let bounded = if facts.verdict.is_err()
+                    && matches!(facts.form, Form::Sampled { .. })
+                {
+                    match self.bounded(face)? {
+                        Ok(form) => Some(self.facts_of(face, form)?).filter(|b| b.verdict.is_ok()),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                Entry::Shaped(Box::new(bounded.unwrap_or(facts)))
+            }
         };
         self.facts.insert(face, entry.clone());
         Ok(entry)
@@ -1330,8 +1420,9 @@ impl<'a> Recognizer<'a> {
             }
             Form::Sphere { center, .. } => Some(*center),
             Form::Sampled { .. } => self.carrier(face).ok()?.section_centre(point).ok(),
-            // A chamfer has no rolling ball.
-            Form::Chamfer { .. } => None,
+            // A chamfer has no rolling ball; a bounded face's ball is not
+            // placed pointwise.
+            Form::Bounded { .. } | Form::Chamfer { .. } => None,
         }
     }
 
@@ -1364,7 +1455,7 @@ impl<'a> Recognizer<'a> {
             }
             Form::Sphere { .. } => true,
             Form::Sampled { .. } => self.rail_side(face, points).is_some(),
-            Form::Chamfer { .. } => false,
+            Form::Bounded { .. } | Form::Chamfer { .. } => false,
         }
     }
 
@@ -1504,8 +1595,10 @@ impl<'a> Recognizer<'a> {
     }
 
     fn convex(&self, face: FaceId, form: &Form) -> Result<Option<bool>, OperationsError> {
-        if let Form::Sampled { canal, .. } = form {
-            return Ok(Some(canal.convex));
+        match form {
+            Form::Sampled { canal, .. } => return Ok(Some(canal.convex)),
+            Form::Bounded { convex, .. } => return Ok(Some(*convex)),
+            _ => {}
         }
         for edge in face_edges(self.topo, face)? {
             for point in self.sample_edge(edge)? {
@@ -1552,7 +1645,15 @@ impl<'a> Recognizer<'a> {
             );
             let angle = self.edge_angle(edge, face, other)?;
             let tangent = angle.is_some_and(|angle| angle <= tolerance);
-            let relation = if tangent {
+            let relation = if let Form::Bounded { .. } = form {
+                // A neighbour its measurements do not prove may be bounded.
+                let theirs = match &other_form {
+                    Ok(Form::Sampled { .. }) | Err(Some(_)) => self.bounded(other)?.ok(),
+                    Ok(theirs) => Some(theirs.clone()),
+                    Err(None) => None,
+                };
+                bounded_relation(&form, other, theirs.as_ref(), tangent)
+            } else if tangent {
                 let points = self.sample_edge(edge)?;
                 let distance = form
                     .distance_tolerance()
@@ -1653,7 +1754,11 @@ impl<'a> Recognizer<'a> {
                 "{walked_rails} of its rails are tangent without a rolling-ball contact and it continues no exact band"
             ));
         }
-        let mut deviation = 0.0;
+        let mut deviation = if let Form::Bounded { bound, .. } = &form {
+            *bound
+        } else {
+            0.0
+        };
         if verdict.is_ok()
             && let Form::Sampled { canal, .. } = &form
         {
@@ -1858,7 +1963,9 @@ impl<'a> Recognizer<'a> {
     fn refuses_tangent(&mut self, face: FaceId) -> Result<bool, OperationsError> {
         Ok(match self.entry(face)? {
             Entry::Freeform(_) => true,
-            Entry::Shaped(facts) => matches!(facts.form, Form::Sampled { .. }),
+            Entry::Shaped(facts) => {
+                matches!(facts.form, Form::Sampled { .. } | Form::Bounded { .. })
+            }
             Entry::Plain => false,
         })
     }
@@ -1936,6 +2043,97 @@ impl<'a> Recognizer<'a> {
             }
         }
         Ok(members)
+    }
+}
+
+/// [`crate::blend_face`]'s reading of `face` as a bounded form, or why it
+/// does not read.
+#[cfg(not(target_arch = "wasm32"))]
+fn bounded_read(
+    topo: &Topology,
+    solid: SolidId,
+    adjacency: &AdjacencyIndex,
+    face: FaceId,
+) -> Result<Result<Form, String>, OperationsError> {
+    Ok(
+        match crate::blend_face::read_face_memo(topo, solid, adjacency, face)? {
+            Ok(reading) => {
+                let mut supports = reading.supports.clone();
+                for side in &mut supports {
+                    side.compact_sort_unstable_by_key(|face| face.index());
+                }
+                Ok(Form::Bounded {
+                    radius: reading.radius,
+                    supports,
+                    convex: reading.convex,
+                    bound: reading.bound(),
+                    tier: reading.tier,
+                })
+            }
+            Err(refusal) => Err(refusal.to_string()),
+        },
+    )
+}
+
+/// Bounded reads are native only: the browser kernel has no budget for the
+/// certificates' code (about 38 KiB gzip) nor their seconds on a large
+/// imported band, so there a face no exact or measured read proves stays
+/// unrecognized, failing closed as before.
+#[cfg(target_arch = "wasm32")]
+fn bounded_read(
+    _topo: &Topology,
+    _solid: SolidId,
+    _adjacency: &AdjacencyIndex,
+    _face: FaceId,
+) -> Result<Result<Form, String>, OperationsError> {
+    Ok(Err("bounded reads are not in the browser kernel".into()))
+}
+
+/// How a bounded face meets neighbour `other` (whose form is `other_form`)
+/// across an edge, `tangent` or not: it rolls on the faces its rails were
+/// certified on; it continues only into another bounded face of the same
+/// supports whose radius lies within the two bounds; any other tangent edge
+/// no rolling ball explains.
+fn bounded_relation(
+    form: &Form,
+    other: FaceId,
+    other_form: Option<&Form>,
+    tangent: bool,
+) -> Relation {
+    let Form::Bounded {
+        radius,
+        supports,
+        bound,
+        ..
+    } = form
+    else {
+        return Relation::Foreign;
+    };
+    if supports.iter().flatten().any(|support| *support == other) {
+        return Relation::Contact;
+    }
+    if !tangent {
+        return Relation::End;
+    }
+    match other_form {
+        Some(Form::Bounded {
+            radius: theirs,
+            supports: their_supports,
+            bound: their_bound,
+            ..
+        }) if (radius - theirs).abs() <= bound + their_bound && {
+            let mut ours: Vec<FaceId> = supports.iter().flatten().copied().collect();
+            let mut theirs: Vec<FaceId> = their_supports.iter().flatten().copied().collect();
+            ours.compact_sort_unstable_by_key(|face| face.index());
+            theirs.compact_sort_unstable_by_key(|face| face.index());
+            ours.dedup();
+            theirs.dedup();
+            ours == theirs
+        } =>
+        {
+            Relation::Continuation
+        }
+        _ => Relation::Foreign,
     }
 }
 
@@ -2208,17 +2406,25 @@ fn assemble(
     let mut drafts = Vec::new();
     let mut member_of = BTreeMap::new();
     for (root, group) in groups {
-        // The band's carrier is an exact face's where it has one.
+        // The band's carrier is an exact face's where it has one; a band
+        // with any face read only within a bound is bounded, whatever else
+        // it holds.
         let first = group
             .iter()
             .map(|face| &facts[face])
-            .find(|fact| !matches!(fact.form, Form::Sampled { .. }))
+            .find(|fact| matches!(fact.form, Form::Bounded { .. }))
+            .or_else(|| {
+                group
+                    .iter()
+                    .map(|face| &facts[face])
+                    .find(|fact| !matches!(fact.form, Form::Sampled { .. }))
+            })
             .unwrap_or_else(|| &facts[&root]);
         let walked = group
             .iter()
             .map(|face| &facts[face].form)
             .find(|form| matches!(form, Form::Sampled { .. }))
-            .filter(|_| !matches!(first.form, Form::Sampled { .. }))
+            .filter(|_| !matches!(first.form, Form::Sampled { .. } | Form::Bounded { .. }))
             .cloned();
         let mut draft = Draft {
             faces: group.clone(),
@@ -2731,6 +2937,24 @@ fn assemble(
                     Form::Sphere { .. } => BlendMemberForm::Sphere,
                     Form::Chamfer { conical: false, .. } => BlendMemberForm::Plane,
                     Form::Chamfer { conical: true, .. } => BlendMemberForm::Cone,
+                    // The largest bound of the band's faces, in the worst
+                    // tier among them.
+                    Form::Bounded { tier, .. } => BlendMemberForm::BoundedRollingBall {
+                        deviation_bound: draft.deviation,
+                        tier: if draft.faces.iter().any(|face| {
+                            matches!(
+                                facts[face].form,
+                                Form::Bounded {
+                                    tier: crate::blend_face::BlendFaceTier::Approximate,
+                                    ..
+                                }
+                            )
+                        }) {
+                            crate::blend_face::BlendFaceTier::Approximate
+                        } else {
+                            *tier
+                        },
+                    },
                     Form::Sampled {
                         canal,
                         angle_tolerance,
