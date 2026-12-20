@@ -249,6 +249,63 @@ fn circular_sphere_trim_vertex_tolerance_is_part_of_the_key() {
     assert_eq!(thread_face_box_memo_stats().unwrap().misses, 2);
 }
 
+/// A cone face's vertex tolerances decide whether its boundary reaches the
+/// apex, so whether its box takes the apex in: a vertex about `1e-8` from
+/// the apex of a triangle round it counts as on the apex at tolerance `1e-7`
+/// and not at `1e-9`, where the face holds the apex and its box reaches it.
+#[test]
+fn cone_vertex_tolerance_is_part_of_the_key() {
+    let mut topo = Topology::new();
+    let apex = Point3::new(1.0, -2.0, 3.0);
+    let cone =
+        remus_math::surfaces::ConicalSurface::new(apex, Vec3::new(0.0, 0.0, 1.0), 0.4).unwrap();
+    let r = 2.0 * 0.4_f64.tan();
+    let rim = |t: f64| {
+        Point3::new(
+            apex.x() + r * t.cos(),
+            apex.y() + r * t.sin(),
+            apex.z() + 2.0,
+        )
+    };
+    // Seen along the axis the apex lies inside the triangle, `1e-8` from
+    // this vertex, which stands `1e-8` up the axis so the vertex box misses
+    // the apex: a tolerance of `1e-7` reaches the apex, one of `1e-9` not.
+    let (sin_b, cos_b) = (std::f64::consts::PI + 0.25).sin_cos();
+    let beside = Point3::new(
+        apex.x() + 1e-8 * cos_b,
+        apex.y() + 1e-8 * sin_b,
+        apex.z() + 1e-8,
+    );
+    let vertices: Vec<_> = [beside, rim(0.0), rim(0.5)]
+        .iter()
+        .map(|&p| topo.add_vertex(Vertex::new(p, 1e-7)))
+        .collect();
+    let edges = (0..3)
+        .map(|i| {
+            let e = topo.add_edge(Edge::new(
+                vertices[i],
+                vertices[(i + 1) % 3],
+                EdgeCurve::Line,
+            ));
+            OrientedEdge::new(e, true)
+        })
+        .collect();
+    let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+    let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Cone(cone)));
+    let _reset = fresh_memo();
+    assert!(!remus_check::util::cone_face_may_hold_apex(&topo, face).unwrap());
+    assert!(!face_bounding_box(&topo, face).unwrap().contains_point(apex));
+    assert_box_bits(&topo, face);
+    topo.vertex_mut(vertices[0])
+        .unwrap()
+        .set_tolerance(1e-9)
+        .unwrap();
+    assert!(remus_check::util::cone_face_may_hold_apex(&topo, face).unwrap());
+    assert!(face_bounding_box(&topo, face).unwrap().contains_point(apex));
+    assert_box_bits(&topo, face);
+    assert_eq!(thread_face_box_memo_stats().unwrap().misses, 2);
+}
+
 #[test]
 fn copies_hit_and_edits_miss() {
     let _reset = fresh_memo();

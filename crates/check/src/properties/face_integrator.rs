@@ -1472,9 +1472,21 @@ fn integrate_face_impl(
                 false,
                 true,
             )?;
+            // A trim that is no parallel (a spline, or an oblique section's
+            // conic) reaching a wire through the apex: the second unwrap
+            // below also collapses the pole segment of a cap a winding
+            // section cuts off a pointed cone, its seam run out to the apex
+            // and back, and integrates the band on the other side of it.
             let polar_notch = topo.wire(face.outer_wire())?.edges().iter().any(|oe| {
-                topo.edge(oe.edge())
-                    .is_ok_and(|e| matches!(e.curve(), EdgeCurve::NurbsCurve(_)))
+                topo.edge(oe.edge()).is_ok_and(|e| {
+                    matches!(
+                        e.curve(),
+                        EdgeCurve::NurbsCurve(_)
+                            | EdgeCurve::Ellipse(_)
+                            | EdgeCurve::Hyperbola(_)
+                            | EdgeCurve::Parabola(_)
+                    )
+                })
             }) && topo.wire(face.outer_wire())?.edges().iter().any(|oe| {
                 topo.edge(oe.edge()).is_ok_and(|e| {
                     [e.start(), e.end()].iter().any(|&v| {

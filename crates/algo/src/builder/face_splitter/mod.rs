@@ -23,6 +23,8 @@ mod chart_certificate;
 mod closed_form_split_tests;
 #[cfg(test)]
 mod closed_loops_separation_tests;
+#[cfg(test)]
+mod cone_apex_cap_tests;
 mod containment;
 mod conversion;
 mod edge_splitting;
@@ -6373,6 +6375,118 @@ fn wire_edge_samples(e: &OrientedPCurveEdge, n: usize) -> Vec<Point3> {
         .collect()
 }
 
+/// An interior point of a cone sub-face that surrounds its carrier's apex:
+/// the only boundary edges reaching the apex are one ruling, run out to the
+/// apex and back (the seam of a pointed cone cut off by a loop that winds
+/// round the axis). The face then covers a whole punctured neighbourhood of
+/// the apex, out to its nearest other boundary point, so the carrier point
+/// halfway there (on any ruling) is inside it.
+///
+/// The chart polygon cannot say this: the apex is a whole line `v = 0` of the
+/// `(u, v)` chart but one point of the wire, so the lifted loop closes across
+/// the far end of the seam instead of along the apex, and its interior is
+/// the band on the other side of the loop.
+///
+/// Only a cap whose rim is not wholly parallels (circles square to the axis,
+/// centred on it) is read here: an oblique plane's conic or a marched
+/// section. A cap rimmed by a parallel, the cut of an ordinary pointed cone
+/// square to its axis, keeps the established chart reading.
+///
+/// `None` for any other sub-face.
+fn cone_apex_cap_interior(sub_face: &SplitSubFace) -> Option<Point3> {
+    /// Samples per curved boundary edge for the nearest boundary point.
+    const SAMPLES: usize = 64;
+    let FaceSurface::Cone(cone) = &sub_face.surface else {
+        return None;
+    };
+    let apex = cone.apex();
+    let reach = sub_face
+        .outer_wire
+        .iter()
+        .flat_map(|e| [e.start_3d, e.end_3d])
+        .map(|p| (p - apex).length())
+        .fold(0.0_f64, f64::max);
+    // The linear tolerance, the rounding of a large cone's size, or the
+    // rounding of the apex's own coordinates where the part lies far out.
+    let placement = (apex - Point3::new(0.0, 0.0, 0.0)).length();
+    let near = 1e-7_f64
+        .max(1e-9 * reach)
+        .max(64.0 * f64::EPSILON * placement);
+    let at_apex = |p: Point3| (p - apex).length() <= near;
+    let axis = cone.axis();
+    let off_axis = |p: Point3| {
+        let d = p - apex;
+        (d - axis * d.dot(axis)).length()
+    };
+    let parallel = |e: &OrientedPCurveEdge| match &e.curve_3d {
+        EdgeCurve::Circle(circle) => {
+            off_axis(circle.center()) <= near
+                && circle.normal().cross(axis).length() * circle.radius() <= near
+        }
+        EdgeCurve::Line
+        | EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => false,
+    };
+    // The edges meeting the apex: exactly one ruling, out and back.
+    let touching: Vec<&OrientedPCurveEdge> = sub_face
+        .outer_wire
+        .iter()
+        .chain(sub_face.inner_wires.iter().flatten())
+        .filter(|e| at_apex(e.start_3d) || at_apex(e.end_3d))
+        .collect();
+    let [out, back] = touching.as_slice() else {
+        return None;
+    };
+    let foot = |e: &OrientedPCurveEdge| {
+        if at_apex(e.start_3d) {
+            e.end_3d
+        } else {
+            e.start_3d
+        }
+    };
+    let (foot_out, foot_back) = (foot(out), foot(back));
+    // One runs into the apex and the other out of it, from one foot.
+    if !matches!(out.curve_3d, EdgeCurve::Line)
+        || !matches!(back.curve_3d, EdgeCurve::Line)
+        || at_apex(out.end_3d) == at_apex(back.end_3d)
+        || at_apex(foot_out)
+        || (foot_out - foot_back).length() > near
+    {
+        return None;
+    }
+    let rim = || {
+        sub_face
+            .outer_wire
+            .iter()
+            .chain(sub_face.inner_wires.iter().flatten())
+            .filter(|e| !std::ptr::eq(*e, *out) && !std::ptr::eq(*e, *back))
+    };
+    if rim().all(parallel) {
+        return None;
+    }
+    // Nearest boundary point other than the apex, as a parameter along the
+    // rulings: every boundary sample's `v` has the seam foot's sign.
+    let (u_seam, v_foot) = cone.project_point(foot_out);
+    let mut v_near = v_foot.abs();
+    for e in rim() {
+        for p in wire_edge_samples(e, SAMPLES) {
+            let (_, v) = cone.project_point(p);
+            if v * v_foot <= 0.0 {
+                return None;
+            }
+            v_near = v_near.min(v.abs());
+        }
+    }
+    // A quarter turn off the seam: `evaluate` places a negative `v` half a
+    // turn round, which stays off the seam too.
+    Some(cone.evaluate(
+        u_seam + std::f64::consts::FRAC_PI_2,
+        0.5 * v_near * v_foot.signum(),
+    ))
+}
+
 /// Retry the established split of a planar face whose first result failed
 /// [`established_partition_holds`], with the DCEL trace allowed to replace a
 /// greedy result that left a spur or a line slit whatever the number of
@@ -11106,6 +11220,9 @@ const fn retries_plane_witness(edge: &OrientedPCurveEdge) -> bool {
 /// not inside any inner wire (hole), then evaluate it to 3D via the surface.
 #[allow(clippy::too_many_lines)]
 pub fn interior_point_3d(sub_face: &SplitSubFace, frame: Option<&PlaneFrame>) -> Point3 {
+    if let Some(point) = cone_apex_cap_interior(sub_face) {
+        return point;
+    }
     if sub_face.inner_wires.is_empty()
         && !sub_face.outer_wire.is_empty()
         && sub_face

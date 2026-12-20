@@ -956,6 +956,9 @@ struct AnalyticUvTrim {
     /// Whether some loop wraps a period of a doubly periodic surface, so
     /// containment is decided by orientation rather than parity.
     wraps: bool,
+    /// The outer loop of a cone face that holds its apex, closed through
+    /// the apex line (see [`pole_cap_loop`]); `None` for any other face.
+    pole_cap: Option<UvLoop>,
 }
 
 impl AnalyticUvTrim {
@@ -972,11 +975,16 @@ impl AnalyticUvTrim {
         // 2pi; v is angular only for the torus.
         let u_period = Some(std::f64::consts::TAU);
         let v_period = v_periodic.then_some(std::f64::consts::TAU);
-        Self::build_loops(
+        let mut uv = Self::build_loops(
             trim_data,
             &|verts| build_uv_boundary(verts, project, u_period, v_period, u_pole),
             v_period,
-        )
+        );
+        // Only a surface with a pole and no period in `v`: the cone.
+        if let (Some(pole_v), None, Some(outer)) = (u_pole, v_period, uv.uv_boundary.as_ref()) {
+            uv.pole_cap = pole_cap_loop(outer, &uv.holes, pole_v);
+        }
+        uv
     }
 
     // Share the trim builder in the browser, dispatching once per loop.
@@ -1018,8 +1026,99 @@ impl AnalyticUvTrim {
             uv_boundary,
             holes,
             wraps,
+            pole_cap: None,
         }
     }
+}
+
+/// The outer loop of a cone face that holds its apex, closed through the
+/// apex, or `None` when the face is not such a cap.
+///
+/// A cap an oblique section cuts off a pointed cone, or one a tool's faces
+/// cut round its point after the cone's seam was cut away, is bounded by one
+/// loop winding once round the axis and reaches the apex nowhere: no seam
+/// runs to it, so [`insert_pole_segments`] finds no sample there and the
+/// unwrapped loop ends a whole period from where it began. Such a loop
+/// bounds no polygon of the `(u, v)` chart, and the polygon its last sample
+/// closes back to its first is no part of the face.
+///
+/// One nappe of the cone less its apex is a punctured plane, and a loop
+/// winding once round the puncture divides it into a disc holding the
+/// puncture and an unbounded annulus. A face is bounded, so a face whose
+/// whole boundary is that loop (and holes winding round nothing) is the
+/// disc: every point of the nappe between the apex and the loop. In the
+/// chart that is the strip between the loop and the apex line `v = pole_v`,
+/// and one period of it is the loop closed down to the apex line and back
+/// along it, which [`point_in_pole_cap`] reads with its period translates.
+///
+/// Declined (`None`) unless the loop winds exactly once, every sample lies
+/// strictly on one side of the apex (one nappe, none at the apex) and no
+/// hole winds round the axis (a band between two winding loops is no cap).
+fn pole_cap_loop(outer: &[(f64, f64)], holes: &[UvLoop], pole_v: f64) -> Option<UvLoop> {
+    let period = std::f64::consts::TAU;
+    if outer.len() < 3
+        || holes
+            .iter()
+            .any(|hole| uv_loop_wraps(hole, Some(period), None))
+    {
+        return None;
+    }
+    let (u0, v0) = outer[0];
+    let (closing_u, _) = closing_point(outer, Some(period), None)?;
+    let turns = ((closing_u - u0) / period).round();
+    let side = v0 - pole_v;
+    // One whole turn either way: `turns` is a rounded whole number.
+    if !(0.5..1.5).contains(&turns.abs())
+        || !outer
+            .iter()
+            .all(|&(u, v)| u.is_finite() && (v - pole_v) * side > 0.0)
+    {
+        return None;
+    }
+    let end_u = turns.mul_add(period, u0);
+    let mut cap = Vec::with_capacity(outer.len() + 3);
+    cap.extend_from_slice(outer);
+    cap.extend([(end_u, v0), (end_u, pole_v), (u0, pole_v)]);
+    Some(cap)
+}
+
+/// Whether `(hit_u, hit_v)` lies in a cone cap closed by [`pole_cap_loop`].
+///
+/// The cap is the strip between its rim and the apex line, which repeats
+/// every period of `u`; the closed loop is one period of it. Its translates
+/// by whole periods tile the strip, the apex segments and the closing
+/// segments of neighbouring translates running opposite ways, so the sum of
+/// the translates' winding numbers about a point is the strip's own: non-zero
+/// exactly inside. Only translates whose `u` range can hold the point count.
+fn point_in_pole_cap(hit_u: f64, hit_v: f64, cap: &[(f64, f64)]) -> bool {
+    let period = std::f64::consts::TAU;
+    if !hit_u.is_finite() || !hit_v.is_finite() {
+        return false;
+    }
+    let (u_min, u_max) = cap
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(u, _)| {
+            (lo.min(u), hi.max(u))
+        });
+    let first = ((u_min - hit_u) / period).floor();
+    let span = ((u_max - hit_u) / period).ceil() - first;
+    // The cap spans one turn and its closing chords, so a few translates;
+    // anything wider is not a cap this reads.
+    if !(0.0..=8.0).contains(&span) {
+        return false;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let steps = span as u32;
+    let winding: i32 = (0..=steps)
+        .map(|step| {
+            let k = first + f64::from(step);
+            remus_math::predicates::winding_number_xy(
+                Point2::new(k.mul_add(period, hit_u), hit_v),
+                cap,
+            )
+        })
+        .sum();
+    winding != 0
 }
 
 impl FaceCache {
@@ -1268,7 +1367,11 @@ where
     for &hit in hits {
         let (hit_u, hit_v) = project(hit);
 
-        if let (Some(boundary), Some(center)) = (uv_boundary, uv.boundary_center)
+        if let Some(cap) = &uv.pole_cap {
+            if !point_in_pole_cap(hit_u, hit_v, cap) {
+                continue;
+            }
+        } else if let (Some(boundary), Some(center)) = (uv_boundary, uv.boundary_center)
             && !point_in_uv_loop(hit_u, hit_v, boundary, center, u_period, v_period)
         {
             continue;
@@ -3571,6 +3674,9 @@ mod sphere_recheck_tests;
 
 #[cfg(test)]
 mod pinched_seam_tests;
+
+#[cfg(test)]
+mod cone_cap_tests;
 
 #[cfg(test)]
 mod torus_pole_tests {

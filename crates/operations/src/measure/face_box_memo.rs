@@ -12,7 +12,8 @@
 //! first then inner in face order, each edge use in wire order with the
 //! edge's curve (every field), trim and tolerance, whether its two vertices
 //! are one vertex (the closed-edge domain check), and both vertex positions.
-//! Spherical faces also read the vertex tolerances to qualify circular trims.
+//! Spherical faces also read the vertex tolerances to qualify circular trims,
+//! and cone faces to tell a boundary reaching the apex from a cap holding it.
 //! The key records all of that, the use's direction and the wire's closed
 //! flag. Only the starting box depends on handle order. It reads vertices in
 //! ascending handle order, and the first of equal coordinates wins. That
@@ -45,7 +46,7 @@ pub const DEFAULT_FACE_BOX_MEMO_CAPACITY: usize = 4096;
 pub const DEFAULT_FACE_BOX_MEMO_BYTE_BUDGET: usize = 8 * 1024 * 1024;
 
 /// Bump when the key's encoding changes.
-const KEY_VERSION: u64 = 0x5245_4d55_4642_4f32;
+const KEY_VERSION: u64 = 0x5245_4d55_4642_4f33;
 
 /// Counters and current bounds of the thread's face-box memo.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -418,7 +419,10 @@ impl KeyWriter {
                 for id in [edge.start(), edge.end()] {
                     let vertex = topo.vertex(id).ok()?;
                     self.point(vertex.point());
-                    if matches!(face.surface(), FaceSurface::Sphere(_)) {
+                    if matches!(
+                        face.surface(),
+                        FaceSurface::Sphere(_) | FaceSurface::Cone(_)
+                    ) {
                         self.real(vertex.tolerance());
                     }
                 }

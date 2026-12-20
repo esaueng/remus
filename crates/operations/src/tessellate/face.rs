@@ -131,6 +131,95 @@ fn torus_has_trimmed_boundary(
     Ok(false)
 }
 
+/// A cone face triangulated inside its actual outer wire by the chart CDT,
+/// against a local pool, with uvs and normals read from the carrier.
+///
+/// `None` when the chart CDT emits no triangles, so the caller keeps its
+/// established path.
+fn cone_chart_cdt(
+    topo: &Topology,
+    face: FaceId,
+    face_data: &remus_topology::face::Face,
+    cone: &remus_math::surfaces::ConicalSurface,
+    deflection: f64,
+    angular_tol: f64,
+    curvature_floor: bool,
+) -> Result<Option<TriangleMeshUV>, crate::OperationsError> {
+    let mut mesh = super::TriangleMesh::default();
+    super::nonplanar::tessellate_nonplanar_cdt(
+        topo,
+        face,
+        face_data,
+        deflection,
+        angular_tol,
+        curvature_floor,
+        false,
+        &remus_math::det_hash::DetHashMap::default(),
+        &mut mesh,
+        &mut super::PointMergeMap::default(),
+    )?;
+    if mesh.indices.is_empty() {
+        return Ok(None);
+    }
+    let uvs = mesh
+        .positions
+        .iter()
+        .map(|&p| {
+            let (u, v) = cone.project_point(p);
+            [u, v]
+        })
+        .collect();
+    for (normal, &point) in mesh.normals.iter_mut().zip(&mesh.positions) {
+        let (u, v) = cone.project_point(point);
+        *normal = cone.normal(u, v);
+    }
+    Ok(Some(TriangleMeshUV { mesh, uvs }))
+}
+
+/// Whether a cone face's outer wire winds round the carrier's axis with no
+/// edge the wire uses twice: no seam ruling opens the loop in the `(u, v)`
+/// chart, so the chart CDT would close it across the period and mesh the
+/// band on the far side of it. Read from the wire's own samples.
+fn cone_wire_winds_without_seam(
+    topo: &Topology,
+    wire: &remus_topology::wire::Wire,
+    cone: &remus_math::surfaces::ConicalSurface,
+    deflection: f64,
+    angular_tol: f64,
+) -> Result<bool, crate::OperationsError> {
+    use std::f64::consts::{PI, TAU};
+    let mut uses = remus_math::det_hash::DetHashMap::<usize, usize>::default();
+    for oe in wire.edges() {
+        let count = uses.entry(oe.edge().index()).or_default();
+        *count += 1;
+        if *count > 1 {
+            return Ok(false);
+        }
+    }
+    let mut winding = 0.0_f64;
+    let mut previous: Option<f64> = None;
+    for oe in wire.edges() {
+        let mut points = super::edge_sampling::sample_edge(
+            topo,
+            topo.edge(oe.edge())?,
+            deflection,
+            angular_tol,
+            false,
+        )?;
+        if !oe.is_forward() {
+            points.reverse();
+        }
+        for point in points {
+            let u = cone.project_point(point).0;
+            if let Some(last) = previous {
+                winding += (u - last + PI).rem_euclid(TAU) - PI;
+            }
+            previous = Some(u);
+        }
+    }
+    Ok(winding.abs() > PI)
+}
+
 fn cylinder_has_stepped_rims(
     topo: &Topology,
     face: &remus_topology::face::Face,
@@ -372,6 +461,62 @@ pub(super) fn tessellate_with_uvs_floor(
                 // A sector also needs the sampled rim: the apex's arbitrary
                 // longitude must not extend the sweep past either ruling.
                 let wire = topo.wire(face_data.outer_wire())?;
+                // A wall cut by planes oblique to its axis is bounded by
+                // ellipse, parabola or hyperbola sections. The band sweep
+                // below skins their whole parametric rectangle, and the band
+                // mesher declines them, so triangulate inside the actual
+                // wire, as the solid path does, against a local pool.
+                let plane_section = wire.edges().iter().any(|oe| {
+                    topo.edge(oe.edge()).is_ok_and(|e| {
+                        matches!(
+                            e.curve(),
+                            EdgeCurve::Ellipse(_)
+                                | EdgeCurve::Hyperbola(_)
+                                | EdgeCurve::Parabola(_)
+                        )
+                    })
+                });
+                // A section cutting off the cone's tip leaves a cap that
+                // runs its seam out to the apex: the chart CDT closes its
+                // polygon across the seam's far end, so fan the rim to the
+                // apex instead, as the solid path does.
+                let reaches_apex = wire.edges().iter().any(|oe| {
+                    topo.edge(oe.edge()).is_ok_and(|e| {
+                        [e.start(), e.end()].iter().any(|&vid| {
+                            topo.vertex(vid).is_ok_and(|vertex| {
+                                (vertex.point() - cone.apex()).length() <= vertex.tolerance()
+                            })
+                        })
+                    })
+                });
+                // A cap cut off the tip by an oblique plane whose section is
+                // the face's only boundary winds round the axis with no seam,
+                // so the chart CDT cannot bound it either: only the apex fan
+                // meshes it, and when the fan declines the face keeps the
+                // established path below.
+                let seamless_cap = plane_section
+                    && !reaches_apex
+                    && cone_wire_winds_without_seam(topo, wire, cone, deflection, angular_tol)?;
+                let section_mesh = if plane_section && (reaches_apex || seamless_cap) {
+                    super::nonplanar::tessellate_band_face_local(
+                        topo,
+                        face_data,
+                        deflection,
+                        angular_tol,
+                    )?
+                } else if plane_section {
+                    cone_chart_cdt(
+                        topo,
+                        face,
+                        face_data,
+                        cone,
+                        deflection,
+                        angular_tol,
+                        curvature_floor,
+                    )?
+                } else {
+                    None
+                };
                 let try_local = wire.edges().iter().any(|oe| {
                     topo.edge(oe.edge()).is_ok_and(|e| {
                         matches!(e.curve(), EdgeCurve::NurbsCurve(_))
@@ -380,7 +525,9 @@ pub(super) fn tessellate_with_uvs_floor(
                                 && matches!(e.curve(), EdgeCurve::Circle(_)))
                     })
                 });
-                if try_local
+                if let Some(mesh) = section_mesh {
+                    Ok(mesh)
+                } else if try_local
                     && let Some(band) = super::nonplanar::tessellate_band_face_local(
                         topo,
                         face_data,

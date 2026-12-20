@@ -111,6 +111,7 @@ pub(super) fn tessellate_band_face_local(
         remus_topology::vertex::VertexId,
     )> = Vec::new();
     let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut conic_rim = false;
     for oe in wire.edges() {
         let e = topo.edge(oe.edge())?;
         match e.curve() {
@@ -128,6 +129,18 @@ pub(super) fn tessellate_band_face_local(
                     deflection,
                 ) && seen.insert(oe.edge().index())
                 {
+                    curved.push((oe.edge(), e.start(), e.end()));
+                }
+            }
+            // An oblique section's conic arcs rim a pointed cone's tip like
+            // spline arcs do; the apex fan checks their winding. A closed
+            // conic is a whole tip cap's rim with no seam. Only the fan takes
+            // them: the two-rim band sweep below declines a conic rim.
+            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_)
+                if matches!(face_data.surface(), FaceSurface::Cone(_)) =>
+            {
+                conic_rim = true;
+                if seen.insert(oe.edge().index()) {
                     curved.push((oe.edge(), e.start(), e.end()));
                 }
             }
@@ -227,7 +240,7 @@ pub(super) fn tessellate_band_face_local(
         }
         return Ok(None);
     }
-    if cycles.len() != 2 {
+    if cycles.len() != 2 || conic_rim {
         return Ok(None);
     }
     let wrap_pi = |d: f64| -> f64 { (d + TAU / 2.0).rem_euclid(TAU) - TAU / 2.0 };
@@ -914,12 +927,18 @@ pub(super) fn tessellate_cone_apex_fan_shared(
             seam_uses.push(*oe);
             continue;
         }
+        // An oblique section's conic lies on the cone like a spline rim
+        // (a winding loop cutting off a pointed cone's tip): every ruling
+        // from the apex to its samples is on the cone, so the fan holds the
+        // rim chords' deflection once the winding check finds the rim
+        // monotone through one turn.
         match edge.curve() {
             EdgeCurve::Circle(_) => {}
-            EdgeCurve::NurbsCurve(_) | EdgeCurve::Line => needs_winding_check = true,
-            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
-                return Ok(false);
-            }
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Line
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => needs_winding_check = true,
         }
         let Some(ids) = edge_global_indices.get(&oe.edge().index()) else {
             return Ok(false);
@@ -936,10 +955,36 @@ pub(super) fn tessellate_cone_apex_fan_shared(
         }
         rim.extend(ordered.into_iter().skip(usize::from(!rim.is_empty())));
     }
-    let [first, second] = seam_uses.as_slice() else {
-        return Ok(false);
+    // A loop winding once round the axis with no ruling to the apex (an
+    // oblique plane cutting off a pointed cone's tip, its section one closed
+    // conic) bounds the tip cap: the rulings from the apex to its samples
+    // cover it once, so it fans like a seamed cap, to an apex vertex of its
+    // own that no other face meets.
+    let seamless = seam_uses.is_empty();
+    if seamless {
+        if rim.len() < 4 || rim.first() != rim.last() {
+            return Ok(false);
+        }
+        rim.pop();
+        // Its loop must stay off the apex: a vertex there is a ruling's end
+        // the loop would have to reach along a seam.
+        for oe in wire.edges() {
+            let edge = topo.edge(oe.edge())?;
+            for vid in [edge.start(), edge.end()] {
+                let vertex = topo.vertex(vid)?;
+                if (vertex.point() - cone.apex()).length() <= vertex.tolerance() {
+                    return Ok(false);
+                }
+            }
+        }
+        needs_winding_check = true;
+    }
+    let (first, second) = match seam_uses.as_slice() {
+        [] => (None, None),
+        [first, second] => (Some(first), Some(second)),
+        _ => return Ok(false),
     };
-    let sector = first.edge() != second.edge();
+    let sector = matches!((first, second), (Some(a), Some(b)) if a.edge() != b.edge());
     if sector {
         if wire.edges().len() != 3
             || needs_winding_check
@@ -948,7 +993,7 @@ pub(super) fn tessellate_cone_apex_fan_shared(
         {
             return Ok(false);
         }
-    } else {
+    } else if let (Some(first), Some(second)) = (first, second) {
         if first.is_forward() == second.is_forward() || rim.len() < 4 || rim.first() != rim.last() {
             return Ok(false);
         }
@@ -988,6 +1033,13 @@ pub(super) fn tessellate_cone_apex_fan_shared(
         return Ok(false);
     }
     let apex_slack = rim_extent * 1e-9;
+    if seamless
+        && rim
+            .iter()
+            .any(|&g| (merged.positions[g as usize] - apex_pos).length() <= apex_slack)
+    {
+        return Ok(false);
+    }
     let mut apex_gid: Option<u32> = None;
     for &se in &seam_edge_indices {
         let Some(ids) = edge_global_indices.get(&se) else {
@@ -1008,14 +1060,21 @@ pub(super) fn tessellate_cone_apex_fan_shared(
             }
         }
     }
-    let Some(apex_gid) = apex_gid else {
-        return Ok(false);
+    // The seamless cap's apex is appended after the fan is proven sound.
+    let apex_gid = match apex_gid {
+        Some(gid) => gid,
+        None if seamless => u32::try_from(merged.positions.len()).map_err(|_| {
+            crate::OperationsError::InvalidInput {
+                reason: "cone face mesh exceeds index capacity".into(),
+            }
+        })?,
+        None => return Ok(false),
     };
     if rim.contains(&apex_gid) {
         return Ok(false);
     }
 
-    if sector {
+    if let (true, Some(first), Some(second)) = (sector, first, second) {
         // Each end must be joined directly to the tip. An intermediate
         // sample on a ruling would leave a T-junction on the neighbour.
         let other = |edge: &OrientedEdge| match *edge_global_indices
@@ -1051,13 +1110,16 @@ pub(super) fn tessellate_cone_apex_fan_shared(
     // failure this path exists to prevent.
     let n = rim.len();
     let mut tris: Vec<u32> = Vec::with_capacity(n * 3);
+    let position = |g: u32| {
+        if seamless && g == apex_gid {
+            apex_pos
+        } else {
+            merged.positions[g as usize]
+        }
+    };
     for i in 0..(n - usize::from(sector)) {
         let (a, b, c) = (rim[i], rim[(i + 1) % n], apex_gid);
-        let (pa, pb, pc) = (
-            merged.positions[a as usize],
-            merged.positions[b as usize],
-            merged.positions[c as usize],
-        );
+        let (pa, pb, pc) = (position(a), position(b), position(c));
         let (e1, e2) = (pb - pa, pc - pa);
         let geo = e1.cross(e2);
         // Relative degeneracy test: a sliver is one whose normal is negligible
@@ -1071,6 +1133,16 @@ pub(super) fn tessellate_cone_apex_fan_shared(
             tri.swap(1, 2);
         }
         tris.extend_from_slice(&tri);
+    }
+    if seamless {
+        // The apex has no normal of its own; give it the rim's mean.
+        let mean = rim.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, &g| {
+            let (u, v) = cone.project_point(merged.positions[g as usize]);
+            sum + cone.normal(u, v)
+        });
+        let normal = mean.normalize().unwrap_or_else(|_| cone.axis());
+        merged.positions.push(apex_pos);
+        merged.normals.push(normal);
     }
     merged.indices.extend_from_slice(&tris);
 
