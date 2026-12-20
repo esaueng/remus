@@ -1065,6 +1065,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | FreeCAD saved-shape ASCII BREP read and bounded planar loop classification | `brep/mod.rs`, `brep/reader.rs`, `brep/planar.rs` |
 | Saved-shape analytic line/circle and plane/cylinder carriers, rigid location words, bounded placed occurrences, circular caps and cylindrical seam bands | `brep/reader/carriers.rs`, `brep/reader/locations.rs`, `brep/reader/placed.rs`, `brep/reader/curved.rs` |
 | STEP read/write | `step/reader.rs`, `step/writer.rs` |
+| Remove redundant straight STEP edges in planar loops and report each repair | `step/reader/null_step.rs`, `crates/io/tests/step_null_straight_edge.rs` |
 | Sew loose planar STEP faces into a validated closed solid with a caller-supplied tolerance (native) | `step/reader/sew.rs`, `step/reader/sew/weld.rs`, `io/tests/sew_step.rs` |
 | Editable STEP import (`read_step_structure_for_editing`, `StepEditOptions`): the structure import with every solid normalized to elementary carriers by default, each solid all or nothing, reported as `step_elementary_normalized` / `step_elementary_normalization_refused` | `step/normalize.rs` |
 | Editable imports against viewing ones: the cavity fixtures' fourteen NURBS planes and the rational half cylinder read as exact carriers with their volume, exact-carrier files unchanged, the hammer holder's approximate cylinders valid with their gaps in edge tolerances, edit options from JSON (tests) | `tests/step_normalize_elementary.rs` |

@@ -37,6 +37,7 @@ use super::pcurve_chart::{
     cone_vertex_uvs, transform_curve2d,
 };
 mod generator_record;
+mod null_step;
 mod outer_bound;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod sew;
@@ -793,6 +794,30 @@ pub enum StepImportDiagnostic {
         /// Distance from the file's vertex to the new one, in millimetres.
         moved_mm: f64,
     },
+    /// A straight `EDGE_CURVE` between two distinct vertices less than the
+    /// linear tolerance apart (a step of no length) was left out of every
+    /// planar loop that used it, and its vertices imported as one. Reported
+    /// once per edge per imported body. Only faces using that edge must
+    /// lie on a `PLANE`. Adjacent edges may bound other surfaces. Their
+    /// endpoints may move within the linear tolerance. The vertices
+    /// are referred to by edges alone, and contracting the edge leaves no
+    /// edge closing on itself, no two edges joining the same vertices and
+    /// no loop passing the merged vertex twice.
+    NullStraightEdgeRemoved {
+        /// STEP `EDGE_CURVE` entity number of the edge left out.
+        edge_curve_entity: u64,
+        /// The edge's start `VERTEX_POINT` entity number.
+        start_vertex_point_entity: u64,
+        /// The edge's end `VERTEX_POINT` entity number.
+        end_vertex_point_entity: u64,
+        /// The `VERTEX_POINT` the merged vertex was imported at.
+        kept_vertex_point_entity: u64,
+        /// Distance between the edge's two vertex points, in millimetres.
+        length_mm: f64,
+        /// Furthest either of the edge's vertices moved onto the kept one,
+        /// in millimetres (below the linear tolerance).
+        moved_mm: f64,
+    },
     /// An earlier Remus STEP export used signed generator distance. Its
     /// cone pcurve was recovered after certifying the lift along its edge.
     LegacyConePcurve {
@@ -867,6 +892,9 @@ impl StepImportDiagnostic {
                 edge_curve_entity, ..
             }
             | Self::ClosedCircleVertexReseated {
+                edge_curve_entity, ..
+            }
+            | Self::NullStraightEdgeRemoved {
                 edge_curve_entity, ..
             }
             | Self::LegacyConePcurve {
@@ -975,6 +1003,33 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
                 .with_detail("faceEntity", entity(face_entity))
                 .with_detail("edgeCurveEntity", entity(edge_curve_entity))
                 .with_detail("vertexPointEntity", entity(vertex_point_entity))
+                .with_detail("movedMm", *moved_mm)
+            }
+            Self::NullStraightEdgeRemoved {
+                edge_curve_entity,
+                start_vertex_point_entity,
+                end_vertex_point_entity,
+                kept_vertex_point_entity,
+                length_mm,
+                moved_mm,
+            } => {
+                let entity = |id: &u64| usize::try_from(*id).unwrap_or(usize::MAX);
+                Diagnostic::new(
+                    FailureCategory::InvalidInput,
+                    "step_null_straight_edge_removed",
+                    format!(
+                        "EDGE_CURVE #{edge_curve_entity} is a straight step of \
+                         {length_mm:.3e} mm between VERTEX_POINTs \
+                         #{start_vertex_point_entity} and #{end_vertex_point_entity}, used by planar \
+                         faces only; it was left out and its vertices imported as \
+                         #{kept_vertex_point_entity} (moved {moved_mm:.3e} mm)"
+                    ),
+                )
+                .with_detail("edgeCurveEntity", entity(edge_curve_entity))
+                .with_detail("startVertexPointEntity", entity(start_vertex_point_entity))
+                .with_detail("endVertexPointEntity", entity(end_vertex_point_entity))
+                .with_detail("keptVertexPointEntity", entity(kept_vertex_point_entity))
+                .with_detail("lengthMm", *length_mm)
                 .with_detail("movedMm", *moved_mm)
             }
             Self::LegacyConePcurve { edge_curve_entity, pcurve_entity } => Diagnostic::new(
@@ -3997,8 +4052,15 @@ struct StepBuilder<'a> {
     /// its region from one.
     repaired_circles: HashSet<remus_topology::edge::EdgeId>,
     /// Whether each `ADVANCED_FACE` asked about lies on a `PLANE`, read once
-    /// per face ([`Self::circle_bounds_only_planes_besides`]).
+    /// per face ([`Self::face_on_plane`]).
     planar_faces: HashMap<u64, bool>,
+    /// The null straight edges the file holds that are proven redundant,
+    /// and the vertices they merge, read once on first need
+    /// ([`null_step::NullStepPlan`]).
+    null_steps: Option<null_step::NullStepPlan>,
+    /// The null steps already reported as left out, so each is reported
+    /// once per body, even when several loops share it.
+    null_steps_reported: std::collections::BTreeSet<u64>,
     /// The entities that refer to each `VERTEX_POINT`, `EDGE_CURVE`,
     /// `ORIENTED_EDGE`, `EDGE_LOOP` and face bound in the file, each
     /// referrer listed once, gathered in one pass on first need
@@ -4130,6 +4192,8 @@ impl<'a> StepBuilder<'a> {
             band_rims: HashSet::new(),
             repaired_circles: HashSet::new(),
             planar_faces: HashMap::new(),
+            null_steps: None,
+            null_steps_reported: std::collections::BTreeSet::new(),
             boundary_referrers: None,
             diagnostics: Vec::new(),
             face_origins: None,
@@ -4252,6 +4316,7 @@ impl<'a> StepBuilder<'a> {
             // A topology item reused by two representations must be rebuilt
             // under the owning representation's cap, never inherited from
             // whichever solid happened to be visited first.
+            self.null_steps_reported.clear();
             self.vertex_cache.clear();
             self.edge_cache.clear();
             self.seam_vertices.clear();
@@ -4288,6 +4353,7 @@ impl<'a> StepBuilder<'a> {
                         "sheet model #{model_id} has no unambiguous shape-representation context"
                     ),
                 })?;
+            self.null_steps_reported.clear();
             self.vertex_cache.clear();
             self.edge_cache.clear();
             self.seam_vertices.clear();
@@ -6766,16 +6832,20 @@ impl<'a> StepBuilder<'a> {
         level
             .into_iter()
             .filter(|&face| face != face_ref)
-            .all(|face| {
-                *self.planar_faces.entry(face).or_insert_with(|| {
-                    entities.get(&face).is_some_and(|entity| {
-                        let slots = split_attr_slots(entity.attrs_str());
-                        matches!(slots.get(2), Some(AttrSlot::Ref(surface))
-                            if entities.get(surface)
-                                .is_some_and(|surface| surface.kind == EntityKind::Plane))
-                    })
-                })
+            .all(|face| self.face_on_plane(face))
+    }
+
+    /// Whether the face entity `face` lies on a `PLANE`, read once per face.
+    fn face_on_plane(&mut self, face: u64) -> bool {
+        let entities = self.entities;
+        *self.planar_faces.entry(face).or_insert_with(|| {
+            entities.get(&face).is_some_and(|entity| {
+                let slots = split_attr_slots(entity.attrs_str());
+                matches!(slots.get(2), Some(AttrSlot::Ref(surface))
+                    if entities.get(surface)
+                        .is_some_and(|surface| surface.kind == EntityKind::Plane))
             })
+        })
     }
 
     /// The entities that refer to `id`, each listed once, when `id` is a
@@ -7821,6 +7891,11 @@ impl<'a> StepBuilder<'a> {
 
         let mut uses = Vec::new();
         for oe_ref in oe_refs {
+            // A proven null straight step carries no geometry: it is left
+            // out, reported, and its vertices imported as one ([`null_step`]).
+            if self.take_null_step(oe_ref).is_some() {
+                continue;
+            }
             let (oriented, edge_curve_ref) = self.build_oriented_edge_with_ref(oe_ref)?;
             let pcurve_ref =
                 self.select_pcurve_for_use(edge_curve_ref, surface_ref, pcurve_cursors)?;
@@ -10796,6 +10871,7 @@ impl<'a> StepBuilder<'a> {
         };
         snapshot.restore(self.topo);
         self.diagnostics.truncate(diagnostics);
+        self.null_steps_reported.clear();
         self.rewind_face_origins(face_origins);
         self.vertex_cache.clear();
         self.edge_cache.clear();
@@ -10947,7 +11023,7 @@ impl<'a> StepBuilder<'a> {
     /// references are read outside string literals only, so a name such as
     /// `'#9003'` refers to nothing. The walk and the sort are linear and
     /// `n log n` in what the root reaches.
-    fn solid_vertex_incidence(&self, brep_id: u64) -> Result<VertexIncidence, IoError> {
+    fn solid_vertex_incidence(&mut self, brep_id: u64) -> Result<VertexIncidence, IoError> {
         let mut seen = HashSet::from([brep_id]);
         let mut stack = vec![brep_id];
         let mut uses = Vec::new();
@@ -11014,6 +11090,9 @@ impl<'a> StepBuilder<'a> {
                 }
             }
         }
+        // Place each imported corner against all and only its surviving
+        // carriers, including those attached to a merged-away vertex.
+        self.remap_corner_uses(&mut uses);
         uses.sort_unstable();
         uses.dedup_by_key(|&mut (vertex, curve, _)| (vertex, curve));
         let mut incidence = VertexIncidence::new();
@@ -11063,6 +11142,9 @@ impl<'a> StepBuilder<'a> {
         &mut self,
         vp_ref: u64,
     ) -> Result<remus_topology::vertex::VertexId, IoError> {
+        // A vertex a proven null straight step merges away is imported as
+        // the vertex kept for it ([`null_step`]).
+        let vp_ref = self.null_step_vertex(vp_ref);
         if let Some(&cached) = self.vertex_cache.get(&vp_ref) {
             return Ok(cached);
         }
