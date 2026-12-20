@@ -81,6 +81,7 @@ mod smooth_trim;
 mod sphere_circular_band;
 mod sphere_iso_trim;
 mod sphere_latitude;
+mod torus_band_rims;
 
 pub use fan_bound::PlanarFanBound;
 use loop_index::{IntervalIndex, winding_number_over};
@@ -2880,7 +2881,13 @@ fn integrate_torus_tube_band(
             (ring[index - 1], ring[index])
         };
         let delta = (b.1 - a.1 + PI).rem_euclid(TAU) - PI;
-        a.1 + delta * (key - a.0) / (b.0 - a.0)
+        // Limit the correction to one chord length in the angular
+        // chart. At an extremum the other angle's net change can vanish.
+        let width = b.0 - a.0;
+        (
+            a.1 + delta * (key - a.0) / width,
+            (delta * delta + width * width).sqrt(),
+        )
     };
     let mut breaks = vec![0.0, TAU];
     for ring in &rings {
@@ -2888,87 +2895,145 @@ fn integrate_torus_tube_band(
     }
     breaks.compact_sort_by(f64::total_cmp);
     breaks.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
-    let sweep = |outer: f64| {
-        let a = at(&rings[0], outer);
-        let b = at(&rings[1], outer);
-        let span = if sweeps_forward {
-            (b - a).rem_euclid(TAU)
-        } else {
-            -(a - b).rem_euclid(TAU)
-        };
-        (a, span)
-    };
-    // `outer` runs along the wrapped angle, `inner` sweeps between the rims.
-    let inner_scale = if wraps_tube {
-        PatchScale::ANGULAR.u
-    } else {
-        PatchScale::ANGULAR.v
-    };
-    if let Some(options) = rule.requested_refinement() {
-        let spans = |outer: f64| {
-            let (a, span) = sweep(outer);
-            vec![(a, a + span)]
-        };
-        return adaptive::integrate_sliced(
-            torus,
-            &adaptive::Sliced {
-                breaks: &breaks,
-                inner_knots: &[],
-                outer_scale: f64::INFINITY,
-                inner_scale,
-                spans: &spans,
-                outer_is_v: wraps_tube,
-            },
-            sign,
-            options,
-            reference,
-            None,
-        )
-        .map(Some);
+    // Discard the entire fitted pass on a missed bracket, including
+    // any partial flux. Retry on the original chords at most once.
+    let mut exact = torus_band_rims::ExactRims::new(
+        topo,
+        torus,
+        [face.outer_wire(), face.inner_wires()[0]],
+        wraps_tube,
+    )?;
+    if exact.is_some() {
+        let limits = |key| (at(&rings[0], key).0, at(&rings[1], key).0);
+        if breaks
+            .windows(2)
+            .any(|pair| !torus_band_rims::chords_clear(limits(pair[0]), limits(pair[1])))
+        {
+            return Err(CheckError::IntegrationFailed(
+                "crossed sampled torus band rims".into(),
+            ));
+        }
     }
-    let gauss = gauss_legendre_points(order);
-    let mut acc = Accumulator {
-        moments: rule.moments,
-        ..Accumulator::default()
-    };
-    let mut scratch = DerivativeScratch::new();
-    by_area_mode!(
-        area_only,
-        AREA_ONLY,
-        for interval in breaks.windows(2) {
-            let outer_scale = (interval[1] - interval[0]) / 2.0;
-            let outer_mid = f64::midpoint(interval[0], interval[1]);
-            for g_outer in gauss {
-                let outer = outer_scale.fma(g_outer.x, outer_mid);
+    loop {
+        let missed = std::cell::Cell::new(false);
+        let ambiguous = std::cell::Cell::new(false);
+        let sweep = |outer: f64| {
+            let (a, da) = at(&rings[0], outer);
+            let (b, db) = at(&rings[1], outer);
+            let span = if sweeps_forward {
+                (b - a).rem_euclid(TAU)
+            } else {
+                -(a - b).rem_euclid(TAU)
+            };
+            let Some(rims) = &exact else {
+                return (a, span);
+            };
+            if !missed.get() && !ambiguous.get() {
+                if let Some((x, y)) = rims.other_at(0, outer, a).zip(rims.other_at(1, outer, b)) {
+                    let shift = (x - a, y - b);
+                    let Some(limits) = torus_band_rims::corrected((a, span), shift) else {
+                        ambiguous.set(true);
+                        return (a, span);
+                    };
+                    if shift.0.abs() <= da && shift.1.abs() <= db {
+                        return limits;
+                    }
+                }
+                missed.set(true);
+            }
+            (a, span)
+        };
+        // `outer` runs along the wrapped angle, `inner` sweeps between the rims.
+        let inner_scale = if wraps_tube {
+            PatchScale::ANGULAR.u
+        } else {
+            PatchScale::ANGULAR.v
+        };
+        let check_turn = || {
+            if ambiguous.get() {
+                return Err(CheckError::IntegrationFailed(
+                    "ambiguous fitted torus band sweep".into(),
+                ));
+            }
+            Ok(())
+        };
+        if let Some(options) = rule.requested_refinement() {
+            let spans = |outer: f64| {
                 let (a, span) = sweep(outer);
-                let patches = patch_count(span.abs(), inner_scale);
-                let step = span / patches as f64;
-                for patch in 0..patches {
-                    let mid = a + (patch as f64 + 0.5) * step;
-                    for g_inner in gauss {
-                        let inner = (step / 2.0).fma(g_inner.x, mid);
-                        let (u, v) = if wraps_tube {
-                            (inner, outer)
-                        } else {
-                            (outer, inner)
-                        };
-                        acc.add::<_, AREA_ONLY>(
-                            torus,
-                            u,
-                            v,
-                            g_inner.w * g_outer.w * step.abs() / 2.0 * outer_scale,
-                            reference,
-                            &mut scratch,
-                        );
+                vec![(a, a + span)]
+            };
+            let result = adaptive::integrate_sliced(
+                torus,
+                &adaptive::Sliced {
+                    breaks: &breaks,
+                    inner_knots: &[],
+                    outer_scale: f64::INFINITY,
+                    inner_scale,
+                    spans: &spans,
+                    outer_is_v: wraps_tube,
+                },
+                sign,
+                options,
+                reference,
+                None,
+            )
+            .map(Some);
+            check_turn()?;
+            if missed.get() {
+                exact = None;
+                continue;
+            }
+            return result;
+        }
+        let gauss = gauss_legendre_points(order);
+        let mut acc = Accumulator {
+            moments: rule.moments,
+            ..Accumulator::default()
+        };
+        let mut scratch = DerivativeScratch::new();
+        by_area_mode!(
+            area_only,
+            AREA_ONLY,
+            for interval in breaks.windows(2) {
+                let outer_scale = (interval[1] - interval[0]) / 2.0;
+                let outer_mid = f64::midpoint(interval[0], interval[1]);
+                for g_outer in gauss {
+                    let outer = outer_scale.fma(g_outer.x, outer_mid);
+                    let (a, span) = sweep(outer);
+                    let patches = patch_count(span.abs(), inner_scale);
+                    let step = span / patches as f64;
+                    for patch in 0..patches {
+                        let mid = a + (patch as f64 + 0.5) * step;
+                        for g_inner in gauss {
+                            let inner = (step / 2.0).fma(g_inner.x, mid);
+                            let (u, v) = if wraps_tube {
+                                (inner, outer)
+                            } else {
+                                (outer, inner)
+                            };
+                            acc.add::<_, AREA_ONLY>(
+                                torus,
+                                u,
+                                v,
+                                g_inner.w * g_outer.w * step.abs() / 2.0 * outer_scale,
+                                reference,
+                                &mut scratch,
+                            );
+                        }
                     }
                 }
             }
+        );
+        check_turn()?;
+        if missed.get() {
+            exact = None;
+            continue;
         }
-    );
-    if !area_only {
-        rule.record_flux(acc.flux(sign));
+        if !area_only {
+            rule.record_flux(acc.flux(sign));
+        }
+        return Ok(Some(acc.finish(sign)));
     }
-    Ok(Some(acc.finish(sign)))
 }
 
 /// A face boundary loop projected into its surface's UV domain.
