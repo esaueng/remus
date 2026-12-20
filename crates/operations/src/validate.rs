@@ -862,10 +862,10 @@ fn face_triangles(
     allowance: Option<usize>,
 ) -> Result<Option<Vec<[Point3; 3]>>, crate::OperationsError> {
     let mesh = match allowance {
-        None => crate::tessellate::tessellate_with_uvs(topo, face, deflection)?,
+        None => crate::tessellate::tessellate_within_trim(topo, face, deflection)?,
         Some(allowance) => {
             let (mesh, declined) = crate::tessellate::with_triangle_allowance(allowance, || {
-                crate::tessellate::tessellate_with_uvs(topo, face, deflection)
+                crate::tessellate::tessellate_within_trim(topo, face, deflection)
             });
             if declined {
                 return Ok(None);
@@ -873,10 +873,9 @@ fn face_triangles(
             mesh?
         }
     };
-    let pos = &mesh.mesh.positions;
+    let pos = &mesh.positions;
     Ok(Some(
-        mesh.mesh
-            .indices
+        mesh.indices
             .chunks_exact(3)
             .map(|tri| {
                 [
@@ -1484,14 +1483,14 @@ fn outer_components_internal_wall(
     // Interior samples of `face`: centroids of its own mesh triangles.
     let samples = |fid: FaceId, bbox: &remus_math::aabb::Aabb3| -> Option<Vec<Point3>> {
         let deflection = ((bbox.max - bbox.min).length() / 200.0).max(1e-4);
-        let mesh = crate::tessellate::tessellate_with_uvs(topo, fid, deflection).ok()?;
-        let tris: Vec<_> = mesh.mesh.indices.chunks_exact(3).collect();
+        let mesh = crate::tessellate::tessellate_within_trim(topo, fid, deflection).ok()?;
+        let tris: Vec<_> = mesh.indices.chunks_exact(3).collect();
         let stride = tris.len().div_ceil(MAX_SAMPLES_PER_FACE).max(1);
         Some(
             tris.iter()
                 .step_by(stride)
                 .map(|t| {
-                    let [a, b, c] = [0, 1, 2].map(|k| mesh.mesh.positions[t[k] as usize]);
+                    let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[t[k] as usize]);
                     Point3::new(
                         (a.x() + b.x() + c.x()) / 3.0,
                         (a.y() + b.y() + c.y()) / 3.0,
@@ -2801,9 +2800,9 @@ pub(crate) fn component_encloses_any_point(
     let mut crossings = vec![0usize; points.len()];
     let mut any_triangle = false;
     for &fid in faces {
-        let mesh = crate::tessellate::tessellate_with_uvs(topo, fid, deflection).ok()?;
-        let pos = &mesh.mesh.positions;
-        for tri in mesh.mesh.indices.chunks_exact(3) {
+        let mesh = crate::tessellate::tessellate_within_trim(topo, fid, deflection).ok()?;
+        let pos = &mesh.positions;
+        for tri in mesh.indices.chunks_exact(3) {
             let (a, b, c) = (
                 pos[tri[0] as usize],
                 pos[tri[1] as usize],
@@ -2848,9 +2847,9 @@ fn component_encloses_any_point_in_mesh_box(
         .ok()?;
     let mut triangles = Vec::new();
     for &fid in faces {
-        let mesh = crate::tessellate::tessellate_with_uvs(topo, fid, deflection).ok()?;
-        let pos = &mesh.mesh.positions;
-        for tri in mesh.mesh.indices.chunks_exact(3) {
+        let mesh = crate::tessellate::tessellate_within_trim(topo, fid, deflection).ok()?;
+        let pos = &mesh.positions;
+        for tri in mesh.indices.chunks_exact(3) {
             triangles.push([
                 pos[tri[0] as usize],
                 pos[tri[1] as usize],
