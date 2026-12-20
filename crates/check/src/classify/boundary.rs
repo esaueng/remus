@@ -2990,6 +2990,30 @@ fn ray_crossings_nurbs_with_trim(
         return Ok(0);
     }
 
+    // The line solver also reports seeds within its final-check
+    // reach, even if they did not converge. Near a collapsed side
+    // several sectors can each report such a point off the ray. A
+    // single one makes the parity unresolved: abstain, never discard
+    // individual roots. Allow for rounding the ray back to world space.
+    if surface.degree_u() == 2
+        && surface.control_points().len() == 3
+        && hits.iter().any(|&(t, u, v)| {
+            let p = origin + direction * t;
+            let scale = origin
+                .0
+                .into_iter()
+                .chain(p.0)
+                .map(f64::abs)
+                .fold(1., f64::max);
+            (surface.evaluate(u, v) - p).length() > 1e-10 + 256. * f64::EPSILON * scale
+        })
+        && crate::nurbs_cap::polar_sector(topo, face_id, surface)
+    {
+        return Err(CheckError::ClassificationFailed(
+            super::NURBS_RAY_GRAZE.into(),
+        ));
+    }
+
     let owned_trim;
     let trim_data = if let Some(cached) = trim {
         cached

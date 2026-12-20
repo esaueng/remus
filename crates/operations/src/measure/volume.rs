@@ -1250,6 +1250,17 @@ fn boundary_lies_on_faces(
                         });
                         gap = gap.min(surface_gap(surface, Some(fine), p));
                         if gap.is_nan() || gap > tolerance {
+                            // At a collapsed end Newton can land on the
+                            // pole instead of the nearby point on a rim.
+                            // A natural edge uses the carrier parameter
+                            // directly. As with reseeding, only an actual
+                            // surface evaluation can certify the distance.
+                            let t = (t1 - t0).mul_add(f, t0);
+                            let (u0, u1) = nurbs.domain_u();
+                            let (v0, v1) = nurbs.domain_v();
+                            for (u, v) in [(u0, t), (u1, t), (t, v0), (t, v1)] {
+                                gap = gap.min((nurbs.evaluate(u, v) - p).length());
+                            }
                             gap = gap.min(ruled_band_rim_gap(nurbs, &mut rim_curves, p));
                         }
                     }
@@ -3414,6 +3425,26 @@ fn solid_volume_uncached(
     // Unchecked planar polygon sums stay disabled: merge_duplicate_edges
     // can create crossed polygons. The run above requires the same area
     // probe as the exact face integrals below.
+
+    // Include a planar opening around a polar cap before the hole
+    // and reversed-wall dispatch below can send it to the mesh.
+    if let Ok(shell) = topo.shell(topo.solid(solid)?.outer_shell())
+        && shell.faces().iter().any(|&id| {
+            topo.face(id)
+                .is_ok_and(|f| super::helpers::polar_cap_patch(topo, f))
+        })
+        && remus_topology::explorer::solid_faces(topo, solid)?
+            .iter()
+            .all(|&id| {
+                topo.face(id).is_ok_and(|f| {
+                    matches!(f.surface(), FaceSurface::Plane { .. })
+                        || super::helpers::polar_cap_patch(topo, f)
+                })
+            })
+        && let Some(v) = qualified_face_integral_volume(topo, solid)?
+    {
+        return Ok(v);
+    }
 
     // For solids with faces that have inner wires (holes from boolean ops)
     // or reversed non-planar faces (inner walls from shell/boolean operations),

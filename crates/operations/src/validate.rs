@@ -511,6 +511,90 @@ fn unit_scale(a: &remus_math::aabb::Aabb3, b: &remus_math::aabb::Aabb3) -> f64 {
     unit
 }
 
+// Upper bound on the projection of one positive-weight rational quadratic.
+// For h between max(a,c) and b, the Bernstein form of h - projection
+// has a negative middle coefficient. It stays nonnegative on the span
+// iff the product of the end coefficients is at least the squared middle
+// coefficient. Only lower the upper bound after proving that inequality.
+fn polar_span_bound([a, b, c]: [f64; 3], [wa, wb, wc]: [f64; 3]) -> f64 {
+    let mut lo = a.max(c);
+    if b <= lo {
+        return lo;
+    }
+    let mut hi = b;
+    for _ in 0..56 {
+        let h = lo.midpoint(hi);
+        if h <= lo || h >= hi {
+            break;
+        }
+        let lower = |x: f64, w: f64| ((h - x).next_down() * w).next_down().max(0.);
+        let ends = (lower(a, wa) * lower(c, wc)).next_down();
+        let middle = ((b - h).next_up() * wb).next_up();
+        if ends >= (middle * middle).next_up() {
+            hi = h;
+        } else {
+            lo = h;
+        }
+    }
+    hi
+}
+
+/// A contact between polar shells can be unresolved at every mesh
+/// refinement. Try the direction between their pole midpoints as a
+/// separating axis. The full projected surfaces must separate, using
+/// the same margin as the world boxes. At fixed longitude the latitude
+/// curve is a positive-weight average of the projected column curves.
+pub(crate) fn polar_hull_overlap(topo: &Topology, a: &[FaceId], b: &[FaceId]) -> Option<f64> {
+    let middle = |ids: &[FaceId]| {
+        let FaceSurface::Nurbs(s) = topo.face(*ids.first()?).ok()?.surface() else {
+            return None;
+        };
+        let row = &s.control_points()[0];
+        Some(row[0] + (*row.last()? - row[0]) * 0.5)
+    };
+    let origin = middle(a)?;
+    let axis = (middle(b)? - origin).normalize().ok()?;
+    let support = |ids: &[FaceId], direction: Vec3| {
+        let mut bound = f64::NEG_INFINITY;
+        for &id in ids {
+            let face = topo.face(id).ok()?;
+            let FaceSurface::Nurbs(s) = face.surface() else {
+                return None;
+            };
+            if !crate::measure::helpers::polar_patch(topo, face)
+                || s.validate().is_err()
+                || !s.knots_u().is_sorted()
+                || !s.knots_v().is_sorted()
+            {
+                return None;
+            }
+            let clamped = s.knots_u() == [0., 0., 0., 1., 1., 1.];
+            for j in 0..s.control_points()[0].len() {
+                let mut values = [0.; 3];
+                let mut weights = [0.; 3];
+                for i in 0..3 {
+                    let v = s.control_points()[i][j] - origin;
+                    let value = v.dot(direction) + 32. * f64::EPSILON * v.length();
+                    let w = s.weights()[i][j];
+                    if !(value.is_finite() && w.is_finite() && w > 0.) {
+                        return None;
+                    }
+                    values[i] = value;
+                    weights[i] = w;
+                }
+                let upper = if clamped {
+                    polar_span_bound(values, weights)
+                } else {
+                    values.into_iter().fold(f64::NEG_INFINITY, f64::max)
+                };
+                bound = bound.max(upper);
+            }
+        }
+        Some(bound)
+    };
+    Some(support(a, axis)? + support(b, -axis)?)
+}
+
 /// Whether any two OUTER-shell face components materially overlap in space.
 ///
 /// The hazard is NESTING — a tool fragment left closed but floating inside the
@@ -615,6 +699,11 @@ fn outer_components_materially_overlap(
             }
             if *ga > 0 || *gb > 0 {
                 continue; // higher-genus containment is a cavity wall, not debris
+            }
+            if polar_hull_overlap(topo, &components[*ci_a], &components[*ci_b])
+                .is_some_and(|overlap| overlap <= eps)
+            {
+                continue;
             }
             // Containment is the nesting case. For partial AABB overlap, test
             // every boundary vertex in both directions: accepting the pair

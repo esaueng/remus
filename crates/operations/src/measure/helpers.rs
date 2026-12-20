@@ -16,7 +16,7 @@ use remus_topology::solid::SolidId;
 /// A complete biquadratic patch between poles. Require the two distinct
 /// full meridian rows as edges. The face integrator independently checks
 /// the closed wire, clamping and full boundary coverage before integrating.
-pub(super) fn polar_patch(topo: &Topology, face: &Face) -> bool {
+pub fn polar_patch(topo: &Topology, face: &Face) -> bool {
     let remus_topology::face::FaceSurface::Nurbs(s) = face.surface() else {
         return false;
     };
@@ -53,6 +53,53 @@ pub(super) fn polar_patch(topo: &Topology, face: &Face) -> bool {
             })
         })
     })
+}
+
+/// A pole-to-parallel patch built by splitting a complete polar
+/// sector. Both meridians and the entire remaining parallel are the
+/// exact rows and column. The integrator independently checks the wire.
+pub(super) fn polar_cap_patch(topo: &Topology, face: &Face) -> bool {
+    let remus_topology::face::FaceSurface::Nurbs(s) = face.surface() else {
+        return false;
+    };
+    let rows = s.control_points();
+    if s.degree_u() != 2 || s.degree_v() != 2 || rows.len() != 3 || !face.inner_wires().is_empty() {
+        return false;
+    }
+    let n = rows[0].len() - 1;
+    let collapsed = |j: usize| rows.iter().all(|r| r[j] == rows[0][j]);
+    let j = match (collapsed(0), collapsed(n)) {
+        (true, false) => n,
+        (false, true) => 0,
+        _ => return false,
+    };
+    let Ok(wire) = topo.wire(face.outer_wire()) else {
+        return false;
+    };
+    wire.is_closed()
+        && wire.edges().len() == 3
+        && [0, 1, 2].into_iter().all(|i| {
+            wire.edges().iter().any(|oe| {
+                topo.edge(oe.edge()).is_ok_and(|e| {
+                    let EdgeCurve::NurbsCurve(c) = e.curve() else {
+                        return false;
+                    };
+                    c.degree() == 2
+                        && e.strict_domain().ok() == Some(c.domain())
+                        && if i == 1 {
+                            c.knots() == s.knots_u()
+                                && (0..3).all(|k| {
+                                    c.control_points()[k] == rows[k][j]
+                                        && c.weights()[k].to_bits() == s.weights()[k][j].to_bits()
+                                })
+                        } else {
+                            c.knots() == s.knots_v()
+                                && c.control_points() == rows[i]
+                                && c.weights() == s.weights()[i]
+                        }
+                })
+            })
+        })
 }
 
 /// Collect deduplicated vertex positions from a solid.
