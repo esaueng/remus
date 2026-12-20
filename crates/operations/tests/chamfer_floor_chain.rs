@@ -486,6 +486,189 @@ fn closed_tangent_loop_of_lines_and_convex_arcs() {
     );
 }
 
+/// At a setback equal to the corner radius, each floor arc becomes a
+/// single vertex shared by two straight bevels and the tip of a cone.
+/// A section h from the cap has corner radius h.
+#[test]
+fn tangent_loop_chamfer_ends_in_four_cone_tips() {
+    use remus_operations::measure::mass_properties;
+
+    for (z, sign) in [(0.0, 1.0), (10.0, -1.0)] {
+        let mut topo = Topology::new();
+        let body = rounded_block(&mut topo);
+        let pick = solid_edges(&topo, body)
+            .unwrap()
+            .into_iter()
+            .find(|&e| {
+                let (a, b) = ends(&topo, e);
+                (a.z() - z).abs() < 1e-7
+                    && (b.z() - z).abs() < 1e-7
+                    && matches!(topo.edge(e).unwrap().curve(), EdgeCurve::Line)
+            })
+            .unwrap();
+        let expected = removed_along(&topo, body, &bottom_outline(&topo, body), 3.0);
+        let result = chamfer_v2_tangent_chain(&mut topo, body, &[pick], 3.0, 3.0).unwrap();
+        assert_eq!(result.succeeded.len(), 8);
+        let cut = result.solid;
+        assert_sound(&topo, body, cut, expected, "cone tips");
+        assert_exact_bands(&topo, body, cut, 8, "cone tips");
+        let mut tips = 0;
+        for face in solid_faces(&topo, cut).unwrap() {
+            let FaceSurface::Cone(cone) = topo.face(face).unwrap().surface() else {
+                continue;
+            };
+            tips += 1;
+            let mesh = remus_operations::tessellate::tessellate(&topo, face, 0.01).unwrap();
+            // Each face covers only its own quadrant, even at the chart seam.
+            for p in mesh.positions {
+                let v = p - cone.apex();
+                assert!(v.x() * (cone.apex().x() - 15.0) >= -1e-9);
+                assert!(v.y() * (cone.apex().y() - 9.0) >= -1e-9);
+            }
+        }
+        assert_eq!(tips, 4);
+        let removed =
+            mass_properties(&topo, body).unwrap().mass - mass_properties(&topo, cut).unwrap().mass;
+        assert!((removed - expected).abs() < 1e-8, "{removed} vs {expected}");
+        let at = z + sign * 2.0;
+        for (x, y, side) in [
+            (2.0, 2.0, PointClassification::Inside),
+            (1.5, 1.5, PointClassification::Outside),
+            (15.0, 1.1, PointClassification::Inside),
+            (15.0, 0.9, PointClassification::Outside),
+        ] {
+            assert_eq!(classify(&topo, cut, Point3::new(x, y, at)), side);
+        }
+    }
+}
+
+fn bored_block(topo: &mut Topology, y: f64, depth: f64) -> SolidId {
+    use remus_math::mat::Mat4;
+    use remus_operations::transform::transform_solid;
+
+    let block = rounded_block(topo);
+    let tool = make_cylinder(topo, 2.0, depth + 1.0).unwrap();
+    transform_solid(topo, tool, &Mat4::translation(15.0, y, -1.0)).unwrap();
+    let body = boolean(topo, BooleanOp::Cut, block, tool).unwrap();
+    let floor = topo.face(bottom_face(topo, body)).unwrap();
+    assert_eq!(floor.inner_wires().len(), 1);
+    body
+}
+
+#[test]
+fn full_radius_keeps_a_clear_through_bore() {
+    let mut topo = Topology::new();
+    let body = bored_block(&mut topo, 9.0, 11.0);
+    let pick = seed(&topo, body);
+    let expected = removed_along(&topo, body, &bottom_outline(&topo, body), 3.0);
+    let result = chamfer_v2_tangent_chain(&mut topo, body, &[pick], 3.0, 3.0).unwrap();
+    assert_eq!(result.succeeded.len(), 8);
+    assert_sound(&topo, body, result.solid, expected, "clear bore");
+    assert_eq!(
+        classify(&topo, result.solid, Point3::new(15.0, 9.0, 1.0)),
+        PointClassification::Outside
+    );
+}
+
+#[test]
+fn full_radius_refuses_touching_crossing_or_shallow_bores() {
+    // The inset is y=3. A radius-two bore touches at y=5 and crosses below.
+    // A central blind pocket ending within the bevel depth is unqualified.
+    for (y, depth) in [(5.0, 11.0), (4.5, 11.0), (9.0, 2.0)] {
+        let mut topo = Topology::new();
+        let body = bored_block(&mut topo, y, depth);
+        let pick = seed(&topo, body);
+        let counts = (
+            topo.num_vertices(),
+            topo.num_edges(),
+            topo.num_faces(),
+            topo.num_solids(),
+        );
+        assert!(
+            chamfer_v2_tangent_chain(&mut topo, body, &[pick], 3.0, 3.0).is_err(),
+            "y={y}"
+        );
+        assert_eq!(
+            counts,
+            (
+                topo.num_vertices(),
+                topo.num_edges(),
+                topo.num_faces(),
+                topo.num_solids()
+            )
+        );
+    }
+}
+
+#[test]
+fn full_radius_sector_uses_the_trim_in_a_shifted_chart() {
+    for radius in [3.0, 3e-7] {
+        check_shifted_sector(radius);
+    }
+}
+
+fn check_shifted_sector(radius: f64) {
+    use remus_math::{curves::Circle3D, surfaces::ConicalSurface, vec::Vec3};
+    use remus_topology::{
+        edge::Edge,
+        face::Face,
+        vertex::Vertex,
+        wire::{OrientedEdge, Wire},
+    };
+
+    let mut topo = Topology::new();
+    let apex = Point3::new(0.0, 0.0, 0.0);
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    let cone =
+        ConicalSurface::with_ref_dir(apex, axis, PI / 4.0, Vec3::new(1.0, 0.0, 0.0)).unwrap();
+    // The rim's t=0 points along the cone's u=1. The apex projects to
+    // u=0, outside the sector, and must not extend the angular range.
+    let rim = Circle3D::new_with_ref(
+        apex + axis * radius,
+        axis,
+        radius,
+        Vec3::new(1.0_f64.cos(), 1.0_f64.sin(), 0.0),
+    )
+    .unwrap();
+    let tip = topo.add_vertex(Vertex::new(apex, 1e-9));
+    let a = topo.add_vertex(Vertex::new(rim.evaluate(0.0), 1e-9));
+    let b = topo.add_vertex(Vertex::new(rim.evaluate(1.0), 1e-9));
+    let mut arc = Edge::new(a, b, EdgeCurve::Circle(rim));
+    arc.set_trim(Some((0.0, 1.0)));
+    let edges = [
+        Edge::new(tip, b, EdgeCurve::Line),
+        arc,
+        Edge::new(a, tip, EdgeCurve::Line),
+    ];
+    let uses = edges
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| OrientedEdge::new(topo.add_edge(e), i != 1))
+        .collect();
+    let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+    let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Cone(cone.clone())));
+    let mesh = remus_operations::tessellate::tessellate(&topo, face, radius / 300.0).unwrap();
+    assert!(!mesh.indices.is_empty());
+    let mut sweep = 0.0;
+    for tri in mesh.indices.chunks_exact(3) {
+        let angles: Vec<_> = tri
+            .iter()
+            .map(|&i| mesh.positions[i as usize])
+            .filter(|&p| p != apex)
+            .map(|p| cone.project_point(p).0)
+            .collect();
+        assert_eq!(angles.len(), 2);
+        assert!(
+            angles
+                .iter()
+                .all(|u| (1.0 - 1e-12..=2.0 + 1e-12).contains(u)),
+            "{angles:?}"
+        );
+        sweep += (angles[0] - angles[1]).abs();
+    }
+    assert!((sweep - 1.0).abs() < 1e-12, "{sweep}");
+}
+
 #[test]
 fn oversized_chamfer_refuses_and_leaves_the_input_intact() {
     let mut topo = Topology::new();
@@ -798,4 +981,49 @@ fn chamfer_chains_close_on_each_others_stripes() {
         );
         assert_eq!(solid_entity_counts(&topo, body).unwrap(), source_counts);
     }
+}
+
+#[test]
+fn full_radius_refuses_a_bore_with_a_displaced_far_circle() {
+    use remus_math::curves::Circle3D;
+
+    let mut topo = Topology::new();
+    let body = bored_block(&mut topo, 9.0, 11.0);
+    let pick = seed(&topo, body);
+    let (far, circle) = solid_edges(&topo, body)
+        .unwrap()
+        .into_iter()
+        .find_map(|id| {
+            let EdgeCurve::Circle(c) = topo.edge(id).unwrap().curve() else {
+                return None;
+            };
+            (c.center().z() > 3.0 && (c.radius() - 2.).abs() < 1e-12).then(|| (id, c.clone()))
+        })
+        .unwrap();
+    // Preserve the seam point but move the rest of the far rim off the wall.
+    let edge = topo.edge(far).unwrap();
+    let seam = topo.vertex(edge.start()).unwrap().point();
+    let offset = (seam - circle.center()) * circle.radius().recip();
+    let altered = Circle3D::with_axes(
+        circle.center() - offset,
+        circle.normal(),
+        3.,
+        circle.u_axis(),
+        circle.v_axis(),
+    )
+    .unwrap();
+    let span = edge.strict_domain().unwrap();
+    assert!((altered.evaluate(span.0) - seam).length() < 1e-10);
+    let far_edge = topo.edge_mut(far).unwrap();
+    far_edge.set_curve(EdgeCurve::Circle(altered));
+    far_edge.set_trim(Some(span));
+    assert_eq!(far_edge.strict_domain().unwrap(), span);
+    let count = topo.num_solids();
+    assert!(chamfer_v2_tangent_chain(&mut topo, body, &[pick], 3., 3.).is_err());
+    assert_eq!(topo.num_solids(), count);
+    // Check the builder itself before operation-level postconditions.
+    let edges = bottom_outline(&topo, body);
+    let mut builder = remus_blend::chamfer_builder::ChamferBuilder::new(&mut topo, body);
+    builder.add_edges_symmetric(&edges, 3.);
+    assert!(builder.build().is_err());
 }

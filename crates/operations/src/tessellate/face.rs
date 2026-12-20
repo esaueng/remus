@@ -319,16 +319,19 @@ pub(super) fn tessellate_with_uvs_floor(
                 // Boolean results can bound a cone by a winding chain of marched
                 // NURBS pieces; the plain analytic sweep below ignores the
                 // boundary and skins the full parametric band, so classify
-                // meshes lose the wall lobes. Try the locally sampled cycle-rim
-                // band first; it declines anything that is not a two-rim band.
-                let has_nurbs_boundary = {
-                    let wire = topo.wire(face_data.outer_wire())?;
-                    wire.edges().iter().any(|oe| {
-                        topo.edge(oe.edge())
-                            .is_ok_and(|e| matches!(e.curve(), EdgeCurve::NurbsCurve(_)))
+                // meshes lose the wall lobes. Try the locally sampled band first.
+                // A sector also needs the sampled rim: the apex's arbitrary
+                // longitude must not extend the sweep past either ruling.
+                let wire = topo.wire(face_data.outer_wire())?;
+                let try_local = wire.edges().iter().any(|oe| {
+                    topo.edge(oe.edge()).is_ok_and(|e| {
+                        matches!(e.curve(), EdgeCurve::NurbsCurve(_))
+                            || (wire.edges().len() == 3
+                                && !e.is_closed()
+                                && matches!(e.curve(), EdgeCurve::Circle(_)))
                     })
-                };
-                if has_nurbs_boundary
+                });
+                if try_local
                     && let Some(band) = super::nonplanar::tessellate_band_face_local(
                         topo,
                         face_data,
