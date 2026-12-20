@@ -1230,12 +1230,7 @@ where
         &owned_trim
     };
     let build = || match torus {
-        Some(t) if inner_spindle_trim(t, trim_data, None) => {
-            let mut uv = AnalyticUvTrim::build(trim_data, &|p| torus_inner_uv(t, p), true, u_pole);
-            uv.inner_spindle = true;
-            uv
-        }
-        Some(t) => AnalyticUvTrim::build(trim_data, &|p| torus_uv(t, p), true, u_pole),
+        Some(t) => torus_uv_trim(t, trim_data, u_pole),
         None => AnalyticUvTrim::build(trim_data, &project, false, u_pole),
     };
     let owned_uv;
@@ -1281,6 +1276,22 @@ where
     }
 
     Ok(crossings)
+}
+
+/// The UV trim of a torus face in the chart of the sheet it lies on. Ring
+/// tori always read the ordinary chart.
+fn torus_uv_trim(
+    t: &remus_math::surfaces::ToroidalSurface,
+    trim_data: &FaceTrimData,
+    u_pole: Option<f64>,
+) -> AnalyticUvTrim {
+    if inner_spindle_trim(t, trim_data, None) {
+        let mut uv = AnalyticUvTrim::build(trim_data, &|p| torus_inner_uv(t, p), true, u_pole);
+        uv.inner_spindle = true;
+        uv
+    } else {
+        AnalyticUvTrim::build(trim_data, &|p| torus_uv(t, p), true, u_pole)
+    }
 }
 
 /// The plane of a spherical cap's rim and the side of it the face occupies:

@@ -3,7 +3,7 @@
 
 use std::cell::OnceCell;
 
-use remus_math::analytic_intersection::intersect_line_torus_contacts;
+use remus_math::analytic_intersection::{LineTorusContact, intersect_line_torus_contacts};
 use remus_math::bvh::Bvh;
 use remus_math::compact_sort::CompactSort;
 use remus_math::context::OperationContext;
@@ -36,8 +36,9 @@ fn refused(message: &str) -> CheckError {
 /// excluding the origin. Shared edges and vertices can
 /// contribute once per incident face. Isolated touches may be omitted.
 ///
-/// Supports planar faces, qualified spherical trims, cylindrical and conical patches
-/// and ring tori with supported trims, whole bilinear patches, ruled
+/// Supports planar faces, qualified spherical trims, cylindrical and conical patches,
+/// ring tori with supported trims, spindle torus patches bounded by parallels
+/// and meridians and certified to lie on one sheet, whole bilinear patches, ruled
 /// quadratic bands with qualified constant-u sections, straight variable-radius
 /// fillet bands, smooth circular loft bands and complete rational Bézier
 /// patches with qualified boundary curves. Includes all cavity shells.
@@ -231,6 +232,12 @@ impl Ray {
                     }
                     if !contact.resolved {
                         return Err(refused("unresolved line-torus contact"));
+                    }
+                    // A spindle's quartic also meets the other sheet.
+                    if let Trim::Spindle(_, sheet) = trim
+                        && !sheet.holds(self, torus, &contact)?
+                    {
+                        continue;
                     }
                     accept(contact.t)?;
                 }
@@ -592,6 +599,7 @@ enum Trim<'a> {
     Stereographic(Box<super::sphere_stereo::StereoTrim>),
     Band(CylinderCapBand),
     Chart(Box<PreparedFaceTrim<'a>>),
+    Spindle(Box<PreparedFaceTrim<'a>>, SpindleSheet),
     Wall(Box<WallTrim>),
     TorusBand(Box<TorusBand>),
     Sections(Box<torus_sections::Trim>),
@@ -655,8 +663,23 @@ impl<'a> Trim<'a> {
                 }
             }
             FaceSurface::Torus(t) => {
+                if t.minor_radius() > t.major_radius() {
+                    let sheet = SpindleSheet::read(topo, id, t)?;
+                    let trim = PreparedFaceTrim::new(topo, id)?;
+                    prepare_chart(&trim, surface)?;
+                    // The chart the trim was read in must be that sheet's.
+                    if trim
+                        .cache
+                        .analytic_uv_trim
+                        .get()
+                        .is_none_or(|uv| uv.inner_spindle != (sheet.sign < 0.))
+                    {
+                        return Err(refused("unresolved spindle torus sheet"));
+                    }
+                    return Ok(Self::Spindle(Box::new(trim), sheet));
+                }
                 if t.minor_radius() >= t.major_radius() {
-                    return Err(refused("only ring tori support ray distances"));
+                    return Err(refused("horn tori do not support ray distances"));
                 }
                 if whole_torus(topo, id)? {
                     return Ok(Self::WholeTorus);
@@ -702,7 +725,7 @@ impl<'a> Trim<'a> {
             // The common edge fallback below assumes complete ellipses.
             Self::BoundedPlane(trim) => return trim.contains(point, distance, ray),
             Self::Band(band) => Ok(band.contains(point)),
-            Self::Chart(trim) => trim.contains(point),
+            Self::Chart(trim) | Self::Spindle(trim, _) => trim.contains(point),
             Self::Wall(wall) => return wall.contains(topo, point, distance, ray.unit),
             Self::Sections(trim) => return trim.contains(point, distance, ray),
             Self::TorusBand(band) => {
@@ -1185,6 +1208,10 @@ fn prepare_chart(trim: &PreparedFaceTrim<'_>, surface: &FaceSurface) -> Result<(
     }
     let pole = matches!(surface, FaceSurface::Cone(_)).then_some(super::CONE_APEX_V);
     let uv = trim.cache.analytic_uv_trim.get_or_init(|| {
+        // The containment queries read a torus in the chart of its sheet.
+        if let FaceSurface::Torus(t) = surface {
+            return super::torus_uv_trim(t, &trim.trim, super::torus_pole(t));
+        }
         super::AnalyticUvTrim::build(
             &trim.trim,
             &|p| surface.project_point(p).unwrap_or((f64::NAN, f64::NAN)),
@@ -1203,6 +1230,126 @@ fn prepare_chart(trim: &PreparedFaceTrim<'_>, surface: &FaceSurface) -> Result<(
         return Err(refused("unresolved periodic ray trim"));
     }
     Ok(())
+}
+
+/// The sheet of a spindle torus a face lies on. At a point of either sheet
+/// `|p - centre|² - (r² - R²) = 2 R s`, with `s = R + r cos(v)` the signed
+/// parallel radius, so this residual's sign names the sheet and its size
+/// bounds the distance from the singular axis.
+struct SpindleSheet {
+    /// `+1` where `s > 0`, `-1` on the sheet across the axis.
+    sign: f64,
+    /// A lower bound on the residual's magnitude over the whole face.
+    clearance: f64,
+}
+
+impl SpindleSheet {
+    // Along a circle the residual is a sinusoid of the circle angle, so its
+    // range over each trimmed arc is closed form. Charge the edge tolerance,
+    // which separates the curve from the surface the trim bounds. The sign
+    // is v-monotone within a sheet, so a boundary that keeps one sign with
+    // a margin confines a non-wrapping chart region, interior included.
+    fn read(topo: &Topology, id: FaceId, t: &ToroidalSurface) -> Result<Self, CheckError> {
+        use std::f64::consts::{PI, TAU};
+        let unresolved = || refused("unresolved spindle torus sheet");
+        let magnitude = |p: Point3| p.0.into_iter().map(f64::abs).fold(0., f64::max);
+        let divider = (t.minor_radius() - t.major_radius()) * (t.minor_radius() + t.major_radius());
+        let face = topo.face(id)?;
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            for oe in topo.wire(wire)?.edges() {
+                let edge = topo.edge(oe.edge())?;
+                let EdgeCurve::Circle(circle) = edge.curve() else {
+                    return Err(unresolved());
+                };
+                let (a, b) = edge
+                    .strict_domain()
+                    .map_err(crate::error::edge_domain_validation)?;
+                let (a, b) = (a.min(b), a.max(b));
+                let vertex = topo
+                    .vertex(edge.start())?
+                    .tolerance()
+                    .max(topo.vertex(edge.end())?.tolerance());
+                let tol = edge.effective_tolerance(vertex);
+                let q = circle.center() - t.center();
+                let radius = circle.radius();
+                let (x, y) = (q.dot(circle.u_axis()), q.dot(circle.v_axis()));
+                let base = q.length_squared() + radius * radius - divider;
+                let amplitude = 2. * radius * x.hypot(y);
+                let phase = y.atan2(x);
+                let at = |angle: f64| amplitude.mul_add((angle - phase).cos(), base);
+                let (mut least, mut most) = (at(a).min(at(b)), at(a).max(at(b)));
+                if b - a >= TAU || (phase - a).rem_euclid(TAU) <= b - a {
+                    most = base + amplitude;
+                }
+                if b - a >= TAU || (phase + PI - a).rem_euclid(TAU) <= b - a {
+                    least = base - amplitude;
+                }
+                let reach = q.length() + radius;
+                let placed =
+                    16. * f64::EPSILON * (magnitude(circle.center()) + magnitude(t.center()));
+                let error = 2. * reach * (tol + placed)
+                    + tol * tol
+                    + 64.
+                        * f64::EPSILON
+                        * (reach * reach + divider.abs() + amplitude * (1. + a.abs() + b.abs()));
+                lo = lo.min(least - error);
+                hi = hi.max(most + error);
+            }
+        }
+        if !(lo.is_finite() && hi.is_finite()) {
+            return Err(unresolved());
+        }
+        if lo > 0. {
+            Ok(Self {
+                sign: 1.,
+                clearance: lo,
+            })
+        } else if hi < 0. {
+            Ok(Self {
+                sign: -1.,
+                clearance: -hi,
+            })
+        } else {
+            Err(unresolved())
+        }
+    }
+
+    // The exact root lies in the contact's window. Charge its width and the
+    // rounding of the reconstructed point, so a resolved sign is the root's.
+    // Near the axis, where the sheets meet, a face clear of it has no root.
+    fn holds(
+        &self,
+        ray: &Ray,
+        t: &ToroidalSurface,
+        contact: &LineTorusContact,
+    ) -> Result<bool, CheckError> {
+        let magnitude = |p: Point3| p.0.into_iter().map(f64::abs).fold(0., f64::max);
+        let point = ray.origin + ray.unit * contact.t;
+        let d = point - t.center();
+        let divider = (t.minor_radius() - t.major_radius()) * (t.minor_radius() + t.major_radius());
+        let residual = d.length_squared() - divider;
+        let delta = (contact.t_hi - contact.t_lo).abs()
+            + 16.
+                * f64::EPSILON
+                * (magnitude(ray.origin)
+                    + contact.t.abs()
+                    + magnitude(point)
+                    + magnitude(t.center()));
+        let error = 2. * d.length() * delta
+            + delta * delta
+            + 8. * f64::EPSILON * (d.length_squared() + divider.abs());
+        if !residual.is_finite() || !error.is_finite() {
+            return Err(refused("unresolved spindle torus sheet"));
+        }
+        if residual.abs() > error {
+            return Ok((residual > 0.) == (self.sign > 0.));
+        }
+        if self.clearance > 2. * error {
+            return Ok(false);
+        }
+        Err(refused("unresolved spindle torus sheet"))
+    }
 }
 
 /// A positive-weight rational Bézier in coordinates relative to the axis
@@ -2348,6 +2495,53 @@ fn rational_wall_keeps_the_short_endpoint_factor() -> Result<(), CheckError> {
     assert_eq!(pieces.len(), 1);
     assert!((pieces[0][0].point.z() - 0.5).abs() <= f64::EPSILON);
     assert!((pieces[0][1].point.z() - 1.).abs() <= f64::EPSILON);
+    Ok(())
+}
+
+// The sheet of a spindle root is read from its whole window. Near the axis,
+// where the sheets meet, only the face's own clearance may reject it.
+#[cfg(test)]
+#[test]
+fn spindle_sheet_is_read_from_the_whole_root_window() -> Result<(), CheckError> {
+    let t = ToroidalSurface::new(Point3::new(0., 0., 0.), 0.3, 2.)?;
+    let ray = Ray::new(Point3::new(1., 0., -5.), Vec3::new(0., 0., 1.))?;
+    let contact = |t_lo: f64, t_hi: f64| LineTorusContact {
+        t: t_lo.midpoint(t_hi),
+        t_lo,
+        t_hi,
+        kind: ContactKind::Transversal,
+        resolved: true,
+        roots: 1,
+    };
+    // At x = 1 the positive sheet is at z = ±sqrt(4 - 0.7²), the other at
+    // ±sqrt(4 - 1.3²). The residual is 2 R s = ±0.6.
+    let outer = 5. - (4_f64 - 0.49).sqrt();
+    let inner = 5. - (4_f64 - 1.69).sqrt();
+    let positive = SpindleSheet {
+        sign: 1.,
+        clearance: 0.1,
+    };
+    let negative = SpindleSheet {
+        sign: -1.,
+        clearance: 0.1,
+    };
+    assert!(positive.holds(&ray, &t, &contact(outer, outer))?);
+    assert!(!negative.holds(&ray, &t, &contact(outer, outer))?);
+    assert!(!positive.holds(&ray, &t, &contact(inner, inner))?);
+    assert!(negative.holds(&ray, &t, &contact(inner, inner))?);
+    // A window reaching across both sheets does not name one.
+    assert!(positive.holds(&ray, &t, &contact(outer, inner)).is_err());
+    // A root at the singular point, where 2 R s vanishes, is off a face
+    // that keeps clear of the axis by more than its window, else refused.
+    let axial = Ray::new(Point3::new(0., 0., -5.), Vec3::new(0., 0., 1.))?;
+    let cusp = 5. - (4_f64 - 0.09).sqrt();
+    let near = contact(cusp - 1e-12, cusp + 1e-12);
+    assert!(!positive.holds(&axial, &t, &near)?);
+    let tight = SpindleSheet {
+        sign: 1.,
+        clearance: 1e-12,
+    };
+    assert!(tight.holds(&axial, &t, &near).is_err());
     Ok(())
 }
 
