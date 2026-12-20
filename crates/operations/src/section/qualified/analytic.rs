@@ -1574,7 +1574,7 @@ impl Cut {
 
     // Even reversible floating-point scaling can hide a tilt through
     // a cap. Test collinearity before normalizing the supplied direction.
-    fn exactly_parallel(&self, axis: Vec3) -> bool {
+    pub(super) fn exactly_parallel(&self, axis: Vec3) -> bool {
         let n = self.supplied_normal;
         remus_math::analytic_intersection::certified_on_axis(
             Point3::new(n.x(), n.y(), n.z()),

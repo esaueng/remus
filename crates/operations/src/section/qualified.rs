@@ -16,6 +16,7 @@ use crate::OperationsError;
 
 mod analytic;
 mod planar;
+mod spline;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +33,8 @@ fn unsupported(reason: &str) -> OperationsError {
 ///
 /// Includes coplanar faces. A miss or isolated contact has zero area.
 /// Integrates lines and conics analytically, including holes and cavities.
+/// Qualified polynomial spline prisms also support area-only cuts transverse
+/// to their generators, including cuts clipped by both caps.
 /// Oblique cuts of capped half tori use adaptive quadrature on the quartic.
 ///
 /// # Errors
@@ -46,6 +49,9 @@ pub fn solid_section_area(
     let plane = Cut::new(origin, normal)?;
     if let Some(section) = plane.half_torus(topo, solid)? {
         return section.area();
+    }
+    if let Some(area) = plane.spline_prism_area(topo, solid)? {
+        return Ok(area);
     }
     let loops = plane.boundary(topo, solid)?.outlines()?;
     let mut area = 0.0;
