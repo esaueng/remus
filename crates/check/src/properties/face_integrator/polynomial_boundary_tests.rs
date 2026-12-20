@@ -340,6 +340,97 @@ fn rational_boundaries_converge_on_an_extrapolated_shoelace_area() {
 }
 
 #[test]
+fn a_distant_light_pole_must_not_erase_the_active_trim() {
+    // With a first weight of 2^-60, the denominator on this trim
+    // differs from t(2-t) by at most 2^-62. Up to that perturbation
+    // the arc is x = 1-y + y²/(4(1-y)) and the chord is x = 1-y/2.
+    // Integrate their difference from y=0 to 2/3.
+    let expected = 1.0 / 3.0 - 3.0_f64.ln() / 4.0;
+    let d = 2.0_f64.powi(60);
+    let curve = NurbsCurve::new(
+        2,
+        vec![0., 0., 0., 1., 1., 1.],
+        vec![
+            Point3::new(d, 0., 5.),
+            Point3::new(0., 1., 5.),
+            Point3::new(1., 0., 5.),
+        ],
+        vec![d.recip(), 1., 1.],
+    )
+    .unwrap();
+    for reverse in [false, true] {
+        let (topo, face) = capped_curve(curve.clone(), (0.5, 1.), reverse);
+        let area = planar_face_exact_area(&topo, face)
+            .unwrap()
+            .expect("resolved trim");
+        assert!((area - expected).abs() < 1e-12, "{area} vs {expected}");
+
+        // On the full domain almost all the x variation is packed
+        // into the first few parameter ulps. The adaptive rule must
+        // decline this range rather than integrate a spurious line.
+        let (full, cap) = capped_curve(curve.clone(), (0., 1.), reverse);
+        assert!(planar_face_exact_area(&full, cap).unwrap().is_none());
+    }
+}
+
+#[test]
+fn rational_conic_cap_retains_its_area_after_rigid_placement() {
+    // The quadratic with controls (-1,0), (0,1), (1,0) and weights
+    // (1,2,1) has x = 2v/(3-v²), y = 2(1-v²)/(3-v²), -1 <= v <= 1.
+    // Closing it along y = 0 gives integral (y dx - x dy)/2 =
+    // integral 2(1+v²)/(3-v²)² dv.
+    let expected = (4.0 - 2.0 * 2.0_f64.acosh() / 3.0_f64.sqrt()) / 3.0;
+    for (center, x, y) in [
+        (
+            Point3::new(0.0, 0.0, 5.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ),
+        (
+            Point3::new(256.0, -128.0, 64.0),
+            Vec3::new(0.6, 0.8, 0.0),
+            Vec3::new(-0.64, 0.48, 0.6),
+        ),
+    ] {
+        let normal = x.cross(y);
+        let curve = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![center - x, center + y, center + x],
+            vec![1.0, 2.0, 1.0],
+        )
+        .unwrap();
+        let area = |trim, reverse| {
+            let (mut topo, face) = capped_curve(curve.clone(), trim, reverse);
+            topo.face_mut(face)
+                .unwrap()
+                .set_surface(FaceSurface::Plane {
+                    normal,
+                    d: (center - Point3::new(0.0, 0.0, 0.0)).dot(normal),
+                });
+            planar_face_exact_area(&topo, face)
+        };
+        for trim in [(-0.1, 1.0), (0.0, 1.1), (0.5, 0.5)] {
+            assert!(matches!(
+                area(trim, false),
+                Err(CheckError::ValidationFailed(_))
+            ));
+        }
+        // The half arc closes along its own chord, cutting off the
+        // triangle of base 1 and height 2/3 below that chord.
+        for (trim, want) in [
+            ((0.0, 1.0), expected),
+            ((0.5, 0.0), expected / 2.0 - 1.0 / 3.0),
+        ] {
+            for reverse in [false, true] {
+                let got = area(trim, reverse).unwrap().expect("a resolved conic");
+                assert!((got - want).abs() < 1e-12, "{got} vs {want}");
+            }
+        }
+    }
+}
+
+#[test]
 fn an_extreme_rational_weight_refuses_or_converges_but_never_misreads() {
     // A 1e6 weight packs the curve's turn into a sliver of its parameter;
     // the rule may refuse it (the face keeps its sampled fallback) but must
@@ -531,6 +622,38 @@ fn planar_polynomial_contributions_chain_position_equal_distinct_vertices() {
             assert!(
                 (actual - expected).abs() < 1e-11,
                 "reverse_storage={reverse_storage}: {actual} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn quintic_cap_keeps_its_equal_area_under_translation() {
+    // At this shape parameter the right-angle quintic cuts off
+    // 1 - π/4 from the unit square. The closing chord removes half
+    // the square, leaving π/4 - 1/2 between the chord and the curve.
+    let u = 1.525_212_404_587_439_6_f64;
+    let w = (u + u.recip()) / 5.;
+    let mix = 1. / (1. + u.recip().powi(2));
+    for d in [0., 256., 16384.] {
+        let p = Point3::new(d, -d, 5.);
+        let x = Vec3::new(1., 0., 0.);
+        let y = Vec3::new(0., 1., 0.);
+        let curve = NurbsCurve::new(
+            5,
+            vec![0., 0., 0., 0., 0., 0., 1., 1., 1., 1., 1., 1.],
+            vec![p + x, p + x * mix, p, p, p + y * mix, p + y],
+            vec![1., w, 0.1, 0.1, w, 1.],
+        )
+        .unwrap();
+        for reverse in [false, true] {
+            let (t, face) = capped_curve(curve.clone(), (0., 1.), reverse);
+            let area = planar_face_exact_area(&t, face)
+                .unwrap()
+                .expect("resolved quintic");
+            assert!(
+                (area - (std::f64::consts::FRAC_PI_4 - 0.5)).abs() < 1e-11,
+                "{area} at {d}"
             );
         }
     }
