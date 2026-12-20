@@ -1,16 +1,18 @@
 //! Intersections of analytic carriers with qualified trims.
 
+mod half_torus;
+
 use remus_geometry::convert::circle_to_nurbs;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::surfaces::{ConicalSurface, CylindricalSurface, SphericalSurface, ToroidalSurface};
 use remus_topology::edge::EdgeId;
 use remus_topology::sphere_trim::circular_sphere_equator_partition;
-use remus_topology::wire::OrientedEdge;
+use remus_topology::wire::{OrientedEdge, WireId};
 
 use super::{
     BOTH, Circle3D, CompactSort, Conic, Cut, EdgeCurve, Ellipse3D, Face, FaceId, FaceSurface,
-    HashMap, Limits, OutlineArc, Point3, Result, Span, TAU, Tolerance, Topology, Vec3, curved,
-    cylinder, dot_normal_point, side, torus_circles, unsupported,
+    HashMap, Limits, LoopOutline, OutlineArc, Point3, Result, Span, TAU, Tolerance, Topology, Vec3,
+    curved, cylinder, dot_normal_point, side, torus_circles, unsupported,
 };
 
 impl Span {
@@ -456,9 +458,9 @@ impl Cut {
             let z = self.planar_height(rim.circle.center())?;
             if tilt <= 32. * f64::EPSILON {
                 if partial {
-                    if z == 0. && self.loft_direction(axis) {
+                    if z == 0. && self.exactly_parallel(axis) {
                         for arc in boundary.arcs.iter().filter(|arc| arc.rim == i) {
-                            if !self.loft_direction(arc.circle.normal()) {
+                            if !self.exactly_parallel(arc.circle.normal()) {
                                 return Err(unsupported("unresolved partial spherical rim"));
                             }
                             shared.push(arc);
@@ -476,7 +478,7 @@ impl Cut {
                 let parallel = Self::new(rim.circle.center(), axis)?.normal;
                 let through_center = self.origin == rim.circle.center()
                     && (parallel == self.normal || parallel == -self.normal);
-                let coincident = through_center || (z == 0. && self.loft_direction(axis));
+                let coincident = through_center || (z == 0. && self.exactly_parallel(axis));
                 if !coincident && z.abs() <= tilt * rim.circle.radius() {
                     return Err(unsupported("unresolved sphere rim side"));
                 }
@@ -809,6 +811,19 @@ impl Cut {
         cone: &ConicalSurface,
         limits: &mut Limits,
     ) -> Result<()> {
+        // Keep the complete band's cap and apex rules. A split rim,
+        // oblique trim or inner wire needs the full trim arrangement.
+        if !face.inner_wires().is_empty() {
+            return self.trimmed_cone(topo, face, cone, limits);
+        }
+        for oe in topo.wire(face.outer_wire())?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            if matches!(edge.curve(), EdgeCurve::Ellipse(_))
+                || (matches!(edge.curve(), EdgeCurve::Circle(_)) && !edge.is_closed())
+            {
+                return self.trimmed_cone(topo, face, cone, limits);
+            }
+        }
         let (low, high) = cone_band(topo, face, cone)?;
         let apex = cone.apex();
         let axis = cone.axis();
@@ -834,13 +849,222 @@ impl Cut {
             }
             return Ok(());
         }
+        let Some(curve) = curved::cone_conic(
+            cone,
+            self.normal,
+            dot_normal_point(self.normal, self.origin),
+        ) else {
+            // An open section of the infinite cone can miss the entire
+            // finite wall. Its convex hull lies between the apex and the
+            // larger rim. Project both radial axes onto the cut normal.
+            // Bound the resulting sinusoid by its amplitude, including roundoff
+            // at the virtual apex, and require strict separation at both.
+            let radius = high / cone.half_angle().tan();
+            let extent = radius
+                * self
+                    .normal
+                    .dot(cone.x_axis())
+                    .hypot(self.normal.dot(cone.y_axis()));
+            let margin = Tolerance::new().linear
+                + self.height_roundoff(apex)
+                + 64. * f64::EPSILON * (h.abs() + high + radius);
+            if h.abs() > margin && h.signum() * axial.mul_add(high, h) > extent + margin {
+                return Ok(());
+            }
+            return Err(unsupported("unresolved or open conic section"));
+        };
+        self.clip_band(&curve, apex, axis, (low, high), (topo, face), limits)
+    }
+
+    fn cone_trim(
+        &self,
+        topo: &Topology,
+        wid: WireId,
+        cone: &ConicalSurface,
+    ) -> Result<LoopOutline> {
+        let refuse = || unsupported("unqualified conical trim");
+        let tol = Tolerance::new().linear;
+        let axis = cone.axis();
+        let wire = topo.wire(wid)?;
+        if !wire.is_closed() || wire.edges().is_empty() {
+            return Err(refuse());
+        }
+        let mut lines = HashMap::new();
+        for (i, oe) in wire.edges().iter().enumerate() {
+            let edge = topo.edge(oe.edge())?;
+            let next = wire.edges()[(i + 1) % wire.edges().len()];
+            if oe.oriented_end(edge) != next.oriented_start(topo.edge(next.edge())?) {
+                return Err(refuse());
+            }
+            let (lo, hi) = crate::authoritative_edge_domain(edge, "conical section trim")?;
+            let a = topo.vertex(edge.start())?.point();
+            let b = topo.vertex(edge.end())?.point();
+            match edge.curve() {
+                EdgeCurve::Line => {
+                    // The whole segment must follow one positive generator.
+                    let d = (b - a).normalize()?;
+                    for p in [a, b] {
+                        let w = p - cone.apex();
+                        if !w.length().is_finite()
+                            || w.cross(d).length() > tol
+                            || (w.cross(axis).length() - w.dot(axis) / cone.half_angle().tan())
+                                .abs()
+                                > tol
+                        {
+                            return Err(refuse());
+                        }
+                    }
+                    if let Some((forward, _, _)) = lines.remove(&oe.edge()) {
+                        if forward == oe.is_forward() {
+                            return Err(refuse());
+                        }
+                    } else {
+                        lines.insert(oe.edge(), (oe.is_forward(), a, b));
+                    }
+                }
+                EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => {
+                    if !a.0.into_iter().chain(b.0).all(f64::is_finite)
+                        || (edge.curve().evaluate_with_endpoints(lo, a, b) - a).length() > tol
+                        || (edge.curve().evaluate_with_endpoints(hi, a, b) - b).length() > tol
+                        || (!edge.is_closed()
+                            && ((hi - lo).abs() >= TAU - 1e-9
+                                || self.height(a).abs().min(self.height(b).abs()) <= tol))
+                    {
+                        return Err(refuse());
+                    }
+                }
+                EdgeCurve::NurbsCurve(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+                    return Err(refuse());
+                }
+            }
+        }
+        let mut trim = LoopOutline::of(topo, wid, axis);
+        if trim.arcs.is_empty() {
+            return Err(refuse());
+        }
+        // Opposite uses of one seam cancel. Single generators bound
+        // actual patches and must partition the section.
+        trim.lines = lines.into_values().map(|(_, a, b)| (a, b)).collect();
+        Ok(trim)
+    }
+
+    // On a trimmed wall the rim heights no longer delimit the face.
+    // Partition a closed section at all transverse trim crossings and
+    // classify its open intervals in the axial projection.
+    fn trimmed_cone(
+        &self,
+        topo: &Topology,
+        face: &Face,
+        cone: &ConicalSurface,
+        limits: &mut Limits,
+    ) -> Result<()> {
+        let refuse = || unsupported("unresolved conical trim");
+        let tol = Tolerance::new().linear;
+        let axis = cone.axis();
+        // The quadratic represents both nappes. If the apex is clear and
+        // every positive generator heads strictly farther from the plane,
+        // no point on the trimmed wall can lie on the computed ellipse.
+        let h = self.height(cone.apex());
+        let slope = 1. / cone.half_angle().tan();
+        let radial = self
+            .normal
+            .dot(cone.x_axis())
+            .hypot(self.normal.dot(cone.y_axis()));
+        if h.is_finite()
+            && h.abs() > tol + self.height_roundoff(cone.apex())
+            && h.signum() * self.normal.dot(axis)
+                > radial * slope.abs() + 64. * f64::EPSILON * (1. + slope.abs())
+        {
+            return Ok(());
+        }
         let curve = curved::cone_conic(
             cone,
             self.normal,
             dot_normal_point(self.normal, self.origin),
         )
-        .ok_or_else(|| unsupported("unresolved or open conic section"))?;
-        self.clip_band(&curve, apex, axis, (low, high), (topo, face), limits)
+        .ok_or_else(refuse)?;
+        let full = Span::conic(&curve, 0., TAU);
+        cone_arc(cone, full.arc.as_ref().ok_or_else(refuse)?)?;
+        let mut events = Vec::new();
+        let mut crossing = |p| {
+            let angle = curve.project(p);
+            if !angle.is_finite() || (curve.evaluate(angle) - p).length() > tol {
+                return Err(refuse());
+            }
+            events.push(angle);
+            Ok(())
+        };
+        let mut trims = Vec::new();
+        for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            let mut trim = self.cone_trim(topo, wid, cone)?;
+            for &(a, b) in &trim.lines {
+                let (ha, hb) = (self.height(a), self.height(b));
+                if !ha.is_finite() || !hb.is_finite() || ha.abs().min(hb.abs()) <= tol {
+                    return Err(refuse());
+                }
+                if side(ha) != side(hb) {
+                    crossing(a + (b - a) * (ha / (ha - hb)))?;
+                }
+            }
+            for arc in &mut trim.arcs {
+                cone_arc(cone, arc)?;
+                let x = arc.major.dot(self.normal);
+                let y = arc.minor.dot(self.normal);
+                let amplitude = x.hypot(y);
+                let height = self.height(arc.center);
+                if !height.is_finite()
+                    || !amplitude.is_finite()
+                    || (height.abs() - amplitude).abs() <= tol + self.height_roundoff(arc.center)
+                {
+                    return Err(unsupported("tangent or coincident conical trim"));
+                }
+                if height.abs() < amplitude {
+                    let phase = y.atan2(x);
+                    let half = (-height / amplitude).acos();
+                    for t in [phase - half, phase + half] {
+                        if arc.holds(t) {
+                            crossing(arc.at(t))?;
+                        }
+                    }
+                }
+                // Dual basis of the projected axes. LoopOutline's angular
+                // and crossing tests already ignore the axial component
+                // of points and tangents when given the cone axis.
+                let n = arc.major.cross(arc.minor);
+                let det = n.dot(axis);
+                if det.abs() <= Tolerance::new().angular * n.length() {
+                    return Err(refuse());
+                }
+                arc.u = arc.minor.cross(axis) * (1. / det);
+                arc.v = axis.cross(arc.major) * (1. / det);
+            }
+            trims.push(trim);
+        }
+        let inside = |p| trims.iter().filter(|trim| trim.contains(p, axis)).count() % 2 == 1;
+        if events.is_empty() {
+            if inside(full.middle()) {
+                limits.push(full, BOTH);
+            }
+            return Ok(());
+        }
+        if !events.len().is_multiple_of(2) {
+            return Err(refuse());
+        }
+        events.compact_sort_by(f64::total_cmp);
+        events.push(events[0] + TAU);
+        let mut previous = None;
+        for pair in events.windows(2) {
+            let span = Span::conic(&curve, pair[0], pair[1]);
+            let keep = inside(span.middle());
+            if (span.b - span.a).length() <= tol || previous == Some(keep) {
+                return Err(refuse());
+            }
+            previous = Some(keep);
+            if keep {
+                limits.push(span, BOTH);
+            }
+        }
+        Ok(())
     }
 
     // A parallel cut sees two circular rims, or one rim and the apex.
@@ -944,6 +1168,28 @@ impl Cut {
     }
 }
 
+// A cone's positive nappe projects one-to-one along its axis. First
+// check the entire trim carrier, not just its ends. For w = c + u cos t
+// + v sin t, bound each harmonic of F(w) = z² - sin²(a) |w|². Dividing
+// by sin(a) cos(a) z bounds the radial error at the same height.
+fn cone_arc(cone: &ConicalSurface, arc: &OutlineArc) -> Result<()> {
+    let axis = cone.axis();
+    let (s, c) = cone.half_angle().sin_cos();
+    let (w, u, v) = (arc.center - cone.apex(), arc.major, arc.minor);
+    let form = |x: Vec3, y: Vec3| x.dot(axis).mul_add(y.dot(axis), -s * s * x.dot(y));
+    let (uu, vv) = (form(u, u), form(v, v));
+    let low = w.dot(axis) - u.dot(axis).hypot(v.dot(axis));
+    let bound = (form(w, w) + 0.5 * (uu + vv)).abs()
+        + 2. * form(w, u).hypot(form(w, v))
+        + (0.5 * (uu - vv)).hypot(form(u, v))
+        + 64. * f64::EPSILON * (w.length_squared() + u.length_squared() + v.length_squared());
+    let tol = Tolerance::new().linear;
+    if !bound.is_finite() || !low.is_finite() || low <= tol || bound > tol * s * c * low {
+        return Err(unsupported("unqualified conical arc"));
+    }
+    Ok(())
+}
+
 // A pointed cone has one full circular rim and a doubled seam ending
 // at the apex. A frustum has a second full rim at that seam's other end.
 fn cone_band(topo: &Topology, face: &Face, cone: &ConicalSurface) -> Result<(f64, f64)> {
@@ -1040,7 +1286,7 @@ impl Cut {
         let axis = *axis;
         if axis != -*opposite
             || !axis.0.into_iter().all(f64::is_finite)
-            || !self.loft_direction(axis)
+            || !self.exactly_parallel(axis)
         {
             return Err(unsupported("expected a cut parallel to both loft caps"));
         }
@@ -1131,7 +1377,7 @@ impl Cut {
 
     // Even reversible floating-point scaling can hide a tilt through
     // a cap. Test collinearity before normalizing the supplied direction.
-    fn loft_direction(&self, axis: Vec3) -> bool {
+    fn exactly_parallel(&self, axis: Vec3) -> bool {
         let n = self.supplied_normal;
         remus_math::analytic_intersection::certified_on_axis(
             Point3::new(n.x(), n.y(), n.z()),

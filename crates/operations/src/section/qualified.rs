@@ -32,6 +32,7 @@ fn unsupported(reason: &str) -> OperationsError {
 ///
 /// Includes coplanar faces. A miss or isolated contact has zero area.
 /// Integrates lines and conics analytically, including holes and cavities.
+/// Oblique cuts of capped half tori use adaptive quadrature on the quartic.
 ///
 /// # Errors
 /// Returns an error for invalid input or an unqualified cut, including
@@ -43,6 +44,9 @@ pub fn solid_section_area(
     normal: Vec3,
 ) -> std::result::Result<f64, OperationsError> {
     let plane = Cut::new(origin, normal)?;
+    if let Some(section) = plane.half_torus(topo, solid)? {
+        return section.area();
+    }
     let loops = plane.boundary(topo, solid)?.outlines()?;
     let mut area = 0.0;
     for (i, outline) in loops.iter().enumerate() {
@@ -84,9 +88,11 @@ pub fn solid_section_curves(
             reason: "section tolerance must be finite and positive".into(),
         });
     }
-    Cut::new(origin, normal)?
-        .boundary(topo, solid)?
-        .sample(tolerance)
+    let plane = Cut::new(origin, normal)?;
+    if let Some(section) = plane.half_torus(topo, solid)? {
+        return section.sample(tolerance);
+    }
+    plane.boundary(topo, solid)?.sample(tolerance)
 }
 
 struct Cut {
