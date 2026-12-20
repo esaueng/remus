@@ -387,6 +387,215 @@ fn complete_sphere_circle_certificate_rejects_false_native_authority() {
     }
 }
 
+mod spline_containment {
+    //! Exact Boolean operations with a placed, strictly extruded periodic spline.
+    use crate::{
+        OperationsError,
+        boolean::{BooleanOp, BooleanQuality, boolean_with_context},
+        extrude::extrude_preserving_curves,
+        primitives::make_box,
+        transform::transform_solid,
+    };
+    use remus_math::{
+        context::{FallbackPolicy, OperationContext},
+        mat::Mat4,
+        nurbs::{NurbsCurve, decompose::curve_to_bezier_segments},
+        vec::{Point3, Vec3},
+    };
+    use remus_topology::{
+        Topology,
+        edge::{Edge, EdgeCurve},
+        face::{Face, FaceSurface},
+        solid::SolidId,
+        vertex::Vertex,
+        wire::{OrientedEdge, Wire},
+    };
+
+    fn prism(t: &mut Topology, degree: usize, base_weights: [f64; 4]) -> SolidId {
+        let mut points = [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)]
+            .map(|(x, y)| Point3::new(x, y, 0.))
+            .to_vec();
+        points.extend_from_within(..degree);
+        let knots = (0..=points.len() + degree).map(|i| i as f64).collect();
+        let mut weights = base_weights.to_vec();
+        weights.extend_from_within(..degree);
+        let spline = NurbsCurve::new(degree, knots, points, weights).unwrap();
+        let spans = curve_to_bezier_segments(&spline).unwrap();
+        let vertices: Vec<_> = spans
+            .iter()
+            .map(|c| t.add_vertex(Vertex::new(c.control_points()[0], 1e-7)))
+            .collect();
+        let edges = spans
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let domain = c.domain();
+                let mut e = Edge::new(
+                    vertices[i],
+                    vertices[(i + 1) % vertices.len()],
+                    EdgeCurve::NurbsCurve(c),
+                );
+                e.set_trim(Some(domain));
+                OrientedEdge::new(t.add_edge(e), true)
+            })
+            .collect();
+        let w = t.add_wire(Wire::new(edges, true).unwrap());
+        let normal = Vec3::new(0., 0., 1.);
+        let f = t.add_face(Face::new(w, vec![], FaceSurface::Plane { normal, d: 0. }));
+        extrude_preserving_curves(t, f, normal, 3.).unwrap()
+    }
+
+    fn placed(t: &mut Topology, degree: usize, half: f64) -> (SolidId, SolidId) {
+        let a = prism(t, degree, [1.; 4]);
+        let b = make_box(t, 2. * half, 2. * half, 5.).unwrap();
+        let m = Mat4::rotation_x(0.74) * Mat4::rotation_z(0.68);
+        transform_solid(t, a, &m).unwrap();
+        transform_solid(t, b, &(m * Mat4::translation(-half, -half, -1.))).unwrap();
+        (a, b)
+    }
+
+    fn check_contained(degree: usize, area: f64) {
+        let mut t = Topology::new();
+        let (a, b) = placed(&mut t, degree, 1.2);
+        let volume = area * 3.;
+        let ctx = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+        let result = boolean_with_context(&mut t, BooleanOp::Cut, a, b, &ctx);
+        assert!(
+            matches!(result, Err(OperationsError::EmptyResult { .. })),
+            "{result:?}"
+        );
+        for (op, left, right, expected) in [
+            (BooleanOp::Intersect, a, b, volume),
+            (BooleanOp::Intersect, b, a, volume),
+            (BooleanOp::Fuse, a, b, 28.8),
+            (BooleanOp::Fuse, b, a, 28.8),
+            (BooleanOp::Cut, b, a, 28.8 - volume),
+        ] {
+            let out = boolean_with_context(&mut t, op, left, right, &ctx).unwrap();
+            assert_eq!(out.quality, BooleanQuality::Exact);
+            let report = remus_check::validate::validate_solid(
+                &t,
+                out.solid,
+                &remus_check::validate::ValidateOptions::default(),
+            )
+            .unwrap();
+            assert!(report.issues.is_empty(), "{report:?}");
+            let measured = remus_check::properties::solid_volume(
+                &t,
+                out.solid,
+                &remus_check::properties::PropertiesOptions::default(),
+            )
+            .unwrap();
+            assert!(
+                (measured - expected).abs() < 1e-8,
+                "{op:?}: {measured} vs {expected}"
+            );
+            let faces = remus_topology::explorer::solid_faces(&t, out.solid).unwrap();
+            let walls = faces
+                .into_iter()
+                .filter(|&f| {
+                    let surface = t.face(f).unwrap().surface();
+                    matches!(surface, FaceSurface::Nurbs(s) if s.degree_v() == degree)
+                })
+                .count();
+            assert_eq!(walls, if op == BooleanOp::Fuse { 0 } else { 4 });
+            assert_eq!(
+                t.solid(out.solid).unwrap().inner_shells().len(),
+                usize::from(op == BooleanOp::Cut)
+            );
+        }
+    }
+
+    #[test]
+    fn quadratic_in_tilted_box() {
+        // The parabola between successive side midpoints removes a sixth
+        // of a unit square at each corner.
+        check_contained(2, 4. - 4. / 6.);
+    }
+
+    #[test]
+    fn cubic_in_tilted_box() {
+        // The right span is (2/3+t-t², -2/3+t+t²-2t³/3), 0 <= t <= 1.
+        // Four rotated copies give 2 integral(x y' - y x') = 122/45.
+        check_contained(3, 122. / 45.);
+    }
+
+    #[test]
+    fn rational_prism_in_rotated_half_spaces() {
+        let mut t = Topology::new();
+        let a = prism(&mut t, 2, [1., 1.5, 2., 1.5]);
+        let b = make_box(&mut t, 2.4, 2.4, 5.).unwrap();
+        let m = Mat4::rotation_x(0.74) * Mat4::rotation_z(0.68);
+        transform_solid(&mut t, a, &m).unwrap();
+        transform_solid(&mut t, b, &(m * Mat4::translation(-1.2, -1.2, -1.))).unwrap();
+        let tol = remus_math::tolerance::Tolerance::new();
+        let classifier =
+            remus_algo::classifier::try_build_analytic_classifier_with_tolerance(&t, b, tol)
+                .unwrap();
+        let remus_algo::classifier::AnalyticClassifier::ConvexPolyhedron { planes } = &classifier
+        else {
+            panic!("expected rotated planes");
+        };
+        assert!(
+            super::super::certify_spline_inside_polyhedron(&t, a, planes, tol.linear).is_some()
+        );
+        assert!(super::certified_containment(
+            &t,
+            a,
+            b,
+            None,
+            Some(&classifier),
+            tol,
+            true
+        ));
+    }
+
+    #[test]
+    fn distant_oblique_pole_needs_a_resolved_clearance() {
+        let mut t = Topology::new();
+        let a = prism(&mut t, 2, [1.; 4]);
+        let shift = 2e7;
+        transform_solid(&mut t, a, &Mat4::translation(shift, shift, 0.)).unwrap();
+        let n = Vec3::new(0.6, 0.8, 0.);
+        // The pole (1,1) attains the largest projection on this axis.
+        let support = n.dot(Vec3::new(shift + 1., shift + 1., 0.));
+        let linear = remus_math::tolerance::Tolerance::new().linear;
+        let close = support + 1.5 * linear;
+        assert!(close - support > linear);
+        let prove = |d| super::super::certify_spline_inside_polyhedron(&t, a, &[(n, d)], linear);
+        assert!(prove(close).is_none());
+        assert!(prove(support + 4. * linear).is_some());
+    }
+
+    #[test]
+    fn cubic_protrudes_between_interior_vertices() {
+        // All vertices have both coordinates at ±2/3, yet at t=1/2
+        // the right span reaches x=11/12, outside the box.
+        let mut t = Topology::new();
+        let (a, b) = placed(&mut t, 3, 0.8);
+        let tol = remus_math::tolerance::Tolerance::new();
+        let classifier =
+            remus_algo::classifier::try_build_analytic_classifier_with_tolerance(&t, b, tol)
+                .unwrap();
+        assert!(
+            remus_topology::explorer::solid_vertices(&t, a)
+                .unwrap()
+                .iter()
+                .all(|&v| classifier.classify(t.vertex(v).unwrap().point(), tol)
+                    == Some(remus_algo::FaceClass::Inside))
+        );
+        assert!(!super::certified_containment(
+            &t,
+            a,
+            b,
+            None,
+            Some(&classifier),
+            tol,
+            false
+        ));
+    }
+}
+
 #[test]
 fn sphere_cylinder_containment_requires_complete_non_inverted_carriers() {
     use crate::primitives::{make_cylinder, make_sphere};

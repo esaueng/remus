@@ -5437,6 +5437,77 @@ fn sphere_cylinder_enclosure_candidate(
         && high < z_max - margin
 }
 
+/// A rotated container can exclude corners of a world-axis box around a
+/// spline, even when it contains every pole. Test the actual control hulls
+/// against the qualified polyhedron's half-spaces. Positive weights and
+/// ordered knots put each curve and surface in its hull. Planar patches
+/// are enclosed by their complete boundary, including any inner wires.
+///
+/// This second certificate is strict even for a non-strict query. Charge
+/// the rounding of the three products, additions and subtraction against
+/// the clearance, and keep undecided readings out of the shortcut.
+fn certify_spline_inside_polyhedron(
+    topo: &Topology,
+    inner: SolidId,
+    planes: &[(Vec3, f64)],
+    linear: f64,
+) -> Option<()> {
+    let inside = |p: Point3| {
+        let v = Vec3::new(p.x(), p.y(), p.z());
+        planes.iter().all(|&(n, d)| {
+            let magnitude =
+                (n.x() * v.x()).abs() + (n.y() * v.y()).abs() + (n.z() * v.z()).abs() + d.abs();
+            d - n.dot(v) > linear + 16.0 * f64::EPSILON * magnitude
+        })
+    };
+    let mut has_spline_wall = false;
+    for fid in remus_topology::explorer::solid_faces(topo, inner).ok()? {
+        match topo.face(fid).ok()?.surface() {
+            FaceSurface::Plane { .. } => {}
+            FaceSurface::Nurbs(s) => {
+                s.validate().ok()?;
+                if !s.knots_u().is_sorted()
+                    || !s.knots_v().is_sorted()
+                    || !s.control_points().iter().flatten().copied().all(inside)
+                {
+                    return None;
+                }
+                has_spline_wall = true;
+            }
+            FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => return None,
+        }
+    }
+    if !has_spline_wall {
+        return None;
+    }
+    for eid in remus_topology::explorer::solid_edges(topo, inner).ok()? {
+        let e = topo.edge(eid).ok()?;
+        if !inside(topo.vertex(e.start()).ok()?.point())
+            || !inside(topo.vertex(e.end()).ok()?.point())
+        {
+            return None;
+        }
+        match e.curve() {
+            EdgeCurve::Line => {}
+            EdgeCurve::NurbsCurve(c) => {
+                c.validate().ok()?;
+                if !c.knots().is_sorted() || !c.control_points().iter().copied().all(inside) {
+                    return None;
+                }
+            }
+            EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::Hyperbola(_) => return None,
+        }
+        e.strict_domain().ok()?;
+    }
+    Some(())
+}
+
 /// A convex region contains the hull of any points it contains. These points
 /// enclose complete face geometry, so acceptance proves containment. Analytic
 /// sphere pairs and spheres inside finite cylinders use their support extents
@@ -5610,7 +5681,8 @@ fn certified_containment(
                     }
                     Some(_) => false,
                 }
-        })
+        }) || matches!(outer_classifier, AnalyticClassifier::ConvexPolyhedron { planes }
+            if certify_spline_inside_polyhedron(topo, inner, planes, tol.linear).is_some())
     })
 }
 
