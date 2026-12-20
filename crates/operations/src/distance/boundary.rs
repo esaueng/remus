@@ -10,6 +10,8 @@ use remus_topology::face::FaceSurface;
 use remus_topology::{FaceId, SolidId, Topology};
 
 mod band;
+#[cfg(not(target_arch = "wasm32"))]
+mod bezier;
 use band::Band;
 #[cfg(test)]
 mod tests;
@@ -25,7 +27,9 @@ mod tests;
 /// Refuses the batch on invalid input, unresolved projection or conflicting
 /// nearest points. Supports line/circle-trimmed planes, circular cylinder
 /// and cone bands, complete or circularly trimmed spheres and native ring or horn tori.
-/// No numerical surface or mesh fallback.
+/// Native builds also support qualified near-boundary contacts on complete
+/// regular rational Bézier patches and their incident planar supports.
+/// No mesh fallback.
 pub fn solid_boundary_normals(
     topo: &Topology,
     points: &[Point3],
@@ -50,6 +54,9 @@ pub fn solid_boundary_normals(
 /// # Errors
 /// As for [`solid_boundary_normals`]. Also refuses a non-unique curvature,
 /// including a tangent join whose two sides give different values.
+/// Native queries on solids with Bézier patches require a nearest
+/// boundary within the normal band. More distant queries on those
+/// solids return an error because the projection is unqualified.
 pub fn nearest_boundary_curvatures(
     topo: &Topology,
     points: &[Point3],
@@ -61,6 +68,13 @@ pub fn nearest_boundary_curvatures(
         solid,
         None,
         |hit, _| {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let face = topo.face(hit.id)?;
+                if let FaceSurface::Nurbs(s) = face.surface() {
+                    return bezier::curvatures(s, hit, face.is_reversed());
+                }
+            }
             let report = surface_curvature(topo, hit.id, hit.u, hit.v)?;
             if !report.k1.is_finite() || !report.k2.is_finite() {
                 return Err(unresolved());
@@ -97,6 +111,8 @@ struct Patch {
     id: FaceId,
     band: Option<Band>,
     whole_sphere: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    extra: Option<bezier::Geometry>,
 }
 
 // Every shell participates. Face reversal already includes material sense
@@ -129,6 +145,8 @@ fn prepare(topo: &Topology, solid: SolidId) -> Result<Vec<Patch>, OperationsErro
                 id: first,
                 band: None,
                 whole_sphere,
+                #[cfg(not(target_arch = "wasm32"))]
+                extra: None,
             });
             continue;
         }
@@ -136,10 +154,17 @@ fn prepare(topo: &Topology, solid: SolidId) -> Result<Vec<Patch>, OperationsErro
             let f = topo.face(id)?;
             let band = match f.surface() {
                 FaceSurface::Plane { .. } => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let mut extra = None;
                     for wid in
                         std::iter::once(f.outer_wire()).chain(f.inner_wires().iter().copied())
                     {
                         for oe in topo.wire(wid)?.edges() {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if matches!(topo.edge(oe.edge())?.curve(), EdgeCurve::NurbsCurve(_)) {
+                                extra = Some(bezier::Geometry::Plane);
+                                continue;
+                            }
                             if !matches!(
                                 topo.edge(oe.edge())?.curve(),
                                 EdgeCurve::Line | EdgeCurve::Circle(_)
@@ -152,6 +177,8 @@ fn prepare(topo: &Topology, solid: SolidId) -> Result<Vec<Patch>, OperationsErro
                         id,
                         band: None,
                         whole_sphere,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        extra,
                     });
                     continue;
                 }
@@ -169,7 +196,11 @@ fn prepare(topo: &Topology, solid: SolidId) -> Result<Vec<Patch>, OperationsErro
                 {
                     None
                 }
-                FaceSurface::Torus(_) | FaceSurface::Sphere(_) | FaceSurface::Nurbs(_) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                FaceSurface::Nurbs(_) => None,
+                #[cfg(target_arch = "wasm32")]
+                FaceSurface::Nurbs(_) => return Err(unsupported()),
+                FaceSurface::Torus(_) | FaceSurface::Sphere(_) => {
                     return Err(unsupported());
                 }
             };
@@ -177,10 +208,14 @@ fn prepare(topo: &Topology, solid: SolidId) -> Result<Vec<Patch>, OperationsErro
                 id,
                 band,
                 whole_sphere,
+                #[cfg(not(target_arch = "wasm32"))]
+                extra: None,
             });
         }
     }
     patches.extend(planes);
+    #[cfg(not(target_arch = "wasm32"))]
+    bezier::prepare(topo, &mut patches)?;
     Ok(patches)
 }
 
@@ -407,6 +442,8 @@ fn query<T: Copy>(
             }
             hits.clear();
             let mut upper = cutoff.unwrap_or(f64::INFINITY);
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut deferred = Vec::new();
             for patch in &patches {
                 // Visit curved patches first. A plane farther away than
                 // an actual witness cannot contribute, even if a trim
@@ -416,9 +453,45 @@ fn query<T: Copy>(
                 {
                     continue;
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(extra) = &patch.extra {
+                    match extra.project(topo, patch.id, p) {
+                        Ok(Some(hit)) => {
+                            upper = upper.min(hit.distance);
+                            hits.push((patch, hit));
+                        }
+                        Ok(None) => {}
+                        Err(err) => match extra {
+                            bezier::Geometry::Patch(net, error) => {
+                                deferred.push((net, *error, err));
+                            }
+                            bezier::Geometry::Plane => return Err(err),
+                        },
+                    }
+                    continue;
+                }
                 let hit = patch.project(topo, p)?;
                 upper = upper.min(hit.distance);
                 hits.push((patch, hit));
+            }
+            // An unresolved side (e.g. a cylindrical patch seen from
+            // its axis) need not win. Discard it only if its entire
+            // hull subdivision clears the final witness and tie band.
+            #[cfg(not(target_arch = "wasm32"))]
+            for (net, error, err) in deferred {
+                // A resolved witness competes at the arithmetic tie
+                // precision below. Each coordinate of its foot lies
+                // within upper of p. Retain the full cutoff allowance
+                // when no witness is in range.
+                let guard = if hits.is_empty() || cutoff.is_some_and(|c| upper >= c) {
+                    Tolerance::new().linear
+                } else {
+                    let scale = p.0.into_iter().map(f64::abs).fold(1., f64::max);
+                    error.max(64. * f64::EPSILON * (scale + upper).next_up())
+                };
+                if !upper.is_finite() || !net.certify(p, (upper + guard).next_up(), None) {
+                    return Err(err);
+                }
             }
             if hits.is_empty() && cutoff.is_some() {
                 return Ok(None);
@@ -428,6 +501,13 @@ fn query<T: Copy>(
                 .map(|(_, hit)| hit)
                 .min_by(|a, b| a.distance.total_cmp(&b.distance))
                 .ok_or_else(unresolved)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if cutoff.is_none()
+                && best.distance > bezier::REACH
+                && patches.iter().any(|patch| patch.extra.is_some())
+            {
+                return Err(unresolved());
+            }
             // Resolve coincident feet at arithmetic precision, independently
             // of the normal cutoff. A nearby distinct face is not a crease.
             let scale =
@@ -472,6 +552,10 @@ fn query<T: Copy>(
                 // incidence at a common foot before comparing normals.
                 let at_best;
                 let hit = if (hit.point - best.point).length() > rounding {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if patch.extra.is_some() {
+                        return Err(unresolved());
+                    }
                     at_best = patch.project(topo, best.point)?;
                     if at_best.distance <= rounding {
                         &at_best
@@ -492,7 +576,10 @@ fn query<T: Copy>(
                     Foot::Regular | Foot::MultipleNormals => {}
                 }
                 let face = topo.face(hit.id)?;
-                let n = face.surface().normal(hit.u, hit.v).normalize()?;
+                let n = match face.surface() {
+                    FaceSurface::Nurbs(s) => s.normal(hit.u, hit.v)?,
+                    other => other.normal(hit.u, hit.v).normalize()?,
+                };
                 let normal = if face.is_reversed() { -n } else { n };
                 for &(q, other) in &normals {
                     if (hit.point - q).length() <= rounding && !same_normal(normal, other) {

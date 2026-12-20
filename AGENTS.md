@@ -836,6 +836,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | The thread's default cache scope, shared by kernels and the `*_thread_*` cache switches (RFC 0009) | `cache.rs` |
 | Distance queries | `distance.rs` |
 | Differential geometry of oriented trimmed solid boundaries and finite ruled bands with circular rims | `distance/boundary.rs`, `distance/boundary/band.rs` |
+| Native boundary normals and curvature on regular rational Bézier patches and incident planes | `distance/boundary/bezier.rs`, `distance/boundary/bezier/proof.rs`, `distance/boundary/bezier/trim.rs`, `distance/boundary/bezier/tests.rs` |
 | Closed-material clearance, containment witnesses, and batched point projection | `distance/material.rs`, `distance/material/point.rs` |
 | Native solid interference, material gap and shared volume | `distance/material/interference.rs`, `boolean/interference.rs`, `boolean/interference/tests.rs` |
 | Independent global maximum-distance oracles (tests) | `distance/maximum_tests.rs` |
