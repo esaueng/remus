@@ -789,3 +789,129 @@ fn local_samples_still_require_closed_arcs_on_the_sphere() {
         );
     }
 }
+
+fn contribution_bits(c: &FaceContribution) -> [u64; 14] {
+    [
+        c.area,
+        c.volume,
+        c.volume_moment_x,
+        c.volume_moment_y,
+        c.volume_moment_z,
+        c.volume_second_x,
+        c.volume_second_y,
+        c.volume_second_z,
+        c.volume_product_xy,
+        c.volume_product_xz,
+        c.volume_product_yz,
+        c.centroid_x,
+        c.centroid_y,
+        c.centroid_z,
+    ]
+    .map(f64::to_bits)
+}
+
+/// The exact polygon and its trim's index do not depend on the order, so
+/// within an operation's scope a face read at a second order takes the
+/// first's: every order reads bit for bit what it reads alone, on octants
+/// (whole and split near the pole) at every placement, a sector, and a face
+/// the reading declines; each face keeps one polygon however often it is
+/// read, a face of other numbers never takes another's, and the scope
+/// leaves nothing behind.
+#[test]
+fn every_order_reads_the_kept_polygon_bit_for_bit() {
+    use super::super::prepared_trims::{kept, kept_polygons, with_prepared_trims};
+    use crate::properties::face_integrator::integrate_face;
+
+    let mut faces: Vec<(Topology, FaceId)> = Vec::new();
+    for ball in placements() {
+        for (incoming, outgoing) in [(None, None), (Some(1e-5), None), (Some(1e-3), Some(2e-7))] {
+            faces.push(face_on(&ball.surface(), &ball.octant(incoming, outgoing)));
+        }
+    }
+    faces.push(face_on(&sphere(), &sector(0.2, 1.3)));
+    // Declined: a latitude inside the pole tolerance.
+    let (near, far) = (FRAC_PI_2 - 8e-8, FRAC_PI_2 - 2e-7);
+    faces.push(face_on(&sphere(), &sector(far, near)));
+    let orders = [5, 3, 8, 5];
+    let alone: Vec<Vec<[u64; 14]>> = faces
+        .iter()
+        .map(|(topo, id)| {
+            orders
+                .iter()
+                .map(|&order| contribution_bits(&integrate_face(topo, *id, order).unwrap()))
+                .collect()
+        })
+        .collect();
+    assert_eq!(kept_polygons(), None);
+    with_prepared_trims(|| {
+        for ((topo, id), alone) in faces.iter().zip(&alone) {
+            for (&order, want) in orders.iter().zip(alone) {
+                let got = contribution_bits(&integrate_face(topo, *id, order).unwrap());
+                assert_eq!(&got, want, "order {order}");
+            }
+        }
+        // One polygon per face, the last four kept; the trims' indexes too.
+        assert_eq!(kept_polygons(), Some(4));
+        assert!(kept().is_some_and(|n| n > 0));
+        // Read in reverse, each face still reads its own polygon.
+        for ((topo, id), alone) in faces.iter().zip(&alone).rev() {
+            let got = contribution_bits(&integrate_face(topo, *id, 5).unwrap());
+            assert_eq!(&got, &alone[0]);
+        }
+    });
+    assert_eq!(kept_polygons(), None);
+    assert_eq!(kept(), None);
+}
+
+/// The polygon's key reads what the sampler reads: two faces on one sphere
+/// with the same circles and corners, whose wires differ only in which
+/// vertex ends an edge (two vertices at one point, where the sampler chains
+/// edges by identity), read apart. So does a corner moved by one unit in
+/// the last place.
+#[test]
+fn faces_differing_in_a_vertex_or_a_corner_bit_do_not_share_a_polygon() {
+    let corners = sector(0.2, 1.3);
+    let (mut topo, id) = face_on(&sphere(), &corners);
+    let face = topo.face(id).unwrap().clone();
+    let key = polygon_key(&topo, &face, &sphere()).unwrap();
+    assert_eq!(polygon_key(&topo, &face, &sphere()), Some(key.clone()));
+
+    // The same wire with its first edge ending on a second vertex at the
+    // same point.
+    let edges = topo.wire(face.outer_wire()).unwrap().edges().to_vec();
+    let first = topo.edge(edges[0].edge()).unwrap().clone();
+    let twin = topo.add_vertex(Vertex::new(corners[1].0, 1e-9));
+    let mut moved = Edge::new(first.start(), twin, first.curve().clone());
+    moved.set_trim(first.trim());
+    let mut walk = edges;
+    walk[0] = OrientedEdge::new(topo.add_edge(moved), true);
+    let wire = topo.add_wire(Wire::new(walk, true).unwrap());
+    let twin_face = Face::new(wire, vec![], FaceSurface::Sphere(sphere()));
+    let twin_key = polygon_key(&topo, &twin_face, &sphere()).unwrap();
+    assert_ne!(twin_key, key);
+    // Its own polygon is read afresh: the same as with no scope.
+    let rule = rule();
+    let alone = integrate::<false>(&topo, &twin_face, &sphere(), rule, 1.0).unwrap();
+    super::super::prepared_trims::with_prepared_trims(|| {
+        let first = integrate::<false>(&topo, &face, &sphere(), rule, 1.0).unwrap();
+        let second = integrate::<false>(&topo, &twin_face, &sphere(), rule, 1.0).unwrap();
+        assert_eq!(
+            second.as_ref().map(contribution_bits),
+            alone.as_ref().map(contribution_bits)
+        );
+        assert!(first.is_some());
+    });
+
+    // A corner one unit in the last place off.
+    let mut nudged = corners;
+    nudged[0].0 = Point3::new(
+        f64::from_bits(nudged[0].0.x().to_bits() + 1),
+        nudged[0].0.y(),
+        nudged[0].0.z(),
+    );
+    let (topo, id) = face_on(&sphere(), &nudged);
+    assert_ne!(
+        polygon_key(&topo, topo.face(id).unwrap(), &sphere()),
+        Some(key)
+    );
+}

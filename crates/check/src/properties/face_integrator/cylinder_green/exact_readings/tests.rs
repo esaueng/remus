@@ -380,3 +380,65 @@ fn keeps_only_exact_trim_readings_within_one_operation() {
     );
     assert_eq!(kept(), None);
 }
+
+/// The whole face reading (the boundary reading and its sampled guard) at
+/// several orders within a scope reads bit for bit what each order reads
+/// alone, on the quarter wall as built, turned in its chart and placed far
+/// out. The scope keeps the guard's trim index and limits and leaves none
+/// behind, also when the operation unwinds.
+#[test]
+fn whole_face_readings_keep_their_trims_bit_for_bit() {
+    use super::super::super::prepared_trims::kept as kept_trims;
+    use crate::properties::face_integrator::integrate_face_fixed_about;
+
+    let fields = |c: &crate::properties::face_integrator::FaceContribution| {
+        [
+            c.area,
+            c.volume,
+            c.volume_moment_x,
+            c.volume_moment_y,
+            c.volume_moment_z,
+            c.volume_second_x,
+            c.volume_second_y,
+            c.volume_second_z,
+            c.volume_product_xy,
+            c.volume_product_xz,
+            c.volume_product_yz,
+            c.centroid_x,
+            c.centroid_y,
+            c.centroid_z,
+        ]
+        .map(f64::to_bits)
+    };
+    let turned = Vec3::new(0.6, 0.8, 0.0);
+    let orders = [5, 3, 8, 5];
+    for (x_axis, reference) in [
+        (x(), origin()),
+        (turned, origin()),
+        (x(), Point3::new(-3e4, 1e4, 7e3)),
+    ] {
+        let (mut topo, face, _) = quarter(None, x_axis);
+        let id = topo.add_face(face);
+        let read =
+            |order| fields(&integrate_face_fixed_about(&topo, id, order, reference).unwrap());
+        let alone: Vec<_> = orders.iter().map(|&order| read(order)).collect();
+        assert_eq!(kept_trims(), None);
+        with_fitted_edge_readings(|| {
+            for (&order, want) in orders.iter().zip(&alone) {
+                assert_eq!(&read(order), want, "order {order}");
+            }
+            assert!(kept_trims().is_some_and(|n| n > 0), "no trim was kept");
+        });
+        assert_eq!(kept_trims(), None);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_fitted_edge_readings(|| {
+                    read(5);
+                    std::panic::resume_unwind(Box::new("unwind the operation"));
+                })
+            }))
+            .is_err()
+        );
+        assert_eq!(kept_trims(), None);
+    }
+}

@@ -70,14 +70,15 @@ mod native {
     ///
     /// A face trimmed only by lines, circles and ellipses is read once for
     /// every order; each kept reading is bit for bit the one the face would
-    /// compute again. Nested calls share the outer scope.
+    /// compute again. Nested calls share the outer scope. The scope also
+    /// keeps trims' indexes and certified limits (`prepared_trims`).
     pub fn with_exact_trim_readings<T>(run: impl FnOnce() -> T) -> T {
         if ENTRIES.with_borrow(Option::is_some) {
             return run();
         }
         ENTRIES.with_borrow_mut(|entries| *entries = Some(Entries::new()));
         let _scope = Scope;
-        run()
+        super::super::super::prepared_trims::with_prepared_trims(run)
     }
 
     fn push_point(key: &mut Vec<u64>, point: [f64; 3]) {
