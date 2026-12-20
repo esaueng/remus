@@ -75,17 +75,19 @@ pub fn ensure_exclusive_shell(
         }
     }
     let selected = topo.solid(solid_id)?;
-    let owned_shells: BTreeSet<_> = std::iter::once(selected.outer_shell())
-        .chain(selected.inner_shells().iter().copied())
-        .collect();
-    let foreign_shells: BTreeSet<_> = topo
-        .solids()
-        .iter()
-        .filter(|(id, _)| *id != solid_id)
-        .flat_map(|(_, solid)| {
-            std::iter::once(solid.outer_shell()).chain(solid.inner_shells().iter().copied())
-        })
-        .collect();
+    let mut owned_shells = BTreeSet::new();
+    owned_shells.extend(
+        std::iter::once(selected.outer_shell()).chain(selected.inner_shells().iter().copied()),
+    );
+    let mut foreign_shells = BTreeSet::new();
+    foreign_shells.extend(
+        topo.solids()
+            .iter()
+            .filter(|(id, _)| *id != solid_id)
+            .flat_map(|(_, solid)| {
+                std::iter::once(solid.outer_shell()).chain(solid.inner_shells().iter().copied())
+            }),
+    );
     for (sid, shell) in topo.shells().iter() {
         // Match Topology's lifecycle roots: an ordinary shell abandoned by
         // an earlier boundary reconstruction is retained history, not an

@@ -92,6 +92,7 @@ pub(crate) mod reblend;
 mod remove;
 mod sharp;
 
+use crate::boundary_evolution::CollectEntityMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use remus_blend::cap_reblend::{MeasuredCarrier, SampledCanal};
@@ -2167,7 +2168,8 @@ fn assemble(
     }
 
     // Split bands: faces of one exact carrier joined by a continuation edge.
-    let mut owner: BTreeMap<FaceId, FaceId> = faces.iter().map(|face| (*face, *face)).collect();
+    let mut owner: BTreeMap<FaceId, FaceId> =
+        faces.iter().map(|face| (*face, *face)).collect_entity_map();
     let find = |owner: &BTreeMap<FaceId, FaceId>, mut face: FaceId| {
         while owner[&face] != face {
             face = owner[&face];
