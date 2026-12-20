@@ -104,14 +104,19 @@ fn face_area_uncached(
             remus_check::properties::face_cache::analytic_face_area_memoized(topo, face_id, 8)?
                 .abs(),
         ),
-        FaceSurface::Nurbs(_) if super::helpers::polar_patch(topo, face) => Ok(
-            remus_check::properties::face_integrator::integrate_face_area(
-                topo,
-                face_id,
-                super::MASS_PROPERTIES_GAUSS_ORDER,
-            )?
-            .abs(),
-        ),
+        FaceSurface::Nurbs(_)
+            if super::helpers::polar_patch(topo, face)
+                || super::helpers::polar_cap_patch(topo, face) =>
+        {
+            Ok(
+                remus_check::properties::face_integrator::integrate_face_area(
+                    topo,
+                    face_id,
+                    super::MASS_PROPERTIES_GAUSS_ORDER,
+                )?
+                .abs(),
+            )
+        }
         // The standalone per-face mesher skins the whole carrier patch, which
         // overhangs any trimmed face (a converted box face read 144 for 100).
         FaceSurface::Nurbs(surface) => {

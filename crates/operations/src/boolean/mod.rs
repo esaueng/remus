@@ -14,6 +14,8 @@ pub(crate) mod interference;
 mod local_cut;
 mod material_witness;
 mod nary;
+#[cfg(not(target_arch = "wasm32"))]
+mod polar;
 mod store_local;
 mod tangent_contact;
 mod types;
@@ -1264,6 +1266,11 @@ fn boolean_with_context_impl(
         use remus_algo::classifier::try_build_analytic_classifier_with_tolerance;
         let ca = try_build_analytic_classifier_with_tolerance(topo, a, tol);
         let cb = try_build_analytic_classifier_with_tolerance(topo, b, tol);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(result) = polar::try_boolean(topo, op, [a, b], [ca.as_ref(), cb.as_ref()], tol)
+        {
+            return result;
+        }
         let TrivialRelation {
             identical,
             a_in_b,
@@ -6884,6 +6891,12 @@ fn components_are_disjoint_pieces(topo: &Topology, components: &[Vec<FaceId>]) -
             narrow_phase_pairs += 1;
             if narrow_phase_pairs > MAX_COMPONENT_NARROW_PHASE_PAIRS {
                 return false;
+            }
+
+            if crate::validate::polar_hull_overlap(topo, &components[i], &components[j])
+                .is_some_and(|overlap| overlap <= eps)
+            {
+                continue;
             }
 
             for component_index in [i, j] {
