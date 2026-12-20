@@ -81,7 +81,7 @@ pub(crate) fn coincident_face_pairs_to_json(
     let arr: Vec<serde_json::Value> = pairs
         .iter()
         .map(|p| {
-            serde_json::json!({
+            crate::json_out::json_object!({
                 "faceA": crate::handles::face_id_to_u32(p.face_a),
                 "faceB": crate::handles::face_id_to_u32(p.face_b),
                 "sameOrientation": p.same_orientation,

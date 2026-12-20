@@ -35,7 +35,8 @@
 
 #![allow(clippy::missing_errors_doc)]
 
-use serde_json::{Map, Value};
+use crate::json_out::PutJson as _;
+use serde_json::Map;
 use tsify::Tsify as _;
 use wasm_bindgen::prelude::*;
 
@@ -300,7 +301,7 @@ impl RemusKernel {
         match result {
             Ok(value) => {
                 let mut details = Map::new();
-                details.insert("quality".into(), Value::from(QUALITY_EXACT));
+                details.put("quality", QUALITY_EXACT);
                 SolidOperationDetailedResult::success_with_details(value, details)
             }
             Err(error) => {
@@ -363,7 +364,7 @@ impl RemusKernel {
         match result {
             Ok(value) => {
                 let mut details = Map::new();
-                details.insert("quality".into(), Value::from(QUALITY_EXACT));
+                details.put("quality", QUALITY_EXACT);
                 SolidOperationDetailedResult::success_with_details(value, details)
             }
             Err(error) => {

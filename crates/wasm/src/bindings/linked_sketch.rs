@@ -1,6 +1,7 @@
 //! Bounded linked planar sketch inputs (P-Class 6.6, core tier).
 #![allow(clippy::missing_errors_doc)]
 
+use crate::json_out::PutJson as _;
 use remus_math::frame::Frame3;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::linked_sketch::{
@@ -81,18 +82,14 @@ pub struct LinkedSketchResolution {
 
 fn linked_error(error: LinkedSketchError) -> StructuredWasmError {
     let mut result = StructuredWasmError::linked_sketch_failure(&error);
-    result.details_mut().insert(
-        "kernelCode".into(),
-        format!("linked-sketch:{}", error.code()).into(),
-    );
+    result
+        .details_mut()
+        .put("kernelCode", format!("linked-sketch:{}", error.code()));
     if let LinkedSketchError::Unbound { role, resolution } = &error {
+        result.details_mut().put("referenceRole", *role);
         result
             .details_mut()
-            .insert("referenceRole".into(), (*role).into());
-        result.details_mut().insert(
-            "resolution".into(),
-            super::naming::resolution_json(resolution),
-        );
+            .put("resolution", super::naming::resolution_json(resolution));
     }
     result
 }

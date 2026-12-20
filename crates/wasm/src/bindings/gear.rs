@@ -180,6 +180,7 @@
 
 #![allow(clippy::missing_errors_doc)]
 
+use crate::json_out::PutJson as _;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tsify::Tsify as _;
@@ -863,31 +864,20 @@ impl CylinderGearSpec {
 fn outcome_details(outcome: &GearOutcome, kind: GearKind) -> Map<String, Value> {
     let mut details = Map::new();
     let exact = kind == GearKind::Rack;
-    details.insert(
-        "quality".into(),
-        Value::from(if exact { "exact" } else { "approximate" }),
-    );
+    details.put("quality", if exact { "exact" } else { "approximate" });
     if !exact {
-        details.insert("approximated".into(), Value::from("involute flanks"));
+        details.put("approximated", "involute flanks");
     }
-    details.insert(
-        "flankDeviationBound".into(),
-        Value::from(outcome.flank_deviation_bound),
-    );
-    details.insert("spansPerFlank".into(), Value::from(outcome.spans_per_flank));
-    details.insert(
-        "spansAlongAxis".into(),
-        Value::from(outcome.spans_along_axis),
-    );
-    details.insert("geometry".into(), geometry_json(&outcome.geometry));
-    details.insert("warnings".into(), warnings_json(&outcome.geometry.warnings));
-    details.insert(
-        "faceRoles".into(),
-        Value::Array(
+    details.put("flankDeviationBound", outcome.flank_deviation_bound);
+    details.put("spansPerFlank", outcome.spans_per_flank);
+    details.put("spansAlongAxis", outcome.spans_along_axis);
+    details.put("geometry", geometry_json(&outcome.geometry));
+    details.put("warnings", warnings_json(&outcome.geometry.warnings));
+    details.put("faceRoles", Value::Array(
             outcome
                 .face_roles
                 .iter()
-                .map(|(face, role)| json!({ "face": face_id_to_u32(*face), "role": role.name() }))
+                .map(|(face, role)| crate::json_out::json_object!({ "face": face_id_to_u32(*face), "role": role.name() }))
                 .collect(),
         ),
     );
@@ -895,7 +885,7 @@ fn outcome_details(outcome: &GearOutcome, kind: GearKind) -> Map<String, Value> 
 }
 
 fn geometry_json(geometry: &GearGeometry) -> Value {
-    json!({
+    crate::json_out::json_object!({
         "module": geometry.module,
         "transverseModule": geometry.transverse_module,
         "helixAngle": geometry.helix_angle.to_degrees(),
@@ -914,25 +904,17 @@ fn geometry_json(geometry: &GearGeometry) -> Value {
 
 fn bevel_details(outcome: &BevelGearOutcome) -> Map<String, Value> {
     let mut details = Map::new();
-    details.insert("quality".into(), Value::from("approximate"));
-    details.insert(
-        "approximated".into(),
-        Value::from("spherical involute flanks"),
-    );
-    details.insert(
-        "flankDeviationBound".into(),
-        Value::from(outcome.flank_deviation_bound),
-    );
-    details.insert("spansPerFlank".into(), Value::from(outcome.spans_per_flank));
-    details.insert("geometry".into(), bevel_geometry_json(&outcome.geometry));
-    details.insert("warnings".into(), warnings_json(&outcome.geometry.warnings));
-    details.insert(
-        "faceRoles".into(),
-        Value::Array(
+    details.put("quality", "approximate");
+    details.put("approximated", "spherical involute flanks");
+    details.put("flankDeviationBound", outcome.flank_deviation_bound);
+    details.put("spansPerFlank", outcome.spans_per_flank);
+    details.put("geometry", bevel_geometry_json(&outcome.geometry));
+    details.put("warnings", warnings_json(&outcome.geometry.warnings));
+    details.put("faceRoles", Value::Array(
             outcome
                 .face_roles
                 .iter()
-                .map(|(face, role)| json!({ "face": face_id_to_u32(*face), "role": role.name() }))
+                .map(|(face, role)| crate::json_out::json_object!({ "face": face_id_to_u32(*face), "role": role.name() }))
                 .collect(),
         ),
     );
@@ -940,7 +922,7 @@ fn bevel_details(outcome: &BevelGearOutcome) -> Map<String, Value> {
 }
 
 fn bevel_geometry_json(geometry: &BevelGearGeometry) -> Value {
-    json!({
+    crate::json_out::json_object!({
         "module": geometry.module,
         "pitchAngle": geometry.pitch_angle.to_degrees(),
         "matePitchAngle": geometry.mate_pitch_angle.to_degrees(),
@@ -963,29 +945,18 @@ fn bevel_geometry_json(geometry: &BevelGearGeometry) -> Value {
 
 fn worm_details(outcome: &WormOutcome) -> Map<String, Value> {
     let mut details = Map::new();
-    details.insert("quality".into(), Value::from("approximate"));
-    details.insert(
-        "approximated".into(),
-        Value::from("involute helicoid flanks"),
-    );
-    details.insert(
-        "flankDeviationBound".into(),
-        Value::from(outcome.flank_deviation_bound),
-    );
-    details.insert("spansPerFlank".into(), Value::from(outcome.spans_per_flank));
-    details.insert(
-        "spansAlongAxis".into(),
-        Value::from(outcome.spans_along_axis),
-    );
-    details.insert("geometry".into(), worm_geometry_json(&outcome.geometry));
-    details.insert("warnings".into(), warnings_json(&outcome.geometry.warnings));
-    details.insert(
-        "faceRoles".into(),
-        Value::Array(
+    details.put("quality", "approximate");
+    details.put("approximated", "involute helicoid flanks");
+    details.put("flankDeviationBound", outcome.flank_deviation_bound);
+    details.put("spansPerFlank", outcome.spans_per_flank);
+    details.put("spansAlongAxis", outcome.spans_along_axis);
+    details.put("geometry", worm_geometry_json(&outcome.geometry));
+    details.put("warnings", warnings_json(&outcome.geometry.warnings));
+    details.put("faceRoles", Value::Array(
             outcome
                 .face_roles
                 .iter()
-                .map(|(face, role)| json!({ "face": face_id_to_u32(*face), "role": role.name() }))
+                .map(|(face, role)| crate::json_out::json_object!({ "face": face_id_to_u32(*face), "role": role.name() }))
                 .collect(),
         ),
     );
@@ -993,7 +964,7 @@ fn worm_details(outcome: &WormOutcome) -> Map<String, Value> {
 }
 
 fn worm_geometry_json(geometry: &WormGeometry) -> Value {
-    json!({
+    crate::json_out::json_object!({
         "axialModule": geometry.axial_module,
         "normalModule": geometry.normal_module,
         "transverseModule": geometry.transverse_module,
@@ -1011,32 +982,21 @@ fn worm_geometry_json(geometry: &WormGeometry) -> Value {
 
 fn enveloping_details(outcome: &EnvelopingWormOutcome) -> Map<String, Value> {
     let mut details = Map::new();
-    details.insert("quality".into(), Value::from("approximate"));
-    details.insert("approximated".into(), Value::from("Hindley thread flanks"));
-    details.insert(
-        "flankDeviationBound".into(),
-        Value::from(outcome.flank_deviation_bound),
-    );
-    details.insert(
-        "spansAlongFlank".into(),
-        Value::from(outcome.spans_along_flank),
-    );
-    details.insert(
-        "geometry".into(),
-        enveloping_geometry_json(&outcome.geometry),
-    );
-    details.insert("warnings".into(), warnings_json(&outcome.geometry.warnings));
+    details.put("quality", "approximate");
+    details.put("approximated", "Hindley thread flanks");
+    details.put("flankDeviationBound", outcome.flank_deviation_bound);
+    details.put("spansAlongFlank", outcome.spans_along_flank);
+    details.put("geometry", enveloping_geometry_json(&outcome.geometry));
+    details.put("warnings", warnings_json(&outcome.geometry.warnings));
     let c = outcome.wheel_center;
     let w = outcome.wheel_axis;
-    details.insert("wheelCenter".into(), json!([c.x(), c.y(), c.z()]));
-    details.insert("wheelAxis".into(), json!([w.x(), w.y(), w.z()]));
-    details.insert(
-        "faceRoles".into(),
-        Value::Array(
+    details.put("wheelCenter", json!([c.x(), c.y(), c.z()]));
+    details.put("wheelAxis", json!([w.x(), w.y(), w.z()]));
+    details.put("faceRoles", Value::Array(
             outcome
                 .face_roles
                 .iter()
-                .map(|(face, role)| json!({ "face": face_id_to_u32(*face), "role": role.name() }))
+                .map(|(face, role)| crate::json_out::json_object!({ "face": face_id_to_u32(*face), "role": role.name() }))
                 .collect(),
         ),
     );
@@ -1045,19 +1005,13 @@ fn enveloping_details(outcome: &EnvelopingWormOutcome) -> Map<String, Value> {
 
 fn enveloping_wheel_details(outcome: &EnvelopingWheelOutcome) -> Map<String, Value> {
     let mut details = Map::new();
-    details.insert("quality".into(), Value::from("approximate"));
-    details.insert(
-        "approximated".into(),
-        Value::from("Hindley wheel flanks off the mid-plane"),
-    );
-    details.insert(
-        "flankDeviationBound".into(),
-        Value::from(outcome.flank_deviation_bound),
-    );
-    details.insert("relief".into(), Value::from(outcome.relief));
-    details.insert(
-        "geometry".into(),
-        json!({
+    details.put("quality", "approximate");
+    details.put("approximated", "Hindley wheel flanks off the mid-plane");
+    details.put("flankDeviationBound", outcome.flank_deviation_bound);
+    details.put("relief", outcome.relief);
+    details.put(
+        "geometry",
+        crate::json_out::json_object!({
             "centerDistance": outcome.center_distance,
             "pitchDiameter": outcome.pitch_diameter,
             "throatDiameter": outcome.throat_diameter,
@@ -1071,22 +1025,20 @@ fn enveloping_wheel_details(outcome: &EnvelopingWheelOutcome) -> Map<String, Val
     );
     let placement = &outcome.worm_placement;
     let (o, a, x) = (placement.origin, placement.axis, placement.x_direction);
-    details.insert(
-        "wormPlacement".into(),
-        json!({
+    details.put(
+        "wormPlacement",
+        crate::json_out::json_object!({
             "origin": [o.x(), o.y(), o.z()],
             "axis": [a.x(), a.y(), a.z()],
             "xDirection": [x.x(), x.y(), x.z()],
             "phase": placement.phase.to_degrees(),
         }),
     );
-    details.insert(
-        "faceRoles".into(),
-        Value::Array(
+    details.put("faceRoles", Value::Array(
             outcome
                 .face_roles
                 .iter()
-                .map(|(face, role)| json!({ "face": face_id_to_u32(*face), "role": role.name() }))
+                .map(|(face, role)| crate::json_out::json_object!({ "face": face_id_to_u32(*face), "role": role.name() }))
                 .collect(),
         ),
     );
@@ -1094,7 +1046,7 @@ fn enveloping_wheel_details(outcome: &EnvelopingWheelOutcome) -> Map<String, Val
 }
 
 fn enveloping_geometry_json(geometry: &EnvelopingWormGeometry) -> Value {
-    json!({
+    crate::json_out::json_object!({
         "centerDistance": geometry.center_distance,
         "ratio": geometry.ratio,
         "leadAngle": geometry.lead_angle.to_degrees(),
@@ -1117,12 +1069,12 @@ fn warnings_json(warnings: &[GearWarning]) -> Value {
         warnings
             .iter()
             .map(|warning| match *warning {
-                GearWarning::Undercut { min_profile_shift } => json!({
+                GearWarning::Undercut { min_profile_shift } => crate::json_out::json_object!({
                     "code": warning.code(),
                     "minProfileShift": min_profile_shift,
                 }),
                 GearWarning::ThinTip { thickness } | GearWarning::ThinRim { thickness } => {
-                    json!({ "code": warning.code(), "thickness": thickness })
+                    crate::json_out::json_object!({ "code": warning.code(), "thickness": thickness })
                 }
             })
             .collect(),
@@ -1507,10 +1459,7 @@ impl RemusKernel {
                 )
                 .map_err(gear_failure)?;
                 let mut details = outcome_details(&outcome.gear, GearKind::External);
-                details.insert(
-                    "throatCurveBound".into(),
-                    Value::from(outcome.throat_curve_bound),
-                );
+                details.put("throatCurveBound", outcome.throat_curve_bound);
                 if let Some(Value::Object(geometry)) = details.get_mut("geometry") {
                     for (key, value) in [
                         ("centerDistance", outcome.center_distance),
@@ -1541,7 +1490,7 @@ impl RemusKernel {
             let outcome = make_gear(self.topo_mut(), &params, &placement).map_err(gear_failure)?;
             let mut details = outcome_details(&outcome, params.kind);
             if let Some(Value::Object(geometry)) = details.get_mut("geometry") {
-                geometry.insert("centerDistance".into(), center_distance);
+                geometry.put("centerDistance", center_distance);
             }
             Ok((solid_id_to_u32(outcome.solid), details))
         })();

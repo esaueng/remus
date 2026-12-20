@@ -571,11 +571,13 @@ impl RemusKernel {
         let serialized = results
             .into_iter()
             .map(|result| match (contract, result) {
-                (_, Ok(value)) => serde_json::json!({"ok": value}),
+                (_, Ok(value)) => crate::json_out::json_object!({"ok": value}),
                 (BatchContract::Legacy, Err(error)) => {
-                    serde_json::json!({"error": error.message()})
+                    crate::json_out::json_object!({"error": error.message()})
                 }
-                (BatchContract::V2, Err(error)) => serde_json::json!({"error": error}),
+                (BatchContract::V2, Err(error)) => {
+                    crate::json_out::json_object!({"error": serde_json::json!(error)})
+                }
             })
             .collect();
         serde_json::Value::Array(serialized).to_string()
@@ -1365,15 +1367,17 @@ impl RemusKernel {
                 let outcome = boolean_with_context(self.topo_mut(), bool_op, a_id, b_id, &context)
                     .map_err(StructuredWasmError::from)?;
                 match outcome.quality {
-                    BooleanQuality::Exact => Ok(serde_json::json!({
+                    BooleanQuality::Exact => Ok(crate::json_out::json_object!({
                         "solid": solid_id_to_u32(outcome.solid),
                         "quality": "exact"
                     })),
-                    BooleanQuality::Approximate { deflection } => Ok(serde_json::json!({
-                        "solid": solid_id_to_u32(outcome.solid),
-                        "quality": "approximate",
-                        "deflection": deflection
-                    })),
+                    BooleanQuality::Approximate { deflection } => {
+                        Ok(crate::json_out::json_object!({
+                            "solid": solid_id_to_u32(outcome.solid),
+                            "quality": "approximate",
+                            "deflection": deflection
+                        }))
+                    }
                 }
             }
             "fuseWithOptions" | "cutWithOptions" | "intersectWithOptions" => {
@@ -1420,7 +1424,7 @@ impl RemusKernel {
                 .map_err(StructuredWasmError::from)?;
                 let evolution: serde_json::Value = serde_json::from_str(&evolution.to_json())
                     .map_err(StructuredWasmError::from)?;
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "solid": solid_id_to_u32(result),
                     "evolution": evolution,
                 }))
@@ -1632,10 +1636,10 @@ impl RemusKernel {
                     &remus_check::validate::ValidateOptions::default(),
                 )
                 .map_err(StructuredWasmError::from)?;
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "errorCount": report.error_count(),
                     "warningCount": report.warning_count(),
-                    "issues": report.issues.into_iter().map(|issue| serde_json::json!({
+                    "issues": report.issues.into_iter().map(|issue| crate::json_out::json_object!({
                         "severity": match issue.severity {
                             remus_check::validate::Severity::Info => "info",
                             remus_check::validate::Severity::Error => "error",
@@ -1669,7 +1673,7 @@ impl RemusKernel {
                     .iter()
                     .flat_map(|normal| [normal.x(), normal.y(), normal.z()])
                     .collect::<Vec<_>>();
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "positions": positions,
                     "normals": normals,
                     "indices": mesh.indices,
@@ -1725,7 +1729,7 @@ impl RemusKernel {
                     angular_tolerance,
                 )
                 .map_err(StructuredWasmError::from)?;
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "triangleCount": quality.triangle_count,
                     "boundaryEdges": quality.boundary_edges,
                     "nonManifoldEdges": quality.non_manifold_edges,
@@ -2417,7 +2421,7 @@ impl RemusKernel {
                         .map(|poly| poly.iter().flat_map(|p| [p.x(), p.y()]).collect())
                         .collect()
                 };
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "visible": flatten(&result.visible),
                     "hidden": flatten(&result.hidden),
                 }))
@@ -2808,14 +2812,14 @@ impl RemusKernel {
                 )
                 .map_err(StructuredWasmError::from)?;
                 match outcome.outcome.quality {
-                    ShellQuality::Exact => Ok(serde_json::json!({
+                    ShellQuality::Exact => Ok(crate::json_out::json_object!({
                         "solid": solid_id_to_u32(outcome.outcome.solid),
                         "quality": "exact"
                     })),
                     ShellQuality::Approximate {
                         deflection,
                         sampled_faces,
-                    } => Ok(serde_json::json!({
+                    } => Ok(crate::json_out::json_object!({
                         "solid": solid_id_to_u32(outcome.outcome.solid),
                         "quality": "approximate",
                         "deflection": deflection,
@@ -2853,7 +2857,7 @@ impl RemusKernel {
                 let solid_id = self.resolve_solid(s).map_err(StructuredWasmError::from)?;
                 let count = remus_operations::heal::convert_to_bspline(self.topo_mut(), solid_id)
                     .map_err(StructuredWasmError::from)?;
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "solid": solid_id_to_u32(solid_id),
                     "converted": count,
                 }))
@@ -2865,7 +2869,7 @@ impl RemusKernel {
                 let count =
                     remus_operations::heal::convert_to_elementary(self.topo_mut(), solid_id, tol)
                         .map_err(StructuredWasmError::from)?;
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "solid": solid_id_to_u32(solid_id),
                     "converted": count,
                 }))
@@ -2891,7 +2895,7 @@ impl RemusKernel {
                 let solid_id = self.resolve_solid(s).map_err(StructuredWasmError::from)?;
                 let report = remus_operations::heal::repair_solid(self.topo_mut(), solid_id, tol)
                     .map_err(StructuredWasmError::from)?;
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "solid": solid_id_to_u32(solid_id),
                     "errorsBefore": report.before.error_count(),
                     "errorsAfter": report.after.error_count(),
@@ -3043,7 +3047,7 @@ impl RemusKernel {
                     pairs
                         .iter()
                         .map(|pair| {
-                            serde_json::json!({
+                            crate::json_out::json_object!({
                                 "faceA": face_id_to_u32(pair.face_a),
                                 "faceB": face_id_to_u32(pair.face_b),
                                 "distance": pair.distance,
@@ -3070,7 +3074,7 @@ impl RemusKernel {
                 let region =
                     remus_operations::resize_blend::blend_region(self.topo(), solid_id, face_id)
                         .map_err(StructuredWasmError::from)?;
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "faces": region
                         .faces
                         .into_iter()
@@ -3130,7 +3134,7 @@ impl RemusKernel {
                     ),
                     None => (serde_json::Value::Null, serde_json::Value::Null),
                 };
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "k1": report.k1,
                     "k2": report.k2,
                     "gaussian": report.gaussian,
@@ -3150,7 +3154,7 @@ impl RemusKernel {
                 let min_radius =
                     remus_check::analyze::curvature::min_radius_of_curvature(self.topo(), face_id)
                         .map_err(StructuredWasmError::from)?;
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "minRadius": min_radius,
                     "isInfinite": !min_radius.is_finite(),
                 }))
@@ -3400,15 +3404,17 @@ impl RemusKernel {
                     offset_face_with_quality(self.topo_mut(), face_id, dist, approximation)
                         .map_err(StructuredWasmError::from)?;
                 match outcome.quality {
-                    FaceOffsetQuality::Exact => Ok(serde_json::json!({
+                    FaceOffsetQuality::Exact => Ok(crate::json_out::json_object!({
                         "face": face_id_to_u32(outcome.face),
                         "quality": "exact"
                     })),
-                    FaceOffsetQuality::Approximate { samples } => Ok(serde_json::json!({
-                        "face": face_id_to_u32(outcome.face),
-                        "quality": "approximate",
-                        "samples": samples
-                    })),
+                    FaceOffsetQuality::Approximate { samples } => {
+                        Ok(crate::json_out::json_object!({
+                            "face": face_id_to_u32(outcome.face),
+                            "quality": "approximate",
+                            "samples": samples
+                        }))
+                    }
                 }
             }
             "offsetSolid" => {
@@ -3464,7 +3470,7 @@ impl RemusKernel {
                     Vec3::new(nx, ny, nz),
                 )
                 .map_err(StructuredWasmError::from)?;
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "positive": solid_id_to_u32(result.positive),
                     "negative": solid_id_to_u32(result.negative),
                 }))

@@ -59,7 +59,7 @@ pub(crate) fn curve_data_json(curve: &NurbsCurve) -> serde_json::Value {
         .zip(curve.control_points().last())
         .is_some_and(|(first, last)| (*last - *first).length_squared() < CLOSURE_TOL_SQ);
 
-    serde_json::json!({
+    crate::json_out::json_object!({
         "degree": curve.degree(),
         "controlPoints": cps,
         "weights": weights,
@@ -103,7 +103,7 @@ pub(crate) fn surface_data_json(surface: &NurbsSurface) -> serde_json::Value {
     let (distinct_u, mult_u) = compress_knots(surface.knots_u());
     let (distinct_v, mult_v) = compress_knots(surface.knots_v());
 
-    serde_json::json!({
+    crate::json_out::json_object!({
         "degreeU": surface.degree_u(),
         "degreeV": surface.degree_v(),
         "controlPoints": cps,
@@ -147,7 +147,7 @@ pub(crate) fn surface_data_parity_json(surface: &NurbsSurface) -> serde_json::Va
     let (distinct_u, mult_u) = compress_knots(surface.knots_u());
     let (distinct_v, mult_v) = compress_knots(surface.knots_v());
 
-    serde_json::json!({
+    crate::json_out::json_object!({
         "degreeU": surface.degree_u(),
         "degreeV": surface.degree_v(),
         "nbPolesU": nb_poles_u,
