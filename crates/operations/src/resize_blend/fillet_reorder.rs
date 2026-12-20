@@ -984,7 +984,7 @@ mod turn_tests {
             vec![],
             FaceSurface::Plane { normal: up, d: 0. },
         ));
-        let deleted = [removed.edge()].into_iter().collect();
+        let deleted = std::iter::once(removed.edge()).collect();
         turn_patch(&topo, cap, ledge, joint.edge(), &deleted, tol).transpose()
     }
 

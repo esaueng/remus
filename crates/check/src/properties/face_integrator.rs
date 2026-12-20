@@ -1595,7 +1595,7 @@ fn integrate_face_impl(
                 full,
                 partition_samples
                     .as_ref()
-                    .map(|samples| (samples.outer.as_slice(), &[][..])),
+                    .map(|samples| (samples.outer.as_slice(), samples.outer_junctions.as_slice())),
             )?;
             let (mut uv, align_polar_pockets) = build_face_uv_with_holes(
                 topo,
@@ -3346,6 +3346,64 @@ fn align_torus_pockets(
     Ok(true)
 }
 
+/// `uv`'s pockets each moved by whole periods of `u` to the image centred
+/// nearest `window`, one period wide; `None` when none moves.
+///
+/// A pocket reads `u` through its own period window ([`UvLoop::wrap_u`]),
+/// so the move keeps what it removes; what it changes is where its vertices
+/// break the quadrature. [`UvTrim::u_breaks`] takes a vertex and its images
+/// a period either side, which reach the whole window only from a pocket
+/// centred within half a period of it. Each loop is unwrapped from its own
+/// first sample: a polar cap's window starts at its rim's least `u`, and a
+/// hole closed at the pole can sit two periods from it, leaving a cell
+/// across the hole's boundary unbroken (7.6e-4 of a cap off, by where the
+/// hole's wire starts).
+fn pockets_near_window(uv: &FaceUv, (lo, hi): (f64, f64)) -> Option<Vec<UvLoop>> {
+    use std::f64::consts::TAU;
+    if !uv.u_periodic {
+        return None;
+    }
+    let centre = f64::midpoint(lo, hi);
+    let shifts: Vec<f64> = uv
+        .pockets
+        .iter()
+        .map(|pocket| {
+            let (u_lo, u_hi) = pocket
+                .points
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| {
+                    (a.min(p.x()), b.max(p.x()))
+                });
+            let turns = ((centre - f64::midpoint(u_lo, u_hi)) / TAU).round();
+            if turns.is_finite() { turns * TAU } else { 0.0 }
+        })
+        .collect();
+    if shifts.iter().all(|&shift| shift == 0.0) {
+        return None;
+    }
+    Some(
+        uv.pockets
+            .iter()
+            .zip(shifts)
+            .map(|(pocket, shift)| {
+                if shift == 0.0 {
+                    return pocket.clone();
+                }
+                UvLoop {
+                    points: pocket
+                        .points
+                        .iter()
+                        .map(|p| Point2::new(p.x() + shift, p.y()))
+                        .collect(),
+                    u_center: pocket.u_center + shift,
+                    corners: pocket.corners.clone(),
+                    lifted: true,
+                }
+            })
+            .collect(),
+    )
+}
+
 /// Clip a translated pocket to the tube window with exact polygon/half-plane
 /// intersections. These intersections become u breaks, so clipping changes
 /// slope only at quadrature cell boundaries. Outside vertices are discarded,
@@ -3482,7 +3540,7 @@ fn build_face_uv_with_holes(
     u_periodic: bool,
     v_periodic: bool,
     wrapping_holes: WrappingHoles,
-    prepared_holes: Option<&[Vec<Point3>]>,
+    prepared_holes: Option<&[crate::util::JunctionPolygon]>,
 ) -> Result<(FaceUv, bool), CheckError> {
     let to_loop = |pts: &[Point3]| {
         UvLoop::new(
@@ -3543,13 +3601,13 @@ fn build_face_uv_with_holes(
     } else {
         None
     };
-    // Prepared holes carry no sampler provenance: they stay unmarked.
+    // Prepared holes carry their sampler's junctions, as sampled ones do.
     let hole_polygons = match prepared_holes {
         Some(holes) => face
             .inner_wires()
             .iter()
             .copied()
-            .zip(holes.iter().map(|hole| (hole.clone(), Vec::new())))
+            .zip(holes.iter().cloned())
             .collect(),
         None => crate::util::face_hole_polygons_curve_sampled_with_junctions(
             topo,
@@ -8475,7 +8533,11 @@ fn with_trimmed_domain(
             .min_by(|a, b| (a - v_min).abs().total_cmp(&(b - v_min).abs()))
             .unwrap_or(v_pole);
         let v_dom = (v_min.min(v_far), v_min.max(v_far));
-        integrate(((u_min, u_min + tau), v_dom), &UvTrim::pockets_of(uv))
+        let window = (u_min, u_min + tau);
+        match pockets_near_window(uv, window) {
+            Some(pockets) => integrate((window, v_dom), &UvTrim::new(None, &pockets, &[], true)),
+            None => integrate((window, v_dom), &UvTrim::pockets_of(uv)),
+        }
     } else if branch == TrimmedBranch::Strands {
         // An outer wire that wraps the axis with no seam and climbs and
         // falls (an oblique section's rim), or a latitude outer wire
