@@ -4552,6 +4552,21 @@ fn face_uv_bounds_with_outline(
     if matches!(face.surface(), FaceSurface::Sphere(_)) && v_max - v_min < 1e-9 {
         return Ok((full_domain, outline));
     }
+    // A tilted cylinder's single rim can project to slightly different
+    // heights. For a complete turn, use the same single-height test as
+    // trimmed_branch and take the far rim from face_boundary_v_extent.
+    // Closing the unwrapped outline gives its net winding even across
+    // the seam. Other carriers can extend beyond both rims.
+    if periodic_u
+        && matches!(face.surface(), FaceSurface::Cylinder(_))
+        && v_max - v_min <= 1e-9
+        && unwrap_turns(uvs[0].0 - uvs[uvs.len() - 1].0)
+            .abs()
+            .to_bits()
+            == 1.0_f64.to_bits()
+    {
+        return Ok((full_domain, outline));
+    }
     if u_min >= u_max || v_min >= v_max {
         // A degenerate projection (e.g. all boundary vertices on a sphere's
         // pole seam) does not mean an empty face — it means the boundary failed
