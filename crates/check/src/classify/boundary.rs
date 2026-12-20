@@ -113,6 +113,63 @@ fn unwrap_uv_boundary(
 /// apex, so the apex — where `u` is undefined — sits at `v = 0`.
 const CONE_APEX_V: f64 = 0.0;
 
+// A projected circular trim can end at a slightly different parameter
+// from the next arc's start: a + (b - a) need not round back to b. On
+// doubled seams only, replay every stored trim from its actual vertices.
+// In a single circle frame one descent of the projected angles then
+// proves one turn. No angular gap or tolerance is added to the trims.
+fn projected_seam_circle<'a>(
+    topo: &'a Topology,
+    cycle: &[remus_topology::wire::OrientedEdge],
+) -> Result<Option<&'a remus_math::curves::Circle3D>, CheckError> {
+    let Some(first) = cycle.first() else {
+        return Ok(None);
+    };
+    let first_edge = topo.edge(first.edge())?;
+    let EdgeCurve::Circle(circle) = first_edge.curve() else {
+        return Ok(None);
+    };
+    let start = first.oriented_start(first_edge);
+    let mut vertex = start;
+    let mut turns = 0;
+    for oe in cycle {
+        let edge = topo.edge(oe.edge())?;
+        let EdgeCurve::Circle(c) = edge.curve() else {
+            return Ok(None);
+        };
+        if oe.is_forward() != first.is_forward()
+            || oe.oriented_start(edge) != vertex
+            || c.center() != circle.center()
+            || c.radius().to_bits() != circle.radius().to_bits()
+            || c.u_axis() != circle.u_axis()
+            || c.v_axis() != circle.v_axis()
+        {
+            return Ok(None);
+        }
+        let p = topo.vertex(edge.start())?;
+        let q = topo.vertex(edge.end())?;
+        let a = c.project(p.point());
+        let b = c.project(q.point());
+        let span = (b - a).rem_euclid(std::f64::consts::TAU);
+        let domain = edge
+            .strict_domain()
+            .map_err(crate::error::edge_domain_validation)?;
+        if !(span > 0. && span < std::f64::consts::TAU) || domain != (a, a + span) {
+            return Ok(None);
+        }
+        for (v, parameter) in [(p, domain.0), (q, domain.1)] {
+            let gap = (c.evaluate(parameter) - v.point()).length();
+            let tol = edge.tolerance().unwrap_or_else(|| v.tolerance());
+            if !gap.is_finite() || !tol.is_finite() || gap > tol {
+                return Ok(None);
+            }
+        }
+        turns += usize::from(b < a);
+        vertex = oe.oriented_end(edge);
+    }
+    Ok((vertex == start && turns == 1).then_some(circle))
+}
+
 // A perforated whole torus has a fundamental polygon A B A^-1 B^-1.
 // Require both complete seam cycles and their actual inverse uses.
 fn paired_seams(
@@ -137,9 +194,13 @@ fn paired_seams(
     let (a, b) = first.split_at(split);
     let mut meridians = 0;
     for (cycle, inverse) in [(a, &back[..split]), (b, &back[split..])] {
-        let Some(CompleteConic::Circle(c)) =
+        let c = if let Some(CompleteConic::Circle(c)) =
             complete_conic_cycle(topo, cycle.iter().copied(), true)?
-        else {
+        {
+            c
+        } else if let Some(c) = projected_seam_circle(topo, cycle)? {
+            c
+        } else {
             return Ok(false);
         };
         if cycle[0].oriented_start(topo.edge(cycle[0].edge())?) != start
@@ -150,9 +211,34 @@ fn paired_seams(
         {
             return Ok(false);
         }
-        if c.normal().dot(t.z_axis()).abs() <= Tolerance::new().angular {
+        // Prove the entire circle lies on this torus. Two seam
+        // circles can share a vertex and have the right normals even
+        // when the far side of one leaves the carrier. Rotating the
+        // circle normal to its target (up to sign) moves a point by
+        // at most twice the radius times the sine of the tilt.
+        let z = t.z_axis();
+        let d = c.center() - t.center();
+        let h = d.dot(z);
+        let radial = d - z * h;
+        let r = radial.length();
+        let error = if c.normal().dot(z).abs() <= Tolerance::new().angular {
             meridians += 1;
-        } else if c.normal().cross(t.z_axis()).length() > Tolerance::new().angular {
+            if !r.is_finite() || r <= 0. {
+                return Ok(false);
+            }
+            let tangent = z.cross(radial) * r.recip();
+            h.hypot(r - t.major_radius())
+                + (c.radius() - t.minor_radius()).abs()
+                + 2. * c.radius() * c.normal().cross(tangent).length()
+        } else {
+            let tilt = c.normal().cross(z).length();
+            if tilt > Tolerance::new().angular {
+                return Ok(false);
+            }
+            r + ((c.radius() - t.major_radius()).hypot(h) - t.minor_radius()).abs()
+                + 2. * c.radius() * tilt
+        };
+        if !error.is_finite() || error > Tolerance::new().linear {
             return Ok(false);
         }
     }
@@ -3925,4 +4011,100 @@ mod spherical_triangle_tests {
         assert!(!I::point(f64::NAN).add(I::point(1.0)).finite());
         assert!(!I { lo: 2.0, hi: 1.0 }.mul(I::point(1.0)).finite());
     }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn projected_seam_has_one_turn_and_no_trim_substitutions() {
+    use remus_math::curves::Circle3D;
+    use remus_topology::edge::Edge;
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::OrientedEdge;
+    use std::f64::consts::TAU;
+
+    let mut topo = Topology::new();
+    let c = Circle3D::new_with_ref(
+        Point3::new(0., 0., 0.),
+        Vec3::new(0., 0., 1.),
+        3.,
+        Vec3::new(1., 0., 0.),
+    )
+    .unwrap();
+    let points = [1e-17, 1.2, 3.1, 5.].map(|a| c.evaluate(a));
+    let ids = points.map(|p| topo.add_vertex(Vertex::new(p, 1e-7)));
+    let cycle = [0, 1, 2, 3].map(|i| {
+        let j = (i + 1) % 4;
+        let mut edge = Edge::new(ids[i], ids[j], EdgeCurve::Circle(c.clone()));
+        let a = c.project(points[i]);
+        edge.set_trim(Some((a, a + (c.project(points[j]) - a).rem_euclid(TAU))));
+        OrientedEdge::new(topo.add_edge(edge), true)
+    });
+    assert!(projected_seam_circle(&topo, &cycle).unwrap().is_some());
+    let reversed = [3, 2, 1, 0].map(|i| OrientedEdge::new(cycle[i].edge(), false));
+    assert!(projected_seam_circle(&topo, &reversed).unwrap().is_some());
+    assert!(
+        projected_seam_circle(&topo, &cycle.repeat(2))
+            .unwrap()
+            .is_none()
+    );
+    assert!(projected_seam_circle(&topo, &cycle[..3]).unwrap().is_none());
+    let edge = topo.edge_mut(cycle[3].edge()).unwrap();
+    let (a, b) = edge.trim().unwrap();
+    edge.set_trim(Some((a, b.next_down())));
+    assert!(projected_seam_circle(&topo, &cycle).unwrap().is_none());
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn paired_horn_seams_require_the_torus_generators() {
+    use remus_math::curves::Circle3D;
+    use remus_math::surfaces::ToroidalSurface;
+    use remus_topology::edge::Edge;
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+    use std::f64::consts::TAU;
+
+    let origin = Point3::new(0., 0., 0.);
+    let x = Vec3::new(1., 0., 0.);
+    let y = Vec3::new(0., 1., 0.);
+    let z = Vec3::new(0., 0., 1.);
+    let t = ToroidalSurface::new(origin, 4., 4.).unwrap();
+    // A wrong center, radius or meridian plane can preserve the
+    // junction and still leave the surface in between.
+    let qualifies = |joint_point, meridian_radius, parallel_radius, axis, ref_dir: Vec3| {
+        let mut topo = Topology::new();
+        let joint = topo.add_vertex(Vertex::new(joint_point, 1e-7));
+        let mut edges = Vec::new();
+        for (radius, normal, direction) in
+            [(parallel_radius, z, x), (meridian_radius, axis, ref_dir)]
+        {
+            let c =
+                Circle3D::new_with_ref(joint_point - direction * radius, normal, radius, direction)
+                    .unwrap();
+            let mut a = joint;
+            for b in [1.2, 3.1, 5.]
+                .map(|u| topo.add_vertex(Vertex::new(c.evaluate(u), 1e-7)))
+                .into_iter()
+                .chain([joint])
+            {
+                let u = c.project(topo.vertex(a).unwrap().point());
+                let v = c.project(topo.vertex(b).unwrap().point());
+                let mut edge = Edge::new(a, b, EdgeCurve::Circle(c.clone()));
+                edge.set_trim(Some((u, u + (v - u).rem_euclid(TAU))));
+                edges.push(OrientedEdge::new(topo.add_edge(edge), true));
+                a = b;
+            }
+        }
+        for i in [3, 2, 1, 0, 7, 6, 5, 4] {
+            edges.push(OrientedEdge::new(edges[i].edge(), false));
+        }
+        paired_horn_seams(&topo, &t, &Wire::new(edges, true).unwrap()).unwrap()
+    };
+    let outer = origin + x * 8.;
+    assert!(qualifies(outer, 4., 8., y, x));
+    assert!(!qualifies(outer, 3., 8., y, x));
+    assert!(!qualifies(outer, 4., 7., y, x));
+    let crown = origin + x * 4. + z * 4.;
+    assert!(qualifies(crown, 4., 4., y, z));
+    assert!(!qualifies(crown, 4., 4., x + y, z));
 }
