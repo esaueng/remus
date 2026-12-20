@@ -114,6 +114,36 @@ fn plane_junctions(uses: &mut [PlaneUse], bound: &mut f64) -> Option<()> {
     Some(())
 }
 
+/// Bound |n.p - d| / |n| even when the dot product nearly cancels d.
+/// Keep the low products and each addition's TwoSum remainder. The
+/// remainders are O(eps * terms), so rounding their sum costs only
+/// O(eps² * terms). The last addition and division are relative to the
+/// residual itself. Guard underflow explicitly and decline extreme normals.
+fn plane_offset(n: Vec3, d: f64, p: Point3) -> Option<f64> {
+    let length = n.length();
+    if !(0.5..=2.).contains(&length) {
+        return None;
+    }
+    let mut sum = -d;
+    let mut correction = 0.;
+    let mut terms = d.abs();
+    for (a, b) in n.0.into_iter().zip(p.0) {
+        let product = a * b;
+        terms += product.abs();
+        let next = sum + product;
+        let high = next - sum;
+        let low = (sum - (next - high)) + (product - high);
+        correction += low + remus_math::fma::fma(a, b, -product);
+        sum = next;
+    }
+    let distance = (sum + correction).abs() / length;
+    // Six low parts, four local additions per coordinate at most. Include
+    // normal length, division and the final rounding of the bound.
+    let error = 64. * f64::EPSILON * f64::EPSILON * terms / length;
+    let bound = distance * (1. + ROUNDING) + error + f64::MIN_POSITIVE;
+    bound.is_finite().then_some(bound)
+}
+
 /// How far the face's stored boundary lies from its carrier, as an upper
 /// bound for its vertices and circular rims, and on a plane for entire
 /// ellipses and spline control hulls too. Sphere and torus faces are bounded
@@ -149,26 +179,16 @@ fn face_deviation(
         for vid in [edge.start(), edge.end()] {
             let vertex = topo.vertex(vid).ok()?;
             let p = vertex.point();
-            let off = distance_to_carrier(surface, p)?;
-            let bound = off + ROUNDING * (magnitude(p) + scale);
-            // Measure the displacement independently of the stated ball.
-            // Even when a trim understates its tolerance, plane_junctions
-            // bounds the common corner using all incident residuals.
-            if let FaceSurface::Plane { normal, d } = surface {
-                // For this comparison bound the plane equation itself.
-                // The hull padding also charges unrelated coordinates
-                // (e.g. a long bar along the face), which need not enter
-                // the dot product at all.
-                let terms = (normal.x() * p.x()).abs()
-                    + (normal.y() * p.y()).abs()
-                    + (normal.z() * p.z()).abs()
-                    + d.abs();
-                let error = 6. * f64::EPSILON * (terms / normal.length() + off);
-                if !error.is_finite() {
-                    return None;
-                }
-                uses.push((vid, plane?.0, off + error));
-            }
+            let bound = if let FaceSurface::Plane { normal, d } = surface {
+                // Charge the actual plane displacement at every incident
+                // face. Do not charge world-coordinate rounding a second
+                // time after evaluating the compensated plane equation.
+                let residual = plane_offset(*normal, *d, p)?;
+                uses.push((vid, plane?.0, residual));
+                residual
+            } else {
+                distance_to_carrier(surface, p)? + ROUNDING * (magnitude(p) + scale)
+            };
             widen(&mut deviation, bound)?;
         }
         let Some((n, offset)) = plane else {
@@ -237,7 +257,7 @@ fn face_deviation(
             }
             // A line lies between its vertices, read above; other conics
             // are not read at all.
-            EdgeCurve::Line => (0.0, 0.0),
+            EdgeCurve::Line => continue,
             EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
         };
         widen(&mut deviation, off + ROUNDING * (size + scale))?;
@@ -302,4 +322,20 @@ fn distance_to_carrier(surface: &FaceSurface, s: Point3) -> Option<f64> {
         FaceSurface::Nurbs(_) => return None,
     };
     distance.is_finite().then_some(distance)
+}
+
+/// The first product rounds to one, losing the entire plane residual.
+/// Its exact value before subtracting one is 1 − 2⁻⁵⁴.
+#[test]
+fn compensated_plane_offset_keeps_the_low_product() {
+    let step = 2_f64.powi(-27);
+    for scale in [1., 2_f64.powi(20)] {
+        let p = Point3::new((1. - step) * scale, 0., 0.);
+        let n = Vec3::new(1. + step, 0., 0.);
+        let expected = step * step * scale / (1. + step);
+        for sign in [-1., 1.] {
+            let bound = plane_offset(n * sign, scale * sign, p);
+            assert!(bound.is_some_and(|x| x >= expected && x <= expected * (1. + 1e-12)));
+        }
+    }
 }

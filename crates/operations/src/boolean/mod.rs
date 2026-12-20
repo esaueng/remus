@@ -1239,6 +1239,13 @@ fn boolean_with_context_impl(
         return run_mesh_fallback(topo, op, a, b, budget, tol, opts);
     }
 
+    // Custom work budgets and cancellation retain the pipeline's resource
+    // gates. The extra separation search has its own fixed work bound.
+    #[cfg(not(target_arch = "wasm32"))]
+    let probe_separation = op == BooleanOp::Intersect
+        && context.budgets == remus_math::context::WorkBudgets::default()
+        && context.cancellation.is_none();
+
     // A straight drilled hole — through two parallel planar faces, or blind
     // into one — clear of the rest of the blank, is built by local surgery
     // instead of re-running the GFA over every face (see `local_cut`). It
@@ -1312,8 +1319,7 @@ fn boolean_with_context_impl(
             // cavity, by a clear gap the world boxes cannot show (see
             // `separation`): the common material is empty.
             #[cfg(not(target_arch = "wasm32"))]
-            if op == BooleanOp::Intersect && separation::interiors_disjoint(topo, a, b, tol.linear)
-            {
+            if probe_separation && separation::interiors_disjoint(topo, a, b, tol.linear) {
                 return Ok(topo.add_empty_solid());
             }
             let remus_math::context::FallbackPolicy::AllowApproximate { budget } = context.fallback
@@ -1651,7 +1657,7 @@ fn boolean_with_context_impl(
         // tolerance and both operands' stored uncertainty, so touching or
         // nearly touching operands keep this path (see `separation`).
         #[cfg(not(target_arch = "wasm32"))]
-        if separation::interiors_disjoint(topo, a, b, tol.linear) {
+        if probe_separation && separation::interiors_disjoint(topo, a, b, tol.linear) {
             log::debug!("Intersect short-circuited: operands are certified apart");
             return Ok(topo.add_empty_solid());
         }
