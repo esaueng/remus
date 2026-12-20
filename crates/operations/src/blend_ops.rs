@@ -2428,6 +2428,13 @@ fn independent_hollow_fillet(
     if topo.solid(solid)?.inner_shells().is_empty() {
         return build(topo);
     }
+    independent_fillet(topo, build)
+}
+
+fn independent_fillet(
+    topo: &mut Topology,
+    build: &FilletAttempt<'_>,
+) -> Result<BlendResult, OperationsError> {
     let mark = remus_topology::transaction::RollbackSnapshot::capture(topo);
     let capture = build(topo).and_then(|result| {
         let plan = crate::copy::build_copy_plan(topo, result.solid)?;
@@ -2611,6 +2618,28 @@ pub fn fillet_cascade(
     // attempt rebuilt under the material guard measures an identical result.
     crate::classify::mesh_memo::scoped(|| {
         crate::measure::volume_memo::scoped(|| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some((roof, plane, rims)) = affine_fillet_support(topo, solid, edges) {
+                // Use a temporary representation with the original face and edge
+                // IDs. Commit only the independent result and its remapped history.
+                return independent_fillet(topo, &|t| {
+                    t.face_mut(roof)?.set_surface(plane.clone());
+                    for id in rims {
+                        let uses: Vec<_> = t
+                            .pcurves_for_edge(id)
+                            .into_iter()
+                            .map(|(face, forward, _)| (face, forward))
+                            .collect();
+                        for (face, forward) in uses {
+                            t.remove_pcurve_oriented(id, face, forward)?;
+                        }
+                        let edge = t.edge_mut(id)?;
+                        edge.set_curve(EdgeCurve::Line);
+                        edge.set_trim(None);
+                    }
+                    fillet_cascade_attempts(t, solid, &edges[..1], radius)
+                });
+            }
             independent_hollow_fillet(topo, solid, &|topo| {
                 let refusal = match fillet_cascade_attempts(topo, solid, edges, radius) {
                     Ok(result) => return Ok(result),
@@ -2757,6 +2786,125 @@ pub fn fillet_cascade_radii(
             })
         })
     })
+}
+
+/// A complete bicubic Bézier graph can be an affine map. In that case
+/// walking the spline as a curved support fits a different runout on each
+/// end plane. Qualify the whole control net and its four parameter edges
+/// before using the same circular section as for a planar polyhedron.
+#[cfg(not(target_arch = "wasm32"))]
+fn affine_fillet_support(
+    t: &Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+) -> Option<(FaceId, FaceSurface, [EdgeId; 4])> {
+    use remus_math::{tolerance::Tolerance, vec::Point3};
+    use remus_topology::explorer::solid_faces;
+
+    let &seed = edges.first()?;
+    if !matches!(t.edge(seed).ok()?.curve(), EdgeCurve::NurbsCurve(_))
+        || edges.iter().any(|&id| id != seed)
+        || !t.solid(solid).ok()?.inner_shells().is_empty()
+    {
+        return None;
+    }
+    let mut roof = None;
+    for fid in solid_faces(t, solid).ok()? {
+        let f = t.face(fid).ok()?;
+        if !f.inner_wires().is_empty() {
+            return None;
+        }
+        match f.surface() {
+            FaceSurface::Plane { .. } => (),
+            FaceSurface::Nurbs(s) if roof.is_none() => roof = Some((fid, s)),
+            FaceSurface::Nurbs(_)
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => return None,
+        }
+    }
+    let (fid, s) = roof?;
+    let knots = [0., 0., 0., 0., 1., 1., 1., 1.];
+    if s.degree_u() != 3
+        || s.degree_v() != 3
+        || s.knots_u() != knots
+        || s.knots_v() != knots
+        || s.weights()
+            .iter()
+            .flatten()
+            .any(|&w| w.to_bits() != 1_f64.to_bits())
+    {
+        return None;
+    }
+    let p = s.control_points();
+    let origin = p[0][0];
+    let u = p[3][0] - origin;
+    let v = p[0][3] - origin;
+    let cross = u.cross(v);
+    let span = u.length().max(v.length());
+    if cross.length() <= Tolerance::new().linear * span {
+        return None;
+    }
+    let normal = cross.normalize().ok()?;
+    let zero = Point3::new(0., 0., 0.);
+    let d = normal.dot(origin - zero);
+    if !d.is_finite() {
+        return None;
+    }
+    // Nonnegative Bernstein coefficients sum to one, so deviations
+    // from the degree-elevated plane are bounded by the worst pole.
+    // Charge the local arithmetic plus the rounding already present in
+    // the placed poles and in the plane offset. Neither term can raise
+    // the allowance above a small fraction of linear tolerance.
+    let local = 32. * f64::EPSILON * (u.length() + v.length());
+    let storage = 4. * f64::EPSILON * (origin - zero).length();
+    let bound = (local + storage).min(Tolerance::new().linear / 64.);
+    for (i, row) in p.iter().enumerate() {
+        for (j, &pole) in row.iter().enumerate() {
+            let gap = (pole - origin) - u * (i as f64 / 3.) - v * (j as f64 / 3.);
+            let error = gap.length();
+            if !error.is_finite() || error > bound || (normal.dot(pole - zero) - d).abs() > bound {
+                return None;
+            }
+        }
+    }
+    let sides = t.wire(t.face(fid).ok()?.outer_wire()).ok()?.edges();
+    let mut rims = [seed; 4];
+    let mut seen = [false; 4];
+    if sides.len() != 4 {
+        return None;
+    }
+    for side in sides {
+        let edge = t.edge(side.edge()).ok()?;
+        let EdgeCurve::NurbsCurve(c) = edge.curve() else {
+            return None;
+        };
+        let poles = c.control_points();
+        if edge.trim() != Some((0., 1.))
+            || c.degree() != 3
+            || c.knots() != knots
+            || c.weights().iter().any(|&w| w.to_bits() != 1_f64.to_bits())
+            || t.vertex(edge.start()).ok()?.point() != poles[0]
+            || t.vertex(edge.end()).ok()?.point() != poles[3]
+        {
+            return None;
+        }
+        let rim = (0..4)
+            .find(|&k| (0..4).all(|i| poles[i] == [p[i][0], p[3][i], p[i][3], p[0][i]][k]))?;
+        if seen[rim] {
+            return None;
+        }
+        seen[rim] = true;
+        rims[rim] = side.edge();
+    }
+    for id in remus_topology::explorer::solid_edges(t, solid).ok()? {
+        if !rims.contains(&id) && !matches!(t.edge(id).ok()?.curve(), EdgeCurve::Line) {
+            return None;
+        }
+    }
+    rims.contains(&seed)
+        .then_some((fid, FaceSurface::Plane { normal, d }, rims))
 }
 
 fn fillet_cascade_attempts(
@@ -4476,6 +4624,152 @@ pub fn chamfer_with_evolution(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn affine_roof_round_has_the_circular_section_on_all_four_sides() {
+        check_affine_round(false);
+        check_affine_round(true);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_affine_round(placed: bool) {
+        use crate::measure::{mass_properties, solid_area_with_ruled_walls};
+        use remus_topology::{Topology, explorer::solid_faces, face::FaceSurface};
+        let mut t = Topology::new();
+        let q = [0., 0., 0., 0., 1., 1., 1., 1.];
+        let heights = (0..4)
+            .map(|i| {
+                (0..4)
+                    .map(|j| 4. + 0.5 * i as f64 + 0.2 * j as f64)
+                    .collect()
+            })
+            .collect::<Vec<Vec<f64>>>();
+        let s = crate::primitives::make_height_field(&mut t, [12., 9.], &q, &q, &heights).unwrap();
+        if placed {
+            crate::transform::transform_solid(
+                &mut t,
+                s,
+                &remus_math::mat::Mat4::translation(1400., -1200., 1050.),
+            )
+            .unwrap();
+        }
+        let roof = solid_faces(&t, s)
+            .unwrap()
+            .into_iter()
+            .find(|&f| matches!(t.face(f).unwrap().surface(), FaceSurface::Nurbs(_)))
+            .unwrap();
+        let edges = t
+            .wire(t.face(roof).unwrap().outer_wire())
+            .unwrap()
+            .edges()
+            .to_vec();
+        let (a, b) = (1.0_f64 / 8., 1.0_f64 / 15.);
+        let slope = (1. + a * a + b * b).sqrt();
+        let v = 12. * 9. * 5.05;
+        let area = 12. * 9. * (1. + slope) + 2. * (12. + 9.) * 5.05;
+        let r = 0.75;
+        for (oe, (dot, length, along)) in
+            edges
+                .iter()
+                .zip([(b, 12., a), (-a, 9., b), (-b, 12., a), (a, 9., b)])
+        {
+            let edge = oe.edge();
+            assert!(
+                super::affine_fillet_support(&t, s, &[edge]).is_some(),
+                "placed {placed}"
+            );
+            let picks = [edge, edge];
+            let selection = if dot < 0. { &picks[..] } else { &picks[..1] };
+            let result = super::fillet_cascade(&mut t, s, selection, r).unwrap();
+            let dst = result.solid;
+            assert!(crate::validate::validate_solid(&t, dst).unwrap().is_valid());
+            // An oblique extrusion of a tangent wedge minus its circular sector.
+            let angle = (dot / slope).acos();
+            let setback = r * (angle / 2.).tan();
+            let cut = r * setback - r * r * angle / 2.;
+            let sec = (1. + along * along).sqrt();
+            let want_v = v - cut * length * sec;
+            let want_a = area + (r * angle - 2. * setback) * length * sec - 2. * cut * sec;
+            let got_v = mass_properties(&t, dst).unwrap().mass;
+            let got_a = solid_area_with_ruled_walls(&t, dst, 1e-4).unwrap();
+            assert!((got_v - want_v).abs() < 1e-8, "{got_v} vs {want_v}");
+            assert!((got_a - want_a).abs() < 1e-8, "{got_a} vs {want_a}");
+            assert_eq!(result.succeeded, [edge]);
+            let history = result.face_origins.unwrap();
+            let output = solid_faces(&t, dst).unwrap();
+            assert!(
+                history
+                    .survived
+                    .iter()
+                    .any(|&(src, target)| src == roof && output.contains(&target))
+            );
+            assert!(
+                history
+                    .created
+                    .iter()
+                    .any(|(target, parents)| parents.contains(&roof) && output.contains(target))
+            );
+            assert!(matches!(
+                t.face(roof).unwrap().surface(),
+                FaceSurface::Nurbs(_)
+            ));
+            assert!(matches!(
+                t.edge(edge).unwrap().curve(),
+                super::EdgeCurve::NurbsCurve(_)
+            ));
+            assert!(t.pcurve(edge, roof).unwrap().is_some());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn affine_support_requires_whole_straight_rims_and_an_affine_interior() {
+        use remus_topology::{
+            Topology, explorer::solid_faces, face::FaceSurface, topology::live_state,
+        };
+        let mut t = Topology::new();
+        let q = [0., 0., 0., 0., 1., 1., 1., 1.];
+        for bump in [0., 1e-9] {
+            let mut heights = vec![vec![4.; 4]; 4];
+            heights[1][2] += bump;
+            let s =
+                crate::primitives::make_height_field(&mut t, [12., 9.], &q, &q, &heights).unwrap();
+            let roof = solid_faces(&t, s)
+                .unwrap()
+                .into_iter()
+                .find(|&f| matches!(t.face(f).unwrap().surface(), FaceSurface::Nurbs(_)))
+                .unwrap();
+            let rims = t.wire(t.face(roof).unwrap().outer_wire()).unwrap().edges();
+            let edge = rims[0].edge();
+            let opposite = rims[2].edge();
+            let reads_plane = |t: &Topology| super::affine_fillet_support(t, s, &[edge]).is_some();
+            if bump != 0. {
+                // All four sides are still straight.
+                assert!(!reads_plane(&t));
+                continue;
+            }
+            assert!(reads_plane(&t));
+            let before = live_state(&t);
+            let error = super::fillet_cascade(&mut t, s, &[edge], 50.)
+                .err()
+                .unwrap();
+            let mut control = Topology::new();
+            let body = crate::primitives::make_box(&mut control, 12., 9., 4.).unwrap();
+            let line = remus_topology::explorer::solid_edges(&control, body).unwrap()[0];
+            let expected = super::fillet_cascade(&mut control, body, &[line], 50.)
+                .err()
+                .unwrap();
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&expected)
+            );
+            assert_eq!(error.refusal_kind(), expected.refusal_kind());
+            assert_eq!(live_state(&t), before);
+            t.edge_mut(opposite).unwrap().set_trim(Some((0.25, 1.)));
+            assert!(!reads_plane(&t));
+        }
+    }
 
     /// A result that is a copy of the input passes every shell, Euler, and
     /// orientation check and both the volume budget and the sign rule (Δ = 0
