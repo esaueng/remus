@@ -69,14 +69,27 @@ impl Cut {
             .is_some_and(|(start, end)| end > start);
         let [base, top] = if ascending { [b, a] } else { [a, b] };
         let axis = top.1;
+        // Caps a boolean takes from two operands carry normals fitted to
+        // two different profiles: opposite only to rounding. Read such a
+        // pair as parallel up to `tilt`, a bound on the angle between the
+        // base normal and the reversed axis, whose effect on the area is
+        // charged below. Anything more is a cap the prism does not have.
+        let gap = (base.1 + axis).length();
         if !axis.length().is_finite()
             || (axis.length() - 1.).abs() > 32. * f64::EPSILON
-            || base.1 != -axis
+            || (base.1.length() - 1.).abs() > 32. * f64::EPSILON
+            || !within(gap, 64. * f64::EPSILON)
             || !base.2.is_finite()
             || !top.2.is_finite()
         {
             return Err(refuse());
         }
+        // Exactly opposite caps are charged nothing, as before.
+        let tilt = if base.1 == -axis {
+            0.
+        } else {
+            gap + 4. * f64::EPSILON
+        };
         crate::preflight_face_edge_domains(topo, shell.faces(), "solid section")?;
         validate_shell_closed(shell, topo)?;
         for &id in shell.faces() {
@@ -425,6 +438,25 @@ impl Cut {
                     far = 0.;
                 }
             }
+            // A base cap tilted off this plane has no single side. Keep
+            // the cut only when every base pole lies strictly on the
+            // side of its center, clear of both the face offset (`error`)
+            // and the rounding of computed poles: then the whole cap does.
+            // Otherwise the cut may run through it, and how much it keeps
+            // is the tilt's to say.
+            if tilt > 0. {
+                let margin = 2. * error * self.supplied_normal.length() * (1. + 4. * f64::EPSILON);
+                for &p in spans
+                    .iter()
+                    .flat_map(|(bottom, _, _)| bottom)
+                    .chain(&corners[0])
+                {
+                    let side = sign * self.plane_residual(p)?;
+                    if !(side.abs() > margin && side.signum() == near.signum() && near != 0.) {
+                        return Err(refuse());
+                    }
+                }
+            }
             Some((near, far))
         } else {
             None
@@ -452,7 +484,8 @@ impl Cut {
         if (turn - TAU).abs() > 1e-6 {
             return Err(refuse());
         }
-        self.projected_area(&pieces, axis, sweep, error).map(Some)
+        self.projected_area(&pieces, axis, sweep, error, tilt)
+            .map(Some)
     }
 
     fn projected_area(
@@ -461,11 +494,48 @@ impl Cut {
         axis: Vec3,
         sweep: Vec3,
         error: f64,
+        tilt: f64,
     ) -> Result<f64> {
         let all = |test: fn(&Pole) -> bool| pieces.iter().flatten().all(test);
         if all(|p| p.low > 0. && p.high > 0.) || all(|p| p.low < 0. && p.high < 0.) {
             return Ok(0.);
         }
+        let full = all(|p| p.low <= 0. && p.high >= 0.);
+        let y = axis.cross(self.normal);
+        // The base rim, read square to `axis`, lies in a cap tilted by
+        // at most `tilt`. Charge what that moves the section's outline in
+        // these coordinates, R being the farthest pole from the center.
+        // Projecting along `axis` instead of `sweep` shears each point by
+        // at most R · tilt · |sweep| / rise (conservatively bounded by
+        // R · tilt · (1 + |sweep| / rise)). Each closing line where the
+        // cut meets the tilted base cap runs along its trace: within the
+        // angle whose sine is tilt / (|y| - tilt) of the strip direction y.
+        // Across the profile, at most 2R long, it then leans at most 2R
+        // times that sine off a line of constant x. Twice the tilt covers
+        // rounding.
+        let error = if tilt > 0. {
+            let radius = pieces
+                .iter()
+                .flatten()
+                .map(|p| p.r.length())
+                .fold(0., f64::max);
+            let rise = axis.dot(sweep);
+            let mut moved = radius * tilt * (1. + sweep.length() / rise);
+            if !full {
+                let room = y.length() - 2. * tilt;
+                if room.is_nan() || room <= 2. * tilt {
+                    return Err(refuse());
+                }
+                moved += 2. * (2. * radius * 2. * tilt / room);
+            }
+            let error = error + moved;
+            if !error.is_finite() || error > Tolerance::new().linear {
+                return Err(refuse());
+            }
+            error
+        } else {
+            error
+        };
         let advance = self.normal.dot(sweep).abs();
         // A cut along the generators needs a different parameterization.
         // Also refuse if the projection magnifies storage error too far.
@@ -475,8 +545,6 @@ impl Cut {
             return Err(refuse());
         }
         let factor = axis.dot(sweep) / advance;
-        let full = all(|p| p.low <= 0. && p.high >= 0.);
-        let y = axis.cross(self.normal);
         let frame = if full {
             None
         } else {
