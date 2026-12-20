@@ -940,6 +940,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Convex blend material-side acceptance (its input and result classification passes share per-face crossing counts of the faces the blend left unchanged) | `blend_material.rs` |
 | Exact standalone face-face blend sheets | `face_face_blend.rs` |
 | Offset v2 (delegates to remus-offset) | `offset_v2.rs` |
+| Native outward growth of orthogonal blocks with circular through holes, rounded rims and narrowed bores | `offset_v2/drilled_growth.rs` |
 | Shared winding utilities | `winding.rs` |
 | Edge projection with hidden-line removal | `projection.rs` |
 | Native solid drawings with qualified outlines and hidden edges | `projection/drawing.rs` |
