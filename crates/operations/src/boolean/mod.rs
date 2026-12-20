@@ -1468,6 +1468,16 @@ fn boolean_with_context_impl(
             return Ok(result);
         }
 
+        // A shared placement can hide a separating face from the world
+        // AABBs. Prove emptiness here: a failed assembly with no selected
+        // faces would not by itself establish an empty intersection.
+        if op == BooleanOp::Intersect
+            && let (Some(ca), Some(cb)) = (&ca, &cb)
+            && polyhedra_separated(topo, a, b, ca, cb, tol.linear)
+        {
+            return Ok(topo.add_empty_solid());
+        }
+
         // Box-sphere intersect shortcut: when one input classifies as an
         // axis-aligned `Box` and the other as a `Sphere`, the Intersect
         // result has a closed analytic form in two common cases:
@@ -2954,6 +2964,75 @@ fn boolean_with_evolution_impl(
     let evo = crate::evolution::build_evolution_by_geometry(&input_faces, &output_faces);
 
     Ok((result, evo))
+}
+
+/// Extend the regularized intersection test in `aabbs_separated` to
+/// face directions. The planes only suggest axes. The complete hulls
+/// supply both supports, even if the classifier accepted a slight tilt
+/// or concavity. A missing axis (e.g. an edge cross product) is harmless:
+/// a pair without a separating witness still goes to the general builder.
+fn polyhedra_separated(
+    topo: &Topology,
+    a: SolidId,
+    b: SolidId,
+    ca: &remus_algo::classifier::AnalyticClassifier,
+    cb: &remus_algo::classifier::AnalyticClassifier,
+    linear: f64,
+) -> bool {
+    use remus_algo::classifier::AnalyticClassifier::{Box, ConvexPolyhedron};
+    let (left, right) = match (ca, cb) {
+        (ConvexPolyhedron { planes: x }, ConvexPolyhedron { planes: y }) => {
+            (x.as_slice(), y.as_slice())
+        }
+        (ConvexPolyhedron { planes }, Box { .. }) | (Box { .. }, ConvexPolyhedron { planes }) => {
+            (planes.as_slice(), [].as_slice())
+        }
+        _ => return false,
+    };
+    if !qualified_convex_container(topo, a, ca) || !qualified_convex_container(topo, b, cb) {
+        return false;
+    }
+    let (Some(x), Some(y)) = (containment_hull(topo, a), containment_hull(topo, b)) else {
+        return false;
+    };
+    // Measure both hulls in the same local frame. Subtracting this shared
+    // origin cancels in the gap, even when the midpoint itself rounds.
+    // Budget the local differences, dot products, axis normalization and
+    // final subtraction using the reach of both hulls in that frame.
+    let origin = remus_math::aabb::Aabb3::from_points(x.iter().chain(&y).copied()).center();
+    let mut reach = 1.0_f64;
+    for p in x.iter().chain(&y) {
+        let length = (*p - origin).length();
+        if !length.is_finite() {
+            return false;
+        }
+        reach = reach.max(length);
+    }
+    let margin = linear - 32.0 * f64::EPSILON * reach;
+    if !margin.is_finite() {
+        return false;
+    }
+    for &(normal, _) in left.iter().chain(right) {
+        if !(0.0..=16.0 * f64::EPSILON).contains(&(normal.length_squared() - 1.0).abs()) {
+            continue;
+        }
+        let span = |points: &[Point3]| {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for p in points {
+                let d = normal.dot(*p - origin);
+                lo = lo.min(d);
+                hi = hi.max(d);
+            }
+            (lo, hi)
+        };
+        let (a_lo, a_hi) = span(&x);
+        let (b_lo, b_hi) = span(&y);
+        if a_hi - b_lo < margin || b_hi - a_lo < margin {
+            return true;
+        }
+    }
+    false
 }
 
 /// Compute the boolean of two axis-aligned boxes via AABB algebra.
