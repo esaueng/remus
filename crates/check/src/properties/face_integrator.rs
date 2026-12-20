@@ -1225,7 +1225,23 @@ fn integrate_face_impl(
                 )
             );
             #[cfg(not(target_arch = "wasm32"))]
-            let sample = || {
+            let sample = |moments| {
+                let rule = IntegrationRule { moments, ..rule };
+                // Fixed volume probes need all three of area, volume and
+                // vector area, even when the boundary reading disagrees.
+                // The row sampler supplies all three in the original order.
+                if rule.moments == MomentRequest::VolumeAreaAndFlux {
+                    return integrate_cylinder_with_trimming::<_, false>(
+                        s,
+                        u_range,
+                        v_range,
+                        rule,
+                        sign,
+                        &uv,
+                        PatchScale::ANGULAR,
+                        None,
+                    );
+                }
                 by_area_mode!(
                     area_only,
                     AREA_ONLY,
@@ -1259,8 +1275,8 @@ fn integrate_face_impl(
             {
                 // Only the sampled area and volume guard a full boundary
                 // reading. For native properties calls defer the remaining
-                // moments until disagreement. Keep the fixed probes and
-                // explicit refinement on their original sampler.
+                // moments until disagreement. Fixed probes already request
+                // only what they need. Explicit refinement keeps its rule.
                 #[cfg(not(target_arch = "wasm32"))]
                 let guard_only = !area_only
                     && rule.adaptive.is_some()
@@ -1272,23 +1288,11 @@ fn integrate_face_impl(
                         TrimmedBranch::Boundary | TrimmedBranch::Strands | TrimmedBranch::WiderThanOneTurn(_)
                     );
                 #[cfg(not(target_arch = "wasm32"))]
-                let sampled = if guard_only {
-                    integrate_cylinder_with_trimming::<_, false>(
-                        s,
-                        u_range,
-                        v_range,
-                        IntegrationRule {
-                            moments: MomentRequest::VolumeAreaAndFlux,
-                            ..rule
-                        },
-                        sign,
-                        &uv,
-                        PatchScale::ANGULAR,
-                        None,
-                    )?
+                let sampled = sample(if guard_only {
+                    MomentRequest::VolumeAreaAndFlux
                 } else {
-                    sample()?
-                };
+                    rule.moments
+                })?;
                 let exact = reading.contribution;
                 let scale = sampled.area.max(f64::MIN_POSITIVE);
                 let agrees = (exact.area - sampled.area).abs() <= 1e-3 * scale
@@ -1307,7 +1311,7 @@ fn integrate_face_impl(
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            let sampled = sample()?;
+            let sampled = sample(rule.moments)?;
             Ok(sampled)
         }
         FaceSurface::Cone(carrier) => {
@@ -9271,8 +9275,17 @@ mod tests {
                         assert_eq!(flux_bits(probe_flux), flux_bits(full_flux));
                         if face == cylinder {
                             assert!(full_normals > 0);
+                            // The boundary integral does the same work in
+                            // both calls. On the sampled quarter wall each
+                            // longitude needs one normal for all axial nodes.
                             #[cfg(not(target_arch = "wasm32"))]
-                            assert_eq!(probe_normals, full_normals);
+                            {
+                                let axial = patch_count(3.0, PatchScale::ANGULAR.v) * order;
+                                assert_eq!(
+                                    full_normals - probe_normals,
+                                    TRIM_SAMPLES * order * (axial - 1)
+                                );
+                            }
                             #[cfg(target_arch = "wasm32")]
                             if order > 1 {
                                 assert!(probe_normals < full_normals);
@@ -9353,7 +9366,21 @@ mod tests {
                 let full = integrate_face_fixed_about(&topo, face, order, reference).unwrap();
                 let full_work = NORMAL_EVALUATIONS.replace(0);
                 let guarded = integrate_face_about(&topo, face, &options, reference).unwrap();
-                let guarded_work = NORMAL_EVALUATIONS.get();
+                let guarded_work = NORMAL_EVALUATIONS.replace(0);
+                // On disagreement the fixed volume probe must return the
+                // sampled flux as well as its area and volume in one pass.
+                let (probe, flux) =
+                    integrate_face_fixed_volume_flux_about(&topo, face, order, reference).unwrap();
+                let probe_work = NORMAL_EVALUATIONS.get();
+                let (expected, expected_flux) =
+                    integrate_face_fixed_flux_about(&topo, face, order, reference).unwrap();
+                assert_eq!(probe.area.to_bits(), expected.area.to_bits());
+                assert_eq!(probe.volume.to_bits(), expected.volume.to_bits());
+                assert_eq!(
+                    flux.unwrap().0.map(f64::to_bits),
+                    expected_flux.unwrap().0.map(f64::to_bits)
+                );
+                assert!(probe_work < full_work);
                 assert_eq!(
                     fields(&full).map(f64::to_bits),
                     fields(&guarded).map(f64::to_bits)
