@@ -6299,11 +6299,9 @@ fn sample_cylinder_cylinder(
     // Closest approach of two skew lines:
     let delta = Vec3::new(o1.x() - o2.x(), o1.y() - o2.y(), o1.z() - o2.z());
     let cross_len = cross.length();
-    if cross_len > 1e-12 {
-        let axis_dist = delta.dot(cross).abs() / cross_len;
-        if axis_dist > r1 + r2 + Tolerance::new().linear {
-            return Ok(Some(vec![])); // No intersection
-        }
+    let signed_distance = delta.dot(cross) / cross_len;
+    if cross_len > 1e-12 && signed_distance.abs() > r1 + r2 + Tolerance::new().linear {
+        return Ok(Some(vec![])); // No intersection
     }
 
     // Where the quadratic is formed: about the stored origins, or, for a
@@ -6522,8 +6520,7 @@ fn sample_cylinder_cylinder(
         let radial = q - c.axis() * q.dot(c.axis());
         (radial.length() - c.radius()).abs()
     };
-    let roots_at = |u: f64| -> Option<(f64, f64)> {
-        let (b_coeff, disc) = quadratic_at(u);
+    let roots_for = |u: f64, (b_coeff, disc): (f64, f64)| -> Option<(f64, f64)> {
         // Clamp tiny negative discriminant (floating-point noise near tangent
         // crossing points where disc → 0) rather than dropping the sample.
         if disc < -Tolerance::new().linear {
@@ -6570,8 +6567,53 @@ fn sample_cylinder_cylinder(
     };
 
     #[allow(clippy::cast_precision_loss)]
-    let u_at = |i: usize| u_offset + TAU * i as f64 / n_samples as f64;
-    let mut samples: Vec<Option<(f64, f64)>> = (0..n_samples).map(|i| roots_at(u_at(i))).collect();
+    let angle = |offset: f64, i: usize| offset + TAU * i as f64 / n_samples as f64;
+    let mut samples = Vec::with_capacity(n_samples);
+    let mut discs = Vec::with_capacity(n_samples);
+    for i in 0..n_samples {
+        let u = angle(u_offset, i);
+        let quadratic = quadratic_at(u);
+        samples.push(roots_for(u, quadratic));
+        discs.push(quadratic.1);
+    }
+    // A shallow external crossing can fit wholly between two grid lines.
+    // At angle θ from the common normal pointing towards c2, the ruling
+    // misses c2's axis by |d − r1 cos θ|. For |r1 − r2| < d < r1 + r2
+    // there is exactly one window, centred on θ = 0. Seed it there when
+    // the ordinary grid missed it, retaining the same tip bisections,
+    // root checks and oval fit. Leave contact inside the tangency band alone.
+    // A clamped double root can lie within the wall target yet far from
+    // the section. Only the unclamped sign tells us a ruling reached it.
+    // A change of seam can put one true ruling in the same narrow
+    // window, surrounded by clamped false tips. Recenter that case too.
+    let recovered = signed_distance.abs() > (r1 - r2).abs()
+        && r1 + r2 - signed_distance.abs() > tangent_band
+        && discs.iter().filter(|&&disc| disc >= 0.0).nth(1).is_none();
+    let offset = if recovered {
+        let toward = cross * -signed_distance.signum();
+        let u = toward.dot(y1).atan2(toward.dot(x1));
+        let crest = quadratic_at(u);
+        if crest.1 <= disc_rounding {
+            return Ok(None);
+        }
+        // With at most one true sample the half-width cannot exceed
+        // one step. Verify both brackets before dropping the old grid.
+        samples.fill(None);
+        samples[0] = roots_for(u, crest);
+        for (i, disc) in discs.iter_mut().enumerate() {
+            *disc = quadratic_at(angle(u, i)).1;
+        }
+        if ![discs[1], discs[n_samples - 1]]
+            .iter()
+            .all(|&v| v < -disc_rounding)
+        {
+            return Ok(None);
+        }
+        u
+    } else {
+        u_offset
+    };
+    let u_at = |i: usize| angle(offset, i);
     let step = TAU / n_samples as f64;
     // Inaccurate roots are a refusal (`None`: the marcher decides), never a
     // section: dropping the samples would read as a gap or as no crossing.
@@ -6596,7 +6638,6 @@ fn sample_cylinder_cylinder(
     // sample `i`, inside `(0, step)`, and the centre it was read about where
     // that is the axes' closest points.
     let disc_at = |u: f64| quadratic_at(u).1;
-    let discs: Vec<f64> = (0..n_samples).map(|i| disc_at(u_at(i))).collect();
     let mut dip_after: Vec<Option<(f64, Option<Vec3>)>> = vec![None; n_samples];
     // Samples lying inside a gap that splits their window: their roots are
     // the clamp's, not the section's, and are dropped once every dip is
@@ -6828,13 +6869,15 @@ fn sample_cylinder_cylinder(
     // band) miss the section itself ([`cylinder_section_distance_bound`]),
     // and refused when a root does: `Ok(())`, or `Err(at_points)`, whether a
     // fit point (a root, which no denser grid reads better) is off. Only a
-    // guide: what is kept is decided by `qualified_reading`. A reading about
-    // the stored origins is kept as it always was.
+    // guide for anchored readings, which must pass `qualified_reading`.
+    // Apply the same section-distance test to a recovered shallow oval,
+    // where the wall normals are nearly opposite throughout.
     let held = |curve: &crate::nurbs::curve::NurbsCurve, pts: &[Point3]| {
         use crate::traits::ParametricCurve;
-        let (Some(_), Some(bands)) = (anchor, bands) else {
+        if anchor.is_none() && !recovered {
             return Ok(());
-        };
+        }
+        let bands = bands.unwrap_or([None, None]);
         let weld = 100.0 * Tolerance::new().linear;
         let in_band = |c: &CylindricalSurface, band: Option<(f64, f64)>, p: Point3| {
             band.is_none_or(|(lo, hi)| {
@@ -6917,7 +6960,7 @@ fn sample_cylinder_cylinder(
             let Some(roots): Option<Vec<(f64, (f64, f64))>> = (0..density)
                 .map(|i| {
                     let u = TAU * (i as f64 + 0.5) / density as f64;
-                    roots_at(u)
+                    roots_for(u, quadratic_at(u))
                         .filter(|&r| roots_on_partner(u, r))
                         .map(|r| (u, r))
                 })

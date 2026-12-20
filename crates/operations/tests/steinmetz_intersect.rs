@@ -1,6 +1,6 @@
-//! Exact equal-radius perpendicular cylinder intersection.
+//! Exact perpendicular cylinder intersections.
 //!
-//! The two implicit quadrics factor into planar ellipse branches.  The
+//! For equal radii and intersecting axes the quadrics factor into planar ellipse branches. The
 //! boolean must retain those analytic section curves instead of returning the
 //! faceted mesh fallback.
 
@@ -163,19 +163,19 @@ fn rigidly_transformed_steinmetz_intersect_is_exact_analytic() {
 }
 
 /// Offsetting the X axis along Y replaces the two crossing ellipses by
-/// one tight-turning loop. At each y in [offset - r, r] the common section
-/// is a rectangle. Integrate its area with y = offset/2 + h cos(t) to
+/// one tight-turning loop. At each y in [offset - s, r] the common section
+/// is a rectangle. Integrate its area with y = r − h + h cos(t) to
 /// remove the square-root end singularities.
-fn offset_overlap(r: f64, offset: f64) -> f64 {
-    let h = r - 0.5 * offset;
+fn offset_overlap(r: f64, s: f64, offset: f64) -> f64 {
+    let h = 0.5 * (r + s - offset);
     let n = 1024;
     let step = std::f64::consts::PI / f64::from(n);
     (0..n)
         .map(|i| {
             let (sin, cos) = ((f64::from(i) + 0.5) * step).sin_cos();
-            let y = 0.5 * offset + h * cos;
-            let chord = |d: f64| 2.0 * (r * r - d * d).sqrt();
-            chord(y) * chord(y - offset) * h * sin
+            // Measure each chord by depth from its own rim.
+            let chord = |radius: f64, depth: f64| 2.0 * (depth * (2.0 * radius - depth)).sqrt();
+            chord(r, h * (1.0 - cos)) * chord(s, h * (1.0 + cos)) * h * sin
         })
         .sum::<f64>()
         * step
@@ -187,7 +187,7 @@ fn offset_equal_cylinders_keep_both_sides_of_the_section() {
 
     let r = 3.0;
     let offset = 0.001 * r;
-    let overlap = offset_overlap(r, offset);
+    let overlap = offset_overlap(r, r, offset);
     let cylinder = std::f64::consts::PI * r * r * HEIGHT;
     // The grid straddles both walls, well clear of the caps. Exclude
     // boundary points so the two implicit equations decide every side.
@@ -257,5 +257,86 @@ fn offset_equal_cylinders_keep_both_sides_of_the_section() {
             "{op:?}: {} vs {volume}",
             props.mass,
         );
+    }
+}
+
+/// An oval smaller than a grid step used to leave two disconnected
+/// walls in the union and both cuts unchanged. Measure the error against
+/// the lens volume, so even the smaller cut must remove material.
+#[test]
+fn shallow_crossing_keeps_the_lens_in_both_orders() {
+    use remus_math::context::{FallbackPolicy, OperationContext};
+    use remus_operations::boolean::{BooleanQuality, boolean_with_context};
+
+    let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    for (r, s, gap, height) in [
+        (
+            4.235_754_344_029_41,
+            4.669_156_996_294_847,
+            8.904_615_238_024_729,
+            22.676_627_985_179_387,
+        ),
+        (3.0, 2.0, 5.0 - 2e-5, HEIGHT),
+    ] {
+        let mut topo = Topology::new();
+        let a = make_cylinder(&mut topo, r, height).expect("first cylinder");
+        let b = make_cylinder(&mut topo, s, height).expect("second cylinder");
+        let start = -height / 2.0;
+        transform_solid(
+            &mut topo,
+            a,
+            &Mat4([
+                [0.0, 0.0, 1.0, start],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ]),
+        )
+        .expect("along X");
+        transform_solid(
+            &mut topo,
+            b,
+            &Mat4([
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, start],
+                [0.0, -1.0, 0.0, gap],
+                [0.0, 0.0, 0.0, 1.0],
+            ]),
+        )
+        .expect("along Y");
+        let lens = offset_overlap(r, s, gap);
+        let volume = |radius: f64| std::f64::consts::PI * radius * radius * height;
+        for (first, second, radius) in [(a, b, r), (b, a, s)] {
+            for (op, want) in [
+                (BooleanOp::Fuse, volume(r) + volume(s) - lens),
+                (BooleanOp::Intersect, lens),
+                (BooleanOp::Cut, volume(radius) - lens),
+            ] {
+                let result = boolean_with_context(&mut topo, op, first, second, &context)
+                    .expect("resolved crossing");
+                assert_eq!(result.quality, BooleanQuality::Exact);
+                let solid = result.solid;
+                let report = validate_solid(&topo, solid).expect("validate");
+                assert!(report.is_valid(), "{op:?}: {:?}", report.issues);
+                let measured = solid_volume(&topo, solid, 1e-8).expect("volume");
+                assert!(
+                    (measured - want).abs() < 1e-3 * lens,
+                    "{op:?}: {measured} vs {want}, lens {lens}"
+                );
+                let adjacency = edge_to_face_map(&topo, solid).expect("adjacency");
+                let mut sections = 0;
+                for id in solid_edges(&topo, solid).expect("edges") {
+                    let faces = &adjacency[&id.index()];
+                    let edge = topo.edge(id).expect("edge");
+                    if matches!(edge.curve(), EdgeCurve::NurbsCurve(_)) {
+                        assert!(edge.is_closed());
+                        assert_eq!(faces.len(), 2);
+                        assert_ne!(faces[0], faces[1]);
+                        sections += 1;
+                    }
+                }
+                assert_eq!(sections, 1);
+            }
+        }
     }
 }
