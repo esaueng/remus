@@ -145,13 +145,13 @@ impl Chart {
                 .product(&sum_sq)
                 .add_scaled(&w.product(&ratios[i].square()), (setback - radius) / radius)
         });
-        rational_surface(origin, axes, radius, &xyz, &denom)
+        rational_surface(origin, |_, _| axes, radius, &xyz, &denom)
     }
 }
 
 fn rational_surface(
     origin: Point3,
-    axes: [Vec3; 3],
+    axes_at: impl Fn(bool, bool) -> [Vec3; 3],
     radius: f64,
     xyz: &[Net; 3],
     denom: &Net,
@@ -164,6 +164,7 @@ fn rational_surface(
     let mut weights = denom.0.clone();
     for (i, row) in weights.iter_mut().enumerate() {
         for (j, weight) in row.iter_mut().enumerate() {
+            let axes = axes_at(i == du, j == dv);
             let offset = |k: usize| axes[k] * (radius * (xyz[k].0[i][j] / *weight));
             points[i][j] = origin + (offset(0) + offset(1) + offset(2));
             *weight /= bu[i] * bv[j];

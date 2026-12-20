@@ -62,9 +62,22 @@ pub(in super::super) fn charts(
         [2, 1, 0],
     ]
     .into_iter()
-    .map(move |order| {
-        let [x, _, z] = order;
-        let surface = rational_surface(origin, order.map(|i| axes[i]), r, &xyz, &denom)?;
+    .map(move |[x, y, z]| {
+        // For (1,t,tv), t=1 ties the first two parameters and v=1
+        // ties the last two. Both charts run in the same increasing
+        // parameter along the tie. Break ties by axis index, including
+        // the six-way diagonal, so both the Bernstein products and the
+        // world-space sum round identically on each shared rim.
+        let axes_at = |last_t, last_v| {
+            match (last_t, last_v) {
+                (true, true) => [0, 1, 2],
+                (true, false) if x > y => [y, x, z],
+                (false, true) if y > z => [x, z, y],
+                _ => [x, y, z],
+            }
+            .map(|i| axes[i])
+        };
+        let surface = rational_surface(origin, axes_at, r, &xyz, &denom)?;
         Ok((
             surface,
             [Side::Flat(x), Side::Round(z), Side::Inside, Side::Inside],

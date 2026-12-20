@@ -397,3 +397,96 @@ fn distant_end_of_oblique_stripe_must_retain_curvature() {
         "{err:?}"
     );
 }
+
+#[test]
+fn internal_rims_share_the_stored_rational_curve_in_both_senses() {
+    use remus_math::mat::Mat4;
+
+    // At this upper corner the two orders of the section factors rounded
+    // an interior pole differently. Rotation also changes vector summation.
+    let corner = Point3::new(
+        13.943_538_504_655_073,
+        14.609_261_870_423_804,
+        15.338_791_809_615_696,
+    );
+    for placement in [
+        Mat4::identity(),
+        Mat4::rotation_y(0.45) * Mat4::rotation_z(0.39),
+    ] {
+        let mut topo = Topology::new();
+        let block = make_box(&mut topo, corner.x(), corner.y(), corner.z()).unwrap();
+        let edges = incident(&topo, block, corner);
+        crate::transform::transform_solid(&mut topo, block, &placement).unwrap();
+        let radius = 1.347_381_286_136_876_4;
+        let setback = 3.896_056_351_087_249;
+        let solid = fillet_setback_g2(&mut topo, block, &edges, radius, setback).unwrap();
+        let map = edge_to_face_map(&topo, solid).unwrap();
+        let mut seams = 0;
+        for id in solid_edges(&topo, solid).unwrap() {
+            let faces = &map[&id.index()];
+            if !faces.iter().all(|&f| {
+                matches!(
+                    topo.face(f).unwrap().surface(), FaceSurface::Nurbs(s) if s.degree_v() > 1
+                )
+            }) {
+                continue;
+            }
+            seams += 1;
+            assert_eq!(faces.len(), 2);
+            let edge = topo.edge(id).unwrap();
+            let EdgeCurve::NurbsCurve(curve) = edge.curve() else {
+                unreachable!()
+            };
+            let mut senses = Vec::new();
+            for &f in faces {
+                let face = topo.face(f).unwrap();
+                let FaceSurface::Nurbs(s) = face.surface() else {
+                    unreachable!()
+                };
+                let wire = topo.wire(face.outer_wire()).unwrap();
+                let (side, usage) = wire
+                    .edges()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, e)| e.edge() == id)
+                    .unwrap();
+                // Wire visits (00,10,11,01). The two internal sides run
+                // up the last row and back down the last column.
+                let (degree, knots) = match side {
+                    1 => (s.degree_v(), s.knots_v()),
+                    2 => (s.degree_u(), s.knots_u()),
+                    _ => unreachable!(),
+                };
+                assert_eq!(degree, curve.degree());
+                let bits = |x: &f64| x.to_bits();
+                assert!(knots.iter().map(bits).eq(curve.knots().iter().map(bits)));
+                let forward = usage.is_forward() != face.is_reversed();
+                senses.push(forward);
+                let increasing = (side == 1) != face.is_reversed();
+                for i in 0..=degree {
+                    let k = if forward { i } else { degree - i };
+                    let t = if increasing { i } else { degree - i };
+                    let (u, v) = if side == 1 {
+                        (s.degree_u(), t)
+                    } else {
+                        (t, s.degree_v())
+                    };
+                    assert_eq!(
+                        s.control_points()[u][v].0.map(f64::to_bits),
+                        curve.control_points()[k].0.map(f64::to_bits)
+                    );
+                    assert_eq!(s.weights()[u][v].to_bits(), curve.weights()[k].to_bits());
+                }
+            }
+            assert_ne!(senses[0], senses[1]);
+            for t in [0., 0.23, 0.5, 0.87, 1.] {
+                let p = curve.evaluate(t);
+                let (n, h) = jet(&topo, faces[0], p);
+                let (m, k) = jet(&topo, faces[1], p);
+                assert!((n - m).length() < 1e-8);
+                assert!(h.iter().zip(k).all(|(x, y)| (x - y).abs() < 1e-8));
+            }
+        }
+        assert_eq!(seams, 6);
+    }
+}
