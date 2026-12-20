@@ -528,23 +528,22 @@ fn torus_patch_domain(topo: &Topology, face_id: FaceId, t: &ToroidalSurface) -> 
 ///
 /// Longitude is periodic and handled like the torus. Latitude is not: a polar
 /// cap's only boundary is one latitude circle, so its sampled latitude range
-/// collapses to that circle while the face runs on to the pole. A face bounded
-/// in longitude cannot contain a pole (every longitude meets there), so the
-/// sampled latitude range is trusted only in that case; a face that wraps
-/// longitude keeps the full latitude span, exactly as before this was
-/// trim-aware.
+/// collapses to that circle while the face runs on to the pole. Check
+/// pole ownership before using a bounded longitude range, since a gap in
+/// the rim samples need not be a gap in the face.
 fn sphere_patch_domain(topo: &Topology, face_id: FaceId, s: &SphericalSurface) -> PatchDomain {
     // As for a torus, an inner loop encloses excluded geometry. Falling back
     // to the whole surface is conservative and prevents a hole near one side
     // of the sphere from hiding the occupied face on the opposite side.
-    if topo
-        .face(face_id)
-        .is_ok_and(|face| !face.inner_wires().is_empty())
-    {
-        return PatchDomain {
-            u: (0.0, TAU),
-            v: (-FRAC_PI_2, FRAC_PI_2),
-        };
+    let whole = PatchDomain {
+        u: (0.0, TAU),
+        v: (-FRAC_PI_2, FRAC_PI_2),
+    };
+    let Ok(face) = topo.face(face_id) else {
+        return whole;
+    };
+    if !face.inner_wires().is_empty() {
+        return whole;
     }
     let pts = face_boundary_samples(topo, face_id, TRIM_SAMPLES_PER_EDGE);
     let mut us = Vec::with_capacity(pts.len());
@@ -555,8 +554,34 @@ fn sphere_patch_domain(topo: &Topology, face_id: FaceId, s: &SphericalSurface) -
         vs.push(v);
     }
     let u = compute_angular_range(&mut us);
-    let wraps_longitude = u.1 - u.0 >= TAU - 1e-12;
-    let v = if wraps_longitude || vs.is_empty() {
+    if u.1 - u.0 >= TAU - 1e-12 {
+        return whole;
+    }
+    // A sphere union can leave almost the whole equator as one arc and
+    // divide a tiny section among several more. The largest sample gap
+    // then lies on the equator. If the circular trim separates the poles,
+    // every meridian crosses it, whatever the sampling density. Either
+    // shell sense gives the same test (reversing it swaps both answers).
+    let pole = s.z_axis() * s.radius();
+    if let Ok(wire) = topo.wire(face.outer_wire())
+        && remus_topology::validation::validate_wire_closed(wire, topo).is_ok()
+        && let Ok(Some(trim)) = remus_topology::sphere_trim::SphereTrim::build(topo, face, s, true)
+    {
+        // A great-circle walk may miss a small rim in every direction.
+        // A single cap has a direct half-space test in that case too.
+        if cap_includes_pole(topo, wire, s)
+            || matches!(
+                (
+                    trim.contains(s.center() + pole),
+                    trim.contains(s.center() - pole)
+                ),
+                (Some(true), Some(false)) | (Some(false), Some(true))
+            )
+        {
+            return whole;
+        }
+    }
+    let v = if vs.is_empty() {
         (-FRAC_PI_2, FRAC_PI_2)
     } else {
         (
@@ -565,6 +590,56 @@ fn sphere_patch_domain(topo: &Topology, face_id: FaceId, s: &SphericalSurface) -
         )
     };
     PatchDomain { u, v }
+}
+
+// On a single circular rim the stored walk selects the cap to its
+// left, as in the sphere-cap classifier. The larger cap can contain
+// *both* poles while its boundary covers only a small longitude range.
+// Do not infer the side of a multi-circle patch from this convention:
+// some analytic corner builders use the opposite shell winding.
+fn cap_includes_pole(
+    topo: &Topology,
+    wire: &remus_topology::wire::Wire,
+    sphere: &SphericalSurface,
+) -> bool {
+    use remus_topology::edge::EdgeCurve;
+
+    // Match the cap classifier's plane test. Neighbouring arcs on that
+    // plane may have been reconstructed with separately rounded radii.
+    let rounding = 16. * f64::EPSILON;
+    let scale = (sphere.center() - Point3::new(0., 0., 0.)).length() + sphere.radius();
+    let mut plane = None;
+    for oe in wire.edges() {
+        let Ok(edge) = topo.edge(oe.edge()) else {
+            return false;
+        };
+        let EdgeCurve::Circle(circle) = edge.curve() else {
+            return false;
+        };
+        let Ok((a, b)) = edge.strict_domain() else {
+            return false;
+        };
+        let inward = if (b > a) == oe.is_forward() {
+            circle.normal()
+        } else {
+            -circle.normal()
+        };
+        let (c, normal) = *plane.get_or_insert_with(|| (circle.center(), inward));
+        if (inward - normal).length() > rounding
+            || (circle.center() - c).dot(normal).abs() > rounding * scale
+        {
+            return false;
+        }
+    }
+    // The maximum signed height of the two poles above the rim plane
+    // is the center height plus the absolute axial projection.
+    plane.is_some_and(|(c, n)| {
+        let h = (sphere.center() - c).dot(n);
+        let reach = sphere.radius() * sphere.z_axis().dot(n).abs();
+        // When a great circle runs through both poles, its longitude
+        // samples alone cannot distinguish the two hemispheres.
+        h + reach > 0. || (h == 0. && reach == 0.)
+    })
 }
 
 /// Whether every control point of `nurbs` already lies inside `aabb`.

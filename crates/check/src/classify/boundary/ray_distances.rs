@@ -37,8 +37,9 @@ fn refused(message: &str) -> CheckError {
 ///
 /// Supports planar faces, qualified spherical trims, cylindrical and conical patches
 /// and ring tori with supported trims, whole bilinear patches, ruled
-/// quadratic bands with qualified constant-u sections, and straight
-/// variable-radius fillet bands. Includes all cavity shells.
+/// quadratic bands with qualified constant-u sections, straight variable-radius
+/// fillet bands, smooth circular loft bands and complete rational Bézier
+/// patches with qualified boundary curves. Includes all cavity shells.
 ///
 /// # Errors
 ///
@@ -575,7 +576,7 @@ enum Trim<'a> {
     TorusBand(Box<TorusBand>),
     Sections(Box<torus_sections::Trim>),
     WholeTorus,
-    Patch(Option<patches::Section>),
+    Patch(patches::Domain),
 }
 
 impl<'a> Trim<'a> {
@@ -995,7 +996,8 @@ impl<'a> PlanarSpan<'a> {
                 let chord =
                     NurbsCurve::new(1, vec![lo, lo, hi, hi], vec![a, b], vec![1.0; 2]).ok()?;
                 bound_curve_position(n, &chord, (lo, hi), 1_000_000, &OperationContext::new())
-                    .ok()?
+                    .ok()
+                    .or_else(|| patches::chord_error(n, lo, hi, a, b))?
             }
         };
         (radius.is_finite() && radius >= 0.0).then(|| Self {
@@ -2376,7 +2378,9 @@ fn rational_wall_keeps_the_short_endpoint_factor() -> Result<(), CheckError> {
 
 /// Whole degree-(1,1) loft quads and degree-(1,2) bands. Each quadratic
 /// span is a Bézier patch (double interior knots). Straight variable
-/// fillets use degree (2,3) with triple spine knots. No surface projection
+/// fillets use degree (2,3) with triple spine knots. Circular lofts use
+/// degree (3,2) with double quarter-turn knots. Other higher-order charts
+/// have a single clamped span in each direction. No surface projection
 /// or sampled trim is used to decide membership.
 mod patches {
     use super::super::spherical_trim_math::{I, difference, dot, norm1, scale, sub, vector};
@@ -2479,6 +2483,12 @@ mod patches {
                     let (r, c) = if along_u { (i, from.1) } else { (from.0, i) };
                     *p == s.control_points()[r][c] && w.to_bits() == s.weights()[r][c].to_bits()
                 })
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Domain {
+        Band(Option<Section>),
+        Complete,
     }
 
     #[derive(Clone, Copy)]
@@ -2597,20 +2607,412 @@ mod patches {
         (u.lo > 0. && u.hi < 1.).then_some((u, end_error))
     }
 
+    const MAX_DEGREE: usize = 32;
+
+    fn tensor_chart(s: &NurbsSurface) -> bool {
+        !matches!((s.degree_u(), s.degree_v()), (1, 1 | 2) | (2, 3))
+    }
+
+    fn clamped(degree: usize, knots: &[f64]) -> bool {
+        degree <= MAX_DEGREE
+            && knots.len() == 2 * (degree + 1)
+            && knots[..=degree].iter().all(|&x| x == 0.)
+            && knots[degree + 1..]
+                .iter()
+                .all(|&x| x.to_bits() == 1_f64.to_bits())
+    }
+
+    // Homogeneous boundary controls relative to a nearby vertex, so the
+    // certificate measures the local discrepancy even after placement.
+    fn pole(p: Point3, w: f64, origin: Point3) -> H {
+        let w = I::point(w);
+        let [x, y, z] = scale(difference(p, origin), w);
+        [x, y, z, w]
+    }
+
+    // Restrict a clamped rational curve to the directed trim. Control i
+    // is its blossom at n-i copies of a and i copies of b.
+    fn trimmed(c: &NurbsCurve, a: f64, b: f64, origin: Point3) -> Vec<H> {
+        let mut net: Vec<_> = c
+            .control_points()
+            .iter()
+            .zip(c.weights())
+            .map(|(&p, &w)| pole(p, w, origin))
+            .collect();
+        if a.min(b) == 0. && a.max(b).to_bits() == 1_f64.to_bits() {
+            if a > b {
+                net.reverse();
+            }
+            return net;
+        }
+        let n = c.degree();
+        (0..=n)
+            .map(|i| {
+                let mut work = net.clone();
+                for level in 0..n {
+                    let t = I::point(if level < i { b } else { a });
+                    for j in 0..n - level {
+                        work[j] = std::array::from_fn(|k| {
+                            work[j][k]
+                                .mul(I::point(1.).sub(t))
+                                .add(work[j + 1][k].mul(t))
+                        });
+                    }
+                }
+                work[0]
+            })
+            .collect()
+    }
+
+    // Polar form of (cos t, sin t, 1) in half-angle coordinates.
+    // The mixed pole has direction (a+b)/2 and weight cos((b-a)/2).
+    fn arc(c: &remus_math::curves::Circle3D, a: f64, b: f64, origin: Point3) -> Option<Vec<H>> {
+        use super::super::spherical_trim_math::{add, sin_cos};
+        if (b - a).abs() >= std::f64::consts::PI {
+            return None;
+        }
+        let half = |x: f64| {
+            (((x * 0.5) * 2.).to_bits() == x.to_bits())
+                .then(|| sin_cos(x * 0.5))
+                .flatten()
+        };
+        let (sa, ca) = half(a)?;
+        let (sb, cb) = half(b)?;
+        let control = |(sin, cos, w): (I, I, I)| {
+            let radial = add(
+                scale(vector(c.u_axis()), cos),
+                scale(vector(c.v_axis()), sin),
+            );
+            let [x, y, z] = add(
+                scale(difference(c.center(), origin), w),
+                scale(radial, I::point(c.radius())),
+            );
+            [x, y, z, w]
+        };
+        let end = |x| sin_cos(x).map(|(s, c)| control((s, c, I::point(1.))));
+        let middle = control((
+            sa.mul(cb).add(ca.mul(sb)),
+            ca.mul(cb).sub(sa.mul(sb)),
+            ca.mul(cb).add(sa.mul(sb)),
+        ));
+        Some(vec![end(a)?, middle, end(b)?])
+    }
+
+    fn position(h: H) -> [I; 3] {
+        [0, 1, 2].map(|i| divide(h[i], h[3]))
+    }
+
+    // Matching endpoint speeds proposes a positive projective change of
+    // parameter t -> rt/(1-t+rt). It multiplies control i by r^i, and is
+    // bijective on the closed interval. Only the whole-curve bound below
+    // can accept a proposal.
+    fn speed(p: &[H]) -> f64 {
+        let diff = sub(position(p[1]), position(p[0]));
+        let mid = |x: I| x.lo.midpoint(x.hi);
+        (p.len() - 1) as f64 * mid(p[1][3]) / mid(p[0][3]) * mid(dot(diff, diff)).sqrt()
+    }
+
+    // Compare the two homogeneous curves A and B by bounding every
+    // coefficient of A.xyz B.w - B.xyz A.w against that of A.w B.w.
+    // Positive Bernstein functions preserve the inequality everywhere.
+    // The common binomial divisor cancels from both sides.
+    fn deviation(side: &[H], edge: &[H], ratio: f64) -> f64 {
+        use super::super::spherical_trim_math::add;
+        if !ratio.is_finite() || ratio <= 0. {
+            return f64::INFINITY;
+        }
+        let factors = |n: usize, r: f64| {
+            let mut f = vec![I::point(1.)];
+            for i in 1..=n {
+                f.push(
+                    f[i - 1]
+                        .mul(I::point(r))
+                        .mul(I::point((n + 1 - i) as f64))
+                        .div_positive(i as f64),
+                );
+            }
+            f
+        };
+        let left = factors(side.len() - 1, 1.);
+        let right = factors(edge.len() - 1, ratio);
+        let mut sums = vec![([I::point(0.); 3], I::point(0.)); side.len() + edge.len() - 1];
+        for (i, a) in side.iter().enumerate() {
+            for (j, b) in edge.iter().enumerate() {
+                let f = left[i].mul(right[j]);
+                let (delta, w) = &mut sums[i + j];
+                let d = std::array::from_fn(|k| a[k].mul(b[3]).sub(b[k].mul(a[3])));
+                *delta = add(*delta, scale(d, f));
+                *w = w.add(f.mul(a[3]).mul(b[3]));
+            }
+        }
+        sums.into_iter()
+            .map(|(d, w)| norm1(d).div_positive(w.lo).hi)
+            .fold(0., f64::max)
+    }
+
+    // The general spline certificate stops at degree 12. On a single
+    // Bézier span use the same homogeneous comparison as for patch sides.
+    pub(super) fn chord_error(
+        c: &NurbsCurve,
+        lo: f64,
+        hi: f64,
+        a: Point3,
+        b: Point3,
+    ) -> Option<f64> {
+        if c.validate().is_err() || !clamped(c.degree(), c.knots()) || lo < 0. || hi > 1. {
+            return None;
+        }
+        Some(deviation(
+            &trimmed(c, lo, hi, a),
+            &[pole(a, 1., a), pole(b, 1., a)],
+            1.,
+        ))
+    }
+
+    // A smooth circular loft has four quadratic arcs around the band and
+    // a single cubic in height. The two uses of its seam must account for
+    // both ends of the angular parameter, including the rounded last pole.
+    fn circular_loft(topo: &Topology, id: FaceId, s: &NurbsSurface) -> Result<bool, CheckError> {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        let wire = topo.wire(topo.face(id)?.outer_wire())?;
+        let [end, down, start, up] = wire.edges() else {
+            return Ok(false);
+        };
+        if !clamped(3, s.knots_u())
+            || s.control_points()[0].len() != 9
+            || !end.is_forward()
+            || down.is_forward()
+            || start.is_forward()
+            || !up.is_forward()
+            || down.edge() != up.edge()
+            || wire.edges().iter().any(|oe| {
+                topo.pcurve_oriented(oe.edge(), id, oe.is_forward())
+                    .is_some()
+            })
+        {
+            return Ok(false);
+        }
+        let seam = topo.edge(up.edge())?;
+        let EdgeCurve::NurbsCurve(rail) = seam.curve() else {
+            return Ok(false);
+        };
+        let a = topo.edge(start.edge())?;
+        let b = topo.edge(end.edge())?;
+        let (EdgeCurve::Circle(first), EdgeCurve::Circle(last)) = (a.curve(), b.curve()) else {
+            return Ok(false);
+        };
+        let net = s.control_points();
+        if seam.start() != a.start()
+            || seam.end() != b.start()
+            || seam.is_closed()
+            || seam.trim() != Some((0., 1.))
+            || rail.validate().is_err()
+            || rail.degree() != 3
+            || rail.knots() != s.knots_u()
+            || rail.weights() != [1.; 4]
+            || first.normal() != last.normal()
+            || first.u_axis() != last.u_axis()
+            || first.v_axis() != last.v_axis()
+            || s.weights().iter().any(|w| w != &s.weights()[0])
+            || net.iter().enumerate().any(|(i, row)| {
+                row[0] != rail.control_points()[i]
+                    || norm1(difference(row[0], row[8])).hi > Tolerance::tight().linear
+            })
+        {
+            return Ok(false);
+        }
+        for (r, edge, circle) in [(0, a, first), (3, b, last)] {
+            if !edge.is_closed()
+                || edge.trim() != Some((0., TAU))
+                || circle.radius() <= Tolerance::new().linear
+                || topo.vertex(edge.start())?.point() != net[r][0]
+                || !row_matches(s, r, edge, true)
+            {
+                return Ok(false);
+            }
+            // Replaying the conversion checks every knot, pole and weight.
+            // Also bound its discrepancy from the analytic trim over the
+            // whole arc, for the ray clearance test used by complete charts.
+            for i in 0..4 {
+                let j = 2 * i;
+                let origin = net[r][j];
+                let t = i as f64 * FRAC_PI_2;
+                let Some(edge) = arc(circle, t, t + FRAC_PI_2, origin) else {
+                    return Ok(false);
+                };
+                let side = [j, j + 1, j + 2].map(|k| pole(net[r][k], s.weights()[r][k], origin));
+                if deviation(&side, &edge, 1.) > Tolerance::tight().linear {
+                    return Ok(false);
+                }
+            }
+        }
+        // loft_through moves each end row axially by a third of the
+        // rise. The circle frame may have normalized the axis again.
+        let axis = first.normal();
+        let step = axis * ((net[3][0] - net[0][0]).dot(axis) / 3.);
+        let length = step.length();
+        let tol = Tolerance::new();
+        let error = (tol.angular * length).min(tol.linear);
+        Ok(length.is_finite()
+            && length > tol.linear / 3.
+            && (0..9).all(|j| {
+                (net[1][j] - net[0][j] - step).length() <= error
+                    && (net[3][j] - net[2][j] - step).length() <= error
+                    && ((net[2][j] - net[1][j] - step).dot(axis)).abs() <= tol.linear
+                    && (net[2][j] - net[1][j]).dot(step) > 0.
+            }))
+    }
+
+    // Walk each isocurve once. A side may be represented by consecutive
+    // trims of the same carrier, but they must tile its domain exactly.
+    #[allow(clippy::float_cmp)] // Exact adjacency of stored trim parameters.
+    fn complete_chart(topo: &Topology, id: FaceId, s: &NurbsSurface) -> Result<bool, CheckError> {
+        let (u, v) = (s.degree_u(), s.degree_v());
+        let wire = topo.wire(topo.face(id)?.outer_wire())?.edges();
+        if !clamped(u, s.knots_u()) || !clamped(v, s.knots_v()) || wire.len() < 4 {
+            return Ok(false);
+        }
+        let corners = [(0, 0), (u, 0), (u, v), (0, v)];
+        let mut chain = Vec::new();
+        for (i, oe) in wire.iter().enumerate() {
+            let edge = topo.edge(oe.edge())?;
+            let next = wire[(i + 1) % wire.len()];
+            if oe.oriented_end(edge) != next.oriented_start(topo.edge(next.edge())?)
+                || topo
+                    .pcurve_oriented(oe.edge(), id, oe.is_forward())
+                    .is_some()
+            {
+                return Ok(false);
+            }
+            if let EdgeCurve::NurbsCurve(c) = edge.curve()
+                && (c.validate().is_err() || !clamped(c.degree(), c.knots()))
+            {
+                return Ok(false);
+            }
+            let Ok((a, b)) = edge.strict_domain() else {
+                return Ok(false);
+            };
+            let (a, b) = if oe.is_forward() { (a, b) } else { (b, a) };
+            let start = topo.vertex(oe.oriented_start(edge))?.point();
+            let end = topo.vertex(oe.oriented_end(edge))?.point();
+            chain.push((start, end, edge.curve(), a, b));
+        }
+        let net = s.control_points();
+        let Some(first) = chain.iter().position(|x| junction(x.0, net[0][0])) else {
+            return Ok(false);
+        };
+        chain.rotate_left(first);
+        'winding: for step in [1, 3] {
+            let mut cursor = 0;
+            for i in 0..4 {
+                let from = corners[i * step % 4];
+                let to = corners[(i + 1) * step % 4];
+                let Some(&(start, mut end, curve, a, mut b)) = chain.get(cursor) else {
+                    continue 'winding;
+                };
+                cursor += 1;
+                let mut split = false;
+                while !junction(end, net[to.0][to.1]) {
+                    let Some(&(_, q, next, lo, hi)) = chain.get(cursor) else {
+                        continue 'winding;
+                    };
+                    let (EdgeCurve::NurbsCurve(c), EdgeCurve::NurbsCurve(d)) = (curve, next) else {
+                        continue 'winding;
+                    };
+                    if c != d || lo != b || (a < b) != (lo < hi) {
+                        continue 'winding;
+                    }
+                    // The joined carrier comparison below covers both
+                    // arcs. Also enclose the weld to their shared vertex,
+                    // which need not be a pole of either representation.
+                    let weld: H = std::array::from_fn(|k| {
+                        bezier(c.degree(), I::point(b), |j| {
+                            pole(c.control_points()[j], c.weights()[j], end)[k]
+                        })
+                    });
+                    if weld[3].lo <= 0. || norm1(position(weld)).hi > Tolerance::tight().linear {
+                        continue 'winding;
+                    }
+                    split = true;
+                    b = hi;
+                    end = q;
+                    cursor += 1;
+                }
+                let along_u = from.0 != to.0;
+                let degree = if along_u { u } else { v };
+                let side: Vec<_> = (0..=degree)
+                    .map(|j| {
+                        let k = if from < to { j } else { degree - j };
+                        let (r, c) = if along_u { (k, from.1) } else { (from.0, k) };
+                        pole(net[r][c], s.weights()[r][c], start)
+                    })
+                    .collect();
+                let edge = match curve {
+                    EdgeCurve::NurbsCurve(c) => {
+                        if (split || c.degree() == degree) && (a.min(b), a.max(b)) != c.domain() {
+                            continue 'winding;
+                        }
+                        trimmed(c, a, b, start)
+                    }
+                    EdgeCurve::Line if degree == 1 => {
+                        vec![pole(start, 1., start), pole(end, 1., start)]
+                    }
+                    EdgeCurve::Circle(c) => {
+                        let Some(p) = arc(c, a, b, start) else {
+                            continue 'winding;
+                        };
+                        p
+                    }
+                    EdgeCurve::Line
+                    | EdgeCurve::Ellipse(_)
+                    | EdgeCurve::Parabola(_)
+                    | EdgeCurve::Hyperbola(_) => continue 'winding,
+                };
+                if edge.iter().any(|h| h[3].lo <= 0.)
+                    || norm1(position(edge[0])).hi > Tolerance::tight().linear
+                    || norm1(sub(position(edge[edge.len() - 1]), difference(end, start))).hi
+                        > Tolerance::tight().linear
+                    || (deviation(&side, &edge, 1.) > Tolerance::tight().linear
+                        && deviation(&side, &edge, speed(&side) / speed(&edge))
+                            > Tolerance::tight().linear)
+                {
+                    continue 'winding;
+                }
+            }
+            if cursor == chain.len() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     #[allow(clippy::float_cmp)] // Knot multiplicities must be exact.
     pub(super) fn qualify(
         topo: &Topology,
         id: FaceId,
         s: &NurbsSurface,
-    ) -> Result<Option<Section>, CheckError> {
+    ) -> Result<Domain, CheckError> {
         let face = topo.face(id)?;
         let wire = topo.wire(face.outer_wire())?;
         let fail = || refused("unsupported ruled ray patch or trim");
-        if !face.inner_wires().is_empty()
-            || !wire.is_closed()
-            || wire.edges().len() != 4
-            || s.validate().is_err()
+        if !face.inner_wires().is_empty() || !wire.is_closed() || s.validate().is_err() {
+            return Err(fail());
+        }
+        if (s.degree_u(), s.degree_v()) == (3, 2) && circular_loft(topo, id, s)? {
+            return Ok(Domain::Complete);
+        }
+        // A single quadratic-by-cubic chart may also be a stripe.
+        // The full 3D rim certificate requires absent pcurves, so it
+        // cannot bypass the stripe's authored UV checks.
+        if (tensor_chart(s) || (s.degree_u(), s.degree_v()) == (2, 3))
+            && complete_chart(topo, id, s)?
         {
+            return Ok(Domain::Complete);
+        }
+        if tensor_chart(s) {
+            return Err(fail());
+        }
+        if wire.edges().len() != 4 {
             return Err(fail());
         }
         let last = s.control_points()[0].len() - 1;
@@ -2738,15 +3140,17 @@ mod patches {
                         continue 'winding;
                     }
                 }
-                return Ok(cut);
+                return Ok(Domain::Band(cut));
             }
         }
         Err(fail())
     }
 
-    // Homogeneous coordinates in two planes through the ray, signed
-    // travel along it, and weight. Each row is at most quadratic in v.
+    // The first three coordinates are weighted. For intersection they
+    // measure two planes through the ray and signed travel along it.
     type H = [I; 4];
+
+    // Only the ruled solver uses rows at most quadratic in v.
     struct Row {
         constant: H,
         linear: H,
@@ -2964,12 +3368,30 @@ mod patches {
         Ok(())
     }
 
-    type StripeSpan = [[H; 4]; 3];
+    type TensorSpan = Vec<Vec<H>>;
 
     // De Casteljau on an interval. The affine blend takes its extrema at
     // the interval ends, even when its arguments are themselves enclosures.
-    fn bezier<const N: usize>(mut p: [I; N], t: I) -> I {
-        for n in (1..N).rev() {
+    fn bezier(n: usize, t: I, value: impl Fn(usize) -> I) -> I {
+        if t.hi == 0. {
+            return value(0);
+        }
+        if t.lo == 0. && t.hi.to_bits() == 1_f64.to_bits() {
+            // On the entire span the positive Bernstein basis gives
+            // the control hull immediately.
+            return (1..=n).map(&value).fold(value(0), |x, y| I {
+                lo: x.lo.min(y.lo),
+                hi: x.hi.max(y.hi),
+            });
+        }
+        if t.lo.to_bits() == 1_f64.to_bits() {
+            return value(n);
+        }
+        let mut p = [I::point(0.); MAX_DEGREE + 1];
+        for (i, item) in p[..=n].iter_mut().enumerate() {
+            *item = value(i);
+        }
+        for n in (1..=n).rev() {
             for i in 0..n {
                 let at = |x| {
                     let x = I::point(x);
@@ -2986,36 +3408,33 @@ mod patches {
         p[0]
     }
 
-    fn component(p: &StripeSpan, k: usize, [u, v]: [I; 2]) -> I {
-        bezier(p.each_ref().map(|row| bezier(row.map(|h| h[k]), v)), u)
+    fn component(p: &TensorSpan, k: usize, [u, v]: [I; 2]) -> I {
+        bezier(p.len() - 1, u, |i| {
+            bezier(p[0].len() - 1, v, |j| p[i][j][k])
+        })
     }
 
     // Differentiate the homogeneous Bernstein polynomials, before division
     // by the positive weight. The first two components vanish on the ray.
-    fn gradient(p: &StripeSpan, k: usize, [u, v]: [I; 2]) -> [I; 2] {
-        let du = [0, 1].map(|i| {
-            bezier(
-                [0, 1, 2, 3].map(|j| p[i + 1][j][k].sub(p[i][j][k]).mul(I::point(2.))),
-                v,
-            )
+    fn gradient(p: &TensorSpan, k: usize, [u, v]: [I; 2]) -> [I; 2] {
+        let (m, n) = (p.len() - 1, p[0].len() - 1);
+        let du = bezier(m - 1, u, |i| {
+            bezier(n, v, |j| p[i + 1][j][k].sub(p[i][j][k]))
         });
-        let dv = p.each_ref().map(|row| {
-            bezier(
-                [0, 1, 2].map(|j| row[j + 1][k].sub(row[j][k]).mul(I::point(3.))),
-                v,
-            )
+        let dv = bezier(m, u, |i| {
+            bezier(n - 1, v, |j| p[i][j + 1][k].sub(p[i][j][k]))
         });
-        [bezier(du, u), bezier(dv, u)]
+        [du.mul(I::point(m as f64)), dv.mul(I::point(n as f64))]
     }
 
-    // Give each span one unit of parameter. A triple knot shares an
+    // Give each span one unit of parameter. Adjacent spans share an
     // entire column, so the projected polynomials are continuous there.
     // Enclose values and one-sided derivatives over *all* pieces of a
     // cell: a crossing on a station can then be isolated in its interior.
     fn enclose<const N: usize>(
-        spans: &[StripeSpan],
+        spans: &[TensorSpan],
         [u, v]: [I; 2],
-        evaluate: impl Fn(&StripeSpan, [I; 2]) -> [I; N],
+        evaluate: impl Fn(&TensorSpan, [I; 2]) -> [I; N],
     ) -> [I; N] {
         let first = (v.lo as usize).min(spans.len() - 1);
         let last = (v.hi as usize).min(spans.len() - 1);
@@ -3044,14 +3463,14 @@ mod patches {
     fn clear_cut(
         mut cell: [I; 2],
         along: usize,
-        component: &impl Fn(usize, [I; 2]) -> I,
+        excludes: &impl Fn([I; 2]) -> bool,
         budget: &mut usize,
     ) -> bool {
         if *budget == 0 {
             return false;
         }
         *budget -= 1;
-        if (0..2).any(|k| away(component(k, cell))) {
+        if excludes(cell) {
             return true;
         }
         let x = cell[along];
@@ -3062,11 +3481,11 @@ mod patches {
         let mut other = cell;
         cell[along].hi = mid;
         other[along].lo = mid;
-        clear_cut(cell, along, component, budget) && clear_cut(other, along, component, budget)
+        clear_cut(cell, along, excludes, budget) && clear_cut(other, along, excludes, budget)
     }
 
-    fn stripe_hits(
-        spans: &[StripeSpan],
+    fn tensor_hits(
+        spans: &[TensorSpan],
         corner_on_ray: impl Fn([I; 2]) -> bool,
         travel: I,
         accept: &mut impl FnMut(f64) -> Result<(), CheckError>,
@@ -3156,7 +3575,14 @@ mod patches {
                     .find(|&cut| {
                         let mut line = cell;
                         line[axis] = I::point(cut);
-                        cut > x.lo && cut < x.hi && clear_cut(line, 1 - axis, &component, &mut 64)
+                        cut > x.lo
+                            && cut < x.hi
+                            && clear_cut(
+                                line,
+                                1 - axis,
+                                &|cell| (0..2).any(|k| away(component(k, cell))),
+                                &mut 64,
+                            )
                     })
                     .ok_or_else(fail)?;
                 let mut other = cell;
@@ -3171,9 +3597,13 @@ mod patches {
     pub(super) fn intersect(
         ray: &Ray,
         s: &NurbsSurface,
-        section: Option<Section>,
+        domain: Domain,
         mut accept: impl FnMut(f64) -> Result<(), CheckError>,
     ) -> Result<(), CheckError> {
+        let section = match domain {
+            Domain::Band(cut) => cut,
+            Domain::Complete => None,
+        };
         let d = vector(ray.scaled);
         if ray.scaled.0.iter().any(|x| x.is_subnormal()) {
             return Err(refused("unresolved ruled ray direction"));
@@ -3240,30 +3670,82 @@ mod patches {
         }
         let degree = s.degree_v();
         let starts = (0..s.control_points()[0].len() - 1).step_by(degree);
-        if s.degree_u() == 2 {
-            let spans: Vec<StripeSpan> = starts
-                .map(|j| std::array::from_fn(|r| std::array::from_fn(|i| project(r, j + i))))
+        if s.degree_u() != 1 || degree > 2 {
+            let spans: Vec<TensorSpan> = starts
+                .map(|j| {
+                    (0..=s.degree_u())
+                        .map(|r| (j..=j + degree).map(|i| project(r, i)).collect())
+                        .collect()
+                })
                 .collect();
+            if matches!(domain, Domain::Complete) {
+                // The side certificate allows a small displacement between
+                // the two representations. Prove that the line misses the
+                // whole intervening band, including welded vertices.
+                // One bound for the side to the stored curve, one
+                // more for that curve to its sewn endpoints.
+                let e = I::point(2. * Tolerance::tight().linear);
+                // Check both whole rims and both seam uses. Interior
+                // span joins are not trims and may contain crossings.
+                let component = |k, cell| enclose(&spans, cell, |p, uv| [component(p, k, uv)])[0];
+                let domain = [
+                    I { lo: 0., hi: 1. },
+                    I {
+                        lo: 0.,
+                        hi: spans.len() as f64,
+                    },
+                ];
+                for axis in 0..2 {
+                    for side in [0., domain[axis].hi] {
+                        let mut line = domain;
+                        line[axis] = I::point(side);
+                        let padded = |j: usize, cell| {
+                            let l = (j + 1 + k) % 3;
+                            let error = e.mul(d[k].abs().add(d[l].abs())).mul(component(3, cell));
+                            component(j, cell).add(I {
+                                lo: -error.hi,
+                                hi: error.hi,
+                            })
+                        };
+                        let excludes = |cell| {
+                            if (0..2).any(|j| away(padded(j, cell))) {
+                                return true;
+                            }
+                            // A rim behind the origin cannot clip a forward
+                            // root. Bound the signed travel of this subarc
+                            // and allow √3 times its per-axis uncertainty.
+                            let w = component(3, cell);
+                            w.lo > 0. && travel.add(divide(component(2, cell), w)).hi < -2. * e.hi
+                        };
+                        if !clear_cut(line, 1 - axis, &excludes, &mut 128) {
+                            return Err(refused("unresolved Bézier ray boundary"));
+                        }
+                    }
+                }
+            }
             let corner_on_ray = |[u, v]: [I; 2]| {
                 let last = s.control_points()[0].len() - 1;
-                [(u.lo == 0., 0), (u.hi.to_bits() == 1.0_f64.to_bits(), 2)]
+                [
+                    (u.lo == 0., 0),
+                    (u.hi.to_bits() == 1.0_f64.to_bits(), s.degree_u()),
+                ]
+                .into_iter()
+                .any(|(at_u, r)| {
+                    at_u && [
+                        (v.lo == 0., 0),
+                        (v.hi.to_bits() == (spans.len() as f64).to_bits(), last),
+                    ]
                     .into_iter()
-                    .any(|(at_u, r)| {
-                        at_u && [
-                            (v.lo == 0., 0),
-                            (v.hi.to_bits() == (spans.len() as f64).to_bits(), last),
-                        ]
-                        .into_iter()
-                        .any(|(at_v, c)| {
-                            at_v && remus_math::analytic_intersection::certified_on_axis(
-                                s.control_points()[r][c],
-                                ray.origin,
-                                ray.scaled,
-                            )
-                        })
+                    .any(|(at_v, c)| {
+                        at_v && remus_math::analytic_intersection::certified_on_axis(
+                            s.control_points()[r][c],
+                            ray.origin,
+                            ray.scaled,
+                        )
                     })
+                })
             };
-            return stripe_hits(&spans, corner_on_ray, travel, &mut accept);
+            return tensor_hits(&spans, corner_on_ray, travel, &mut accept);
         }
         for j in starts {
             let rows = [0, 1].map(|r| {
@@ -3313,7 +3795,7 @@ fn ruled_internal_knot_is_one_crossing() -> Result<(), CheckError> {
     )?;
     let ray = Ray::new(Point3::new(-1., 0.25, 0.5), Vec3::new(1., 0., 0.))?;
     let mut hits = Vec::new();
-    patches::intersect(&ray, &s, None, |t| {
+    patches::intersect(&ray, &s, patches::Domain::Band(None), |t| {
         hits.push(t);
         Ok(())
     })?;
@@ -3337,7 +3819,7 @@ fn ruled_subdivision_preserves_both_interior_roots() -> Result<(), CheckError> {
     let d = Vec3::new(1., 1., 0.75);
     let ray = Ray::new(Point3::new(0., 0., -0.125), d)?;
     let mut hits = Vec::new();
-    patches::intersect(&ray, &s, None, |t| {
+    patches::intersect(&ray, &s, patches::Domain::Band(None), |t| {
         hits.push(t);
         Ok(())
     })?;

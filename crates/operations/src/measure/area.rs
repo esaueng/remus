@@ -349,9 +349,11 @@ pub fn solid_surface_area(
     Ok(total)
 }
 
-/// Integrate ruled walls and whole polynomial bicubic patches. Native
-/// builds also integrate complete circular screw bands by Gauss quadrature
-/// on the stored surface, including its fitted rise.
+/// Integrate ruled walls and whole polynomial bicubic patches.
+///
+/// Native builds also integrate complete circular screw bands by Gauss quadrature
+/// on the stored surface, including its fitted rise, and complete spline
+/// sweeps with circular profile edges by adaptive knot-span quadrature.
 ///
 /// Include the planar sides under a curved roof. Use surface quadrature for the
 /// complete solid in these cases, so the side integrals use the same roof
@@ -366,7 +368,16 @@ pub fn solid_area_with_ruled_walls(
 ) -> Result<f64, crate::OperationsError> {
     let mut quadrature = false;
     let mut options = super::mass_properties_default_options();
-    for id in collect_solid_face_ids(topo, solid)? {
+    let faces = collect_solid_face_ids(topo, solid)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if faces.iter().any(|&id| {
+        matches!(topo.face(id).map(remus_topology::face::Face::surface), Ok(FaceSurface::Nurbs(s))
+            if matches!(s.degree_u(), 1 | 2) && s.degree_v() == 7)
+    }) && let Some(area) = spline_sweep::area(topo, &faces, deflection)
+    {
+        return Ok(area);
+    }
+    for &id in &faces {
         match topo.face(id)?.surface() {
             FaceSurface::Plane { .. } | FaceSurface::Cylinder(_) => {}
             FaceSurface::Nurbs(s) if s.degree_u() == 1 && s.knots_u().len() == 4 => {
@@ -763,3 +774,6 @@ pub fn body_surface_area(
 
 #[cfg(test)]
 mod flat_loop_oracle_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod spline_sweep;

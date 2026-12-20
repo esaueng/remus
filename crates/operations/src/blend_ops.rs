@@ -117,7 +117,32 @@ fn dedup_seed_edges(edges: &[EdgeId]) -> Vec<EdgeId> {
     unique
 }
 
-/// Reject a seed selection that names more distinct edges than the solid has.
+/// Two straight edges must share a positive length, not just a vertex.
+/// Test collinearity in both projections containing an axis of overlap.
+/// No distance allowance: even a very narrow gap separates two ridges.
+fn share_line_segment(
+    [a, b]: [remus_math::vec::Point3; 2],
+    [c, d]: [remus_math::vec::Point3; 2],
+) -> bool {
+    use remus_math::predicates::orient2d;
+    use remus_math::vec::{Point2, Point3};
+
+    let Some(axis) = (0..3).find(|&i| {
+        a.0[i].min(b.0[i]).max(c.0[i].min(d.0[i])) < a.0[i].max(b.0[i]).min(c.0[i].max(d.0[i]))
+    }) else {
+        return false;
+    };
+    (0..3).filter(|&i| i != axis).all(|i| {
+        let project = |p: Point3| Point2::new(p.0[axis], p.0[i]);
+        [c, d]
+            .into_iter()
+            .all(|p| orient2d(project(a), project(b), project(p)) == 0.)
+    })
+}
+
+/// Validate before any engine or fallback can build a subset of a request.
+/// Distinct edge IDs can each name two faces yet occupy the same segment.
+/// At such a self-contact there is no unique pair of faces to blend.
 ///
 /// The only defensible ceiling on a blend selection is the body itself.
 /// "Blend every edge" is everyday work — baseplates, heat sinks, lattices run
@@ -126,13 +151,18 @@ fn dedup_seed_edges(edges: &[EdgeId]) -> Vec<EdgeId> {
 /// edge count cannot be naming its geometry and is bounded input abuse.
 ///
 /// Call with an already de-duplicated selection.
-fn reject_seed_selection_larger_than_solid(
+fn validate_seed_selection(
     topo: &Topology,
     solid: SolidId,
     operation: &str,
     edges: &[EdgeId],
 ) -> Result<(), OperationsError> {
-    let available = remus_topology::explorer::solid_edges(topo, solid)?.len();
+    use remus_math::aabb::Aabb3;
+    use remus_math::bvh::Bvh;
+
+    // Count and visit the solid's edges in stable order, including cavities.
+    let incident = remus_topology::explorer::edge_to_face_map(topo, solid)?;
+    let available = incident.len();
     if edges.len() > available {
         return Err(OperationsError::InvalidInput {
             reason: format!(
@@ -140,6 +170,66 @@ fn reject_seed_selection_larger_than_solid(
                 edges.len()
             ),
         });
+    }
+
+    let refuse = |edge: EdgeId| OperationsError::InvalidInput {
+        reason: format!(
+            "{operation} edge {} lies on a self-contact shared by four faces",
+            edge.index()
+        ),
+    };
+    // Index only selected straight segments. Even a whole-body selection
+    // need only compare overlapping boxes, and a curved selection stops here.
+    let mut lines = Vec::new();
+    let mut bounds = Vec::new();
+    for &edge in edges {
+        let Some(SeedCarrier::Line(a, b)) = SeedCarrier::of(topo, edge) else {
+            continue;
+        };
+        let Some(faces) = incident.get(&edge.index()) else {
+            continue;
+        };
+        if a == b {
+            continue;
+        }
+        if faces.len() >= 4 && faces.iter().collect::<DetHashSet<_>>().len() >= 4 {
+            return Err(refuse(edge));
+        }
+        if let &[first, second] = faces.as_slice()
+            && first != second
+        {
+            bounds.push((lines.len(), Aabb3::from_points([a, b])));
+            lines.push((edge, [a, b], first, second));
+        }
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let tree = Bvh::build(&bounds);
+    let mut hits = Vec::new();
+    for (index, faces) in incident {
+        let &[left, right] = faces.as_slice() else {
+            continue;
+        };
+        if left == right {
+            continue;
+        }
+        let Some(SeedCarrier::Line(c, d)) = topo
+            .edge_id_from_index(index)
+            .and_then(|id| SeedCarrier::of(topo, id))
+        else {
+            continue;
+        };
+        tree.query_overlap_into(&Aabb3::from_points([c, d]), &mut hits);
+        for &hit in &hits {
+            let (edge, segment, first, second) = lines[hit];
+            if !faces.contains(&first)
+                && !faces.contains(&second)
+                && share_line_segment(segment, [c, d])
+            {
+                return Err(refuse(edge));
+            }
+        }
     }
     Ok(())
 }
@@ -2316,6 +2406,9 @@ pub fn fillet_v2(
     edges: &[EdgeId],
     radius: f64,
 ) -> Result<BlendResult, OperationsError> {
+    if radius.is_finite() && radius > 0. && !edges.is_empty() {
+        validate_seed_selection(topo, solid, "fillet", &dedup_seed_edges(edges))?;
+    }
     crate::measure::volume_memo::scoped(|| {
         independent_hollow_fillet(topo, solid, &|t| {
             fillet_v2_attempts(t, solid, edges, radius)
@@ -2381,7 +2474,6 @@ fn fillet_v2_attempts(
     }
     let deduped = dedup_seed_edges(edges);
     let edges = deduped.as_slice();
-    reject_seed_selection_larger_than_solid(topo, solid, "fillet", edges)?;
     reject_blend_into_hole(topo, solid, edges, radius)?;
 
     // The whole selection on one engine, first and unchanged: everything that
@@ -2511,6 +2603,9 @@ pub fn fillet_cascade(
     edges: &[EdgeId],
     radius: f64,
 ) -> Result<BlendResult, OperationsError> {
+    if radius.is_finite() && radius > 0. && !edges.is_empty() {
+        validate_seed_selection(topo, solid, "fillet", &dedup_seed_edges(edges))?;
+    }
     // Every attempt's volume guard measures the same input, and a rolled-back
     // attempt rebuilt under the material guard measures an identical result.
     crate::classify::mesh_memo::scoped(|| {
@@ -2583,7 +2678,7 @@ pub fn fillet_cascade_radii(
             reason: "an edge is named in more than one radius set".into(),
         });
     }
-    reject_seed_selection_larger_than_solid(topo, solid, "fillet", &edges)?;
+    validate_seed_selection(topo, solid, "fillet", &edges)?;
     for (set, radius) in sets {
         if !set.is_empty() {
             reject_blend_into_hole(topo, solid, set, *radius)?;
@@ -3701,6 +3796,9 @@ fn chamfer_v2_selection(
     if !d1.is_finite() || !d2.is_finite() || d1 <= 0.0 || d2 <= 0.0 || edges.is_empty() {
         return chamfer_v2_engines(topo, solid, edges, d1, d2);
     }
+    // A smooth join can also be the line where a second pair of faces
+    // touches. Check the requested seeds before dropping tangent joins.
+    validate_seed_selection(topo, solid, "chamfer", &dedup_seed_edges(edges))?;
     // Seams and tangent joins have no dihedral to bevel and are dropped here;
     // the result names them in `skipped`, so a caller that asked for them
     // can tell they were not chamfered without the result being partial.
@@ -3922,7 +4020,6 @@ fn chamfer_v2_engines(
     // shell, so collapse repeats here for the same reason fillet does.
     let deduped = dedup_seed_edges(edges);
     let edges = deduped.as_slice();
-    reject_seed_selection_larger_than_solid(topo, solid, "chamfer", edges)?;
     let walking = |t: &mut Topology, ridge_chains: bool| {
         let mut builder = ChamferBuilder::new(t, solid);
         builder.add_edges_asymmetric(edges, d1, d2);
@@ -4869,6 +4966,136 @@ mod tests {
             succeeded: 1,
             failed: 1,
         }));
+    }
+
+    #[test]
+    fn shared_segment_requires_exact_overlap_beyond_one_point() {
+        let p = |x| Point3::new(x, x, -x);
+        let line = [p(0.), p(2.)];
+        assert!(share_line_segment(line, [p(2.), p(0.)]));
+        assert!(share_line_segment(line, [p(3.), p(1.)]));
+        assert!(!share_line_segment(line, [p(2.), p(3.)]));
+        assert!(!share_line_segment(line, [p(0.), Point3::new(1., 1., 0.)]));
+        assert!(!share_line_segment(line, [p(1.), p(1.)]));
+        let offset = Vec3::new(0., 1e-12, 0.);
+        assert!(!share_line_segment(line, [p(0.) + offset, p(2.) + offset]));
+    }
+
+    #[test]
+    fn tangent_skip_cannot_hide_a_shared_chamfer_seed() {
+        use remus_topology::builder::{make_face_from_wire, make_polygon_wire};
+
+        // The right wall runs straight through (8, 8). A notch from the
+        // left ends on the same upright, with a second pair of faces.
+        let mut topo = Topology::new();
+        let points = [
+            (0., 0.),
+            (8., 0.),
+            (8., 8.),
+            (8., 16.),
+            (0., 16.),
+            (0., 12.),
+            (8., 8.),
+            (0., 4.),
+        ]
+        .map(|(x, y)| Point3::new(x, y, 0.));
+        let wire = make_polygon_wire(&mut topo, &points, 1e-7).unwrap();
+        let face = make_face_from_wire(&mut topo, wire).unwrap();
+        let solid =
+            crate::extrude::extrude_preserving_curves(&mut topo, face, Vec3::new(0., 0., 1.), 8.)
+                .unwrap();
+        let separate = edge_at(&topo, solid, Point3::new(0., 0., 4.));
+        let shared = remus_topology::explorer::solid_edges(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .filter(|&e| {
+                matches!(SeedCarrier::of(&topo, e),
+                    Some(SeedCarrier::Line(a, b)) if a + (b - a)*0.5 == Point3::new(8., 8., 4.)
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(shared.len(), 2);
+        let selection = crate::query::normalize_chamfer_selection_with_skips(
+            &topo,
+            solid,
+            &[shared[0], shared[1], separate],
+        )
+        .unwrap();
+        assert_eq!(selection.skipped.len(), 1);
+        let (skip, kind) = &selection.skipped[0];
+        assert!(matches!(kind, remus_blend::BlendSkip::Tangent));
+        let before = remus_topology::topology::live_state(&topo);
+        let result = chamfer_v2(&mut topo, solid, &[*skip, separate], 0.5, 0.5).map(|b| b.engine);
+        assert!(
+            matches!(result, Err(OperationsError::InvalidInput { ref reason })
+            if reason.contains("four faces")),
+            "{result:?}"
+        );
+        assert_eq!(remus_topology::topology::live_state(&topo), before);
+        chamfer_v2(&mut topo, solid, &[separate], 0.5, 0.5).unwrap();
+    }
+
+    #[test]
+    fn touching_prisms_refuse_only_the_shared_upright() {
+        use remus_topology::builder::{make_face_from_wire, make_polygon_wire};
+
+        // One closed walk visits (8, 8) twice. Its extrusion has two distinct
+        // upright edges there, each apparently shared by just two faces.
+        let mut topo = Topology::new();
+        let points = [
+            (0., 0.),
+            (8., 0.),
+            (8., 8.),
+            (16., 8.),
+            (16., 16.),
+            (8., 16.),
+            (8., 8.),
+            (0., 8.),
+        ]
+        .map(|(x, y)| Point3::new(x, y, 0.));
+        let wire = make_polygon_wire(&mut topo, &points, 1e-7).unwrap();
+        let face = make_face_from_wire(&mut topo, wire).unwrap();
+        let solid =
+            crate::extrude::extrude_preserving_curves(&mut topo, face, Vec3::new(0., 0., 1.), 8.)
+                .unwrap();
+        let adjacency = topo.build_adjacency(solid).unwrap();
+        let separate = edge_at(&topo, solid, Point3::new(0., 0., 4.));
+        let shared: Vec<_> = remus_topology::explorer::solid_edges(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .filter(|&id| {
+                matches!(
+                    SeedCarrier::of(&topo, id),
+                    Some(SeedCarrier::Line(a, b)) if a + (b - a) * 0.5 == Point3::new(8., 8., 4.)
+                )
+            })
+            .collect();
+        assert_eq!(shared.len(), 2);
+        let faces: DetHashSet<_> = shared
+            .iter()
+            .flat_map(|&e| adjacency.faces_for_edge(e))
+            .collect();
+        assert_eq!(faces.len(), 4);
+        for fillet in [true, false] {
+            let blend = |t: &mut Topology, edges: &[EdgeId]| {
+                if fillet {
+                    fillet_cascade(t, solid, edges, 1.)
+                } else {
+                    chamfer_v2(t, solid, edges, 1., 1.)
+                }
+            };
+            let mut t = topo.clone();
+            let before = remus_topology::topology::live_state(&t);
+            for edges in [&shared[..1], &shared[1..], &[separate, shared[0]]] {
+                let result = blend(&mut t, edges).map(|b| b.engine);
+                assert!(
+                    matches!(result, Err(OperationsError::InvalidInput { ref reason }) if reason.contains("four faces")),
+                    "fillet={fillet}, selection={edges:?}: {result:?}"
+                );
+                assert_eq!(remus_topology::topology::live_state(&t), before);
+            }
+            blend(&mut t, &[separate]).unwrap();
+        }
     }
 
     #[test]

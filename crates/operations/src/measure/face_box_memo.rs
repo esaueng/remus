@@ -12,9 +12,9 @@
 //! first then inner in face order, each edge use in wire order with the
 //! edge's curve (every field), trim and tolerance, whether its two vertices
 //! are one vertex (the closed-edge domain check), and both vertex positions.
-//! The key records all of that, plus the use's direction and the wire's
-//! closed flag, which the box does not read. Handle values reach the box in
-//! one place only: its starting box is taken over the boundary vertices in
+//! Spherical faces also read the vertex tolerances to qualify circular trims.
+//! The key records all of that, the use's direction and the wire's closed
+//! flag. Only the starting box depends on handle order. It reads vertices in
 //! ascending handle order, and the first of equal coordinates wins. That
 //! order shows only when an axis holds both signed zeros or a NaN, and then
 //! the key also lists those vertex positions in that order. Reals compare by
@@ -45,7 +45,7 @@ pub const DEFAULT_FACE_BOX_MEMO_CAPACITY: usize = 4096;
 pub const DEFAULT_FACE_BOX_MEMO_BYTE_BUDGET: usize = 8 * 1024 * 1024;
 
 /// Bump when the key's encoding changes.
-const KEY_VERSION: u64 = 0x5245_4d55_4642_4f31;
+const KEY_VERSION: u64 = 0x5245_4d55_4642_4f32;
 
 /// Counters and current bounds of the thread's face-box memo.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -415,8 +415,13 @@ impl KeyWriter {
                 let edge = topo.edge(oriented.edge()).ok()?;
                 self.word(u64::from(oriented.is_forward()));
                 self.word(u64::from(edge.start() == edge.end()));
-                self.point(topo.vertex(edge.start()).ok()?.point());
-                self.point(topo.vertex(edge.end()).ok()?.point());
+                for id in [edge.start(), edge.end()] {
+                    let vertex = topo.vertex(id).ok()?;
+                    self.point(vertex.point());
+                    if matches!(face.surface(), FaceSurface::Sphere(_)) {
+                        self.real(vertex.tolerance());
+                    }
+                }
                 self.curve(edge.curve());
                 match edge.trim() {
                     Some((t0, t1)) => {

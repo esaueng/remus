@@ -102,16 +102,13 @@ fn assert_closed_mesh(topo: &Topology, solid: SolidId, s: f64, what: &str) {
     }
 }
 
-/// Strict errors other than the disconnected-shell report every closed
-/// `shell` result carries (B368).
-fn strict_errors_beyond_disconnection(topo: &Topology, solid: SolidId) -> Vec<String> {
+fn strict_errors(topo: &Topology, solid: SolidId) -> Vec<String> {
     validate_solid(topo, solid)
         .unwrap()
         .issues
         .into_iter()
         .filter(|i| i.severity == Severity::Error)
         .map(|i| i.description)
-        .filter(|d| !d.starts_with("shell is disconnected"))
         .collect()
 }
 
@@ -161,7 +158,7 @@ fn the_reported_cylinder_hollows_exactly() {
     let v = solid_volume(&topo, hollow, 1e-4).unwrap();
     assert!((v - expected).abs() < 1e-9 * expected, "{v} vs {expected}");
     assert_eq!(census(&topo, hollow), (4, 2, 0));
-    let errors = strict_errors_beyond_disconnection(&topo, hollow);
+    let errors = strict_errors(&topo, hollow);
     assert!(errors.is_empty(), "{errors:?}");
     assert_closed_mesh(&topo, hollow, 1.0, "reported");
 
@@ -207,7 +204,7 @@ fn closed_cylinders_hollow_exactly_at_every_scale_and_placement() {
                     "{what}: volume {v} vs {expected}"
                 );
                 assert_eq!(census(&topo, hollow), (4, 2, 0), "{what}: census");
-                let errors = strict_errors_beyond_disconnection(&topo, hollow);
+                let errors = strict_errors(&topo, hollow);
                 assert!(errors.is_empty(), "{what}: {errors:?}");
                 assert_closed_mesh(&topo, hollow, s, &what);
             }
@@ -284,7 +281,7 @@ fn a_small_compact_cavity_hollows_like_a_large_one() {
                 "{what}: volume {v} vs {expected}"
             );
             assert_eq!(census(&topo, hollow), (12, 0, 0), "{what}");
-            let errors = strict_errors_beyond_disconnection(&topo, hollow);
+            let errors = strict_errors(&topo, hollow);
             assert!(errors.is_empty(), "{what}: {errors:?}");
         }
     }
@@ -344,7 +341,7 @@ fn a_cylinder_far_from_the_origin_hollows_and_still_refuses_its_folds() {
         transform_solid(&mut topo, c, &m).unwrap();
         let hollow = shell(&mut topo, c, 1.0, &[]).expect(&what);
         assert_eq!(census(&topo, hollow), (4, 2, 0), "{what}");
-        let errors = strict_errors_beyond_disconnection(&topo, hollow);
+        let errors = strict_errors(&topo, hollow);
         assert!(errors.is_empty(), "{what}: {errors:?}");
         let expected = hollow_volume(5.0, 10.0, 1.0);
         let v = solid_volume(&topo, hollow, 1e-4).unwrap();

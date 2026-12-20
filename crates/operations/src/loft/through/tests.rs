@@ -101,6 +101,59 @@ fn bands(topo: &Topology, solid: SolidId) -> Vec<&NurbsSurface> {
 }
 
 #[test]
+fn tall_band_uses_unit_projection_even_when_the_cap_normal_rounds_high() {
+    let mut topo = Topology::new();
+    let h = 2.0_f64.powi(28);
+    let n = Z * (1. + f64::EPSILON);
+    let faces = [0., h].map(|z| profile(&mut topo, Point3::new(0., 0., z), n, 2., &[0.], &[]));
+    let solid = loft_through(&mut topo, &faces).unwrap();
+    let center = Point3::new(0., 0., h * 0.5);
+    for dir in [n, -n, Z] {
+        let area = crate::section::solid_section_area(&topo, solid, center, dir).unwrap();
+        assert!((area - 4. * PI).abs() < 1e-9);
+        let arcs = crate::section::solid_section_curves(&topo, solid, center, dir, 0.002).unwrap();
+        assert_eq!(arcs.len(), 1);
+        assert!(
+            arcs[0]
+                .iter()
+                .all(|p| p.z().to_bits() == center.z().to_bits())
+        );
+    }
+    let far = Point3::new(0., 0., h * 4.);
+    // The shell range proves an exterior miss before evaluating stations.
+    assert_eq!(
+        crate::section::solid_section_area(&topo, solid, far, n)
+            .unwrap()
+            .to_bits(),
+        0.0_f64.to_bits()
+    );
+}
+
+#[test]
+fn the_supplied_unit_direction_recuts_the_middle_profile() {
+    let mut topo = Topology::new();
+    let n = Vec3::new(1., 2., 5.).normalize().unwrap();
+    // A second normalization changes the direction in stored arithmetic.
+    assert_ne!(n, n.normalize().unwrap());
+    let p = Point3::new(7., -3., 2.);
+    let faces = [(-2., 2.), (0.5, 3.), (4., 1.)]
+        .map(|(h, r)| profile(&mut topo, p + n * h, n, r, &[0.], &[]));
+    let solid = loft_through(&mut topo, &faces).unwrap();
+    check(&topo, solid, volume(2., 3., 2.5) + volume(3., 1., 3.5));
+    for dir in [n, -n] {
+        let area = crate::section::solid_section_area(&topo, solid, p + n * 0.5, dir).unwrap();
+        assert!((area - 9. * PI).abs() < 1e-9);
+        let arcs =
+            crate::section::solid_section_curves(&topo, solid, p + n * 0.5, dir, 0.001).unwrap();
+        assert_eq!(arcs.len(), 1);
+        for &q in &arcs[0] {
+            let v = q - (p + n * 0.5);
+            assert!(v.dot(n).abs() < 1e-10 && (v.length() - 3.).abs() < 1e-10);
+        }
+    }
+}
+
+#[test]
 fn tilted_sections_interpolate_without_creases_or_twist() {
     let mut topo = Topology::new();
     let axis = Vec3::new(1.0, 2.0, -2.0).normalize().unwrap();
@@ -363,7 +416,7 @@ fn tiny_rises_cannot_round_a_tangent_to_a_crease() {
     // while the longer one spans a full ulp. Check the builder itself,
     // before a downstream solid validation can mask the crease.
     assert!(matches!(
-        build(&mut topo, &sections, axis),
+        build(&mut topo, &sections, axis, axis),
         Err(OperationsError::ExactOnlyUnattainable)
     ));
 }

@@ -357,6 +357,18 @@ two ends. Require at least C¹ continuity at internal knots so an unseen
 corner cannot disappear inside one edge. Apply the same hull test to
 all spans, including those away from the shoulders.
 
+#### Phase 3e. Separable rational supports
+
+Tier: core (restores trimmed faces and their shared boundary history).
+
+Allow positive rational weights that factor into row and column weights.
+Require each weight divided by the maximum to exceed binary64 epsilon
+so normalization keeps active weights on hidden spans.
+Test the cross products exactly on the stored binary values. The rational
+basis then separates, and the same monotone footprint and control hull
+proofs apply. Copy the actual boundary weights into a recovered spline
+edge. This applies to complete inner rims and open notches.
+
 Other partial rims, general rational or rotated supports outside this graph
 test, and sampled sections with certified branch counts and error bounds
 remain open.

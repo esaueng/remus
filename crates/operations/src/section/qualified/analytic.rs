@@ -74,13 +74,11 @@ struct Rim<'a> {
     inward: Vec3,
 }
 
-fn sphere_rims<'a>(
-    topo: &'a Topology,
-    faces: &[FaceId],
-    sphere: &SphericalSurface,
-) -> Result<SphereBoundary<'a>> {
+type SphereUses = std::collections::BTreeMap<EdgeId, Vec<(bool, bool)>>;
+
+fn sphere_uses(topo: &Topology, faces: &[FaceId], sphere: &SphericalSurface) -> Result<SphereUses> {
     let refuse = || unsupported("unqualified sphere boundary");
-    let mut uses = HashMap::new();
+    let mut uses = SphereUses::new();
     let tol = Tolerance::new();
     for &id in faces {
         remus_topology::validation::validate_face_loops(topo, id)?;
@@ -121,11 +119,22 @@ fn sphere_rims<'a>(
                     return Err(refuse());
                 }
                 uses.entry(oe.edge())
-                    .or_insert_with(Vec::new)
+                    .or_default()
                     .push((oe.is_forward(), face.is_reversed()));
             }
         }
     }
+    Ok(uses)
+}
+
+fn sphere_rims<'a>(
+    topo: &'a Topology,
+    faces: &[FaceId],
+    sphere: &SphericalSurface,
+) -> Result<SphereBoundary<'a>> {
+    let refuse = || unsupported("unqualified sphere boundary");
+    let mut uses = sphere_uses(topo, faces, sphere)?;
+    let tol = Tolerance::new();
     let mut rims = Vec::new();
     let mut partial = false;
     let mut shell_left = None;
@@ -542,6 +551,169 @@ impl Cut {
     }
 }
 
+// Across a seam the same carrier uses an edge in opposite directions.
+// What remains on each carrier must be one and the same oriented circle,
+// traversed once. Stored loops run with the patch on the left looking down
+// the surface normal. Face reversal changes the material normal and the
+// effective traversal together, not which part of the sphere survives.
+fn shared_sphere_rim<'a>(
+    topo: &'a Topology,
+    groups: [&[FaceId]; 2],
+    spheres: [&SphericalSurface; 2],
+) -> Result<(&'a Circle3D, [Vec3; 2])> {
+    let refuse = || unsupported("unqualified shared spherical rim");
+    let left = sphere_uses(topo, groups[0], spheres[0])?;
+    let mut right = sphere_uses(topo, groups[1], spheres[1])?;
+    let seam = |v: &[(bool, bool)]| matches!(v, [(a, r), (b, s)] if a != b && r == s);
+    let tol = Tolerance::new();
+    let mut shared = None;
+    let mut next = HashMap::new();
+    let mut turn = 0.;
+    for (id, uses) in left {
+        if seam(&uses) && !right.contains_key(&id) {
+            continue;
+        }
+        let [(a, ra)] = uses.as_slice() else {
+            return Err(refuse());
+        };
+        let other = right.remove(&id);
+        let Some([(b, rb)]) = other.as_deref() else {
+            return Err(refuse());
+        };
+        let edge = topo.edge(id)?;
+        let EdgeCurve::Circle(c) = edge.curve() else {
+            return Err(refuse());
+        };
+        let (lo, hi) = crate::authoritative_edge_domain(edge, "shared spherical rim")?;
+        let inward = [*a, *b].map(|forward| {
+            if forward == (hi > lo) {
+                c.normal()
+            } else {
+                -c.normal()
+            }
+        });
+        let (circle, axes) = shared.get_or_insert((c, inward));
+        let oe = OrientedEdge::new(id, *a);
+        if (a ^ ra) == (b ^ rb)
+            || c.center() != circle.center()
+            || c.radius().to_bits() != circle.radius().to_bits()
+            || inward != *axes
+            || next
+                .insert(oe.oriented_start(edge), oe.oriented_end(edge))
+                .is_some()
+        {
+            return Err(refuse());
+        }
+        turn += (hi - lo).abs();
+    }
+    let (circle, axes) = shared.ok_or_else(refuse)?;
+    let start = *next.keys().next().ok_or_else(refuse)?;
+    let mut at = start;
+    while let Some(end) = next.remove(&at) {
+        at = end;
+    }
+    let separation = (spheres[1].center() - spheres[0].center())
+        .dot(circle.normal())
+        .abs();
+    if !next.is_empty()
+        || at != start
+        || !right.values().all(|uses| seam(uses))
+        || (turn - TAU).abs() > tol.angular
+        || !separation.is_finite()
+        || separation <= tol.linear
+        || circle.radius() <= tol.linear
+    {
+        return Err(refuse());
+    }
+    Ok((circle, axes))
+}
+
+impl Cut {
+    fn sphere_pair(
+        &self,
+        topo: &Topology,
+        faces: &[FaceId],
+        spheres: [&SphericalSurface; 2],
+        limits: &mut Limits,
+    ) -> Result<()> {
+        let refuse = || unsupported("unresolved shared spherical section");
+        let mut groups = [Vec::new(), Vec::new()];
+        for &id in faces {
+            let FaceSurface::Sphere(s) = topo.face(id)?.surface() else {
+                return Err(refuse());
+            };
+            groups[usize::from(s.center() != spheres[0].center())].push(id);
+        }
+        let (rim, axes) = shared_sphere_rim(topo, [&groups[0], &groups[1]], spheres)?;
+        let z = self.planar_height(rim.center())?;
+        let tilt = rim.normal().cross(self.normal).length();
+        let parallel = tilt <= 32. * f64::EPSILON && self.exactly_parallel(rim.normal());
+        let sine = if parallel { 0. } else { tilt };
+        if z == 0. && parallel {
+            // Opposite patches meet at the same disk. Two patches on the
+            // same side (a difference) close down to just the rim here.
+            if axes[0] != axes[1] {
+                let circle = Circle3D::new(rim.center(), self.normal, rim.radius())?;
+                limits.push(Span::conic(&Conic::Circle(circle), 0., TAU), BOTH);
+            }
+            return Ok(());
+        }
+
+        // Both arcs must terminate on the same chord. Compute its half
+        // length once on the trim circle, even for a very shallow lens.
+        let reach = sine * rim.radius();
+        let gap = reach - z.abs();
+        let guard = self.height_roundoff(rim.center()) + 32. * f64::EPSILON * rim.radius();
+        if !gap.is_finite()
+            || (!parallel && gap.abs() <= guard)
+            || (gap > 0. && sine <= Tolerance::new().angular)
+        {
+            return Err(refuse());
+        }
+        let crossing = gap > 0.;
+        // Keep both lengths passed to atan2 scaled by sine.
+        let half_scaled = (gap.max(0.) * (reach + z.abs())).sqrt();
+        for (sphere, axis) in spheres.into_iter().zip(axes) {
+            let h = self.planar_height(sphere.center())?;
+            let r = sphere.radius();
+            if !h.is_finite() || !r.is_finite() {
+                return Err(refuse());
+            }
+            if h.abs() >= r {
+                if crossing {
+                    return Err(refuse());
+                }
+                continue;
+            }
+            let radius = ((r - h.abs()) * (r + h.abs())).sqrt();
+            let center = sphere.center() - self.normal * h;
+            let circle = Circle3D::new(center, self.normal, radius)?;
+            // Signed distance of the section centre into the patch,
+            // avoiding subtraction of nearly equal axial distances
+            // when the cut is almost parallel to the rim.
+            let d = (sphere.center() - rim.center()).dot(axis);
+            let inside = d * sine * sine - z * axis.dot(self.normal);
+            if !inside.is_finite() || (inside.abs() < radius * sine) != crossing {
+                return Err(refuse());
+            }
+            if crossing {
+                let phase = circle.v_axis().dot(axis).atan2(circle.u_axis().dot(axis));
+                let angle = half_scaled.atan2(-inside);
+                if !angle.is_finite() || angle <= 0. || angle >= TAU * 0.5 {
+                    return Err(refuse());
+                }
+                limits.push(
+                    Span::conic(&Conic::Circle(circle), phase - angle, phase + angle),
+                    BOTH,
+                );
+            } else if inside > 0. {
+                limits.push(Span::conic(&Conic::Circle(circle), 0., TAU), BOTH);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Cut {
     pub(super) fn sphere(
         &self,
@@ -556,6 +728,13 @@ impl Cut {
                 .is_ok_and(|f| matches!(f.surface(), FaceSurface::Plane { .. }))
         }) {
             return self.clipped_sphere(topo, faces, sphere, limits);
+        }
+        for &id in faces {
+            if let FaceSurface::Sphere(other) = topo.face(id)?.surface()
+                && other.center() != sphere.center()
+            {
+                return self.sphere_pair(topo, faces, [sphere, other], limits);
+            }
         }
         if faces.len() != 2 {
             return Err(refuse());
@@ -1281,8 +1460,8 @@ impl Cut {
         let [(_, axis, _), (_, opposite, _)] = caps.as_slice() else {
             return Err(refuse());
         };
-        // The stored cap normal is the axis used for the control net.
-        // Its sign cancels in the projection onto that axis.
+        // Compare the supplied plane against the stored cap directions
+        // before any normalization. A slight tilt can cut a cap in half.
         let axis = *axis;
         if axis != -*opposite
             || !axis.0.into_iter().all(f64::is_finite)
@@ -1319,9 +1498,27 @@ impl Cut {
         let height = |id, c: &Circle3D| {
             self.loft_height(cap_stations.get(&id).copied().unwrap_or_else(|| c.center()))
         };
+        // Older lofts used the stored cap normal for all projections.
+        // A loft that kept the original unit frame on its caps used the
+        // normalized vector for its control rows. Require one convention
+        // to reproduce every wall, including both rims and the seam.
+        let replay = |direction| {
+            walls
+                .iter()
+                .map(|&(face, surface)| loft_band(topo, face, surface, direction))
+                .collect::<Result<Vec<_>>>()
+        };
+        let bands = replay(axis).or_else(|err| {
+            if (axis.length() - 1.).abs() <= 2. * f64::EPSILON {
+                let unit = axis.normalize()?;
+                if unit != axis {
+                    return replay(unit);
+                }
+            }
+            Err(err)
+        })?;
         let mut limits = Limits::default();
-        for (face, surface) in walls {
-            let [start, end] = loft_band(topo, face, surface, axis)?;
+        for [start, end] in bands {
             let a = loft_circle(topo, start.edge())?;
             let b = loft_circle(topo, end.edge())?;
             let delta = b.center() - a.center();
@@ -1398,11 +1595,40 @@ impl Cut {
             .sum::<f64>()
             * (4.0 * f64::EPSILON);
         let refuse = || unsupported("unresolved loft station");
-        if !round.is_finite() || round > Tolerance::new().linear {
+        if !round.is_finite() {
             return Err(refuse());
         }
-
-        self.plane_residual(center)
+        let residual = self.plane_residual(center)?;
+        if round > Tolerance::new().linear {
+            // An axial cut has just one subtraction and a scaling. An
+            // exact difference and product contribute no rounding even
+            // on a very tall band. Keep the model resolution check on
+            // the stored coordinates as well as on the displacement.
+            let mut axes = self
+                .supplied_normal
+                .0
+                .into_iter()
+                .enumerate()
+                .filter(|&(_, n)| n != 0.);
+            let (i, n) = axes.next().ok_or_else(refuse)?;
+            let (c, o) = (center.0[i], self.origin.0[i]);
+            let h = c - o;
+            let tail = if c.abs() >= o.abs() {
+                (c - h) - o
+            } else {
+                c - (h + o)
+            };
+            if axes.next().is_some()
+                || [c, o, h]
+                    .into_iter()
+                    .any(|x| x.abs().next_up() - x.abs() > Tolerance::new().linear)
+                || tail != 0.
+                || h.mul_add(n, -residual) != 0.
+            {
+                return Err(refuse());
+            }
+        }
+        Ok(residual)
     }
 }
 
@@ -2260,6 +2486,18 @@ fn common_root(
         }
     }
     Err(unresolved())
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn exact_axial_arithmetic_still_requires_resolved_coordinates() {
+    let z = Vec3::new(0., 0., 1.);
+    let cut = Cut::new(Point3::new(0., 0., 0.), z).unwrap();
+    assert!(matches!(
+        cut.loft_height(Point3::new(0., 0., 2.0_f64.powi(30))),
+        Err(crate::OperationsError::Unsupported { .. })
+    ));
 }
 
 #[cfg(test)]

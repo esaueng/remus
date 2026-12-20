@@ -34,6 +34,70 @@ fn translation(m: &Mat4) -> Vec3 {
     Vec3::new(m.0[0][3], m.0[1][3], m.0[2][3])
 }
 
+// In a change of orthonormal basis a translation may arrive with
+// R·Rᵀ instead of I. A symmetric matrix this close to I has polar
+// rotation I. An explicitly computed inverse may leave up to one unit
+// roundoff of skew. Check the effect of all residuals on the actual
+// solid before replacing the matrix with a pure translation.
+fn translation_form(
+    topo: &Topology,
+    faces: &[FaceId],
+    placement: &Mat4,
+) -> Result<Option<Mat4>, OperationsError> {
+    let delta = translation(placement);
+    let shift = Mat4::translation(delta.x(), delta.y(), delta.z());
+    if placement.0[..3] == shift.0[..3] {
+        return Ok(Some(shift));
+    }
+    let mut error = 0.0_f64;
+    for i in 0..3 {
+        for j in 0..3 {
+            if (placement.0[i][j] - placement.0[j][i]).abs() > f64::EPSILON {
+                return Ok(None);
+            }
+            error = error.max((placement.0[i][j] - shift.0[i][j]).abs());
+        }
+    }
+    if error > 16. * f64::EPSILON {
+        return Ok(None);
+    }
+    // Three products per component and three components give an
+    // Euclidean displacement bound of 3√3 times error times extent.
+    // Round that factor up and reserve half the linear budget.
+    for &id in faces {
+        let face = topo.face(id)?;
+        // A plane reaches each coordinate extremum on its boundary.
+        // On a cylinder the axial extrema are there too. At an
+        // intermediate height allow a full diameter of radial motion
+        // from the segment joining the two axial extrema.
+        let extra = match face.surface() {
+            FaceSurface::Plane { .. } => 0.,
+            FaceSurface::Cylinder(c) => 2. * c.radius(),
+            FaceSurface::Nurbs(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_)
+            | FaceSurface::Cone(_) => return Err(unsupported("unbounded translation residual")),
+        };
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            for oe in topo.wire(wire)?.edges() {
+                let bound = remus_check::distance::face_bounds::edge_span_bound(topo, oe.edge())?;
+                if !bound.is_prunable() {
+                    return Err(unsupported("unbounded translation residual"));
+                }
+                for p in [bound.aabb().min, bound.aabb().max] {
+                    let extent = extra + p.x().abs().max(p.y().abs()).max(p.z().abs());
+                    if !extent.is_finite()
+                        || 12. * error * extent > remus_math::tolerance::Tolerance::new().linear
+                    {
+                        return Err(unsupported("basis residual exceeds translation precision"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(shift))
+}
+
 /// Move selected supports by the world-space proper rigid map `p ↦ R p + t`.
 ///
 /// Translates planar supports together on a straight-edged, three-faces-per-
@@ -82,6 +146,9 @@ pub fn move_faces_rigid(
     if !topo.solid(solid)?.inner_shells().is_empty() {
         return Err(unsupported("cannot certify clearance to cavity shells"));
     }
+    let shift = translation_form(topo, &all, placement)?;
+    let translating = shift.is_some();
+    let placement = shift.as_ref().unwrap_or(placement);
     remus_topology::transaction::run_transacted(topo, |topo| {
         let copy = crate::copy::copy_solid_with_entity_map(topo, solid)?;
         let selected = faces
@@ -94,9 +161,6 @@ pub fn move_faces_rigid(
             })
             .collect::<Result<Vec<_>, _>>()?;
         let all = solid_faces(topo, copy.solid)?;
-        let delta = translation(placement);
-        let translating =
-            placement.0[..3] == Mat4::translation(delta.x(), delta.y(), delta.z()).0[..3];
         if matches!(topo.face(selected[0])?.surface(), FaceSurface::Cylinder(_)) {
             if !translating {
                 return Err(unsupported("a bore needs a lateral translation"));

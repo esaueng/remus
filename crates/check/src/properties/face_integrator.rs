@@ -4814,6 +4814,59 @@ fn accumulate_adaptive_nurbs_green_spans(
     breaks.extend(nc.knots().iter().copied().filter(|&k| k > lo && k < hi));
     breaks.push(hi);
     breaks.dedup();
+    // For a translated conic or quintic the rational derivative subtracts
+    // two placement-sized terms before the Green projection. Remove
+    // only offsets shared by the poles and the face moment origin.
+    // A remote, lightly weighted pole must never drag the active trim
+    // into its coordinate range or erase a small pole in the shift.
+    let local;
+    let controls = nc.control_points();
+    let (nc, origin) = if matches!(nc.degree(), 2 | 5)
+        && controls.len() == nc.degree() + 1
+        // On an axis a collapsed edge can have distinct 3D endpoints
+        // solely from rounding along the face normal. The Newell frame
+        // also rounds. Require a projected chord resolved against the
+        // local control polygon before changing the evaluation frame.
+        && controls.first().zip(controls.last()).is_some_and(|(&a, &b)| {
+            let chord = b - a;
+            let span = controls.iter().map(|&p| (p - a).length()).fold(0., f64::max);
+            chord.dot(e1).abs().max(chord.dot(e2).abs()) > POINT_HULL_ROUNDINGS * f64::EPSILON * span
+        }) {
+        let anchor = |axis: fn(Point3) -> f64| {
+            // A zero reference coordinate subtracts every finite shift
+            // exactly. It need not pull a distant rim back to zero.
+            let reference = axis(origin);
+            let mut values = controls
+                .iter()
+                .copied()
+                .map(axis)
+                .chain((reference != 0.).then_some(reference));
+            let lo = values.clone().fold(f64::INFINITY, f64::min);
+            let hi = values.clone().fold(f64::NEG_INFINITY, f64::max);
+            let shift = lo.max(0.0) + hi.min(0.0);
+            // |x| >= |shift|, so FastTwoSum's residual detects any
+            // rounding in x - shift. Leave that coordinate alone.
+            if values.all(|x| ((x - shift) - x) + shift == 0.0) {
+                shift
+            } else {
+                0.0
+            }
+        };
+        let base = Point3::new(anchor(Point3::x), anchor(Point3::y), anchor(Point3::z));
+        let zero = Point3::new(0.0, 0.0, 0.0);
+        let Ok(curve) = remus_math::nurbs::NurbsCurve::new(
+            nc.degree(),
+            nc.knots().to_vec(),
+            controls.iter().map(|&pole| zero + (pole - base)).collect(),
+            nc.weights().to_vec(),
+        ) else {
+            return Ok(false);
+        };
+        local = curve;
+        (&local, zero + (origin - base))
+    } else {
+        (nc, origin)
+    };
     let eval = |u: f64| {
         let d = nc.derivatives(u, 1);
         (Point3::new(d[0].x(), d[0].y(), d[0].z()), d[1])
@@ -4897,6 +4950,21 @@ fn accumulate_recognized_nurbs_green_segment(
     }
     match recognized {
         RecognizedCurve::Line { .. } => {
+            // Even a shallow bow can carry finite area. A remote pole
+            // makes a hull-relative line fit particularly permissive on
+            // a short trim. Only collapse a quadratic to its chord when
+            // the three controls are collinear in every projection.
+            if nc.degree() == 2
+                && let &[a, b, c] = nc.control_points()
+            {
+                let coords = |p: Point3| [p.x(), p.y(), p.z()];
+                for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                    let project = |p| Point2::new(coords(p)[i], coords(p)[j]);
+                    if remus_math::predicates::orient2d(project(a), project(b), project(c)) != 0.0 {
+                        return Ok(false);
+                    }
+                }
+            }
             let d = end - start;
             accumulate_green_segment(
                 moments,
