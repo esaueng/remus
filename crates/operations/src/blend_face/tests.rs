@@ -204,13 +204,15 @@ fn read_perturbed(bulge: f64, weight: f64, outcomes: &mut Vec<(String, String)>)
             );
         }
         Err(refusal) => {
-            // Past the tier, or bulged so far its sides leave the
-            // planes' tangency: either way not a blend.
+            // Past the tier, bulged so far its sides leave the planes'
+            // tangency, or (a conic read at a smaller radius) running past
+            // the smaller ball's contacts: either way not a blend.
             assert!(
                 matches!(
                     refusal.reason,
                     BlendFaceRefusalReason::NotWithinBound { .. }
                         | BlendFaceRefusalReason::NoSupports { .. }
+                        | BlendFaceRefusalReason::OffArc { .. }
                 ),
                 "{label}: {refusal}"
             );
@@ -302,123 +304,142 @@ fn stationary_round(start: f64, end: f64) -> RoundedBox {
     rounded
 }
 
-#[test]
-fn refuses_when_no_station_has_a_normal() {
-    let rounded = stationary_round(0.12, 0.88);
-    let refusal = recognize_blend_face(&rounded.topo, rounded.solid, rounded.band)
-        .unwrap()
-        .unwrap_err();
-    assert!(
-        matches!(refusal.reason, BlendFaceRefusalReason::Undecided { reason, .. }
-        if reason.contains("side")),
-        "{refusal:?}"
-    );
-}
-
 /// The exact R2 round carried as a B-spline whose spine stands still over
-/// its middle (`v ∈ [0.4, 0.6]`, two equal pole rows at mid-height): every
-/// point still lies on the cylinder, but the face has no normal at the
-/// middle of the band, where the ball's side was read. It is read at the
-/// next station instead (it was read as concave: a round is convex).
+/// its middle (two equal pole rows at mid-height over `[start, end]`): every
+/// point still lies on the cylinder, but the face has no normal over that
+/// stretch. Those patches are one section each, left out of the rail and
+/// side certificates; the rest of the band decides both, and the round reads
+/// convex (it was once read concave there, and then refused when no
+/// sampled station had a normal).
 #[test]
-fn a_round_with_no_normal_at_its_middle_reads_its_side_elsewhere() {
-    let rounded = stationary_round(0.4, 0.6);
-    let reading = recognize_blend_face(&rounded.topo, rounded.solid, rounded.band)
-        .unwrap()
-        .unwrap();
-    assert!((reading.radius - 2.0).abs() < 1e-9, "{reading:?}");
-    assert_eq!(reading.tier, BlendFaceTier::Recognized);
-    assert!(reading.convex, "{reading:?}");
-}
-
-/// The side is decided only by a centre well off the tangent plane: an
-/// offset that is not finite, zero or under half the radius decides nothing
-/// (the caller then tries another station, and refuses when none decides).
-#[test]
-fn the_balls_side_is_decided_only_well_off_the_tangent_plane() {
-    assert_eq!(decided_side(-2.0, 2.0), Some(true));
-    assert_eq!(decided_side(2.0, 2.0), Some(false));
-    assert_eq!(decided_side(-1.01, 2.0), Some(true));
-    for side in [
-        0.0,
-        -0.0,
-        1e-300,
-        -0.9,
-        1.0,
-        f64::NAN,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-    ] {
-        assert_eq!(decided_side(side, 2.0), None, "{side}");
+fn a_round_whose_spine_stands_still_is_certified_on_the_rest() {
+    for (start, end) in [(0.4, 0.6), (0.12, 0.88)] {
+        let rounded = stationary_round(start, end);
+        let reading = recognize_blend_face(&rounded.topo, rounded.solid, rounded.band)
+            .unwrap()
+            .unwrap();
+        assert!((reading.radius - 2.0).abs() < 1e-9, "{reading:?}");
+        assert_eq!(reading.tier, BlendFaceTier::Recognized);
+        assert!(reading.convex, "{reading:?}");
+        for rail in reading.rails {
+            assert!(
+                rail.offset < 1e-9 && rail.angle < 1e-9 && rail.reach < 1e-9,
+                "{rail:?}"
+            );
+        }
     }
-    assert_eq!(decided_side(-1.0, f64::NAN), None);
 }
 
-/// The bound is one-way, to the full characteristic circles: the
-/// three-quarter arc from the contact on `x = 10` the long way round the
-/// round's axis to the contact on `y = 10` lies on the same cylinder, ends
-/// on both planes tangent to them, and reads within rounding of it, yet it
-/// is not the blend between the contacts: its middle lies `4 sin 67.5° ≈
-/// 3.7` from the quarter arc a ball rolling on both planes would leave.
-#[test]
-fn the_bound_does_not_tell_the_far_arc_from_the_blend() {
-    let mut rounded = RoundedBox::new();
-    // Three quarter turns from contact `[0]` (angle 0) down through
-    // angles −90° and −180° to contact `[1]` (angle −270°, that is 90°).
-    let section = |row: [Point3; 2]| -> Vec<Point3> {
-        let centre = rounded.centre_at(row[0]);
-        let (e1, e2) = (row[0] - centre, row[1] - centre);
-        let at = |degrees: f64, scale: f64| {
-            let (sin, cos) = degrees.to_radians().sin_cos();
-            centre + (e1 * cos + e2 * sin) * scale
-        };
-        let corner = std::f64::consts::SQRT_2;
-        vec![
-            at(0.0, 1.0),
-            at(-45.0, corner),
-            at(-90.0, 1.0),
-            at(-135.0, corner),
-            at(-180.0, 1.0),
-            at(-225.0, corner),
-            row[1],
-        ]
+/// The poles, weights and knots of a rational quadratic B-spline running
+/// round the round's axis at the level of `row` through the circular arcs
+/// `arcs` (degrees from contact `[0]` toward contact `[1]`, the band's
+/// quarter arc being `(0, 90)`), radius 2, joined end to end.
+fn arc_chain(rounded: &RoundedBox, row: [Point3; 2], arcs: &[(f64, f64)]) -> Section {
+    let centre = rounded.centre_at(row[0]);
+    let (e1, e2) = (row[0] - centre, row[1] - centre);
+    let at = |degrees: f64, scale: f64| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        centre + (e1 * cos + e2 * sin) * scale
     };
-    let (bottom, top) = (section(rounded.bottom), section(rounded.top));
-    let points: Vec<Vec<Point3>> = (0..7).map(|i| vec![bottom[i], top[i]]).collect();
-    let weights: Vec<Vec<f64>> = (0..7)
-        .map(|i| vec![if i % 2 == 1 { FRAC_1_SQRT_2 } else { 1.0 }; 2])
-        .collect();
-    let third = 1.0 / 3.0;
-    let surface = NurbsSurface::new(
-        2,
-        1,
-        vec![
-            0.0,
-            0.0,
-            0.0,
-            third,
-            third,
-            2.0 * third,
-            2.0 * third,
-            1.0,
-            1.0,
-            1.0,
-        ],
-        vec![0.0, 0.0, 1.0, 1.0],
+    let mut points = vec![at(arcs[0].0, 1.0)];
+    let mut weights = vec![1.0];
+    let mut knots = vec![0.0; 3];
+    for (k, &(from, to)) in arcs.iter().enumerate() {
+        let half = (0.5 * (to - from)).to_radians().cos();
+        points.push(at(0.5 * (from + to), 1.0 / half));
+        weights.push(half);
+        points.push(at(to, 1.0));
+        weights.push(1.0);
+        #[allow(clippy::cast_precision_loss)]
+        let knot = (k + 1) as f64 / arcs.len() as f64;
+        let repeat = if k + 1 == arcs.len() { 3 } else { 2 };
+        knots.extend(std::iter::repeat_n(knot, repeat));
+    }
+    Section {
         points,
         weights,
-    )
-    .unwrap();
-    let middle = surface.evaluate(0.5, 0.5);
+        knots,
+    }
+}
+
+struct Section {
+    points: Vec<Point3>,
+    weights: Vec<f64>,
+    knots: Vec<f64>,
+}
+
+/// Replace the round's band by the sections `columns`, joined linearly
+/// along the spine at the knots `spine` (degree one).
+fn set_sections(rounded: &mut RoundedBox, columns: &[Section], spine: Vec<f64>) {
+    let rows = columns[0].points.len();
+    let points = (0..rows)
+        .map(|i| columns.iter().map(|c| c.points[i]).collect())
+        .collect();
+    let weights = (0..rows)
+        .map(|i| columns.iter().map(|c| c.weights[i]).collect())
+        .collect();
+    let surface =
+        NurbsSurface::new(2, 1, columns[0].knots.clone(), spine, points, weights).unwrap();
     rounded.set_band(surface);
-    let reading = recognize_blend_face(&rounded.topo, rounded.solid, rounded.band)
-        .unwrap()
-        .unwrap();
-    assert!((reading.radius - 2.0).abs() < 1e-9, "{reading:?}");
-    assert_eq!(reading.tier, BlendFaceTier::Recognized);
-    assert!(reading.deviation_bound < 1e-9, "{reading:?}");
-    // The blend's arc: the quarter between the contacts nearest the box's
-    // corner edge `x = y = 10`, sampled densely.
+}
+
+/// The round with every section the arc chain `arcs`.
+fn round_of_arcs(arcs: &[(f64, f64)]) -> RoundedBox {
+    let mut rounded = RoundedBox::new();
+    let columns = [
+        arc_chain(&rounded, rounded.bottom, arcs),
+        arc_chain(&rounded, rounded.top, arcs),
+    ];
+    set_sections(&mut rounded, &columns, vec![0.0, 0.0, 1.0, 1.0]);
+    rounded
+}
+
+/// The round with the section `notch` at the level 0.305 of the spine,
+/// blended linearly into the quarter arc (split at 1°) at 0.299 and 0.311:
+/// a stretch between every sample the search for supports and the witness
+/// of a turn read (`k / 64` and `(k + 0.437) / 17`).
+fn round_with_notch(notch: impl FnOnce(&RoundedBox, [Point3; 2]) -> Section) -> RoundedBox {
+    let mut rounded = RoundedBox::new();
+    let arcs = [(0.0, 1.0), (1.0, 90.0)];
+    let row = |level: f64| {
+        [0, 1].map(|k| {
+            let (b, t) = (rounded.bottom[k], rounded.top[k]);
+            b + (t - b) * level
+        })
+    };
+    let columns = [
+        arc_chain(&rounded, rounded.bottom, &arcs),
+        arc_chain(&rounded, row(0.299), &arcs),
+        notch(&rounded, row(0.305)),
+        arc_chain(&rounded, row(0.311), &arcs),
+        arc_chain(&rounded, rounded.top, &arcs),
+    ];
+    set_sections(
+        &mut rounded,
+        &columns,
+        vec![0.0, 0.0, 0.299, 0.305, 0.311, 1.0, 1.0],
+    );
+    rounded
+}
+
+fn read(rounded: &RoundedBox) -> BlendFaceResult {
+    recognize_blend_face(&rounded.topo, rounded.solid, rounded.band).unwrap()
+}
+
+/// The three-quarter arc from the contact on `x = 10` the long way round
+/// the round's axis to the contact on `y = 10` lies on the same cylinder and
+/// ends on both planes tangent to them, but it is not the blend between the
+/// contacts: its middle lies `4 sin 67.5° ≈ 3.7` from the quarter arc a ball
+/// rolling on both planes leaves. Its bound to the full circles is within
+/// rounding (it was recognized on that bound alone); its bound to the
+/// blend's arc is at or above that distance, and it is refused on it.
+#[test]
+fn the_far_arc_is_refused_on_its_distance_from_the_blend() {
+    let rounded = round_of_arcs(&[(0.0, -90.0), (-90.0, -180.0), (-180.0, -270.0)]);
+    let FaceSurface::Nurbs(surface) = rounded.topo.face(rounded.band).unwrap().surface() else {
+        panic!("band is NURBS");
+    };
+    let middle = surface.evaluate(0.5, 0.5);
     let centre = rounded.centre_at(middle);
     let blend_arc_distance = (0..=900)
         .map(|k| {
@@ -427,9 +448,157 @@ fn the_bound_does_not_tell_the_far_arc_from_the_blend() {
             (middle - on_arc).length()
         })
         .fold(f64::INFINITY, f64::min);
+    assert!(blend_arc_distance > 3.69, "{blend_arc_distance}");
+    let refusal = read(&rounded).unwrap_err();
+    match refusal.reason {
+        BlendFaceRefusalReason::OffArc { radius, bound, .. } => {
+            assert!((radius - 2.0).abs() < 1e-9);
+            assert!(bound >= blend_arc_distance, "{refusal}");
+        }
+        _ => panic!("{refusal}"),
+    }
+}
+
+/// Sections running 0.02 rad past the contact on `y = 10` (their sides
+/// 4e-4 inside the plane, their normals 0.02 off its) lie on the ball's
+/// circle but leave the blend's arc by up to `4 sin 0.01 ≈ 0.04`: within
+/// the tangency allowance `t₂ + 2 sin 0.03 ≈ 0.08`, so read, the overshoot
+/// in `arc_bound` and the angle on that rail.
+#[test]
+fn sections_overshooting_a_contact_report_it_on_the_arc_bound() {
+    let over = 0.02_f64.to_degrees();
+    let reading = read(&round_of_arcs(&[(0.0, 90.0 + over)])).unwrap();
+    let past = 4.0 * 0.01_f64.sin();
+    assert!(reading.deviation_bound < 1e-6, "{reading:?}");
     assert!(
-        blend_arc_distance > 3.69 && blend_arc_distance > reading.limits.approximate,
-        "the far arc's middle is {blend_arc_distance} from the blend's arc"
+        reading.arc_bound >= past && reading.arc_bound < 1.5 * past,
+        "{reading:?}"
+    );
+    let angle = reading.rails[0].angle.max(reading.rails[1].angle);
+    assert!((0.0199..0.025).contains(&angle), "{reading:?}");
+}
+
+/// Over a stretch of the band between every sample, its sections run up to
+/// 0.06 rad past the contact on `y = 10`: up to
+/// `4 sin 0.03 ≈ 0.12` off the blend's arc, past the allowance. Refused.
+#[test]
+fn sections_running_on_past_a_contact_between_samples_are_refused() {
+    let over = 0.06_f64.to_degrees();
+    let rounded =
+        round_with_notch(|rounded, row| arc_chain(rounded, row, &[(0.0, 1.0), (1.0, 90.0 + over)]));
+    let refusal = read(&rounded).unwrap_err();
+    match refusal.reason {
+        // The bound reported is of the first piece splitting could not
+        // bring within the limit.
+        BlendFaceRefusalReason::OffArc { bound, limit, .. } => {
+            assert!(bound > limit, "{refusal}");
+        }
+        _ => panic!("{refusal}"),
+    }
+}
+
+/// Sections stopping 0.02 rad short of the contact on `y = 10` lie on the
+/// blend's arc: recognized, with the stop measured on that side's rail
+/// (`reach` at or above the `4 sin 0.01` chord to the contact, the offset
+/// at or above `2 (1 − cos 0.02)` from the plane) and none on the other.
+#[test]
+fn sections_stopping_short_report_it_on_the_rail() {
+    let short = 0.02_f64.to_degrees();
+    let rounded = round_of_arcs(&[(0.0, 90.0 - short)]);
+    let reading = read(&rounded).unwrap();
+    assert_eq!(reading.tier, BlendFaceTier::Recognized, "{reading:?}");
+    assert!(reading.convex);
+    assert!(reading.deviation_bound < 1e-6, "{reading:?}");
+    let (stopped, full) = if reading.rails[0].reach > reading.rails[1].reach {
+        (reading.rails[0], reading.rails[1])
+    } else {
+        (reading.rails[1], reading.rails[0])
+    };
+    let chord = 4.0 * 0.01_f64.sin();
+    assert!(
+        stopped.reach >= chord && stopped.reach < 1.1 * chord,
+        "{stopped:?}"
+    );
+    let gap = 2.0 * (1.0 - 0.02_f64.cos());
+    assert!(
+        stopped.offset >= gap && stopped.offset < 2.0 * gap,
+        "{stopped:?}"
+    );
+    assert!(
+        stopped.angle >= 0.0199 && stopped.angle < 0.025,
+        "{stopped:?}"
+    );
+    assert!(full.reach < 1e-9 && full.offset < 1e-9, "{full:?}");
+}
+
+/// Over a stretch of the band between every sample (the search for
+/// supports and the witness of a turn), it meets the plane `x = 10` at up
+/// to 0.1 rad: the first arc's middle pole is turned 0.1 rad about the
+/// contact, moving the face under 2e-3 off the cylinder. The certified rail
+/// sees the angle along the whole side and refuses it.
+#[test]
+fn a_rail_that_is_not_tangent_between_samples_is_refused() {
+    let rounded = round_with_notch(|rounded, row| {
+        let mut section = arc_chain(rounded, row, &[(0.0, 1.0), (1.0, 90.0)]);
+        let contact = section.points[0];
+        let centre = rounded.centre_at(contact);
+        let (e1, e2) = (
+            (contact - centre).normalize().unwrap(),
+            (row[1] - centre).normalize().unwrap(),
+        );
+        let arm = section.points[1] - contact;
+        let (a, b) = (arm.dot(e1), arm.dot(e2));
+        let (sin, cos) = 0.1_f64.sin_cos();
+        section.points[1] = contact + e1 * (a * cos - b * sin) + e2 * (a * sin + b * cos);
+        section
+    });
+    let refusal = read(&rounded).unwrap_err();
+    match refusal.reason {
+        BlendFaceRefusalReason::NotTangent { support, angle, .. } => {
+            assert_eq!(support, 0, "{refusal}");
+            assert!(angle >= 0.09, "{refusal}");
+        }
+        _ => panic!("{refusal}"),
+    }
+}
+
+/// Over a stretch of the band between every sample, its sections start up
+/// to 10° short of the contact on `x = 10`: that side is
+/// `2 (1 − cos 10°) ≈ 0.03` off the plane there, past `t₂`, though no
+/// sample sees it.
+#[test]
+fn a_rail_leaving_its_support_between_samples_is_refused() {
+    let rounded =
+        round_with_notch(|rounded, row| arc_chain(rounded, row, &[(10.0, 11.0), (11.0, 90.0)]));
+    let refusal = read(&rounded).unwrap_err();
+    match refusal.reason {
+        BlendFaceRefusalReason::OffSupport {
+            support, offset, ..
+        } => {
+            assert_eq!(support, 0, "{refusal}");
+            assert!(
+                offset >= 2.0 * (1.0 - 10.0_f64.to_radians().cos()),
+                "{refusal}"
+            );
+        }
+        _ => panic!("{refusal}"),
+    }
+}
+
+/// Sections that run the quarter arc, back over its second half and forward
+/// again lie on the blend's arc everywhere and meet both planes tangent to
+/// them, but over the middle stretch the face is turned over: the ball's
+/// centre lies on its outer side there. Refused as no blend.
+#[test]
+fn a_face_folded_over_its_arc_is_refused() {
+    let rounded = round_of_arcs(&[(0.0, 90.0), (90.0, 45.0), (45.0, 90.0)]);
+    let refusal = read(&rounded).unwrap_err();
+    assert!(
+        matches!(
+            refusal.reason,
+            BlendFaceRefusalReason::NotABlend { reason, .. } if reason.contains("folds")
+        ),
+        "{refusal}"
     );
 }
 

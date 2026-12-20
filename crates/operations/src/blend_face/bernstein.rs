@@ -154,6 +154,79 @@ impl Poly {
     }
 }
 
+impl Poly {
+    /// A lower bound on `p` over the square.
+    pub(super) fn min_value(&self) -> f64 {
+        self.coef
+            .iter()
+            .zip(&self.abs)
+            .map(|(c, a)| c - self.charge(*a))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// An upper bound on `p` over the square.
+    pub(super) fn max_value(&self) -> f64 {
+        self.coef
+            .iter()
+            .zip(&self.abs)
+            .map(|(c, a)| c + self.charge(*a))
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// The least upper bound of `p` at a corner of the square: where it is
+    /// negative, `p` is negative at that corner (a corner coefficient is the
+    /// polynomial's value there).
+    pub(super) fn least_corner_upper(&self) -> f64 {
+        let (du, dv) = (self.du, self.dv);
+        [(0, 0), (0, dv), (du, 0), (du, dv)]
+            .into_iter()
+            .map(|(i, j)| self.at(i, j) + self.charge(self.abs_at(i, j)))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// The side `u = 0` (or `u = 1` when `last`), a polynomial in `v`.
+    pub(super) fn edge(&self, last: bool) -> Self {
+        let i = if last { self.du } else { 0 };
+        let row = i * (self.dv + 1)..(i + 1) * (self.dv + 1);
+        Self {
+            du: 0,
+            dv: self.dv,
+            coef: self.coef[row.clone()].to_vec(),
+            abs: self.abs[row].to_vec(),
+            steps: self.steps,
+        }
+    }
+
+    /// The derivative along `u` (`along_u`) or `v`: the hodograph, one
+    /// degree lower (zero for a constant).
+    pub(super) fn derivative(&self, along_u: bool) -> Self {
+        let (du, dv) = (self.du, self.dv);
+        let degree = if along_u { du } else { dv };
+        if degree == 0 {
+            return Self::constant(0.0);
+        }
+        let (ru, rv) = if along_u { (du - 1, dv) } else { (du, dv - 1) };
+        let mut coef = Vec::with_capacity((ru + 1) * (rv + 1));
+        let mut abs = Vec::with_capacity(coef.capacity());
+        #[allow(clippy::cast_precision_loss)]
+        let n = degree as f64;
+        for i in 0..=ru {
+            for j in 0..=rv {
+                let (i1, j1) = if along_u { (i + 1, j) } else { (i, j + 1) };
+                coef.push(n * (self.at(i1, j1) - self.at(i, j)));
+                abs.push(n * (self.abs_at(i1, j1) + self.abs_at(i, j)));
+            }
+        }
+        Self {
+            du: ru,
+            dv: rv,
+            coef,
+            abs,
+            steps: self.steps + 2.0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -187,6 +260,29 @@ mod tests {
             assert!((value(&sum, u, v) - expect).abs() < 1e-12);
             assert!(value(&sum, u, v).abs() <= sum.max_abs() + 1e-15);
         }
+    }
+
+    #[test]
+    fn edges_derivatives_and_bounds_match_pointwise_values() {
+        let p = Poly::from_rows(&[
+            vec![1.0, -2.0, 0.5],
+            vec![0.5, 3.0, -1.0],
+            vec![-1.0, 0.25, 2.0],
+        ]);
+        let h = 1e-6;
+        for &(u, v) in &[(0.2, 0.3), (0.7, 0.9), (0.5, 0.1)] {
+            let du = (value(&p, u + h, v) - value(&p, u - h, v)) / (2.0 * h);
+            let dv = (value(&p, u, v + h) - value(&p, u, v - h)) / (2.0 * h);
+            assert!((value(&p.derivative(true), u, v) - du).abs() < 1e-6);
+            assert!((value(&p.derivative(false), u, v) - dv).abs() < 1e-6);
+            assert!(value(&p, u, v) >= p.min_value());
+        }
+        for &v in &[0.0, 0.4, 1.0] {
+            assert!((value(&p.edge(false), 0.3, v) - value(&p, 0.0, v)).abs() < 1e-14);
+            assert!((value(&p.edge(true), 0.3, v) - value(&p, 1.0, v)).abs() < 1e-14);
+        }
+        assert!(p.least_corner_upper() >= -1.0 && p.least_corner_upper() < -0.99);
+        assert!(value(&Poly::constant(4.0).derivative(false), 0.5, 0.5).abs() < 1e-300);
     }
 
     #[test]
