@@ -17,6 +17,7 @@ use remus_topology::solid::SolidId;
 
 use crate::OperationsError;
 use crate::evolution::EvolutionMap;
+use crate::fillet::RollingBallMode;
 
 pub(crate) mod preview_checks;
 mod refusal_location;
@@ -1606,10 +1607,10 @@ fn planar_fillet_result(
     solid: SolidId,
     edges: &[EdgeId],
     radius: f64,
-    close_runouts: bool,
+    mode: RollingBallMode,
 ) -> Result<BlendResult, OperationsError> {
     let (result_solid, face_origins) =
-        crate::fillet::fillet_rolling_ball_with_origins(topo, solid, edges, radius, close_runouts)?;
+        crate::fillet::fillet_rolling_ball_with_origins(topo, solid, edges, radius, mode)?;
     // The fast path gets the same postconditions as the walking path — and
     // needs the volume guard more since it learned to rebuild holed caps: a
     // setback that crosses an inner loop folds the cap through itself and
@@ -2056,7 +2057,7 @@ fn fillet_group(
         // handles those shapes. Each attempt is transactional, so the
         // fall-through starts from a clean arena.
         match attempt_with_lazy_material_guard(topo, solid, edges, radius, &|t| {
-            planar_fillet_result(t, solid, edges, radius, false)
+            planar_fillet_result(t, solid, edges, radius, RollingBallMode::Standard)
         }) {
             Ok(result) => return Ok(result),
             Err(
@@ -2624,6 +2625,47 @@ pub fn fillet_cascade(
         })
     })
 }
+
+/// Round straight edges on planar supports, joining rectangular turns
+/// at an elliptical mitre.
+///
+/// Both runs use the same radius in model units.
+/// The radius must be finite and greater than the kernel's linear tolerance.
+///
+/// Select at least one two-edge corner. At an outside rim or a pocket
+/// floor the runs trim back. At a reflex rim or a post foot they extend
+/// past the vertex. The ordinary fillet cascade keeps its smooth corners.
+///
+/// # Errors
+/// Refuses invalid picks, unsupported junctions, insufficient clearance
+/// and unqualified trims. A refusal preserves the live input and does
+/// not retry with a different corner convention.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fillet_mitered(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<BlendResult, OperationsError> {
+    let minimum = remus_math::tolerance::Tolerance::new().linear;
+    if !(radius.is_finite() && radius > minimum) {
+        return Err(OperationsError::InvalidInput {
+            reason: format!(
+                "mitered fillet radius must be finite and greater than the linear tolerance ({minimum}), got {radius}"
+            ),
+        });
+    }
+    let edges = dedup_seed_edges(edges);
+    validate_seed_selection(topo, solid, "fillet", &edges)?;
+    attempt_with_lazy_material_guard(topo, solid, &edges, radius, &|t| {
+        let result = planar_fillet_result(t, solid, &edges, radius, RollingBallMode::Mitered)?;
+        reject_open_shell(t, result.solid)?;
+        Ok(result)
+    })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mitered_tests;
 
 /// [`fillet_cascade`] with a radius of its own for each edge set: one
 /// feature whose edges are rounded at different radii.
@@ -3616,7 +3658,7 @@ fn fillet_cascade_engines(
         // section facet: the walking engine has already refused the
         // selection, so no result it would have produced is replaced.
         let result = attempt_with_lazy_material_guard(t, solid, edges, radius, &|t| {
-            planar_fillet_result(t, solid, edges, radius, true)
+            planar_fillet_result(t, solid, edges, radius, RollingBallMode::CloseRunouts)
         })?;
         reject_open_shell(t, result.solid)?;
         Ok(result)
