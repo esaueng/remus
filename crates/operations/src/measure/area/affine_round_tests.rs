@@ -204,3 +204,96 @@ fn near_equatorial_latitude_is_not_the_complete_rim() {
     assert!(!nurbs_face_is_complete_cap(&topo, cap).unwrap());
     assert!(affine_round::area(&topo, cap, &s).is_none());
 }
+
+/// Compose two rotated placements. A relative stretch of 1e-13 on one
+/// axis forces conversion to a rational net. It changes both area and
+/// volume by at most 1e-13 relative to the similarity used as the oracle.
+fn placed_ring_image(case: usize) -> (Topology, SolidId, FaceId, f64, f64) {
+    let (angle, scale, offset) = [(0.73, 1.25, 2.1), (-1.2, 0.7, -6.4), (0.35, 3.0, 1e4)][case];
+    let (major, minor) = (4.25, 0.625);
+    let mut topo = Topology::new();
+    let source = make_torus(&mut topo, major, minor, 32).unwrap();
+    let place =
+        Mat4::translation(offset, 0.8, 3.1) * Mat4::rotation_y(angle) * Mat4::rotation_x(0.31);
+    crate::transform::transform_solid(&mut topo, source, &place).unwrap();
+    let map = Mat4::rotation_z(0.56)
+        * Mat4::rotation_y(0.8)
+        * Mat4::scale(scale, scale, scale * (1. + 1e-13));
+    let (solid, _) =
+        copy_and_transform_solid_detailed(&mut topo, source, &map, TransformPolicy::ExactOnly)
+            .unwrap();
+    let area = 4. * PI * PI * major * minor * scale * scale;
+    let volume = 2. * PI * PI * major * minor * minor * scale.powi(3);
+    let id = collect_solid_face_ids(&topo, solid).unwrap()[0];
+    (topo, solid, id, area, volume)
+}
+
+fn ring_net_and_vertex(
+    topo: &Topology,
+    id: FaceId,
+) -> (remus_math::nurbs::NurbsSurface, remus_topology::VertexId) {
+    let face = topo.face(id).unwrap();
+    let FaceSurface::Nurbs(s) = face.surface().clone() else {
+        unreachable!()
+    };
+    let wire = topo.wire(face.outer_wire()).unwrap();
+    (s, topo.edge(wire.edges()[0].edge()).unwrap().start())
+}
+
+#[test]
+fn rotated_ring_images_take_the_corner_within_rounding() {
+    for case in 0..3 {
+        let (topo, solid, id, expected, volume) = placed_ring_image(case);
+        let (s, vertex) = ring_net_and_vertex(&topo, id);
+        let delta = topo.vertex(vertex).unwrap().point() - s.control_points()[0][0];
+        assert!(
+            delta.length() <= topo.vertex(vertex).unwrap().tolerance(),
+            "case {case}"
+        );
+        assert!(affine_round::area(&topo, id, &s).is_some(), "case {case}");
+        let mass = mass_properties(&topo, solid).unwrap().mass;
+        assert!((mass - volume).abs() < 1e-10 * volume, "case {case}");
+        for deflection in [0.05, 1e-4] {
+            let area = solid_area_with_ruled_walls(&topo, solid, deflection).unwrap();
+            assert!(
+                (area - expected).abs() < 1e-8 * expected,
+                "case {case}: {area} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ring_corner_requires_both_roundoff_and_vertex_coverage() {
+    let (mut topo, _, id, _, _) = placed_ring_image(0);
+    let (s, vertex) = ring_net_and_vertex(&topo, id);
+    let corner = s.control_points()[0][0];
+    let near = remus_math::vec::Point3::new(corner.x().next_up(), corner.y(), corner.z());
+    let gap = (near - corner).length();
+    // A deliberately displaced seam must not be admitted by a loose
+    // imported vertex tolerance, even if the vertex stays on the carrier.
+    let (u, _) = s.domain_u();
+    let (v, _) = s.domain_v();
+    let shifted = s.evaluate(u, v + 1e-5);
+    assert!((shifted - corner).length() < 1e-3);
+    for (point, tol, accepted) in [
+        (corner, 0., true),
+        (near, 2. * gap, true),
+        (near, 0.5 * gap, false),
+        (shifted, 1e-3, false),
+        (
+            corner + remus_math::vec::Vec3::new(1e-8, 0., 0.),
+            1e-7,
+            false,
+        ),
+    ] {
+        let vert = topo.vertex_mut(vertex).unwrap();
+        vert.set_point(point);
+        vert.set_tolerance(tol).unwrap();
+        assert_eq!(
+            affine_round::area(&topo, id, &s).is_some(),
+            accepted,
+            "{point:?}, tol={tol}"
+        );
+    }
+}

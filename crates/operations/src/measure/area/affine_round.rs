@@ -45,7 +45,7 @@ pub(super) fn area(topo: &Topology, id: FaceId, s: &NurbsSurface) -> Option<f64>
         return None;
     }
     match p[0].len() {
-        9 if p.iter().all(|r| r[0] == r[8]) && paired_seams(topo, wire, p[0][0]) => {}
+        9 if p.iter().all(|r| r[0] == r[8]) && paired_seams(topo, wire, s) => {}
         3 if remus_check::properties::face_integrator::nurbs_face_is_complete_cap(topo, id)
             .ok()? => {}
         _ => return None,
@@ -62,7 +62,7 @@ pub(super) fn area(topo: &Topology, id: FaceId, s: &NurbsSurface) -> Option<f64>
 
 // make_torus uses the fundamental polygon a b a^-1 b^-1 at one vertex.
 // A doubly periodic carrier alone says nothing about a trimmed face.
-fn paired_seams(topo: &Topology, wire: &Wire, corner: remus_math::vec::Point3) -> bool {
+fn paired_seams(topo: &Topology, wire: &Wire, net: &NurbsSurface) -> bool {
     let [a, b, c, d] = wire.edges() else {
         return false;
     };
@@ -76,10 +76,19 @@ fn paired_seams(topo: &Topology, wire: &Wire, corner: remus_math::vec::Point3) -
         && opposite(a, c)
         && opposite(b, d)
         && first.start() == second.start()
-        // A shifted chart origin would send part of the periodic integration
-        // interval past the clamped knots. The primitive stores its single
-        // vertex at the corner of the natural parameter rectangle.
-        && topo.vertex(first.start()).is_ok_and(|v| v.point() == corner)
+        // Conversion maps the seam vertex separately from the control
+        // net. Require both roundoff-scale agreement and vertex coverage.
+        // A loose imported tolerance cannot authorize a shifted seam.
+        && topo.vertex(first.start()).is_ok_and(|v| {
+            let poles = net.control_points();
+            let scale = poles.iter().flatten().fold(0.0_f64, |m, p| {
+                m.max(p.x().abs()).max(p.y().abs()).max(p.z().abs())
+            });
+            let roundoff = (128. * f64::EPSILON) * scale;
+            let limit = roundoff.min(v.tolerance()).min(remus_math::tolerance::Tolerance::new().linear);
+            let d = v.point() - poles[0][0];
+            d.x().hypot(d.y()).hypot(d.z()) <= limit
+        })
         && [first, second]
             .iter()
             .all(|e| e.is_closed() && e.trim().is_none() && matches!(e.curve(), EdgeCurve::Line))
