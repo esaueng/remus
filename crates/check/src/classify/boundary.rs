@@ -1444,6 +1444,7 @@ struct GreatCircleTrim {
     // Sphere-radius units; it is reserved inside the existing physical band.
     deformation_band: f64,
     support_normals: Vec<spherical_trim_math::V>,
+    convex_corner: bool,
 }
 
 #[derive(Clone)]
@@ -1727,24 +1728,59 @@ impl GreatCircleTrim {
         // other exact subarc stays in this hemisphere because its positive
         // endpoint coefficients sum to at most√2. The factor2 conservatively
         // bounds both endpoint uncertainty and the native/anchor connectors.
+        let mut selected = None;
+        let mut convex_corner = has_support_error && !full_circle && major_arcs == 0;
         for &hemisphere in &normals {
-            let floor = vertices
-                .iter()
-                .map(|vertex| dot(*vertex, hemisphere).lo)
-                .fold(0.0_f64, f64::min);
+            let mut floor = 0.0_f64;
+            let mut peak = 0.0_f64;
+            for &vertex in &vertices {
+                let height = dot(vertex, hemisphere).lo;
+                floor = floor.min(height);
+                peak = peak.max(height);
+            }
             let floor = (2.0 * floor).next_down();
             if floor >= -angular_band {
-                return Ok(Some(Self {
-                    vertices,
-                    hemisphere,
-                    hemisphere_floor: floor,
-                    angular_band,
-                    deformation_band,
-                    support_normals: normals,
-                }));
+                selected.get_or_insert((hemisphere, floor));
+            }
+            // A convex exclusion needs *all three* oriented hemispheres,
+            // each with a vertex strictly on its left beyond the error band.
+            convex_corner &= floor >= -angular_band && peak > angular_band;
+            if selected.is_some() && !convex_corner {
+                break;
             }
         }
-        Ok(None)
+        Ok(selected.map(|(hemisphere, hemisphere_floor)| Self {
+            vertices,
+            hemisphere,
+            hemisphere_floor,
+            angular_band,
+            deformation_band,
+            support_normals: normals,
+            convex_corner,
+        }))
+    }
+
+    // A projection can lie on a support plane far beyond its trimmed arc.
+    // Reject it only if another qualified hemisphere excludes it, without
+    // assigning a winding in the uncertain plane.
+    fn outside_convex_corner(&self, q: spherical_trim_math::V, angular_band: f64) -> bool {
+        use spherical_trim_math::{I, dot, norm1};
+
+        if !self.convex_corner {
+            return false;
+        }
+        // Every floor is at least -self.angular_band. Charge the whole
+        // deformation tube, including connectors, and the query band.
+        // A boundary query need not be unit length.
+        let scale = I::point(norm1(q).hi.max(1.0));
+        let band = I::point(self.deformation_band).add(I::point(angular_band));
+        self.support_normals.iter().any(|&normal| {
+            let limit = I::point(-self.angular_band)
+                .sub(band.mul(norm1(normal)))
+                .mul(scale);
+            let height = dot(q, normal);
+            height.finite() && limit.finite() && height.hi < limit.lo
+        })
     }
 
     fn contains(
@@ -1806,9 +1842,11 @@ impl GreatCircleTrim {
             for normal in &self.support_normals {
                 let separation = dot(q, *normal).abs();
                 let uncertainty = I::point(self.deformation_band).mul(norm1(*normal));
-                if !separation.finite() || !uncertainty.finite() || separation.lo <= uncertainty.hi
-                {
+                if !separation.finite() || !uncertainty.finite() {
                     return None;
+                }
+                if separation.lo <= uncertainty.hi {
+                    return self.outside_convex_corner(q, angular_band).then_some(false);
                 }
             }
         }
@@ -3533,6 +3571,71 @@ mod spherical_triangle_tests {
     }
 
     #[test]
+    fn fillet_side_projection_on_extended_equator_misses_corner_patch() {
+        // Octant of a rolling ball. One stored equator has a small support
+        // offset. A side contact projects onto its plane beyond the arc.
+        let center = Point3::new(0.0, 0.0, 0.0);
+        let mut topo = Topology::new();
+        let axes = [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        let vertices = axes.map(|axis| topo.add_vertex(Vertex::new(center + axis, 1e-7)));
+        let mut uses = Vec::new();
+        for i in 0..3 {
+            let origin = if i == 0 {
+                Point3::new(0.0, 0.0, 1e-12)
+            } else {
+                center
+            };
+            let circle = Circle3D::new_with_ref(origin, axes[(i + 2) % 3], 1.0, axes[i]).unwrap();
+            let mut edge = Edge::new(
+                vertices[i],
+                vertices[(i + 1) % 3],
+                EdgeCurve::Circle(circle),
+            );
+            edge.set_trim(Some((0.0, FRAC_PI_2)));
+            uses.push(OrientedEdge::new(topo.add_edge(edge), true));
+        }
+        let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+        let face = topo.add_face(Face::new(
+            wire,
+            vec![],
+            FaceSurface::Sphere(SphericalSurface::new(center, 1.0).unwrap()),
+        ));
+        let cache = FaceCache::default();
+        let contains = |q, tol| qualified_sphere_trim_contains(&topo, face, Some(&cache), q, tol);
+        for q in [
+            Point3::new(0.6, -0.8, 0.0),
+            Point3::new(-0.6, 0.8, 1e-15),
+            Point3::new(-1.0, 0.0, 0.0),
+        ] {
+            assert_eq!(contains(q, HALF_SPACE_EPS).unwrap(), Some(false));
+        }
+        let (distance, foot) =
+            crate::distance::point_to_face(&topo, Point3::new(1.0, -2.0, 0.0), face)
+                .unwrap()
+                .unwrap();
+        assert!((distance - 2.0).abs() < 1e-10);
+        assert!((foot - Point3::new(1.0, 0.0, 0.0)).length() < 1e-10);
+
+        assert!(matches!(
+            contains(Point3::new(1.0, -1e-12, 0.0), 1e-13),
+            Err(CheckError::ClassificationFailed(_))
+        ));
+        // Neither the actual arc nor its shared endpoint can be rejected by
+        // the extension test. With too little budget both remain unresolved.
+        for q in [Point3::new(0.6, 0.8, 0.0), Point3::new(1.0, 0.0, 0.0)] {
+            assert_eq!(contains(q, HALF_SPACE_EPS).unwrap(), Some(true));
+            assert!(matches!(
+                contains(q, 1e-13),
+                Err(CheckError::ClassificationFailed(_))
+            ));
+        }
+    }
+
+    #[test]
     fn support_error_never_expands_finer_query_tolerance() {
         let center = Point3::new(0.0, 0.0, 0.0);
         let (mut topo, face) = concave_upper_patch(1.0, center, false);
@@ -3573,6 +3676,19 @@ mod spherical_triangle_tests {
                 );
                 assert!(matches!(
                     qualified_sphere_trim_contains(&topo, face, None, point, 1e-13),
+                    Err(CheckError::ClassificationFailed(_))
+                ));
+                // On a concave patch, the continuation of the x=0 support
+                // into negative y is inside, despite lying right of y=0.
+                // Do not infer a convex exclusion from that second plane.
+                assert!(matches!(
+                    qualified_sphere_trim_contains(
+                        &topo,
+                        face,
+                        None,
+                        Point3::new(0.0, -0.6, 0.8),
+                        1e-13
+                    ),
                     Err(CheckError::ClassificationFailed(_))
                 ));
                 // A much finer caller tolerance still permits an independently
