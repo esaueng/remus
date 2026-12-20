@@ -855,7 +855,7 @@ const KNOT_SPAN_SAMPLES: usize = 8;
 /// Parameters of `nc` over `[lo, hi]` (`lo < hi`), increasing, both ends
 /// included: `samples` evenly spaced, and [`KNOT_SPAN_SAMPLES`] evenly
 /// spaced in every knot span meeting the interval.
-fn nurbs_span_parameters(
+pub(crate) fn nurbs_span_parameters(
     nc: &remus_math::nurbs::curve::NurbsCurve,
     lo: f64,
     hi: f64,
