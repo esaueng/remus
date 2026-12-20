@@ -12370,3 +12370,41 @@ fn a_hole_of_balanced_seams_only_is_never_rewound() {
         ]
     );
 }
+
+/// Only a pair of equal effective senses on different wires warrants a
+/// rewind. In particular a third use invalidates the pair permanently.
+#[test]
+fn winding_evidence_requires_exactly_two_uses() {
+    for count in 1..=5 {
+        for protected in [false, true] {
+            let mut topo = Topology::new();
+            let solid = crate::primitives::make_box(&mut topo, 2.0, 2.0, 2.0).unwrap();
+            let faces = remus_topology::explorer::solid_faces(&topo, solid).unwrap();
+            let v = topo.add_vertex(Vertex::new(Point3::new(1.0, 1.0, 0.0), 1e-7));
+            let edge = topo.add_edge(Edge::new(v, v, EdgeCurve::Line));
+            let mut holes = Vec::new();
+            for &fid in &faces[..count] {
+                let face = topo.face(fid).unwrap();
+                let outer = face.outer_wire();
+                let forward = !face.is_reversed();
+                let hole =
+                    topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, forward)], true).unwrap());
+                topo.set_face_boundary_wires(fid, outer, vec![hole])
+                    .unwrap();
+                holes.push((hole, forward));
+            }
+            // A distinct operand sharing the wires exercises the protection
+            // lookup even when the result itself is not an operand.
+            let shell = topo.solid(solid).unwrap().outer_shell();
+            let operands = [topo.add_solid(remus_topology::solid::Solid::new(shell, Vec::new()))];
+            normalize_hole_windings(&mut topo, solid, if protected { &operands } else { &[] })
+                .unwrap();
+            for (hole, forward) in holes {
+                assert_eq!(
+                    topo.wire(hole).unwrap().edges()[0].is_forward(),
+                    forward ^ (count == 2 && !protected)
+                );
+            }
+        }
+    }
+}

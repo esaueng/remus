@@ -1116,50 +1116,73 @@ fn gfa_shell_order(
         nodes.push((ShellSlot::Spliced(index), uses.clone()));
     }
 
-    let mut faces_of: remus_math::det_hash::DetHashMap<Use, Vec<usize>> =
-        remus_math::det_hash::DetHashMap::default();
+    shell_order(&nodes)
+}
+
+/// Each edge has at most two incident faces. A seam contributes both uses
+/// to the visit count even when it has only one incident face.
+struct EdgeFaces {
+    first: usize,
+    last: usize,
+    visited_uses: u32,
+}
+
+fn shell_order(nodes: &[(ShellSlot, Vec<Use>)]) -> Result<Vec<ShellSlot>, crate::OperationsError> {
+    // Grouped by face, so the only possible repeat is the last face seen.
+    // The map is only queried by key. Wire order still decides every visit.
+    let mut faces_of = remus_math::det_hash::DetLookupHashMap::default();
+    faces_of.reserve(nodes.iter().map(|(_, uses)| uses.len()).sum::<usize>() / 2);
     for (node, (_, uses)) in nodes.iter().enumerate() {
         for &usage in uses {
-            let users = faces_of.entry(usage).or_default();
-            if users.last() != Some(&node) {
-                users.push(node);
-            }
-            if users.len() > 2 {
-                return Err(crate::OperationsError::InvalidInput {
-                    reason: "local cut: blank boundary use shared by more than two faces".into(),
-                });
+            let users = faces_of.entry(usage).or_insert(EdgeFaces {
+                first: node,
+                last: node,
+                visited_uses: 0,
+            });
+            if users.last != node {
+                if users.first != users.last {
+                    return Err(crate::OperationsError::InvalidInput {
+                        reason: "local cut: blank boundary use shared by more than two faces"
+                            .into(),
+                    });
+                }
+                users.last = node;
             }
         }
     }
 
+    // The discovery order is the BFS queue. Count uses at discovery, before
+    // considering the next edge of the current face.
     let mut visited = vec![false; nodes.len()];
-    let mut use_count: remus_math::det_hash::DetHashMap<Use, u32> =
-        remus_math::det_hash::DetHashMap::default();
     let mut order = Vec::with_capacity(nodes.len());
-    let mut queue = std::collections::VecDeque::new();
     let visit = |node: usize,
-                 visited: &mut Vec<bool>,
-                 order: &mut Vec<usize>,
-                 queue: &mut std::collections::VecDeque<usize>,
-                 use_count: &mut remus_math::det_hash::DetHashMap<Use, u32>| {
-        visited[node] = true;
+                 faces_of: &mut remus_math::det_hash::DetLookupHashMap<Use, EdgeFaces>,
+                 order: &mut Vec<usize>| {
         order.push(node);
-        queue.push_back(node);
-        for &usage in &nodes[node].1 {
-            *use_count.entry(usage).or_default() += 1;
+        for usage in &nodes[node].1 {
+            if let Some(users) = faces_of.get_mut(usage) {
+                users.visited_uses += 1;
+            }
         }
     };
-    visit(0, &mut visited, &mut order, &mut queue, &mut use_count);
-    while let Some(current) = queue.pop_front() {
-        for &usage in &nodes[current].1 {
-            if use_count.get(&usage).copied().unwrap_or(0) >= 2 {
+    visited[0] = true;
+    visit(0, &mut faces_of, &mut order);
+    let mut cursor = 0;
+    while let Some(&current) = order.get(cursor) {
+        cursor += 1;
+        for usage in &nodes[current].1 {
+            let users = &faces_of[usage];
+            if users.visited_uses >= 2 {
                 continue;
             }
-            let next = faces_of
-                .get(&usage)
-                .and_then(|users| users.iter().copied().find(|&n| n != current && !visited[n]));
-            if let Some(next) = next {
-                visit(next, &mut visited, &mut order, &mut queue, &mut use_count);
+            let next = if users.first == current {
+                users.last
+            } else {
+                users.first
+            };
+            if !visited[next] {
+                visited[next] = true;
+                visit(next, &mut faces_of, &mut order);
             }
         }
     }
@@ -1170,3 +1193,6 @@ fn gfa_shell_order(
     }
     Ok(order.into_iter().map(|node| nodes[node].0).collect())
 }
+
+#[cfg(test)]
+mod order_tests;
