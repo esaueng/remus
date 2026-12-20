@@ -400,3 +400,49 @@ fn slight_uniform_scaling_is_not_a_rigid_motion() {
         assert_eq!(counts(&t), before);
     }
 }
+
+#[test]
+fn a_translation_expressed_in_a_rotated_frame_still_moves_a_bore() {
+    let mut t = Topology::new();
+    let s = prism(&mut t, &[(0., 0.), (16., 0.), (16., 10.), (0., 10.)], true);
+    let wall = solid_faces(&t, s)
+        .unwrap()
+        .into_iter()
+        .find(|&f| matches!(t.face(f).unwrap().surface(), FaceSurface::Cylinder(_)))
+        .unwrap();
+    let frame = Mat4::rotation_z(0.78) * Mat4::rotation_x(-0.65);
+    transform_solid(&mut t, s, &frame).unwrap();
+    let mut motion = Mat4::identity();
+    for i in 0..3 {
+        for j in 0..3 {
+            motion.0[i][j] = (0..3).map(|k| frame.0[i][k] * frame.0[j][k]).sum();
+        }
+        motion.0[i][3] = 6. * frame.0[i][0] + 2. * frame.0[i][1];
+    }
+    assert_ne!(motion.0[0][..3], Mat4::identity().0[0][..3]);
+    let moved = move_faces_rigid(&mut t, s, &[wall], &motion).unwrap();
+    volume(&t, moved, 640. - 9. * std::f64::consts::PI);
+    material(&t, moved, frame.mul_point(Point3::new(4., 4., 2.)), true);
+    material(&t, moved, frame.mul_point(Point3::new(10., 6., 2.)), false);
+    let conjugated = frame * Mat4::translation(6., 2., 0.) * frame.inverse().unwrap();
+    let again = move_faces_rigid(&mut t, s, &[wall], &conjugated).unwrap();
+    volume(&t, again, 640. - 9. * std::f64::consts::PI);
+    material(&t, again, frame.mul_point(Point3::new(10., 6., 2.)), false);
+    // A turn with a resolvable antisymmetric part remains a turn.
+    refused(
+        &mut t,
+        s,
+        &[wall],
+        &(Mat4::rotation_z(f64::EPSILON) * motion),
+    );
+}
+
+#[test]
+fn a_symmetric_residual_cannot_move_a_distant_support() {
+    let mut t = Topology::new();
+    let s = make_box(&mut t, 10., 10., 1e12).unwrap();
+    let top = planar(&t, s, Z, Point3::new(0., 0., 1e12));
+    let x = planar(&t, s, Vec3::new(1., 0., 0.), Point3::new(10., 0., 0.));
+    let m = Mat4::translation(1., 0., 1.) * Mat4::scale(1., 1., 1.0_f64.next_up());
+    refused(&mut t, s, &[top, x], &m);
+}
