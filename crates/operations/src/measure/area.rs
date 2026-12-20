@@ -371,7 +371,9 @@ pub fn solid_surface_area(
 /// qualified spline sweeps with straight and circular profile edges, including
 /// walls trimmed by cap rounds or chamfers. The trimmed area subtracts the
 /// strips along projected contact curves and includes the adjoining complete
-/// blend bands.
+/// blend bands. Whole degree-(2, 1) rectangles, such as a walked fillet band
+/// whose boundary runs along its carrier's iso rows and end sections, are
+/// integrated on the stored surface by the adaptive knot-aligned rule.
 ///
 /// Include the planar sides under a curved roof. Use surface quadrature for the
 /// complete solid in these cases, so the side integrals use the same roof
@@ -405,7 +407,7 @@ pub fn solid_area_with_ruled_walls(
             FaceSurface::Nurbs(s) if circular_sweep_band(topo, id, s)? => {
                 quadrature = true;
             }
-            FaceSurface::Nurbs(s) if whole_cubic_patch(topo, id, s) => {
+            FaceSurface::Nurbs(s) if whole_area_patch(topo, id, s) => {
                 // The norm of the Jacobian need not be polynomial, even on
                 // one span. Request the knot-aligned adaptive rule. Convert
                 // chord deflection to a relative target in the patch's units.
@@ -672,6 +674,23 @@ fn circular_loft_with_a_short_rim_is_not_a_complete_band() -> Result<(), crate::
     }
     assert_eq!(checked, 1);
     Ok(())
+}
+
+/// A whole patch can use the knot-aligned adaptive rule. Coverage is
+/// independent of how rapidly the surface stretches within each span.
+fn whole_area_patch(
+    topo: &Topology,
+    id: FaceId,
+    surface: &remus_math::nurbs::NurbsSurface,
+) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if surface.degree_u() == 2 && surface.degree_v() == 1 {
+        // Walked rounds join rational quadratic sections linearly. Leave
+        // any unproved trim on its existing boundary-aware route.
+        return remus_check::properties::face_integrator::nurbs_face_is_natural_rectangle(topo, id)
+            .unwrap_or(false);
+    }
+    whole_cubic_patch(topo, id, surface)
 }
 
 /// A full cubic loft band or a polynomial bicubic patch. The degree
