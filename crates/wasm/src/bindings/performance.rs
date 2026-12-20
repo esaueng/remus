@@ -74,7 +74,7 @@ impl RemusKernel {
         } else {
             0
         };
-        serde_json::to_string(&serde_json::json!({
+        serde_json::to_string(&crate::json_out::json_object!({
             "linearMemoryBytes": linear_bytes,
             "estimatedBytes": bytes,
             "currentEstimatedBytes": current.bytes(),
@@ -139,8 +139,8 @@ impl RemusKernel {
     pub fn measurement_reuse_stats(&self) -> Result<String, JsError> {
         let reuse = remus_operations::measure::measurement_reuse_stats();
         let volume = remus_operations::measure::thread_volume_memo_stats();
-        serde_json::to_string(&serde_json::json!({
-            "reuse": reuse,
+        serde_json::to_string(&crate::json_out::json_object!({
+            "reuse": serde_json::json!(reuse),
             "volumeMemo": {
                 "hits": volume.hits, "contentHits": volume.content_hits,
                 "misses": volume.misses, "entries": volume.len,
@@ -185,7 +185,7 @@ impl RemusKernel {
 impl RemusKernel {
     pub(crate) fn cache_memory_stats_json(&self) -> serde_json::Value {
         use remus_operations::{measure, query, tessellate};
-        use serde_json::{Value, json};
+        use serde_json::Value;
 
         let pcurve = remus_algo::pcurve_memo::thread_pcurve_memo_stats();
         let wire = remus_algo::wire_area_memo::thread_wire_area_memo_stats();
@@ -198,7 +198,7 @@ impl RemusKernel {
             .try_borrow()
             .ok()
             .map(|cache| cache.stats());
-        let caches = json!({
+        let caches = crate::json_out::json_object!({
             "pcurve": {"scope": "thread", "hits": pcurve.hits, "misses": pcurve.misses,
                 "entries": pcurve.len, "maxEntries": pcurve.capacity,
                 "retainedBytes": null, "maxBytes": null},
@@ -225,38 +225,38 @@ impl RemusKernel {
                 "volumeContentHits": reuse.volume_content_hits,
                 "entries": reuse.area_entries, "maxEntries": reuse.area_max_entries,
                 "retainedBytes": reuse.area_retained_bytes, "maxBytes": reuse.area_max_bytes},
-            "nurbsArea": measure::thread_nurbs_area_memo_stats().map(|s| json!({
+            "nurbsArea": measure::thread_nurbs_area_memo_stats().map(|s| crate::json_out::json_object!({
                 "scope": "thread", "hits": s.hits, "misses": s.misses,
                 "evictions": s.evictions, "entries": s.len, "maxEntries": s.capacity,
                 "retainedBytes": s.retained_bytes, "maxBytes": s.byte_budget})),
-            "faceBox": measure::thread_face_box_memo_stats().map(|s| json!({
+            "faceBox": measure::thread_face_box_memo_stats().map(|s| crate::json_out::json_object!({
                 "scope": "thread", "hits": s.hits, "misses": s.misses,
                 "evictions": s.evictions, "entries": s.len, "maxEntries": s.capacity,
                 "retainedBytes": s.retained_bytes, "maxBytes": s.byte_budget})),
-            "faceMesh": tessellate::face_mesh_cache_stats().map(|s| json!({
+            "faceMesh": tessellate::face_mesh_cache_stats().map(|s| crate::json_out::json_object!({
                 "scope": "thread", "exactHits": s.exact_hits,
                 "translatedHits": s.translated_hits, "misses": s.misses,
                 "translationRefused": s.translation_refused,
                 "replayConflicts": s.replay_conflicts, "uncacheable": s.uncacheable,
                 "evictions": s.evictions, "entries": s.entries, "maxEntries": s.max_entries,
                 "retainedBytes": s.retained_bytes, "maxBytes": s.max_bytes})),
-            "meshStage": tessellate::mesh_reuse_stats().map(|s| json!({
+            "meshStage": tessellate::mesh_reuse_stats().map(|s| crate::json_out::json_object!({
                 "scope": "thread", "boundaryHits": s.boundary_hits, "edgeHits": s.edge_hits,
                 "planarHits": s.planar_hits, "weldHits": s.weld_hits,
                 "cleanupHits": s.cleanup_hits, "evictions": s.evictions,
                 "entries": s.entries, "maxEntries": s.max_entries,
                 "retainedBytes": s.retained_bytes, "maxBytes": s.max_bytes})),
-            "crossing": query::crossing_memo_stats(&self.caches).map(|s| json!({
+            "crossing": query::crossing_memo_stats(&self.caches).map(|s| crate::json_out::json_object!({
                 "scope": "session", "hits": s.hits, "misses": s.misses,
                 "entries": s.len, "maxEntries": s.capacity, "faces": s.faces,
                 "retainedBytes": query::crossing_memo_content_bytes(&self.caches),
                 "maxBytes": null})),
             "exclusionOutline": remus_algo::exclusion_memo::exclusion_memo_stats(&self.caches)
-                .map(|s| json!({
+                .map(|s| crate::json_out::json_object!({
                     "scope": "session", "hits": s.hits, "misses": s.misses,
                     "entries": s.len, "maxEntries": s.capacity,
                     "retainedBytes": s.bytes, "maxBytes": null})),
-            "classification": classification.map(|s| json!({
+            "classification": classification.map(|s| crate::json_out::json_object!({
                 "scope": "session", "hits": s.hits, "misses": s.misses,
                 "rebuilds": s.rebuilds, "evictions": s.evictions, "entries": s.len,
                 "maxEntries": s.capacity, "retainedBytes": s.retained_bytes,
@@ -268,7 +268,7 @@ impl RemusKernel {
             .flat_map(|caches| caches.values())
             .filter_map(|cache| cache.get("retainedBytes").and_then(Value::as_u64))
             .sum();
-        json!({"caches": caches, "estimatedBytes": estimated})
+        crate::json_out::json_object!({"caches": caches, "estimatedBytes": estimated})
     }
 }
 

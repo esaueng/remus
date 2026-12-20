@@ -1136,6 +1136,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Shape type wrappers (`JsMesh`, `JsEdgeLines`, `JsPoint3`, `JsVec3`) | `shapes.rs` |
 | Entity handle resolution (`resolve_*`) & ID converters | `handles.rs` |
 | Shared free functions, constants (`TOL`), 2D polygon helpers | `helpers.rs` |
+| Shared JSON response encoding for the kernel bindings and byte equivalence tests | `json_out.rs` |
 | Checkpoint & sketch state structs | `state.rs` |
 | Typed result structs (`GroupedMeshResult`, `UvMeshResult`, tsify) | `types.rs` |
 | **Binding modules** (`bindings/`) | |

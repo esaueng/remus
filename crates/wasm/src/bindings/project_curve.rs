@@ -7,6 +7,7 @@
 
 #![allow(clippy::missing_errors_doc)]
 
+use crate::json_out::PutJson as _;
 use remus_math::curves2d::Curve2D;
 use remus_math::frame::Frame3;
 use remus_math::nurbs::curve::NurbsCurve;
@@ -40,37 +41,27 @@ impl From<ProjectCurveError> for StructuredWasmError {
             } => {
                 let mut structured =
                     Self::resource_limit(error.to_string(), resource, limit, actual);
-                structured
-                    .details_mut()
-                    .insert("kernelCode".to_string(), code.into());
+                structured.details_mut().put("kernelCode", code);
                 structured
             }
             P::ExactBezierDomainUnsupported { .. } => {
                 let mut structured = Self::unsupported(error.to_string());
-                structured
-                    .details_mut()
-                    .insert("kernelCode".to_string(), code.into());
+                structured.details_mut().put("kernelCode", code);
                 structured
             }
             P::InvalidDirection | P::InvalidOptions { .. } | P::PlaneFrameMismatch => {
                 let mut structured = Self::invalid_argument(error.to_string(), None);
-                structured
-                    .details_mut()
-                    .insert("kernelCode".to_string(), code.into());
+                structured.details_mut().put("kernelCode", code);
                 structured
             }
             P::Operations(operations) => {
                 let mut structured = Self::from(operations);
-                structured
-                    .details_mut()
-                    .insert("kernelCode".to_string(), code.into());
+                structured.details_mut().put("kernelCode", code);
                 structured
             }
             other => {
                 let mut structured = Self::operation_failed(other.to_string());
-                structured
-                    .details_mut()
-                    .insert("kernelCode".to_string(), code.into());
+                structured.details_mut().put("kernelCode", code);
                 structured
             }
         }

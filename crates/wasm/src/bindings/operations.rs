@@ -1211,7 +1211,7 @@ impl RemusKernel {
         let solid_id = self.resolve_solid(solid)?;
         let face_id = self.resolve_face(face)?;
         let region = blend_region(self.topo(), solid_id, face_id)?;
-        serde_json::to_string(&serde_json::json!({
+        serde_json::to_string(&crate::json_out::json_object!({
             "faces": region.faces.into_iter().map(face_id_to_u32).collect::<Vec<_>>(),
             "radius": region.radius,
         }))
@@ -2705,7 +2705,7 @@ impl RemusKernel {
                 .map(|poly| poly.iter().flat_map(|p| [p.x(), p.y()]).collect())
                 .collect()
         };
-        let json = serde_json::json!({
+        let json = crate::json_out::json_object!({
             "visible": flatten(&result.visible),
             "hidden": flatten(&result.hidden),
         });

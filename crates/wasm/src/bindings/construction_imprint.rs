@@ -80,7 +80,7 @@ impl RemusKernel {
                         actual: usize::try_from(result.op.value()).unwrap_or(usize::MAX),
                     })
                 })?;
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "solid": handle(result.solid.index())?,
                     "innerFace": handle(result.inner_face.index())?,
                     "surroundFace": handle(result.surround_face.index())?,

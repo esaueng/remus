@@ -73,7 +73,7 @@ impl RemusKernel {
         let records: Vec<_> = pairs
             .iter()
             .map(|pair| {
-                serde_json::json!({
+                crate::json_out::json_object!({
                     "faceA": face_id_to_u32(pair.face_a),
                     "faceB": face_id_to_u32(pair.face_b),
                     "distance": pair.distance,
@@ -261,7 +261,7 @@ impl RemusKernel {
             .map(|&vid| -> Result<serde_json::Value, JsError> {
                 let v = self.topo.vertex(vid)?;
                 let p = v.point();
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "id": vertex_id_to_u32(vid),
                     "position": [p.x(), p.y(), p.z()],
                 }))
@@ -282,33 +282,33 @@ impl RemusKernel {
                 };
                 let curve_params = match e.curve() {
                     EdgeCurve::Line => serde_json::json!(null),
-                    EdgeCurve::Circle(c) => serde_json::json!({
+                    EdgeCurve::Circle(c) => crate::json_out::json_object!({
                         "center": [c.center().x(), c.center().y(), c.center().z()],
                         "axis": [c.normal().x(), c.normal().y(), c.normal().z()],
                         "xAxis": [c.u_axis().x(), c.u_axis().y(), c.u_axis().z()],
                         "radius": c.radius(),
                     }),
-                    EdgeCurve::Ellipse(el) => serde_json::json!({
+                    EdgeCurve::Ellipse(el) => crate::json_out::json_object!({
                         "center": [el.center().x(), el.center().y(), el.center().z()],
                         "axis": [el.normal().x(), el.normal().y(), el.normal().z()],
                         "majorAxis": [el.u_axis().x(), el.u_axis().y(), el.u_axis().z()],
                         "majorRadius": el.semi_major(),
                         "minorRadius": el.semi_minor(),
                     }),
-                    EdgeCurve::Hyperbola(h) => serde_json::json!({
+                    EdgeCurve::Hyperbola(h) => crate::json_out::json_object!({
                         "center": [h.center().x(), h.center().y(), h.center().z()],
                         "axis": [h.normal().x(), h.normal().y(), h.normal().z()],
                         "majorAxis": [h.u_axis().x(), h.u_axis().y(), h.u_axis().z()],
                         "majorRadius": h.semi_major(),
                         "minorRadius": h.semi_minor(),
                     }),
-                    EdgeCurve::Parabola(pb) => serde_json::json!({
+                    EdgeCurve::Parabola(pb) => crate::json_out::json_object!({
                         "vertex": [pb.vertex().x(), pb.vertex().y(), pb.vertex().z()],
                         "axis": [pb.normal().x(), pb.normal().y(), pb.normal().z()],
                         "axisDir": [pb.axis_dir().x(), pb.axis_dir().y(), pb.axis_dir().z()],
                         "focalLength": pb.focal_length(),
                     }),
-                    EdgeCurve::NurbsCurve(n) => serde_json::json!({
+                    EdgeCurve::NurbsCurve(n) => crate::json_out::json_object!({
                         "degree": n.degree(),
                         "controlPoints": n.control_points().iter()
                             .map(|p| [p.x(), p.y(), p.z()])
@@ -317,7 +317,7 @@ impl RemusKernel {
                         "knots": n.knots().to_vec(),
                     }),
                 };
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "id": edge_id_to_u32(eid),
                     "curveType": curve_type,
                     "curveParams": curve_params,
@@ -341,28 +341,28 @@ impl RemusKernel {
                     remus_topology::face::FaceSurface::Torus(_) => "torus",
                 };
                 let surface_params = match f.surface() {
-                    FaceSurface::Plane { normal, d } => serde_json::json!({
+                    FaceSurface::Plane { normal, d } => crate::json_out::json_object!({
                         "normal": [normal.x(), normal.y(), normal.z()],
                         "d": d,
                     }),
-                    FaceSurface::Cylinder(c) => serde_json::json!({
+                    FaceSurface::Cylinder(c) => crate::json_out::json_object!({
                         "origin": [c.origin().x(), c.origin().y(), c.origin().z()],
                         "axis": [c.axis().x(), c.axis().y(), c.axis().z()],
                         "refDir": [c.x_axis().x(), c.x_axis().y(), c.x_axis().z()],
                         "radius": c.radius(),
                     }),
-                    FaceSurface::Cone(c) => serde_json::json!({
+                    FaceSurface::Cone(c) => crate::json_out::json_object!({
                         "apex": [c.apex().x(), c.apex().y(), c.apex().z()],
                         "axis": [c.axis().x(), c.axis().y(), c.axis().z()],
                         "refDir": [c.x_axis().x(), c.x_axis().y(), c.x_axis().z()],
                         "halfAngle": c.half_angle(),
                     }),
-                    FaceSurface::Sphere(s) => serde_json::json!({
+                    FaceSurface::Sphere(s) => crate::json_out::json_object!({
                         "center": [s.center().x(), s.center().y(), s.center().z()],
                         "axis": [s.z_axis().x(), s.z_axis().y(), s.z_axis().z()],
                         "radius": s.radius(),
                     }),
-                    FaceSurface::Torus(t) => serde_json::json!({
+                    FaceSurface::Torus(t) => crate::json_out::json_object!({
                         "center": [t.center().x(), t.center().y(), t.center().z()],
                         "axis": [t.z_axis().x(), t.z_axis().y(), t.z_axis().z()],
                         "majorRadius": t.major_radius(),
@@ -378,7 +378,7 @@ impl RemusKernel {
                                     .collect()
                             })
                             .collect();
-                        serde_json::json!({
+                        crate::json_out::json_object!({
                             "degreeU": n.degree_u(),
                             "degreeV": n.degree_v(),
                             "controlPoints": cps,
@@ -411,14 +411,14 @@ impl RemusKernel {
                                 .iter()
                                 .map(remus_topology::wire::OrientedEdge::is_forward)
                                 .collect();
-                            serde_json::json!({
+                            crate::json_out::json_object!({
                                 "edges": edges,
                                 "orientations": orientations,
                             })
                         })
                     })
                     .collect();
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "id": face_id_to_u32(fid),
                     "surfaceType": surface_type,
                     "surfaceParams": surface_params,
@@ -430,7 +430,7 @@ impl RemusKernel {
             })
             .collect::<Result<_, _>>()?;
 
-        Ok(serde_json::to_string(&serde_json::json!({
+        Ok(serde_json::to_string(&crate::json_out::json_object!({
             "type": "solid",
             "solidId": solid_id_to_u32(solid_id),
             "vertices": vert_json,
@@ -1359,7 +1359,7 @@ impl RemusKernel {
                     .iter()
                     .flat_map(|p| [p.x(), p.y(), p.z()])
                     .collect();
-                let data = serde_json::json!({
+                let data = crate::json_out::json_object!({
                     "degree": curve.degree(),
                     "knots": curve.knots(),
                     "controlPoints": cp_flat,
@@ -1505,32 +1505,32 @@ impl RemusKernel {
         let face_id = self.resolve_face(face)?;
         let face_data = self.topo.face(face_id)?;
         let json = match face_data.surface() {
-            FaceSurface::Plane { normal, d } => serde_json::json!({
+            FaceSurface::Plane { normal, d } => crate::json_out::json_object!({
                 "type": "plane",
                 "normal": [normal.x(), normal.y(), normal.z()],
                 "d": d,
             }),
-            FaceSurface::Nurbs(_) => serde_json::json!({
+            FaceSurface::Nurbs(_) => crate::json_out::json_object!({
                 "type": "nurbs",
             }),
-            FaceSurface::Cylinder(cyl) => serde_json::json!({
+            FaceSurface::Cylinder(cyl) => crate::json_out::json_object!({
                 "type": "cylinder",
                 "origin": [cyl.origin().x(), cyl.origin().y(), cyl.origin().z()],
                 "axis": [cyl.axis().x(), cyl.axis().y(), cyl.axis().z()],
                 "radius": cyl.radius(),
             }),
-            FaceSurface::Cone(cone) => serde_json::json!({
+            FaceSurface::Cone(cone) => crate::json_out::json_object!({
                 "type": "cone",
                 "apex": [cone.apex().x(), cone.apex().y(), cone.apex().z()],
                 "axis": [cone.axis().x(), cone.axis().y(), cone.axis().z()],
                 "halfAngle": cone.half_angle(),
             }),
-            FaceSurface::Sphere(sph) => serde_json::json!({
+            FaceSurface::Sphere(sph) => crate::json_out::json_object!({
                 "type": "sphere",
                 "center": [sph.center().x(), sph.center().y(), sph.center().z()],
                 "radius": sph.radius(),
             }),
-            FaceSurface::Torus(tor) => serde_json::json!({
+            FaceSurface::Torus(tor) => crate::json_out::json_object!({
                 "type": "torus",
                 "center": [tor.center().x(), tor.center().y(), tor.center().z()],
                 "majorRadius": tor.major_radius(),

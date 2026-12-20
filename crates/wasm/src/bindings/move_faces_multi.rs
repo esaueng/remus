@@ -175,7 +175,7 @@ impl RemusKernel {
             distances,
         )
         .map_err(|error| input.refusal(error))?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "solid": solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
         }))
