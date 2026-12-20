@@ -165,13 +165,14 @@ fn paired_seams_require_the_chart_corner() {
 
 #[test]
 fn near_equatorial_latitude_is_not_the_complete_rim() {
+    use remus_check::properties::face_integrator::nurbs_face_is_complete_cap;
     use remus_math::vec::Vec3;
     use remus_topology::builder::make_circle_edge;
     use remus_topology::face::Face;
     use remus_topology::wire::{OrientedEdge, Wire};
     let mut topo = Topology::new();
     let source = make_sphere(&mut topo, 1., 16).unwrap();
-    let x = 524288.;
+    let x = 524_288.;
     let map = Mat4::translation(x, 0., 0.) * Mat4::scale(1., 1., 2.);
     let (solid, _) =
         copy_and_transform_solid_detailed(&mut topo, source, &map, TransformPolicy::ExactOnly)
@@ -187,7 +188,6 @@ fn near_equatorial_latitude_is_not_the_complete_rim() {
         .z()
         .signum()
         * 8e-9;
-    use remus_check::properties::face_integrator::nurbs_face_is_complete_cap;
     assert!(nurbs_face_is_complete_cap(&topo, id).unwrap());
     // At this placement, a displacement of 8e-9 would fit a global
     // coordinate rounding band, but it is resolved along Z.
