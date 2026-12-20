@@ -286,6 +286,24 @@ fn remove_members(
     freshness: Freshness<'_>,
     arcs: RestoredArcs,
 ) -> Result<SharpRestoration, OperationsError> {
+    // A cluster containing any member read only within a bound has no exact
+    // image to remove to (even when removing a subset of it): fail closed
+    // here, for every route that removes a group (edits, drafts, face
+    // deletion), before anything is planned.
+    if let Some(member) = cluster
+        .members
+        .iter()
+        .find(|member| member.form.is_bounded())
+    {
+        return Err(BlendClusterError::NoSharpForm {
+            kind: crate::RefusalKind::Unsupported,
+            face: member.faces[0].index(),
+            reason: "it was read within a bound of a rolling ball, not exactly, and only \
+                     exact or measured members are removed"
+                .into(),
+        }
+        .into());
+    }
     let (removed, errors) = plan(topo, solid, cluster, members, freshness)?;
     let source_faces = remus_topology::explorer::solid_faces(topo, solid)?;
     let mut work = Topology::new();

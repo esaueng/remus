@@ -1660,7 +1660,7 @@ fn group_fillet_as_is(
         return Ok(None);
     }
     // The one group the chain runs into.
-    let mut recognizer = super::Recognizer::new(work, &adjacency);
+    let mut recognizer = super::Recognizer::new(work, Some(solid), &adjacency);
     let mut cluster: Option<(BlendCluster, SharpErrors)> = None;
     for &face in &touched {
         if cluster
@@ -1682,6 +1682,17 @@ fn group_fillet_as_is(
         let Ok(found) = super::assemble(&mut recognizer, face, &members) else {
             continue;
         };
+        // A bounded group cannot be removed here; ignore it so a fillet
+        // chain touching both an exact group and an unrelated bounded one
+        // still proceeds on the exact group.
+        if found
+            .0
+            .members
+            .iter()
+            .any(|member| member.form.is_bounded())
+        {
+            continue;
+        }
         if cluster.is_some() {
             return Ok(None);
         }

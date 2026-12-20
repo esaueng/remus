@@ -290,7 +290,10 @@ pub enum BlendClusterError {
         /// Measured refusal detail.
         reason: String,
     },
-    /// A recognized member's sharp edge or vertex has no closed form here.
+    /// A recognized member's sharp edge or vertex has no closed form here,
+    /// or (on removal) a member was read only within a bound
+    /// ([`BlendMemberForm::BoundedRollingBall`](crate::blend_cluster::BlendMemberForm::BoundedRollingBall)),
+    /// so there is no exact sharp body to restore.
     #[error("blend member face {face} has no closed-form sharp feature: {reason}")]
     NoSharpForm {
         /// Whether a sharp carrier is outside scope or could not be established.

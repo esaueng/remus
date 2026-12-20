@@ -10,7 +10,12 @@
 //!   about 0.053 mm off a true R10 rolling ball) is read in the approximate
 //!   tier with its bound reported.
 //! - The hammer holder (`data/shapr3d_hammer_holder.step`) gets a reading or
-//!   a typed refusal for every NURBS face.
+//!   a typed refusal for every NURBS face. Its four R8 rounds lie within
+//!   `t₁` of their rolling ball but turn off their cylinders by up to about
+//!   0.07 rad near their run-out tips, over half a millimetre or more of
+//!   rail: they are refused as not tangent, the turn seen both by the
+//!   reader's witness and by an independent sample of the angle between the
+//!   face's normal and the cylinder's along its boundary.
 //!
 //! Every bound is checked against an independent sampled distance: for the
 //! tee, the distance from each sampled point to the closed-form centre curve
@@ -29,14 +34,15 @@ use remus_io::step::reader::read_step;
 use remus_io::step::writer::write_step;
 use remus_math::vec::Point3;
 use remus_operations::blend_face::{
-    BlendFaceReading, BlendFaceRefusalReason, BlendFaceTier, recognize_blend_faces,
+    BLEND_FACE_TANGENT_ANGLE, BlendFaceReading, BlendFaceRefusalReason, BlendFaceTier,
+    recognize_blend_faces,
 };
 use remus_operations::blend_ops::fillet_cascade;
 use remus_operations::query::filter_filletable_edges;
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
-use remus_topology::explorer::solid_edges;
-use remus_topology::face::FaceSurface;
+use remus_topology::explorer::{solid_edges, solid_faces};
+use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
 /// The pipes' outer radius.
@@ -99,11 +105,108 @@ fn sampled_tee_deviation(topo: &Topology, reading: &BlendFaceReading, r: f64) ->
     worst
 }
 
-fn cylinder_radius(topo: &Topology, face: remus_topology::face::FaceId) -> Option<f64> {
+fn cylinder_radius(topo: &Topology, face: FaceId) -> Option<f64> {
     match topo.face(face).unwrap().surface() {
         FaceSurface::Cylinder(c) => Some(c.radius()),
         _ => None,
     }
+}
+
+/// The largest angle between a NURBS face's normal and the cylinder carrier
+/// along its two rail sides (the opposite sides whose samples lie within
+/// 1e-3 of a cylinder, never the collapsed spine ends), leaving out points
+/// whose section chord across the band is within `tip_width` (the run-out
+/// tip exemption). Returns `(angle, width)` at that worst sample.
+fn sampled_contact_angle(
+    topo: &Topology,
+    solid: SolidId,
+    face: FaceId,
+    tip_width: f64,
+) -> (f64, f64) {
+    let FaceSurface::Nurbs(surface) = topo.face(face).unwrap().surface() else {
+        panic!("not a NURBS face");
+    };
+    let cylinders: Vec<_> = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter_map(|f| match topo.face(f).unwrap().surface() {
+            FaceSurface::Cylinder(c) => Some(c.clone()),
+            _ => None,
+        })
+        .collect();
+    let ((u0, u1), (v0, v1)) = (surface.domain_u(), surface.domain_v());
+    let inset = 1e-6;
+    let mut largest = 0.0_f64;
+    let mut width_at = 0.0_f64;
+    // Pick the parameter direction whose two opposite boundary sides both
+    // track a cylinder carrier across interior samples.
+    let eval_side = |section_is_u: bool, at_end: bool, t: f64| -> (f64, f64, f64, f64) {
+        if section_is_u {
+            let u = if at_end {
+                u1 - inset * (u1 - u0)
+            } else {
+                u0 + inset * (u1 - u0)
+            };
+            let opp = if at_end { u0 } else { u1 };
+            let v = v0 + t * (v1 - v0);
+            (u, v, opp, v)
+        } else {
+            let v = if at_end {
+                v1 - inset * (v1 - v0)
+            } else {
+                v0 + inset * (v1 - v0)
+            };
+            let opp = if at_end { v0 } else { v1 };
+            let u = u0 + t * (u1 - u0);
+            (u, v, u, opp)
+        }
+    };
+    let side_tracks_cylinder = |section_is_u: bool, at_end: bool| -> bool {
+        cylinders.iter().any(|cyl| {
+            [0.25, 0.5, 0.75].into_iter().all(|t| {
+                let (u, v, _, _) = eval_side(section_is_u, at_end, t);
+                let p = surface.evaluate(u, v);
+                let (cu, cv) = cyl.project_point(p);
+                (cyl.evaluate(cu, cv) - p).length() < 1e-3
+            })
+        })
+    };
+    let section_is_u = if side_tracks_cylinder(true, false) && side_tracks_cylinder(true, true) {
+        true
+    } else if side_tracks_cylinder(false, false) && side_tracks_cylinder(false, true) {
+        false
+    } else {
+        panic!(
+            "face {} does not track cylinders on opposite rail sides",
+            face.index()
+        );
+    };
+    for at_end in [false, true] {
+        for k in 1..=198 {
+            let t = f64::from(k) / 199.0;
+            let (u, v, opp_u, opp_v) = eval_side(section_is_u, at_end, t);
+            let point = surface.evaluate(u, v);
+            let width = (surface.evaluate(opp_u, opp_v) - point).length();
+            if width <= tip_width {
+                continue;
+            }
+            let Ok(normal) = surface.normal(u, v) else {
+                continue;
+            };
+            for cylinder in &cylinders {
+                let (cu, cv) = cylinder.project_point(point);
+                if (cylinder.evaluate(cu, cv) - point).length() < 1e-3 {
+                    let cos = normal.dot(cylinder.normal(cu, cv)).abs().min(1.0);
+                    let angle = cos.acos();
+                    if angle > largest {
+                        largest = angle;
+                        width_at = width;
+                    }
+                }
+            }
+        }
+    }
+    (largest, width_at)
 }
 
 /// The tee filleted along its outer seam at `r`, then written to STEP and
@@ -158,7 +261,7 @@ fn fresh_tee_fillets_round_tripped_through_step_are_recognized() {
                 reading.radius
             );
             assert!(!reading.convex, "R{r}: a fillet of the seam is concave");
-            for support in reading.candidate_supports.iter().flatten() {
+            for support in reading.supports.iter().flatten() {
                 assert_eq!(cylinder_radius(&topo, *support), Some(OUTER));
             }
             let sampled = sampled_tee_deviation(&topo, reading, reading.radius);
@@ -200,7 +303,7 @@ fn the_r10_fixture_is_approximate_with_its_bound_reported() {
             "sampled {sampled} above the bound"
         );
         assert!(!reading.convex);
-        for support in reading.candidate_supports.iter().flatten() {
+        for support in reading.supports.iter().flatten() {
             assert_eq!(cylinder_radius(&topo, *support), Some(OUTER));
         }
     }
@@ -210,8 +313,9 @@ fn the_r10_fixture_is_approximate_with_its_bound_reported() {
 fn every_hammer_holder_nurbs_face_is_read_or_refused_by_name() {
     let mut topo = Topology::new();
     let solids = read_step(include_str!("data/shapr3d_hammer_holder.step"), &mut topo).unwrap();
-    let mut readings = Vec::new();
+    let mut readings = 0;
     let mut past_limit = 0;
+    let mut not_tangent = Vec::new();
     let mut other_refusals = 0;
     let mut total = 0;
     for &solid in &solids {
@@ -219,19 +323,8 @@ fn every_hammer_holder_nurbs_face_is_read_or_refused_by_name() {
             total += 1;
             match result {
                 Ok(reading) => {
-                    println!(
-                        "face {}: R{:.4} bound {:.3e} {:?} convex {} supports {:?}",
-                        reading.face.index(),
-                        reading.radius,
-                        reading.deviation_bound,
-                        reading.tier,
-                        reading.convex,
-                        reading
-                            .candidate_supports
-                            .each_ref()
-                            .map(|faces| faces.iter().map(|f| f.index()).collect::<Vec<_>>())
-                    );
-                    readings.push(reading);
+                    println!("{reading:?}");
+                    readings += 1;
                 }
                 Err(refusal) => {
                     println!("{refusal}");
@@ -244,6 +337,28 @@ fn every_hammer_holder_nurbs_face_is_read_or_refused_by_name() {
                             assert!(bound > limit, "{refusal}");
                             past_limit += 1;
                         }
+                        BlendFaceRefusalReason::NotTangent {
+                            radius,
+                            angle,
+                            limit,
+                            ..
+                        } => {
+                            // The reader's witness and an independent
+                            // sample on the two rail sides strictly outside
+                            // the exempt run-out tip both see the side turn
+                            // past the limit.
+                            assert!(angle > limit, "{refusal}");
+                            let tip_width =
+                                remus_operations::blend_face::BlendFaceLimits::for_radius(radius)
+                                    .recognized;
+                            let (sampled, width) =
+                                sampled_contact_angle(&topo, solid, refusal.face, tip_width);
+                            println!(
+                                "  sampled rail angle {sampled:.4} rad at section width {width:.3} mm (tip {tip_width:.3})"
+                            );
+                            assert!(width > tip_width, "turn inside exempt tip");
+                            not_tangent.push((radius, sampled));
+                        }
                         _ => other_refusals += 1,
                     }
                 }
@@ -251,25 +366,18 @@ fn every_hammer_holder_nurbs_face_is_read_or_refused_by_name() {
         }
     }
     println!(
-        "hammer holder: {total} NURBS faces, {} read, {past_limit} past the limit, \
-         {other_refusals} other refusals",
-        readings.len()
+        "hammer holder: {total} NURBS faces, {readings} read, {past_limit} past the limit, \
+         {} not tangent, {other_refusals} other refusals",
+        not_tangent.len()
     );
     assert_eq!(total, 42);
-    // Four R8 rounds, each rolling between two cylinders: recognized within
-    // `t₁` and concave. The others are refused with a typed reason.
-    assert_eq!(readings.len(), 4);
-    for reading in &readings {
-        assert_eq!(reading.tier, BlendFaceTier::Recognized, "{reading:?}");
-        assert!((reading.radius - 8.0).abs() < 0.01, "{reading:?}");
-        assert!(
-            reading.deviation_bound <= reading.limits.recognized,
-            "{reading:?}"
-        );
-        assert!(!reading.convex, "{reading:?}");
-        for support in reading.candidate_supports.iter().flatten() {
-            assert!(cylinder_radius(&topo, *support).is_some(), "{reading:?}");
-        }
+    // The four R8 rounds: refused as not tangent, each genuinely turning off
+    // its cylinder by more than the limit where it was sampled.
+    assert_eq!(readings, 0);
+    assert_eq!(not_tangent.len(), 4);
+    for (radius, sampled) in not_tangent {
+        assert!((radius - 8.0).abs() < 0.01, "R{radius}");
+        assert!(sampled > BLEND_FACE_TANGENT_ANGLE, "sampled {sampled}");
     }
-    assert_eq!(readings.len() + past_limit + other_refusals, total);
+    assert_eq!(readings + past_limit + 4 + other_refusals, total);
 }
