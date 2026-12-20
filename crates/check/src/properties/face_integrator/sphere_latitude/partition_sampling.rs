@@ -207,22 +207,27 @@ pub(super) fn build(
     let mut polygons = Vec::new();
     let mut actual_count = 0usize;
     for plan in plans {
-        let points = match plan {
+        // Each polygon keeps where its arcs or edges begin: the junctions
+        // the in-budget samplers report for the same trim.
+        let (points, junctions) = match plan {
             Plan::Legacy(wire, expected) => {
-                let points = crate::util::wire_polygon_curve_sampled(
+                let (points, junctions) = crate::util::wire_polygon_curve_sampled_with_junctions(
                     topo,
                     wire,
                     super::super::TRIM_SAMPLES,
                     super::super::TRIM_SAMPLES,
+                    &[],
                 )?;
                 if points.len() > expected {
                     return Ok(None);
                 }
-                points
+                (points, junctions)
             }
             Plan::Arcs(arcs) => {
                 let mut points = Vec::with_capacity(arcs.len() * super::super::TRIM_SAMPLES);
+                let mut junctions = Vec::with_capacity(arcs.len());
                 for arc in arcs {
+                    junctions.push(points.len());
                     for i in 0..super::super::TRIM_SAMPLES {
                         let t = (arc.to - arc.from)
                             .mul_add(i as f64 / super::super::TRIM_SAMPLES as f64, arc.from);
@@ -233,18 +238,19 @@ pub(super) fn build(
                         points.push(point);
                     }
                 }
-                points
+                (points, junctions)
             }
         };
         actual_count = actual_count.saturating_add(points.len());
         if actual_count > super::super::MAX_TRIM_POINTS {
             return Ok(None);
         }
-        polygons.push(points);
+        polygons.push((points, junctions));
     }
-    let outer = polygons.remove(0);
+    let (outer, outer_junctions) = polygons.remove(0);
     Ok(Some(PartitionSamples {
         outer,
+        outer_junctions,
         holes: polygons,
     }))
 }

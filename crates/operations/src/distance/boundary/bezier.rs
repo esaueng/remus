@@ -25,7 +25,12 @@ pub(super) fn prepare(topo: &Topology, patches: &mut [Patch]) -> Result<(), Oper
         if let FaceSurface::Nurbs(s) = topo.face(patch.id)?.surface() {
             let (edges, error) = trim::surface(topo, patch.id, s)?;
             let net = Net::new(s);
-            if !net.regular() {
+            let regular = if edges.len() == 3 {
+                Net::regular_to_tip(s)
+            } else {
+                net.regular()
+            };
+            if !regular {
                 return Err(unsupported());
             }
             patch.extra = Some(Geometry::Patch(net, error));
