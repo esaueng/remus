@@ -1318,11 +1318,32 @@ fn integrate_face_impl(
                         TrimmedBranch::Boundary | TrimmedBranch::Strands | TrimmedBranch::WiderThanOneTurn(_)
                     );
                 #[cfg(not(target_arch = "wasm32"))]
-                let sampled = sample(if guard_only {
-                    MomentRequest::VolumeAreaAndFlux
+                let sampled = if guard_only && s.axis().0.iter().filter(|&&v| v != 0.).count() > 1 {
+                    // The sampled guard never supplies the returned flux. A
+                    // disagreement below re-reads the full rule as before.
+                    with_trimmed_domain((u_range, v_range), &uv, None, &|(u, v), trim| {
+                        integrate_cylinder_guard::<false>(
+                            s,
+                            u,
+                            v,
+                            IntegrationRule {
+                                moments: MomentRequest::VolumeAreaAndFlux,
+                                flux: None,
+                                ..rule
+                            },
+                            sign,
+                            trim,
+                            PatchScale::ANGULAR,
+                        )
+                    })?
                 } else {
-                    rule.moments
-                })?;
+                    // Aligned cylinders already replay a constant row efficiently.
+                    sample(if guard_only {
+                        MomentRequest::VolumeAreaAndFlux
+                    } else {
+                        rule.moments
+                    })?
+                };
                 let exact = reading.contribution;
                 let scale = sampled.area.max(f64::MIN_POSITIVE);
                 let agrees = (exact.area - sampled.area).abs() <= 1e-3 * scale
@@ -1622,6 +1643,73 @@ fn integrate_face_impl(
             }
             let full = ((0.0, std::f64::consts::TAU), (0.0, std::f64::consts::TAU));
             let project = |p| crate::classify::boundary::torus_uv(s, p);
+            // A perforated torus's paired parallel and meridian form the
+            // chart's seams. Near a horn pole the meridian's projected
+            // u is ill-conditioned. Its samples can
+            // widen the chart beyond one turn and prevent the pockets from
+            // being aligned. Use the two complete seam cycles to establish
+            // the exact chart, and project only the actual trimming loops.
+            if !face.inner_wires().is_empty()
+                && crate::classify::boundary::paired_horn_seams(
+                    topo,
+                    s,
+                    topo.wire(face.outer_wire())?,
+                )?
+            {
+                use std::f64::consts::PI;
+                // Cut the tube at the pole. A regular pocket cannot cross
+                // this cut. Keep each loop whole, including its junctions,
+                // so its curved limits match the complementary patch.
+                let mut uv = build_face_uv(
+                    topo,
+                    face_id,
+                    |p| {
+                        let (u, v) = project(p);
+                        (u, unwrap_angle(0., v))
+                    },
+                    Some(Outline::default()),
+                    true,
+                    true,
+                    false,
+                )?;
+                uv.align_pockets_u(full.0);
+                // A winding or collapsed wire may have been omitted. Every
+                // retained loop must close in this chart, including the
+                // last step which sequential unwrapping does not visit.
+                let regular = |pocket: &UvLoop| {
+                    let (Some(first), Some(last)) = (pocket.points.first(), pocket.points.last())
+                    else {
+                        return false;
+                    };
+                    (first.y() - last.y()).abs() < PI
+                        && (first.x() - last.x()).abs() < PI
+                        && pocket
+                            .points
+                            .iter()
+                            .all(|p| p.y().abs() < PI && (p.x() - pocket.u_center).abs() < PI)
+                };
+                if uv.pockets.len() != face.inner_wires().len()
+                    || !uv.pockets.iter().all(regular)
+                    || !separate_horn_pockets(topo, face, s)?
+                {
+                    return Err(CheckError::IntegrationFailed(
+                        "unresolved pocket on a perforated horn torus".into(),
+                    ));
+                }
+                return by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    integrate_with_trimming::<_, AREA_ONLY>(
+                        s,
+                        full.0,
+                        (-PI, PI),
+                        rule,
+                        sign,
+                        &uv,
+                        PatchScale::ANGULAR,
+                    )
+                );
+            }
             let ((mut u_range, mut v_range), outline) =
                 face_uv_bounds(topo, face_id, &project, true, true, full)?;
             // A torus is periodic in `v` as well, so the trimming boundary has
@@ -2934,7 +3022,7 @@ struct FaceUv {
 }
 
 impl FaceUv {
-    /// Place each sphere pocket within one turn of the integration window,
+    /// Place each pocket within one turn of the integration window,
     /// so the trim's neighbouring periodic images cover both sides of its cut.
     fn align_pockets_u(&mut self, u_bounds: (f64, f64)) {
         let center = f64::midpoint(u_bounds.0, u_bounds.1);
@@ -2947,6 +3035,86 @@ impl FaceUv {
             pocket.u_center = lifted;
         }
     }
+}
+
+/// Projecting to a horn torus preserves azimuth and the sign of axial
+/// height. Separate each pair of holes by the equator or by disjoint
+/// azimuth sectors. A sector narrower than half a turn is a convex cone:
+/// bounding the poles bounds a complete positive-weight rational spline.
+/// Touching, nested or unresolved holes must not be subtracted as a union.
+fn separate_horn_pockets(
+    topo: &Topology,
+    face: &Face,
+    t: &remus_math::surfaces::ToroidalSurface,
+) -> Result<bool, CheckError> {
+    use std::f64::consts::PI;
+    struct Sector {
+        upper: bool,
+        lower: bool,
+        azimuth: Option<(f64, f64)>,
+    }
+    if face.inner_wires().len() < 2 {
+        return Ok(true);
+    }
+    let mut sectors: Vec<Sector> = Vec::new();
+    for &id in face.inner_wires() {
+        let mut start = None;
+        let mut angular = true;
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut upper, mut lower) = (true, true);
+        for oe in topo.wire(id)?.edges() {
+            let e = topo.edge(oe.edge())?;
+            let EdgeCurve::NurbsCurve(curve) = e.curve() else {
+                return Ok(false);
+            };
+            curve.validate()?;
+            let tol = e
+                .effective_tolerance(topo.vertex(e.start())?.tolerance())
+                .max(topo.vertex(e.end())?.tolerance());
+            for &p in curve.control_points() {
+                let delta = p - t.center();
+                let height = delta.dot(t.z_axis());
+                let band = tol + 64. * f64::EPSILON * (delta.length() + t.major_radius());
+                upper &= height > band;
+                lower &= height < -band;
+                let (x, y) = (delta.dot(t.x_axis()), delta.dot(t.y_axis()));
+                let rho = x.hypot(y);
+                if !rho.is_finite() || !band.is_finite() || !height.is_finite() {
+                    return Ok(false);
+                }
+                // A pole on the axis invalidates only the angular proof.
+                // Keep checking heights over the entire control hull.
+                if rho <= band {
+                    angular = false;
+                    continue;
+                }
+                let angle = y.atan2(x);
+                let u = unwrap_angle(*start.get_or_insert(angle), angle);
+                let du = (band / rho).asin();
+                lo = lo.min(u - du);
+                hi = hi.max(u + du);
+            }
+        }
+        let azimuth =
+            (angular && hi >= lo && hi - lo < PI).then(|| (f64::midpoint(lo, hi), (hi - lo) * 0.5));
+        for other in &sectors {
+            if (upper && other.lower) || (lower && other.upper) {
+                continue;
+            }
+            let (Some((u, du)), Some((v, dv))) = (azimuth, other.azimuth) else {
+                return Ok(false);
+            };
+            if (unwrap_angle(u, v) - u).abs() <= du + dv {
+                return Ok(false);
+            }
+        }
+        sectors.push(Sector {
+            upper,
+            lower,
+            azimuth,
+        });
+    }
+    Ok(true)
 }
 
 /// Bring nonwrapping torus pockets into an already resolved one-period chart.
@@ -6314,6 +6482,71 @@ impl RepeatedSpanNodes {
     }
 }
 
+/// The sampled guard of a cylinder boundary reading consumes only area and
+/// signed volume. At fixed longitude the normal, Jacobian and Gauss weights
+/// repeat across the axial cells. Keep the two sums in sample order, even
+/// when the rounded density also repeats.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+fn cylinder_guard_window(
+    normals: &mut CylinderRowNormal,
+    acc: &mut Accumulator,
+    surface: &remus_math::surfaces::CylindricalSurface,
+    (u, weight, scale): (f64, f64, f64),
+    (start, width, cells): (f64, f64, usize),
+    gauss: &[GaussPoint],
+    reference: Point3,
+    scratch: &mut DerivativeScratch,
+) -> bool {
+    // Use the ordinary cached row for short spans, as in add_window.
+    if cells * gauss.len() < 6 {
+        return false;
+    }
+    let half = width / 2.0;
+    let mid = |i: usize| width.fma(i as f64, start) + half;
+    let first = half.fma(gauss[0].x, mid(0));
+    let last = half.fma(gauss[gauss.len() - 1].x, mid(cells - 1));
+    if !u.is_finite() || !first.is_finite() || !last.is_finite() || width < 0.0 {
+        return false;
+    }
+    let (point, du, dv) = surface.point_and_partials_with_scratch(u, first, scratch);
+    let (normal, length) = normals.normal(u, du, dv);
+    let (sin, cos) = scratch.sin_cos_u(u);
+    let offset = |v| surface.point_and_normal_trig(sin, cos, v).0 - reference;
+    let mut terms = [(0.0, 0.0); remus_math::quadrature::MAX_ORDER];
+    let terms = &mut terms[..gauss.len()];
+    let weights = || gauss.iter().map(|gp| weight * gp.w * scale * half);
+    if let Some(density) =
+        CylinderRowNormal::constant_density(point - reference, offset(last), normal)
+    {
+        for (term, w) in terms.iter_mut().zip(weights()) {
+            *term = (w * length, w * density / 3.0);
+        }
+        for _ in 0..cells {
+            for &(area, volume) in terms.iter() {
+                acc.area += area;
+                acc.vol += volume;
+            }
+        }
+    } else {
+        // An oblique axis can change the rounded dot product at every
+        // node. Form the point on the original carrier before subtracting
+        // the reference, without translating the carrier or regrouping.
+        for (term, w) in terms.iter_mut().zip(weights()) {
+            *term = (w * length, w);
+        }
+        for i in 0..cells {
+            let middle = mid(i);
+            for (&(area, w), gp) in terms.iter().zip(gauss) {
+                let p = offset(half.fma(gp.x, middle));
+                acc.area += area;
+                acc.vol += w * p.dot(normal) / 3.0;
+            }
+        }
+    }
+    true
+}
+
 /// Consecutive longitudes of a spherical polygon often span the same
 /// latitudes. Keep one window of Gauss weights and trigonometric values.
 /// Key the exact inputs to the node calculation, including signed zeros.
@@ -6379,6 +6612,10 @@ macro_rules! quadrature_sample {
         carrier
     }};
     (cylinder; adaptive $surface:ident) => { $surface };
+    (guard; window $nodes:ident, $area:ident, $($args:expr),+) => {
+        cylinder_guard_window(&mut $nodes, $($args),+)
+    };
+    (guard; $($args:tt)*) => { quadrature_sample!(cylinder; $($args)*) };
     (sphere; init $nodes:ident) => {
         let mut $nodes = LatitudeNodes::default();
     };
@@ -6688,6 +6925,13 @@ fn $name<$($generic)* const AREA_ONLY: bool>(
 
 define_parametric_integrator!(integrate_parametric, fresh);
 define_parametric_integrator!(integrate_cylinder_parametric, cylinder);
+#[cfg(not(target_arch = "wasm32"))]
+define_parametric_integrator!(
+    integrate_cylinder_guard,
+    guard,
+    [],
+    remus_math::surfaces::CylindricalSurface
+);
 #[cfg(not(target_arch = "wasm32"))]
 define_parametric_integrator!(
     integrate_sphere_parametric,
@@ -8286,6 +8530,47 @@ mod tests {
 
     use super::*;
     use remus_math::vec::{Point3, Vec3};
+
+    #[test]
+    fn horn_pocket_axis_pole_only_disables_angular_separation() {
+        use remus_math::{nurbs::curve::NurbsCurve, surfaces::ToroidalSurface};
+        use remus_topology::{
+            edge::Edge,
+            vertex::Vertex,
+            wire::{OrientedEdge, Wire},
+        };
+        // Isolate the control-hull proof. The middle pole is on the axis,
+        // but the curve itself never reaches it.
+        let mut topo = Topology::new();
+        let mut pocket = |z, next| {
+            let p = Point3::new(4., 0., z);
+            let curve = NurbsCurve::new(
+                3,
+                vec![0., 0., 0., 0., 1., 1., 1., 1.],
+                vec![p, Point3::new(0., 0., z), Point3::new(4., 1., next), p],
+                vec![1.; 4],
+            )
+            .unwrap();
+            let v = topo.add_vertex(Vertex::new(p, 1e-7));
+            let e = topo.add_edge(Edge::new(v, v, EdgeCurve::NurbsCurve(curve)));
+            topo.add_wire(Wire::new(vec![OrientedEdge::new(e, true)], true).unwrap())
+        };
+        let (outer, up, down, nearby) = (
+            pocket(0., 0.),
+            pocket(1., 1.),
+            pocket(-1., -1.),
+            pocket(1., 1.),
+        );
+        let after_axis = pocket(-1., 1.);
+        let t = ToroidalSurface::new(Point3::new(0., 0., 0.), 4., 4.).unwrap();
+        let separated = |second| {
+            let face = Face::new(outer, vec![up, second], FaceSurface::Torus(t.clone()));
+            separate_horn_pockets(&topo, &face, &t).unwrap()
+        };
+        assert!(separated(down));
+        assert!(!separated(nearby));
+        assert!(!separated(after_axis));
+    }
 
     // A many-span fitted loop away from the seam, shared by the face with
     // the hole and the patch filling it. Only the trim readers are tested.
@@ -10607,6 +10892,101 @@ mod cylinder_row_tests {
                     assert!(REUSED_AXIAL_SPANS.with(Cell::get) > 0);
                     assert_eq!(bits(&fresh.0), bits(&reused.0));
                     assert_eq!(fresh.1.0.map(f64::to_bits), reused.1.0.map(f64::to_bits));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn guard_defers_short_spans_and_reuses_the_longitude_normal() {
+        let center = Point3::new(1., 2., 3.);
+        let cylinder = CylindricalSurface::new(center, Vec3::new(0.3, -0.4, 0.8), 3.).unwrap();
+        let mut normals = CylinderRowNormal::default();
+        let mut acc = Accumulator::default();
+        let mut scratch = DerivativeScratch::new();
+        let u = 0.7_f64;
+        NORMAL_EVALUATIONS.with(|count| count.set(0));
+        assert!(!cylinder_guard_window(
+            &mut normals,
+            &mut acc,
+            &cylinder,
+            (u, 1., 1.),
+            (0., 0.01, 1),
+            gauss_legendre_points(1),
+            center,
+            &mut scratch
+        ));
+        assert!(normals.cached.is_none());
+        assert_eq!(NORMAL_EVALUATIONS.with(Cell::get), 0);
+        assert_eq!((acc.area, acc.vol), (0., 0.));
+        for start in [0., 2.] {
+            assert!(cylinder_guard_window(
+                &mut normals,
+                &mut acc,
+                &cylinder,
+                (u, 1., 1.),
+                (start, 0.2, 5),
+                gauss_legendre_points(8),
+                center,
+                &mut scratch
+            ));
+            assert_eq!(NORMAL_EVALUATIONS.with(Cell::get), 1);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cylinder_guard_matches_full_samples_with_constant_and_varying_density() {
+        let polygon = |points: &[(f64, f64)]| {
+            UvLoop::new(
+                points.iter().map(|&(u, v)| Point2::new(u, v)).collect(),
+                false,
+                false,
+            )
+        };
+        let outer = polygon(&[(0., -8.), (1., -8.), (1., 12.), (0., 12.)]);
+        let holes = [polygon(&[(0.2, 0.1), (0.8, 0.4), (0.4, 11.99)])];
+        for axis in [Vec3::new(0., 0., 1.), Vec3::new(0.3, -0.4, 0.8)] {
+            for scale in [1e-4, 1., 1e5] {
+                let center = Point3::new(13. * scale, -7. * scale, 5. * scale);
+                let cylinder = CylindricalSurface::new(center, axis, 3. * scale).unwrap();
+                for order in [1, 3, 5, 8, 12, 20] {
+                    let options = PropertiesOptions {
+                        gauss_order: order,
+                        ..PropertiesOptions::default()
+                    };
+                    let rule = IntegrationRule {
+                        order,
+                        adaptive: Some(&options),
+                        knots: None,
+                        reference: center + Vec3::new(1., -2., 3.),
+                        moments: MomentRequest::VolumeAreaAndFlux,
+                        ruled_guard: false,
+                        flux: None,
+                        cone_apex: None,
+                        boundary: None,
+                    };
+                    let trim = UvTrim::new(Some(&outer), &holes, &[], false);
+                    let read = |guard: bool| {
+                        let integrate = if guard {
+                            integrate_cylinder_guard::<false>
+                        } else {
+                            integrate_parametric::<CylindricalSurface, false>
+                        };
+                        let c = integrate(
+                            &cylinder,
+                            (0., 1.),
+                            (-8., 12.),
+                            rule,
+                            -1.,
+                            &trim,
+                            PatchScale::ANGULAR,
+                        )
+                        .unwrap();
+                        [c.area, c.volume].map(f64::to_bits)
+                    };
+                    assert_eq!(read(true), read(false));
                 }
             }
         }

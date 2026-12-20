@@ -22,6 +22,7 @@
 //! A faces-only entry claims nothing about edges and vertices — absent
 //! claims are gaps, never implicit preservation.
 
+use crate::boundary_evolution::CollectEntityKeys;
 use crate::boundary_evolution::CollectEntityMap;
 use remus_algo::bop::BooleanOp;
 use remus_algo::gfa::{self, EdgeEvent, EntityEvolution, VertexEvent};
@@ -1590,17 +1591,7 @@ pub fn draft_journaled(
             neutral_point,
             angle_radians,
         )?;
-        let face_map = map
-            .modified
-            .iter()
-            .map(|(&source, outputs)| {
-                let [output] = outputs.as_slice() else {
-                    return None;
-                };
-                topo.face_id_from_index(*output)
-                    .map(|target| (source, target))
-            })
-            .collect::<Option<std::collections::BTreeMap<_, _>>>();
+        let face_map = crate::boundary_evolution::modified_face_map(topo, &map);
         let pairs = match face_map {
             Some(face_map) if map.origin.is_exact() && map.is_complete() => {
                 crate::resize_blend::construction_boundary_pairs(topo, solid, result, &face_map)?
@@ -1760,8 +1751,9 @@ pub fn heal_pipeline_journaled(
         let (result, history) =
             crate::heal::run_heal_pipeline_verified_with_history(topo, solid, process)?;
         let replacements = compose_healing_history(&sources, &history)?;
-        let live_in_result: std::collections::BTreeSet<_> =
-            solid_entity_keys(topo, result.solid)?.into_iter().collect();
+        let live_in_result: std::collections::BTreeSet<_> = solid_entity_keys(topo, result.solid)?
+            .into_iter()
+            .collect_entity_keys();
         // An in-scope source with no claim severs existing references. A
         // boundary identity that only left the repaired solid has no global
         // replacement claim and must also stay outside that entry's scope.
@@ -1809,7 +1801,7 @@ fn compose_healing_history(
         .collect_entity_map();
     for step in steps {
         let replacements = step.replacements.entity_history()?;
-        let live: std::collections::BTreeSet<_> = step.result.iter().copied().collect();
+        let live: std::collections::BTreeSet<_> = step.result.iter().copied().collect_entity_keys();
         for targets in composed.values_mut() {
             let Some(previous) = targets.as_ref() else {
                 continue;
@@ -1872,7 +1864,9 @@ fn record_healing_replacements(
     replacements: &HealingHistory,
 ) -> Result<OpId, OperationsError> {
     use std::collections::{BTreeMap, BTreeSet};
-    let live: BTreeSet<_> = solid_entity_keys(topo, result)?.into_iter().collect();
+    let live: BTreeSet<_> = solid_entity_keys(topo, result)?
+        .into_iter()
+        .collect_entity_keys();
     let mut by_target: BTreeMap<EntityKey, Vec<EntityKey>> = BTreeMap::new();
     let mut draft = EvolutionDraft::construction();
     draft.add_scope(live.iter().copied());

@@ -1,5 +1,6 @@
 //! Face moves with explicit permission for sampled blend reconstruction.
 
+use crate::boundary_evolution::CollectEntityKeys;
 use remus_blend::cap_reblend::CapReblendApproximation;
 use remus_topology::{FaceId, SolidId, Topology};
 
@@ -146,8 +147,14 @@ pub(crate) fn boundary_outputs(
             }
         }
     }
-    let mapped_sources: BTreeSet<_> = pairs.iter().map(|&(source, _)| source).collect();
-    let mapped_targets: BTreeSet<_> = pairs.iter().map(|&(_, target)| target).collect();
+    let mapped_sources: BTreeSet<_> = pairs
+        .iter()
+        .map(|&(source, _)| source)
+        .collect_entity_keys();
+    let mapped_targets: BTreeSet<_> = pairs
+        .iter()
+        .map(|&(_, target)| target)
+        .collect_entity_keys();
     let mut outputs: Vec<_> = crate::evolution::solid_entity_keys(topo, source)?
         .into_iter()
         .filter(|key| key.kind != EntityKind::Face && !mapped_sources.contains(key))

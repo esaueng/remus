@@ -1590,3 +1590,70 @@ fn a_cap_with_both_bounds_reversed_is_refused_beside_a_band() {
         }
     }
 }
+
+/// Import reconstructs angular trims from shared Cartesian vertices. The
+/// resulting intervals can straddle the branch cut even on a paired seam.
+#[test]
+fn perforated_horn_keeps_its_moments_through_exchange() {
+    use remus_math::context::{FallbackPolicy, OperationContext};
+    use remus_math::mat::Mat4;
+    use remus_math::vec::{Point3, Vec3};
+    use remus_operations::boolean::{BooleanOp, boolean_with_context};
+    use remus_operations::measure::mass_properties;
+    use remus_operations::primitives::make_cylinder;
+    use remus_operations::transform::transform_solid;
+    use remus_topology::builder::make_circle_edge;
+    use remus_topology::face::{Face, FaceSurface};
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    let mut topo = Topology::new();
+    let normal = Vec3::new(0., -1., 0.);
+    let rim = make_circle_edge(&mut topo, Point3::new(4., 0., 0.), normal, 4., 1e-7).unwrap();
+    let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, true)], true).unwrap());
+    let face = topo.add_face(Face::new(
+        wire,
+        vec![],
+        FaceSurface::Plane { normal, d: 0. },
+    ));
+    let horn = remus_operations::revolve::revolve(
+        &mut topo,
+        face,
+        Point3::new(0., 0., 0.),
+        Vec3::new(0., 0., 1.),
+        2. * PI,
+    )
+    .unwrap();
+    let drill = make_cylinder(&mut topo, 1., 16.).unwrap();
+    let pose = Mat4::translation(7., -9., 3.) * Mat4::rotation_x(0.37) * Mat4::rotation_z(0.56);
+    transform_solid(&mut topo, horn, &pose).unwrap();
+    transform_solid(
+        &mut topo,
+        drill,
+        &(pose
+            * Mat4::translation(4., 1., 0.)
+            * Mat4::rotation_y(0.31)
+            * Mat4::translation(0., 0., -8.)),
+    )
+    .unwrap();
+    for op in [BooleanOp::Fuse, BooleanOp::Cut] {
+        let result = boolean_with_context(
+            &mut topo,
+            op,
+            horn,
+            drill,
+            &OperationContext::new().with_fallback(FallbackPolicy::ExactOnly),
+        )
+        .unwrap();
+        let before = mass_properties(&topo, result.solid).unwrap();
+        let text = write_step(&topo, &[result.solid]).unwrap();
+        let mut read = Topology::new();
+        let ids = read_step(&text, &mut read).unwrap();
+        assert_eq!(ids.len(), 1);
+        let after = mass_properties(&read, ids[0]).unwrap();
+        assert!(
+            (after.mass - before.mass).abs() < 1e-7,
+            "{op:?}: {before:?} -> {after:?}"
+        );
+        assert!((after.center - before.center).length() < 1e-8, "{op:?}");
+    }
+}

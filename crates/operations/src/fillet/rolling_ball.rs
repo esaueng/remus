@@ -903,6 +903,9 @@ struct SetbackCorner {
     /// How far along the sharp edge, from the vertex, the ball's station is:
     /// the sharp edge survives from there on.
     reach: f64,
+    /// Shared floor and bisector for a square concave corner. Used only
+    /// when every corner of the floor qualifies.
+    floor_mitre: Option<(FaceId, (Vec3, f64))>,
 }
 
 /// Qualify a vertex where two straight stripes of one side meet and the
@@ -1093,7 +1096,17 @@ fn setback_corner(
     {
         return Ok(None);
     }
-    Ok(Some(SetbackCorner { center, reach }))
+    let floor_mitre = if side > 0.0 {
+        crate::fillet::mitre::mitre_plane(cap_n, wall_a_n, wall_b_n, vertex, dir_a, dir_b, tol)
+            .map(|plane| (cap, plane))
+    } else {
+        None
+    };
+    Ok(Some(SetbackCorner {
+        center,
+        reach,
+        floor_mitre,
+    }))
 }
 
 /// Qualify a vertex where exactly one concave and one convex straight
@@ -2057,6 +2070,7 @@ pub fn fillet_rolling_ball_with_origins(
         // stays sharp have the same tangent ball, whatever angles the planes
         // meet at; it stations them exactly as it does an N-way corner. The
         // sharp edge resumes at the ball's station on it.
+        let mut floor_corners: HashMap<FaceId, Vec<_>> = HashMap::default();
         let mut setback_reach: HashMap<usize, f64> = HashMap::default();
         for (&vertex_index, incident_edges) in &vertex_fillet_edges {
             if let Some(corner) = setback_corner(
@@ -2072,6 +2086,12 @@ pub fn fillet_rolling_ball_with_origins(
             )? {
                 exact_corner_balls.insert(vertex_index, corner.center);
                 setback_reach.insert(vertex_index, corner.reach);
+                if let Some((floor, plane)) = corner.floor_mitre {
+                    floor_corners
+                        .entry(floor)
+                        .or_default()
+                        .push((vertex_index, plane));
+                }
             }
         }
         let exact_corner_balls = exact_corner_balls;
@@ -3302,6 +3322,32 @@ pub fn fillet_rolling_ball_with_origins(
             }
         }
 
+        // The floor contacts still need room for both setbacks (checked
+        // above), but the wall contacts run all the way to the vertex.
+        // On a complete rectangular concave loop the fillet is the union
+        // of the four runs. At each height the nearer wall determines the
+        // boundary, so adjacent cylinders meet on their bisector, from
+        // the sharp wall edge to the inset floor corner. A ball octant
+        // and ledge here would fill material outside both runs.
+        let mut floor_mitres: HashSet<usize> = HashSet::default();
+        for (floor, corners) in floor_corners {
+            let face = topo.face(floor)?;
+            if corners.len() != 4
+                || !face.inner_wires().is_empty()
+                || topo.wire(face.outer_wire())?.edges().len() != 4
+            {
+                continue;
+            }
+            for (vertex, plane) in corners {
+                for edge in &vertex_fillet_edges[&vertex] {
+                    let key = (edge.index(), vertex);
+                    planar_runout_planes.insert(key, plane);
+                    floor_mitres.insert(edge.index());
+                    setback_map.remove(&key);
+                }
+            }
+        }
+
         // Oblique arc stripes: a curved edge between a plane and a cylinder
         // that crosses it at a lean, running from one of the cylinder's
         // tangent flanks to the other (an earlier round's end on a drafted
@@ -3728,7 +3774,8 @@ pub fn fillet_rolling_ball_with_origins(
                                 tol,
                             ),
                         )
-                        && (mitre_runouts.contains(&(edge_id.index(), vid.index()))
+                        && (floor_mitres.contains(&edge_id.index())
+                            || mitre_runouts.contains(&(edge_id.index(), vid.index()))
                             || ((0.0..=1.0).contains(&(t + delta1))
                                 && (0.0..=1.0).contains(&(t + delta2))))
                     {
@@ -5205,6 +5252,10 @@ pub fn fillet_rolling_ball_with_origins(
                             curve,
                             trim,
                         });
+                    } else if floor_mitres.contains(&edge_id.index()) {
+                        return Err(crate::OperationsError::InvalidInput {
+                            reason: "floor mitre needs an exact elliptical section".into(),
+                        });
                     } else if let Some(kink) = wall_runouts
                         .get(&(edge_id.index(), vertex.index()))
                         .and_then(|run| run.kink)
@@ -5278,6 +5329,11 @@ pub fn fillet_rolling_ball_with_origins(
                 continue;
             }
 
+            if floor_mitres.contains(&edge_id.index()) {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason: "floor mitre needs an exact cylindrical stripe".into(),
+                });
+            }
             // A two-plane runout is built only on the exact cylinder above.
             if [edge.start(), edge.end()].iter().any(|vertex| {
                 split_runouts

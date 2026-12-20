@@ -5,6 +5,7 @@ pub use polygon::{
     PlanarPolygonImprintResult, imprint_planar_polygon, imprint_planar_polygon_with_context,
 };
 
+use crate::boundary_evolution::CollectEntityKeys;
 use remus_algo::gfa::{EdgeEvent, EntityEvolution};
 use remus_topology::Topology;
 use remus_topology::journal::{EventDraft, OpId};
@@ -46,7 +47,7 @@ pub fn imprint(
         let target_entities = solid_entity_keys(topo, target)?;
         let tool_entities = solid_entity_keys(topo, tool)?;
         let target_entity_set: std::collections::BTreeSet<_> =
-            target_entities.iter().copied().collect();
+            target_entities.iter().copied().collect_entity_keys();
         if tool_entities
             .iter()
             .any(|entity| target_entity_set.contains(entity))

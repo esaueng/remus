@@ -1284,8 +1284,8 @@ fn revolution_wall_surface(
 
 /// Returns `Ok(None)` — fall back to the general revolve — unless the profile
 /// is a single closed circle, the axis lies in the profile plane, and the
-/// circle clears the axis (`major > minor`, so the torus does not
-/// self-intersect; the sphere and spindle cases fall back).
+/// circle clears the axis or has a certified point of tangency on a full
+/// turn. The sphere and spindle cases fall back.
 ///
 /// A full revolution builds one doubly-periodic `Torus` face like
 /// `primitives::make_torus`. A partial revolution builds one `Torus` band
@@ -1339,13 +1339,50 @@ fn try_circle_revolution_torus(
     let to_center = center - axis_origin;
     let along = to_center.dot(axis);
     let major_radius = (to_center - axis * along).length();
-    // The circle must clear the axis; otherwise the revolution is a sphere
-    // (center on axis) or a self-intersecting spindle — both fall back.
-    if major_radius <= radius + tol.linear {
-        return Ok(None);
-    }
-
-    let torus_center = axis_origin + axis * along;
+    let (torus_center, major_radius) = if major_radius <= radius + tol.linear {
+        // A full circle tangent to the axis closes at a single pole. A
+        // near ring has a real inner equator, even within linear tolerance.
+        // For a coordinate axis the orthogonal foot can be read exactly
+        // from stored coordinates. Test the power before rounding a norm.
+        let coordinate_axis = |v: Vec3| {
+            (0..3).find(|&k| {
+                v.0[k].abs().to_bits() == 1_f64.to_bits() && (0..3).all(|i| i == k || v.0[i] == 0.)
+            })
+        };
+        let (Some(k), Some(j)) = (coordinate_axis(axis), coordinate_axis(circ_normal)) else {
+            return Ok(None);
+        };
+        // A tangent distance alone cannot distinguish a meridian from
+        // a parallel circle whose plane misses the axis.
+        let mut pole = axis_origin;
+        pole.0[k] = center.0[k];
+        if !is_full
+            || j == k
+            || coordinate_axis(normal) != Some(j)
+            || center.0[j] - pole.0[j] != 0.
+            || dot_normal_point(normal, center) - plane_d != 0.
+            || edge.strict_domain().is_err()
+            || remus_math::analytic_intersection::sphere_power_at(
+                center,
+                pole,
+                Vec3::new(0., 0., 0.),
+                radius,
+            ) != Some(0.)
+        {
+            return Ok(None);
+        }
+        if angle < 2. * PI {
+            // A partial horn needs two disc caps meeting at the pole.
+            // A snapped full-turn face cannot represent that boundary.
+            return Err(crate::OperationsError::Unsupported {
+                operation: "revolve",
+                reason: "partial horn revolution within angular snap".into(),
+            });
+        }
+        (pole, radius)
+    } else {
+        (axis_origin + axis * along, major_radius)
+    };
     let surface =
         remus_math::surfaces::ToroidalSurface::with_axis(torus_center, major_radius, radius, axis)
             .map_err(crate::OperationsError::Math)?;
@@ -1766,11 +1803,13 @@ fn revolve_impl(
     let preserve_meridians = analytic_profile && has_meridian;
 
     // Fast exact path: a revolution of a single circular profile that clears
-    // the axis is a torus (full turn: one doubly-periodic face; partial turn:
+    // the axis (or touches it on a qualified full turn) is a torus
+    // (full turn: one doubly-periodic face; partial turn:
     // one trimmed band + two disc caps). Build it analytically instead of
     // faceting the circle into chords, which undershoots the analytic volume
     // by ~2% (gh #968).
-    if let Some(solid) = try_circle_revolution_torus(topo, face, axis_origin, axis, angle, is_full)?
+    if let Some(solid) =
+        try_circle_revolution_torus(topo, face, axis_origin, axis, angle_radians, is_full)?
     {
         return Ok(solid);
     }
@@ -2901,6 +2940,103 @@ mod tests {
         // χ=0; the periodic merge drops them, giving the correct genus-0.
         let chi = euler_characteristic(&topo, solid);
         assert_eq!(chi, 2, "solid cylinder is genus-0 (χ=2), got {chi}");
+    }
+
+    #[test]
+    fn full_turn_of_a_tangent_circle_keeps_the_horn_pole() {
+        use remus_topology::builder::make_circle_edge;
+        let origin = Point3::new(3., -1., 9.);
+        let z = Vec3::new(0., 0., 1.);
+        let normal = Vec3::new(0., 1., 0.);
+        for axis in [z, -z] {
+            for radius in [2., 2.25] {
+                let mut t = Topology::new();
+                let center = origin + Vec3::new(radius, 0., 7.);
+                let circle = make_circle_edge(&mut t, center, normal, radius, 1e-7).unwrap();
+                let w = t.add_wire(Wire::new(vec![OrientedEdge::new(circle, true)], true).unwrap());
+                let f = t.add_face(Face::new(w, vec![], FaceSurface::Plane { normal, d: -1. }));
+                let count = t.num_faces();
+                for angle in [2. * PI - 5e-13, (2. * PI).next_down()] {
+                    assert!(matches!(
+                        revolve(&mut t, f, origin, axis, angle),
+                        Err(crate::OperationsError::Unsupported {
+                            operation: "revolve",
+                            ..
+                        })
+                    ));
+                    assert_eq!(t.num_faces(), count);
+                    assert_eq!(t.num_solids(), 0);
+                }
+                let solid = revolve(&mut t, f, origin, axis, 2. * PI).unwrap();
+                let faces = t
+                    .shell(t.solid(solid).unwrap().outer_shell())
+                    .unwrap()
+                    .faces();
+                assert_eq!(faces.len(), 1);
+                assert!(
+                    matches!(t.face(faces[0]).unwrap().surface(), FaceSurface::Torus(tor)
+                    if crate::tessellate::horn_torus_pole(tor) == Some(origin + z * 7.))
+                );
+                assert!(
+                    crate::validate::validate_solid(&t, solid)
+                        .unwrap()
+                        .is_valid()
+                );
+                let v = crate::measure::solid_volume(&t, solid, 0.01).unwrap();
+                let area = crate::measure::solid_surface_area(&t, solid, 0.01).unwrap();
+                assert!((v - 2. * PI * PI * radius.powi(3)).abs() < 1e-10, "{v}");
+                assert!(
+                    (area - 4. * PI * PI * radius.powi(2)).abs() < 1e-10,
+                    "{area}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_horn_shortcut_for_an_offset_hidden_in_a_rounded_radius() {
+        use remus_topology::builder::make_circle_edge;
+        let mut t = Topology::new();
+        let normal = Vec3::new(0., 1., 0.);
+        let axis = Vec3::new(0., 0., 1.);
+        let c = make_circle_edge(&mut t, Point3::new(2., 0., 0.), normal, 2., 1e-7).unwrap();
+        let wire = t.add_wire(Wire::new(vec![OrientedEdge::new(c, true)], true).unwrap());
+        let f = t.add_face(Face::new(
+            wire,
+            vec![],
+            FaceSurface::Plane { normal, d: 0. },
+        ));
+        for delta in [-f64::EPSILON / 4., f64::EPSILON / 4.] {
+            let origin = Point3::new(delta, 0., 0.);
+            assert_eq!((2. - delta).to_bits(), 2_f64.to_bits());
+            assert!(
+                try_circle_revolution_torus(&mut t, f, origin, axis, 2. * PI, true)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            try_circle_revolution_torus(&mut t, f, Point3::new(0., 0., 0.), axis, PI, false)
+                .unwrap()
+                .is_none()
+        );
+        // A mismatched face plane can contain the axis even though the
+        // circle plane misses it. The centre distance is still exactly 2.
+        let offset = Point3::new(2., 2., 0.);
+        let tilted = t.add_face(Face::new(
+            wire,
+            vec![],
+            FaceSurface::Plane {
+                normal: Vec3::new(1., 0., 0.),
+                d: 2.,
+            },
+        ));
+        assert!(
+            try_circle_revolution_torus(&mut t, tilted, offset, axis, 2. * PI, true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(t.num_solids(), 0);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Mitre corners: two convex stripes meeting over a reflex vertex.
+//! Mitre corners on perpendicular planes.
 //!
 //! At an L-bracket notch vertex whose concave edge stays sharp, the two convex
 //! edges on the cap face are rounded at one radius. Their cylinders' axes lie
@@ -7,18 +7,22 @@
 //! vertex to that plane and ends on the same ellipse. The cap's contact lines
 //! cross there too, and both walls' contacts land one radius down the sharp
 //! concave edge, which is all the corner needs: no setback, no patch.
+//!
+//! On a rectangular pocket floor the stripes are concave and their axes
+//! cross above the floor. The same bisector trims them back to the inset
+//! floor corner at one end of the ellipse and the sharp wall edge at the other.
 
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 
-/// The mitre plane `(unit normal, n·p)` of a qualified reflex corner, or
+/// The mitre plane `(unit normal, n·p)` of a qualified corner, or
 /// `None`.
 ///
 /// `cap` is the outward normal of the face both stripes border; `wall_a` and
 /// `wall_b` those of each stripe's other face, which meet at the sharp third
 /// edge. `dir_a` and `dir_b` run from `vertex` along the two stripes'
 /// straight edges. Qualified: pairwise perpendicular supports, each edge on
-/// its own two supports, and a reflex corner, where each edge runs out of the
+/// its own two supports, and each edge running out of the
 /// other stripe's wall (a box corner, whose edges run into it, is convex).
 pub(super) fn mitre_plane(
     cap: Vec3,
