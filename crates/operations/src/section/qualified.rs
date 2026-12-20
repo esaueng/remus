@@ -340,7 +340,8 @@ impl Cut {
         }
         crate::preflight_face_edge_domains(topo, faces, "solid section")?;
         // A sphere split across several faces has one section circle. Collect
-        // its rims once and continue through all adjoining planar faces.
+        // its rims once and continue through all adjoining planar faces,
+        // reading a disc cap whole only where the sphere's rims were read.
         let sphere = faces
             .iter()
             .find_map(|&id| match topo.face(id).ok()?.surface() {
@@ -351,16 +352,17 @@ impl Cut {
                 | FaceSurface::Torus(_)
                 | FaceSurface::Nurbs(_) => None,
             });
-        if let Some(sphere) = sphere {
-            self.sphere(topo, faces, sphere, &mut limits)?;
-        }
+        let disks = match sphere {
+            Some(sphere) => self.sphere(topo, faces, sphere, &mut limits)?,
+            None => false,
+        };
         let support = self.planar_support(topo, faces)?;
         let mut on_plane = BTreeMap::new();
         for &id in faces {
             let face = topo.face(id)?;
             match face.surface() {
                 FaceSurface::Plane { normal, .. } => {
-                    if sphere.is_some() && self.sphere_disk(topo, face, &mut limits)? {
+                    if disks && self.sphere_disk(topo, face, &mut limits)? {
                         continue;
                     }
                     self.planar(topo, face, *normal, &mut limits, &mut on_plane, &support)?;
