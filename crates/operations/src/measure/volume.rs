@@ -3278,6 +3278,36 @@ fn solid_volume_uncached(
         effective.unwrap_or_else(|| volume_tessellation_deflection(topo, solid, requested));
     vol_trace(|| format!("deflection requested {requested:e} -> {deflection:e}"));
 
+    // A triangular Bézier face can occupy a full parameter rectangle:
+    // the fourth side collapses to its tip. Prefer the qualified
+    // integrals for these turns before the mesh chords their meridians.
+    let has_turn = remus_topology::explorer::solid_faces(topo, solid)?
+        .into_iter()
+        .any(|id| {
+            let Ok(face) = topo.face(id) else {
+                return false;
+            };
+            let FaceSurface::Nurbs(s) = face.surface() else {
+                return false;
+            };
+            let net = s.control_points();
+            s.degree_u() == 2
+                && s.degree_v() == 2
+                && net.len() == 3
+                && net[0].len() == 3
+                && net.iter().all(|row| row[2] == net[0][2])
+                && topo
+                    .wire(face.outer_wire())
+                    .is_ok_and(|w| w.edges().len() == 3)
+        });
+    // A collapsed side alone does not identify a fillet. An imported
+    // triangle can share a body with a face over the quadrature work
+    // cap. This optional probe must leave the usual dispatch (including
+    // any mandatory integration and its errors) intact on refusal.
+    if has_turn && let Ok(Some(volume)) = qualified_face_integral_volume(topo, solid) {
+        return Ok(volume);
+    }
+
     // Qualified trimmed torus-notch family (exact rolling-ball fillet output
     // with torus corner patches): every face integrates exactly on its true
     // boundary (see `qualified_notch_family_exact_volume`), so measure the
@@ -6329,6 +6359,64 @@ mod regression_tests {
     use super::*;
     use remus_topology::builder::{make_face_from_wire, make_polygon_wire};
     use remus_topology::face::FaceSurface;
+
+    /// A translated triangular prism can arrive with a collapsed quadratic
+    /// cap and a planar wall split into more than 2^18 knot cells. Its
+    /// optional integral refuses, but its ordinary mesh is still exact.
+    #[test]
+    fn collapsed_triangle_keeps_mesh_on_quadrature_refusal() {
+        use remus_math::nurbs::NurbsSurface;
+
+        let mut topo = Topology::new();
+        let points = [
+            Point3::new(0., 0., 0.),
+            Point3::new(1., 0., 0.),
+            Point3::new(0., 1., 0.),
+        ];
+        let cap = remus_topology::builder::make_planar_face(&mut topo, &points, 1e-7).unwrap();
+        let solid = crate::extrude::extrude(&mut topo, cap, Vec3::new(0., 0., 1.), 1.).unwrap();
+        for id in remus_topology::explorer::solid_faces(&topo, solid).unwrap() {
+            let face = topo.face(id).unwrap();
+            let normal = face.effective_plane_normal().unwrap();
+            let surface = if normal.z() > 0.5 {
+                let knots = vec![0., 0., 0., 1., 1., 1.];
+                let net = [0., 0.5, 1.].map(|u| {
+                    vec![
+                        Point3::new(u, 0., 1.),
+                        Point3::new(u * 0.5, 0.5, 1.),
+                        Point3::new(0., 1., 1.),
+                    ]
+                });
+                NurbsSurface::new(
+                    2,
+                    2,
+                    knots.clone(),
+                    knots,
+                    net.to_vec(),
+                    vec![vec![1.; 3]; 3],
+                )
+            } else if normal.y() < -0.5 {
+                let grid: Vec<_> = (0..=513).map(|i| f64::from(i) / 513.).collect();
+                let net = grid
+                    .iter()
+                    .map(|&x| grid.iter().map(|&z| Point3::new(x, 0., z)).collect())
+                    .collect();
+                let knots = [vec![0.], grid, vec![1.]].concat();
+                NurbsSurface::new(1, 1, knots.clone(), knots, net, vec![vec![1.; 514]; 514])
+            } else {
+                continue;
+            };
+            let face = topo.face_mut(id).unwrap();
+            face.set_surface(FaceSurface::Nurbs(surface.unwrap()));
+            face.set_reversed(false);
+        }
+        assert!(matches!(
+            qualified_face_integral_volume(&topo, solid),
+            Err(crate::OperationsError::Check(e)) if remus_check::properties::face_integrator::is_knot_aligned_work_refusal(&e)
+        ));
+        let volume = solid_volume(&topo, solid, 0.01).unwrap();
+        assert!((volume - 0.5).abs() < 1e-12, "{volume}");
+    }
 
     fn unit_square_extrude_volume() -> (f64, bool) {
         let mut topo = Topology::new();

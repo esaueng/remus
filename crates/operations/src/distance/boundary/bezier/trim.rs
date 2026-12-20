@@ -225,13 +225,23 @@ pub(super) fn surface(
     }
     let error = scale(s.control_points().iter().flatten().copied())?;
     let edges = wire(topo, id)?;
-    if !(4..=8).contains(&edges.len()) {
+    if !(3..=8).contains(&edges.len()) {
         return Err(unsupported());
     }
     let mut unused = edges.clone();
     for axis in 0..2 {
         for far in [false, true] {
             let side = section(s, axis, far)?;
+            if edges.len() == 3
+                && axis == 0
+                && far
+                && side
+                    .control_points()
+                    .iter()
+                    .all(|p| *p == side.control_points()[0])
+            {
+                continue;
+            }
             let mut paired = false;
             for i in 0..unused.len() {
                 if matches_side(topo, unused[i], &side, error)? {

@@ -414,16 +414,10 @@ fn remote_corner_ledges_do_not_mask_wall_contacts() {
 
     let mut t = Topology::new();
     let blank = make_box(&mut t, 12., 10., 8.).unwrap();
-    let upright: Vec<_> = solid_edges(&t, blank)
-        .unwrap()
-        .into_iter()
-        .filter(|&id| {
-            let e = t.edge(id).unwrap();
-            t.vertex(e.start()).unwrap().point().z() != t.vertex(e.end()).unwrap().point().z()
-        })
-        .collect();
-    let base = fillet_cascade(&mut t, blank, &upright, 0.7).unwrap().solid;
-    let top: Vec<_> = solid_edges(&t, base)
+    // Build the larger top round first, then trim its support with
+    // the four upright rounds. This order retains real planar ledges.
+    // Rounding the top last now smooths those ledges away.
+    let top: Vec<_> = solid_edges(&t, blank)
         .unwrap()
         .into_iter()
         .filter(|&id| {
@@ -436,7 +430,19 @@ fn remote_corner_ledges_do_not_mask_wall_contacts() {
         .collect();
     let r = 2.1;
     let z = 8. - r;
-    let s = fillet_cascade(&mut t, base, &top, r).unwrap().solid;
+    let base = fillet_cascade(&mut t, blank, &top, r).unwrap().solid;
+    let upright: Vec<_> = solid_edges(&t, base)
+        .unwrap()
+        .into_iter()
+        .filter(|&id| {
+            let e = t.edge(id).unwrap();
+            matches!(e.curve(), EdgeCurve::Line)
+                && t.vertex(e.start()).unwrap().point().z()
+                    != t.vertex(e.end()).unwrap().point().z()
+        })
+        .collect();
+    assert_eq!(upright.len(), 4);
+    let s = fillet_cascade(&mut t, base, &upright, 0.7).unwrap().solid;
 
     // At x = 12 the in-plane ray grazes the ends of the remote ledge
     // arcs. That unresolved reading used to abort the entire batch.
@@ -462,6 +468,58 @@ fn remote_corner_ledges_do_not_mask_wall_contacts() {
     assert_eq!(
         nearest_boundary_curvatures(&t, &corner, s).unwrap(),
         [Some([0.; 2]), None]
+    );
+}
+
+#[test]
+fn reordered_round_has_no_planar_ledge_under_its_smooth_turn() {
+    use crate::blend_ops::fillet_cascade;
+
+    let mut t = Topology::new();
+    let blank = make_box(&mut t, 12., 10., 8.).unwrap();
+    let upright: Vec<_> = solid_edges(&t, blank)
+        .unwrap()
+        .into_iter()
+        .filter(|&id| {
+            let e = t.edge(id).unwrap();
+            t.vertex(e.start()).unwrap().point().z() != t.vertex(e.end()).unwrap().point().z()
+        })
+        .collect();
+    let base = fillet_cascade(&mut t, blank, &upright, 0.7).unwrap().solid;
+    let top: Vec<_> = solid_edges(&t, base)
+        .unwrap()
+        .into_iter()
+        .filter(|&id| {
+            let e = t.edge(id).unwrap();
+            matches!(e.curve(), EdgeCurve::Line)
+                && [e.start(), e.end()]
+                    .iter()
+                    .all(|&v| t.vertex(v).unwrap().point().z() == 8.)
+        })
+        .collect();
+    let r = 2.1;
+    let z = 8. - r;
+    let s = fillet_cascade(&mut t, base, &top, r).unwrap().solid;
+
+    let walls = [
+        Point3::new(0., 5., z),
+        Point3::new(12., 5., z),
+        Point3::new(6., 0., z),
+        Point3::new(6., 10., z),
+    ];
+    let n = solid_boundary_normals(&t, &walls, s).unwrap();
+    normal(n[0], Vec3::new(-1., 0., 0.));
+    normal(n[1], Vec3::new(1., 0., 0.));
+    normal(n[2], Vec3::new(0., -1., 0.));
+    normal(n[3], Vec3::new(0., 1., 0.));
+
+    // At this station the new turn reaches the 0.7-radius upright,
+    // with no shelf or crease inside the material.
+    let a = r - r / std::f64::consts::SQRT_2;
+    let corner = [Point3::new(0.45, 0.45, z), Point3::new(a, a, z)];
+    assert_eq!(
+        solid_boundary_normals(&t, &corner, s).unwrap(),
+        [None, None]
     );
 }
 

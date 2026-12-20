@@ -2909,15 +2909,14 @@ impl UvLoop {
                         "polar boundary cannot be represented in one longitude chart".into(),
                     )
                 })?;
-            *self = Self::new(
-                original[cut..]
-                    .iter()
-                    .chain(&original[..cut])
-                    .copied()
-                    .collect(),
-                true,
-                false,
-            );
+            let mut points = std::mem::take(&mut self.points);
+            points.rotate_left(cut);
+            let mut rim = Self::new(points, true, false);
+            if self.corners.len() == rim.points.len() {
+                self.corners.rotate_left(cut);
+                rim.corners = std::mem::take(&mut self.corners);
+            }
+            *self = rim;
         }
         let first = self.points[0];
         let end = first.x() + winding;
@@ -2927,7 +2926,12 @@ impl UvLoop {
             Point2::new(end, pole),
             Point2::new(first.x(), pole),
         ]);
-        self.corners.clear();
+        // Keep the sampler's junctions on the real rim. Only the cut
+        // and the artificial path to the pole must stay on their chords.
+        if !self.corners.is_empty() {
+            self.corners[0] = true;
+            self.corners.extend([true; 3]);
+        }
         let bounds = self
             .points
             .iter()
@@ -9946,6 +9950,68 @@ mod tests {
             .collect();
         let wire = topo.add_wire(Wire::new(edges, true).unwrap());
         topo.add_face(Face::new(wire, vec![], surface))
+    }
+
+    #[test]
+    fn polar_cut_moves_the_junctions_with_the_samples() {
+        use std::f64::consts::TAU;
+
+        // The first step goes backwards. Cutting at sample two keeps
+        // every longitude in one turn, moving junctions 0 and 4 to 6 and 2.
+        let points = [0., -0.25, 1., 2., 3., 4., 5., 6.125]
+            .map(|u| Point2::new(u, 0.1 * u))
+            .to_vec();
+        let mut rim = UvLoop::new(points, true, false);
+        let mut unmarked = rim.clone();
+        rim.mark_junctions(&[0, 4]);
+        rim.close_to_pole(TAU, false).unwrap();
+        assert_eq!(
+            rim.corners,
+            [
+                true, false, true, false, false, false, true, false, true, true, true
+            ]
+        );
+        unmarked.close_to_pole(TAU, false).unwrap();
+        assert!(unmarked.corners.is_empty());
+    }
+
+    /// Cut two disjoint half-caps (x > d, y > d) off a unit northern
+    /// hemisphere. Each removes π(1 − d) of area. The z flux is the
+    /// projected disk less two circular segments. A reference at the
+    /// pole makes both terms contribute to the volume reading.
+    #[test]
+    fn polar_patch_preserves_its_curved_rim() {
+        use remus_math::{curves::Circle3D, surfaces::SphericalSurface};
+        use std::f64::consts::TAU;
+
+        let mut topo = Topology::new();
+        let origin = Point3::new(0., 0., 0.);
+        let x = Vec3::new(1., 0., 0.);
+        let z = Vec3::new(0., 0., 1.);
+        let (d, y) = (0.8_f64, 0.6);
+        let axis = Vec3::new(0., 1., 0.);
+        let equator = Circle3D::new(origin, z, 1.).unwrap();
+        let face = patch_face(
+            &mut topo,
+            &[
+                Point3::new(d, y, 0.),
+                Point3::new(y, d, 0.),
+                Point3::new(-y, d, 0.),
+                Point3::new(d, -y, 0.),
+            ],
+            &[
+                Some(equator.clone()),
+                Some(Circle3D::new(origin + axis * d, -axis, y).unwrap()),
+                Some(equator),
+                Some(Circle3D::new(origin + x * d, -x, y).unwrap()),
+            ],
+            FaceSurface::Sphere(SphericalSurface::new(origin, 1.).unwrap()),
+        );
+        let reading = integrate_face_fixed_about(&topo, face, 8, origin + z).unwrap();
+        let area = TAU * d;
+        let volume = (area - 2. * (d * y + d.asin())) / 3.;
+        assert!((reading.area - area).abs() < 1e-5, "{reading:?}");
+        assert!((reading.volume - volume).abs() < 1e-5, "{reading:?}");
     }
 
     /// Build the face's UV outline from the projected outer samples

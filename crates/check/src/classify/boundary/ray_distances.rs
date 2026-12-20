@@ -2846,7 +2846,7 @@ mod patches {
     fn complete_chart(topo: &Topology, id: FaceId, s: &NurbsSurface) -> Result<bool, CheckError> {
         let (u, v) = (s.degree_u(), s.degree_v());
         let wire = topo.wire(topo.face(id)?.outer_wire())?.edges();
-        if !clamped(u, s.knots_u()) || !clamped(v, s.knots_v()) || wire.len() < 4 {
+        if !clamped(u, s.knots_u()) || !clamped(v, s.knots_v()) || wire.len() < 3 {
             return Ok(false);
         }
         let corners = [(0, 0), (u, 0), (u, v), (0, v)];
@@ -2884,6 +2884,16 @@ mod patches {
             for i in 0..4 {
                 let from = corners[i * step % 4];
                 let to = corners[(i + 1) * step % 4];
+                // No edge can traverse an entire side at one point.
+                // Require every pole to coincide; the solver still
+                // checks this side for ray clearance like the others.
+                if wire.len() == 3
+                    && from.1 == v
+                    && to.1 == v
+                    && net.iter().all(|row| row[v] == net[0][v])
+                {
+                    continue;
+                }
                 let Some(&(start, mut end, curve, a, mut b)) = chain.get(cursor) else {
                     continue 'winding;
                 };
@@ -2931,7 +2941,10 @@ mod patches {
                         }
                         trimmed(c, a, b, start)
                     }
-                    EdgeCurve::Line if degree == 1 => {
+                    // A triangular patch may elevate the line to the
+                    // degree of its circular neighbour. The coefficient
+                    // bound below compares different degrees directly.
+                    EdgeCurve::Line if degree == 1 || (degree == 2 && wire.len() == 3) => {
                         vec![pole(start, 1., start), pole(end, 1., start)]
                     }
                     EdgeCurve::Circle(c) => {
