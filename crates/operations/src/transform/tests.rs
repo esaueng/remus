@@ -375,7 +375,31 @@ fn transform_direction_unit_z_identity_unchanged() {
     assert!(tol.approx_eq(result.y(), 0.0), "y should remain 0.0");
 }
 
-/// A direction is moved by the map's linear part alone: a translation 5e4
+#[test]
+fn placed_direction_distinguishes_roundoff_from_a_lost_axis() {
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let rotation = Mat4::rotation_y(std::f64::consts::FRAC_PI_2);
+    // As in a cross-drilled shaft, the last component rounds to zero
+    // in the two placed points. Keep the exact axial seam in that case.
+    let near = Mat4::translation(-5.0, 0.0, 6.0) * rotation;
+    let axis = transform_direction(&near, z).unwrap();
+    assert_eq!(axis, Vec3::new(1.0, 0.0, 0.0));
+    assert!((axis - linear_direction(&near, z).unwrap()).length() <= f64::EPSILON);
+
+    // The points can also coincide. Their difference then carries no
+    // information about the axis, but the rotation remains well-defined.
+    let far = Mat4::translation(1e18, 1e18, 1e18) * rotation;
+    assert_eq!(
+        far.mul_point(Point3::new(0.0, 0.0, 0.0)),
+        far.mul_point(Point3::new(0.0, 0.0, 1.0))
+    );
+    assert_eq!(
+        transform_direction(&far, z).unwrap(),
+        linear_direction(&rotation, z).unwrap()
+    );
+}
+
+/// A direction that loses precision uses the linear part: a translation 5e4
 /// out changes nothing, bit for bit. Subtracting two translated points
 /// rounded the axis at the translation's magnitude, so a placed cylinder's
 /// axis leaned about 1e-12 off its own cap planes and a cap-plane section

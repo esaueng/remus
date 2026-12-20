@@ -9,7 +9,7 @@
 //!   magnitude, so the axis leaned about 1e-12 off its own cap planes. The
 //!   cylinder's cap then cut the cone in an oblique ellipse whose vertices
 //!   lay 2e-4 off the plane, and the intersection (a frustum) came out
-//!   6.3e-4 too large. Directions now move by the map's linear part alone.
+//!   6.3e-4 too large. Such placements now use the linear part alone.
 //!   A cone inside a coaxial cylinder 1.5e5 out was refused by both fuse
 //!   and intersect for the same reason; at the origin both are exact.
 //! - Equal cylinders crossing at right angles touch at the two Steinmetz

@@ -186,7 +186,7 @@ fn chart_maps_are_exact_images_of_the_transform() {
 /// the translation-free correction. Carried rigid charts remain bit-exact.
 #[test]
 fn carriers_keep_their_frames_and_only_pcurves_move() {
-    use crate::transform::{scaled_radius, transform_direction, transform_sphere_direction};
+    use crate::transform::{linear_direction, scaled_radius, transform_direction};
     for (what, matrix) in matrices() {
         for (carrier, surface, corners) in carriers().into_iter().skip(1) {
             let mut topo = Topology::new();
@@ -217,8 +217,8 @@ fn carriers_keep_their_frames_and_only_pcurves_move() {
                     SphericalSurface::with_frame(
                         matrix.mul_point(old.center()),
                         old.radius() * sx,
-                        transform_sphere_direction(&matrix, old.z_axis()).unwrap(),
-                        transform_sphere_direction(&matrix, old.x_axis()).unwrap(),
+                        linear_direction(&matrix, old.z_axis()).unwrap(),
+                        linear_direction(&matrix, old.x_axis()).unwrap(),
                     )
                     .unwrap(),
                 ),
