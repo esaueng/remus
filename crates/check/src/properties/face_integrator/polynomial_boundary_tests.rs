@@ -658,3 +658,65 @@ fn quintic_cap_keeps_its_equal_area_under_translation() {
         }
     }
 }
+
+#[test]
+fn opposite_wall_origin_keeps_the_quintic_cut_area() {
+    // A rectangular wall with a single equal-area quintic cut. The
+    // first vertex is on x=0, well away from the translated curve.
+    let (x, z, r) = (
+        15.330_896_392_985_27,
+        13.593_171_290_521_214,
+        1.364_939_291_932_368_2,
+    );
+    let w = 0.436_171_757_992_898_8;
+    let p = |x, z| Point3::new(x, 0., z);
+    let pts = [p(0., z), p(x - r, z), p(x, z - r), p(x, 0.), p(0., 0.)];
+    let curve = NurbsCurve::new(
+        5,
+        vec![0., 0., 0., 0., 0., 0., 1., 1., 1., 1., 1., 1.],
+        vec![
+            pts[1],
+            p(14.376_308_067_898_005, z),
+            p(x, z),
+            p(x, z),
+            p(x, 12.638_582_965_433_95),
+            pts[2],
+        ],
+        vec![1., w, 0.1, 0.1, w, 1.],
+    )
+    .unwrap();
+    let mut topo = Topology::new();
+    let verts = pts.map(|p| topo.add_vertex(Vertex::new(p, 1e-9)));
+    let edges = [0, 4, 3, 2, 1]
+        .into_iter()
+        .map(|i| {
+            let mut edge = Edge::new(
+                verts[i],
+                verts[(i + 1) % 5],
+                if i == 1 {
+                    EdgeCurve::NurbsCurve(curve.clone())
+                } else {
+                    EdgeCurve::Line
+                },
+            );
+            if i == 1 {
+                edge.set_trim(Some((0., 1.)));
+            }
+            OrientedEdge::new(topo.add_edge(edge), false)
+        })
+        .collect();
+    let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+    let face = topo.add_face(Face::new(
+        wire,
+        vec![],
+        FaceSurface::Plane {
+            normal: Vec3::new(0., -1., 0.),
+            d: 0.,
+        },
+    ));
+    let area = planar_face_exact_area(&topo, face)
+        .unwrap()
+        .expect("resolved quintic cut");
+    let want = x * z - (1. - std::f64::consts::FRAC_PI_4) * r * r;
+    assert!((area - want).abs() < 1e-11, "{area} vs {want}");
+}

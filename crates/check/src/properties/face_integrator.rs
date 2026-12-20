@@ -4826,7 +4826,14 @@ fn accumulate_adaptive_nurbs_green_spans(
         && controls.first() != controls.last()
     {
         let anchor = |axis: fn(Point3) -> f64| {
-            let mut values = controls.iter().copied().chain([origin]).map(axis);
+            // A zero reference coordinate subtracts every finite shift
+            // exactly. It need not pull a distant rim back to zero.
+            let reference = axis(origin);
+            let mut values = controls
+                .iter()
+                .copied()
+                .map(axis)
+                .chain((reference != 0.).then_some(reference));
             let lo = values.clone().fold(f64::INFINITY, f64::min);
             let hi = values.clone().fold(f64::NEG_INFINITY, f64::max);
             let shift = lo.max(0.0) + hi.min(0.0);
