@@ -446,3 +446,26 @@ fn a_symmetric_residual_cannot_move_a_distant_support() {
     let m = Mat4::translation(1., 0., 1.) * Mat4::scale(1., 1., 1.0_f64.next_up());
     refused(&mut t, s, &[top, x], &m);
 }
+
+#[test]
+fn a_translated_support_past_all_material_is_invalid() {
+    use remus_operations::OperationsError;
+    for frame in frames() {
+        let mut t = Topology::new();
+        let s = make_box(&mut t, 7., 9., 4.).unwrap();
+        let top = planar(&t, s, Z, Point3::new(0., 0., 4.));
+        transform_solid(&mut t, s, &frame).unwrap();
+        let shift = |z| frame * Mat4::translation(0., 0., z) * frame.inverse().unwrap();
+        let before = counts(&t);
+        let err = move_faces_rigid(&mut t, s, &[top], &shift(-4.25)).unwrap_err();
+        assert!(matches!(err, OperationsError::InvalidInput { .. }), "{err}");
+        assert_eq!(counts(&t), before);
+        let tiny = -4. - remus_math::tolerance::Tolerance::new().linear / 2.;
+        let err = move_faces_rigid(&mut t, s, &[top], &shift(tiny)).unwrap_err();
+        assert!(matches!(err, OperationsError::Unsupported { .. }), "{err}");
+        assert_eq!(counts(&t), before);
+        let thin = move_faces_rigid(&mut t, s, &[top], &shift(-3.75)).unwrap();
+        volume(&t, thin, 7. * 9. * 0.25);
+        volume(&t, s, 252.);
+    }
+}

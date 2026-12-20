@@ -88,6 +88,54 @@ fn solve(
 
 type Corners = BTreeMap<VertexId, Path>;
 
+// A convex polyhedron is the intersection of its inward half-spaces.
+// Moving just one support inwards gives a subset of the original body.
+// If every old vertex is strictly outside the new half-space, that subset
+// is empty. Only run this proof when ordinary separation already failed.
+fn excludes_material(
+    topo: &Topology,
+    solid: SolidId,
+    planes: &[Support],
+    points: &Corners,
+    delta: Vec3,
+) -> Result<bool, OperationsError> {
+    for id in solid_edges(topo, solid)? {
+        if !matches!(topo.edge(id)?.curve(), EdgeCurve::Line) {
+            return Ok(false);
+        }
+    }
+    for support in planes {
+        let a = points[&support.vertices[0]].start;
+        let n = support.before;
+        let shift = if support.moved {
+            delta
+        } else {
+            Vec3::new(0., 0., 0.)
+        };
+        for (&id, path) in points {
+            if !support.moved && support.vertices.contains(&id) {
+                continue;
+            }
+            let d = path.start - a;
+            let scale =
+                d.0.into_iter()
+                    .chain(shift.0)
+                    .map(f64::abs)
+                    .fold(0., f64::max);
+            let margin = Tolerance::new().linear + 32. * f64::EPSILON * scale;
+            let side = (d - shift).dot(n);
+            if !side.is_finite() || (if support.moved { side } else { -side }) <= margin {
+                return Ok(false);
+            }
+            // The old moved plane must also be a supporting plane.
+            if support.moved && !support.vertices.contains(&id) && d.dot(n) >= -margin {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn check_faces(
     planes: &[Support],
     points: &Corners,
@@ -226,7 +274,17 @@ pub(super) fn retrim(
     for (id, at) in incident {
         points.insert(id, solve(topo.vertex(id)?.point(), &at, m, translating)?);
     }
-    check_faces(&planes, &points, translating)?;
+    if let Err(err) = check_faces(&planes, &points, translating) {
+        if translating
+            && selected.len() == 1
+            && excludes_material(topo, solid, &planes, &points, translation(m))?
+        {
+            return Err(super::invalid(
+                "translated support excludes the whole solid",
+            ));
+        }
+        return Err(err);
+    }
     check_edges(topo, solid, &points, translating)?;
     for (&id, path) in &points {
         topo.vertex_mut(id)?.set_point(path.end);
