@@ -849,7 +849,7 @@ pub(super) fn heal_cylinder_sphere_band(
         crate::replace_surface::register_fresh_pcurves_where(
             topo,
             &[wall, sphere_face],
-            |edge, face, _| stored.contains(&(edge.index(), face.index())),
+            &|edge, face, _| stored.contains(&(edge.index(), face.index())),
         )?;
     }
 

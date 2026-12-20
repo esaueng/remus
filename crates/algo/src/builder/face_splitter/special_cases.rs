@@ -2332,7 +2332,6 @@ pub(super) fn split_converted_wall_into_bands(
         }
         Some(rings)
     })();
-    let ring_scan = ring_scan;
     let Some(rings) = ring_scan else {
         if std::env::var("BK_WALLBAND").is_ok() {
             match &ring_decline {

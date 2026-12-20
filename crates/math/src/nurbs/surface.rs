@@ -3,6 +3,7 @@
 
 use crate::MathError;
 use crate::aabb::Aabb3;
+use crate::nurbs::PlainCache;
 use crate::nurbs::basis;
 use crate::nurbs::evaluator::SurfaceEvaluator;
 use crate::nurbs::generator::SurfaceGenerator;
@@ -32,15 +33,16 @@ pub struct NurbsSurface {
     /// common factor (e.g. 1e-300) cannot destabilize the perspective divide.
     /// The struct is immutable after construction, so the cache never goes
     /// stale; it is filled in `new` and lazily after deserialization.
+    /// Never dropped: it owns no memory (see [`PlainCache`]).
     #[cfg_attr(feature = "serde", serde(skip))]
-    max_weight: std::sync::OnceLock<f64>,
+    max_weight: PlainCache<f64>,
     /// Whether every weight carries the same bits, cached like `max_weight`.
     /// Then each normalized weight `w / max_weight` is exactly `1.0`, so the
     /// first-order solve may skip the per-term weight division and product
     /// without changing a bit (see [`Self::point_and_partials_with_spans`]).
     #[cfg_attr(feature = "serde", serde(skip))]
     #[cfg_attr(feature = "simd", allow(dead_code))]
-    uniform_weights: std::sync::OnceLock<bool>,
+    uniform_weights: PlainCache<bool>,
     /// Projection seed grids and the periodicity flags, built individually
     /// on first use and shared by clones (see [`Self::seed_grid`],
     /// [`Self::span_seed_grid`] and [`Self::is_periodic_u`]).
@@ -99,8 +101,21 @@ pub enum ExactForm {
 /// here it is not counted by memory estimates (about 3.3 KB for the coarse
 /// grid, at most 2.6 MB for the optional span grid, and under a hundred
 /// bytes for a surface that was only asked whether it is periodic).
+///
+/// The cell is emptied by its own `Drop` and never dropped itself, for the
+/// reason [`PlainCache`] gives: the surface's drop glue then has one shape
+/// in every crate.
 #[derive(Default)]
-struct SeedGridCache(std::sync::OnceLock<std::sync::Arc<ProjectionGrids>>);
+struct SeedGridCache(std::mem::ManuallyDrop<std::sync::OnceLock<std::sync::Arc<ProjectionGrids>>>);
+
+impl Drop for SeedGridCache {
+    // One out-of-line copy for every crate that drops a surface.
+    #[inline(never)]
+    fn drop(&mut self) {
+        // Releases the shared grids; the emptied cell owns nothing more.
+        drop(self.0.take());
+    }
+}
 
 #[derive(Default)]
 struct ProjectionGrids {
@@ -690,8 +705,8 @@ impl NurbsSurface {
             knots_v: knots_v.into(),
             control_points: control_points.into(),
             weights: weights.into(),
-            max_weight: std::sync::OnceLock::new(),
-            uniform_weights: std::sync::OnceLock::new(),
+            max_weight: PlainCache::default(),
+            uniform_weights: PlainCache::default(),
             seed_grid: SeedGridCache::default(),
             exact_form: None,
             generator: None,
@@ -726,8 +741,8 @@ impl NurbsSurface {
             knots_v: self.knots_v.clone(),
             control_points: control_points.into(),
             weights: self.weights.clone(),
-            max_weight: std::sync::OnceLock::new(),
-            uniform_weights: std::sync::OnceLock::new(),
+            max_weight: PlainCache::default(),
+            uniform_weights: PlainCache::default(),
             seed_grid: SeedGridCache::default(),
             // A new net is a new surface, whatever this one was.
             exact_form: None,
@@ -2512,6 +2527,23 @@ mod tests {
     }
 
     #[test]
+    fn dropping_surfaces_releases_their_shared_seed_grids() {
+        let surface = bicubic_surface();
+        let _ = SurfaceSeedGrid::for_surface_spans(&surface);
+        let _ = surface.seed_grid();
+        let grids = std::sync::Arc::clone(surface.seed_grid.0.get().expect("grids are built"));
+        let clone = surface.clone();
+        assert_eq!(std::sync::Arc::strong_count(&grids), 3);
+        drop(surface);
+        assert_eq!(std::sync::Arc::strong_count(&grids), 2);
+        drop(clone);
+        assert_eq!(std::sync::Arc::strong_count(&grids), 1);
+        assert!(grids.coarse.get().is_some() && grids.spans.get().is_some());
+        // A surface whose grids were never built drops cleanly too.
+        drop(bicubic_surface());
+    }
+
+    #[test]
     fn span_projection_grid_is_lazy_shared_and_geometry_neutral() {
         use crate::nurbs::projection::project_point_to_surface_with_grid;
 
@@ -3235,7 +3267,7 @@ mod weight_cache_tests {
     fn equality_ignores_the_cache_cell() {
         let a = rational_patch(0.5);
         let mut b = a.clone();
-        b.max_weight = std::sync::OnceLock::new();
+        b.max_weight = PlainCache::default();
         assert!(b.max_weight.get().is_none());
         assert_eq!(a, b);
         assert_eq!(a.max_weight().to_bits(), b.max_weight().to_bits());
@@ -4324,7 +4356,7 @@ mod exact_form_tests {
 mod borrowed_validation_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::Arc;
 
     fn raw() -> NurbsSurface {
         NurbsSurface {
@@ -4334,8 +4366,8 @@ mod borrowed_validation_tests {
             knots_v: Arc::new(vec![0., 0., 1., 1.]),
             control_points: Arc::new(vec![vec![Point3::new(0., 0., 0.); 2]; 2]),
             weights: Arc::new(vec![vec![1.; 2]; 2]),
-            max_weight: OnceLock::new(),
-            uniform_weights: OnceLock::new(),
+            max_weight: PlainCache::default(),
+            uniform_weights: PlainCache::default(),
             seed_grid: SeedGridCache::default(),
             exact_form: None,
             generator: None,
