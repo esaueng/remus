@@ -106,11 +106,14 @@ impl RidgeContinuations {
         let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
         let mut seen = BTreeSet::new();
         for chain in chains {
-            let ridges: BTreeSet<[FaceId; 2]> = chain
-                .iter()
-                .filter(|edge| selected.contains(edge))
-                .filter_map(|&edge| pair(edge))
-                .collect();
+            // Extend in place to avoid a separate bulk sort for pairs of handles.
+            let mut ridges = BTreeSet::new();
+            ridges.extend(
+                chain
+                    .iter()
+                    .filter(|edge| selected.contains(edge))
+                    .filter_map(|&edge| pair(edge)),
+            );
             for &edge in &chain {
                 if selected.contains(&edge) || !seen.insert(edge) {
                     continue;

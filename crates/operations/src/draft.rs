@@ -18,6 +18,7 @@
 //! construction above, and the group is re-filleted at its recorded radii
 //! against the tilted planes.
 
+use crate::boundary_evolution::CollectEntityMap;
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_math::tolerance::Tolerance;
@@ -331,7 +332,7 @@ fn draft_sharp_inner(
         .iter()
         .enumerate()
         .map(|(pos, f)| (f.index(), pos))
-        .collect();
+        .collect_entity_map();
 
     let mut drafted = vec![false; all_faces.len()];
     for f in draft_faces {

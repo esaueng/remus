@@ -7,6 +7,7 @@
 //! which is rejected unless the strict p-curve validator proves a full-interval
 //! error bound at the kernel's standard tolerance.
 
+use crate::boundary_evolution::CollectEntityKeys;
 use crate::boundary_evolution::CollectEntityMap;
 use remus_math::compact_sort::CompactSort;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1321,7 +1322,7 @@ fn heal_cylinder_plane_band_sphere_end_impl(
     let history_targets: BTreeSet<_> = boundary_history
         .iter()
         .filter_map(|(_, target)| *target)
-        .collect();
+        .collect_entity_keys();
     let live_targets: BTreeSet<_> = live_edges
         .iter()
         .map(|edge| EntityKey::edge(edge.index()))
@@ -1330,7 +1331,7 @@ fn heal_cylinder_plane_band_sphere_end_impl(
                 .iter()
                 .map(|vertex| EntityKey::vertex(vertex.index())),
         )
-        .collect();
+        .collect_entity_keys();
     if history_targets != live_targets {
         return Err(reconstruction(
             "sphere termination boundary history does not cover the exact result census",
