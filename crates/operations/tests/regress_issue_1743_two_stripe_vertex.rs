@@ -20,6 +20,8 @@
 //!   That is the ball tangent to the corner's three faces only when they meet
 //!   squarely, so a drafted corner left free edges, and the concave form was
 //!   never built exactly. The ball is now solved from the three planes.
+//!   On a complete rectangular pocket floor its station locates the
+//!   inset floor corner, where two cylinders meet without a ball patch.
 //! * A curved stripe's sections always put the ball in the material, so a
 //!   concave arc (a pocket floor running under a rounded wall corner) was
 //!   rolled on the wrong side.
@@ -491,32 +493,109 @@ fn plain_box_controls_keep_their_exact_results() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn pocket_floor_loop_rounds_its_concave_corners_with_ball_patches() {
-    for radius in [1.0, 0.3] {
+fn pocket_floor_loop_meets_on_ellipses_at_sharp_wall_corners() {
+    use remus_operations::classify::{
+        PointClassification::{Inside, Outside},
+        classify_points,
+    };
+
+    let tilted =
+        Mat4::translation(-12.2, 5.3, 8.6) * Mat4::rotation_y(0.43) * Mat4::rotation_x(-0.61);
+    for (radius, placement) in [
+        (1.0, Mat4::identity()),
+        (0.3, Mat4::identity()),
+        (1.2, tilted),
+    ] {
         let what = format!("pocket floor loop r{radius}");
         let mut topo = Topology::new();
         let body = pocket(&mut topo);
-        let floor = edges_at_z(&topo, body, 17.0);
+        let mut floor = edges_at_z(&topo, body, 17.0);
         assert_eq!(floor.len(), 4);
+        if placement == tilted {
+            transform_solid(&mut topo, body, &placement).unwrap();
+            floor.swap(0, 2);
+        }
         let rounded = fillet(&mut topo, body, &floor, radius, &what);
         assert_sound(&topo, body, rounded, &what);
-        // Four cylinders, four ball patches, and a ledge under each patch
-        // where the sharp wall corner resumes.
         assert_eq!(
             census(&topo, rounded),
-            kinds(&[("cylinder", 4), ("plane", 15), ("sphere", 4)]),
+            kinds(&[("cylinder", 4), ("plane", 11)]),
             "{what}"
         );
-        // Stripes set back one radius at both ends, plus four corner cubes
-        // less their ball octants. A concave fillet adds material.
-        let stripes = (2.0 * (40.0 + 30.0) - 8.0 * radius) * stripe_area(radius, PI / 2.0);
-        let corners = 4.0 * radius.powi(3) * (1.0 - PI / 6.0);
-        assert_close(
-            volume_change(&topo, body, rounded),
-            stripes + corners,
-            2e-3,
-            &what,
+        assert_eq!(
+            solid_edges(&topo, rounded)
+                .into_iter()
+                .filter(|&e| matches!(topo.edge(e).unwrap().curve(), EdgeCurve::Ellipse(_)))
+                .count(),
+            4
         );
+
+        // Each corner cube contributes r³/3: at height z the part left
+        // empty is a square of area r² - (r-z)². The remaining runs
+        // have constant cross-section.
+        let perimeter = 2.0 * (40.0 + 30.0);
+        let runs = perimeter - 8.0 * radius;
+        let added = runs * stripe_area(radius, PI / 2.0) + 4.0 * radius.powi(3) / 3.0;
+        assert_close(volume_change(&topo, body, rounded), added, 2e-3, &what);
+        let mass = measure::mass_properties(&topo, rounded).unwrap().mass;
+        let before = 80.0 * 60.0 * 20.0 - 40.0 * 30.0 * 3.0;
+        assert_close(mass - before, added, 2e-3, &what);
+        // A mitred end extends the run by r sin(t) along the quarter
+        // circle, adding r² of cylinder area. Remove both contact strips,
+        // counting the shared floor squares just once.
+        let area = |s| measure::solid_area_with_ruled_walls(&topo, s, 1e-4).unwrap();
+        let delta = runs * PI / 2.0 * radius + 8.0 * radius.powi(2) - 2.0 * perimeter * radius
+            + 4.0 * radius.powi(2);
+        let actual = area(rounded) - area(body);
+        assert!(
+            (actual - delta).abs() < 2e-3,
+            "{what}: area {actual}, expected {delta}"
+        );
+
+        // Halfway up, either wall adds material within (1 - √3/2) r.
+        // At 0.2 r from both walls the old spherical patch overfilled.
+        let probe = |x, y| {
+            placement.mul_point(Point3::new(
+                20.0 + x * radius,
+                15.0 + y * radius,
+                17.0 + 0.5 * radius,
+            ))
+        };
+        let points = [probe(0.2, 0.2), probe(0.1, 0.2), probe(0.2, 0.1)];
+        assert_eq!(
+            classify_points(&topo, rounded, &points, DEFLECTION, 1e-7).unwrap(),
+            [Outside, Inside, Inside]
+        );
+    }
+}
+
+#[test]
+fn pocket_floor_mitres_must_leave_room_for_the_inset_floor() {
+    let mut topo = Topology::new();
+    let body = make_box(&mut topo, 20.0, 20.0, 10.0).unwrap();
+    let tool = make_box(&mut topo, 10.0, 3.0, 8.0).unwrap();
+    transform_solid(&mut topo, tool, &Mat4::translation(5.0, 8.0, 3.0)).unwrap();
+    let pocket = boolean(&mut topo, BooleanOp::Cut, body, tool).unwrap();
+    let floor = edges_at_z(&topo, pocket, 3.0);
+    assert_eq!(floor.len(), 4);
+    let round = remus_operations::fillet::fillet_rolling_ball_propagate_g1;
+    let inset = round(&mut topo, pocket, &floor, 1.49).unwrap();
+    assert_sound(&topo, pocket, inset, "narrow inset floor");
+    assert_eq!(
+        solid_edges(&topo, inset)
+            .into_iter()
+            .filter(|&e| matches!(topo.edge(e).unwrap().curve(), EdgeCurve::Ellipse(_)))
+            .count(),
+        4
+    );
+    for r in [1.5, 1.6] {
+        let err = round(&mut topo, pocket, &floor, r).unwrap_err();
+        assert!(
+            matches!(&err, remus_operations::OperationsError::InvalidInput { reason }
+                if reason.starts_with("adjacent fillet strips overlap:")),
+            "{err:?}"
+        );
+        assert!(blend_ops::fillet_cascade(&mut topo, pocket, &floor, r).is_err());
     }
 }
 
