@@ -724,6 +724,13 @@ fn outer_components_materially_overlap(
                 for (probe_ci, surface_ci, surface_box) in [(*ci_a, *ci_b, b), (*ci_b, *ci_a, a)] {
                     let diag = (surface_box.max - surface_box.min).length();
                     let deflection = (diag / 200.0).max(1e-4);
+                    // A vertex both components use is where they touch: it
+                    // lies on the other's surface, so its ray parity reads
+                    // only which side the fixed ray leaves by (one of two
+                    // equal cylinders' halves, touching at the section's two
+                    // tangent points, read as overlapping in one operand
+                    // order and not the other). Every other vertex is probed.
+                    let shared = component_vertex_indices(topo, &components[surface_ci])?;
                     let mut probes = Vec::new();
                     for &fid in &components[probe_ci] {
                         let face = topo.face(fid)?;
@@ -731,7 +738,11 @@ fn outer_components_materially_overlap(
                             .chain(face.inner_wires().iter().copied())
                         {
                             for oe in topo.wire(wid)?.edges() {
-                                probes.push(topo.vertex(topo.edge(oe.edge())?.start())?.point());
+                                let vid = topo.edge(oe.edge())?.start();
+                                if shared.binary_search(&vid.index()).is_ok() {
+                                    continue;
+                                }
+                                probes.push(topo.vertex(vid)?.point());
                             }
                         }
                     }
@@ -2901,6 +2912,27 @@ fn component_encloses_any_point_in_mesh_box(
         }
     }
     Some(crossings.into_iter().any(|count| count % 2 == 1))
+}
+
+/// The arena indices of every vertex on `faces`' wires, sorted and unique.
+fn component_vertex_indices(
+    topo: &Topology,
+    faces: &[FaceId],
+) -> Result<Vec<usize>, crate::OperationsError> {
+    let mut indices = Vec::new();
+    for &fid in faces {
+        let face = topo.face(fid)?;
+        for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            for oe in topo.wire(wid)?.edges() {
+                let edge = topo.edge(oe.edge())?;
+                indices.push(edge.start().index());
+                indices.push(edge.end().index());
+            }
+        }
+    }
+    indices.compact_sort_unstable();
+    indices.dedup();
+    Ok(indices)
 }
 
 /// Any vertex position on `faces`, for use as a probe point.

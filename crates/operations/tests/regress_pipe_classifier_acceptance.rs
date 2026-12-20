@@ -336,11 +336,9 @@ fn cylinder_far_off_the_origin_under_a_barely_tilted_cap() {
 
 /// Plain capped cylinders and frustums, upright and tilted, at three scales
 /// and off the origin, still take their pipe models: their caps' normals are
-/// the axis exactly, or within the few ulps a rigid transform leaves. The
-/// one exception is a solid both tilted and moved far off the origin (scale
-/// 1e3 here): the transform turns its stored axis by about 2500 ε against
-/// the caps' normals, past what the pipe models accept, and it takes the
-/// convex model instead (#2056).
+/// the axis exactly, or within the few ulps a rigid transform leaves. This
+/// includes the large translated models whose axes previously lost precision
+/// against their cap normals and had to fall back to the convex model.
 #[test]
 fn plain_cylinders_and_frustums_keep_their_pipe_models() {
     let tilt = Mat4::rotation_x(0.3) * Mat4::rotation_y(-0.7);
@@ -357,19 +355,14 @@ fn plain_cylinders_and_frustums_keep_their_pipe_models() {
                     translate(&mut topo, solid, offset.map(|c| c * s));
                 }
                 let label = format!("scale {s}, offset {offset:?}, tilted {tilted}");
-                let declined = tilted && s > 1.0 && offset.iter().any(|c| c.abs() > 0.0);
                 assert_eq!(
                     model_name(try_build_analytic_classifier(&topo, cylinder).as_ref()),
-                    if declined {
-                        "convex analytic"
-                    } else {
-                        "cylinder"
-                    },
+                    "cylinder",
                     "{label}"
                 );
                 assert_eq!(
                     model_name(try_build_analytic_classifier(&topo, cone).as_ref()),
-                    if declined { "convex analytic" } else { "cone" },
+                    "cone",
                     "{label}"
                 );
                 if !tilted {

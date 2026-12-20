@@ -197,6 +197,70 @@ fn ray_segment_param(origin: Point2, dir: Vec2, s0: Point2, s1: Point2) -> Optio
     }
 }
 
+/// Moves a sample of a periodic lateral wall (cylinder, cone) off its
+/// bounding circles: a `p` within 5% of the loop's axial range of either
+/// extreme goes to the axial middle at the same `u`.
+///
+/// That middle lies between the two bounding circles of a band, but a loop
+/// whose bound is not one circle (the section of two equal crossing
+/// cylinders, a `W` of ellipse arcs above a rim) can reach it at a vertex,
+/// and a sample there is on the other operand's surface, so the classifier
+/// reads it either side. When the middle is not clear inside the loop, the
+/// middle of the loop's chord along `u = p.u` through `p` is taken instead,
+/// if that one is; otherwise the middle, as before.
+pub(super) fn axial_middle_sample(p: Point2, loop_pts: &[Point2]) -> Point2 {
+    if loop_pts.is_empty() {
+        return p;
+    }
+    let v_min = loop_pts.iter().map(|q| q.y()).fold(f64::INFINITY, f64::min);
+    let v_max = loop_pts
+        .iter()
+        .map(|q| q.y())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let range = v_max - v_min;
+    if range > 1e-9 {
+        let margin = 0.05 * range;
+        if p.y() < v_min + margin || p.y() > v_max - margin {
+            let middle = Point2::new(p.x(), 0.5 * (v_min + v_max));
+            let eps = boundary_eps(loop_pts);
+            let clear = |q: Point2| {
+                point_in_polygon_2d(q, loop_pts) && distance_to_polygon_boundary(q, loop_pts) > eps
+            };
+            if clear(middle) {
+                return middle;
+            }
+            return vertical_chord_midpoint(p, loop_pts)
+                .filter(|&q| clear(q))
+                .unwrap_or(middle);
+        }
+    }
+    p
+}
+
+/// The middle of the stretch of the line `u = p.u` between the loop's
+/// nearest crossings below and above `p`, or `None` when it meets no
+/// crossing on one side.
+fn vertical_chord_midpoint(p: Point2, loop_pts: &[Point2]) -> Option<Point2> {
+    let n = loop_pts.len();
+    let (mut below, mut above) = (f64::NEG_INFINITY, f64::INFINITY);
+    for i in 0..n {
+        let a = loop_pts[i];
+        let b = loop_pts[(i + 1) % n];
+        // Half-open in `u`, as in `point_in_polygon_2d`, so a line through
+        // a vertex counts it once.
+        if (a.x() > p.x()) == (b.x() > p.x()) {
+            continue;
+        }
+        let v = (b.y() - a.y()) * (p.x() - a.x()) / (b.x() - a.x()) + a.y();
+        if v <= p.y() {
+            below = below.max(v);
+        } else {
+            above = above.min(v);
+        }
+    }
+    (below.is_finite() && above.is_finite()).then(|| Point2::new(p.x(), 0.5 * (below + above)))
+}
+
 /// Scale-aware boundary tolerance for a 2D loop: a small fraction of the
 /// loop's bounding-box diagonal, floored to avoid collapsing to zero for
 /// degenerate inputs.
@@ -443,6 +507,49 @@ mod tests {
         assert!(interior.x() > 0.5 && interior.x() < 9.5);
         assert!(interior.y() > 0.5 && interior.y() < 9.5);
         assert!(point_in_polygon_2d(interior, &pts));
+    }
+
+    /// A band between two bounding circles: a sample on the lower circle
+    /// goes to the axial middle, as it always has.
+    #[test]
+    fn axial_middle_sample_centres_a_band_sample() {
+        use std::f64::consts::TAU;
+        let band = [
+            Point2::new(0.0, 0.0),
+            Point2::new(TAU, 0.0),
+            Point2::new(TAU, 4.0),
+            Point2::new(0.0, 4.0),
+        ];
+        let p = axial_middle_sample(Point2::new(1.0, 1e-4), &band);
+        assert_eq!((p.x(), p.y()), (1.0, 2.0));
+        let clear = Point2::new(1.0, 1.0);
+        let q = axial_middle_sample(clear, &band);
+        assert_eq!((q.x(), q.y()), (1.0, 1.0));
+    }
+
+    /// The wall of one of two equal cylinders crossing at right angles,
+    /// below the section: a rim, the seam and a `W` of ellipse arcs whose
+    /// middle vertex lies at the axial middle of the loop. A sample just
+    /// above the rim under that vertex used to be moved onto it, a point of
+    /// the other cylinder's wall, and the wall piece was dropped from the
+    /// union (seed 37 of the far-from-origin equal cylinders). It now goes
+    /// to the middle of the chord below the vertex.
+    #[test]
+    fn axial_middle_sample_keeps_off_a_reflex_vertex_at_the_middle() {
+        use std::f64::consts::PI;
+        let w = [
+            Point2::new(0.0, 0.0),
+            Point2::new(2.0 * PI, 0.0),
+            Point2::new(2.0 * PI, 1.0),
+            Point2::new(1.5 * PI, 2.0),
+            Point2::new(PI, 1.0),
+            Point2::new(0.5 * PI, 2.0),
+            Point2::new(0.0, 1.0),
+        ];
+        let p = axial_middle_sample(Point2::new(PI, 1e-4), &w);
+        assert_eq!((p.x(), p.y()), (PI, 0.5));
+        assert!(point_in_polygon_2d(p, &w));
+        assert!(distance_to_polygon_boundary(p, &w) > boundary_eps(&w));
     }
 
     #[test]

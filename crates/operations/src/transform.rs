@@ -1639,8 +1639,8 @@ pub(crate) fn transform_face_surface_recorded(
                 let new_sph = remus_math::surfaces::SphericalSurface::with_frame(
                     new_center,
                     sph_clone.radius() * sx,
-                    transform_sphere_direction(matrix, sph_clone.z_axis())?,
-                    transform_sphere_direction(matrix, sph_clone.x_axis())?,
+                    linear_direction(matrix, sph_clone.z_axis())?,
+                    linear_direction(matrix, sph_clone.x_axis())?,
                 )?;
                 // The moved frame is kept, so only a reflection (which
                 // rebuilds `y = z × x` on the other side) negates `u`.
@@ -2115,21 +2115,28 @@ fn sampled_transformed_nurbs(
     Ok(nurbs)
 }
 
-/// Transforms a direction vector by applying the matrix and subtracting the
-/// translation component, then normalizing.
+/// Bound a placed direction against the normalized linear image. Keep the
+/// historical point difference when it agrees to roundoff: those low bits
+/// also determine seam and intersection choices on existing models. When
+/// the translation costs more precision, or erases the direction entirely,
+/// use the linear image, just as for a sphere's equator.
 fn transform_direction(matrix: &Mat4, dir: Vec3) -> Result<Vec3, crate::OperationsError> {
+    let linear = linear_direction(matrix, dir)?;
     let origin = matrix.mul_point(remus_math::vec::Point3::new(0.0, 0.0, 0.0));
     let tip = matrix.mul_point(remus_math::vec::Point3::new(dir.x(), dir.y(), dir.z()));
-    let raw = Vec3::new(
-        tip.x() - origin.x(),
-        tip.y() - origin.y(),
-        tip.z() - origin.z(),
-    );
-    Ok(raw.normalize()?)
+    // Compare unit vectors, independent of the map's scale. Eight machine
+    // epsilons cover the few rounded operations of a normalized 3D product,
+    // not an allowance proportional to the placement.
+    if let Ok(placed) = (tip - origin).normalize()
+        && (placed - linear).length() <= 8.0 * f64::EPSILON
+    {
+        return Ok(placed);
+    }
+    Ok(linear)
 }
 
-/// Keep a native sphere frame aligned with its equatorial circle after placement.
-fn transform_sphere_direction(matrix: &Mat4, dir: Vec3) -> Result<Vec3, crate::OperationsError> {
+/// Linear image, also used directly to keep a sphere aligned with its equator.
+fn linear_direction(matrix: &Mat4, dir: Vec3) -> Result<Vec3, crate::OperationsError> {
     // Directions use only the linear part, as in the analytic curve writer.
     // Subtracting translated points loses unit-axis precision at large offsets.
     let m = &matrix.0;
