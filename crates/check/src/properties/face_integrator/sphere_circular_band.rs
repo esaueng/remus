@@ -1,6 +1,8 @@
-//! A spherical band between two nested circular sections. Each directed
+//! Spherical patches bounded by circular sections. Each directed
 //! section defines a cap in its own frame. Subtracting those caps keeps the
 //! horizontal flux of a tilted rim, even when its latitude barely varies.
+//! For arcs meeting at corners and rims split across edges, `circular_patch`
+//! instead integrates polynomial moments on the oriented boundary.
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
@@ -369,4 +371,316 @@ impl Band {
         }
         acc.finish(sign)
     }
+}
+
+/// A directed circle arc on the unit sphere. Increasing angle about `axis`
+/// keeps the face to the left. Splits of one arc may change the seam.
+struct Arc {
+    axis: Vec3,
+    height: f64,
+    radial: f64,
+    start: Vec3,
+    sweep: f64,
+}
+
+impl Arc {
+    fn point(&self, angle: f64) -> Vec3 {
+        let (s, c) = angle.sin_cos();
+        self.axis * self.height + (self.start * c + self.axis.cross(self.start) * s) * self.radial
+    }
+
+    fn same_circle(&self, other: &Self) -> bool {
+        (self.axis - other.axis).length() <= 64.0 * f64::EPSILON
+            && (self.height - other.height).abs() <= 64.0 * f64::EPSILON
+    }
+
+    // Unit-sphere height on the left of this complete rim. The
+    // radius retains the small difference from the pole.
+    fn cap_height(&self) -> f64 {
+        if self.height > 0.0 {
+            self.radial * self.radial / (1.0 + self.height)
+        } else {
+            1.0 - self.height
+        }
+    }
+
+    fn full(&self) -> bool {
+        (self.sweep - TAU).abs() <= 128.0 * f64::EPSILON * TAU
+    }
+}
+
+/// Read at most two contiguous circle runs. Check the actual evaluation
+/// axes, the entire carrier and both ends of each directed native domain in
+/// sphere-local coordinates. A vertex tolerance alone cannot certify a join.
+fn arcs(
+    topo: &Topology,
+    wire: WireId,
+    sphere: &SphericalSurface,
+    roundoff: f64,
+) -> Option<Vec<Arc>> {
+    let wire = topo.wire(wire).ok()?;
+    let edges = wire.edges();
+    if !wire.is_closed() || edges.is_empty() {
+        return None;
+    }
+    let scale = sphere.radius().recip();
+    let mut runs: Vec<Arc> = Vec::new();
+    for (i, oe) in edges.iter().enumerate() {
+        let edge = topo.edge(oe.edge()).ok()?;
+        let next = &edges[(i + 1) % edges.len()];
+        if oe.oriented_end(edge) != next.oriented_start(topo.edge(next.edge()).ok()?) {
+            return None;
+        }
+        let EdgeCurve::Circle(c) = edge.curve() else {
+            return None;
+        };
+        let (a, b) = edge.strict_domain().ok()?;
+        let (a, b) = if oe.is_forward() { (a, b) } else { (b, a) };
+        let (u, v) = (c.u_axis(), c.v_axis());
+        let axis = u.cross(v).normalize().ok()? * (b - a).signum();
+        let centre = (c.center() - sphere.center()) * scale;
+        // Recover the larger coordinate from the smaller one. Close to a
+        // pole one ulp in the axial offset can exceed the entire join
+        // budget after conversion to a small radius. Check the adjustment
+        // against the stored circle in the original length scale below.
+        let axial = centre.dot(axis);
+        let rho = c.radius() * scale;
+        let (height, radial) = if axial.abs() > FRAC_1_SQRT_2 {
+            (((1.0 - rho) * (1.0 + rho)).sqrt().copysign(axial), rho)
+        } else {
+            (axial, ((1.0 - axial) * (1.0 + axial)).sqrt())
+        };
+        let frame_error = (u.dot(u) - 1.0).abs() + (v.dot(v) - 1.0).abs() + 2.0 * u.dot(v).abs();
+        let departure = centre.cross(axis).length() + (radial - rho).abs() + (height - axial).abs();
+        if !(radial > 0.0 && frame_error <= 64.0 * f64::EPSILON && departure <= roundoff) {
+            return None;
+        }
+        let (s, c) = a.sin_cos();
+        let arc = Arc {
+            axis,
+            height,
+            radial,
+            start: (u * c + v * s).normalize().ok()?,
+            sweep: (b - a).abs(),
+        };
+        if !arc.sweep.is_finite() || arc.sweep <= 0.0 {
+            return None;
+        }
+        for (t, id) in [
+            (0.0, oe.oriented_start(edge)),
+            (arc.sweep, oe.oriented_end(edge)),
+        ] {
+            let vertex = (topo.vertex(id).ok()?.point() - sphere.center()) * scale;
+            let gap = (vertex - arc.point(t)).length();
+            if !gap.is_finite() || gap > roundoff {
+                return None;
+            }
+        }
+        if let Some(last) = runs.last_mut().filter(|r| r.same_circle(&arc)) {
+            last.sweep += arc.sweep;
+        } else {
+            if runs.len() == 3 {
+                return None;
+            }
+            runs.push(arc);
+        }
+    }
+    if runs.len() == 3 && runs[0].same_circle(&runs[2]) {
+        let last = runs.pop()?;
+        runs[0].start = last.start;
+        runs[0].sweep += last.sweep;
+    }
+    for (i, arc) in runs.iter().enumerate() {
+        let next = &runs[(i + 1) % runs.len()];
+        if (arc.point(arc.sweep) - next.point(0.0)).length() > 2.0 * roundoff {
+            return None;
+        }
+    }
+    Some(runs)
+}
+
+/// A complete circle, two transverse circular arcs enclosing a disk, or
+/// two disjoint nested rings. Gauss–Bonnet gives the area of the disk as
+/// 2π less the exterior turns and the integrated geodesic curvature
+/// (height times sweep on each oriented circle). A band has Euler
+/// characteristic zero. No longitude chart or pole choice is involved.
+pub(super) fn circular_patch(
+    topo: &Topology,
+    face: &Face,
+    sphere: &SphericalSurface,
+    rule: IntegrationRule<'_>,
+    sign: f64,
+    area_only: bool,
+) -> Option<FaceContribution> {
+    let radius = sphere.radius();
+    let placement = sphere.center().0.iter().fold(radius, |m, x| m.max(x.abs()));
+    let roundoff = (32.0 * f64::EPSILON * placement / radius).min(1e-10);
+    let mut boundary = arcs(topo, face.outer_wire(), sphere, roundoff)?;
+    let area = match (boundary.as_slice(), face.inner_wires()) {
+        ([rim], []) if rim.full() => {
+            // Preserve the existing latitude rule for aligned rings.
+            if rim.axis.cross(sphere.z_axis()).length() <= 64.0 * f64::EPSILON {
+                return None;
+            }
+            TAU * rim.cap_height()
+        }
+        ([a, b], []) => {
+            // Two distinct transverse intersections and less than one turn
+            // per arc imply a simple loop. Exclude nearly tangent corners.
+            if a.sweep >= TAU || b.sweep >= TAU || (a.point(0.0) - b.point(0.0)).length() < 1e-6 {
+                return None;
+            }
+            let turn = |from: &Arc, to: &Arc| {
+                let p = to.point(0.0);
+                let u = from.axis.cross(p);
+                let v = to.axis.cross(p);
+                let sin = u.cross(v).dot(p);
+                (sin.abs() > 1e-6 * from.radial * to.radial).then(|| sin.atan2(u.dot(v)))
+            };
+            // The two intersections lie on opposite sides of the plane
+            // of the axes. Exchanging the roles of the axes at the other
+            // vertex therefore gives turns of the same sign.
+            let (ab, ba) = (turn(a, b)?, turn(b, a)?);
+            if ab * ba <= 0.0 {
+                return None;
+            }
+            TAU - ab - ba - a.height * a.sweep - b.height * b.sweep
+        }
+        ([outer], [hole]) if outer.full() => {
+            // The dedicated band rule owns single-edge pairs, including
+            // its disk-defect and thin-band decisions.
+            if topo.wire(face.outer_wire()).ok()?.edges().len() == 1
+                && topo.wire(*hole).ok()?.edges().len() == 1
+            {
+                return None;
+            }
+            let mut inner = arcs(topo, *hole, sphere, roundoff)?;
+            let [rim] = inner.as_slice() else { return None };
+            let separation = outer.axis.cross(rim.axis).length();
+            let alignment = -outer.axis.dot(rim.axis);
+            if !rim.full()
+                || separation <= 64.0 * f64::EPSILON
+                || -alignment >= -rim.height - 64.0 * roundoff
+                || -rim.height * alignment - rim.radial * separation
+                    <= outer.height + 64.0 * roundoff
+            {
+                return None;
+            }
+            // The two oriented caps overlap in the band. Subtract
+            // the complementary cap from the smaller cap to avoid
+            // subtracting nearly complete turns near either pole.
+            let (small, large) = if outer.height >= rim.height {
+                (outer, rim)
+            } else {
+                (rim, outer)
+            };
+            let width = if small.height > 0.0 {
+                small.cap_height() - large.radial * large.radial / (1.0 - large.height)
+            } else {
+                -outer.height - rim.height
+            };
+            boundary.append(&mut inner);
+            TAU * width
+        }
+        _ => return None,
+    };
+    // A small lens loses accuracy twice: the turn and curvature sums
+    // almost cancel, then the area and flux terms cancel in the volume.
+    // On the unit sphere a cap of height h has solid angle TAU*h and
+    // volume PI*h²*(1-h/3). The direction of a short rim is sensitive
+    // to position errors divided by its radius. Keep that noise three
+    // orders below h², or defer to the existing local integration frame.
+    // Use the same screen for the complementary patch and area queries.
+    let mut margin = (1e5 * roundoff).max(1e-6);
+    if let [a, b] = boundary.as_slice()
+        && face.inner_wires().is_empty()
+    {
+        margin = margin.max(TAU * (1e3 * roundoff / a.radial.min(b.radial)).sqrt());
+    }
+    if !(margin..2.0 * TAU - margin).contains(&area) {
+        return None;
+    }
+    let mut acc = Accumulator {
+        area: area * radius * radius,
+        ..Accumulator::default()
+    };
+    if !area_only {
+        let offset = sphere.center() - rule.reference;
+        let moments = boundary_moments(&boundary, area);
+        let flux = if boundary.len() == 1 || !face.inner_wires().is_empty() {
+            // Each complete rim contributes its signed projected disk.
+            boundary.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, rim| {
+                sum + rim.axis * (PI * (rim.radial * radius).powi(2))
+            })
+        } else {
+            moments[0][0] * (radius * radius)
+        };
+        acc.vol = radius.mul_add(acc.area, offset.dot(flux)) / 3.0;
+        rule.record_flux(flux * sign);
+        if rule.moments == MomentRequest::Full {
+            let centroid = offset * acc.area + flux * radius;
+            [acc.cx, acc.cy, acc.cz] = centroid.0;
+            // Same divergence primitives as accumulate_normal, expanded
+            // about the sphere centre: p_i = offset_i + R n_i.
+            let first = |i: usize| {
+                let [m1, m2, m3, _] = moments[i].map(|m| m.0[i]);
+                let x = offset.0[i];
+                (x * x * m1 + 2.0 * x * radius * m2 + radius * radius * m3) * radius * radius * 0.5
+            };
+            let second = |i: usize, j: usize| {
+                let [_, m2, m3, m4] = moments[i].map(|m| m.0[j]);
+                let x = offset.0[i];
+                offset.0[j] * first(i)
+                    + (x * x * m2 + 2.0 * x * radius * m3 + radius * radius * m4)
+                        * radius.powi(3)
+                        * 0.5
+            };
+            [acc.mx, acc.my, acc.mz] = [0, 1, 2].map(first);
+            [acc.qxx, acc.qyy, acc.qzz] = [0, 1, 2].map(|i| second(i, i) * (2.0 / 3.0));
+            acc.qxy = second(0, 1);
+            acc.qxz = second(0, 2);
+            acc.qyz = second(1, 2);
+        }
+    }
+    Some(acc.finish(sign))
+}
+
+/// Unit-sphere integrals of n_i^k n for k = 0..3. For homogeneous f of
+/// degree d, Δ_S f = Δ f − d(d+1) f. Integrate on the sphere patch and
+/// replace Δ_S f by its boundary derivative in the outward conormal
+/// dn × n. The remaining Euclidean Laplacian lowers the degree by two.
+fn boundary_moments(boundary: &[Arc], area: f64) -> [[Vec3; 4]; 3] {
+    let mut m = [[Vec3::new(0.0, 0.0, 0.0); 4]; 3];
+    for arc in boundary {
+        // Trigonometric polynomials through harmonic four. On at most
+        // π/2 the order-12 Gauss remainder for each mode is below 1e-18.
+        let pieces = (arc.sweep / (PI * 0.5)).ceil() as usize;
+        let half = 0.5 * arc.sweep / pieces as f64;
+        for piece in 0..pieces {
+            for g in gauss_legendre_points(12) {
+                let n = arc.point((2.0 * piece as f64 + 1.0 + g.x) * half);
+                // Negative outward conormal, including arc length.
+                let w = (arc.axis - n * arc.height) * (g.w * half);
+                for (i, row) in m.iter_mut().enumerate() {
+                    let x = n.0[i];
+                    let d = n * w.0[i];
+                    row[0] += w;
+                    row[1] += w * x + d;
+                    row[2] += (w * x + d * 2.0) * x;
+                    row[3] += (w * x + d * 3.0) * (x * x);
+                }
+            }
+        }
+    }
+    // Δ(n_i^k n_j) = k(k−1) n_i^(k−2) n_j + 2k δ_ij n_i^(k−1).
+    for (i, row) in m.iter_mut().enumerate() {
+        row[0] = row[0] * 0.5;
+        row[1].0[i] += 2.0 * area;
+        row[1] = row[1] * (1.0 / 6.0);
+        row[2].0[i] += 4.0 * row[0].0[i];
+        row[2] = (row[2] + row[0] * 2.0) * (1.0 / 12.0);
+        row[3].0[i] += 6.0 * row[1].0[i];
+        row[3] = (row[3] + row[1] * 6.0) * (1.0 / 20.0);
+    }
+    m
 }
