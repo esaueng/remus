@@ -19,7 +19,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, TAU};
 // subtraction tails: even a resolved off-axis shift can disappear
 // entirely from a coordinate difference against a distant origin.
 // Use the supplied direction before normalization rounds its ratios.
-fn axis_distance(p: Point3, origin: Point3, direction: Vec3) -> f64 {
+pub(super) fn axis_distance(p: Point3, origin: Point3, direction: Vec3) -> f64 {
     let delta = p - origin;
     let tail = Vector(std::array::from_fn(|i| {
         let b = p.0[i] - delta.0[i];
@@ -74,11 +74,26 @@ pub(super) fn plan(
     direction: Vec3,
 ) -> Result<Option<Segment>, crate::OperationsError> {
     let f = topo.face(face)?;
+    if !f.inner_wires().is_empty() {
+        return Ok(None);
+    }
+    wire_plan(topo, face, f.outer_wire(), origin, direction)
+}
+
+/// [`plan`] for one wire of `face`, read as a profile on its own.
+pub(super) fn wire_plan(
+    topo: &Topology,
+    face: FaceId,
+    wire: remus_topology::wire::WireId,
+    origin: Point3,
+    direction: Vec3,
+) -> Result<Option<Segment>, crate::OperationsError> {
+    let f = topo.face(face)?;
     let FaceSurface::Plane { normal, d } = f.surface() else {
         return Ok(None);
     };
-    let wire = topo.wire(f.outer_wire())?;
-    if !f.inner_wires().is_empty() || !wire.is_closed() {
+    let wire = topo.wire(wire)?;
+    if !wire.is_closed() {
         return Ok(None);
     }
     let edges = wire.edges();
@@ -312,15 +327,25 @@ pub(super) fn try_segment(
     origin: Point3,
     direction: Vec3,
 ) -> Result<Option<SolidId>, crate::OperationsError> {
-    let Some(Segment {
+    let Some(segment) = plan(topo, face, origin, direction)? else {
+        return Ok(None);
+    };
+    let faces = segment_faces(topo, segment)?;
+    let shell = topo.add_shell(Shell::new(faces)?);
+    Ok(Some(topo.add_solid(Solid::new(shell, vec![]))))
+}
+
+/// The four faces of a planned segment's full turn.
+pub(super) fn segment_faces(
+    topo: &mut Topology,
+    segment: Segment,
+) -> Result<Vec<FaceId>, crate::OperationsError> {
+    let Segment {
         lo,
         hi,
         profile,
         axis,
-    }) = plan(topo, face, origin, direction)?
-    else {
-        return Ok(None);
-    };
+    } = segment;
     // Rotate about the qualified chord locally. Subtracting the remote
     // axis origin again would lose low bits of every interior control.
     let low = topo.vertex(lo)?.point();
@@ -385,6 +410,5 @@ pub(super) fn try_segment(
         )?);
         faces.push(topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface))));
     }
-    let shell = topo.add_shell(Shell::new(faces)?);
-    Ok(Some(topo.add_solid(Solid::new(shell, vec![]))))
+    Ok(faces)
 }
