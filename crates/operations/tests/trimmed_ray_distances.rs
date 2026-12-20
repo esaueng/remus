@@ -741,6 +741,91 @@ fn a_narrow_knot_span_is_never_replaced_by_an_unqualified_chord() {
 }
 
 #[test]
+fn a_planar_trim_reads_only_the_poles_its_span_uses() {
+    // A carrier leaving the plane by 5 at both ends, cut to its planar
+    // middle: the linear trim uses poles 1..=3, the quadratic 1..=4. One
+    // ulp further either way reaches an off-plane pole and is refused.
+    let lift = |p: Point3| p + Z * 5.;
+    let linear = (
+        1,
+        vec![0., 0., 0.25, 0.5, 0.75, 1., 1.],
+        vec![
+            lift(xy(-1., -1.)),
+            xy(-1., 0.),
+            xy(0., 1.),
+            xy(1., 0.),
+            lift(xy(1., -1.)),
+        ],
+        // Inside the triangle, beside its slanted sides, below its chord.
+        [
+            ((0., 0.5), true),
+            ((0.5, 0.5 - 1e-9), true),
+            ((0.5, 0.5 + 1e-9), false),
+            ((0., -1e-9), false),
+        ],
+    );
+    // The arch runs from (-1, 1/2) up to (0, 1) and down to (1, 1/2).
+    let quadratic = (
+        2,
+        vec![0., 0., 0., 0.25, 0.5, 0.75, 1., 1., 1.],
+        vec![
+            lift(xy(-2., 0.)),
+            xy(-1., 0.),
+            xy(-1., 1.),
+            xy(1., 1.),
+            xy(1., 0.),
+            lift(xy(2., 0.)),
+        ],
+        [
+            ((0., 0.75), true),
+            ((0., 1. - 1e-9), true),
+            ((0., 1. + 1e-9), false),
+            ((0., 0.5 - 1e-9), false),
+        ],
+    );
+    // Unequal positive weights reparameterize each straight leg
+    // without changing the triangular region.
+    for ((degree, knots, poles, probes), weighted) in [linear.clone(), quadratic, linear]
+        .into_iter()
+        .zip([false, false, true])
+    {
+        let mut weights = vec![1.; poles.len()];
+        if weighted {
+            weights[2] = 2.;
+        }
+        let curve = NurbsCurve::new(degree, knots, poles, weights).unwrap();
+        let rays = probes.map(|((x, y), _)| (xy(x, y) - Z, Z));
+        for (trim, reverse) in [((0.25, 0.75), false), ((0.75, 0.25), true)] {
+            let mut topo = Topology::new();
+            let carrier = EdgeCurve::NurbsCurve(curve.clone());
+            let wire = segment_wire(&mut topo, carrier, trim, reverse);
+            let patch = flat_patch(&mut topo, wire);
+            let hits = solid_ray_distances(&topo, patch, &rays).unwrap();
+            for (hit, (_, inside)) in hits.iter().zip(probes) {
+                check(hit, if inside { &[1.] } else { &[] });
+            }
+            let id = topo.wire(wire).unwrap().edges()[0].edge();
+            for wider in [(0.25_f64.next_down(), 0.75), (0.25, 0.75_f64.next_up())] {
+                // Preserve the stored sense so a mismatched endpoint
+                // cannot mask a missing off-plane pole.
+                let wider = if reverse { (wider.1, wider.0) } else { wider };
+                for (u, v) in [(trim.0, wider.0), (trim.1, wider.1)] {
+                    assert!((curve.evaluate(u) - curve.evaluate(v)).length() < 1e-10);
+                }
+                topo.edge_mut(id).unwrap().set_trim(Some(wider));
+                let refusal = solid_ray_distances(&topo, patch, &rays).unwrap_err();
+                assert!(
+                    refusal
+                        .to_string()
+                        .contains("unresolved planar trim placement"),
+                    "degree {degree} trim {wider:?}: {refusal}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn intersecting_balls_clip_both_sides_of_the_lens() {
     let mut topo = Topology::new();
     let a = make_sphere(&mut topo, 5., 8).unwrap();
@@ -2508,6 +2593,76 @@ fn wider_crease_round_meets_only_its_own_spindle_sheet() {
                 check(&hits[0], &[50. - z, 50. - floor]);
                 check(&hits[1], &[floor + 10., z + 10.]);
             }
+        }
+    }
+}
+
+#[test]
+fn near_equal_crease_round_walls_keep_their_shared_rail_trims() {
+    // A second round only 1.000001 times the earlier rounds' 2 rebuilds
+    // them as one band walked round the crease. Its contact on each wall
+    // is a trim of one rail that leaves that wall beyond the trim. Each
+    // wall, read alone, hits exactly over its rectangle 2 <= z <= 10 and
+    // beside the round, and misses below its trimmed rail and past it.
+    let rr = 2.000_002;
+    let mut topo = Topology::new();
+    let solid = crease_round(&mut topo, true, rr);
+    let mut walls = Vec::new();
+    for f in solid_faces(&topo, solid).unwrap() {
+        let face = topo.face(f).unwrap();
+        let FaceSurface::Plane { normal, d } = *face.surface() else {
+            continue;
+        };
+        let rail = topo
+            .wire(face.outer_wire())
+            .unwrap()
+            .edges()
+            .iter()
+            .any(|oe| {
+                let edge = topo.edge(oe.edge()).unwrap();
+                let EdgeCurve::NurbsCurve(n) = edge.curve() else {
+                    return false;
+                };
+                edge.strict_domain().unwrap() != n.domain()
+                    && n.control_points()
+                        .iter()
+                        .any(|p| (Vec3::new(p.x(), p.y(), p.z()).dot(normal) - d).abs() > 1e-3)
+            });
+        if rail {
+            walls.push((f, normal));
+        }
+    }
+    assert_eq!(walls.len(), 2, "{walls:?}");
+    for (f, normal) in walls {
+        // The wall's in-plane coordinate along the room: y on x = 0,
+        // x on y = 0.
+        let place = |a: f64, z: f64| {
+            if normal.x().abs() > 0.5 {
+                Point3::new(0., a, z)
+            } else {
+                assert!(normal.y().abs() > 0.5, "{normal:?}");
+                Point3::new(a, 0., z)
+            }
+        };
+        let shell = topo.add_shell(Shell::new(vec![f]).unwrap());
+        let wall = topo.add_solid(Solid::new(shell, vec![]));
+        let probes = [
+            ((10., 6.), true),
+            ((19.9, 9.9), true),
+            ((10., 2. + 1e-7), true),
+            ((rr + 1e-5, 6.), true),
+            ((10., 2. - 1e-7), false),
+            ((10., 1.), false),
+            ((10., 10. + 1e-7), false),
+            ((20. + 1e-5, 6.), false),
+            ((rr - 1e-5, 6.), false),
+            ((1., 2.5), false),
+        ];
+        let rays = probes.map(|((a, z), _)| (place(a, z) + normal, -normal));
+        let hits = solid_ray_distances(&topo, wall, &rays).unwrap();
+        for (hit, ((a, z), inside)) in hits.iter().zip(probes) {
+            assert_eq!(hit.len(), usize::from(inside), "({a}, {z}): {hit:?}");
+            check(hit, if inside { &[1.] } else { &[] });
         }
     }
 }

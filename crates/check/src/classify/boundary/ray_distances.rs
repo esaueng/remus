@@ -913,6 +913,26 @@ impl<'a> BoundedPlane<'a> {
     }
 }
 
+/// The poles of `n` whose basis functions are nonzero somewhere in
+/// `(lo, hi)`: pole `j` acts exactly on `(k_j, k_{j+p+1})`. With positive
+/// weights the curve over the open trim, and so its limits at both ends,
+/// lies in their hull. A trim outside the knot domain keeps every pole.
+fn trimmed_poles(n: &NurbsCurve, lo: f64, hi: f64) -> &[Point3] {
+    let (poles, knots, p) = (n.control_points(), n.knots(), n.degree());
+    let m = poles.len();
+    if knots.len() != m + p + 1 || !(knots[p] <= lo && lo < hi && hi <= knots[m]) {
+        return poles;
+    }
+    let first = knots.partition_point(|&k| k <= lo).saturating_sub(p + 1);
+    let end = knots.partition_point(|&k| k < hi).min(m);
+    // Nonempty: lo < hi lie in [k_p, k_m], so some span of positive
+    // length meets the trim and its p + 1 poles are kept.
+    poles
+        .get(first..end)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(poles)
+}
+
 enum PlanarCrossing {
     Boundary,
     Parity(bool),
@@ -989,8 +1009,11 @@ impl<'a> PlanarSpan<'a> {
                 t * p.u_axis().dot(normal).abs()
                     + t * t * p.axis_dir().dot(normal).abs() / (4. * p.focal_length()),
             ),
-            // Positive weights keep the spline inside the control hull.
-            EdgeCurve::NurbsCurve(n) => n.control_points().iter().copied().all(on_plane),
+            // Positive weights keep the trimmed spline inside the hull of
+            // the poles whose basis functions it uses. A trim of a longer
+            // carrier (one walked rail shared by several faces' edges)
+            // never reaches the poles beyond it.
+            EdgeCurve::NurbsCurve(n) => trimmed_poles(n, lo, hi).iter().copied().all(on_plane),
         };
         if !(tol.is_finite()
             && planar
