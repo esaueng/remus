@@ -11078,6 +11078,30 @@ fn plane_interior_clear_of_chords(
     None
 }
 
+/// Whether a plane cell trimmed by `edge` has its interior sample read again
+/// by [`plane_interior_clear_of_chords`]: a spline, or a conic other than a
+/// circle (the ellipse, parabola or hyperbola a plane cuts from a cylinder or
+/// cone it crosses at a slant).
+///
+/// A noncircular conic bows past its eight-sample chords like a spline: a
+/// box face crossing an inclined frustum leaves a strip about 0.76 wide
+/// between an ellipse arc and the box's edge, whose chords miss the arc by
+/// 1.25e-2, and the polygon's centroid landed 4.2e-3 past the arc, in the
+/// neighbouring material, so the strip was classified with it and the
+/// union refused. Cells bounded only by lines and circles keep their
+/// first sample. A circular rim can be a tangent contact (a boss tangent to a
+/// block side) whose original material witness must stand.
+#[cfg(not(target_arch = "wasm32"))]
+const fn retries_plane_witness(edge: &OrientedPCurveEdge) -> bool {
+    match edge.curve_3d {
+        EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::Hyperbola(_) => true,
+        EdgeCurve::Line | EdgeCurve::Circle(_) => false,
+    }
+}
+
 /// Get a point guaranteed inside a sub-face's outer wire (in UV space),
 /// not inside any inner wire (hole), then evaluate it to 3D via the surface.
 #[allow(clippy::too_many_lines)]
@@ -11124,9 +11148,7 @@ pub fn interior_point_3d(sub_face: &SplitSubFace, frame: Option<&PlaneFrame>) ->
     #[cfg(not(target_arch = "wasm32"))]
     if let (FaceSurface::Plane { .. }, Some(f)) = (&sub_face.surface, frame)
         && sub_face.inner_wires.is_empty()
-        // Retry only cells with a spline trim. A purely analytic rim can
-        // be a tangent contact whose original material witness must stand.
-        && sub_face.outer_wire.iter().any(|edge| matches!(edge.curve_3d, EdgeCurve::NurbsCurve(_)))
+        && sub_face.outer_wire.iter().any(retries_plane_witness)
         && let Some(uv) = plane_interior_clear_of_chords(&sub_face.outer_wire, f, interior_uv)
     {
         interior_uv = uv;
@@ -13301,6 +13323,140 @@ mod tests {
             let p = plane_interior_clear_of_chords(&wire, &z_frame(), Point2::new(2.0, 0.0));
             assert!(p.is_none());
             assert_eq!(sampling::LAST_MEASURED_GRID.get(), expected, "{count} arcs");
+        }
+    }
+
+    /// A strip `x ∈ [arc(y), 0]`, `y ∈ [0, 6.29]` on `z = 0` whose left side
+    /// is a conic arc bowing towards `x = 0` (the cell a box face keeps
+    /// beside an inclined frustum): the centroid of its eight-sample
+    /// polygon lies between a chord and the arc, outside the strip. The
+    /// retried sample must lie in the strip, clear of the arc.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_strip_beside_a_noncircular_conic_is_witnessed_inside_it() {
+        use remus_math::curves::{Ellipse3D, Hyperbola3D, Parabola3D};
+        /// The conic's name, curve, native trim, traversal sense, and its
+        /// implicit reading: positive in the strip, negative past the arc.
+        type Case = (
+            &'static str,
+            EdgeCurve,
+            (f64, f64),
+            bool,
+            Box<dyn Fn(Point3) -> f64>,
+        );
+        const H: f64 = 6.29;
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        // Ellipse: centre (−1.75, H/2 + 0.4), semi-axis 4 along y, 1 along x.
+        let ellipse_centre = Point3::new(-1.75, 0.5 * H + 0.4, 0.0);
+        let ellipse = Ellipse3D::with_axes(ellipse_centre, z, 4.0, 1.0, y, x).unwrap();
+        let in_ellipse = move |p: Point3| {
+            let (dx, dy) = (p.x() - ellipse_centre.x(), p.y() - ellipse_centre.y());
+            dx * dx + (dy / 4.0) * (dy / 4.0) - 1.0
+        };
+        let e_top = ((H - ellipse_centre.y()) / 4.0).acos();
+        let e_bottom = (-ellipse_centre.y() / 4.0).acos();
+        // Hyperbola: vertex (−0.75, H/2 + 1.95), opening towards −x,
+        // semi-axes 1.5 and 2.5.
+        let hyperbola_centre = Point3::new(0.75, 0.5 * H + 1.95, 0.0);
+        let hyperbola = Hyperbola3D::with_axes(hyperbola_centre, -z, -x, 1.5, 2.5).unwrap();
+        let in_hyperbola = move |p: Point3| {
+            let (dx, dy) = (p.x() - hyperbola_centre.x(), p.y() - hyperbola_centre.y());
+            // Positive between the branch and x = 0, like the ellipse's
+            // reading outside the ellipse.
+            1.0 - (dx / 1.5) * (dx / 1.5) + (dy / 2.5) * (dy / 2.5)
+        };
+        let h_top = ((H - hyperbola_centre.y()) / 2.5).asinh();
+        let h_bottom = (-hyperbola_centre.y() / 2.5).asinh();
+        // Parabola x = -1.70 - (y - cy)² / 10. The centroid lies
+        // just past the arc, between its two central samples.
+        let cy = 0.5 * H + 0.4;
+        let parabola = Parabola3D::with_axes(Point3::new(-1.70, cy, 0.0), -x, y, 2.5).unwrap();
+        let cases: [Case; 3] = [
+            (
+                "parabola",
+                EdgeCurve::Parabola(parabola),
+                (-cy, H - cy),
+                false,
+                Box::new(move |p| p.x() + 1.70 + (p.y() - cy).powi(2) / 10.0),
+            ),
+            (
+                "ellipse",
+                EdgeCurve::Ellipse(ellipse),
+                (e_top, e_bottom),
+                true,
+                Box::new(in_ellipse),
+            ),
+            (
+                "hyperbola",
+                EdgeCurve::Hyperbola(hyperbola),
+                (h_bottom, h_top),
+                false,
+                Box::new(in_hyperbola),
+            ),
+        ];
+        let frame = z_frame();
+        for (name, curve, trim, forward, conic) in cases {
+            let (t_top, t_bottom) = if forward { trim } else { (trim.1, trim.0) };
+            let origin = Point3::new(0.0, 0.0, 0.0);
+            let top = curve.evaluate_with_endpoints(t_top, origin, origin);
+            let bottom = curve.evaluate_with_endpoints(t_bottom, origin, origin);
+            let line = |a: Point3, b: Point3| OrientedPCurveEdge {
+                curve_3d: EdgeCurve::Line,
+                trim: None,
+                pcurve: dummy_pcurve(),
+                start_uv: frame.project(a),
+                end_uv: frame.project(b),
+                start_3d: a,
+                end_3d: b,
+                forward: true,
+                source_edge_idx: None,
+                pave_block_id: None,
+                source_topo_edge: None,
+            };
+            let mut arc = line(top, bottom);
+            arc.curve_3d = curve;
+            arc.trim = Some(trim);
+            arc.forward = forward;
+            // Lower the right corner for the parabola so the centroid is
+            // between sample heights instead of at the middle node.
+            let right = if name == "parabola" { H - 2.2 } else { H };
+            let (o, up) = (Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, right, 0.0));
+            // Widen the strip so its first sample already clears the chords.
+            let (a, b) = (o + x * 10.0, up + x * 10.0);
+            let wide = [line(a, b), line(b, top), arc.clone(), line(bottom, a)];
+            let initial =
+                sample_interior_point(&sampling::sample_wire_loop_uv_via_frame(&wide, &frame));
+            assert!(
+                plane_interior_clear_of_chords(&wide, &frame, initial).is_none(),
+                "{name}"
+            );
+            let wire = vec![line(o, up), line(up, top), arc, line(bottom, o)];
+            // The first sample lies past the arc: the case needs the retry.
+            let first =
+                sample_interior_point(&sampling::sample_wire_loop_uv_via_frame(&wire, &frame));
+            let first = frame.evaluate(first.x(), first.y());
+            assert!(
+                conic(first) < 0.0,
+                "{name}: first sample {first:?} in the strip"
+            );
+            let sub_face = SplitSubFace {
+                surface: FaceSurface::Plane { normal: z, d: 0.0 },
+                outer_wire: wire,
+                inner_wires: Vec::new(),
+                reversed: false,
+                parent: make_unit_square_face(&mut Topology::new()),
+                rank: Rank::A,
+                precomputed_interior: None,
+            };
+            let p = interior_point_3d(&sub_face, Some(&frame));
+            assert!(
+                conic(p) > 1e-3 && p.x() < -1e-3 && p.y() > 1e-3 && p.y() < H - 1e-3,
+                "{name}: witness {p:?} outside the strip"
+            );
         }
     }
 
