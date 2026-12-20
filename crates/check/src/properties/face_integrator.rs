@@ -756,6 +756,28 @@ pub fn nurbs_face_is_full_turn_band(topo: &Topology, face: FaceId) -> Result<boo
     )
 }
 
+/// Whether a NURBS face is its carrier's whole parameter rectangle.
+///
+/// This is the side-coverage witness the integrator itself takes: every edge
+/// of a single outer wire follows the carrier boundary and together they
+/// cover every noncollapsed side. A
+/// degree-(1, p) carrier takes the full-turn band witness instead.
+///
+/// Such a face (a walked blend band, rational quadratic sections joined
+/// linearly between stations) can be integrated over the whole
+/// rectangle with no trim. `false` for any other face, NURBS or not.
+///
+/// # Errors
+///
+/// Topology lookups, and an iso curve the carrier's own data cannot form.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn nurbs_face_is_natural_rectangle(topo: &Topology, face: FaceId) -> Result<bool, CheckError> {
+    let FaceSurface::Nurbs(s) = topo.face(face)?.surface() else {
+        return Ok(false);
+    };
+    natural_rectangle::is_complete(topo, face, s)
+}
+
 /// A ruled face's acceptance terms, separate from surface-area properties.
 pub struct RuledGuardVolumeTerm {
     /// Signed divergence-theorem volume contribution.

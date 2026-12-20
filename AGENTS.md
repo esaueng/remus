@@ -535,6 +535,7 @@ Quick reference — find the right file for any task:
 | Closed-form formulas (box, sphere, cylinder, etc.) | `properties/analytic.rs` |
 | AABB computation | `properties/bbox.rs` |
 | Face Gauss integration, with area/volume/vector-flux-only orientation accumulation | `properties/face_integrator.rs` |
+| Whole NURBS parameter rectangle proof for native walked fillet area (`nurbs_face_is_natural_rectangle`) | `properties/face_integrator.rs` |
 | Reuse trim indexes, smooth limits and spherical polygons across quadrature orders within a native measurement | `properties/face_integrator/prepared_trims.rs` |
 | Full rational hemisphere and equatorial rim qualification shared by measurement and classification | `nurbs_cap.rs` |
 | Recover a knot-budget refusal by sweeping a nonperiodic trim the other way | `properties/face_integrator/knot_axis.rs` |
