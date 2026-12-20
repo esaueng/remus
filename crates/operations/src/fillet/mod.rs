@@ -54,7 +54,7 @@ pub use remus_blend::radius_law::StandardRadiusLaw as FilletRadiusLaw;
 pub use remus_blend::radius_law::StationBlend as FilletStationBlend;
 #[allow(deprecated)]
 pub use rolling_ball::fillet_rolling_ball;
-pub(crate) use rolling_ball::fillet_rolling_ball_with_origins;
+pub(crate) use rolling_ball::{RollingBallMode, fillet_rolling_ball_with_origins};
 
 use remus_math::compact_sort::CompactSort;
 use remus_math::det_hash::{DetHashMap as HashMap, DetHashSet as HashSet, DetState};

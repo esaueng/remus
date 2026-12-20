@@ -3191,8 +3191,14 @@ fn rolling_ball_rounds_quarter_arc_rim_as_spindle_torus() {
             })
             .collect();
         assert_eq!(rim.len(), 4, "the fuse leaves four quarter arcs");
-        let (solid, _) =
-            fillet_rolling_ball_with_origins(&mut topo, fused, &rim, radius, true).unwrap();
+        let (solid, _) = fillet_rolling_ball_with_origins(
+            &mut topo,
+            fused,
+            &rim,
+            radius,
+            RollingBallMode::CloseRunouts,
+        )
+        .unwrap();
         for f in solid_faces(&topo, solid).unwrap() {
             assert!(
                 !matches!(topo.face(f).unwrap().surface(), FaceSurface::Nurbs(_)),

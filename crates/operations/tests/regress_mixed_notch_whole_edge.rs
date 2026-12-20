@@ -204,6 +204,74 @@ fn whole_edge_selection_is_complete_and_mixed() {
     assert_eq!(mixed_notch, 2, "top and bottom notch vertices");
 }
 
+/// Leaving the uprights sharp gives five outer ball octants with ledges
+/// and one inner mitre. Check both in one closed rim, including the material
+/// between the ball and the intersection of the two extended cylinders.
+#[test]
+fn sharp_uprights_leave_ball_corners_and_a_mitred_notch() {
+    use remus_operations::classify::{
+        PointClassification::{Inside, Outside},
+        classify_points,
+    };
+    use remus_operations::measure::{mass_properties, solid_area_with_ruled_walls};
+    use std::f64::consts::PI;
+
+    let mut topo = Topology::new();
+    let body = l_bracket(&mut topo);
+    let rim: Vec<_> = solid_edges(&topo, body)
+        .unwrap()
+        .into_iter()
+        .filter(|&id| {
+            let edge = topo.edge(id).unwrap();
+            [edge.start(), edge.end()]
+                .iter()
+                .all(|&v| (topo.vertex(v).unwrap().point().z() - HEIGHT).abs() < 1e-9)
+        })
+        .collect();
+    assert_eq!(rim.len(), 6);
+    for r in [0.75, 2.0] {
+        let blend = fillet_cascade(&mut topo, body, &rim, r).unwrap();
+        assert!(!blend.is_partial);
+        let rounded = blend.solid;
+        let report = validate_solid(&topo, rounded, &ValidateOptions::default()).unwrap();
+        assert!(report.is_valid(), "{:?}", report.issues);
+
+        // Each outer corner replaces a cube by an octant. At the notch
+        // the extra cut at height z above the wall contacts is a square
+        // of side r - sqrt(r² - z²). Integrate its area from 0 to r.
+        let perimeter = 2.0 * (40.0 + 50.0);
+        let runs = perimeter - 10.0 * r;
+        let octants = 5.0 * (1.0 - PI / 6.0) * r.powi(3);
+        let notch = (5.0 / 3.0 - PI / 2.0) * r.powi(3);
+        let removed = runs * (1.0 - PI / 4.0) * r * r + octants + notch;
+        let mass = |s| mass_properties(&topo, s).unwrap().mass;
+        assert!((mass(body) - mass(rounded) - removed).abs() < 1e-8);
+
+        // The cap loses five fewer squares at the outside turns and
+        // one extra at the notch. Both cylinders there extend by
+        // r(1 - cos θ) over the quarter turn.
+        let lost = 2.0 * perimeter * r - 4.0 * r * r;
+        let balls_and_ledges = 5.0 * (PI / 2.0 + 1.0 - PI / 4.0) * r * r;
+        let bands = runs * PI / 2.0 * r + 2.0 * (PI / 2.0 - 1.0) * r * r;
+        let area = |s| solid_area_with_ruled_walls(&topo, s, 1e-4).unwrap();
+        assert!((area(rounded) - area(body) + lost - balls_and_ledges - bands).abs() < 1e-8);
+
+        // Halfway up, the outside ball starts at diagonal inset
+        // (1 - √(3/8))r, while the notch cut ends at (1 - √3/2)r.
+        let probe = |x, y, d| Point3::new(x + d * r, y + d * r, HEIGHT - 0.5 * r);
+        let points = [
+            probe(0.0, 0.0, 0.25),
+            probe(0.0, 0.0, 0.45),
+            probe(NOTCH.0, NOTCH.1, -0.11),
+            probe(NOTCH.0, NOTCH.1, -0.16),
+        ];
+        assert_eq!(
+            classify_points(&topo, rounded, &points, 1e-4, 1e-7).unwrap(),
+            [Outside, Inside, Outside, Inside]
+        );
+    }
+}
+
 /// Oversized radii must also reject without touching the input: r=5 already
 /// overruns the 8 mm wall (adjacent bands collide), r=50 exceeds the part.
 #[test]
