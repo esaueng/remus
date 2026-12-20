@@ -101,6 +101,58 @@ fn circular_segments_turned_about_the_chord() {
 }
 
 #[test]
+fn quarter_turn_nets_follow_the_source_arc_in_both_directions() {
+    let x = Vec3::new(1., 0., 0.);
+    let z = Vec3::new(0., 0., 1.);
+    let origin = Point3::new(-3., 8., 0.);
+    let near_quarter = -5. * (0.5 * (FRAC_PI_2 + 5e-13)).cos();
+    for offset in [-4., -1., 2., 4., near_quarter] {
+        for axis in [z, -z] {
+            let mut t = Topology::new();
+            let f = segment(&mut t, origin, x, z, offset, 5., false);
+            let s = revolve(&mut t, f, origin, axis, 2. * PI).unwrap();
+            let faces = t.shell(t.solid(s).unwrap().outer_shell()).unwrap().faces();
+            assert_eq!(faces.len(), 4);
+            for (i, &face) in faces.iter().enumerate() {
+                let net = match t.face(face).unwrap().surface() {
+                    FaceSurface::Nurbs(net) => Some(net),
+                    FaceSurface::Plane { .. }
+                    | FaceSurface::Cylinder(_)
+                    | FaceSurface::Cone(_)
+                    | FaceSurface::Sphere(_)
+                    | FaceSurface::Torus(_) => None,
+                }
+                .unwrap();
+                let end = (-offset / 5.).acos();
+                assert_eq!(net.domain_v(), (-end, end));
+                if offset.to_bits() == near_quarter.to_bits() {
+                    assert_eq!(net.knots_v().len(), 6);
+                }
+                for oe in t.wire(t.face(face).unwrap().outer_wire()).unwrap().edges() {
+                    assert_eq!(
+                        t.edge(oe.edge()).unwrap().strict_domain().unwrap(),
+                        net.domain_v()
+                    );
+                }
+                let quarter = f64::from(u32::try_from(i).unwrap()) * PI / 2.;
+                for u in [0., 0.5, 1.] {
+                    let (sin, cos) = (quarter + u * PI / 2.).sin_cos();
+                    let outward = x * cos + axis.cross(x) * sin;
+                    for k in 0..=32 {
+                        let delta = net.evaluate(u, end * (f64::from(k) / 16. - 1.)) - origin;
+                        let radial = delta.dot(outward);
+                        let height = delta.dot(axis);
+                        assert!(radial >= -1e-12);
+                        assert!((delta - outward * radial - axis * height).length() < 1e-12);
+                        assert!(((radial - offset).hypot(height) - 5.).abs() < 1e-12);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_resolved_axis_offset_does_not_collapse_the_chord() {
     let mut t = Topology::new();
     let origin = Point3::new(0., 0., 0.);

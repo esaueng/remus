@@ -2,9 +2,8 @@
 //! an edge. Each pair of neighbouring meridians bounds one disk.
 use super::ANALYTIC_BAND_TOL_MM;
 use crate::dot_normal_point;
-use remus_math::curves::{Circle3D, Line3D};
+use remus_math::curves::Circle3D;
 use remus_math::nurbs::{NurbsCurve, NurbsSurface};
-use remus_math::surfaces::{SurfaceOfRevolution, SweptCurve};
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3, Vector};
 use remus_topology::Topology;
@@ -14,7 +13,7 @@ use remus_topology::shell::Shell;
 use remus_topology::solid::{Solid, SolidId};
 use remus_topology::vertex::VertexId;
 use remus_topology::wire::{OrientedEdge, Wire};
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, TAU};
 
 // Compute |(p - origin) × direction| / |direction|. Keep the
 // subtraction tails: even a resolved off-axis shift can disappear
@@ -119,6 +118,39 @@ pub(super) fn plan(
     }))
 }
 
+// A circular arc in at most four quadratic spans. The middle pole is
+// the intersection of the end tangents, one R tan(Δ/2) step along
+// the first tangent. This also works in a descending parameterization.
+fn meridian(circle: &Circle3D, span: (f64, f64)) -> Result<NurbsCurve, crate::OperationsError> {
+    let sweep = span.1 - span.0;
+    // Match elliptic_arc_to_nurbs at a near-integer quarter turn. An
+    // extra knot there changes the parameterization of the entire rail.
+    let ratio = sweep.abs() / FRAC_PI_2;
+    let count = (1_u32..4)
+        .find(|&i| ratio - f64::from(i) <= 1.0e-12)
+        .unwrap_or(4);
+    let step = sweep / f64::from(count);
+    let arm = circle.radius() * (0.5 * step).tan();
+    let weight = (0.5 * step).cos();
+    // Keep the original increasing parameter interval even when the arc
+    // is traversed backwards. The rails and patch share this domain.
+    let start = span.0.min(span.1);
+    let mut knots = vec![start; 3];
+    let mut points = vec![circle.evaluate(span.0)];
+    let mut weights = vec![1.];
+    for k in 0..count {
+        let a = step.mul_add(f64::from(k), span.0);
+        if k != 0 {
+            knots.extend([step.abs().mul_add(f64::from(k), start); 2]);
+        }
+        points.push(points[points.len() - 1] + circle.tangent(a) * arm);
+        points.push(circle.evaluate(step.mul_add(f64::from(k + 1), span.0)));
+        weights.extend([weight, 1.]);
+    }
+    knots.extend([span.0.max(span.1); 3]);
+    Ok(NurbsCurve::new(2, knots, points, weights)?)
+}
+
 pub(super) fn try_segment(
     topo: &mut Topology,
     face: FaceId,
@@ -140,27 +172,41 @@ pub(super) fn try_segment(
     let low = topo.vertex(lo)?.point();
     let high = topo.vertex(hi)?.point();
     let local = low + (high - low) * 0.5;
-    let carrier = SurfaceOfRevolution::new(SweptCurve::Circle(circle), Line3D::new(local, axis)?)?;
-    let full = carrier.to_nurbs((0., TAU), span)?;
-    let mut net = full.control_points().to_vec();
-    net[8].clone_from(&full.control_points()[0]);
-    let last = net[0].len() - 1;
-    for row in &mut net {
-        row[0] = low;
-        row[last] = high;
+    let profile = meridian(&circle, span)?;
+    // The four cardinal directions are r, s, -r and -s, with s = axis × r.
+    // Each intervening tangent intersection is the sum of its two
+    // neighbouring directions. Build just eight rows, wrapping at the seam.
+    let mut net: [Vec<Point3>; 8] = std::array::from_fn(|_| vec![low]);
+    let poles = profile.control_points();
+    for &p in &poles[1..poles.len() - 1] {
+        let offset = p - local;
+        let along = axis * offset.dot(axis);
+        let r = offset - along;
+        let s = axis.cross(r);
+        for (row, delta) in net
+            .iter_mut()
+            .zip([r, r + s, s, s - r, -r, -r - s, -s, r - s])
+        {
+            row.push(local + along + delta);
+        }
     }
+    for row in &mut net {
+        row.push(high);
+    }
+    let weights = profile.weights();
+    let mid_weights: Vec<_> = weights.iter().map(|w| w * FRAC_1_SQRT_2).collect();
     // Each quadratic quarter turn has one intermediate row. Reuse its
     // boundary rows verbatim as the edge curves, including at the seam.
     let mut rails = Vec::with_capacity(4);
     for i in (0..8).step_by(2) {
         let curve = NurbsCurve::new(
             2,
-            full.knots_v().to_vec(),
+            profile.knots().to_vec(),
             net[i].clone(),
-            full.weights()[i].clone(),
+            weights.to_vec(),
         )?;
         let mut edge = Edge::new(lo, hi, EdgeCurve::NurbsCurve(curve));
-        edge.set_trim(Some(full.domain_v()));
+        edge.set_trim(Some(profile.domain()));
         rails.push(topo.add_edge(edge));
     }
     let mut faces = Vec::with_capacity(4);
@@ -169,9 +215,13 @@ pub(super) fn try_segment(
             2,
             2,
             vec![0., 0., 0., 1., 1., 1.],
-            full.knots_v().to_vec(),
-            net[2 * i..=2 * i + 2].to_vec(),
-            full.weights()[2 * i..=2 * i + 2].to_vec(),
+            profile.knots().to_vec(),
+            vec![
+                net[2 * i].clone(),
+                net[2 * i + 1].clone(),
+                net[(2 * i + 2) % 8].clone(),
+            ],
+            vec![weights.to_vec(), mid_weights.clone(), weights.to_vec()],
         )?;
         let wire = topo.add_wire(Wire::new(
             vec![
