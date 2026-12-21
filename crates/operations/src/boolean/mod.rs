@@ -7158,11 +7158,9 @@ fn void_face_sets(topo: &Topology, solid: SolidId) -> Vec<Vec<FaceId>> {
 /// solid whose cavity shells are `voids`.
 ///
 /// A component nested inside another's outer surface is then a separate lump
-/// only when it lies in one of the solid's cavities (an island floating in a
-/// void): its surface must cross no cavity surface, and a probe on it, clear
-/// of every surface read by more than the meshes' chord error, must be
-/// enclosed by the enclosing piece and an odd number of cavities, so that it
-/// stands in air. Without cavities the answer is the plain one, bit for bit.
+/// only when it stands in air ([`stands_in_air`]): proven apart from every
+/// other component and cavity near it, and enclosed by an even number of
+/// them. Without cavities the answer is the plain one, bit for bit.
 fn components_are_disjoint_pieces_around(
     topo: &Topology,
     components: &[Vec<FaceId>],
@@ -7348,21 +7346,14 @@ fn components_are_disjoint_pieces_around(
             match triangles_enclose_points(outer_triangles, &[probe]).as_deref() {
                 Some([false]) => {}
                 Some([true]) if !voids.is_empty() => {
-                    let (min, max) = aabbs[outer];
-                    let outer_deflection = (((max.x() - min.x()).powi(2)
-                        + (max.y() - min.y()).powi(2)
-                        + (max.z() - min.z()).powi(2))
-                    .sqrt()
-                        / 200.0)
-                        .max(1e-4);
-                    if !nested_in_a_void(
-                        topo,
-                        &components[inner],
-                        aabbs[inner],
-                        outer_triangles,
-                        outer_deflection,
-                        voids,
-                    ) {
+                    let others: Vec<&[FaceId]> = components
+                        .iter()
+                        .enumerate()
+                        .filter(|&(k, _)| k != inner)
+                        .map(|(_, faces)| faces.as_slice())
+                        .chain(voids.iter().map(Vec::as_slice))
+                        .collect();
+                    if !stands_in_air(topo, &components[inner], &others) {
                         return false;
                     }
                 }
@@ -7373,35 +7364,38 @@ fn components_are_disjoint_pieces_around(
     true
 }
 
-/// Whether `inner`, a closed component enclosed by `outer_triangles` (the mesh
-/// of another component of the same outer shell, at chord error
-/// `outer_deflection`), lies in air: inside one of the solid's cavities
-/// `voids`, apart from all of them.
+/// Whether `inner`, one closed component of a solid's outer shell, is a
+/// separate lump standing in air: apart from every other closed surface of
+/// the solid (`others`: the outer shell's other components and every cavity
+/// shell), and enclosed by an even number of them.
 ///
-/// Each cavity whose box meets `inner`'s is meshed, as `inner` is, at a
-/// relative chord error, and the two meshes must lie farther apart than their
-/// chord errors together: the surfaces they stand for are then apart too, so
-/// `inner` lies wholly on one side of every cavity. A first reading that
-/// cannot show this is read once more at a quarter of the chord error. A
-/// vertex of `inner` clear of every mesh by more than its chord error is
-/// then read by ray parity against the enclosing piece and every cavity: in
-/// air when it is enclosed an even number of times. A mesh that cannot be
-/// built, a pair that is not shown apart, or no clear probe answers `false`.
-fn nested_in_a_void(
-    topo: &Topology,
-    inner: &[FaceId],
-    inner_box: (Point3, Point3),
-    outer_triangles: &[[Point3; 3]],
-    outer_deflection: f64,
-    voids: &[Vec<FaceId>],
-) -> bool {
+/// Every surface of `others` whose box meets `inner`'s is meshed, as `inner`
+/// is, at a chord error of a two-hundredth of its own box's diagonal (no
+/// absolute floor, so the reading is the same at every scale), and the two
+/// meshes must lie farther apart than their chord errors together: the
+/// surfaces they stand for are then apart, so `inner` lies wholly on one side
+/// of each, touching none. A first reading that cannot show this is read once
+/// more at a quarter of the chord errors. A vertex of `inner` clear of every
+/// mesh by more than its chord error is then read by ray parity against all
+/// of them: `inner` stands in air when the probe is enclosed an even number
+/// of times (the block and its cavity; or also a hollow piece and its own
+/// cavity), and in material when odd (a piece buried in a block, or in
+/// another piece floating in a cavity). A surface whose box misses `inner`'s
+/// cannot enclose it. A mesh that cannot be built, a pair not shown apart, or
+/// no clear probe answers `false`.
+pub(crate) fn stands_in_air(topo: &Topology, inner: &[FaceId], others: &[&[FaceId]]) -> bool {
     let eps = COMPONENT_OVERLAP_MARGIN_MM;
+    let bounds = |faces: &[FaceId]| {
+        crate::measure::conservative_face_set_bounding_box(topo, faces)
+            .ok()
+            .map(|aabb| (aabb.min, aabb.max))
+    };
     let deflection_for = |(min, max): (Point3, Point3)| {
         let diagonal = ((max.x() - min.x()).powi(2)
             + (max.y() - min.y()).powi(2)
             + (max.z() - min.z()).powi(2))
         .sqrt();
-        (diagonal / 200.0).max(1e-4)
+        diagonal / 200.0
     };
     let meets = |a: (Point3, Point3), b: (Point3, Point3)| {
         a.0.x() <= b.1.x() + eps
@@ -7411,30 +7405,32 @@ fn nested_in_a_void(
             && a.0.z() <= b.1.z() + eps
             && a.1.z() + eps >= b.0.z()
     };
+    let Some(inner_box) = bounds(inner) else {
+        return false;
+    };
     let mut near: Vec<(&[FaceId], (Point3, Point3))> = Vec::new();
-    for void in voids {
-        let Ok(void_box) = crate::measure::conservative_face_set_bounding_box(topo, void)
-            .map(|aabb| (aabb.min, aabb.max))
-        else {
+    for &other in others {
+        let Some(other_box) = bounds(other) else {
             return false;
         };
-        if meets(void_box, inner_box) {
-            near.push((void, void_box));
+        if meets(other_box, inner_box) {
+            near.push((other, other_box));
         }
     }
-    if near.is_empty() {
+    let usable = |d: f64| d.is_finite() && d > 0.0;
+    let inner_base = deflection_for(inner_box);
+    if !usable(inner_base) || near.iter().any(|&(_, b)| !usable(deflection_for(b))) {
         return false;
     }
-    let inner_base = deflection_for(inner_box);
     'levels: for refinement in [1.0, 4.0] {
         let inner_deflection = inner_base / refinement;
         let Some(inner_triangles) = component_triangles(topo, inner, inner_deflection) else {
             return false;
         };
-        let mut cavities: Vec<(Vec<[Point3; 3]>, f64)> = Vec::with_capacity(near.len());
-        for &(void, void_box) in &near {
-            let deflection = deflection_for(void_box) / refinement;
-            let Some(triangles) = component_triangles(topo, void, deflection) else {
+        let mut surfaces: Vec<(Vec<[Point3; 3]>, f64)> = Vec::with_capacity(near.len());
+        for &(faces, faces_box) in &near {
+            let deflection = deflection_for(faces_box) / refinement;
+            let Some(triangles) = component_triangles(topo, faces, deflection) else {
                 return false;
             };
             if !meshes_apart(
@@ -7444,7 +7440,7 @@ fn nested_in_a_void(
             ) {
                 continue 'levels;
             }
-            cavities.push((triangles, deflection));
+            surfaces.push((triangles, deflection));
         }
         let clear_of = |p: Point3, triangles: &[[Point3; 3]], reach: f64| {
             triangles.iter().all(|&[a, b, c]| {
@@ -7455,17 +7451,14 @@ fn nested_in_a_void(
         // Any vertex of `inner` will do once it is clear: `inner` lies apart
         // from every surface read here, so all of it is in one region.
         let Some(probe) = component_vertices(topo, inner).into_iter().find(|&p| {
-            clear_of(p, outer_triangles, outer_deflection)
-                && cavities
-                    .iter()
-                    .all(|(mesh, deflection)| clear_of(p, mesh, *deflection))
+            surfaces
+                .iter()
+                .all(|(mesh, deflection)| clear_of(p, mesh, *deflection))
         }) else {
             return false;
         };
         let mut enclosures = 0usize;
-        for mesh in
-            std::iter::once(outer_triangles).chain(cavities.iter().map(|(m, _)| m.as_slice()))
-        {
+        for (mesh, _) in &surfaces {
             match triangles_enclose_points(mesh, &[probe]).as_deref() {
                 Some([true]) => enclosures += 1,
                 Some([false]) => {}
@@ -8784,6 +8777,8 @@ pub fn collect_face_signatures(
 
 #[cfg(test)]
 mod disjoint_witness_tests;
+#[cfg(test)]
+mod island_gate_tests;
 #[cfg(test)]
 mod local_cut_tests;
 #[cfg(test)]

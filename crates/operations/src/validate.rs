@@ -627,7 +627,9 @@ pub(crate) fn polar_hull_overlap(topo: &Topology, a: &[FaceId], b: &[FaceId]) ->
 /// any inner-shell (cavity) face (containment is a cavity's defining property),
 /// and pairs where either component has genus above zero (a full hollow revolve
 /// stores its toroidal cavity wall as a second outer-shell component — the shape
-/// the historical higher-genus connectivity skip existed for). Whenever the
+/// the historical higher-genus connectivity skip existed for). A piece enclosed
+/// by another is a separate lump only when it stands in air in one of the
+/// solid's cavities ([`crate::boolean::stands_in_air`]). Whenever the
 /// answer cannot be established the result is `true`, failing toward the
 /// historical "disconnected" report rather than blessing the unknown.
 fn outer_components_materially_overlap(
@@ -648,16 +650,12 @@ fn outer_components_materially_overlap(
 
     // (index into `components`, AABB, genus*2) for each outer-shell component.
     let mut boxes: Vec<(usize, remus_math::aabb::Aabb3, i64)> = Vec::new();
-    // (index into `components`, AABB) for each cavity component.
-    let mut cavities: Vec<(usize, remus_math::aabb::Aabb3)> = Vec::new();
+    // Whether the solid has a cavity an outer component may float in.
+    let mut has_cavity = false;
     for (ci, comp) in components.iter().enumerate() {
         if !outer.is_outer(comp) {
-            // A cavity component: containment is expected. Its box is kept
-            // for the islands that float in it.
-            match crate::measure::face_set_bounding_box(topo, comp) {
-                Ok(bbox) => cavities.push((ci, bbox)),
-                Err(_) => return Ok(true),
-            }
+            // A cavity component: containment is expected.
+            has_cavity = true;
             continue;
         }
         let genus_2 = component_genus_2.get(ci).copied().unwrap_or(0);
@@ -779,15 +777,20 @@ fn outer_components_materially_overlap(
             };
             match component_encloses_point(topo, &components[outer_ci], probe, deflection) {
                 // Inside the other's outer surface, the piece is a separate
-                // lump only when it floats in one of the solid's cavities.
+                // lump only when it stands in air: proven apart from every
+                // other closed surface of the solid (the other components and
+                // the cavities), so that no crossing is left to check, and
+                // enclosed by an even number of them.
                 Some(true) => {
-                    if floats_in_a_cavity(
-                        topo,
-                        &components[inner_ci],
-                        inner_box,
-                        components,
-                        &cavities,
-                    )? {
+                    let others: Vec<&[FaceId]> = components
+                        .iter()
+                        .enumerate()
+                        .filter(|&(k, _)| k != inner_ci)
+                        .map(|(_, faces)| faces.as_slice())
+                        .collect();
+                    if has_cavity
+                        && crate::boolean::stands_in_air(topo, &components[inner_ci], &others)
+                    {
                         continue;
                     }
                     return Ok(true);
@@ -828,49 +831,6 @@ fn outer_components_materially_overlap(
         }
     }
     Ok(false)
-}
-
-/// Does the outer-shell component `inner` (whose box is `inner_box`) lie in
-/// the air of exactly one of the solid's `cavities` (indices into
-/// `components`, with their boxes)?
-///
-/// It must cross the surface of no cavity whose box meets its own, and a
-/// probe on its faces, clear of the cavity's surface by its chord reach and
-/// read by exact ray parity, must stand inside exactly one cavity. `inner`
-/// crosses none of them, so all of it then lies in that cavity. Whenever this
-/// cannot be established the answer is `false`.
-fn floats_in_a_cavity(
-    topo: &Topology,
-    inner: &[FaceId],
-    inner_box: &remus_math::aabb::Aabb3,
-    components: &[Vec<FaceId>],
-    cavities: &[(usize, remus_math::aabb::Aabb3)],
-) -> Result<bool, crate::OperationsError> {
-    let eps = COMPONENT_OVERLAP_MARGIN_MM;
-    let meets = |a: &remus_math::aabb::Aabb3, b: &remus_math::aabb::Aabb3| {
-        a.min.x() <= b.max.x() + eps
-            && b.min.x() <= a.max.x() + eps
-            && a.min.y() <= b.max.y() + eps
-            && b.min.y() <= a.max.y() + eps
-            && a.min.z() <= b.max.z() + eps
-            && b.min.z() <= a.max.z() + eps
-    };
-    let mut enclosing = 0usize;
-    for (ci, cavity_box) in cavities {
-        if !meets(cavity_box, inner_box) {
-            continue;
-        }
-        let cavity = &components[*ci];
-        if component_surfaces_cross(topo, [cavity, inner], [cavity_box, inner_box])? {
-            return Ok(false);
-        }
-        match component_surface_reaches_into(topo, cavity, cavity_box, inner, inner_box)? {
-            Some(true) => enclosing += 1,
-            Some(false) => {}
-            None => return Ok(false),
-        }
-    }
-    Ok(enclosing == 1)
 }
 
 /// Refinement levels past the first reading in [`component_surfaces_cross`],

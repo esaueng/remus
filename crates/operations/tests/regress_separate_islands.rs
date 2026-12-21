@@ -187,7 +187,8 @@ fn check(what: &str, topo: &Topology, body: SolidId, case: &Island) {
 }
 
 /// The suite's seed-1 cases at their own sizes, and a sweep of the generator's
-/// range at three scales, at the origin and far from it, both operand orders.
+/// range at four scales (down to the suite's smallest, a 0.0022 box), at the
+/// origin and far from it, both operand orders.
 #[test]
 fn ball_in_cavity_unions_to_two_lumps() {
     let mut cases = vec![Island {
@@ -201,11 +202,14 @@ fn ball_in_cavity_unions_to_two_lumps() {
         ],
         rad: 2.832_708_180_455_629_3,
     }];
-    for s in [0.01, 1.0, 100.0] {
+    for s in [2e-4, 0.01, 1.0, 100.0] {
         for lo in [[0.0; 3], [-700.0 * s, 300.0 * s, 45.0 * s]] {
             for (cf, rf, ef, turn) in [
                 (0.4, 0.2, 0.0, 0.0),
                 (0.8, 0.7, 0.8, 1.0),
+                // Gap 0.15 of the clearance: 4e-5 on the 0.0022 box, under
+                // the 1e-4 chord floor the gate once meshed with.
+                (0.8, 0.7, 0.85, 1.0),
                 (0.5, 0.3, 0.79, 2.5),
             ] {
                 cases.push(Island::drawn(11.0, cf, rf, ef, turn, s, lo));
