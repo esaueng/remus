@@ -26,6 +26,7 @@ use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::face::FaceId;
+use remus_topology::journal::{EntityKey, EntityKind};
 use remus_topology::solid::SolidId;
 use remus_topology::transaction::run_transacted;
 
@@ -145,6 +146,11 @@ pub struct FeatureEditResult {
     pub quality: FeatureQuality,
     /// Face history from the input solid, where the route records one.
     pub evolution: Option<EvolutionMap>,
+    /// Edge and vertex history from the input solid, where the route
+    /// records one (a delete): each source edge or vertex and the result
+    /// entity it became, or `None` when the edit consumed it. Sorted by
+    /// source.
+    pub boundary_history: Option<Vec<(EntityKey, Option<EntityKey>)>>,
     /// The feature as read before the edit.
     pub reading: FeatureReading,
 }
@@ -202,9 +208,14 @@ pub fn edit_feature(
             .evolution
             .map(|evolution| carried(evolution, |index| copied.face_map.get(&index).copied()))
             .transpose()?;
+        let boundary_history = built
+            .boundary_history
+            .map(|history| carried_boundary(history, &copied))
+            .transpose()?;
         Ok(FeatureEditResult {
             solid: copied.solid,
             evolution,
+            boundary_history,
             ..built
         })
     })
@@ -243,6 +254,40 @@ fn carried(
         mapped.add_unresolved(image(output)?, candidates);
     }
     Ok(mapped)
+}
+
+/// `history` with its result edges and vertices carried to their copies.
+fn carried_boundary(
+    history: Vec<(EntityKey, Option<EntityKey>)>,
+    copied: &crate::copy::CopiedSolidEntities,
+) -> Result<Vec<(EntityKey, Option<EntityKey>)>, OperationsError> {
+    let image = |key: EntityKey| -> Result<EntityKey, OperationsError> {
+        let index = match key.kind {
+            EntityKind::Edge => copied.edge_map.get(&key.index).map(|e| e.index()),
+            EntityKind::Vertex => copied.vertex_map.get(&key.index).map(|v| v.index()),
+            EntityKind::Face => copied.face_map.get(&key.index).map(|f| f.index()),
+        };
+        index
+            .map(|index| EntityKey {
+                kind: key.kind,
+                index,
+            })
+            .ok_or_else(|| {
+                FeatureEditError::CheckFailed {
+                    edit: "copy back",
+                    reason: format!(
+                        "result {} {} was not copied out",
+                        key.kind.as_str(),
+                        key.index
+                    ),
+                }
+                .into()
+            })
+    };
+    history
+        .into_iter()
+        .map(|(source, target)| Ok((source, target.map(image).transpose()?)))
+        .collect()
 }
 
 fn check_expectation(
@@ -296,6 +341,7 @@ fn delete(
         route: FeatureEditRoute::DeleteFaces(result.route),
         quality,
         evolution: Some(result.evolution),
+        boundary_history: Some(result.boundary_history),
         reading,
     })
 }
@@ -339,6 +385,7 @@ fn set_parameter(
             route: FeatureEditRoute::MoveFaces,
             quality: FeatureQuality::Exact,
             evolution: None,
+            boundary_history: None,
             reading,
         })
     };
@@ -369,6 +416,7 @@ fn set_parameter(
                 route: FeatureEditRoute::ResizeBlend,
                 quality,
                 evolution: Some(resized.result.evolution),
+                boundary_history: None,
                 reading,
             })
         }
@@ -391,6 +439,7 @@ fn set_parameter(
                         route: FeatureEditRoute::ResizeCylindricalFace,
                         quality: FeatureQuality::Exact,
                         evolution: None,
+                        boundary_history: None,
                         reading,
                     })
                 }
@@ -790,6 +839,7 @@ fn move_feature(
         route: FeatureEditRoute::Boolean,
         quality: FeatureQuality::Exact,
         evolution: None,
+        boundary_history: None,
         reading,
     })
 }
@@ -871,6 +921,7 @@ fn copy_feature(
         route: FeatureEditRoute::Boolean,
         quality: FeatureQuality::Exact,
         evolution: None,
+        boundary_history: None,
         reading,
     })
 }

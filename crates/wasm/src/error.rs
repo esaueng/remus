@@ -548,6 +548,116 @@ impl StructuredWasmError {
     }
 }
 
+impl StructuredWasmError {
+    /// The wire projection of a typed refusal: `invalid_argument` for the
+    /// caller's input, category `unsupported` for a declared capability
+    /// boundary, `operation_failed` otherwise; always with the native
+    /// `kernelCode` and the `refusalKind`.
+    #[inline(never)]
+    fn typed_refusal(message: String, kind: RefusalKind, code: &'static str) -> Self {
+        let structured = match kind {
+            RefusalKind::InvalidInput => Self::invalid_argument(message, None),
+            RefusalKind::Unsupported => Self::unsupported(message),
+            _ => Self::operation_failed(message),
+        };
+        structured
+            .with_detail("kernelCode", code)
+            .with_refusal_kind(kind)
+    }
+
+    /// A face-set delete's refusal, with the faces, closures or route it
+    /// names as locators.
+    #[inline(never)]
+    fn delete_faces_refusal(
+        message: String,
+        error: &remus_operations::delete_faces::DeleteFacesError,
+    ) -> Self {
+        use remus_operations::delete_faces::DeleteFacesError;
+        let mut structured = Self::typed_refusal(message, error.refusal_kind(), error.code());
+        let details = &mut structured.details;
+        match error {
+            DeleteFacesError::UnsupportedNeighbour { face, surface, .. } => {
+                details.put("face", *face);
+                details.put("surface", *surface);
+            }
+            DeleteFacesError::BlendConsumedFace { faces, .. } => {
+                details.put("faces", faces.as_slice());
+            }
+            DeleteFacesError::AmbiguousClosure { closures, .. } => {
+                details.put("closures", *closures);
+            }
+            DeleteFacesError::CheckFailed { route, .. } => details.put("route", *route),
+            DeleteFacesError::InvalidSelection { .. }
+            | DeleteFacesError::WitnessDisagrees { .. } => {}
+        }
+        structured
+    }
+
+    /// A feature read's or edit's refusal, with the face, kind, parameter,
+    /// edit or instance it names as locators.
+    #[inline(never)]
+    fn feature_edit_refusal(
+        message: String,
+        error: &remus_operations::feature_model::FeatureEditError,
+    ) -> Self {
+        use remus_operations::feature_model::FeatureEditError;
+        let mut structured = Self::typed_refusal(message, error.refusal_kind(), error.code());
+        let details = &mut structured.details;
+        match error {
+            FeatureEditError::ForeignFace { face, solid } => {
+                details.put("face", *face);
+                details.put("solid", *solid);
+            }
+            FeatureEditError::Stale { expected, found } => {
+                details.put("expected", expected.as_str());
+                details.put("found", found.as_str());
+            }
+            FeatureEditError::UnknownParameter { kind, parameter } => {
+                details.put("kind", *kind);
+                put_parameter(details, *parameter);
+            }
+            FeatureEditError::NotEditable {
+                kind,
+                parameter,
+                reason,
+            } => {
+                details.put("kind", *kind);
+                put_parameter(details, *parameter);
+                details.put("reason", reason.to_string());
+            }
+            FeatureEditError::NotDeletable { kind, reason } => {
+                details.put("kind", *kind);
+                details.put("reason", reason.to_string());
+            }
+            FeatureEditError::UnsupportedEdit { kind, edit, .. } => {
+                details.put("kind", *kind);
+                details.put("edit", *edit);
+            }
+            FeatureEditError::InvalidValue { what, .. } => details.put("what", *what),
+            FeatureEditError::Collision { kind, instance, .. } => {
+                details.put("kind", *kind);
+                details.put("instance", *instance);
+            }
+            FeatureEditError::CheckFailed { edit, .. } => details.put("edit", *edit),
+            _ => {}
+        }
+        structured
+    }
+}
+
+/// A feature parameter as `parameter` (its stable name) and, for a stepped
+/// hole's stage parameters, `stage`.
+pub(crate) fn put_parameter(
+    details: &mut Map<String, Value>,
+    parameter: remus_operations::feature_model::Parameter,
+) {
+    use remus_operations::feature_model::Parameter;
+    details.put("parameter", parameter.as_str());
+    if let Parameter::StageRadius(stage) | Parameter::StageDepth(stage) = parameter {
+        details.put("stage", stage);
+    }
+}
+
 /// Operations for which the binding publishes direct-edit refusal evidence.
 fn is_direct_edit(operation: &str) -> bool {
     operation.starts_with("moveFaces")
@@ -564,6 +674,8 @@ fn is_direct_edit(operation: &str) -> bool {
                 | "filletV2Detailed"
                 | "filletJournaled"
                 | "draftJournaled"
+                | "deleteFaces"
+                | "editFeature"
                 | "previewPreparedGroupEdit"
                 | "commitPreparedGroupEdit"
                 | "commitPreparedGroupEditJournaled"
@@ -785,6 +897,12 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
             remus_operations::OperationsError::InvalidInput { .. }
             | remus_operations::OperationsError::EditRefused { .. } => {
                 Self::invalid_argument(message, None)
+            }
+            remus_operations::OperationsError::DeleteFaces(error) => {
+                Self::delete_faces_refusal(message, &error)
+            }
+            remus_operations::OperationsError::FeatureEdit(error) => {
+                Self::feature_edit_refusal(message, &error)
             }
             // The engine built a result that failed its own validation: an
             // engine failure (category `internal`), not the caller's input.

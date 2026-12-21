@@ -135,6 +135,8 @@ fn bounded(
     seed: FaceId,
     refusal: String,
 ) -> Result<Result<FeatureReading, String>, OperationsError> {
+    use remus_math::compact_sort::CollectBTreeSet;
+
     let band = match crate::resize_blend::read_bounded_band(context.topo, context.solid, seed) {
         Ok(Some(band)) if !band.is_empty() => band,
         Ok(_) => {
@@ -145,12 +147,12 @@ fn bounded(
         Err(OperationsError::Topology(error)) => return Err(error.into()),
         Err(error) => return Ok(Err(format!("{refusal}; bounded band: {error}"))),
     };
-    let faces: BTreeSet<FaceId> = band.iter().map(|reading| reading.face).collect();
+    let faces: BTreeSet<FaceId> = band.iter().map(|reading| reading.face).collect_btree_set();
     let supports: BTreeSet<FaceId> = band
         .iter()
         .flat_map(|reading| reading.supports.iter().flatten().copied())
         .filter(|face| !faces.contains(face))
-        .collect();
+        .collect_btree_set();
     let faces: Vec<FaceId> = faces.into_iter().collect();
     let radius = band[0].radius;
     let tier = if band

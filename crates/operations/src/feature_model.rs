@@ -52,6 +52,7 @@ mod prismatic;
 #[cfg(test)]
 mod tests;
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::BTreeSet;
 
 use remus_math::tolerance::Tolerance;
@@ -459,9 +460,14 @@ pub(super) const ANGLE: f64 = 1e-9;
 
 impl<'a> Context<'a> {
     fn new(topo: &'a Topology, solid: SolidId) -> Result<Self, OperationsError> {
-        let faces: BTreeSet<FaceId> = solid_faces(topo, solid)?.into_iter().collect();
+        let faces: BTreeSet<FaceId> = solid_faces(topo, solid)?.into_iter().collect_btree_set();
         let outer_shell = topo.solid(solid)?.outer_shell();
-        let outer: BTreeSet<FaceId> = topo.shell(outer_shell)?.faces().iter().copied().collect();
+        let outer: BTreeSet<FaceId> = topo
+            .shell(outer_shell)?
+            .faces()
+            .iter()
+            .copied()
+            .collect_btree_set();
         let adjacency = AdjacencyIndex::build(topo, solid)?;
         let scale = crate::measure::solid_bounding_box(topo, solid)
             .map(|b| (b.max - b.min).length())

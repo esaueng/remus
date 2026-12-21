@@ -11,6 +11,7 @@
 //! point in the feature's volume must classify on the side its material
 //! sense says.
 
+use remus_math::compact_sort::CollectBTreeSet;
 use remus_math::compact_sort::CompactSort;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::face::FaceId;
@@ -165,7 +166,7 @@ fn read_base(context: &Context<'_>, seed: FaceId, base: FaceId) -> Read {
         .filter(|side| side.concave != (sense == MaterialSense::Remove))
         .map(|side| side.other)
         .collect();
-    let unique: std::collections::BTreeSet<FaceId> = walls.iter().copied().collect();
+    let unique: std::collections::BTreeSet<FaceId> = walls.iter().copied().collect_btree_set();
     if unique.len() != walls.len() || walls.iter().any(|w| ends.contains(w) || *w == base) {
         return Ok(Err("a wall borders the base twice".into()));
     }

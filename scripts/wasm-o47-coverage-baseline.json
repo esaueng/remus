@@ -523,6 +523,16 @@
       "reason": "evolution/journal surface; B18 audit scope, already typed with its payload"
     },
     {
+      "js": "deleteFaces",
+      "rust": "delete_faces_js",
+      "file": "bindings/feature_model.rs",
+      "gate": "shipped",
+      "class": "special_case",
+      "coverage": "special",
+      "owner": "B18",
+      "reason": "evolution/journal surface (imported feature editing phase 6); journaled by construction, typed JSON result with route and witness, structured refusals"
+    },
+    {
       "js": "deleteSolid",
       "rust": "delete_solid",
       "file": "bindings/lifecycle.rs",
@@ -621,6 +631,16 @@
       "coverage": "special",
       "owner": "B18",
       "reason": "evolution/journal surface; B18 audit scope, already typed with its payload"
+    },
+    {
+      "js": "editFeature",
+      "rust": "edit_feature_js",
+      "file": "bindings/feature_model.rs",
+      "gate": "shipped",
+      "class": "special_case",
+      "coverage": "special",
+      "owner": "B18",
+      "reason": "evolution/journal surface (imported feature editing phase 6); journaled by construction, typed JSON result with route and quality, structured refusals"
     },
     {
       "js": "executeBatch",

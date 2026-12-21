@@ -353,6 +353,7 @@ fn batch_op_kind(op: &str) -> Option<BatchOpKind> {
         // changes module state that a refused item must not leave behind.
         "setStoreLocalCuts" => Some(BatchOpKind::Session),
         "storeLocalCutsEnabled" => Some(BatchOpKind::ReadOnly),
+        "featureAt" => Some(BatchOpKind::ReadOnly),
         "makeBox"
         | "makeCompound"
         | "fuseJournaled"
@@ -482,6 +483,8 @@ fn batch_op_kind(op: &str) -> Option<BatchOpKind> {
         | "runHealPipelineJournaled"
         | "defeatureJournaled"
         | "defeature"
+        | "deleteFaces"
+        | "editFeature"
         | "copyWire"
         | "copyFace"
         | "transformWire"
@@ -3785,6 +3788,7 @@ impl RemusKernel {
             other => self
                 .dispatch_naming_op(other, args)
                 .or_else(|| self.dispatch_evolution_op(other, args))
+                .or_else(|| self.dispatch_feature_model_op(other, args))
                 .or_else(|| self.dispatch_gcs_op(other, args))
                 .or_else(|| self.dispatch_linked_sketch_op(other, args))
                 .or_else(|| self.dispatch_project_curve_op(other, args))

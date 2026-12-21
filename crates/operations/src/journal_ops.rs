@@ -1653,6 +1653,157 @@ pub fn defeature_journaled(
     })
 }
 
+/// A journaled face-set delete's result.
+#[derive(Debug)]
+pub struct JournaledDeleteFaces {
+    /// The result solid; the source solid stays in the arena.
+    pub solid: SolidId,
+    /// The journal entry recording the delete's face, edge and vertex
+    /// evolution.
+    pub op: OpId,
+    /// The recorded face-evolution map.
+    pub map: EvolutionMap,
+    /// The route that built the result.
+    pub route: crate::delete_faces::DeleteRoute,
+    /// What the independent witness made of a closure result.
+    pub witness: crate::delete_faces::WitnessVerdict,
+}
+
+/// Delete a set of faces ([`crate::delete_faces::delete_faces`]) and journal
+/// its construction-derived face, edge and vertex history as one entry
+/// (kind `delete_faces`).
+///
+/// Kept faces are recorded `modified` (faces merged across the gap as one
+/// `merged` output), deleted faces `deleted`, and every source edge and
+/// vertex either carried to the result entity it became or `deleted`.
+///
+/// # Errors
+///
+/// The delete's typed refusal ([`crate::delete_faces::DeleteFacesError`]) or
+/// a history error; topology and unpublished journal history are restored
+/// together.
+pub fn delete_faces_journaled(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+) -> Result<JournaledDeleteFaces, OperationsError> {
+    remus_topology::transaction::run_transacted(topo, |topo| {
+        let pending = begin_scoped(topo, "delete_faces", &[solid])?;
+        let result = crate::delete_faces::delete_faces(topo, solid, faces)?;
+        let (pairs, deleted) = split_boundary_history(result.boundary_history);
+        let op = record_entity_evolution_with_outputs(
+            topo,
+            pending,
+            &result.evolution,
+            &[result.solid],
+            &pairs,
+            &deleted,
+        )?;
+        Ok(JournaledDeleteFaces {
+            solid: result.solid,
+            op,
+            map: result.evolution,
+            route: result.route,
+            witness: result.witness,
+        })
+    })
+}
+
+/// Carried `(source, result)` pairs and `(source, Deleted)` events.
+type SplitHistory = (Vec<(EntityKey, EntityKey)>, Vec<(EntityKey, EventDraft)>);
+
+/// A boundary history's carried pairs and its deletions (sorted by source).
+fn split_boundary_history(history: Vec<(EntityKey, Option<EntityKey>)>) -> SplitHistory {
+    let mut pairs = Vec::new();
+    let mut deleted = Vec::new();
+    for (source, target) in history {
+        match target {
+            Some(target) => pairs.push((source, target)),
+            None => deleted.push((source, EventDraft::Deleted)),
+        }
+    }
+    deleted.compact_sort_unstable_by_key(|(source, _)| *source);
+    (pairs, deleted)
+}
+
+/// A journaled feature edit's result.
+#[derive(Debug)]
+pub struct JournaledFeatureEdit {
+    /// The result solid; the source solid stays in the arena.
+    pub solid: SolidId,
+    /// The journal entry recording the edit's evolution.
+    pub op: OpId,
+    /// The recorded face-evolution map.
+    pub map: EvolutionMap,
+    /// The route that made the edit.
+    pub route: crate::feature_model::FeatureEditRoute,
+    /// How exactly the edit read what it replaced.
+    pub quality: crate::feature_model::FeatureQuality,
+}
+
+/// Edit a feature ([`crate::feature_model::edit_feature`]) and journal its
+/// history as one entry (kind `edit_feature`).
+///
+/// A delete records the face-set delete's construction history (faces,
+/// edges and vertices, as [`delete_faces_journaled`]). Blend resizes record
+/// their face map with edge and vertex claims induced from it, as the
+/// blend-group routes do. Routes that report no face history (a radius,
+/// depth or width edit, and the booleans of a move, copy or pattern) record
+/// a face map inferred from geometry (origin `geometry`, so a consumer
+/// treats it as an inference) with edge and vertex claims induced from it.
+///
+/// # Errors
+///
+/// The edit's typed refusal ([`crate::feature_model::FeatureEditError`] or a
+/// route's own) or a history error; topology and unpublished journal history
+/// are restored together.
+pub fn edit_feature_journaled(
+    topo: &mut Topology,
+    solid: SolidId,
+    spec: &crate::feature_model::FeatureEditSpec,
+) -> Result<JournaledFeatureEdit, OperationsError> {
+    remus_topology::transaction::run_transacted(topo, |topo| {
+        let pending = begin_scoped(topo, "edit_feature", &[solid])?;
+        let edit = crate::feature_model::edit_feature(topo, solid, spec)?;
+        let journaled = match (edit.evolution, edit.boundary_history) {
+            (Some(map), Some(history)) => {
+                let (pairs, deleted) = split_boundary_history(history);
+                let op = record_entity_evolution_with_outputs(
+                    topo,
+                    pending,
+                    &map,
+                    &[edit.solid],
+                    &pairs,
+                    &deleted,
+                )?;
+                JournaledSolidOp {
+                    solid: edit.solid,
+                    op,
+                    map,
+                }
+            }
+            (Some(map), None) => record_group_edit(topo, pending, solid, edit.solid, map)?,
+            (None, _) => {
+                let scale = crate::measure::solid_bounding_box(topo, solid)
+                    .map_or(1.0, |b| (b.max - b.min).length());
+                let map = crate::evolution::build_evolution_by_geometry_with_scale(
+                    &crate::boolean::collect_face_signatures(topo, solid)?,
+                    &crate::boolean::collect_face_signatures(topo, edit.solid)?,
+                    scale,
+                );
+                record_group_edit(topo, pending, solid, edit.solid, map)?
+            }
+        };
+        Ok(JournaledFeatureEdit {
+            solid: journaled.solid,
+            op: journaled.op,
+            map: journaled.map,
+            route: edit.route,
+            quality: edit.quality,
+        })
+    })
+}
+
 /// A verified configured repair and its construction-history entry.
 pub struct JournaledFix {
     /// Verified repair reports and resulting solid.
@@ -2093,6 +2244,9 @@ pub fn record_barrier_over_solid(
 
 #[cfg(test)]
 mod cylinder_resize_claims_tests;
+
+#[cfg(test)]
+mod feature_edit_tests;
 
 #[cfg(test)]
 mod healing_history_tests {
