@@ -7441,7 +7441,10 @@ fn is_cone_parallel(
             }
             high - low <= linear
         }
-        _ => false,
+        EdgeCurve::Line
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => false,
     }
 }
 
