@@ -139,3 +139,105 @@ fn ball_meeting_the_material_has_no_gap() {
         }
     }
 }
+
+/// Review of #2828: far from the origin the gap follows the ball's own
+/// offset from the cavity's centre, however small beside the coordinates
+/// (it once fell back to +x when the offset was under the rounding band,
+/// so a ball 5e-4 off at 1e10 read 4.0005 for 3.9995, and 0.05 off at
+/// 1e12 was 0.1 out).
+#[test]
+fn far_ball_in_cavity_gap_follows_its_offset() {
+    for x0 in [1e10, 1e12] {
+        for off in [
+            [-5e-4, 0.0, 0.0],
+            [5e-4, 0.0, 0.0],
+            [-0.05, 0.0, 0.0],
+            [0.0, 0.03, -0.04],
+        ] {
+            let what = format!("cavity at x = {x0}, ball offset {off:?}");
+            let mut topo = Topology::new();
+            let hollow = hollow_box(&mut topo, [0.0, -10.0, -10.0], 20.0, 6.0);
+            let ball = sphere_at(&mut topo, [10.0 + off[0], off[1], off[2]], 2.0);
+            let shift = Mat4::translation(x0 - 10.0, 0.0, 0.0);
+            transform_solid(&mut topo, hollow, &shift).unwrap();
+            transform_solid(&mut topo, ball, &shift).unwrap();
+            let reach = off[0].hypot(off[1]).hypot(off[2]);
+            let want = 6.0 - reach - 2.0;
+            // A few units in the last place of the coordinates.
+            let tol = 8.0 * f64::EPSILON * x0;
+            let c = Point3::new(x0, 0.0, 0.0);
+            for (x, y, hollow_first) in [(hollow, ball, true), (ball, hollow, false)] {
+                let got =
+                    material_distance(&topo, x, y).unwrap_or_else(|err| panic!("{what}: {err}"));
+                assert!(
+                    (got.distance - want).abs() <= tol,
+                    "{what}: gap {} vs {want}",
+                    got.distance
+                );
+                let wall = if hollow_first {
+                    got.point_a
+                } else {
+                    got.point_b
+                };
+                // The wall witness lies on the side the ball is offset to.
+                let side = (wall - c).dot(remus_math::vec::Vec3::new(off[0], off[1], off[2]));
+                assert!(side > 0.0, "{what}: wall witness {wall:?} on the far side");
+            }
+        }
+    }
+}
+
+/// Review of #2828: a ball in the cavity of a hollow ball that itself floats
+/// in the block's cavity, the block's cavity listed first. The block's
+/// cavity holds the hollow ball too, so it is passed over, and the ball is
+/// read in its own cavity (the scan once stopped at the first cavity). A
+/// ball through the hollow ball's wall still gets no gap.
+#[test]
+fn ball_in_a_nested_cavity_gap_is_closed_form() {
+    use remus_topology::shell::Shell;
+    use remus_topology::solid::Solid;
+    let mut ctx = OperationContext::new();
+    ctx.fallback = FallbackPolicy::ExactOnly;
+    for s in [0.01, 1.0, 100.0] {
+        let mut topo = Topology::new();
+        let block = hollow_box(&mut topo, [0.0; 3], 20.0 * s, 8.0 * s);
+        let outer = sphere_at(&mut topo, [10.0 * s; 3], 5.0 * s);
+        let void = sphere_at(&mut topo, [10.0 * s; 3], 3.0 * s);
+        let shell_ball = boolean_with_context(&mut topo, BooleanOp::Cut, outer, void, &ctx)
+            .unwrap()
+            .solid;
+        let block_data = topo.solid(block).unwrap().clone();
+        let ball_data = topo.solid(shell_ball).unwrap().clone();
+        assert_eq!(block_data.inner_shells().len(), 1);
+        assert_eq!(ball_data.inner_shells().len(), 1);
+        let mut faces = topo
+            .shell(block_data.outer_shell())
+            .unwrap()
+            .faces()
+            .to_vec();
+        faces.extend_from_slice(topo.shell(ball_data.outer_shell()).unwrap().faces());
+        let shell = topo.add_shell(Shell::new(faces).unwrap());
+        let inner = vec![block_data.inner_shells()[0], ball_data.inner_shells()[0]];
+        let hollow = topo.add_solid(Solid::new(shell, inner));
+        let at = [10.4 * s, 10.3 * s, 10.0 * s];
+        let ball = sphere_at(&mut topo, at, 1.5 * s);
+        let want = 3.0 * s - 0.5 * s - 1.5 * s;
+        // A ball through the hollow ball's outer wall shares its material:
+        // never a positive gap.
+        let across = sphere_at(&mut topo, [14.5 * s, 10.0 * s, 10.0 * s], 1.0 * s);
+        for (x, y) in [(hollow, across), (across, hollow)] {
+            if let Ok(got) = material_distance(&topo, x, y) {
+                assert!(got.distance == 0.0, "scale {s}: gap {}", got.distance);
+            }
+        }
+        for (x, y) in [(hollow, ball), (ball, hollow)] {
+            let got =
+                material_distance(&topo, x, y).unwrap_or_else(|err| panic!("scale {s}: {err}"));
+            assert!(
+                (got.distance - want).abs() <= 1e-12 * s,
+                "scale {s}: gap {} vs {want}",
+                got.distance
+            );
+        }
+    }
+}
