@@ -234,8 +234,9 @@ fn upright_rounded_or_extruded_rounds_the_reached_edge_alike() {
         assert_one_round(topo, solid, x, Point3::new(0.0, r, h - r), r, label);
         assert_one_round(topo, solid, y, Point3::new(a - r, 0.0, h - r), r, label);
         assert_one_round(topo, solid, z, Point3::new(a - rho, rho, 0.0), rho, label);
-        // On the right top edge's diagonal, either side of the r arc:
-        // material outside it, air inside it.
+        // On the right top edge's diagonal, either side of the r arc: air
+        // between the arc and the sharp corner (0.9 of the arc's depth),
+        // material past the arc (1.1 of it).
         for (inset, expected) in [
             (0.9 * depth(r), PointClassification::Outside),
             (1.1 * depth(r), PointClassification::Inside),
