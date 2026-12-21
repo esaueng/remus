@@ -11,7 +11,10 @@
 //! wall, one NURBS face over every turn, was triangulated inside its
 //! boundary for the veto, and at the third refinement that mesh alone
 //! passed one side's triangle budget, which fails closed. The wall is its
-//! carrier's whole parameter rectangle, so the veto meshes its carrier.
+//! carrier's whole parameter rectangle, so the veto meshes its carrier, on a
+//! grid certified within the deflection: the adaptive quadtree's carrier
+//! mesh, its depth capped, sagged past it on many turns and let a rod
+//! reaching into a 16-turn coil pass (below).
 //!
 //! Raised by 0.2, the cylinder holds a point of the tube's boundary 0.155
 //! inside it (by the same field), so the pair shares material and the same
@@ -246,4 +249,85 @@ fn overlapping_union_never_returns_both_operands_whole() {
             assert!(volume < sum * (1. - 1e-6), "{volume} against the sum {sum}");
         }
     }
+}
+
+/// A coil of `turns` turns (a radius-1 circle at major radius 5, pitch 2.5)
+/// and a cylinder of radius `rod` standing beside it along its axis, at
+/// `angle` about it, its wall `gap` outside the coil's outer crest (radius 6).
+fn coil_and_rod(t: &mut Topology, turns: f64, rod: f64, angle: f64, gap: f64) -> SolidId {
+    let (x, y) = (Vec3::new(1., 0., 0.), Vec3::new(0., 0., 1.));
+    let c = Circle3D::with_axes(Point3::new(5., 0., 1.), x.cross(y), 1., x, y).unwrap();
+    let v = t.add_vertex(Vertex::new(Point3::new(6., 0., 1.), TOL));
+    let mut edge = Edge::with_tolerance(v, v, EdgeCurve::Circle(c), Some(TOL));
+    edge.set_trim(Some((0., TAU)));
+    let e = t.add_edge(edge);
+    let w = t.add_wire(Wire::new(vec![OrientedEdge::new(e, true)], true).unwrap());
+    let (normal, d) = remus_topology::builder::wire_plane(t, w).unwrap();
+    let face = t.add_face(Face::new(w, vec![], FaceSurface::Plane { normal, d }));
+    let coil = radial_screw(t, face, Point3::new(0., 0., 0.), y, x, 2.5, turns, TOL).unwrap();
+    let height = 2.5 * turns + 4.;
+    let cyl = make_cylinder(t, rod, height).unwrap();
+    let r = 6. + gap + rod;
+    let m = Mat4([
+        [1., 0., 0., r * angle.cos()],
+        [0., 1., 0., r * angle.sin()],
+        [0., 0., 1., -1.],
+        [0., 0., 0., 1.],
+    ]);
+    transform_solid(t, cyl, &m).unwrap();
+    one_shell_of(t, coil, cyl)
+}
+
+/// A 16-turn coil and a radius-0.2 rod beside it reaching 0.05 or 0.1 into
+/// its outer crest, at 11.25° about the axis: the two share material, so the
+/// shell is refused. The rod stands midway between the samples, 22.5° apart
+/// on every turn, of the adaptive quadtree's carrier mesh (256 cells along
+/// the coil, its depth cap): its chords sag 0.115 off the crest, so the
+/// rod's mesh stood clear of the coil's and the overlap veto read the pair as
+/// touching, which it passes. The coil's wall is now meshed on a grid
+/// certified within the deflection.
+#[test]
+fn many_turn_coil_reaching_into_a_rod_is_refused() {
+    for gap in [-0.05, -0.1] {
+        let mut t = Topology::new();
+        let shell = coil_and_rod(&mut t, 16., 0.2, TAU / 32., gap);
+        let issues = errors(&validate_solid(&t, shell).unwrap());
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.starts_with("shell is disconnected")),
+            "{gap}: overlapping components passed: {issues:?}"
+        );
+    }
+    // The review's case: a 20-turn coil, a radius-0.3 rod 0.1 into its crest.
+    let mut t = Topology::new();
+    let shell = coil_and_rod(&mut t, 20., 0.3, 0., -0.1);
+    let issues = errors(&validate_solid(&t, shell).unwrap());
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.starts_with("shell is disconnected")),
+        "overlapping components passed: {issues:?}"
+    );
+}
+
+/// The same rod 0.05 clear of a 2-turn coil passes, and 0.05 into it is
+/// refused. (Clear of 4 or 16 turns, the coil's certified grid passes one
+/// side's triangle budget at the third refinement and the veto fails closed:
+/// refused, never passed. The 2.77-turn coil above, 0.037 clear, passes.)
+#[test]
+fn rod_beside_a_two_turn_coil_is_valid_only_while_clear() {
+    let mut t = Topology::new();
+    let shell = coil_and_rod(&mut t, 2., 0.2, TAU / 32., 0.05);
+    let issues = errors(&validate_solid(&t, shell).unwrap());
+    assert!(issues.is_empty(), "{issues:?}");
+    let mut t = Topology::new();
+    let shell = coil_and_rod(&mut t, 2., 0.2, TAU / 32., -0.05);
+    let issues = errors(&validate_solid(&t, shell).unwrap());
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.starts_with("shell is disconnected")),
+        "overlapping components passed: {issues:?}"
+    );
 }

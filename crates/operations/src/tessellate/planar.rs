@@ -1261,9 +1261,14 @@ pub fn with_triangle_allowance<T>(allowance: usize, mesh: impl FnOnce() -> T) ->
     (result, declined)
 }
 
+/// The triangles left in the allowance held on this thread, if any.
+pub(super) fn held_triangle_allowance() -> Option<usize> {
+    TRIANGLE_ALLOWANCE.get().map(|(left, _)| left)
+}
+
 /// Take `triangles` from the allowance held on this thread, if any: `false`
 /// (and the allowance marked declined) when they do not fit.
-fn take_triangle_allowance(triangles: usize) -> bool {
+pub(super) fn take_triangle_allowance(triangles: usize) -> bool {
     match TRIANGLE_ALLOWANCE.get() {
         None => true,
         Some((left, declined)) if triangles <= left => {
@@ -1291,7 +1296,7 @@ fn settle_triangle_allowance(reserved: usize, made: usize) -> bool {
 }
 
 /// The error a mesh past the caller's triangle allowance is declined with.
-fn past_triangle_allowance(what: &str, triangles: usize) -> crate::OperationsError {
+pub(super) fn past_triangle_allowance(what: &str, triangles: usize) -> crate::OperationsError {
     crate::OperationsError::InvalidInput {
         reason: format!("{what} of {triangles} triangles exceeds the caller's triangle allowance"),
     }

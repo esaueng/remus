@@ -293,10 +293,18 @@ pub fn tessellate_with_uvs_a(
 /// A face certified to be its carrier's whole parameter rectangle (a band
 /// closed in one direction between two whole rims and one seam, such as an
 /// in-place helical sweep's wall: `nurbs_face_is_full_turn_band`, read on
-/// the edges' exact curves) has no unused carrier, so it keeps the carrier's
-/// mesh. Triangulated inside its boundary instead, a many-turn coil's wall
-/// took one side of the overlap veto past its triangle budget, which fails
-/// closed, and a coil 0.037 clear of a cylinder read as overlapping it.
+/// the edges' exact curves) has no unused carrier, so it is meshed on its
+/// carrier, on a grid whose every cell is certified within `deflection` of
+/// its triangles ([`super::certified_grid`]), the chord bound the overlap
+/// veto reads its meshes by. Triangulated inside its boundary instead, a
+/// many-turn coil's wall took one side of the veto past its triangle budget,
+/// which fails closed, and a coil 0.037 clear of a cylinder read as
+/// overlapping it; meshed by the adaptive quadtree, whose depth is capped, its
+/// chords sagged 0.11 off a 16-turn coil's crest, and a rod reaching 0.1 into
+/// it read as clear. A grid past the caller's triangle allowance is declined
+/// (an error, the allowance marked declined); one that cannot be read, or
+/// outside an allowance is past its cap, leaves the face to the triangulation
+/// inside its boundary.
 ///
 /// # Errors
 ///
@@ -307,11 +315,25 @@ pub fn tessellate_within_trim(
     deflection: f64,
 ) -> Result<super::TriangleMesh, crate::OperationsError> {
     let face_data = topo.face(face)?;
-    if matches!(face_data.surface(), FaceSurface::Nurbs(_))
-        && face_data.inner_wires().is_empty()
-        && !remus_check::properties::face_integrator::nurbs_face_is_full_turn_band(topo, face)
+    let oriented = |mut mesh: super::TriangleMesh| {
+        if face_data.is_reversed() {
+            for n in &mut mesh.normals {
+                *n = -*n;
+            }
+            for tri in mesh.indices.chunks_exact_mut(3) {
+                tri.swap(1, 2);
+            }
+        }
+        mesh
+    };
+    if let FaceSurface::Nurbs(surface) = face_data.surface()
+        && remus_check::properties::face_integrator::nurbs_face_is_full_turn_band(topo, face)
             .unwrap_or(false)
+        && let Some(mesh) = super::certified_grid::certified_grid(surface, deflection)?
     {
+        return Ok(oriented(mesh));
+    }
+    if matches!(face_data.surface(), FaceSurface::Nurbs(_)) && face_data.inner_wires().is_empty() {
         let mut mesh = super::TriangleMesh::default();
         let trimmed = super::nonplanar::tessellate_nonplanar_cdt(
             topo,
@@ -326,15 +348,7 @@ pub fn tessellate_within_trim(
             &mut super::PointMergeMap::default(),
         );
         if trimmed.is_ok() && !mesh.indices.is_empty() {
-            if face_data.is_reversed() {
-                for n in &mut mesh.normals {
-                    *n = -*n;
-                }
-                for tri in mesh.indices.chunks_exact_mut(3) {
-                    tri.swap(1, 2);
-                }
-            }
-            return Ok(mesh);
+            return Ok(oriented(mesh));
         }
     }
     Ok(tessellate_with_uvs(topo, face, deflection)?.mesh)

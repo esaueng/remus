@@ -160,39 +160,66 @@ fn square_coil_side_facets_stay_outward() {
 
 /// A coil's wall is its carrier's whole parameter rectangle (a band between
 /// two whole rims closed on one seam), so the mesh the overlap veto reads
-/// for it is the carrier's mesh, bit for bit. Triangulated inside its
-/// boundary instead, a many-turn wall took the veto past its triangle
-/// budget and failed closed (a coil 0.037 clear of a rod read as overlapping
-/// it, `tests/regress_helix_cylinder_disjoint.rs`).
+/// for it is a grid on its carrier certified within the deflection. Every
+/// point of a dense parameter grid over the wall lies within the deflection
+/// of the mesh (a test oracle, sampled). The adaptive quadtree's carrier
+/// mesh, its depth capped, sags 0.0074 at 0.005.
 #[test]
-fn coil_wall_keeps_its_carrier_mesh_for_the_overlap_veto() {
+fn coil_wall_mesh_for_the_overlap_veto_stays_within_the_deflection() {
     use remus_check::properties::face_integrator::nurbs_face_is_full_turn_band;
+    use remus_math::aabb::Aabb3;
 
     let mut topo = Topology::new();
     let solid = coil(&mut topo, false, 3.0);
     let mut walls = 0;
     for face in solid_faces(&topo, solid).unwrap() {
-        if !matches!(topo.face(face).unwrap().surface(), FaceSurface::Nurbs(_)) {
+        let FaceSurface::Nurbs(surface) = topo.face(face).unwrap().surface() else {
             continue;
-        }
+        };
         walls += 1;
         assert!(nurbs_face_is_full_turn_band(&topo, face).unwrap());
-        for deflection in [0.05, 0.01] {
-            let within = super::super::tessellate_within_trim(&topo, face, deflection).unwrap();
-            let carrier = super::super::tessellate_with_uvs(&topo, face, deflection)
-                .unwrap()
-                .mesh;
-            assert_eq!(within.indices, carrier.indices);
-            assert!(
-                within
-                    .positions
-                    .iter()
-                    .zip(&carrier.positions)
-                    .all(|(p, q)| p.x().to_bits() == q.x().to_bits()
-                        && p.y().to_bits() == q.y().to_bits()
-                        && p.z().to_bits() == q.z().to_bits())
-            );
-            assert_eq!(within.positions.len(), carrier.positions.len());
+        for deflection in [0.05, 0.005] {
+            let mesh = super::super::tessellate_within_trim(&topo, face, deflection).unwrap();
+            let p = &mesh.positions;
+            let triangles: Vec<[Point3; 3]> = mesh
+                .indices
+                .chunks_exact(3)
+                .map(|t| [p[t[0] as usize], p[t[1] as usize], p[t[2] as usize]])
+                .collect();
+            let boxed: Vec<(usize, Aabb3)> = triangles
+                .iter()
+                .enumerate()
+                .map(|(k, t)| (k, Aabb3::from_points(*t)))
+                .collect();
+            let tree = remus_math::bvh::Bvh::build(&boxed);
+            let (u0, u1) = surface.domain_u();
+            let (v0, v1) = surface.domain_v();
+            let (nu, nv) = (64, 1536);
+            let mut worst = 0.0_f64;
+            let mut hits = Vec::new();
+            for i in 0..=nu {
+                for j in 0..=nv {
+                    let q = surface.evaluate(
+                        u0 + (u1 - u0) * f64::from(i) / f64::from(nu),
+                        v0 + (v1 - v0) * f64::from(j) / f64::from(nv),
+                    );
+                    tree.query_overlap_into(
+                        &Aabb3::from_points([q]).expanded(2.0 * deflection),
+                        &mut hits,
+                    );
+                    let nearest = hits
+                        .iter()
+                        .map(|&k| {
+                            let [a, b, c] = triangles[k];
+                            (crate::triangle_intersection::closest_point_on_triangle(q, a, b, c)
+                                - q)
+                                .length()
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    worst = worst.max(nearest);
+                }
+            }
+            assert!(worst <= deflection, "{worst} past {deflection}");
         }
     }
     assert_eq!(walls, 1);

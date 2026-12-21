@@ -21,6 +21,7 @@
 )]
 
 pub(crate) mod boundary_plan;
+mod certified_grid;
 mod cone_chart;
 #[cfg(not(target_arch = "wasm32"))]
 mod display;
