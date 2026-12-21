@@ -9,7 +9,10 @@
 //! now refuses a result that closes through a planar face thinner than the
 //! linear tolerance whose edges a neighbour runs the same way. The union is
 //! refused until the engine closes such a sliver; a union that is built must
-//! be valid and hold the block's material.
+//! be valid and hold the block's material. Controls the gate must leave
+//! alone: the key in the pocket exactly, sunk `1e-7` into its floor, moved
+//! `1e-3` along the pocket's `x` either way and sunk `1e-3`, each built
+//! valid at its closed-form volume (the block less the gap the key leaves).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use remus_math::context::{FallbackPolicy, OperationContext};
@@ -92,6 +95,63 @@ fn placed(topo: &mut Topology, size: [f64; 3], (o, x, y, z): Frame) -> SolidId {
     ]);
     transform_solid(topo, solid, &place).unwrap();
     solid
+}
+
+/// The key moved `dx` along the pocket's `x` and `dz` along its `z` (out of
+/// the block's top), fused into the pocket: built valid at `want`.
+fn control(dx: f64, dz: f64, want: f64) {
+    let mut topo = Topology::new();
+    let block = placed(&mut topo, [12.0, 12.0, 6.0], BLOCK);
+    let pocket = placed(&mut topo, [4.0, 4.0, 3.0], POCKET);
+    let pocketed = boolean_with_context(&mut topo, BooleanOp::Cut, block, pocket, &context())
+        .unwrap()
+        .solid;
+    let (o, x, y, z) = POCKET;
+    let origin = std::array::from_fn(|k| dz.mul_add(z[k], dx.mul_add(x[k], o[k])));
+    let key = placed(&mut topo, [4.0, 4.0, 3.0], (origin, x, y, z));
+    let what = format!("key moved {dx} along x and {dz} along z");
+    let outcome = boolean_with_context(&mut topo, BooleanOp::Fuse, pocketed, key, &context())
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert!(
+        matches!(outcome.quality, BooleanQuality::Exact),
+        "{what}: not exact"
+    );
+    let report = validate_solid(&topo, outcome.solid).unwrap();
+    assert!(
+        report.is_valid(),
+        "{what}: invalid union: {:?}",
+        report.issues
+    );
+    let got = solid_volume(&topo, outcome.solid, 1e-3).unwrap();
+    assert!(
+        (got - want).abs() < 1e-9 * want,
+        "{what}: union volume {got} against {want}"
+    );
+}
+
+/// The key exactly in its pocket: the block again.
+#[test]
+fn key_fused_into_its_pocket_exactly() {
+    control(0.0, 0.0, 864.0);
+}
+
+/// Sunk `1e-7` into the floor: the block less a `4 × 4 × 1e-7` gap at the top.
+#[test]
+fn key_sunk_one_tolerance_into_its_pocket() {
+    control(0.0, -1e-7, 16.0f64.mul_add(-1e-7, 864.0));
+}
+
+/// Moved `1e-3` along `x` either way: a `1e-3 × 4 × 3` gap down one side.
+#[test]
+fn key_moved_a_thousandth_along_its_pocket() {
+    control(1e-3, 0.0, 12.0f64.mul_add(-1e-3, 864.0));
+    control(-1e-3, 0.0, 12.0f64.mul_add(-1e-3, 864.0));
+}
+
+/// Sunk `1e-3`: a `4 × 4 × 1e-3` gap at the top.
+#[test]
+fn key_sunk_a_thousandth_into_its_pocket() {
+    control(0.0, -1e-3, 16.0f64.mul_add(-1e-3, 864.0));
 }
 
 #[test]
