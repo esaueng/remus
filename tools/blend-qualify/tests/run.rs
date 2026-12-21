@@ -37,7 +37,10 @@ fn run(output: &Path, baseline: Option<&Path>) -> std::process::Output {
 
 #[test]
 fn a_small_run_writes_its_ledger_and_gates_against_its_own_baseline() {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("blend-qualify-run");
+    // CI also builds this file into a `ci_harness_<n>` binary, which can run at
+    // the same time as this one.
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(concat!("blend-qualify-run-", env!("CARGO_CRATE_NAME")));
     let _ = std::fs::remove_dir_all(&root);
     let first = root.join("first");
     let output = run(&first, None);
