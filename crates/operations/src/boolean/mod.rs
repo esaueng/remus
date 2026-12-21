@@ -21,6 +21,7 @@ mod polar;
 mod separation;
 mod store_local;
 mod tangent_contact;
+mod touching;
 mod types;
 pub(crate) use assembly::{
     BoundaryCurveOverride, RewiredOuters, WireSpan, assemble_solid_mixed,
@@ -316,6 +317,13 @@ fn refuse_tangent_line_contact(
     context: &remus_math::context::OperationContext,
 ) -> Result<(), crate::OperationsError> {
     if free_of_tangent_line_contact(topo, op, a, b, result, context.tolerance) {
+        return Ok(());
+    }
+    // A caller that allows touching results asked for exactly this result:
+    // material meeting itself along the tangent line or at the tangent point.
+    // It is held to full validation before it is returned.
+    if context.allow_touching_results {
+        remus_algo::gfa::TouchingResults::note_relaxed();
         return Ok(());
     }
     log::warn!("exact boolean result refused: its boundary touches itself at a tangent contact");
@@ -1068,10 +1076,17 @@ fn boolean_with_operation_context(
     used_fallback: &mut bool,
 ) -> Result<SolidId, crate::OperationsError> {
     context.check_cancelled()?;
+    let relaxed_before = remus_algo::gfa::TouchingResults::relaxed_count();
     let result = boolean_with_context_impl(topo, op, a, b, context, opts, used_fallback)?;
     context.check_cancelled()?;
     normalize_hole_windings(topo, result, &[a, b])?;
     context.check_cancelled()?;
+    // A result only a touching relaxation let through (a cavity placed by
+    // points beside it, an edge split between material sectors, a tangent
+    // contact let through) must pass full validation.
+    if remus_algo::gfa::TouchingResults::relaxed_count() != relaxed_before && !*used_fallback {
+        touching::require_valid(topo, result)?;
+    }
     Ok(result)
 }
 
@@ -1956,6 +1971,18 @@ fn finish_boolean(
                         (tol.linear * 10.0).max(COINCIDENT_BOUNDARY_FLOOR_MM),
                     ) {
                         log::debug!("unify_coincident_boundary_edges failed: {e}");
+                    }
+                }
+                // Material the GFA left meeting itself along an edge uses
+                // it four ways. A caller that allows touching results gets
+                // each material sector round it its own copy of the edge,
+                // so the gates below read a manifold boundary touching
+                // itself along coincident edges.
+                if context.allow_touching_results {
+                    let split = touching::split_touching_edges(topo, result, tol.linear)?;
+                    if split > 0 {
+                        remus_algo::gfa::TouchingResults::note_relaxed();
+                        log::debug!("touching result: {split} shared edge(s) split between lumps");
                     }
                 }
                 // Check Euler before unify_faces — if already valid, skip

@@ -34,6 +34,72 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     /// Open [`ThinCapLensKeep`] guards on this thread.
     static THIN_CAP_LENS_KEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Open [`TouchingResults`] guards on this thread.
+    static TOUCHING_RESULTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Times a [`TouchingResults`] guard let a touching result through on
+    /// this thread (see [`TouchingResults::note_relaxed`]).
+    static TOUCHING_RELAXED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Lets the GFA runs on this thread build results whose material touches
+/// itself with zero thickness (see
+/// [`OperationContext::allow_touching_results`]) while it is held.
+///
+/// Only shell assembly reads it: a cavity shell that touches the growth
+/// shell holding it, at points or along lines, can put the one point
+/// assembly probes it at on that shell, where the point classifier cannot
+/// say which region holds it. With the guard held, a cavity assembly cannot
+/// place that way is read again at pairs of points either side of its faces
+/// (see `touching_hole_region` in the solid builder). Without it, assembly
+/// is exactly what it was before the guard existed.
+#[derive(Debug)]
+pub struct TouchingResults {
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl TouchingResults {
+    /// Hold the guard on this thread until it drops.
+    #[must_use]
+    pub fn enter() -> Self {
+        TOUCHING_RESULTS.with(|held| held.set(held.get() + 1));
+        Self {
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
+    /// The guard, entered only when `context` allows touching results.
+    #[must_use]
+    pub fn enter_if(context: &OperationContext) -> Option<Self> {
+        context.allow_touching_results.then(Self::enter)
+    }
+
+    /// Whether a guard is held on this thread.
+    #[must_use]
+    pub fn active() -> bool {
+        TOUCHING_RESULTS.with(|held| held.get() > 0)
+    }
+
+    /// Record that a step built a result only because the guard was held
+    /// (a cavity placed by points beside it, an edge split between material
+    /// sectors, a
+    /// tangent contact let through), so the caller holds the result to full
+    /// validation.
+    pub fn note_relaxed() {
+        TOUCHING_RELAXED.with(|count| count.set(count.get().wrapping_add(1)));
+    }
+
+    /// How many times [`Self::note_relaxed`] has run on this thread; compare
+    /// two readings to learn whether a call between them relaxed anything.
+    #[must_use]
+    pub fn relaxed_count() -> u64 {
+        TOUCHING_RELAXED.with(std::cell::Cell::get)
+    }
+}
+
+impl Drop for TouchingResults {
+    fn drop(&mut self) {
+        TOUCHING_RESULTS.with(|held| held.set(held.get().saturating_sub(1)));
+    }
 }
 
 /// Turns on phase FF's thin cap-lens keep (#1742) for the GFA runs on this
@@ -632,6 +698,7 @@ fn boolean_with_context_impl(
     context: &OperationContext,
 ) -> Result<SolidId, AlgoError> {
     context.check_cancelled()?;
+    let _touching = TouchingResults::enter_if(context);
     // Refuse unsupported curve types up front, by name. The pave filler,
     // face splitter and classifier all lack hyperbola/parabola support;
     // letting such an input through would make them fall back to a chord
