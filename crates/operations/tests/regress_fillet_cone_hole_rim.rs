@@ -90,6 +90,12 @@ fn framed(topo: &mut Topology, solid: SolidId, origin: [f64; 3], axes: [[f64; 3]
 /// A radius-8 bar along `x` less a cone about `z` (radius 4 at `z = 6`,
 /// 2 at `z = 12`).
 fn coned_bar(topo: &mut Topology) -> (SolidId, EdgeId) {
+    coned_bar_turned(topo, 0.0)
+}
+
+/// [`coned_bar`] with the cone's frame, and so its seam ruling, turned
+/// `turn` radians about `z`.
+fn coned_bar_turned(topo: &mut Topology, turn: f64) -> (SolidId, EdgeId) {
     let bar = make_cylinder(topo, 8.0, 30.0).unwrap();
     framed(
         topo,
@@ -98,11 +104,12 @@ fn coned_bar(topo: &mut Topology) -> (SolidId, EdgeId) {
         [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
     );
     let cone = make_cone(topo, 4.0, 2.0, 6.0).unwrap();
+    let (sin, cos) = turn.sin_cos();
     framed(
         topo,
         cone,
         [0.0, 0.0, 6.0],
-        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [[cos, sin, 0.0], [-sin, cos, 0.0], [0.0, 0.0, 1.0]],
     );
     let holed = cut(topo, bar, cone);
     let rim = edge_at(
@@ -266,5 +273,79 @@ fn cone_hole_rim_round_too_big_for_the_cone_wall_refuses() {
             lowest > 6.0,
             "cone contact down to z = {lowest}, below the floor"
         );
+    }
+}
+
+/// The cone's frame turned 45° about its axis, so its seam ruling stands at
+/// another azimuth from the rim's split vertices and the walk's restart
+/// bisects onto it; also with the whole part scaled 2.5 times, turned and
+/// moved far out. The cone's seam stays on the cone, and the band rounds
+/// the rim whole.
+#[test]
+fn turned_cone_rim_restarts_on_its_seam_ruling() {
+    let (sin, cos) = 0.3f64.sin_cos();
+    let k = 2.5;
+    let placements = [
+        ("as built", Mat4::identity(), 1.0),
+        (
+            "scaled 2.5, turned and moved",
+            Mat4([
+                [k * cos, -k * sin, 0.0, 1e3],
+                [k * sin, k * cos, 0.0, -2e3],
+                [0.0, 0.0, k, 5e2],
+                [0.0, 0.0, 0.0, 1.0],
+            ]),
+            k,
+        ),
+    ];
+    for (place, placed, scale) in placements {
+        let label = format!("cone turned 45°, {place}");
+        let mut topo = Topology::new();
+        let (holed, rim) = coned_bar_turned(&mut topo, std::f64::consts::FRAC_PI_4);
+        let probe = topo.edge(rim).unwrap().start();
+        let probe = topo.vertex(probe).unwrap().point();
+        transform_solid(&mut topo, holed, &placed).unwrap();
+        let rim = edge_at(&topo, holed, placed.mul_point(probe));
+        let radius = 0.3 * scale;
+        let rounded = fillet_cascade_mitered(&mut topo, holed, &[rim], radius)
+            .unwrap_or_else(|e| panic!("{label}: {e}"))
+            .solid;
+        assert_sound(&topo, rounded, &label);
+        let exact = solid_volume(&topo, rounded, 1e-3 * scale).unwrap();
+        let mass = mass_properties(&topo, rounded).unwrap().mass;
+        assert!(
+            (exact - mass).abs() <= 1e-6 * scale.powi(3),
+            "{label}: {exact} against {mass}"
+        );
+        let mut bands = 0;
+        let mut seams = 0;
+        for face in solid_faces(&topo, rounded).unwrap() {
+            let face = topo.face(face).unwrap();
+            let surface = face.surface();
+            if matches!(surface, FaceSurface::Nurbs(_)) {
+                bands += 1;
+            }
+            if !matches!(surface, FaceSurface::Cone(_)) {
+                continue;
+            }
+            for used in topo.wire(face.outer_wire()).unwrap().edges() {
+                let edge = topo.edge(used.edge()).unwrap();
+                if !matches!(edge.curve(), EdgeCurve::Line) {
+                    continue;
+                }
+                seams += 1;
+                for vertex in [edge.start(), edge.end()] {
+                    let p = topo.vertex(vertex).unwrap().point();
+                    let (u, v) = surface.project_point(p).unwrap();
+                    let off = (surface.evaluate(u, v).unwrap() - p).length();
+                    assert!(
+                        off <= 1e-7 * scale,
+                        "{label}: seam vertex {p:?} {off:e} off the cone"
+                    );
+                }
+            }
+        }
+        assert_eq!(bands, 1, "{label}: one walked band");
+        assert!(seams > 0, "{label}: the cone keeps its seam");
     }
 }

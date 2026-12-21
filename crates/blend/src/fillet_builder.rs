@@ -3614,13 +3614,22 @@ fn support_seam_origin_with(
                     let offset = point - apex;
                     offset.dot(y_axis).atan2(offset.dot(x_axis))
                 };
+                let from_axis = move |point: Point3| {
+                    let offset = point - apex;
+                    (offset - axis * offset.dot(axis)).length()
+                };
                 let seam_point = topo.vertex(vertex)?.point();
-                let offset = seam_point - apex;
-                let radius = (offset - axis * offset.dot(axis)).length();
+                let radius = from_axis(seam_point);
                 if radius <= remus_math::tolerance::Tolerance::new().linear {
                     continue;
                 }
                 let target = azimuth(seam_point);
+                // A turn of the azimuth moves the contact by its own distance
+                // from the axis, which on a cone can be far more than the
+                // seam vertex's (a rim near the apex, its contact a radius
+                // up the cone): measure the gap where it is widest.
+                let (u, v) = contact(station)?;
+                let reach = radius.max(from_axis(surface.evaluate(u, v)));
                 (
                     Box::new(move |s| {
                         let (u, v) = contact(s)?;
@@ -3629,7 +3638,7 @@ fn support_seam_origin_with(
                             std::f64::consts::TAU,
                         ))
                     }),
-                    radius,
+                    reach,
                 )
             }
             FaceSurface::Nurbs(nurbs) => {
