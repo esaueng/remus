@@ -49,11 +49,32 @@ struct ArcStation {
     band_radius: f64,
     /// The plane contacts' distance from the arc's axis.
     ring: f64,
+    /// The ball centre's signed offset from the arc's axis along the band
+    /// contacts' radial: `a + radius` outside the band, `a - radius` inside
+    /// it (negative once the centre crosses the axis). The contacts only
+    /// choose between the two; this is the ring they approximate.
+    swept: f64,
+    /// The modelling tolerance: the ring is zero when `|swept|` is within it.
+    linear: f64,
     /// The band contacts' circle centre, one radius off the plane.
     centre: Point3,
     plane: [Point3; 2],
     band: [Point3; 2],
     eps: f64,
+}
+
+impl ArcStation {
+    /// Whether the ball's centre stays on the axis to the modelling
+    /// tolerance, so the stripe is a sphere patch rather than a torus.
+    ///
+    /// The contacts' own allowance `eps` is no measure of that: a sphere
+    /// takes both plane contacts as its one pole, and beside a ring up to
+    /// `eps` wide they are distinct vertices up to twice that apart, while
+    /// the sphere leaves the swept surface by the ring. Those stripes are
+    /// tori.
+    fn collapsed(&self) -> bool {
+        self.swept.abs() <= self.linear
+    }
 }
 
 /// Qualify `edge` as a circle in a plane beside a coaxial cylinder whose
@@ -115,11 +136,21 @@ fn arc_station(
     {
         return None;
     }
+    // The contacts land on their surfaces to `eps`, so they say only which
+    // side of the band the ball rolls on, not how far off the axis its
+    // centre runs: that is `a ± radius`.
+    let swept = if (ring - (a + radius)).abs() <= (ring - (a - radius).abs()).abs() {
+        a + radius
+    } else {
+        a - radius
+    };
     Some(ArcStation {
         origin: o,
         axis,
         band_radius: a,
         ring,
+        swept,
+        linear: tol.linear,
         centre: o + axis * height,
         plane: [ps, pe],
         band: [cs, ce],
@@ -142,16 +173,7 @@ pub fn arc_stripe_torus(
     radius: f64,
     tol: Tolerance,
 ) -> Option<ArcTorus> {
-    let ArcStation {
-        origin: o,
-        axis,
-        band_radius: a,
-        ring,
-        centre,
-        plane: [ps, pe],
-        band: [cs, ce],
-        eps,
-    } = arc_station(edge, surf1, surf2, corners, radius, tol)?;
+    let station = arc_station(edge, surf1, surf2, corners, radius, tol)?;
     // A zero ring is the sphere patch's case. Any positive ring is a torus
     // the ball sweeps exactly, a spindle torus once the ring is no longer
     // than the radius (a convex band filleted at half its own radius or
@@ -159,19 +181,56 @@ pub fn arc_stripe_torus(
     // the ball centres from the axis, where the spindle does not cross
     // itself. Declining it left the plane contact to a loft bounded by a
     // straight chord.
-    if ring <= eps {
+    if station.collapsed() {
         return None;
     }
+    let ArcStation {
+        origin: o,
+        axis,
+        band_radius: a,
+        ring,
+        swept,
+        linear,
+        centre,
+        plane: [ps, pe],
+        band: [cs, ce],
+        eps,
+    } = station;
     let radial = |p: Point3, from: Point3| {
         let offset = p - from;
         offset - axis * offset.dot(axis)
+    };
+    // A ring no wider than the contacts' allowance, such as a concave
+    // crease rounded a hair wider than the band rolling round its foot, is
+    // the swept ring the ball's centre runs at, on the band side of the
+    // axis: a centre across the axis (a band a hair narrower than the ball
+    // it holds) folds every meridian through the spindle's singular point.
+    // Its plane contacts, a few tolerances from the axis, say nothing of
+    // the ring or of their sections' direction, which come from the swept
+    // ring and the band contacts; the plane contacts must only sit where
+    // the ball puts them, to the modelling tolerance.
+    let narrow = ring <= eps;
+    let ring = if narrow {
+        if swept <= linear {
+            return None;
+        }
+        for (p, c) in [(ps, cs), (pe, ce)] {
+            let u = radial(c, o).normalize().ok()?;
+            if (p - (o + u * swept)).length() > linear {
+                return None;
+            }
+        }
+        swept
+    } else {
+        ring
     };
     let torus = ToroidalSurface::with_axis(centre, ring, radius, axis).ok()?;
 
     // Each end section is the quarter circle about that station's ball
     // centre, in the meridian plane through it.
     let section = |plane_contact: Point3, band_contact: Point3, plane_first: bool| {
-        let u = radial(plane_contact, o).normalize().ok()?;
+        let toward = if narrow { band_contact } else { plane_contact };
+        let u = radial(toward, o).normalize().ok()?;
         let ball = centre + u * ring;
         if ((plane_contact - ball).length() - radius).abs() > eps
             || ((band_contact - ball).length() - radius).abs() > eps
@@ -217,7 +276,7 @@ pub fn arc_stripe_sphere(
 ) -> Option<ArcSphere> {
     let station = arc_station(edge, surf1, surf2, corners, radius, tol)?;
     let eps = station.eps;
-    if station.ring > eps {
+    if !station.collapsed() {
         return None;
     }
     let centre = station.centre;
@@ -3095,4 +3154,183 @@ pub fn constructed_tab_runout_for_test(
     radius: f64,
 ) -> Option<remus_topology::solid::SolidId> {
     bounded_tab_supports::constructed_body_for_test(topo, radius)
+}
+
+#[cfg(test)]
+mod collapse_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use remus_math::surfaces::CylindricalSurface;
+
+    const BALL: f64 = 2.0;
+    const UP: Vec3 = Vec3::new(0.0, 0.0, 1.0);
+
+    /// A ball of radius [`BALL`] rolling a quarter turn on the plane `z = 0`
+    /// inside a coaxial band of radius `band` about the `z` axis (a concave
+    /// crease rounded at `band` between rounds of [`BALL`]): the spine, the
+    /// plane, the band, the stripe's corners and a mid band contact, every
+    /// contact where the ball puts it.
+    #[allow(clippy::type_complexity)]
+    fn stripe(band: f64) -> (EdgeCurve, FaceSurface, FaceSurface, [Point3; 4], Point3) {
+        let spine = Circle3D::new(Point3::new(0.0, 0.0, 0.0), UP, band).unwrap();
+        let plane = FaceSurface::Plane { normal: UP, d: 0.0 };
+        let wall = FaceSurface::Cylinder(
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), UP, band).unwrap(),
+        );
+        let swept = band - BALL;
+        let at = |angle: f64, radius: f64, z: f64| {
+            Point3::new(radius * angle.cos(), radius * angle.sin(), z)
+        };
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let corners = [
+            at(0.0, swept, 0.0),
+            at(0.0, band, BALL),
+            at(quarter, band, BALL),
+            at(quarter, swept, 0.0),
+        ];
+        let mid = at(0.5 * quarter, band, BALL);
+        (EdgeCurve::Circle(spine), plane, wall, corners, mid)
+    }
+
+    #[test]
+    fn a_ring_within_the_contact_allowance_is_still_a_torus() {
+        let tol = Tolerance::new();
+        // The walker's allowance at this radius is 2e-6: rings up to it
+        // once read as the sphere, whose single pole stands for two plane
+        // contacts the ring's width apart.
+        for ring in [2e-7, 1e-6, 2e-6, 4e-6] {
+            let (spine, plane, wall, corners, mid) = stripe(BALL + ring);
+            let arc = arc_stripe_torus(&spine, &plane, &wall, corners, BALL, tol)
+                .unwrap_or_else(|| panic!("ring {ring}: no torus"));
+            assert!((arc.torus.major_radius() - ring).abs() <= 1e-12 * BALL);
+            assert!((arc.torus.minor_radius() - BALL).abs() <= 1e-12 * BALL);
+            let centre = arc.torus.center();
+            assert!((centre - Point3::new(0.0, 0.0, BALL)).length() <= 1e-12 * BALL);
+            // Every seam runs between its corners, each on its circle and on
+            // the torus.
+            for (circle, start, end) in &arc.seams {
+                for p in [*start, *end] {
+                    assert!((circle.evaluate(circle.project(p)) - p).length() <= 1e-12);
+                    let (u, v) = arc.torus.project_point(p);
+                    assert!((arc.torus.evaluate(u, v) - p).length() <= 1e-12);
+                }
+            }
+            // The two plane contacts stay distinct.
+            assert!((corners[0] - corners[3]).length() > ring);
+            assert!(
+                arc_stripe_sphere(&spine, &plane, &wall, corners, mid, BALL, tol).is_none(),
+                "ring {ring}: a sphere stands for two distinct plane contacts",
+            );
+        }
+    }
+
+    #[test]
+    fn a_ring_within_the_modelling_tolerance_is_the_sphere() {
+        let tol = Tolerance::new();
+        let ring = 0.5 * tol.linear;
+        let (spine, plane, wall, corners, mid) = stripe(BALL + ring);
+        assert!(arc_stripe_torus(&spine, &plane, &wall, corners, BALL, tol).is_none());
+        let sphere = arc_stripe_sphere(&spine, &plane, &wall, corners, mid, BALL, tol).unwrap();
+        assert!((sphere.centre - Point3::new(0.0, 0.0, BALL)).length() <= 1e-12 * BALL);
+        assert!((sphere.pole - Point3::new(0.0, 0.0, 0.0)).length() <= tol.linear);
+    }
+
+    #[test]
+    fn ring_decision_uses_model_units_across_scales_and_placements() {
+        let tol = Tolerance::new();
+        for ball in [0.02_f64, 2.0, 200.0, 2000.0] {
+            for o in [Point3::new(0., 0., 0.), Point3::new(1e6, -1e6, 0.)] {
+                let ring = (ball * 2e-7).max(4.0 * tol.linear);
+                let band = ball + ring;
+                let spine = EdgeCurve::Circle(Circle3D::new(o, UP, band).unwrap());
+                let plane = FaceSurface::Plane { normal: UP, d: 0.0 };
+                let wall = FaceSurface::Cylinder(CylindricalSurface::new(o, UP, band).unwrap());
+                let mut corners = [
+                    o + Vec3::new(ring, 0., 0.),
+                    o + Vec3::new(band, 0., ball),
+                    o + Vec3::new(0., band, ball),
+                    o + Vec3::new(0., ring, 0.),
+                ];
+                let patch = arc_stripe_torus(&spine, &plane, &wall, corners, ball, tol).unwrap();
+                assert!((patch.torus.major_radius() - ring).abs() < tol.linear);
+                assert!((patch.torus.minor_radius() - ball).abs() < tol.linear);
+                corners[3] = corners[3] + Vec3::new(3.0 * tol.linear, 0., 0.);
+                assert!(arc_stripe_torus(&spine, &plane, &wall, corners, ball, tol).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_ball_centre_across_the_axis_is_refused() {
+        let tol = Tolerance::new();
+        // A band a hair narrower than the ball it holds: the centre runs
+        // across the axis, every meridian of its torus folds through the
+        // singular point, and the plane contacts' arc is the far side of
+        // the axis from the spine (the torus once built here ran its plane
+        // seam the long way round). Neither carrier is the swept surface.
+        for gap in [1.5e-7, 5e-7, 9e-7] {
+            let (spine, plane, wall, corners, mid) = stripe(BALL - gap);
+            assert!(
+                arc_stripe_torus(&spine, &plane, &wall, corners, BALL, tol).is_none(),
+                "gap {gap}"
+            );
+            assert!(
+                arc_stripe_sphere(&spine, &plane, &wall, corners, mid, BALL, tol).is_none(),
+                "gap {gap}"
+            );
+        }
+        // A band well inside the ball, its centre a whole unit across the
+        // axis, is refused as before.
+        let (spine, plane, wall, corners, _) = stripe(BALL - 1.);
+        assert!(arc_stripe_torus(&spine, &plane, &wall, corners, BALL, tol).is_none());
+    }
+
+    #[test]
+    fn a_narrow_ring_is_the_swept_ring_whatever_its_plane_contacts_read() {
+        let tol = Tolerance::new();
+        let ring = 1e-6;
+        let off = 0.9 * tol.linear;
+        // Plane contacts a hair off where the ball puts them, radially either
+        // way and along the ring: the torus, its seams and its sections stay
+        // on the swept ring, every contact within the tolerance of its seam
+        // and the torus. Read from the contacts, the ring was 1.8e-7 off one
+        // of them, and a section turned 0.09 off its meridian left its band
+        // contact 0.18 off.
+        for (moved_start, moved_end) in [
+            (Vec3::new(off, 0., 0.), Vec3::new(0., -off, 0.)),
+            (Vec3::new(0., off, 0.), Vec3::new(off, 0., 0.)),
+            (Vec3::new(-off, 0., 0.), Vec3::new(0., off, 0.)),
+        ] {
+            let (spine, plane, wall, mut corners, _) = stripe(BALL + ring);
+            corners[0] = corners[0] + moved_start;
+            corners[3] = corners[3] + moved_end;
+            let arc = arc_stripe_torus(&spine, &plane, &wall, corners, BALL, tol).unwrap();
+            assert!((arc.torus.major_radius() - ring).abs() <= 1e-12 * BALL);
+            for (circle, start, end) in &arc.seams {
+                for p in [*start, *end] {
+                    let on_circle = (circle.evaluate(circle.project(p)) - p).length();
+                    let (u, v) = arc.torus.project_point(p);
+                    let on_torus = (arc.torus.evaluate(u, v) - p).length();
+                    assert!(on_circle <= tol.linear, "{moved_start:?}: {on_circle}");
+                    assert!(on_torus <= tol.linear, "{moved_start:?}: {on_torus}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrow_ring_reads_its_sections_only_from_contacts_on_their_meridians() {
+        let tol = Tolerance::new();
+        let ring = 2e-6;
+        let (spine, plane, wall, mut corners, _) = stripe(BALL + ring);
+        // Half a nanometre along the ring, inside the walker's allowance but
+        // five tolerances off the end section's meridian.
+        corners[3] = corners[3] + Vec3::new(-5e-7, 0.0, 0.0);
+        assert!(arc_stripe_torus(&spine, &plane, &wall, corners, BALL, tol).is_none());
+        // A wide ring's sections are read from its contacts as before.
+        let (spine, plane, wall, mut corners, _) = stripe(BALL + 0.2);
+        corners[3] = corners[3] + Vec3::new(-5e-7, 0.0, 0.0);
+        assert!(arc_stripe_torus(&spine, &plane, &wall, corners, BALL, tol).is_some());
+    }
 }

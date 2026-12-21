@@ -4504,6 +4504,10 @@ pub fn fillet_rolling_ball_with_origins(
 
         // Phase 3: Build modified (trimmed) planar faces.
         let mut all_specs: Vec<FaceSpec> = Vec::new();
+        // The arc stripes emitted as exact tori, by their index in
+        // `all_specs`: their corners are distinct contacts however near the
+        // ball's centre runs to the axis, and assembly must keep them apart.
+        let mut arc_torus_specs: Vec<usize> = Vec::new();
         let mut all_spec_origins: Vec<FaceSpecOrigin> = Vec::new();
 
         // At a corner where exactly two filleted edges meet (sharing one face), the
@@ -5796,6 +5800,7 @@ pub fn fillet_rolling_ball_with_origins(
                     } else {
                         vec![contact2_start, contact1_start, contact1_end, contact2_end]
                     };
+                    arc_torus_specs.push(all_specs.len());
                     push_face_spec(
                         &mut all_specs,
                         &mut all_spec_origins,
@@ -6887,11 +6892,37 @@ pub fn fillet_rolling_ball_with_origins(
             tol,
         )?;
 
+        // Consecutive corners of each exact arc torus, as the earlier phases
+        // left them: where the ball's centre runs a hair off the axis (a
+        // round down the crease between two rounds of nearly its radius),
+        // the two contacts on the plane lie only that far apart.
+        let torus_corners: Vec<(Point3, Point3)> = arc_torus_specs
+            .iter()
+            .filter_map(|&index| {
+                if let Some(FaceSpec::Surface {
+                    vertices,
+                    surface: FaceSurface::Torus(_),
+                    ..
+                }) = all_specs.get(index)
+                {
+                    Some(vertices)
+                } else {
+                    None
+                }
+            })
+            .flat_map(|vertices| {
+                vertices
+                    .iter()
+                    .zip(vertices.iter().cycle().skip(1))
+                    .map(|(&a, &b)| (a, b))
+            })
+            .collect();
         let assembly = crate::boolean::assemble_solid_mixed_rewired(
             topo,
             &all_specs,
             &analytic_boundary_curves,
             &rewired_outers,
+            &torus_corners,
             tol,
         )?;
         let solid_id = assembly.solid;

@@ -622,16 +622,66 @@ fn upright_round_under_the_crease_radius_rolls_either_way_up_it() {
     }
 }
 
+/// The box with its crease once the upright is rounded at `rr > 2` and the
+/// earlier rounds are rebuilt after it: the upright's round runs up to the
+/// earlier rounds' axes, and above them balls of R2 roll round its rim on a
+/// quarter torus about the upright's axis, its tube's centre `rr − 2` from
+/// that axis. `swept` is `∫ tube²` over the rim's height in closed form
+/// (`z = 8 + 2 sin t`).
+fn crease_rim_torus_volume(rr: f64) -> f64 {
+    let k = rr - 2.;
+    let swept = 2. * k * k + 2. * PI * k + 16. / 3.;
+    4000. - 2. * (20. - rr) * run(2.) - 8. * run(rr) - (2. * rr * rr - FRAC_PI_4 * swept)
+}
+
 #[test]
-fn upright_round_no_ball_can_follow_up_the_crease_refuses() {
-    // Just over the earlier radius no ball touches both rounds from inside,
-    // and the ball of the earlier radius stands under the crease alone.
-    let rr = 2. * (1. + 1e-6);
-    let mut t = Topology::new();
-    let (body, upright) = crease(&mut t, false);
-    let before = live_state(&t);
-    assert!(fillet_cascade(&mut t, body, &upright, rr).is_err());
-    assert_eq!(live_state(&t), before);
+fn upright_round_just_over_the_crease_radius_rounds_its_rim_on_a_torus() {
+    // Just over the earlier radius no ball touches both rounds from inside;
+    // the earlier rounds are rebuilt after the upright's and roll round its
+    // rim on a torus whose ring, `rr − 2`, is within the walker's contact
+    // allowance but not the modelling tolerance (once read as the sphere of
+    // a zero ring, which put both plane contacts on one pole and refused).
+    for rr in [2. * (1. + 5e-7), 2. * (1. + 1e-6)] {
+        let mut t = Topology::new();
+        let (body, upright) = crease(&mut t, false);
+        let result = fillet_cascade(&mut t, body, &upright, rr).unwrap();
+        assert!(!result.is_partial);
+        let report = validate_solid(&t, result.solid, &ValidateOptions::default()).unwrap();
+        assert!(report.is_valid(), "{rr}: {:?}", report.issues);
+        let tori: Vec<_> = remus_topology::explorer::solid_faces(&t, result.solid)
+            .unwrap()
+            .into_iter()
+            .filter_map(|f| match t.face(f).unwrap().surface() {
+                FaceSurface::Torus(torus) => Some((torus.major_radius(), torus.minor_radius())),
+                FaceSurface::Plane { .. }
+                | FaceSurface::Cylinder(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Nurbs(_) => None,
+            })
+            .collect();
+        assert_eq!(tori.len(), 1, "{rr}");
+        assert!((tori[0].0 - (rr - 2.)).abs() < 1e-12, "{rr}");
+        assert!((tori[0].1 - 2.).abs() < 1e-12, "{rr}");
+        let volume = mass_properties(&t, result.solid).unwrap().mass;
+        let closed = crease_rim_torus_volume(rr);
+        assert!((volume - closed).abs() < 1e-8, "{rr}: {volume} vs {closed}");
+    }
+}
+
+#[test]
+fn upright_round_whose_ring_is_neither_point_nor_torus_refuses() {
+    // A ring of two to four tenths of a nanometre is past the modelling
+    // tolerance, so the corner is no sphere, yet the earlier rounds are not
+    // rebuilt round the upright's rim on a torus either: the round is
+    // refused and the box is left as it was.
+    for rr in [2. * (1. + 1e-7), 2. * (1. + 2e-7)] {
+        let mut t = Topology::new();
+        let (body, upright) = crease(&mut t, false);
+        let before = live_state(&t);
+        assert!(fillet_cascade(&mut t, body, &upright, rr).is_err(), "{rr}");
+        assert_eq!(live_state(&t), before, "{rr}");
+    }
 }
 
 #[test]
@@ -674,11 +724,7 @@ fn upright_round_wider_than_the_crease_stays_within_its_limits() {
             r <= tube(p.z())
         }
     };
-    // ∫ tube² over the rim's height, in closed form (z = 8 + 2 sin t).
-    let k = rr - 2.;
-    let swept = 2. * k * k + 2. * PI * k + 16. / 3.;
-    let closed =
-        4000. - 2. * (20. - rr) * run(2.) - 8. * run(rr) - (2. * rr * rr - FRAC_PI_4 * swept);
+    let closed = crease_rim_torus_volume(rr);
     let volume = mass_properties(&t, result.solid).unwrap().mass;
     assert!((volume - closed).abs() < 1e-8, "{volume} vs {closed}");
     // The suite's section integral of `more` bounds it, independently.

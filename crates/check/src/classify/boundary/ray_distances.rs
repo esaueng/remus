@@ -689,6 +689,7 @@ impl<'a> Trim<'a> {
                         .analytic_uv_trim
                         .get()
                         .is_none_or(|uv| uv.inner_spindle != (sheet.sign < 0.))
+                        || !spindle_chart_resolved(t, &trim.trim, sheet.sign < 0.)
                     {
                         return Err(refused("unresolved spindle torus sheet"));
                     }
@@ -1285,6 +1286,64 @@ fn prepare_chart(trim: &PreparedFaceTrim<'_>, surface: &FaceSurface) -> Result<(
     Ok(())
 }
 
+/// Whether a spindle face's trim polygons read true in its sheet's chart.
+/// Each sample must lie certainly on that sheet: across the singular axis
+/// the chart turns its `u` a half turn. Its `u` is then certain to `e / ρ`,
+/// with `e` the rounding of its position (a few units in the last place of
+/// its coordinates, from evaluating its circle) and of the chart's offset
+/// and dot products (a few of the torus's size), so long as `e` is under an
+/// eighth of `ρ`, where that linear bound holds. The chart polygon joins
+/// samples `a`, `b` with straight edges, so these errors move an edge by at
+/// most `moved = e (1 + (|ρ_a − ρ_b| / 4 + sag) / min ρ)` in space (`ρ`
+/// along the edge within its ends' chord and the arc's sagitta
+/// `|a − b|² / 8 r`). Between them the trim is a meridian or a parallel,
+/// each running monotonely in `u` and `v`, so the edge strays from it by
+/// at most `ρ_max |Δu|` matched at its `v` (`ρ_max` the most `ρ` over the
+/// edge's `v` range), the rounding of the `Δu` read adding another
+/// `moved`, or `r |Δv|` matched at its `u`. A meridian moved off its plane
+/// within its tolerance turns its `u` by up to a quarter turn beside a
+/// singular point. Together these must stay within the linear tolerance;
+/// beside a singular point, where `u` is not read at all, they do not.
+fn spindle_chart_resolved(t: &ToroidalSurface, trim: &super::FaceTrimData, inner: bool) -> bool {
+    use std::f64::consts::{PI, TAU};
+    let magnitude = |p: Point3| p.0.into_iter().map(f64::abs).fold(0., f64::max);
+    let (centre, axis, minor) = (t.center(), t.z_axis(), t.minor_radius());
+    let size = t.major_radius() + minor;
+    let chart = if inner {
+        super::torus_inner_uv
+    } else {
+        super::torus_uv
+    };
+    // (point, distance from the axis, rounding of its offset, chart
+    // point), on the sheet.
+    let read = |p: Point3| {
+        let residual = super::spindle_residual(t, p);
+        let d = p - centre;
+        let rho = (d - axis * d.dot(axis)).length();
+        let e = 2. * f64::EPSILON * (magnitude(p) + magnitude(centre)) + 32. * f64::EPSILON * size;
+        (residual != 0. && (residual < 0.) == inner && rho > 8. * e)
+            .then(|| (p, rho, e, chart(t, p)))
+    };
+    // The angle between two chart coordinates, across the period.
+    let turn = |a: f64, b: f64| ((b - a + PI).rem_euclid(TAU) - PI).abs();
+    std::iter::once(&trim.outer).chain(&trim.holes).all(|path| {
+        let points: Option<Vec<_>> = path.iter().map(|&p| read(p)).collect();
+        points.is_some_and(|points| {
+            points.iter().zip(points.iter().cycle().skip(1)).all(
+                |(&(a, ra, ea, (ua, va)), &(b, rb, eb, (ub, vb)))| {
+                    let e = ea.max(eb);
+                    let sag = (a - b).length_squared() / (8. * minor);
+                    let moved = e * (1. + (0.25 * (ra - rb).abs() + sag) / ra.min(rb));
+                    let dv = turn(va, vb);
+                    let along = (0.5 * minor * dv).mul_add(dv, ra.max(rb)) * turn(ua, ub);
+                    let strays = (moved + along).min(minor.mul_add(dv, 2. * e));
+                    moved + strays <= Tolerance::new().linear
+                },
+            )
+        })
+    })
+}
+
 /// The sheet of a spindle torus a face lies on. At a point of either sheet
 /// `|p - centre|² - (r² - R²) = 2 R s`, with `s = R + r cos(v)` the signed
 /// parallel radius, so this residual's sign names the sheet and its size
@@ -1294,6 +1353,75 @@ struct SpindleSheet {
     sign: f64,
     /// A lower bound on the residual's magnitude over the whole face.
     clearance: f64,
+    /// Zero, or the reach about the singular point `pole` within which
+    /// the boundary may pass to the other sheet: no root there is decided.
+    singular: f64,
+    /// The singular point the boundary may pass through: `+1` above the
+    /// centre along the axis, `-1` below it, `0` either (unused when
+    /// `singular` is zero).
+    pole: f64,
+}
+
+/// One boundary circle's reading for [`SpindleSheet::read`]: the range of
+/// the stated arc's residual, the error charged to it, the range of its
+/// height along the axis, the edge tolerance, the wire it belongs to and a
+/// lower bound on its distance from either singular point.
+struct SheetArc {
+    least: f64,
+    most: f64,
+    error: f64,
+    low: f64,
+    high: f64,
+    tol: f64,
+    wire: usize,
+    clear: f64,
+}
+
+/// A lower bound on the distance from `point` to the arc `[a, b]` of
+/// `circle`. Off the arc's angular range, the squared distance
+/// `h² + ρ² + r² − 2 r ρ cos(θ − θ_p)` is least at an end; otherwise, or
+/// where the point's angle is not certain, the whole circle's distance
+/// `hypot(ρ − r, h)` bounds it.
+fn arc_clearance(circle: &remus_math::curves::Circle3D, a: f64, b: f64, point: Point3) -> f64 {
+    use std::f64::consts::TAU;
+    let magnitude = |p: Point3| p.0.into_iter().map(f64::abs).fold(0., f64::max);
+    let radius = circle.radius();
+    let w = point - circle.center();
+    let h = w.dot(circle.normal());
+    let (x, y) = (w.dot(circle.u_axis()), w.dot(circle.v_axis()));
+    let rho = x.hypot(y);
+    let whole = (rho - radius).hypot(h);
+    let scale = magnitude(point) + magnitude(circle.center()) + radius;
+    // The point's angle about the circle, uncertain by the rounding of its
+    // offset over its distance from the circle's axis, and the domain's.
+    let slack = 16. * f64::EPSILON * (scale / rho + a.abs() + b.abs() + TAU);
+    let distance = if slack.is_nan() || slack >= 0.25 || b - a + 2. * slack >= TAU {
+        whole
+    } else {
+        let angle = y.atan2(x);
+        if (angle - (a - slack)).rem_euclid(TAU) <= b - a + 2. * slack {
+            whole
+        } else {
+            (point - circle.evaluate(a))
+                .length()
+                .min((point - circle.evaluate(b)).length())
+        }
+    };
+    distance - 64. * f64::EPSILON * scale
+}
+
+/// The range of `base + amplitude cos(angle - phase)` over `[a, b]`.
+fn sinusoid_range(base: f64, amplitude: f64, phase: f64, a: f64, b: f64) -> (f64, f64) {
+    use std::f64::consts::{PI, TAU};
+    let at = |angle: f64| amplitude.mul_add((angle - phase).cos(), base);
+    let (mut least, mut most) = (at(a).min(at(b)), at(a).max(at(b)));
+    if b - a >= TAU || (phase - a).rem_euclid(TAU) <= b - a {
+        most = base + amplitude;
+    }
+    if b - a >= TAU || (phase + PI - a).rem_euclid(TAU) <= b - a {
+        least = base - amplitude;
+    }
+    (least, most)
 }
 
 impl SpindleSheet {
@@ -1303,13 +1431,20 @@ impl SpindleSheet {
     // is v-monotone within a sheet, so a boundary that keeps one sign with
     // a margin confines a non-wrapping chart region, interior included.
     fn read(topo: &Topology, id: FaceId, t: &ToroidalSurface) -> Result<Self, CheckError> {
-        use std::f64::consts::{PI, TAU};
         let unresolved = || refused("unresolved spindle torus sheet");
         let magnitude = |p: Point3| p.0.into_iter().map(f64::abs).fold(0., f64::max);
         let divider = (t.minor_radius() - t.major_radius()) * (t.minor_radius() + t.major_radius());
         let face = topo.face(id)?;
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        let mut arcs = Vec::new();
+        // The singular points, `±h` along the axis from the centre.
+        let height = divider.sqrt();
+        let poles = [
+            t.center() + t.z_axis() * height,
+            t.center() - t.z_axis() * height,
+        ];
+        let wires = std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied());
+        for (index, wire) in wires.enumerate() {
             for oe in topo.wire(wire)?.edges() {
                 let edge = topo.edge(oe.edge())?;
                 let EdgeCurve::Circle(circle) = edge.curve() else {
@@ -1330,14 +1465,7 @@ impl SpindleSheet {
                 let base = q.length_squared() + radius * radius - divider;
                 let amplitude = 2. * radius * x.hypot(y);
                 let phase = y.atan2(x);
-                let at = |angle: f64| amplitude.mul_add((angle - phase).cos(), base);
-                let (mut least, mut most) = (at(a).min(at(b)), at(a).max(at(b)));
-                if b - a >= TAU || (phase - a).rem_euclid(TAU) <= b - a {
-                    most = base + amplitude;
-                }
-                if b - a >= TAU || (phase + PI - a).rem_euclid(TAU) <= b - a {
-                    least = base - amplitude;
-                }
+                let (least, most) = sinusoid_range(base, amplitude, phase, a, b);
                 let reach = q.length() + radius;
                 let placed =
                     16. * f64::EPSILON * (magnitude(circle.center()) + magnitude(t.center()));
@@ -1348,6 +1476,25 @@ impl SpindleSheet {
                         * (reach * reach + divider.abs() + amplitude * (1. + a.abs() + b.abs()));
                 lo = lo.min(least - error);
                 hi = hi.max(most + error);
+                // The arc's height along the axis, from the torus centre.
+                let axis = t.z_axis();
+                let (zu, zv) = (circle.u_axis().dot(axis), circle.v_axis().dot(axis));
+                let (low, high) =
+                    sinusoid_range(q.dot(axis), radius * zu.hypot(zv), zv.atan2(zu), a, b);
+                let clear = poles
+                    .iter()
+                    .map(|&pole| arc_clearance(circle, a, b, pole))
+                    .fold(f64::INFINITY, f64::min);
+                arcs.push(SheetArc {
+                    least,
+                    most,
+                    error,
+                    low,
+                    high,
+                    tol,
+                    wire: index,
+                    clear,
+                });
             }
         }
         if !(lo.is_finite() && hi.is_finite()) {
@@ -1357,15 +1504,117 @@ impl SpindleSheet {
             Ok(Self {
                 sign: 1.,
                 clearance: lo,
+                singular: 0.,
+                pole: 0.,
             })
         } else if hi < 0. {
             Ok(Self {
                 sign: -1.,
                 clearance: -hi,
+                singular: 0.,
+                pole: 0.,
             })
         } else {
-            Err(unresolved())
+            Self::beside_singular_point(t, &arcs).ok_or_else(unresolved)
         }
+    }
+
+    // A boundary that passes near a singular point, where the sheets close
+    // in on each other faster than the edge tolerance can tell them apart
+    // (a crease round a hair wider than the rounds beside it leaves a torus
+    // of ring radius a few microns). Off the sheet's own boundary only at
+    // the stated arcs' points whose residual is within their error, the
+    // face is on the one sheet its other points name. Those points of the
+    // true boundary, within the edge tolerance of the stated arcs, have
+    // `|2 R s| ≤ 2 error`, so they lie within a reach of a singular point
+    // that follows from `s` alone. Where they gather about only one of the
+    // two singular points, a face may cross to the other sheet only inside
+    // that reach of that point (the boundary keeps clear of the other, so
+    // the face does not reach it). No root within that reach is decided,
+    // and no root anywhere is decided from the clearance.
+    fn beside_singular_point(t: &ToroidalSurface, arcs: &[SheetArc]) -> Option<Self> {
+        let (major, minor) = (t.major_radius(), t.minor_radius());
+        let positive = arcs.iter().any(|arc| arc.most - arc.error > 0.);
+        let negative = arcs.iter().any(|arc| arc.least + arc.error < 0.);
+        if positive == negative || major.is_nan() || major <= 0. {
+            return None;
+        }
+        let sign = if positive { 1. } else { -1. };
+        // The two sheets meet only at the singular points, so a boundary
+        // curve passes from one to the other only through one of them. Each
+        // true boundary curve lies within its edge tolerance of its stated
+        // arc: where every stated arc stays farther than that from both
+        // singular points, each wire keeps the sheet of its own points whose
+        // residual is certain. When every wire has one, all on the named
+        // sheet, the face lies on that sheet alone (its chart region, which
+        // does not wrap, holds neither singular point), so a root whose
+        // sheet is certain is decided by it, even beside a singular point.
+        let named = |arc: &SheetArc| {
+            if positive {
+                arc.most - arc.error > 0.
+            } else {
+                arc.least + arc.error < 0.
+            }
+        };
+        let wires = arcs.iter().map(|arc| arc.wire + 1).max().unwrap_or(0);
+        if arcs
+            .iter()
+            .all(|arc| arc.clear > arc.tol * 64_f64.mul_add(f64::EPSILON, 1.))
+            && (0..wires).all(|w| arcs.iter().any(|arc| arc.wire == w && named(arc)))
+        {
+            return Some(Self {
+                sign,
+                clearance: 0.,
+                singular: 0.,
+                pole: 0.,
+            });
+        }
+        // The arcs with a point whose residual's sign is not certain.
+        let unsure = |arc: &&SheetArc| {
+            if positive {
+                arc.least - arc.error <= 0.
+            } else {
+                arc.most + arc.error >= 0.
+            }
+        };
+        let (mut error, mut tol) = (0_f64, 0_f64);
+        for arc in arcs.iter().filter(unsure) {
+            error = error.max(arc.error);
+            tol = tol.max(arc.tol);
+        }
+        // `h` is the singular points' height above and below the centre.
+        // On the torus `|S - p|² = s² + (|z| - h)²` with
+        // `||z| - h| ≤ |s| (|s| + 2 R) / h`.
+        let height = ((minor - major) * (minor + major)).sqrt();
+        let s = error / major;
+        let reach = (s * ((s + 2. * major) / height).hypot(1.) + tol)
+            * 64_f64.mul_add(f64::EPSILON, 1.)
+            + 64. * f64::EPSILON * (minor + major);
+        if !(reach.is_finite() && reach <= 0.25 * height) {
+            return None;
+        }
+        // Each such point is within `reach` of `±h`: name the one.
+        let rounding = 64. * f64::EPSILON * (minor + major);
+        let (mut above, mut below) = (false, false);
+        for arc in arcs.iter().filter(unsure) {
+            above |= arc.high + rounding >= height - reach;
+            below |= arc.low - rounding <= reach - height;
+        }
+        if above && below {
+            return None;
+        }
+        Some(Self {
+            sign,
+            clearance: 0.,
+            singular: reach,
+            pole: if above {
+                1.
+            } else if below {
+                -1.
+            } else {
+                0.
+            },
+        })
     }
 
     // The exact root lies in the contact's window. Charge its width and the
@@ -1394,6 +1643,24 @@ impl SpindleSheet {
             + 8. * f64::EPSILON * (d.length_squared() + divider.abs());
         if !residual.is_finite() || !error.is_finite() {
             return Err(refused("unresolved spindle torus sheet"));
+        }
+        // Near the singular point its boundary approaches, the face may
+        // cross to the other sheet. Its boundary keeps clear of the other.
+        if self.singular > 0. {
+            let z = d.dot(t.z_axis());
+            let s = (d - t.z_axis() * z).length();
+            let height = divider.sqrt();
+            let from = if self.pole == 0. {
+                s.hypot(z.abs() - height)
+            } else {
+                s.hypot(z - self.pole * height)
+            };
+            if !from.is_finite()
+                || from
+                    <= self.singular + delta + 64. * f64::EPSILON * (d.length() + t.minor_radius())
+            {
+                return Err(refused("unresolved spindle torus sheet"));
+            }
         }
         if residual.abs() > error {
             return Ok((residual > 0.) == (self.sign > 0.));
@@ -2573,10 +2840,14 @@ fn spindle_sheet_is_read_from_the_whole_root_window() -> Result<(), CheckError> 
     let positive = SpindleSheet {
         sign: 1.,
         clearance: 0.1,
+        singular: 0.,
+        pole: 0.,
     };
     let negative = SpindleSheet {
         sign: -1.,
         clearance: 0.1,
+        singular: 0.,
+        pole: 0.,
     };
     assert!(positive.holds(&ray, &t, &contact(outer, outer))?);
     assert!(!negative.holds(&ray, &t, &contact(outer, outer))?);
@@ -2593,6 +2864,8 @@ fn spindle_sheet_is_read_from_the_whole_root_window() -> Result<(), CheckError> 
     let tight = SpindleSheet {
         sign: 1.,
         clearance: 1e-12,
+        singular: 0.,
+        pole: 0.,
     };
     assert!(tight.holds(&axial, &t, &near).is_err());
     Ok(())
