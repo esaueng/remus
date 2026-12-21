@@ -36,6 +36,7 @@
 //!    inside the outer shell alone places all of it inside. A cavity near a
 //!    changed face is refused even when it lies inside.
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::BTreeSet;
 
 use remus_math::aabb::Aabb3;
@@ -380,7 +381,7 @@ fn intrusion(topo: &Topology, solid: SolidId, margin: f64) -> Result<(), String>
         let own: BTreeSet<EdgeId> = remus_topology::explorer::face_edges(topo, face)
             .map_err(|e| read(&e))?
             .into_iter()
-            .collect();
+            .collect_btree_set();
         let mut boundary: Vec<Vec<Point3>> = Vec::new();
         for wire in remus_topology::explorer::face_wires(topo, face).map_err(|e| read(&e))? {
             boundary.push(crate::polygon::wire_polygon(topo, wire).map_err(|e| read(&e))?);

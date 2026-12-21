@@ -27,7 +27,7 @@ pub use sphere_seam::{
 };
 
 use crate::boundary_evolution::CollectEntityMap;
-use remus_math::compact_sort::CompactSort;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -578,8 +578,8 @@ pub(crate) fn defeature_curved_band(
         {
             return Ok(None);
         }
-        let selection: std::collections::BTreeSet<_> = selected.iter().copied().collect();
-        let members: std::collections::BTreeSet<_> = band.faces.iter().copied().collect();
+        let selection: std::collections::BTreeSet<_> = selected.iter().copied().collect_btree_set();
+        let members: std::collections::BTreeSet<_> = band.faces.iter().copied().collect_btree_set();
         if selection != members {
             return Err(reconstruction(
                 "delete-face selection must contain exactly the complete analytic blend band",
@@ -612,8 +612,8 @@ pub(crate) fn defeature_curved_band(
         return Ok(None);
     }
     let band = describe_band(topo, solid, seed)?;
-    let selection: std::collections::BTreeSet<_> = selected.iter().copied().collect();
-    let members: std::collections::BTreeSet<_> = band.faces.iter().copied().collect();
+    let selection: std::collections::BTreeSet<_> = selected.iter().copied().collect_btree_set();
+    let members: std::collections::BTreeSet<_> = band.faces.iter().copied().collect_btree_set();
     if selection != members {
         return Err(reconstruction(
             "delete-face selection must contain exactly the complete analytic blend band",

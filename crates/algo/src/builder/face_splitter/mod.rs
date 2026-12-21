@@ -52,7 +52,7 @@ pub(in crate::builder) use special_cases::cylinder_cone_remainder_interior;
 
 pub use conversion::collect_wire_points;
 
-use remus_math::compact_sort::CompactSort;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use remus_math::context::OperationContext;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::vec::{Point2, Point3, Vec3};
@@ -3288,7 +3288,8 @@ fn loops_orphan_boundary_edges(
             (b, a, kind, mid)
         })
     };
-    let covered: std::collections::BTreeSet<_> = loops.iter().flatten().filter_map(&key).collect();
+    let covered: std::collections::BTreeSet<_> =
+        loops.iter().flatten().filter_map(&key).collect_btree_set();
     boundary
         .iter()
         .filter_map(&key)

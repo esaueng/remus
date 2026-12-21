@@ -5,7 +5,7 @@
 //! in imported CAD files and boolean results.
 
 use crate::boundary_evolution::CollectEntityMap;
-use remus_math::compact_sort::CompactSort;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use std::collections::{HashMap, HashSet};
 
 use remus_math::tolerance::Tolerance;
@@ -628,7 +628,7 @@ fn apply_edge_repairs(
     drop: &std::collections::BTreeSet<EdgeId>,
 ) -> Result<usize, crate::OperationsError> {
     use std::collections::{BTreeMap, BTreeSet};
-    let changed: BTreeSet<_> = moved.keys().chain(drop.iter()).copied().collect();
+    let changed: BTreeSet<_> = moved.keys().chain(drop.iter()).copied().collect_btree_set();
     if changed.is_empty() {
         return Ok(0);
     }
@@ -647,7 +647,7 @@ fn apply_edge_repairs(
     // this solid; the rest are re-pointed in place, as in
     // `merge_coincident_vertices` (a fusion within tolerance changes neither
     // the curve nor its trim). Scanned only when there is something to move.
-    let own: BTreeSet<FaceId> = face_ids.iter().copied().collect();
+    let own: BTreeSet<FaceId> = face_ids.iter().copied().collect_btree_set();
     let mut shared: BTreeSet<EdgeId> = BTreeSet::new();
     if !moved.is_empty() {
         for (fid, face) in topo.faces().iter() {

@@ -19,7 +19,7 @@
 //! have an exact plane-clipping construction after earlier fillets. That path preserves curved
 //! carriers and untouched hole boundaries; it never facets a blend.
 
-use remus_math::compact_sort::CompactSort;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use remus_blend::BlendFaceOrigins;
@@ -1180,7 +1180,7 @@ fn chamfer_core(
         // Only create a corner face if ALL faces at this vertex contributed
         // (i.e. all edges at this vertex are chamfered).
         let expected = vertex_face_count.get(&vid).copied().unwrap_or(0);
-        let contributors: BTreeSet<_> = entries.iter().map(|(face, _)| *face).collect();
+        let contributors: BTreeSet<_> = entries.iter().map(|(face, _)| *face).collect_btree_set();
         if contributors.len() != expected || entries.len() < 3 {
             continue;
         }

@@ -74,6 +74,7 @@ mod sides;
 #[cfg(test)]
 mod tests;
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_math::aabb::Aabb3;
@@ -558,7 +559,7 @@ fn witness(
         .filter_map(|(_, image)| *image)
         .filter(|key| key.kind == EntityKind::Edge)
         .filter_map(|key| copied_result.edge_map.get(&key.index).map(|e| e.index()))
-        .collect();
+        .collect_btree_set();
     probes(
         &scratch,
         local_result,

@@ -1,4 +1,4 @@
-use remus_math::compact_sort::CompactSort;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::FRAC_PI_2;
 
@@ -181,7 +181,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
             "quarter-wall supports do not bound one quarter-sector prism",
         ));
     }
-    let mut excluded: BTreeSet<_> = neighbors.keys().copied().collect();
+    let mut excluded: BTreeSet<_> = neighbors.keys().copied().collect_btree_set();
     excluded.insert(selected.index());
     // Deduplicate by index without a separate bulk sort of the face uses.
     let mut source_faces = BTreeMap::new();

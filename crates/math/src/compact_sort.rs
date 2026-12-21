@@ -44,6 +44,33 @@
 //! a call only after showing its ties do not reach the result.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
+
+/// Builds a [`BTreeSet`] by inserting each item, where `collect` would sort.
+///
+/// `BTreeSet::from_iter` (behind `collect`) runs the standard stable sort over
+/// its input before building the tree, so every element type, in every crate
+/// that collects into a set of it, compiles its own copy of that sort.
+/// Inserting builds the tree with code the set needs anyway.
+///
+/// The result is the same set wherever elements that compare equal are
+/// identical (integers, handles, and tuples or derived-`Ord` structs of
+/// them): then which of the equal items is kept cannot be observed.
+/// `collect` keeps the last of them and insertion the first, so do not use
+/// this for a type whose `Ord` equates distinguishable values.
+pub trait CollectBTreeSet: Iterator + Sized
+where
+    Self::Item: Ord,
+{
+    /// Collects into a [`BTreeSet`] by insertion; see the [trait docs](Self).
+    fn collect_btree_set(self) -> BTreeSet<Self::Item> {
+        let mut set = BTreeSet::new();
+        set.extend(self);
+        set
+    }
+}
+
+impl<I: Iterator> CollectBTreeSet for I where I::Item: Ord {}
 
 /// Sorts compiled once for all comparators; see the [module docs](self).
 pub trait CompactSort<T> {
@@ -337,6 +364,17 @@ mod tests {
         let mut got: Vec<(f64, usize)> = base.iter().copied().zip(0..).collect();
         got.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
         assert_eq!(got, want);
+    }
+
+    proptest! {
+        #[test]
+        fn collect_btree_set_matches_collect(
+            items in proptest::collection::vec((0_u8..8, any::<Option<u16>>()), 0..64),
+        ) {
+            let want: BTreeSet<(u8, Option<u16>)> = items.iter().copied().collect();
+            let got = items.iter().copied().collect_btree_set();
+            prop_assert!(got.iter().eq(want.iter()));
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! extrusion translates all control points, preserving the exact surface
 //! representation for both caps.
 
+use remus_math::compact_sort::CollectBTreeSet;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::tolerance::Tolerance;
 
@@ -1723,7 +1724,7 @@ pub fn extrude_with_entity_evolution(
                 .original_verts
                 .iter()
                 .map(|vert| vert.index())
-                .collect();
+                .collect_btree_set();
             for i in 0..wire.edge_ids.len() {
                 let bottom = wire.edge_ids[i].index();
                 boundary.edges.insert(

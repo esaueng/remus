@@ -70,6 +70,7 @@
 
 mod repeated_refusal;
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2059,7 +2060,7 @@ fn members_by_record(
             sources_of.entry(output).or_default().insert(source);
         }
     }
-    let carried: BTreeSet<usize> = map.modified.values().flatten().copied().collect();
+    let carried: BTreeSet<usize> = map.modified.values().flatten().copied().collect_btree_set();
     let mut built_between: BTreeMap<&BTreeSet<usize>, Vec<usize>> = BTreeMap::new();
     for (&output, sources) in &sources_of {
         if !carried.contains(&output) && !map.unresolved.contains_key(&output) {

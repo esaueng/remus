@@ -1,7 +1,7 @@
 // Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shape query utilities.
 
-use remus_math::compact_sort::CompactSort;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use std::collections::{HashMap, HashSet};
 
 use remus_math::polygon_boolean::{BooleanOp as PolygonBooleanOp, polygon_boolean_with_budget};
@@ -1563,8 +1563,8 @@ pub fn solid_edge_relations_subset(
     let members: std::collections::BTreeSet<_> =
         remus_topology::explorer::solid_edges(topo, solid)?
             .into_iter()
-            .collect();
-    let unique: std::collections::BTreeSet<_> = edges.iter().copied().collect();
+            .collect_btree_set();
+    let unique: std::collections::BTreeSet<_> = edges.iter().copied().collect_btree_set();
     if unique.len() != edges.len() || !unique.is_subset(&members) {
         return Err(OperationsError::InvalidInput {
             reason: "edge relation batch must contain unique live edges of the selected solid"

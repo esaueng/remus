@@ -21,6 +21,7 @@
 //!
 //! Native only, like the bounded read it starts from.
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_math::tolerance::Tolerance;
@@ -309,7 +310,7 @@ fn collect_band(
         let supports: BTreeSet<FaceId> = band
             .iter()
             .flat_map(|reading| reading.supports.iter().flatten().copied())
-            .collect();
+            .collect_btree_set();
         let current_edges: Vec<EdgeId> = face_edges(topo, current)?;
         let touching: BTreeSet<FaceId> = faces
             .iter()
@@ -319,7 +320,7 @@ fn collect_band(
                     && (adjacency.neighbors_of_face(current).contains(&other)
                         || !vertices[&current].is_disjoint(&vertices[&other]))
             })
-            .collect();
+            .collect_btree_set();
         for other in touching {
             if supports.contains(&other) || band.iter().any(|reading| reading.face == other) {
                 continue;
@@ -422,7 +423,7 @@ fn sharp_edges(
         })
         .filter_map(|(_, target)| *target)
         .map(|target| target.index)
-        .collect();
+        .collect_btree_set();
     let adjacency = AdjacencyIndex::build(topo, deleted.solid)?;
     let mut sharp = Vec::new();
     for edge in solid_edges(topo, deleted.solid)? {

@@ -5,7 +5,7 @@
 //! exactly, or refuses; it never returns a shell it could not close.
 
 use crate::boundary_evolution::CollectEntityMap;
-use remus_math::compact_sort::CompactSort;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use remus_math::tolerance::Tolerance;
@@ -136,7 +136,7 @@ pub(crate) fn defeature_with_history(
         .map(|(&src, out)| (src, out.index()))
         .collect();
     mapped.compact_sort_unstable();
-    let accounted: BTreeSet<usize> = mapped.iter().map(|&(src, _)| src).collect();
+    let accounted: BTreeSet<usize> = mapped.iter().map(|&(src, _)| src).collect_btree_set();
     for (src, out) in mapped {
         evolution.add_modified(src, out);
     }
@@ -439,7 +439,7 @@ fn heal_by_capping(
     let kept_indices: BTreeSet<usize> = kept_positions
         .iter()
         .map(|&position| copy_faces[position].index())
-        .collect();
+        .collect_btree_set();
     let face_map = copied_faces
         .into_iter()
         .filter_map(|(source, copied)| {
@@ -451,7 +451,7 @@ fn heal_by_capping(
         .collect();
     let edges: BTreeSet<_> = remus_topology::explorer::solid_edges(topo, result)?
         .into_iter()
-        .collect();
+        .collect_btree_set();
     // By insertion: `BTreeSet::from_iter` would sort first, compiling a copy
     // of the standard sort for vertex handles.
     let mut vertices = BTreeSet::new();
@@ -609,7 +609,7 @@ fn heal_by_extending(
     // `FaceSpec::Existing` so no unrelated geometry is faceted or moved.
     // A kept face is wound-adjacent when it shares a wound edge or any
     // vertex with the removed patch.
-    let mut wound_adjacent: BTreeSet<usize> = wound.kept_side.values().copied().collect();
+    let mut wound_adjacent: BTreeSet<usize> = wound.kept_side.values().copied().collect_btree_set();
     for faces in adjacency.at_vertex.values() {
         if faces.iter().any(|p| removed[*p]) {
             for &p in faces {
@@ -1051,7 +1051,7 @@ fn ensure_specs_connected(
     }
     let roots: BTreeSet<usize> = (0..spec_corners.len())
         .map(|spec| find(&mut parent, spec))
-        .collect();
+        .collect_btree_set();
     if roots.len() > 1 {
         return Err(unsupported(format!(
             "the healed faces split into {} groups that share no corner; the extended faces do not meet over the gap",
@@ -1084,7 +1084,7 @@ fn extended_boundary_history(
     )?);
     let live_edges: BTreeSet<_> = remus_topology::explorer::solid_edges(topo, assembly.solid)?
         .into_iter()
-        .collect();
+        .collect_btree_set();
     let mut declared = BTreeSet::new();
     let mut targets: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     let mut unknown = BTreeSet::new();
@@ -1265,7 +1265,7 @@ fn resolve_corner(
         .copied()
         .filter(|p| removed[*p])
         .collect();
-    let mut visited: BTreeSet<usize> = frontier.iter().copied().collect();
+    let mut visited: BTreeSet<usize> = frontier.iter().copied().collect_btree_set();
     let mut candidates: Vec<Plane> = required.clone();
 
     loop {

@@ -6,6 +6,7 @@
 //! Reject even a possible contact with any other kept face. In particular
 //! the general edge intrusion test alone would miss a bulge in the patch.
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_math::{aabb::Aabb3, nurbs::surface::NurbsSurface, tolerance::Tolerance};
@@ -76,7 +77,7 @@ pub(in crate::delete_faces) fn requires_certified_trim(
         .iter()
         .map(remus_topology::OrientedEdge::edge)
         .filter(|e| !cut.contains(e))
-        .collect();
+        .collect_btree_set();
     Ok(topo
         .wire(b.outer_wire())?
         .edges()

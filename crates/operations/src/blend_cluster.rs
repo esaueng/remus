@@ -106,6 +106,7 @@ mod remove;
 mod sharp;
 
 use crate::boundary_evolution::CollectEntityMap;
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use remus_blend::cap_reblend::{MeasuredCarrier, SampledCanal};
@@ -2017,7 +2018,7 @@ impl<'a> Recognizer<'a> {
 
     /// Close the group over every blend sharing an edge with a member.
     fn close(&mut self, start: Vec<FaceId>) -> Result<BTreeSet<FaceId>, OperationsError> {
-        let mut members: BTreeSet<FaceId> = start.iter().copied().collect();
+        let mut members: BTreeSet<FaceId> = start.iter().copied().collect_btree_set();
         let mut queue: VecDeque<FaceId> = start.into();
         while let Some(face) = queue.pop_front() {
             let Some(facts) = self.member_facts(face)? else {
@@ -2382,7 +2383,7 @@ fn assemble(
             .iter()
             .filter(|link| link.relation == Relation::Contact && !faces.contains(&link.other))
             .map(|link| link.other)
-            .collect()
+            .collect_btree_set()
     };
     for (&face, fact) in &facts {
         for link in &fact.links {
@@ -2479,7 +2480,7 @@ fn assemble(
             .iter()
             .copied()
             .filter(|face| !member_of.contains_key(face))
-            .collect()
+            .collect_btree_set()
     };
     let mut supports = BTreeSet::new();
     let mut boundary = BTreeSet::new();
@@ -2491,7 +2492,8 @@ fn assemble(
             }
         }
     }
-    let mut boundary: BTreeSet<FaceId> = boundary.difference(&supports).copied().collect();
+    let mut boundary: BTreeSet<FaceId> =
+        boundary.difference(&supports).copied().collect_btree_set();
 
     // Roots a corner (or any member) collapses onto, widened by the roots of
     // the members it rolls on or continues into.
@@ -2646,7 +2648,7 @@ fn assemble(
                     (thirds, corner)
                 }
                 None if supports.contains(neighbour) || boundary.contains(neighbour) => {
-                    (BTreeSet::from([*neighbour]), None)
+                    (std::iter::once(*neighbour).collect_btree_set(), None)
                 }
                 None => continue,
             };

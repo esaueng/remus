@@ -22,6 +22,7 @@ mod wall_boolean;
 mod wall_witness;
 use crate::boundary_evolution::CollectEntityMap;
 use radial_clearance::coaxial_sweep_is_radially_disjoint;
+use remus_math::compact_sort::CollectBTreeSet;
 
 use remus_math::compact_sort::CompactSort;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -942,17 +943,18 @@ fn checked_face_evolution(
     result: SolidId,
     map: BTreeMap<usize, FaceId>,
 ) -> Result<EvolutionMap, crate::OperationsError> {
-    let source: std::collections::BTreeSet<_> =
-        source_faces.iter().map(|face| face.index()).collect();
+    let source: std::collections::BTreeSet<_> = source_faces
+        .iter()
+        .map(|face| face.index())
+        .collect_btree_set();
     let result_faces = solid_faces(topo, result)?;
-    let outputs: std::collections::BTreeSet<_> = map.values().map(|face| face.index()).collect();
-    let expected_outputs: std::collections::BTreeSet<_> =
-        result_faces.iter().map(|face| face.index()).collect();
-    if map
-        .keys()
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>()
-        != source
+    let outputs: std::collections::BTreeSet<_> =
+        map.values().map(|face| face.index()).collect_btree_set();
+    let expected_outputs: std::collections::BTreeSet<_> = result_faces
+        .iter()
+        .map(|face| face.index())
+        .collect_btree_set();
+    if map.keys().copied().collect_btree_set() != source
         || outputs != expected_outputs
         || map.len() != result_faces.len()
     {
