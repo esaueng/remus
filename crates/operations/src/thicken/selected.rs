@@ -51,7 +51,7 @@ pub fn thicken_faces(
     }
     let boundary = solid_faces(topo, source)?;
     let selected: BTreeSet<_> = faces.iter().copied().collect_btree_set();
-    if !selected.is_subset(&boundary.iter().copied().collect()) {
+    if !selected.is_subset(&boundary.iter().copied().collect_btree_set()) {
         return Err(OperationsError::InvalidInput {
             reason: "selected face does not belong to the source solid".into(),
         });

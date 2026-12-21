@@ -299,7 +299,10 @@ fn collect_band(
     let faces = solid_faces(topo, solid)?;
     let mut vertices: BTreeMap<FaceId, BTreeSet<VertexId>> = BTreeMap::new();
     for &face in &faces {
-        vertices.insert(face, face_vertices(topo, face)?.into_iter().collect());
+        vertices.insert(
+            face,
+            face_vertices(topo, face)?.into_iter().collect_btree_set(),
+        );
     }
     let adjacency = AdjacencyIndex::build(topo, solid)?;
     let mut band = vec![seed];
