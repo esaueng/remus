@@ -31,6 +31,17 @@
 //! already was. No gate changed: the retry's result meets every gate the
 //! first run did.
 //!
+//! **A lens with no sample inside both faces.** Where a pin's seam lies
+//! inside the next pin round the ring, the earlier pin's wall is split along
+//! that seam, and the piece below it holds only the few degrees of the rim
+//! between the seam and the next pin's wall. No sample of the rim circle
+//! fell there, so the sampled run was empty and only the stretch's middle,
+//! on the wall's other piece, was probed. The certificate now also probes
+//! the middles of the circle's arcs between its crossings with both faces'
+//! boundaries (the arcs the split-circle writer keeps or drops whole), each
+//! taken only where the wall's exact ruling-and-arc reading puts it on the
+//! wall.
+//!
 //! Each result is held to strict validation, its volume (a closed form, or
 //! inclusion–exclusion across the three operations), a closed edge-manifold
 //! display mesh and ray-cast material probes, at three scales, at the origin
@@ -42,11 +53,12 @@ use std::f64::consts::{PI, TAU};
 
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
 use remus_math::chord::DEFAULT_ANGULAR_TOL;
+use remus_math::context::{FallbackPolicy, OperationContext};
 use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
-use remus_operations::boolean::{BooleanOp, boolean};
+use remus_operations::boolean::{BooleanOp, BooleanQuality, boolean, boolean_with_context};
 use remus_operations::compound_ops::fuse_solids;
 use remus_operations::extrude::extrude_preserving_curves;
 use remus_operations::measure::solid_volume;
@@ -474,6 +486,236 @@ fn ring_of_pins_in_one_fuse() {
             let body = fuse_solids(&mut topo, &pins).unwrap_or_else(|e| panic!("{what}: {e}"));
             check_ring(&topo, body, scene, &what);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A ring of pins whose seam lies inside the next pin: the lens on the far
+// piece of a split wall.
+// ---------------------------------------------------------------------------
+
+/// A ring of `n` pins of radius `r` and height `h`, upright, on a circle of
+/// radius `n / 2`, each pin's frame the world's (its seam toward `+x`), as
+/// the suite draws `booleans/patterns/ring-of-pins-in-one-operation`.
+#[derive(Clone, Copy, Debug)]
+struct Ring {
+    n: usize,
+    r: f64,
+    h: f64,
+    /// The whole ring (centres and pin frames) turned about `z` by this
+    /// angle, so the pins' seams fall elsewhere.
+    turn: f64,
+    /// Every other pin (odd `k`) this much taller (never shorter: the
+    /// volume reads every lens as `h` tall).
+    rise: f64,
+}
+
+/// A ring as the suite draws it: not turned, every pin `h` tall.
+const fn ring(n: usize, r: f64, h: f64) -> Ring {
+    Ring {
+        n,
+        r,
+        h,
+        turn: 0.0,
+        rise: 0.0,
+    }
+}
+
+impl Ring {
+    #[allow(clippy::cast_precision_loss)]
+    fn n_f(self) -> f64 {
+        self.n as f64
+    }
+
+    fn centre(self, k: usize) -> [f64; 2] {
+        #[allow(clippy::cast_precision_loss)]
+        let a = TAU * k as f64 / self.n_f() + self.turn;
+        let big = 0.5 * self.n_f();
+        [big * a.cos(), big * a.sin()]
+    }
+
+    fn height(self, k: usize) -> f64 {
+        if k % 2 == 1 {
+            self.h + self.rise
+        } else {
+            self.h
+        }
+    }
+
+    /// Neighbours overlap in a lens as tall as the shorter of the two (`h`,
+    /// as at most every other pin rises); pins two apart do not meet.
+    fn volume(self) -> f64 {
+        let big = 0.5 * self.n_f();
+        let d = 2.0 * big * (PI / self.n_f()).sin();
+        assert!(d < 2.0 * self.r && 2.0 * big * (TAU / self.n_f()).sin() > 2.0 * self.r);
+        let r = self.r;
+        let lens = (2.0 * r * r).mul_add(
+            (d / (2.0 * r)).acos(),
+            -(d / 2.0) * 4.0f64.mul_add(r * r, -d * d).sqrt(),
+        );
+        let pins: f64 = (0..self.n).map(|k| PI * r * r * self.height(k)).sum();
+        self.n_f().mul_add(-lens * self.h, pins)
+    }
+
+    fn gap(self, p: [f64; 3]) -> f64 {
+        (0..self.n)
+            .map(|k| {
+                let [x, y] = self.centre(k);
+                ((p[0] - x).hypot(p[1] - y) - self.r)
+                    .max(-p[2])
+                    .max(p[2] - self.height(k))
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// The pins fused one at a time under `ExactOnly`, in the suite's
+    /// order: the first two, then each next onto the running result.
+    fn fuse_one_at_a_time(self, scene: Scene) -> Result<(Topology, SolidId), String> {
+        let mut topo = Topology::new();
+        let pins: Vec<SolidId> = (0..self.n)
+            .map(|k| {
+                let [x, y] = self.centre(k);
+                let (sin, cos) = self.turn.sin_cos();
+                scene.cylinder(
+                    &mut topo,
+                    self.r,
+                    self.height(k),
+                    [
+                        [x, y, 0.0],
+                        [cos, sin, 0.0],
+                        [-sin, cos, 0.0],
+                        [0.0, 0.0, 1.0],
+                    ],
+                )
+            })
+            .collect();
+        let mut context = OperationContext::new();
+        context.fallback = FallbackPolicy::ExactOnly;
+        let mut acc = pins[0];
+        for (k, &pin) in pins.iter().enumerate().skip(1) {
+            let outcome = boolean_with_context(&mut topo, BooleanOp::Fuse, acc, pin, &context)
+                .map_err(|e| format!("fuse of pin {k}: {e}"))?;
+            assert_eq!(outcome.quality, BooleanQuality::Exact);
+            acc = outcome.solid;
+        }
+        Ok((topo, acc))
+    }
+
+    fn check(self, topo: &Topology, body: SolidId, scene: Scene, what: &str) {
+        check_valid_and_closed(topo, body, scene, what);
+        let want = self.volume();
+        let got = volume(topo, body, scene) / scene.s.powi(3);
+        assert!(
+            (got - want).abs() <= 1e-8 * want,
+            "{what}: volume {got} against {want} (rel {:.2e})",
+            (got - want).abs() / want
+        );
+        let reach = 0.5 * self.n_f() + self.r + 1.0;
+        let probe_box = (
+            [-reach, -reach, -0.6],
+            [reach, reach, self.h + self.rise + 0.6],
+        );
+        check_probes(topo, body, scene, probe_box, &|p| self.gap(p), 1000, what);
+    }
+}
+
+/// Rings whose pins meet the previous pin's seam: the first and last are
+/// the suite's (seed 1), the middle two rounded from its range.
+const SEAM_RINGS: [Ring; 4] = [
+    ring(8, 1.810_262_732_565_281_1, 1.171_371_310_270_703),
+    ring(8, 1.8488, 1.4936),
+    ring(24, 2.0302, 3.9096),
+    ring(60, 2.263_415_246_078_677_6, 1.807_637_873_547_627),
+];
+
+/// The suite's rings whose last pins meet the previous one's seam: each
+/// pin's wall is split along its seam, toward `+x`, by an earlier fuse, and
+/// the next pin round the ring covers that seam. The previous pin's rim then
+/// enters the next pin's caps across the seam, and the piece of its wall
+/// below the seam holds only the few degrees of that stretch between the
+/// seam and the next pin's rim (0.17 rad of the first ring). No sample of
+/// the rim circle fell there, and the lens certificate probed only the
+/// stretch's middle, on the wall's other piece: the circle was dropped for
+/// that piece, the cap's section chain stopped at the seam, and the chart
+/// was refused. The certificate now also probes the middles of the circle's
+/// arcs between its boundary crossings, the arcs the split-circle writer
+/// keeps or drops whole.
+#[test]
+fn ring_of_pins_with_a_seam_inside_the_next_pin() {
+    let near = Scene {
+        s: 1.0,
+        off: [0.0; 3],
+    };
+    let scenes = [
+        near,
+        Scene { s: 1.0, off: FAR },
+        Scene {
+            s: 100.0,
+            off: [0.0; 3],
+        },
+        Scene { s: 100.0, off: FAR },
+    ];
+    for (ring, scenes) in [
+        (SEAM_RINGS[0], &scenes[..]),
+        (SEAM_RINGS[1], &scenes[..]),
+        (SEAM_RINGS[2], &scenes[..]),
+        // Sixty pins: one scene near, one far and large.
+        (SEAM_RINGS[3], &[near, scenes[3]][..]),
+        // The first ring turned, so its seams fall elsewhere.
+        (
+            Ring {
+                turn: 0.3,
+                ..SEAM_RINGS[0]
+            },
+            &[near][..],
+        ),
+    ] {
+        for &scene in scenes {
+            let what = format!("{ring:?} at scale {} off {:?}", scene.s, scene.off);
+            let (topo, body) = ring
+                .fuse_one_at_a_time(scene)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            ring.check(&topo, body, scene, &what);
+        }
+    }
+}
+
+/// Ready repro: the same rings at a hundredth of the scale, refused for
+/// another cause (as `ring_of_pins_other_scenes` is); the second ring near
+/// the origin builds.
+#[test]
+#[ignore = "ready repro: ring scenes refused at a hundredth of the scale"]
+fn ring_of_pins_with_a_seam_inside_the_next_pin_small() {
+    for ring in SEAM_RINGS {
+        for off in [[0.0; 3], FAR] {
+            let scene = Scene { s: 0.01, off };
+            let what = format!("{ring:?} at scale 0.01 off {off:?}");
+            let (topo, body) = ring
+                .fuse_one_at_a_time(scene)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            ring.check(&topo, body, scene, &what);
+        }
+    }
+}
+
+/// Ready repro: the first ring with every other pin 0.05 taller builds
+/// exactly near the origin (and at a hundred times the scale) but is refused
+/// far off, at the fuse of pin 1: a placement dependence the seam lens fix
+/// does not reach. The refusal is safe, as on `main`.
+#[test]
+#[ignore = "ready repro: alternately taller ring refused far off"]
+fn ring_of_pins_alternately_taller() {
+    let ring = Ring {
+        rise: 0.05,
+        ..SEAM_RINGS[0]
+    };
+    for off in [[0.0; 3], FAR] {
+        let scene = Scene { s: 1.0, off };
+        let what = format!("{ring:?} off {off:?}");
+        let (topo, body) = ring
+            .fuse_one_at_a_time(scene)
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        ring.check(&topo, body, scene, &what);
     }
 }
 
