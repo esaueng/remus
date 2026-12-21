@@ -2173,7 +2173,13 @@ fn refusing_issues(
         .collect();
     if lumps == Lumps::ProvenDisjoint && refusing.iter().any(excusable) {
         let components = face_components(topo, solid);
-        if components.len() >= 2 && super::components_are_disjoint_pieces(topo, &components) {
+        if components.len() >= 2
+            && super::components_are_disjoint_pieces_around(
+                topo,
+                &components,
+                &super::void_face_sets(topo, solid),
+            )
+        {
             refusing.retain(|issue| !excusable(issue));
         }
     }
