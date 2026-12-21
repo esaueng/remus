@@ -99,8 +99,11 @@ fn gap(
         // The ball's own offset, however small beside the coordinates (both
         // centres are the stored ones, so it is exact for the stored
         // spheres); concentric balls are nearest along any line.
-        let towards = if reach > 0.0 && reach.is_finite() {
-            offset * (1.0 / reach)
+        // Each component divided by the length, not multiplied by its
+        // reciprocal, which overflows for a subnormal offset.
+        let unit = Vec3::new(offset.x() / reach, offset.y() / reach, offset.z() / reach);
+        let towards = if unit.x().is_finite() && unit.y().is_finite() && unit.z().is_finite() {
+            unit
         } else {
             Vec3::new(1.0, 0.0, 0.0)
         };

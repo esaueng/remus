@@ -187,6 +187,32 @@ fn far_ball_in_cavity_gap_follows_its_offset() {
     }
 }
 
+/// Re-check of #2828: a ball offset from the cavity's centre by a subnormal
+/// distance. The reciprocal of the offset's length overflowed, the witness
+/// direction became NaN and the pair was refused; the gap is the cavity's
+/// radius less the ball's, along the offset (or any line).
+#[test]
+fn ball_off_centre_by_a_subnormal_offset_has_its_gap() {
+    for off in [1e-310, -1e-310, 5e-324, 0.0] {
+        let mut topo = Topology::new();
+        let hollow = hollow_box(&mut topo, [-10.0; 3], 20.0, 5.0);
+        let ball = sphere_at(&mut topo, [off, 0.0, 0.0], 2.0);
+        for (x, y) in [(hollow, ball), (ball, hollow)] {
+            let got = material_distance(&topo, x, y)
+                .unwrap_or_else(|err| panic!("offset {off:e}: {err}"));
+            assert!(
+                (got.distance - 3.0).abs() <= 1e-12,
+                "offset {off:e}: gap {}",
+                got.distance
+            );
+            assert!(
+                got.point_a.x().is_finite() && got.point_b.x().is_finite(),
+                "offset {off:e}: witnesses"
+            );
+        }
+    }
+}
+
 /// Review of #2828: a ball in the cavity of a hollow ball that itself floats
 /// in the block's cavity, the block's cavity listed first. The block's
 /// cavity holds the hollow ball too, so it is passed over, and the ball is
