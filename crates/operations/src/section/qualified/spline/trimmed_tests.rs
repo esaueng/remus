@@ -870,3 +870,86 @@ fn benchmark_turned_pair_sections_through_caps_from_both_operands() {
     let base = Point3::new(0., 0., TURN_LIFT);
     assert!(solid_section_area(&t, both, base, Z).is_err());
 }
+
+/// What `lens(O, X, Z, 1.)` keeps of its section where the plane leaves
+/// the material on the side `x <= x_max` only: the profile's area there.
+fn lens_area_to(x_max: f64) -> f64 {
+    2. * (x_max - x_max.powi(3) / 3. + 2. / 3.)
+}
+
+/// The base cap tilted to `z = 1e-15 x`, cut within rounding of it.
+/// The plane's side of the base poles says nothing of the cap between
+/// them: refused, or the area the tilted cap leaves.
+fn assert_refused_or(t: &Topology, id: SolidId, origin: Point3, normal: Vec3, want: f64) {
+    for n in [normal, normal * (-7.)] {
+        if let Ok(area) = solid_section_area(t, id, origin, n) {
+            assert!(
+                (area - want).abs() < 1e-9,
+                "{area} qualified where the tilted cap leaves {want} ({origin:?}, {n:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn cuts_nearly_along_a_tilted_base_cap_are_refused() {
+    let (mut t, id) = lens(O, X, Z, 1.);
+    tilt_cap(&mut t, id, -Z, X * 1e-15);
+    // z = 1.5e-16 - 1e-16 x meets z = 1e-15 x at x = 3/22: every pole
+    // lies below it, yet the cap rises through it.
+    assert_refused_or(
+        &t,
+        id,
+        Point3::new(0., 0., 1.5e-16),
+        Vec3::new(1e-16, 0., 1.),
+        lens_area_to(3. / 22.),
+    );
+    // z = -1.5e-16 + 1e-16 x keeps x <= -1/6 though every pole is above.
+    assert_refused_or(
+        &t,
+        id,
+        Point3::new(0., 0., -1.5e-16),
+        Vec3::new(-1e-16, 0., 1.),
+        lens_area_to(-1. / 6.),
+    );
+    // Nearly parallel cuts clear of the tilted cap still read the lens.
+    for n in [Vec3::new(1e-16, 0., 1.), Vec3::new(-1e-16, 0., 1.)] {
+        for h in [0.5, 1., 1.5] {
+            check(&t, id, O + Z * h, n, 8. / 3.);
+        }
+        assert_eq!(
+            solid_section_area(&t, id, O + Z * 3., n).unwrap().to_bits(),
+            0_f64.to_bits()
+        );
+        assert_eq!(
+            solid_section_area(&t, id, O + Z * (-1.), n)
+                .unwrap()
+                .to_bits(),
+            0_f64.to_bits()
+        );
+    }
+}
+
+#[test]
+fn tiny_normals_keep_the_tilted_base_cap_clearance() {
+    let (mut t, id) = lens(O, X, Z, 1.);
+    tilt_cap(&mut t, id, -Z, X * 1e-15);
+    // A normal whose squared length underflows still measures the base
+    // poles' clearance: z = 1e-16 keeps x <= 1/10, z = -1e-16 x <= -1/10.
+    assert_refused_or(
+        &t,
+        id,
+        Point3::new(0., 0., 1e-16),
+        Vec3::new(0., 0., 1e-200),
+        lens_area_to(0.1),
+    );
+    assert_refused_or(
+        &t,
+        id,
+        Point3::new(0., 0., -1e-16),
+        Vec3::new(0., 0., 1e-200),
+        lens_area_to(-0.1),
+    );
+    check(&t, id, O + Z, Z * 1e-200, 8. / 3.);
+    check(&t, id, O + Z * 2., Z * 1e-200, 8. / 3.);
+}

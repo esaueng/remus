@@ -401,6 +401,38 @@ impl Cut {
         // plane equation. Subtracting a rounded sweep from one predicate
         // could move a cut through the other rim.
         let sign = self.normal.dot(sweep).signum();
+        // A base cap tilted off the axis need not lie on the side of the
+        // plane its poles do. It lies within `error` of their hull and
+        // leans across the profile by at most R · tilt. When every base
+        // pole and stored base corner lies further than twice that from
+        // the plane, all on one side, the whole cap does too: that side,
+        // `true` where the heights, read along the sweep, are positive.
+        // Heights come from the exact residual scaled by the supplied
+        // normal's largest component, so no length of a tiny or huge
+        // normal is formed and none underflows to a zero margin.
+        let base_side = || -> Result<Option<bool>> {
+            let base = || {
+                spans
+                    .iter()
+                    .flat_map(|(bottom, _, _)| bottom)
+                    .chain(&corners[0])
+            };
+            let radius = base().map(|&p| (p - center).length()).fold(0., f64::max);
+            let margin = 2. * (error + radius * tilt) * (1. + 8. * f64::EPSILON);
+            let n = self.supplied_normal;
+            let scale = n.0.into_iter().map(f64::abs).fold(0., f64::max);
+            let unit = Vec3::new(n.x() / scale, n.y() / scale, n.z() / scale).length();
+            let mut side = None;
+            for &p in base() {
+                let h = sign * self.plane_residual(p)? / scale / unit;
+                let above = h > 0.;
+                if h.is_nan() || within(h.abs(), margin) || side.is_some_and(|s| s != above) {
+                    return Ok(None);
+                }
+                side = Some(above);
+            }
+            Ok(side)
+        };
         // A parallel section through a stored rim vertex owns the
         // closed cap. Test incidence against the supplied equation,
         // without widening it to a band. Between vertices, classify
@@ -439,26 +471,31 @@ impl Cut {
                 }
             }
             // A base cap tilted off this plane has no single side. Keep
-            // the cut only when every base pole lies strictly on the
-            // side of its center, clear of both the face offset (`error`)
-            // and the rounding of computed poles: then the whole cap does.
-            // Otherwise the cut may run through it, and how much it keeps
-            // is the tilt's to say.
-            if tilt > 0. {
-                let margin = 2. * error * self.supplied_normal.length() * (1. + 4. * f64::EPSILON);
-                for &p in spans
-                    .iter()
-                    .flat_map(|(bottom, _, _)| bottom)
-                    .chain(&corners[0])
-                {
-                    let side = sign * self.plane_residual(p)?;
-                    if !(side.abs() > margin && side.signum() == near.signum() && near != 0.) {
-                        return Err(refuse());
-                    }
-                }
+            // the cut only when the whole cap is clear of it on the side
+            // of its center. Otherwise the cut may run through it, and
+            // how much it keeps is the tilt's to say.
+            if tilt > 0. && (near == 0. || base_side()? != Some(near > 0.)) {
+                return Err(refuse());
             }
             Some((near, far))
         } else {
+            // Base poles all on one side are read below as the whole
+            // base cap on that side: the cut misses the prism or keeps
+            // the cap's outline whole, with no closing line to charge.
+            // A plane nearly along a tilted cap can pass between its
+            // poles and the cap itself, so the cap must then be clear.
+            // Poles on both sides leave a partial cut, whose closing
+            // lines are charged and whose strip is held wide enough.
+            if tilt > 0. {
+                let mut lows = Vec::new();
+                for &p in spans.iter().flat_map(|(bottom, _, _)| bottom) {
+                    lows.push(sign * self.plane_residual(p)?);
+                }
+                let one_side = lows.iter().all(|&l| l > 0.) || lows.iter().all(|&l| l <= 0.);
+                if one_side && base_side()?.is_none() {
+                    return Err(refuse());
+                }
+            }
             None
         };
         for (bottom, top, _) in spans {
@@ -500,6 +537,8 @@ impl Cut {
         if all(|p| p.low > 0. && p.high > 0.) || all(|p| p.low < 0. && p.high < 0.) {
             return Ok(0.);
         }
+        // With a tilted base, both early outs and `full` stand only once
+        // the caller has proven the whole base cap clear of the plane.
         let full = all(|p| p.low <= 0. && p.high >= 0.);
         let y = axis.cross(self.normal);
         // The base rim, read square to `axis`, lies in a cap tilted by
