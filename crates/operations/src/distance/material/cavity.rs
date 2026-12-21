@@ -1,0 +1,128 @@
+//! The gap between a ball and the wall of a spherical cavity that holds it.
+//!
+//! A complete ball floating inside a complete spherical cavity of another
+//! body is apart from that body's material by the cavity's radius less the
+//! ball's reach from the cavity's centre. That is the whole answer only when
+//! nothing else of the hollow body enters the cavity's ball: then the open
+//! ball is one region of the hollow body, the void its reversed faces bound,
+//! and all of its material lies outside it, nearest the ball on the wall
+//! along the line through both centres. Every other face of the hollow body
+//! is shown outside the cavity's ball, a planar face by its plane's distance
+//! from the cavity's centre and any other face by its certified box; anything
+//! this cannot show keeps the general route, which refuses it.
+
+use super::revolved::{ROUNDING, magnitude, witnessed};
+use super::{Body, DistanceResult, OperationsError, Point3, SolidId, Topology, Vec3};
+use remus_check::distance::complete_sphere;
+use remus_check::distance::complete_sphere_shell;
+use remus_check::distance::face_bounds::face_bound;
+use remus_topology::explorer::solid_faces;
+use remus_topology::face::FaceSurface;
+
+/// The gap between `a` and `b` when one is a complete ball floating in a
+/// spherical cavity of the other, with its witnesses (on `a`, then `b`).
+pub(super) fn ball_in_cavity(
+    topo: &Topology,
+    (id_a, a): (SolidId, &Body<'_>),
+    (id_b, b): (SolidId, &Body<'_>),
+) -> Result<Option<DistanceResult>, OperationsError> {
+    if let Some((wall, ball)) = gap(topo, id_a, (id_b, b))? {
+        return Ok(Some(witnessed(wall, ball)?));
+    }
+    if let Some((wall, ball)) = gap(topo, id_b, (id_a, a))? {
+        return Ok(Some(witnessed(ball, wall)?));
+    }
+    Ok(None)
+}
+
+/// The nearest points of the wall of a cavity of `hollow` and of the ball
+/// `ball` floating in it, when that is certified.
+fn gap(
+    topo: &Topology,
+    hollow: SolidId,
+    (ball, body): (SolidId, &Body<'_>),
+) -> Result<Option<(Point3, Point3)>, OperationsError> {
+    // A complete ball whose faces face out (no cavity of its own).
+    if !body.supports_interior {
+        return Ok(None);
+    }
+    let Some(inner) = complete_sphere(topo, ball)? else {
+        return Ok(None);
+    };
+    let solid = topo.solid(hollow)?;
+    for &shell in solid.inner_shells() {
+        let Some(cavity) = complete_sphere_shell(topo, shell)? else {
+            continue;
+        };
+        let walls = topo.shell(shell)?.faces();
+        // A cavity's faces face its centre.
+        if !walls.iter().all(|&f| {
+            topo.face(f)
+                .is_ok_and(remus_topology::face::Face::is_reversed)
+        }) {
+            continue;
+        }
+        let scale = magnitude(cavity.center()).max(magnitude(inner.center()))
+            + cavity.radius()
+            + inner.radius();
+        let band = ROUNDING * scale;
+        if !band.is_finite() {
+            return Ok(None);
+        }
+        let offset = inner.center() - cavity.center();
+        let reach = offset.length();
+        // The ball lies strictly inside the cavity's ball.
+        if !above(cavity.radius() - reach - inner.radius(), band) {
+            continue;
+        }
+        // Nothing else of the hollow body enters the cavity's ball.
+        for face in solid_faces(topo, hollow)? {
+            if walls.contains(&face) {
+                continue;
+            }
+            // A planar face lies in its plane, which a turned part's box
+            // overstates: the plane's own distance is exact.
+            if let FaceSurface::Plane { normal, d } = topo.face(face)?.surface() {
+                let length = normal.length();
+                let off =
+                    (normal.dot(cavity.center() - Point3::new(0.0, 0.0, 0.0)) - d).abs() / length;
+                if above(length, 0.0) && above(off, cavity.radius() + band) {
+                    continue;
+                }
+                return Ok(None);
+            }
+            let bound = face_bound(topo, face)?;
+            if !bound.prunable
+                || !above(
+                    box_distance(bound.aabb, cavity.center()),
+                    cavity.radius() + band,
+                )
+            {
+                return Ok(None);
+            }
+        }
+        let towards = if reach > band {
+            offset * (1.0 / reach)
+        } else {
+            Vec3::new(1.0, 0.0, 0.0)
+        };
+        return Ok(Some((
+            cavity.center() + towards * cavity.radius(),
+            inner.center() + towards * inner.radius(),
+        )));
+    }
+    Ok(None)
+}
+
+/// Strictly above the bound; false for NaN.
+fn above(x: f64, bound: f64) -> bool {
+    x > bound
+}
+
+/// The distance from `p` to the box `aabb` (zero inside it).
+fn box_distance(aabb: remus_math::aabb::Aabb3, p: Point3) -> f64 {
+    let out = |lo: f64, hi: f64, x: f64| (lo - x).max(x - hi).max(0.0);
+    out(aabb.min.x(), aabb.max.x(), p.x())
+        .hypot(out(aabb.min.y(), aabb.max.y(), p.y()))
+        .hypot(out(aabb.min.z(), aabb.max.z(), p.z()))
+}

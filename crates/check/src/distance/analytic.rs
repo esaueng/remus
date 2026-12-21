@@ -35,7 +35,23 @@ pub fn complete_sphere(
     if !solid.inner_shells().is_empty() {
         return Ok(None);
     }
-    let shell = topo.shell(solid.outer_shell())?;
+    complete_sphere_shell(topo, solid.outer_shell())
+}
+
+/// Qualify one shell as the native two-hemisphere representation of a
+/// complete sphere, as [`complete_sphere`] does for a solid's only shell.
+///
+/// Says nothing of the faces' orientation: a cavity's sphere qualifies as a
+/// ball's does.
+///
+/// # Errors
+/// Returns a topology error when a referenced entity cannot be resolved.
+#[allow(clippy::float_cmp)]
+pub fn complete_sphere_shell(
+    topo: &Topology,
+    shell_id: remus_topology::shell::ShellId,
+) -> Result<Option<SphericalSurface>, CheckError> {
+    let shell = topo.shell(shell_id)?;
     let [north_id, south_id] = shell.faces() else {
         return Ok(None);
     };
