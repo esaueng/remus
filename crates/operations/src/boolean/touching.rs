@@ -665,6 +665,50 @@ mod tests {
         pub(super) static FAIL_VALIDATION: Cell<bool> = const { Cell::new(false) };
     }
 
+    /// Tied tangent faces are ordered by `Shape::of`'s normal curvature,
+    /// which on a cone and a torus must match the closed forms: on a cone of
+    /// half-angle `a` (from its radial plane) the parallel at radius `ρ`
+    /// turns at `−sin a / ρ` and the generator not at all; on a torus the
+    /// parallel at the outer equator turns at `−1 / (R + r)`, at the inner
+    /// at `+1 / (R − r)`, and the meridian at `−1 / r` on both.
+    #[test]
+    fn cone_and_torus_turns_match_their_closed_forms() {
+        use remus_math::surfaces::{ConicalSurface, ToroidalSurface};
+        use remus_math::vec::{Point3, Vec3};
+        use remus_topology::face::FaceSurface;
+        let close = |got: Option<super::Shape>, want: f64| {
+            let got = got.unwrap().curvature;
+            assert!((got - want).abs() <= 1e-12, "{got} against {want}");
+        };
+
+        let a = std::f64::consts::FRAC_PI_6;
+        let cone = FaceSurface::Cone(
+            ConicalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), a).unwrap(),
+        );
+        let (sin, cos) = a.sin_cos();
+        let point = Point3::new(2.0 * cos, 0.0, 2.0 * sin);
+        let normal = Vec3::new(sin, 0.0, -cos);
+        close(
+            super::Shape::of(&cone, point, normal, Vec3::new(0.0, 1.0, 0.0)),
+            -sin / (2.0 * cos),
+        );
+        close(
+            super::Shape::of(&cone, point, normal, Vec3::new(cos, 0.0, sin)),
+            0.0,
+        );
+
+        let torus =
+            FaceSurface::Torus(ToroidalSurface::new(Point3::new(0.0, 0.0, 0.0), 5.0, 1.0).unwrap());
+        let parallel = Vec3::new(0.0, 1.0, 0.0);
+        let meridian = Vec3::new(0.0, 0.0, 1.0);
+        let (outer, out) = (Point3::new(6.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+        close(super::Shape::of(&torus, outer, out, parallel), -1.0 / 6.0);
+        close(super::Shape::of(&torus, outer, out, meridian), -1.0);
+        let (inner, inward) = (Point3::new(4.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0));
+        close(super::Shape::of(&torus, inner, inward, parallel), 0.25);
+        close(super::Shape::of(&torus, inner, inward, meridian), -1.0);
+    }
+
     /// A touching result that fails full validation is refused as exact-only
     /// unattainable even when the context allows the approximate fallback:
     /// the fallback is never run to stand in for it, and the operands are
