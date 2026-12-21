@@ -34,6 +34,7 @@ mod circular_cap_clip;
 mod cone_plane;
 mod cylinder_section_fit;
 mod disc_cap;
+mod plane_line_holes;
 mod plane_section_certificate;
 mod revolved_rims;
 mod torus_extent;
@@ -1090,6 +1091,67 @@ fn perform_seeded(
                         }
                     })
                     .collect()
+            } else {
+                raw_curves
+            };
+            // A plane × plane line crossing a HOLE of either face: the outer
+            // polygon clips above cannot see it, so cut the line where it
+            // enters and leaves the hole and keep only the windows outside
+            // every hole of both faces. Both faces then receive the same
+            // pieces, ending on the hole's boundary.
+            let raw_curves = if matches!(surf_a, FaceSurface::Plane { .. })
+                && matches!(surf_b, FaceSurface::Plane { .. })
+            {
+                let mut out = Vec::with_capacity(raw_curves.len());
+                for raw in raw_curves {
+                    if !matches!(raw.curve, EdgeCurve::Line) {
+                        out.push(raw);
+                        continue;
+                    }
+                    let a = plane_line_holes::windows_outside_holes(
+                        topo,
+                        fa,
+                        raw.p_start,
+                        raw.p_end,
+                        tol,
+                    )?;
+                    let b = plane_line_holes::windows_outside_holes(
+                        topo,
+                        fb,
+                        raw.p_start,
+                        raw.p_end,
+                        tol,
+                    )?;
+                    if a.is_none() && b.is_none() {
+                        out.push(raw);
+                        continue;
+                    }
+                    let whole = vec![(0.0, 1.0)];
+                    let (a, b) = (a.unwrap_or_else(|| whole.clone()), b.unwrap_or(whole));
+                    for &(a0, a1) in &a {
+                        for &(b0, b1) in &b {
+                            let (f0, f1) = (a0.max(b0), a1.min(b1));
+                            if f1 <= f0 {
+                                continue;
+                            }
+                            let Some(mut piece) = trim_raw_line(&raw, f0, f1, tol) else {
+                                continue;
+                            };
+                            if f0 > 0.0 {
+                                piece.p_start =
+                                    junction_registry.resolve(topo, fa, fb, piece.p_start, tol);
+                            }
+                            if f1 < 1.0 {
+                                piece.p_end =
+                                    junction_registry.resolve(topo, fa, fb, piece.p_end, tol);
+                            }
+                            if (piece.p_start - piece.p_end).length() > tol.linear * 10.0 {
+                                out.push(piece);
+                            }
+                        }
+                    }
+                }
+                out
             } else {
                 raw_curves
             };
