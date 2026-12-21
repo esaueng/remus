@@ -201,25 +201,36 @@ pub fn arc_stripe_torus(
         offset - axis * offset.dot(axis)
     };
     // A ring no wider than the contacts' allowance, such as a concave
-    // crease rounded a hair wider than the band rolling round its foot,
-    // gets its sections' direction from the plane contacts only if they
-    // sit where the ball puts them: on the band contacts' meridians, the
-    // swept ring off the axis, to the modelling tolerance. Read from a
-    // contact that is not, the direction could be anything.
-    if ring <= eps {
+    // crease rounded a hair wider than the band rolling round its foot, is
+    // the swept ring the ball's centre runs at, on the band side of the
+    // axis: a centre across the axis (a band a hair narrower than the ball
+    // it holds) folds every meridian through the spindle's singular point.
+    // Its plane contacts, a few tolerances from the axis, say nothing of
+    // the ring or of their sections' direction, which come from the swept
+    // ring and the band contacts; the plane contacts must only sit where
+    // the ball puts them, to the modelling tolerance.
+    let narrow = ring <= eps;
+    let ring = if narrow {
+        if swept <= linear {
+            return None;
+        }
         for (p, c) in [(ps, cs), (pe, ce)] {
             let u = radial(c, o).normalize().ok()?;
             if (p - (o + u * swept)).length() > linear {
                 return None;
             }
         }
-    }
+        swept
+    } else {
+        ring
+    };
     let torus = ToroidalSurface::with_axis(centre, ring, radius, axis).ok()?;
 
     // Each end section is the quarter circle about that station's ball
     // centre, in the meridian plane through it.
     let section = |plane_contact: Point3, band_contact: Point3, plane_first: bool| {
-        let u = radial(plane_contact, o).normalize().ok()?;
+        let toward = if narrow { band_contact } else { plane_contact };
+        let u = radial(toward, o).normalize().ok()?;
         let ball = centre + u * ring;
         if ((plane_contact - ball).length() - radius).abs() > eps
             || ((band_contact - ball).length() - radius).abs() > eps
@@ -3246,6 +3257,64 @@ mod collapse_tests {
                 assert!((patch.torus.minor_radius() - ball).abs() < tol.linear);
                 corners[3] = corners[3] + Vec3::new(3.0 * tol.linear, 0., 0.);
                 assert!(arc_stripe_torus(&spine, &plane, &wall, corners, ball, tol).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_ball_centre_across_the_axis_is_refused() {
+        let tol = Tolerance::new();
+        // A band a hair narrower than the ball it holds: the centre runs
+        // across the axis, every meridian of its torus folds through the
+        // singular point, and the plane contacts' arc is the far side of
+        // the axis from the spine (the torus once built here ran its plane
+        // seam the long way round). Neither carrier is the swept surface.
+        for gap in [1.5e-7, 5e-7, 9e-7] {
+            let (spine, plane, wall, corners, mid) = stripe(BALL - gap);
+            assert!(
+                arc_stripe_torus(&spine, &plane, &wall, corners, BALL, tol).is_none(),
+                "gap {gap}"
+            );
+            assert!(
+                arc_stripe_sphere(&spine, &plane, &wall, corners, mid, BALL, tol).is_none(),
+                "gap {gap}"
+            );
+        }
+        // A band well inside the ball, its centre a whole unit across the
+        // axis, is refused as before.
+        let (spine, plane, wall, corners, _) = stripe(BALL - 1.);
+        assert!(arc_stripe_torus(&spine, &plane, &wall, corners, BALL, tol).is_none());
+    }
+
+    #[test]
+    fn a_narrow_ring_is_the_swept_ring_whatever_its_plane_contacts_read() {
+        let tol = Tolerance::new();
+        let ring = 1e-6;
+        let off = 0.9 * tol.linear;
+        // Plane contacts a hair off where the ball puts them, radially either
+        // way and along the ring: the torus, its seams and its sections stay
+        // on the swept ring, every contact within the tolerance of its seam
+        // and the torus. Read from the contacts, the ring was 1.8e-7 off one
+        // of them, and a section turned 0.09 off its meridian left its band
+        // contact 0.18 off.
+        for (moved_start, moved_end) in [
+            (Vec3::new(off, 0., 0.), Vec3::new(0., -off, 0.)),
+            (Vec3::new(0., off, 0.), Vec3::new(off, 0., 0.)),
+            (Vec3::new(-off, 0., 0.), Vec3::new(0., off, 0.)),
+        ] {
+            let (spine, plane, wall, mut corners, _) = stripe(BALL + ring);
+            corners[0] = corners[0] + moved_start;
+            corners[3] = corners[3] + moved_end;
+            let arc = arc_stripe_torus(&spine, &plane, &wall, corners, BALL, tol).unwrap();
+            assert!((arc.torus.major_radius() - ring).abs() <= 1e-12 * BALL);
+            for (circle, start, end) in &arc.seams {
+                for p in [*start, *end] {
+                    let on_circle = (circle.evaluate(circle.project(p)) - p).length();
+                    let (u, v) = arc.torus.project_point(p);
+                    let on_torus = (arc.torus.evaluate(u, v) - p).length();
+                    assert!(on_circle <= tol.linear, "{moved_start:?}: {on_circle}");
+                    assert!(on_torus <= tol.linear, "{moved_start:?}: {on_torus}");
+                }
             }
         }
     }
