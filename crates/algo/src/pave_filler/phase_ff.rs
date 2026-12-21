@@ -4046,12 +4046,13 @@ fn restrict_curves_to_faces(
                     raw_point_at(&raw, raw.t_range.0 + (raw.t_range.1 - raw.t_range.0) * f)
                 });
                 let faces = [(fa, surf_a, ext_a), (fb, surf_b, ext_b)];
-                match closed_circle_enters_plane_face(topo, faces, &raw, window.as_slice(), tol) {
-                    Some(crossings) => Some(crossings),
-                    None => {
-                        let middles = boundary_arc_middles(topo, fa, fb, &raw, tol)?;
-                        closed_circle_enters_plane_face(topo, faces, &raw, &middles, tol)
-                    }
+                let first =
+                    closed_circle_enters_plane_face(topo, faces, &raw, window.as_slice(), tol);
+                if first.is_some() {
+                    first
+                } else {
+                    let middles = boundary_arc_middles(topo, fa, fb, &raw, tol)?;
+                    closed_circle_enters_plane_face(topo, faces, &raw, &middles, tol)
                 }
             } else {
                 None
