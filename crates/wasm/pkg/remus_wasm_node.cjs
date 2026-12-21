@@ -2141,6 +2141,49 @@ class RemusKernel {
         }
     }
     /**
+     * Delete `faces` of `solid` and close the gap from the faces around
+     * them, with face, edge and vertex history.
+     *
+     * `options_json` may be omitted, `null` or `{}` (no option is defined
+     * yet; unknown keys are refused). Returns JSON `{ solid, op, route,
+     * witness: { kind, reason? } }`, `route` one of `closure`,
+     * `blend_cluster`, `remove_blends`, `defeature`, and the witness kind
+     * `agreed`, `declined` or `not_run`. Refusals carry `kernelCode`
+     * `delete_faces:*` and roll back topology and journal. Batch
+     * arguments: `solid`, `faces`, optional `options` object.
+     *
+     * # Errors
+     *
+     * Throws `"<code>: <message>"` for malformed options, stale handles or
+     * a refused delete; the session is left as it was.
+     * @param {number} solid
+     * @param {Uint32Array} faces
+     * @param {string | null} [options_json]
+     * @returns {string}
+     */
+    deleteFaces(solid, faces, options_json) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passArray32ToWasm0(faces, wasm.__wbindgen_malloc);
+            const len0 = WASM_VECTOR_LEN;
+            var ptr1 = isLikeNone(options_json) ? 0 : passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            var len1 = WASM_VECTOR_LEN;
+            const ret = wasm.remuskernel_deleteFaces(this.__wbg_ptr, solid, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
      * Retire a solid handle and its unshared topology subtree.
      *
      * The handle becomes permanently invalid. This does not compact the
@@ -2545,6 +2588,47 @@ class RemusKernel {
         }
     }
     /**
+     * Edit the feature a face of `solid` belongs to, journaled.
+     *
+     * `spec_json` is `{ face, expect: { kind, parameters? }, edit }` with
+     * `edit` one of `{ kind: "delete" }`, `{ kind: "set_parameter",
+     * parameter, stage?, value }`, `{ kind: "move" | "copy", translation:
+     * [x, y, z] }` or `{ kind: "pattern", translations: [[x, y, z], ...] }`.
+     * `expect` is what `featureAt` returned as `expect`; a reading that no
+     * longer matches refuses (`feature:stale`). Returns JSON `{ solid, op,
+     * route, deleteRoute?, quality }`. Refusals carry `kernelCode`
+     * `feature:*` (or the route's own) and roll back topology and journal.
+     * Batch arguments: `solid`, `face`, `expect`, `edit`.
+     *
+     * # Errors
+     *
+     * Throws `"<code>: <message>"` for a malformed spec, stale handles or
+     * a refused edit; the session is left as it was.
+     * @param {number} solid
+     * @param {string} spec_json
+     * @returns {string}
+     */
+    editFeature(solid, spec_json) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(spec_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.remuskernel_editFeature(this.__wbg_ptr, solid, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
      * Evaluate a point on an edge curve at parameter `t`.
      *
      * Returns `[x, y, z]`.
@@ -2922,6 +3006,45 @@ class RemusKernel {
         var v1 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
         return v1;
+    }
+    /**
+     * Read the feature `face` of `solid` belongs to (read-only).
+     *
+     * Returns JSON `{ kind, seed, faces, parameters, editableParameters,
+     * deletable, notDeletableReason?, quality, volume, detail, expect }`.
+     * `kind` is one of `fillet`, `chamfer`, `through_hole`, `blind_hole`,
+     * `counterbore`, `countersink`, `boss`, `pocket`, `through_slot`, `pad`
+     * or `faces`. Each parameter is `{ name, stage?, value, editable,
+     * reason? }`; `quality` is `{ kind: "exact" }` or `{ kind:
+     * "approximate", maxDeviation, tier, sources }`; `expect` is the
+     * expectation `editFeature` takes for this reading. Batch arguments:
+     * `solid`, `face`.
+     *
+     * # Errors
+     *
+     * Throws `"<code>: <message>"` for a stale handle, a face of another
+     * solid (`feature:foreign_face`) or a reading that fails.
+     * @param {number} solid
+     * @param {number} face
+     * @returns {string}
+     */
+    featureAt(solid, face) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.remuskernel_featureAt(this.__wbg_ptr, solid, face);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
     }
     /**
      * Fill a 4-sided boundary with a Coons patch surface.
