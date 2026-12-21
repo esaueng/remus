@@ -530,33 +530,36 @@ Phase 5a, landed for two rows of this table:
   (a plane along a straight edge, a cone along a circular one) goes through
   the blend group, as a band radius does: the group is removed to sharp
   and re-blended with the stripe at its new distance. The re-blend plan
-  splits a chamfer step by distance, so one stripe of a chamfered loop
+  splits a chamfer step by distance (dropping tangent-chain expansion on
+  split stages), so one stripe of a chamfered loop with sharp corners
   resizes alone. Recognition, the witness check and every postcondition
   are the group route's.
 - **Bounded rolling-ball bands.** After the exact band and group routes
-  refuse, a NURBS seed that `blend_face` bounds in either tier (the tee's
-  run-out bands: the R10 fixture approximate, fresh tees recognized) is
-  resized by delete plus rebuild (`resize_blend/bounded_band.rs`). Every
-  face touching the band, along an edge or at a vertex (run-out bands meet
-  only at their tips), is read again now; each NURBS one must read as the
-  same band (supports on the same two carriers, the same convexity, radii
-  within both bounds), or the edit refuses. The witness must lie within the
-  reading's bound of the measured radius (the R10 fixture reads 9.988,
-  bound 0.072, so 10 is accepted and 9 refused). On a private clone of the
-  arena, `delete_faces` deletes the whole band and restores the sharp edge
-  from the supports' exact carriers, and `fillet_cascade` fillets that edge
-  at the new radius (zero keeps it sharp). The result passes strict
-  validation, has a closed mesh and moves the volume to the side the
-  band's convexity calls for; only then is it copied back, so a refusal
-  allocates nothing in the caller's arena.
-  `resize_blend_with_quality` reports the edit as
+  refuse, a NURBS seed that `blend_face` certifies in either tier (Phase 4b's
+  whole-face form, contact-rail, arc-coverage and convexity certificates;
+  the tee's run-out bands: the R10 fixture approximate, fresh tees
+  recognized) is resized by delete plus rebuild
+  (`resize_blend/bounded_band.rs`). Every face touching the band, along an
+  edge or at a vertex (run-out bands meet only at their tips), is read
+  again now; each NURBS one must read as the same band (supports on the
+  same two carriers, the same convexity, radii within both bounds) and no
+  non-support analytic face may meet it tangentially along an edge, or the
+  edit refuses. The witness must lie within the reading's bound of the
+  measured radius (the R10 fixture reads 9.988, bound 0.072, so 10 is
+  accepted and 9 refused). On a private clone of the arena, `delete_faces`
+  deletes the whole band and restores the sharp edge from the supports'
+  exact carriers, and `fillet_cascade` fillets that edge at the new radius
+  (zero keeps it sharp). The result passes strict validation, has a closed
+  mesh and moves the volume to the side the band's convexity calls for;
+  only then is it copied back, so a refusal allocates nothing in the
+  caller's arena. `resize_blend_with_quality` reports the edit as
   `ResizeBlendQuality::Approximate` with the measured radius, the largest
-  bound, the tier and the replaced faces (`resize_blend` returns the same
-  result without it). Native only, like the bounded read: the browser
-  kernel keeps refusing. The R10 fixture's edit takes about 35 s in the
-  `ci-test` build; about a third of it is the group route's recognition on
-  its private copy, which reads both bands before refusing at the sharp
-  edge.
+  bound, the tier and the replaced faces (`resize_blend` exposes the same
+  result directly; journaled resize and OpenZCAD disclosure follow in
+  Phase 6). Native only, like the bounded read: the browser kernel keeps
+  refusing. The R10 fixture's edit takes about 35 s in the `ci-test` build;
+  about a third of it is the group route's recognition on its private copy,
+  which reads both bands before refusing at the sharp edge.
 
 The blend-group route needs sharp edges of any kind, not only lines and
 circles. Layer 2's predicted edges supply them, so `SharpCarrier` gains

@@ -70,9 +70,9 @@ pub struct ResizeBlendResult {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ResizeBlendQuality {
-    /// The band's form and radius were read as [`resize_blend`] has always
-    /// required: an analytic band whose radius matches the witness, or a
-    /// blend group's exact and measured members.
+    /// The band's form and radius were read by [`resize_blend`]'s exact
+    /// analytic or blend-group routes (including measured sampled members
+    /// and joined-cap groups, which are reported under this variant).
     Exact,
     /// The band was a NURBS fit that [`crate::blend_face`] bounds within the
     /// policy's tiers but no exact read proves (a run-out band of an
@@ -233,7 +233,8 @@ pub fn resize_blend_with_quality(
     };
     #[cfg(not(target_arch = "wasm32"))]
     if group_route_applies(&refusal)
-        && (new_radius <= 0.0 || new_radius > Tolerance::new().linear)
+        && new_radius.is_finite()
+        && (new_radius == 0.0 || new_radius > Tolerance::new().linear)
         && let Some(qualified) = crate::performance::timed("resize_blend.bounded", || {
             remus_topology::transaction::run_transacted(topo, |topo| {
                 bounded_band::resize(topo, solid, face, expected_radius, new_radius)

@@ -248,7 +248,16 @@ pub fn plan_reblend(
                     }),
                 }
             }
+            let split = by_distance.len() > 1;
             for mut stage in by_distance {
+                if split {
+                    // Each split distance cuts only its own exact sharp
+                    // edges instead of expanding back across the whole G1
+                    // tangent chain.
+                    stage.blend = StageBlend::Chamfer {
+                        tangent_chain: false,
+                    };
+                }
                 stage.sharp_edges.compact_sort_unstable();
                 chamfers.push(stage);
             }

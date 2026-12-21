@@ -474,18 +474,96 @@ fn one_stripe_of_a_chamfered_loop_resizes_alone() {
             .all(|stages| stages.contains(&2.0) && stages.contains(&3.0)),
         "{distances:?}"
     );
-    let before = volume(&topo, solid);
-    match resize_blend(&mut topo, solid, front, 2.0, 3.0) {
-        Ok(result) => {
-            assert_sound(&topo, result.solid, "loop stripe 2 -> 3");
-            let after = volume(&topo, result.solid);
-            // The front stripe alone grows: the 100-long edge loses about
-            // (9 - 4) / 2 · 100 more.
-            assert!(
-                after < before - 200.0 && after > before - 300.0,
-                "{before} -> {after}"
-            );
-        }
-        Err(error) => println!("loop stripe 2 -> 3 refused: {error}"),
+    let result = resize_blend(&mut topo, solid, front, 2.0, 3.0).unwrap();
+    assert_sound(&topo, result.solid, "loop stripe 2 -> 3");
+    let after = volume(&topo, result.solid);
+    // Fresh twin: chamfer the front edge at 3.0 and the other three top
+    // edges at 2.0.
+    let mut twin_topo = Topology::new();
+    let tb = block(&mut twin_topo);
+    let front_edge = edges_where(&twin_topo, tb, |a, c| {
+        (a.z() - 20.0).abs() < 1e-9
+            && (c.z() - 20.0).abs() < 1e-9
+            && a.y().abs() < 1e-9
+            && c.y().abs() < 1e-9
+    });
+    assert_eq!(front_edge.len(), 1);
+    let step1 = remus_operations::blend_ops::chamfer_v2(&mut twin_topo, tb, &front_edge, 3.0, 3.0)
+        .unwrap()
+        .solid;
+    let rest_edges = edges_where(&twin_topo, step1, |a, c| {
+        (a.z() - 20.0).abs() < 1e-9 && (c.z() - 20.0).abs() < 1e-9 && !(a.y() < 3.1 && c.y() < 3.1)
+    });
+    assert_eq!(rest_edges.len(), 3);
+    let twin =
+        remus_operations::blend_ops::chamfer_v2(&mut twin_topo, step1, &rest_edges, 2.0, 2.0)
+            .unwrap()
+            .solid;
+    let expected = volume(&twin_topo, twin);
+    let rel = (after - expected).abs() / expected.abs();
+    println!("loop stripe 2 -> 3: got {after:.6}, twin {expected:.6}, rel {rel:.3e}");
+    assert!(rel < 1e-6, "got {after}, twin {expected}, rel {rel}");
+}
+
+/// Prepared group edit supports straight-edge chamfer stripes end-to-end
+/// (prepare, preview, and commit) and matches the fresh twin volume.
+#[test]
+fn prepared_group_edit_resizes_a_chamfer_stripe() {
+    let mut native = Topology::new();
+    let b = block(&mut native);
+    let edge = edges_where(&native, b, |a, c| {
+        (a.z() - 20.0).abs() < 1e-9
+            && (c.z() - 20.0).abs() < 1e-9
+            && a.y().abs() < 1e-9
+            && c.y().abs() < 1e-9
+    });
+    let part = remus_operations::chamfer::chamfer(&mut native, b, &edge, 2.0).unwrap();
+    let (mut topo, solid) = round_trip(&native, part);
+    let stripe = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&f| {
+            matches!(topo.face(f).unwrap().surface(),
+                FaceSurface::Plane { normal, .. } if normal.y() < -0.5 && normal.z() > 0.5)
+        })
+        .unwrap();
+    let prepared =
+        remus_operations::blend_cluster::PreparedGroupEdit::prepare_band(&topo, solid, stripe, 2.0)
+            .unwrap();
+    let committed = prepared.commit(&mut topo, 3.0).unwrap();
+    assert_sound(&topo, committed, "prepared chamfer 2 -> 3");
+    let got = volume(&topo, committed);
+    let mut twin_topo = Topology::new();
+    let tb = block(&mut twin_topo);
+    let te = edges_where(&twin_topo, tb, |a, c| {
+        (a.z() - 20.0).abs() < 1e-9
+            && (c.z() - 20.0).abs() < 1e-9
+            && a.y().abs() < 1e-9
+            && c.y().abs() < 1e-9
+    });
+    let twin = remus_operations::chamfer::chamfer(&mut twin_topo, tb, &te, 3.0).unwrap();
+    let expected = volume(&twin_topo, twin);
+    let rel = (got - expected).abs() / expected.abs();
+    assert!(rel < 1e-6, "got {got}, twin {expected}, rel {rel}");
+}
+
+/// Negative and NaN target radii on an imported bounded band refuse without
+/// modifying the arena (never falling into the zero-radius sharp branch).
+#[test]
+fn bounded_band_rejects_negative_and_nan_radii() {
+    let mut topo = Topology::new();
+    let solid = read_step(include_str!("data/pipe-tee-10-mm-fillet.step"), &mut topo).unwrap()[0];
+    let band = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&f| matches!(topo.face(f).unwrap().surface(), FaceSurface::Nurbs(_)))
+        .unwrap();
+    let before = arena_state(&topo, solid);
+    for bad in [-5.0, f64::NAN, f64::INFINITY] {
+        assert!(
+            resize_blend(&mut topo, solid, band, 10.0, bad).is_err(),
+            "bad radius {bad} must refuse"
+        );
+        assert_eq!(arena_state(&topo, solid), before);
     }
 }

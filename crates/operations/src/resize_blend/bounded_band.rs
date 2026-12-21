@@ -21,7 +21,7 @@
 //!
 //! Native only, like the bounded read it starts from.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::Point3;
@@ -66,10 +66,14 @@ pub(super) fn resize(
     if !matches!(topo.face(face)?.surface(), FaceSurface::Nurbs(_)) {
         return Ok(None);
     }
+    let tolerance = Tolerance::new().linear;
+    if !new_radius.is_finite() || new_radius < 0.0 || (new_radius > 0.0 && new_radius <= tolerance)
+    {
+        return Ok(None);
+    }
     let Ok(seed) = recognize_blend_face(topo, solid, face)? else {
         return Ok(None);
     };
-    let tolerance = Tolerance::new().linear;
     if (expected_radius - seed.radius).abs() > seed.bound().max(tolerance) {
         return Err(ResizeBlendError::RadiusMismatch {
             expected: expected_radius,
@@ -192,7 +196,12 @@ fn rebuild(
     )?;
     Ok((
         rebuilt.solid,
-        compose(&deleted.evolution, rebuilt.face_origins.as_ref()),
+        compose(
+            work,
+            rebuilt.solid,
+            &deleted.evolution,
+            rebuilt.face_origins.as_ref(),
+        )?,
     ))
 }
 
@@ -287,7 +296,7 @@ fn collect_band(
     seed: BlendFaceReading,
 ) -> Result<Vec<BlendFaceReading>, OperationsError> {
     let faces = solid_faces(topo, solid)?;
-    let mut vertices: HashMap<FaceId, BTreeSet<VertexId>> = HashMap::new();
+    let mut vertices: BTreeMap<FaceId, BTreeSet<VertexId>> = BTreeMap::new();
     for &face in &faces {
         vertices.insert(face, face_vertices(topo, face)?.into_iter().collect());
     }
@@ -301,6 +310,7 @@ fn collect_band(
             .iter()
             .flat_map(|reading| reading.supports.iter().flatten().copied())
             .collect();
+        let current_edges: Vec<EdgeId> = face_edges(topo, current)?;
         let touching: BTreeSet<FaceId> = faces
             .iter()
             .copied()
@@ -315,6 +325,22 @@ fn collect_band(
                 continue;
             }
             if !matches!(topo.face(other)?.surface(), FaceSurface::Nurbs(_)) {
+                // An analytic face sharing an edge tangentially with the
+                // band (a riding round, torus, or corner patch) cannot be
+                // left in place while the band is replaced.
+                for &edge in &current_edges {
+                    if adjacency.faces_for_edge(edge).contains(&other) {
+                        let angle = crate::query::edge_normal_angle(topo, edge, current, other)?;
+                        if angle.is_none_or(|a| a <= crate::blend_face::BLEND_FACE_TANGENT_ANGLE) {
+                            return Err(reconstruction(format!(
+                                "bounded band face {} meets non-support analytic face {} tangentially along edge {}",
+                                current.index(),
+                                other.index(),
+                                edge.index()
+                            )));
+                        }
+                    }
+                }
                 continue;
             }
             let reading = match recognize_blend_face(topo, solid, other)? {
@@ -420,11 +446,25 @@ fn sharp_edges(
 }
 
 /// `delete` (source to sharp body) followed by the fillet's construction
-/// record `origins` (sharp body to result). Without a record, an inferred
-/// map with every result face unresolved.
-fn compose(delete: &EvolutionMap, origins: Option<&remus_blend::BlendFaceOrigins>) -> EvolutionMap {
+/// record `origins` (sharp body to result). Without a record, keeps
+/// `delete`'s origin and deleted faces and marks every result face
+/// unresolved.
+fn compose(
+    work: &Topology,
+    result_solid: SolidId,
+    delete: &EvolutionMap,
+    origins: Option<&remus_blend::BlendFaceOrigins>,
+) -> Result<EvolutionMap, OperationsError> {
     let Some(origins) = origins else {
-        return EvolutionMap::new();
+        let mut evolution = EvolutionMap {
+            origin: delete.origin,
+            deleted: delete.deleted.clone(),
+            ..EvolutionMap::new()
+        };
+        for face in solid_faces(work, result_solid)? {
+            evolution.add_unresolved(face.index(), Vec::new());
+        }
+        return Ok(evolution);
     };
     let mut sources_of: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (&source, sharps) in &delete.modified {
@@ -471,5 +511,5 @@ fn compose(delete: &EvolutionMap, origins: Option<&remus_blend::BlendFaceOrigins
             evolution.add_deleted(source);
         }
     }
-    evolution
+    Ok(evolution)
 }
