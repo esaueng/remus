@@ -3442,6 +3442,21 @@ fn band_from_walk(
     };
     let contact1 = sections_to_contact_curve(&walk_result.sections, |s| s.p1)?;
     let contact2 = sections_to_contact_curve(&walk_result.sections, |s| s.p2)?;
+    // The open band's rows are the march's sections used as control points:
+    // between them it can leave the rolling ball by far more than its
+    // sections do (a support whose curvature jumps at a knot the spine
+    // crosses bent one 1.1e-2 off at R1, every contact polyline sagging with
+    // it). Such a band would ship as a wrong round: refuse it.
+    if !spine.is_closed() {
+        let (reach, t) = open_band_deviation(walker, &walk_result.sections, &surface);
+        if reach.is_nan() || reach > OPEN_BAND_REACH {
+            return Err(BlendError::WalkingFailure {
+                edge: spine.edges()[0],
+                t,
+                residual: reach,
+            });
+        }
+    }
     Ok(WalkedBand {
         surface: FaceSurface::Nurbs(surface),
         pcurve1: build_pcurve_from_contact(ps1, surf1, &contact1)?,
@@ -3451,6 +3466,88 @@ fn band_from_walk(
         sections: walk_result.sections,
     })
 }
+
+/// How far an open walked band strays from the rolling ball between the
+/// walk's own stations, as a fraction of the ball's radius, and the spine
+/// parameter where it strays most: at the middle station of each pair of
+/// consecutive sections (at most [`OPEN_BAND_PROBES`] of them, spread
+/// evenly) the section is solved afresh, and its arc's midpoint is measured
+/// to the band surface and its contacts to the chords the contact curves
+/// follow there.
+///
+/// The band's rows are the walk's sections used as control points, so it
+/// meets the true ball only where the sections lie on the band; between them
+/// it can stand off by much more than the linear tolerance on a support whose
+/// curvature changes along the spine. `f64::INFINITY` when a probe station
+/// does not solve.
+fn open_band_deviation(
+    walker: &dyn crate::walker::Stations,
+    sections: &[crate::section::CircSection],
+    surface: &remus_math::nurbs::surface::NurbsSurface,
+) -> (f64, f64) {
+    use remus_math::traits::ParametricSurface;
+    let length = walker.spine().length();
+    let pairs = sections.len().saturating_sub(1);
+    if pairs == 0 || length.is_nan() || length <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let stride = pairs.div_ceil(OPEN_BAND_PROBES).max(1);
+    let chord_gap = |p: Point3, a: Point3, b: Point3| {
+        let ab = b - a;
+        let span = ab.dot(ab);
+        let f = if span > 0.0 {
+            ((p - a).dot(ab) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (p - (a + ab * f)).length()
+    };
+    let mut worst = (0.0_f64, 0.0_f64);
+    for index in (0..pairs).step_by(stride) {
+        let (a, b) = (&sections[index], &sections[index + 1]);
+        let t = f64::midpoint(a.t, b.t);
+        let guess = crate::blend_func::BlendParams {
+            u1: f64::midpoint(a.uv1.0, b.uv1.0),
+            v1: f64::midpoint(a.uv1.1, b.uv1.1),
+            u2: f64::midpoint(a.uv2.0, b.uv2.0),
+            v2: f64::midpoint(a.uv2.1, b.uv2.1),
+        };
+        let Some((_, section)) = walker.solve_section_polished(length * t, Some(guess)) else {
+            return (f64::INFINITY, t);
+        };
+        let radius = section.radius.abs();
+        let bisector = (section.p1 - section.center) + (section.p2 - section.center);
+        let middle = match bisector.normalize() {
+            Ok(direction) if radius > 0.0 => section.center + direction * radius,
+            _ => Point3::new(
+                f64::midpoint(section.p1.x(), section.p2.x()),
+                f64::midpoint(section.p1.y(), section.p2.y()),
+                f64::midpoint(section.p1.z(), section.p2.z()),
+            ),
+        };
+        let (u, v) = surface.project_point(middle);
+        let off = (surface.evaluate(u, v) - middle).length();
+        let gap = chord_gap(section.p1, a.p1, b.p1).max(chord_gap(section.p2, a.p2, b.p2));
+        let reach = off.max(gap) / radius;
+        if !reach.is_finite() {
+            return (f64::INFINITY, t);
+        }
+        if reach > worst.0 {
+            worst = (reach, t);
+        }
+    }
+    worst
+}
+
+/// Largest number of probe stations [`open_band_deviation`] solves.
+const OPEN_BAND_PROBES: usize = 64;
+
+/// How far an open walked band may stray from the rolling ball between its
+/// sections, as a fraction of the radius. A stopgap, not a tolerance: bands
+/// marched on smooth supports stay within about `1e-3` of the radius (a
+/// ball against a plane, `1e-8` between cylinders), while a support's knot
+/// the spine crosses bent the band `6e-3` to `1.3e-2` off.
+const OPEN_BAND_REACH: f64 = 5e-3;
 
 /// Station at which a closed walking band must start so that its contact on
 /// a periodic cylindrical support closes on that support's line seam.
