@@ -2279,6 +2279,14 @@ fn validate_boolean_result_checked(
             ),
         });
     }
+    if let Some(face) = sliver_face_on_misoriented_edge(topo, solid, tolerance.linear)? {
+        return Err(crate::OperationsError::InvalidInput {
+            reason: format!(
+                "boolean result closes through a planar sliver face {face:?} thinner than \
+                 the linear tolerance, whose edges its neighbours run the same way"
+            ),
+        });
+    }
 
     // Pointed-cone cuts can be closed by edge counts while a cap wire
     // pinches against a side wall. In particular an inscribed circular
@@ -2619,6 +2627,74 @@ fn validate_boolean_result_lenient_with_tolerance(
     }
 
     Ok(())
+}
+
+/// A planar face of `solid` thinner than `linear` (twice its area over its
+/// perimeter) that shares an edge with a face running that edge the same
+/// way as it does.
+///
+/// A shared edge both faces run the same way joins two faces whose outward
+/// sides disagree, which the check crate reports as an error. In general
+/// that also arises from wires wound against an operand's convention, which
+/// leaves the material right; but a face no wider than the tolerance that
+/// does it is the result closing through a fold: a key fused back into its
+/// pocket one tolerance off left a zero-area face whose two tolerance-long
+/// edges were each run the same way by both their faces. Such a result is
+/// refused rather than returned as a solid no validator accepts.
+fn sliver_face_on_misoriented_edge(
+    topo: &Topology,
+    solid: SolidId,
+    linear: f64,
+) -> Result<Option<FaceId>, crate::OperationsError> {
+    let faces = remus_topology::explorer::solid_faces(topo, solid)?;
+    // Each edge's uses: the face and the way it runs the edge about its
+    // outward side (the coedge's sense, turned over on a reversed face).
+    let mut uses: HashMap<usize, Vec<(usize, bool)>> = HashMap::default();
+    for (index, &fid) in faces.iter().enumerate() {
+        let face = topo.face(fid)?;
+        for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            for oe in topo.wire(wid)?.edges() {
+                uses.entry(oe.edge().index())
+                    .or_default()
+                    .push((index, oe.is_forward() != face.is_reversed()));
+            }
+        }
+    }
+    let mut suspects: Vec<usize> = uses
+        .values()
+        .filter_map(|pair| match pair.as_slice() {
+            [(i, si), (j, sj)] if i != j && si == sj => Some([*i, *j]),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    suspects.compact_sort_unstable();
+    suspects.dedup();
+    for index in suspects {
+        let fid = faces[index];
+        let face = topo.face(fid)?;
+        if !matches!(face.surface(), FaceSurface::Plane { .. }) {
+            continue;
+        }
+        let polygon = crate::polygon::wire_polygon(topo, face.outer_wire())?;
+        if polygon.len() < 3 {
+            continue;
+        }
+        let mut area = Vec3::new(0.0, 0.0, 0.0);
+        let mut perimeter = 0.0;
+        for k in 0..polygon.len() {
+            let next = polygon[(k + 1) % polygon.len()];
+            perimeter += (next - polygon[k]).length();
+            if k > 0 && k + 1 < polygon.len() {
+                area += (polygon[k] - polygon[0]).cross(next - polygon[0]);
+            }
+        }
+        // `area` holds twice the outer loop's area.
+        if perimeter > 0.0 && area.length() <= linear * perimeter {
+            return Ok(Some(fid));
+        }
+    }
+    Ok(None)
 }
 
 /// Split a solid's outer shell into connected face groups.
