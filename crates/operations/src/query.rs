@@ -1135,9 +1135,15 @@ fn edge_concavity_with_samples(
         f64::INFINITY
     };
     let reach = probe.max(clear).min(depth * 0.25);
+    // Only the bisector pair, `quadrants[0]` and `quadrants[3]`, is taken
+    // out. The pair across the faces, `±(inward_a − inward_b)`, is nearly
+    // `2 · probe` long on a fold; stretched to a reach far past the probe it
+    // would run square to the faces into whatever stands beside the wedge
+    // (a slot wall beside a fin read the fin concave).
     let mut stretched = quadrants;
     let mut changed = false;
-    for offset in &mut stretched {
+    for index in [0, 3] {
+        let offset = &mut stretched[index];
         if offset.length() >= 0.5 * reach {
             continue;
         }

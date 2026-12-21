@@ -299,3 +299,95 @@ fn coplanar_seam_is_refused_as_tangent() {
         before.to_bits()
     );
 }
+
+/// A block 12 × 2 with a slot open at `x = −1` whose walls stand at
+/// `y = ±gap`, and a knife fin in the slot: apex at the origin, `±1e-4` wide
+/// at `x = 10` (a wedge `2e-5` rad wide), all scaled by `scale`.
+fn fin_in_slot(topo: &mut Topology, gap: f64, scale: f64) -> SolidId {
+    let half_width = 1e-4;
+    let profile: Vec<(f64, f64)> = [
+        (-1.0, -1.0),
+        (11.0, -1.0),
+        (11.0, 1.0),
+        (-1.0, 1.0),
+        (-1.0, gap),
+        (10.0, gap),
+        (10.0, half_width),
+        (0.0, 0.0),
+        (10.0, -half_width),
+        (10.0, -gap),
+        (-1.0, -gap),
+    ]
+    .iter()
+    .map(|&(x, y)| (x * scale, y * scale))
+    .collect();
+    prism(topo, &profile, 0.0, scale)
+}
+
+/// The fin's apex is convex. Where its faces nearly fold, only the pair
+/// along the wedge's bisector is taken out past the probe: the pair across
+/// the faces keeps its length, so a slot wall a few probes beside the fin
+/// is never reached and read as material round the apex (it read the apex
+/// concave). Probes far enough to reach the walls on the first pass are a
+/// separate, earlier limit and are not asked here.
+#[test]
+fn knife_fin_in_a_narrow_slot_is_never_read_concave() {
+    for scale in [1.0, 1e-1] {
+        for (place, placed) in placements() {
+            for gap in [0.05, 0.5] {
+                let label = format!("scale {scale}, {place}, walls at ±{gap}");
+                let mut topo = Topology::new();
+                let solid = fin_in_slot(&mut topo, gap, scale);
+                transform_solid(&mut topo, solid, &placed).unwrap();
+                let apex = edge_at(
+                    &topo,
+                    solid,
+                    placed.mul_point(Point3::new(0.0, 0.0, scale / 2.0)),
+                );
+                for probe in [1e-2, 1e-3] {
+                    let concavity = edge_concavity(&topo, solid, apex, probe * scale).unwrap();
+                    assert_eq!(concavity, EdgeConcavity::Convex, "{label}, probe {probe}");
+                }
+            }
+        }
+    }
+}
+
+/// The fin's apex, rounded at a radius whose contacts land a fifth of the
+/// way along it, takes off the closed-form spandrel: rounded as a convex
+/// edge, not as a concave one (which adds material). A control: the round's
+/// own side reading already got this right before the slot-wall fix. The allowance is the
+/// volume reading's rounding over the whole block, `1e-11` of its volume
+/// (a hundredth of the spandrel), plus the placement's coordinate rounding
+/// (`allowance`), which far out is a sizeable part of so thin a spandrel
+/// but never turns material taken off into material added.
+#[test]
+fn knife_fin_in_a_narrow_slot_rounds_to_the_closed_form_spandrel() {
+    let theta = 2.0 * (1e-4_f64 / 10.0).atan();
+    for scale in [1.0, 1e-1] {
+        for (place, placed) in placements() {
+            let label = format!("scale {scale}, {place}");
+            let mut topo = Topology::new();
+            let solid = fin_in_slot(&mut topo, 0.05, scale);
+            transform_solid(&mut topo, solid, &placed).unwrap();
+            let apex = edge_at(
+                &topo,
+                solid,
+                placed.mul_point(Point3::new(0.0, 0.0, scale / 2.0)),
+            );
+            let radius = 2e-5 * scale;
+            let before = solid_volume(&topo, solid, 1e-3 * scale).unwrap();
+            let rounded = fillet_cascade_mitered(&mut topo, solid, &[apex], radius)
+                .unwrap_or_else(|e| panic!("{label}: {e}"))
+                .solid;
+            let report = validate_solid(&topo, rounded).unwrap();
+            assert!(report.is_valid(), "{label}: {:?}", report.issues);
+            let want = spandrel(radius, theta) * scale;
+            let removed = before - solid_volume(&topo, rounded, 1e-3 * scale).unwrap();
+            assert!(
+                (removed - want).abs() <= 1e-11 * before + allowance(scale, &placed) * want,
+                "{label}: removed {removed}, closed form {want}"
+            );
+        }
+    }
+}
