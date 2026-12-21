@@ -31,9 +31,19 @@ mod tests;
 /// edge's own stored tolerance where that is larger, reads as the crease
 /// (`None`), whichever face's foot is nearer. The band is a length, so it
 /// reads alike wherever the part lies; the query's arithmetic rounding
-/// stays its floor. A point farther than the band from every such edge
-/// keeps its face's normal, and an edge between tangent (G1) faces is no
-/// crease at any distance.
+/// stays its floor. Along an edge the band is the edge's own stored
+/// tolerance; a vertex's looser tolerance counts only within its own ball.
+/// A point farther than the band from every such edge keeps its face's
+/// normal, and an edge between tangent (G1) faces is no crease at any
+/// distance. Feet that tie on the two faces of a sharp edge read as its
+/// crease when the point lies in its band; ties elsewhere still refuse.
+///
+/// Two angular readings meet here, and they differ. An edge is G1 (no
+/// band) when its faces' normals at three samples agree to `1 − cos θ ≤
+/// 1e-10`, about 1.4e-5 rad, which keeps fitted smooth joins from reading
+/// as creases. Feet that coincide on the edge itself are compared at the
+/// angular tolerance, 1e-12. So an edge whose faces meet at, say, 2e-6 rad
+/// reads `None` exactly on it, and each face's own normal 1e-10 away.
 ///
 /// # Errors
 /// Refuses the batch on invalid input, unresolved projection or conflicting
@@ -488,6 +498,7 @@ fn query<T: Copy>(
     let mut hits = Vec::with_capacity(patches.len());
     let mut normals: Vec<(Point3, Vec3)> = Vec::new();
     let mut edges = CreaseEdges::default();
+    let mut tied: Vec<FaceId> = Vec::new();
     points
         .iter()
         .map(|&p| {
@@ -615,6 +626,7 @@ fn query<T: Copy>(
             let mut conflict = false;
             let mut separate = false;
             normals.clear();
+            tied.clear();
             for (patch, hit) in hits
                 .iter()
                 .filter(|(_, h)| h.distance <= best.distance + rounding)
@@ -629,6 +641,9 @@ fn query<T: Copy>(
                     && lower.is_some_and(|gap| gap > best.distance * (1.0 + 4.0 * f64::EPSILON))
                 {
                     continue;
+                }
+                if !tied.contains(&hit.id) {
+                    tied.push(hit.id);
                 }
                 // On the axis of a bore the cap and wall may return
                 // different longitudes of the same sharp rim. Check
@@ -674,12 +689,17 @@ fn query<T: Copy>(
                 conflict |= answer.is_some_and(|prior| !agrees(prior, value));
                 answer = Some(value);
             }
-            if crease && separate {
-                Err(unresolved())
+            // Tied feet that disagree are a crease, not a refusal, when the
+            // point lies in the band of the sharp edges joining their faces.
+            // Ties on faces no such edge joins still refuse.
+            if (crease && separate) || (!crease && conflict) {
+                if edges.joined_by_creases(topo, solid, &tied, p, rounding)? {
+                    Ok(None)
+                } else {
+                    Err(unresolved())
+                }
             } else if crease {
                 Ok(None)
-            } else if conflict {
-                Err(unresolved())
             } else if answer.is_some() && edges.near_a_crease(topo, solid, best.id, p, rounding)? {
                 Ok(None)
             } else {
@@ -690,19 +710,33 @@ fn query<T: Copy>(
 }
 
 /// The edges of one solid read for the crease band: which faces each edge
-/// bounds, and whether it is a crease, both read once per query batch.
+/// bounds, whether it is a crease, and a conservative box of its curve,
+/// each read once per query batch.
 #[derive(Default)]
 struct CreaseEdges {
     faces: Option<DetHashMap<EdgeId, Vec<FaceId>>>,
     crease: DetHashMap<EdgeId, bool>,
+    boxes: DetHashMap<EdgeId, Option<Aabb3>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Point-to-edge projections the crease band ran on this thread (tests).
+    static BAND_PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether the crease band's box prefilter runs on this thread (tests).
+    static BAND_PREFILTER: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Point-to-edge projections the crease band has run on this thread.
+#[cfg(test)]
+fn band_projections() -> usize {
+    BAND_PROJECTIONS.with(std::cell::Cell::get)
 }
 
 impl CreaseEdges {
     /// Whether `p` lies within the crease band of an edge of `face` whose
-    /// two sides meet at an angle. The band is a length: the default linear
-    /// tolerance, or the edge's own stored tolerance where that is larger,
-    /// never below the arithmetic `rounding` of the query. A point that
-    /// close to a crease is on it, whichever face's foot is nearer.
+    /// two sides meet at an angle. A point that close to a crease is on it,
+    /// whichever face's foot is nearer.
     fn near_a_crease(
         &mut self,
         topo: &Topology,
@@ -712,31 +746,116 @@ impl CreaseEdges {
         rounding: f64,
     ) -> Result<bool, OperationsError> {
         for edge_id in face_edges(topo, face)? {
-            let edge = topo.edge(edge_id)?;
-            // A point-like edge (a cone apex written as an edge) has no
-            // two sides; the apex itself reads as singular.
-            if edge.start() == edge.end() && matches!(edge.curve(), EdgeCurve::Line) {
-                continue;
-            }
-            let vertex = topo
-                .vertex(edge.start())?
-                .tolerance()
-                .max(topo.vertex(edge.end())?.tolerance());
-            let band = Tolerance::new()
-                .linear
-                .max(edge.effective_tolerance(vertex))
-                .max(rounding);
-            let distance = crate::distance::point_to_edge(topo, p, edge_id)?.distance;
-            // A distance that is not a number is never within the band.
-            if distance <= band && self.is_crease(topo, solid, edge_id)? {
+            if self.in_band(topo, edge_id, p, rounding)? && self.is_crease(topo, solid, edge_id)? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
+    /// Whether the faces whose feet tie at `p` are joined to one another
+    /// by crease edges whose bands hold `p`: a point in the band of a sharp
+    /// edge equidistant from both its faces (inside a convex edge, outside
+    /// a concave one). Feet that tie on faces no such edge joins (separate
+    /// minima, the middle of a thin wall, two feet on one face) are not.
+    fn joined_by_creases(
+        &mut self,
+        topo: &Topology,
+        solid: SolidId,
+        faces: &[FaceId],
+        p: Point3,
+        rounding: f64,
+    ) -> Result<bool, OperationsError> {
+        fn find(root: &mut [usize], mut i: usize) -> usize {
+            while root[i] != i {
+                root[i] = root[root[i]];
+                i = root[i];
+            }
+            i
+        }
+        if faces.len() < 2 {
+            return Ok(false);
+        }
+        // Union-find over the tied faces; at most a handful.
+        let mut root: Vec<usize> = (0..faces.len()).collect();
+        for (i, &face) in faces.iter().enumerate() {
+            for edge_id in face_edges(topo, face)? {
+                if !self.in_band(topo, edge_id, p, rounding)?
+                    || !self.is_crease(topo, solid, edge_id)?
+                {
+                    continue;
+                }
+                let others = self
+                    .faces
+                    .as_ref()
+                    .and_then(|map| map.get(&edge_id))
+                    .map_or(&[][..], Vec::as_slice);
+                for other in others {
+                    if let Some(j) = faces.iter().position(|f| f == other) {
+                        let (a, b) = (find(&mut root, i), find(&mut root, j));
+                        root[a] = b;
+                    }
+                }
+            }
+        }
+        let first = find(&mut root, 0);
+        Ok((1..faces.len()).all(|i| find(&mut root, i) == first))
+    }
+
+    /// Whether `p` lies in the crease band of `edge`. The band is a length:
+    /// along the edge, the default linear tolerance or the edge's own
+    /// stored tolerance where that is larger; within an end vertex's own
+    /// ball, that vertex's tolerance. Never below the query's `rounding`.
+    /// A vertex's tolerance widens the band only about the vertex, so one
+    /// loose corner does not widen the whole of every edge it ends.
+    fn in_band(
+        &mut self,
+        topo: &Topology,
+        edge_id: EdgeId,
+        p: Point3,
+        rounding: f64,
+    ) -> Result<bool, OperationsError> {
+        let edge = topo.edge(edge_id)?;
+        // A point-like edge (a cone apex written as an edge) has no two
+        // sides; the apex itself reads as singular.
+        if edge.start() == edge.end() && matches!(edge.curve(), EdgeCurve::Line) {
+            return Ok(false);
+        }
+        let band = Tolerance::new()
+            .linear
+            .max(edge.tolerance().unwrap_or(0.0))
+            .max(rounding);
+        for v in [edge.start(), edge.end()] {
+            let vertex = topo.vertex(v)?;
+            if (p - vertex.point()).length() <= vertex.tolerance().max(band) {
+                return Ok(true);
+            }
+        }
+        // Project only onto edges whose conservative box, grown by twice
+        // the band, holds `p`: any other edge lies farther than the band.
+        let bound = if let Some(bound) = self.boxes.get(&edge_id) {
+            *bound
+        } else {
+            let bound = edge_box(topo, edge_id)?;
+            self.boxes.insert(edge_id, bound);
+            bound
+        };
+        #[cfg(test)]
+        let bound = bound.filter(|_| BAND_PREFILTER.with(std::cell::Cell::get));
+        if bound.is_some_and(|aabb| !aabb.expanded(2.0 * band).contains_point(p)) {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        BAND_PROJECTIONS.with(|n| n.set(n.get() + 1));
+        let distance = crate::distance::point_to_edge(topo, p, edge_id)?.distance;
+        // A distance that is not a number is never within the band.
+        Ok(distance <= band)
+    }
+
     /// Whether the faces either side of `edge` meet at an angle: not G1
-    /// across it, as the solid's smooth-edge query reads it.
+    /// across it, as the solid's smooth-edge query reads it (normals within
+    /// about 1.4e-5 rad at three samples). That is looser than the 1e-12
+    /// coincident feet are compared at; see [`solid_boundary_normals`].
     fn is_crease(
         &mut self,
         topo: &Topology,
@@ -768,4 +887,26 @@ impl CreaseEdges {
         self.crease.insert(edge, !smooth);
         Ok(!smooth)
     }
+}
+
+/// A certified conservative box of an edge's curve over its trim, or `None`
+/// where no such box is known (the edge is then always projected).
+fn edge_box(topo: &Topology, edge_id: EdgeId) -> Result<Option<Aabb3>, OperationsError> {
+    use remus_geometry::bounds::curve::{
+        circle_arc_bounds, ellipse_arc_bounds, hyperbola_arc_bounds, line_segment_bounds,
+        nurbs_curve_bounds, parabola_arc_bounds,
+    };
+    let edge = topo.edge(edge_id)?;
+    let start = topo.vertex(edge.start())?.point();
+    let end = topo.vertex(edge.end())?.point();
+    let (t0, t1) = edge.domain_with_endpoints(start, end);
+    let bound = match edge.curve() {
+        EdgeCurve::Line => line_segment_bounds(start, end),
+        EdgeCurve::Circle(c) => circle_arc_bounds(c, t0, t1),
+        EdgeCurve::Ellipse(e) => ellipse_arc_bounds(e, t0, t1),
+        EdgeCurve::Parabola(c) => parabola_arc_bounds(c, t0, t1),
+        EdgeCurve::Hyperbola(c) => hyperbola_arc_bounds(c, t0, t1),
+        EdgeCurve::NurbsCurve(c) => nurbs_curve_bounds(c, t0, t1),
+    };
+    Ok(bound.is_prunable().then(|| bound.aabb()))
 }

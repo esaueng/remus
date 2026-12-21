@@ -15,8 +15,10 @@ repository. The
   crease only where the two faces' nearest points coincided to arithmetic
   rounding, so a point a few units in the last place off a corner (as a
   caller sampling its own copy of the profile lands) read as whichever face
-  was nearer. The band is a length and reads alike wherever the part lies;
-  points farther than it from every sharp edge keep their face's normal,
+  was nearer, and a point equally near both faces of the edge refused the
+  whole batch. The band is a length and reads alike wherever the part lies;
+  a vertex's looser tolerance widens it only within the vertex's own ball.
+  Points farther than it from every sharp edge keep their face's normal,
   and an edge between tangent faces is never a crease.
 
 * **Behavior change for sequential fillets (#2831).** When a new fillet's

@@ -327,7 +327,222 @@ fn projection_does_not_turn_a_nearby_side_into_a_crease() {
             nearest_boundary_curvatures(&t, &points, s).unwrap(),
             [None, Some([0.0; 2]), None]
         );
+
+        // The re-projection itself: on the axis of a bore, level with the
+        // top, the top and the wall are both a radius away, each foot on the
+        // rim at a longitude of its own. Projecting the point's nearest foot
+        // onto the other face finds it there too, so the two feet are one
+        // point of the rim and read as its crease. The rim is a radius away,
+        // far outside its band, so only the re-projection reads it; without
+        // it the two feet are separate minima and the batch is refused.
+        // (Curvatures have no distance cutoff, so they reach the rim.)
+        let mut t = Topology::new();
+        let blank = make_box(&mut t, 10.0, 10.0, 6.0).unwrap();
+        let tool = make_cylinder(&mut t, 2.0, 8.0).unwrap();
+        transform_solid(&mut t, tool, &Mat4::translation(5.0, 5.0, -1.0)).unwrap();
+        let s = boolean(&mut t, BooleanOp::Cut, blank, tool).unwrap();
+        transform_solid(&mut t, s, &pose).unwrap();
+        let axis = [pose.mul_point(Point3::new(5.0, 5.0, 6.0))];
+        assert_eq!(
+            nearest_boundary_curvatures(&t, &axis, s).unwrap(),
+            [None],
+            "{base} {angle}"
+        );
     }
+}
+
+/// Tied feet on the two faces of a sharp edge, the point inside the band:
+/// on the bisector inside a box's convex edge and corner, and outside an
+/// L-prism's concave edge. Each reads as the crease, beside a clean point in
+/// the same batch. The same ties outside the band, and the middle of a wall
+/// thinner than two bands (whose faces no edge near the point joins), are
+/// still refused.
+#[test]
+fn crease_band_reads_tied_feet_at_sharp_edges() {
+    let band = Tolerance::new().linear;
+    let mut t = Topology::new();
+    let cube = make_box(&mut t, 1.0, 1.0, 1.0).unwrap();
+    for d in [5e-8, 2e-8] {
+        let p = [
+            Point3::new(1.0 - d, 0.5, 1.0 - d),
+            Point3::new(0.5, 0.5, 1.0),
+            Point3::new(1.0 - d, 1.0 - d, 1.0 - d),
+        ];
+        let n = solid_boundary_normals(&t, &p, cube).unwrap();
+        assert!(n[0].is_none() && n[2].is_none(), "{d}: {n:?}");
+        normal(n[1], Vec3::new(0.0, 0.0, 1.0));
+        assert_eq!(
+            nearest_boundary_curvatures(&t, &p, cube).unwrap(),
+            [None, Some([0.0; 2]), None]
+        );
+    }
+    // Twice the band in from the edge: the tie is no crease.
+    let off = [Point3::new(1.0 - 2.0 * band, 0.5, 1.0 - 2.0 * band)];
+    assert!(solid_boundary_normals(&t, &off, cube).is_err());
+
+    // The concave edge of an L-prism, seen from outside.
+    let profile = [
+        (0.0, 0.0),
+        (2.0, 0.0),
+        (2.0, 1.0),
+        (1.0, 1.0),
+        (1.0, 2.0),
+        (0.0, 2.0),
+    ];
+    let l = prism(&mut t, &profile, 1.0);
+    let p = [
+        Point3::new(1.0 + 5e-8, 1.0 + 5e-8, 0.5),
+        Point3::new(1.5, 1.0, 0.5),
+    ];
+    let n = solid_boundary_normals(&t, &p, l).unwrap();
+    assert!(n[0].is_none(), "{n:?}");
+    normal(n[1], Vec3::new(0.0, 1.0, 0.0));
+    let off = [Point3::new(1.0 + 2.0 * band, 1.0 + 2.0 * band, 0.5)];
+    assert!(solid_boundary_normals(&t, &off, l).is_err());
+
+    // The middle of a wall 1.5e-7 thick, far from its edges.
+    let wall = make_box(&mut t, 1.0, 1.0, 1.5e-7).unwrap();
+    let p = [Point3::new(0.5, 0.5, 0.75e-7)];
+    assert!(solid_boundary_normals(&t, &p, wall).is_err());
+}
+
+/// A vertex's tolerance widens the band only within its own ball, and an
+/// edge's own stored tolerance widens it along the edge.
+#[test]
+fn crease_band_follows_each_entity_s_own_tolerance() {
+    let mut t = Topology::new();
+    let s = make_box(&mut t, 4.0, 4.0, 4.0).unwrap();
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let corner = solid_edges(&t, s)
+        .unwrap()
+        .into_iter()
+        .flat_map(|e| {
+            let e = t.edge(e).unwrap();
+            [e.start(), e.end()]
+        })
+        .find(|&v| t.vertex(v).unwrap().point() == origin)
+        .unwrap();
+    t.vertex_mut(corner).unwrap().set_tolerance(1e-3).unwrap();
+    let p = [
+        // On the y = 0 face, 5e-4 above the x-axis edge at its middle:
+        // outside the loose corner's ball.
+        Point3::new(2.0, 0.0, 5e-4),
+        // Inside the corner's ball.
+        Point3::new(5e-4, 0.0, 5e-4),
+    ];
+    let n = solid_boundary_normals(&t, &p, s).unwrap();
+    normal(n[0], Vec3::new(0.0, -1.0, 0.0));
+    assert!(n[1].is_none(), "{n:?}");
+
+    // The x-axis edge itself stores 1e-3: its band is 1e-3 along it.
+    let x_edge = solid_edges(&t, s)
+        .unwrap()
+        .into_iter()
+        .find(|&e| {
+            let e = t.edge(e).unwrap();
+            let (a, b) = (
+                t.vertex(e.start()).unwrap().point(),
+                t.vertex(e.end()).unwrap().point(),
+            );
+            a.y() == 0.0 && a.z() == 0.0 && b.y() == 0.0 && b.z() == 0.0
+        })
+        .unwrap();
+    t.edge_mut(x_edge)
+        .unwrap()
+        .set_tolerance(Some(1e-3))
+        .unwrap();
+    let p = [Point3::new(2.0, 0.0, 5e-4), Point3::new(2.0, 0.0, 2e-3)];
+    let n = solid_boundary_normals(&t, &p, s).unwrap();
+    assert!(n[0].is_none(), "{n:?}");
+    normal(n[1], Vec3::new(0.0, -1.0, 0.0));
+}
+
+/// The crease band projects only onto edges whose boxes, grown by twice the
+/// band, hold the point: on a plate with 25 holes, points clear of every
+/// edge project onto none, a point beside one rim onto at most that rim and
+/// its neighbours' boxes, and the answers match an unfiltered reading.
+#[test]
+fn crease_band_projects_only_onto_edges_within_reach() {
+    let band = Tolerance::new().linear;
+    let mut t = Topology::new();
+    let mut plate = make_box(&mut t, 10.0, 10.0, 1.0).unwrap();
+    for i in 0..5 {
+        for j in 0..5 {
+            let hole = make_cylinder(&mut t, 0.5, 3.0).unwrap();
+            let (x, y) = (1.0 + 2.0 * f64::from(i), 1.0 + 2.0 * f64::from(j));
+            transform_solid(&mut t, hole, &Mat4::translation(x, y, -1.0)).unwrap();
+            plate = boolean(&mut t, BooleanOp::Cut, plate, hole).unwrap();
+        }
+    }
+    // Clear of every edge: between the holes on the top face.
+    let clear: Vec<Point3> = (0..4)
+        .flat_map(|i| (0..4).map(move |j| (i, j)))
+        .map(|(i, j)| Point3::new(2.0 + 2.0 * f64::from(i), 2.0 + 2.0 * f64::from(j), 1.0))
+        .collect();
+    let before = band_projections();
+    let n = solid_boundary_normals(&t, &clear, plate).unwrap();
+    assert_eq!(band_projections() - before, 0);
+    for n in n {
+        normal(n, Vec3::new(0.0, 0.0, 1.0));
+    }
+    // Beside the rim of the hole at (1, 1): half and twice the band out.
+    let rim = [
+        Point3::new(1.5 + 0.5 * band, 1.0, 1.0),
+        Point3::new(1.5 + 2.0 * band, 1.0, 1.0),
+    ];
+    let before = band_projections();
+    let n = solid_boundary_normals(&t, &rim, plate).unwrap();
+    let used = band_projections() - before;
+    assert!(used <= 4, "{used}");
+    assert!(n[0].is_none(), "{n:?}");
+    normal(n[1], Vec3::new(0.0, 0.0, 1.0));
+
+    // The filter never drops an edge that counts: points about every rim,
+    // the plate's outline and corners, half and twice the band off, read
+    // alike with the filter off, which projects onto every edge.
+    let mut probes = Vec::new();
+    for i in 0..5 {
+        for j in 0..5 {
+            let (x, y) = (1.0 + 2.0 * f64::from(i), 1.0 + 2.0 * f64::from(j));
+            for k in 0..8 {
+                let a = f64::from(k) * std::f64::consts::FRAC_PI_4 + 0.1;
+                for r in [0.5 + 0.5 * band, 0.5 + 2.0 * band] {
+                    probes.push(Point3::new(x + r * a.cos(), y + r * a.sin(), 1.0));
+                }
+            }
+        }
+    }
+    for d in [0.5 * band, 2.0 * band] {
+        probes.push(Point3::new(d, 5.0, 1.0));
+        probes.push(Point3::new(10.0 - d, 0.3, 1.0));
+        probes.push(Point3::new(d, 0.5 * d, 1.0));
+    }
+    let filtered = solid_boundary_normals(&t, &probes, plate).unwrap();
+    BAND_PREFILTER.with(|on| on.set(false));
+    let before = band_projections();
+    let unfiltered = solid_boundary_normals(&t, &probes, plate);
+    let all = band_projections() - before;
+    BAND_PREFILTER.with(|on| on.set(true));
+    assert_eq!(filtered, unfiltered.unwrap());
+    assert!(filtered.iter().any(Option::is_none) && filtered.iter().any(Option::is_some));
+    // Unfiltered, a top-face point projects onto all 29 of its edges.
+    assert!(all >= 29 * 200, "{all}");
+}
+
+/// A prism over `profile` in `z = 0`, `h` tall.
+fn prism(t: &mut Topology, profile: &[(f64, f64)], h: f64) -> SolidId {
+    let pts: Vec<Point3> = profile
+        .iter()
+        .map(|&(x, y)| Point3::new(x, y, 0.0))
+        .collect();
+    let wire = remus_topology::builder::make_polygon_wire(t, &pts, 1e-7).unwrap();
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let face = t.add_face(remus_topology::face::Face::new(
+        wire,
+        vec![],
+        FaceSurface::Plane { normal: up, d: 0.0 },
+    ));
+    crate::extrude::extrude(t, face, up, h).unwrap()
 }
 
 #[test]
