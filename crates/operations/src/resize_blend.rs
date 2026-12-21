@@ -9,6 +9,8 @@
 mod axial_clearance;
 #[cfg(not(target_arch = "wasm32"))]
 mod bounded_band;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use bounded_band::read_band as read_bounded_band;
 mod cap_chamfer;
 mod curved_termination;
 mod planar_travel;
@@ -7329,6 +7331,7 @@ pub fn resize_blend_failure_code(error: &OperationsError) -> &'static str {
         | OperationsError::Blend(_)
         | OperationsError::ChamferTangentChainRequired { .. }
         | OperationsError::DeleteFaces(_)
+        | OperationsError::FeatureEdit(_)
         | OperationsError::Check(_)
         | OperationsError::Geometry(_)
         | OperationsError::Heal(_)
