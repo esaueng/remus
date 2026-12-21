@@ -186,6 +186,19 @@ where
             }
         }
     }
+    // Every other edge of the chain that survives the removal belongs to
+    // this fillet too: on the body as given its chain reaches the edge over
+    // the band, so the edge takes this fillet's radius. Left to the rebuilt
+    // band's own chain it would take the band's radius instead (a box
+    // corner's upright, under a second round wider than the first, rounded
+    // at the first round's radius). Carried like a rim's runs, so the turn
+    // over the band is smoothed the same way.
+    rim_edges.extend(
+        members
+            .iter()
+            .copied()
+            .filter(|edge| !removed.contains(edge) && !edges.contains(edge)),
+    );
     for &edge in &rim_edges {
         selected_faces.extend_from_slice(adjacency.faces_for_edge(edge));
     }
