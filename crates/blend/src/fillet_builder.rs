@@ -3254,7 +3254,26 @@ fn compute_stripe_for_spine(
     }
 
     let mut spine = spine;
-    let band = if let RadiusLaw::Constant(r) = law {
+    let band = if let RadiusLaw::Constant(r) = law
+        && spine.is_closed()
+    {
+        // A closed rim on curved supports (a hole through a cylinder's
+        // wall) tilts the support normals out of the plane square to the
+        // spine, where `ConstRadBlend`'s projected centres leave the
+        // rolling ball (2e-4 off at R0.3 round a cone meeting a cylinder);
+        // the true ball's sections are exact there, and the same where the
+        // normals stay in that plane.
+        let blend = crate::blend_func::RollingBallBlend { radius: *r };
+        let origin = {
+            let walker = Walker::new(&blend, ps1, ps2, &spine, topo, config);
+            support_seam_origin(&walker, topo, &spine, [face1, face2], [ps1, ps2])?
+        };
+        if let Some(origin) = origin {
+            spine = spine.with_origin(origin);
+        }
+        let walker = Walker::new(&blend, ps1, ps2, &spine, topo, config);
+        walked_band(&walker, [(ps1, &surf1), (ps2, &surf2)], topo, radius)?
+    } else if let RadiusLaw::Constant(r) = law {
         let blend = ConstRadBlend { radius: *r };
         let origin = {
             let walker = Walker::new(&blend, ps1, ps2, &spine, topo, config);
@@ -3504,19 +3523,16 @@ fn support_seam_origin_with(
         // `u`-boundary iso-curve of a NURBS face closed in `u` (a swept
         // circle's tube). Each is used twice by its face's wire.
         let seam_curve_fits = |curve: &EdgeCurve| match face.surface() {
-            FaceSurface::Cylinder(_) => matches!(curve, EdgeCurve::Line),
+            FaceSurface::Cylinder(_) | FaceSurface::Cone(_) => matches!(curve, EdgeCurve::Line),
             FaceSurface::Nurbs(surface) => {
                 surface.is_periodic_u() && matches!(curve, EdgeCurve::NurbsCurve(_))
             }
-            // Only those two supports carry a seam this search re-starts on.
-            FaceSurface::Plane { .. }
-            | FaceSurface::Cone(_)
-            | FaceSurface::Sphere(_)
-            | FaceSurface::Torus(_) => false,
+            // Only those supports carry a seam this search re-starts on.
+            FaceSurface::Plane { .. } | FaceSurface::Sphere(_) | FaceSurface::Torus(_) => false,
         };
         if !matches!(
             face.surface(),
-            FaceSurface::Cylinder(_) | FaceSurface::Nurbs(_)
+            FaceSurface::Cylinder(_) | FaceSurface::Cone(_) | FaceSurface::Nurbs(_)
         ) {
             continue;
         }
@@ -3584,6 +3600,38 @@ fn support_seam_origin_with(
                     cylinder.radius(),
                 )
             }
+            // A cone's seam is a ruling through its apex: a contact at the
+            // seam vertex's azimuth about the axis lies on it, so the rebuilt
+            // seam line stays on the cone (a rim round a conical hole).
+            FaceSurface::Cone(cone) => {
+                let Ok(axis) = cone.axis().normalize() else {
+                    continue;
+                };
+                let x_axis = cone.x_axis();
+                let y_axis = axis.cross(x_axis);
+                let apex = cone.apex();
+                let azimuth = move |point: Point3| {
+                    let offset = point - apex;
+                    offset.dot(y_axis).atan2(offset.dot(x_axis))
+                };
+                let seam_point = topo.vertex(vertex)?.point();
+                let offset = seam_point - apex;
+                let radius = (offset - axis * offset.dot(axis)).length();
+                if radius <= remus_math::tolerance::Tolerance::new().linear {
+                    continue;
+                }
+                let target = azimuth(seam_point);
+                (
+                    Box::new(move |s| {
+                        let (u, v) = contact(s)?;
+                        Ok(signed_turn(
+                            azimuth(surface.evaluate(u, v)) - target,
+                            std::f64::consts::TAU,
+                        ))
+                    }),
+                    radius,
+                )
+            }
             FaceSurface::Nurbs(nurbs) => {
                 // The seam is the surface's own `u` boundary; the walker
                 // keeps a closed direction's parameter inside its domain.
@@ -3599,10 +3647,7 @@ fn support_seam_origin_with(
                     speed,
                 )
             }
-            FaceSurface::Plane { .. }
-            | FaceSurface::Cone(_)
-            | FaceSurface::Sphere(_)
-            | FaceSurface::Torus(_) => continue,
+            FaceSurface::Plane { .. } | FaceSurface::Sphere(_) | FaceSurface::Torus(_) => continue,
         };
         let at_vertex = mismatch(station)?;
         if (at_vertex * scale).abs() <= remus_math::tolerance::Tolerance::new().linear {
