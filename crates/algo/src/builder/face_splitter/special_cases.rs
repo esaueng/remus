@@ -4400,11 +4400,12 @@ pub(super) fn split_face_with_internal_loops(
             // it, in the notch, and the disc would be classified from the
             // material beside it. Keep the centroid when it lies inside the
             // loop; otherwise take an interior point of the loop's polygon.
-            let centroid = match surface {
-                FaceSurface::Plane { normal, .. } if nested_interior_by_loop[li].is_none() => {
-                    plane_loop_interior(*normal, wire_pts, loop_edges, centroid)
-                }
-                _ => centroid,
+            let centroid = if let (FaceSurface::Plane { normal, .. }, None) =
+                (surface, &nested_interior_by_loop[li])
+            {
+                plane_loop_interior(*normal, wire_pts, loop_edges, centroid)
+            } else {
+                centroid
             };
             // Offset along the face normal by a small amount to ensure
             // the point is clearly inside the opposing solid (not on the
