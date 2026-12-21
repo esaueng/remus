@@ -14,10 +14,16 @@
 //! The plate `[0, 32] × [0, 10] × [0, 3]` is drilled through with radius
 //! `1.5` at `(22, 5)` (and, in the drilled-row variant, at `(6, 5)` and
 //! `(14, 5)`); the box `[21, 34] × [−1, 11] × [−0.5, 4.5]` has its side
-//! `x = 21` one unit left of the straddled hole's axis. Every operation is
-//! read against the closed form at three scales, at the origin and far from
-//! it: strict validation, `solid_volume`, a closed edge-manifold display mesh
-//! and ray-cast material probes.
+//! `x = 21` one unit left of the straddled hole's axis. Controls move the
+//! box side clear of the hole (`x = 24`), tangent to it (`x = 20.5`) and
+//! through its axis (`x = 22`). Every operation is read against the closed
+//! form at three scales, at the origin and far from it: strict validation,
+//! `solid_volume`, a closed edge-manifold display mesh and ray-cast material
+//! probes. The tangent control's intersection pinches along the contact
+//! line (the material either side of it meets in two cusps), so its mesh
+//! may run edges there non-manifold; the control may also refuse with both
+//! operands unchanged, as the plate-first operations are on `main` at a
+//! hundredth of the scale at the origin.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::f64::consts::PI;
@@ -27,6 +33,7 @@ use remus_math::chord::DEFAULT_ANGULAR_TOL;
 use remus_math::context::{FallbackPolicy, OperationContext};
 use remus_math::mat::Mat4;
 use remus_math::vec::Point3;
+use remus_operations::OperationsError;
 use remus_operations::boolean::{BooleanOp, BooleanQuality, boolean_with_context};
 use remus_operations::measure::solid_volume;
 use remus_operations::primitives::{make_box, make_cylinder};
@@ -39,7 +46,8 @@ use remus_topology::solid::SolidId;
 const PLATE: [f64; 3] = [32.0, 10.0, 3.0];
 const R: f64 = 1.5;
 const STRADDLED: (f64, f64) = (22.0, 5.0);
-const BOX_LO: [f64; 3] = [21.0, -1.0, -0.5];
+const BOX_SIDE: f64 = 21.0;
+const BOX_LO: [f64; 3] = [BOX_SIDE, -1.0, -0.5];
 const BOX_HI: [f64; 3] = [34.0, 11.0, 4.5];
 const SCALES: [f64; 3] = [0.01, 1.0, 100.0];
 const FAR: [f64; 3] = [1000.0, -2000.0, 500.0];
@@ -110,9 +118,20 @@ fn exact(topo: &mut Topology, op: BooleanOp, a: SolidId, b: SolidId, what: &str)
     outcome.solid
 }
 
-/// Area of the hole's disc on the box's side of `x = BOX_LO[0]`.
-fn hole_in_box() -> f64 {
-    let h = BOX_LO[0] - STRADDLED.0; // signed offset of the chord from the axis
+/// The box with its side plane at `x = side`.
+fn box_lo(side: f64) -> [f64; 3] {
+    [side, BOX_LO[1], BOX_LO[2]]
+}
+
+/// Area of the hole's disc on the box's side of `x = side`.
+fn hole_in_box(side: f64) -> f64 {
+    let h = side - STRADDLED.0; // signed offset of the chord from the axis
+    if h >= R {
+        return 0.0;
+    }
+    if h <= -R {
+        return PI * R * R;
+    }
     // The segment beyond a chord at distance `|h|` from the centre.
     let a = h.abs();
     let segment = (a / R)
@@ -125,15 +144,26 @@ fn hole_in_box() -> f64 {
     }
 }
 
-/// Closed-form volumes `(plate, box, plate ∩ box)` for `holes` drilled.
-fn volumes(holes: usize) -> (f64, f64, f64) {
+/// Closed-form volumes `(plate, box, plate ∩ box)` for `holes` drilled and
+/// the box side at `x = side`.
+fn volumes(holes: usize, side: f64) -> (f64, f64, f64) {
     let plate = (holes as f64).mul_add(-PI * R * R * PLATE[2], PLATE[0] * PLATE[1] * PLATE[2]);
-    let block = (BOX_HI[0] - BOX_LO[0]) * (BOX_HI[1] - BOX_LO[1]) * (BOX_HI[2] - BOX_LO[2]);
-    let common = (PLATE[0] - BOX_LO[0]).mul_add(PLATE[1] * PLATE[2], -hole_in_box() * PLATE[2]);
+    let block = (BOX_HI[0] - side) * (BOX_HI[1] - BOX_LO[1]) * (BOX_HI[2] - BOX_LO[2]);
+    let common = (PLATE[0] - side).mul_add(PLATE[1] * PLATE[2], -hole_in_box(side) * PLATE[2]);
     (plate, block, common)
 }
 
-fn check_body(topo: &Topology, body: SolidId, scene: &Scene, want: f64, what: &str) {
+/// With `contact`, the box side at `x = contact` touches the hole along a
+/// line: the material either side of it meets there in two cusps, and the
+/// display mesh may run edges along that line non-manifold, nowhere else.
+fn check_body(
+    topo: &Topology,
+    body: SolidId,
+    scene: &Scene,
+    want: f64,
+    contact: Option<f64>,
+    what: &str,
+) {
     let report = validate_solid(topo, body).unwrap();
     assert!(
         report.is_valid(),
@@ -150,37 +180,85 @@ fn check_body(topo: &Topology, body: SolidId, scene: &Scene, want: f64, what: &s
         tessellate_solid_grouped_with_tolerance(topo, body, 0.05 * scene.s, DEFAULT_ANGULAR_TOL)
             .unwrap();
     let census = edge_census(&mesh);
-    assert_eq!(
-        (census.boundary_edges, census.non_manifold_edges),
-        (0, 0),
-        "{what}: open or non-manifold display mesh"
-    );
+    let Some(side) = contact else {
+        assert_eq!(
+            (census.boundary_edges, census.non_manifold_edges),
+            (0, 0),
+            "{what}: open or non-manifold display mesh"
+        );
+        return;
+    };
+    assert_eq!(census.boundary_edges, 0, "{what}: open display mesh");
+    let mut uses = std::collections::BTreeMap::new();
+    for t in mesh.indices.chunks_exact(3) {
+        for (i, j) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            *uses.entry((i.min(j), i.max(j))).or_insert(0_usize) += 1;
+        }
+    }
+    let line = scene.world([side, STRADDLED.1, 0.0]);
+    let on_line = |k: u32| {
+        let p = mesh.positions[k as usize];
+        (p.x() - line.x()).abs() <= 1e-3 * scene.s && (p.y() - line.y()).abs() <= 1e-3 * scene.s
+    };
+    for (&(i, j), &n) in &uses {
+        assert!(
+            n <= 2 || (on_line(i) && on_line(j)),
+            "{what}: non-manifold mesh edge off the contact line"
+        );
+    }
 }
 
-/// Material probes, each read clear of every face by a quarter unit: in the
-/// straddled hole on either side of the box side, in the plate on either
-/// side, in the box above the plate, and outside everything.
+/// Material probes read in closed form and kept only where they lie a
+/// fifth of a unit clear of every face (the plate's, the holes' walls and
+/// the box's): in the straddled hole either side of the box side, in the
+/// plate either side, in the box above the plate, and outside everything.
+#[allow(clippy::too_many_arguments)]
 fn check_probes(
     topo: &Topology,
     body: SolidId,
     scene: &Scene,
     op: BooleanOp,
     plate_first: bool,
+    holes: &[(f64, f64)],
+    side: f64,
     what: &str,
 ) {
+    const CLEAR: f64 = 0.2;
+    let lo = box_lo(side);
     let (hx, hy) = STRADDLED;
-    // (point, in the plate, in the box)
-    let probes = [
-        ([hx - 1.25, hy, 1.5], false, false), // the hole, left of the box side
-        ([hx + 0.5, hy, 1.5], false, true),   // the hole, in the box
-        ([hx - 1.5, hy + 2.5, 1.5], true, false),
-        ([hx + 0.5, hy + 2.5, 1.5], true, true),
-        ([10.0, 2.5, 1.5], true, false),
-        ([27.0, 5.0, 4.0], false, true),
-        ([33.0, 5.0, 1.5], false, true),
-        ([10.0, 5.0, 4.0], false, false),
+    let candidates = [
+        [hx - 1.25, hy, 1.5],
+        [hx - 0.5, hy, 1.5],
+        [hx + 0.5, hy, 1.5],
+        [hx + 1.25, hy, 1.5],
+        [hx - 1.5, hy + 2.5, 1.5],
+        [hx + 0.5, hy + 2.5, 1.5],
+        [10.0, 2.5, 1.5],
+        [27.0, 5.0, 4.0],
+        [33.0, 5.0, 1.5],
+        [10.0, 5.0, 4.0],
     ];
-    for (p, in_plate, in_box) in probes {
+    let mut read = 0;
+    for p in candidates {
+        // Signed clearance from a box `[a, b]` (positive inside).
+        let slab = |a: [f64; 3], b: [f64; 3]| {
+            (0..3)
+                .map(|k| (p[k] - a[k]).min(b[k] - p[k]))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let plate_slab = slab([0.0; 3], PLATE);
+        // Signed clearance from the nearest hole wall (positive in the hole).
+        let hole = holes
+            .iter()
+            .map(|&(x, y)| R - (p[0] - x).hypot(p[1] - y))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let box_slab = slab(lo, BOX_HI);
+        if plate_slab.abs() < CLEAR || hole.abs() < CLEAR || box_slab.abs() < CLEAR {
+            continue;
+        }
+        read += 1;
+        let in_plate = plate_slab > 0.0 && hole < 0.0;
+        let in_box = box_slab > 0.0;
         let (in_a, in_b) = if plate_first {
             (in_plate, in_box)
         } else {
@@ -199,10 +277,16 @@ fn check_probes(
         let got = classify_point(topo, body, scene.world(p), &ClassifyOptions::default()).unwrap();
         assert_eq!(got, want, "{what}: probe {p:?}");
     }
+    assert!(read >= 6, "{what}: only {read} probes clear of every face");
 }
 
-fn run(holes: &[(f64, f64)]) {
-    let (plate_volume, box_volume, common) = volumes(holes.len());
+/// Runs every operation; with `may_refuse`, an exact-only refusal is
+/// accepted when it leaves both operands as they were, but most cases must
+/// still build.
+fn run(holes: &[(f64, f64)], side: f64, may_refuse: bool) {
+    let (plate_volume, box_volume, common) = volumes(holes.len(), side);
+    let mut built = 0;
+    let mut refused = 0;
     for scene in scenes() {
         let cases = [
             (BooleanOp::Fuse, true, plate_volume + box_volume - common),
@@ -212,35 +296,105 @@ fn run(holes: &[(f64, f64)]) {
         ];
         for (op, plate_first, want) in cases {
             let what = format!(
-                "{op:?} (plate first: {plate_first}) with {} hole(s) at scale {} off {:?}",
+                "{op:?} (plate first: {plate_first}) with {} hole(s), box side at x = {side}, \
+                 at scale {} off {:?}",
                 holes.len(),
                 scene.s,
                 scene.off
             );
             let mut topo = Topology::new();
             let plate = scene.plate(&mut topo, holes);
-            let block = scene.block(&mut topo, BOX_LO, BOX_HI);
+            let block = scene.block(&mut topo, box_lo(side), BOX_HI);
             let (a, b) = if plate_first {
                 (plate, block)
             } else {
                 (block, plate)
             };
-            let result = exact(&mut topo, op, a, b, &what);
-            check_body(&topo, result, &scene, want, &what);
-            check_probes(&topo, result, &scene, op, plate_first, &what);
+            let result = if may_refuse {
+                match boolean_with_context(&mut topo, op, a, b, &context()) {
+                    Ok(outcome) => {
+                        assert!(
+                            matches!(outcome.quality, BooleanQuality::Exact),
+                            "{what}: not exact"
+                        );
+                        outcome.solid
+                    }
+                    Err(e) => {
+                        assert!(
+                            matches!(e, OperationsError::ExactOnlyUnattainable { .. }),
+                            "{what}: {e}"
+                        );
+                        let (va, vb) = if plate_first {
+                            (plate_volume, box_volume)
+                        } else {
+                            (box_volume, plate_volume)
+                        };
+                        check_body(
+                            &topo,
+                            a,
+                            &scene,
+                            va,
+                            None,
+                            &format!("{what}: first operand"),
+                        );
+                        check_body(
+                            &topo,
+                            b,
+                            &scene,
+                            vb,
+                            None,
+                            &format!("{what}: second operand"),
+                        );
+                        refused += 1;
+                        continue;
+                    }
+                }
+            } else {
+                exact(&mut topo, op, a, b, &what)
+            };
+            // Only the intersection keeps material on both sides of the
+            // contact line.
+            let contact = (may_refuse && op == BooleanOp::Intersect).then_some(side);
+            check_body(&topo, result, &scene, want, contact, &what);
+            check_probes(&topo, result, &scene, op, plate_first, holes, side, &what);
+            built += 1;
         }
     }
+    assert!(
+        built >= 3 * refused,
+        "{built} built against {refused} refused with the box side at x = {side}"
+    );
 }
 
 /// One hole straddled by the box side: every operation was refused.
 #[test]
 fn box_side_across_the_only_hole() {
-    run(&[STRADDLED]);
+    run(&[STRADDLED], BOX_SIDE, false);
 }
 
 /// A row of holes, the last straddled by the box side: the union came back
 /// with misoriented faces and the hole's wall missing.
 #[test]
 fn box_side_across_the_last_of_a_row_of_holes() {
-    run(&[(6.0, 5.0), (14.0, 5.0), STRADDLED]);
+    run(&[(6.0, 5.0), (14.0, 5.0), STRADDLED], BOX_SIDE, false);
+}
+
+/// Control: the box side clear of the hole, the hole wholly outside the box.
+#[test]
+fn box_side_clear_of_the_hole() {
+    run(&[STRADDLED], 24.0, false);
+}
+
+/// Control: the box side through the hole's axis, half the hole in the box.
+#[test]
+fn box_side_through_the_hole_axis() {
+    run(&[STRADDLED], STRADDLED.0, false);
+}
+
+/// Control: the box side tangent to the hole's wall, the hole wholly in the
+/// box but for the line where the side touches it. A refusal must leave
+/// both operands unchanged (see the module notes).
+#[test]
+fn box_side_tangent_to_the_hole() {
+    run(&[STRADDLED], STRADDLED.0 - R, true);
 }

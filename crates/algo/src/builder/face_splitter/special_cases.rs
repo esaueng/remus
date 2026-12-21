@@ -3977,29 +3977,6 @@ pub(super) fn split_torus_band_by_arrangement(
     ]))
 }
 
-/// An interior point of a closed loop of a planar face: `centroid` when it
-/// lies inside the loop's polygon (sampled along every edge in the face's
-/// frame), else an interior point of that polygon.
-fn plane_loop_interior(
-    normal: remus_math::vec::Vec3,
-    wire_pts: &[Point3],
-    loop_edges: &[OrientedPCurveEdge],
-    centroid: Point3,
-) -> Point3 {
-    use super::super::classify_2d::{point_in_polygon_2d, sample_interior_point};
-    let frame = PlaneFrame::from_plane_face(normal, wire_pts);
-    let polygon = super::sampling::sample_wire_loop_uv_via_frame(loop_edges, &frame);
-    if polygon.len() < 3 || point_in_polygon_2d(frame.project(centroid), &polygon) {
-        return centroid;
-    }
-    let uv = sample_interior_point(&polygon);
-    if point_in_polygon_2d(uv, &polygon) {
-        frame.evaluate(uv.x(), uv.y())
-    } else {
-        centroid
-    }
-}
-
 /// Split a face when ALL section edges are interior (don't touch the boundary).
 ///
 /// Groups section edges into closed loops by chaining shared 3D endpoints.
@@ -4403,7 +4380,7 @@ pub(super) fn split_face_with_internal_loops(
             let centroid = if let (FaceSurface::Plane { normal, .. }, None) =
                 (surface, &nested_interior_by_loop[li])
             {
-                plane_loop_interior(*normal, wire_pts, loop_edges, centroid)
+                super::sampling::plane_loop_interior(*normal, wire_pts, loop_edges, centroid)
             } else {
                 centroid
             };

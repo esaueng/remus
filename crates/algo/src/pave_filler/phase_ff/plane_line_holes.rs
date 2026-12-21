@@ -171,7 +171,7 @@ pub(super) fn windows_outside_holes(
         return Ok(None);
     }
     // Each stretch between consecutive cuts lies wholly inside or wholly
-    // outside every hole: read it at its middle.
+    // outside every inner wire: read it at its middle.
     let mut in_hole: Vec<bool> = Vec::with_capacity(merged.len() - 1);
     for pair in merged.windows(2) {
         let mid = (pair[0] + pair[1]) * 0.5;
@@ -181,10 +181,13 @@ pub(super) fn windows_outside_holes(
         if boundary.iter().any(|b| b.distance(p) <= band) {
             return Ok(None);
         }
+        // Inner wires nest as void and material in turn (a hole holding an
+        // island holding a hole), so a point is in the void when an odd
+        // number of them hold it.
         let mut inside = false;
         for hole in &holes {
             match point_in_planar_loop(p, hole, band) {
-                Some(true) => inside = true,
+                Some(true) => inside = !inside,
                 Some(false) => {}
                 None => return Ok(None),
             }

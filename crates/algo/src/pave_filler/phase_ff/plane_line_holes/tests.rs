@@ -193,6 +193,94 @@ fn two_holes_leave_three_windows() {
     assert!(windows(&topo, face, (-10.0, 0.0), (10.0, 0.0), 0.0, &partial).is_none());
 }
 
+/// A square inner wire wound the way an outline is (counter-clockwise
+/// seen from the plane's normal): an island standing in a hole.
+fn square_island(
+    lo: (f64, f64),
+    hi: (f64, f64),
+    z: f64,
+) -> impl Fn(&mut Topology) -> remus_topology::wire::WireId {
+    move |topo: &mut Topology| {
+        polygon_wire(
+            topo,
+            &[(lo.0, lo.1), (hi.0, lo.1), (hi.0, hi.1), (lo.0, hi.1)],
+            z,
+        )
+    }
+}
+
+#[test]
+fn an_island_in_a_hole_is_material() {
+    // A plate `[-10, 10]²` with a hole `[-5, 5]²` holding an island
+    // `[-2, 2]²`: along `y = 0` the plate is material on `|x| > 5` and
+    // `|x| < 2`, so the windows end at `x = ±5` and `x = ±2`. The island
+    // is read the same whichever way its wire runs.
+    for s in SCALES {
+        for island_as_outline in [true, false] {
+            let mut topo = Topology::new();
+            let island: &dyn Fn(&mut Topology) -> remus_topology::wire::WireId =
+                if island_as_outline {
+                    &square_island((-2.0 * s, -2.0 * s), (2.0 * s, 2.0 * s), 0.0)
+                } else {
+                    &square_hole((-2.0 * s, -2.0 * s), (2.0 * s, 2.0 * s), 0.0)
+                };
+            let face = plate(
+                &mut topo,
+                s,
+                (0.0, 0.0),
+                0.0,
+                &[
+                    &square_hole((-5.0 * s, -5.0 * s), (5.0 * s, 5.0 * s), 0.0),
+                    island,
+                ],
+            );
+            let want = [(0.0, 0.25), (0.4, 0.6), (0.75, 1.0)];
+            let got = windows(&topo, face, (-10.0 * s, 0.0), (10.0 * s, 0.0), 0.0, &want);
+            assert_windows(got, &want);
+        }
+    }
+    // A round island of radius 2 in the same hole.
+    let mut topo = Topology::new();
+    let face = plate(
+        &mut topo,
+        1.0,
+        (0.0, 0.0),
+        0.0,
+        &[
+            &square_hole((-5.0, -5.0), (5.0, 5.0), 0.0),
+            &round_hole((0.0, 0.0), 0.0, 2.0, true),
+        ],
+    );
+    let want = [(0.0, 0.25), (0.4, 0.6), (0.75, 1.0)];
+    assert_windows(
+        windows(&topo, face, (-10.0, 0.0), (10.0, 0.0), 0.0, &want),
+        &want,
+    );
+}
+
+#[test]
+fn nested_inner_wires_alternate_void_and_material() {
+    // A hole `[-8, 8]²` holding an island `[-5, 5]²` holding a hole
+    // `[-2, 2]²`: void on `5 < |x| < 8` and `|x| < 2`.
+    let mut topo = Topology::new();
+    let face = plate(
+        &mut topo,
+        1.0,
+        (0.0, 0.0),
+        0.0,
+        &[
+            &square_hole((-8.0, -8.0), (8.0, 8.0), 0.0),
+            &square_island((-5.0, -5.0), (5.0, 5.0), 0.0),
+            &square_hole((-2.0, -2.0), (2.0, 2.0), 0.0),
+        ],
+    );
+    let want = [(0.0, 0.1), (0.25, 0.4), (0.6, 0.75), (0.9, 1.0)];
+    assert_windows(
+        windows(&topo, face, (-10.0, 0.0), (10.0, 0.0), 0.0, &want),
+        &want,
+    );
+}
+
 #[test]
 fn lines_that_do_not_enter_a_hole_are_left_alone() {
     let mut topo = Topology::new();
