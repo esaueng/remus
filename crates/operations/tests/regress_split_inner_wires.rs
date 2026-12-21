@@ -36,11 +36,13 @@
 use std::f64::consts::PI;
 
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+use remus_math::chord::DEFAULT_ANGULAR_TOL;
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::split::{SplitResult, split};
+use remus_operations::tessellate::{edge_census, tessellate_solid_grouped_with_tolerance};
 use remus_operations::transform::transform_solid;
 use remus_operations::{OperationsError, measure, validate};
 use remus_topology::Topology;
@@ -296,6 +298,18 @@ fn assert_refused(err: OperationsError, needle: &str) {
     }
 }
 
+/// Asserts that `solid`'s display mesh is closed and edge-manifold.
+fn assert_closed_mesh(topo: &Topology, solid: SolidId, what: &str) {
+    let (mesh, _) =
+        tessellate_solid_grouped_with_tolerance(topo, solid, 0.05, DEFAULT_ANGULAR_TOL).unwrap();
+    let census = edge_census(&mesh);
+    assert_eq!(
+        (census.boundary_edges, census.non_manifold_edges),
+        (0, 0),
+        "{what}: open or non-manifold display mesh"
+    );
+}
+
 /// Asserts that each `(point, inside)` probe classifies as given in `solid`.
 fn assert_probes(topo: &Topology, solid: SolidId, probes: &[([f64; 3], bool)], what: &str) {
     for &(p, inside) in probes {
@@ -365,6 +379,7 @@ fn split_lengthwise_through_a_bore_halves_it() {
             ],
             "lengthwise through a bore",
         );
+        assert_closed_mesh(&topo, solid, "lengthwise through a bore");
     }
 }
 
@@ -406,6 +421,7 @@ fn split_through_a_rectangular_pocket_mouth_halves_it() {
             ],
             "through a pocket mouth",
         );
+        assert_closed_mesh(&topo, solid, "through a pocket mouth");
     }
 }
 
