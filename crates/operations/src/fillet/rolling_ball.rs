@@ -2147,11 +2147,12 @@ pub fn fillet_rolling_ball_with_origins(
             // two-plane section (#1740). A smaller probe only gets more local,
             // so retry closer in before giving up.
             let mut side = None;
+            let mut tangent = false;
             for _ in 0..4 {
                 match concavity.concavity(edge_id, faces[0], faces[1], probe)? {
                     crate::query::EdgeConcavity::Convex => side = Some(-1.0),
                     crate::query::EdgeConcavity::Concave => side = Some(1.0),
-                    crate::query::EdgeConcavity::Tangent => {}
+                    crate::query::EdgeConcavity::Tangent => tangent = true,
                     crate::query::EdgeConcavity::Unknown => {
                         probe = (probe * 0.25).max(tol.linear * 10.0);
                         continue;
@@ -2160,6 +2161,16 @@ pub fn fillet_rolling_ball_with_origins(
                 break;
             }
             let Some(side) = side else {
+                // Two planes meeting tangentially (a coplanar seam) leave no
+                // sharp edge for a ball to round.
+                if tangent {
+                    return Err(crate::OperationsError::Unsupported {
+                        operation: "fillet",
+                        reason: "rolling-ball fillet: the edge joins two planes tangentially, \
+                                 so there is no sharp edge to round"
+                            .into(),
+                    });
+                }
                 // An undecided stripe takes the unqualified fallback, which
                 // lays each contact one radius out along its face. That is
                 // the ball's contact only where the planes are square; on any
