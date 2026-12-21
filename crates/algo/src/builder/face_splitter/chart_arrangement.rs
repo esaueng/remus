@@ -712,8 +712,14 @@ fn interior_point(
     periods: [Option<f64>; 2],
     min_clearance: f64,
 ) -> Option<Point2> {
-    /// Candidates verified, best first.
+    /// Candidates refined, best first.
     const CANDIDATES: usize = 12;
+    /// Turn (radians) at which a vertex survives thinning.
+    const THIN_TURN: f64 = 0.1;
+    /// Unrefined grid points tried after the refined candidates, best first:
+    /// each costs a full `inside` and enclosure check, so a region that
+    /// holds no clear point declines after a bounded number of them.
+    const REST: usize = 116;
     let (mut lo_x, mut hi_x, mut lo_y, mut hi_y) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
     for p in outer {
         lo_x = lo_x.min(p.x());
@@ -721,9 +727,32 @@ fn interior_point(
         lo_y = lo_y.min(p.y());
         hi_y = hi_y.max(p.y());
     }
+    // A long polyline is thinned for the ranking below, keeping every vertex
+    // where it turns: a corner of the region dropped by a fixed stride
+    // leaves a chord across it, and the climb then walks into the cut-off
+    // corner, a point on the boundary, which every exact check rejects (a
+    // star prism's face cut by a thin cylinder through it: the region's
+    // straight sides are single segments between dense samples of the
+    // cylinder's section).
     let thin = |poly: &[Point2]| -> Vec<Point2> {
-        let step = poly.len().div_ceil(256).max(1);
-        poly.iter().step_by(step).copied().collect()
+        let n = poly.len();
+        let step = n.div_ceil(256).max(1);
+        if step == 1 {
+            return poly.to_vec();
+        }
+        (0..n)
+            .filter(|&i| {
+                if i.is_multiple_of(step) {
+                    return true;
+                }
+                let (a, b, c) = (poly[(i + n - 1) % n], poly[i], poly[(i + 1) % n]);
+                let (u, v) = (b - a, c - b);
+                let cross = u.x().mul_add(v.y(), -(u.y() * v.x()));
+                let dot = u.x().mul_add(v.x(), u.y() * v.y());
+                cross.abs().atan2(dot) > THIN_TURN
+            })
+            .map(|i| poly[i])
+            .collect()
     };
     let rough: Vec<Vec<Point2>> = std::iter::once(thin(outer))
         .chain(holes.iter().map(|(_, h)| thin(h)))
@@ -783,7 +812,9 @@ fn interior_point(
         }
     }
     grid.compact_sort_by(|a, b| b.0.total_cmp(&a.0));
-    grid.truncate(CANDIDATES);
+    // The rest of the grid, best first (at most `REST` of it is tried), in
+    // case every refined candidate lies within a span enclosure.
+    let rest = grid.split_off(CANDIDATES.min(grid.len()));
     #[allow(clippy::cast_precision_loss)]
     let mut step = ((hi_x - lo_x) / n as f64).max((hi_y - lo_y) / n as f64);
     for _ in 0..6 {
@@ -843,6 +874,7 @@ fn interior_point(
         true
     };
     grid.into_iter()
+        .chain(rest.into_iter().take(REST))
         .map(|(_, p)| p)
         .find(|&p| inside(p) && clear(p))
 }
@@ -1140,5 +1172,48 @@ pub(super) mod tests {
         assert_eq!(under.len(), 1, "one region lies under the bulge");
         let p = under[0];
         assert!(p.y() > 1e-6 && height(p.x()) - p.y() > 1e-6);
+    }
+
+    /// A square region whose right side is a densely sampled curve: thinned
+    /// by a fixed stride for the ranking, its outline lost the corner at
+    /// `(0, 10)` and read a chord from the curve's top to the origin, so the
+    /// ranked candidates all climbed into that corner, a point on the
+    /// boundary that the enclosure clearance rejects, and no interior point
+    /// was found. Corners survive the thinning now, and the rest of the grid
+    /// is tried after the refined candidates.
+    #[test]
+    fn a_region_with_a_corner_between_dense_samples_gets_an_interior_point() {
+        let dense = 600_u32;
+        let mut outer = vec![Point2::new(0.0, 0.0)];
+        outer.extend((0..=dense).map(|k| {
+            let t = f64::from(k) / f64::from(dense);
+            Point2::new(
+                2.0f64.mul_add((std::f64::consts::PI * t).sin(), 10.0),
+                10.0 * t,
+            )
+        }));
+        outer.push(Point2::new(0.0, 10.0));
+        // The corner at `(0, 10)` sits at an index the stride drops.
+        assert!(!(outer.len() - 1).is_multiple_of(outer.len().div_ceil(256)));
+        // Thin enclosures about the three straight sides.
+        let band = |a: Point2, b: Point2| {
+            let w = 0.05;
+            vec![
+                Point2::new(a.x().min(b.x()) - w, a.y().min(b.y()) - w),
+                Point2::new(a.x().max(b.x()) + w, a.y().min(b.y()) - w),
+                Point2::new(a.x().max(b.x()) + w, a.y().max(b.y()) + w),
+                Point2::new(a.x().min(b.x()) - w, a.y().max(b.y()) + w),
+            ]
+        };
+        let enclosures = [
+            band(Point2::new(0.0, 0.0), Point2::new(10.0, 0.0)),
+            band(Point2::new(10.0, 10.0), Point2::new(0.0, 10.0)),
+            band(Point2::new(0.0, 10.0), Point2::new(0.0, 0.0)),
+        ];
+        let p = interior_point(&outer, &[], &enclosures, [None, None], 0.5).unwrap();
+        assert!(point_in_polygon(p, &outer));
+        for e in &enclosures {
+            assert!(polygon_distance(p, e) >= 0.5, "{p:?} near an enclosure");
+        }
     }
 }
