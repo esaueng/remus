@@ -693,6 +693,20 @@ pub(super) fn periodic_band_is_complete(
         return Ok(false);
     }
     let (m, n) = (points.len(), points[0].len());
+    // `is_periodic_*` compares control points only. The seam is checked
+    // against the carrier's first iso row, so its last must be the same curve:
+    // the same weights too, or a seam of degree two or more opens a slit
+    // between the two.
+    let w = s.weights();
+    let same = |a: f64, b: f64| (a - b).abs() <= 128.0 * f64::EPSILON * a.abs().max(b.abs());
+    let closes = if closed_u {
+        w[0].len() == w[m - 1].len() && w[0].iter().zip(&w[m - 1]).all(|(&a, &b)| same(a, b))
+    } else {
+        w.iter().all(|row| same(row[0], row[n - 1]))
+    };
+    if !closes {
+        return Ok(false);
+    }
     // Before any rim or seam is built: two rims and the seam twice make four
     // edge uses, each of a kind and size its part could be. Closed in `u`,
     // a rim runs along `u` (`degree_u`, `m` control points) and the seam
@@ -1737,5 +1751,86 @@ mod tests {
         )
         .unwrap();
         assert!(!periodic_band_is_complete(&t, face, &moved).unwrap());
+    }
+
+    /// A barrel wall closed in `u`: a degree-(2, 2) carrier whose rows run
+    /// from a radius-2 circle at `z = 0` through a radius-2.5 control circle
+    /// at `z = 1.5` to a radius-2 circle at `z = 3`, bounded by the two
+    /// circles and one curved seam (the first row) used each way. `last_mid`
+    /// scales the middle weight of the last row, which `is_periodic_u` (points
+    /// only) does not see.
+    fn barrel_band(last_mid: f64) -> (Topology, FaceId, NurbsSurface) {
+        let mut t = Topology::new();
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let turn = std::f64::consts::TAU;
+        let circles = [(0.0, 2.0), (1.5, 2.5), (3.0, 2.0)]
+            .map(|(h, r)| Circle3D::new_with_ref(Point3::new(0.0, 0.0, h), z, r, x).unwrap());
+        let nets = circles
+            .each_ref()
+            .map(|c| remus_geometry::convert::circle_to_nurbs(c, 0.0, turn).unwrap());
+        let m = nets[0].control_points().len();
+        let mut weights: Vec<Vec<f64>> = nets[0].weights().iter().map(|&w| vec![w; 3]).collect();
+        weights[m - 1][1] *= last_mid;
+        let surface = NurbsSurface::new(
+            2,
+            2,
+            nets[0].knots().to_vec(),
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            (0..m)
+                .map(|i| nets.iter().map(|c| c.control_points()[i]).collect())
+                .collect(),
+            weights,
+        )
+        .unwrap();
+        let seam_curve = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            nets.iter().map(|c| c.control_points()[0]).collect(),
+            vec![nets[0].weights()[0]; 3],
+        )
+        .unwrap();
+        let low = t.add_vertex(Vertex::new(circles[0].evaluate(0.0), 1e-7));
+        let high = t.add_vertex(Vertex::new(circles[2].evaluate(0.0), 1e-7));
+        let mut ring = |v, c: &Circle3D| {
+            let mut e = Edge::new(v, v, EdgeCurve::Circle(c.clone()));
+            e.set_trim(Some((0.0, turn)));
+            t.add_edge(e)
+        };
+        let bottom = ring(low, &circles[0]);
+        let top = ring(high, &circles[2]);
+        let mut seam = Edge::new(low, high, EdgeCurve::NurbsCurve(seam_curve));
+        seam.set_trim(Some((0.0, 1.0)));
+        let seam = t.add_edge(seam);
+        let wire = t.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(bottom, true),
+                    OrientedEdge::new(seam, true),
+                    OrientedEdge::new(top, false),
+                    OrientedEdge::new(seam, false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+        let face = t.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone())));
+        (t, face, surface)
+    }
+
+    /// The last row of a closed band must be the first row's curve, weights
+    /// included: with its control points equal but its middle weight doubled
+    /// it bulges off the seam, so the band is open along a slit.
+    #[test]
+    fn closed_band_declines_a_last_row_with_other_weights() {
+        let (t, face, s) = barrel_band(1.0);
+        assert!(s.is_periodic_u() && !s.is_periodic_v());
+        assert!(periodic_band_is_complete(&t, face, &s).unwrap());
+        let (t, face, s) = barrel_band(2.0);
+        assert!(s.is_periodic_u());
+        let (u0, u1) = s.domain_u();
+        let gap = s.evaluate(u0, 0.5) - s.evaluate(u1, 0.5);
+        assert!(gap.length() > 0.05, "the slit opens: {gap:?}");
+        assert!(!periodic_band_is_complete(&t, face, &s).unwrap());
     }
 }
