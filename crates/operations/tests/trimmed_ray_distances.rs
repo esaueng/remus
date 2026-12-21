@@ -3999,3 +3999,86 @@ fn spindle_patches_beside_a_singular_point_match_the_reference() {
         }
     }
 }
+
+#[test]
+fn spindle_patch_reaching_its_singular_point_is_never_misread() {
+    use remus_math::surfaces::ToroidalSurface;
+    // A ring of 0.01 under a tube of 2, whose patch's lowest parallel comes
+    // within the edges' tolerance of the singular point below it (or a hair
+    // across, on the other sheet), as built and moved far out. That
+    // parallel's samples have no certain `u`: across the axis the chart
+    // turns it a half turn, and beside it the rounding of a sample's
+    // position, over its distance from the axis, leaves `u` loose. A ray
+    // far from the singular point but near a side of the patch is read to
+    // the patch's own crossing or refused, never answered otherwise. Moved
+    // 1e3 out with the parallel 1e-10 off the axis, a ray 5e-6 outside a
+    // side once hit the patch; 1e6 out with it 2e-7 off (clear of the
+    // singular point by twice the tolerance), one 5e-6 inside once missed.
+    let ring = 0.01;
+    let (u0, u1) = (0.4, 1.9);
+    let cases = [
+        // (centre, the lowest parallel's signed radius, whose reads hold
+        // the samples' `u` certain).
+        (
+            Point3::new(0., 0., 0.),
+            [5e-8, 1e-12, 0., -1e-12, -5e-8],
+            5e-8,
+        ),
+        (
+            Point3::new(1e3, -2e3, 5e2),
+            [1e-5, 2e-7, 1e-8, 1e-10, -1e-10],
+            1e-5,
+        ),
+        (
+            Point3::new(1e6, -2e6, 5e5),
+            [1e-3, 1e-5, 2e-7, 1e-10, -2e-7],
+            1e-3,
+        ),
+    ];
+    for (c, offsets, certain) in cases {
+        let t = ToroidalSurface::new(c, ring, 2.).unwrap();
+        for s in offsets {
+            let low = -((s - ring) / 2.).acos();
+            let (topo, solid) = iso_patch(&t, [u0, u1], [low, 0.]);
+            let mut answered = 0;
+            for rho in [1e-3, 0.01, 0.05, 0.3, 1.5] {
+                for u in [
+                    0.5, 1.2, 1.8, 0.2, 2.5, 3.5, 4.5, 5.5, 0.4001, 0.4003, 0.401, 0.3999, 0.399,
+                    1.8999, 1.8997, 1.899, 1.9001, 1.901,
+                ] {
+                    let inside = u > u0 && u < u1;
+                    // Hits within ten tolerances of a side are left out.
+                    if rho * f64::sin((u - u0).abs().min((u - u1).abs())) < 1e-6 {
+                        continue;
+                    }
+                    let ray = [(c + Vec3::new(rho * u.cos(), rho * u.sin(), 5.), -Z)];
+                    let Ok(hits) = solid_ray_distances(&topo, solid, &ray) else {
+                        continue;
+                    };
+                    answered += 1;
+                    let h = (4. - (rho - ring).powi(2)).sqrt();
+                    let expected: &[f64] = if inside { &[5. + h] } else { &[] };
+                    assert_eq!(
+                        hits[0].len(),
+                        expected.len(),
+                        "{c:?} s {s} rho {rho} u {u}: {hits:?} vs {expected:?}"
+                    );
+                    for (a, b) in hits[0].iter().zip(expected) {
+                        assert!(
+                            (a - b).abs() < 1e-9,
+                            "{c:?} s {s} rho {rho} u {u}: {hits:?}"
+                        );
+                    }
+                }
+            }
+            // A boundary on its own sheet whose samples keep `u` certain is read;
+            // one crossing to the other sheet is refused.
+            if s >= certain {
+                assert!(answered > 0, "{c:?} s {s}");
+            }
+            if s <= 0. {
+                assert_eq!(answered, 0, "{c:?} s {s}");
+            }
+        }
+    }
+}
