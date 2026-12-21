@@ -364,3 +364,108 @@ fn feature_model_refuses_with_the_arena_unchanged() {
         OperationsError::FeatureEdit(FeatureEditError::UnknownParameter { .. })
     ));
 }
+
+#[test]
+fn large_part_refuses_hidden_cavity_copy_and_slight_overlap_pattern() {
+    // Counterexample 1: small blind hole (R=1, D=10) on a large stepped plate
+    // (1000x1000x100 with a raised x>=500 deck up to z=110). Copying by
+    // (+500, 0, 0) puts the opening inside material and would cut a sealed
+    // internal cavity if volume tolerance scaled only with the whole part.
+    let mut t = Topology::new();
+    let base = bx(&mut t, [0.0, 0.0, 0.0], [1000.0, 1000.0, 100.0]);
+    let deck = bx(&mut t, [500.0, 0.0, 99.0], [1000.0, 1000.0, 110.0]);
+    let stepped = boolean(&mut t, BooleanOp::Fuse, base, deck).unwrap();
+    let hole = cyl(&mut t, 250.0, 500.0, 90.0, 101.0, 1.0);
+    let solid = boolean(&mut t, BooleanOp::Cut, stepped, hole).unwrap();
+    let wall = solid_faces(&t, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&f| matches!(t.face(f).unwrap().surface(), FaceSurface::Cylinder(_)))
+        .unwrap();
+    let reading = feature_at(&t, solid, wall).unwrap();
+    assert_eq!(reading.kind, FeatureKind::BlindHole);
+    let slots = t.allocated_slot_count();
+    let err = edit_feature(
+        &mut t,
+        solid,
+        &FeatureEditSpec {
+            face: wall,
+            expect: FeatureExpectation::of(&reading),
+            edit: FeatureEdit::Copy {
+                translation: Vec3::new(500.0, 0.0, 0.0),
+            },
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            OperationsError::FeatureEdit(FeatureEditError::Collision { instance: 1, .. })
+        ),
+        "{err}"
+    );
+    assert_eq!(t.allocated_slot_count(), slots);
+
+    // Counterexample 2: small through hole (R=3) on a 200x200x50 block
+    // patterned at 5.95 spacing (slight overlap into a figure-8 opening).
+    let mut t = Topology::new();
+    let b = bx(&mut t, [0.0, 0.0, 0.0], [200.0, 200.0, 50.0]);
+    let c = cyl(&mut t, 100.0, 100.0, -1.0, 51.0, 3.0);
+    let solid = boolean(&mut t, BooleanOp::Cut, b, c).unwrap();
+    let wall = solid_faces(&t, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&f| matches!(t.face(f).unwrap().surface(), FaceSurface::Cylinder(_)))
+        .unwrap();
+    let reading = feature_at(&t, solid, wall).unwrap();
+    assert_eq!(reading.kind, FeatureKind::ThroughHole);
+    let slots = t.allocated_slot_count();
+    let err = edit_feature(
+        &mut t,
+        solid,
+        &FeatureEditSpec {
+            face: wall,
+            expect: FeatureExpectation::of(&reading),
+            edit: FeatureEdit::Pattern {
+                translations: vec![Vec3::new(5.95, 0.0, 0.0)],
+            },
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            OperationsError::FeatureEdit(FeatureEditError::Collision { instance: 1, .. })
+        ),
+        "{err}"
+    );
+    assert_eq!(t.allocated_slot_count(), slots);
+}
+
+#[test]
+fn ordinary_box_faces_read_as_faces_and_pocket_wall_keeps_seed() {
+    let mut t = Topology::new();
+    let b = bx(&mut t, [0.0, 0.0, 0.0], [40.0, 30.0, 20.0]);
+    for face in solid_faces(&t, b).unwrap() {
+        let reading = feature_at(&t, b, face).unwrap();
+        assert_eq!(reading.kind, FeatureKind::Faces, "face {}", face.index());
+        assert_eq!(reading.seed, face);
+    }
+
+    // Pocket read from one of its walls preserves the caller's seed face.
+    let mut t = Topology::new();
+    let b = bx(&mut t, [0.0, 0.0, 0.0], [100.0, 60.0, 20.0]);
+    let p = bx(&mut t, [35.0, 20.0, 14.0], [65.0, 40.0, 21.0]);
+    let s = boolean(&mut t, BooleanOp::Cut, b, p).unwrap();
+    let wall = solid_faces(&t, s)
+        .unwrap()
+        .into_iter()
+        .find(|&f| {
+            matches!(t.face(f).unwrap().surface(),
+                FaceSurface::Plane { normal, d } if normal.x().abs() > 0.9 && (d.abs() - 35.0).abs() < 1e-6)
+        })
+        .unwrap();
+    let reading = feature_at(&t, s, wall).unwrap();
+    assert_eq!(reading.kind, FeatureKind::Pocket);
+    assert_eq!(reading.seed, wall);
+}

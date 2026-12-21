@@ -17,7 +17,8 @@ use remus_topology::face::FaceId;
 
 use super::{
     Context, Editability, Feature, FeatureKind, FeatureParameter, FeatureQuality, FeatureReading,
-    MaterialSense, Parameter, PrismaticFeature, Profile, parallel, position, positive, square,
+    MaterialSense, NotEditableReason, Parameter, PrismaticFeature, Profile, parallel, position,
+    positive, square,
 };
 use crate::OperationsError;
 use crate::classify::PointClassification;
@@ -44,7 +45,7 @@ pub(super) fn read(context: &Context<'_>, seed: FaceId) -> Read {
     }
     let mut first_reason = None;
     for base in candidates {
-        match read_base(context, base)? {
+        match read_base(context, seed, base)? {
             Ok(reading) if reading.faces.contains(&seed) => return Ok(Ok(reading)),
             Ok(_) => {}
             Err(reason) => {
@@ -63,9 +64,10 @@ struct Side {
     concave: bool,
 }
 
-/// Read `base` as a pocket or slot floor or a pad cap.
+/// Read `base` as a pocket or slot floor or a pad cap, preserving the
+/// caller's `seed` face on the reading.
 #[allow(clippy::too_many_lines)]
-fn read_base(context: &Context<'_>, base: FaceId) -> Read {
+fn read_base(context: &Context<'_>, seed: FaceId, base: FaceId) -> Read {
     let topo = context.topo;
     let tol = context.length_tol();
     let Some((normal, level)) = context.plane(base)? else {
@@ -226,16 +228,13 @@ fn read_base(context: &Context<'_>, base: FaceId) -> Read {
         return Ok(Err("the host lies on the wrong side of the base".into()));
     }
     // The walls meet hosts convexly round an opening, concavely at a foot,
-    // and a point in the volume lies on the side the sense says.
-    let centroid = Point3::new(0.0, 0.0, 0.0)
-        + corners
-            .iter()
-            .map(|&c| position(c))
-            .fold(Vec3::new(0.0, 0.0, 0.0), |a, b| a + b)
-            * (1.0 / corners.len() as f64);
+    // and an interior point of the profile lies on the side the sense says.
+    let Some(interior) = interior_point(&corners, normal, tol) else {
+        return Ok(Err("no interior point found in the base polygon".into()));
+    };
     let probe = match sense {
-        MaterialSense::Remove => centroid + normal * (0.5 * extent),
-        MaterialSense::Add => centroid - normal * (0.5 * extent),
+        MaterialSense::Remove => interior + normal * (0.5 * extent),
+        MaterialSense::Add => interior - normal * (0.5 * extent),
     };
     let mut points = host_probes;
     points.push(probe);
@@ -291,17 +290,32 @@ fn read_base(context: &Context<'_>, base: FaceId) -> Read {
         value: extent,
         editable: Editability::Editable,
     }];
-    if let Profile::Rectangle { length, width, .. } = profile {
-        parameters.push(FeatureParameter {
-            name: Parameter::Width,
-            value: width,
-            editable: Editability::Editable,
-        });
-        if kind != FeatureKind::ThroughSlot {
+    match profile {
+        Profile::Rectangle { length, width, .. } => {
+            parameters.push(FeatureParameter {
+                name: Parameter::Width,
+                value: width,
+                editable: Editability::Editable,
+            });
+            if kind != FeatureKind::ThroughSlot {
+                parameters.push(FeatureParameter {
+                    name: Parameter::Length,
+                    value: length,
+                    editable: Editability::Editable,
+                });
+            }
+        }
+        Profile::Polygon { .. } => {
+            let (width, length) = polygon_extents(&corners, normal);
+            parameters.push(FeatureParameter {
+                name: Parameter::Width,
+                value: width,
+                editable: Editability::NotEditable(NotEditableReason::NotRectangular),
+            });
             parameters.push(FeatureParameter {
                 name: Parameter::Length,
                 value: length,
-                editable: Editability::Editable,
+                editable: Editability::NotEditable(NotEditableReason::NotRectangular),
             });
         }
     }
@@ -309,7 +323,7 @@ fn read_base(context: &Context<'_>, base: FaceId) -> Read {
     faces.push(base);
     faces.compact_sort_unstable_by_key(|f| f.index());
     Ok(Ok(FeatureReading {
-        seed: base,
+        seed,
         kind,
         deletable: context.deletable(&faces),
         feature: Feature::Prismatic(PrismaticFeature {
@@ -338,6 +352,110 @@ fn read_base(context: &Context<'_>, base: FaceId) -> Read {
 /// concave (it lies outside `a`'s plane, inside `b`'s).
 fn beside(middle: Point3, a: Vec3, b: Vec3, step: f64) -> Result<Point3, OperationsError> {
     Ok(middle + (a - b).normalize()? * step)
+}
+
+/// A point strictly inside the simple polygon `corners` on the plane square
+/// to `normal`, or `None` when none can be placed clear of every edge by
+/// `tol`. Tries the vertex average first (exact for convex outlines), then
+/// ear-triangle centroids for non-convex L- or U-shaped profiles.
+fn interior_point(corners: &[Point3], normal: Vec3, tol: f64) -> Option<Point3> {
+    let n = corners.len();
+    if n < 3 {
+        return None;
+    }
+    let origin = corners[0];
+    let u = (corners[1] - origin).normalize().ok()?;
+    let v = normal.cross(u);
+    let project = |p: Point3| -> (f64, f64) {
+        let d = p - origin;
+        (d.dot(u), d.dot(v))
+    };
+    let pts: Vec<(f64, f64)> = corners.iter().map(|&p| project(p)).collect();
+    let mut signed_area = 0.0;
+    for i in 0..n {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[(i + 1) % n];
+        signed_area += x0 * y1 - x1 * y0;
+    }
+    if signed_area.abs() <= tol * tol {
+        return None;
+    }
+    let winding = signed_area.signum();
+    let dist_seg_sq = |p: (f64, f64), a: (f64, f64), b: (f64, f64)| -> f64 {
+        let (abx, aby) = (b.0 - a.0, b.1 - a.1);
+        let len2 = abx * abx + aby * aby;
+        if len2 <= 0.0 {
+            return (p.0 - a.0).hypot(p.1 - a.1).powi(2);
+        }
+        let t = (((p.0 - a.0) * abx + (p.1 - a.1) * aby) / len2).clamp(0.0, 1.0);
+        let (qx, qy) = (a.0 + t * abx, a.1 + t * aby);
+        (p.0 - qx) * (p.0 - qx) + (p.1 - qy) * (p.1 - qy)
+    };
+    let strictly_inside = |p: (f64, f64)| -> bool {
+        let mut inside = false;
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            if dist_seg_sq(p, a, b) <= tol * tol {
+                return false;
+            }
+            if (a.1 > p.1) != (b.1 > p.1) {
+                let x_int = a.0 + (p.1 - a.1) * (b.0 - a.0) / (b.1 - a.1);
+                if p.0 < x_int {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    };
+    let lift = |p: (f64, f64)| origin + u * p.0 + v * p.1;
+    let avg = (
+        pts.iter().map(|p| p.0).sum::<f64>() / n as f64,
+        pts.iter().map(|p| p.1).sum::<f64>() / n as f64,
+    );
+    if strictly_inside(avg) {
+        return Some(lift(avg));
+    }
+    for i in 0..n {
+        let a = pts[(i + n - 1) % n];
+        let b = pts[i];
+        let c = pts[(i + 1) % n];
+        let cross = (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0);
+        if cross * winding <= tol * tol {
+            continue;
+        }
+        let mid = ((a.0 + b.0 + c.0) / 3.0, (a.1 + b.1 + c.1) / 3.0);
+        if strictly_inside(mid) {
+            return Some(lift(mid));
+        }
+    }
+    None
+}
+
+/// Axis-aligned extents of a non-rectangular polygon along its first edge
+/// and the perpendicular in-plane direction, for read-only reporting.
+fn polygon_extents(corners: &[Point3], normal: Vec3) -> (f64, f64) {
+    let Some(u) = corners
+        .get(1)
+        .and_then(|&b| (b - corners[0]).normalize().ok())
+    else {
+        return (0.0, 0.0);
+    };
+    let v = normal.cross(u);
+    let (mut umin, mut umax) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut vmin, mut vmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &c in corners {
+        let d = c - corners[0];
+        let x = d.dot(u);
+        let y = d.dot(v);
+        umin = umin.min(x);
+        umax = umax.max(x);
+        vmin = vmin.min(y);
+        vmax = vmax.max(y);
+    }
+    let a = (umax - umin).max(0.0);
+    let b = (vmax - vmin).max(0.0);
+    (a.min(b), a.max(b))
 }
 
 /// The rectangle `corners` make, if they make one. A slot's length runs

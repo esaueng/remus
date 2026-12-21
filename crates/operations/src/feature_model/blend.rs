@@ -48,10 +48,14 @@ fn from_cluster(context: &Context<'_>, seed: FaceId, cluster: &BlendCluster) -> 
     let mut deviation: f64 = 0.0;
     let mut tier = BlendFaceTier::Recognized;
     let mut sources = BTreeSet::new();
+    let mut any_bounded = false;
     for &m in &members {
         let Some(other) = cluster.members.get(m) else {
             continue;
         };
+        if other.form.is_bounded() {
+            any_bounded = true;
+        }
         faces.extend(other.faces.iter().copied());
         supports.extend(other.root_supports.iter().copied());
         let bound = match other.form {
@@ -104,7 +108,7 @@ fn from_cluster(context: &Context<'_>, seed: FaceId, cluster: &BlendCluster) -> 
             radius: member.radius,
             supports: supports.into_iter().collect(),
             convexity: member.convexity,
-            bounded: false,
+            bounded: any_bounded,
         }),
         parameters: vec![FeatureParameter {
             name: if chamfer {

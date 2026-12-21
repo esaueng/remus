@@ -149,8 +149,10 @@ pub struct FeatureEditResult {
     pub reading: FeatureReading,
 }
 
-/// Relative volume agreement the edit checks hold results to.
-const VOLUME_TOLERANCE: f64 = 1e-6;
+/// Relative volume tolerance against the feature's closed-form volume.
+const FEATURE_VOLUME_TOLERANCE: f64 = 1e-4;
+/// Relative measurement floor against the whole part's volume.
+const PART_VOLUME_FLOOR: f64 = 1e-11;
 
 /// Deflection the volume and mesh checks read at.
 const DEFLECTION: f64 = 0.01;
@@ -198,7 +200,7 @@ pub fn edit_feature(
         let copied = crate::copy::copy_solid_between_with_entity_map(&work, topo, built.solid)?;
         let evolution = built
             .evolution
-            .map(|evolution| carried(evolution, &copied.face_map))
+            .map(|evolution| carried(evolution, |index| copied.face_map.get(&index).copied()))
             .transpose()?;
         Ok(FeatureEditResult {
             solid: copied.solid,
@@ -209,12 +211,12 @@ pub fn edit_feature(
 }
 
 /// `evolution` with its result faces carried to their copies.
-fn carried<S: std::hash::BuildHasher>(
+fn carried(
     evolution: EvolutionMap,
-    faces: &std::collections::HashMap<usize, FaceId, S>,
+    lookup: impl Fn(usize) -> Option<FaceId>,
 ) -> Result<EvolutionMap, OperationsError> {
     let image = |index: usize| -> Result<usize, OperationsError> {
-        faces.get(&index).map(|face| face.index()).ok_or_else(|| {
+        lookup(index).map(FaceId::index).ok_or_else(|| {
             FeatureEditError::CheckFailed {
                 edit: "copy back",
                 reason: format!("result face {index} was not copied out"),
@@ -288,10 +290,11 @@ fn delete(
         .into());
     }
     let result = delete_faces(topo, solid, &reading.faces)?;
+    let quality = reading.quality.clone();
     Ok(FeatureEditResult {
         solid: result.solid,
         route: FeatureEditRoute::DeleteFaces(result.route),
-        quality: FeatureQuality::Exact,
+        quality,
         evolution: Some(result.evolution),
         reading,
     })
@@ -595,6 +598,60 @@ impl Movable<'_> {
         }
     }
 
+    /// Boundary probes (opening and, for through features, exit) that must
+    /// read on the expected side of the host solid before and after placing
+    /// the feature at `translation`.
+    fn boundary_probes(
+        self,
+        probe: Point3,
+        translation: Vec3,
+    ) -> Vec<(Point3, PointClassification)> {
+        match self {
+            Self::Axial(axial) => {
+                let widest = axial
+                    .stages
+                    .iter()
+                    .map(|stage| stage.form.entry_radius().max(stage.form.exit_radius()))
+                    .fold(0.0, f64::max);
+                let reach = (0.1 * widest).max(1e3 * tolerance());
+                let open_side = match axial.sense {
+                    MaterialSense::Remove => PointClassification::Outside,
+                    MaterialSense::Add => PointClassification::Inside,
+                };
+                let mut out = vec![(
+                    axial.origin + translation - axial.direction * (0.5 * reach),
+                    open_side,
+                )];
+                if axial.through && axial.sense == MaterialSense::Remove {
+                    let depth = axial.stages.last().map_or(0.0, |s| s.depths[1]);
+                    out.push((
+                        axial.origin + translation + axial.direction * (depth + 0.5 * reach),
+                        PointClassification::Outside,
+                    ));
+                }
+                out
+            }
+            Self::Prismatic(prismatic) => {
+                let corners = &prismatic.outline;
+                let n = corners.len();
+                let shortest = (0..n)
+                    .map(|i| (corners[(i + 1) % n] - corners[i]).length())
+                    .fold(f64::INFINITY, f64::min);
+                let reach = (0.1 * shortest.min(prismatic.extent)).max(1e3 * tolerance());
+                let (up, sign, expected) = match prismatic.sense {
+                    MaterialSense::Remove => {
+                        (-prismatic.direction, 1.0, PointClassification::Outside)
+                    }
+                    MaterialSense::Add => (prismatic.direction, -1.0, PointClassification::Inside),
+                };
+                vec![(
+                    probe + translation + up * (sign * (0.5 * prismatic.extent + 0.5 * reach)),
+                    expected,
+                )]
+            }
+        }
+    }
+
     /// The solids whose union is the feature's volume carried by
     /// `translation`, each reaching a little past every face that opens
     /// onto air or the host.
@@ -666,6 +723,7 @@ fn move_feature(
     if !agrees(
         closed_volume,
         source_volume - sign * feature_volume,
+        feature_volume,
         source_volume,
     ) {
         return Err(FeatureEditError::CheckFailed {
@@ -690,11 +748,13 @@ fn move_feature(
         }
         .into());
     }
+    let boundary = shape.boundary_probes(probe, translation);
+    check_boundary_probes(topo, deleted.solid, &boundary, reading.kind.as_str(), 0)?;
     let tools = shape.tools(topo, translation)?;
     let moved = apply(topo, deleted.solid, shape.sense(), &tools)?;
     check_result(topo, moved, edit)?;
     let moved_volume = crate::measure::solid_volume(topo, moved, DEFLECTION)?;
-    if !agrees(moved_volume, source_volume, source_volume) {
+    if !agrees(moved_volume, source_volume, feature_volume, source_volume) {
         return Err(FeatureEditError::Collision {
             kind: reading.kind.as_str(),
             instance: 0,
@@ -704,6 +764,7 @@ fn move_feature(
         }
         .into());
     }
+    check_boundary_probes(topo, moved, &boundary, reading.kind.as_str(), 0)?;
     if classify_one(topo, moved, target)? != expected_after {
         return Err(FeatureEditError::CheckFailed {
             edit,
@@ -772,11 +833,13 @@ fn copy_feature(
             }
             .into());
         }
+        let boundary = shape.boundary_probes(probe, translation);
+        check_boundary_probes(topo, current, &boundary, reading.kind.as_str(), instance)?;
         let tools = shape.tools(topo, translation)?;
         current = apply(topo, current, shape.sense(), &tools)?;
         let volume = crate::measure::solid_volume(topo, current, DEFLECTION)?;
         let expected = source_volume + sign * feature_volume * instance as f64;
-        if !agrees(volume, expected, source_volume) {
+        if !agrees(volume, expected, feature_volume, source_volume) {
             return Err(FeatureEditError::Collision {
                 kind: reading.kind.as_str(),
                 instance,
@@ -786,6 +849,7 @@ fn copy_feature(
             }
             .into());
         }
+        check_boundary_probes(topo, current, &boundary, reading.kind.as_str(), instance)?;
     }
     check_result(topo, current, edit)?;
     let mut points = vec![probe];
@@ -836,8 +900,36 @@ fn classify_one(
     )
 }
 
-fn agrees(value: f64, expected: f64, scale: f64) -> bool {
-    (value - expected).abs() <= VOLUME_TOLERANCE * scale.abs().max(expected.abs()).max(1.0)
+fn check_boundary_probes(
+    topo: &Topology,
+    solid: SolidId,
+    probes: &[(Point3, PointClassification)],
+    kind: &'static str,
+    instance: usize,
+) -> Result<(), OperationsError> {
+    if probes.is_empty() {
+        return Ok(());
+    }
+    let points: Vec<Point3> = probes.iter().map(|&(p, _)| p).collect();
+    let classes = crate::classify::classify_points(topo, solid, &points, DEFLECTION, tolerance())?;
+    for (&(point, expected), &got) in probes.iter().zip(&classes) {
+        if got != expected {
+            return Err(FeatureEditError::Collision {
+                kind,
+                instance,
+                reason: format!("the boundary probe {point:?} reads {got:?}, not {expected:?}"),
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn agrees(value: f64, expected: f64, feature_volume: f64, part_volume: f64) -> bool {
+    let tol = (FEATURE_VOLUME_TOLERANCE * feature_volume.abs())
+        .max(PART_VOLUME_FLOOR * part_volume.abs().max(expected.abs()))
+        .max(1e-9);
+    (value - expected).abs() <= tol
 }
 
 /// Cut or fuse each tool in turn.
