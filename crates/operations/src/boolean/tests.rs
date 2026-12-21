@@ -9069,6 +9069,80 @@ fn overlapping_components_are_not_disjoint() {
     );
 }
 
+/// A hollow box (outer faces and cavity) with a ball at `ball` of radius
+/// `r`, as the outer-shell components and the cavity's faces.
+fn hollow_box_and_ball(
+    topo: &mut Topology,
+    cavity: ([f64; 3], f64),
+    ball: ([f64; 3], f64),
+) -> (Vec<Vec<FaceId>>, Vec<Vec<FaceId>>) {
+    use remus_math::mat::Mat4;
+    use remus_topology::explorer::solid_faces;
+
+    let outer = crate::primitives::make_box(topo, 20.0, 20.0, 20.0).unwrap();
+    let sphere = |topo: &mut Topology, (c, r): ([f64; 3], f64)| {
+        let s = crate::primitives::make_sphere(topo, r, 16).unwrap();
+        crate::transform::transform_solid(topo, s, &Mat4::translation(c[0], c[1], c[2])).unwrap();
+        s
+    };
+    let void = sphere(topo, cavity);
+    let island = sphere(topo, ball);
+    let comps = [outer, island]
+        .iter()
+        .map(|&s| solid_faces(topo, s).unwrap())
+        .collect();
+    (comps, vec![solid_faces(topo, void).unwrap()])
+}
+
+/// A piece nested in another's outer surface but floating in one of the
+/// solid's cavities is a separate lump (brep-conformance `separate-islands`).
+#[test]
+fn piece_floating_in_a_cavity_is_disjoint() {
+    let mut topo = Topology::new();
+    let (comps, voids) =
+        hollow_box_and_ball(&mut topo, ([10.0; 3], 6.0), ([11.0, 10.5, 10.0], 3.0));
+    assert!(!super::components_are_disjoint_pieces(&topo, &comps));
+    assert!(super::components_are_disjoint_pieces_around(
+        &topo, &comps, &voids
+    ));
+}
+
+/// A cavity elsewhere does not make a buried piece a lump: the piece sits in
+/// material, not in the cavity's air.
+#[test]
+fn piece_buried_beside_a_cavity_is_not_disjoint() {
+    let mut topo = Topology::new();
+    let (comps, voids) = hollow_box_and_ball(&mut topo, ([6.0; 3], 3.0), ([14.0; 3], 2.0));
+    assert!(!super::components_are_disjoint_pieces_around(
+        &topo, &comps, &voids
+    ));
+}
+
+/// A piece crossing the cavity's wall straddles air and material.
+#[test]
+fn piece_crossing_a_cavity_wall_is_not_disjoint() {
+    let mut topo = Topology::new();
+    let (comps, voids) =
+        hollow_box_and_ball(&mut topo, ([10.0; 3], 5.0), ([14.0, 10.0, 10.0], 2.0));
+    assert!(!super::components_are_disjoint_pieces_around(
+        &topo, &comps, &voids
+    ));
+}
+
+/// A piece in a cavity, nearer its wall than the chord error, is refused:
+/// parity against the chord mesh cannot be trusted there.
+#[test]
+fn piece_hugging_a_cavity_wall_is_refused() {
+    let mut topo = Topology::new();
+    // Gap 1e-3 between the ball and the wall; the meshes' chord error is
+    // about 0.17 here.
+    let (comps, voids) =
+        hollow_box_and_ball(&mut topo, ([10.0; 3], 6.0), ([13.999, 10.0, 10.0], 2.0));
+    assert!(!super::components_are_disjoint_pieces_around(
+        &topo, &comps, &voids
+    ));
+}
+
 /// Multi-region Euler acceptance must tolerate genus per piece.
 ///
 /// `euler_balanced` used to compare against a fixed bound of 2, i.e. it assumed

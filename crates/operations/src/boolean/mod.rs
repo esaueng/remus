@@ -2253,7 +2253,11 @@ fn finish_boolean(
                         inner_wire_count,
                         i64::try_from(components).unwrap_or(i64::MAX),
                     )
-                    && components_are_disjoint_pieces(topo, &components_vec)
+                    && components_are_disjoint_pieces_around(
+                        topo,
+                        &components_vec,
+                        &void_face_sets(topo, result),
+                    )
                     && cut_safe
                     && intersect_safe
                     // Reuse the `closed_manifold` computed above: nothing between
@@ -7136,6 +7140,34 @@ fn any_vertex_of_except(topo: &Topology, faces: &[FaceId], exclude: &[Point3]) -
 }
 
 fn components_are_disjoint_pieces(topo: &Topology, components: &[Vec<FaceId>]) -> bool {
+    components_are_disjoint_pieces_around(topo, components, &[])
+}
+
+/// The faces of each cavity (inner) shell of `solid`, one list per shell.
+fn void_face_sets(topo: &Topology, solid: SolidId) -> Vec<Vec<FaceId>> {
+    let Ok(data) = topo.solid(solid) else {
+        return Vec::new();
+    };
+    data.inner_shells()
+        .iter()
+        .filter_map(|&shell| topo.shell(shell).ok().map(|sh| sh.faces().to_vec()))
+        .collect()
+}
+
+/// [`components_are_disjoint_pieces`] for the outer shell's components of a
+/// solid whose cavity shells are `voids`.
+///
+/// A component nested inside another's outer surface is then a separate lump
+/// only when it lies in one of the solid's cavities (an island floating in a
+/// void): its surface must cross no cavity surface, and a probe on it, clear
+/// of every surface read by more than the meshes' chord error, must be
+/// enclosed by the enclosing piece and an odd number of cavities, so that it
+/// stands in air. Without cavities the answer is the plain one, bit for bit.
+fn components_are_disjoint_pieces_around(
+    topo: &Topology,
+    components: &[Vec<FaceId>],
+    voids: &[Vec<FaceId>],
+) -> bool {
     let Some(aabbs): Option<Vec<(Point3, Point3)>> = components
         .iter()
         .map(|component| {
@@ -7315,7 +7347,199 @@ fn components_are_disjoint_pieces(topo: &Topology, components: &[Vec<FaceId>]) -
             };
             match triangles_enclose_points(outer_triangles, &[probe]).as_deref() {
                 Some([false]) => {}
+                Some([true]) if !voids.is_empty() => {
+                    let (min, max) = aabbs[outer];
+                    let outer_deflection = (((max.x() - min.x()).powi(2)
+                        + (max.y() - min.y()).powi(2)
+                        + (max.z() - min.z()).powi(2))
+                    .sqrt()
+                        / 200.0)
+                        .max(1e-4);
+                    if !nested_in_a_void(
+                        topo,
+                        &components[inner],
+                        aabbs[inner],
+                        outer_triangles,
+                        outer_deflection,
+                        voids,
+                    ) {
+                        return false;
+                    }
+                }
                 _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Whether `inner`, a closed component enclosed by `outer_triangles` (the mesh
+/// of another component of the same outer shell, at chord error
+/// `outer_deflection`), lies in air: inside one of the solid's cavities
+/// `voids`, apart from all of them.
+///
+/// Each cavity whose box meets `inner`'s is meshed, as `inner` is, at a
+/// relative chord error, and the two meshes must lie farther apart than their
+/// chord errors together: the surfaces they stand for are then apart too, so
+/// `inner` lies wholly on one side of every cavity. A first reading that
+/// cannot show this is read once more at a quarter of the chord error. A
+/// vertex of `inner` clear of every mesh by more than its chord error is
+/// then read by ray parity against the enclosing piece and every cavity: in
+/// air when it is enclosed an even number of times. A mesh that cannot be
+/// built, a pair that is not shown apart, or no clear probe answers `false`.
+fn nested_in_a_void(
+    topo: &Topology,
+    inner: &[FaceId],
+    inner_box: (Point3, Point3),
+    outer_triangles: &[[Point3; 3]],
+    outer_deflection: f64,
+    voids: &[Vec<FaceId>],
+) -> bool {
+    let eps = COMPONENT_OVERLAP_MARGIN_MM;
+    let deflection_for = |(min, max): (Point3, Point3)| {
+        let diagonal = ((max.x() - min.x()).powi(2)
+            + (max.y() - min.y()).powi(2)
+            + (max.z() - min.z()).powi(2))
+        .sqrt();
+        (diagonal / 200.0).max(1e-4)
+    };
+    let meets = |a: (Point3, Point3), b: (Point3, Point3)| {
+        a.0.x() <= b.1.x() + eps
+            && a.1.x() + eps >= b.0.x()
+            && a.0.y() <= b.1.y() + eps
+            && a.1.y() + eps >= b.0.y()
+            && a.0.z() <= b.1.z() + eps
+            && a.1.z() + eps >= b.0.z()
+    };
+    let mut near: Vec<(&[FaceId], (Point3, Point3))> = Vec::new();
+    for void in voids {
+        let Ok(void_box) = crate::measure::conservative_face_set_bounding_box(topo, void)
+            .map(|aabb| (aabb.min, aabb.max))
+        else {
+            return false;
+        };
+        if meets(void_box, inner_box) {
+            near.push((void, void_box));
+        }
+    }
+    if near.is_empty() {
+        return false;
+    }
+    let inner_base = deflection_for(inner_box);
+    'levels: for refinement in [1.0, 4.0] {
+        let inner_deflection = inner_base / refinement;
+        let Some(inner_triangles) = component_triangles(topo, inner, inner_deflection) else {
+            return false;
+        };
+        let mut cavities: Vec<(Vec<[Point3; 3]>, f64)> = Vec::with_capacity(near.len());
+        for &(void, void_box) in &near {
+            let deflection = deflection_for(void_box) / refinement;
+            let Some(triangles) = component_triangles(topo, void, deflection) else {
+                return false;
+            };
+            if !meshes_apart(
+                &inner_triangles,
+                &triangles,
+                inner_deflection + deflection + eps,
+            ) {
+                continue 'levels;
+            }
+            cavities.push((triangles, deflection));
+        }
+        let clear_of = |p: Point3, triangles: &[[Point3; 3]], reach: f64| {
+            triangles.iter().all(|&[a, b, c]| {
+                (crate::triangle_intersection::closest_point_on_triangle(p, a, b, c) - p).length()
+                    > reach + eps
+            })
+        };
+        // Any vertex of `inner` will do once it is clear: `inner` lies apart
+        // from every surface read here, so all of it is in one region.
+        let Some(probe) = component_vertices(topo, inner).into_iter().find(|&p| {
+            clear_of(p, outer_triangles, outer_deflection)
+                && cavities
+                    .iter()
+                    .all(|(mesh, deflection)| clear_of(p, mesh, *deflection))
+        }) else {
+            return false;
+        };
+        let mut enclosures = 0usize;
+        for mesh in
+            std::iter::once(outer_triangles).chain(cavities.iter().map(|(m, _)| m.as_slice()))
+        {
+            match triangles_enclose_points(mesh, &[probe]).as_deref() {
+                Some([true]) => enclosures += 1,
+                Some([false]) => {}
+                _ => return false,
+            }
+        }
+        return enclosures.is_multiple_of(2);
+    }
+    false
+}
+
+/// The vertices of the outer wires of `faces`, in wire order.
+fn component_vertices(topo: &Topology, faces: &[FaceId]) -> Vec<Point3> {
+    let mut points = Vec::new();
+    for &fid in faces {
+        let Ok(face) = topo.face(fid) else { continue };
+        let Ok(wire) = topo.wire(face.outer_wire()) else {
+            continue;
+        };
+        for oe in wire.edges() {
+            if let Ok(v) = topo.edge(oe.edge()).and_then(|e| topo.vertex(e.start())) {
+                points.push(v.point());
+            }
+        }
+    }
+    points
+}
+
+/// Whether two triangle meshes lie farther apart than `clearance`: every
+/// pair of triangles whose boxes, grown by it, meet is checked by the least
+/// distance between them (vertex to triangle both ways, edge to edge), and a
+/// crossing pair is never apart. Past the triangle-test budget, `false`.
+fn meshes_apart(a: &[[Point3; 3]], b: &[[Point3; 3]], clearance: f64) -> bool {
+    use remus_math::aabb::Aabb3;
+    let boxed: Vec<(usize, Aabb3)> = b
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (i, Aabb3::from_points(*t)))
+        .collect();
+    let tree = remus_math::bvh::Bvh::build(&boxed);
+    let mut hits = Vec::new();
+    let mut tests = 0usize;
+    // A gap that is NaN is never past the clearance.
+    let not_beyond =
+        |gap: f64, clearance: f64| gap.partial_cmp(&clearance) != Some(std::cmp::Ordering::Greater);
+    for &ta in a {
+        tree.query_overlap_into(&Aabb3::from_points(ta).expanded(clearance), &mut hits);
+        for &i in &hits {
+            tests += 1;
+            if tests > MAX_COMPONENT_TRIANGLE_TESTS {
+                return false;
+            }
+            let tb = b[i];
+            if crate::triangle_intersection::triangles_cross(ta, tb, 0.0, 0.0) {
+                return false;
+            }
+            let vertex_gap = |p: Point3, [x, y, z]: [Point3; 3]| {
+                (crate::triangle_intersection::closest_point_on_triangle(p, x, y, z) - p).length()
+            };
+            let near_vertex = ta.iter().any(|&p| not_beyond(vertex_gap(p, tb), clearance))
+                || tb.iter().any(|&p| not_beyond(vertex_gap(p, ta), clearance));
+            let near_edges = (0..3).any(|j| {
+                (0..3).any(|k| {
+                    let (d, _, _) = remus_geometry::extrema::segment_segment_distance(
+                        ta[j],
+                        ta[(j + 1) % 3],
+                        tb[k],
+                        tb[(k + 1) % 3],
+                    );
+                    not_beyond(d, clearance)
+                })
+            });
+            if near_vertex || near_edges {
+                return false;
             }
         }
     }
