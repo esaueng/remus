@@ -2628,7 +2628,7 @@ pub fn fillet_cascade(
                 // IDs. Commit only the independent result and its remapped history.
                 return independent_fillet(topo, &|t| {
                     t.face_mut(roof)?.set_surface(plane.clone());
-                    for id in rims {
+                    for &id in &rims {
                         let uses: Vec<_> = t
                             .pcurves_for_edge(id)
                             .into_iter()
@@ -2638,8 +2638,10 @@ pub fn fillet_cascade(
                             t.remove_pcurve_oriented(id, face, forward)?;
                         }
                         let edge = t.edge_mut(id)?;
-                        edge.set_curve(EdgeCurve::Line);
-                        edge.set_trim(None);
+                        if !matches!(edge.curve(), EdgeCurve::Line) {
+                            edge.set_curve(EdgeCurve::Line);
+                            edge.set_trim(None);
+                        }
                     }
                     fillet_cascade_attempts(t, solid, &edges[..1], radius)
                 });
@@ -2949,22 +2951,29 @@ pub fn fillet_cascade_radii(
     })
 }
 
-/// A complete bicubic Bézier graph can be an affine map. In that case
+/// A complete Bézier graph can be an affine map. In that case
 /// walking the spline as a curved support fits a different runout on each
 /// end plane. Qualify the whole control net and its four parameter edges
 /// before using the same circular section as for a planar polyhedron.
+///
+/// The net may have any degree in either direction (a bicubic height field,
+/// or the bilinear patch a STEP file writes for a flat roof); its sides are
+/// its four rims, each the matching NURBS row or a straight line between its
+/// corners (within the corner vertices' tolerances).
 #[cfg(not(target_arch = "wasm32"))]
 fn affine_fillet_support(
     t: &Topology,
     solid: SolidId,
     edges: &[EdgeId],
-) -> Option<(FaceId, FaceSurface, [EdgeId; 4])> {
+) -> Option<(FaceId, FaceSurface, Vec<EdgeId>)> {
     use remus_math::{tolerance::Tolerance, vec::Point3};
     use remus_topology::explorer::solid_faces;
 
     let &seed = edges.first()?;
-    if !matches!(t.edge(seed).ok()?.curve(), EdgeCurve::NurbsCurve(_))
-        || edges.iter().any(|&id| id != seed)
+    if !matches!(
+        t.edge(seed).ok()?.curve(),
+        EdgeCurve::NurbsCurve(_) | EdgeCurve::Line
+    ) || edges.iter().any(|&id| id != seed)
         || !t.solid(solid).ok()?.inner_shells().is_empty()
     {
         return None;
@@ -2986,11 +2995,17 @@ fn affine_fillet_support(
         }
     }
     let (fid, s) = roof?;
-    let knots = [0., 0., 0., 0., 1., 1., 1., 1.];
-    if s.degree_u() != 3
-        || s.degree_v() != 3
-        || s.knots_u() != knots
-        || s.knots_v() != knots
+    let (du, dv) = (s.degree_u(), s.degree_v());
+    let bezier = |degree: usize| -> Vec<f64> {
+        std::iter::repeat_n(0., degree + 1)
+            .chain(std::iter::repeat_n(1., degree + 1))
+            .collect()
+    };
+    let (knots_u, knots_v) = (bezier(du), bezier(dv));
+    if du == 0
+        || dv == 0
+        || s.knots_u() != knots_u
+        || s.knots_v() != knots_v
         || s.weights()
             .iter()
             .flatten()
@@ -3000,8 +3015,8 @@ fn affine_fillet_support(
     }
     let p = s.control_points();
     let origin = p[0][0];
-    let u = p[3][0] - origin;
-    let v = p[0][3] - origin;
+    let u = p[du][0] - origin;
+    let v = p[0][dv] - origin;
     let cross = u.cross(v);
     let span = u.length().max(v.length());
     if cross.length() <= Tolerance::new().linear * span {
@@ -3023,36 +3038,61 @@ fn affine_fillet_support(
     let bound = (local + storage).min(Tolerance::new().linear / 64.);
     for (i, row) in p.iter().enumerate() {
         for (j, &pole) in row.iter().enumerate() {
-            let gap = (pole - origin) - u * (i as f64 / 3.) - v * (j as f64 / 3.);
+            #[allow(clippy::cast_precision_loss)]
+            let gap = (pole - origin) - u * (i as f64 / du as f64) - v * (j as f64 / dv as f64);
             let error = gap.length();
             if !error.is_finite() || error > bound || (normal.dot(pole - zero) - d).abs() > bound {
                 return None;
             }
         }
     }
+    // The four rims as pole rows: v = 0, u = 1, v = 1, u = 0.
+    let rows: [Vec<Point3>; 4] = [
+        (0..=du).map(|i| p[i][0]).collect(),
+        (0..=dv).map(|j| p[du][j]).collect(),
+        (0..=du).map(|i| p[i][dv]).collect(),
+        (0..=dv).map(|j| p[0][j]).collect(),
+    ];
     let sides = t.wire(t.face(fid).ok()?.outer_wire()).ok()?.edges();
-    let mut rims = [seed; 4];
+    let mut rims = vec![seed; 4];
     let mut seen = [false; 4];
     if sides.len() != 4 {
         return None;
     }
     for side in sides {
         let edge = t.edge(side.edge()).ok()?;
-        let EdgeCurve::NurbsCurve(c) = edge.curve() else {
-            return None;
+        let start = t.vertex(edge.start()).ok()?;
+        let end = t.vertex(edge.end()).ok()?;
+        let rim = match edge.curve() {
+            EdgeCurve::NurbsCurve(c) => {
+                let poles = c.control_points();
+                if edge.trim() != Some((0., 1.))
+                    || c.knots() != bezier(c.degree())
+                    || c.weights().iter().any(|&w| w.to_bits() != 1_f64.to_bits())
+                    || Some(&start.point()) != poles.first()
+                    || Some(&end.point()) != poles.last()
+                {
+                    return None;
+                }
+                (0..4).find(|&k| rows[k].as_slice() == poles)?
+            }
+            // A straight side between a rim's two corners: the rim of an
+            // affine net is that segment.
+            EdgeCurve::Line => {
+                let near = |vertex: &remus_topology::vertex::Vertex, corner: Point3| {
+                    (vertex.point() - corner).length()
+                        <= vertex.tolerance().max(Tolerance::new().linear)
+                };
+                (0..4).find(|&k| {
+                    let (a, b) = (rows[k][0], rows[k][rows[k].len() - 1]);
+                    (near(start, a) && near(end, b)) || (near(start, b) && near(end, a))
+                })?
+            }
+            EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return None,
         };
-        let poles = c.control_points();
-        if edge.trim() != Some((0., 1.))
-            || c.degree() != 3
-            || c.knots() != knots
-            || c.weights().iter().any(|&w| w.to_bits() != 1_f64.to_bits())
-            || t.vertex(edge.start()).ok()?.point() != poles[0]
-            || t.vertex(edge.end()).ok()?.point() != poles[3]
-        {
-            return None;
-        }
-        let rim = (0..4)
-            .find(|&k| (0..4).all(|i| poles[i] == [p[i][0], p[3][i], p[i][3], p[0][i]][k]))?;
         if seen[rim] {
             return None;
         }

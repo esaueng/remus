@@ -838,8 +838,6 @@ fn boolean_compound_regions_once(
 const COINCIDENT_BOUNDARY_FLOOR_MM: f64 = 1e-6;
 /// Deterministic work limits for the disjoint-component narrow phase.
 const MAX_COMPONENT_NARROW_PHASE_PAIRS: usize = 32;
-const MAX_COMPONENT_TRIANGLES: usize = 100_000;
-const MAX_COMPONENT_TRIANGLE_TESTS: usize = 200_000;
 
 // WASM-compatible timer: `std::time::Instant` panics on wasm32 targets.
 #[cfg(not(target_arch = "wasm32"))]
@@ -862,6 +860,9 @@ pub(super) fn timer_elapsed_ms(_t: f64) -> f64 {
 pub(crate) use crate::polygon::sample_edge_curve;
 pub use crate::polygon::{face_polygon, wire_polygon, wire_polygon_closed_subloops};
 use crate::validate::COMPONENT_OVERLAP_MARGIN_MM;
+use crate::validate::island::{
+    MAX_COMPONENT_TRIANGLE_TESTS, component_triangles, stands_in_air, triangles_enclose_points,
+};
 use remus_math::det_hash::{DetHashMap as HashMap, DetHashSet as HashSet};
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -2253,7 +2254,11 @@ fn finish_boolean(
                         inner_wire_count,
                         i64::try_from(components).unwrap_or(i64::MAX),
                     )
-                    && components_are_disjoint_pieces(topo, &components_vec)
+                    && components_are_disjoint_pieces_around(
+                        topo,
+                        &components_vec,
+                        &void_face_sets(topo, result),
+                    )
                     && cut_safe
                     && intersect_safe
                     // Reuse the `closed_manifold` computed above: nothing between
@@ -7058,58 +7063,6 @@ fn component_material_probe(
     None
 }
 
-/// Trim-honouring triangles of one closed face component (B53): the
-/// shared-edge-pool face-set mesher, so a trimmed cone wall meshes its trimmed
-/// region rather than its parametric rectangle. `None` when the component
-/// cannot be tessellated or exceeds the narrow-phase triangle budget.
-fn component_triangles(
-    topo: &Topology,
-    faces: &[FaceId],
-    deflection: f64,
-) -> Option<Vec<[Point3; 3]>> {
-    let mesh = crate::tessellate::tessellate_closed_face_set(topo, faces, deflection).ok()?;
-    if mesh.indices.len() / 3 > MAX_COMPONENT_TRIANGLES || mesh.indices.is_empty() {
-        return None;
-    }
-    mesh.indices
-        .chunks_exact(3)
-        .map(|tri| {
-            Some([
-                *mesh.positions.get(tri[0] as usize)?,
-                *mesh.positions.get(tri[1] as usize)?,
-                *mesh.positions.get(tri[2] as usize)?,
-            ])
-        })
-        .collect()
-}
-
-/// Per-point ray parity against a closed triangle soup (the generic-direction
-/// ray of [`component_encloses_any_point`]): entry `k` is true when
-/// `points[k]` is enclosed.
-fn triangles_enclose_points(triangles: &[[Point3; 3]], points: &[Point3]) -> Option<Vec<bool>> {
-    let dir = Vec3::new(2.0_f64.sqrt(), 3.0_f64.sqrt(), 5.0_f64.sqrt())
-        .normalize()
-        .ok()?;
-    Some(
-        points
-            .iter()
-            .map(|&point| {
-                triangles
-                    .iter()
-                    .filter(|[a, b, c]| {
-                        remus_math::ray_triangle::watertight_ray_triangle_intersect(
-                            point, dir, *a, *b, *c,
-                        )
-                        .is_some_and(|hit| hit.t > 1e-9)
-                    })
-                    .count()
-                    % 2
-                    == 1
-            })
-            .collect(),
-    )
-}
-
 /// [`any_vertex_of`] skipping positions within tolerance of `exclude`.
 fn any_vertex_of_except(topo: &Topology, faces: &[FaceId], exclude: &[Point3]) -> Option<Point3> {
     let band = COMPONENT_OVERLAP_MARGIN_MM * 100.0;
@@ -7136,6 +7089,32 @@ fn any_vertex_of_except(topo: &Topology, faces: &[FaceId], exclude: &[Point3]) -
 }
 
 fn components_are_disjoint_pieces(topo: &Topology, components: &[Vec<FaceId>]) -> bool {
+    components_are_disjoint_pieces_around(topo, components, &[])
+}
+
+/// The faces of each cavity (inner) shell of `solid`, one list per shell.
+fn void_face_sets(topo: &Topology, solid: SolidId) -> Vec<Vec<FaceId>> {
+    let Ok(data) = topo.solid(solid) else {
+        return Vec::new();
+    };
+    data.inner_shells()
+        .iter()
+        .filter_map(|&shell| topo.shell(shell).ok().map(|sh| sh.faces().to_vec()))
+        .collect()
+}
+
+/// [`components_are_disjoint_pieces`] for the outer shell's components of a
+/// solid whose cavity shells are `voids`.
+///
+/// A component nested inside another's outer surface is then a separate lump
+/// only when it stands in air ([`stands_in_air`]): proven apart from every
+/// other component and cavity near it, and enclosed by an even number of
+/// them. Without cavities the answer is the plain one, bit for bit.
+fn components_are_disjoint_pieces_around(
+    topo: &Topology,
+    components: &[Vec<FaceId>],
+    voids: &[Vec<FaceId>],
+) -> bool {
     let Some(aabbs): Option<Vec<(Point3, Point3)>> = components
         .iter()
         .map(|component| {
@@ -7315,6 +7294,18 @@ fn components_are_disjoint_pieces(topo: &Topology, components: &[Vec<FaceId>]) -
             };
             match triangles_enclose_points(outer_triangles, &[probe]).as_deref() {
                 Some([false]) => {}
+                Some([true]) if !voids.is_empty() => {
+                    let others: Vec<&[FaceId]> = components
+                        .iter()
+                        .enumerate()
+                        .filter(|&(k, _)| k != inner)
+                        .map(|(_, faces)| faces.as_slice())
+                        .chain(voids.iter().map(Vec::as_slice))
+                        .collect();
+                    if !stands_in_air(topo, &components[inner], &others) {
+                        return false;
+                    }
+                }
                 _ => return false,
             }
         }
@@ -8560,6 +8551,8 @@ pub fn collect_face_signatures(
 
 #[cfg(test)]
 mod disjoint_witness_tests;
+#[cfg(test)]
+mod island_gate_tests;
 #[cfg(test)]
 mod local_cut_tests;
 #[cfg(test)]

@@ -627,7 +627,9 @@ pub(crate) fn polar_hull_overlap(topo: &Topology, a: &[FaceId], b: &[FaceId]) ->
 /// any inner-shell (cavity) face (containment is a cavity's defining property),
 /// and pairs where either component has genus above zero (a full hollow revolve
 /// stores its toroidal cavity wall as a second outer-shell component — the shape
-/// the historical higher-genus connectivity skip existed for). Whenever the
+/// the historical higher-genus connectivity skip existed for). A piece enclosed
+/// by another is a separate lump only when it stands in air in one of the
+/// solid's cavities ([`island::stands_in_air`]). Whenever the
 /// answer cannot be established the result is `true`, failing toward the
 /// historical "disconnected" report rather than blessing the unknown.
 fn outer_components_materially_overlap(
@@ -648,9 +650,13 @@ fn outer_components_materially_overlap(
 
     // (index into `components`, AABB, genus*2) for each outer-shell component.
     let mut boxes: Vec<(usize, remus_math::aabb::Aabb3, i64)> = Vec::new();
+    // Whether the solid has a cavity an outer component may float in.
+    let mut has_cavity = false;
     for (ci, comp) in components.iter().enumerate() {
         if !outer.is_outer(comp) {
-            continue; // cavity component — containment is expected
+            // A cavity component: containment is expected.
+            has_cavity = true;
+            continue;
         }
         let genus_2 = component_genus_2.get(ci).copied().unwrap_or(0);
         let mut pts: Vec<remus_math::vec::Point3> = Vec::new();
@@ -770,7 +776,23 @@ fn outer_components_materially_overlap(
                 return Ok(true);
             };
             match component_encloses_point(topo, &components[outer_ci], probe, deflection) {
-                Some(true) => return Ok(true),
+                // Inside the other's outer surface, the piece is a separate
+                // lump only when it stands in air: proven apart from every
+                // other closed surface of the solid (the other components and
+                // the cavities), so that no crossing is left to check, and
+                // enclosed by an even number of them.
+                Some(true) => {
+                    let others: Vec<&[FaceId]> = components
+                        .iter()
+                        .enumerate()
+                        .filter(|&(k, _)| k != inner_ci)
+                        .map(|(_, faces)| faces.as_slice())
+                        .collect();
+                    if has_cavity && island::stands_in_air(topo, &components[inner_ci], &others) {
+                        continue;
+                    }
+                    return Ok(true);
+                }
                 Some(false) => {}
                 None => return Ok(true),
             }
@@ -2957,6 +2979,7 @@ pub(crate) fn any_vertex_of(topo: &Topology, faces: &[FaceId]) -> Option<Point3>
 }
 
 mod cavity_placement;
+pub(crate) mod island;
 
 #[cfg(test)]
 mod tests;

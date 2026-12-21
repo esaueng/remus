@@ -481,6 +481,30 @@ fn edge_samples(topo: &Topology, edge: EdgeId) -> Result<Vec<Point3>, Operations
         .collect())
 }
 
+/// How far a face's vertices reach from the line through `point` along the
+/// unit `along`: the face's depth away from an edge there.
+fn face_depth(
+    topo: &Topology,
+    face: FaceId,
+    point: Point3,
+    along: Vec3,
+) -> Result<f64, OperationsError> {
+    let face_data = topo.face(face)?;
+    let mut depth = 0.0_f64;
+    for wire_id in
+        std::iter::once(face_data.outer_wire()).chain(face_data.inner_wires().iter().copied())
+    {
+        for oriented in topo.wire(wire_id)?.edges() {
+            let edge = topo.edge(oriented.edge())?;
+            for vertex in [edge.start(), edge.end()] {
+                let offset = topo.vertex(vertex)?.point() - point;
+                depth = depth.max((offset - along * offset.dot(along)).length());
+            }
+        }
+    }
+    Ok(depth)
+}
+
 fn face_vertex_span(topo: &Topology, face: FaceId) -> Result<f64, OperationsError> {
     let face_data = topo.face(face)?;
     let mut bounds: Option<(Point3, Point3)> = None;
@@ -912,13 +936,19 @@ impl<'a> ConcavityProbe<'a> {
             match classifier {
                 ProbeClassifier::Prepared(prepared) => {
                     let options = remus_check::classify::ClassifyOptions {
-                        tolerance: 1.0e-7,
+                        tolerance: CONCAVITY_CLASSIFY_TOLERANCE,
                         ..Default::default()
                     };
                     Ok(prepared.classify_point(point, &options)?.into())
                 }
                 ProbeClassifier::Unprepared | ProbeClassifier::OneShot => {
-                    crate::classify::classify_point(topo, solid, point, 0.01, 1.0e-7)
+                    crate::classify::classify_point(
+                        topo,
+                        solid,
+                        point,
+                        0.01,
+                        CONCAVITY_CLASSIFY_TOLERANCE,
+                    )
                 }
             }
         })
@@ -1012,7 +1042,7 @@ impl<'a> EdgeRelationContext<'a> {
         }
         let samples = sampled_normals(self.topo, &self.charts, edge, face_a, face_b)?;
         let options = remus_check::classify::ClassifyOptions {
-            tolerance: 1.0e-7,
+            tolerance: CONCAVITY_CLASSIFY_TOLERANCE,
             ..Default::default()
         };
         let concavity = edge_concavity_with_samples(
@@ -1027,6 +1057,9 @@ impl<'a> EdgeRelationContext<'a> {
         Ok((concavity, samples_normal_angle(&samples)))
     }
 }
+
+/// The on-boundary band of the classifications the concavity probes read.
+const CONCAVITY_CLASSIFY_TOLERANCE: f64 = 1.0e-7;
 
 /// Concavity of a non-self-seam edge from its already-sampled normals.
 ///
@@ -1066,6 +1099,80 @@ fn edge_concavity_with_samples(
         -inward_a + inward_b,
         -inward_a - inward_b,
     ];
+    let verdict = quadrant_verdict(point, quadrants, &mut classify)?;
+    if verdict != EdgeConcavity::Unknown {
+        return Ok(verdict);
+    }
+    // Where the faces nearly fold onto each other (a knife edge a fraction
+    // of a degree wide), the two offsets along the wedge's bisector,
+    // `±(inward_a + inward_b)`, shrink to `2 · probe · sin(θ/2)`: their
+    // points land within the classifier's tolerance of the edge and read as
+    // on the boundary. Only then, ask again with that pair taken out along
+    // the bisector, as far as the probe (or the reach that clears the
+    // classifier's tolerance, if farther) and never past a quarter of either
+    // face's extent, so each point stays between the faces it reads (inside
+    // the wedge, or in the air beyond its edge). The pair across the faces
+    // keeps its length. A nearly flat edge is not asked again: its short
+    // pair, `±(inward_a − inward_b)`, runs along the faces, and stretched it
+    // would cross them into whatever lies beyond (a wall beside a shallow
+    // ridge read the ridge concave). A decided verdict is never asked again.
+    if normal_a.dot(normal_b) >= 0.0 {
+        return Ok(EdgeConcavity::Unknown);
+    }
+    let Ok(along) = normal_a.cross(normal_b).normalize() else {
+        return Ok(EdgeConcavity::Unknown);
+    };
+    let depth =
+        face_depth(topo, face_a, point, along)?.min(face_depth(topo, face_b, point, along)?);
+    // Out along the bisector the wedge's half width grows as
+    // `|n_a + n_b| / 2` per unit: go at least far enough for it to clear the
+    // classifier's tolerance tenfold, so the verdict does not hang on the
+    // part's scale.
+    let opening = (normal_a + normal_b).length() * 0.5;
+    let clear = if opening > 0.0 {
+        10.0 * CONCAVITY_CLASSIFY_TOLERANCE / opening
+    } else {
+        f64::INFINITY
+    };
+    let reach = probe.max(clear).min(depth * 0.25);
+    // Only the bisector pair, `quadrants[0]` and `quadrants[3]`, is taken
+    // out. The pair across the faces, `±(inward_a − inward_b)`, is nearly
+    // `2 · probe` long on a fold; stretched to a reach far past the probe it
+    // would run square to the faces into whatever stands beside the wedge
+    // (a slot wall beside a fin read the fin concave). That pair still
+    // reaches about `probe` either side of the edge, so a probe wider than
+    // half the clearance to a wall beside the wedge still misreads it (a
+    // fin of half width `1e-5` with walls at `±0.01` reads concave at a
+    // probe of `0.01`); the first pass has the same limit on any wedge.
+    let mut stretched = quadrants;
+    let mut changed = false;
+    for index in [0, 3] {
+        let offset = &mut stretched[index];
+        if offset.length() >= 0.5 * reach {
+            continue;
+        }
+        match offset.normalize() {
+            Ok(direction) => {
+                *offset = direction * reach;
+                changed = true;
+            }
+            Err(_) => return Ok(EdgeConcavity::Unknown),
+        }
+    }
+    if !changed {
+        return Ok(EdgeConcavity::Unknown);
+    }
+    quadrant_verdict(point, stretched, &mut classify)
+}
+
+/// The concavity the four quadrant points about `point` read: one inside is
+/// convex, three concave, anything else (or a point on the boundary)
+/// unknown.
+fn quadrant_verdict(
+    point: Point3,
+    quadrants: [Vec3; 4],
+    classify: &mut impl FnMut(Point3) -> Result<PointClassification, OperationsError>,
+) -> Result<EdgeConcavity, OperationsError> {
     let mut inside = 0;
     for offset in quadrants {
         match classify(point + offset)? {

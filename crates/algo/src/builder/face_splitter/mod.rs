@@ -6204,6 +6204,29 @@ pub fn split_face_2d(
         log::debug!("split_face_2d: face {face_id:?} failed partition has no chart rescue");
         crate::gfa::note_unrescued_partition();
     }
+    // A cone lateral the established splitter returned nothing for, while a
+    // section not proved clear of it divides it and the wire builder threw a
+    // loop away, has no partition at all: the caller would keep the whole
+    // lateral and classify it by one point. A tilted plane cutting a closed
+    // ellipse round a pointed cone's apex lost both regions this way, and
+    // an intersection with a box holding all but the tip came back as the
+    // whole cone. Report it to the operation's gate. (The established
+    // result a cone keeps unreported above is a partition with pieces.)
+    // Only a section across the cone's parallels counts: a circle about the
+    // axis (a ball resting in the cone, touching it along a parallel) is the
+    // contact the whole lateral is rightly kept for.
+    if !spur
+        && parts.is_empty()
+        && discarded_loops
+        && !matches!(rescued, chart_arrangement::ChartSplit::Certified(_))
+        && let FaceSurface::Cone(cone) = &surface
+        && sections
+            .iter()
+            .any(|section| !is_cone_parallel(cone, &section.curve_3d, tol.linear))
+    {
+        log::debug!("split_face_2d: cone face {face_id:?} has no partition for its sections");
+        crate::gfa::note_unrescued_partition();
+    }
     Ok(parts)
 }
 
@@ -7387,6 +7410,42 @@ fn loops_cross(loops: &[Vec<Point2>]) -> bool {
         }
     }
     false
+}
+
+/// Whether `curve` runs along one of `cone`'s parallels: a circle centred
+/// on the axis in a plane square to it, or a positive-weight NURBS whose
+/// control points (and so, by the hull property, the whole curve) lie
+/// within `linear` of one height along the axis.
+fn is_cone_parallel(
+    cone: &remus_math::surfaces::ConicalSurface,
+    curve: &EdgeCurve,
+    linear: f64,
+) -> bool {
+    let axis = cone.axis();
+    match curve {
+        EdgeCurve::Circle(circle) => {
+            let offset = circle.center() - cone.apex();
+            let off_axis = offset - axis * offset.dot(axis);
+            let tilt = circle.normal().cross(axis).length() * circle.radius();
+            off_axis.length() <= linear && tilt <= linear
+        }
+        EdgeCurve::NurbsCurve(nurbs) => {
+            if !nurbs.weights().iter().all(|w| w.is_finite() && *w > 0.0) {
+                return false;
+            }
+            let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for point in nurbs.control_points() {
+                let height = (*point - cone.apex()).dot(axis);
+                low = low.min(height);
+                high = high.max(height);
+            }
+            high - low <= linear
+        }
+        EdgeCurve::Line
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

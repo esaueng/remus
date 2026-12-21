@@ -219,7 +219,7 @@ fn wrap_period(x: f64, (lo, hi): (f64, f64)) -> f64 {
 /// surface is the same point set a period away, so the step continues on the
 /// other side of the seam instead. Analytic supports are periodic in their
 /// own trigonometry and open NURBS are left alone.
-fn wrap_closed(surface: &dyn ParametricSurface, u: f64, v: f64) -> (f64, f64) {
+pub fn wrap_closed(surface: &dyn ParametricSurface, u: f64, v: f64) -> (f64, f64) {
     let Some(nurbs) = surface.as_nurbs() else {
         return (u, v);
     };

@@ -517,6 +517,10 @@ fn open_profile(split: bool, reflected: bool) {
     }
 }
 
+/// A box's upright corner rounded `rho`, then its front top edge rounded
+/// `r > rho`, with and without a loose copy of the top face in the arena:
+/// the copy changes nothing, and the front edge's chain, run on over the
+/// corner round's end onto the right top edge, takes `r` throughout.
 #[test]
 fn loose_cap_does_not_change_reordered_picked_edge() {
     picked_edge_with_loose_cap(false);
@@ -559,17 +563,27 @@ fn picked_edge_with_loose_cap(reflected: bool) {
         .unwrap();
     t.add_face(t.face(cap).unwrap().clone());
     let second = fillet_cascade(&mut t, body, &[seed], r).unwrap().solid;
-    // The large radius belongs on the front. Rebuilding the vertical
-    // corner carries its smaller radius around onto the right edge.
+    // The picked front edge's chain runs on over the corner round's end
+    // onto the right top edge, so both take the larger radius, as on a body
+    // whose corner round has no fillet history. The corner keeps its own.
+    // On each run's diagonal the arc of radius `r` lies `(1 − 1/√2) r` in
+    // along both faces: a tenth less is air, a tenth more material.
+    let depth = |radius: f64| radius * (1. - std::f64::consts::FRAC_1_SQRT_2);
+    let (outer, inner) = (0.9 * depth(r), 1.1 * depth(r));
+    let (corner_outer, corner_inner) = (0.9 * depth(rho), 1.1 * depth(rho));
     let probes = [
-        Point3::new(w / 2., 0.35, h - 0.35),
-        Point3::new(w - 0.35, d / 2., h - 0.35),
+        Point3::new(w / 2., outer, h - outer),
+        Point3::new(w / 2., inner, h - inner),
+        Point3::new(w - outer, d / 2., h - outer),
+        Point3::new(w - inner, d / 2., h - inner),
+        Point3::new(w - corner_outer, corner_outer, h / 4.),
+        Point3::new(w - corner_inner, corner_inner, h / 4.),
     ];
     for rounded in [first, second] {
         assert!(validate_solid(&t, rounded).unwrap().is_valid());
         assert_eq!(
             classify_points(&t, rounded, &probes, 0.01, 1e-7).unwrap(),
-            [Outside, Inside]
+            [Outside, Inside, Outside, Inside, Outside, Inside]
         );
     }
     assert!(

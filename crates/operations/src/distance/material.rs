@@ -11,6 +11,8 @@ use remus_topology::face::{Face, FaceSurface};
 use remus_topology::solid::SolidId;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod cavity;
+#[cfg(not(target_arch = "wasm32"))]
 mod convex;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod interference;
@@ -93,6 +95,11 @@ fn prepared_distance(
         Err(error) => {
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(hit) = convex::separated_pair(topo, (solid_a, a), (solid_b, b))? {
+                return Ok(hit);
+            }
+            // A ball floating in a spherical cavity of the other body.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(hit) = cavity::ball_in_cavity(topo, (solid_a, a), (solid_b, b))? {
                 return Ok(hit);
             }
             return Err(error);
