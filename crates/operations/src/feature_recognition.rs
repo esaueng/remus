@@ -30,7 +30,7 @@
     clippy::used_underscore_binding
 )]
 
-use remus_math::compact_sort::CompactSort;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use std::collections::{BTreeMap as HashMap, BTreeSet as HashSet};
 
 use remus_math::tolerance::Tolerance;
@@ -634,7 +634,7 @@ fn cylinder_faces_are_connected(fag: &FaceAdjacencyGraph, a_index: usize, b_inde
                 .filter(|node| node.surface_class == SurfaceClass::Planar)
                 .map(|_| *neighbor)
         })
-        .collect();
+        .collect_btree_set();
     neighbors(b_index).iter().any(|(neighbor, _)| {
         planar_a.contains(neighbor)
             && fag

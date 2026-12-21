@@ -9,6 +9,7 @@
 //! the result.
 
 use crate::boundary_evolution::CollectEntityMap;
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_geometry::convert::{CertifiedAffinePlane, certify_affine_nurbs_plane};
@@ -177,7 +178,7 @@ fn classify_affine_caps(
     }
     let solid_faces: BTreeSet<_> = remus_topology::explorer::solid_faces(topo, solid)?
         .into_iter()
-        .collect();
+        .collect_btree_set();
     if !solid_faces.contains(&band) || supports.iter().any(|face| !solid_faces.contains(face)) {
         return Ok(None);
     }
@@ -464,13 +465,13 @@ fn execute(
         .into_iter()
         .filter(|face| *face != plan.band)
         .map(remus_topology::arena::Id::index)
-        .collect();
+        .collect_btree_set();
     let result_faces: BTreeSet<_> =
         remus_topology::explorer::solid_faces(topo, reconstructed.solid)?
             .into_iter()
-            .collect();
-    if ordered_face_map.keys().copied().collect::<BTreeSet<_>>() != expected_sources
-        || ordered_face_map.values().copied().collect::<BTreeSet<_>>() != result_faces
+            .collect_btree_set();
+    if ordered_face_map.keys().copied().collect_btree_set() != expected_sources
+        || ordered_face_map.values().copied().collect_btree_set() != result_faces
     {
         return Err(reconstruction(
             "affine NURBS cap reconstruction face history is not a complete bijection",

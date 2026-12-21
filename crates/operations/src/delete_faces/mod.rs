@@ -50,6 +50,7 @@ mod closure;
 mod tests;
 mod witness;
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::BTreeSet;
 
 use remus_topology::Topology;
@@ -291,12 +292,12 @@ fn validate_selection(
         .faces()
         .iter()
         .copied()
-        .collect();
+        .collect_btree_set();
     let mut cavity: BTreeSet<FaceId> = BTreeSet::new();
     for &shell in data.inner_shells() {
         cavity.extend(topo.shell(shell)?.faces().iter().copied());
     }
-    let selected: BTreeSet<FaceId> = faces.iter().copied().collect();
+    let selected: BTreeSet<FaceId> = faces.iter().copied().collect_btree_set();
     for face in &selected {
         if cavity.contains(face) {
             return Err(invalid(format!(
@@ -335,7 +336,7 @@ fn run_route(
     route: DeleteRoute,
 ) -> Result<DeleteFacesResult, OperationsError> {
     let faces: Vec<FaceId> = selected.iter().copied().collect();
-    let wanted: BTreeSet<usize> = selected.iter().map(|f| f.index()).collect();
+    let wanted: BTreeSet<usize> = selected.iter().map(|f| f.index()).collect_btree_set();
     match route {
         DeleteRoute::Closure => Err(decline(route, "not a fallback route")),
         DeleteRoute::BlendCluster => {
@@ -376,7 +377,12 @@ fn run_route(
         }
         DeleteRoute::RemoveBlends => {
             let removed = crate::remove_blends::remove_blends(topo, solid, &faces)?;
-            let deleted: BTreeSet<usize> = removed.evolution.deleted.iter().copied().collect();
+            let deleted: BTreeSet<usize> = removed
+                .evolution
+                .deleted
+                .iter()
+                .copied()
+                .collect_btree_set();
             if deleted != wanted {
                 return Err(decline(
                     route,
@@ -394,7 +400,7 @@ fn run_route(
         DeleteRoute::Defeature => {
             let (outcome, evolution) =
                 crate::defeature::defeature_with_history(topo, solid, &faces)?;
-            let deleted: BTreeSet<usize> = evolution.deleted.iter().copied().collect();
+            let deleted: BTreeSet<usize> = evolution.deleted.iter().copied().collect_btree_set();
             if deleted != wanted {
                 return Err(decline(
                     route,

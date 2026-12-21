@@ -27,6 +27,7 @@
 //! axis) and rim arcs (circles about the axis), which is every boss or bore
 //! wall a prismatic block meets square. Anything else is left alone.
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_math::compact_sort::CompactSort;
@@ -203,7 +204,7 @@ fn torn_seams(
     faces: &[FaceId],
     direction: Vec3,
 ) -> Result<Vec<TornSeam>, OperationsError> {
-    let selected: BTreeSet<FaceId> = faces.iter().copied().collect();
+    let selected: BTreeSet<FaceId> = faces.iter().copied().collect_btree_set();
     let moved = moved_vertices(topo, faces)?;
     let mut torn = Vec::new();
     for face in remus_topology::explorer::solid_faces(topo, solid)? {

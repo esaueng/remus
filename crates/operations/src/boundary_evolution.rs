@@ -40,6 +40,7 @@
 //! claim mentions) or a phantom one (a claim about an entity that is not in
 //! the result) is reported instead of hidden by a count.
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_math::det_hash::{DetLookupHashMap, DetLookupHashSet};
@@ -319,7 +320,7 @@ fn bind_by_geometry(
 /// strike its source from every claim still unresolved: a source that
 /// survives whole as one result entity is absorbed by no other.
 fn settle(claims: &mut BTreeMap<usize, BoundaryEvent>, bound: &[(usize, usize)]) {
-    let sources: BTreeSet<usize> = bound.iter().map(|&(_, source)| source).collect();
+    let sources: BTreeSet<usize> = bound.iter().map(|&(_, source)| source).collect_btree_set();
     for event in claims.values_mut() {
         if let BoundaryEvent::Unresolved { candidates, .. } = event {
             candidates.retain(|candidate| !sources.contains(candidate));
@@ -467,8 +468,8 @@ fn claims_completeness(
     claims: &BTreeMap<usize, BoundaryEvent>,
     result: impl IntoIterator<Item = usize>,
 ) -> CompletenessReport {
-    let result: BTreeSet<usize> = result.into_iter().collect();
-    let attributed: BTreeSet<usize> = claims.keys().copied().collect();
+    let result: BTreeSet<usize> = result.into_iter().collect_btree_set();
+    let attributed: BTreeSet<usize> = claims.keys().copied().collect_btree_set();
     CompletenessReport {
         omitted: result.difference(&attributed).copied().collect(),
         phantom: attributed.difference(&result).copied().collect(),
@@ -614,18 +615,17 @@ pub(crate) fn modified_face_map(
     topo: &Topology,
     map: &EvolutionMap,
 ) -> Option<BTreeMap<usize, remus_topology::FaceId>> {
-    // The source map is already ordered. Keep bulk construction for
-    // large face histories so each key need not search the tree again.
-    map.modified
-        .iter()
-        .map(|(&source, outputs)| {
-            let [output] = outputs.as_slice() else {
-                return None;
-            };
-            topo.face_id_from_index(*output)
-                .map(|target| (source, target))
-        })
-        .collect()
+    // Filled by insertion, as `CollectEntityMap` fills its maps: collecting
+    // would compile the standard library's bulk stable sort for this pair
+    // type. The source keys are unique, so the map is the same.
+    let mut faces = BTreeMap::new();
+    for (&source, outputs) in &map.modified {
+        let [output] = outputs.as_slice() else {
+            return None;
+        };
+        faces.insert(source, topo.face_id_from_index(*output)?);
+    }
+    Some(faces)
 }
 
 /// Edge index to its sorted face-use multiset, and vertex index to its

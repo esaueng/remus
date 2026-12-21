@@ -11,6 +11,7 @@ use crate::{
 };
 use remus_blend::query::edge_material_frames_at;
 use remus_blend::{BlendEngine, BlendFaceOrigins, BlendResult};
+use remus_math::compact_sort::CollectBTreeSet;
 use remus_math::{
     compact_sort::CompactSort,
     mat::Mat4,
@@ -543,7 +544,7 @@ pub(super) fn normalize_new_planar_wires(
     input: SolidId,
     result: SolidId,
 ) -> Result<(), OperationsError> {
-    let original: BTreeSet<_> = solid_faces(topo, input)?.into_iter().collect();
+    let original: BTreeSet<_> = solid_faces(topo, input)?.into_iter().collect_btree_set();
     for face in solid_faces(topo, result)? {
         if original.contains(&face) {
             continue;
@@ -603,7 +604,7 @@ fn orient_new_faces(
     result: SolidId,
     sources: &[(usize, Option<usize>)],
 ) -> Result<(), OperationsError> {
-    let retained: BTreeSet<_> = solid_faces(topo, input)?.into_iter().collect();
+    let retained: BTreeSet<_> = solid_faces(topo, input)?.into_iter().collect_btree_set();
     let faces = solid_faces(topo, result)?;
     let mut uses: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
     for (i, &id) in faces.iter().enumerate() {
@@ -1506,7 +1507,7 @@ fn end_half_spaces(
     let tol = Tolerance::new();
     let faces = solid_faces(topo, solid)?;
     let adjacency = topo.build_adjacency(solid)?;
-    let mut visited = BTreeSet::from([edge]);
+    let mut visited = std::iter::once(edge).collect_btree_set();
     let mut bounds = Vec::new();
     let mut vertex = vertex;
     loop {

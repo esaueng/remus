@@ -1,5 +1,6 @@
 //! Solid-scoped surface selection and joins for face thickening.
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::BTreeSet;
 
 use remus_math::mat::Mat4;
@@ -49,8 +50,8 @@ pub fn thicken_faces(
         });
     }
     let boundary = solid_faces(topo, source)?;
-    let selected: BTreeSet<_> = faces.iter().copied().collect();
-    if !selected.is_subset(&boundary.iter().copied().collect()) {
+    let selected: BTreeSet<_> = faces.iter().copied().collect_btree_set();
+    if !selected.is_subset(&boundary.iter().copied().collect_btree_set()) {
         return Err(OperationsError::InvalidInput {
             reason: "selected face does not belong to the source solid".into(),
         });

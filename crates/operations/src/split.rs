@@ -47,6 +47,7 @@
 //! body, so their volumes must add back up to it, and a face on the wrong side
 //! of the cap shows up as material counted twice or not at all.
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_math::compact_sort::CompactSort;
@@ -1026,7 +1027,7 @@ fn half_space_split(
     let inputs: BTreeSet<usize> = solid_faces(topo, solid)?
         .into_iter()
         .map(remus_topology::arena::Id::index)
-        .collect();
+        .collect_btree_set();
 
     // Both halves are tried before any refusal is returned: an empty half
     // means the plane does not split the body, whichever half refused first.

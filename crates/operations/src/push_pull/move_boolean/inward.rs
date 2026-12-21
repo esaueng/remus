@@ -77,7 +77,7 @@
 //! the candidate's touch), the slab removed whole and each boss's part of
 //! it fused back, or the slab cut in two layers.
 
-use remus_math::compact_sort::CompactSort;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use remus_math::mat::Mat4;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
@@ -493,7 +493,7 @@ impl Reach {
         let on = slab.on;
         let least = 2e3 * on;
         let mut skip: std::collections::BTreeSet<usize> =
-            faces.iter().map(|face| face.index()).collect();
+            faces.iter().map(|face| face.index()).collect_btree_set();
         for boss in bosses {
             skip.extend(boss.walls.iter().copied());
             for &cap in &boss.caps {
@@ -656,8 +656,9 @@ fn read_bosses(
     let tolerance = Tolerance::new();
     let on = slab.on;
     let selected: std::collections::BTreeSet<usize> =
-        faces.iter().map(|face| face.index()).collect();
-    let sides: std::collections::BTreeSet<usize> = slab.side_faces.iter().copied().collect();
+        faces.iter().map(|face| face.index()).collect_btree_set();
+    let sides: std::collections::BTreeSet<usize> =
+        slab.side_faces.iter().copied().collect_btree_set();
     let all = solid_faces(topo, solid)?;
     // The outward cylinders of the source, grouped by carrier.
     let adjacency = AdjacencyIndex::build(topo, solid)?;

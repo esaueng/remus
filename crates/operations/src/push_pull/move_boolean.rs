@@ -106,6 +106,7 @@
 
 use crate::boundary_evolution::CollectEntityMap;
 use remus_check::classify::{ClassifyOptions, PointClassification, PreparedSolid};
+use remus_math::compact_sort::CollectBTreeSet;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -356,7 +357,7 @@ fn read_section(
     };
     let n = normal(first)?;
     let selected: std::collections::BTreeSet<usize> =
-        faces.iter().map(|face| face.index()).collect();
+        faces.iter().map(|face| face.index()).collect_btree_set();
     let mut points: Vec<Point3> = Vec::new();
     for &face in faces {
         if normal(face)?.dot(n) < 1.0 - tolerance.angular {
@@ -561,7 +562,7 @@ fn read_section(
     // A chamfer or round on a face the move extends, or across one, would
     // be re-solved by a fresh part along the extended edges (a rounded top
     // edge carried on past the boss), which the union does not do.
-    let mut extended: std::collections::BTreeSet<usize> = sides.keys().copied().collect();
+    let mut extended: std::collections::BTreeSet<usize> = sides.keys().copied().collect_btree_set();
     extended.extend(walls.iter().map(|wall| wall.index()));
     extended.extend(faces.iter().map(|face| face.index()));
     let mut near = extended.clone();
@@ -789,7 +790,7 @@ fn left_out_is_material(
     // The faces that may reach `L`: everything but the selection and the
     // sides, whose planes bound the section.
     let mut skip: std::collections::BTreeSet<usize> =
-        faces.iter().map(|face| face.index()).collect();
+        faces.iter().map(|face| face.index()).collect_btree_set();
     skip.extend(slab.side_faces.iter().copied());
     let mut boxes = Vec::new();
     for face in solid_faces(topo, solid)? {
@@ -959,7 +960,7 @@ fn witness_depth(
 ) -> Result<f64, Disagreement> {
     let on = slab.on;
     let mut skip: std::collections::BTreeSet<usize> =
-        faces.iter().map(|face| face.index()).collect();
+        faces.iter().map(|face| face.index()).collect_btree_set();
     skip.extend(slab.side_faces.iter().copied());
     let mut clearance = slab.distance;
     for face in solid_faces(topo, solid)? {
@@ -1658,7 +1659,7 @@ fn construction_understands(
 ) -> Result<(), Disagreement> {
     let angular = Tolerance::new().angular;
     let selected: std::collections::BTreeSet<usize> =
-        faces.iter().map(|face| face.index()).collect();
+        faces.iter().map(|face| face.index()).collect_btree_set();
     let mut neighbours = std::collections::BTreeSet::new();
     let adjacency = AdjacencyIndex::build(topo, solid)?;
     for &face in faces {

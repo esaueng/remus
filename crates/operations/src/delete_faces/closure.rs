@@ -76,6 +76,7 @@ mod notch;
 mod untrim;
 pub(super) use untrim::requires_certified_trim;
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 
@@ -438,7 +439,7 @@ fn analyse(
         }
         .into());
     }
-    let wound_set: BTreeSet<EdgeId> = wounds.iter().map(|w| w.edge).collect();
+    let wound_set: BTreeSet<EdgeId> = wounds.iter().map(|w| w.edge).collect_btree_set();
     // By insertion: `BTreeSet::from_iter` would sort first, compiling a copy
     // of the standard sort for vertex handles.
     let mut wound_vertices: BTreeSet<VertexId> = BTreeSet::new();
@@ -477,7 +478,7 @@ fn analyse(
 
     // Classes of every kept face the closure may read: those with a wound
     // edge or a wound vertex.
-    let mut candidates: BTreeSet<FaceId> = wounds.iter().map(|w| w.kept).collect();
+    let mut candidates: BTreeSet<FaceId> = wounds.iter().map(|w| w.kept).collect_btree_set();
     for vertex in &wound_vertices {
         for face in vertex_faces.get(vertex).into_iter().flatten() {
             if !selected.contains(face) {
@@ -645,7 +646,7 @@ fn analyse(
                 .flatten()
                 .filter(|face| !selected.contains(face))
                 .map(|face| class_of[face])
-                .collect();
+                .collect_btree_set();
             let all_planar = at_classes.iter().all(|&c| classes[c].plane().is_some());
             if kept_edges.is_empty() {
                 if incoming.kept == outgoing.kept {
@@ -786,7 +787,7 @@ fn analyse(
     // Touched kept faces, rebuilt: those with a wound edge, planar faces at
     // a wound vertex, and curved faces at a wound vertex that moves or
     // vanishes. Untouched faces are carried as they are.
-    let mut touched: BTreeSet<FaceId> = wounds.iter().map(|w| w.kept).collect();
+    let mut touched: BTreeSet<FaceId> = wounds.iter().map(|w| w.kept).collect_btree_set();
     for vertex in &wound_vertices {
         let changes = matches!(fates.get(vertex), Some(Fate::Move(_) | Fate::Vanish));
         for face in vertex_faces.get(vertex).into_iter().flatten() {
@@ -1042,13 +1043,13 @@ fn analyse(
                 (across, piece.to, piece.from, !own_forward),
             ]
             .into_iter()
-            .collect();
+            .collect_btree_set();
             let index = if let Some(index) = existing {
                 let ours: BTreeSet<(usize, usize, usize, bool)> = halves
                     .iter()
                     .filter(|h| h.edge == index)
                     .map(|h| (h.class, h.from, h.to, h.forward))
-                    .collect();
+                    .collect_btree_set();
                 if ours != wanted {
                     return Err(ambiguous(
                         2,
@@ -1192,7 +1193,7 @@ fn no_meeting(
         .flatten()
         .filter(|face| selected.contains(face))
         .map(|face| face.index())
-        .collect();
+        .collect_btree_set();
     let curved = vertex_faces
         .get(&vertex)
         .into_iter()
@@ -1953,7 +1954,9 @@ fn trace(
             }
             cycle_face.push(members.first().copied());
         }
-        let roots: BTreeSet<usize> = (0..faces.len()).map(|i| root(&mut parent, i)).collect();
+        let roots: BTreeSet<usize> = (0..faces.len())
+            .map(|i| root(&mut parent, i))
+            .collect_btree_set();
         let lone = match (roots.len(), roots.first()) {
             (1, Some(&only)) => Some(only),
             _ => None,
@@ -2021,7 +2024,10 @@ fn trace(
         }
     }
     // Every touched face must end in a group.
-    let grouped: BTreeSet<FaceId> = groups.iter().flat_map(|g| g.members.clone()).collect();
+    let grouped: BTreeSet<FaceId> = groups
+        .iter()
+        .flat_map(|g| g.members.clone())
+        .collect_btree_set();
     if let Some(face) = touched.iter().find(|f| !grouped.contains(f)) {
         return Err(ambiguous(
             0,
@@ -2312,7 +2318,7 @@ fn build(
             result_face_of.insert(member, face);
         }
     }
-    let reps: BTreeSet<FaceId> = analysis.groups.iter().map(|g| g.rep).collect();
+    let reps: BTreeSet<FaceId> = analysis.groups.iter().map(|g| g.rep).collect_btree_set();
     let mut faces = Vec::new();
     for &face in &analysis.outer_faces {
         if selected.contains(&face) || (analysis.touched.contains(&face) && !reps.contains(&face)) {

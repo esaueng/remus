@@ -2,6 +2,7 @@
 //! estimated corners of their closure, split until each meets only deleted
 //! faces and neighbours.
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_math::aabb::Aabb3;
@@ -542,8 +543,10 @@ pub(in crate::delete_faces) fn cover(
         let Some(faces) = edge_faces.get(&edge.index()) else {
             continue;
         };
-        let groups: BTreeSet<Option<usize>> =
-            faces.iter().map(|f| member.get(f).copied()).collect();
+        let groups: BTreeSet<Option<usize>> = faces
+            .iter()
+            .map(|f| member.get(f).copied())
+            .collect_btree_set();
         if groups.len() < 2 || groups.contains(&None) {
             continue;
         }

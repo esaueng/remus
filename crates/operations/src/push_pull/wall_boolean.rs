@@ -51,6 +51,7 @@
 //! one-to-one face map, which a topology change does not have.
 
 use remus_check::classify::{ClassifyOptions, PointClassification, PreparedSolid};
+use remus_math::compact_sort::CollectBTreeSet;
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
@@ -186,8 +187,10 @@ fn construction_understands(
     let angular = Tolerance::new().angular;
     let adjacency = AdjacencyIndex::build(topo, solid)?;
     let wall_edge_ids = face_edges(topo, face)?;
-    let wall_edges: std::collections::BTreeSet<usize> =
-        wall_edge_ids.iter().map(|edge| edge.index()).collect();
+    let wall_edges: std::collections::BTreeSet<usize> = wall_edge_ids
+        .iter()
+        .map(|edge| edge.index())
+        .collect_btree_set();
     let neighbours: std::collections::BTreeSet<usize> = wall_edge_ids
         .iter()
         .flat_map(|&edge| {
@@ -197,7 +200,7 @@ fn construction_understands(
                 .map(|face| face.index())
         })
         .filter(|&index| index != face.index())
-        .collect();
+        .collect_btree_set();
     let regions = Regions { reading };
     let [lo, hi] = reading.levels;
     // Margins: the regions grow by them, so a face near a region counts as
@@ -444,7 +447,7 @@ fn old_boss_is_solid(
     let wall_edges: std::collections::BTreeSet<usize> = face_edges(topo, face)?
         .iter()
         .map(|edge| edge.index())
-        .collect();
+        .collect_btree_set();
     let adjacency = AdjacencyIndex::build(topo, solid)?;
     let box_meets = |min: Point3, max: Point3| {
         let corners: Vec<[f64; 3]> = (0..8)

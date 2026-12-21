@@ -17,6 +17,7 @@
 //! [`fuse_solids`]: crate::compound_ops::fuse_solids
 
 use crate::boundary_evolution::CollectEntityMap;
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_algo::error::{AlgoError, NaryFuseRefusal};
@@ -684,7 +685,7 @@ fn pinched_vertex(topo: &Topology, solid: SolidId) -> Result<Option<usize>, Oper
                 }
             }
         }
-        let labels: BTreeSet<usize> = component.into_values().collect();
+        let labels: BTreeSet<usize> = component.into_values().collect_btree_set();
         if labels.len() > 1 {
             return Ok(Some(vertex));
         }

@@ -46,6 +46,7 @@
 //! WASM module tier: `core` once bound (it edits the live session); no binding
 //! yet.
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
@@ -376,7 +377,7 @@ fn plan(
             cluster.members.len()
         )));
     }
-    let requested: BTreeSet<usize> = members.iter().copied().collect();
+    let requested: BTreeSet<usize> = members.iter().copied().collect_btree_set();
     let solid_data = topo.solid(solid)?;
     if !solid_data.inner_shells().is_empty() {
         return Err(invalid(format!(
@@ -386,7 +387,7 @@ fn plan(
     }
     let faces: BTreeSet<FaceId> = remus_topology::explorer::solid_faces(topo, solid)?
         .into_iter()
-        .collect();
+        .collect_btree_set();
     let named = std::iter::once(cluster.seed)
         .chain(cluster.supports.iter().copied())
         .chain(cluster.boundary_faces.iter().copied())
@@ -440,7 +441,7 @@ fn plan(
         let at: BTreeSet<usize> = faces
             .iter()
             .filter_map(|face| face_member.get(face).copied())
-            .collect();
+            .collect_btree_set();
         for &a in &at {
             touching.entry(a).or_default().extend(at.iter().copied());
         }
@@ -829,12 +830,12 @@ impl<'a> Rebuild<'a> {
         let members: BTreeSet<usize> = faces
             .iter()
             .filter_map(|face| self.removed_face.get(face).copied())
-            .collect();
+            .collect_btree_set();
         let retained: BTreeSet<FaceId> = faces
             .iter()
             .filter(|face| !self.is_removed(**face))
             .filter_map(|face| self.work_to_source.get(face).copied())
-            .collect();
+            .collect_btree_set();
         let mut carriers = Vec::new();
         for &edge in kept {
             let data = work.edge(edge)?;

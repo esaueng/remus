@@ -41,6 +41,7 @@ pub mod section_paves;
 #[cfg(test)]
 mod tests;
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::BTreeSet;
 
 use remus_math::context::OperationContext;
@@ -165,7 +166,7 @@ impl<'a> PaveFiller<'a> {
     /// Initialize pave blocks for all edges of both solids.
     fn init_pave_blocks(&self, arena: &mut GfaArena) -> Result<(), AlgoError> {
         let mut pending: Vec<(EdgeId, VertexId, f64, VertexId, f64)> = Vec::new();
-        let mut seen: BTreeSet<EdgeId> = arena.edge_pave_blocks.keys().copied().collect();
+        let mut seen: BTreeSet<EdgeId> = arena.edge_pave_blocks.keys().copied().collect_btree_set();
         for &solid in &[self.solid_a, self.solid_b] {
             let edges = remus_topology::explorer::solid_edges(self.topo, solid)?;
             for edge_id in edges {
@@ -476,7 +477,7 @@ fn init_pave_blocks_n(
     arena: &mut GfaArena,
 ) -> Result<(), AlgoError> {
     let mut pending: Vec<(EdgeId, VertexId, f64, VertexId, f64)> = Vec::new();
-    let mut seen: BTreeSet<EdgeId> = arena.edge_pave_blocks.keys().copied().collect();
+    let mut seen: BTreeSet<EdgeId> = arena.edge_pave_blocks.keys().copied().collect_btree_set();
     for &solid in sources {
         for edge_id in remus_topology::explorer::solid_edges(topo, solid)? {
             if !seen.insert(edge_id) {
