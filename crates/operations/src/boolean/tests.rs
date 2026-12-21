@@ -70,7 +70,7 @@ mod chart_certificate_gate {
             });
             assert!(matches!(
                 result,
-                Err(crate::OperationsError::ExactOnlyUnattainable)
+                Err(crate::OperationsError::ExactOnlyUnattainable { .. })
             ));
             assert_eq!(counts(&topo), before);
             assert_volume_near(&topo, solid, 24.0, 1e-10);
@@ -9903,7 +9903,7 @@ mod fallback_policy_refusal {
         )
         .unwrap_err();
         assert!(
-            matches!(err, crate::OperationsError::ExactOnlyUnattainable),
+            matches!(err, crate::OperationsError::ExactOnlyUnattainable { .. }),
             "expected the typed exact-only refusal, got {err}"
         );
         assert!(!used_fallback, "the refusal must precede any fallback work");
@@ -9926,7 +9926,10 @@ mod fallback_policy_refusal {
             &mut used_fallback,
         );
         assert!(
-            !matches!(result, Err(crate::OperationsError::ExactOnlyUnattainable)),
+            !matches!(
+                result,
+                Err(crate::OperationsError::ExactOnlyUnattainable { .. })
+            ),
             "the permissive policy must not produce the exact-only refusal"
         );
     }
@@ -11612,7 +11615,7 @@ mod exact_result_gate_tests {
                     wrong_union,
                     &remus_algo::gfa::SectionDropScope::enter()
                 ),
-                Err(crate::OperationsError::ExactOnlyUnattainable)
+                Err(crate::OperationsError::ExactOnlyUnattainable { .. })
             ));
         }
     }
@@ -11647,7 +11650,7 @@ mod exact_result_gate_tests {
                 wrong_common,
                 &remus_algo::gfa::SectionDropScope::enter()
             ),
-            Err(crate::OperationsError::ExactOnlyUnattainable)
+            Err(crate::OperationsError::ExactOnlyUnattainable { .. })
         ));
     }
 
@@ -11682,7 +11685,7 @@ mod exact_result_gate_tests {
                     wrong_cut,
                     &remus_algo::gfa::SectionDropScope::enter()
                 ),
-                Err(crate::OperationsError::ExactOnlyUnattainable)
+                Err(crate::OperationsError::ExactOnlyUnattainable { .. })
             ));
         }
     }
@@ -11748,7 +11751,7 @@ mod exact_result_gate_tests {
                 wrong_cut,
                 &remus_algo::gfa::SectionDropScope::enter()
             ),
-            Err(crate::OperationsError::ExactOnlyUnattainable)
+            Err(crate::OperationsError::ExactOnlyUnattainable { .. })
         ));
     }
 }
@@ -12317,7 +12320,7 @@ fn sphere_box_exterior_corner_is_excluded() {
         &mut false,
     );
     let r = match result {
-        Err(crate::OperationsError::ExactOnlyUnattainable) => {
+        Err(crate::OperationsError::ExactOnlyUnattainable { .. }) => {
             let mut approximate = false;
             let fallback = boolean_with_policy(
                 &mut topo,
@@ -12416,17 +12419,17 @@ mod thin_cap_lens_retry {
     #[test]
     fn a_refused_retry_returns_the_first_runs_refusal() {
         let (error, calls) = run(true, |call| match call {
-            0 => OperationsError::ExactOnlyUnattainable,
+            0 => OperationsError::ExactOnlyUnattainable { cause: None },
             _ => OperationsError::Algo(AlgoError::IntersectionFailed("retry".into())),
         });
         assert_eq!(calls, 2);
         assert!(
-            matches!(error, OperationsError::ExactOnlyUnattainable),
+            matches!(error, OperationsError::ExactOnlyUnattainable { .. }),
             "{error}"
         );
         let (error, calls) = run(true, |call| match call {
             0 => OperationsError::Algo(AlgoError::IntersectionFailed("first".into())),
-            _ => OperationsError::ExactOnlyUnattainable,
+            _ => OperationsError::ExactOnlyUnattainable { cause: None },
         });
         assert_eq!(calls, 2);
         assert!(
@@ -12443,7 +12446,7 @@ mod thin_cap_lens_retry {
     #[test]
     fn a_limit_or_cancellation_met_by_the_retry_is_returned() {
         let (error, calls) = run(true, |call| match call {
-            0 => OperationsError::ExactOnlyUnattainable,
+            0 => OperationsError::ExactOnlyUnattainable { cause: None },
             _ => limit(),
         });
         assert_eq!(calls, 2);
@@ -12463,7 +12466,7 @@ mod thin_cap_lens_retry {
             || OperationsError::Math(MathError::Cancelled),
         ] {
             let (error, calls) = run(true, |call| match call {
-                0 => OperationsError::ExactOnlyUnattainable,
+                0 => OperationsError::ExactOnlyUnattainable { cause: None },
                 _ => cancelled(),
             });
             assert_eq!(calls, 2);
@@ -12504,10 +12507,12 @@ mod thin_cap_lens_retry {
             matches!(error, OperationsError::NonManifoldResult),
             "{error}"
         );
-        let (error, calls) = run(false, |_| OperationsError::ExactOnlyUnattainable);
+        let (error, calls) = run(false, |_| OperationsError::ExactOnlyUnattainable {
+            cause: None,
+        });
         assert_eq!(calls, 1);
         assert!(
-            matches!(error, OperationsError::ExactOnlyUnattainable),
+            matches!(error, OperationsError::ExactOnlyUnattainable { .. }),
             "{error}"
         );
     }

@@ -147,7 +147,7 @@ fn exact_or_refused(
     let before = counts(topo);
     let operands = remus_io::arena_io::serialize_solids(topo, &[a, b]).unwrap();
     match boolean(topo, op, a, b) {
-        Err(OperationsError::ExactOnlyUnattainable) => {
+        Err(OperationsError::ExactOnlyUnattainable { .. }) => {
             assert_eq!(counts(topo), before, "{what}: refusal must roll back");
             assert_eq!(
                 remus_io::arena_io::serialize_solids(topo, &[a, b]).unwrap(),

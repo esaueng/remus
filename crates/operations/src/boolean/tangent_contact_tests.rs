@@ -196,7 +196,7 @@ fn a_hole_tangent_to_an_earlier_hole_is_refused() {
     let drilled = boolean(&mut topo, BooleanOp::Cut, plate, first).unwrap();
     let second = hole(&mut topo, 21.0);
     match boolean(&mut topo, BooleanOp::Cut, drilled, second) {
-        Err(crate::OperationsError::ExactOnlyUnattainable) => {}
+        Err(crate::OperationsError::ExactOnlyUnattainable { .. }) => {}
         Ok(result) => panic!(
             "two tangent holes came back as a solid with {} faces",
             remus_topology::explorer::solid_faces(&topo, result)

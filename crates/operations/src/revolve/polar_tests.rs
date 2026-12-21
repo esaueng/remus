@@ -1017,7 +1017,7 @@ fn spindle_cuts_away_from_the_poles_measure_on_their_trims() {
                 // Still measure every result it produces. Both original
                 // frames must build and are also measured after placement.
                 let s = match boolean(&mut t, op, body, block) {
-                    Err(crate::OperationsError::ExactOnlyUnattainable) if k == 2 => continue,
+                    Err(crate::OperationsError::ExactOnlyUnattainable { .. }) if k == 2 => continue,
                     result => result.unwrap(),
                 };
                 for id in remus_topology::explorer::solid_faces(&t, s).unwrap() {

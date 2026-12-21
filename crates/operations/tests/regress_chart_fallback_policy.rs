@@ -45,7 +45,7 @@ fn failed_chart_refuses_exact_and_preserves_explicit_mesh_policy() {
     );
     assert!(matches!(
         refused,
-        Err(OperationsError::ExactOnlyUnattainable)
+        Err(OperationsError::ExactOnlyUnattainable { .. })
     ));
     // Rollback preserves all live entities and operand contents. High-water
     // slots allocated by the rejected attempt deliberately remain retired.

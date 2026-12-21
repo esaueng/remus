@@ -122,13 +122,17 @@ pub fn boolean_journaled(
             // handle.
             let pending = begin_scoped(topo, boolean_kind(op), &[solid_a, solid_b])?;
             let drops = gfa::SectionDropScope::enter();
-            let (solid, evolution) =
-                gfa::boolean_with_entity_evolution(topo, op, solid_a, solid_b)?;
             let gate_op = match op {
                 BooleanOp::Fuse => crate::boolean::BooleanOp::Fuse,
                 BooleanOp::Cut => crate::boolean::BooleanOp::Cut,
                 BooleanOp::Intersect => crate::boolean::BooleanOp::Intersect,
             };
+            let (solid, evolution) = gfa::boolean_with_entity_evolution(topo, op, solid_a, solid_b)
+                .map_err(|error| {
+                    crate::boolean::empty_proof::empty_or_error(
+                        topo, gate_op, solid_a, solid_b, error, &drops,
+                    )
+                })?;
             crate::boolean::require_exact_boolean_result(
                 topo, gate_op, solid_a, solid_b, solid, &drops,
             )?;

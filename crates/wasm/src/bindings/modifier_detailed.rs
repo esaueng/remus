@@ -952,7 +952,7 @@ impl RemusKernel {
                         return Ok((handle, details));
                     }
                     Ok(None) => {}
-                    Err(OperationsError::ExactOnlyUnattainable) => {
+                    Err(OperationsError::ExactOnlyUnattainable { .. }) => {
                         return Err(StructuredWasmError::exact_only_unattainable(
                             "the wall's seam fillet is a freeform (NURBS) rolling-ball band with \
                              no exact form; rebuilding it on the resized wall needs \

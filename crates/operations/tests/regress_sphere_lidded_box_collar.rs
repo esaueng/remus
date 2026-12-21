@@ -346,7 +346,7 @@ fn lidded_box_unsupported_refuses_atomically() {
             assert!(
                 matches!(
                     err,
-                    remus_operations::OperationsError::ExactOnlyUnattainable
+                    remus_operations::OperationsError::ExactOnlyUnattainable { .. }
                 ),
                 "narrow r={r} frac={frac} {op:?}: typed refusal, got {err:?}"
             );

@@ -352,7 +352,7 @@ fn unqualified_layout_refuses_transactionally_or_cuts_correctly() {
             assert!(
                 matches!(
                     e,
-                    OperationsError::ExactOnlyUnattainable | OperationsError::Algo(_)
+                    OperationsError::ExactOnlyUnattainable { .. } | OperationsError::Algo(_)
                 ),
                 "unexpected refusal {e:?}"
             );

@@ -2141,7 +2141,7 @@ pub(crate) fn resize_cylindrical_face_with(
             crate::resize_blend::ReblendPolicy::ExactOnly,
         ) {
             Ok(Some(result)) => return Ok(result.solid),
-            Ok(None) | Err(crate::OperationsError::ExactOnlyUnattainable) => {}
+            Ok(None) | Err(crate::OperationsError::ExactOnlyUnattainable { .. }) => {}
             Err(error) => return Err(error),
         }
 

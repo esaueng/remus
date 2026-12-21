@@ -781,7 +781,7 @@ mod tests {
 
         assert!(matches!(
             refuse_material_overlap(&topo, &solids),
-            Err(crate::OperationsError::ExactOnlyUnattainable)
+            Err(crate::OperationsError::ExactOnlyUnattainable { .. })
         ));
 
         assert_eq!(OVERLAP_SCRATCH_CLONES.with(std::cell::Cell::get), 1);

@@ -386,7 +386,7 @@ pub fn refusal_of(error: &OperationsError, step: &Step) -> Refusal {
         OperationsError::InvalidInput { reason } | OperationsError::EditRefused { reason, .. } => {
             ("invalid_argument".into(), Some(normalize_reason(reason)))
         }
-        OperationsError::ExactOnlyUnattainable => ("exact_only_unattainable".into(), None),
+        OperationsError::ExactOnlyUnattainable { .. } => ("exact_only_unattainable".into(), None),
         _ => match step {
             Step::Edit(crate::recipe::Edit::BlendRadius { .. }) => (
                 remus_operations::resize_blend::resize_blend_failure_code(error).into(),

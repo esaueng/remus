@@ -96,7 +96,7 @@ fn identical_sphere_fuse_is_refused_not_returned_open() {
             }
             Err(error) => {
                 assert!(
-                    matches!(error, OperationsError::ExactOnlyUnattainable),
+                    matches!(error, OperationsError::ExactOnlyUnattainable { .. }),
                     "{name}: unexpected refusal {error}"
                 );
                 assert_eq!(arena_counts(&topo), before, "{name}: refusal leaked state");
@@ -454,7 +454,10 @@ fn gate_refusal_restores_existing_journal_and_pending_mutation_gap() {
     let history = topo.journal().snapshot();
     let slots = topo.allocated_slot_count();
     let error = boolean_journaled_with_operation(&mut topo, BooleanOp::Fuse, a, b).unwrap_err();
-    assert!(matches!(error, OperationsError::ExactOnlyUnattainable));
+    assert!(matches!(
+        error,
+        OperationsError::ExactOnlyUnattainable { .. }
+    ));
     assert_eq!(arena_counts(&topo), before);
     assert_eq!(geometry_document(&topo), geometry);
     let after = topo.journal().snapshot();

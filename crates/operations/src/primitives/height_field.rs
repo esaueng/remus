@@ -183,7 +183,7 @@ fn build(
     let shell = topo.add_shell(Shell::new(faces)?);
     let solid = topo.add_solid(Solid::new(shell, vec![]));
     if !crate::validate::validate_solid(topo, solid)?.is_valid() {
-        return Err(OperationsError::ExactOnlyUnattainable);
+        return Err(OperationsError::ExactOnlyUnattainable { cause: None });
     }
     Ok(solid)
 }
@@ -218,7 +218,7 @@ fn plane(
             let b = frame.project(topo.vertex(edge.end())?.point());
             let length = (b - a).length();
             if !length.is_finite() {
-                return Err(OperationsError::ExactOnlyUnattainable);
+                return Err(OperationsError::ExactOnlyUnattainable { cause: None });
             }
             (Curve2D::Line(Line2D::new(a, b - a)?), length)
         };

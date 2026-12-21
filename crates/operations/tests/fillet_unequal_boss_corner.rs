@@ -1040,7 +1040,7 @@ fn a_cut_through_the_smooth_corner_is_valid_and_closed() {
     assert!(
         matches!(
             exact,
-            Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+            Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
         ),
         "{label}: {exact:?}"
     );

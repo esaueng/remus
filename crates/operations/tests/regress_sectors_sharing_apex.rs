@@ -251,7 +251,7 @@ fn run(topo: &mut Topology, op: BooleanOp, p: SolidId, q: SolidId, want: (f64, f
                 ))
             }
         }
-        Err(OperationsError::ExactOnlyUnattainable) => {
+        Err(OperationsError::ExactOnlyUnattainable { .. }) => {
             let algo_op = ALGO_OPS.iter().find(|(o, _)| *o == op).unwrap().1;
             match remus_algo::gfa::boolean_with_context(topo, algo_op, p, q, &ctx) {
                 Err(AlgoError::IntersectionFailed(m))

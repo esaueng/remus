@@ -254,7 +254,7 @@ fn unrepresentable_wall_trim_rolls_back_staged_geometry() {
     heights[0][0] = 1e200;
     assert!(matches!(
         make_height_field(&mut topo, [2., 3.], &SINGLE, &SINGLE, &heights),
-        Err(crate::OperationsError::ExactOnlyUnattainable)
+        Err(crate::OperationsError::ExactOnlyUnattainable { .. })
     ));
     assert_eq!(counts(&topo), before);
     check_shell(&topo, original);

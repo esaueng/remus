@@ -202,7 +202,9 @@ fn disjoint_intersection_is_empty_or_refused() {
     for (p, q) in [(a, b), (b, a)] {
         match boolean_with_context(&mut t, BooleanOp::Intersect, p, q, &exact()) {
             Ok(out) => assert!(t.is_empty_solid(out.solid), "{p:?} ∩ {q:?} holds material"),
-            Err(OperationsError::EmptyResult { .. } | OperationsError::ExactOnlyUnattainable) => {}
+            Err(
+                OperationsError::EmptyResult { .. } | OperationsError::ExactOnlyUnattainable { .. },
+            ) => {}
             Err(e) => panic!("{p:?} ∩ {q:?}: {e}"),
         }
     }

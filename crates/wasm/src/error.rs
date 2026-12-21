@@ -723,8 +723,12 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
     fn from(error: remus_operations::OperationsError) -> Self {
         let message = error.to_string();
         match error {
-            remus_operations::OperationsError::ExactOnlyUnattainable => {
-                Self::exact_only_unattainable(message)
+            remus_operations::OperationsError::ExactOnlyUnattainable { cause } => {
+                let mut structured = Self::exact_only_unattainable(message);
+                if let Some(cause) = cause {
+                    structured.details.put("cause", cause);
+                }
+                structured
             }
             remus_operations::OperationsError::BlendCluster(error) => {
                 let mut structured = Self::operation_failed(message);

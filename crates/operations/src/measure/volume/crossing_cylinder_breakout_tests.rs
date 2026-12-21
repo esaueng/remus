@@ -89,7 +89,7 @@ fn breakout_cross_drill_measures_its_closed_form_at_any_seam() {
                     assert!(
                         matches!(
                             boolean(&mut topo, op, bar, drill),
-                            Err(crate::OperationsError::ExactOnlyUnattainable)
+                            Err(crate::OperationsError::ExactOnlyUnattainable { .. })
                         ),
                         "seam {seam_turn}°: the tangent cut must refuse"
                     );

@@ -488,7 +488,7 @@ fn check_refused(pair: Pair, op: BooleanOp, sphere_first: bool, scale: f64, plac
     assert!(
         matches!(
             error,
-            remus_operations::OperationsError::ExactOnlyUnattainable
+            remus_operations::OperationsError::ExactOnlyUnattainable { .. }
         ),
         "{label}: {error:?}"
     );
@@ -758,7 +758,7 @@ fn refusals_roll_back_and_preserve_operands() {
     assert!(
         matches!(
             error,
-            remus_operations::OperationsError::ExactOnlyUnattainable
+            remus_operations::OperationsError::ExactOnlyUnattainable { .. }
         ),
         "{error:?}"
     );

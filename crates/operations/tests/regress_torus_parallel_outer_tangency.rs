@@ -255,7 +255,7 @@ fn check_pair(
             Err(e) => {
                 assert!(!exact.contains(&op), "{tag}: refused: {e}");
                 assert!(
-                    matches!(e, OperationsError::ExactOnlyUnattainable),
+                    matches!(e, OperationsError::ExactOnlyUnattainable { .. }),
                     "{tag}: refused with an untyped error: {e}"
                 );
             }
@@ -415,7 +415,9 @@ fn captured_outer_tangent_slabs_give_empty_intersections() {
             common: 0.0,
         };
         // The two lineage APIs run the general builder. A pure tangency
-        // selects no faces for it to assemble, in either operand order.
+        // selects no faces for it to assemble, in either operand order; the
+        // empty result is reported once the contact is certified, and the
+        // assembly failure otherwise.
         for swap in [false, true] {
             use remus_algo::error::AlgoError;
             use remus_operations::boolean::{boolean_regions, boolean_with_entity_evolution};
@@ -426,7 +428,8 @@ fn captured_outer_tangent_slabs_give_empty_intersections() {
             let before = live_state(&topo);
             let no_faces = |e: OperationsError| {
                 assert!(
-                    matches!(&e, OperationsError::Algo(AlgoError::AssemblyFailed(why)) if why == "no faces selected"),
+                    matches!(&e, OperationsError::EmptyResult { .. })
+                        || matches!(&e, OperationsError::Algo(AlgoError::AssemblyFailed(why)) if why == "no faces selected"),
                     "{name} {swap}: {e:?}"
                 );
             };

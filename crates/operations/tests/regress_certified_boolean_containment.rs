@@ -428,7 +428,7 @@ fn uncertain_sphere_cylinder_enclosures_refuse_without_mutation() {
             let expected_refusal = if route < 3 {
                 matches!(
                     error,
-                    remus_operations::OperationsError::ExactOnlyUnattainable
+                    remus_operations::OperationsError::ExactOnlyUnattainable { .. }
                 )
             } else if x == 0.0 {
                 matches!(
@@ -616,7 +616,7 @@ fn box_crossing_torus_hole_never_uses_vertex_containment() {
                     assert!(
                         matches!(
                             error,
-                            remus_operations::OperationsError::ExactOnlyUnattainable
+                            remus_operations::OperationsError::ExactOnlyUnattainable { .. }
                         ),
                         "{error:?}"
                     );
@@ -1252,7 +1252,7 @@ fn half_cylinder_outcome(
             }
             false
         }
-        Err(remus_operations::OperationsError::ExactOnlyUnattainable) => {
+        Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. }) => {
             assert!(
                 gap > 0.0 && gap <= linear,
                 "{op:?} at offset {offset} refused"
@@ -1299,7 +1299,7 @@ fn noncanonical_carrier_overlap_touch_and_nonclear_gaps_still_refuse_atomically(
                     let outcome = boolean_with_context(&mut topo, op, blank, tool, &context);
                     if split_lateral {
                         assert!(
-                            matches!(outcome, Err(OperationsError::ExactOnlyUnattainable)),
+                            matches!(outcome, Err(OperationsError::ExactOnlyUnattainable { .. })),
                             "split={split_lateral}, offset={offset}, tol={linear}, {op:?}"
                         );
                     } else if !half_cylinder_outcome(&topo, op, offset, linear, outcome) {
@@ -1316,11 +1316,11 @@ fn noncanonical_carrier_overlap_touch_and_nonclear_gaps_still_refuse_atomically(
                     if split_lateral && linear == Tolerance::new().linear {
                         assert!(matches!(
                             boolean_with_entity_evolution(&mut topo, op, blank, tool),
-                            Err(OperationsError::ExactOnlyUnattainable)
+                            Err(OperationsError::ExactOnlyUnattainable { .. })
                         ));
                         assert!(matches!(
                             boolean_journaled_with_operation(&mut topo, op, blank, tool),
-                            Err(OperationsError::ExactOnlyUnattainable)
+                            Err(OperationsError::ExactOnlyUnattainable { .. })
                         ));
                     }
                     assert_eq!(live_counts(&topo), before);
@@ -1506,7 +1506,7 @@ fn separated_carriers_with_unknown_boundary_authority_still_refuse_before_mutati
                     assert!(
                         matches!(
                             error,
-                            remus_operations::OperationsError::ExactOnlyUnattainable
+                            remus_operations::OperationsError::ExactOnlyUnattainable { .. }
                         ) || (!split_lateral && trim_refused),
                         "split={split_lateral}, {op:?}/{route}: {error:?}"
                     );
@@ -1585,7 +1585,7 @@ fn carrier_disjoint_certificate_covers_narrow_nurbs_trim_spans() {
     for op in [BooleanOp::Fuse, BooleanOp::Cut, BooleanOp::Intersect] {
         assert!(matches!(
             boolean_with_context(&mut topo, op, a, b, &context),
-            Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+            Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
         ));
         assert_eq!(live_counts(&topo), counts);
         assert_eq!(topo.allocated_slot_count(), slots);
@@ -1693,7 +1693,7 @@ fn journaled_torus_enclosure_refuses_before_publishing_history() {
                 remus_operations::journal_ops::boolean_journaled_with_operation(
                     &mut topo, op, blank, torus
                 ),
-                Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+                Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
             ));
             assert_eq!(live_counts(&topo), counts_before);
             assert_eq!(topo.journal().snapshot(), journal_before);
@@ -1782,7 +1782,7 @@ fn box_out_of_a_far_cylinder_cap_is_not_certified_contained() {
                 assert!(
                     matches!(
                         outcome,
-                        Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+                        Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
                     ),
                     "{label}, {op:?}: {outcome:?}"
                 );
@@ -1830,7 +1830,7 @@ fn tilted_far_box_is_not_certified_contained() {
     assert!(
         matches!(
             outcome,
-            Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+            Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
         ),
         "{outcome:?}"
     );
@@ -1894,7 +1894,7 @@ mod bicubic_roofs {
                 for op in [BooleanOp::Intersect, BooleanOp::Fuse] {
                     let result = boolean(&mut t, op, first, second);
                     assert!(
-                        matches!(result, Err(OperationsError::ExactOnlyUnattainable)),
+                        matches!(result, Err(OperationsError::ExactOnlyUnattainable { .. })),
                         "{op:?} turn={turn} first={first:?}: {result:?}"
                     );
                     assert_eq!(live_state(&t), before);

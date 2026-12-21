@@ -5,7 +5,9 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod material;
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) use material::interiors_disjoint;
+pub(super) use material::{
+    inside_within_rounding, interiors_disjoint, interiors_meet_within_rounding,
+};
 
 use remus_math::compact_sort::CompactSort;
 use remus_math::vec::{Point3, Vec3};

@@ -7306,7 +7306,7 @@ pub fn resize_blend_failure_code(error: &OperationsError) -> &'static str {
         // every non-resize-blend error maps to the generic code. Spelled per
         // variant so a new `OperationsError` variant is a compile error here
         // rather than an inherited string.
-        OperationsError::ExactOnlyUnattainable
+        OperationsError::ExactOnlyUnattainable { .. }
         | OperationsError::InvalidInput { .. }
         | OperationsError::EditRefused { .. }
         | OperationsError::NonManifoldResult

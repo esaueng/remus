@@ -8,6 +8,7 @@
 pub mod assembly;
 #[cfg(not(target_arch = "wasm32"))]
 mod box_fuse;
+pub(crate) mod empty_proof;
 mod fallback_rulings;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod interference;
@@ -278,7 +279,9 @@ fn require_regions_free_of_tangent_contact(
             .unwrap_or(false)
         {
             log::warn!("exact boolean region refused: it touches itself along a tangent line");
-            return Err(crate::OperationsError::ExactOnlyUnattainable);
+            return Err(exact_only_refusal(
+                "a result region touches itself along a tangent line",
+            ));
         }
         faces.extend(remus_topology::explorer::solid_faces(topo, region.solid)?);
     }
@@ -286,7 +289,9 @@ fn require_regions_free_of_tangent_contact(
         .unwrap_or(false)
     {
         log::warn!("exact boolean regions refused: a region touches itself at a tangent point");
-        return Err(crate::OperationsError::ExactOnlyUnattainable);
+        return Err(exact_only_refusal(
+            "a result region touches itself at a tangent point",
+        ));
     }
     Ok(())
 }
@@ -316,7 +321,7 @@ fn refuse_tangent_line_contact(
     log::warn!("exact boolean result refused: its boundary touches itself at a tangent contact");
     Err(match context.fallback {
         remus_math::context::FallbackPolicy::ExactOnly => {
-            crate::OperationsError::ExactOnlyUnattainable
+            exact_only_refusal("the result touches itself at a tangent contact")
         }
         remus_math::context::FallbackPolicy::AllowApproximate { .. }
         | remus_math::context::FallbackPolicy::ApproximateOnly { .. } => {
@@ -349,7 +354,9 @@ fn require_chart_certificate_counts(
         Ok(())
     } else {
         log::debug!("exact boolean refused: incomplete chart partition");
-        Err(crate::OperationsError::ExactOnlyUnattainable)
+        Err(exact_only_refusal(
+            "the face splitter left a chart partition uncertified",
+        ))
     }
 }
 
@@ -380,7 +387,9 @@ pub(crate) fn require_exact_boolean_result(
     ) {
         Ok(())
     } else {
-        Err(crate::OperationsError::ExactOnlyUnattainable)
+        Err(exact_only_refusal(
+            "the result contradicts its operands' material beside a section left out",
+        ))
     }
 }
 
@@ -414,7 +423,7 @@ fn refused_section_as_quality_refusal(
             if unresolved.refused_with(math) =>
         {
             log::debug!("exact boolean refused: an unresolved cylinder section");
-            crate::OperationsError::ExactOnlyUnattainable
+            exact_only_refusal("a cylinder section could not be resolved")
         }
         _ => error,
     }
@@ -450,7 +459,7 @@ pub(crate) fn with_thin_cap_lens_retry<T>(
         Err(error) => refused_section_as_quality_refusal(error, &unresolved),
     };
     let retryable = match &error {
-        crate::OperationsError::ExactOnlyUnattainable => true,
+        crate::OperationsError::ExactOnlyUnattainable { .. } => true,
         crate::OperationsError::Algo(_) => !stops_the_operation(&error),
         _ => false,
     };
@@ -504,7 +513,10 @@ pub fn boolean_with_entity_evolution(
             };
             let drops = remus_algo::gfa::SectionDropScope::enter();
             let (result, evolution) =
-                remus_algo::gfa::boolean_with_entity_evolution(topo, algo_op, solid_a, solid_b)?;
+                remus_algo::gfa::boolean_with_entity_evolution(topo, algo_op, solid_a, solid_b)
+                    .map_err(|error| {
+                        empty_proof::empty_or_error(topo, op, solid_a, solid_b, error, &drops)
+                    })?;
             require_exact_boolean_result(topo, op, solid_a, solid_b, result, &drops)?;
             Ok((result, evolution))
         })
@@ -531,20 +543,54 @@ pub fn boolean_regions(
     with_thin_cap_lens_retry(topo, |topo| {
         remus_topology::transaction::run_transacted(topo, |topo| {
             refuse_uncertified_carrier_relation(topo, solid_a, solid_b)?;
-            let algo_op = match op {
-                BooleanOp::Fuse => remus_algo::bop::BooleanOp::Fuse,
-                BooleanOp::Cut => remus_algo::bop::BooleanOp::Cut,
-                BooleanOp::Intersect => remus_algo::bop::BooleanOp::Intersect,
-            };
             let drops = remus_algo::gfa::SectionDropScope::enter();
-            let regions = remus_algo::gfa::boolean_regions_with_entity_evolution(
-                topo, algo_op, solid_a, solid_b,
-            )?;
+            let regions = gfa_regions(topo, op, solid_a, solid_b, &drops)?;
             require_region_material(topo, op, solid_a, solid_b, &regions, &drops)?;
             require_regions_free_of_tangent_contact(topo, op, solid_a, solid_b, &regions)?;
             finish_boolean_regions(topo, op, regions, &[solid_a, solid_b])
         })
     })
+}
+
+/// The exact-only refusal of a boolean, naming what stopped it.
+fn exact_only_refusal(cause: &str) -> crate::OperationsError {
+    crate::OperationsError::ExactOnlyUnattainable {
+        cause: Some(cause.to_owned()),
+    }
+}
+
+/// The regions of one exact region boolean of `a` and `b`: none when its
+/// face classification kept no face and the empty result is confirmed (see
+/// [`empty_proof`]), the GFA's error when it failed otherwise.
+fn gfa_regions(
+    topo: &mut Topology,
+    op: BooleanOp,
+    a: SolidId,
+    b: SolidId,
+    drops: &remus_algo::gfa::SectionDropScope,
+) -> Result<Vec<remus_algo::gfa::BooleanRegion>, crate::OperationsError> {
+    let algo_op = match op {
+        BooleanOp::Fuse => remus_algo::bop::BooleanOp::Fuse,
+        BooleanOp::Cut => remus_algo::bop::BooleanOp::Cut,
+        BooleanOp::Intersect => remus_algo::bop::BooleanOp::Intersect,
+    };
+    let attempt = remus_topology::transaction::RollbackSnapshot::capture(topo);
+    match remus_algo::gfa::boolean_regions_with_entity_evolution(topo, algo_op, a, b) {
+        Ok(regions) => {
+            attempt.commit(topo);
+            Ok(regions)
+        }
+        Err(error) => {
+            let tol = remus_math::tolerance::Tolerance::new();
+            if empty_proof::confirms_empty(topo, op, a, b, &error, drops, tol) {
+                attempt.restore(topo);
+                Ok(Vec::new())
+            } else {
+                attempt.commit(topo);
+                Err(error.into())
+            }
+        }
+    }
 }
 
 /// Refuse the regions of one exact region boolean when a section chain was
@@ -576,7 +622,9 @@ fn require_region_material(
     ) {
         Ok(())
     } else {
-        Err(crate::OperationsError::ExactOnlyUnattainable)
+        Err(exact_only_refusal(
+            "the regions contradict their operands' material beside a section left out",
+        ))
     }
 }
 
@@ -744,12 +792,7 @@ fn boolean_compound_regions_once(
                         }
                         refuse_uncertified_carrier_relation(topo, solid_a, solid_b)?;
                         let drops = remus_algo::gfa::SectionDropScope::enter();
-                        let pair = remus_algo::gfa::boolean_regions_with_entity_evolution(
-                            topo,
-                            remus_algo::bop::BooleanOp::Intersect,
-                            solid_a,
-                            solid_b,
-                        )?;
+                        let pair = gfa_regions(topo, op, solid_a, solid_b, &drops)?;
                         require_region_material(topo, op, solid_a, solid_b, &pair, &drops)?;
                         require_regions_free_of_tangent_contact(topo, op, solid_a, solid_b, &pair)?;
                         regions.extend(pair);
@@ -762,12 +805,7 @@ fn boolean_compound_regions_once(
                 for solid_a in members_a {
                     refuse_uncertified_carrier_relation(topo, solid_a, members_b[0])?;
                     let drops = remus_algo::gfa::SectionDropScope::enter();
-                    let pair = remus_algo::gfa::boolean_regions_with_entity_evolution(
-                        topo,
-                        remus_algo::bop::BooleanOp::Cut,
-                        solid_a,
-                        members_b[0],
-                    )?;
+                    let pair = gfa_regions(topo, op, solid_a, members_b[0], &drops)?;
                     require_region_material(topo, op, solid_a, members_b[0], &pair, &drops)?;
                     require_regions_free_of_tangent_contact(
                         topo,
@@ -1337,7 +1375,9 @@ fn boolean_with_context_impl(
             }
             let remus_math::context::FallbackPolicy::AllowApproximate { budget } = context.fallback
             else {
-                return Err(crate::OperationsError::ExactOnlyUnattainable);
+                return Err(exact_only_refusal(
+                    "the operands' carriers stand in a relation the engine does not certify",
+                ));
             };
             *used_fallback = true;
             return run_mesh_fallback(topo, op, a, b, budget, tol, opts);
@@ -1835,6 +1875,8 @@ fn finish_boolean(
     // This call's dropped section chains (see `SectionDropScope`).
     let drops = remus_algo::gfa::SectionDropScope::enter();
     let exact_attempt = remus_topology::transaction::RollbackSnapshot::capture(topo);
+    // What the exact pipeline stopped on, for the refusal's message.
+    let exact_cause: Option<String>;
     let candidate = clipped.map_or_else(
         || {
             crate::performance::bump_boolean_route(crate::performance::BooleanRoute::GeneralGfa);
@@ -2215,12 +2257,16 @@ fn finish_boolean(
                     components_are_disjoint_pieces(topo, &components_vec)
                 );
             }
+            let validation = validate_boolean_result_with_tolerance(topo, result, tol).err();
             log::warn!(
                 "GFA result not accepted in {:.1}ms (faces={result_faces}, \
-                 single-shell validation={:?}), falling back",
+                 single-shell validation={validation:?}), falling back",
                 timer_elapsed_ms(gfa_start),
-                validate_boolean_result_with_tolerance(topo, result, tol).err()
             );
+            exact_cause = Some(validation.map_or_else(
+                || "the exact result failed the acceptance gate".to_owned(),
+                |error| format!("the exact result failed validation: {error}"),
+            ));
         }
         // An input carrying a curve type the engine cannot represent is NOT
         // a fallback case. The mesh route would tessellate the conic and
@@ -2239,15 +2285,33 @@ fn finish_boolean(
             return Err(crate::OperationsError::Algo(e));
         }
         Err(e) => {
+            // A face classification that kept no face, on a complete
+            // section set, is the empty result once the operands' material
+            // agrees (see `empty_proof`).
+            if empty_proof::confirms_empty(topo, op, a, b, &e, &drops, tol) {
+                exact_attempt.restore(topo);
+                log::debug!(
+                    "GFA {op:?} kept no face in {:.1}ms: confirmed empty",
+                    timer_elapsed_ms(gfa_start)
+                );
+                return if op == BooleanOp::Intersect {
+                    Ok(topo.add_empty_solid())
+                } else {
+                    Err(crate::OperationsError::EmptyResult {
+                        reason: empty_proof::empty_reason(op),
+                    })
+                };
+            }
             log::warn!(
                 "GFA boolean failed in {:.1}ms ({e}), falling back",
                 timer_elapsed_ms(gfa_start)
             );
+            exact_cause = Some(format!("the exact engine failed: {e}"));
         }
     }
 
     if clipped.is_some() {
-        return Err(crate::OperationsError::ExactOnlyUnattainable);
+        return Err(crate::OperationsError::ExactOnlyUnattainable { cause: exact_cause });
     }
     context.check_cancelled()?;
 
@@ -2306,7 +2370,7 @@ fn finish_boolean(
     // this is the refusal point: degrading to a mesh is declined with a
     // typed error rather than performed silently.
     let remus_math::context::FallbackPolicy::AllowApproximate { budget } = context.fallback else {
-        return Err(crate::OperationsError::ExactOnlyUnattainable);
+        return Err(crate::OperationsError::ExactOnlyUnattainable { cause: exact_cause });
     };
     *used_fallback = true;
     run_mesh_fallback(topo, op, a, b, budget, tol, opts)
@@ -6156,7 +6220,9 @@ pub(crate) fn refuse_uncertified_carrier_relation(
         && relation.uncertified_carrier_relation
         && !certified_solids_clear_gap(topo, a, b, tol.linear)
     {
-        Err(crate::OperationsError::ExactOnlyUnattainable)
+        Err(exact_only_refusal(
+            "the operands' carriers stand in a relation the engine does not certify",
+        ))
     } else {
         Ok(())
     }

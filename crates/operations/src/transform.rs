@@ -737,7 +737,7 @@ pub fn refuse_unless_exact(plans: &[FacePlan]) -> Result<(), crate::OperationsEr
         .iter()
         .any(|plan| matches!(plan.method, SurfaceMethod::SampledFit))
     {
-        return Err(crate::OperationsError::ExactOnlyUnattainable);
+        return Err(crate::OperationsError::ExactOnlyUnattainable { cause: None });
     }
     Ok(())
 }
@@ -1662,7 +1662,9 @@ pub(crate) fn transform_face_surface_recorded(
                     SpherePatch::General => {
                         if !recorder.allow_fit {
                             recorder.refused_face = Some(recorder.refusal_origin.unwrap_or(fid));
-                            return Err(crate::OperationsError::ExactOnlyUnattainable);
+                            return Err(crate::OperationsError::ExactOnlyUnattainable {
+                                cause: None,
+                            });
                         }
                         // Historical fit range, unchanged: the face's
                         // v-extent of the sphere refit as NURBS. Boundary
@@ -1885,7 +1887,7 @@ fn sphere_patch_to_nurbs(
             let (south, _) = split_at(0.0)?;
             transform_nurbs_surface(&south, matrix)
         }
-        SpherePatch::General => Err(crate::OperationsError::ExactOnlyUnattainable),
+        SpherePatch::General => Err(crate::OperationsError::ExactOnlyUnattainable { cause: None }),
     }
 }
 

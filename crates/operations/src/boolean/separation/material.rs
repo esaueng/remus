@@ -125,6 +125,28 @@ impl Atom {
         }
     }
 
+    /// The L1 magnitude of the atom's point or centre plus its radii: the
+    /// size of the world coordinates a reading of it rounds.
+    fn world(&self) -> f64 {
+        match *self {
+            Self::Point(p) => magnitude(p),
+            Self::Circle { center, radius, .. } | Self::Ball { center, radius } => {
+                magnitude(center) + radius
+            }
+            Self::Ellipse {
+                center,
+                major,
+                minor,
+            } => magnitude(center) + major.length() + minor.length(),
+            Self::Torus {
+                center,
+                major,
+                minor,
+                ..
+            } => magnitude(center) + major + minor,
+        }
+    }
+
     /// A point of the atom where `n · x` is greatest (any one on a tie).
     fn support_point(&self, n: Vec3) -> Point3 {
         // The unit part of `n` square to `k`, or some unit vector square to
@@ -290,6 +312,14 @@ struct Hull {
     /// largest stated vertex or edge tolerance, or measured distance of a
     /// face's stored boundary from its carrier (see [`Hull::of`]).
     uncertainty: f64,
+    /// The measured part of `uncertainty`: how far the stored boundary lies
+    /// from its carriers (vertices, circles and plane junctions), without
+    /// the tolerances the entities state.
+    measured: f64,
+    /// A bound on the world magnitudes `measured` was read at (carrier
+    /// scales plus the L1 magnitudes and radii of the atoms): its rounding
+    /// is at most `ROUNDING` times this.
+    world: f64,
 }
 
 fn push_unique<T: PartialEq>(items: &mut Vec<T>, item: T, cap: usize) {
@@ -369,14 +399,18 @@ impl Hull {
                 FaceSurface::Nurbs(_) => return None,
             }
             widen(
-                &mut hull.uncertainty,
+                &mut hull.measured,
                 face_deviation(topo, fid, surface, &mut uses)?,
             )?;
+            if let Some(scale) = carrier_scale(surface) {
+                widen(&mut hull.world, scale)?;
+            }
             if hull.atoms.len() > MAX_ATOMS {
                 return None;
             }
         }
-        plane_junctions(&mut uses, &mut hull.uncertainty)?;
+        plane_junctions(&mut uses, &mut hull.measured)?;
+        widen(&mut hull.uncertainty, hull.measured)?;
         // Each vertex once (an edge list names every vertex at least twice).
         for vid in remus_topology::explorer::solid_vertices(topo, solid).ok()? {
             let vertex = topo.vertex(vid).ok()?;
@@ -435,6 +469,9 @@ impl Hull {
                 return None;
             }
         }
+        let reach = hull.atoms.iter().map(Atom::world).fold(0.0, f64::max);
+        let carriers = hull.world;
+        widen(&mut hull.world, carriers + reach)?;
         // Atoms are not deduplicated: a repeated one costs a reading, never
         // a wrong bound, where a search for repeats would cost the square
         // of the boundary.
@@ -632,6 +669,123 @@ pub(in crate::boolean) fn interiors_disjoint(
         || [(a, &hull_b), (b, &hull_a)]
             .into_iter()
             .any(|(body, other)| inside_a_spherical_cavity(topo, body, other, clearance))
+}
+
+/// Whether the interiors of `a` and `b` are certified to meet by no more
+/// than the rounding of the reading: the same certificates as
+/// [`interiors_disjoint`], with the gap allowed down to minus that rounding
+/// rather than past a positive margin, so operands that touch at a point,
+/// along a line or across a face, as stored, are read as having disjoint
+/// interiors. The rounding allowed is `ROUNDING` times the configuration's
+/// extent and its distance from the world origin, which bounds how far
+/// placing the operands rounded a contact into them. The stored boundaries
+/// are charged their measured deviation from their carriers, but not the
+/// tolerances their entities state: a stated tolerance permits a contact to
+/// be read within it, it does not move the carriers. Shared material past
+/// the rounding (a slab `5e-9` deep, a ball sunk `1e-6` into a box) is
+/// never certified, and nothing is where the rounding allowed passes
+/// `envelope` (a configuration so far from the origin that its coordinates'
+/// spacing hides material the caller's tolerance must see).
+pub(in crate::boolean) fn interiors_meet_within_rounding(
+    topo: &Topology,
+    a: SolidId,
+    b: SolidId,
+    envelope: f64,
+) -> bool {
+    if a == b || !(envelope.is_finite() && envelope >= 0.0) {
+        return false;
+    }
+    let (Some(hull_a), Some(hull_b)) = (Hull::of(topo, a), Hull::of(topo, b)) else {
+        return false;
+    };
+    let o = hull_a.middle();
+    let allowance = ROUNDING * (hull_a.extent(o) + hull_b.extent(o) + magnitude(o));
+    // Each certificate takes its own rounding off the gap, and each measured
+    // deviation carries the rounding of its own reading: allow both back
+    // once more as the contact's own.
+    let permitted = ROUNDING * (hull_a.world + hull_b.world) + 2.0 * allowance;
+    let clearance = hull_a.measured + hull_b.measured - permitted;
+    if !(clearance.is_finite() && permitted <= envelope) {
+        return false;
+    }
+    separated_by_a_plane(&hull_a, &hull_b, clearance)
+        || [(a, &hull_b), (b, &hull_a)]
+            .into_iter()
+            .any(|(body, other)| clear_of_torus(topo, body, other, clearance))
+        || [(a, &hull_b), (b, &hull_a)]
+            .into_iter()
+            .any(|(body, other)| inside_a_spherical_cavity(topo, body, other, clearance))
+}
+
+/// Whether `a` is certified to lie inside `b`, but for the rounding of the
+/// reading, where `b` is a convex polyhedron: one shell of planar faces,
+/// every atom of its boundary on the inner side of every face's plane
+/// (within the rounding and its measured deviation), so its material is
+/// exactly the intersection of those half-spaces. A closed solid whose
+/// boundary lies in that convex set and on its planes is the whole set.
+/// `a`'s hull, widened by its measured deviation, must then reach past no
+/// plane by more than the rounding, and that rounding must stay within
+/// `envelope`. A ball touching a box face from inside is certified; one
+/// poking `5e-9` out of it is not, nor a box poking `1e-6` out of another
+/// `10¹⁰` from the origin, where the rounding passes the envelope.
+pub(in crate::boolean) fn inside_within_rounding(
+    topo: &Topology,
+    a: SolidId,
+    b: SolidId,
+    envelope: f64,
+) -> bool {
+    if a == b || !(envelope.is_finite() && envelope >= 0.0) {
+        return false;
+    }
+    let Ok(solid) = topo.solid(b) else {
+        return false;
+    };
+    if !solid.inner_shells().is_empty() {
+        return false;
+    }
+    let Ok(faces) = remus_topology::explorer::solid_faces(topo, b) else {
+        return false;
+    };
+    let mut planes: Vec<(Vec3, f64)> = Vec::new();
+    for fid in faces {
+        let Ok(face) = topo.face(fid) else {
+            return false;
+        };
+        let FaceSurface::Plane { normal, d } = face.surface() else {
+            return false;
+        };
+        push_unique(&mut planes, (*normal, *d), MAX_ATOMS);
+    }
+    let (Some(hull_a), Some(hull_b)) = (Hull::of(topo, a), Hull::of(topo, b)) else {
+        return false;
+    };
+    let o = hull_b.middle();
+    let rounding = ROUNDING * (hull_a.extent(o) + hull_b.extent(o) + magnitude(o));
+    if planes.is_empty() || !(rounding.is_finite() && 2.0 * rounding <= envelope) {
+        return false;
+    }
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    planes.into_iter().all(|(n, d)| {
+        let length = n.length();
+        if !(length.is_finite() && (0.5..=2.0).contains(&length)) {
+            return false;
+        }
+        // The plane's offset from the local origin.
+        let c = d - n.dot(o - origin);
+        let reach = rounding + ROUNDING * d.abs();
+        // The side `b` lies on: its whole boundary within the rounding and
+        // its own deviation of the plane on that side.
+        let within_b = reach + hull_b.measured * length;
+        let side = if hull_b.support(n, o) - c <= within_b {
+            1.0
+        } else if hull_b.support(-n, o) + c <= within_b {
+            -1.0
+        } else {
+            return false;
+        };
+        let past = (hull_a.support(n * side, o) - side * c) / length;
+        past.is_finite() && past + hull_a.measured <= reach / length
+    })
 }
 
 /// What a direction `n` proves beyond `clearance`: the gap
@@ -966,8 +1120,10 @@ fn separated_by_a_plane(a: &Hull, b: &Hull, clearance: f64) -> bool {
     };
     match distance_iteration(&difference, start, &gap) {
         Distance::Separated => return true,
-        Distance::Overlapping => return false,
-        Distance::Unknown => {}
+        // Hulls that touch enclose the origin within the iteration's
+        // rounding; only a positive clearance makes that conclusive.
+        Distance::Overlapping if clearance >= 0.0 => return false,
+        Distance::Overlapping | Distance::Unknown => {}
     }
     let mut scored: Vec<(f64, Vec3)> = Vec::new();
     for n in candidate_directions(a, b, SUPPORT_BUDGET / cost.max(1)) {

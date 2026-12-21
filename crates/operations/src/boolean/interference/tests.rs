@@ -297,8 +297,8 @@ fn never_contact(t: &Topology, a: SolidId, b: SolidId, expected: Option<f64>) {
             }
         }
         (
-            Err(OperationsError::ExactOnlyUnattainable),
-            Err(OperationsError::ExactOnlyUnattainable),
+            Err(OperationsError::ExactOnlyUnattainable { .. }),
+            Err(OperationsError::ExactOnlyUnattainable { .. }),
         ) => {}
         // For a long beam the distance qualifier can reject the boundary
         // before the exact Boolean is attempted. Require the same cause.
@@ -365,7 +365,10 @@ fn contact_or_refused(t: &Topology, a: SolidId, b: SolidId, magnitude: f64) -> b
         }
         (Err(x), Err(y)) => {
             for e in [x, y] {
-                assert!(matches!(e, OperationsError::ExactOnlyUnattainable), "{e:?}");
+                assert!(
+                    matches!(e, OperationsError::ExactOnlyUnattainable { .. }),
+                    "{e:?}"
+                );
             }
             false
         }

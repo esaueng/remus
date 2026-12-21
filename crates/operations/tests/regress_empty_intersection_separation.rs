@@ -7,7 +7,10 @@
 //! bounds past the tolerance and the operands' stored uncertainty, so
 //! operands that touch (at a point, along a line, round a circle) or come
 //! within the tolerance are not certified: they keep the pipeline's own
-//! answer, which is never an overlap's empty solid. Overlaps a hair past
+//! answer, which is never an overlap's empty solid. That answer is the empty
+//! solid once the pipeline's empty face selection is confirmed by a contact
+//! certificate (interiors meeting by at most a sixteenth of the tolerance),
+//! and a refusal otherwise. Overlaps a hair past
 //! contact (`1e-6`, `5e-8`, `1.2e-7` on a bar `2e7` long, `2e-5` past loose
 //! vertices) and containment must never come back empty, in either operand
 //! order and in every placement.
@@ -50,11 +53,10 @@ enum Expect {
     /// Interiors are apart: the empty solid.
     Empty,
     /// Interiors touch at a point, along a line or round a circle, or are
-    /// apart by less than the tolerance: no certificate decides it, and the
-    /// exact pipeline refuses, as it did before the certificates, leaving
-    /// the arena as it was. Only where the world boxes themselves touch
-    /// (the identity placement of the cone on the box) may the existing box
-    /// shortcut answer with the empty solid instead.
+    /// apart by less than the tolerance: no separation certificate decides
+    /// it. The exact pipeline answers with the empty solid when its empty
+    /// face selection is confirmed by the contact certificate, or refuses,
+    /// leaving the arena as it was.
     Contact,
     /// Interiors overlap: never the empty solid (a refusal is allowed for
     /// slivers the exact pipeline cannot build).
@@ -76,27 +78,15 @@ fn check(build: impl Fn(&mut Topology) -> (SolidId, SolidId), expect: Expect, la
         let ba = solid_bounding_box(&topo, a).unwrap();
         let bb = solid_bounding_box(&topo, b).unwrap();
         boxes_overlap |= ba.intersects(bb);
-        // The pipeline's own box shortcut reads boxes apart within the
-        // tolerance as separated.
-        let boxes_touch = [
-            bb.min.x() - ba.max.x(),
-            ba.min.x() - bb.max.x(),
-            bb.min.y() - ba.max.y(),
-            ba.min.y() - bb.max.y(),
-            bb.min.z() - ba.max.z(),
-            ba.min.z() - bb.max.z(),
-        ]
-        .into_iter()
-        .any(|gap| gap > -1e-7);
         for (x, y) in [(a, b), (b, a)] {
             let before = live_counts(&topo);
             let result = boolean_with_context(&mut topo, BooleanOp::Intersect, x, y, &ctx);
             match expect {
                 Expect::Contact => match result {
-                    Ok(out) if boxes_touch => {
+                    Ok(out) => {
                         assert!(topo.is_empty_solid(out.solid), "{label}: not empty");
                     }
-                    Err(OperationsError::ExactOnlyUnattainable) => {
+                    Err(OperationsError::ExactOnlyUnattainable { .. }) => {
                         assert_eq!(live_counts(&topo), before, "{label}: the arena changed");
                     }
                     other => panic!(
