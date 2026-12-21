@@ -20,11 +20,17 @@ fn pair(actual: Option<[f64; 2]>, expected: [f64; 2]) {
     }
 }
 
+/// A box's normals: one tolerance band below the bottom face (and beyond),
+/// at its edges and corners, at its centre, and either side of the crease
+/// band of its `x = 0`/`y = 0` edge. A point within the band (`5e-8`, half
+/// the default linear tolerance) of an edge whose faces meet at an angle is
+/// on the crease and has no normal; one at twice the band has its face's.
 #[test]
 fn plane_cutoff_creases_and_separate_minima() {
     let mut t = Topology::new();
     let s = make_box(&mut t, 4.0, 4.0, 4.0).unwrap();
     let limit = 10.0 * Tolerance::new().linear;
+    let band = Tolerance::new().linear;
     let p = [
         Point3::new(1.0, 1.0, -limit),
         Point3::new(1.0, 1.0, -limit.next_up()),
@@ -32,16 +38,17 @@ fn plane_cutoff_creases_and_separate_minima() {
         Point3::new(0.0, 0.0, 0.0),
         Point3::new(5.0, 5.0, 2.0),
         Point3::new(2.0, 2.0, 2.0),
-        Point3::new(0.0, limit / 20.0, 2.0),
+        Point3::new(0.0, 0.5 * band, 2.0),
+        Point3::new(0.0, 2.0 * band, 2.0),
     ];
     let n = solid_boundary_normals(&t, &p, s).unwrap();
     normal(n[0], Vec3::new(0.0, 0.0, -1.0));
-    assert_eq!(&n[1..6], &[None; 5]);
-    normal(n[6], Vec3::new(-1.0, 0.0, 0.0));
+    assert_eq!(&n[1..7], &[None; 6]);
+    normal(n[7], Vec3::new(-1.0, 0.0, 0.0));
     let flat = Some([0.0; 2]);
     assert_eq!(
         nearest_boundary_curvatures(&t, &p, s).unwrap(),
-        [flat, flat, None, None, None, flat, flat]
+        [flat, flat, None, None, None, flat, None, flat]
     );
 }
 
@@ -290,8 +297,14 @@ fn projection_selects_a_horn_pinch_even_away_from_the_origin() {
     );
 }
 
+/// The crease band is a length, read the same wherever the part lies: a
+/// point on a box's top face half the default linear tolerance from its
+/// edge with a side is on the crease (no normal, no curvature), one twice
+/// the tolerance from it has the top's normal, at the origin, a million out
+/// and turned.
 #[test]
 fn projection_does_not_turn_a_nearby_side_into_a_crease() {
+    let band = Tolerance::new().linear;
     for (base, angle) in [
         (0.0, 0.0),
         (999_999.0, 0.0),
@@ -302,15 +315,17 @@ fn projection_does_not_turn_a_nearby_side_into_a_crease() {
         let pose = Mat4::translation(0.0, 0.0, base) * Mat4::rotation_z(angle);
         transform_solid(&mut t, s, &pose).unwrap();
         let points = [
-            pose.mul_point(Point3::new(1e-9, 0.5, 1.0)),
+            pose.mul_point(Point3::new(0.5 * band, 0.5, 1.0)),
+            pose.mul_point(Point3::new(2.0 * band, 0.5, 1.0)),
             pose.mul_point(Point3::new(0.0, 0.5, 1.0)),
         ];
         let n = solid_boundary_normals(&t, &points, s).unwrap();
-        normal(n[0], Vec3::new(0.0, 0.0, 1.0));
-        assert!(n[1].is_none());
+        assert!(n[0].is_none(), "{base} {angle}: {:?}", n[0]);
+        normal(n[1], Vec3::new(0.0, 0.0, 1.0));
+        assert!(n[2].is_none());
         assert_eq!(
             nearest_boundary_curvatures(&t, &points, s).unwrap(),
-            [Some([0.0; 2]), None]
+            [None, Some([0.0; 2]), None]
         );
     }
 }
@@ -387,22 +402,110 @@ fn shallow_frustum_rim_uses_stored_edge_precision() {
     );
 }
 
+/// A million out, a gap from the side wall is read as a length, not as
+/// whatever the coordinates can represent: `1e-15` and half the default
+/// linear tolerance from the side are on the crease, twice the tolerance
+/// is on the top face.
 #[test]
 fn axis_plane_keeps_a_representable_gap_by_the_upper_wall() {
+    let band = Tolerance::new().linear;
     let mut t = Topology::new();
     let s = make_box(&mut t, 1., 1., 1.).unwrap();
     transform_solid(&mut t, s, &Mat4::translation(0., 0., 999_999.)).unwrap();
     let points = [
         Point3::new(1.0 - 1e-15, 0.5, 1e6),
         Point3::new(1., 0.5, 1e6),
+        Point3::new(1.0 - 0.5 * band, 0.5, 1e6),
+        Point3::new(1.0 - 2.0 * band, 0.5, 1e6),
     ];
     let n = solid_boundary_normals(&t, &points, s).unwrap();
-    normal(n[0], Vec3::new(0., 0., 1.));
-    assert!(n[1].is_none());
+    assert_eq!(&n[..3], &[None; 3]);
+    normal(n[3], Vec3::new(0., 0., 1.));
     assert_eq!(
         nearest_boundary_curvatures(&t, &points, s).unwrap(),
-        [Some([0.; 2]), None]
+        [None, None, None, Some([0.; 2])]
     );
+}
+
+/// The crease band on curved edges: a cylinder's top rim (plane against
+/// cylinder) and the circle where a coaxial bore cuts a rounded rim's torus
+/// band (cylinder against torus) each read as a crease within half the default
+/// linear tolerance and give the face's normal at twice it. The torus band
+/// meets the cylinder's wall smoothly, so points that close to that seam
+/// keep the wall's normal.
+#[test]
+fn crease_band_on_curved_edges() {
+    let band = Tolerance::new().linear;
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let out = Vec3::new(1.0, 0.0, 0.0);
+
+    // Plane against cylinder: the top rim at z = 2, radius 1.
+    let mut t = Topology::new();
+    let cyl = make_cylinder(&mut t, 1.0, 2.0).unwrap();
+    let points = [
+        Point3::new(1.0 - 0.5 * band, 0.0, 2.0),
+        Point3::new(1.0 - 2.0 * band, 0.0, 2.0),
+        Point3::new(1.0, 0.0, 2.0 - 0.5 * band),
+        Point3::new(1.0, 0.0, 2.0 - 2.0 * band),
+    ];
+    let n = solid_boundary_normals(&t, &points, cyl).unwrap();
+    assert!(n[0].is_none() && n[2].is_none(), "{n:?}");
+    normal(n[1], up);
+    normal(n[3], out);
+
+    // Smooth: the top rim rounded R0.25 meets the wall tangentially along
+    // z = 1.75; the band reads no crease there.
+    let mut t = Topology::new();
+    let cyl = make_cylinder(&mut t, 1.0, 2.0).unwrap();
+    let rim = solid_edges(&t, cyl)
+        .unwrap()
+        .into_iter()
+        .find(|&id| {
+            let e = t.edge(id).unwrap();
+            t.vertex(e.start()).unwrap().point().z() == 2.0
+                && matches!(e.curve(), EdgeCurve::Circle(_))
+        })
+        .unwrap();
+    let rounded = crate::blend_ops::fillet_v2(&mut t, cyl, &[rim], 0.25)
+        .unwrap()
+        .solid;
+    let points = [
+        Point3::new(1.0, 0.0, 1.75 - 0.5 * band),
+        Point3::new(1.0, 0.0, 1.75),
+    ];
+    let n = solid_boundary_normals(&t, &points, rounded).unwrap();
+    normal(n[0], out);
+    normal(n[1], out);
+
+    // Cylinder against torus: the rounded cylinder bored through by a
+    // coaxial cylinder of radius 0.9, which cuts the torus band (ring 0.75
+    // at z = 1.75, tube 0.25) along the circle r = 0.9, z = 1.95. The tube
+    // normal there is (0.6, 0.8) in (r, z) and the bore's points at the
+    // axis.
+    let bore = make_cylinder(&mut t, 0.9, 4.0).unwrap();
+    transform_solid(&mut t, bore, &Mat4::translation(0.0, 0.0, -1.0)).unwrap();
+    let bored = boolean(&mut t, BooleanOp::Cut, rounded, bore).unwrap();
+    // A point on the tube `s` along it from the crease, away from the bore.
+    let phi = 0.8f64.atan2(0.6);
+    let on_tube = |s: f64| {
+        let a = phi - s / 0.25;
+        (
+            Point3::new(0.75 + 0.25 * a.cos(), 0.0, 1.75 + 0.25 * a.sin()),
+            Vec3::new(a.cos(), 0.0, a.sin()),
+        )
+    };
+    let (near, _) = on_tube(0.5 * band);
+    let (far, far_normal) = on_tube(2.0 * band);
+    let points = [
+        Point3::new(0.9, 0.0, 1.95 - 0.5 * band),
+        Point3::new(0.9, 0.0, 1.95 - 2.0 * band),
+        near,
+        far,
+    ];
+    let n = solid_boundary_normals(&t, &points, bored).unwrap();
+    assert!(n[0].is_none() && n[2].is_none(), "{n:?}");
+    normal(n[1], Vec3::new(-1.0, 0.0, 0.0));
+    normal(n[3], far_normal);
 }
 
 // The top round is larger than the four upright rounds. At z = 8 - 2.1

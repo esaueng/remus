@@ -4,9 +4,11 @@ use super::native_torus;
 use crate::OperationsError;
 use remus_check::analyze::curvature::surface_curvature;
 use remus_math::aabb::Aabb3;
+use remus_math::det_hash::DetHashMap;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
-use remus_topology::edge::EdgeCurve;
+use remus_topology::edge::{EdgeCurve, EdgeId};
+use remus_topology::explorer::{face_edges, solid_faces};
 use remus_topology::face::FaceSurface;
 use remus_topology::{FaceId, SolidId, Topology};
 
@@ -23,6 +25,15 @@ mod tests;
 /// than ten default linear tolerances from the boundary. Within the band
 /// the normal is taken at the nearest boundary point. Tangent faces share
 /// a normal. Cavity faces must be oriented into the void, as for volume.
+///
+/// A crease is a band, not a line: a point within the linear tolerance
+/// (1e-7) of an edge whose two faces meet at an angle, or within the
+/// edge's own stored tolerance where that is larger, reads as the crease
+/// (`None`), whichever face's foot is nearer. The band is a length, so it
+/// reads alike wherever the part lies; the query's arithmetic rounding
+/// stays its floor. A point farther than the band from every such edge
+/// keeps its face's normal, and an edge between tangent (G1) faces is no
+/// crease at any distance.
 ///
 /// # Errors
 /// Refuses the batch on invalid input, unresolved projection or conflicting
@@ -51,8 +62,9 @@ pub fn solid_boundary_normals(
 /// Principal curvatures at the nearest boundary (including from inside),
 /// in input order, largest first, in inverse model units.
 ///
-/// Convex curvature is positive relative to the outward normal. A crease or
-/// singularity gives `None`. There is no distance cutoff.
+/// Convex curvature is positive relative to the outward normal. A crease
+/// (within the same band as [`solid_boundary_normals`]) or singularity
+/// gives `None`. There is no distance cutoff.
 ///
 /// # Errors
 /// As for [`solid_boundary_normals`]. Also refuses a non-unique curvature,
@@ -475,6 +487,7 @@ fn query<T: Copy>(
     });
     let mut hits = Vec::with_capacity(patches.len());
     let mut normals: Vec<(Point3, Vec3)> = Vec::new();
+    let mut edges = CreaseEdges::default();
     points
         .iter()
         .map(|&p| {
@@ -576,7 +589,10 @@ fn query<T: Copy>(
                 return Err(unresolved());
             }
             // Resolve coincident feet at arithmetic precision, independently
-            // of the normal cutoff. A nearby distinct face is not a crease.
+            // of the normal cutoff. A nearby distinct face is not a crease
+            // by itself; the crease band (`CreaseEdges`) reads it as one
+            // only when the point lies within an edge's tolerance of a
+            // sharp edge, after the faces' answer is settled.
             let scale =
                 p.0.into_iter()
                     .chain(best.point.0)
@@ -664,9 +680,92 @@ fn query<T: Copy>(
                 Ok(None)
             } else if conflict {
                 Err(unresolved())
+            } else if answer.is_some() && edges.near_a_crease(topo, solid, best.id, p, rounding)? {
+                Ok(None)
             } else {
                 Ok(answer)
             }
         })
         .collect()
+}
+
+/// The edges of one solid read for the crease band: which faces each edge
+/// bounds, and whether it is a crease, both read once per query batch.
+#[derive(Default)]
+struct CreaseEdges {
+    faces: Option<DetHashMap<EdgeId, Vec<FaceId>>>,
+    crease: DetHashMap<EdgeId, bool>,
+}
+
+impl CreaseEdges {
+    /// Whether `p` lies within the crease band of an edge of `face` whose
+    /// two sides meet at an angle. The band is a length: the default linear
+    /// tolerance, or the edge's own stored tolerance where that is larger,
+    /// never below the arithmetic `rounding` of the query. A point that
+    /// close to a crease is on it, whichever face's foot is nearer.
+    fn near_a_crease(
+        &mut self,
+        topo: &Topology,
+        solid: SolidId,
+        face: FaceId,
+        p: Point3,
+        rounding: f64,
+    ) -> Result<bool, OperationsError> {
+        for edge_id in face_edges(topo, face)? {
+            let edge = topo.edge(edge_id)?;
+            // A point-like edge (a cone apex written as an edge) has no
+            // two sides; the apex itself reads as singular.
+            if edge.start() == edge.end() && matches!(edge.curve(), EdgeCurve::Line) {
+                continue;
+            }
+            let vertex = topo
+                .vertex(edge.start())?
+                .tolerance()
+                .max(topo.vertex(edge.end())?.tolerance());
+            let band = Tolerance::new()
+                .linear
+                .max(edge.effective_tolerance(vertex))
+                .max(rounding);
+            let distance = crate::distance::point_to_edge(topo, p, edge_id)?.distance;
+            // A distance that is not a number is never within the band.
+            if distance <= band && self.is_crease(topo, solid, edge_id)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the faces either side of `edge` meet at an angle: not G1
+    /// across it, as the solid's smooth-edge query reads it.
+    fn is_crease(
+        &mut self,
+        topo: &Topology,
+        solid: SolidId,
+        edge: EdgeId,
+    ) -> Result<bool, OperationsError> {
+        if let Some(&crease) = self.crease.get(&edge) {
+            return Ok(crease);
+        }
+        if self.faces.is_none() {
+            let mut faces: DetHashMap<EdgeId, Vec<FaceId>> = DetHashMap::default();
+            for face in solid_faces(topo, solid)? {
+                for e in face_edges(topo, face)? {
+                    faces.entry(e).or_default().push(face);
+                }
+            }
+            self.faces = Some(faces);
+        }
+        let sides = self
+            .faces
+            .as_ref()
+            .and_then(|faces| faces.get(&edge))
+            .map_or(&[][..], Vec::as_slice);
+        let smooth = match *sides {
+            [face] => crate::query::self_seam_is_g1(topo, edge, face)?,
+            [a, b] => crate::query::edge_is_g1(topo, edge, a, b)?,
+            _ => false,
+        };
+        self.crease.insert(edge, !smooth);
+        Ok(!smooth)
+    }
 }

@@ -8,6 +8,17 @@ repository. The
 
 ## Unreleased
 
+* **Behavior change for boundary normals (`solid_boundary_normals`,
+  `nearest_boundary_curvatures`).** A point within the linear tolerance
+  (1e-7) of a sharp edge, or within the edge's own stored tolerance where
+  that is larger, now reads as a crease (`None`). Earlier versions read a
+  crease only where the two faces' nearest points coincided to arithmetic
+  rounding, so a point a few units in the last place off a corner (as a
+  caller sampling its own copy of the profile lands) read as whichever face
+  was nearer. The band is a length and reads alike wherever the part lies;
+  points farther than it from every sharp edge keep their face's normal,
+  and an edge between tangent faces is never a crease.
+
 * **Behavior change for sequential fillets (#2831).** When a new fillet's
   tangent chain runs over the end of an earlier, smaller round onto another
   edge, that edge now takes the new fillet's radius. A box rounded along
