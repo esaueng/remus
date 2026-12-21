@@ -716,6 +716,10 @@ fn interior_point(
     const CANDIDATES: usize = 12;
     /// Turn (radians) at which a vertex survives thinning.
     const THIN_TURN: f64 = 0.1;
+    /// Unrefined grid points tried after the refined candidates, best first:
+    /// each costs a full `inside` and enclosure check, so a region that
+    /// holds no clear point declines after a bounded number of them.
+    const REST: usize = 116;
     let (mut lo_x, mut hi_x, mut lo_y, mut hi_y) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
     for p in outer {
         lo_x = lo_x.min(p.x());
@@ -727,8 +731,9 @@ fn interior_point(
     // where it turns: a corner of the region dropped by a fixed stride
     // leaves a chord across it, and the climb then walks into the cut-off
     // corner, a point on the boundary, which every exact check rejects (a
-    // box face whose straight sides are single segments between dense torus
-    // sections).
+    // star prism's face cut by a thin cylinder through it: the region's
+    // straight sides are single segments between dense samples of the
+    // cylinder's section).
     let thin = |poly: &[Point2]| -> Vec<Point2> {
         let n = poly.len();
         let step = n.div_ceil(256).max(1);
@@ -807,8 +812,8 @@ fn interior_point(
         }
     }
     grid.compact_sort_by(|a, b| b.0.total_cmp(&a.0));
-    // The rest of the grid, best first, in case every refined candidate
-    // lies within a span enclosure.
+    // The rest of the grid, best first (at most `REST` of it is tried), in
+    // case every refined candidate lies within a span enclosure.
     let rest = grid.split_off(CANDIDATES.min(grid.len()));
     #[allow(clippy::cast_precision_loss)]
     let mut step = ((hi_x - lo_x) / n as f64).max((hi_y - lo_y) / n as f64);
@@ -869,7 +874,7 @@ fn interior_point(
         true
     };
     grid.into_iter()
-        .chain(rest)
+        .chain(rest.into_iter().take(REST))
         .map(|(_, p)| p)
         .find(|&p| inside(p) && clear(p))
 }
