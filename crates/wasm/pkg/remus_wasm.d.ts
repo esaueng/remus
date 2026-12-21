@@ -1820,6 +1820,24 @@ export class RemusKernel {
      */
     defeatureJournaled(solid: number, faces: Uint32Array): string;
     /**
+     * Delete `faces` of `solid` and close the gap from the faces around
+     * them, with face, edge and vertex history.
+     *
+     * `options_json` may be omitted, `null` or `{}` (no option is defined
+     * yet; unknown keys are refused). Returns JSON `{ solid, op, route,
+     * witness: { kind, reason? } }`, `route` one of `closure`,
+     * `blend_cluster`, `remove_blends`, `defeature`, and the witness kind
+     * `agreed`, `declined` or `not_run`. Refusals carry `kernelCode`
+     * `delete_faces:*` and roll back topology and journal. Batch
+     * arguments: `solid`, `faces`, optional `options` object.
+     *
+     * # Errors
+     *
+     * Throws `"<code>: <message>"` for malformed options, stale handles or
+     * a refused delete; the session is left as it was.
+     */
+    deleteFaces(solid: number, faces: Uint32Array, options_json?: string | null): string;
+    /**
      * Retire a solid handle and its unshared topology subtree.
      *
      * The handle becomes permanently invalid. This does not compact the
@@ -2008,6 +2026,25 @@ export class RemusKernel {
      */
     edgeToFaceMap(solid: number): string;
     /**
+     * Edit the feature a face of `solid` belongs to, journaled.
+     *
+     * `spec_json` is `{ face, expect: { kind, parameters? }, edit }` with
+     * `edit` one of `{ kind: "delete" }`, `{ kind: "set_parameter",
+     * parameter, stage?, value }`, `{ kind: "move" | "copy", translation:
+     * [x, y, z] }` or `{ kind: "pattern", translations: [[x, y, z], ...] }`.
+     * `expect` is what `featureAt` returned as `expect`; a reading that no
+     * longer matches refuses (`feature:stale`). Returns JSON `{ solid, op,
+     * route, deleteRoute?, quality }`. Refusals carry `kernelCode`
+     * `feature:*` (or the route's own) and roll back topology and journal.
+     * Batch arguments: `solid`, `face`, `expect`, `edit`.
+     *
+     * # Errors
+     *
+     * Throws `"<code>: <message>"` for a malformed spec, stale handles or
+     * a refused edit; the session is left as it was.
+     */
+    editFeature(solid: number, spec_json: string): string;
+    /**
      * Evaluate a point on an edge curve at parameter `t`.
      *
      * Returns `[x, y, z]`.
@@ -2177,6 +2214,25 @@ export class RemusKernel {
      * Returns an array of wire handles.
      */
     faceWires(face: number): Uint32Array;
+    /**
+     * Read the feature `face` of `solid` belongs to (read-only).
+     *
+     * Returns JSON `{ kind, seed, faces, parameters, editableParameters,
+     * deletable, notDeletableReason?, quality, volume, detail, expect }`.
+     * `kind` is one of `fillet`, `chamfer`, `through_hole`, `blind_hole`,
+     * `counterbore`, `countersink`, `boss`, `pocket`, `through_slot`, `pad`
+     * or `faces`. Each parameter is `{ name, stage?, value, editable,
+     * reason? }`; `quality` is `{ kind: "exact" }` or `{ kind:
+     * "approximate", maxDeviation, tier, sources }`; `expect` is the
+     * expectation `editFeature` takes for this reading. Batch arguments:
+     * `solid`, `face`.
+     *
+     * # Errors
+     *
+     * Throws `"<code>: <message>"` for a stale handle, a face of another
+     * solid (`feature:foreign_face`) or a reading that fails.
+     */
+    featureAt(solid: number, face: number): string;
     /**
      * Fill a 4-sided boundary with a Coons patch surface.
      *
