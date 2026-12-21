@@ -78,15 +78,17 @@ fn windows(
     a: (f64, f64),
     b: (f64, f64),
     z: f64,
+    ends: &[(f64, f64)],
 ) -> Option<Vec<(f64, f64)>> {
-    windows_outside_holes(
-        topo,
-        face,
-        Point3::new(a.0, a.1, z),
-        Point3::new(b.0, b.1, z),
-        Tolerance::new(),
-    )
-    .unwrap()
+    let (start, end) = (Point3::new(a.0, a.1, z), Point3::new(b.0, b.1, z));
+    // The vertices the earlier phases put on the hole edges: here, the
+    // closed-form crossings at the expected windows' ends.
+    let anchors: Vec<Point3> = ends
+        .iter()
+        .flat_map(|&(f0, f1)| [f0, f1])
+        .map(|f| start + (end - start) * f)
+        .collect();
+    windows_outside_holes(topo, face, start, end, &anchors, Tolerance::new()).unwrap()
 }
 
 fn assert_windows(got: Option<Vec<(f64, f64)>>, want: &[(f64, f64)]) {
@@ -114,7 +116,14 @@ fn a_line_across_a_round_hole_is_cut_at_its_rim() {
                     let half = (r * r - c * c).sqrt();
                     let h = 10.0 * s;
                     let want = [(0.0, (h - half) / (2.0 * h)), ((h + half) / (2.0 * h), 1.0)];
-                    let got = windows(&topo, face, (at.0 - h, at.1 + c), (at.0 + h, at.1 + c), z);
+                    let got = windows(
+                        &topo,
+                        face,
+                        (at.0 - h, at.1 + c),
+                        (at.0 + h, at.1 + c),
+                        z,
+                        &want,
+                    );
                     assert_windows(got, &want);
                 }
             }
@@ -133,8 +142,9 @@ fn a_line_ending_inside_a_hole_keeps_the_part_before_it() {
         &[&round_hole((0.0, 0.0), 0.0, 2.0, false)],
     );
     // From the plate's edge to the hole's centre: material up to x = −2.
-    let got = windows(&topo, face, (-10.0, 0.0), (0.0, 0.0), 0.0);
-    assert_windows(got, &[(0.0, 0.8)]);
+    let want = [(0.0, 0.8)];
+    let got = windows(&topo, face, (-10.0, 0.0), (0.0, 0.0), 0.0, &want);
+    assert_windows(got, &want);
 }
 
 #[test]
@@ -148,8 +158,16 @@ fn a_line_across_a_square_hole_is_cut_at_its_sides() {
             0.0,
             &[&square_hole((2.0 * s, 2.0 * s), (4.0 * s, 4.0 * s), 0.0)],
         );
-        let got = windows(&topo, face, (-10.0 * s, 3.0 * s), (10.0 * s, 3.0 * s), 0.0);
-        assert_windows(got, &[(0.0, 0.6), (0.7, 1.0)]);
+        let want = [(0.0, 0.6), (0.7, 1.0)];
+        let got = windows(
+            &topo,
+            face,
+            (-10.0 * s, 3.0 * s),
+            (10.0 * s, 3.0 * s),
+            0.0,
+            &want,
+        );
+        assert_windows(got, &want);
     }
 }
 
@@ -166,8 +184,13 @@ fn two_holes_leave_three_windows() {
             &square_hole((4.0, -1.0), (6.0, 1.0), 0.0),
         ],
     );
-    let got = windows(&topo, face, (-10.0, 0.0), (10.0, 0.0), 0.0);
-    assert_windows(got, &[(0.0, 0.2), (0.3, 0.7), (0.8, 1.0)]);
+    let want = [(0.0, 0.2), (0.3, 0.7), (0.8, 1.0)];
+    let got = windows(&topo, face, (-10.0, 0.0), (10.0, 0.0), 0.0, &want);
+    assert_windows(got, &want);
+    // A crossing where the earlier phases put no vertex on the hole edge
+    // (here the second hole's far side) leaves the line whole.
+    let partial = [(0.0, 0.2), (0.3, 0.7)];
+    assert!(windows(&topo, face, (-10.0, 0.0), (10.0, 0.0), 0.0, &partial).is_none());
 }
 
 #[test]
@@ -184,18 +207,23 @@ fn lines_that_do_not_enter_a_hole_are_left_alone() {
         ],
     );
     // Clear of both holes.
-    assert!(windows(&topo, face, (-10.0, -5.0), (10.0, -5.0), 0.0).is_none());
+    assert!(windows(&topo, face, (-10.0, -5.0), (10.0, -5.0), 0.0, &[]).is_none());
     // Tangent to the round hole: its two crossings merge into one.
-    assert!(windows(&topo, face, (-10.0, 2.0), (10.0, 2.0), 0.0).is_none());
+    assert!(windows(&topo, face, (-10.0, 2.0), (10.0, 2.0), 0.0, &[]).is_none());
     // Along a side of the square hole: not read.
-    assert!(windows(&topo, face, (-10.0, 4.0), (10.0, 4.0), 0.0).is_none());
+    assert!(windows(&topo, face, (-10.0, 4.0), (10.0, 4.0), 0.0, &[]).is_none());
     // Off the plate's plane.
-    assert!(windows(&topo, face, (-10.0, 0.0), (10.0, 0.0), 1e-3).is_none());
+    assert!(windows(&topo, face, (-10.0, 0.0), (10.0, 0.0), 1e-3, &[]).is_none());
+    // Wholly inside the round hole: not dropped here.
+    assert!(windows(&topo, face, (-1.0, 0.0), (1.0, 0.0), 0.0, &[]).is_none());
+    // Inside the square hole and running along its side for part of the
+    // way (a section retracing a hole edge): not read.
+    assert!(windows(&topo, face, (5.0, 6.0), (8.0, 6.0), 0.0, &[(0.0, 1.0)]).is_none());
 }
 
 #[test]
 fn a_face_without_holes_is_not_read() {
     let mut topo = Topology::new();
     let face = plate(&mut topo, 1.0, (0.0, 0.0), 0.0, &[]);
-    assert!(windows(&topo, face, (-10.0, 0.0), (10.0, 0.0), 0.0).is_none());
+    assert!(windows(&topo, face, (-10.0, 0.0), (10.0, 0.0), 0.0, &[]).is_none());
 }

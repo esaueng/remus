@@ -1103,6 +1103,8 @@ fn perform_seeded(
                 && matches!(surf_b, FaceSurface::Plane { .. })
             {
                 let mut out = Vec::with_capacity(raw_curves.len());
+                let anchors_a = plane_line_holes::hole_anchors(topo, arena, fa)?;
+                let anchors_b = plane_line_holes::hole_anchors(topo, arena, fb)?;
                 for raw in raw_curves {
                     if !matches!(raw.curve, EdgeCurve::Line) {
                         out.push(raw);
@@ -1113,6 +1115,7 @@ fn perform_seeded(
                         fa,
                         raw.p_start,
                         raw.p_end,
+                        &anchors_a,
                         tol,
                     )?;
                     let b = plane_line_holes::windows_outside_holes(
@@ -1120,6 +1123,7 @@ fn perform_seeded(
                         fb,
                         raw.p_start,
                         raw.p_end,
+                        &anchors_b,
                         tol,
                     )?;
                     if a.is_none() && b.is_none() {

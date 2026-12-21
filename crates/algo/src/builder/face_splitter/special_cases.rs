@@ -3977,6 +3977,29 @@ pub(super) fn split_torus_band_by_arrangement(
     ]))
 }
 
+/// An interior point of a closed loop of a planar face: `centroid` when it
+/// lies inside the loop's polygon (sampled along every edge in the face's
+/// frame), else an interior point of that polygon.
+fn plane_loop_interior(
+    normal: remus_math::vec::Vec3,
+    wire_pts: &[Point3],
+    loop_edges: &[OrientedPCurveEdge],
+    centroid: Point3,
+) -> Point3 {
+    use super::super::classify_2d::{point_in_polygon_2d, sample_interior_point};
+    let frame = PlaneFrame::from_plane_face(normal, wire_pts);
+    let polygon = super::sampling::sample_wire_loop_uv_via_frame(loop_edges, &frame);
+    if polygon.len() < 3 || point_in_polygon_2d(frame.project(centroid), &polygon) {
+        return centroid;
+    }
+    let uv = sample_interior_point(&polygon);
+    if point_in_polygon_2d(uv, &polygon) {
+        frame.evaluate(uv.x(), uv.y())
+    } else {
+        centroid
+    }
+}
+
 /// Split a face when ALL section edges are interior (don't touch the boundary).
 ///
 /// Groups section edges into closed loops by chaining shared 3D endpoints.
@@ -4372,6 +4395,17 @@ pub(super) fn split_face_with_internal_loops(
                 .or_else(|| sphere_closed_loop_interior(surface, loop_edges))
                 .or_else(|| torus_closed_loop_interior(surface, loop_edges))
                 .unwrap_or(centroid);
+            // On a plane the centroid of a loop that is not convex (a section
+            // rectangle notched by a dimple's circular arc) can lie outside
+            // it, in the notch, and the disc would be classified from the
+            // material beside it. Keep the centroid when it lies inside the
+            // loop; otherwise take an interior point of the loop's polygon.
+            let centroid = match surface {
+                FaceSurface::Plane { normal, .. } if nested_interior_by_loop[li].is_none() => {
+                    plane_loop_interior(*normal, wire_pts, loop_edges, centroid)
+                }
+                _ => centroid,
+            };
             // Offset along the face normal by a small amount to ensure
             // the point is clearly inside the opposing solid (not on the
             // coplanar boundary). Use the surface normal direction.

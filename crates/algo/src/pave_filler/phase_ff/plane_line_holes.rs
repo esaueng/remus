@@ -27,6 +27,7 @@ use remus_topology::face::{FaceId, FaceSurface};
 
 use crate::builder::classify_2d::{PlanarLoopEdge, point_in_planar_loop};
 use crate::builder::plane_frame::PlaneFrame;
+use crate::ds::{GfaArena, PaveBlockId};
 use crate::error::AlgoError;
 
 /// The band, in linear tolerances, within which a point is read as on a
@@ -40,8 +41,15 @@ const BAND_FACTOR: f64 = 10.0;
 /// cannot be read exactly: a face that is not a plane, a segment off its
 /// plane, a hole edge that is not a line or a circle in the plane, a circle
 /// with no stored parameter range, a segment collinear with a hole edge, or
-/// a window too near a hole's boundary to decide. The caller then keeps the
+/// a window too near a hole's boundary to decide, or a window that ends at
+/// a crossing where no vertex of `anchors` lies. The caller then keeps the
 /// segment whole, as before.
+///
+/// `anchors` are the vertices the earlier phases placed on the face's hole
+/// edges (see [`hole_anchors`]). A section cut at a hole's boundary must end
+/// on one of them: the hole edge is split only at its paves, so a section
+/// ending between them would split the hole edge in this face and not in
+/// the faces it shares the edge with.
 ///
 /// # Errors
 ///
@@ -51,6 +59,7 @@ pub(super) fn windows_outside_holes(
     face_id: FaceId,
     start: Point3,
     end: Point3,
+    anchors: &[Point3],
     tol: Tolerance,
 ) -> Result<Option<Vec<(f64, f64)>>, AlgoError> {
     let face = topo.face(face_id)?;
@@ -81,6 +90,7 @@ pub(super) fn windows_outside_holes(
     }
 
     let mut cuts = vec![0.0, 1.0];
+    let mut boundary: Vec<Boundary> = Vec::new();
     let mut holes: Vec<Vec<PlanarLoopEdge>> = Vec::with_capacity(face.inner_wires().len());
     for &wire_id in face.inner_wires() {
         let mut loop_edges = Vec::new();
@@ -96,6 +106,7 @@ pub(super) fn windows_outside_holes(
             match edge.curve() {
                 EdgeCurve::Line => {
                     let (a, b) = (frame.project(s3), frame.project(e3));
+                    boundary.push(Boundary::Segment(a, b));
                     match segment_crossing(s, dir, length, a, b, band) {
                         Crossing::Parallel => {}
                         Crossing::Collinear => return Ok(None),
@@ -107,6 +118,7 @@ pub(super) fn windows_outside_holes(
                         return Ok(None);
                     }
                     let c = frame.project(circle.center());
+                    boundary.push(Boundary::Circle(c, circle.radius()));
                     cuts.extend(circle_crossings(s, dir, c, circle.radius()));
                 }
                 EdgeCurve::Ellipse(_)
@@ -164,6 +176,11 @@ pub(super) fn windows_outside_holes(
     for pair in merged.windows(2) {
         let mid = (pair[0] + pair[1]) * 0.5;
         let p = Point2::new(dir.x().mul_add(mid, s.x()), dir.y().mul_add(mid, s.y()));
+        // A stretch running along a hole's boundary (a section retracing a
+        // hole edge) is neither inside nor outside: leave the line whole.
+        if boundary.iter().any(|b| b.distance(p) <= band) {
+            return Ok(None);
+        }
         let mut inside = false;
         for hole in &holes {
             match point_in_planar_loop(p, hole, band) {
@@ -174,7 +191,9 @@ pub(super) fn windows_outside_holes(
         }
         in_hole.push(inside);
     }
-    if !in_hole.iter().any(|&inside| inside) {
+    // Nothing to cut, or nothing left: a section wholly inside the holes is
+    // not dropped here.
+    if !in_hole.iter().any(|&inside| inside) || in_hole.iter().all(|&inside| inside) {
         return Ok(None);
     }
     let mut windows = Vec::new();
@@ -192,7 +211,84 @@ pub(super) fn windows_outside_holes(
     if let Some(from) = open {
         windows.push((from, 1.0));
     }
+    let anchored = |f: f64| {
+        let p = start + (end - start) * f;
+        anchors.iter().any(|a| (*a - p).length() <= band)
+    };
+    for &(from, to) in &windows {
+        if (from > 0.0 && !anchored(from)) || (to < 1.0 && !anchored(to)) {
+            return Ok(None);
+        }
+    }
     Ok(Some(windows))
+}
+
+/// The positions of the vertices on the hole edges of `face_id`: each edge's
+/// own ends and every pave of its pave blocks, the points the earlier phases
+/// split those edges at.
+///
+/// # Errors
+///
+/// Returns a topology error when a face, wire, edge or vertex is missing.
+pub(super) fn hole_anchors(
+    topo: &Topology,
+    arena: &GfaArena,
+    face_id: FaceId,
+) -> Result<Vec<Point3>, AlgoError> {
+    let face = topo.face(face_id)?;
+    let mut points = Vec::new();
+    for &wire_id in face.inner_wires() {
+        for oe in topo.wire(wire_id)?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            points.push(topo.vertex(edge.start())?.point());
+            points.push(topo.vertex(edge.end())?.point());
+            let mut pending: Vec<PaveBlockId> = arena
+                .edge_pave_blocks
+                .get(&oe.edge())
+                .cloned()
+                .unwrap_or_default();
+            while let Some(id) = pending.pop() {
+                let Some(block) = arena.pave_blocks.get(id) else {
+                    continue;
+                };
+                for pave in std::iter::once(&block.start)
+                    .chain(std::iter::once(&block.end))
+                    .chain(block.extra_paves.iter())
+                {
+                    points.push(topo.vertex(arena.resolve_vertex(pave.vertex))?.point());
+                }
+                pending.extend(block.children.iter().copied());
+            }
+        }
+    }
+    Ok(points)
+}
+
+/// A hole edge in the segment's frame, for the distance guard.
+enum Boundary {
+    /// A straight edge between two points.
+    Segment(Point2, Point2),
+    /// A circular edge, read as its whole circle (a conservative distance).
+    Circle(Point2, f64),
+}
+
+impl Boundary {
+    fn distance(&self, p: Point2) -> f64 {
+        match *self {
+            Self::Segment(a, b) => {
+                let ab = b - a;
+                let len2 = ab.dot(ab);
+                let t = if len2 > 0.0 {
+                    ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let q = Point2::new(ab.x().mul_add(t, a.x()), ab.y().mul_add(t, a.y()));
+                (p - q).length()
+            }
+            Self::Circle(c, r) => ((p - c).length() - r).abs(),
+        }
+    }
 }
 
 enum Crossing {
