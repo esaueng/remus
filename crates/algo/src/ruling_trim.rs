@@ -322,6 +322,21 @@ impl RulingTrim {
         Some(levels.iter().filter(|&&level| level < v).count() % 2 == 1)
     }
 
+    /// Whether the chart point `(u, v)` lies on one of the face's boundary
+    /// arcs: an arc at a level within `band` plus the margin of `v` covers
+    /// `u`. `None` within `band` plus the margin of a ruling edge or an arc
+    /// end, or where the ruling at `u` crosses the boundary an odd number of
+    /// times.
+    #[must_use]
+    pub fn on_arc(&self, (u, v): (f64, f64), band: f64) -> Option<bool> {
+        let levels = self.crossings(u, band)?;
+        Some(
+            levels
+                .iter()
+                .any(|&level| (level - v).abs() <= band + self.margin),
+        )
+    }
+
     /// Whether the stretch of level `v` running from chart angle `from` with
     /// `u` through `sweep`, from one boundary of the face to another, lies
     /// off the face.

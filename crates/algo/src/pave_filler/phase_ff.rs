@@ -4031,20 +4031,32 @@ fn restrict_curves_to_faces(
             // the plane face (a wall split at a vertex the circle passes),
             // the middle of the circle's stretch inside the plane face can
             // lie off the partner while the run's middle lies on both.
-            if !nurbs_pair
-                && closed
-                && let Some(crossings) = closed_circle_enters_plane_face(
-                    topo,
-                    [(fa, surf_a, ext_a), (fb, surf_b, ext_b)],
-                    &raw,
-                    inb[b0 % N].then(|| {
-                        #[allow(clippy::cast_precision_loss)]
-                        let f = ((b0 + b1) as f64 / (2 * N) as f64).rem_euclid(1.0);
-                        raw_point_at(&raw, raw.t_range.0 + (raw.t_range.1 - raw.t_range.0) * f)
-                    }),
-                    tol,
-                )
-            {
+            //
+            // Where no sample lies in both (the partner face holds only a
+            // short arc of the stretch inside the plane face: a wall split
+            // at its seam, the seam a few degrees past where the circle
+            // enters the cap), the middles of the circle's arcs between its
+            // crossings with both faces' boundaries are offered, the arcs
+            // the split-circle writer keeps or drops whole, each decided on
+            // the partner wall by its exact ruling-and-arc reading.
+            let entered = if !nurbs_pair && closed {
+                let window = inb[b0 % N].then(|| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let f = ((b0 + b1) as f64 / (2 * N) as f64).rem_euclid(1.0);
+                    raw_point_at(&raw, raw.t_range.0 + (raw.t_range.1 - raw.t_range.0) * f)
+                });
+                let faces = [(fa, surf_a, ext_a), (fb, surf_b, ext_b)];
+                match closed_circle_enters_plane_face(topo, faces, &raw, window.as_slice(), tol) {
+                    Some(crossings) => Some(crossings),
+                    None => {
+                        let middles = boundary_arc_middles(topo, fa, fb, &raw, tol)?;
+                        closed_circle_enters_plane_face(topo, faces, &raw, &middles, tol)
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(crossings) = entered {
                 crate::gfa::note_certified_crossing(&crossings);
                 if crate::gfa::ThinCapLensKeep::active() {
                     out.push(raw);
@@ -5664,9 +5676,10 @@ fn closed_circle_inside_plane_hole(
 /// Pairs without exactly one planar face, and circles not lying in that
 /// face's plane, are left to the sampled test.
 ///
-/// `window`, a point of the circle the caller sampled inside both faces'
-/// extents, is probed after the stretches' middles, and only when none of
-/// those lies on the partner: it is held to the same proof.
+/// `windows`, points of the circle the caller evaluated (one sampled inside
+/// both faces' extents, or the middles of the circle's arcs between its
+/// boundary crossings), are probed after the stretches' middles, and only
+/// when none of those lies on the partner: each is held to the same proof.
 ///
 /// `None` when the circle is not proven to enter. Otherwise the points
 /// beside each proven crossing at which the operation's result can be held
@@ -5675,7 +5688,7 @@ fn closed_circle_enters_plane_face(
     topo: &Topology,
     faces: [(FaceId, &FaceSurface, &FaceExtent); 2],
     raw: &RawCurve,
-    window: Option<Point3>,
+    windows: &[Point3],
     tol: Tolerance,
 ) -> Option<Vec<crate::gfa::CrossingProbes>> {
     let EdgeCurve::Circle(circle) = &raw.curve else {
@@ -5722,10 +5735,8 @@ fn closed_circle_enters_plane_face(
         .collect()
     };
     let mut entered = entered_at(&[]);
-    if entered.is_empty()
-        && let Some(window) = window
-    {
-        entered = entered_at(&[window]);
+    if entered.is_empty() && !windows.is_empty() {
+        entered = entered_at(windows);
     }
     if entered.is_empty() {
         return None;
@@ -5749,6 +5760,63 @@ fn closed_circle_enters_plane_face(
             })
             .collect(),
     )
+}
+
+/// The middles of a closed section circle's arcs between consecutive
+/// crossings of the two faces' boundaries (the crossings
+/// [`emit_split_circle_arcs`] cuts the circle at, so each middle stands for
+/// one arc it keeps or drops whole), kept only where the pair's cylinder
+/// face, read exactly by its rulings and coaxial arcs
+/// ([`crate::ruling_trim::RulingTrim`]), is decided to hold it, inside or
+/// on one of its rims (the section of a cap's plane with a wall standing on
+/// it is that wall's own rim). A face extent is only a bound on its face (a
+/// sphere face's is its hemisphere), so a middle no exact reading places on
+/// the partner is never offered.
+/// Empty for anything but a circle, a pair without a cylinder face that
+/// reading reads, or a circle crossing the boundaries fewer than twice.
+fn boundary_arc_middles(
+    topo: &Topology,
+    fa: FaceId,
+    fb: FaceId,
+    raw: &RawCurve,
+    tol: Tolerance,
+) -> Result<Vec<Point3>, AlgoError> {
+    let EdgeCurve::Circle(circle) = &raw.curve else {
+        return Ok(Vec::new());
+    };
+    let mut wall = None;
+    for fid in [fa, fb] {
+        let face = topo.face(fid)?;
+        if let FaceSurface::Cylinder(surface) = face.surface()
+            && let Some(trim) = crate::ruling_trim::RulingTrim::read(topo, face, tol)
+        {
+            wall = Some((surface.clone(), trim));
+            break;
+        }
+    }
+    let Some((surface, trim)) = wall else {
+        return Ok(Vec::new());
+    };
+    let (crossings, _) = closed_circle_boundary_crossings(topo, fa, fb, circle, tol)?;
+    let n = crossings.len();
+    if n < 2 {
+        return Ok(Vec::new());
+    }
+    let band = 10.0 * tol.linear;
+    Ok((0..n)
+        .map(|i| {
+            let t0 = crossings[i].0;
+            let mut t1 = crossings[(i + 1) % n].0;
+            if t1 <= t0 {
+                t1 += std::f64::consts::TAU;
+            }
+            circle.evaluate(f64::midpoint(t0, t1))
+        })
+        .filter(|&middle| {
+            let chart = surface.project_point(middle);
+            trim.contains(chart, band) == Some(true) || trim.on_arc(chart, band) == Some(true)
+        })
+        .collect())
 }
 
 /// The shortest step a certified crossing's points are read at, in linear
