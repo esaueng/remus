@@ -1142,8 +1142,8 @@ fn edge_concavity_with_samples(
     // (a slot wall beside a fin read the fin concave). That pair still
     // reaches about `probe` either side of the edge, so a probe wider than
     // half the clearance to a wall beside the wedge still misreads it (a
-    // fin `1e-5` wide with walls at `±0.01` reads concave at a probe of
-    // `0.01`); the first pass has the same limit on any wedge.
+    // fin of half width `1e-5` with walls at `±0.01` reads concave at a
+    // probe of `0.01`); the first pass has the same limit on any wedge.
     let mut stretched = quadrants;
     let mut changed = false;
     for index in [0, 3] {
