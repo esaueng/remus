@@ -4082,3 +4082,65 @@ fn spindle_patch_reaching_its_singular_point_is_never_misread() {
         }
     }
 }
+
+#[test]
+fn spindle_patch_with_a_meridian_shifted_beside_its_singular_point_is_never_misread() {
+    use remus_math::curves::Circle3D;
+    use remus_math::surfaces::ToroidalSurface;
+    // A ring of 0.01 under a tube of 2 whose patch's lowest parallel comes
+    // within `s` of the singular point below it, and whose meridian at
+    // `u1` is moved `d` off its plane, across it (within the edges'
+    // tolerance of 1e-7). Near the axis that meridian's `u` swings by
+    // `atan(d / s)`, a quarter turn at the origin, so the chart chord from
+    // its lowest sample to the next, 0.1 up, strays far across the true
+    // side: a ray outside the side once hit the patch, one inside missed
+    // it. Each is read to the patch's own crossing or refused.
+    let ring = 0.01;
+    let (u0, u1) = (0.4, 1.9_f64);
+    let cases = [
+        (Point3::new(0., 0., 0.), 5e-8, 5e-8),
+        (Point3::new(1e3, -2e3, 5e2), 1e-5, 5e-8),
+    ];
+    for (c, s, d) in cases {
+        let t = ToroidalSurface::new(c, ring, 2.).unwrap();
+        let low = -((s - ring) / 2.).acos();
+        let radial = t.x_axis() * u1.cos() + t.y_axis() * u1.sin();
+        let normal = radial.cross(t.z_axis());
+        for side in [-1., 1.] {
+            let (mut topo, solid) = iso_patch(&t, [u0, u1], [low, 0.]);
+            let face = solid_faces(&topo, solid).unwrap()[0];
+            let wire = topo.face(face).unwrap().outer_wire();
+            let meridian = topo.wire(wire).unwrap().edges()[1].edge();
+            let moved =
+                Circle3D::new_with_ref(c + radial * ring + normal * (side * d), normal, 2., radial)
+                    .unwrap();
+            let edge = topo.edge_mut(meridian).unwrap();
+            edge.set_curve(EdgeCurve::Circle(moved));
+            edge.set_trim(Some((low, 0.)));
+            for rho in [0.02, 0.035, 0.05, 0.065, 0.08] {
+                for du in [-0.2, -0.05, -2e-3, 2e-3, 0.05, 0.2] {
+                    let u = u1 + du;
+                    // Hits within ten tolerances of the side are left out.
+                    if rho * f64::sin(du.abs()) < 1e-6 + d {
+                        continue;
+                    }
+                    let ray = [(c + Vec3::new(rho * u.cos(), rho * u.sin(), 5.), -Z)];
+                    let Ok(hits) = solid_ray_distances(&topo, solid, &ray) else {
+                        continue;
+                    };
+                    let h = (4. - (rho - ring).powi(2)).sqrt();
+                    let expected: &[f64] = if du < 0. { &[5. + h] } else { &[] };
+                    assert_eq!(
+                        hits[0].len(),
+                        expected.len(),
+                        "{c:?} s {s} d {} rho {rho} du {du}: {hits:?} vs {expected:?}",
+                        side * d
+                    );
+                    for (a, b) in hits[0].iter().zip(expected) {
+                        assert!((a - b).abs() < 1e-9, "{c:?} rho {rho} du {du}: {hits:?}");
+                    }
+                }
+            }
+        }
+    }
+}

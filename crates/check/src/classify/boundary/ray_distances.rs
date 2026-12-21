@@ -1288,41 +1288,58 @@ fn prepare_chart(trim: &PreparedFaceTrim<'_>, surface: &FaceSurface) -> Result<(
 
 /// Whether a spindle face's trim polygons read true in its sheet's chart.
 /// Each sample must lie certainly on that sheet: across the singular axis
-/// the chart turns its `u` a half turn. And each must stand far enough off
-/// the axis that the rounding `e` of its position leaves its `u` certain to
-/// `e / ρ`: the chart polygon joins samples `a`, `b` with straight edges, so
-/// these errors move an edge by at most
-/// `e (1 + (|ρ_a − ρ_b| / 4 + sag) / min ρ)` in space (`ρ` along the edge
-/// within its ends' chord and the arc's sagitta `|a − b|² / 8 r`). That
-/// must stay within the linear tolerance; beside a singular point, where
-/// `u` is not read at all, it does not.
+/// the chart turns its `u` a half turn. Its `u` is then certain to `e / ρ`,
+/// with `e` the rounding of its position (a few units in the last place of
+/// its coordinates, from evaluating its circle) and of the chart's offset
+/// and dot products (a few of the torus's size), so long as `e` is under an
+/// eighth of `ρ`, where that linear bound holds. The chart polygon joins
+/// samples `a`, `b` with straight edges, so these errors move an edge by at
+/// most `moved = e (1 + (|ρ_a − ρ_b| / 4 + sag) / min ρ)` in space (`ρ`
+/// along the edge within its ends' chord and the arc's sagitta
+/// `|a − b|² / 8 r`). Between them the trim is a meridian or a parallel,
+/// each running monotonely in `u` and `v`, so the edge strays from it by
+/// at most `ρ_max |Δu|` matched at its `v` (`ρ_max` the most `ρ` over the
+/// edge's `v` range), the rounding of the `Δu` read adding another
+/// `moved`, or `r |Δv|` matched at its `u`. A meridian moved off its plane
+/// within its tolerance turns its `u` by up to a quarter turn beside a
+/// singular point. Together these must stay within the linear tolerance;
+/// beside a singular point, where `u` is not read at all, they do not.
 fn spindle_chart_resolved(t: &ToroidalSurface, trim: &super::FaceTrimData, inner: bool) -> bool {
+    use std::f64::consts::{PI, TAU};
     let magnitude = |p: Point3| p.0.into_iter().map(f64::abs).fold(0., f64::max);
-    let (centre, axis) = (t.center(), t.z_axis());
-    // (point, distance from the axis, rounding of its offset), on the sheet.
+    let (centre, axis, minor) = (t.center(), t.z_axis(), t.minor_radius());
+    let size = t.major_radius() + minor;
+    let chart = if inner {
+        super::torus_inner_uv
+    } else {
+        super::torus_uv
+    };
+    // (point, distance from the axis, rounding of its offset, chart
+    // point), on the sheet.
     let read = |p: Point3| {
         let residual = super::spindle_residual(t, p);
         let d = p - centre;
         let rho = (d - axis * d.dot(axis)).length();
-        (residual != 0. && (residual < 0.) == inner && rho > 0.).then(|| {
-            (
-                p,
-                rho,
-                2. * f64::EPSILON * (magnitude(p) + magnitude(centre)),
-            )
-        })
+        let e = 2. * f64::EPSILON * (magnitude(p) + magnitude(centre)) + 32. * f64::EPSILON * size;
+        (residual != 0. && (residual < 0.) == inner && rho > 8. * e)
+            .then(|| (p, rho, e, chart(t, p)))
     };
+    // The angle between two chart coordinates, across the period.
+    let turn = |a: f64, b: f64| ((b - a + PI).rem_euclid(TAU) - PI).abs();
     std::iter::once(&trim.outer).chain(&trim.holes).all(|path| {
         let points: Option<Vec<_>> = path.iter().map(|&p| read(p)).collect();
         points.is_some_and(|points| {
-            points
-                .iter()
-                .zip(points.iter().cycle().skip(1))
-                .all(|(&(a, ra, ea), &(b, rb, eb))| {
-                    let sag = (a - b).length_squared() / (8. * t.minor_radius());
-                    let moved = ea.max(eb) * (1. + (0.25 * (ra - rb).abs() + sag) / ra.min(rb));
-                    moved <= Tolerance::new().linear
-                })
+            points.iter().zip(points.iter().cycle().skip(1)).all(
+                |(&(a, ra, ea, (ua, va)), &(b, rb, eb, (ub, vb)))| {
+                    let e = ea.max(eb);
+                    let sag = (a - b).length_squared() / (8. * minor);
+                    let moved = e * (1. + (0.25 * (ra - rb).abs() + sag) / ra.min(rb));
+                    let dv = turn(va, vb);
+                    let along = (0.5 * minor * dv).mul_add(dv, ra.max(rb)) * turn(ua, ub);
+                    let strays = (moved + along).min(minor.mul_add(dv, 2. * e));
+                    moved + strays <= Tolerance::new().linear
+                },
+            )
         })
     })
 }
