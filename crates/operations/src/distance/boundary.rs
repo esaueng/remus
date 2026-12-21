@@ -13,7 +13,7 @@ use remus_topology::{FaceId, SolidId, Topology};
 mod band;
 #[cfg(not(target_arch = "wasm32"))]
 mod bezier;
-use band::Band;
+use band::{Band, TorusRect};
 #[cfg(test)]
 mod tests;
 
@@ -27,7 +27,8 @@ mod tests;
 /// # Errors
 /// Refuses the batch on invalid input, unresolved projection or conflicting
 /// nearest points. Supports line/circle-trimmed planes, circular cylinder
-/// and cone bands, complete or circularly trimmed spheres and native ring or horn tori.
+/// and cone bands, complete or circularly trimmed spheres, native ring or horn tori,
+/// and torus faces bounded by two parallels and two meridians clear of the axis.
 /// Native builds also support qualified near-boundary contacts on complete
 /// regular rational Bézier patches and their incident planar supports.
 /// No mesh fallback.
@@ -111,6 +112,7 @@ fn unresolved() -> OperationsError {
 struct Patch {
     id: FaceId,
     band: Option<Band>,
+    rect: Option<TorusRect>,
     whole_sphere: bool,
     plane_bounds: Option<Aabb3>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -146,6 +148,7 @@ fn prepare(topo: &Topology, solid: SolidId) -> Result<Vec<Patch>, OperationsErro
             patches.push(Patch {
                 id: first,
                 band: None,
+                rect: None,
                 whole_sphere,
                 plane_bounds: None,
                 #[cfg(not(target_arch = "wasm32"))]
@@ -155,6 +158,7 @@ fn prepare(topo: &Topology, solid: SolidId) -> Result<Vec<Patch>, OperationsErro
         }
         for &id in shell.faces() {
             let f = topo.face(id)?;
+            let mut rect = None;
             let band = match f.surface() {
                 FaceSurface::Plane { .. } => {
                     #[cfg(not(target_arch = "wasm32"))]
@@ -192,6 +196,7 @@ fn prepare(topo: &Topology, solid: SolidId) -> Result<Vec<Patch>, OperationsErro
                     planes.push(Patch {
                         id,
                         band: None,
+                        rect: None,
                         whole_sphere,
                         plane_bounds,
                         #[cfg(not(target_arch = "wasm32"))]
@@ -203,6 +208,10 @@ fn prepare(topo: &Topology, solid: SolidId) -> Result<Vec<Patch>, OperationsErro
                 FaceSurface::Torus(t)
                     if t.major_radius() >= t.minor_radius() && native_torus(topo, f) =>
                 {
+                    None
+                }
+                FaceSurface::Torus(t) => {
+                    rect = Some(TorusRect::read(topo, f, t)?);
                     None
                 }
                 // Qualify every arc before using trimmed point-to-face
@@ -217,13 +226,12 @@ fn prepare(topo: &Topology, solid: SolidId) -> Result<Vec<Patch>, OperationsErro
                 FaceSurface::Nurbs(_) => None,
                 #[cfg(target_arch = "wasm32")]
                 FaceSurface::Nurbs(_) => return Err(unsupported()),
-                FaceSurface::Torus(_) | FaceSurface::Sphere(_) => {
-                    return Err(unsupported());
-                }
+                FaceSurface::Sphere(_) => return Err(unsupported()),
             };
             patches.push(Patch {
                 id,
                 band,
+                rect,
                 whole_sphere,
                 plane_bounds: None,
                 #[cfg(not(target_arch = "wasm32"))]
@@ -304,6 +312,10 @@ impl Patch {
                     q
                 };
                 (point, u, v, kind)
+            }
+            FaceSurface::Torus(t) if self.rect.is_some() => {
+                let rect = self.rect.as_ref().ok_or_else(unsupported)?;
+                rect.project(t, p)
             }
             FaceSurface::Torus(t) => {
                 let r = p - t.center();
