@@ -7,9 +7,7 @@
 //! the topology arena is restored to its pre-call state.
 
 mod axial_clearance;
-#[cfg(not(target_arch = "wasm32"))]
 mod bounded_band;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use bounded_band::read_band as read_bounded_band;
 mod cap_chamfer;
 mod curved_termination;
@@ -184,15 +182,24 @@ pub fn resize_blend(
     expected_radius: f64,
     new_radius: f64,
 ) -> Result<ResizeBlendResult, OperationsError> {
-    resize_blend_with_quality(topo, solid, face, expected_radius, new_radius)
-        .map(|qualified| qualified.result)
+    // The legacy browser binding has no quality field and promises an
+    // exact edit. Only editFeature can disclose a bounded reconstruction.
+    resize_qualified(
+        topo,
+        solid,
+        face,
+        expected_radius,
+        new_radius,
+        !cfg!(target_arch = "wasm32"),
+    )
+    .map(|qualified| qualified.result)
 }
 
 /// [`resize_blend`], reporting how the replaced band was read.
 ///
 /// After the exact band and blend-group routes, a NURBS seed that
 /// [`crate::blend_face`] reads as a bounded rolling-ball band (in either
-/// tier) is resized by delete plus rebuild, and only in native builds: the
+/// tier) is resized by delete plus rebuild. The
 /// faces touching it are read again now, every one that continues the band
 /// (the same supports' carriers, convexity, and a radius within both
 /// bounds) is deleted with it by [`crate::delete_faces::delete_faces`], and
@@ -216,6 +223,17 @@ pub fn resize_blend_with_quality(
     expected_radius: f64,
     new_radius: f64,
 ) -> Result<QualifiedBlendResize, OperationsError> {
+    resize_qualified(topo, solid, face, expected_radius, new_radius, true)
+}
+
+fn resize_qualified(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    expected_radius: f64,
+    new_radius: f64,
+    allow_bounded: bool,
+) -> Result<QualifiedBlendResize, OperationsError> {
     let refusal = match resize_blend_with(topo, solid, face, expected_radius, new_radius, |topo| {
         crate::blend_cluster::resize_band_through_group(
             topo,
@@ -233,8 +251,8 @@ pub fn resize_blend_with_quality(
         }
         Err(refusal) => refusal,
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    if group_route_applies(&refusal)
+    if allow_bounded
+        && group_route_applies(&refusal)
         && new_radius.is_finite()
         && (new_radius == 0.0 || new_radius > Tolerance::new().linear)
         && let Some(qualified) = crate::performance::timed("resize_blend.bounded", || {

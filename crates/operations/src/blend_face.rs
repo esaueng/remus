@@ -113,14 +113,14 @@
 //! a face again, as blend-group recognition does once per seed, costs
 //! nothing; the reading is the one a fresh read returns.
 //!
-//! Tier: `native` in `blend_cluster` (read-only analysis of live topology;
-//! browser-kernel integration is deferred while the kernel sits near its
-//! 6.00 MiB gzip limit).
+//! Tier: core for explicit feature queries and journaled edits. The general
+//! blend group scan still uses bounded reads only on native targets.
 
 // `!(x > 0.0)` is meant: a NaN fails the test and the face is refused.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 mod bernstein;
+mod cylinder_proof;
 mod rails;
 mod support;
 #[cfg(test)]
@@ -594,6 +594,12 @@ fn read_face(
     let Some(radius) = band.radius() else {
         return Ok(refusal(face, BlendFaceRefusalReason::NoRadius));
     };
+    let proof_key = cylinder_proof::key(&band, data.is_reversed(), radius);
+    if let Some(key) = &proof_key
+        && let Some(reading) = cylinder_proof::find(key, face, &layout.faces)
+    {
+        return Ok(Ok(reading));
+    }
     let limits = BlendFaceLimits::for_radius(radius);
     // A side seen turning off its support outside any exempt run-out tip is
     // refused before anything is proven: no bound can then certify it.
@@ -728,7 +734,7 @@ fn read_face(
     } else {
         BlendFaceTier::Approximate
     };
-    Ok(Ok(BlendFaceReading {
+    let reading = BlendFaceReading {
         face,
         supports: layout.faces,
         radius,
@@ -739,7 +745,11 @@ fn read_face(
         tier,
         limits,
         patches: bound.nets.len(),
-    }))
+    };
+    if let Some(key) = proof_key {
+        cylinder_proof::remember(key, &reading);
+    }
+    Ok(Ok(reading))
 }
 
 /// Where a rail piece's splitting stands.
