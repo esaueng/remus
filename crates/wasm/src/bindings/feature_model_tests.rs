@@ -1096,6 +1096,30 @@ fn edit_feature_rejects_malformed_specs_before_running() {
     )
     .unwrap_err();
     assert_eq!(error["code"], "invalid_argument", "{error}");
+    // So is one on the other two batch ops, on both envelopes, before they
+    // run (the first envelope reports the message as a string).
+    let refused = |error: &Value| {
+        error.to_string().contains("unknown field")
+            && (error.is_string() || error["code"] == "invalid_argument")
+    };
+    for route in [Route::V1, Route::V2] {
+        let error = batch(
+            &mut f.kernel,
+            route,
+            "featureAt",
+            &json!({"solid": f.solid, "face": f.face, "extra": true}),
+        )
+        .unwrap_err();
+        assert!(refused(&error), "{error}");
+        let error = batch(
+            &mut f.kernel,
+            route,
+            "deleteFaces",
+            &json!({"solid": f.solid, "faces": [f.face], "option": {}}),
+        )
+        .unwrap_err();
+        assert!(refused(&error), "{error}");
+    }
     let spec =
         json!({"solid": f.solid, "face": f.face, "expect": expect, "edit": {"kind": "delete"}});
     let error = structured(

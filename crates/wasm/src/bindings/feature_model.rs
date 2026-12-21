@@ -532,9 +532,11 @@ impl RemusKernel {
         args: &Value,
     ) -> Option<Result<Value, StructuredWasmError>> {
         Some(match op {
-            "featureAt" => get_u32(args, "solid")
+            "featureAt" => object(args, "args", &["solid", "face"])
+                .and_then(|_| get_u32(args, "solid"))
                 .and_then(|solid| self.feature_at_json(solid, get_u32(args, "face")?)),
             "deleteFaces" => (|| {
+                object(args, "args", &["solid", "faces", "options"])?;
                 let solid = get_u32(args, "solid")?;
                 if let Some(faces) = args["faces"].as_array() {
                     super::operations::validate_defeature_face_count(faces.len())
