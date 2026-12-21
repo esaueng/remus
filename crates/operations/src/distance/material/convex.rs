@@ -196,7 +196,13 @@ impl Polytope {
             if area2 > 0.0 {
                 let u = ap.cross(ac).dot(n) / area2;
                 let v = ab.cross(ap).dot(n) / area2;
-                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+                // A foot on a fan diagonal can round outside both
+                // triangles. Keep a bounded candidate on each instead
+                // of dropping both. This clips the weights, not the
+                // distance: true boundary edges are projected below.
+                if u.is_finite() && v.is_finite() {
+                    let u = u.clamp(0.0, 1.0);
+                    let v = v.clamp(0.0, 1.0 - u);
                     consider(a + ab * u + ac * v);
                 }
             }

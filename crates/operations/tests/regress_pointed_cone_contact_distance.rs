@@ -447,3 +447,23 @@ fn boxes_cutting_through_a_cone_share_material() {
         each_scene(a, b, 0.0, name);
     }
 }
+
+// The foot falls on the common diagonal of the box top's two triangles.
+// Rounding the two sets of barycentric coordinates independently can put
+// the foot just outside both triangles. It is still on the bounded face.
+#[test]
+fn apex_above_a_face_diagonal() {
+    for w in [26.895_571_811_192_64, 27.705_229_673_125_38, 4.0] {
+        let gap = 0.0625;
+        let axes = |o| frame(o, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        let cone = Body {
+            frame: axes([0.0, 0.0, gap]),
+            shape: Shape::Cone(0.0, 2.0, 5.0),
+        };
+        let block = Body {
+            frame: axes([-w, -w, -w]),
+            shape: Shape::Box([2.0 * w, 2.0 * w, w]),
+        };
+        each_scene(cone, block, gap, "apex above a diagonal");
+    }
+}
