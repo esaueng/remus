@@ -8,9 +8,11 @@
 //! complete sphere pairs or straight-edged planar faces. The convex route
 //! (a ball, a certified frustum or cone, a convex polytope) found witnesses
 //! on both bodies within rounding of each other but refused them as
-//! contact, and it skipped two cones on skew axes altogether. Witnesses
-//! within rounding now settle contact and overlap at zero, each being a
-//! point of its own body, and a skew cone pair takes the same route.
+//! contact, and it skipped two cones on skew axes altogether. Contact and
+//! overlap now read zero for a point both bodies hold by their closed forms
+//! within the rounding of reading it (at most a quarter of the linear
+//! tolerance), a gap is reported only above a support-function bound, and a
+//! skew cone pair takes the same route.
 //!
 //! Every distance is held to its closed form, and every witness to its own
 //! body by closed-form membership (the frame's coordinates of a cone, box or

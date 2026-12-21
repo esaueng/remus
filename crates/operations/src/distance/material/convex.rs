@@ -2,20 +2,23 @@
 //! a complete ring torus.
 //!
 //! A complete ball, a certified frustum (see `revolved`) and a convex
-//! polytope each have an exact nearest-point map and support function.
-//! Candidate witnesses come from the nearest-point maps. A support-function
-//! bound then proves that no closer pair exists: along any unit direction
-//! `u`, every point of `a` lies at or beyond `min u·a` and every point of
-//! `b` at or below `max u·b`, so their difference bounds the gap from
-//! below. A pair is returned only when that bound is positive and meets
-//! the witnesses' distance within rounding. Witnesses within rounding of
-//! each other settle contact and overlap at zero, since each is a point of
-//! its own body. Any other pair the bound cannot close keeps the general
-//! route, which refuses it.
+//! polytope each have an exact nearest-point map, support function and
+//! membership test. Candidate witnesses come from the nearest-point maps.
+//! Contact and overlap read zero only for a point both membership tests
+//! hold, each within the rounding of reading it, which must stay within a
+//! quarter of the linear tolerance. A positive gap needs a support-function
+//! bound: along any unit direction `u`, every point of `a` lies at or beyond
+//! `min u·a` and every point of `b` at or below `max u·b`, so their
+//! difference bounds the gap from below. It is returned only when that
+//! bound is above the rounding, the witnesses hold in their own bodies and
+//! their distance meets the bound within the rounding. Witnesses alone
+//! prove nothing: a pair neither test settles keeps the general route,
+//! which refuses it.
 
 use super::revolved::{Frustum, ROUNDING, clamp, magnitude, meridian, witnessed};
 use super::{Body, DistanceResult, FaceSurface, OperationsError, Point3, SolidId, Topology, Vec3};
 use remus_math::surfaces::ToroidalSurface;
+use remus_math::tolerance::Tolerance;
 use remus_topology::edge::EdgeCurve;
 
 /// A convex polytope: the intersection of its faces' outward half-spaces,
@@ -208,6 +211,25 @@ impl Shape {
         }
     }
 
+    /// Whether `p` lies in the closed body by its closed form, to within
+    /// `allowance`: the ball's radius, the frustum's stations and radius
+    /// there (a point of the body lies at that hypotenuse), the polytope's
+    /// half-spaces.
+    fn holds(&self, p: Point3, allowance: f64) -> bool {
+        match self {
+            Self::Ball { centre, radius } => (p - *centre).length() - radius <= allowance,
+            Self::Frustum(f) => {
+                let v = p - f.centres[0];
+                let station = v.dot(f.axis);
+                let rho = (v - f.axis * station).length();
+                let held = station.clamp(0.0, f.height);
+                let radius = f.radii[0] + (f.radii[1] - f.radii[0]) * (held / f.height);
+                (station - held).hypot((rho - radius).max(0.0)) <= allowance
+            }
+            Self::Polytope(body) => body.inside(p, allowance),
+        }
+    }
+
     /// A point of the material, to seed the witness search.
     fn hint(&self) -> Point3 {
         match self {
@@ -291,6 +313,18 @@ impl Shape {
         }
     }
 
+    /// The outward normal of a frustum's wall at the azimuth of `p`, which
+    /// rounding in `p` barely turns, unlike the line between witnesses a
+    /// small gap apart. `None` for other shapes and on the axis.
+    fn wall_normal(&self, p: Point3) -> Option<Vec3> {
+        let Self::Frustum(f) = self else {
+            return None;
+        };
+        let v = p - f.centres[0];
+        let radial = unit(v - f.axis * v.dot(f.axis))?;
+        unit(radial * f.height - f.axis * (f.radii[1] - f.radii[0]))
+    }
+
     /// Directions along which a face or cap may realize the gap, pointing
     /// away from this body for `sign` +1 and towards it for -1.
     fn directions(&self, sign: f64) -> Vec<Vec3> {
@@ -362,6 +396,10 @@ fn ball_torus(centre: Point3, radius: f64, t: &ToroidalSurface) -> Option<(Point
     Some((centre - u * radius, core + u * t.minor_radius()))
 }
 
+/// Alternating projections per seed: they close slowly where the surfaces
+/// meet at a shallow angle.
+const ROUNDS: usize = 256;
+
 /// Witnesses from the nearest-point maps, then the support-function bound.
 fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
     let band = ROUNDING * (a.scale() + b.scale());
@@ -372,14 +410,15 @@ fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
     let mut directions: Vec<Vec3> = a.directions(-1.0);
     directions.extend(b.directions(1.0));
     // Refine a seed by alternating projections; keep the closest pair.
+    let step = 16.0 * f64::EPSILON * (a.scale() + b.scale());
     let refine = |mut pa: Point3| {
         let mut pb = b.nearest(pa);
-        for _ in 0..16 {
+        for _ in 0..ROUNDS {
             let next_a = a.nearest(pb);
             let next_b = b.nearest(next_a);
             let moved = (next_a - pa).length() + (next_b - pb).length();
             (pa, pb) = (next_a, next_b);
-            if !above(moved, band) {
+            if !above(moved, step) {
                 break;
             }
         }
@@ -412,18 +451,36 @@ fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
             directions.extend(found.iter().filter_map(|&(pa, pb)| unit(pa - pb)));
         }
     }
+    // The rounding of reading a point against both closed forms.
+    let reading = |p: Point3| 16.0 * f64::EPSILON * (2.0 * magnitude(p) + a.scale() + b.scale());
+    let limit = Tolerance::new().linear * 0.25;
+    // Contact or overlap: a point both bodies hold. Witnesses that merely
+    // lie close prove neither.
+    for &(pa, pb) in &found {
+        for p in [pa + (pb - pa) * 0.5, pa, pb] {
+            let allowance = reading(p);
+            if allowance <= limit && a.holds(p, allowance) && b.holds(p, allowance) {
+                return witnessed(p, p).ok();
+            }
+        }
+    }
+    // Each wall's own normal at its witness, from `b` towards `a`.
+    for &(pa, pb) in &found {
+        directions.extend(a.wall_normal(pa).map(|n| -n));
+        directions.extend(b.wall_normal(pb));
+    }
     let (upper, pa, pb) = found
         .into_iter()
         .map(|(pa, pb)| ((pb - pa).length(), pa, pb))
         .filter(|(d, _, _)| d.is_finite())
         .min_by(|x, y| x.0.total_cmp(&y.0))?;
-    // Each witness is a point of its own material, so their distance
-    // bounds the gap from above, and no gap is below zero. Witnesses
-    // within rounding of each other settle contact and overlap: a cone's
-    // apex on a ball or a box face, a cone lying along a ruling, two
-    // tips meeting.
-    if !above(upper, 4.0 * band) {
-        return witnessed(pa, pb).ok();
+    let allowance = reading(pa).max(reading(pb));
+    if allowance.is_nan()
+        || above(allowance, limit)
+        || !a.holds(pa, allowance)
+        || !b.holds(pb, allowance)
+    {
+        return None;
     }
     // Along any unit `u` from `b` towards `a`, the gap is at least
     // `min u·a - max u·b`.
@@ -431,7 +488,7 @@ fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
         .iter()
         .map(|&u| a.lowest(u) + b.lowest(-u))
         .fold(f64::NEG_INFINITY, f64::max);
-    if !above(lower, band) || (upper - lower).abs() > 4.0 * band {
+    if !above(lower, allowance) || above((upper - lower).abs(), 2.0 * allowance) {
         return None;
     }
     witnessed(pa, pb).ok()
