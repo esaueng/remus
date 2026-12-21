@@ -844,3 +844,66 @@ fn gap_far_out_is_never_contact() {
         );
     }
 }
+
+/// A wedge in x >= 0 and a cone in x <= -gap. The cone tip and
+/// the middle of the wedge's vertical edge attain that lower bound.
+/// Moving along Z does not change either X coordinate. Beyond the tip,
+/// the distance to each extended side plane is only about gap / 10_000.
+#[test]
+fn a_cone_beyond_an_acute_wedge_is_separate() {
+    use remus_math::vec::{Point3, Vec3};
+    use remus_operations::extrude::extrude;
+    use remus_topology::builder::make_polygon_wire;
+    use remus_topology::face::{Face, FaceSurface};
+
+    for z in [0.0, 1e5, 1e6] {
+        for gap in [0.0, 3e-8, 2e-7, 1e-6, 1e-5, 1e-4] {
+            let mut topo = Topology::new();
+            let points = [
+                Point3::new(0.0, 0.0, z - 1.0),
+                Point3::new(10.0, -0.001, z - 1.0),
+                Point3::new(10.0, 0.001, z - 1.0),
+            ];
+            let wire = make_polygon_wire(&mut topo, &points, 1e-7).unwrap();
+            let up = Vec3::new(0.0, 0.0, 1.0);
+            let face = topo.add_face(Face::new(
+                wire,
+                vec![],
+                FaceSurface::Plane {
+                    normal: up,
+                    d: z - 1.0,
+                },
+            ));
+            let wedge = extrude(&mut topo, face, up, 2.0).unwrap();
+            let cone = make_cone(&mut topo, 1.0, 0.0, 2.0).unwrap();
+            let pose = Mat4([
+                [0.0, 0.0, 1.0, -2.0 - gap],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, z],
+                [0.0, 0.0, 0.0, 1.0],
+            ]);
+            transform_solid(&mut topo, cone, &pose).unwrap();
+            for (a, b) in [(cone, wedge), (wedge, cone)] {
+                let hit = material_distance(&topo, a, b).unwrap();
+                let (tip, edge) = if a == cone {
+                    (hit.point_a, hit.point_b)
+                } else {
+                    (hit.point_b, hit.point_a)
+                };
+                assert!(
+                    (hit.distance - gap).abs() < 1e-12,
+                    "z={z} gap={gap} got {}",
+                    hit.distance
+                );
+                assert!((tip.x() + gap).abs() < 1e-12 && edge.x().abs() < 1e-12);
+                if gap > 0.0 {
+                    let (volume, clearance) = solid_interference(&topo, a, b).unwrap();
+                    assert_eq!(volume, 0.0);
+                    assert!((clearance - gap).abs() < 1e-12);
+                } else {
+                    assert_eq!(hit.distance, 0.0);
+                }
+            }
+        }
+    }
+}

@@ -6,7 +6,8 @@
 //! membership test. Candidate witnesses come from the nearest-point maps.
 //! Contact and overlap read zero only for a point both membership tests
 //! hold, each within the rounding of reading it, which must stay within a
-//! quarter of the linear tolerance. A positive gap needs a support-function
+//! quarter of the linear tolerance. An unresolved gap within the two
+//! allowances can read as contact. A positive gap needs a support-function
 //! bound: along any unit direction `u`, every point of `a` lies at or beyond
 //! `min u·a` and every point of `b` at or below `max u·b`, so their
 //! difference bounds the gap from below. It is returned only when that
@@ -17,6 +18,7 @@
 
 use super::revolved::{Frustum, ROUNDING, clamp, magnitude, meridian, witnessed};
 use super::{Body, DistanceResult, FaceSurface, OperationsError, Point3, SolidId, Topology, Vec3};
+use remus_math::predicates::orient3d;
 use remus_math::surfaces::ToroidalSurface;
 use remus_math::tolerance::Tolerance;
 use remus_topology::edge::EdgeCurve;
@@ -28,6 +30,7 @@ struct Polytope {
     planes: Vec<(Vec3, f64)>,
     vertices: Vec<Point3>,
     edges: Vec<(Point3, Point3)>,
+    facets: Vec<[Point3; 3]>,
     scale: f64,
 }
 
@@ -139,6 +142,7 @@ impl Polytope {
             planes,
             vertices: body.vertices.clone(),
             edges,
+            facets: body.triangles(topo)?,
             scale,
         }))
     }
@@ -149,27 +153,51 @@ impl Polytope {
             .all(|&(n, d)| n.dot(p - origin()) - d <= band)
     }
 
-    /// The nearest point lies inside a facet, on an edge or at a vertex.
-    /// A projection onto a face plane counts only where it lies in every
-    /// other half-space, so the facet's split into faces is irrelevant.
+    /// Join each triangle of the boundary to a fixed vertex. These
+    /// tetrahedra cover the convex body. A point lies in one if replacing
+    /// any vertex by the point preserves its orientation or flattens it.
+    /// Plane offsets alone cannot certify this near an acute corner.
+    fn contains(&self, p: Point3) -> bool {
+        let d = self.vertices[0];
+        self.facets.iter().any(|&[a, b, c]| {
+            let volume = orient3d(a, b, c, d);
+            if !volume.is_finite() || volume == 0.0 {
+                return false;
+            }
+            let same_side = |v: f64| v.is_finite() && v * volume.signum() >= 0.0;
+            same_side(orient3d(p, b, c, d))
+                && same_side(orient3d(a, p, c, d))
+                && same_side(orient3d(a, b, p, d))
+                && same_side(orient3d(a, b, c, p))
+        })
+    }
+
+    /// A point in the material, either the point itself or a candidate
+    /// on a bounded facet, edge or vertex. The support bound below checks
+    /// that the selected witnesses actually attain the gap.
     fn nearest(&self, p: Point3) -> Point3 {
-        if self.inside(p, 0.0) {
+        if self.inside(p, 0.0) && self.contains(p) {
             return p;
         }
-        let band = ROUNDING * (self.scale + magnitude(p));
-        let mut best = (f64::INFINITY, p);
+        let mut best = (f64::INFINITY, self.vertices[0]);
         let mut consider = |q: Point3| {
             let d = (q - p).length();
             if d < best.0 {
                 best = (d, q);
             }
         };
-        for &(n, d) in &self.planes {
-            let gap = n.dot(p - origin()) - d;
-            if gap > 0.0 {
-                let q = p - n * gap;
-                if self.inside(q, band) {
-                    consider(q);
+        // Reconstruct the perpendicular foot as a convex combination
+        // of actual corners. Inflating the side planes by even a rounding
+        // allowance extends a thin wedge far beyond its tip.
+        for &[a, b, c] in &self.facets {
+            let (ab, ac, ap) = (b - a, c - a, p - a);
+            let n = ab.cross(ac);
+            let area2 = n.length_squared();
+            if area2 > 0.0 {
+                let u = ap.cross(ac).dot(n) / area2;
+                let v = ab.cross(ap).dot(n) / area2;
+                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+                    consider(a + ab * u + ac * v);
                 }
             }
         }
@@ -213,8 +241,8 @@ impl Shape {
 
     /// Whether `p` lies in the closed body by its closed form, to within
     /// `allowance`: the ball's radius, the frustum's stations and radius
-    /// there (a point of the body lies at that hypotenuse), the polytope's
-    /// half-spaces.
+    /// there (a point of the body lies at that hypotenuse), a point in the
+    /// polytope's vertex hull within Euclidean distance `allowance`.
     fn holds(&self, p: Point3, allowance: f64) -> bool {
         match self {
             Self::Ball { centre, radius } => (p - *centre).length() - radius <= allowance,
@@ -226,7 +254,9 @@ impl Shape {
                 let radius = f.radii[0] + (f.radii[1] - f.radii[0]) * (held / f.height);
                 (station - held).hypot((rho - radius).max(0.0)) <= allowance
             }
-            Self::Polytope(body) => body.inside(p, allowance),
+            Self::Polytope(body) => {
+                body.inside(p, allowance) && (body.nearest(p) - p).length() <= allowance
+            }
         }
     }
 
@@ -454,20 +484,32 @@ fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
     // The rounding of reading a point against both closed forms.
     let reading = |p: Point3| 16.0 * f64::EPSILON * (2.0 * magnitude(p) + a.scale() + b.scale());
     let limit = Tolerance::new().linear * 0.25;
-    // Contact or overlap: a point both bodies hold. Witnesses that merely
-    // lie close prove neither.
-    for &(pa, pb) in &found {
-        for p in [pa + (pb - pa) * 0.5, pa, pb] {
-            let allowance = reading(p);
-            if allowance <= limit && a.holds(p, allowance) && b.holds(p, allowance) {
-                return witnessed(p, p).ok();
-            }
-        }
-    }
     // Each wall's own normal at its witness, from `b` towards `a`.
     for &(pa, pb) in &found {
         directions.extend(a.wall_normal(pa).map(|n| -n));
         directions.extend(b.wall_normal(pb));
+    }
+    // Along any unit `u` from `b` towards `a`, the gap is at least
+    // `min u·a - max u·b`.
+    let lower = directions
+        .iter()
+        .map(|&u| a.lowest(u) + b.lowest(-u))
+        .fold(f64::NEG_INFINITY, f64::max);
+    // Contact or overlap: a point both bodies hold. Witnesses that merely
+    // lie close prove neither. A separating support takes precedence:
+    // the midpoint across a small real gap can be within the allowance
+    // of both bodies.
+    for &(pa, pb) in &found {
+        for p in [pa + (pb - pa) * 0.5, pa, pb] {
+            let allowance = reading(p);
+            if lower <= allowance
+                && allowance <= limit
+                && a.holds(p, allowance)
+                && b.holds(p, allowance)
+            {
+                return witnessed(p, p).ok();
+            }
+        }
     }
     let (upper, pa, pb) = found
         .into_iter()
@@ -482,12 +524,6 @@ fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
     {
         return None;
     }
-    // Along any unit `u` from `b` towards `a`, the gap is at least
-    // `min u·a - max u·b`.
-    let lower = directions
-        .iter()
-        .map(|&u| a.lowest(u) + b.lowest(-u))
-        .fold(f64::NEG_INFINITY, f64::max);
     if !above(lower, allowance) || above((upper - lower).abs(), 2.0 * allowance) {
         return None;
     }
