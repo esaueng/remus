@@ -2381,6 +2381,7 @@ fn apply_unify<V: std::ops::Deref<Target = [FaceId]>>(
     #[allow(clippy::items_after_statements)]
     struct MergeGroupData {
         face_ids: Vec<FaceId>,
+        kept_seam: Option<usize>,
         boundary_edges: Vec<OrientedEdge>,
         inner_wires: Vec<remus_topology::wire::WireId>,
         surface: FaceSurface,
@@ -2601,6 +2602,7 @@ fn apply_unify<V: std::ops::Deref<Target = [FaceId]>>(
 
         group_data.push(MergeGroupData {
             face_ids: group_face_ids,
+            kept_seam,
             boundary_edges,
             inner_wires: all_inner_wires,
             surface,
@@ -2778,10 +2780,23 @@ fn apply_unify<V: std::ops::Deref<Target = [FaceId]>>(
 
         let mut all_inner_wires = gd.inner_wires;
 
-        // Select the outer wire by enclosed 3D area (Newell normal magnitude).
-        // Edge count is unreliable — a hole tessellated into many short edges
-        // would be misclassified as the outer boundary.
-        let outer_idx = if loops.len() > 1 {
+        // A ruling kept by band_seam_ruling connects the two winding
+        // rims. Its two uses belong to the outer loop. The opposite rims
+        // of a full cylinder cancel in Newell's vector area, so even a
+        // small branch opening could otherwise become the outer wire (#2826).
+        let outer_idx = if let Some(seam) = gd.kept_seam {
+            let seam = edge_replace.get(&seam).map_or(seam, |id| id.index());
+            let Some(index) = loops.iter().position(|edges| {
+                let mut uses = edges.iter().filter(|oe| oe.edge().index() == seam);
+                matches!((uses.next(), uses.next()), (Some(a), Some(b)) if a.is_forward() != b.is_forward())
+            }) else {
+                // The walk failed to join the rims. Keep the original faces.
+                continue;
+            };
+            index
+        } else if loops.len() > 1 {
+            // Else use enclosed 3D area. A hole may have more edges than
+            // the outer wire.
             let loop_areas = loops
                 .iter()
                 .map(|edges| loop_area_3d(topo, edges))
