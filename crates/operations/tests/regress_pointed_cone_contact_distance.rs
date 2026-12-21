@@ -467,3 +467,33 @@ fn apex_above_a_face_diagonal() {
         each_scene(cone, block, gap, "apex above a diagonal");
     }
 }
+
+// Review of #2852. The centre and off-centre feet lie on a face diagonal.
+// Both the positive certificate and the common-point test need this foot.
+#[test]
+fn ball_over_a_rotated_box_diagonal() {
+    let axes = |o| frame(o, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let block = Body {
+        frame: axes([0.0; 3]),
+        shape: Shape::Box([2.0, 3.0, 1.0]),
+    };
+    for angle in [1.0_f64, 20.0, 26.0, 30.0] {
+        let turn = Mat4::rotation_y(angle.to_radians());
+        let scene = (1.0, turn, Vec3::new(0.0, 0.0, 0.0));
+        for [x, y] in [[1.0, 1.5], [0.5, 0.75], [0.5, 2.25]] {
+            for gap in [0.0, 0.5] {
+                let ball = Body {
+                    frame: axes([x, y, 1.2 + gap]),
+                    shape: Shape::Ball(0.2),
+                };
+                check(
+                    ball.scaled(&scene),
+                    block.scaled(&scene),
+                    gap,
+                    1e-12,
+                    &format!("ball over a diagonal at {angle} degrees, ({x}, {y}), gap {gap}"),
+                );
+            }
+        }
+    }
+}
