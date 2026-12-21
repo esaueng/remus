@@ -39,6 +39,7 @@
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use remus_check::classify::{ClassifyOptions, classify_point};
+use remus_math::compact_sort::CompactSort;
 use remus_math::context::{FallbackPolicy, OperationContext};
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
@@ -301,7 +302,10 @@ fn mesh_volume(mesh: &remus_operations::tessellate::TriangleMesh) -> f64 {
         .sum()
 }
 
-fn check_class(name: &str, build: fn(&mut Topology, Placement) -> Case) {
+/// Builds one case of a class at a placement.
+type Build = fn(&mut Topology, Placement) -> Case;
+
+fn check_class(name: &str, build: Build) {
     for placement in Placement::all() {
         let label = format!("{name} at {placement:?}");
         let mut topo = Topology::new();
@@ -506,5 +510,443 @@ fn a_ring_whose_seams_were_welded_is_still_refused() {
                 "{placement:?}: the operands must be unchanged"
             );
         }
+    }
+}
+
+/// Unifying and healing a touching result cannot slip it past full
+/// validation: with either option the result is held to it again, so every
+/// class comes back valid, of its closed-form volume, or refused with the
+/// operands unchanged (healing, which holds its result to its own
+/// validators, refuses touching edges with its own typed error).
+#[test]
+fn unified_and_healed_touching_results_are_validated_again() {
+    use remus_operations::boolean::{BooleanOptions, boolean_outcome_with_options};
+    let classes: [(&str, Build); 6] = [
+        ("boxes sharing an edge", boxes_sharing_an_edge),
+        ("bore flush with the top", bore_flush_with_the_top),
+        ("ball inscribed in a cube", ball_inscribed_in_a_cube),
+        ("cylinder cavity in a block", cylinder_cavity_in_a_block),
+        ("cylinder through its square", cylinder_through_its_square),
+        ("ball in a cylinder", ball_in_a_cylinder),
+    ];
+    let placements = [
+        Placement {
+            scale: 1.0,
+            pose: Pose::Origin,
+        },
+        Placement {
+            scale: 100.0,
+            pose: Pose::QuarterTurned,
+        },
+    ];
+    for (name, build) in classes {
+        for placement in placements {
+            for (unify_faces, heal_after_boolean) in [(true, false), (false, true), (true, true)] {
+                let label = format!(
+                    "{name} at {placement:?}, unify {unify_faces}, heal {heal_after_boolean}"
+                );
+                let mut topo = Topology::new();
+                let case = build(&mut topo, placement);
+                let before = [fingerprint(&topo, case.a), fingerprint(&topo, case.b)];
+                let options = BooleanOptions {
+                    unify_faces,
+                    heal_after_boolean,
+                    ..BooleanOptions::default()
+                };
+                match boolean_outcome_with_options(
+                    &mut topo,
+                    case.op,
+                    case.a,
+                    case.b,
+                    &options,
+                    &context(true),
+                ) {
+                    Ok(outcome) => {
+                        assert_eq!(outcome.quality, BooleanQuality::Exact, "{label}");
+                        let errors = validation_errors(&topo, outcome.solid);
+                        assert!(errors.is_empty(), "{label}: validation errors {errors:?}");
+                        let volume = remus_operations::measure::solid_volume(
+                            &topo,
+                            outcome.solid,
+                            1e-5 * placement.scale,
+                        )
+                        .unwrap();
+                        assert!(
+                            (volume - case.volume).abs() <= VOLUME_RELATIVE * case.volume,
+                            "{label}: volume {volume}, closed form {}",
+                            case.volume
+                        );
+                    }
+                    Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
+                    // Healing holds its result to its own validators, which
+                    // read a touching edge as a defect: its typed refusal.
+                    Err(OperationsError::HealingValidationFailed { .. }) if heal_after_boolean => {}
+                    Err(error) => panic!("{label}: {error:?}"),
+                }
+                assert_eq!(
+                    [fingerprint(&topo, case.a), fingerprint(&topo, case.b)],
+                    before,
+                    "{label}"
+                );
+            }
+        }
+    }
+}
+
+// ── Pairing faces round a shared edge ────────────────────────────────────
+
+/// One piece of a planar profile in the plane z = 0: a line to the next
+/// point, or an arc to it about `centre`, clockwise seen from +z through
+/// `sweep` radians.
+#[derive(Clone, Copy)]
+enum Piece {
+    Line,
+    Clockwise { centre: (f64, f64), sweep: f64 },
+}
+
+/// The profile through `points` (each piece runs from its point to the
+/// next) extruded `height` along +z.
+fn extruded_profile(
+    topo: &mut Topology,
+    points: &[(f64, f64)],
+    pieces: &[Piece],
+    height: f64,
+) -> SolidId {
+    use remus_math::curves::Circle3D;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+    let vertices: Vec<_> = points
+        .iter()
+        .map(|&(x, y)| topo.add_vertex(Vertex::new(Point3::new(x, y, 0.0), 1e-7)))
+        .collect();
+    let mut uses = Vec::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        let j = (i + 1) % points.len();
+        let edge = match *piece {
+            Piece::Line => Edge::new(vertices[i], vertices[j], EdgeCurve::Line),
+            Piece::Clockwise { centre, sweep } => {
+                let centre = Point3::new(centre.0, centre.1, 0.0);
+                let start = Point3::new(points[i].0, points[i].1, 0.0);
+                let end = Point3::new(points[j].0, points[j].1, 0.0);
+                let circle = Circle3D::new_with_ref(
+                    centre,
+                    Vec3::new(0.0, 0.0, -1.0),
+                    (start - centre).length(),
+                    start - centre,
+                )
+                .unwrap();
+                assert!((circle.evaluate(sweep) - end).length() < 1e-12, "arc end");
+                let mut edge = Edge::new(vertices[i], vertices[j], EdgeCurve::Circle(circle));
+                edge.set_trim(Some((0.0, sweep)));
+                edge
+            }
+        };
+        uses.push(OrientedEdge::new(topo.add_edge(edge), true));
+    }
+    let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+    let face = remus_topology::builder::make_planar_face_from_wire(topo, wire).unwrap();
+    remus_operations::extrude::extrude(topo, face, Vec3::new(0.0, 0.0, 1.0), height).unwrap()
+}
+
+/// The faces of `solid` grouped by shared edges.
+fn edge_connected_components(
+    topo: &Topology,
+    solid: SolidId,
+) -> Vec<Vec<remus_topology::face::FaceId>> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let faces = explorer::solid_faces(topo, solid).unwrap();
+    let mut parent: Vec<usize> = (0..faces.len()).collect();
+    let mut owner = std::collections::HashMap::new();
+    for (index, &face_id) in faces.iter().enumerate() {
+        let face = topo.face(face_id).unwrap();
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            for oriented in topo.wire(wire).unwrap().edges() {
+                if let Some(&other) = owner.get(&oriented.edge()) {
+                    let (a, b) = (root(&mut parent, index), root(&mut parent, other));
+                    parent[a] = b;
+                } else {
+                    owner.insert(oriented.edge(), index);
+                }
+            }
+        }
+    }
+    let mut groups: std::collections::BTreeMap<usize, Vec<_>> = std::collections::BTreeMap::new();
+    for (index, &face) in faces.iter().enumerate() {
+        groups
+            .entry(root(&mut parent, index))
+            .or_default()
+            .push(face);
+    }
+    groups.into_values().collect()
+}
+
+/// The volume each edge-connected group of `solid`'s faces encloses, read
+/// as a solid of its own, smallest first.
+fn component_volumes(topo: &mut Topology, solid: SolidId) -> Vec<f64> {
+    let mut volumes: Vec<f64> = edge_connected_components(topo, solid)
+        .into_iter()
+        .map(|faces| {
+            let shell = topo.add_shell(remus_topology::shell::Shell::new(faces).unwrap());
+            let lump = topo.add_solid(remus_topology::solid::Solid::new(shell, Vec::new()));
+            remus_operations::measure::solid_volume(topo, lump, 1e-6).unwrap()
+        })
+        .collect();
+    volumes.compact_sort_by(f64::total_cmp);
+    volumes
+}
+
+/// The area a closed polygon encloses (shoelace).
+fn polygon_area(points: &[(f64, f64)]) -> f64 {
+    let n = points.len();
+    0.5 * (0..n)
+        .map(|i| {
+            let (a, b) = (points[i], points[(i + 1) % n]);
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum::<f64>()
+}
+
+/// The area between a chord and its arc, of radius `r` through `angle`.
+fn segment_area(r: f64, angle: f64) -> f64 {
+    0.5 * r * r * (angle - angle.sin())
+}
+
+/// Two lumps meeting along the z axis, 1000 long (review of #2813): lump 1
+/// between the plane y = 0 (leaving the axis at 0°) and a cylinder of
+/// radius 0.1 tangent to it there, curving into +y; lump 2 outside the
+/// wedge between a plane leaving at 20° and a cylinder of radius 1 leaving
+/// at −10°, curving towards +y. Round the axis the faces leave at −10°
+/// (lump 2's cylinder), 0° (lump 1's plane and, tangent to it, its
+/// cylinder) and 20° (lump 2's plane). A chord a thousandth of the edge
+/// long (1.0) puts lump 1's cylinder at 42° and lump 2's at 12.5°, pairing
+/// each lump's plane with the other's cylinder: one figure-8 shell joining
+/// the two lumps along the axis, which full validation accepts.
+///
+/// The fuse must build the two lumps as two closed groups of faces, each
+/// enclosing its own lump's closed-form volume, or refuse.
+#[test]
+fn faces_round_a_shared_edge_pair_by_their_exact_leaving_directions() {
+    let degrees = |a: f64| a.to_radians();
+    let height = 1000.0;
+    // Lump 1: the origin, along y = 0 to x = 0.25, up to the 10° ray, back
+    // along it to the small cylinder, round it to the origin.
+    let (s10, c10) = degrees(10.0).sin_cos();
+    let small = (0.0, 0.1);
+    let on_small = (0.2 * s10 * c10, 0.2 * s10 * s10);
+    let lump_1 = [(0.0, 0.0), (0.25, 0.0), (0.25, 0.25 * s10 / c10), on_small];
+    // Lump 2: the origin, along the 20° ray, round a square, to the large
+    // cylinder at its 290° point and round it to the origin.
+    let (s20, c20) = degrees(20.0).sin_cos();
+    let large = (degrees(80.0).cos(), degrees(80.0).sin());
+    let on_large = (
+        large.0 + degrees(290.0).cos(),
+        large.1 + degrees(290.0).sin(),
+    );
+    let lump_2 = [
+        (0.0, 0.0),
+        (0.5 * c20, 0.5 * s20),
+        (-2.0, 2.0),
+        (-2.0, -2.0),
+        (2.0, -2.0),
+        on_large,
+    ];
+    let areas = [
+        polygon_area(&lump_1) - segment_area(0.1, degrees(20.0)),
+        polygon_area(&lump_2) - segment_area(1.0, degrees(30.0)),
+    ];
+    let mut topo = Topology::new();
+    let mut pieces_1 = [Piece::Line; 4];
+    pieces_1[3] = Piece::Clockwise {
+        centre: small,
+        sweep: degrees(20.0),
+    };
+    let mut pieces_2 = [Piece::Line; 6];
+    pieces_2[5] = Piece::Clockwise {
+        centre: large,
+        sweep: degrees(30.0),
+    };
+    let a = extruded_profile(&mut topo, &lump_1, &pieces_1, height);
+    let b = extruded_profile(&mut topo, &lump_2, &pieces_2, height);
+    let before = [fingerprint(&topo, a), fingerprint(&topo, b)];
+    let want = [areas[0] * height, areas[1] * height];
+    for (lump, (volume, _)) in before.iter().enumerate() {
+        assert!(
+            (volume - want[lump]).abs() <= 1e-9 * want[lump],
+            "lump {lump}: {volume} against {}",
+            want[lump]
+        );
+    }
+    match boolean_with_context(&mut topo, BooleanOp::Fuse, a, b, &context(true)) {
+        Ok(outcome) => {
+            let solid = outcome.solid;
+            let errors = validation_errors(&topo, solid);
+            assert!(errors.is_empty(), "validation errors {errors:?}");
+            let volumes = component_volumes(&mut topo, solid);
+            assert_eq!(
+                volumes.len(),
+                2,
+                "the lumps must stay two closed groups of faces, got volumes {volumes:?}"
+            );
+            for (got, want) in volumes.iter().zip(want) {
+                assert!(
+                    (got - want).abs() <= 1e-9 * want,
+                    "a lump of volume {got}, closed form {want}"
+                );
+            }
+        }
+        Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
+        Err(error) => panic!("expected the lumps or the exact-only refusal, got {error}"),
+    }
+    assert_eq!([fingerprint(&topo, a), fingerprint(&topo, b)], before);
+}
+
+/// Three wedges of 60° meeting along the z axis, fused one after the
+/// other: the second fuse meets an edge six faces use. Every result is the
+/// wedges as separate closed groups of faces, each of the closed-form
+/// volume, or a refusal leaving the operands unchanged.
+#[test]
+fn three_wedges_meeting_along_one_line_stay_three_lumps() {
+    for placement in [
+        Placement {
+            scale: 1.0,
+            pose: Pose::Origin,
+        },
+        Placement {
+            scale: 100.0,
+            pose: Pose::QuarterTurned,
+        },
+    ] {
+        let mut topo = Topology::new();
+        let wedge = |topo: &mut Topology, from: f64| {
+            let (a, b) = (from.to_radians(), (from + 60.0).to_radians());
+            let points = [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(4.0 * a.cos(), 4.0 * a.sin(), 0.0),
+                Point3::new(4.0 * b.cos(), 4.0 * b.sin(), 0.0),
+            ];
+            let wire = remus_topology::builder::make_polygon_wire(topo, &points, 1e-7).unwrap();
+            let face = remus_topology::builder::make_planar_face_from_wire(topo, wire).unwrap();
+            let solid =
+                remus_operations::extrude::extrude(topo, face, Vec3::new(0.0, 0.0, 1.0), 3.0)
+                    .unwrap();
+            place(topo, solid, Mat4::identity(), placement)
+        };
+        let wedges = [
+            wedge(&mut topo, 0.0),
+            wedge(&mut topo, 120.0),
+            wedge(&mut topo, 240.0),
+        ];
+        let one = placement.volume(16.0 * 60f64.to_radians().sin() / 2.0 * 3.0);
+        let label = format!("three wedges at {placement:?}");
+        let first = match boolean_with_context(
+            &mut topo,
+            BooleanOp::Fuse,
+            wedges[0],
+            wedges[1],
+            &context(true),
+        ) {
+            Ok(outcome) => outcome.solid,
+            Err(OperationsError::ExactOnlyUnattainable { .. }) => continue,
+            Err(error) => panic!("{label}: {error}"),
+        };
+        assert_eq!(component_volumes(&mut topo, first).len(), 2, "{label}");
+        let before = [fingerprint(&topo, first), fingerprint(&topo, wedges[2])];
+        match boolean_with_context(&mut topo, BooleanOp::Fuse, first, wedges[2], &context(true)) {
+            Ok(outcome) => {
+                let solid = outcome.solid;
+                let errors = validation_errors(&topo, solid);
+                assert!(errors.is_empty(), "{label}: validation errors {errors:?}");
+                let volumes = component_volumes(&mut topo, solid);
+                assert_eq!(volumes.len(), 3, "{label}: {volumes:?}");
+                for volume in volumes {
+                    assert!(
+                        (volume - one).abs() <= 1e-9 * one,
+                        "{label}: {volume} against {one}"
+                    );
+                }
+            }
+            Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
+            Err(error) => panic!("{label}: {error}"),
+        }
+        assert_eq!(
+            [fingerprint(&topo, first), fingerprint(&topo, wedges[2])],
+            before,
+            "{label}"
+        );
+    }
+}
+
+/// Two quadrants of a block left touching along the z axis by two cuts:
+/// every face at the shared edge comes from a cutting tool, reversed in the
+/// result. The result is the two quadrants as separate closed groups of
+/// faces, or a refusal leaving the operands unchanged.
+#[test]
+fn reversed_faces_at_a_split_edge_pair_by_material() {
+    for placement in Placement::all() {
+        let label = format!("quadrants at {placement:?}");
+        let mut topo = Topology::new();
+        let block = primitives::make_box(&mut topo, 2.0, 2.0, 1.0).unwrap();
+        let block = place(
+            &mut topo,
+            block,
+            Mat4::translation(-1.0, -1.0, 0.0),
+            placement,
+        );
+        let tool_box = |topo: &mut Topology, x: f64, y: f64| {
+            let tool = primitives::make_box(topo, 2.0, 2.0, 3.0).unwrap();
+            place(topo, tool, Mat4::translation(x, y, -1.0), placement)
+        };
+        let first = tool_box(&mut topo, 0.0, 0.0);
+        let second = tool_box(&mut topo, -2.0, -2.0);
+        let ell =
+            match boolean_with_context(&mut topo, BooleanOp::Cut, block, first, &context(true)) {
+                Ok(outcome) => outcome.solid,
+                Err(error) => panic!("{label}: the L must build, got {error}"),
+            };
+        let before = [fingerprint(&topo, ell), fingerprint(&topo, second)];
+        match boolean_with_context(&mut topo, BooleanOp::Cut, ell, second, &context(true)) {
+            Ok(outcome) => {
+                let solid = outcome.solid;
+                let errors = validation_errors(&topo, solid);
+                assert!(errors.is_empty(), "{label}: validation errors {errors:?}");
+                let volumes = component_volumes(&mut topo, solid);
+                let one = placement.volume(1.0);
+                assert_eq!(volumes.len(), 2, "{label}: {volumes:?}");
+                for volume in volumes {
+                    assert!(
+                        (volume - one).abs() <= 1e-9 * one,
+                        "{label}: {volume} against {one}"
+                    );
+                }
+                let p = |x, y, z| placement.point(x, y, z);
+                let options = ClassifyOptions::default();
+                for (point, inside) in [
+                    (p(-0.5, 0.5, 0.5), true),
+                    (p(0.5, -0.5, 0.5), true),
+                    (p(0.5, 0.5, 0.5), false),
+                    (p(-0.5, -0.5, 0.5), false),
+                ] {
+                    let got = format!(
+                        "{:?}",
+                        classify_point(&topo, solid, point, &options).unwrap()
+                    );
+                    assert_eq!(got, if inside { "Inside" } else { "Outside" }, "{label}");
+                }
+            }
+            Err(OperationsError::ExactOnlyUnattainable { .. }) if placement.may_refuse() => {}
+            Err(error) => panic!("{label}: {error:?}"),
+        }
+        assert_eq!(
+            [fingerprint(&topo, ell), fingerprint(&topo, second)],
+            before,
+            "{label}"
+        );
     }
 }

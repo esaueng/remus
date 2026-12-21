@@ -2590,9 +2590,11 @@ pub fn boolean_outcome_with_options(
     };
     remus_topology::transaction::run_transacted(topo, |topo| {
         let mut used_fallback = false;
+        let relaxed_before = remus_algo::gfa::TouchingResults::relaxed_count();
         let result =
             boolean_with_operation_context(topo, op, a, b, context, &opts, &mut used_fallback)?;
-        let solid = apply_boolean_options(topo, result, &opts)?;
+        let solid =
+            apply_boolean_options_revalidated(topo, result, &opts, relaxed_before, used_fallback)?;
         let quality = if used_fallback {
             BooleanQuality::Approximate {
                 deflection: context
@@ -2609,6 +2611,26 @@ pub fn boolean_outcome_with_options(
 
 fn operation_context_from_options(opts: &BooleanOptions) -> remus_math::context::OperationContext {
     opts.operation_context()
+}
+
+/// [`apply_boolean_options`], holding an exact result that a touching
+/// relaxation let through since `relaxed_before` (a
+/// [`remus_algo::gfa::TouchingResults::relaxed_count`] reading) to full
+/// validation again once unify or heal has changed it: either could undo
+/// what made it sound (an edge split between lumps merged back).
+fn apply_boolean_options_revalidated(
+    topo: &mut Topology,
+    result: SolidId,
+    opts: &BooleanOptions,
+    relaxed_before: u64,
+    used_fallback: bool,
+) -> Result<SolidId, crate::OperationsError> {
+    let relaxed = remus_algo::gfa::TouchingResults::relaxed_count() != relaxed_before;
+    let solid = apply_boolean_options(topo, result, opts)?;
+    if relaxed && !used_fallback && (opts.unify_faces || opts.heal_after_boolean) {
+        touching::require_valid(topo, solid)?;
+    }
+    Ok(solid)
 }
 
 fn apply_boolean_options(
@@ -2733,6 +2755,8 @@ fn compound_cut_impl(
     // the captured operands under `kumiko-goma` in the parity-capture cache.
     // Geometry failures can fall back to the sequential loop; resource
     // refusal and cancellation must preserve the caller's stop condition.
+    let relaxed_before = remus_algo::gfa::TouchingResults::relaxed_count();
+    let mut any_fallback = false;
     let mut result = target;
     let mut batched = false;
     if tools.len() >= 2
@@ -2748,23 +2772,23 @@ fn compound_cut_impl(
                 })
                 .collect::<Result<Vec<_>, crate::OperationsError>>()?;
             let tool = crate::compound_ops::merge_disjoint_solids(topo, &solids)?;
-            {
-                let mut used_fallback = false;
-                boolean_with_operation_context(
-                    topo,
-                    BooleanOp::Cut,
-                    target,
-                    tool,
-                    context,
-                    &opts,
-                    &mut used_fallback,
-                )
-            }
+            let mut used_fallback = false;
+            let cut = boolean_with_operation_context(
+                topo,
+                BooleanOp::Cut,
+                target,
+                tool,
+                context,
+                &opts,
+                &mut used_fallback,
+            )?;
+            Ok((cut, used_fallback))
         });
         match batched_cut {
-            Ok(cut) => {
+            Ok((cut, used_fallback)) => {
                 result = cut;
                 batched = true;
+                any_fallback |= used_fallback;
             }
             Err(
                 error @ (crate::OperationsError::Algo(
@@ -2792,9 +2816,10 @@ fn compound_cut_impl(
                 &opts,
                 &mut used_fallback,
             )?;
+            any_fallback |= used_fallback;
         }
     }
-    apply_boolean_options(topo, result, &opts)
+    apply_boolean_options_revalidated(topo, result, &opts, relaxed_before, any_fallback)
 }
 
 /// Fuse one AABB-overlap cluster into a single solid.

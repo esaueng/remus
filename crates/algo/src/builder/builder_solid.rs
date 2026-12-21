@@ -3937,37 +3937,110 @@ fn shell_probe(topo: &Topology, shell: &[FaceId]) -> Result<Point3, AlgoError> {
 /// the point classifier. A reading that is neither inside nor outside
 /// refuses rather than guesses.
 fn region_contains(topo: &Topology, region: SolidId, probe: Point3) -> Result<bool, AlgoError> {
+    region_reading(topo, region, probe)?
+}
+
+/// [`region_contains`], with a reading that is neither inside nor outside
+/// (the probe on the region's shell) as the inner error, apart from the
+/// classifier's own failures.
+fn region_reading(
+    topo: &Topology,
+    region: SolidId,
+    probe: Point3,
+) -> Result<Result<bool, AlgoError>, AlgoError> {
     let class = crate::classifier::classify_point_with_tolerance(
         topo,
         region,
         probe,
         remus_math::tolerance::Tolerance::default(),
     )?;
-    match class {
+    Ok(match class {
         super::face_class::FaceClass::Inside => Ok(true),
         super::face_class::FaceClass::Outside => Ok(false),
         other => Err(AlgoError::AssemblyFailed(format!(
             "cannot tell which growth region holds a closed shell: a point of it reads \
              {other:?} against one"
         ))),
+    })
+}
+
+/// How far beside a cavity's probe point [`probe_on_shell`] reads: four
+/// linear tolerances, or a millionth of the cavity's diagonal when larger.
+fn probe_reach(topo: &Topology, hole: &[FaceId]) -> Result<f64, AlgoError> {
+    let (lo, hi) = shell_bounds(topo, hole)?;
+    let diagonal = (0..3)
+        .map(|axis| (hi[axis] - lo[axis]).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    Ok((4.0 * remus_math::tolerance::Tolerance::default().linear).max(1e-6 * diagonal))
+}
+
+/// Whether `probe` lies on `region`'s shell: read on it, or with points
+/// `reach` either way along each axis reading both inside and outside, so
+/// the shell passes within `reach` of it. A reading the classifier cannot
+/// make counts as neither.
+fn probe_on_shell(
+    topo: &Topology,
+    region: SolidId,
+    probe: Point3,
+    reach: f64,
+) -> Result<bool, AlgoError> {
+    if region_reading(topo, region, probe)?.is_err() {
+        return Ok(true);
     }
+    let (mut inside, mut outside) = (false, false);
+    for axis in [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    ] {
+        for beside in [probe + axis * reach, probe - axis * reach] {
+            match region_reading(topo, region, beside) {
+                Ok(Ok(true)) => inside = true,
+                Ok(Ok(false)) => outside = true,
+                Ok(Err(_)) | Err(_) => {}
+            }
+        }
+    }
+    Ok(inside && outside)
+}
+
+/// Where [`hole_region`] puts a cavity shell.
+enum HoleReading {
+    /// The growth region that holds it.
+    Region(usize),
+    /// The cavity's probe point lies on a region's shell, so the one-point
+    /// reading cannot tell which region holds it: a cavity touching its
+    /// region there. The error is the refusal to give when nothing else
+    /// decides.
+    OnShell(AlgoError),
 }
 
 /// The growth region that holds the cavity shell `hole`, among the
 /// `candidates` whose boxes hold it: the region whose outer shell contains a
 /// point of the cavity, the innermost when several nest.
 ///
+/// A probe point read on a candidate's shell is [`HoleReading::OnShell`].
+/// With touching results allowed (see [`crate::gfa::TouchingResults`]), so
+/// is a probe no candidate holds that still lies on the shell of a
+/// candidate, or of a region in `meeting` (whose box meets the cavity's
+/// without holding it, by the rounding of touching boundaries): the point
+/// classifier can read a point of a touching contact as outside, and
+/// [`probe_on_shell`] tells such a point from one clear of every shell.
+///
 /// # Errors
 ///
 /// [`AlgoError::AssemblyFailed`] when no region, or no one innermost region,
-/// holds it, or when a reading is neither inside nor outside.
+/// holds it, or when a region's own probe reads neither inside nor outside
+/// another.
 fn hole_region(
     topo: &Topology,
     hole: &[FaceId],
     candidates: &[usize],
+    meeting: &[usize],
     region_faces: &[Vec<FaceId>],
     region_solids: &[SolidId],
-) -> Result<usize, AlgoError> {
+) -> Result<HoleReading, AlgoError> {
     // A box that holds the cavity is only a pre-filter: two regions'
     // boxes can both hold it while only one of them does (a washer
     // around a bar, its box the smaller, was given the bar's cavity and
@@ -3979,8 +4052,10 @@ fn hole_region(
     let probe = shell_probe(topo, hole)?;
     let mut containing = Vec::with_capacity(candidates.len());
     for &region in candidates {
-        if region_contains(topo, region_solids[region], probe)? {
-            containing.push(region);
+        match region_reading(topo, region_solids[region], probe)? {
+            Ok(true) => containing.push(region),
+            Ok(false) => {}
+            Err(on_shell) => return Ok(HoleReading::OnShell(on_shell)),
         }
     }
     // Several regions hold the cavity only when they nest (a lump in
@@ -3990,10 +4065,21 @@ fn hole_region(
     // about nesting: a cylinder's corner box can be smaller than the
     // cube inside its void, and the cube's cavity went to the cylinder.
     match containing.as_slice() {
-        [] => Err(AlgoError::AssemblyFailed(
-            "closed hole shell is not contained by any growth region".into(),
-        )),
-        [only] => Ok(*only),
+        [] => {
+            let error = AlgoError::AssemblyFailed(
+                "closed hole shell is not contained by any growth region".into(),
+            );
+            if crate::gfa::TouchingResults::active() {
+                let reach = probe_reach(topo, hole)?;
+                for &region in candidates.iter().chain(meeting) {
+                    if probe_on_shell(topo, region_solids[region], probe, reach)? {
+                        return Ok(HoleReading::OnShell(error));
+                    }
+                }
+            }
+            Err(error)
+        }
+        [only] => Ok(HoleReading::Region(*only)),
         several => {
             let mut innermost = Vec::new();
             for &inner in several {
@@ -4016,57 +4102,100 @@ fn hole_region(
                     several.len()
                 )));
             };
-            Ok(*inner)
+            Ok(HoleReading::Region(*inner))
         }
     }
 }
 
 /// The one candidate region that holds a cavity touching a growth shell,
 /// read only with touching results allowed (see
-/// [`crate::gfa::TouchingResults`]), or `None` when the reading does not
-/// decide.
+/// [`crate::gfa::TouchingResults`]) once [`hole_region`]'s probe point fell
+/// on a region's shell, or `None` when the reading does not decide.
 ///
-/// The cavity's own points can lie on the region's shell where the two
-/// touch, so it is read at pairs of points beside it instead: from points
-/// along every edge of every cavity face, a short step each way along the
-/// face's normal, one point in the void and one in the material round it
-/// (which is which is not read: a cavity's faces need not be oriented yet).
-/// Both lie in the region that holds the cavity, so a pair read inside on
-/// both sides votes for that region; a pair with either side read outside
-/// or undecided is discarded, as it lies on or past the region's shell (a
-/// step along a face normal where the cavity touches the shell runs along
-/// the shell), and every pair is outside a region that does not hold the
-/// cavity, since growth shells do not cross the cavities they leave. The
-/// cavity is placed only when exactly one candidate gets a vote, so nested
-/// holders or no vote at all leave it undecided.
+/// The cavity's shell meets no region's shell except where they touch, so
+/// it lies wholly inside or wholly outside each region, and its own points
+/// read inside, or on the shell where they touch. Each region is read at
+/// the cavity's sample points (every vertex, points along every edge of
+/// every face, and the builder's interior sample of every face):
+///
+/// - a sample point within the reach of [`probe_on_shell`] of the region's
+///   shell (read on it, or with points beside it reading both inside and
+///   outside) is a point where the cavity touches the shell, and decides
+///   nothing;
+/// - any other sample point read outside rules the region out: the cavity
+///   is not in its material (a point the classifier cannot read leaves the
+///   cavity unplaced);
+/// - a region at whose every sample point the reading is on its shell is
+///   not read at all, and the cavity is left unplaced;
+/// - at a sample point read strictly inside, both points a step either way
+///   along the face's normal (one in the cavity's void, one in the material
+///   round it) must read inside too, at every step from `1e-4` of the
+///   cavity's diagonal halved down to four linear tolerances, once they
+///   read inside at one: a step longer than the material round the cavity
+///   can cross it (into another region's material through a slot), but a
+///   step shorter than it cannot, so the readings must settle on inside and
+///   stay there for at least the three shortest steps. Anything else leaves
+///   the cavity unplaced.
+///
+/// The cavity is placed only when exactly one candidate holds it this way,
+/// so nested holders or none leave it unplaced, and the result is refused.
 fn touching_hole_region(
     topo: &Topology,
     hole: &[FaceId],
     candidates: &[usize],
     region_solids: &[SolidId],
 ) -> Result<Option<usize>, AlgoError> {
-    /// Fractions of each edge's domain the cavity is read beside.
+    /// Fractions of each edge's domain the cavity is read at.
     const FRACTIONS: [f64; 3] = [0.25, 0.5, 0.75];
+    /// The most halvings of the longest step.
+    const HALVINGS: i32 = 16;
+    /// How many of the shortest steps must read inside on both sides.
+    const SETTLED: usize = 3;
+    let tolerance = remus_math::tolerance::Tolerance::default();
     let (lo, hi) = shell_bounds(topo, hole)?;
     let diagonal = (0..3)
         .map(|axis| (hi[axis] - lo[axis]).powi(2))
         .sum::<f64>()
         .sqrt();
-    let step = 1e-4 * diagonal;
-    if !step.is_finite() || step <= 0.0 {
+    let longest = 1e-4 * diagonal;
+    let shortest = 4.0 * tolerance.linear;
+    let steps: Vec<f64> = (0..=HALVINGS)
+        .map(|halving| longest * 0.5f64.powi(halving))
+        .take_while(|&step| step >= shortest)
+        .collect();
+    if !longest.is_finite() || steps.len() < SETTLED {
         return Ok(None);
     }
-    // The two sides of each point read.
-    let mut probes = Vec::new();
+    let finite = |p: Point3| p.x().is_finite() && p.y().is_finite() && p.z().is_finite();
+    // The cavity's sample points, each with the unit normal of a face it
+    // lies on where one is read (vertices carry none).
+    let mut samples: Vec<(Point3, Option<Vec3>)> = Vec::new();
     for &face_id in hole {
         let face = topo.face(face_id)?;
+        // A point inside the face, as the builder samples faces to classify
+        // them: a cavity can touch the shell all along its edges (a
+        // cylinder inscribed in a block's square, tangent to its sides along
+        // the seam and at the quarter points of its rims), so its edges
+        // alone can read nothing. A face the sampler cannot place a point
+        // in adds none.
+        if let Ok(point) = super::sample_face_interior(topo, face_id, tolerance) {
+            let normal = match face.surface() {
+                FaceSurface::Plane { normal, .. } => Some(*normal),
+                surface => surface
+                    .project_point(point)
+                    .map(|(u, v)| surface.normal(u, v)),
+            };
+            samples.push((point, normal.and_then(|normal| normal.normalize().ok())));
+        }
         for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
         {
             for oriented in topo.wire(wire_id)?.edges() {
                 let edge = topo.edge(oriented.edge())?;
                 let start = topo.vertex(edge.start())?.point();
                 let end = topo.vertex(edge.end())?.point();
-                // An edge without an authoritative range gives no probes:
+                samples.push((start, None));
+                samples.push((end, None));
+                // An edge without an authoritative range gives no reading:
                 // the cavity is left unplaced, and the result refused.
                 let Ok((t0, t1)) = crate::pave_filler::helpers::authoritative_edge_domain(
                     edge,
@@ -4082,47 +4211,114 @@ fn touching_hole_region(
                         end,
                     );
                     let normal = match face.surface() {
-                        FaceSurface::Plane { normal, .. } => *normal,
-                        surface => {
-                            let Some((u, v)) = surface.project_point(point) else {
-                                continue;
-                            };
-                            surface.normal(u, v)
-                        }
+                        FaceSurface::Plane { normal, .. } => Some(*normal),
+                        surface => surface
+                            .project_point(point)
+                            .map(|(u, v)| surface.normal(u, v)),
                     };
-                    let Ok(normal) = normal.normalize() else {
-                        continue;
-                    };
-                    let (one, other) = (point + normal * step, point - normal * step);
-                    let finite =
-                        |p: Point3| p.x().is_finite() && p.y().is_finite() && p.z().is_finite();
-                    if finite(one) && finite(other) {
-                        probes.push((one, other));
-                    }
+                    samples.push((point, normal.and_then(|normal| normal.normalize().ok())));
                 }
             }
         }
     }
-    let inside = |region: usize, point: Point3| {
-        matches!(
-            crate::classifier::classify_point_with_tolerance(
-                topo,
-                region_solids[region],
-                point,
-                remus_math::tolerance::Tolerance::default(),
-            ),
-            Ok(super::face_class::FaceClass::Inside)
-        )
+    if samples.iter().any(|&(point, _)| !finite(point)) {
+        return Ok(None);
+    }
+    // Inside, outside, on the shell (`Some(None)`), or no reading (`None`).
+    let read = |region: usize, point: Point3| -> Option<Option<bool>> {
+        match crate::classifier::classify_point_with_tolerance(
+            topo,
+            region_solids[region],
+            point,
+            tolerance,
+        ) {
+            Ok(super::face_class::FaceClass::Inside) => Some(Some(true)),
+            Ok(super::face_class::FaceClass::Outside) => Some(Some(false)),
+            Ok(_) => Some(None),
+            Err(_) => None,
+        }
     };
-    let holders: Vec<usize> = candidates
-        .iter()
-        .copied()
-        .filter(|&region| {
-            probes
-                .iter()
-                .any(|&(one, other)| inside(region, one) && inside(region, other))
-        })
-        .collect();
+    // Whether `point` lies within `reach` of the region's shell: points
+    // either way along the axes read both inside and outside. `None` when a
+    // reading cannot be made.
+    let reach = probe_reach(topo, hole)?;
+    let near_shell = |region: usize, point: Point3| -> Option<bool> {
+        let (mut inside, mut outside) = (false, false);
+        for axis in [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ] {
+            for beside in [point + axis * reach, point - axis * reach] {
+                match read(region, beside)? {
+                    Some(true) => inside = true,
+                    Some(false) => outside = true,
+                    None => {}
+                }
+            }
+        }
+        Some(inside && outside)
+    };
+    let mut holders = Vec::new();
+    'regions: for &region in candidates {
+        let mut inside = Vec::new();
+        let mut on_shell = 0usize;
+        for &(point, normal) in &samples {
+            let Some(reading) = read(region, point) else {
+                return Ok(None);
+            };
+            // On the shell, where the cavity touches it: read on it, or
+            // read either way but within `reach` of it.
+            let Some(side) = reading else {
+                on_shell += 1;
+                continue;
+            };
+            let Some(near) = near_shell(region, point) else {
+                return Ok(None);
+            };
+            if near {
+                on_shell += 1;
+            } else if side {
+                inside.push((point, normal));
+            } else {
+                // A point of the cavity clear of the region's shell and
+                // outside it: the cavity is not in its material.
+                continue 'regions;
+            }
+        }
+        if inside.is_empty() {
+            // Every point on the shell: no reading of which side the cavity
+            // lies on.
+            if on_shell > 0 {
+                return Ok(None);
+            }
+            continue;
+        }
+        for &(point, normal) in &inside {
+            let Some(normal) = normal else {
+                continue;
+            };
+            let mut settled_at = None;
+            for (index, &step) in steps.iter().enumerate() {
+                let (one, other) = (point + normal * step, point - normal * step);
+                let both = finite(one)
+                    && finite(other)
+                    && read(region, one) == Some(Some(true))
+                    && read(region, other) == Some(Some(true));
+                if both {
+                    settled_at.get_or_insert(index);
+                } else if settled_at.is_some() {
+                    // Inside at a longer step, not at a shorter one.
+                    return Ok(None);
+                }
+            }
+            match settled_at {
+                Some(index) if steps.len() - index >= SETTLED => {}
+                _ => return Ok(None),
+            }
+        }
+        holders.push(region);
+    }
     Ok(match holders.as_slice() {
         [only] => Some(*only),
         _ => None,
@@ -4249,27 +4445,37 @@ fn assemble_regions(
             .filter(|(_, bounds)| bounds_enclose(**bounds, hole_bounds))
             .map(|(index, _)| index)
             .collect();
-        let region = match hole_region(topo, hole, &candidates, &region_faces, &region_solids) {
-            Ok(region) => region,
+        let meeting: Vec<usize> = region_bounds
+            .iter()
+            .enumerate()
+            .filter(|(_, bounds)| bounds_meet(**bounds, hole_bounds))
+            .map(|(index, _)| index)
+            .collect();
+        let region = match hole_region(
+            topo,
+            hole,
+            &candidates,
+            &meeting,
+            &region_faces,
+            &region_solids,
+        )? {
+            HoleReading::Region(region) => region,
             // A cavity touching its region's shell can put the one point
             // read above on that shell, and its box can reach past the
             // region's by the rounding of the touching boundaries. With
-            // touching results allowed it is read again at points beside it
-            // (`touching_hole_region`) in every region whose box meets its
-            // own; a reading that still does not decide refuses as before.
-            Err(error) if crate::gfa::TouchingResults::active() => {
-                let meeting: Vec<usize> = region_bounds
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, bounds)| bounds_meet(**bounds, hole_bounds))
-                    .map(|(index, _)| index)
-                    .collect();
+            // touching results allowed it is read again at its own points
+            // and beside them (`touching_hole_region`) in every region whose
+            // box meets its own; a reading that still does not decide
+            // refuses as before. Any other failure to place it refuses.
+            HoleReading::OnShell(error) => {
+                if !crate::gfa::TouchingResults::active() {
+                    return Err(error);
+                }
                 let region =
                     touching_hole_region(topo, hole, &meeting, &region_solids)?.ok_or(error)?;
                 crate::gfa::TouchingResults::note_relaxed();
                 region
             }
-            Err(error) => return Err(error),
         };
         assigned_holes[region].push(hole.clone());
     }
@@ -11125,3 +11331,6 @@ mod helper_oracle_tests;
 
 #[cfg(test)]
 mod arc_refine_oracle_tests;
+
+#[cfg(test)]
+mod touching_hole_tests;
