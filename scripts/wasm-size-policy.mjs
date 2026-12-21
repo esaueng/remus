@@ -27,10 +27,11 @@ const MIB = 1024 * 1024;
 const WASM_HEADER = Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
 
 export const KERNEL_WASM_POLICY = Object.freeze({
-  rawReviewBytes: 15 * MIB,
-  rawHardBytes: 16 * MIB,
-  gzipHardBytes: 6 * MIB,
-  brotliReviewBytes: 4 * MIB,
+  rawReviewBytes: 23 * MIB,
+  rawHardBytes: 24 * MIB,
+  gzipHardBytes: 10 * MIB,
+  // Two thirds of the gzip hard limit, rounded down to whole bytes.
+  brotliReviewBytes: Math.floor((20 * MIB) / 3),
   brotliQuality: 11,
 });
 

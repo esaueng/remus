@@ -307,6 +307,8 @@ gates green and the same seven-point evidence.
    counted.
 5. **W7** stays deferred until H4/H5 capabilities land. *Revised 2026-11-04:*
    W7 is approved now; see [ceiling step 2](#ceiling-step-2-2026-11-04).
+   *Revised 2026-12-21:* the owner raised the gzip hard limit to 10 MiB; see
+   [ceiling step 3](#ceiling-step-3-2026-12-21).
 
 ## Outcomes (2026-10-13)
 
@@ -462,3 +464,36 @@ lets a ceiling rise only while the load budgets stay green; this raise is an
 explicit owner exception to that rule. At about 89 ms per 100 KB of gzip,
 filling the new 6 MiB gzip ceiling adds roughly 1.5 s more to mobile cold
 load. At the current growth rate the new ceiling lasts about five weeks.
+
+## Ceiling step 3 (2026-12-21)
+
+The owner raised the gzip hard limit to 10 MiB on 2026-12-21, so that the
+imported feature editing bindings (`featureAt`, `deleteFaces`, `editFeature`;
+[roadmap](../roadmap/imported-feature-editing.md)) can ship in core. Those
+bindings write the session journal, so the tier rule keeps them out of a lazy
+module. They bring the face-delete closure, its independent witness and the
+feature model into the browser kernel for the first time: about +165 KB gzip,
+which put the build 129,203 B over the 6 MiB limit after the 2026-12 size
+recovery (#2805, #2812) had already been taken. The change is paired with the
+same edit to OpenZCAD's `KERNEL_WASM_POLICY`.
+
+| Control | Step 2 | Step 3 |
+| --- | ---: | ---: |
+| Raw review | 15 MiB | 23 MiB |
+| Raw hard | 16 MiB | 24 MiB |
+| Gzip hard | 6 MiB | 10 MiB |
+| Brotli review | 4 MiB | 6,990,506 B (⅔ of 10 MiB) |
+
+The owner named only the gzip hard limit. The raw limits move with it, since
+at the kernel's raw-to-gzip ratio (about 2.5) a 16 MiB raw hard limit would
+bind long before 10 MiB gzip. Raw hard stops at 24 MiB, below the 25 MiB
+per-file limit of Cloudflare static assets, which OpenZCAD's deployment uses.
+Brotli review keeps the two-thirds rule.
+
+**Load time is not re-measured here.** At the step-2 rate of about 89 ms per
+100 KB gzip, the kernel at 6.27 MB gzip (v2026.3.29) loads about 1.5 s
+slower on the mobile-class cold profile than at the step-2 measurement
+(4.91 s p95), and filling 10 MiB would add about 3.7 s more. This is an estimate from the step-2 measurement, not a reading;
+the load gates of decision 3 stay the measure of record, and this raise is a
+further owner exception to them.
+

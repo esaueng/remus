@@ -36,10 +36,10 @@ function tempFile(t, name, contents) {
 
 test('limits mirror the consumer kernel policy', () => {
   assert.deepEqual(P, {
-    rawReviewBytes: 15 * MIB,
-    rawHardBytes: 16 * MIB,
-    gzipHardBytes: 6 * MIB,
-    brotliReviewBytes: 4 * MIB,
+    rawReviewBytes: 23 * MIB,
+    rawHardBytes: 24 * MIB,
+    gzipHardBytes: 10 * MIB,
+    brotliReviewBytes: 6_990_506,
     brotliQuality: 11,
   });
   assert(Object.isFrozen(P));
