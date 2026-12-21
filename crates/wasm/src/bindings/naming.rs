@@ -131,8 +131,8 @@ impl RemusKernel {
         a: u32,
         b: u32,
     ) -> Result<serde_json::Value, StructuredWasmError> {
-        let a_id = self.resolve_solid(a).map_err(StructuredWasmError::from)?;
-        let b_id = self.resolve_solid(b).map_err(StructuredWasmError::from)?;
+        let a_id = self.resolve_solid_structured(a)?;
+        let b_id = self.resolve_solid_structured(b)?;
         let result = journal_ops::boolean_journaled(self.topo_mut(), op, a_id, b_id)
             .map_err(StructuredWasmError::from)?;
         Ok(crate::json_out::json_object!({
@@ -146,9 +146,7 @@ impl RemusKernel {
         kind: &str,
         solid: u32,
     ) -> Result<serde_json::Value, StructuredWasmError> {
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
+        let solid_id = self.resolve_solid_structured(solid)?;
         let topo = self.topo_mut();
         // Recorded after the operation ran: any preceding unjournaled
         // mutations surface as a global barrier first — both sever, so
@@ -191,7 +189,7 @@ impl RemusKernel {
         face: u32,
         name: Option<&str>,
     ) -> Result<serde_json::Value, StructuredWasmError> {
-        let face_id = self.resolve_face(face).map_err(StructuredWasmError::from)?;
+        let face_id = self.resolve_face_structured(face)?;
         let mut attributes = self
             .topo()
             .attributes()
@@ -202,11 +200,11 @@ impl RemusKernel {
         self.topo_mut()
             .set_face_attributes(face_id, attributes)
             .map_err(StructuredWasmError::from)?;
-        Ok(serde_json::json!(true))
+        Ok(serde_json::Value::from(true))
     }
 
     fn get_face_name_json(&self, face: u32) -> Result<serde_json::Value, StructuredWasmError> {
-        let face_id = self.resolve_face(face).map_err(StructuredWasmError::from)?;
+        let face_id = self.resolve_face_structured(face)?;
         let name = self
             .topo()
             .attributes()
@@ -238,21 +236,15 @@ impl RemusKernel {
         use remus_topology::naming::EntitySignature;
         let signature = match parse_entity_kind(kind)? {
             EntityKind::Face => {
-                let id = self
-                    .resolve_face(handle)
-                    .map_err(StructuredWasmError::from)?;
+                let id = self.resolve_face_structured(handle)?;
                 EntitySignature::capture_face(self.topo(), id, quantum)
             }
             EntityKind::Edge => {
-                let id = self
-                    .resolve_edge(handle)
-                    .map_err(StructuredWasmError::from)?;
+                let id = self.resolve_edge_structured(handle)?;
                 EntitySignature::capture_edge(self.topo(), id, quantum)
             }
             EntityKind::Vertex => {
-                let id = self
-                    .resolve_vertex(handle)
-                    .map_err(StructuredWasmError::from)?;
+                let id = self.resolve_vertex_structured(handle)?;
                 EntitySignature::capture_vertex(self.topo(), id, quantum)
             }
         }

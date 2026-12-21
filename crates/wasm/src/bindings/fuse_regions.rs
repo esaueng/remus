@@ -72,22 +72,13 @@ impl RemusKernel {
     ) -> Result<serde_json::Value, StructuredWasmError> {
         let mut bodies = Vec::with_capacity(solids.len() + sheets.len() + wires.len());
         for &handle in solids {
-            bodies.push(BodyId::Solid(
-                self.resolve_solid(handle)
-                    .map_err(StructuredWasmError::from)?,
-            ));
+            bodies.push(BodyId::Solid(self.resolve_solid_structured(handle)?));
         }
         for &handle in sheets {
-            bodies.push(BodyId::Shell(
-                self.resolve_shell(handle)
-                    .map_err(StructuredWasmError::from)?,
-            ));
+            bodies.push(BodyId::Shell(self.resolve_shell_structured(handle)?));
         }
         for &handle in wires {
-            bodies.push(BodyId::Wire(
-                self.resolve_wire(handle)
-                    .map_err(StructuredWasmError::from)?,
-            ));
+            bodies.push(BodyId::Wire(self.resolve_wire_structured(handle)?));
         }
         let result =
             fuse_body_regions(self.topo_mut(), &bodies).map_err(StructuredWasmError::from)?;

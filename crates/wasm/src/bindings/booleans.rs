@@ -490,10 +490,7 @@ impl RemusKernel {
     /// or a boolean operation produces an empty or non-manifold result.
     #[wasm_bindgen(js_name = "fuseAll")]
     pub fn fuse_all(&mut self, solid_handles: Vec<u32>) -> Result<u32, JsError> {
-        let solid_ids = solid_handles
-            .iter()
-            .map(|&h| self.resolve_solid(h))
-            .collect::<Result<Vec<_>, _>>()?;
+        let solid_ids = self.resolve_solids(&solid_handles)?;
         let result = compound_ops::fuse_solids(self.topo_mut(), &solid_ids)?;
         Ok(solid_id_to_u32(result))
     }
@@ -738,10 +735,7 @@ impl RemusKernel {
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let target_id = self.resolve_solid(target)?;
-            let tools: Vec<remus_topology::solid::SolidId> = tool_ids
-                .iter()
-                .map(|&h| self.resolve_solid(h))
-                .collect::<Result<Vec<_>, _>>()?;
+            let tools: Vec<remus_topology::solid::SolidId> = self.resolve_solids(tool_ids)?;
             let result = remus_operations::boolean::compound_cut(
                 self.topo_mut(),
                 target_id,

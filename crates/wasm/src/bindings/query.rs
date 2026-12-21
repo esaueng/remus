@@ -3,6 +3,7 @@
 
 #![allow(clippy::missing_errors_doc, clippy::too_many_lines)]
 
+use crate::helpers::TryCollectVec;
 use std::f64::consts::PI;
 
 use wasm_bindgen::prelude::*;
@@ -266,7 +267,7 @@ impl RemusKernel {
                     "position": [p.x(), p.y(), p.z()],
                 }))
             })
-            .collect::<Result<_, _>>()?;
+            .try_collect_vec()?;
 
         let edge_json: Vec<serde_json::Value> = edges
             .iter()
@@ -326,7 +327,7 @@ impl RemusKernel {
                     "endVertex": vertex_id_to_u32(e.end()),
                 }))
             })
-            .collect::<Result<_, _>>()?;
+            .try_collect_vec()?;
 
         let face_json: Vec<serde_json::Value> = faces
             .iter()
@@ -428,7 +429,7 @@ impl RemusKernel {
                     "innerWires": inner_wires,
                 }))
             })
-            .collect::<Result<_, _>>()?;
+            .try_collect_vec()?;
 
         Ok(serde_json::to_string(&crate::json_out::json_object!({
             "type": "solid",
@@ -1708,10 +1709,7 @@ impl RemusKernel {
         probe: Option<f64>,
     ) -> Result<String, JsError> {
         let solid_id = self.resolve_solid(solid)?;
-        let edges = edges
-            .iter()
-            .map(|&edge| self.resolve_edge(edge))
-            .collect::<Result<Vec<_>, _>>()?;
+        let edges = self.resolve_edges(edges)?;
         let rows = remus_operations::query::solid_edge_relations_subset(
             self.topo(),
             solid_id,
@@ -1832,10 +1830,7 @@ impl RemusKernel {
         let surface = face_data.surface().clone();
         let existing_inner: Vec<remus_topology::wire::WireId> = face_data.inner_wires().to_vec();
 
-        let new_holes: Vec<remus_topology::wire::WireId> = hole_wire_handles
-            .iter()
-            .map(|&wh| self.resolve_wire(wh))
-            .collect::<Result<_, _>>()?;
+        let new_holes: Vec<remus_topology::wire::WireId> = self.resolve_wires(hole_wire_handles)?;
 
         let fid = crate::holed_face::build_holed_face(
             self.topo_mut(),
