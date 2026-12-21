@@ -3,6 +3,7 @@
 
 #![allow(clippy::missing_errors_doc)]
 
+use crate::helpers::TryCollectVec;
 use wasm_bindgen::prelude::*;
 
 use crate::error::{WasmError, validate_finite, validate_work_count};
@@ -50,7 +51,7 @@ fn build_gcs_from_state(sk: &SketchState) -> Result<GcsBuildResult, JsError> {
                 reason: format!("sketch point is not finite: {e}"),
             })
         })
-        .collect::<Result<_, _>>()?;
+        .try_collect_vec()?;
 
     let point = |index: usize| {
         point_ids

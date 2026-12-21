@@ -390,10 +390,8 @@ impl RemusKernel {
                 StructuredWasmError::invalid_argument(format!("invalid thread spec: {error}"), None)
             })?;
             let (form, options) = spec.split();
-            let solid = self
-                .resolve_solid(solid)
-                .map_err(StructuredWasmError::from)?;
-            let face = self.resolve_face(face).map_err(StructuredWasmError::from)?;
+            let solid = self.resolve_solid_structured(solid)?;
+            let face = self.resolve_face_structured(face)?;
             let outcome = cut_thread(self.topo_mut(), solid, face, &form, &options)
                 .map_err(thread_failure)?;
             Ok((solid_id_to_u32(outcome.solid), outcome_details(&outcome)))

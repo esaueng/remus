@@ -7,6 +7,8 @@
     clippy::too_many_lines
 )]
 
+use crate::helpers::CollectSomeVec;
+use crate::helpers::TryCollectVec;
 use wasm_bindgen::prelude::*;
 
 use remus_math::nurbs::curve::NurbsCurve;
@@ -347,7 +349,7 @@ pub(super) fn loft_with_options_impl(
                     ))),
                 }
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .try_collect_vec()?;
         let ruled = options
             .get("ruled")
             .and_then(serde_json::Value::as_bool)
@@ -432,7 +434,7 @@ fn parse_loft_guide(guide: &serde_json::Value) -> Result<remus_math::nurbs::Nurb
                 values
                     .iter()
                     .map(serde_json::Value::as_f64)
-                    .collect::<Option<Vec<_>>>()
+                    .collect_some_vec()
             })
             .ok_or_else(|| format!("a loft guide's \"{key}\" must be an array of numbers"))
     };
@@ -461,7 +463,7 @@ fn parse_loft_guide(guide: &serde_json::Value) -> Result<remus_math::nurbs::Nurb
                 )),
             }
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .try_collect_vec()?;
     let weights = if guide.get("weights").is_some() {
         numbers("weights")?
     } else {
@@ -711,10 +713,7 @@ impl RemusKernel {
     #[wasm_bindgen(js_name = "loft")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn loft_faces(&mut self, faces: Vec<u32>) -> Result<u32, JsError> {
-        let face_ids: Vec<remus_topology::face::FaceId> = faces
-            .iter()
-            .map(|&h| self.resolve_face(h))
-            .collect::<Result<_, _>>()?;
+        let face_ids: Vec<remus_topology::face::FaceId> = self.resolve_faces(&faces)?;
         let solid_id =
             self.with_topology_transaction(|topo| remus_operations::loft::loft(topo, &face_ids))?;
         Ok(solid_id_to_u32(solid_id))
@@ -735,10 +734,7 @@ impl RemusKernel {
     #[wasm_bindgen(js_name = "loftSmooth")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn loft_smooth_faces(&mut self, faces: Vec<u32>) -> Result<u32, JsError> {
-        let face_ids: Vec<remus_topology::face::FaceId> = faces
-            .iter()
-            .map(|&h| self.resolve_face(h))
-            .collect::<Result<_, _>>()?;
+        let face_ids: Vec<remus_topology::face::FaceId> = self.resolve_faces(&faces)?;
         let solid_id = self.with_topology_transaction(|topo| {
             remus_operations::loft::loft_smooth(topo, &face_ids)
         })?;
@@ -768,10 +764,7 @@ impl RemusKernel {
     pub fn loft_with_options(&mut self, faces: Vec<u32>, options: &str) -> Result<u32, JsError> {
         let opts = parse_loft_options(options)?;
 
-        let face_ids: Vec<remus_topology::face::FaceId> = faces
-            .iter()
-            .map(|&h| self.resolve_face(h))
-            .collect::<Result<_, _>>()?;
+        let face_ids: Vec<remus_topology::face::FaceId> = self.resolve_faces(&faces)?;
         let solid_id = loft_with_options_impl(self.topo_mut(), face_ids, &opts)?;
         Ok(solid_id_to_u32(solid_id))
     }
@@ -796,10 +789,7 @@ impl RemusKernel {
     ) -> Result<u32, JsError> {
         validate_positive(thickness, "thickness")?;
         let solid_id = self.resolve_solid(solid)?;
-        let open_face_ids: Vec<remus_topology::face::FaceId> = open_faces
-            .iter()
-            .map(|&h| self.resolve_face(h))
-            .collect::<Result<_, _>>()?;
+        let open_face_ids: Vec<remus_topology::face::FaceId> = self.resolve_faces(&open_faces)?;
         let result = self.with_topology_transaction(|topo| {
             remus_operations::shell_op::shell(topo, solid_id, thickness, &open_face_ids)
         })?;
@@ -856,10 +846,7 @@ impl RemusKernel {
     ) -> Result<u32, JsError> {
         validate_positive(distance, "distance")?;
         let solid_id = self.resolve_solid(solid)?;
-        let edge_ids: Vec<remus_topology::edge::EdgeId> = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<_, _>>()?;
+        let edge_ids: Vec<remus_topology::edge::EdgeId> = self.resolve_edges(&edge_handles)?;
         let result = crate::helpers::try_chamfer(self.topo_mut(), solid_id, &edge_ids, distance)?;
         Ok(solid_id_to_u32(result))
     }
@@ -957,10 +944,7 @@ impl RemusKernel {
         }
         validate_positive(radius, "radius")?;
         let solid_id = self.resolve_solid(solid)?;
-        let edge_ids: Vec<remus_topology::edge::EdgeId> = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<_, _>>()?;
+        let edge_ids: Vec<remus_topology::edge::EdgeId> = self.resolve_edges(&edge_handles)?;
         // `fillet_whole_selection` runs the engine chain and enforces the rule
         // that the answer covers every edge named (see its doc comment for what
         // used to happen instead). The catch_unwind helps on native targets
@@ -1027,10 +1011,7 @@ impl RemusKernel {
     ) -> Result<FaceEvolutionPayloadV1, JsError> {
         validate_positive(distance, "distance")?;
         let solid_id = self.resolve_solid(solid)?;
-        let edge_ids: Vec<remus_topology::edge::EdgeId> = edge_handles
-            .iter()
-            .map(|&handle| self.resolve_edge(handle))
-            .collect::<Result<_, _>>()?;
+        let edge_ids: Vec<remus_topology::edge::EdgeId> = self.resolve_edges(&edge_handles)?;
         let source_faces: Vec<u32> = remus_topology::explorer::solid_faces(&self.topo, solid_id)?
             .into_iter()
             .map(face_id_to_u32)
@@ -1067,10 +1048,7 @@ impl RemusKernel {
         }
         validate_positive(radius, "radius")?;
         let solid_id = self.resolve_solid(solid)?;
-        let edge_ids: Vec<remus_topology::edge::EdgeId> = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<_, _>>()?;
+        let edge_ids: Vec<remus_topology::edge::EdgeId> = self.resolve_edges(&edge_handles)?;
 
         // catch_unwind like `fillet` does. As there, it only helps on native
         // targets (wasm32 is panic=abort); a caught unwind leaves a
@@ -1159,10 +1137,7 @@ impl RemusKernel {
         let face_count = u32::try_from(faces.len()).unwrap_or(u32::MAX);
         validate_work_count(face_count, "faces")?;
         let solid_id = self.resolve_solid(solid)?;
-        let face_ids = faces
-            .into_iter()
-            .map(|face| self.resolve_face(face))
-            .collect::<Result<Vec<_>, _>>()?;
+        let face_ids = self.resolve_faces(&faces)?;
         validate_move_faces_topology_work(&self.topo, solid_id, &face_ids)?;
         // `move_faces` owns its native rollback transaction. Avoid taking a
         // second full arena snapshot at the WASM boundary; the operation
@@ -1960,10 +1935,7 @@ impl RemusKernel {
             validate_finite(value, name)?;
         }
         let solid_id = self.resolve_solid(solid)?;
-        let face_ids: Vec<remus_topology::face::FaceId> = face_handles
-            .iter()
-            .map(|&h| self.resolve_face(h))
-            .collect::<Result<_, _>>()?;
+        let face_ids: Vec<remus_topology::face::FaceId> = self.resolve_faces(&face_handles)?;
         let result = remus_operations::draft::draft(
             self.topo_mut(),
             solid_id,
@@ -2057,10 +2029,7 @@ impl RemusKernel {
         edge_handles: &[u32],
     ) -> Result<u32, WasmError> {
         let face_id = self.resolve_face(face)?;
-        let edges = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<Vec<_>, _>>()?;
+        let edges = self.resolve_edges(edge_handles)?;
         let solid_id =
             remus_operations::exact_sweep::sweep_exact(self.topo_mut(), face_id, &edges)?;
         Ok(solid_id_to_u32(solid_id))
@@ -2116,10 +2085,7 @@ impl RemusKernel {
         options: &remus_operations::exact_sweep::ExactSweepOptions,
     ) -> Result<u32, WasmError> {
         let face_id = self.resolve_face(face)?;
-        let edges = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<Vec<_>, _>>()?;
+        let edges = self.resolve_edges(edge_handles)?;
         let solid_id = remus_operations::exact_sweep::sweep_exact_with_options(
             self.topo_mut(),
             face_id,
@@ -3102,10 +3068,7 @@ impl RemusKernel {
         // in `blend_ops::fillet_v2` rather than duplicated as a constant here:
         // "fillet every edge" of a real part is ordinary work.
         let solid_id = self.resolve_solid(solid)?;
-        let edge_ids: Vec<_> = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<_, _>>()?;
+        let edge_ids: Vec<_> = self.resolve_edges(&edge_handles)?;
         let result =
             remus_operations::blend_ops::fillet_v2(self.topo_mut(), solid_id, &edge_ids, radius)
                 .map_err(|e| fillet_failure_js_error(&e))?;
@@ -3198,10 +3161,7 @@ impl RemusKernel {
         validate_positive(d1, "d1")?;
         validate_positive(d2, "d2")?;
         let solid_id = self.resolve_solid(solid)?;
-        let edge_ids: Vec<_> = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<_, _>>()?;
+        let edge_ids: Vec<_> = self.resolve_edges(&edge_handles)?;
         let result =
             remus_operations::blend_ops::chamfer_v2(self.topo_mut(), solid_id, &edge_ids, d1, d2)
                 .map_err(|e| fillet_failure_js_error(&e))?;
@@ -3231,10 +3191,7 @@ impl RemusKernel {
             return Err(JsError::new("angle must be less than π/2"));
         }
         let solid_id = self.resolve_solid(solid)?;
-        let edge_ids: Vec<_> = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<_, _>>()?;
+        let edge_ids: Vec<_> = self.resolve_edges(&edge_handles)?;
         let result = remus_operations::blend_ops::chamfer_distance_angle(
             self.topo_mut(),
             solid_id,
@@ -3291,10 +3248,7 @@ impl RemusKernel {
             return Err(JsError::new("angle must be less than π/2"));
         }
         let solid_id = self.resolve_solid(solid)?;
-        let edge_ids: Vec<remus_topology::edge::EdgeId> = edge_handles
-            .iter()
-            .map(|&handle| self.resolve_edge(handle))
-            .collect::<Result<_, _>>()?;
+        let edge_ids: Vec<remus_topology::edge::EdgeId> = self.resolve_edges(&edge_handles)?;
         let source_faces: Vec<u32> = remus_topology::explorer::solid_faces(&self.topo, solid_id)?
             .into_iter()
             .map(face_id_to_u32)
@@ -3340,10 +3294,7 @@ impl RemusKernel {
             crate::error::validate_positive(spacing, "approximation_spacing")?;
         }
         let solid_id = self.resolve_solid(solid)?;
-        let open_face_ids: Vec<remus_topology::face::FaceId> = open_faces
-            .iter()
-            .map(|&h| self.resolve_face(h))
-            .collect::<Result<_, _>>()?;
+        let open_face_ids: Vec<remus_topology::face::FaceId> = self.resolve_faces(&open_faces)?;
         let outcome = shell_outcome_with_evolution(
             self.topo_mut(),
             solid_id,
@@ -3481,7 +3432,7 @@ impl RemusKernel {
             .iter()
             .zip(params.iter())
             .map(|(&h, &p)| self.resolve_face(h).map(|f| (f, p)))
-            .collect::<Result<_, _>>()?;
+            .try_collect_vec()?;
         let solid_id = self.with_sweep_rollback(|kernel| {
             run_transacted(kernel.topo_mut(), |topo| {
                 remus_operations::sweep::multi_section_sweep(topo, &spine, &sections, ruled)

@@ -171,12 +171,49 @@ impl WasmErrorCode {
 
 /// Structured error carried internally until the selected WASM contract is
 /// serialized.
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct StructuredWasmError {
-    code: WasmErrorCode,
-    category: &'static str,
-    message: String,
-    details: Map<String, Value>,
+///
+/// The fields live behind one allocation so every `Result` that carries
+/// this error stays as small as its success value: the bindings move these
+/// results through hundreds of `?`s, and a wide error made each move copy
+/// the whole record. `Debug` and `Serialize` read the fields as before.
+pub(crate) struct StructuredWasmError(Box<fields::StructuredWasmError>);
+
+mod fields {
+    use super::{Map, Value, WasmErrorCode};
+
+    #[derive(Debug, serde::Serialize)]
+    pub struct StructuredWasmError {
+        pub(super) code: WasmErrorCode,
+        pub(super) category: &'static str,
+        pub(super) message: String,
+        pub(super) details: Map<String, Value>,
+    }
+}
+
+impl std::ops::Deref for StructuredWasmError {
+    type Target = fields::StructuredWasmError;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for StructuredWasmError {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl std::fmt::Debug for StructuredWasmError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl serde::Serialize for StructuredWasmError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
 }
 
 impl StructuredWasmError {
@@ -187,12 +224,12 @@ impl StructuredWasmError {
     }
 
     pub(crate) fn new(code: WasmErrorCode, message: impl Into<String>) -> Self {
-        Self {
+        Self(Box::new(fields::StructuredWasmError {
             code,
             category: code.category().as_str(),
             message: message.into(),
             details: Map::new(),
-        }
+        }))
     }
 
     /// Attach the native kernel registry entry (`kernelCode`) from a typed
@@ -495,14 +532,15 @@ impl StructuredWasmError {
     /// they win when present. Errors without a native code retain the stable
     /// batch-v2 code. The human message stays data rather than becoming a
     /// thrown exception.
-    pub(crate) fn into_direct_parts(mut self) -> (String, &'static str, Map<String, Value>) {
-        let code = self
+    pub(crate) fn into_direct_parts(self) -> (String, &'static str, Map<String, Value>) {
+        let mut error = *self.0;
+        let code = error
             .details
             .get("kernelCode")
             .and_then(Value::as_str)
-            .map_or_else(|| self.code.as_str().to_string(), str::to_string);
-        self.details.put("message", self.message);
-        (code, self.category, self.details)
+            .map_or_else(|| error.code.as_str().to_string(), str::to_string);
+        error.details.put("message", error.message);
+        (code, error.category, error.details)
     }
 
     pub(crate) fn message(&self) -> &str {

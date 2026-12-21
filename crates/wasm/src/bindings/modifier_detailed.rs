@@ -32,6 +32,7 @@
 
 #![allow(clippy::missing_errors_doc)]
 
+use crate::helpers::TryCollectVec;
 use crate::json_out::PutJson as _;
 use std::collections::HashSet;
 
@@ -595,10 +596,7 @@ impl RemusKernel {
         let permission = face_move_permission(corner_stations)?;
         validate_work_count(u32::try_from(faces.len()).unwrap_or(u32::MAX), "faces")?;
         let solid_id = self.resolve_solid(solid)?;
-        let face_ids = faces
-            .iter()
-            .map(|&face| self.resolve_face(face))
-            .collect::<Result<Vec<_>, _>>()?;
+        let face_ids = self.resolve_faces(faces)?;
         super::operations::validate_move_faces_topology_work(self.topo(), solid_id, &face_ids)?;
         let input = MoveInput::capture(self.topo(), solid_id)?;
         let result = remus_operations::face_move_quality::move_faces_with_quality(
@@ -630,7 +628,7 @@ impl RemusKernel {
             let edge_ids = edge_handles
                 .iter()
                 .map(|&handle| kernel.resolve_edge(handle))
-                .collect::<Result<Vec<_>, _>>()?;
+                .try_collect_vec()?;
             let input_faces = face_set(kernel.topo(), solid_id)?;
             let result = crate::helpers::fillet_whole_selection_result(
                 kernel.topo_mut(),
@@ -665,7 +663,7 @@ impl RemusKernel {
             let edge_ids = edge_handles
                 .iter()
                 .map(|&handle| kernel.resolve_edge(handle))
-                .collect::<Result<Vec<_>, _>>()?;
+                .try_collect_vec()?;
             let input_faces = face_set(kernel.topo(), solid_id)?;
             let (result, _, engine) = crate::helpers::try_chamfer_with_engine(
                 kernel.topo_mut(),
@@ -705,7 +703,7 @@ impl RemusKernel {
             let open_face_ids = open_faces
                 .iter()
                 .map(|&handle| kernel.resolve_face(handle))
-                .collect::<Result<Vec<_>, _>>()?;
+                .try_collect_vec()?;
             let outcome = shell_outcome_with_evolution(
                 kernel.topo_mut(),
                 solid_id,
@@ -1000,7 +998,7 @@ impl RemusKernel {
             let edge_ids = edge_handles
                 .iter()
                 .map(|&handle| kernel.resolve_edge(handle))
-                .collect::<Result<Vec<_>, _>>()?;
+                .try_collect_vec()?;
             let input_faces = face_set(kernel.topo(), solid_id)?;
             let result = engine(kernel.topo_mut(), solid_id, &edge_ids).map_err(|error| {
                 StructuredWasmError::blend_failure_at(error, kernel.topo(), solid_id, &edge_ids)

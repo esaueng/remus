@@ -159,10 +159,7 @@ impl RemusKernel {
     ) -> Result<u32, WasmError> {
         validate_work_count(u32::try_from(faces.len()).unwrap_or(u32::MAX), "faces")?;
         let solid_id = self.resolve_solid(solid)?;
-        let face_ids = faces
-            .iter()
-            .map(|&face| self.resolve_face(face))
-            .collect::<Result<Vec<_>, _>>()?;
+        let face_ids = self.resolve_faces(faces)?;
         super::operations::validate_move_faces_topology_work(self.topo(), solid_id, &face_ids)?;
         self.insert_prepared_move(|topo| {
             PreparedFaceMove::prepare_with_options(topo, solid_id, &face_ids, options)
@@ -238,8 +235,8 @@ impl RemusKernel {
             .map_err(StructuredWasmError::from_edit)?;
         let mut value = super::modifier_detailed::face_move_quality_json(quality);
         value["faceEvolution"] = super::modifier_detailed::face_move_evolution_json(&result.map);
-        value["solid"] = serde_json::json!(solid_id_to_u32(result.solid));
-        value["op"] = serde_json::json!(u32::try_from(result.op.value()).unwrap_or(u32::MAX));
+        value["solid"] = serde_json::Value::from(solid_id_to_u32(result.solid));
+        value["op"] = serde_json::Value::from(u32::try_from(result.op.value()).unwrap_or(u32::MAX));
         Ok(value)
     }
 

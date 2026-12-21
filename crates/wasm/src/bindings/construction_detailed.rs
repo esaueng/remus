@@ -35,6 +35,7 @@
 
 #![allow(clippy::missing_errors_doc)]
 
+use crate::helpers::TryCollectVec;
 use crate::json_out::PutJson as _;
 use serde_json::Map;
 use tsify::Tsify as _;
@@ -120,7 +121,7 @@ fn ensure_exact_revolve_profile(
                 };
                 Ok::<_, StructuredWasmError>(topo.vertex(start)?.point())
             })
-            .collect::<Result<_, _>>()?;
+            .try_collect_vec()?;
         if points.len() < 3 {
             return Ok(());
         }
@@ -284,7 +285,7 @@ impl RemusKernel {
             validate_finite(dir_y, "dir_y").map_err(StructuredWasmError::from)?;
             validate_finite(dir_z, "dir_z").map_err(StructuredWasmError::from)?;
             validate_finite(distance, "distance").map_err(StructuredWasmError::from)?;
-            let face_id = self.resolve_face(face).map_err(StructuredWasmError::from)?;
+            let face_id = self.resolve_face_structured(face)?;
             let direction = Vec3::new(dir_x, dir_y, dir_z);
             let tol = Tolerance::new();
             if !tol.approx_eq(direction.length_squared(), 0.0) && !tol.approx_eq(distance, 0.0) {
@@ -335,7 +336,7 @@ impl RemusKernel {
                     reason: format!("angle_degrees must be in (0, 360], got {angle_degrees}"),
                 }));
             }
-            let face_id = self.resolve_face(face).map_err(StructuredWasmError::from)?;
+            let face_id = self.resolve_face_structured(face)?;
             let origin = Point3::new(ox, oy, oz);
             let direction = Vec3::new(dx, dy, dz);
             if !Tolerance::new().approx_eq(direction.length_squared(), 0.0) {

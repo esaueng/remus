@@ -21,6 +21,38 @@ use crate::shapes::JsMesh;
 /// Default tolerance for vertices created by the kernel.
 pub const TOL: f64 = 1e-7;
 
+/// Collect fallible items into a `Vec` without compiling the standard
+/// library's `try_process` and `GenericShunt` adapters for each iterator. As
+/// with `collect::<Result<Vec<_>, _>>()`, items are taken in order, the
+/// iterator is not advanced past the first error, and that error is returned.
+pub trait TryCollectVec<T, E>: Iterator<Item = Result<T, E>> + Sized {
+    fn try_collect_vec(self) -> Result<Vec<T>, E> {
+        // Grown as `collect` grows it: `GenericShunt` reports no lower bound,
+        // so the standard collect also starts from empty.
+        let mut items = Vec::new();
+        for item in self {
+            items.push(item?);
+        }
+        Ok(items)
+    }
+}
+
+impl<T, E, I: Iterator<Item = Result<T, E>>> TryCollectVec<T, E> for I {}
+
+/// [`TryCollectVec`] for optional items: `None` as soon as one item is
+/// `None`, as with `collect::<Option<Vec<_>>>()`.
+pub trait CollectSomeVec<T>: Iterator<Item = Option<T>> + Sized {
+    fn collect_some_vec(self) -> Option<Vec<T>> {
+        let mut items = Vec::new();
+        for item in self {
+            items.push(item?);
+        }
+        Some(items)
+    }
+}
+
+impl<T, I: Iterator<Item = Option<T>>> CollectSomeVec<T> for I {}
+
 /// The JSON shape of `projectSilhouettes`, shared by its direct and batch
 /// forms: flat `[x, y, …]` polylines as `projectEdges` returns them, the
 /// faces left out by handle and surface tag, and the handles of the NURBS

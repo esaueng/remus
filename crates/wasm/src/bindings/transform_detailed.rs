@@ -216,9 +216,7 @@ impl RemusKernel {
         let mut execution_refusal = None;
         let result = (|| -> Result<(u32, Map<String, Value>), StructuredWasmError> {
             let mat = parse_transform_matrix(matrix)?;
-            let solid_id = self
-                .resolve_solid(solid)
-                .map_err(StructuredWasmError::from)?;
+            let solid_id = self.resolve_solid_structured(solid)?;
             // The native twin owns rollback (transacted); no additional
             // full-session snapshot is taken here.
             let report = remus_operations::transform::transform_solid_detailed_with_refusal(
@@ -260,9 +258,7 @@ impl RemusKernel {
         let mut execution_refusal = None;
         let result = (|| -> Result<(u32, Map<String, Value>), StructuredWasmError> {
             let mat = parse_transform_matrix(matrix)?;
-            let solid_id = self
-                .resolve_solid(solid)
-                .map_err(StructuredWasmError::from)?;
+            let solid_id = self.resolve_solid_structured(solid)?;
             let (copied, report) =
                 remus_operations::copy::copy_and_transform_solid_detailed_with_refusal(
                     self.topo_mut(),

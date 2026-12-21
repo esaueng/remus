@@ -1265,10 +1265,8 @@ impl RemusKernel {
                 StructuredWasmError::invalid_argument(format!("invalid gear spec: {error}"), None)
             })?;
             let (params, options) = spec.split()?;
-            let solid = self
-                .resolve_solid(solid)
-                .map_err(StructuredWasmError::from)?;
-            let face = self.resolve_face(face).map_err(StructuredWasmError::from)?;
+            let solid = self.resolve_solid_structured(solid)?;
+            let face = self.resolve_face_structured(face)?;
             let outcome = cut_gear_teeth(self.topo_mut(), solid, face, &params, &options)
                 .map_err(gear_failure)?;
             Ok((
