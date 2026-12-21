@@ -3461,6 +3461,21 @@ fn band_from_walk(
     };
     let contact1 = sections_to_contact_curve(&walk_result.sections, |s| s.p1)?;
     let contact2 = sections_to_contact_curve(&walk_result.sections, |s| s.p2)?;
+    // The open band's rows are the march's sections used as control points:
+    // between them it can leave the rolling ball by far more than its
+    // sections do (a support whose curvature jumps at a knot the spine
+    // crosses bent one 1.1e-2 off at R1, every contact polyline sagging with
+    // it). Such a band would ship as a wrong round: refuse it.
+    if !spine.is_closed() {
+        let (reach, t) = open_band_deviation(walker, &walk_result.sections, [ps1, ps2], &surface);
+        if reach.is_nan() || reach > OPEN_BAND_REACH {
+            return Err(BlendError::WalkingFailure {
+                edge: spine.edges()[0],
+                t,
+                residual: reach,
+            });
+        }
+    }
     Ok(WalkedBand {
         surface: FaceSurface::Nurbs(surface),
         pcurve1: build_pcurve_from_contact(ps1, surf1, &contact1)?,
@@ -3470,6 +3485,127 @@ fn band_from_walk(
         sections: walk_result.sections,
     })
 }
+
+/// How far an open walked band strays from the rolling ball between the
+/// walk's own stations, as a fraction of the ball's radius, and the spine
+/// parameter where it strays most: at the middle station of every pair of
+/// consecutive sections the section is solved afresh, and its arc's
+/// midpoint is measured to the band surface and its contacts to the chords
+/// the contact curves follow there.
+///
+/// The band's rows are the walk's sections used as control points, so it
+/// meets the true ball only where the sections lie on the band; between them
+/// it can stand off by much more than the linear tolerance on a support whose
+/// curvature changes along the spine. Each station is seeded from the two
+/// sections' parameters averaged across any closed support's seam, then, if
+/// that does not solve within the reach, from either section's own; the
+/// nearest solution counts. `f64::INFINITY` when no seed solves.
+fn open_band_deviation(
+    walker: &dyn crate::walker::Stations,
+    sections: &[crate::section::CircSection],
+    supports: [&dyn remus_math::traits::ParametricSurface; 2],
+    surface: &remus_math::nurbs::surface::NurbsSurface,
+) -> (f64, f64) {
+    use remus_math::traits::ParametricSurface;
+    let length = walker.spine().length();
+    let pairs = sections.len().saturating_sub(1);
+    if pairs == 0 || length.is_nan() || length <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let chord_gap = |p: Point3, a: Point3, b: Point3| {
+        let ab = b - a;
+        let span = ab.dot(ab);
+        let f = if span > 0.0 {
+            ((p - a).dot(ab) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (p - (a + ab * f)).length()
+    };
+    let params = |uv1: (f64, f64), uv2: (f64, f64)| crate::blend_func::BlendParams {
+        u1: uv1.0,
+        v1: uv1.1,
+        u2: uv2.0,
+        v2: uv2.1,
+    };
+    let mut worst = (0.0_f64, 0.0_f64);
+    for index in 0..pairs {
+        let (a, b) = (&sections[index], &sections[index + 1]);
+        let t = f64::midpoint(a.t, b.t);
+        let middle_params = params(
+            seam_midpoint(supports[0], a.uv1, b.uv1),
+            seam_midpoint(supports[1], a.uv2, b.uv2),
+        );
+        let seeds = [middle_params, params(a.uv1, a.uv2), params(b.uv1, b.uv2)];
+        let mut nearest: Option<f64> = None;
+        for seed in seeds {
+            let Some((_, section)) = walker.solve_section_polished(length * t, Some(seed)) else {
+                continue;
+            };
+            let radius = section.radius.abs();
+            let bisector = (section.p1 - section.center) + (section.p2 - section.center);
+            let middle = match bisector.normalize() {
+                Ok(direction) if radius > 0.0 => section.center + direction * radius,
+                _ => Point3::new(
+                    f64::midpoint(section.p1.x(), section.p2.x()),
+                    f64::midpoint(section.p1.y(), section.p2.y()),
+                    f64::midpoint(section.p1.z(), section.p2.z()),
+                ),
+            };
+            let (u, v) = surface.project_point(middle);
+            let off = (surface.evaluate(u, v) - middle).length();
+            let gap = chord_gap(section.p1, a.p1, b.p1).max(chord_gap(section.p2, a.p2, b.p2));
+            let reach = off.max(gap) / radius;
+            if !reach.is_finite() {
+                continue;
+            }
+            nearest = Some(nearest.map_or(reach, |r| r.min(reach)));
+            if reach <= OPEN_BAND_REACH {
+                break;
+            }
+        }
+        let Some(reach) = nearest else {
+            return (f64::INFINITY, t);
+        };
+        if reach > worst.0 {
+            worst = (reach, t);
+        }
+    }
+    worst
+}
+
+/// The parameters halfway between a support's two contacts `a` and `b`:
+/// across the seam of a closed NURBS direction, the way round that is
+/// shorter, brought back into the knot domain. (A walk keeps such a
+/// direction inside its domain, so neighbouring sections can sit a whole
+/// period apart, and their plain average half a turn round from both.)
+fn seam_midpoint(
+    support: &dyn remus_math::traits::ParametricSurface,
+    a: (f64, f64),
+    b: (f64, f64),
+) -> (f64, f64) {
+    let halfway = |x: f64, y: f64, closed: bool, (lo, hi): (f64, f64)| {
+        let period = hi - lo;
+        if !closed || period.is_nan() || period <= 0.0 {
+            return f64::midpoint(x, y);
+        }
+        let turn = (y - x + 0.5 * period).rem_euclid(period) - 0.5 * period;
+        x + 0.5 * turn
+    };
+    let Some(nurbs) = support.as_nurbs() else {
+        return (f64::midpoint(a.0, b.0), f64::midpoint(a.1, b.1));
+    };
+    let u = halfway(a.0, b.0, nurbs.is_periodic_u(), nurbs.domain_u());
+    let v = halfway(a.1, b.1, nurbs.is_periodic_v(), nurbs.domain_v());
+    crate::walker::wrap_closed(support, u, v)
+}
+
+/// How far an open walked band may stray from the rolling ball between its
+/// sections, as a fraction of the radius. A stopgap, not a tolerance: bands
+/// marched on smooth supports stay within about `1e-3` of the radius (a
+/// ball against a plane, `1e-8` between cylinders), while a support's knot
+/// the spine crosses bent the band `6e-3` to `1.3e-2` off.
+const OPEN_BAND_REACH: f64 = 5e-3;
 
 /// Station at which a closed walking band must start so that its contact on
 /// a periodic cylindrical support closes on that support's line seam.
@@ -5234,5 +5370,53 @@ mod closed_rim_oracles {
         let zc = 2.0 - r * (k.atan() / 2.0).tan();
         assert_rolling_ball_torus(&torus, zc, 2.0 - r, r);
         assert_band_normals_continuous(&topo, result.solid);
+    }
+}
+
+#[cfg(test)]
+mod seam_midpoint_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use remus_math::surfaces::CylindricalSurface;
+    use remus_math::traits::ParametricSurface;
+    use remus_math::vec::{Point3, Vec3};
+
+    use super::seam_midpoint;
+
+    /// Two contacts either side of a closed NURBS tube's seam are averaged
+    /// round the seam, not half a turn away; across the open direction, and
+    /// away from the seam, the plain average stands.
+    #[test]
+    fn contacts_across_a_closed_seam_meet_at_the_seam() {
+        let cylinder =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 2.0)
+                .unwrap();
+        let tube = cylinder.to_nurbs(0.0, 5.0).unwrap();
+        assert!(tube.is_periodic_u());
+        let (lo, hi) = tube.domain_u();
+        let span = hi - lo;
+        let support: &dyn ParametricSurface = &tube;
+
+        let (u, v) = seam_midpoint(support, (hi - 0.02 * span, 1.0), (lo + 0.04 * span, 3.0));
+        let to_seam = (u - lo).abs().min((hi - u).abs());
+        assert!(
+            (to_seam - 0.01 * span).abs() <= 1e-12 * span,
+            "u {u} in [{lo}, {hi}]"
+        );
+        assert!((lo..=hi).contains(&u));
+        assert!((v - 2.0).abs() <= 1e-12);
+        // Its point lies between the two contacts' points, by the short way.
+        let p = tube.evaluate(u, v);
+        let a = tube.evaluate(hi - 0.02 * span, 1.0);
+        assert!((p - a).length() < 0.5, "{p:?} far from {a:?}");
+
+        let (u, v) = seam_midpoint(support, (lo + 0.2 * span, 1.0), (lo + 0.4 * span, 2.0));
+        assert!((u - (lo + 0.3 * span)).abs() <= 1e-12 * span);
+        assert!((v - 1.5).abs() <= 1e-12);
+
+        // An analytic support is left to the plain average: its walk keeps
+        // its angle continuous.
+        let analytic: &dyn ParametricSurface = &cylinder;
+        assert_eq!(seam_midpoint(analytic, (6.0, 1.0), (6.5, 2.0)), (6.25, 1.5));
     }
 }
