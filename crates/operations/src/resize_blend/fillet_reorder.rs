@@ -7,13 +7,17 @@
 //! never meets that limit, so the refusal depends only on the order the
 //! fillets were made in.
 //!
-//! This module removes that order dependence. It restores the sharp edge
-//! under every smaller band on the chain, fillets the selection at its radius
-//! on the sharp body, then rebuilds the removed bands in descending radius
-//! order: the result of applying the same fillets largest first. A rebuilt
-//! band follows its own tangent chain, so it may continue around a corner the
-//! larger fillet created. When both runs belonged to one tangent rim,
-//! smooth the ledge under the new ball back into the original profile.
+//! This module removes that limit. It restores the sharp edge under every
+//! smaller band on the chain, fillets the selection at its radius on the
+//! sharp body, then rebuilds the removed bands in descending radius order.
+//! The selection is the chain the new fillet has on the body as given: every
+//! other edge it reaches over a band's end takes the new radius, whether the
+//! band came from an earlier fillet call or was built rounded (an extruded
+//! outline's corner), so a body rounds alike whatever its history. Only the
+//! removed bands themselves come back at their own radii. A rebuilt band
+//! follows its own tangent chain, so it may continue around a corner the
+//! larger fillet created. When both runs belonged to one tangent rim, smooth
+//! the ledge under the new ball back into the original profile.
 //!
 //! Some corners build only in one order whatever the radii: a concave edge
 //! filleted after the two convex edges mitred over its reflex corner runs into
@@ -188,11 +192,12 @@ where
     }
     // Every other edge of the chain that survives the removal belongs to
     // this fillet too: on the body as given its chain reaches the edge over
-    // the band, so the edge takes this fillet's radius. Left to the rebuilt
-    // band's own chain it would take the band's radius instead (a box
-    // corner's upright, under a second round wider than the first, rounded
-    // at the first round's radius). Carried like a rim's runs, so the turn
-    // over the band is smoothed the same way.
+    // the band, so the edge takes this fillet's radius, the radius it takes
+    // when the band has no fillet history (built rounded) and the reorder
+    // never runs. Left to the rebuilt band's own chain it would take the
+    // band's radius instead (a box corner's upright, under a second round
+    // wider than the first, rounded at the first round's radius). Carried
+    // like a rim's runs, so the turn over the band is smoothed the same way.
     rim_edges.extend(
         members
             .iter()
