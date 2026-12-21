@@ -562,9 +562,13 @@ fn an_exact_only_refusal_names_its_cause() {
                 unreachable!()
             };
             let cause = cause.as_deref().expect("the refusal names its cause");
-            let message = error.to_string();
-            assert!(message.contains(cause), "{message}");
-            assert!(message.contains("(cause: "), "{message}");
+            assert!(!cause.is_empty());
+            // The message is the contract's, unchanged by the cause.
+            assert_eq!(
+                error.to_string(),
+                "exact-only policy: the exact boolean pipeline could not produce \
+                 this result and the approximate fallback was declined"
+            );
         }
         other => panic!("the tangent cut must be refused: {other:?}"),
     }

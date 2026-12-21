@@ -359,13 +359,13 @@ pub enum OperationsError {
     /// (kernel operation contract; taxonomy category `quality_refused`).
     ///
     /// `cause` names what the exact pipeline stopped on when that is known
-    /// (the engine's own error, or the gate that refused its result), and
-    /// the message ends with it. It is diagnostic text only: match on the
+    /// (the engine's own error, or the gate that refused its result). It is
+    /// diagnostic text only, kept out of the message, which stays the same
+    /// whatever the cause (callers compare it verbatim): match on the
     /// variant, never on the cause.
     #[error(
         "exact-only policy: the exact boolean pipeline could not produce \
-         this result and the approximate fallback was declined{}",
-        cause.as_deref().map_or_else(String::new, |cause| format!(" (cause: {cause})"))
+         this result and the approximate fallback was declined"
     )]
     ExactOnlyUnattainable {
         /// What the exact pipeline stopped on, when known.
