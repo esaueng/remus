@@ -9,13 +9,21 @@ use super::super::solid_section_area;
 use super::tests::{O, X, Z, check, lens};
 use super::*;
 use crate::{
-    boolean::{BooleanOp, boolean},
+    boolean::{BooleanOp, boolean, boolean_with_context},
+    extrude::extrude_preserving_curves,
+    measure::solid_volume,
     primitives::make_box,
     transform::transform_solid,
 };
-use remus_math::{mat::Mat4, nurbs::surface::NurbsSurface};
+use remus_math::{
+    context::{FallbackPolicy, OperationContext},
+    mat::Mat4,
+    nurbs::{decompose::curve_to_bezier_segments, surface::NurbsSurface},
+};
 use remus_topology::{
-    edge::EdgeId,
+    builder::wire_plane,
+    edge::{Edge, EdgeId},
+    face::Face,
     vertex::Vertex,
     wire::{OrientedEdge, Wire},
 };
@@ -616,4 +624,332 @@ fn gaps_between_the_edges_of_rims_are_charged_together() {
             }
         }
     }
+}
+
+/// Turn the stored normal of the cap whose normal points along `toward`
+/// by `by`, square to it: a normal fitted to another operand's profile,
+/// as a boolean keeps it. The cap's vertices and rims stay where they are.
+fn tilt_cap(t: &mut Topology, id: SolidId, toward: Vec3, by: Vec3) {
+    let faces = t
+        .shell(t.solid(id).unwrap().outer_shell())
+        .unwrap()
+        .faces()
+        .to_vec();
+    let mut found = 0;
+    for f in faces {
+        if let FaceSurface::Plane { normal, d } = *t.face(f).unwrap().surface()
+            && normal.dot(toward) > 0.5
+        {
+            let normal = normal + by;
+            t.face_mut(f)
+                .unwrap()
+                .set_surface(FaceSurface::Plane { normal, d });
+            found += 1;
+        }
+    }
+    assert_eq!(found, 1);
+}
+
+#[test]
+fn caps_opposite_only_to_rounding_keep_their_areas() {
+    for (o, x, z) in FRAMES {
+        let y = z.cross(x);
+        for toward in [z, -z] {
+            for by in [x * 1e-15, y * -3e-15, (x + y) * 4e-15] {
+                for fixture in 0..2 {
+                    let (mut t, id) = if fixture == 0 {
+                        lens(o, x, z, 1.)
+                    } else {
+                        trimmed(o, x, z)
+                    };
+                    tilt_cap(&mut t, id, toward, by);
+                    lens_areas(&t, id, o, x, z);
+                    // Along a cap, the plane reads what it reads on the
+                    // untilted body, or is refused where the tilt leaves
+                    // that in doubt.
+                    let (u, uid) = if fixture == 0 {
+                        lens(o, x, z, 1.)
+                    } else {
+                        trimmed(o, x, z)
+                    };
+                    for (h, is_top) in [(0., false), (2., true)] {
+                        for n in [z, z * (-8.)] {
+                            let want = solid_section_area(&u, uid, o + z * h, n).unwrap();
+                            // When the base cap is the tilted one, cutting
+                            // along the exact top cap must always succeed.
+                            if toward == -z && is_top {
+                                let area = solid_section_area(&t, id, o + z * h, n).unwrap();
+                                assert!((area - want).abs() < 1e-11, "{area} {want} at {h}");
+                            } else if let Ok(area) = solid_section_area(&t, id, o + z * h, n) {
+                                assert!((area - want).abs() < 1e-11, "{area} {want} at {h}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn caps_tilted_past_rounding_or_cut_along_a_tilted_cap_are_refused() {
+    // Isolate the 64*EPSILON cap-normal gate on the origin frame: a 2e-14
+    // tilt exceeds 64*EPSILON (~1.42e-14) while keeping rim residuals
+    // (<= 2e-14) inside the rim-on-plane check's 64*EPSILON*scale (~2.84e-14).
+    for toward in [Z, -Z] {
+        let (mut t, id) = lens(O, X, Z, 1.);
+        tilt_cap(&mut t, id, toward, X * 2e-14);
+        assert!(solid_section_area(&t, id, O + Z, Z).is_err());
+        assert!(solid_section_area(&t, id, O + Z, Z - X * 0.5).is_err());
+    }
+    for (o, x, z) in FRAMES {
+        // Fitted to the same profile, the caps of a prism are opposite
+        // to rounding. One turned 1e-12 off is a cap it does not have.
+        for toward in [z, -z] {
+            let (mut t, id) = lens(o, x, z, 1.);
+            tilt_cap(&mut t, id, toward, x * 1e-12);
+            assert!(solid_section_area(&t, id, o + z, z).is_err());
+            assert!(solid_section_area(&t, id, o + z, z - x * 0.5).is_err());
+        }
+        // A cut along the base cap, which leans off it by the tilt, may
+        // keep any part of it: it is refused, where the exact cap gives
+        // the whole lens.
+        for tilted in [false, true] {
+            let (mut t, id) = lens(o, x, z, 1.);
+            if tilted {
+                tilt_cap(&mut t, id, -z, x * 1e-15);
+            }
+            for n in [z, z * (-8.)] {
+                let area = solid_section_area(&t, id, o, n);
+                if tilted {
+                    assert!(area.is_err());
+                } else {
+                    assert!((area.unwrap() - 8. / 3.).abs() < 1e-11);
+                }
+            }
+        }
+    }
+}
+
+/// A seed's turned pair from the spline-prism benchmark family: closed
+/// uniform cubic profiles, each first three points repeated at the end.
+/// Their intersection's caps come from different operands: the base is
+/// `b`'s, the top `a`'s.
+const TURN_A: &[[f64; 2]] = &[
+    [2.801_860_663_413_204_4, 0.0],
+    [2.567_943_937_734_215_3, 1.482_603_123_714_716_4],
+    [1.379_755_753_407_181_8, 2.389_807_066_936_713_3],
+    [1.707_513_984_222_268_5e-16, 2.788_581_957_526_212_7],
+    [-1.478_020_647_694_243_7, 2.560_006_856_442_291_3],
+    [-1.682_133_032_855_744, 0.971_179_959_332_025_3],
+    [-2.790_185_857_661_741_3, 3.416_992_179_611_664e-16],
+    [-2.179_280_367_485_408, -1.258_208_106_807_366],
+    [-1.151_009_952_895_204_2, -1.993_607_718_431_951_6],
+    [-4.884_311_554_764_415e-16, -2.658_895_369_214_516],
+    [1.270_143_525_842_360_6, -2.199_953_119_663_641_5],
+    [2.157_623_321_111_984, -1.245_704_405_253_82],
+    [2.801_860_663_413_204_4, 0.0],
+    [2.567_943_937_734_215_3, 1.482_603_123_714_716_4],
+    [1.379_755_753_407_181_8, 2.389_807_066_936_713_3],
+];
+const TURN_B: &[[f64; 2]] = &[
+    [2.787_863_030_624_791, 0.279_719_322_996_888_8],
+    [2.407_101_578_874_299, 1.731_562_900_611_871_3],
+    [1.134_280_117_087_439_3, 2.515_613_716_813_649],
+    [-0.278_393_664_419_541_9, 2.774_650_662_957_732_5],
+    [-1.726_210_931_940_638, 2.399_661_634_166_511],
+    [-1.770_685_587_762_267_1, 0.798_395_016_845_428_7],
+    [-2.776_246_550_273_273_6, -0.278_553_787_250_031_8],
+    [-2.042_781_828_801_291_3, -1.469_487_311_977_332],
+    [-0.946_231_027_422_643, -2.098_557_239_962_246_5],
+    [0.265_446_609_215_114_26, -2.645_611_967_406_898],
+    [1.483_426_935_112_936_3, -2.062_159_749_665_019],
+    [2.271_207_118_515_926, -1.024_078_163_949_250_9],
+    [2.787_863_030_624_791, 0.279_719_322_996_888_8],
+    [2.407_101_578_874_299, 1.731_562_900_611_871_3],
+    [1.134_280_117_087_439_3, 2.515_613_716_813_649],
+];
+const TURN_HEIGHT: f64 = 5.913_208_355_872_665;
+const TURN_LIFT: f64 = 1.751_749_848_883_579_2;
+
+/// The benchmark's prism over `ctrl` from `z0` up `h`: one edge per
+/// Bézier span, the cap's plane fitted to its rims.
+fn spline_prism(t: &mut Topology, ctrl: &[[f64; 2]], z0: f64, h: f64) -> SolidId {
+    let n = ctrl.len();
+    let knots = (0..n + 4).map(|k| k as f64).collect();
+    let points = ctrl.iter().map(|p| Point3::new(p[0], p[1], z0)).collect();
+    let curve = NurbsCurve::new(3, knots, points, vec![1.; n]).unwrap();
+    let spans = curve_to_bezier_segments(&curve).unwrap();
+    let vertices: Vec<_> = spans
+        .iter()
+        .map(|c| t.add_vertex(Vertex::new(c.evaluate(c.domain().0), 1e-7)))
+        .collect();
+    let edges = spans
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let domain = c.domain();
+            let mut edge = Edge::with_tolerance(
+                vertices[i],
+                vertices[(i + 1) % vertices.len()],
+                EdgeCurve::NurbsCurve(c),
+                Some(1e-7),
+            );
+            edge.set_trim(Some(domain));
+            OrientedEdge::new(t.add_edge(edge), true)
+        })
+        .collect();
+    let wire = t.add_wire(Wire::new(edges, true).unwrap());
+    let (normal, d) = wire_plane(t, wire).unwrap();
+    let face = t.add_face(Face::new(wire, vec![], FaceSurface::Plane { normal, d }));
+    extrude_preserving_curves(t, face, Z, h).unwrap()
+}
+
+#[test]
+fn benchmark_turned_pair_sections_through_caps_from_both_operands() {
+    let mut t = Topology::new();
+    let a = spline_prism(&mut t, TURN_A, 0., TURN_HEIGHT);
+    let b = spline_prism(&mut t, TURN_B, TURN_LIFT, TURN_HEIGHT);
+    let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    let both = boolean_with_context(&mut t, BooleanOp::Intersect, a, b, &context)
+        .unwrap()
+        .solid;
+    // The two caps are opposite only to rounding: this is the case.
+    let caps: Vec<_> = t
+        .shell(t.solid(both).unwrap().outer_shell())
+        .unwrap()
+        .faces()
+        .iter()
+        .filter_map(|&f| match *t.face(f).unwrap().surface() {
+            FaceSurface::Plane { normal, .. } => Some(normal),
+            FaceSurface::Nurbs(_)
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => None,
+        })
+        .collect();
+    assert_eq!(caps.len(), 2);
+    assert_ne!(
+        caps[0], -caps[1],
+        "replay witness expects boolean caps to differ by rounding"
+    );
+
+    let height = TURN_HEIGHT - TURN_LIFT;
+    let middle = Point3::new(0., 0., TURN_LIFT + height / 2.);
+    let level = solid_section_area(&t, both, middle, Z).unwrap();
+    // Independent of the sectioner: the prism's volume over its height,
+    // within `solid_volume`'s error control (1e-8 of the operands).
+    let volume = solid_volume(&t, both, 0.01).unwrap();
+    assert!(
+        (level - volume / height).abs() <= 1e-8 * 2. * 25. * TURN_HEIGHT / height,
+        "{level} against {}",
+        volume / height
+    );
+    // A cut through the walls alone is the profile's overlap stretched
+    // by the secant of its tilt, whichever way it leans.
+    for (lean, turn) in [(0.3, 0.), (0.5, 1.1), (0.45, -2.4), (0.2, 3.)] {
+        let (s, c) = f64::sin_cos(turn);
+        let n = Vec3::new(lean * c, lean * s, 1.);
+        let cos = 1. / n.length();
+        for normal in [n, n * (-3.)] {
+            let area = solid_section_area(&t, both, middle, normal).unwrap();
+            assert!(
+                (area * cos - level).abs() < 1e-11 * level,
+                "{area} at {lean} {turn}"
+            );
+        }
+    }
+    // Above the top cap the plane misses; along the tilted base cap it
+    // is refused rather than guessed.
+    let above = Point3::new(0., 0., TURN_HEIGHT + 1e-6);
+    assert_eq!(
+        solid_section_area(&t, both, above, Z).unwrap().to_bits(),
+        0_f64.to_bits()
+    );
+    let base = Point3::new(0., 0., TURN_LIFT);
+    assert!(solid_section_area(&t, both, base, Z).is_err());
+}
+
+/// What `lens(O, X, Z, 1.)` keeps of its section where the plane leaves
+/// the material on the side `x <= x_max` only: the profile's area there.
+fn lens_area_to(x_max: f64) -> f64 {
+    2. * (x_max - x_max.powi(3) / 3. + 2. / 3.)
+}
+
+/// The base cap tilted to `z = 1e-15 x`, cut within rounding of it.
+/// The plane's side of the base poles says nothing of the cap between
+/// them: refused, or the area the tilted cap leaves.
+fn assert_refused_or(t: &Topology, id: SolidId, origin: Point3, normal: Vec3, want: f64) {
+    for n in [normal, normal * (-7.)] {
+        if let Ok(area) = solid_section_area(t, id, origin, n) {
+            assert!(
+                (area - want).abs() < 1e-9,
+                "{area} qualified where the tilted cap leaves {want} ({origin:?}, {n:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn cuts_nearly_along_a_tilted_base_cap_are_refused() {
+    let (mut t, id) = lens(O, X, Z, 1.);
+    tilt_cap(&mut t, id, -Z, X * 1e-15);
+    // z = 1.5e-16 - 1e-16 x meets z = 1e-15 x at x = 3/22: every pole
+    // lies below it, yet the cap rises through it.
+    assert_refused_or(
+        &t,
+        id,
+        Point3::new(0., 0., 1.5e-16),
+        Vec3::new(1e-16, 0., 1.),
+        lens_area_to(3. / 22.),
+    );
+    // z = -1.5e-16 + 1e-16 x keeps x <= -1/6 though every pole is above.
+    assert_refused_or(
+        &t,
+        id,
+        Point3::new(0., 0., -1.5e-16),
+        Vec3::new(-1e-16, 0., 1.),
+        lens_area_to(-1. / 6.),
+    );
+    // Nearly parallel cuts clear of the tilted cap still read the lens.
+    for n in [Vec3::new(1e-16, 0., 1.), Vec3::new(-1e-16, 0., 1.)] {
+        for h in [0.5, 1., 1.5] {
+            check(&t, id, O + Z * h, n, 8. / 3.);
+        }
+        assert_eq!(
+            solid_section_area(&t, id, O + Z * 3., n).unwrap().to_bits(),
+            0_f64.to_bits()
+        );
+        assert_eq!(
+            solid_section_area(&t, id, O + Z * (-1.), n)
+                .unwrap()
+                .to_bits(),
+            0_f64.to_bits()
+        );
+    }
+}
+
+#[test]
+fn tiny_normals_keep_the_tilted_base_cap_clearance() {
+    let (mut t, id) = lens(O, X, Z, 1.);
+    tilt_cap(&mut t, id, -Z, X * 1e-15);
+    // A normal whose squared length underflows still measures the base
+    // poles' clearance: z = 1e-16 keeps x <= 1/10, z = -1e-16 x <= -1/10.
+    assert_refused_or(
+        &t,
+        id,
+        Point3::new(0., 0., 1e-16),
+        Vec3::new(0., 0., 1e-200),
+        lens_area_to(0.1),
+    );
+    assert_refused_or(
+        &t,
+        id,
+        Point3::new(0., 0., -1e-16),
+        Vec3::new(0., 0., 1e-200),
+        lens_area_to(-0.1),
+    );
+    check(&t, id, O + Z, Z * 1e-200, 8. / 3.);
+    check(&t, id, O + Z * 2., Z * 1e-200, 8. / 3.);
 }

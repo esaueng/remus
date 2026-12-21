@@ -69,14 +69,27 @@ impl Cut {
             .is_some_and(|(start, end)| end > start);
         let [base, top] = if ascending { [b, a] } else { [a, b] };
         let axis = top.1;
+        // Caps a boolean takes from two operands carry normals fitted to
+        // two different profiles: opposite only to rounding. Read such a
+        // pair as parallel up to `tilt`, a bound on the angle between the
+        // base normal and the reversed axis, whose effect on the area is
+        // charged below. Anything more is a cap the prism does not have.
+        let gap = (base.1 + axis).length();
         if !axis.length().is_finite()
             || (axis.length() - 1.).abs() > 32. * f64::EPSILON
-            || base.1 != -axis
+            || (base.1.length() - 1.).abs() > 32. * f64::EPSILON
+            || !within(gap, 64. * f64::EPSILON)
             || !base.2.is_finite()
             || !top.2.is_finite()
         {
             return Err(refuse());
         }
+        // Exactly opposite caps are charged nothing, as before.
+        let tilt = if base.1 == -axis {
+            0.
+        } else {
+            gap + 4. * f64::EPSILON
+        };
         crate::preflight_face_edge_domains(topo, shell.faces(), "solid section")?;
         validate_shell_closed(shell, topo)?;
         for &id in shell.faces() {
@@ -388,6 +401,38 @@ impl Cut {
         // plane equation. Subtracting a rounded sweep from one predicate
         // could move a cut through the other rim.
         let sign = self.normal.dot(sweep).signum();
+        // A base cap tilted off the axis need not lie on the side of the
+        // plane its poles do. It lies within `error` of their hull and
+        // leans across the profile by at most R · tilt. When every base
+        // pole and stored base corner lies further than twice that from
+        // the plane, all on one side, the whole cap does too: that side,
+        // `true` where the heights, read along the sweep, are positive.
+        // Heights come from the exact residual scaled by the supplied
+        // normal's largest component, so no length of a tiny or huge
+        // normal is formed and none underflows to a zero margin.
+        let base_side = || -> Result<Option<bool>> {
+            let base = || {
+                spans
+                    .iter()
+                    .flat_map(|(bottom, _, _)| bottom)
+                    .chain(&corners[0])
+            };
+            let radius = base().map(|&p| (p - center).length()).fold(0., f64::max);
+            let margin = 2. * (error + radius * tilt) * (1. + 8. * f64::EPSILON);
+            let n = self.supplied_normal;
+            let scale = n.0.into_iter().map(f64::abs).fold(0., f64::max);
+            let unit = Vec3::new(n.x() / scale, n.y() / scale, n.z() / scale).length();
+            let mut side = None;
+            for &p in base() {
+                let h = sign * self.plane_residual(p)? / scale / unit;
+                let above = h > 0.;
+                if h.is_nan() || within(h.abs(), margin) || side.is_some_and(|s| s != above) {
+                    return Ok(None);
+                }
+                side = Some(above);
+            }
+            Ok(side)
+        };
         // A parallel section through a stored rim vertex owns the
         // closed cap. Test incidence against the supplied equation,
         // without widening it to a band. Between vertices, classify
@@ -425,8 +470,32 @@ impl Cut {
                     far = 0.;
                 }
             }
+            // A base cap tilted off this plane has no single side. Keep
+            // the cut only when the whole cap is clear of it on the side
+            // of its center. Otherwise the cut may run through it, and
+            // how much it keeps is the tilt's to say.
+            if tilt > 0. && (near == 0. || base_side()? != Some(near > 0.)) {
+                return Err(refuse());
+            }
             Some((near, far))
         } else {
+            // Base poles all on one side are read below as the whole
+            // base cap on that side: the cut misses the prism or keeps
+            // the cap's outline whole, with no closing line to charge.
+            // A plane nearly along a tilted cap can pass between its
+            // poles and the cap itself, so the cap must then be clear.
+            // Poles on both sides leave a partial cut, whose closing
+            // lines are charged and whose strip is held wide enough.
+            if tilt > 0. {
+                let mut lows = Vec::new();
+                for &p in spans.iter().flat_map(|(bottom, _, _)| bottom) {
+                    lows.push(sign * self.plane_residual(p)?);
+                }
+                let one_side = lows.iter().all(|&l| l > 0.) || lows.iter().all(|&l| l <= 0.);
+                if one_side && base_side()?.is_none() {
+                    return Err(refuse());
+                }
+            }
             None
         };
         for (bottom, top, _) in spans {
@@ -452,7 +521,8 @@ impl Cut {
         if (turn - TAU).abs() > 1e-6 {
             return Err(refuse());
         }
-        self.projected_area(&pieces, axis, sweep, error).map(Some)
+        self.projected_area(&pieces, axis, sweep, error, tilt)
+            .map(Some)
     }
 
     fn projected_area(
@@ -461,11 +531,50 @@ impl Cut {
         axis: Vec3,
         sweep: Vec3,
         error: f64,
+        tilt: f64,
     ) -> Result<f64> {
         let all = |test: fn(&Pole) -> bool| pieces.iter().flatten().all(test);
         if all(|p| p.low > 0. && p.high > 0.) || all(|p| p.low < 0. && p.high < 0.) {
             return Ok(0.);
         }
+        // With a tilted base, both early outs and `full` stand only once
+        // the caller has proven the whole base cap clear of the plane.
+        let full = all(|p| p.low <= 0. && p.high >= 0.);
+        let y = axis.cross(self.normal);
+        // The base rim, read square to `axis`, lies in a cap tilted by
+        // at most `tilt`. Charge what that moves the section's outline in
+        // these coordinates, R being the farthest pole from the center.
+        // Projecting along `axis` instead of `sweep` shears each point by
+        // at most R · tilt · |sweep| / rise (conservatively bounded by
+        // R · tilt · (1 + |sweep| / rise)). Each closing line where the
+        // cut meets the tilted base cap runs along its trace: within the
+        // angle whose sine is tilt / (|y| - tilt) of the strip direction y.
+        // Across the profile, at most 2R long, it then leans at most 2R
+        // times that sine off a line of constant x. Twice the tilt covers
+        // rounding.
+        let error = if tilt > 0. {
+            let radius = pieces
+                .iter()
+                .flatten()
+                .map(|p| p.r.length())
+                .fold(0., f64::max);
+            let rise = axis.dot(sweep);
+            let mut moved = radius * tilt * (1. + sweep.length() / rise);
+            if !full {
+                let room = y.length() - 2. * tilt;
+                if room.is_nan() || room <= 2. * tilt {
+                    return Err(refuse());
+                }
+                moved += 2. * (2. * radius * 2. * tilt / room);
+            }
+            let error = error + moved;
+            if !error.is_finite() || error > Tolerance::new().linear {
+                return Err(refuse());
+            }
+            error
+        } else {
+            error
+        };
         let advance = self.normal.dot(sweep).abs();
         // A cut along the generators needs a different parameterization.
         // Also refuse if the projection magnifies storage error too far.
@@ -475,8 +584,6 @@ impl Cut {
             return Err(refuse());
         }
         let factor = axis.dot(sweep) / advance;
-        let full = all(|p| p.low <= 0. && p.high >= 0.);
-        let y = axis.cross(self.normal);
         let frame = if full {
             None
         } else {
