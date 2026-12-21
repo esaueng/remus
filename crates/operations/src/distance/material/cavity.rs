@@ -133,7 +133,10 @@ fn outside_ball(
             let apart = to.x().hypot(to.y()).hypot(to.z());
             Ok(above((apart - sphere.radius()).abs(), reach))
         }
-        _ => {
+        FaceSurface::Nurbs(_)
+        | FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Torus(_) => {
             let bound = face_bound(topo, face)?;
             Ok(bound.prunable && above(box_distance(bound.aabb, centre), reach))
         }
