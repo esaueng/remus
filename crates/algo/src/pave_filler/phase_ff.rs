@@ -4026,13 +4026,22 @@ fn restrict_curves_to_faces(
             // certified, and the points beside it are recorded for the
             // caller to hold the result to (B288: with the circles dropped,
             // a cut by a raised parallel cylinder came back as the blank
-            // whole and passed every structural gate).
+            // whole and passed every structural gate). The in-both run's
+            // middle is offered too: where the partner face ends inside
+            // the plane face (a wall split at a vertex the circle passes),
+            // the middle of the circle's stretch inside the plane face can
+            // lie off the partner while the run's middle lies on both.
             if !nurbs_pair
                 && closed
                 && let Some(crossings) = closed_circle_enters_plane_face(
                     topo,
                     [(fa, surf_a, ext_a), (fb, surf_b, ext_b)],
                     &raw,
+                    inb[b0 % N].then(|| {
+                        #[allow(clippy::cast_precision_loss)]
+                        let f = ((b0 + b1) as f64 / (2 * N) as f64).rem_euclid(1.0);
+                        raw_point_at(&raw, raw.t_range.0 + (raw.t_range.1 - raw.t_range.0) * f)
+                    }),
                     tol,
                 )
             {
@@ -5655,6 +5664,10 @@ fn closed_circle_inside_plane_hole(
 /// Pairs without exactly one planar face, and circles not lying in that
 /// face's plane, are left to the sampled test.
 ///
+/// `window`, a point of the circle the caller sampled inside both faces'
+/// extents, is probed after the stretches' middles, and only when none of
+/// those lies on the partner: it is held to the same proof.
+///
 /// `None` when the circle is not proven to enter. Otherwise the points
 /// beside each proven crossing at which the operation's result can be held
 /// to its operands ([`crossing_probes`]).
@@ -5662,6 +5675,7 @@ fn closed_circle_enters_plane_face(
     topo: &Topology,
     faces: [(FaceId, &FaceSurface, &FaceExtent); 2],
     raw: &RawCurve,
+    window: Option<Point3>,
     tol: Tolerance,
 ) -> Option<Vec<crate::gfa::CrossingProbes>> {
     let EdgeCurve::Circle(circle) = &raw.curve else {
@@ -5699,12 +5713,20 @@ fn closed_circle_enters_plane_face(
     // the sampled test: kept, it assembled with a periodic-seam warning, or
     // not at all, where the previous handling cut it exactly or refused.
     let depth = tol.linear * 100.0;
-    let entered: Vec<_> = plane_section_certificate::points_entered_through_outline(
-        topo, plane_face, &raw.curve, depth, tol,
-    )
-    .into_iter()
-    .filter(|entered| partner.contains(entered.point))
-    .collect();
+    let entered_at = |candidates: &[Point3]| -> Vec<_> {
+        plane_section_certificate::points_entered_through_outline(
+            topo, plane_face, &raw.curve, depth, tol, candidates,
+        )
+        .into_iter()
+        .filter(|entered| partner.contains(entered.point))
+        .collect()
+    };
+    let mut entered = entered_at(&[]);
+    if entered.is_empty()
+        && let Some(window) = window
+    {
+        entered = entered_at(&[window]);
+    }
     if entered.is_empty() {
         return None;
     }
@@ -6040,6 +6062,11 @@ fn refine_window_end_onto_plane_rim(
     best.map_or(t, |(_, root)| root)
 }
 
+/// How near, in linear tolerances, a closed section's seam sample lies to a
+/// boundary edge of either face for [`emit_closed_curve_windows`] to end a
+/// window there instead of bisecting across the seam.
+const SEAM_ON_BOUNDARY_IN_TOLERANCES: f64 = 10.0;
+
 /// Emit every maximal in-both window with refined boundary junctions.
 /// A wrapping NURBS window is evaluated periodically during bisection, then
 /// split into in-domain pieces: clamping or sample-index trimming would leave
@@ -6147,55 +6174,84 @@ fn emit_closed_curve_windows(
             }
             in_t
         };
-        let mut t_lo = t_at(r0);
-        if r0 > 0 {
-            t_lo = match anchor
-                .filter(|_| refine_window)
-                .and_then(|_| (r0..=r1).find(|&i| clipping_inside(t_at(i))))
-            {
-                Some(first) => bisect(t_at(first), t_at(first - 1), &clipping_inside),
-                None => bisect(t_lo, t_at(r0 - 1), inside),
-            };
-        }
-        let mut t_hi = t_at(r1);
-        // `r1 == n` ends exactly at the seam duplicate (no out-sample to
-        // bisect against in-domain); `r1 > n` is the wrapped-Ellipse
-        // fall-through, whose periodic evaluation makes the out-of-domain
-        // bisection valid.
-        if r1 != n {
-            t_hi = match anchor
-                .filter(|_| refine_window)
-                .and_then(|_| (r0..=r1).rev().find(|&i| clipping_inside(t_at(i))))
-            {
-                Some(last) => bisect(t_at(last), t_at(last + 1), &clipping_inside),
-                None => bisect(t_hi, t_at(r1 + 1), inside),
-            };
-        }
+        // Every run is partial (the caller keeps a whole in-both curve
+        // whole), so each end has an out-sample beside it: the sample before
+        // `r0` and the one after `r1`, read periodically across the seam. A
+        // run that starts at sample 0 or ends at the seam duplicate `n` is
+        // bisected there too (the curve evaluates periodically past its
+        // range): left at the seam sample, which lies inside both faces, the
+        // window stopped short of the boundary it crosses, and the face's
+        // chain dangled there (crossing cylinders, one wall's section ending
+        // 0.36 short of the other's rim).
+        #[allow(clippy::cast_precision_loss)]
+        let step = span / (n as f64);
+        let before = |i: usize| if i > 0 { t_at(i - 1) } else { t_at(0) - step };
+        let mut t_lo = match anchor
+            .filter(|_| refine_window)
+            .and_then(|_| (r0..=r1).find(|&i| clipping_inside(t_at(i))))
+        {
+            Some(first) => bisect(t_at(first), before(first), &clipping_inside),
+            None => bisect(t_at(r0), before(r0), inside),
+        };
+        let mut t_hi = match anchor
+            .filter(|_| refine_window)
+            .and_then(|_| (r0..=r1).rev().find(|&i| clipping_inside(t_at(i))))
+        {
+            Some(last) => bisect(t_at(last), t_at(last + 1), &clipping_inside),
+            None => bisect(t_at(r1), t_at(r1 + 1), inside),
+        };
         // A plane extent chords its circular rims, so the bisected ends sit
         // on a chord, up to its sagitta off the rim the section really
         // crosses (0.04 on a 10 mm annulus rim): the partner sections meeting
         // there end on the rim itself and never chain with them (#1242).
-        let step = span / (n as f64);
-        if r0 > 0 {
-            t_lo = refine_window_end_onto_plane_rim(
+        t_lo = refine_window_end_onto_plane_rim(
+            topo,
+            [(fa, ext_a), (fb, ext_b)],
+            &point_at,
+            t_lo,
+            step,
+        );
+        t_hi = refine_window_end_onto_plane_rim(
+            topo,
+            [(fa, ext_a), (fb, ext_b)],
+            &point_at,
+            t_hi,
+            step,
+        );
+        // A seam sample on either face's boundary (a marched section that
+        // starts where it crosses an edge) stays the end, as before. The
+        // membership the bisection reads carries the extents' slack, so
+        // bisected past such a sample the window ends a little beyond it,
+        // wraps, and leaves a sliver piece across the seam (a keyway's wall
+        // section on a shaft, 2e-6 past the keyway's straight edge).
+        if (r0 == 0 || r1 == n)
+            && snap_with_boundaries(
+                &mut junctions.boundaries,
                 topo,
-                [(fa, ext_a), (fb, ext_b)],
-                &point_at,
-                t_lo,
-                step,
-            );
-        }
-        if r1 != n {
-            t_hi = refine_window_end_onto_plane_rim(
-                topo,
-                [(fa, ext_a), (fb, ext_b)],
-                &point_at,
-                t_hi,
-                step,
-            );
+                fa,
+                fb,
+                point_at(t_at(n)),
+                tol,
+                SEAM_ON_BOUNDARY_IN_TOLERANCES * tol.linear,
+            )
+            .is_some()
+        {
+            if r0 == 0 {
+                t_lo = t_at(0);
+            }
+            if r1 == n {
+                t_hi = t_at(n);
+            }
         }
         if t_hi <= t_lo {
             continue;
+        }
+        // A window bisected back across the seam starts before the range:
+        // move it a period on, where it ends past the range like a window
+        // wrapping forward (split there for a clamped NURBS).
+        if t_lo < raw.t_range.0 {
+            t_lo += span;
+            t_hi += span;
         }
         let mut arcs = trim_closed_curve_interval(raw, t_lo, t_hi);
         if let Some(first) = arcs.first_mut() {
