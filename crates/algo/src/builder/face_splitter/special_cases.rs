@@ -4372,6 +4372,18 @@ pub(super) fn split_face_with_internal_loops(
                 .or_else(|| sphere_closed_loop_interior(surface, loop_edges))
                 .or_else(|| torus_closed_loop_interior(surface, loop_edges))
                 .unwrap_or(centroid);
+            // On a plane the centroid of a loop that is not convex (a section
+            // rectangle notched by a dimple's circular arc) can lie outside
+            // it, in the notch, and the disc would be classified from the
+            // material beside it. Keep the centroid when it lies inside the
+            // loop; otherwise take an interior point of the loop's polygon.
+            let centroid = if let (FaceSurface::Plane { normal, .. }, None) =
+                (surface, &nested_interior_by_loop[li])
+            {
+                super::sampling::plane_loop_interior(*normal, wire_pts, loop_edges, centroid)
+            } else {
+                centroid
+            };
             // Offset along the face normal by a small amount to ensure
             // the point is clearly inside the opposing solid (not on the
             // coplanar boundary). Use the surface normal direction.
