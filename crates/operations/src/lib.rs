@@ -84,6 +84,7 @@ pub mod thicken;
 
 pub mod defeature;
 pub mod delete_faces;
+pub mod feature_model;
 pub mod heal;
 pub mod sew;
 pub mod untrim;
@@ -628,6 +629,10 @@ pub enum OperationsError {
     #[error("delete faces: {0}")]
     DeleteFaces(#[from] error_payloads::DeleteFacesError),
 
+    /// A feature-model read or feature edit was refused.
+    #[error("feature: {0}")]
+    FeatureEdit(#[from] error_payloads::FeatureEditError),
+
     /// A check (classification/validation/distance) error occurred.
     #[error("check: {0}")]
     Check(#[from] remus_check::CheckError),
@@ -719,6 +724,7 @@ impl OperationsError {
             Self::ResizeBlend(error) => error.refusal_kind(),
             Self::BlendCluster(error) => error.refusal_kind(),
             Self::DeleteFaces(error) => error.refusal_kind(),
+            Self::FeatureEdit(error) => error.refusal_kind(),
             Self::OffsetInterference { interference, .. } => interference.kind.refusal_kind(),
             Self::InvalidInput { .. } | Self::BodyClassMeasureMismatch { .. } => {
                 RefusalKind::InvalidInput

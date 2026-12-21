@@ -6,7 +6,10 @@ Phase 4's first slice (per-face recognition with a whole-face bound, and
 the run-out fit fix) landed (#2723). Phase 4b (certified contacts, arc
 coverage and convexity; bounded members in blend groups) landed (#2790).
 Phase 5a (chamfer resize, and bounded-band resize by delete plus rebuild)
-is in review: every edit row of the feature matrix passes.
+is in review: every edit row of the feature matrix passes. Phase 5b (the
+feature model `feature_at` and the `edit_feature` entry point, with feature
+move, copy and pattern) is in review: every matrix case reads with its
+dimensions, and every edit, move, copy and pattern matches its fresh twin.
 
 Goal: a user imports a STEP file into OpenZCAD, selects any face, and gets
 the feature it belongs to with its dimensions. They can then delete that
@@ -511,6 +514,37 @@ stale certificate refuses. It replaces the heuristic `Feature` list in
 
 Tier: core.
 
+Phase 5b landed the first slice (`feature_model.rs`): `Blend`, `Axial`,
+`Prismatic` and `Faces`. `Pattern` recognition and ribs follow later.
+
+- **Blend.** A face of a recognized blend group reads as the reblend stage
+  holding it (its members, radius or distance, root supports, convexity).
+  A NURBS face the group route refuses but `blend_face` bounds reads as a
+  bounded band (native only) with `Approximate` quality: its bound, tier
+  and faces.
+- **Axial.** Coaxial cylinder and cone faces, bounded only by straight
+  rulings and coaxial circles, with planes square to the axis between and
+  around them: stages ordered from the opening, each with its form and
+  depths, the end face of a blind feature and the steps between stages.
+  The sense comes from a classified point on the axis inside the first
+  stage, cross-checked with the wall's outward normal, never from a
+  heuristic. Through hole, blind hole, counterbore, countersink and boss;
+  a cone stage's radii and a stage split into several faces are read but
+  not editable, each with its typed reason.
+- **Prismatic.** A planar floor or cap with only straight edges, square
+  planar walls across them, each edge's convexity read from a classified
+  point beside it, and the walls meeting only the base, each other, the
+  slot's ends and host faces at one level parallel to the base. Pocket
+  (all concave), pad (all convex, its walls meeting the host concavely)
+  and through slot (a rectangle with concave walls on two opposite sides).
+  A rectangle reports length and width; other polygons only depth or
+  height.
+- **Faces.** Anything else, with each recognizer's reason.
+
+Every reading carries its editable parameters, whether a face-set delete
+takes it (not when it has a cavity face), its quality, and for axial and
+prismatic features the closed-form volume and a point inside it.
+
 ### 5. Edits
 
 | Edit | Route |
@@ -560,6 +594,44 @@ Phase 5a, landed for two rows of this table:
   refusing. The R10 fixture's edit takes about 35 s in the `ci-test` build;
   about a third of it is the group route's recognition on its private copy,
   which reads both bands before refusing at the sharp edge.
+
+Phase 5b adds one entry point for every row above but the countersink
+angle and drafts: `edit_feature(topo, solid, &FeatureEditSpec)`, in
+`feature_model/edit.rs`. It reads the feature again from the live solid,
+refuses a kind or parameter that no longer matches the caller's
+expectation (`FeatureEditError::Stale`), and runs on a private clone of the
+arena; only an accepted result is copied back, so a refusal leaves the
+arena as it was, high-water marks included.
+
+- **Delete** goes through `delete_faces` with the feature's faces.
+- **Blend radius, chamfer distance** go through
+  `resize_blend_with_quality`, with its quality reported.
+- **Axial radius** goes through `resize_cylindrical_face` (a removed
+  feature's stages must keep narrowing from the opening); **depth, height
+  and stage depth** through `move_faces` on the end face or step;
+  **prismatic depth, height, width and length** through `move_faces` on
+  the floor, cap or far wall.
+- **Move** (axial and prismatic features, square to the axis or extrusion
+  direction) deletes the feature, checks the gap closed by the feature's
+  closed-form volume and the target lies in material (removed feature) or
+  air (added feature), then applies the moved volume with the exact boolean
+  (cut or fuse, never a mesh fallback). The volume is the stages (or the
+  profile over the extent) carried a little past every face that opens
+  onto air or the host, so the boolean meets no coplanar contact. The
+  result must validate strictly, mesh closed and manifold, keep the source
+  volume, and read the feature's side at the new place and material (or
+  air) back at the old one.
+- **Copy and pattern** never delete: each instance's target is checked
+  first, then the volume is applied and the solid's volume must change by
+  exactly one more feature volume (else `Collision` naming the instance),
+  and at the end the original and every instance must read on the
+  feature's side.
+
+Moves, copies and patterns of blends and face sets are typed
+`UnsupportedEdit`. In the STEP matrix every delete, size edit, move, copy
+and pattern matches its fresh twin to `1e-6` (most to rounding); the R10
+fixture resizes to R8 through `edit_feature` in about 30 s of the test's
+55 s (`ci-test`).
 
 The blend-group route needs sharp edges of any kind, not only lines and
 circles. Layer 2's predicted edges supply them, so `SharpCarrier` gains

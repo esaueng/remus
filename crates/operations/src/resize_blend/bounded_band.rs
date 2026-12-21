@@ -285,6 +285,29 @@ fn same_band(
         || (same_side(topo, a0, b1)? && same_side(topo, a1, b0)?))
 }
 
+/// Read the bounded band containing `face` without editing it: every face
+/// of the band [`resize`] would replace, each read now. `Ok(None)` when
+/// `face` is not a NURBS face that [`recognize_blend_face`] reads.
+///
+/// # Errors
+///
+/// The band refusal [`resize`] would give: a face touching the band that
+/// does not read as the same band, or an analytic face meeting it
+/// tangentially along an edge.
+pub fn read_band(
+    topo: &Topology,
+    solid: SolidId,
+    face: FaceId,
+) -> Result<Option<Vec<BlendFaceReading>>, OperationsError> {
+    if !matches!(topo.face(face)?.surface(), FaceSurface::Nurbs(_)) {
+        return Ok(None);
+    }
+    let Ok(seed) = recognize_blend_face(topo, solid, face)? else {
+        return Ok(None);
+    };
+    collect_band(topo, solid, seed).map(Some)
+}
+
 /// The band `seed` belongs to: every face touching one of its faces (along
 /// an edge or at a vertex: run-out bands meet only at their tips) that is
 /// not a support, read as the same band. A NURBS face touching it that does
