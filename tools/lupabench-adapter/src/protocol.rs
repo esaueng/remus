@@ -269,17 +269,46 @@ pub enum Response {
     },
 }
 
+impl Body {
+    /// The first number in the body that is not finite, by field name.
+    /// `lupabench/1` requires every number to be finite; JSON has no
+    /// infinity or NaN, and `serde_json` would write them as `null`.
+    #[must_use]
+    pub fn first_non_finite(&self) -> Option<&'static str> {
+        let finite = |values: &[f64]| values.iter().all(|v| v.is_finite());
+        if !self.volume.is_finite() {
+            Some("volume")
+        } else if !self.area.is_finite() {
+            Some("area")
+        } else if !finite(&self.bbox.min) || !finite(&self.bbox.max) {
+            Some("bbox")
+        } else if !self.mesh.as_ref().is_none_or(|m| finite(&m.positions)) {
+            Some("mesh")
+        } else if !self.ms.is_finite() {
+            Some("ms")
+        } else {
+            None
+        }
+    }
+}
+
 impl Response {
     /// The response line, tagged with [`PROTOCOL`].
     ///
     /// # Errors
     ///
-    /// When serialization fails (a non-finite number in a body).
-    pub fn to_line(&self) -> Result<String, serde_json::Error> {
-        let mut value = serde_json::to_value(self)?;
+    /// When a body holds a number that is not finite (never written, since
+    /// it would read as `null`), or serialization fails.
+    pub fn to_line(&self) -> Result<String, String> {
+        if let Self::Ok { body } = self
+            && let Some(field) = body.first_non_finite()
+        {
+            return Err(format!("the body's {field} is not finite"));
+        }
+        let mut value = serde_json::to_value(self).map_err(|e| e.to_string())?;
         if let Some(map) = value.as_object_mut() {
             map.insert("protocol".to_owned(), serde_json::Value::from(PROTOCOL));
         }
-        serde_json::to_string(&value)
+        serde_json::to_string(&value).map_err(|e| e.to_string())
     }
 }

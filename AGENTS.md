@@ -1341,11 +1341,12 @@ New capabilities pick a module first: see [WASM module tiers](#wasm-module-tiers
 ### Native tool: lupabench-adapter (`tools/lupabench-adapter/src/`)
 | Task | File(s) |
 |------|---------|
-| The Remus adapter for lupabench (the kernel-neutral real-part qualification suite, a separate repository): answers one `lupabench/1` request from stdin on stdout | `lupabench-adapter/src/main.rs`, `lupabench-adapter/src/lib.rs` |
-| The protocol's request, history and response types, kept here from lupabench's spec (Remus does not depend on lupabench) | `lupabench-adapter/src/protocol.rs` |
-| Replay: sketch profiles (lines, arcs, circles) as planar faces on their frames, extruded and united, combined with the body so far by exact-only booleans; refusals named by stage | `lupabench-adapter/src/replay.rs` |
-| Measurement: volume, area, the box of the edges (exact for lines, circles, ellipses), counts, faces by surface kind, both validators, display mesh | `lupabench-adapter/src/measure.rs` |
-| Synthetic histories (a holed, pocketed plate; a disc on a tilted frame; unsupported and empty results) against closed forms (tests) | `lupabench-adapter/tests/replay.rs` |
+| The Remus adapter for lupabench (the kernel-neutral real-part qualification suite, a separate repository): answers one `lupabench/1` request from stdin on stdout; a replay naming a feature or segment `type` it does not know is `unsupported` with that type, any other unparsable request an `error` | `lupabench-adapter/src/main.rs`, `lupabench-adapter/src/lib.rs` |
+| The protocol's request, history and response types, kept here from lupabench's spec (Remus does not depend on lupabench); a body with a number that is not finite is never written | `lupabench-adapter/src/protocol.rs` |
+| Replay: sketch profiles (lines, arcs, circles) as planar faces on their frames, extruded and united, combined with the body so far by exact-only booleans; refusals named by stage; loops built only as written (segments meeting within the sketch tolerance, arc ends on one circle, only segments no longer than it dropped, an arc measured along itself); a body a boolean empties restarted by a later `new` or `join`, else refused at the emptying stage (the protocol has no empty body) | `lupabench-adapter/src/replay.rs` |
+| A body split into its lumps for measurement: the edge-connected pieces of its outer shell as solids sharing its faces, each cavity given to the one piece it lies inside (refused otherwise), a connected body left as it is | `lupabench-adapter/src/lumps.rs` |
+| Measurement: volume, area, the box of the edges (exact for lines, circles, ellipses), counts, faces by surface kind, both validators per lump, display mesh; summed over lumps | `lupabench-adapter/src/measure.rs` |
+| Synthetic histories against closed forms (a holed, pocketed plate; a disc on a tilted frame; two-lump bodies from one extrude, two `new` features and a splitting cut, a cavity beside another lump; empty, unsupported and refused sketches; the binary's wire output with every number finite and no `null`) (tests) | `lupabench-adapter/tests/replay.rs` |
 
 ## Ripple-Effect Checklists
 

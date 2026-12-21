@@ -18,7 +18,16 @@ lupabench's `docs/protocol.md`.
 | `replay` | Builds a `lupabench.history/1` history: each extrude feature's profiles (lines, arcs, circles) become planar faces, extruded along the sketch normal, united, and combined with the body so far by exact-only booleans (`new`/`join` fuse, `cut`, `intersect`); then measures the body |
 | `reference` | Reads STEP files with `remus_io::step::reader::read_step` and measures their solids together |
 
-A body is measured with `solid_volume` and `solid_surface_area` at the
+A body is split into its lumps first: an exact boolean whose result falls
+apart returns one solid whose outer shell holds every piece, which the
+validators read as invalid although each piece is sound, so each
+edge-connected piece is measured as its own solid (with the cavities inside
+it) and the results summed, as the protocol sums a multi-body part. A body
+with no material is refused at the stage that emptied it, since the
+protocol has no empty body, and a number that is not finite is never
+written.
+
+Each lump is measured with `solid_volume` and `solid_surface_area` at the
 requested deflection; its box from its edges (exact for lines, circles and
 ellipses, 512 samples per other curve); face, edge and vertex counts and
 faces by surface kind; both validators (`remus_operations::validate` and
@@ -27,7 +36,13 @@ faces by surface kind; both validators (`remus_operations::validate` and
 Refusals name their stage: `profile`, `extrude`,
 `boolean:fuse-profiles` (the profiles of one feature), `boolean:fuse-new`
 (a new body with the body so far), `boolean:fuse`, `boolean:cut`,
-`boolean:intersect`, `import`, `measure:*`.
+`boolean:intersect`, `import`, `measure:*` (`measure:lumps` when a cavity
+cannot be given to exactly one lump). A sketch loop is built only as
+written: segments that do not meet within the sketch tolerance (1e-7 mm),
+an arc whose ends are not on one circle, or an arc of nearly a full turn
+whose ends coincide are refused at `profile`. A history `type` the adapter
+does not know (`revolve`, `fillet`, a spline segment) is `unsupported`,
+naming the type.
 
 ## Running
 

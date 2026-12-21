@@ -140,16 +140,45 @@ fn invalid_reason(topo: &Topology, solid: SolidId) -> Option<String> {
 }
 
 /// Measure `solids` (read together as one body) and answer.
+///
+/// Each solid is split into its lumps first. A body with no lump has no
+/// material: `lupabench/1` has no empty body, so it is refused at
+/// `empty_stage`. A body holding a number that is not finite is an adapter
+/// error, never `ok`.
 #[must_use]
 pub fn respond(
-    topo: &Topology,
+    topo: &mut Topology,
     solids: &[SolidId],
     options: crate::protocol::Options,
     started: Instant,
+    empty_stage: &str,
 ) -> Response {
-    match measure(topo, solids, options, started) {
-        Ok(body) => Response::Ok {
-            body: Box::new(body),
+    let mut lumps = Vec::new();
+    for &solid in solids {
+        match crate::lumps::lumps(topo, solid) {
+            Ok(found) => lumps.extend(found),
+            Err(reason) => {
+                return Response::Refused {
+                    stage: "measure:lumps".to_owned(),
+                    reason,
+                };
+            }
+        }
+    }
+    if lumps.is_empty() {
+        return Response::Refused {
+            stage: empty_stage.to_owned(),
+            reason: crate::replay::EMPTY_RESULT.to_owned(),
+        };
+    }
+    match measure(topo, &lumps, options, started) {
+        Ok(body) => match body.first_non_finite() {
+            None => Response::Ok {
+                body: Box::new(body),
+            },
+            Some(field) => Response::Error {
+                reason: format!("the measured body's {field} is not finite"),
+            },
         },
         Err((stage, reason)) => Response::Refused { stage, reason },
     }
@@ -160,6 +189,10 @@ fn fail(stage: &str, reason: String) -> (String, String) {
 }
 
 /// Measure `solids` as one body.
+///
+/// Volumes, areas and counts add, boxes join, meshes concatenate, and the
+/// body is valid when every solid is. Each solid should be one lump (see [`crate::lumps`]): a solid of several
+/// disconnected pieces fails validation.
 ///
 /// # Errors
 ///
@@ -181,7 +214,7 @@ pub fn measure(
     let mut face_kinds: BTreeMap<String, usize> = BTreeMap::new();
     let mut invalid: Option<String> = None;
     let mut mesh = options.mesh.then(Mesh::default);
-    for &solid in solids {
+    for (index, &solid) in solids.iter().enumerate() {
         volume += solid_volume(topo, solid, deflection)
             .map_err(|e| fail("measure:volume", e.to_string()))?;
         area += solid_surface_area(topo, solid, deflection)
@@ -204,7 +237,13 @@ pub fn measure(
             .map_err(|e| fail("measure:topology", e.to_string()))?
             .len();
         if invalid.is_none() {
-            invalid = invalid_reason(topo, solid);
+            invalid = invalid_reason(topo, solid).map(|reason| {
+                if solids.len() > 1 {
+                    format!("lump {} of {}: {reason}", index + 1, solids.len())
+                } else {
+                    reason
+                }
+            });
         }
         if let Some(out) = mesh.as_mut() {
             let triangles = tessellate_solid(topo, solid, deflection)

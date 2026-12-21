@@ -4,20 +4,15 @@
 use std::io::{Read as _, Write as _};
 use std::process::ExitCode;
 
-use remus_lupabench_adapter::handle;
-use remus_lupabench_adapter::protocol::{Envelope, Response};
+use remus_lupabench_adapter::handle_line;
+use remus_lupabench_adapter::protocol::Response;
 
 fn main() -> ExitCode {
     let mut text = String::new();
     if std::io::stdin().read_to_string(&mut text).is_err() {
         return ExitCode::from(2);
     }
-    let response = match serde_json::from_str::<Envelope>(text.trim()) {
-        Ok(envelope) => handle(envelope),
-        Err(e) => Response::Error {
-            reason: format!("bad request: {e}"),
-        },
-    };
+    let response = handle_line(&text);
     let line = response.to_line().unwrap_or_else(|e| {
         Response::Error {
             reason: format!("unwritable response: {e}"),
