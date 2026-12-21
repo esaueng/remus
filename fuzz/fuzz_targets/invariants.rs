@@ -1341,7 +1341,7 @@ pub fn exact_boolean_outcome(
         Err(e) => {
             let reason = e.to_string();
             let variant = match e {
-                remus_operations::OperationsError::ExactOnlyUnattainable => "ExactOnlyUnattainable",
+                remus_operations::OperationsError::ExactOnlyUnattainable { .. } => "ExactOnlyUnattainable",
                 remus_operations::OperationsError::InvalidInput { .. } => "InvalidInput",
                 remus_operations::OperationsError::NonManifoldResult => "NonManifoldResult",
                 remus_operations::OperationsError::EmptyResult { .. } => "EmptyResult",
