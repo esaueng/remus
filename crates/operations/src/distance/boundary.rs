@@ -28,7 +28,8 @@ mod tests;
 /// Refuses the batch on invalid input, unresolved projection or conflicting
 /// nearest points. Supports line/circle-trimmed planes, circular cylinder
 /// and cone bands, complete or circularly trimmed spheres, native ring or horn tori,
-/// and torus faces bounded by two parallels and two meridians clear of the axis.
+/// and torus faces bounded by two parallels and two meridians clear of the axis,
+/// wound round that rectangle (not the rest of the torus).
 /// Native builds also support qualified near-boundary contacts on complete
 /// regular rational Bézier patches and their incident planar supports.
 /// No mesh fallback.

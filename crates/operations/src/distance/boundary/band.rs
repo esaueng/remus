@@ -8,6 +8,12 @@
 //! parallel radius `R + r cos v` is positive. Spindle tori qualify there,
 //! for example the foot of a round run past a smaller crease round.
 //!
+//! On a closed torus the same four trims also bound the rest of the
+//! surface, so the wire's winding decides which side is the face. Faces
+//! store their wires counterclockwise about the carrier's normal, reversed
+//! or not, and the torus normal is `∂u × ∂v`: only a wire running
+//! counterclockwise round the rectangle in the `(u, v)` chart is read.
+//!
 //! On that rectangle the parametrization is regular. A minimum of the
 //! squared distance from `p` lies in the interior, on an edge or at a
 //! corner. An interior stationary point has `∂u = 0`, which puts `p` in the
@@ -211,6 +217,9 @@ struct Trim {
     half: f64,
     closed: bool,
     edge: remus_topology::edge::EdgeId,
+    /// Whether the wire runs the trim towards its free coordinate's
+    /// increase.
+    rising: bool,
 }
 
 impl Trim {
@@ -266,6 +275,11 @@ impl TorusRect {
             let half = (a - b).abs() / 2.0;
             let (sin, cos) = a.midpoint(b).sin_cos();
             let dir = c.u_axis() * cos + c.v_axis() * sin;
+            // The way the wire runs at the middle of the trim: the circle's
+            // own tangent, turned by a descending trim and a reversed use.
+            let forward = (b > a) == oe.is_forward();
+            let tangent = c.v_axis() * cos - c.u_axis() * sin;
+            let travel = if forward { tangent } else { -tangent };
             let closed = edge.is_closed();
             if half > PI + tol.angular || closed != ((half - PI).abs() <= tol.angular) {
                 return Err(unsupported());
@@ -287,6 +301,7 @@ impl TorusRect {
                     half,
                     closed,
                     edge: oe.edge(),
+                    rising: rising(travel, z.cross(dir))?,
                 });
             } else if c.normal().dot(z).abs() <= tol.angular {
                 // A meridian: its plane holds the axis and its centre is
@@ -307,6 +322,7 @@ impl TorusRect {
                     half,
                     closed,
                     edge: oe.edge(),
+                    rising: rising(travel, e.cross(z).cross(dir))?,
                 });
             } else {
                 return Err(unsupported());
@@ -343,6 +359,23 @@ impl TorusRect {
             v.ends().into_iter().map(f64::cos).fold(1.0, f64::min)
         };
         if small.mul_add(lowest, big) <= tol.linear {
+            return Err(unsupported());
+        }
+        // The same four trims also bound the rest of the torus, a punctured
+        // torus with the same edges. The wire's winding tells the two apart.
+        // A face stores its wires the way its carrier turns, reversed or
+        // not: its material lies to their left seen down the carrier's
+        // normal, which is `∂u × ∂v`. So round the rectangle the wire runs
+        // counterclockwise in the `(u, v)` chart: the parallel at `v.lo`
+        // rises in `u`, the meridian at `u.lo` falls in `v`, and the other
+        // two the other way. The seam's two uses cancel and say nothing.
+        let at_lo = |level: f64, arc: Arc| {
+            let [lo, hi] = arc.ends();
+            wrap(level - lo).abs() < wrap(level - hi).abs()
+        };
+        let parallels = [p, q].iter().all(|t| t.rising == at_lo(t.level, v));
+        let meridians = m.edge == n.edge || [m, n].iter().all(|t| t.rising != at_lo(t.level, u));
+        if !parallels || !meridians {
             return Err(unsupported());
         }
         Ok(Self { u, v })
@@ -402,21 +435,41 @@ impl TorusRect {
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .unwrap_or_else(|| (t.center(), f64::INFINITY, 0.0, 0.0));
         let uncertainty = 32.0 * f64::EPSILON * scale;
-        let tied = feet
+        let near: Vec<_> = feet.iter().filter(|f| f.1 <= best.1 + rounding).collect();
+        let tied = near.iter().any(|f| (f.0 - best.0).length() > rounding);
+        // On the axis every foot of one parallel has the same principal
+        // curvatures; feet on different parallels need not.
+        let levels = near
             .iter()
-            .any(|f| f.1 <= best.1 + rounding && (f.0 - best.0).length() > rounding);
+            .any(|f| wrap(f.3 - best.3).abs() * small > rounding);
         // The corners are always candidates; a distance lost to overflow
         // is no answer.
         let kind = if !best.1.is_finite() {
             Foot::Ambiguous
         } else if rho <= uncertainty {
-            Foot::MultipleNormals
+            if levels {
+                Foot::Ambiguous
+            } else {
+                Foot::MultipleNormals
+            }
         } else if tied || (self.u.contains(phi) && (rho - big).hypot(z) <= uncertainty) {
             Foot::Ambiguous
         } else {
             Foot::Regular
         };
         (best.0, best.2, best.3, kind)
+    }
+}
+
+/// Whether `travel` runs along `towards` or against it. Both lie along one
+/// circle's tangent, so their cosine is near ±1; anything less decided is
+/// refused.
+fn rising(travel: Vec3, towards: Vec3) -> Result<bool, OperationsError> {
+    let cosine = travel.dot(towards) / (travel.length() * towards.length());
+    if cosine.abs() >= 0.5 {
+        Ok(cosine > 0.0)
+    } else {
+        Err(unsupported())
     }
 }
 
@@ -575,5 +628,34 @@ mod torus_tests {
         let (q, _, _, kind) = rect.project(&t, Point3::new(7.5, 0.1, 0.2));
         assert!(matches!(kind, Foot::Regular));
         assert!((q - Point3::new(7.5, 0.1, 0.2)).length() < 1.0);
+    }
+
+    /// On the axis the feet along one parallel share their curvatures, but
+    /// feet on two parallels need not: that tie is left unresolved.
+    #[test]
+    fn feet_on_two_parallels_from_the_axis_are_not_resolved() {
+        let t = ToroidalSurface::new(Point3::new(0.0, 0.0, 0.0), 5.0, 2.0).unwrap();
+        let rect = TorusRect {
+            u: Arc {
+                lo: -0.3,
+                width: 0.6,
+            },
+            v: Arc {
+                lo: 0.0,
+                width: PI / 2.0,
+            },
+        };
+        // `v = 0` and `v = π/2` both lie √74 away, curved 1/7 and 0 round
+        // the axis.
+        let p = Point3::new(0.0, 0.0, -5.0);
+        let (q, _, _, kind) = rect.project(&t, p);
+        assert!(((q - p).length() - 74f64.sqrt()).abs() < 1e-12);
+        assert!(matches!(kind, Foot::Ambiguous));
+        // Off the tie one parallel is nearer, and its feet share their
+        // curvatures.
+        for z in [-5.5, -4.5] {
+            let (_, _, _, kind) = rect.project(&t, Point3::new(0.0, 0.0, z));
+            assert!(matches!(kind, Foot::MultipleNormals), "{z}");
+        }
     }
 }
