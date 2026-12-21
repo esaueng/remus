@@ -2600,6 +2600,14 @@ fn apply_unify<V: std::ops::Deref<Target = [FaceId]>>(
             continue;
         };
 
+        // An existing seam can also be a slit in a partial boss outline.
+        // Only treat it as a band when it joins two full rims and the
+        // opening is separate from both rims and the entire seam.
+        let kept_seam = if seam_u.is_some() {
+            opened_band_seam(topo, &boundary_edges)?
+        } else {
+            kept_seam
+        };
         group_data.push(MergeGroupData {
             face_ids: group_face_ids,
             kept_seam,
@@ -2763,7 +2771,7 @@ fn apply_unify<V: std::ops::Deref<Target = [FaceId]>>(
             })
             .collect();
 
-        let mut loops = order_edges_into_loops(topo, &replaced_edges)?;
+        let mut loops = order_edges_into_loops(topo, &replaced_edges, gd.kept_seam.is_some())?;
         // A seam-bearing band's boundary is one loop that the position-walk
         // cannot trace, because each closed rim looks like a finished loop on
         // its own. Rebuild it explicitly rather than accept the split.
@@ -2780,8 +2788,8 @@ fn apply_unify<V: std::ops::Deref<Target = [FaceId]>>(
 
         let mut all_inner_wires = gd.inner_wires;
 
-        // A ruling kept by band_seam_ruling connects the two winding
-        // rims. Its two uses belong to the outer loop. The opposite rims
+        // An existing or retained seam joins the two winding rims.
+        // Its two uses belong to the outer loop. The opposite rims
         // of a full cylinder cancel in Newell's vector area, so even a
         // small branch opening could otherwise become the outer wire (#2826).
         let outer_idx = if let Some(seam) = gd.kept_seam {
@@ -3182,9 +3190,46 @@ fn assemble_seam_band_loop(
     Ok(Some(loop_edges))
 }
 
+/// Recognize the usual stacked band plus one or more disjoint openings.
+/// Use only edges in the boundary pool, never a seam carried in a hole.
+fn opened_band_seam(
+    topo: &Topology,
+    edges: &[OrientedEdge],
+) -> Result<Option<usize>, crate::OperationsError> {
+    let mut counts = HashMap::new();
+    for oe in edges {
+        *counts.entry(oe.edge()).or_insert(0_usize) += 1;
+    }
+    let mut band = Vec::new();
+    let mut seam = None;
+    let mut vertices = HashSet::new();
+    let mut openings = Vec::new();
+    for &oe in edges {
+        let edge = topo.edge(oe.edge())?;
+        let a = quantize_vertex(topo.vertex(edge.start())?.point());
+        let b = quantize_vertex(topo.vertex(edge.end())?.point());
+        if counts[&oe.edge()] == 2 && matches!(edge.curve(), EdgeCurve::Line) {
+            seam.get_or_insert_with(|| oe.edge().index());
+        } else if !(a == b && matches!(edge.curve(), EdgeCurve::Circle(_))) {
+            openings.extend([a, b]);
+            continue;
+        }
+        band.push(oe);
+        vertices.extend([a, b]);
+    }
+    if openings.is_empty()
+        || openings.iter().any(|v| vertices.contains(v))
+        || assemble_seam_band_loop(topo, &band)?.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(seam)
+}
+
 fn order_edges_into_loops(
     topo: &Topology,
     edges: &[OrientedEdge],
+    seam_band: bool,
 ) -> Result<Vec<Vec<OrientedEdge>>, crate::OperationsError> {
     if edges.is_empty() {
         return Ok(Vec::new());
@@ -3244,8 +3289,17 @@ fn order_edges_into_loops(
 
         let max_steps = edges.len();
         for _ in 1..=max_steps {
-            if current_end == chain_start {
-                break; // loop closed
+            // At a seam endpoint there are two departures, one along
+            // the rim and one along the seam. A walk starting here must
+            // take both, even if the first rim is a single closed circle.
+            // The same holds between pieces of a split seam. Away from
+            // the seam, keep closing on first return as before.
+            if current_end == chain_start
+                && !(seam_band
+                    && start_map[&chain_start].len() == 2
+                    && start_map[&chain_start].iter().any(|&idx| doubled(idx)))
+            {
+                break;
             }
             let candidates = match start_map.get(&current_end) {
                 Some(c) => c,
