@@ -857,7 +857,8 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Bounded opt-in host-clock phase timings | `performance.rs` |
 | The thread's default cache scope, shared by kernels and the `*_thread_*` cache switches (RFC 0009) | `cache.rs` |
 | Distance queries | `distance.rs` |
-| Differential geometry of oriented trimmed solid boundaries and finite ruled bands with circular rims | `distance/boundary.rs`, `distance/boundary/band.rs` |
+| Differential geometry of oriented trimmed solid boundaries, finite ruled bands with circular rims, and torus faces bounded by two parallels and two meridians clear of the axis and wound round that rectangle, not the rest of the torus (closed-form nearest point on the `(u, v)` rectangle; feet tied on two parallels left unresolved) | `distance/boundary.rs`, `distance/boundary/band.rs` |
+| Boundary normals and curvatures on the spindle-torus foot of a round run down the crease of two smaller rounds (block and room, two radii, moved and turned), rays down the corner each meeting a normal, a carrier off its trims refused, a hand-built notch cut from a ring torus answered on its rectangle while the rest of the torus (the same four trims wound the other way) is refused (tests) | `tests/boundary_normals_crease_foot_torus.rs` |
 | Native boundary normals and curvature on regular rational Bézier patches and incident planes | `distance/boundary/bezier.rs`, `distance/boundary/bezier/proof.rs`, `distance/boundary/bezier/trim.rs`, `distance/boundary/bezier/tests.rs` |
 | Closed-material clearance, containment witnesses, and batched point projection | `distance/material.rs`, `distance/material/point.rs` |
 | Native material distance from a certified shared interior point of spline prisms | `distance/material/prism.rs`, `distance/material/prism/tests.rs` |
