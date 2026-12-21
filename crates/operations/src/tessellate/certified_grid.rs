@@ -34,6 +34,12 @@ use super::TriangleMesh;
 /// caller meshes the face another way.
 const UNHELD_TRIANGLES: usize = 1 << 20;
 
+/// Refinement rounds a grid may take: past them it is declined. Every failing
+/// span is cut at least half as finely again each round, so a span's cuts pass
+/// [`UNHELD_TRIANGLES`] within 35 rounds of its own; the square-root estimate
+/// ([`refined`]) usually settles a grid in two or three.
+const MAX_ROUNDS: u32 = 24;
+
 /// Homogeneous control point `(w x, w y, w z, w)`.
 type Hom = [f64; 4];
 
@@ -44,25 +50,52 @@ struct Patch {
     rounding: f64,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Read no grid, so tests can reach a caller's path for a declined grid.
+    pub(crate) static FORCE_DECLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// `surface` meshed on a grid every cell of which lies within `deflection`
 /// of its two triangles (see the module docs), oriented as `∂u × ∂v`.
 ///
 /// `Ok(None)` when no such grid is read: a weight that is not positive, a
-/// coordinate that is not finite, a decomposition that fails, or, outside an
-/// allowance, a grid past [`UNHELD_TRIANGLES`].
+/// coordinate that is not finite, a decomposition that fails, a rounding
+/// allowance past half the deflection (the cells' bounds are held to the
+/// deflection less it, which no subdivision shrinks), a bound that is not
+/// finite, more than [`MAX_ROUNDS`] rounds of refinement, or, outside an
+/// allowance, a grid past [`UNHELD_TRIANGLES`]. So at most [`MAX_ROUNDS`]
+/// grids are read, each of at most half the cap in cells.
 ///
 /// # Errors
 ///
 /// A grid past the triangle allowance its caller holds
-/// ([`super::with_triangle_allowance`]) is declined before it is made.
+/// ([`super::with_triangle_allowance`]), or past [`UNHELD_TRIANGLES`]
+/// within one, is declined before it is made, the allowance marked so.
 pub(super) fn certified_grid(
     surface: &NurbsSurface,
     deflection: f64,
 ) -> Result<Option<TriangleMesh>, crate::OperationsError> {
+    certified_grid_counted(surface, deflection, &mut 0)
+}
+
+/// [`certified_grid`], counting the grids it reads in `rounds`.
+fn certified_grid_counted(
+    surface: &NurbsSurface,
+    deflection: f64,
+    rounds: &mut u32,
+) -> Result<Option<TriangleMesh>, crate::OperationsError> {
+    #[cfg(test)]
+    if FORCE_DECLINE.get() {
+        return Ok(None);
+    }
     let Some((patches, nu, nv)) = patches(surface) else {
         return Ok(None);
     };
-    if !(deflection.is_finite() && deflection > 0.0) {
+    if !(deflection.is_finite()
+        && deflection > 0.0
+        && patches.iter().all(|p| p.rounding <= 0.5 * deflection))
+    {
         return Ok(None);
     }
     let held = super::planar::held_triangle_allowance();
@@ -70,12 +103,12 @@ pub(super) fn certified_grid(
     // Sub-patches per Bézier span, along u and along v.
     let mut cuts = (vec![1_usize; nu], vec![1_usize; nv]);
     loop {
-        let rows: usize = cuts.0.iter().sum();
-        let columns: usize = cuts.1.iter().sum();
+        let total = |n: &[usize]| n.iter().fold(0_usize, |s, &k| s.saturating_add(k));
+        let (rows, columns) = (total(&cuts.0), total(&cuts.1));
         let triangles = rows.saturating_mul(columns).saturating_mul(2);
         if triangles > cap {
             if held.is_some() {
-                super::planar::take_triangle_allowance(triangles);
+                super::planar::decline_triangle_allowance();
                 return Err(super::planar::past_triangle_allowance(
                     "a certified carrier grid",
                     triangles,
@@ -83,6 +116,10 @@ pub(super) fn certified_grid(
             }
             return Ok(None);
         }
+        if *rounds == MAX_ROUNDS {
+            return Ok(None);
+        }
+        *rounds += 1;
         // The most a failing cell of each span passes the deflection by.
         let mut grow = (vec![0.0_f64; nu], vec![0.0_f64; nv]);
         let mut nodes = vec![None; (rows + 1) * (columns + 1)];
@@ -106,14 +143,18 @@ pub(super) fn certified_grid(
                             .map(|row| segment(row, b0, b1).iter().map(project).collect())
                             .collect();
                         let (bound, along_u, along_v) = cell_bound(&cell);
-                        let over = (bound + patch.rounding) / deflection;
-                        if over > 1.0 || over.is_nan() {
+                        // The cell passes when `bound + rounding ≤ deflection`.
+                        let over = bound / (deflection - patch.rounding);
+                        if !over.is_finite() {
+                            return Ok(None);
+                        }
+                        if over > 1.0 {
                             let span = if along_u >= along_v {
                                 &mut grow.0[ku]
                             } else {
                                 &mut grow.1[kv]
                             };
-                            *span = span.max(if over.is_finite() { over } else { 4.0 });
+                            *span = span.max(over);
                         }
                         let (pu, pv) = (cell.len() - 1, cell[0].len() - 1);
                         let corners = [cell[0][0], cell[pu][0], cell[0][pv], cell[pu][pv]];
@@ -138,17 +179,11 @@ pub(super) fn certified_grid(
             row0 += cuts.0[ku];
         }
         if grow.0.iter().chain(&grow.1).any(|&g| g > 0.0) {
-            // A cell's bound falls about as the square of its width.
-            let widen = |n: &mut usize, over: f64| {
-                if over > 0.0 {
-                    *n = (*n + 1).max((*n as f64 * over.sqrt()).ceil() as usize);
-                }
-            };
             for (n, &over) in cuts.0.iter_mut().zip(&grow.0) {
-                widen(n, over);
+                *n = refined(*n, over);
             }
             for (n, &over) in cuts.1.iter_mut().zip(&grow.1) {
-                widen(n, over);
+                *n = refined(*n, over);
             }
             continue;
         }
@@ -203,6 +238,23 @@ fn patches(surface: &NurbsSurface) -> Option<(Vec<Patch>, usize, usize)> {
         out.push(Patch { net, rounding });
     }
     Some((out, nu, nv))
+}
+
+/// The cuts a span of `n` takes next when its cells pass their bound by
+/// `over` (`0` when none does): a cell's bound falls about as the square of its
+/// width, and the span is cut at least half as finely again, so refinement
+/// grows geometrically. Held to [`UNHELD_TRIANGLES`], past every cap, so the
+/// grid's sizes never overflow.
+fn refined(n: usize, over: f64) -> usize {
+    if over <= 0.0 {
+        return n;
+    }
+    let next = (n as f64 * over.sqrt().max(1.5)).ceil();
+    if next < UNHELD_TRIANGLES as f64 {
+        next as usize
+    } else {
+        UNHELD_TRIANGLES
+    }
 }
 
 /// The ends of the `k`-th of `n` equal parts of `[0, 1]`.
@@ -392,12 +444,13 @@ mod tests {
         assert!(made > 0 && made <= 1 << 12 && !declined);
     }
 
-    /// Weights that are not positive leave the face to another mesher.
+    /// A weight too small to read (subnormal) leaves the face to another
+    /// mesher.
     #[test]
-    fn non_positive_weights_are_not_read() {
+    fn subnormal_weights_are_not_read() {
         let s = quarter_cylinder();
         let mut weights = s.weights().to_vec();
-        weights[1][0] = -0.5;
+        weights[1][0] = f64::MIN_POSITIVE / 2.0;
         let bad = NurbsSurface::new(
             2,
             1,
@@ -405,9 +458,114 @@ mod tests {
             s.knots_v().to_vec(),
             s.control_points().to_vec(),
             weights,
-        );
-        if let Ok(bad) = bad {
-            assert!(certified_grid(&bad, 1e-2).unwrap().is_none());
+        )
+        .unwrap();
+        assert!(certified_grid(&bad, 1e-2).unwrap().is_none());
+    }
+
+    /// `s` moved by `offset` along every axis.
+    fn moved(s: &NurbsSurface, offset: f64) -> NurbsSurface {
+        let points = s
+            .control_points()
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|p| Point3::new(p.x() + offset, p.y() + offset, p.z() + offset))
+                    .collect()
+            })
+            .collect();
+        NurbsSurface::new(
+            2,
+            1,
+            s.knots_u().to_vec(),
+            s.knots_v().to_vec(),
+            points,
+            s.weights().to_vec(),
+        )
+        .unwrap()
+    }
+
+    /// Cells that pass their bound by more than a `usize` can count are cut
+    /// no further than the cap, so the grid's sizes never overflow: a weight
+    /// of `1e-100` beside `1` (its rounding allowance past any deflection), a
+    /// deflection of `1e-40`, and a grid past the cap inside an allowance
+    /// larger than it are declined, never a panic.
+    #[test]
+    fn huge_refinements_decline_without_overflow() {
+        assert_eq!(refined(3, 1e300), UNHELD_TRIANGLES);
+        assert_eq!(refined(3, f64::INFINITY), UNHELD_TRIANGLES);
+        assert_eq!(refined(UNHELD_TRIANGLES, 4.0), UNHELD_TRIANGLES);
+        // At least half as fine again, or as the bound's square root asks.
+        assert_eq!(refined(4, 1.01), 6);
+        assert_eq!(refined(4, 9.0), 12);
+        assert_eq!(refined(4, 0.0), 4);
+        let s = quarter_cylinder();
+        let mut weights = s.weights().to_vec();
+        weights[1][1] = 1e-100;
+        let tiny = NurbsSurface::new(
+            2,
+            1,
+            s.knots_u().to_vec(),
+            s.knots_v().to_vec(),
+            s.control_points().to_vec(),
+            weights,
+        )
+        .unwrap();
+        // Only the plain cylinder at `1e-2` is read.
+        for (surface, deflection, read) in [
+            (&tiny, 1e-2, false),
+            (&tiny, 1e-40, false),
+            (&s, 1e-2, true),
+            (&s, 1e-40, false),
+        ] {
+            let mut rounds = 0;
+            let grid = certified_grid_counted(surface, deflection, &mut rounds).unwrap();
+            assert_eq!(grid.is_some(), read, "{deflection}");
+            assert!(rounds <= 3, "{rounds} rounds at {deflection}");
+            let (grid, declined) = crate::tessellate::with_triangle_allowance(usize::MAX, || {
+                certified_grid(surface, deflection)
+            });
+            assert_eq!(grid.unwrap().is_some(), read);
+            assert!(!declined);
         }
+        // Past the cap within a larger allowance: declined, marked so.
+        let deflection = 2.5 * patches(&s).unwrap().0[0].rounding;
+        let mut rounds = 0;
+        let (grid, declined) = crate::tessellate::with_triangle_allowance(usize::MAX, || {
+            certified_grid_counted(&s, deflection, &mut rounds)
+        });
+        assert!(
+            grid.is_err() && declined,
+            "{:?} {declined} {rounds}",
+            grid.as_ref().map(Option::is_some)
+        );
+        assert!(rounds <= 2, "{rounds} rounds");
+    }
+
+    /// A rounding allowance no subdivision shrinks: past half the deflection
+    /// the grid is declined before any cell is read; just under it, the
+    /// cells are held to the deflection less it and the grid is read in a
+    /// few rounds (where reading the bound against the whole deflection grew
+    /// the cuts one at a time for billions of cells).
+    #[test]
+    fn rounding_near_the_deflection_ends_at_once() {
+        let s = moved(&quarter_cylinder(), 1e12);
+        let rounding = patches(&s).unwrap().0[0].rounding;
+        assert!(rounding > 0.1, "{rounding}");
+        for deflection in [rounding, rounding * 1.001, rounding * 1.999] {
+            let mut rounds = 0;
+            assert!(
+                certified_grid_counted(&s, deflection, &mut rounds)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(rounds, 0, "{deflection}");
+        }
+        let mut rounds = 0;
+        let mesh = certified_grid_counted(&s, rounding * 2.001, &mut rounds)
+            .unwrap()
+            .unwrap();
+        assert!(rounds <= 4, "{rounds} rounds");
+        assert!(mesh.indices.len() / 3 <= 1 << 12, "{}", mesh.indices.len());
     }
 }

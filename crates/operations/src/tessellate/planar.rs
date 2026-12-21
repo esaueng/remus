@@ -1282,6 +1282,13 @@ pub(super) fn take_triangle_allowance(triangles: usize) -> bool {
     }
 }
 
+/// Mark the allowance held on this thread, if any, declined.
+pub(super) fn decline_triangle_allowance() {
+    if let Some((left, _)) = TRIANGLE_ALLOWANCE.get() {
+        TRIANGLE_ALLOWANCE.set(Some((left, true)));
+    }
+}
+
 /// Settle a reservation of `reserved` triangles once `made` are: return what
 /// was not taken, or take the excess (`false` when it does not fit).
 fn settle_triangle_allowance(reserved: usize, made: usize) -> bool {

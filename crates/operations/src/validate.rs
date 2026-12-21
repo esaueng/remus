@@ -865,24 +865,28 @@ struct SurfaceCrossingWork {
 /// A face's mesh as triangles, as [`component_surfaces_cross`] reads it, or
 /// `None` when it holds an `allowance` of triangles and the tessellator
 /// declines a mesh past it before making it
-/// ([`crate::tessellate::with_triangle_allowance`]).
+/// ([`crate::tessellate::with_triangle_allowance`]), or when no mesh held to
+/// the deflection is read for a full-turn band (its certified grid declined;
+/// [`crate::tessellate::tessellate_within_trim_held`]), at any level.
 fn face_triangles(
     topo: &Topology,
     face: FaceId,
     deflection: f64,
     allowance: Option<usize>,
 ) -> Result<Option<Vec<[Point3; 3]>>, crate::OperationsError> {
+    let held = || crate::tessellate::tessellate_within_trim_held(topo, face, deflection);
     let mesh = match allowance {
-        None => crate::tessellate::tessellate_within_trim(topo, face, deflection)?,
+        None => held()?,
         Some(allowance) => {
-            let (mesh, declined) = crate::tessellate::with_triangle_allowance(allowance, || {
-                crate::tessellate::tessellate_within_trim(topo, face, deflection)
-            });
+            let (mesh, declined) = crate::tessellate::with_triangle_allowance(allowance, held);
             if declined {
                 return Ok(None);
             }
             mesh?
         }
+    };
+    let Some(mesh) = mesh else {
+        return Ok(None);
     };
     let pos = &mesh.positions;
     Ok(Some(
@@ -1010,9 +1014,11 @@ struct ActiveFace {
 /// past are declined before they are made. A face meshed otherwise (a NURBS
 /// patch, a chart triangulation of a curved face), or a planar outline that is
 /// not simple, tells its size only once it is made, so it can take its side
-/// past by its own mesh; that, a declined mesh, or candidates past the pairs
-/// end the reading: by the third level unestablished, which fails closed
-/// (`true`), past it keeping the third level's reading (contact).
+/// past by its own mesh; that, a declined mesh (a full-turn band is read only
+/// on its certified grid, at the first reading too, never a mesh no bound holds
+/// to the deflection), or candidates past the pairs end the reading: by the
+/// third level unestablished, which fails closed (`true`), past it keeping the
+/// third level's reading (contact).
 fn component_surfaces_cross(
     topo: &Topology,
     faces: [&[FaceId]; 2],

@@ -3199,3 +3199,93 @@ fn betti_rejects_reversed_and_repeated_faces() {
         Err(crate::OperationsError::Unsupported { .. })
     ));
 }
+
+/// The overlap veto reads a full-turn band only on its certified grid, at the
+/// first reading too: a mesh no bound holds to the deflection (the trim
+/// triangulation, or the depth-capped quadtree past it) can sag clear of a
+/// rod reaching into the band. With the grid declined, a 16-turn coil and a
+/// radius-0.2 rod reaching 0.1 into its crest, and the same rod 1.5 clear of
+/// it (read clear at the first reading with the grid), both read as crossing
+/// at that reading: the veto fails closed. `tessellate_within_trim`, which
+/// other callers read, still meshes the band.
+#[test]
+fn coil_band_without_its_certified_grid_fails_closed() {
+    use super::{
+        SURFACE_CROSSING_BUDGET, SurfaceCrossingWork, component_surfaces_cross_within,
+        face_triangles,
+    };
+    use crate::tessellate::certified_grid::FORCE_DECLINE;
+    use remus_math::curves::Circle3D;
+    use remus_math::mat::Mat4;
+    use remus_math::vec::Vec3;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::face::Face;
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+    use std::f64::consts::TAU;
+
+    /// Lifts the forced decline on any exit.
+    struct Forced;
+    impl Drop for Forced {
+        fn drop(&mut self) {
+            FORCE_DECLINE.set(false);
+        }
+    }
+
+    /// The coil's faces and the rod's, the rod's wall `gap` outside the
+    /// coil's outer crest (radius 6) at 11.25° about its axis.
+    fn coil_and_rod(t: &mut Topology, gap: f64) -> [Vec<FaceId>; 2] {
+        let (x, y) = (Vec3::new(1., 0., 0.), Vec3::new(0., 0., 1.));
+        let c = Circle3D::with_axes(Point3::new(5., 0., 1.), x.cross(y), 1., x, y).unwrap();
+        let v = t.add_vertex(Vertex::new(Point3::new(6., 0., 1.), 1e-7));
+        let mut edge = Edge::with_tolerance(v, v, EdgeCurve::Circle(c), Some(1e-7));
+        edge.set_trim(Some((0., TAU)));
+        let e = t.add_edge(edge);
+        let w = t.add_wire(Wire::new(vec![OrientedEdge::new(e, true)], true).unwrap());
+        let (normal, d) = remus_topology::builder::wire_plane(t, w).unwrap();
+        let face = t.add_face(Face::new(w, vec![], FaceSurface::Plane { normal, d }));
+        let coil =
+            crate::helix::radial_screw(t, face, Point3::new(0., 0., 0.), y, x, 2.5, 16., 1e-7)
+                .unwrap();
+        let rod = crate::primitives::make_cylinder(t, 0.2, 44.).unwrap();
+        let (r, angle) = (6.2 + gap, TAU / 32.);
+        let m = Mat4([
+            [1., 0., 0., r * angle.cos()],
+            [0., 1., 0., r * angle.sin()],
+            [0., 0., 1., -1.],
+            [0., 0., 0., 1.],
+        ]);
+        crate::transform::transform_solid(t, rod, &m).unwrap();
+        [coil, rod].map(|s| remus_topology::explorer::solid_faces(t, s).unwrap())
+    }
+    let read = |t: &Topology, faces: &[Vec<FaceId>; 2]| {
+        let boxes = [0, 1].map(|i| crate::measure::face_set_bounding_box(t, &faces[i]).unwrap());
+        let mut work = SurfaceCrossingWork::default();
+        let crossed = component_surfaces_cross_within(
+            t,
+            [&faces[0], &faces[1]],
+            [&boxes[0], &boxes[1]],
+            SURFACE_CROSSING_BUDGET,
+            &mut work,
+            &mut |face, deflection, allowance| face_triangles(t, face, deflection, allowance),
+        )
+        .unwrap();
+        (crossed, work.level)
+    };
+    for (gap, crossing) in [(1.5, false), (-0.1, true)] {
+        let mut t = Topology::new();
+        let faces = coil_and_rod(&mut t, gap);
+        let band = faces[0]
+            .iter()
+            .copied()
+            .find(|&f| matches!(t.face(f).unwrap().surface(), FaceSurface::Nurbs(_)))
+            .unwrap();
+        assert_eq!(read(&t, &faces).0, crossing, "{gap}");
+        let _forced = Forced;
+        FORCE_DECLINE.set(true);
+        assert!(face_triangles(&t, band, 0.2, None).unwrap().is_none());
+        let other = crate::tessellate::tessellate_within_trim(&t, band, 0.2).unwrap();
+        assert!(!other.indices.is_empty());
+        assert_eq!(read(&t, &faces), (true, 0), "{gap}");
+    }
+}

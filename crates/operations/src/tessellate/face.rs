@@ -304,7 +304,8 @@ pub fn tessellate_with_uvs_a(
 /// it read as clear. A grid past the caller's triangle allowance is declined
 /// (an error, the allowance marked declined); one that cannot be read, or
 /// outside an allowance is past its cap, leaves the face to the triangulation
-/// inside its boundary.
+/// inside its boundary here, a mesh no bound holds to the deflection, which
+/// the overlap veto never takes ([`tessellate_within_trim_held`]).
 ///
 /// # Errors
 ///
@@ -314,6 +315,35 @@ pub fn tessellate_within_trim(
     face: FaceId,
     deflection: f64,
 ) -> Result<super::TriangleMesh, crate::OperationsError> {
+    match within_trim(topo, face, deflection, false)? {
+        Some(mesh) => Ok(mesh),
+        None => Ok(tessellate_with_uvs(topo, face, deflection)?.mesh),
+    }
+}
+
+/// [`tessellate_within_trim`] for the overlap veto, which reads each mesh as
+/// standing within `deflection` of its face: `None` for a full-turn band whose
+/// certified grid is not read, never a mesh another way.
+///
+/// # Errors
+///
+/// As [`tessellate_within_trim`].
+pub fn tessellate_within_trim_held(
+    topo: &Topology,
+    face: FaceId,
+    deflection: f64,
+) -> Result<Option<super::TriangleMesh>, crate::OperationsError> {
+    within_trim(topo, face, deflection, true)
+}
+
+/// [`tessellate_within_trim`], with `held` a band whose grid is not read
+/// returning `None`.
+fn within_trim(
+    topo: &Topology,
+    face: FaceId,
+    deflection: f64,
+    held: bool,
+) -> Result<Option<super::TriangleMesh>, crate::OperationsError> {
     let face_data = topo.face(face)?;
     let oriented = |mut mesh: super::TriangleMesh| {
         if face_data.is_reversed() {
@@ -329,9 +359,12 @@ pub fn tessellate_within_trim(
     if let FaceSurface::Nurbs(surface) = face_data.surface()
         && remus_check::properties::face_integrator::nurbs_face_is_full_turn_band(topo, face)
             .unwrap_or(false)
-        && let Some(mesh) = super::certified_grid::certified_grid(surface, deflection)?
     {
-        return Ok(oriented(mesh));
+        match super::certified_grid::certified_grid(surface, deflection)? {
+            Some(mesh) => return Ok(Some(oriented(mesh))),
+            None if held => return Ok(None),
+            None => {}
+        }
     }
     if matches!(face_data.surface(), FaceSurface::Nurbs(_)) && face_data.inner_wires().is_empty() {
         let mut mesh = super::TriangleMesh::default();
@@ -348,10 +381,10 @@ pub fn tessellate_within_trim(
             &mut super::PointMergeMap::default(),
         );
         if trimmed.is_ok() && !mesh.indices.is_empty() {
-            return Ok(oriented(mesh));
+            return Ok(Some(oriented(mesh)));
         }
     }
-    Ok(tessellate_with_uvs(topo, face, deflection)?.mesh)
+    Ok(Some(tessellate_with_uvs(topo, face, deflection)?.mesh))
 }
 
 /// Like [`tessellate_with_uvs_a`] with an explicit curvature-floor selector.
