@@ -15,7 +15,7 @@ pub(crate) mod plane_trim;
 pub mod prepared;
 
 #[doc(hidden)]
-pub use analytic::complete_sphere;
+pub use analytic::{complete_sphere, complete_sphere_shell};
 pub use edge::point_to_edge;
 pub use plane_trim::PlanarTrim;
 pub(crate) use plane_trim::plane_point_in_face;

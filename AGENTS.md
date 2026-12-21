@@ -875,6 +875,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Native material distance from a certified shared interior point of spline prisms | `distance/material/prism.rs`, `distance/material/prism/tests.rs` |
 | Material distance between complete cylinders, frusta and cones on parallel axes | `distance/material/revolved.rs` |
 | Certified gaps between separated balls, frustums and small convex polyhedra, and between a ball and a ring torus (native) | `distance/material/convex.rs` |
+| Gap between a complete ball and the complete spherical cavity of another body that holds it, in closed form (the cavity's radius less the ball's reach from its centre, witnessed along the stored centres' own offset however small beside their coordinates, 1e10 and 1e12 out), when every other face of the hollow body is shown outside the cavity's ball (a plane or sphere by its distance, any other face by its certified box), each cavity tried in turn (a ball in a hollow ball's own cavity, that ball floating in the block's) (native) | `distance/material/cavity.rs`, `tests/regress_ball_in_cavity_distance.rs` |
 | Native solid interference, material gap and shared volume | `distance/material/interference.rs`, `boolean/interference.rs`, `boolean/interference/tests.rs` |
 | Independent global maximum-distance oracles (tests) | `distance/maximum_tests.rs` |
 | Tessellation | `tessellate/` (mod, face, planar, nonplanar, nurbs, solid, edge_sampling, mesh_ops, tests, tests/face_cache, tests/mesh_oracles, tests/mutation_oracles) |
