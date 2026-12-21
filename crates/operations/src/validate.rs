@@ -629,7 +629,7 @@ pub(crate) fn polar_hull_overlap(topo: &Topology, a: &[FaceId], b: &[FaceId]) ->
 /// stores its toroidal cavity wall as a second outer-shell component — the shape
 /// the historical higher-genus connectivity skip existed for). A piece enclosed
 /// by another is a separate lump only when it stands in air in one of the
-/// solid's cavities ([`crate::boolean::stands_in_air`]). Whenever the
+/// solid's cavities ([`island::stands_in_air`]). Whenever the
 /// answer cannot be established the result is `true`, failing toward the
 /// historical "disconnected" report rather than blessing the unknown.
 fn outer_components_materially_overlap(
@@ -788,9 +788,7 @@ fn outer_components_materially_overlap(
                         .filter(|&(k, _)| k != inner_ci)
                         .map(|(_, faces)| faces.as_slice())
                         .collect();
-                    if has_cavity
-                        && crate::boolean::stands_in_air(topo, &components[inner_ci], &others)
-                    {
+                    if has_cavity && island::stands_in_air(topo, &components[inner_ci], &others) {
                         continue;
                     }
                     return Ok(true);
@@ -2981,6 +2979,7 @@ pub(crate) fn any_vertex_of(topo: &Topology, faces: &[FaceId]) -> Option<Point3>
 }
 
 mod cavity_placement;
+pub(crate) mod island;
 
 #[cfg(test)]
 mod tests;
