@@ -420,15 +420,19 @@ pub(super) fn quantize_point(p: Point3, resolution: f64) -> (i64, i64, i64) {
 #[derive(Clone, Copy)]
 enum AssemblyGrid {
     Relative(f64),
-    #[cfg(not(target_arch = "wasm32"))]
     Shared(f64),
 }
 
 impl AssemblyGrid {
+    /// A power-of-two cell whose diagonal stays below the linear tolerance,
+    /// so only points the construction gives as the same are merged.
+    fn shared(tol: Tolerance) -> Self {
+        Self::Shared((tol.linear * 0.5).log2().floor().exp2())
+    }
+
     fn key(self, p: Point3) -> (i64, i64, i64) {
         match self {
             Self::Relative(scale) => quantize_point(p, scale),
-            #[cfg(not(target_arch = "wasm32"))]
             Self::Shared(step) => {
                 // The cell width is a power of two. When the spacing of
                 // representable coordinates reaches that width every point
@@ -1037,12 +1041,23 @@ pub(crate) fn assemble_solid_mixed_with_history_and_curves(
         face_specs,
         boundary_curves,
         &RewiredOuters::default(),
+        &[],
         tol,
     )
 }
 
 /// [`assemble_solid_mixed_with_history_and_curves`] with the outer wires of
-/// some verbatim faces restated span by span ([`RewiredOuters`]).
+/// some verbatim faces restated span by span ([`RewiredOuters`]), for a
+/// construction that may state some of its vertices apart: each pair in
+/// `apart` farther apart than the linear tolerance is a pair of distinct
+/// vertices it must not weld.
+///
+/// The scale-relative grid welds points about a ten-millionth of the
+/// model's size apart, far looser than the linear tolerance on a part of
+/// any size. When it would weld one of these pairs, the shared-vertex grid
+/// below the linear tolerance is used instead, so every face spec must then
+/// give the same point on both sides of each seam; assembly otherwise is
+/// unchanged.
 ///
 /// # Errors
 ///
@@ -1053,6 +1068,7 @@ pub(crate) fn assemble_solid_mixed_rewired(
     face_specs: &[FaceSpec],
     boundary_curves: &[BoundaryCurveOverride],
     rewired: &RewiredOuters,
+    apart: &[(Point3, Point3)],
     tol: Tolerance,
 ) -> Result<MixedAssemblyResult, crate::OperationsError> {
     let copied_verbatim = |index: usize| {
@@ -1066,7 +1082,16 @@ pub(crate) fn assemble_solid_mixed_rewired(
             reason: "a restated outer wire needs a verbatim copy of its face".into(),
         });
     }
-    assemble_solid_mixed_traced(topo, face_specs, boundary_curves, rewired, tol, false, None)
+    assemble_solid_mixed_traced(
+        topo,
+        face_specs,
+        boundary_curves,
+        rewired,
+        tol,
+        false,
+        None,
+        apart,
+    )
 }
 
 /// For constructions that supply the same point on both sides of each seam.
@@ -1086,9 +1111,8 @@ pub(crate) fn assemble_solid_mixed_with_shared_vertices(
         &RewiredOuters::default(),
         tol,
         false,
-        Some(AssemblyGrid::Shared(
-            (tol.linear * 0.5).log2().floor().exp2(),
-        )),
+        Some(AssemblyGrid::shared(tol)),
+        &[],
     )
 }
 
@@ -1105,9 +1129,11 @@ pub(crate) fn assemble_solid_mixed_with_boundary_history(
         tol,
         true,
         None,
+        &[],
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_solid_mixed_traced(
     topo: &mut Topology,
     face_specs: &[FaceSpec],
@@ -1116,6 +1142,7 @@ fn assemble_solid_mixed_traced(
     tol: Tolerance,
     capture_boundaries: bool,
     resolution: Option<AssemblyGrid>,
+    apart: &[(Point3, Point3)],
 ) -> Result<MixedAssemblyResult, crate::OperationsError> {
     if boundary_curves.iter().any(|curve| {
         curve
@@ -1178,6 +1205,16 @@ fn assemble_solid_mixed_traced(
             tol,
         ))
     });
+    // A pair stated apart that would share a cell keeps its two vertices
+    // only on the shared-vertex grid.
+    let resolution = if apart
+        .iter()
+        .any(|&(a, b)| (a - b).length() > tol.linear && resolution.key(a) == resolution.key(b))
+    {
+        AssemblyGrid::shared(tol)
+    } else {
+        resolution
+    };
 
     let mut vertex_map: HashMap<(i64, i64, i64), VertexId> =
         HashMap::with_capacity_and_hasher(face_specs.len() * 4, DetState);

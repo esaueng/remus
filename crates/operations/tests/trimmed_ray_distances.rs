@@ -18,7 +18,7 @@ use remus_topology::Topology;
 use remus_topology::builder::make_polygon_wire;
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::explorer::{solid_edges, solid_faces};
-use remus_topology::face::{Face, FaceSurface};
+use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::shell::Shell;
 use remus_topology::solid::{Solid, SolidId};
 use remus_topology::vertex::Vertex;
@@ -2598,72 +2598,194 @@ fn wider_crease_round_meets_only_its_own_spindle_sheet() {
     }
 }
 
+/// The room's wall `f` (normal `normal`), read alone, against the probes of
+/// its rectangle `rr <= a <= 20`, `2 <= z <= 10` beside the crease round:
+/// hits exactly over it and beside the round, misses below its rail, above
+/// its top, past its end and under the round.
+fn crease_wall_keeps_its_rectangle(topo: &mut Topology, f: FaceId, normal: Vec3, rr: f64) {
+    // The wall's in-plane coordinate along the room: y on x = 0,
+    // x on y = 0.
+    let place = |a: f64, z: f64| {
+        if normal.x().abs() > 0.5 {
+            Point3::new(0., a, z)
+        } else {
+            assert!(normal.y().abs() > 0.5, "{normal:?}");
+            Point3::new(a, 0., z)
+        }
+    };
+    let shell = topo.add_shell(Shell::new(vec![f]).unwrap());
+    let wall = topo.add_solid(Solid::new(shell, vec![]));
+    let probes = [
+        ((10., 6.), true),
+        ((19.9, 9.9), true),
+        ((10., 2. + 1e-7), true),
+        ((rr + 1e-5, 6.), true),
+        ((10., 2. - 1e-7), false),
+        ((10., 1.), false),
+        ((10., 10. + 1e-7), false),
+        ((20. + 1e-5, 6.), false),
+        ((rr - 1e-5, 6.), false),
+        ((1., 2.5), false),
+    ];
+    let rays = probes.map(|((a, z), _)| (place(a, z) + normal, -normal));
+    let hits = solid_ray_distances(topo, wall, &rays).unwrap();
+    for (hit, ((a, z), inside)) in hits.iter().zip(probes) {
+        assert_eq!(hit.len(), usize::from(inside), "{rr} ({a}, {z}): {hit:?}");
+        check(hit, if inside { &[1.] } else { &[] });
+    }
+}
+
 #[test]
 fn near_equal_crease_round_walls_keep_their_shared_rail_trims() {
-    // A second round only 1.000001 times the earlier rounds' 2 rebuilds
-    // them as one band walked round the crease. Its contact on each wall
-    // is a trim of one rail that leaves that wall beyond the trim. Each
-    // wall, read alone, hits exactly over its rectangle 2 <= z <= 10 and
-    // beside the round, and misses below its trimmed rail and past it.
-    let rr = 2.000_002;
-    let mut topo = Topology::new();
-    let solid = crease_round(&mut topo, true, rr);
-    let mut walls = Vec::new();
-    for f in solid_faces(&topo, solid).unwrap() {
-        let face = topo.face(f).unwrap();
-        let FaceSurface::Plane { normal, d } = *face.surface() else {
-            continue;
-        };
-        let rail = topo
-            .wire(face.outer_wire())
-            .unwrap()
-            .edges()
-            .iter()
-            .any(|oe| {
-                let edge = topo.edge(oe.edge()).unwrap();
-                let EdgeCurve::NurbsCurve(n) = edge.curve() else {
-                    return false;
-                };
-                edge.strict_domain().unwrap() != n.domain()
-                    && n.control_points()
-                        .iter()
-                        .any(|p| (Vec3::new(p.x(), p.y(), p.z()).dot(normal) - d).abs() > 1e-3)
-            });
-        if rail {
-            walls.push((f, normal));
+    // A second round only 1.0000002 times the earlier rounds' 2 rebuilds
+    // them as one band walked round the crease (its ring, under a micron,
+    // is still read neither as the sphere nor as the torus). Its contact on
+    // each wall is a trim of one rail that leaves that wall beyond the
+    // trim. Each wall, read alone, hits exactly over its rectangle
+    // 2 <= z <= 10 and beside the round, and misses below its trimmed rail
+    // and past it.
+    for rr in [2.000_000_3, 2.000_000_5] {
+        let mut topo = Topology::new();
+        let solid = crease_round(&mut topo, true, rr);
+        let mut walls = Vec::new();
+        for f in solid_faces(&topo, solid).unwrap() {
+            let face = topo.face(f).unwrap();
+            let FaceSurface::Plane { normal, d } = *face.surface() else {
+                continue;
+            };
+            let rail = topo
+                .wire(face.outer_wire())
+                .unwrap()
+                .edges()
+                .iter()
+                .any(|oe| {
+                    let edge = topo.edge(oe.edge()).unwrap();
+                    let EdgeCurve::NurbsCurve(n) = edge.curve() else {
+                        return false;
+                    };
+                    edge.strict_domain().unwrap() != n.domain()
+                        && n.control_points()
+                            .iter()
+                            .any(|p| (Vec3::new(p.x(), p.y(), p.z()).dot(normal) - d).abs() > 1e-3)
+                });
+            if rail {
+                walls.push((f, normal));
+            }
+        }
+        assert_eq!(walls.len(), 2, "{rr}: {walls:?}");
+        for (f, normal) in walls {
+            crease_wall_keeps_its_rectangle(&mut topo, f, normal, rr);
         }
     }
-    assert_eq!(walls.len(), 2, "{walls:?}");
-    for (f, normal) in walls {
-        // The wall's in-plane coordinate along the room: y on x = 0,
-        // x on y = 0.
-        let place = |a: f64, z: f64| {
-            if normal.x().abs() > 0.5 {
-                Point3::new(0., a, z)
-            } else {
-                assert!(normal.y().abs() > 0.5, "{normal:?}");
-                Point3::new(a, 0., z)
+}
+
+#[test]
+fn near_equal_crease_round_walls_beside_the_torus_keep_their_rectangles() {
+    // From a ring of a micron the earlier rounds roll round the crease
+    // round's foot on an exact torus, so the walls are bounded by the
+    // rounds' straight contacts alone. The same probes hold.
+    for rr in [2.000_001, 2.000_002] {
+        let mut topo = Topology::new();
+        let solid = crease_round(&mut topo, true, rr);
+        let faces = solid_faces(&topo, solid).unwrap();
+        let tori = faces
+            .iter()
+            .filter(|&&f| matches!(topo.face(f).unwrap().surface(), FaceSurface::Torus(_)))
+            .count();
+        assert_eq!(tori, 1, "{rr}");
+        let mut walls = Vec::new();
+        for f in faces {
+            let face = topo.face(f).unwrap();
+            let FaceSurface::Plane { normal, d } = *face.surface() else {
+                continue;
+            };
+            // The inner walls x = 0 and y = 0.
+            if d.abs() > 1e-12 || normal.z().abs() > 1e-12 {
+                continue;
             }
-        };
-        let shell = topo.add_shell(Shell::new(vec![f]).unwrap());
-        let wall = topo.add_solid(Solid::new(shell, vec![]));
-        let probes = [
-            ((10., 6.), true),
-            ((19.9, 9.9), true),
-            ((10., 2. + 1e-7), true),
-            ((rr + 1e-5, 6.), true),
-            ((10., 2. - 1e-7), false),
-            ((10., 1.), false),
-            ((10., 10. + 1e-7), false),
-            ((20. + 1e-5, 6.), false),
-            ((rr - 1e-5, 6.), false),
-            ((1., 2.5), false),
-        ];
-        let rays = probes.map(|((a, z), _)| (place(a, z) + normal, -normal));
-        let hits = solid_ray_distances(&topo, wall, &rays).unwrap();
-        for (hit, ((a, z), inside)) in hits.iter().zip(probes) {
-            assert_eq!(hit.len(), usize::from(inside), "({a}, {z}): {hit:?}");
-            check(hit, if inside { &[1.] } else { &[] });
+            let edges = topo.wire(face.outer_wire()).unwrap().edges().to_vec();
+            assert!(face.inner_wires().is_empty(), "{rr}");
+            for oe in edges {
+                let curve = topo.edge(oe.edge()).unwrap().curve();
+                assert!(matches!(curve, EdgeCurve::Line), "{rr}: {curve:?}");
+            }
+            walls.push((f, normal));
+        }
+        assert_eq!(walls.len(), 2, "{rr}: {walls:?}");
+        for (f, normal) in walls {
+            crease_wall_keeps_its_rectangle(&mut topo, f, normal, rr);
+        }
+    }
+}
+
+#[test]
+fn near_equal_crease_round_rays_meet_only_its_own_torus_sheet() {
+    // The torus the earlier rounds roll on round the crease round's foot
+    // has a ring of only a micron or two under its tube of 2: a spindle
+    // whose two sheets meet at its axis on the floor (or the block's top),
+    // where the patch's boundary lies closer to the other sheet than its
+    // edge tolerance can tell by the residual. The patch's boundary keeps
+    // a micron or two, ten tolerances and more, from that point, the only
+    // place it could change sheet, so every column crosses the patch's
+    // sheet where the ball's path puts it, `(ρ − (rr − 2))² + h² = 4` (and
+    // the other sheet, `(ρ + rr − 2)² + h² = 4`, nowhere), beside the
+    // singular point too. A column through it is refused.
+    for concave in [true, false] {
+        for rr in [2.000_001, 2.000_002] {
+            let mut topo = Topology::new();
+            let solid = crease_round(&mut topo, concave, rr);
+            let spindles = solid_faces(&topo, solid)
+                .unwrap()
+                .into_iter()
+                .filter(|&f| {
+                    matches!(topo.face(f).unwrap().surface(),
+                        FaceSurface::Torus(t) if t.minor_radius() > t.major_radius())
+                })
+                .count();
+            assert_eq!(spindles, 1, "concave {concave} rr {rr}");
+            let (centre, floor) = if concave { (2., -4.) } else { (8., 0.) };
+            for (x, y) in [
+                (1., 1.),
+                (1.5, 1.5),
+                (1.6, 1.6),
+                (0.8, 0.8),
+                (1.2, 1.9),
+                (1.9, 1.2),
+                (0.5, 1.5),
+                (2., 2.),
+                (1.999, 1.9995),
+            ] {
+                let rho = (rr - x).hypot(rr - y);
+                let h = (4. - (rho - (rr - 2.)).powi(2)).sqrt();
+                let z = if concave { centre - h } else { centre + h };
+                let rays = [
+                    (Point3::new(x, y, 50.), -Z),
+                    (Point3::new(x, y, -10.), Z * 3.),
+                ];
+                let hits = solid_ray_distances(&topo, solid, &rays)
+                    .map_err(|e| format!("concave {concave} rr {rr} ({x}, {y}): {e}"))
+                    .unwrap();
+                check(&hits[0], &[50. - z, 50. - floor]);
+                check(&hits[1], &[floor + 10., z + 10.]);
+            }
+            // Beside the singular point but outside the patch's quadrant,
+            // where the other sheet's chart would place it, a column meets
+            // the block's top or the room's floor.
+            let (top, bottom) = if concave { (0., -4.) } else { (10., 0.) };
+            for (x, y) in [(rr + 7e-4, rr + 7e-4), (rr + 1e-5, rr + 2e-5)] {
+                let ray = [(Point3::new(x, y, 50.), -Z)];
+                let hits = solid_ray_distances(&topo, solid, &ray)
+                    .map_err(|e| format!("concave {concave} rr {rr} ({x}, {y}): {e}"))
+                    .unwrap();
+                check(&hits[0], &[50. - top, 50. - bottom]);
+            }
+            // On the axis the crossings themselves do not separate.
+            let ray = [(Point3::new(rr, rr, 50.), -Z)];
+            let err = solid_ray_distances(&topo, solid, &ray).unwrap_err();
+            assert!(
+                err.to_string().contains("line-torus contact"),
+                "concave {concave} rr {rr}: {err}"
+            );
         }
     }
 }
@@ -3548,5 +3670,332 @@ fn an_invalid_deserialized_spline_wall_is_refused_without_a_panic() {
             solid_ray_distances(&topo, solid, &ray).is_err(),
             "weights {weights}"
         );
+    }
+}
+
+#[test]
+fn spindle_patch_beside_a_singular_point_is_read_clear_of_it() {
+    use remus_math::surfaces::ToroidalSurface;
+    use std::f64::consts::FRAC_PI_2;
+    // A ring of 2e-6 under a tube of 2: the patch's lowest parallel, of
+    // radius 2e-6, lies nearer the other sheet than its tolerance of 1e-7
+    // can tell by the residual, but twenty tolerances from the singular
+    // point below it, the only place a boundary can change sheet. Rays
+    // cross the patch's own sheet only, at `z = −√(4 − (ρ − R)²)`, beside
+    // the singular point too.
+    let ring = 2e-6;
+    let t = ToroidalSurface::new(Point3::new(0., 0., 0.), ring, 2.).unwrap();
+    let (topo, solid) = iso_patch(&t, [0.4, 1.9], [-FRAC_PI_2, 0.]);
+    for (rho, u) in [
+        (1.5, 1.),
+        (0.9, 0.5),
+        (1.9, 1.8),
+        (0.6, 1.2),
+        (1e-3, 0.93),
+        (1e-4, 1.5),
+    ] {
+        let (x, y) = (rho * f64::cos(u), rho * f64::sin(u));
+        let rays = [
+            (Point3::new(x, y, 5.), -Z),
+            (Point3::new(x, y, -5.), Z * 2.),
+        ];
+        let hits = solid_ray_distances(&topo, solid, &rays).unwrap();
+        let h = (4. - (rho - ring).powi(2)).sqrt();
+        check(&hits[0], &[5. + h]);
+        check(&hits[1], &[5. - h]);
+    }
+    // Columns outside the patch's angle meet neither sheet of it.
+    let rays = [
+        (Point3::new(-1.5, 0.2, 5.), -Z),
+        (Point3::new(1.5, -0.2, 5.), -Z),
+        (Point3::new(-6e-4, -8e-4, 5.), -Z),
+    ];
+    for hit in solid_ray_distances(&topo, solid, &rays).unwrap() {
+        check(&hit, &[]);
+    }
+    // A patch whose lowest parallel passes within its tolerance of the
+    // singular point may cross to the other sheet there: near it no root
+    // is decided, away from it the same crossings hold.
+    let tight = -((5e-8 - ring) / 2.).acos();
+    let (topo, solid) = iso_patch(&t, [0.4, 1.9], [tight, 0.]);
+    for rho in [1e-3, 1e-6] {
+        let ray = [(Point3::new(rho * 0.6, rho * 0.8, 5.), -Z)];
+        let err = solid_ray_distances(&topo, solid, &ray).unwrap_err();
+        assert!(
+            err.to_string().contains("spindle torus sheet"),
+            "{rho}: {err}"
+        );
+    }
+    let ray = [(Point3::new(0.9, 1.2, 5.), -Z)];
+    let h = (4. - (1.5 - ring).powi(2)).sqrt();
+    check(
+        &solid_ray_distances(&topo, solid, &ray).unwrap()[0],
+        &[5. + h],
+    );
+    // A patch reaching both singular points within its tolerance is not
+    // read at all; one clear of both by twenty tolerances is.
+    let (topo, solid) = iso_patch(&t, [0.4, 1.9], [tight, -tight]);
+    let ray = [(Point3::new(0., 1.5, 5.), -Z)];
+    let err = solid_ray_distances(&topo, solid, &ray).unwrap_err();
+    assert!(err.to_string().contains("spindle torus sheet"), "{err}");
+    let (topo, solid) = iso_patch(&t, [0.4, 1.9], [-FRAC_PI_2, FRAC_PI_2]);
+    let h = (4. - (1.5 - ring).powi(2)).sqrt();
+    check(
+        &solid_ray_distances(&topo, solid, &ray).unwrap()[0],
+        &[5. - h, 5. + h],
+    );
+}
+
+#[test]
+fn inner_spindle_sheet_stays_distinct_beside_the_upper_pole() {
+    use remus_math::surfaces::ToroidalSurface;
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let ring = 2e-6;
+    let t = ToroidalSurface::new(Point3::new(0., 0., 0.), ring, 2.).unwrap();
+    // Start just beyond the singular parallel. Negative signed radius
+    // places this sheet at the opposite azimuth from its u parameter.
+    // Its first parallel stays twenty tolerances from the singular point.
+    let (topo, solid) = iso_patch(&t, [0.4, 1.9], [FRAC_PI_2 + ring, PI]);
+    for rho in [0.6_f64, 1.2, 1.9, 1e-3, 1e-4] {
+        let (x, y) = (-0.6 * rho, -0.8 * rho);
+        let rays = [
+            (Point3::new(x, y, 5.), -Z),
+            (Point3::new(x, y, -5.), Z),
+            (Point3::new(-x, -y, 5.), -Z),
+        ];
+        let hits = solid_ray_distances(&topo, solid, &rays).unwrap();
+        let h = (4. - (rho + ring).powi(2)).sqrt();
+        check(&hits[0], &[5. - h]);
+        check(&hits[1], &[5. + h]);
+        check(&hits[2], &[]);
+    }
+    // Starting within its tolerance of the singular point, the sheet is
+    // not named beside it.
+    let tight = ((-5e-8 - ring) / 2.).acos();
+    let (topo, solid) = iso_patch(&t, [0.4, 1.9], [tight, PI]);
+    let ray = [(Point3::new(-0.0006, -0.0008, 5.), -Z)];
+    let err = solid_ray_distances(&topo, solid, &ray).unwrap_err();
+    assert!(err.to_string().contains("spindle torus sheet"), "{err}");
+    let ray = [(Point3::new(-0.72, -0.96, 5.), -Z)];
+    let h = (4. - (1.2 + ring).powi(2)).sqrt();
+    check(
+        &solid_ray_distances(&topo, solid, &ray).unwrap()[0],
+        &[5. - h],
+    );
+}
+
+#[test]
+fn near_equal_crease_round_oblique_rays_beside_the_pole_stop_on_its_sheet() {
+    // Rays off every meridian plane, aimed at points of the patch's own
+    // sheet from 0.3 down to 1e-5 from the singular point it reaches (the
+    // block's top, the room's floor), stop there first.
+    for concave in [false, true] {
+        for rr in [2.000_001, 2.000_002] {
+            let mut topo = Topology::new();
+            let solid = crease_round(&mut topo, concave, rr);
+            let ring = rr - 2.;
+            let (centre, side): (f64, f64) = if concave { (2., -1.) } else { (8., 1.) };
+            for rho in [0.3, 0.05, 1e-3, 1e-4, 1e-5] {
+                for (turn, along) in [
+                    (1.1, Vec3::new(0.3, -0.2, -1.)),
+                    (1.25, Vec3::new(-0.25, 0.35, -1.)),
+                    (1.4, Vec3::new(0.05, 0.12, -1.)),
+                ] {
+                    let phi = turn * std::f64::consts::PI;
+                    let h = (4. - (rho - ring).powi(2)).sqrt();
+                    let p = Point3::new(
+                        rr + rho * phi.cos(),
+                        rr + rho * phi.sin(),
+                        side.mul_add(h, centre),
+                    );
+                    let unit = along.normalize().unwrap();
+                    let hits = solid_ray_distances(&topo, solid, &[(p - unit * 5., unit)])
+                        .map_err(|e| format!("concave {concave} rr {rr} {rho} {turn}: {e}"))
+                        .unwrap();
+                    let first = hits[0].first().copied();
+                    assert!(
+                        first.is_some_and(|l| (l - 5.).abs() < 1e-9),
+                        "concave {concave} rr {rr} {rho} {turn}: {hits:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn near_equal_crease_round_corner_scan_reads_every_ray() {
+    // The scan of fillet-down-the-crease-wider's no-crease clause: rays
+    // along the corner's diagonal, a round grid 24 across (and a finer one
+    // of 35) of radius 2 about it. Every ray is read, and moved, turned
+    // and scaled ten times up with the part it crosses the same faces at
+    // the same distances. Scaled ten times down, where the torus's ring
+    // comes within the edges' tolerance of its singular point, a ray is
+    // read to those crossings or refused, never answered otherwise.
+    let (s2, s3, s6) = (2f64.sqrt(), 3f64.sqrt(), 6f64.sqrt());
+    let placements = [
+        (Mat4::translation(1e3, -2e3, 5e2), 1., true),
+        (Mat4::rotation_z(0.3) * Mat4::rotation_x(-0.7), 1., true),
+        (
+            Mat4::translation(-40., 7., 3.) * Mat4::scale(10., 10., 10.),
+            10.,
+            true,
+        ),
+        (Mat4::scale(0.1, 0.1, 0.1), 0.1, false),
+    ];
+    for concave in [false, true] {
+        for rr in [2.000_001, 2.000_002] {
+            let (from, along) = if concave {
+                (
+                    Point3::new(rr + 2., rr + 2., rr + 2.),
+                    Vec3::new(-1., -1., -1.) * (1. / s3),
+                )
+            } else {
+                (
+                    Point3::new(-1., -1., 11.),
+                    Vec3::new(1., 1., -1.) * (1. / s3),
+                )
+            };
+            let across = [
+                Vec3::new(1., -1., 0.) * (1. / s2),
+                Vec3::new(1., 1., 2.) * (1. / s6),
+            ];
+            let mut rays = Vec::new();
+            for grid in [24_usize, 35] {
+                let step = |i: usize| 2. * (2. * i as f64 / (grid - 1) as f64 - 1.);
+                for i in 0..grid {
+                    for j in 0..grid {
+                        if step(i).hypot(step(j)) <= 2. {
+                            rays.push((from + across[0] * step(i) + across[1] * step(j), along));
+                        }
+                    }
+                }
+            }
+            let mut topo = Topology::new();
+            let solid = crease_round(&mut topo, concave, rr);
+            let read = solid_ray_distances(&topo, solid, &rays)
+                .map_err(|e| format!("concave {concave} rr {rr}: {e}"))
+                .unwrap();
+            assert!(read.iter().all(|hits| !hits.is_empty()), "{concave} {rr}");
+            for (m, k, every) in placements {
+                let mut topo = Topology::new();
+                let solid = crease_round(&mut topo, concave, rr);
+                transform_solid(&mut topo, solid, &m).unwrap();
+                let moved: Vec<_> = rays
+                    .iter()
+                    .map(|&(o, d)| {
+                        let p = m.mul_point(o);
+                        (p, m.mul_point(o + d) - p)
+                    })
+                    .collect();
+                // At the smallest scale a refusal must cover only its own ray.
+                let batch = if every { 64 } else { 1 };
+                let mut answered = 0_usize;
+                for (chunk, want) in moved.chunks(batch).zip(read.chunks(batch)) {
+                    let got = match solid_ray_distances(&topo, solid, chunk) {
+                        Ok(got) => got,
+                        Err(e) => {
+                            let e = e.to_string();
+                            assert!(
+                                !every && (e.contains("spindle") || e.contains("line-torus")),
+                                "concave {concave} rr {rr} scale {k}: {e}"
+                            );
+                            continue;
+                        }
+                    };
+                    assert_eq!(got.len(), chunk.len(), "{concave} {rr} {k}");
+                    answered += got.len();
+                    for (got, want) in got.iter().zip(want) {
+                        assert_eq!(
+                            got.len(),
+                            want.len(),
+                            "{concave} {rr} {k}: {got:?} {want:?}"
+                        );
+                        for (g, w) in got.iter().zip(want) {
+                            assert!(
+                                (g - k * w).abs() < 1e-9 * (1. + k * w),
+                                "{concave} {rr} {k}: {got:?} {want:?}"
+                            );
+                        }
+                    }
+                }
+                if every {
+                    assert_eq!(answered, moved.len(), "{concave} {rr} {k}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn spindle_patches_beside_a_singular_point_match_the_reference() {
+    use remus_math::surfaces::ToroidalSurface;
+    use std::f64::consts::{FRAC_PI_2, PI};
+    // Rings of a few microns under their tubes, as built, placed with a
+    // turned axis and moved far out ten times larger: patches of either
+    // sheet whose boundary keeps ten tolerances and more from the singular
+    // point it reaches toward, read along rays off every meridian aimed
+    // within 0.3, 0.01 and 0.001 tubes of that point, against an
+    // independent bisection of each sheet's own implicit.
+    let tori = [
+        ToroidalSurface::new(Point3::new(0., 0., 0.), 2e-6, 2.).unwrap(),
+        ToroidalSurface::with_axis(Point3::new(4., -6., 7.), 3e-6, 3., Vec3::new(2., -1., 3.))
+            .unwrap(),
+        ToroidalSurface::new(Point3::new(1e3, -2e3, 5e2), 2e-5, 20.).unwrap(),
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64 * 2. - 1.
+    };
+    for t in &tori {
+        let (big, small) = (t.major_radius(), t.minor_radius());
+        let height = ((small - big) * (small + big)).sqrt();
+        // (sheet, u range, v range, the singular point it reaches toward).
+        let cases = [
+            (1., [0.4, 1.9], [-FRAC_PI_2, 0.], -1.),
+            (1., [2.0, 3.5], [0.2, FRAC_PI_2], 1.),
+            (-1., [0.4, 1.9], [FRAC_PI_2 + 2. * big / small, PI], 1.),
+        ];
+        for (sheet, u, v, pole) in cases {
+            let (topo, solid) = iso_patch(t, u, v);
+            let at = t.center() + t.z_axis() * (pole * height);
+            let reach = big + small;
+            let (mut answered, mut compared) = (0, 0);
+            for aim in [0.3, 1e-2, 1e-3] {
+                for _ in 0..30 {
+                    let origin = at + Vec3::new(next(), next(), next()) * (2. * reach);
+                    let toward = at + Vec3::new(next(), next(), next()) * (aim * small);
+                    let unit = (toward - origin).normalize().unwrap();
+                    let Some(expected) =
+                        iso_patch_reference(t, sheet, u, v, origin, unit, 5. * reach)
+                    else {
+                        continue;
+                    };
+                    compared += 1;
+                    let hits = solid_ray_distances(&topo, solid, &[(origin, unit)])
+                        .map_err(|e| format!("{origin:?} {unit:?}: {e}"))
+                        .unwrap();
+                    answered += 1;
+                    assert_eq!(
+                        hits[0].len(),
+                        expected.len(),
+                        "{origin:?} {unit:?}: {hits:?} vs {expected:?}"
+                    );
+                    for (a, b) in hits[0].iter().zip(&expected) {
+                        assert!(
+                            (a - b).abs() < 1e-9 * reach,
+                            "{origin:?} {unit:?}: {hits:?} vs {expected:?}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                compared >= 60 && answered == compared,
+                "{answered} of {compared}"
+            );
+        }
     }
 }
