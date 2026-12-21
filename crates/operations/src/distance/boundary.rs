@@ -50,7 +50,10 @@ mod tests;
 ///
 /// # Errors
 /// Refuses the batch on invalid input, unresolved projection or conflicting
-/// nearest points. Supports line/circle-trimmed planes, circular cylinder
+/// nearest points, and at a point in the band of a sharp edge whose distance
+/// cannot be bounded either way (an edge whose nearest point is unresolved
+/// and which is not a trimmed ellipse or NURBS curve the band can be settled
+/// on directly, or any such edge in the browser kernel). Supports line/circle-trimmed planes, circular cylinder
 /// and cone bands, complete or circularly trimmed spheres, native ring or horn tori,
 /// and torus faces bounded by two parallels and two meridians clear of the axis,
 /// wound round that rectangle (not the rest of the torus).
@@ -126,6 +129,16 @@ fn unsupported() -> OperationsError {
         operation: "solid boundary geometry",
         reason: "no analytic minimum for this surface or trim".into(),
     }
+}
+
+/// The crease band's one refusal: a sharp edge whose box holds the query
+/// point (or that has none), whose nearest point cannot be bounded, and for
+/// which the direct test of the band settles neither way.
+fn unbounded_crease() -> OperationsError {
+    remus_check::CheckError::DistanceFailed(
+        "crease band: the distance to a sharp edge near the point is unbounded".into(),
+    )
+    .into()
 }
 
 fn unresolved() -> OperationsError {
@@ -728,6 +741,10 @@ thread_local! {
     static BAND_PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Whether the crease band's box prefilter runs on this thread (tests).
     static BAND_PREFILTER: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// An edge whose nearest point the crease band reads as unbounded, and
+    /// whether its direct settle fails too, on this thread (tests).
+    static BAND_UNBOUNDED: std::cell::Cell<(Option<EdgeId>, bool)> =
+        const { std::cell::Cell::new((None, false)) };
 }
 
 /// Point-to-edge projections the crease band has run on this thread.
@@ -749,7 +766,7 @@ impl CreaseEdges {
         rounding: f64,
     ) -> Result<bool, OperationsError> {
         for edge_id in face_edges(topo, face)? {
-            if self.in_band(topo, edge_id, p, rounding)? && self.is_crease(topo, solid, edge_id)? {
+            if self.holds(topo, solid, edge_id, p, rounding)? {
                 return Ok(true);
             }
         }
@@ -783,9 +800,7 @@ impl CreaseEdges {
         let mut root: Vec<usize> = (0..faces.len()).collect();
         for (i, &face) in faces.iter().enumerate() {
             for edge_id in face_edges(topo, face)? {
-                if !self.in_band(topo, edge_id, p, rounding)?
-                    || !self.is_crease(topo, solid, edge_id)?
-                {
+                if !self.holds(topo, solid, edge_id, p, rounding)? {
                     continue;
                 }
                 let others = self
@@ -805,16 +820,28 @@ impl CreaseEdges {
         Ok((1..faces.len()).all(|i| find(&mut root, i) == first))
     }
 
-    /// Whether `p` lies in the crease band of `edge`. The band is a length:
-    /// along the edge, the edge's effective tolerance (RFC 0004: its own
-    /// stored tolerance, or for an edge that stores none, the tube of its
-    /// larger vertex tolerance, as sewing records the gaps it closes),
-    /// never below the default linear tolerance or the query's `rounding`;
-    /// and within an end vertex's own ball, at least that vertex's
-    /// tolerance.
-    fn in_band(
+    /// Whether `p` lies in the crease band of `edge`, a crease. The band is
+    /// a length: along the edge, the edge's effective tolerance (RFC 0004:
+    /// its own stored tolerance, or for an edge that stores none, the tube
+    /// of its larger vertex tolerance, as sewing records the gaps it
+    /// closes), never below the default linear tolerance or the query's
+    /// `rounding`; and within an end vertex's own ball, at least that
+    /// vertex's tolerance.
+    ///
+    /// The cheap readings come first: an edge whose box (grown by twice the
+    /// band) misses `p` is out, then a G1 edge has no band at all, and only
+    /// then is `p` measured against the curve. Where the curve's nearest
+    /// point cannot be bounded, the band is settled on the curve directly
+    /// ([`crate::distance::point_within_edge`]); a sharp edge for which that
+    /// too settles neither way refuses the query. That refusal needs a
+    /// sharp edge whose grown box holds `p` (or that has no box): in the
+    /// browser kernel, or for a carrier the direct test does not read
+    /// (lines, circles, hyperbolas, parabolas), it rests on the nearest
+    /// point alone.
+    fn holds(
         &mut self,
         topo: &Topology,
+        solid: SolidId,
         edge_id: EdgeId,
         p: Point3,
         rounding: f64,
@@ -830,36 +857,66 @@ impl CreaseEdges {
             .linear
             .max(edge.effective_tolerance(start.tolerance().max(end.tolerance())))
             .max(rounding);
-        for vertex in [start, end] {
-            if (p - vertex.point()).length() <= vertex.tolerance().max(band) {
-                return Ok(true);
-            }
-        }
+        let at_vertex = [start, end]
+            .into_iter()
+            .any(|vertex| (p - vertex.point()).length() <= vertex.tolerance().max(band));
         // Project only onto edges whose conservative box, grown by twice
         // the band, holds `p`: any other edge lies farther than the band.
-        let bound = if let Some(bound) = self.boxes.get(&edge_id) {
-            *bound
-        } else {
-            let bound = edge_box(topo, edge_id)?;
-            self.boxes.insert(edge_id, bound);
-            bound
-        };
-        #[cfg(test)]
-        let bound = bound.filter(|_| BAND_PREFILTER.with(std::cell::Cell::get));
-        if bound.is_some_and(|aabb| !aabb.expanded(2.0 * band).contains_point(p)) {
+        if !at_vertex {
+            let bound = if let Some(bound) = self.boxes.get(&edge_id) {
+                *bound
+            } else {
+                let bound = edge_box(topo, edge_id)?;
+                self.boxes.insert(edge_id, bound);
+                bound
+            };
+            #[cfg(test)]
+            let bound = bound.filter(|_| BAND_PREFILTER.with(std::cell::Cell::get));
+            if bound.is_some_and(|aabb| !aabb.expanded(2.0 * band).contains_point(p)) {
+                return Ok(false);
+            }
+        }
+        // A smooth edge has no band, so nothing about it can refuse.
+        if !self.is_crease(topo, solid, edge_id)? {
             return Ok(false);
+        }
+        if at_vertex {
+            return Ok(true);
         }
         #[cfg(test)]
         BAND_PROJECTIONS.with(|n| n.set(n.get() + 1));
-        let distance = crate::distance::point_to_edge(topo, p, edge_id)?.distance;
+        #[cfg(test)]
+        let forced = BAND_UNBOUNDED.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let forced = (None, false);
+        let projected = if forced.0 == Some(edge_id) {
+            Err(unresolved())
+        } else {
+            crate::distance::point_to_edge(topo, p, edge_id)
+        };
         // A distance that is not a number is never within the band.
-        Ok(distance <= band)
+        if let Ok(found) = projected {
+            return Ok(found.distance <= band);
+        }
+        // The nearest point could not be bounded (it may be ambiguous far
+        // from the band). Whether `p` is within the band is a smaller
+        // question: settle it on the curve directly, and refuse only a sharp
+        // edge for which neither answer is certified.
+        let settled = if forced.0 == Some(edge_id) && forced.1 {
+            None
+        } else {
+            crate::distance::point_within_edge(topo, p, edge_id, band)?
+        };
+        settled.ok_or_else(unbounded_crease)
     }
 
     /// Whether the faces either side of `edge` meet at an angle: not G1
     /// across it, as the solid's smooth-edge query reads it (normals within
     /// about 1.4e-5 rad at three samples). That is looser than the 1e-12
     /// coincident feet are compared at; see [`solid_boundary_normals`].
+    /// An edge that reading cannot decide (fewer than three samples, or a
+    /// failed reading) is a crease, never smooth by default; so is an edge
+    /// with no two sides.
     fn is_crease(
         &mut self,
         topo: &Topology,
@@ -883,9 +940,11 @@ impl CreaseEdges {
             .as_ref()
             .and_then(|faces| faces.get(&edge))
             .map_or(&[][..], Vec::as_slice);
+        // A reading that fails, like one that cannot sample the edge, is no
+        // proof of smoothness: the edge keeps its band.
         let smooth = match *sides {
-            [face] => crate::query::self_seam_is_g1(topo, edge, face)?,
-            [a, b] => crate::query::edge_is_g1(topo, edge, a, b)?,
+            [face] => crate::query::self_seam_is_g1(topo, edge, face).unwrap_or(false),
+            [a, b] => crate::query::edge_is_g1(topo, edge, a, b).unwrap_or(false),
             _ => false,
         };
         self.crease.insert(edge, !smooth);

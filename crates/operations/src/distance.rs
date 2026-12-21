@@ -663,6 +663,141 @@ mod edge_extrema {
             Err(unresolved())
         }
     }
+
+    /// Whether some point of the curve over `[lo, hi]` lies within `band`
+    /// of `query`, settled by the same certified Bernstein nets as
+    /// [`minimum`] but without locating the minimum: `Some(true)` from a
+    /// piece's end (an attained point) whose certified distance is within
+    /// `band`, `Some(false)` once every piece's certified lower bound
+    /// clears it, and `None` when neither is settled within `budget` pieces
+    /// or the carrier has no such net here.
+    pub(super) fn within(
+        curve: &EdgeCurve,
+        query: Point3,
+        lo: f64,
+        hi: f64,
+        band: f64,
+        mut budget: usize,
+    ) -> Result<Option<bool>, CheckError> {
+        if !finite(query) || !band.is_finite() || band < 0.0 {
+            return Err(unresolved());
+        }
+        let mut stack: Vec<Vec<Control>> = Vec::new();
+        match curve {
+            EdgeCurve::NurbsCurve(c) => {
+                for span in c.degree()..c.control_points().len() {
+                    let a = lo.max(c.knots()[span]);
+                    let b = hi.min(c.knots()[span + 1]);
+                    if a < b {
+                        stack.push(extract(c, query, span, a, b));
+                    }
+                }
+            }
+            EdgeCurve::Ellipse(e) => {
+                let mut a = I::exact(lo);
+                for i in 1..=4 {
+                    let t = I::exact(f64::from(i) * 0.25);
+                    let b = (ONE - t) * I::exact(lo) + t * I::exact(hi);
+                    stack.push(arc(e, query, a, b)?);
+                    a = b;
+                }
+            }
+            EdgeCurve::Line
+            | EdgeCurve::Circle(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return Ok(None),
+        }
+        // The certified upper distance of an attained point, a homogeneous
+        // control at a piece's end.
+        let reach = |h: Control| {
+            let inv = h[3].reciprocal();
+            let mut sq = I::exact(0.0);
+            for x in &h[..3] {
+                let offset = *x * inv;
+                sq = sq + offset * offset;
+            }
+            if sq.valid() {
+                sq.1.sqrt().next_up()
+            } else {
+                f64::INFINITY
+            }
+        };
+        while let Some(mut left) = stack.pop() {
+            let Some(rest) = budget.checked_sub(1) else {
+                return Ok(None);
+            };
+            budget = rest;
+            let p = left.len() - 1;
+            if left.iter().any(|h| !h[3].valid() || h[3].0 <= 0.0) {
+                return Err(unresolved());
+            }
+            if reach(left[0]) <= band || reach(left[p]) <= band {
+                return Ok(Some(true));
+            }
+            if lower(&left)? > band {
+                continue;
+            }
+            // de Casteljau subdivision covers both closed halves exactly.
+            let mut right = vec![left[p]; p + 1];
+            for r in 1..=p {
+                for i in (r..=p).rev() {
+                    left[i] = blend(left[i - 1], left[i], HALF, HALF);
+                }
+                right[p - r] = left[p];
+            }
+            stack.extend([right, left]);
+        }
+        Ok(Some(false))
+    }
+}
+
+/// Whether `point` lies within `band` of an edge's curve over its
+/// authoritative interval, decided without locating the nearest point:
+/// `Some(true)` from a point of the curve certified within the band,
+/// `Some(false)` once certified subdivision of the curve clears it, and
+/// `None` when neither is settled within a fixed work limit, or the edge is
+/// not a trimmed ellipse or a valid positive-weight NURBS curve (any carrier
+/// in the browser kernel). The edge's vertices are not read.
+///
+/// # Errors
+/// Returns an error for missing topology or a non-finite point or band.
+pub fn point_within_edge(
+    topo: &Topology,
+    point: Point3,
+    edge_id: remus_topology::edge::EdgeId,
+    band: f64,
+) -> Result<Option<bool>, crate::OperationsError> {
+    if !point.0.iter().all(|x| x.is_finite()) || !band.is_finite() {
+        return Err(
+            remus_check::CheckError::DistanceFailed("nonfinite edge band query".into()).into(),
+        );
+    }
+    let edge = topo.edge(edge_id)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use remus_topology::edge::EdgeCurve;
+        match edge.curve() {
+            EdgeCurve::NurbsCurve(c) if edge_extrema::validate(c).is_err() => return Ok(None),
+            EdgeCurve::NurbsCurve(_) | EdgeCurve::Ellipse(_) => {}
+            EdgeCurve::Line
+            | EdgeCurve::Circle(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return Ok(None),
+        }
+        let Ok((a, b)) = crate::authoritative_edge_domain(edge, "edge band") else {
+            return Ok(None);
+        };
+        Ok(
+            edge_extrema::within(edge.curve(), point, a.min(b), a.max(b), band, 4096)
+                .ok()
+                .flatten(),
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (edge, band);
+        Ok(None)
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -918,6 +1053,81 @@ mod edge_minimum {
         .unwrap();
         let (topo, id) = fixture(EdgeCurve::NurbsCurve(c), (0.0, 1.0));
         assert!(point_to_edge(&topo, p, id).is_err());
+    }
+
+    #[test]
+    fn edge_band_is_settled_without_the_nearest_point() {
+        use super::point_within_edge;
+        let band = 1e-7;
+        let center = Point3::new(-3.0, 7.0, 2.0);
+        // In the (y, z) plane: (5 cos t, 2 sin t) about the centre, whose
+        // outward normal is along (2 cos t, 5 sin t).
+        let e = Ellipse3D::new_with_ref(
+            center,
+            Vec3::new(1.0, 0.0, 0.0),
+            5.0,
+            2.0,
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        for trim in [(0.1, 2.9), (2.9, 0.1)] {
+            let (topo, id) = fixture(EdgeCurve::Ellipse(e.clone()), trim);
+            for t in [0.37_f64, 1.3, 2.6] {
+                let n = Vec3::new(0.0, 2.0 * t.cos(), 5.0 * t.sin())
+                    .normalize()
+                    .unwrap();
+                let on = e.evaluate(t);
+                for (off, within) in [(0.0, true), (0.5, true), (-0.5, true), (2.0, false)] {
+                    let got = point_within_edge(&topo, on + n * (off * band), id, band).unwrap();
+                    assert_eq!(got, Some(within), "{trim:?} t {t} off {off}");
+                }
+            }
+            // The centre and a point past the trim's end (on the carrier).
+            for q in [center, e.evaluate(3.1)] {
+                assert_eq!(point_within_edge(&topo, q, id, band).unwrap(), Some(false));
+            }
+            // Unsettled: a far point whose arithmetic overflows.
+            let far = Point3::new(1e200, 0.0, 0.0);
+            assert!(point_to_edge(&topo, far, id).is_err());
+            assert_eq!(point_within_edge(&topo, far, id, band).unwrap(), None);
+            assert!(point_within_edge(&topo, Point3::new(f64::NAN, 0.0, 0.0), id, band).is_err());
+        }
+        // A rational quarter circle as NURBS, radius 1 about the origin.
+        let c = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+                Point3::new(0.0, 1.0, 0.0),
+            ],
+            vec![1.0, FRAC_1_SQRT_2, 1.0],
+        )
+        .unwrap();
+        let (topo, id) = fixture(EdgeCurve::NurbsCurve(c), (0.0, 1.0));
+        let on = Point3::new(0.6, 0.8, 0.0);
+        for (scale, within) in [(1.0 + 0.5 * band, true), (1.0 + 2.0 * band, false)] {
+            let q = Point3::new(0.6 * scale, 0.8 * scale, 0.0);
+            assert_eq!(point_within_edge(&topo, q, id, band).unwrap(), Some(within));
+        }
+        assert_eq!(point_within_edge(&topo, on, id, band).unwrap(), Some(true));
+        // Equidistant from the whole arc, the nearest point is anywhere; the
+        // band is still settled.
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        assert_eq!(
+            point_within_edge(&topo, origin, id, band).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            point_within_edge(&topo, origin, id, 1.0 + 1e-9).unwrap(),
+            Some(true)
+        );
+        // Lines and circles are not read here.
+        let mut topo = Topology::new();
+        let a = topo.add_vertex(Vertex::new(origin, 1e-7));
+        let b = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, 0.0), 1e-7));
+        let line = topo.add_edge(Edge::new(a, b, EdgeCurve::Line));
+        assert_eq!(point_within_edge(&topo, origin, line, band).unwrap(), None);
     }
 }
 

@@ -1088,3 +1088,95 @@ fn crease_band_boxes_edges_by_their_stored_trim() {
         }
     }
 }
+
+/// The crease band's one refusal is narrow: a sharp edge whose grown box
+/// holds the point, whose nearest point cannot be bounded and whose band
+/// the direct test cannot settle. A point clear of the edge still answers,
+/// and an edge that is G1 is never measured at all.
+#[test]
+fn crease_band_refuses_only_beside_a_sharp_edge_it_cannot_bound() {
+    let band = Tolerance::new().linear;
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let mut t = Topology::new();
+    let solid = make_box(&mut t, 2.0, 2.0, 2.0).unwrap();
+    // The top front edge, along x at y = 0, z = 2.
+    let edge = solid_edges(&t, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&id| {
+            let e = t.edge(id).unwrap();
+            [e.start(), e.end()].iter().all(|&v| {
+                let q = t.vertex(v).unwrap().point();
+                q.y() == 0.0 && q.z() == 2.0
+            })
+        })
+        .unwrap();
+    let near = Point3::new(1.0, 0.5 * band, 2.0);
+    // Three bands off, the edge's box grown by two bands misses it.
+    let beside = Point3::new(1.0, 3.0 * band, 2.0);
+    let clear = Point3::new(1.0, 1.0, 2.0);
+    let set = |forced| BAND_UNBOUNDED.with(|f| f.set(forced));
+    set((Some(edge), true));
+    let refused = solid_boundary_normals(&t, &[near], solid);
+    let refused_curvature = nearest_boundary_curvatures(&t, &[near], solid);
+    let answered = solid_boundary_normals(&t, &[beside, clear], solid);
+    // A line's band is not read directly: the nearest point stands alone.
+    set((Some(edge), false));
+    let line = solid_boundary_normals(&t, &[near], solid);
+    set((None, false));
+    for err in [
+        refused.unwrap_err(),
+        refused_curvature.unwrap_err(),
+        line.unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("crease band"), "{err}");
+    }
+    let answered = answered.unwrap();
+    normal(answered[0], up);
+    normal(answered[1], up);
+    assert_eq!(solid_boundary_normals(&t, &[near], solid).unwrap(), [None]);
+
+    // A smooth edge: the box's top front edge rounded R0.25, whose band meets
+    // the top tangentially along y = 0.25. Forced unbounded, it is never
+    // measured, so points beside it keep the top's normal.
+    let mut t = Topology::new();
+    let solid = make_box(&mut t, 2.0, 2.0, 2.0).unwrap();
+    let sharp = solid_edges(&t, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&id| {
+            let e = t.edge(id).unwrap();
+            [e.start(), e.end()].iter().all(|&v| {
+                let q = t.vertex(v).unwrap().point();
+                q.y() == 0.0 && q.z() == 2.0
+            })
+        })
+        .unwrap();
+    let rounded = crate::blend_ops::fillet_v2(&mut t, solid, &[sharp], 0.25)
+        .unwrap()
+        .solid;
+    let joins: Vec<EdgeId> = solid_edges(&t, rounded)
+        .unwrap()
+        .into_iter()
+        .filter(|&id| {
+            let e = t.edge(id).unwrap();
+            [e.start(), e.end()].iter().all(|&v| {
+                let q = t.vertex(v).unwrap().point();
+                (q.y() - 0.25).abs() < 1e-9 && (q.z() - 2.0).abs() < 1e-9
+            })
+        })
+        .collect();
+    assert_eq!(joins.len(), 1, "{joins:?}");
+    let points = [
+        Point3::new(1.0, 0.25 + 0.5 * band, 2.0),
+        Point3::new(1.0, 0.25 - 0.5 * band, 2.0),
+    ];
+    set((Some(joins[0]), true));
+    let smooth = solid_boundary_normals(&t, &points, rounded);
+    set((None, false));
+    // Beside the band's side the foot is on the band, 2e-7 rad round.
+    for n in smooth.unwrap() {
+        let n = n.unwrap();
+        assert!((n - up).length() < 1e-6, "{n:?}");
+    }
+}

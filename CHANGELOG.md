@@ -21,7 +21,9 @@ repository. The
   stored tolerance, or for an edge that stores none, its larger vertex
   tolerance, as sewing records closed gaps).
   Points farther than it from every sharp edge keep their face's normal,
-  and an edge between tangent faces is never a crease.
+  and an edge between tangent faces is never a crease. A point in the band
+  of a sharp edge whose distance cannot be bounded either way refuses with
+  a `crease band` error rather than guess.
 
 * **Behavior change for sequential fillets (#2831).** When a new fillet's
   tangent chain runs over the end of an earlier, smaller round onto another
