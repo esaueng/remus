@@ -1338,6 +1338,15 @@ New capabilities pick a module first: see [WASM module tiers](#wasm-module-tiers
 | Ledger, Markdown summary (steps, corpus per file, matrix, refusal classes, latency), committed baseline and the gate (missing keys, lost successes, new defects) | `import-qualify/src/ledger.rs` |
 | Jobs in-process (through hole against its twin, a box with nothing to edit) and the baseline's keys against the job list (tests) | `import-qualify/tests/jobs.rs` |
 
+### Native tool: lupabench-adapter (`tools/lupabench-adapter/src/`)
+| Task | File(s) |
+|------|---------|
+| The Remus adapter for lupabench (the kernel-neutral real-part qualification suite, a separate repository): answers one `lupabench/1` request from stdin on stdout | `lupabench-adapter/src/main.rs`, `lupabench-adapter/src/lib.rs` |
+| The protocol's request, history and response types, kept here from lupabench's spec (Remus does not depend on lupabench) | `lupabench-adapter/src/protocol.rs` |
+| Replay: sketch profiles (lines, arcs, circles) as planar faces on their frames, extruded and united, combined with the body so far by exact-only booleans; refusals named by stage | `lupabench-adapter/src/replay.rs` |
+| Measurement: volume, area, the box of the edges (exact for lines, circles, ellipses), counts, faces by surface kind, both validators, display mesh | `lupabench-adapter/src/measure.rs` |
+| Synthetic histories (a holed, pocketed plate; a disc on a tilted frame; unsupported and empty results) against closed forms (tests) | `lupabench-adapter/tests/replay.rs` |
+
 ## Ripple-Effect Checklists
 
 **These enums appear in `match` arms across many files. Adding a variant requires updating
