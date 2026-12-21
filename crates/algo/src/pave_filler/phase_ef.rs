@@ -837,8 +837,8 @@ fn check_edge_face_pairs(
                 }
                 // Match the level line and spline crossings used to clip
                 // the cap section in phase FF, including short chords.
+                #[cfg(not(target_arch = "wasm32"))]
                 (FaceSurface::Nurbs(_), None) => {
-                    #[cfg(not(target_arch = "wasm32"))]
                     let ruled = right_walls[face_idx].as_ref().and_then(|wall| {
                         super::ruled_crossings::profile_crossings(
                             &curve,
@@ -849,14 +849,16 @@ fn check_edge_face_pairs(
                             4.0 * tol.linear,
                         )
                     });
-                    #[cfg(target_arch = "wasm32")]
-                    let ruled = None;
                     ruled.unwrap_or_else(|| {
                         find_edge_surface_crossings(
                             &curve, start_pos, end_pos, t0, t1, surface, tol, grid,
                         )
                     })
                 }
+                #[cfg(target_arch = "wasm32")]
+                (FaceSurface::Nurbs(_), None) => find_edge_surface_crossings(
+                    &curve, start_pos, end_pos, t0, t1, surface, tol, grid,
+                ),
                 (
                     FaceSurface::Cylinder(_)
                     | FaceSurface::Cone(_)
