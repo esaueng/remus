@@ -1384,6 +1384,7 @@ pub fn exact_boolean_outcome(
                 remus_operations::OperationsError::ResizeBlend(_) => "ResizeBlend",
                 remus_operations::OperationsError::BlendCluster(_) => "BlendCluster",
                 remus_operations::OperationsError::DeleteFaces(_) => "DeleteFaces",
+                remus_operations::OperationsError::FeatureEdit(_) => "FeatureEdit",
                 remus_operations::OperationsError::ChamferTangentChainRequired { .. } => {
                     "ChamferTangentChainRequired"
                 }
