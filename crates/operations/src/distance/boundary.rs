@@ -28,11 +28,14 @@ mod tests;
 ///
 /// A crease is a band, not a line: a point within the linear tolerance
 /// (1e-7) of an edge whose two faces meet at an angle, or within the
-/// edge's own stored tolerance where that is larger, reads as the crease
+/// edge's tolerance where that is larger, reads as the crease
 /// (`None`), whichever face's foot is nearer. The band is a length, so it
 /// reads alike wherever the part lies; the query's arithmetic rounding
-/// stays its floor. Along an edge the band is the edge's own stored
-/// tolerance; a vertex's looser tolerance counts only within its own ball.
+/// stays its floor. Along an edge the band is the edge's effective
+/// tolerance (RFC 0004): its own stored tolerance where it stores one, and
+/// for an edge that stores none, the larger of its two vertex tolerances,
+/// the tube sewing records its closed gaps in. Within a vertex's ball, the
+/// band is at least that vertex's tolerance.
 /// A point farther than the band from every such edge keeps its face's
 /// normal, and an edge between tangent (G1) faces is no crease at any
 /// distance. Feet that tie on the two faces of a sharp edge read as its
@@ -803,11 +806,12 @@ impl CreaseEdges {
     }
 
     /// Whether `p` lies in the crease band of `edge`. The band is a length:
-    /// along the edge, the default linear tolerance or the edge's own
-    /// stored tolerance where that is larger; within an end vertex's own
-    /// ball, that vertex's tolerance. Never below the query's `rounding`.
-    /// A vertex's tolerance widens the band only about the vertex, so one
-    /// loose corner does not widen the whole of every edge it ends.
+    /// along the edge, the edge's effective tolerance (RFC 0004: its own
+    /// stored tolerance, or for an edge that stores none, the tube of its
+    /// larger vertex tolerance, as sewing records the gaps it closes),
+    /// never below the default linear tolerance or the query's `rounding`;
+    /// and within an end vertex's own ball, at least that vertex's
+    /// tolerance.
     fn in_band(
         &mut self,
         topo: &Topology,
@@ -821,12 +825,12 @@ impl CreaseEdges {
         if edge.start() == edge.end() && matches!(edge.curve(), EdgeCurve::Line) {
             return Ok(false);
         }
+        let (start, end) = (topo.vertex(edge.start())?, topo.vertex(edge.end())?);
         let band = Tolerance::new()
             .linear
-            .max(edge.tolerance().unwrap_or(0.0))
+            .max(edge.effective_tolerance(start.tolerance().max(end.tolerance())))
             .max(rounding);
-        for v in [edge.start(), edge.end()] {
-            let vertex = topo.vertex(v)?;
+        for vertex in [start, end] {
             if (p - vertex.point()).length() <= vertex.tolerance().max(band) {
                 return Ok(true);
             }
@@ -889,24 +893,28 @@ impl CreaseEdges {
     }
 }
 
-/// A certified conservative box of an edge's curve over its trim, or `None`
-/// where no such box is known (the edge is then always projected).
+/// A certified conservative box of an edge's curve over its stored trim, or
+/// `None` where no such box is known: an edge with no stored trim (whose
+/// range a guess from its end points could get wrong) or a curve with no
+/// certified bound. The crease band always projects onto such an edge.
 fn edge_box(topo: &Topology, edge_id: EdgeId) -> Result<Option<Aabb3>, OperationsError> {
     use remus_geometry::bounds::curve::{
         circle_arc_bounds, ellipse_arc_bounds, hyperbola_arc_bounds, line_segment_bounds,
         nurbs_curve_bounds, parabola_arc_bounds,
     };
     let edge = topo.edge(edge_id)?;
-    let start = topo.vertex(edge.start())?.point();
-    let end = topo.vertex(edge.end())?.point();
-    let (t0, t1) = edge.domain_with_endpoints(start, end);
-    let bound = match edge.curve() {
-        EdgeCurve::Line => line_segment_bounds(start, end),
-        EdgeCurve::Circle(c) => circle_arc_bounds(c, t0, t1),
-        EdgeCurve::Ellipse(e) => ellipse_arc_bounds(e, t0, t1),
-        EdgeCurve::Parabola(c) => parabola_arc_bounds(c, t0, t1),
-        EdgeCurve::Hyperbola(c) => hyperbola_arc_bounds(c, t0, t1),
-        EdgeCurve::NurbsCurve(c) => nurbs_curve_bounds(c, t0, t1),
+    let bound = match (edge.curve(), edge.trim()) {
+        // A line edge is the segment between its vertices.
+        (EdgeCurve::Line, _) => line_segment_bounds(
+            topo.vertex(edge.start())?.point(),
+            topo.vertex(edge.end())?.point(),
+        ),
+        (_, None) => return Ok(None),
+        (EdgeCurve::Circle(c), Some((t0, t1))) => circle_arc_bounds(c, t0, t1),
+        (EdgeCurve::Ellipse(e), Some((t0, t1))) => ellipse_arc_bounds(e, t0, t1),
+        (EdgeCurve::Parabola(c), Some((t0, t1))) => parabola_arc_bounds(c, t0, t1),
+        (EdgeCurve::Hyperbola(c), Some((t0, t1))) => hyperbola_arc_bounds(c, t0, t1),
+        (EdgeCurve::NurbsCurve(c), Some((t0, t1))) => nurbs_curve_bounds(c, t0, t1),
     };
     Ok(bound.is_prunable().then(|| bound.aabb()))
 }

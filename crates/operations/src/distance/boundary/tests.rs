@@ -406,10 +406,11 @@ fn crease_band_reads_tied_feet_at_sharp_edges() {
     assert!(solid_boundary_normals(&t, &p, wall).is_err());
 }
 
-/// A vertex's tolerance widens the band only within its own ball, and an
-/// edge's own stored tolerance widens it along the edge.
+/// The band along an edge is its effective tolerance (RFC 0004): an edge
+/// storing no tolerance is the tube of its larger vertex tolerance, and an
+/// edge storing its own keeps it, however loose its vertices.
 #[test]
-fn crease_band_follows_each_entity_s_own_tolerance() {
+fn crease_band_follows_each_edge_s_effective_tolerance() {
     let mut t = Topology::new();
     let s = make_box(&mut t, 4.0, 4.0, 4.0).unwrap();
     let origin = Point3::new(0.0, 0.0, 0.0);
@@ -423,18 +424,6 @@ fn crease_band_follows_each_entity_s_own_tolerance() {
         .find(|&v| t.vertex(v).unwrap().point() == origin)
         .unwrap();
     t.vertex_mut(corner).unwrap().set_tolerance(1e-3).unwrap();
-    let p = [
-        // On the y = 0 face, 5e-4 above the x-axis edge at its middle:
-        // outside the loose corner's ball.
-        Point3::new(2.0, 0.0, 5e-4),
-        // Inside the corner's ball.
-        Point3::new(5e-4, 0.0, 5e-4),
-    ];
-    let n = solid_boundary_normals(&t, &p, s).unwrap();
-    normal(n[0], Vec3::new(0.0, -1.0, 0.0));
-    assert!(n[1].is_none(), "{n:?}");
-
-    // The x-axis edge itself stores 1e-3: its band is 1e-3 along it.
     let x_edge = solid_edges(&t, s)
         .unwrap()
         .into_iter()
@@ -447,14 +436,118 @@ fn crease_band_follows_each_entity_s_own_tolerance() {
             a.y() == 0.0 && a.z() == 0.0 && b.y() == 0.0 && b.z() == 0.0
         })
         .unwrap();
+    assert!(t.edge(x_edge).unwrap().tolerance().is_none());
+    // On the y = 0 face above the x-axis edge at its middle, 2 from the
+    // loose corner: the edge stores no tolerance, so its band is the
+    // corner's 1e-3 along the whole of it.
+    let p = [
+        Point3::new(2.0, 0.0, 5e-4),
+        Point3::new(2.0, 0.0, 2e-3),
+        Point3::new(5e-4, 0.0, 5e-4),
+    ];
+    let n = solid_boundary_normals(&t, &p, s).unwrap();
+    assert!(n[0].is_none() && n[2].is_none(), "{n:?}");
+    normal(n[1], Vec3::new(0.0, -1.0, 0.0));
+
+    // The same edge storing its own 1e-7 keeps it beside the same corner;
+    // the corner's own ball still reads as the crease.
     t.edge_mut(x_edge)
         .unwrap()
-        .set_tolerance(Some(1e-3))
+        .set_tolerance(Some(1e-7))
         .unwrap();
-    let p = [Point3::new(2.0, 0.0, 5e-4), Point3::new(2.0, 0.0, 2e-3)];
     let n = solid_boundary_normals(&t, &p, s).unwrap();
-    assert!(n[0].is_none(), "{n:?}");
+    normal(n[0], Vec3::new(0.0, -1.0, 0.0));
     normal(n[1], Vec3::new(0.0, -1.0, 0.0));
+    assert!(n[2].is_none(), "{n:?}");
+}
+
+/// A body sewn from six loose quads, its top 3e-6 above the sides' tops:
+/// sewing closes the gap and records it in the merged vertices' tolerance,
+/// leaving the edges with none of their own, so each top edge's band is
+/// that tube. Points inside it read as the crease, a tie on its bisector
+/// included; points well past it read their faces' normals.
+#[test]
+fn crease_band_holds_a_sewn_gap() {
+    type Quad = ([(f64, f64, f64); 4], Vec3, f64);
+    let mut t = Topology::new();
+    let lift = 3e-6;
+    let top = 1.0 + lift;
+    let corners: [Quad; 6] = [
+        (
+            [(0., 0., 0.), (1., 0., 0.), (1., 1., 0.), (0., 1., 0.)],
+            Vec3::new(0., 0., -1.),
+            0.,
+        ),
+        (
+            [(0., 0., top), (1., 0., top), (1., 1., top), (0., 1., top)],
+            Vec3::new(0., 0., 1.),
+            top,
+        ),
+        (
+            [(0., 0., 0.), (1., 0., 0.), (1., 0., 1.), (0., 0., 1.)],
+            Vec3::new(0., -1., 0.),
+            0.,
+        ),
+        (
+            [(0., 1., 0.), (1., 1., 0.), (1., 1., 1.), (0., 1., 1.)],
+            Vec3::new(0., 1., 0.),
+            1.,
+        ),
+        (
+            [(0., 0., 0.), (0., 1., 0.), (0., 1., 1.), (0., 0., 1.)],
+            Vec3::new(-1., 0., 0.),
+            0.,
+        ),
+        (
+            [(1., 0., 0.), (1., 1., 0.), (1., 1., 1.), (1., 0., 1.)],
+            Vec3::new(1., 0., 0.),
+            1.,
+        ),
+    ];
+    let faces: Vec<FaceId> = corners
+        .iter()
+        .map(|(quad, normal, d)| {
+            use remus_topology::edge::Edge;
+            use remus_topology::vertex::Vertex;
+            use remus_topology::wire::{OrientedEdge, Wire};
+            let v: Vec<_> = quad
+                .iter()
+                .map(|&(x, y, z)| t.add_vertex(Vertex::new(Point3::new(x, y, z), 1e-7)))
+                .collect();
+            let e: Vec<_> = (0..4)
+                .map(|i| t.add_edge(Edge::new(v[i], v[(i + 1) % 4], EdgeCurve::Line)))
+                .collect();
+            let wire = Wire::new(
+                e.iter().map(|&e| OrientedEdge::new(e, true)).collect(),
+                true,
+            )
+            .unwrap();
+            let wire = t.add_wire(wire);
+            t.add_face(remus_topology::face::Face::new(
+                wire,
+                vec![],
+                FaceSurface::Plane {
+                    normal: *normal,
+                    d: *d,
+                },
+            ))
+        })
+        .collect();
+    let s = crate::sew::sew_faces(&mut t, &faces, 1e-5).unwrap();
+    let p = [
+        // The re-check's point: 5e-7 in from the front face and 3.5e-6
+        // under the top, inside the sewn tube.
+        Point3::new(0.5, 5e-7, 1.0 - 5e-7),
+        // A tie: 1e-6 from both the front face and the top.
+        Point3::new(0.5, 1e-6, top - 1e-6),
+        // Well past the tube on either face.
+        Point3::new(0.5, 1e-4, top),
+        Point3::new(0.5, 0.0, 1.0 - 1e-4),
+    ];
+    let n = solid_boundary_normals(&t, &p, s).unwrap();
+    assert!(n[0].is_none() && n[1].is_none(), "{n:?}");
+    normal(n[2], Vec3::new(0.0, 0.0, 1.0));
+    normal(n[3], Vec3::new(0.0, -1.0, 0.0));
 }
 
 /// The crease band projects only onto edges whose boxes, grown by twice the
@@ -940,5 +1033,58 @@ fn remote_arc_before_the_nearest_plane() {
             [Some([0.; 2])]
         );
         t.shell_mut(shell).unwrap().faces_mut().swap(0, 1);
+    }
+}
+
+/// The crease band's edge boxes come from the stored trim alone. An edge
+/// with no stored trim has no box (it is always projected); a trim stored
+/// descending, past a period or across the seam is boxed over every point
+/// the edge covers.
+#[test]
+fn crease_band_boxes_edges_by_their_stored_trim() {
+    use remus_math::curves::Circle3D;
+    use remus_topology::edge::Edge;
+    use remus_topology::vertex::Vertex;
+    use std::f64::consts::TAU;
+    let mut t = Topology::new();
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let c = Circle3D::new(Point3::new(1.0, 2.0, 3.0), z, 2.0).unwrap();
+    let edge = |t: &mut Topology, trim: Option<(f64, f64)>| {
+        let (t0, t1) = trim.unwrap_or((0.0, TAU));
+        let a = t.add_vertex(Vertex::new(c.evaluate(t0), 1e-7));
+        let b = t.add_vertex(Vertex::new(c.evaluate(t1), 1e-7));
+        let mut e = Edge::new(a, b, EdgeCurve::Circle(c.clone()));
+        e.set_trim(trim);
+        t.add_edge(e)
+    };
+    // No stored trim: no box, however the end points would read.
+    let bare = edge(&mut t, None);
+    assert!(edge_box(&t, bare).unwrap().is_none());
+    // A primitive's untrimmed rim is no box either.
+    let cyl = make_cylinder(&mut t, 1.0, 2.0).unwrap();
+    let rim = solid_edges(&t, cyl)
+        .unwrap()
+        .into_iter()
+        .find(|&e| matches!(t.edge(e).unwrap().curve(), EdgeCurve::Circle(_)))
+        .unwrap();
+    if t.edge(rim).unwrap().trim().is_none() {
+        assert!(edge_box(&t, rim).unwrap().is_none());
+    }
+    for trim in [
+        (1.0, 2.5),
+        (2.5, 1.0),
+        (5.0, 5.0 + TAU),
+        (5.0 + TAU, 5.0),
+        (5.0, 8.0),
+        (8.0, 5.0),
+        (-0.5, 0.5),
+    ] {
+        let id = edge(&mut t, Some(trim));
+        let aabb = edge_box(&t, id).unwrap().unwrap();
+        let (lo, hi) = (trim.0.min(trim.1), trim.0.max(trim.1));
+        for k in 0..=256 {
+            let q = c.evaluate(lo + (hi - lo) * f64::from(k) / 256.0);
+            assert!(aabb.expanded(1e-12).contains_point(q), "{trim:?}: {q:?}");
+        }
     }
 }
