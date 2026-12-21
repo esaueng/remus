@@ -395,7 +395,7 @@ fn strip_and_regrow(
         let strip_label = format!("{label} strip at scale {s}");
         let before = snapshot(&topo, body);
         let stripped = match boolean(&mut topo, BooleanOp::Cut, body, tool) {
-            Err(OperationsError::ExactOnlyUnattainable) if refuses.contains(&s) => {
+            Err(OperationsError::ExactOnlyUnattainable { .. }) if refuses.contains(&s) => {
                 assert_source_untouched(&topo, body, part, &before, &strip_label);
                 continue;
             }

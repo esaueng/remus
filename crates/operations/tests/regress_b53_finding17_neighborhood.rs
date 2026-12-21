@@ -519,7 +519,7 @@ fn b53_tangent_rim_family_is_exact_and_valid() {
                 assert!(
                     matches!(
                         refused,
-                        Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+                        Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
                     ),
                     "box{bx:?}: expected the typed refusal"
                 );

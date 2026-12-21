@@ -2343,7 +2343,7 @@ fn check_diagnostic(error: &CheckError) -> DiagnosticRecord {
 
 fn operations_diagnostic(error: &OperationsError) -> DiagnosticRecord {
     match error {
-        OperationsError::ExactOnlyUnattainable => error_diagnostic(
+        OperationsError::ExactOnlyUnattainable { .. } => error_diagnostic(
             FailureCategory::QualityRefused,
             "exact_only_unattainable",
             error.to_string(),

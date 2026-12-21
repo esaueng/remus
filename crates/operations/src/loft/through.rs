@@ -135,10 +135,10 @@ fn read_circle(topo: &Topology, id: WireId, axis: Vec3) -> Result<Circle3D, Oper
             let remus_geometry::convert::RecognizedCurve::Circle { center, radius, .. } =
                 remus_geometry::convert::recognize_curve(curve, tol.linear)
             else {
-                return Err(OperationsError::ExactOnlyUnattainable);
+                return Err(OperationsError::ExactOnlyUnattainable { cause: None });
             };
             if !full_circle_nurbs_matches(curve, center, axis, radius, tol.linear) {
-                return Err(OperationsError::ExactOnlyUnattainable);
+                return Err(OperationsError::ExactOnlyUnattainable { cause: None });
             }
             (center, radius)
         }
@@ -146,7 +146,9 @@ fn read_circle(topo: &Topology, id: WireId, axis: Vec3) -> Result<Circle3D, Oper
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Err(OperationsError::ExactOnlyUnattainable),
+        | EdgeCurve::Parabola(_) => {
+            return Err(OperationsError::ExactOnlyUnattainable { cause: None });
+        }
     };
     if !radius.is_finite() || radius <= tol.linear {
         return Err(invalid("circle radius is unresolved"));
@@ -192,7 +194,7 @@ fn read_circle(topo: &Topology, id: WireId, axis: Vec3) -> Result<Circle3D, Oper
                 angle = TAU;
                 break;
             }
-            return Err(OperationsError::ExactOnlyUnattainable);
+            return Err(OperationsError::ExactOnlyUnattainable { cause: None });
         };
         let normal = c.normal().normalize()?;
         if normal.cross(axis).length() > tol.angular {
@@ -353,7 +355,7 @@ fn band(
             };
             let budget = if i == 1 { tol.linear } else { end_budget };
             if !error.is_finite() || error > budget || delta.dot(step) <= 0.0 {
-                return Err(OperationsError::ExactOnlyUnattainable);
+                return Err(OperationsError::ExactOnlyUnattainable { cause: None });
             }
         }
     }

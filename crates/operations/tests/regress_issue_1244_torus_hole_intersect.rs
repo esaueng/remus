@@ -233,7 +233,8 @@ fn check_intersections(build: fn() -> (Topology, SolidId, SolidId), source: &str
                     assert!(
                         matches!(
                             e,
-                            OperationsError::ExactOnlyUnattainable | OperationsError::Algo(_)
+                            OperationsError::ExactOnlyUnattainable { .. }
+                                | OperationsError::Algo(_)
                         ),
                         "{what}: unexpected refusal {e:?}"
                     );

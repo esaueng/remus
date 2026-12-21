@@ -84,7 +84,7 @@ fn a_crossing_at_the_apex_is_not_a_certified_external_touch() {
         for (a, b) in [(sphere, cone), (cone, sphere)] {
             let cut = boolean_with_context(&mut topo, BooleanOp::Cut, a, b, &context);
             assert!(
-                matches!(cut, Err(OperationsError::ExactOnlyUnattainable)),
+                matches!(cut, Err(OperationsError::ExactOnlyUnattainable { .. })),
                 "{tilt} {apex_z} {a:?} {cut:?}"
             );
         }

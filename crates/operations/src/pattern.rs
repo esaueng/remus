@@ -772,17 +772,16 @@ mod tests {
     }
 
     #[test]
-    fn pattern_unresolved_material_candidates_keep_typed_refusal_and_isolation() {
-        // The gap beyond the two circumradii is smaller than the linear
-        // tolerance, so even an edge-cross axis cannot certify separation.
+    fn pattern_rods_a_hair_apart_are_certified_clear_in_isolation() {
+        // The gap beyond the two circumradii, `5e-8`, is smaller than the
+        // linear tolerance. The exact intersection once refused here; it is
+        // now proven empty (the rods' interiors do not meet), so the
+        // instances are clear, still through one isolated probe.
         let (topo, solids) = crossed_rods(std::f64::consts::FRAC_1_SQRT_2 + 5e-8);
         let before = format!("{topo:?}");
         OVERLAP_SCRATCH_CLONES.with(|count| count.set(0));
 
-        assert!(matches!(
-            refuse_material_overlap(&topo, &solids),
-            Err(crate::OperationsError::ExactOnlyUnattainable)
-        ));
+        refuse_material_overlap(&topo, &solids).unwrap();
 
         assert_eq!(OVERLAP_SCRATCH_CLONES.with(std::cell::Cell::get), 1);
         assert_eq!(format!("{topo:?}"), before, "the probe must stay isolated");

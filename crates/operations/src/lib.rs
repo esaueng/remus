@@ -358,11 +358,20 @@ pub enum OperationsError {
     /// The exact pipeline could not produce this result and the caller's
     /// fallback policy is `ExactOnly`, so the approximate path was declined
     /// (kernel operation contract; taxonomy category `quality_refused`).
+    ///
+    /// `cause` names what the exact pipeline stopped on when that is known
+    /// (the engine's own error, or the gate that refused its result). It is
+    /// diagnostic text only, kept out of the message, which stays the same
+    /// whatever the cause (callers compare it verbatim): match on the
+    /// variant, never on the cause.
     #[error(
         "exact-only policy: the exact boolean pipeline could not produce \
          this result and the approximate fallback was declined"
     )]
-    ExactOnlyUnattainable,
+    ExactOnlyUnattainable {
+        /// What the exact pipeline stopped on, when known.
+        cause: Option<String>,
+    },
 
     /// The input shape is invalid for this operation.
     #[error("invalid input: {reason}")]
@@ -735,7 +744,7 @@ impl OperationsError {
             Self::Unsupported { .. }
             | Self::BodyClassOperationUnsupported { .. }
             | Self::ChamferTangentChainRequired { .. }
-            | Self::ExactOnlyUnattainable => RefusalKind::Unsupported,
+            | Self::ExactOnlyUnattainable { .. } => RefusalKind::Unsupported,
             Self::Blend(error) => match error {
                 BlendError::InvalidInput { .. } | BlendError::SetbackMismatch { .. } => {
                     RefusalKind::InvalidInput

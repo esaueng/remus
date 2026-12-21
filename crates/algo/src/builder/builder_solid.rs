@@ -107,7 +107,9 @@ fn clean_selected_faces_tracked(
     lineage: &mut super::split_types::EdgeLineageLog,
 ) -> Result<TrackedCleanFaces, AlgoError> {
     if selected.is_empty() {
-        return Err(AlgoError::AssemblyFailed("no faces selected".into()));
+        return Err(AlgoError::AssemblyFailed(
+            crate::error::NO_FACES_SELECTED.into(),
+        ));
     }
     log::debug!("BuilderSolid: {} faces selected", selected.len());
     if std::env::var("BK_FACES").is_ok() {

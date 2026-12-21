@@ -1047,7 +1047,7 @@ pub fn resize_cylindrical_face_reblended(
         return Ok(None);
     };
     if matches!(band.form, BandForm::Freeform { .. }) && policy == ReblendPolicy::ExactOnly {
-        return Err(OperationsError::ExactOnlyUnattainable);
+        return Err(OperationsError::ExactOnlyUnattainable { cause: None });
     }
     remus_topology::transaction::run_transacted(topo, |topo| {
         reblend(topo, solid, &band, new_radius)
@@ -1118,7 +1118,7 @@ fn reblend(
         }
     }
     if band.form == BandForm::Exact && !approximated.is_empty() {
-        return Err(OperationsError::ExactOnlyUnattainable);
+        return Err(OperationsError::ExactOnlyUnattainable { cause: None });
     }
 
     // The rebuilt band must be recognized again: same form, same radius,
@@ -1171,7 +1171,7 @@ fn reblend(
         // A better-than-source rebuild is accepted and reported exact.
         (BandForm::Freeform { .. }, BandForm::Exact) => ReblendQuality::Exact,
         (BandForm::Exact, BandForm::Freeform { .. }) => {
-            return Err(OperationsError::ExactOnlyUnattainable);
+            return Err(OperationsError::ExactOnlyUnattainable { cause: None });
         }
     };
 

@@ -116,7 +116,7 @@ fn plain_boolean_refuses_instead_of_silently_approximating() {
     let before = live_counts(&topo);
     let err = boolean(&mut topo, BooleanOp::Fuse, a, b).unwrap_err();
     assert!(
-        matches!(err, OperationsError::ExactOnlyUnattainable),
+        matches!(err, OperationsError::ExactOnlyUnattainable { .. }),
         "a bare handle cannot disclose a mesh result; expected the typed refusal, got {err}"
     );
     assert_eq!(
@@ -150,7 +150,7 @@ fn plain_options_boolean_refuses_like_the_handle_entry_point() {
     )
     .unwrap_err();
     assert!(
-        matches!(err, OperationsError::ExactOnlyUnattainable),
+        matches!(err, OperationsError::ExactOnlyUnattainable { .. }),
         "deflection is not consent to approximate; got {err}"
     );
     assert_eq!(live_counts(&topo), before);
@@ -165,7 +165,7 @@ fn plain_evolution_boolean_refuses_like_the_handle_entry_point() {
     let before = live_counts(&topo);
     let err = boolean_with_evolution(&mut topo, BooleanOp::Fuse, a, b).unwrap_err();
     assert!(
-        matches!(err, OperationsError::ExactOnlyUnattainable),
+        matches!(err, OperationsError::ExactOnlyUnattainable { .. }),
         "got {err}"
     );
     assert_eq!(live_counts(&topo), before);
@@ -207,7 +207,7 @@ fn optioned_outcome_discloses_the_fallback_it_was_allowed_to_take() {
     assert!(
         matches!(
             err,
-            remus_operations::OperationsError::ExactOnlyUnattainable
+            remus_operations::OperationsError::ExactOnlyUnattainable { .. }
         ),
         "got {err}"
     );
@@ -223,7 +223,7 @@ fn fuse_solids_refuses_like_the_handle_entry_point() {
     let before = live_counts(&topo);
     let err = fuse_solids(&mut topo, &[a, b]).unwrap_err();
     assert!(
-        matches!(err, OperationsError::ExactOnlyUnattainable),
+        matches!(err, OperationsError::ExactOnlyUnattainable { .. }),
         "fuseAll returns a bare handle too; got {err}"
     );
     assert_eq!(live_counts(&topo), before);
@@ -247,14 +247,14 @@ fn compound_cut_refuses_like_the_handle_entry_point() {
         let mut guard = topo.clone();
         let err = boolean(&mut guard, BooleanOp::Cut, target, tool).unwrap_err();
         assert!(
-            matches!(err, OperationsError::ExactOnlyUnattainable),
+            matches!(err, OperationsError::ExactOnlyUnattainable { .. }),
             "fixture must still require fallback for Cut; got {err}"
         );
     }
     let before = live_counts(&topo);
     let err = compound_cut(&mut topo, target, &[tool], BooleanOptions::default()).unwrap_err();
     assert!(
-        matches!(err, OperationsError::ExactOnlyUnattainable),
+        matches!(err, OperationsError::ExactOnlyUnattainable { .. }),
         "compoundCut returns a bare handle too; got {err}"
     );
     assert_eq!(

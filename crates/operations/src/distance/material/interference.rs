@@ -47,7 +47,7 @@ pub fn direct_interference(
         let gap = solid_to_solid_distance(topo, a, b)?.distance;
         let bounds = |body: &Body<'_>| {
             Aabb3::try_from_points(body.vertices.iter().copied())
-                .ok_or(OperationsError::ExactOnlyUnattainable)
+                .ok_or(OperationsError::ExactOnlyUnattainable { cause: None })
         };
         let (x, y) = (bounds(&left)?, bounds(&right)?);
         // For straight edges these boxes enclose all the material. Disjoint
@@ -56,7 +56,7 @@ pub fn direct_interference(
             return if gap > 0.0 {
                 Ok(Some((0.0, gap)))
             } else {
-                Err(OperationsError::ExactOnlyUnattainable)
+                Err(OperationsError::ExactOnlyUnattainable { cause: None })
             };
         }
         if gap > 0.0 {
@@ -175,7 +175,7 @@ fn overlap(volume: f64) -> Result<(f64, f64), OperationsError> {
     if volume.is_finite() && volume > 0.0 {
         Ok((volume, 0.0))
     } else {
-        Err(OperationsError::ExactOnlyUnattainable)
+        Err(OperationsError::ExactOnlyUnattainable { cause: None })
     }
 }
 
@@ -196,7 +196,7 @@ fn disjoint_boundaries(
             let edge = wire
                 .edges()
                 .first()
-                .ok_or(OperationsError::ExactOnlyUnattainable)?;
+                .ok_or(OperationsError::ExactOnlyUnattainable { cause: None })?;
             let point = topo.vertex(topo.edge(edge.edge())?.start())?.point();
             if inside_polyhedron(&triangles, point)? {
                 kept.push(id);
@@ -208,7 +208,7 @@ fn disjoint_boundaries(
     }
     overlap(
         faces_signed_volume(topo, &kept, MASS_PROPERTIES_GAUSS_ORDER)
-            .ok_or(OperationsError::ExactOnlyUnattainable)?,
+            .ok_or(OperationsError::ExactOnlyUnattainable { cause: None })?,
     )
 }
 
@@ -246,7 +246,7 @@ fn ball_against(
         {
             gap = radial_gap(p, nearest.point_b, nearest.distance, ball.radius(), 0.0)?;
         } else {
-            return Err(OperationsError::ExactOnlyUnattainable);
+            return Err(OperationsError::ExactOnlyUnattainable { cause: None });
         }
     }
     Ok((gap >= 0.0).then_some((0.0, gap)))
@@ -293,7 +293,7 @@ fn cylinder_gap(body: &Body<'_>, ball: &SphericalSurface) -> Result<Option<f64>,
         .fold(f64::NEG_INFINITY, f64::max);
     if p.0[i] < lo || p.0[i] > hi {
         let power = sphere_power_at(p, center, Vec3::new(0., 0., 0.), c.radius())
-            .ok_or(OperationsError::ExactOnlyUnattainable)?;
+            .ok_or(OperationsError::ExactOnlyUnattainable { cause: None })?;
         if power > 0.0 {
             // The closest point is on the circular rim. Neither the
             // infinite wall nor the cap plane certifies this contact.
@@ -332,14 +332,14 @@ fn radial_gap(
     let radius = large + small;
     let tail = small - (radius - large);
     let power = sphere_power_at(p, q, Vec3::new(0., 0., 0.), radius)
-        .ok_or(OperationsError::ExactOnlyUnattainable)?;
+        .ok_or(OperationsError::ExactOnlyUnattainable { cause: None })?;
     let residual = (-2.0 * radius).mul_add(tail, power) - tail * tail;
     if tail != 0.0 && residual.abs() <= 8.0 * f64::EPSILON * power.abs() {
-        return Err(OperationsError::ExactOnlyUnattainable);
+        return Err(OperationsError::ExactOnlyUnattainable { cause: None });
     }
     let gap = residual / (distance + radius);
     if !gap.is_finite() || (gap == 0.0 && residual != 0.0) {
-        return Err(OperationsError::ExactOnlyUnattainable);
+        return Err(OperationsError::ExactOnlyUnattainable { cause: None });
     }
     Ok(gap)
 }
@@ -348,7 +348,7 @@ fn balls(a: &SphericalSurface, b: &SphericalSurface) -> Result<(f64, f64), Opera
     let delta = a.center() - b.center();
     let d = delta.x().hypot(delta.y()).hypot(delta.z());
     if !d.is_finite() {
-        return Err(OperationsError::ExactOnlyUnattainable);
+        return Err(OperationsError::ExactOnlyUnattainable { cause: None });
     }
     let large = a.radius().max(b.radius());
     let small = a.radius().min(b.radius());

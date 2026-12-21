@@ -1077,7 +1077,7 @@ fn classify_refusal(e: &OperationsError) -> RefusalClass {
         RefusalClass::Empty
     } else if matches!(
         e,
-        OperationsError::ExactOnlyUnattainable
+        OperationsError::ExactOnlyUnattainable { .. }
             | OperationsError::NonManifoldResult
             | OperationsError::Unsupported { .. }
             | OperationsError::BodyClassOperationUnsupported { .. }

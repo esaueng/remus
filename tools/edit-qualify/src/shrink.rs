@@ -634,7 +634,7 @@ impl Skeleton<'_> {
                     fragment(refusal.cause.as_deref())
                 ),
                 "ambiguous_rim_chamfer" => "    assert!(matches!(&error, OperationsError::AmbiguousRimChamfer(_)), \"{error}\");".to_owned(),
-                "exact_only_unattainable" => "    assert!(matches!(&error, OperationsError::ExactOnlyUnattainable), \"{error}\");".to_owned(),
+                "exact_only_unattainable" => "    assert!(matches!(&error, OperationsError::ExactOnlyUnattainable { .. }), \"{error}\");".to_owned(),
                 code => {
                     let fallback = if row.step_op.as_deref() == Some("blend_radius") {
                         "remus_operations::resize_blend::resize_blend_failure_code(other)"

@@ -217,7 +217,7 @@ fn tangent_opening_fails_closed_without_changing_operands() {
                 exact_cut(&mut topo, block, cone).expect_err("pinched opening must not be Exact");
             assert!(matches!(
                 error,
-                remus_operations::OperationsError::ExactOnlyUnattainable
+                remus_operations::OperationsError::ExactOnlyUnattainable { .. }
             ));
         }
     }
@@ -229,7 +229,7 @@ fn unsupported_apex_plane_crossing_stays_fail_closed() {
         let (mut topo, block, cone) = operands(up, 0.0, 0.0, &Mat4::identity());
         assert!(matches!(
             exact_cut(&mut topo, block, cone),
-            Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+            Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
         ));
     }
 }

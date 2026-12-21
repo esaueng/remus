@@ -117,7 +117,9 @@ fn complete_equal_frustum_fuse_accepts_and_refuses_the_declared_matrix_atomicall
                         assert!(
                             matches!(
                                 result,
-                                Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+                                Err(
+                                    remus_operations::OperationsError::ExactOnlyUnattainable { .. }
+                                )
                             ),
                             "{label}: {result:?}"
                         );

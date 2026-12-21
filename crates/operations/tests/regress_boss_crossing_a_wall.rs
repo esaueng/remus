@@ -300,7 +300,7 @@ fn a_tangent_boss_is_never_silently_dropped() {
             assert!(
                 matches!(
                     outcome,
-                    Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+                    Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
                 ),
                 "cut of a tangent boss must be refused as zero-thickness, got {outcome:?}"
             );
@@ -344,7 +344,7 @@ fn tangent_boundary_is_stable_across_scale() {
                     assert!(
                         matches!(
                             outcome,
-                            Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+                            Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
                         ),
                         "{what}: a zero-thickness cut must be refused, got {outcome:?}"
                     );

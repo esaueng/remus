@@ -1089,7 +1089,7 @@ fn cut_thread_at(
         let held = match boolean(topo, BooleanOp::Intersect, solid, check) {
             Ok(common) => crate::measure::solid_volume(topo, common, 1e-3 * radius)?,
             Err(OperationsError::EmptyResult { .. }) => 0.0,
-            Err(OperationsError::ExactOnlyUnattainable) => {
+            Err(OperationsError::ExactOnlyUnattainable { .. }) => {
                 return Err(ThreadError::refused(
                     ThreadRefusal::FeaturesInThreadRegion,
                     "the thread band could not be proven free of holes, slots or other features",

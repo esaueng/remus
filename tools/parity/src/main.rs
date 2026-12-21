@@ -279,7 +279,7 @@ fn ops_disclosure(operation: &str, index: usize, error: &OperationsError) -> Val
     use remus_math::diagnostic::ToDiagnostic;
     let message = error.to_string();
     let error_value = match error {
-        OperationsError::ExactOnlyUnattainable => serde_json::json!({
+        OperationsError::ExactOnlyUnattainable { .. } => serde_json::json!({
             "code": "operation_failed",
             "category": "quality_refused",
             "message": message,

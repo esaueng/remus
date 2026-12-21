@@ -440,7 +440,7 @@ fn a_cutter_tangent_to_both_wall_faces_is_exact_or_refused() {
                 let body = shelled_box(&mut topo, s);
                 let tool = cylinder_at(&mut topo, s, 1.0, MID_WALL, span.0, span.1);
                 let result = match boolean(&mut topo, op, body, tool) {
-                    Err(OperationsError::ExactOnlyUnattainable) => continue,
+                    Err(OperationsError::ExactOnlyUnattainable { .. }) => continue,
                     Err(other) => panic!("{what}: untyped refusal {other}"),
                     Ok(result) => result,
                 };
@@ -525,7 +525,7 @@ fn a_cutter_tangent_to_the_outline_that_crosses_the_opening_is_refused() {
                     let tool = cylinder_at(&mut topo, s, r, (cx, 50.0), span.0, span.1);
                     let refusal = boolean(&mut topo, op, body, tool);
                     assert!(
-                        matches!(refusal, Err(OperationsError::ExactOnlyUnattainable)),
+                        matches!(refusal, Err(OperationsError::ExactOnlyUnattainable { .. })),
                         "{what}: {refusal:?}"
                     );
                 }
@@ -1107,7 +1107,7 @@ fn an_eccentric_section_past_a_hole_edge_is_exact_or_refused() {
                     Ok(result) => {
                         assert_eccentric_exact(&topo, result, volume, s, (a, op), &what);
                     }
-                    Err(OperationsError::ExactOnlyUnattainable) => {
+                    Err(OperationsError::ExactOnlyUnattainable { .. }) => {
                         assert!(depth < 10.0 * tol, "{what}: refused at depth {depth:e}");
                     }
                     Err(other) => panic!("{what}: untyped refusal {other}"),
@@ -1173,7 +1173,7 @@ fn assert_b265_exact_or_refused(
 ) {
     let result = match result {
         Ok(result) => result,
-        Err(OperationsError::ExactOnlyUnattainable) if s < 0.01 => return,
+        Err(OperationsError::ExactOnlyUnattainable { .. }) if s < 0.01 => return,
         Err(other) => panic!("{what}: {other}"),
     };
     let faces = solid_faces(topo, result).unwrap();
@@ -1515,7 +1515,7 @@ fn a_needle_through_a_slot_corner_is_refused_by_name() {
                 );
                 assert_mesh_geometry(&topo, result, volume, 1e-4, &[], &what);
             }
-            Err(OperationsError::ExactOnlyUnattainable) => {}
+            Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
             Err(other) => panic!("{what}: untyped refusal {other}"),
         }
         let mut topo = Topology::new();
@@ -1595,7 +1595,7 @@ fn a_cutter_in_the_plane_of_the_inner_wall_is_exact_or_refused() {
                         assert_exact(&topo, result, volume * s.powi(3), s, 1, &what);
                         assert_groove(&topo, result, s, r, through_the_floor, &what);
                     }
-                    Err(OperationsError::ExactOnlyUnattainable) => {
+                    Err(OperationsError::ExactOnlyUnattainable { .. }) => {
                         assert!(through_the_floor && !pinned, "{what}: refused");
                     }
                     Err(other) => panic!("{what}: untyped refusal {other}"),
@@ -1774,7 +1774,7 @@ fn hold_to_the_bar(
             }
             Outcome::Exact
         }
-        Err(OperationsError::ExactOnlyUnattainable) => {
+        Err(OperationsError::ExactOnlyUnattainable { .. }) => {
             let mut topo = Topology::new();
             let (plate, tool) = bodies(&mut topo);
             let algo_op = match op {

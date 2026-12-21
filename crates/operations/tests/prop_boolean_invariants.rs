@@ -271,7 +271,7 @@ fn classify_refusal(e: &OperationsError) -> bool {
         e,
         OperationsError::EmptyResult { .. }
             | OperationsError::NonManifoldResult
-            | OperationsError::ExactOnlyUnattainable
+            | OperationsError::ExactOnlyUnattainable { .. }
             | OperationsError::Unsupported { .. }
             | OperationsError::BodyClassOperationUnsupported { .. }
             | OperationsError::BodyClassMeasureMismatch { .. }
@@ -2762,7 +2762,7 @@ fn wrong_success_is_not_hidden_by_sibling_refusals() {
                 quality: BooleanQuality::Exact,
             })
         } else {
-            Err(OperationsError::ExactOnlyUnattainable)
+            Err(OperationsError::ExactOnlyUnattainable { cause: None })
         }
     });
     assert!(matches!(outcome, Outcome::Incorrect));
@@ -3439,7 +3439,7 @@ fn b26_finding13_spheretorus_smallscale_refuses_cleanly() {
                 topo.num_solids(),
             ];
             match exact_boolean(&mut topo, op, a, b) {
-                Err(OperationsError::ExactOnlyUnattainable) => {}
+                Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
                 other => panic!("{label}: expected a typed refusal, got {other:?}"),
             }
             let after = [

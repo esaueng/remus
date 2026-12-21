@@ -191,7 +191,7 @@ fn check_fixture(scale: f64, placed: bool, swapped: bool, cell: Cell) {
         // back; an exact result there must pass every check below.
         Err(error) if cell == Cell::FarScale => {
             assert!(
-                matches!(error, OperationsError::ExactOnlyUnattainable),
+                matches!(error, OperationsError::ExactOnlyUnattainable { .. }),
                 "{label}: {error:?}"
             );
             assert_eq!(topology_counts(&topo), counts, "{label}: rollback");

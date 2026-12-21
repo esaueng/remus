@@ -914,7 +914,7 @@ fn cone_tip_common_part_as_an_operand_is_refused() {
                 assert!(
                     matches!(
                         refused,
-                        Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+                        Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
                     ),
                     "{op:?} with the box at {origin:?}: {:?}",
                     refused.map(|out| mass_properties(&topo, out.solid).map(|m| m.mass))
@@ -993,7 +993,7 @@ fn cone_tip_common_part_takes_no_early_exact_route() {
             common_compound,
             across_compound
         ),
-        Err(OperationsError::ExactOnlyUnattainable)
+        Err(OperationsError::ExactOnlyUnattainable { .. })
     ));
     let clear = boolean_compound_regions(
         &mut topo,
@@ -1021,7 +1021,7 @@ fn cone_tip_common_part_takes_no_early_exact_route() {
     for op in [BooleanOp::Cut, BooleanOp::Fuse, BooleanOp::Intersect] {
         let refused = boolean_with_context(&mut topo, op, common, across, &ctx);
         assert!(
-            matches!(refused, Err(OperationsError::ExactOnlyUnattainable)),
+            matches!(refused, Err(OperationsError::ExactOnlyUnattainable { .. })),
             "store-local {op:?}: {:?}",
             refused.map(|out| mass_properties(&topo, out.solid).map(|m| m.mass))
         );
@@ -1040,7 +1040,7 @@ fn cone_tip_common_part_takes_no_early_exact_route() {
     let taken = routes(&performance::drain());
     performance::configure(None);
     assert!(
-        matches!(fused, Err(OperationsError::ExactOnlyUnattainable)),
+        matches!(fused, Err(OperationsError::ExactOnlyUnattainable { .. })),
         "fuse_solids: {:?}",
         fused.map(|solid| mass_properties(&topo, solid).map(|m| m.mass))
     );

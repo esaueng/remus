@@ -183,7 +183,9 @@ fn outcome(
 ) -> String {
     let solid = match result {
         Ok(solid) => solid,
-        Err(OperationsError::ExactOnlyUnattainable) => return "refused(exact-only)".to_owned(),
+        Err(OperationsError::ExactOnlyUnattainable { .. }) => {
+            return "refused(exact-only)".to_owned();
+        }
         Err(other) => {
             let text = other.to_string();
             return format!("refused({})", text.split(':').next().unwrap_or(&text));

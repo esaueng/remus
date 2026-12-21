@@ -173,7 +173,7 @@ fn validate_loft_result(topo: &Topology, solid: SolidId) -> Result<(), crate::Op
     if report.is_valid() {
         Ok(())
     } else {
-        Err(crate::OperationsError::ExactOnlyUnattainable)
+        Err(crate::OperationsError::ExactOnlyUnattainable { cause: None })
     }
 }
 

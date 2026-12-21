@@ -187,7 +187,7 @@ fn exact_or_refused(
         let result = boolean_with_context(&mut case.topo, op, case.blank, tool, &exact());
         let solid = match result {
             Ok(result) => result.solid,
-            Err(OperationsError::ExactOnlyUnattainable) => continue,
+            Err(OperationsError::ExactOnlyUnattainable { .. }) => continue,
             Err(e) => panic!("{label}: {e:?}"),
         };
         let probe = case.at(a, b, 1.5);
@@ -473,7 +473,7 @@ fn approximate_results_are_closed_and_measured_where_they_stand() {
                     let before = format!("{:?}", case.topo.to_image());
                     match boolean_with_context(&mut case.topo, op, a, b, &exact()) {
                         Ok(result) => assert_eq!(result.quality, BooleanQuality::Exact, "{label}"),
-                        Err(OperationsError::ExactOnlyUnattainable) => assert_eq!(
+                        Err(OperationsError::ExactOnlyUnattainable { .. }) => assert_eq!(
                             format!("{:?}", case.topo.to_image()),
                             before,
                             "{label}: exact-only refusal changed the arena"

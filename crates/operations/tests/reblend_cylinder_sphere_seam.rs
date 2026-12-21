@@ -469,7 +469,7 @@ fn exact_only_refuses_the_approximate_rebuild_and_restores_the_arena() {
         resize_cylindrical_face_reblended(&mut topo, filleted, wall, 7.0, ReblendPolicy::ExactOnly)
             .unwrap_err();
     assert!(
-        matches!(error, OperationsError::ExactOnlyUnattainable),
+        matches!(error, OperationsError::ExactOnlyUnattainable { .. }),
         "{error:?}"
     );
     assert_eq!(census(&topo), before);
@@ -500,7 +500,7 @@ fn a_failing_rebuild_rolls_back_every_step() {
     )
     .unwrap_err();
     assert!(
-        !matches!(error, OperationsError::ExactOnlyUnattainable),
+        !matches!(error, OperationsError::ExactOnlyUnattainable { .. }),
         "{error:?}"
     );
     assert_eq!(census(&topo), before);

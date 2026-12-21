@@ -125,6 +125,28 @@ impl Atom {
         }
     }
 
+    /// The L1 magnitude of the atom's point or centre plus its radii: the
+    /// size of the world coordinates a reading of it rounds.
+    fn world(&self) -> f64 {
+        match *self {
+            Self::Point(p) => magnitude(p),
+            Self::Circle { center, radius, .. } | Self::Ball { center, radius } => {
+                magnitude(center) + radius
+            }
+            Self::Ellipse {
+                center,
+                major,
+                minor,
+            } => magnitude(center) + major.length() + minor.length(),
+            Self::Torus {
+                center,
+                major,
+                minor,
+                ..
+            } => magnitude(center) + major + minor,
+        }
+    }
+
     /// A point of the atom where `n · x` is greatest (any one on a tie).
     fn support_point(&self, n: Vec3) -> Point3 {
         // The unit part of `n` square to `k`, or some unit vector square to
@@ -290,6 +312,14 @@ struct Hull {
     /// largest stated vertex or edge tolerance, or measured distance of a
     /// face's stored boundary from its carrier (see [`Hull::of`]).
     uncertainty: f64,
+    /// The measured part of `uncertainty`: how far the stored boundary lies
+    /// from its carriers (vertices, circles and plane junctions), without
+    /// the tolerances the entities state.
+    measured: f64,
+    /// A bound on the world magnitudes `measured` was read at (carrier
+    /// scales plus the L1 magnitudes and radii of the atoms): its rounding
+    /// is at most `ROUNDING` times this.
+    world: f64,
 }
 
 fn push_unique<T: PartialEq>(items: &mut Vec<T>, item: T, cap: usize) {
@@ -369,14 +399,18 @@ impl Hull {
                 FaceSurface::Nurbs(_) => return None,
             }
             widen(
-                &mut hull.uncertainty,
+                &mut hull.measured,
                 face_deviation(topo, fid, surface, &mut uses)?,
             )?;
+            if let Some(scale) = carrier_scale(surface) {
+                widen(&mut hull.world, scale)?;
+            }
             if hull.atoms.len() > MAX_ATOMS {
                 return None;
             }
         }
-        plane_junctions(&mut uses, &mut hull.uncertainty)?;
+        plane_junctions(&mut uses, &mut hull.measured)?;
+        widen(&mut hull.uncertainty, hull.measured)?;
         // Each vertex once (an edge list names every vertex at least twice).
         for vid in remus_topology::explorer::solid_vertices(topo, solid).ok()? {
             let vertex = topo.vertex(vid).ok()?;
@@ -435,6 +469,9 @@ impl Hull {
                 return None;
             }
         }
+        let reach = hull.atoms.iter().map(Atom::world).fold(0.0, f64::max);
+        let carriers = hull.world;
+        widen(&mut hull.world, carriers + reach)?;
         // Atoms are not deduplicated: a repeated one costs a reading, never
         // a wrong bound, where a search for repeats would cost the square
         // of the boundary.
@@ -632,6 +669,139 @@ pub(in crate::boolean) fn interiors_disjoint(
         || [(a, &hull_b), (b, &hull_a)]
             .into_iter()
             .any(|(body, other)| inside_a_spherical_cavity(topo, body, other, clearance))
+}
+
+/// Whether the interiors of `a` and `b` are certified to meet by no more
+/// than the rounding of the reading: the same certificates as
+/// [`interiors_disjoint`], with the gap allowed down to minus that rounding
+/// rather than past a positive margin, so operands that touch at a point,
+/// along a line or across a face, as stored, are read as having disjoint
+/// interiors. The rounding allowed is `ROUNDING` times the configuration's
+/// extent and its distance from the world origin, which bounds how far
+/// placing the operands rounded a contact into them. The stored boundaries
+/// are charged their measured deviation from their carriers, but not the
+/// tolerances their entities state: a stated tolerance permits a contact to
+/// be read within it, it does not move the carriers. Shared material past
+/// the rounding allowed, which is at most `envelope` (a slab `5e-9` deep
+/// on a unit part at the origin, a ball sunk `1e-6` into a box), is never
+/// certified, and nothing is where the rounding allowed passes
+/// `envelope` (a configuration so far from the origin that its coordinates'
+/// spacing hides material the caller's tolerance must see).
+pub(in crate::boolean) fn interiors_meet_within_rounding(
+    topo: &Topology,
+    a: SolidId,
+    b: SolidId,
+    envelope: f64,
+) -> bool {
+    if a == b || !(envelope.is_finite() && envelope >= 0.0) {
+        return false;
+    }
+    let (Some(hull_a), Some(hull_b)) = (Hull::of(topo, a), Hull::of(topo, b)) else {
+        return false;
+    };
+    let o = hull_a.middle();
+    let allowance = ROUNDING * (hull_a.extent(o) + hull_b.extent(o) + magnitude(o));
+    // Each certificate takes its own rounding off the gap, and each measured
+    // deviation carries the rounding of its own reading: allow both back
+    // once more as the contact's own.
+    let permitted = ROUNDING * (hull_a.world + hull_b.world) + 2.0 * allowance;
+    let clearance = hull_a.measured + hull_b.measured - permitted;
+    if !(clearance.is_finite() && permitted <= envelope) {
+        return false;
+    }
+    separated_by_a_plane(&hull_a, &hull_b, clearance)
+        || [(a, &hull_b), (b, &hull_a)]
+            .into_iter()
+            .any(|(body, other)| clear_of_torus(topo, body, other, clearance))
+        || [(a, &hull_b), (b, &hull_a)]
+            .into_iter()
+            .any(|(body, other)| inside_a_spherical_cavity(topo, body, other, clearance))
+}
+
+/// Whether `a` is certified to lie inside `b`, but for the rounding of the
+/// reading, where `b` is a convex polyhedron: one shell of planar faces,
+/// every atom of its boundary on the inner side of every face's plane
+/// (within the rounding and its measured deviation), so its material is
+/// exactly the intersection of those half-spaces. A closed solid whose
+/// boundary lies in that convex set and on its planes is the whole set.
+/// `a`'s hull, widened by its measured deviation, must then reach past no
+/// plane by more than the rounding, and that rounding must stay within
+/// `envelope`. A ball touching a box face from inside is certified; one
+/// poking `5e-9` out of it is not, nor a box poking `1e-6` out of another
+/// `10¹⁰` from the origin, where the rounding passes the envelope.
+pub(in crate::boolean) fn inside_within_rounding(
+    topo: &Topology,
+    a: SolidId,
+    b: SolidId,
+    envelope: f64,
+) -> bool {
+    if a == b || !(envelope.is_finite() && envelope >= 0.0) {
+        return false;
+    }
+    let Ok(solid) = topo.solid(b) else {
+        return false;
+    };
+    if !solid.inner_shells().is_empty() {
+        return false;
+    }
+    let Ok(faces) = remus_topology::explorer::solid_faces(topo, b) else {
+        return false;
+    };
+    let mut planes: Vec<(Vec3, f64)> = Vec::new();
+    for fid in faces {
+        let Ok(face) = topo.face(fid) else {
+            return false;
+        };
+        let FaceSurface::Plane { normal, d } = face.surface() else {
+            return false;
+        };
+        // The outward plane: `b`'s material lies where `n · x <= d`.
+        let plane = if face.is_reversed() {
+            (-*normal, -*d)
+        } else {
+            (*normal, *d)
+        };
+        if !planes.contains(&plane) {
+            // A plane left out would widen the half-space intersection past
+            // `b`: refuse rather than read fewer planes.
+            if planes.len() >= MAX_ATOMS {
+                return false;
+            }
+            planes.push(plane);
+        }
+    }
+    let (Some(hull_a), Some(hull_b)) = (Hull::of(topo, a), Hull::of(topo, b)) else {
+        return false;
+    };
+    let o = hull_b.middle();
+    let rounding = ROUNDING * (hull_a.extent(o) + hull_b.extent(o) + magnitude(o));
+    if planes.is_empty() || !(rounding.is_finite() && 2.0 * rounding <= envelope) {
+        return false;
+    }
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    planes.into_iter().all(|(n, d)| {
+        let length = n.length();
+        if !(length.is_finite() && (0.5..=2.0).contains(&length)) {
+            return false;
+        }
+        // The plane's offset from the local origin.
+        let c = d - n.dot(o - origin);
+        let reach = rounding + ROUNDING * d.abs();
+        // Each plane's allowance, as a distance, stays within the envelope.
+        if reach.is_nan() || reach > envelope * length {
+            return false;
+        }
+        // `b`'s whole boundary on the face's inner side, within the
+        // rounding and its own deviation of the plane; and `b` not flat
+        // along `n` within that band, where the face's orientation alone
+        // would decide which side is material.
+        let within_b = reach + hull_b.measured * length;
+        if !(hull_b.support(n, o) - c <= within_b && hull_b.support(-n, o) + c > within_b) {
+            return false;
+        }
+        let past = (hull_a.support(n, o) - c) / length;
+        past.is_finite() && past + hull_a.measured <= reach / length
+    })
 }
 
 /// What a direction `n` proves beyond `clearance`: the gap
@@ -966,8 +1136,10 @@ fn separated_by_a_plane(a: &Hull, b: &Hull, clearance: f64) -> bool {
     };
     match distance_iteration(&difference, start, &gap) {
         Distance::Separated => return true,
-        Distance::Overlapping => return false,
-        Distance::Unknown => {}
+        // Hulls that touch enclose the origin within the iteration's
+        // rounding; only a positive clearance makes that conclusive.
+        Distance::Overlapping if clearance >= 0.0 => return false,
+        Distance::Overlapping | Distance::Unknown => {}
     }
     let mut scored: Vec<(f64, Vec3)> = Vec::new();
     for n in candidate_directions(a, b, SUPPORT_BUDGET / cost.max(1)) {
@@ -1138,7 +1310,7 @@ fn inside_a_spherical_cavity(topo: &Topology, body: SolidId, other: &Hull, clear
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use super::interiors_disjoint;
+    use super::{inside_within_rounding, interiors_disjoint};
     use crate::primitives::{make_box, make_cylinder, make_sphere, make_torus};
     use crate::transform::transform_solid;
     use remus_math::mat::Mat4;
@@ -1428,5 +1600,116 @@ mod tests {
                 .any(|a| matches!(a, super::Atom::Circle { .. }))
         );
         assert_eq!(both(&topo, cap, slab), [false; 2]);
+    }
+
+    /// The convex-tool certificate's envelope: a sixteenth of `TOL`.
+    const ENVELOPE: f64 = TOL / 16.0;
+
+    /// Stores every face of `solid` the predicate picks as its reversed
+    /// twin: the plane `(−n, −d)` with the face flagged reversed, the same
+    /// material read the other way round.
+    fn store_reversed(
+        topo: &mut Topology,
+        solid: SolidId,
+        pick: impl Fn(remus_math::vec::Vec3) -> bool,
+    ) {
+        use remus_topology::face::FaceSurface;
+        for fid in remus_topology::explorer::solid_faces(topo, solid).unwrap() {
+            let FaceSurface::Plane { normal, d } = topo.face(fid).unwrap().surface().clone() else {
+                panic!("a box has planar faces");
+            };
+            if !pick(normal) {
+                continue;
+            }
+            let face = topo.face_mut(fid).unwrap();
+            face.set_surface(FaceSurface::Plane {
+                normal: -normal,
+                d: -d,
+            });
+            face.set_reversed(true);
+        }
+    }
+
+    /// A box inside a box, touching its wall from inside, and poking
+    /// `1e-6` out of it, with the tool's faces stored as built or every one
+    /// reversed: each face's material side is read from its orientation, so
+    /// the answers are the same either way.
+    #[test]
+    fn convex_tool_reads_each_face_by_its_orientation() {
+        for reversed in [false, true] {
+            let mut topo = Topology::new();
+            let tool = placed_box(&mut topo, [4.0; 3], [0.0; 3]);
+            if reversed {
+                store_reversed(&mut topo, tool, |_| true);
+            }
+            let inner = placed_box(&mut topo, [1.0; 3], [1.0; 3]);
+            let touching = placed_box(&mut topo, [1.0; 3], [3.0, 1.0, 1.0]);
+            let poking = placed_box(&mut topo, [1.0; 3], [3.0 + 1e-6, 1.0, 1.0]);
+            assert!(inside_within_rounding(&topo, inner, tool, ENVELOPE));
+            assert!(inside_within_rounding(&topo, touching, tool, ENVELOPE));
+            assert!(!inside_within_rounding(&topo, poking, tool, ENVELOPE));
+        }
+    }
+
+    /// The review's witness: a tool `1e-15` thick, flat within the
+    /// rounding, its bottom face stored reversed. Reading the material side
+    /// of each plane from where the tool lies once took the bottom face's
+    /// material as `z ≤ 0`, so a unit box below the slab, outside it but
+    /// for the shared face, was certified inside. A tool flat along a
+    /// face's normal is now never read.
+    #[test]
+    fn a_tool_flat_within_the_rounding_is_never_read() {
+        for reversed in [false, true] {
+            let mut topo = Topology::new();
+            let tool = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+            transform_solid(&mut topo, tool, &Mat4::scale(1.0, 1.0, 1e-15)).unwrap();
+            if reversed {
+                store_reversed(&mut topo, tool, |n| n.z() < -0.5);
+            }
+            let below = placed_box(&mut topo, [1.0; 3], [0.0, 0.0, -1.0]);
+            assert!(
+                !inside_within_rounding(&topo, below, tool, ENVELOPE),
+                "reversed {reversed}"
+            );
+        }
+    }
+
+    /// Points spread over a sphere of radius 10 (a Fibonacci lattice).
+    fn sphere_points(n: usize) -> Vec<Point3> {
+        let golden = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+        (0..n)
+            .map(|i| {
+                #[allow(clippy::cast_precision_loss)]
+                let (i, n) = (i as f64, n as f64);
+                let z = 1.0 - 2.0 * (i + 0.5) / n;
+                let r = (1.0 - z * z).sqrt();
+                let a = golden * i;
+                Point3::new(10.0 * r * a.cos(), 10.0 * r * a.sin(), 10.0 * z)
+            })
+            .collect()
+    }
+
+    /// The review's witness: a triangulated convex tool with more face
+    /// planes than the certificate reads (2 100 vertices, about 4 200
+    /// faces) once had its planes past the cap dropped, widening the
+    /// half-space intersection past the tool. It is now refused, while a
+    /// tool under the cap still certifies a box well inside it.
+    #[test]
+    fn a_tool_with_more_planes_than_the_cap_is_never_read() {
+        for (points, expect) in [(400, true), (2100, false)] {
+            let mut topo = Topology::new();
+            let tool =
+                crate::primitives::make_convex_hull(&mut topo, &sphere_points(points)).unwrap();
+            let faces = remus_topology::explorer::solid_faces(&topo, tool)
+                .unwrap()
+                .len();
+            assert_eq!(faces > super::MAX_ATOMS, !expect, "{faces} faces");
+            let inner = placed_box(&mut topo, [1.0; 3], [-0.5; 3]);
+            assert_eq!(
+                inside_within_rounding(&topo, inner, tool, ENVELOPE),
+                expect,
+                "{points} points"
+            );
+        }
     }
 }

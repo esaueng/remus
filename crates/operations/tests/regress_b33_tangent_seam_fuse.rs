@@ -481,7 +481,7 @@ proptest! {
             box_cylinder((dx * scale, dy * scale, dz * scale), r * scale, h * scale, &placement);
         let fused = match exact(&mut topo, BooleanOp::Fuse, a, b) {
             Ok(fused) => fused,
-            Err(OperationsError::ExactOnlyUnattainable) if fy == 5 => return Ok(()),
+            Err(OperationsError::ExactOnlyUnattainable { .. }) if fy == 5 => return Ok(()),
             Err(e) => panic!("{what}: refused {e:?}"),
         };
         assert_strict_valid(&topo, fused, true, &what);

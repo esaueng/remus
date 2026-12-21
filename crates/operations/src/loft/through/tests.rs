@@ -406,7 +406,7 @@ fn unresolved_cubic_rolls_back_allocated_rims_and_cap() {
     let slots = topo.allocated_slot_count();
     assert!(matches!(
         loft_through(&mut topo, &ids),
-        Err(OperationsError::ExactOnlyUnattainable)
+        Err(OperationsError::ExactOnlyUnattainable { .. })
     ));
     assert!(topo.allocated_slot_count() > slots);
     assert_eq!(counts(&topo), before);
@@ -468,7 +468,7 @@ fn tiny_rises_cannot_round_a_tangent_to_a_crease() {
     // before a downstream solid validation can mask the crease.
     assert!(matches!(
         build(&mut topo, &sections, axis, axis),
-        Err(OperationsError::ExactOnlyUnattainable)
+        Err(OperationsError::ExactOnlyUnattainable { .. })
     ));
 }
 

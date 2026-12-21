@@ -97,7 +97,7 @@ fn exact(
         Ok(result) => result,
         Err(e) => {
             assert!(
-                matches!(e, OperationsError::ExactOnlyUnattainable)
+                matches!(e, OperationsError::ExactOnlyUnattainable { .. })
                     && refused
                         .iter()
                         .any(|(listed, ops)| *listed == case && ops.contains(&op)),

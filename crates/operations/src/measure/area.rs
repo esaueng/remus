@@ -669,7 +669,7 @@ fn circular_loft_with_a_short_rim_is_not_a_complete_band() -> Result<(), crate::
                 topo.edge(e)
                     .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Circle(_)))
             })
-            .ok_or(crate::OperationsError::ExactOnlyUnattainable)?;
+            .ok_or(crate::OperationsError::ExactOnlyUnattainable { cause: None })?;
         topo.edge_mut(rim)?
             .set_trim(Some((0., std::f64::consts::PI)));
         assert!(!whole_cubic_patch(&topo, id, &s));

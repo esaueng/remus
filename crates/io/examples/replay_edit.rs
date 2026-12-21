@@ -299,7 +299,7 @@ impl Request {
             OperationsError::AmbiguousRimChamfer(_) => ("ambiguous_rim_chamfer", None),
             OperationsError::InvalidInput { reason }
             | OperationsError::EditRefused { reason, .. } => ("invalid_argument", Some(reason)),
-            OperationsError::ExactOnlyUnattainable => ("exact_only_unattainable", None),
+            OperationsError::ExactOnlyUnattainable { .. } => ("exact_only_unattainable", None),
             _ => match self {
                 Self::ResizeBlend { .. } => (resize_blend_failure_code(error), None),
                 Self::Fillet { .. } => (blend_failure_code(error), None),
