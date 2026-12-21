@@ -5,9 +5,20 @@
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
-use remus_lupabench_adapter::protocol::{Body, Envelope, Response};
-use remus_lupabench_adapter::{handle, handle_line};
+use remus_io::step::writer::write_step;
+use remus_lupabench_adapter::lumps::{Lumps, lumps};
+use remus_lupabench_adapter::measure::respond;
+use remus_lupabench_adapter::protocol::{Body, Envelope, Options, Response};
+use remus_lupabench_adapter::{answer_line, handle, handle_line};
+use remus_math::mat::Mat4;
+use remus_operations::primitives::make_box;
+use remus_operations::transform::transform_solid;
+use remus_topology::Topology;
+use remus_topology::face::FaceId;
+use remus_topology::shell::Shell;
+use remus_topology::solid::{Solid, SolidId};
 use serde_json::{Value, json};
 
 fn request(op: &Value) -> Response {
@@ -28,19 +39,61 @@ fn replay(features: &Value) -> Response {
     request(&replay_request(features))
 }
 
-/// The adapter binary's answer to one request line, parsed.
+/// The line the adapter writes for one request, parsed: the binary's own
+/// path ([`answer_line`]), run in-process so no built binary is needed.
 fn wire(request: &Value) -> Value {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_remus-lupabench-adapter"))
+    let line = answer_line(&request.to_string());
+    assert_eq!(line.lines().count(), 1, "{line}");
+    serde_json::from_str(&line).unwrap()
+}
+
+/// The adapter binary. Under a nextest archive run (CI) the build-time path
+/// is gone, and nextest names the extracted one in `NEXTEST_BIN_EXE_*`.
+fn binary() -> Command {
+    Command::new(
+        std::env::var_os("NEXTEST_BIN_EXE_remus_lupabench_adapter")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_remus-lupabench-adapter").into()),
+    )
+}
+
+#[test]
+fn the_binary_answers_one_line_on_stdout() {
+    let mut child = binary()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    let request = replay_request(&json!([extrude(
+        &rect(0.0, 0.0, 1.0, 1.0),
+        &json!([]),
+        "new",
+        0.0,
+        1.0
+    )]));
     writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     let line = String::from_utf8(out.stdout).unwrap();
     assert_eq!(line.trim().lines().count(), 1, "{line}");
-    serde_json::from_str(line.trim()).unwrap()
+    // The same answer as in-process, but for the time it took.
+    let untimed = |mut v: Value| {
+        strip_ms(&mut v);
+        v
+    };
+    let written: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(written["status"], "ok", "{written}");
+    assert_eq!(untimed(written), untimed(wire(&request)));
+}
+
+fn strip_ms(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            map.remove("ms");
+            map.values_mut().for_each(strip_ms);
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_ms),
+        _ => {}
+    }
 }
 
 /// Every number in `v` is finite and nothing is `null`.
@@ -369,9 +422,11 @@ fn a_cavity_stays_with_its_lump() {
     let history = serde_json::from_value(json!({
         "format": "lupabench.history/1", "features": features}))
     .unwrap();
-    let mut topo = remus_topology::Topology::new();
+    let mut topo = Topology::new();
     let solid = remus_lupabench_adapter::replay::replay(&mut topo, &history).unwrap();
-    let lumps = remus_lupabench_adapter::lumps::lumps(&mut topo, solid).unwrap();
+    let Lumps::Pieces(lumps) = lumps(&mut topo, solid).unwrap() else {
+        panic!("no defect expected");
+    };
     let mut cavities: Vec<usize> = lumps
         .iter()
         .map(|&l| topo.solid(l).unwrap().inner_shells().len())
@@ -487,4 +542,181 @@ fn a_malformed_request_is_still_an_error() {
     assert!(matches!(handle_line("{not json"), Response::Error { .. }));
     let other = handle_line(r#"{"protocol": "lupabench/2", "op": "hello"}"#);
     assert!(matches!(other, Response::Error { .. }));
+}
+
+const OPTIONS: Options = Options {
+    deflection: 0.01,
+    mesh: true,
+};
+
+/// An axis-aligned box `lo..hi` as a solid of its own.
+fn placed_box(topo: &mut Topology, lo: [f64; 3], hi: [f64; 3]) -> SolidId {
+    let solid = make_box(topo, hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]).unwrap();
+    transform_solid(topo, solid, &Mat4::translation(lo[0], lo[1], lo[2])).unwrap();
+    solid
+}
+
+fn outer_faces(topo: &Topology, solid: SolidId) -> Vec<FaceId> {
+    let shell = topo.solid(solid).unwrap().outer_shell();
+    topo.shell(shell).unwrap().faces().to_vec()
+}
+
+/// One solid whose outer shell holds every box's faces, as a boolean that
+/// left its pieces in one shell would; `cavity` (if any) a box whose faces
+/// are turned inward, as the solid's one inner shell.
+fn boxes_in_one_shell(
+    topo: &mut Topology,
+    boxes: &[([f64; 3], [f64; 3])],
+    cavity: Option<([f64; 3], [f64; 3])>,
+) -> SolidId {
+    let mut faces = Vec::new();
+    for &(lo, hi) in boxes {
+        let solid = placed_box(topo, lo, hi);
+        faces.extend(outer_faces(topo, solid));
+    }
+    let outer = topo.add_shell(Shell::new(faces).unwrap());
+    let mut inner = Vec::new();
+    if let Some((lo, hi)) = cavity {
+        let solid = placed_box(topo, lo, hi);
+        let faces = outer_faces(topo, solid);
+        for &face in &faces {
+            let reversed = topo.face(face).unwrap().is_reversed();
+            topo.face_mut(face).unwrap().set_reversed(!reversed);
+        }
+        inner.push(topo.add_shell(Shell::new(faces).unwrap()));
+    }
+    topo.add_solid(Solid::new(outer, inner))
+}
+
+fn measured(topo: &mut Topology, solid: SolidId) -> Body {
+    body(respond(topo, &[solid], OPTIONS, Instant::now(), "test"))
+}
+
+#[test]
+fn outer_components_that_overlap_nest_or_share_a_wall_are_invalid() {
+    let unit = ([0.0; 3], [10.0; 3]);
+    for (name, other) in [
+        ("interpenetrating", ([5.0, 0.0, 0.0], [15.0, 10.0, 10.0])),
+        ("nested", ([2.0; 3], [8.0; 3])),
+        ("internal wall", ([10.0, 0.0, 0.0], [20.0, 10.0, 10.0])),
+    ] {
+        let mut topo = Topology::new();
+        let solid = boxes_in_one_shell(&mut topo, &[unit, other], None);
+        let body = measured(&mut topo, solid);
+        assert!(!body.valid, "{name}: reported valid");
+        assert!(body.invalid_reason.is_some(), "{name}");
+    }
+    // Apart, the same two boxes are a sound two-lump body.
+    let mut topo = Topology::new();
+    let apart = ([20.0, 0.0, 0.0], [30.0, 10.0, 10.0]);
+    let solid = boxes_in_one_shell(&mut topo, &[unit, apart], None);
+    assert_sound(&measured(&mut topo, solid), 2000.0);
+}
+
+#[test]
+fn a_vertex_pinched_pair_is_one_lump_and_counted_once() {
+    // Two cubes meeting at one corner, joined: one shell that touches
+    // itself at a point, which is no sound solid.
+    let features = json!([
+        extrude(&rect(0.0, 0.0, 1.0, 1.0), &json!([]), "new", 0.0, 1.0),
+        extrude(&rect(1.0, 1.0, 2.0, 2.0), &json!([]), "join", 1.0, 2.0),
+    ]);
+    let history = serde_json::from_value(json!({
+        "format": "lupabench.history/1", "features": features}))
+    .unwrap();
+    let mut topo = Topology::new();
+    let solid = remus_lupabench_adapter::replay::replay(&mut topo, &history).unwrap();
+    let pinch = remus_topology::explorer::solid_vertices(&topo, solid).unwrap();
+    assert_eq!(pinch.len(), 15, "the corner is one shared vertex");
+    let Lumps::Pieces(pieces) = lumps(&mut topo, solid).unwrap() else {
+        panic!("no defect expected");
+    };
+    assert_eq!(pieces, [solid], "a pinched body is one lump");
+    let body = body(replay(&features));
+    assert_eq!(body.vertices, 15);
+    assert!(!body.valid, "a pinched shell reported valid");
+}
+
+#[test]
+fn a_cavity_that_no_one_lump_holds_is_an_invalid_body_not_a_refusal() {
+    let a = ([0.0; 3], [10.0; 3]);
+    let b = ([20.0, 0.0, 0.0], [30.0, 10.0, 10.0]);
+    for (name, cavity) in [
+        // Straddle the first cube's sides: some corners inside, some out.
+        // Whichever corner is read first, one of the two has it inside.
+        ("straddling high", ([8.0, 4.0, 4.0], [12.0, 6.0, 6.0])),
+        ("straddling low", ([-2.0, 4.0, 4.0], [2.0, 6.0, 6.0])),
+        // Between the cubes, inside neither.
+        ("between", ([13.0, 4.0, 4.0], [17.0, 6.0, 6.0])),
+    ] {
+        let mut topo = Topology::new();
+        let solid = boxes_in_one_shell(&mut topo, &[a, b], Some(cavity));
+        let body = measured(&mut topo, solid);
+        assert!(!body.valid, "{name}: reported valid");
+        let reason = body.invalid_reason.unwrap();
+        assert!(reason.contains("cavity"), "{name}: {reason}");
+    }
+    // Inside the first cube it is that cube's cavity.
+    let mut topo = Topology::new();
+    let cavity = ([3.0; 3], [7.0; 3]);
+    let solid = boxes_in_one_shell(&mut topo, &[a, b], Some(cavity));
+    assert_sound(&measured(&mut topo, solid), 2000.0 - 64.0);
+}
+
+fn reference(topo: &Topology, solid: SolidId, name: &str) -> Response {
+    // A directory made here: a nextest archive run has no build-time
+    // target directory to write into.
+    let dir = std::env::temp_dir().join(format!("remus-lupabench-adapter-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, write_step(topo, &[solid]).unwrap()).unwrap();
+    let response = request(
+        &json!({"op": "reference", "id": "synthetic", "files": [&path],
+        "options": {"deflection": 0.01, "mesh": true}}),
+    );
+    std::fs::remove_file(&path).unwrap();
+    let _ = std::fs::remove_dir(&dir);
+    response
+}
+
+#[test]
+fn a_multi_lump_reference_is_judged_like_a_replay() {
+    let unit = ([0.0; 3], [10.0; 3]);
+    let mut topo = Topology::new();
+    let apart = boxes_in_one_shell(
+        &mut topo,
+        &[unit, ([20.0, 0.0, 0.0], [30.0, 10.0, 10.0])],
+        None,
+    );
+    assert_sound(&body(reference(&topo, apart, "apart.step")), 2000.0);
+    let overlapping = boxes_in_one_shell(
+        &mut topo,
+        &[unit, ([5.0, 0.0, 0.0], [15.0, 10.0, 10.0])],
+        None,
+    );
+    let body = body(reference(&topo, overlapping, "overlapping.step"));
+    assert!(!body.valid, "overlapping reference reported valid");
+}
+
+#[test]
+fn a_malformed_request_with_an_unknown_type_is_an_error() {
+    let features = json!([{"type": "revolve"}]);
+    let mut line = replay_request(&features);
+    line.as_object_mut().unwrap().remove("options");
+    assert!(
+        matches!(handle_line(&line.to_string()), Response::Error { .. }),
+        "no options"
+    );
+    let mut line = replay_request(&features);
+    line.as_object_mut().unwrap().remove("protocol");
+    assert!(
+        matches!(handle_line(&line.to_string()), Response::Error { .. }),
+        "no protocol"
+    );
+    let mut line = replay_request(&features);
+    line["options"] = json!({"deflection": "fine"});
+    assert!(
+        matches!(handle_line(&line.to_string()), Response::Error { .. }),
+        "bad options"
+    );
 }

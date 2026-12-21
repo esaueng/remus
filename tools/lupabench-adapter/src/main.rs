@@ -4,22 +4,14 @@
 use std::io::{Read as _, Write as _};
 use std::process::ExitCode;
 
-use remus_lupabench_adapter::handle_line;
-use remus_lupabench_adapter::protocol::Response;
+use remus_lupabench_adapter::answer_line;
 
 fn main() -> ExitCode {
     let mut text = String::new();
     if std::io::stdin().read_to_string(&mut text).is_err() {
         return ExitCode::from(2);
     }
-    let response = handle_line(&text);
-    let line = response.to_line().unwrap_or_else(|e| {
-        Response::Error {
-            reason: format!("unwritable response: {e}"),
-        }
-        .to_line()
-        .unwrap_or_default()
-    });
+    let line = answer_line(&text);
     let mut out = std::io::stdout().lock();
     if writeln!(out, "{line}").is_err() {
         return ExitCode::from(2);

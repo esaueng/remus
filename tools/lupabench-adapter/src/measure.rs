@@ -1,6 +1,6 @@
 //! Measure bodies for the judge.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 use std::time::Instant;
 
@@ -13,6 +13,7 @@ use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
 
+use crate::lumps::Lumps;
 use crate::protocol::{Aabb, Body, Mesh, Options, Response};
 
 /// Samples per edge for curves with no closed-form extremes.
@@ -106,24 +107,29 @@ const fn kind(surface: &FaceSurface) -> &'static str {
     }
 }
 
-/// Both validators; the first error.
-fn invalid_reason(topo: &Topology, solid: SolidId) -> Option<String> {
+/// The operations validator's first error on `solid`. It is run on each
+/// solid before it is split into lumps: it is the one that reads how the
+/// pieces of a shell lie against each other (overlapping, nested, or meeting
+/// face to face), which no lump alone shows.
+fn operations_invalid(topo: &Topology, solid: SolidId) -> Option<String> {
     match remus_operations::validate::validate_solid(topo, solid) {
-        Ok(report) if report.is_valid() => {}
-        Ok(report) => {
-            return Some(
-                report
-                    .issues
-                    .iter()
-                    .find(|i| i.severity == remus_operations::validate::Severity::Error)
-                    .map_or_else(|| "invalid".to_owned(), |i| i.description.clone()),
-            );
-        }
-        Err(e) => return Some(e.to_string()),
+        Ok(report) if report.is_valid() => None,
+        Ok(report) => Some(
+            report
+                .issues
+                .iter()
+                .find(|i| i.severity == remus_operations::validate::Severity::Error)
+                .map_or_else(|| "invalid".to_owned(), |i| i.description.clone()),
+        ),
+        Err(e) => Some(e.to_string()),
     }
+}
+
+/// The check crate's validator's first error on one lump.
+fn check_invalid(topo: &Topology, lump: SolidId) -> Option<String> {
     match remus_check::validate::validate_solid(
         topo,
-        solid,
+        lump,
         &remus_check::validate::ValidateOptions::default(),
     ) {
         Ok(report) if report.is_valid() => None,
@@ -139,12 +145,23 @@ fn invalid_reason(topo: &Topology, solid: SolidId) -> Option<String> {
     }
 }
 
+/// `reason`, naming item `index` of `count` when there are several.
+fn numbered(what: &str, index: usize, count: usize, reason: String) -> String {
+    if count > 1 {
+        format!("{what} {} of {count}: {reason}", index + 1)
+    } else {
+        reason
+    }
+}
+
 /// Measure `solids` (read together as one body) and answer.
 ///
-/// Each solid is split into its lumps first. A body with no lump has no
-/// material: `lupabench/1` has no empty body, so it is refused at
-/// `empty_stage`. A body holding a number that is not finite is an adapter
-/// error, never `ok`.
+/// Each solid is validated whole by the operations validator, then split
+/// into its lumps, each validated by the check crate's validator. A solid
+/// whose cavities cannot be given to its lumps is measured whole and
+/// reported invalid. A body with no lump has no material: `lupabench/1` has
+/// no empty body, so it is refused at `empty_stage`. A body holding a
+/// number that is not finite is an adapter error, never `ok`.
 #[must_use]
 pub fn respond(
     topo: &mut Topology,
@@ -154,9 +171,18 @@ pub fn respond(
     empty_stage: &str,
 ) -> Response {
     let mut lumps = Vec::new();
-    for &solid in solids {
+    let mut invalid: Option<String> = None;
+    for (index, &solid) in solids.iter().enumerate() {
+        if invalid.is_none() && !topo.is_empty_solid(solid) {
+            invalid = operations_invalid(topo, solid)
+                .map(|reason| numbered("solid", index, solids.len(), reason));
+        }
         match crate::lumps::lumps(topo, solid) {
-            Ok(found) => lumps.extend(found),
+            Ok(Lumps::Pieces(found)) => lumps.extend(found),
+            Ok(Lumps::Defect(reason)) => {
+                lumps.push(solid);
+                invalid.get_or_insert_with(|| numbered("solid", index, solids.len(), reason));
+            }
             Err(reason) => {
                 return Response::Refused {
                     stage: "measure:lumps".to_owned(),
@@ -171,7 +197,7 @@ pub fn respond(
             reason: crate::replay::EMPTY_RESULT.to_owned(),
         };
     }
-    match measure(topo, &lumps, options, started) {
+    match measure(topo, &lumps, options, started, invalid) {
         Ok(body) => match body.first_non_finite() {
             None => Response::Ok {
                 body: Box::new(body),
@@ -188,20 +214,24 @@ fn fail(stage: &str, reason: String) -> (String, String) {
     (stage.to_owned(), reason)
 }
 
-/// Measure `solids` as one body.
+/// Measure `lumps` as one body.
 ///
-/// Volumes, areas and counts add, boxes join, meshes concatenate, and the
-/// body is valid when every solid is. Each solid should be one lump (see [`crate::lumps`]): a solid of several
-/// disconnected pieces fails validation.
+/// Volumes, areas and the box are summed over the lumps, meshes
+/// concatenate, and faces, edges and vertices are counted once each. The
+/// body is valid when `invalid` (what validating the unsplit solids found)
+/// is `None` and the check crate's validator passes every lump. Each lump
+/// should be one connected piece (see [`crate::lumps`]): a solid of several
+/// fails that validator.
 ///
 /// # Errors
 ///
 /// The measuring stage that failed and its message.
 pub fn measure(
     topo: &Topology,
-    solids: &[SolidId],
+    lumps: &[SolidId],
     options: Options,
     started: Instant,
+    mut invalid: Option<String>,
 ) -> Result<Body, (String, String)> {
     let deflection = options.deflection;
     let mut volume = 0.0;
@@ -210,11 +240,10 @@ pub fn measure(
         min: [f64::INFINITY; 3],
         max: [f64::NEG_INFINITY; 3],
     };
-    let (mut faces, mut edges, mut vertices) = (0, 0, 0);
+    let (mut faces, mut edges, mut vertices) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let mut face_kinds: BTreeMap<String, usize> = BTreeMap::new();
-    let mut invalid: Option<String> = None;
     let mut mesh = options.mesh.then(Mesh::default);
-    for (index, &solid) in solids.iter().enumerate() {
+    for (index, &solid) in lumps.iter().enumerate() {
         volume += solid_volume(topo, solid, deflection)
             .map_err(|e| fail("measure:volume", e.to_string()))?;
         area += solid_surface_area(topo, solid, deflection)
@@ -222,28 +251,24 @@ pub fn measure(
         edge_box(topo, solid, &mut bbox).map_err(|e| fail("measure:box", e))?;
         let face_ids =
             solid_faces(topo, solid).map_err(|e| fail("measure:topology", e.to_string()))?;
-        faces += face_ids.len();
         for face in face_ids {
+            if !faces.insert(face) {
+                continue;
+            }
             let surface = topo
                 .face(face)
                 .map_err(|e| fail("measure:topology", e.to_string()))?
                 .surface();
             *face_kinds.entry(kind(surface).to_owned()).or_default() += 1;
         }
-        edges += solid_edges(topo, solid)
-            .map_err(|e| fail("measure:topology", e.to_string()))?
-            .len();
-        vertices += solid_vertices(topo, solid)
-            .map_err(|e| fail("measure:topology", e.to_string()))?
-            .len();
+        edges
+            .extend(solid_edges(topo, solid).map_err(|e| fail("measure:topology", e.to_string()))?);
+        vertices.extend(
+            solid_vertices(topo, solid).map_err(|e| fail("measure:topology", e.to_string()))?,
+        );
         if invalid.is_none() {
-            invalid = invalid_reason(topo, solid).map(|reason| {
-                if solids.len() > 1 {
-                    format!("lump {} of {}: {reason}", index + 1, solids.len())
-                } else {
-                    reason
-                }
-            });
+            invalid = check_invalid(topo, solid)
+                .map(|reason| numbered("lump", index, lumps.len(), reason));
         }
         if let Some(out) = mesh.as_mut() {
             let triangles = tessellate_solid(topo, solid, deflection)
@@ -264,9 +289,9 @@ pub fn measure(
         volume,
         area,
         bbox,
-        faces,
-        edges,
-        vertices,
+        faces: faces.len(),
+        edges: edges.len(),
+        vertices: vertices.len(),
         face_kinds,
         valid: invalid.is_none(),
         invalid_reason: invalid,

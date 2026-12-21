@@ -27,16 +27,52 @@ pub mod replay;
 use std::time::Instant;
 
 use remus_topology::Topology;
+use serde::Deserialize;
 use serde_json::Value;
 
-use crate::protocol::{Envelope, HISTORY_FORMAT, PROTOCOL, Request, Response};
+use crate::protocol::{Envelope, HISTORY_FORMAT, Options, PROTOCOL, Request, Response};
+
+/// The response line the adapter writes for one request line: what
+/// [`handle_line`] answers, serialized, or an `error` line when that answer
+/// cannot be written (a body holding a number that is not finite).
+#[must_use]
+pub fn answer_line(text: &str) -> String {
+    handle_line(text).to_line().unwrap_or_else(|e| {
+        Response::Error {
+            reason: format!("unwritable response: {e}"),
+        }
+        .to_line()
+        .unwrap_or_default()
+    })
+}
+
+/// The fields every replay request must carry, read before its history's
+/// types are looked at, so a malformed request is an `error` whatever
+/// features it names.
+#[derive(Deserialize)]
+struct ReplayFields {
+    protocol: String,
+    #[serde(rename = "id")]
+    _id: String,
+    #[serde(rename = "options")]
+    _options: Options,
+    history: HistoryFields,
+}
+
+/// The shape of a history, its features left unread.
+#[derive(Deserialize)]
+struct HistoryFields {
+    format: String,
+    features: Vec<Value>,
+}
 
 /// Answer one request line, as the adapter reads it from stdin.
 ///
-/// A replay request whose history uses a feature or segment `type` this
-/// adapter does not know is answered `unsupported`, naming the type (the
-/// judge reads that as an unsupported feature, not a crash). Any other
-/// request that does not parse is an `error`.
+/// A replay request whose envelope is well formed but whose history uses a
+/// feature or segment `type` this adapter does not know is answered
+/// `unsupported`, naming the type (the judge reads that as an unsupported
+/// feature, not a crash). Any other request that does not parse, a
+/// malformed envelope included, is an `error`.
 #[must_use]
 pub fn handle_line(text: &str) -> Response {
     let bad = |e: &dyn std::fmt::Display| Response::Error {
@@ -46,27 +82,25 @@ pub fn handle_line(text: &str) -> Response {
         Ok(value) => value,
         Err(e) => return bad(&e),
     };
-    if let Some(protocol) = value.get("protocol").and_then(Value::as_str)
-        && protocol != PROTOCOL
-    {
-        return Response::Error {
-            reason: format!("protocol {protocol} is not {PROTOCOL}"),
+    if value.get("op").and_then(Value::as_str) == Some("replay") {
+        let fields = match ReplayFields::deserialize(&value) {
+            Ok(fields) => fields,
+            Err(e) => return bad(&e),
         };
-    }
-    if value.get("op").and_then(Value::as_str) == Some("replay")
-        && let Some(history) = value.get("history")
-    {
-        if let Some(format) = history.get("format").and_then(Value::as_str)
-            && format != HISTORY_FORMAT
-        {
+        if fields.protocol != PROTOCOL {
+            return Response::Error {
+                reason: format!("protocol {} is not {PROTOCOL}", fields.protocol),
+            };
+        }
+        if fields.history.format != HISTORY_FORMAT {
             return Response::Unsupported {
-                feature: format!("history format {format}"),
+                feature: format!("history format {}", fields.history.format),
                 reason: String::new(),
             };
         }
-        if let Some((kind, name)) = unknown_type(history) {
+        if let Some((kind, name)) = unknown_type(&fields.history.features) {
             return Response::Unsupported {
-                feature: name.to_owned(),
+                feature: name,
                 reason: format!("{HISTORY_FORMAT} {kind} type the adapter does not replay"),
             };
         }
@@ -81,11 +115,11 @@ pub fn handle_line(text: &str) -> Response {
 /// replay, with what it types (`feature` or `segment`). Parts of the
 /// history that are not shaped as the format says are left to the typed
 /// parse, which reports them as malformed.
-fn unknown_type(history: &Value) -> Option<(&'static str, &str)> {
-    for feature in history.get("features").and_then(Value::as_array)? {
+fn unknown_type(features: &[Value]) -> Option<(&'static str, String)> {
+    for feature in features {
         match feature.get("type").and_then(Value::as_str) {
             Some("extrude") | None => {}
-            Some(other) => return Some(("feature", other)),
+            Some(other) => return Some(("feature", other.to_owned())),
         }
         for placed in feature
             .get("profiles")
@@ -112,7 +146,7 @@ fn unknown_type(history: &Value) -> Option<(&'static str, &str)> {
                 {
                     match segment.get("type").and_then(Value::as_str) {
                         Some("line" | "arc" | "circle") | None => {}
-                        Some(other) => return Some(("segment", other)),
+                        Some(other) => return Some(("segment", other.to_owned())),
                     }
                 }
             }
