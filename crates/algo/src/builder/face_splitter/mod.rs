@@ -6227,6 +6227,24 @@ pub fn split_face_2d(
         log::debug!("split_face_2d: cone face {face_id:?} has no partition for its sections");
         crate::gfa::note_unrescued_partition();
     }
+    // A cone lateral whose parts leave out a section across its parallels
+    // has lost the region that section bounds just the same: a box whose
+    // side plane splits the lateral, while its tilted top cuts a closed
+    // ellipse round the apex, kept the tip in the intersection and was
+    // accepted as exact. Report it too. A section along a parallel divides
+    // nothing, as above, and does not count.
+    if !spur
+        && left_out
+        && !parts.is_empty()
+        && let FaceSurface::Cone(cone) = &surface
+        && dividing.iter().any(|&section| {
+            !is_cone_parallel(cone, &section.curve_3d, tol.linear)
+                && sections_left_out(std::iter::once(section), &parts, tol.linear)
+        })
+    {
+        log::debug!("split_face_2d: cone face {face_id:?} partition leaves out a section");
+        crate::gfa::note_unrescued_partition();
+    }
     Ok(parts)
 }
 
