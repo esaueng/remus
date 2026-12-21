@@ -3430,3 +3430,123 @@ fn trimmed_spline_wall_refuses_hits_within_its_band_and_off_patch_trims() {
         .set_surface(FaceSurface::Nurbs(rational));
     refused(&topo);
 }
+
+/// A cubic ruled wall `S(u, v) = (3v, 3v - 3v² + 2v³, u)`, its poles
+/// dyadic so every point named here is exact, trimmed to `v ∈ [1/4, 1/2]`
+/// (no reading of the whole patch applies) by the rows `u = 0` and
+/// `u = 1` and two straight rulings. The ruling at `v = 1/4`, where the
+/// wall passes `(3/4, 19/32, u)`, is moved by `-η` in y, within tolerance.
+fn straight_trim_wall(eta: f64) -> (Topology, SolidId) {
+    let row = |z: f64| -> Vec<Point3> {
+        [(0., 0.), (1., 1.), (2., 1.), (3., 2.)]
+            .map(|(x, y)| Point3::new(x, y, z))
+            .to_vec()
+    };
+    let knots = vec![0., 0., 0., 0., 1., 1., 1., 1.];
+    let s = NurbsSurface::new(
+        1,
+        3,
+        vec![0., 0., 1., 1.],
+        knots.clone(),
+        vec![row(0.), row(1.)],
+        vec![vec![1.; 4]; 2],
+    )
+    .unwrap();
+    let mut topo = Topology::new();
+    let side = 19. / 32. - eta;
+    let [v00, v01, v11, v10] = [
+        Point3::new(0.75, side, 0.),
+        Point3::new(0.75, side, 1.),
+        Point3::new(1.5, 1., 1.),
+        Point3::new(1.5, 1., 0.),
+    ]
+    .map(|p| topo.add_vertex(Vertex::new(p, 1e-7)));
+    let mut spline = |from, to, z| {
+        let curve = NurbsCurve::new(3, knots.clone(), row(z), vec![1.; 4]).unwrap();
+        let mut edge = Edge::new(from, to, EdgeCurve::NurbsCurve(curve));
+        edge.set_trim(Some((0.25, 0.5)));
+        topo.add_edge(edge)
+    };
+    let upper = spline(v01, v11, 1.);
+    let lower = spline(v00, v10, 0.);
+    let start = topo.add_edge(Edge::new(v00, v01, EdgeCurve::Line));
+    let end = topo.add_edge(Edge::new(v11, v10, EdgeCurve::Line));
+    let wire = Wire::new(
+        vec![
+            OrientedEdge::new(start, true),
+            OrientedEdge::new(upper, true),
+            OrientedEdge::new(end, true),
+            OrientedEdge::new(lower, false),
+        ],
+        true,
+    )
+    .unwrap();
+    let wire = topo.add_wire(wire);
+    let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(s)));
+    let shell = topo.add_shell(Shell::new(vec![face]).unwrap());
+    let solid = topo.add_solid(Solid::new(shell, vec![]));
+    (topo, solid)
+}
+
+#[test]
+fn a_hit_beside_a_straight_trim_edge_is_never_counted_from_its_rounded_point() {
+    let ulp = 19. / 32. - (19_f64 / 32.).next_down();
+    for k in [0., 1., 2., 3., 4.] {
+        let eta = k * ulp;
+        let (topo, solid) = straight_trim_wall(eta);
+        // Well inside the face: S(u, 3/8) = (9/8, 207/256, u).
+        let inside = [(Point3::new(-1., 207. / 256., 0.5), X)];
+        let inside = solid_ray_distances(&topo, solid, &inside).unwrap();
+        check(&inside[0], &[2.125]);
+        // A ray through the moved ruling meets the wall about 0.53 η
+        // before v = 1/4 in v, outside the trim, whose side the ruling
+        // projects to only 0.15 η before it. Its computed point rounds
+        // onto the ruling (it did for η of one ulp), which proves nothing
+        // either way. For η = 0 the hit is on the ruling itself.
+        let ray = [(Point3::new(-1., 19. / 32. - eta, 0.5), X)];
+        match solid_ray_distances(&topo, solid, &ray) {
+            Ok(hits) if k == 0. => check(&hits[0], &[1.75]),
+            Ok(hits) => assert!(hits[0].is_empty(), "η = {eta:e}: counted {:?}", hits[0]),
+            Err(err) => assert!(err.to_string().contains("extrusion ray trim"), "{err}"),
+        }
+    }
+}
+
+#[test]
+fn an_invalid_deserialized_spline_wall_is_refused_without_a_panic() {
+    let (mut topo, solid) = straight_trim_wall(0.);
+    let face = solid_faces(&topo, solid).unwrap()[0];
+    let FaceSurface::Nurbs(s) = topo.face(face).unwrap().surface().clone() else {
+        unreachable!();
+    };
+    let ray = [(Point3::new(-1., 207. / 256., 0.5), X)];
+    check(
+        &solid_ray_distances(&topo, solid, &ray).unwrap()[0],
+        &[2.125],
+    );
+    // Constructors reject these nets; the derived serialization does not.
+    let rows = || serde_json::json!([[1., 1., 1., 1.], [1., 1., 1., 1.]]);
+    let nets = [
+        serde_json::json!([]),
+        serde_json::json!([[], []]),
+        serde_json::json!([[1., 1., 1., 1.]]),
+        {
+            let mut w = rows();
+            w[0][0] = serde_json::json!(0.);
+            w
+        },
+    ];
+    for weights in nets {
+        let mut net = serde_json::to_value(&s).unwrap();
+        net["weights"] = weights.clone();
+        let invalid: NurbsSurface = serde_json::from_value(net).unwrap();
+        assert!(invalid.validate().is_err());
+        topo.face_mut(face)
+            .unwrap()
+            .set_surface(FaceSurface::Nurbs(invalid));
+        assert!(
+            solid_ray_distances(&topo, solid, &ray).is_err(),
+            "weights {weights}"
+        );
+    }
+}

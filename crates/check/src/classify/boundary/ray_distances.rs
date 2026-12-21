@@ -751,7 +751,7 @@ impl<'a> Trim<'a> {
                 return band.contains(t, point, distance, ray);
             }
             Self::WholeTorus | Self::Patch(_) => return Ok(true),
-            Self::Prism(prism) => return prism.contains(topo, point, distance, ray),
+            Self::Prism(prism) => return prism.contains(point, distance, ray),
             Self::GreatCircles(trim) => {
                 let FaceSurface::Sphere(s) = topo.face(id)?.surface() else {
                     return Err(refused("invalid spherical trim"));
@@ -4057,11 +4057,14 @@ mod patches {
     impl Chart {
         #[allow(clippy::float_cmp)] // Knot multiplicities must be exact.
         fn read(s: &NurbsSurface) -> Option<Self> {
+            // A deserialized net may be invalid: validate before reading it.
+            if s.validate().is_err() {
+                return None;
+            }
             let p = s.degree_v();
             let rows = s.control_points();
-            let weight = s.weights()[0][0];
-            if s.validate().is_err()
-                || s.degree_u() != 1
+            let weight = s.weights().first()?.first().copied()?;
+            if s.degree_u() != 1
                 || s.knots_u() != [0., 0., 1., 1.]
                 || p == 0
                 || p > MAX_DEGREE
@@ -4301,7 +4304,6 @@ mod patches {
     struct Piece {
         bound: [I; 2],
         ends: [usize; 2],
-        edge: EdgeId,
     }
 
     /// A trim of a polynomial ruled patch read in its own chart. Every
@@ -4463,13 +4465,11 @@ mod patches {
             Ok(Some(Piece {
                 bound,
                 ends: [start, end],
-                edge: id,
             }))
         }
 
         pub(super) fn contains(
             &self,
-            topo: &Topology,
             point: Point3,
             distance: f64,
             ray: &Ray,
@@ -4492,15 +4492,10 @@ mod patches {
                     return Ok(inside);
                 }
             }
-            // Only an exact incidence on a straight edge witnesses the
-            // closed face. A row has no exact side inside its band.
-            for piece in &self.pieces {
-                if matches!(topo.edge(piece.edge)?.curve(), EdgeCurve::Line)
-                    && super::edge::point_to_edge(topo, point, piece.edge)?.0 == 0.
-                {
-                    return Ok(true);
-                }
-            }
+            // No edge decides a hit its box reaches: the computed point
+            // carries the travel's enclosure and its own rounding, and a
+            // straight edge may stand off the patch by the tolerance, so
+            // even an exact incidence on the edge proves no side.
             Err(refused("unresolved extrusion ray trim contact"))
         }
 
