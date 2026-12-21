@@ -377,7 +377,11 @@ fn band_group_on(
         return Ok(Err(Declined::Unrecognized));
     };
     let band = &cluster.members[member];
-    if band.kind != BlendMemberKind::Band {
+    // A band's radius, or a chamfer stripe's distance.
+    if !matches!(
+        band.kind,
+        BlendMemberKind::Band | BlendMemberKind::ChamferBand
+    ) {
         return Ok(Err(Declined::Unrecognized));
     }
     let tolerance = Tolerance::new();

@@ -7,6 +7,8 @@
 //! the topology arena is restored to its pre-call state.
 
 mod axial_clearance;
+#[cfg(not(target_arch = "wasm32"))]
+mod bounded_band;
 mod cap_chamfer;
 mod curved_termination;
 mod planar_travel;
@@ -58,6 +60,45 @@ pub struct ResizeBlendResult {
     pub solid: SolidId,
     /// Face evolution from the caller's input solid to [`Self::solid`].
     pub evolution: EvolutionMap,
+}
+
+/// How a blend resize read the band it replaced.
+///
+/// The imported-feature-editing exactness policy reports every edit's
+/// quality: an edit that starts from a band read within a bound, rather than
+/// exactly, says so and by how much.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum ResizeBlendQuality {
+    /// The band's form and radius were read by [`resize_blend`]'s exact
+    /// analytic or blend-group routes (including measured sampled members
+    /// and joined-cap groups, which are reported under this variant).
+    Exact,
+    /// The band was a NURBS fit that [`crate::blend_face`] bounds within the
+    /// policy's tiers but no exact read proves (a run-out band of an
+    /// imported pipe tee). It was replaced whole: deleted to its sharp edge
+    /// and filleted again, so the old surface left nothing in the result but
+    /// its measured radius. Native builds only.
+    Approximate {
+        /// The radius measured on the band; the bound holds for it.
+        measured_radius: f64,
+        /// The largest whole-face bound among the replaced faces
+        /// ([`crate::blend_face::BlendFaceReading::bound`]).
+        max_deviation: f64,
+        /// The tier of the loosest replaced face.
+        tier: crate::blend_face::BlendFaceTier,
+        /// The replaced faces of the input solid.
+        sources: Vec<FaceId>,
+    },
+}
+
+/// A [`ResizeBlendResult`] with the quality of the band it replaced.
+#[derive(Debug)]
+pub struct QualifiedBlendResize {
+    /// The resized solid and its face evolution.
+    pub result: ResizeBlendResult,
+    /// How the replaced band was read.
+    pub quality: ResizeBlendQuality,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +182,39 @@ pub fn resize_blend(
     expected_radius: f64,
     new_radius: f64,
 ) -> Result<ResizeBlendResult, OperationsError> {
-    resize_blend_with(topo, solid, face, expected_radius, new_radius, |topo| {
+    resize_blend_with_quality(topo, solid, face, expected_radius, new_radius)
+        .map(|qualified| qualified.result)
+}
+
+/// [`resize_blend`], reporting how the replaced band was read.
+///
+/// After the exact band and blend-group routes, a NURBS seed that
+/// [`crate::blend_face`] reads as a bounded rolling-ball band (in either
+/// tier) is resized by delete plus rebuild, and only in native builds: the
+/// faces touching it are read again now, every one that continues the band
+/// (the same supports' carriers, convexity, and a radius within both
+/// bounds) is deleted with it by [`crate::delete_faces::delete_faces`], and
+/// the restored sharp edge is filleted at `new_radius` by
+/// [`crate::blend_ops::fillet_cascade`] (zero keeps the sharp edge). The
+/// witness `expected_radius` must lie within the reading's bound of the
+/// measured radius. Such a result reports
+/// [`ResizeBlendQuality::Approximate`]; every other result
+/// [`ResizeBlendQuality::Exact`].
+///
+/// # Errors
+///
+/// As [`resize_blend`]; a bounded band that touches a face not reading as
+/// the same band, does not delete or fillet, or fails a postcondition
+/// (strict validation, a closed mesh, the volume change its convexity calls
+/// for) refuses with a reconstruction error. Failure is a true no-op.
+pub fn resize_blend_with_quality(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    expected_radius: f64,
+    new_radius: f64,
+) -> Result<QualifiedBlendResize, OperationsError> {
+    let refusal = match resize_blend_with(topo, solid, face, expected_radius, new_radius, |topo| {
         crate::blend_cluster::resize_band_through_group(
             topo,
             solid,
@@ -149,7 +222,28 @@ pub fn resize_blend(
             expected_radius,
             new_radius,
         )
-    })
+    }) {
+        Ok(result) => {
+            return Ok(QualifiedBlendResize {
+                result,
+                quality: ResizeBlendQuality::Exact,
+            });
+        }
+        Err(refusal) => refusal,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if group_route_applies(&refusal)
+        && new_radius.is_finite()
+        && (new_radius == 0.0 || new_radius > Tolerance::new().linear)
+        && let Some(qualified) = crate::performance::timed("resize_blend.bounded", || {
+            remus_topology::transaction::run_transacted(topo, |topo| {
+                bounded_band::resize(topo, solid, face, expected_radius, new_radius)
+            })
+        })?
+    {
+        return Ok(qualified);
+    }
+    Err(refusal)
 }
 
 /// [`resize_blend`] with its blend-group route supplied by the caller (the

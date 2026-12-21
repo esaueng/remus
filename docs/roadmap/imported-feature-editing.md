@@ -4,7 +4,9 @@ Status: approved 2026-12-18. Phases 0 and 1 landed (#2503, #2512).
 Phase 2's native slices landed (#2523, #2534, #2537). Phase 3 is in progress.
 Phase 4's first slice (per-face recognition with a whole-face bound, and
 the run-out fit fix) landed (#2723). Phase 4b (certified contacts, arc
-coverage and convexity; bounded members in blend groups) is in review.
+coverage and convexity; bounded members in blend groups) landed (#2790).
+Phase 5a (chamfer resize, and bounded-band resize by delete plus rebuild)
+is in review: every edit row of the feature matrix passes.
 
 Goal: a user imports a STEP file into OpenZCAD, selects any face, and gets
 the feature it belongs to with its dimensions. They can then delete that
@@ -56,9 +58,9 @@ built fresh at the edited dimension (relative error under `1e-6`).
 | Fillet, three edges at a corner (sphere corner) | blend group only | radius: `resize_blend` |
 | Fillet, hole rim (torus) | all three routes | radius: `resize_blend` |
 | Fillet, boss foot (concave torus) | all three routes | radius: `resize_blend` |
-| Chamfer, straight edge | `defeature`, blend group | distance: **refused** (`resize_blend` reads the plane as a non-blend) |
-| Chamfer, hole rim | not tested: `chamfer` refuses to create one on an inner wire | — |
-| Pipe-tee seam fillet (runs out at both ends) | `delete_faces` (since Phase 2b) | **refused** |
+| Chamfer, straight edge | `defeature`, blend group | distance: `resize_blend` through the blend group (since Phase 5a) |
+| Chamfer, hole rim | `defeature`, blend group (built by `chamfer_v2`) | distance: `resize_blend` through the blend group (since Phase 5a) |
+| Pipe-tee seam fillet (runs out at both ends) | `delete_faces` (since Phase 2b) | radius: `resize_blend` by delete plus rebuild (since Phase 5a) |
 
 The three delete routes are `defeature`, `remove_blends`, and
 `recognize_blend_cluster` followed by `remove_blend_cluster`.
@@ -422,7 +424,8 @@ exact or measured read proves it. It rolls on its certified supports and
 continues only into another bounded face of the same supports and radius.
 Removing a group refuses a bounded member, typed (`NoSharpForm`,
 `Unsupported`), so every edit through a group (resize, move, draft,
-prepared edits, delete by group) fails closed on it until Phase 5. Faces are
+prepared edits, delete by group) fails closed on it; Phase 5a resizes such
+a band by delete plus rebuild instead (see [Edits](#5-edits)). Faces are
 read one at a time, so a face that is neither proven nor bounded refuses
 only the groups that reach it. Each face's bounded read is kept per thread
 while the topology is unchanged, so recognizing from every face of a part
@@ -520,6 +523,43 @@ Tier: core.
 | Move a feature | delete (layer 2), then apply the moved feature volume `V` with the exact boolean |
 | Copy or pattern a feature | keep the original; apply each new instance of `V` with the exact boolean (never through the delete) |
 | Draft angle | `draft` through blend groups (exists for planar walls) |
+
+Phase 5a, landed for two rows of this table:
+
+- **Chamfer distance.** `resize_blend` on an equal-distance chamfer stripe
+  (a plane along a straight edge, a cone along a circular one) goes through
+  the blend group, as a band radius does: the group is removed to sharp
+  and re-blended with the stripe at its new distance. The re-blend plan
+  splits a chamfer step by distance (dropping tangent-chain expansion on
+  split stages), so one stripe of a chamfered loop with sharp corners
+  resizes alone. Recognition, the witness check and every postcondition
+  are the group route's.
+- **Bounded rolling-ball bands.** After the exact band and group routes
+  refuse, a NURBS seed that `blend_face` certifies in either tier (Phase 4b's
+  whole-face form, contact-rail, arc-coverage and convexity certificates;
+  the tee's run-out bands: the R10 fixture approximate, fresh tees
+  recognized) is resized by delete plus rebuild
+  (`resize_blend/bounded_band.rs`). Every face touching the band, along an
+  edge or at a vertex (run-out bands meet only at their tips), is read
+  again now; each NURBS one must read as the same band (supports on the
+  same two carriers, the same convexity, radii within both bounds) and no
+  non-support analytic face may meet it tangentially along an edge, or the
+  edit refuses. The witness must lie within the reading's bound of the
+  measured radius (the R10 fixture reads 9.988, bound 0.072, so 10 is
+  accepted and 9 refused). On a private clone of the arena, `delete_faces`
+  deletes the whole band and restores the sharp edge from the supports'
+  exact carriers, and `fillet_cascade` fillets that edge at the new radius
+  (zero keeps it sharp). The result passes strict validation, has a closed
+  mesh and moves the volume to the side the band's convexity calls for;
+  only then is it copied back, so a refusal allocates nothing in the
+  caller's arena. `resize_blend_with_quality` reports the edit as
+  `ResizeBlendQuality::Approximate` with the measured radius, the largest
+  bound, the tier and the replaced faces (`resize_blend` exposes the same
+  result directly; journaled resize and OpenZCAD disclosure follow in
+  Phase 6). Native only, like the bounded read: the browser kernel keeps
+  refusing. The R10 fixture's edit takes about 35 s in the `ci-test` build;
+  about a third of it is the group route's recognition on its private copy,
+  which reads both bands before refusing at the sharp edge.
 
 The blend-group route needs sharp edges of any kind, not only lines and
 circles. Layer 2's predicted edges supply them, so `SharpCarrier` gains
