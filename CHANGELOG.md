@@ -8,6 +8,16 @@ repository. The
 
 ## Unreleased
 
+* **Behavior change for sequential fillets (#2831).** When a new fillet's
+  tangent chain runs over the end of an earlier, smaller round onto another
+  edge, that edge now takes the new fillet's radius. A box rounded along
+  its top front edge and then along the top right edge at a larger radius
+  rounds the front-right upright at the larger radius, as it already did
+  when the earlier round was built in (an extruded rounded outline).
+  Earlier versions rebuilt such an edge at the earlier round's radius, so
+  the same body rounded differently depending on how its first round was
+  made. The earlier round itself keeps its radius.
+
 * **Placing solids without matrices.** New `rotate` and `translate` batch
   ops (direct: `rotateSolid`, `translateSolid`; Rust: `Model::rotate`,
   `Model::translate`) build the placement matrix in the kernel, so a
