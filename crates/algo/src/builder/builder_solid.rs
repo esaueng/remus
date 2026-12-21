@@ -4066,7 +4066,15 @@ fn touching_hole_region(
                 let edge = topo.edge(oriented.edge())?;
                 let start = topo.vertex(edge.start())?.point();
                 let end = topo.vertex(edge.end())?.point();
-                let (t0, t1) = edge.domain_with_endpoints(start, end);
+                // An edge without an authoritative range gives no probes:
+                // the cavity is left unplaced, and the result refused.
+                let Ok((t0, t1)) = crate::pave_filler::helpers::authoritative_edge_domain(
+                    edge,
+                    oriented.edge(),
+                    "touching cavity probe",
+                ) else {
+                    return Ok(None);
+                };
                 for fraction in FRACTIONS {
                     let point = edge.curve().evaluate_with_endpoints(
                         (t1 - t0).mul_add(fraction, t0),

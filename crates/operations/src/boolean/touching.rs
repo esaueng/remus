@@ -157,7 +157,10 @@ fn material_pairs(
     let data = topo.edge(edge)?;
     let start = topo.vertex(data.start())?.point();
     let end = topo.vertex(data.end())?.point();
-    let (t0, t1) = data.domain_with_endpoints(start, end);
+    // An edge without an authoritative range is not split.
+    let Ok((t0, t1)) = crate::authoritative_edge_domain(data, "touching edge split") else {
+        return Ok(None);
+    };
     let curve = data.curve();
     let at =
         |fraction: f64| curve.evaluate_with_endpoints((t1 - t0).mul_add(fraction, t0), start, end);
