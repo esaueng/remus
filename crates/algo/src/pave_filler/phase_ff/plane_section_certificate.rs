@@ -1621,9 +1621,10 @@ pub(super) struct EnteredPoint {
 /// Points of a closed `section` lying in its plane's face `face`, more than
 /// `depth` clear of every loop: one for each stretch of the section that
 /// runs inside the outline between two of its crossings (a gap of the
-/// outline's certificate decided inside), probed at its middle and kept
-/// when it lies farther than `depth` inside the outline and outside every
-/// hole. Each comes with the clearance proven for it.
+/// outline's certificate decided inside), probed at its middle, then each of
+/// `candidates` (points the caller evaluated on `section`), each kept when it
+/// lies farther than `depth` inside the outline and outside every hole. Each
+/// comes with the clearance proven for it.
 ///
 /// This is the exact form of "the section enters the face by more than
 /// `depth`". A section that only touches the outline, runs along it, stays
@@ -1636,6 +1637,7 @@ pub(super) fn points_entered_through_outline(
     section: &EdgeCurve,
     depth: f64,
     tol: Tolerance,
+    candidates: &[Point3],
 ) -> Vec<EnteredPoint> {
     let Some(conic) = SectionConic::of_curve(section) else {
         return Vec::new();
@@ -1680,6 +1682,7 @@ pub(super) fn points_entered_through_outline(
         .iter()
         .filter(|gap| gap.side == Some(true))
         .map(|gap| conic.point(f64::midpoint(gap.span.lo, gap.span.hi)))
+        .chain(candidates.iter().copied())
         .filter_map(|point| {
             let uv = frame.project(point);
             if !clear_by(uv, clearance) {

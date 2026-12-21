@@ -2438,6 +2438,7 @@ fn a_certified_cap_crossing_yields_one_probe_in_each_material_combination() {
                     (wall, &wall_surface, &wall_extent),
                 ],
                 &raw,
+                None,
                 tol,
             ),
             closed_circle_enters_plane_face(
@@ -2447,6 +2448,7 @@ fn a_certified_cap_crossing_yields_one_probe_in_each_material_combination() {
                     (cap, &cap_surface, &cap_extent),
                 ],
                 &raw,
+                None,
                 tol,
             ),
         ];

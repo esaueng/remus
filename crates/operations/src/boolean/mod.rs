@@ -1852,6 +1852,17 @@ fn finish_boolean(
                 if clipped.is_some() {
                     return Err(error);
                 }
+                // A chart left incomplete by a thin cap lens phase FF dropped
+                // (a pin's rim entering the next pin's cap between the
+                // sampled points) is retried with the lens kept, as a
+                // failed exact path below is; the retry's result meets every
+                // gate this one did.
+                if drops.thin_cap_lenses() > 0
+                    && !remus_algo::gfa::ThinCapLensKeep::active()
+                    && let Some(result) = retry_with_thin_cap_lenses(topo, op, a, b, context, opts)?
+                {
+                    return Ok(result);
+                }
                 let remus_math::context::FallbackPolicy::AllowApproximate { budget } =
                     context.fallback
                 else {
