@@ -2147,11 +2147,12 @@ pub fn fillet_rolling_ball_with_origins(
             // two-plane section (#1740). A smaller probe only gets more local,
             // so retry closer in before giving up.
             let mut side = None;
+            let mut tangent = false;
             for _ in 0..4 {
                 match concavity.concavity(edge_id, faces[0], faces[1], probe)? {
                     crate::query::EdgeConcavity::Convex => side = Some(-1.0),
                     crate::query::EdgeConcavity::Concave => side = Some(1.0),
-                    crate::query::EdgeConcavity::Tangent => {}
+                    crate::query::EdgeConcavity::Tangent => tangent = true,
                     crate::query::EdgeConcavity::Unknown => {
                         probe = (probe * 0.25).max(tol.linear * 10.0);
                         continue;
@@ -2160,6 +2161,38 @@ pub fn fillet_rolling_ball_with_origins(
                 break;
             }
             let Some(side) = side else {
+                // Two planes meeting tangentially (a coplanar seam) leave no
+                // sharp edge for a ball to round.
+                if tangent {
+                    return Err(crate::OperationsError::Unsupported {
+                        operation: "fillet",
+                        reason: "rolling-ball fillet: the edge joins two planes tangentially, \
+                                 so there is no sharp edge to round"
+                            .into(),
+                    });
+                }
+                // An undecided stripe takes the unqualified fallback, which
+                // lays each contact one radius out along its face. That is
+                // the ball's contact only where the planes are square; on any
+                // other dihedral the ball touches `radius / tan(θ/2)` out,
+                // `θ` the angle between the faces (a 0.1° knife edge: a
+                // thousand radii), and the fallback
+                // would round a different, smaller corner and still pass
+                // every structural check. Refuse rather than build it.
+                if let (Some(normal_a), Some(normal_b)) = (
+                    topo.face(faces[0])?.effective_plane_normal(),
+                    topo.face(faces[1])?.effective_plane_normal(),
+                ) && let (Ok(normal_a), Ok(normal_b)) =
+                    (normal_a.normalize(), normal_b.normalize())
+                    && radius * normal_a.dot(normal_b).abs() > tol.linear
+                {
+                    return Err(crate::OperationsError::Unsupported {
+                        operation: "fillet",
+                        reason: "rolling-ball fillet could not decide the material side of a \
+                                 sharp edge between two planes that are not square"
+                            .into(),
+                    });
+                }
                 continue;
             };
             planar_edge_sides.insert(edge_id.index(), side);
