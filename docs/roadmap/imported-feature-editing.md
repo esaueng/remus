@@ -6,10 +6,13 @@ Phase 4's first slice (per-face recognition with a whole-face bound, and
 the run-out fit fix) landed (#2723). Phase 4b (certified contacts, arc
 coverage and convexity; bounded members in blend groups) landed (#2790).
 Phase 5a (chamfer resize, and bounded-band resize by delete plus rebuild)
-is in review: every edit row of the feature matrix passes. Phase 5b (the
+landed (#2795): every edit row of the feature matrix passes. Phase 5b (the
 feature model `feature_at` and the `edit_feature` entry point, with feature
-move, copy and pattern) is in review: every matrix case reads with its
+move, copy and pattern) landed (#2804): every matrix case reads with its
 dimensions, and every edit, move, copy and pattern matches its fresh twin.
+Phase 6 (the journaled entry points and the core WASM bindings `featureAt`,
+`deleteFaces` and `editFeature`, with contract tests through the direct
+route and both batch envelopes) is in review.
 
 Goal: a user imports a STEP file into OpenZCAD, selects any face, and gets
 the feature it belongs to with its dimensions. They can then delete that
@@ -644,13 +647,42 @@ Tier: core.
 
 ### 6. API and OpenZCAD
 
-Core bindings, direct and in `executeBatch`:
+Core bindings (`crates/wasm/src/bindings/feature_model.rs`), direct and in
+`executeBatch` and `executeBatchV2` under the same op names:
 
-- `featureAt(faceId)`: kind, faces, parameters, editable parameters,
-  deletable, quality.
-- `deleteFaces(faceIds, options)`: journaled, typed refusals, face, edge and
-  vertex evolution.
-- `editFeature(spec)`: one entry that dispatches to the edits above.
+- `featureAt(solid, face)` (batch `{solid, face}`; read-only): a JSON
+  reading `{kind, seed, faces, parameters, editableParameters, deletable,
+  notDeletableReason?, quality, volume, detail, expect}`. Each parameter is
+  `{name, stage?, value, editable, reason?}`; `editableParameters` lists
+  `{name, stage?}`. `quality` is `{kind: "exact"}` or `{kind:
+  "approximate", maxDeviation, tier, sources}`. `detail` carries the
+  recognizer's reading (a blend's supports and convexity, an axial
+  feature's stages, a prismatic feature's profile, or each recognizer's
+  reason for declining a face set). `expect` is the reading's kind and
+  parameter values, ready to pass back to `editFeature`.
+- `deleteFaces(solid, faces, optionsJson?)` (batch `{solid, faces,
+  options?}`): `delete_faces_journaled`, returning `{solid, op, route,
+  witness: {kind, reason?}}`. Options must be absent, `null` or `{}`; any
+  key is refused as `invalid_argument`. The journal entry (`delete_faces`,
+  construction origin) claims every source face, edge and vertex.
+- `editFeature(solid, specJson)` (batch `{solid, face, expect, edit}`): the
+  spec is `{face, expect: {kind, parameters?: [{name, stage?, value}]},
+  edit}` with `edit` one of `{kind: "delete"}`, `{kind: "set_parameter",
+  parameter, stage?, value}`, `{kind: "move" | "copy", translation: [x, y,
+  z]}` or `{kind: "pattern", translations: [[x, y, z], ...]}`. Unknown keys
+  and non-finite numbers are refused before anything runs. It runs
+  `edit_feature_journaled` and returns `{solid, op, route, deleteRoute?,
+  quality}`. The journal entry (`edit_feature`) carries construction history
+  on a delete, the group route's induced boundary claims on a blend resize,
+  and a geometry-inferred face map elsewhere.
+
+Refusals roll back the arena and the journal. Under `executeBatchV2` and
+the direct route they are structured: `details.kernelCode` is the native
+code (`delete_faces:*`, `feature:*`), `details.refusalKind` one of
+`invalid_input`, `unsupported`, `limit` or `unproven`, with the refusal's
+locators (`face`, `surface`, `faces`, `closures`, `route`, `solid`,
+`expected`, `found`, `kind`, `parameter`, `stage`, `reason`, `edit`,
+`what`, `instance`). The direct route throws `"<code>: <message>"`.
 
 OpenZCAD, which lives in its own repository, shows a feature panel for any
 selected face of an imported body. It records each edit as a history
