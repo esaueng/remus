@@ -157,3 +157,43 @@ fn square_coil_side_facets_stay_outward() {
     assert_eq!(side.inward, 0, "{report}");
     assert_eq!(side.slivers, 0, "{report}");
 }
+
+/// A coil's wall is its carrier's whole parameter rectangle (a band between
+/// two whole rims closed on one seam), so the mesh the overlap veto reads
+/// for it is the carrier's mesh, bit for bit. Triangulated inside its
+/// boundary instead, a many-turn wall took the veto past its triangle
+/// budget and failed closed (a coil 0.037 clear of a rod read as overlapping
+/// it, `tests/regress_helix_cylinder_disjoint.rs`).
+#[test]
+fn coil_wall_keeps_its_carrier_mesh_for_the_overlap_veto() {
+    use remus_check::properties::face_integrator::nurbs_face_is_full_turn_band;
+
+    let mut topo = Topology::new();
+    let solid = coil(&mut topo, false, 3.0);
+    let mut walls = 0;
+    for face in solid_faces(&topo, solid).unwrap() {
+        if !matches!(topo.face(face).unwrap().surface(), FaceSurface::Nurbs(_)) {
+            continue;
+        }
+        walls += 1;
+        assert!(nurbs_face_is_full_turn_band(&topo, face).unwrap());
+        for deflection in [0.05, 0.01] {
+            let within = super::super::tessellate_within_trim(&topo, face, deflection).unwrap();
+            let carrier = super::super::tessellate_with_uvs(&topo, face, deflection)
+                .unwrap()
+                .mesh;
+            assert_eq!(within.indices, carrier.indices);
+            assert!(
+                within
+                    .positions
+                    .iter()
+                    .zip(&carrier.positions)
+                    .all(|(p, q)| p.x().to_bits() == q.x().to_bits()
+                        && p.y().to_bits() == q.y().to_bits()
+                        && p.z().to_bits() == q.z().to_bits())
+            );
+            assert_eq!(within.positions.len(), carrier.positions.len());
+        }
+    }
+    assert_eq!(walls, 1);
+}

@@ -290,6 +290,14 @@ pub fn tessellate_with_uvs_a(
 /// solid path triangulates it. When that triangulation fails or holds no
 /// triangle, the carrier's mesh is returned as before.
 ///
+/// A face certified to be its carrier's whole parameter rectangle (a band
+/// closed in one direction between two whole rims and one seam, such as an
+/// in-place helical sweep's wall: `nurbs_face_is_full_turn_band`, read on
+/// the edges' exact curves) has no unused carrier, so it keeps the carrier's
+/// mesh. Triangulated inside its boundary instead, a many-turn coil's wall
+/// took one side of the overlap veto past its triangle budget, which fails
+/// closed, and a coil 0.037 clear of a cylinder read as overlapping it.
+///
 /// # Errors
 ///
 /// Returns an error if the face geometry cannot be tessellated.
@@ -299,7 +307,11 @@ pub fn tessellate_within_trim(
     deflection: f64,
 ) -> Result<super::TriangleMesh, crate::OperationsError> {
     let face_data = topo.face(face)?;
-    if matches!(face_data.surface(), FaceSurface::Nurbs(_)) && face_data.inner_wires().is_empty() {
+    if matches!(face_data.surface(), FaceSurface::Nurbs(_))
+        && face_data.inner_wires().is_empty()
+        && !remus_check::properties::face_integrator::nurbs_face_is_full_turn_band(topo, face)
+            .unwrap_or(false)
+    {
         let mut mesh = super::TriangleMesh::default();
         let trimmed = super::nonplanar::tessellate_nonplanar_cdt(
             topo,
