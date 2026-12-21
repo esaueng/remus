@@ -1139,7 +1139,11 @@ fn edge_concavity_with_samples(
     // out. The pair across the faces, `±(inward_a − inward_b)`, is nearly
     // `2 · probe` long on a fold; stretched to a reach far past the probe it
     // would run square to the faces into whatever stands beside the wedge
-    // (a slot wall beside a fin read the fin concave).
+    // (a slot wall beside a fin read the fin concave). That pair still
+    // reaches about `probe` either side of the edge, so a probe wider than
+    // half the clearance to a wall beside the wedge still misreads it (a
+    // fin `1e-5` wide with walls at `±0.01` reads concave at a probe of
+    // `0.01`); the first pass has the same limit on any wedge.
     let mut stretched = quadrants;
     let mut changed = false;
     for index in [0, 3] {
