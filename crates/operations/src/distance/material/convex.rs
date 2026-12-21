@@ -8,8 +8,10 @@
 //! `u`, every point of `a` lies at or beyond `min u·a` and every point of
 //! `b` at or below `max u·b`, so their difference bounds the gap from
 //! below. A pair is returned only when that bound is positive and meets
-//! the witnesses' distance within rounding. Contact, overlap and any pair
-//! the bound cannot close keep the general route, which refuses them.
+//! the witnesses' distance within rounding. Witnesses within rounding of
+//! each other settle contact and overlap at zero, since each is a point of
+//! its own body. Any other pair the bound cannot close keeps the general
+//! route, which refuses it.
 
 use super::revolved::{Frustum, ROUNDING, clamp, magnitude, meridian, witnessed};
 use super::{Body, DistanceResult, FaceSurface, OperationsError, Point3, SolidId, Topology, Vec3};
@@ -300,9 +302,10 @@ impl Shape {
     }
 }
 
-/// The certified gap between two separated solids, if this route covers
-/// the pair. Two balls, two polytopes and two frustums keep their own
-/// routes; a ball and a complete ring torus are settled in closed form.
+/// The certified gap between two convex solids, if this route covers the
+/// pair. Two balls and two polytopes keep their own routes; frustums on
+/// parallel axes were settled before, so a frustum pair here is skew. A
+/// ball and a complete ring torus are settled in closed form.
 pub(super) fn separated_pair(
     topo: &Topology,
     (id_a, a): (SolidId, &Body<'_>),
@@ -312,8 +315,7 @@ pub(super) fn separated_pair(
     let shape_b = Shape::certify(topo, id_b, b)?;
     match (&shape_a, &shape_b) {
         (Some(Shape::Ball { .. }), Some(Shape::Ball { .. }))
-        | (Some(Shape::Polytope(_)), Some(Shape::Polytope(_)))
-        | (Some(Shape::Frustum(_)), Some(Shape::Frustum(_))) => Ok(None),
+        | (Some(Shape::Polytope(_)), Some(Shape::Polytope(_))) => Ok(None),
         (Some(x), Some(y)) => Ok(convex_pair(x, y)),
         (Some(Shape::Ball { centre, radius }), None) => Ok(torus(b)
             .and_then(|t| ball_torus(*centre, *radius, t))
@@ -415,8 +417,13 @@ fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
         .map(|(pa, pb)| ((pb - pa).length(), pa, pb))
         .filter(|(d, _, _)| d.is_finite())
         .min_by(|x, y| x.0.total_cmp(&y.0))?;
+    // Each witness is a point of its own material, so their distance
+    // bounds the gap from above, and no gap is below zero. Witnesses
+    // within rounding of each other settle contact and overlap: a cone's
+    // apex on a ball or a box face, a cone lying along a ruling, two
+    // tips meeting.
     if !above(upper, 4.0 * band) {
-        return None;
+        return witnessed(pa, pb).ok();
     }
     // Along any unit `u` from `b` towards `a`, the gap is at least
     // `min u·a - max u·b`.
