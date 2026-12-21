@@ -1066,6 +1066,43 @@ fn edge_concavity_with_samples(
         -inward_a + inward_b,
         -inward_a - inward_b,
     ];
+    let verdict = quadrant_verdict(point, quadrants, &mut classify)?;
+    if verdict != EdgeConcavity::Unknown {
+        return Ok(verdict);
+    }
+    // Where the faces nearly fold onto each other (a knife edge a fraction
+    // of a degree wide) or nearly flatten out, two of the quadrant offsets
+    // shrink to `probe · sin(θ/2)` or `probe · cos(θ/2)`: their points land
+    // within the classifier's tolerance of the edge and read as on the
+    // boundary. Only then, ask again with every offset taken out to the
+    // probe's full length along its own direction. Each point stays as local
+    // as the first, a decided verdict is never asked again, and an offset
+    // too short to have a direction leaves the edge unknown.
+    let shortest = quadrants
+        .iter()
+        .map(|offset| offset.length())
+        .fold(f64::INFINITY, f64::min);
+    if shortest.is_nan() || shortest >= 0.5 * probe {
+        return Ok(EdgeConcavity::Unknown);
+    }
+    let mut stretched = quadrants;
+    for offset in &mut stretched {
+        match offset.normalize() {
+            Ok(direction) => *offset = direction * probe,
+            Err(_) => return Ok(EdgeConcavity::Unknown),
+        }
+    }
+    quadrant_verdict(point, stretched, &mut classify)
+}
+
+/// The concavity the four quadrant points about `point` read: one inside is
+/// convex, three concave, anything else (or a point on the boundary)
+/// unknown.
+fn quadrant_verdict(
+    point: Point3,
+    quadrants: [Vec3; 4],
+    classify: &mut impl FnMut(Point3) -> Result<PointClassification, OperationsError>,
+) -> Result<EdgeConcavity, OperationsError> {
     let mut inside = 0;
     for offset in quadrants {
         match classify(point + offset)? {

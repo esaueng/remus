@@ -2160,6 +2160,28 @@ pub fn fillet_rolling_ball_with_origins(
                 break;
             }
             let Some(side) = side else {
+                // An undecided stripe takes the unqualified fallback, which
+                // lays each contact one radius out along its face. That is
+                // the ball's contact only where the planes are square; on any
+                // other dihedral the ball touches `radius / tan(θ/2)` out,
+                // `θ` the angle between the faces (a 0.1° knife edge: a
+                // thousand radii), and the fallback
+                // would round a different, smaller corner and still pass
+                // every structural check. Refuse rather than build it.
+                if let (Some(normal_a), Some(normal_b)) = (
+                    topo.face(faces[0])?.effective_plane_normal(),
+                    topo.face(faces[1])?.effective_plane_normal(),
+                ) && let (Ok(normal_a), Ok(normal_b)) =
+                    (normal_a.normalize(), normal_b.normalize())
+                    && radius * normal_a.dot(normal_b).abs() > tol.linear
+                {
+                    return Err(crate::OperationsError::Unsupported {
+                        operation: "fillet",
+                        reason: "rolling-ball fillet could not decide the material side of a \
+                                 sharp edge between two planes that are not square"
+                            .into(),
+                    });
+                }
                 continue;
             };
             planar_edge_sides.insert(edge_id.index(), side);
