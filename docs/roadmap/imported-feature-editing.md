@@ -12,7 +12,8 @@ move, copy and pattern) landed (#2804): every matrix case reads with its
 dimensions, and every edit, move, copy and pattern matches its fresh twin.
 Phase 6 (the journaled entry points and the core WASM bindings `featureAt`,
 `deleteFaces` and `editFeature`, with contract tests through the direct
-route and both batch envelopes) is in review.
+route and both batch envelopes) landed (#2817), after the kernel's gzip
+hard limit was raised to 10 MiB (#2815). OpenZCAD's feature panel is next.
 
 Goal: a user imports a STEP file into OpenZCAD, selects any face, and gets
 the feature it belongs to with its dimensions. They can then delete that
@@ -198,10 +199,11 @@ binding, but no import or edit path runs it.
   editable imports and off for plain viewing imports (translator,
   `lazy:io`). Also offer it as a journaled
   core edit for bodies already in the session. That kernel command is
-  deferred: the kernel sits at its 6 MiB gzip limit, so Layer 1 ships
-  native and in the import path first, and the command lands once size
-  work frees room for it. For the same reason the kernel's existing
-  `convertToElementary` keeps its two-pass conversion for now.
+  deferred: Layer 1 shipped native and in the import path first, while the
+  kernel sat at its 6 MiB gzip limit. The limit is now 10 MiB (ceiling
+  step 3, #2815), so size no longer blocks the command; it is not yet
+  scheduled. Until it lands the kernel's existing `convertToElementary`
+  keeps its two-pass conversion.
 - Fix what it misses: the rational half cylinder; NURBS planes of degree
   (1, 3).
 - Record the measured deviation per converted face, which feeds the quality
@@ -439,11 +441,12 @@ reads each face once.
 
 Tier: the bounded read is `native` for now; recognition stays `core`.
 Linked into the browser kernel it adds about 38 KiB gzip (105 KiB raw),
-past the 6.00 MiB gzip hard limit, and certifying a large imported band
-takes seconds (about 9 s for each R10 tee band in the optimized test
-build). In the browser such a face stays unrecognized and fails closed, as
-before. Bringing it to the browser needs the code made smaller and a faster
-read, or a lazy module that returns readings to the kernel.
+which was past the 6.00 MiB gzip hard limit when it landed; the limit is now
+10 MiB (#2815). Certifying a large imported band still takes seconds (about
+9 s for each R10 tee band in the optimized test build), so in the browser
+such a face stays unrecognized and fails closed, as before. Bringing it to
+the browser now needs a faster read, or a lazy module that returns readings
+to the kernel.
 
 Crossing cylinders (the tee) still refuse with `NoSharpForm`: their sharp
 edge has no carrier in `SharpCarrier`. For equal radii it is two exact half
