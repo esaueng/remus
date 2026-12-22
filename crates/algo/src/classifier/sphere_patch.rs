@@ -90,9 +90,7 @@ pub fn sphere_face_windings(
         if spheres.is_empty() {
             continue;
         }
-        let winding = shell_winding(topo, faces, |wire| {
-            super::ray_cast::wire_polygon(topo, wire)
-        })?;
+        let winding = shell_winding(topo, faces)?;
         for &face_id in &spheres {
             windings.insert(face_id, winding);
         }
@@ -106,11 +104,7 @@ pub fn sphere_face_windings(
 /// loop winds the face on its left (an inner loop the other way), reversed or
 /// not (see the module documentation). Unmeasured when no planar loop
 /// measures it.
-fn shell_winding(
-    topo: &Topology,
-    faces: &[FaceId],
-    loop_polygon: impl Fn(remus_topology::wire::WireId) -> Result<Vec<Point3>, AlgoError>,
-) -> Result<ShellWinding, AlgoError> {
+pub fn shell_winding(topo: &Topology, faces: &[FaceId]) -> Result<ShellWinding, AlgoError> {
     let mut verdict = None;
     for &face_id in faces {
         let face = topo.face(face_id)?;
@@ -121,7 +115,7 @@ fn shell_winding(
             .chain(face.inner_wires().iter().copied())
             .enumerate()
         {
-            let area = vector_area(&loop_polygon(wire)?);
+            let area = vector_area(&super::ray_cast::wire_polygon(topo, wire)?);
             let Ok(unit) = area.normalize() else {
                 continue;
             };
@@ -168,10 +162,7 @@ mod tests {
     use super::{ShellWinding, shell_winding};
 
     fn winding(topo: &Topology, faces: &[remus_topology::face::FaceId]) -> ShellWinding {
-        shell_winding(topo, faces, |wire| {
-            super::super::ray_cast::wire_polygon(topo, wire)
-        })
-        .unwrap()
+        shell_winding(topo, faces).unwrap()
     }
 
     /// Each shell's winding is read from its own planar loops: a shell wound

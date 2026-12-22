@@ -21,7 +21,8 @@
 //! unchanged passes every grid here although the point (7, 0, 0) is 0.25
 //! inside the tool's material; no finite sample set certifies a result built
 //! on an incomplete section set. Results built without a drop never pay for
-//! the check.
+//! the grid. A coaxial drill through a sphere can lose a complete loop
+//! without dropping a chain, so it has its own meridian probes below.
 //!
 //! # Certified crossings
 //!
@@ -126,6 +127,7 @@ impl MaterialChecks {
     ) -> bool {
         !self.unprobed
             && certified_crossings_agree(topo, op, a, b, results, &self.crossings)
+            && drill_agrees(topo, op, a, b, results, tol) != Some(false)
             && (!self.dropped_chains || material_witnesses_agree(topo, op, a, b, results, tol))
     }
 
@@ -238,6 +240,149 @@ impl Reading<'_> {
     }
 }
 
+/// A closed wire of parallels on a hemisphere encloses its pole.
+/// Two such holes in one face are nested or coincident. Even when a
+/// ray sees the right side of the boundary, the face counts a cap
+/// twice. Read every arc so splitting a rim cannot hide the conflict.
+fn nested_parallels(topo: &Topology, result: SolidId, tol: Tolerance) -> Option<bool> {
+    use remus_topology::{edge::EdgeCurve, face::FaceSurface};
+    for id in remus_topology::explorer::solid_faces(topo, result).ok()? {
+        let face = topo.face(id).ok()?;
+        let FaceSurface::Sphere(sphere) = face.surface() else {
+            continue;
+        };
+        if face.inner_wires().len() < 2
+            || !super::circular_sphere_equator_partition(
+                topo,
+                sphere,
+                topo.wire(face.outer_wire()).ok()?.edges(),
+                tol.linear,
+            )
+        {
+            continue;
+        }
+        let mut found = false;
+        for &hole in face.inner_wires() {
+            let wire = topo.wire(hole).ok()?;
+            if wire.is_closed()
+                && !wire.edges().is_empty()
+                && wire.edges().iter().all(|usage| {
+                    topo.edge(usage.edge()).is_ok_and(|edge| {
+                        matches!(edge.curve(), EdgeCurve::Circle(c)
+                        if c.normal().cross(sphere.z_axis()).length() <= 128.0 * f64::EPSILON)
+                    })
+                })
+            {
+                if found {
+                    return Some(true);
+                }
+                found = true;
+            }
+        }
+    }
+    Some(false)
+}
+
+/// A coaxial drill can lose a whole parallel without dropping an open
+/// chain. In a meridian the two rims and the two wall/sphere roots split
+/// the axis into bands. Sample each band on either side of the wall and
+/// between it and the spherical section. Read the actual operands, so a
+/// point outside the stock or in a pocket opening is never assumed solid.
+fn drill_agrees(
+    topo: &Topology,
+    op: BooleanOp,
+    a: SolidId,
+    b: SolidId,
+    results: &[SolidId],
+    tol: Tolerance,
+) -> Option<bool> {
+    use remus_algo::classifier::{
+        AnalyticClassifier, try_build_analytic_classifier_with_tolerance,
+    };
+    use remus_math::compact_sort::CompactSort;
+    use remus_topology::face::FaceSurface;
+
+    let faces = |id| {
+        topo.shell(topo.solid(id).ok()?.outer_shell())
+            .ok()
+            .map(remus_topology::shell::Shell::faces)
+    };
+    let (tool, stock) = if faces(a)?.len() == 3 {
+        (a, b)
+    } else if faces(b)?.len() == 3 {
+        (b, a)
+    } else {
+        return None;
+    };
+    let wall = faces(tool)?.iter().find_map(|&id| {
+        if let FaceSurface::Cylinder(c) = topo.face(id).ok()?.surface() {
+            Some(c)
+        } else {
+            None
+        }
+    })?;
+    let sphere = faces(stock)?.iter().find_map(|&id| {
+        if let FaceSurface::Sphere(s) = topo.face(id).ok()?.surface() {
+            Some(s)
+        } else {
+            None
+        }
+    })?;
+    let axis = wall.axis();
+    let center = sphere.center();
+    let delta = center - wall.origin();
+    let r = wall.radius();
+    let ball = sphere.radius();
+    if delta.cross(axis).length() > tol.linear || r >= ball {
+        return None;
+    }
+    let AnalyticClassifier::Cylinder { z_min, z_max, .. } =
+        try_build_analytic_classifier_with_tolerance(topo, tool, tol)?
+    else {
+        return None;
+    };
+    if results
+        .iter()
+        .any(|&id| nested_parallels(topo, id, tol) == Some(true))
+    {
+        return Some(false);
+    }
+    let lo = z_min - delta.dot(axis);
+    let hi = z_max - delta.dot(axis);
+    let h = ((ball - r) * (ball + r)).sqrt();
+    let mut levels = [lo - r, lo, -ball, -h, 0., h, ball, hi, hi + r];
+    levels.compact_sort_unstable_by(f64::total_cmp);
+
+    let reading = Reading::Pair { op, a, b };
+    let mut solids = ProbedSolids {
+        topo,
+        prepared: Vec::new(),
+    };
+    let radial = (wall.x_axis() + wall.y_axis()).normalize().ok()?;
+    for pair in levels.windows(2) {
+        let z = (pair[0] + pair[1]) * 0.5;
+        if (z - lo).abs().min((z - hi).abs()) <= tol.linear {
+            continue;
+        }
+        let section = ((ball - z.abs()) * (ball + z.abs())).max(0.).sqrt();
+        let mid = center + axis * z;
+        for rho in [0.5 * r, (r + section) * 0.5, 1.5 * r] {
+            let reach = (rho - r).abs().min((rho.hypot(z) - ball).abs());
+            if reach > tol.linear {
+                let probe = MaterialProbe {
+                    point: mid + radial * rho,
+                    band: tol.linear,
+                    reach,
+                };
+                if level_combinations(&mut solids, results, &[probe], &reading).is_none() {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    Some(true)
+}
+
 /// Whether no crossing's ladder holds a point that contradicts the union of
 /// `results` under `reading`.
 fn crossings_agree(
@@ -296,7 +441,7 @@ fn level_combinations(
             }
         } else {
             log::debug!(
-                "certified crossing {} at {:?} (reach {:e}): result holds material = {inside}, \
+                "material witness {} at {:?} (reach {:e}): result holds material = {inside}, \
                  operands call for {}",
                 reading.name(),
                 probe.point,

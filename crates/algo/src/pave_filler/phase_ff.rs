@@ -1252,8 +1252,19 @@ fn perform_seeded(
                     raw_curves.len()
                 );
             }
+            // Decide both parallels together, before either can disappear
+            // from this face pair's box. An empty assignment drops both.
+            let parallel = disc_cap::finite_wall_section(
+                topo,
+                (fa, surf_a, &faces_a),
+                (fb, surf_b, &faces_b),
+                &raw_curves,
+                context,
+            )?;
             let raw_curves: Vec<RawCurve> = raw_curves
                 .into_iter()
+                .enumerate()
+                .filter_map(|(i, raw)| parallel.is_none_or(|keep| keep[i]).then_some(raw))
                 .filter(|raw| {
                     in_both_filter_keeps(topo, fa, fb, surf_a, surf_b, raw, bb_a, bb_b, tol, traced)
                 })
@@ -1277,19 +1288,26 @@ fn perform_seeded(
             // along a shared cap then reaches far past it and slits the
             // partner face's wire. Keep only the in-both span (curves only).
             let before_restrict = raw_curves.len();
-            let raw_curves = restrict_curves_to_faces(
-                topo,
-                fa,
-                fb,
-                surf_a,
-                surf_b,
-                band_a,
-                band_b,
-                raw_curves,
-                tol,
-                junction_registry,
-                &mut face_extents,
-            )?;
+            // A proven whole parallel already has its trim assignment.
+            // Re-reading the equator as an oriented convex polygon would
+            // lose the shell winding used to decide that assignment.
+            let raw_curves = if parallel.is_some() {
+                raw_curves
+            } else {
+                restrict_curves_to_faces(
+                    topo,
+                    fa,
+                    fb,
+                    surf_a,
+                    surf_b,
+                    band_a,
+                    band_b,
+                    raw_curves,
+                    tol,
+                    junction_registry,
+                    &mut face_extents,
+                )?
+            };
             validate_raw_curve_collection("phase_ff face restriction", &raw_curves)?;
             let raw_curves = if let (FaceSurface::Cylinder(first), FaceSurface::Cylinder(second)) =
                 (surf_a, surf_b)

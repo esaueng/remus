@@ -6515,6 +6515,44 @@ fn certified_containment(
     if !qualified_convex_container(topo, outer, outer_classifier) {
         return false;
     }
+    // The box of a narrow drill can poke through the sphere at both
+    // poles even though the drill fits. The farthest point is on a rim:
+    // maximise the radial distance in each end plane, then take the
+    // farther end. Require actual clearance even for a non-strict query
+    // so that a rim touching the sphere still goes to the splitter.
+    if let Some(
+        inner_classifier @ AnalyticClassifier::Cylinder {
+            origin,
+            axis,
+            radius,
+            z_min,
+            z_max,
+        },
+    ) = inner_classifier
+        && let AnalyticClassifier::Sphere {
+            center,
+            radius: ball,
+        } = outer_classifier
+        && qualified_convex_container(topo, inner, inner_classifier)
+    {
+        let offset = *center - *origin;
+        let z = offset.dot(*axis);
+        let height = (z - z_min).abs().max((z - z_max).abs());
+        let radial = offset.cross(*axis).length() + radius;
+        // Cover the coordinate projections and the rim-to-carrier
+        // roundoff allowed by rotation_rim_on_carrier.
+        let zero = Point3::new(0., 0., 0.);
+        let scale = (*origin - zero).length()
+            + (*center - zero).length()
+            + z_min.abs()
+            + z_max.abs()
+            + radius
+            + ball;
+        let rounding = 1024.0 * f64::EPSILON * scale.max(1.);
+        if height.hypot(radial) + rounding + tol.linear < *ball {
+            return true;
+        }
+    }
     if let Some(inner_classifier @ AnalyticClassifier::Sphere { .. }) = inner_classifier
         && let AnalyticClassifier::Cylinder { .. } = outer_classifier
         && qualified_convex_container(topo, inner, inner_classifier)

@@ -2602,3 +2602,36 @@ fn a_certified_cap_crossing_yields_one_probe_in_each_material_combination() {
         }
     }
 }
+
+#[test]
+fn tilted_rim_crosses_lower_sphere_section_despite_axial_normal() {
+    use super::circular_cap_clip::cylinder_limits;
+
+    let mut topo = Topology::new();
+    let r = 6e5_f64;
+    let root = -(1e6_f64.powi(2) - r * r).sqrt();
+    let bottom = root + 3e-7;
+    let (wall, surface) = cylinder_wall(&mut topo, (0.0, 0.0), r, (bottom, 1.1e6));
+    let FaceSurface::Cylinder(cyl) = surface else {
+        unreachable!()
+    };
+    let tol = Tolerance::new();
+    assert!(cylinder_limits(&topo, wall, &cyl, tol).is_some());
+    let wire = topo.face(wall).unwrap().outer_wire();
+    let rim = topo.wire(wire).unwrap().edges()[0].edge();
+    let circle = circle_at((0.0, 0.0), bottom, r);
+    let tilted = Circle3D::with_axes(
+        circle.center(),
+        Z,
+        r,
+        circle.u_axis(),
+        circle.v_axis() + Z * 9.9e-13,
+    )
+    .unwrap();
+    assert!(tilted.evaluate(0.75 * TAU).z() < root - tol.linear);
+    topo.edge_mut(rim)
+        .unwrap()
+        .set_curve(EdgeCurve::Circle(tilted));
+    topo.edge_mut(rim).unwrap().set_trim(Some((0.0, TAU)));
+    assert!(cylinder_limits(&topo, wall, &cyl, tol).is_none());
+}
