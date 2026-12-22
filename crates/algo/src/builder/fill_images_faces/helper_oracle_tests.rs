@@ -1577,6 +1577,33 @@ fn a_grazing_window_ends_on_the_rim_to_its_coordinates_rounding() {
     }
 }
 
+/// A section that starts 1.5e-7 past a rim, nearer than the window search
+/// tells from its start, is not kept from there (re-check of #2924): the
+/// crossing it stands past is more than the tolerance away. A start on the
+/// rim keeps the same section whole.
+#[test]
+fn a_window_that_starts_past_the_rim_by_more_than_the_tolerance_is_not_kept() {
+    let radius = 1e6_f64;
+    let tol = 1e-7;
+    for (height, past, kept) in [
+        (0.0, 1.5e-13, false),
+        (5_030_000.0, 1.5e-13, false),
+        (0.0, 0.0, true),
+    ] {
+        let center = Point3::new(0.0, 0.0, height);
+        let mut topo = Topology::new();
+        let cap = disc(&mut topo, center, radius, None);
+        let start = Point3::new(600_000.0 * (1.0 + past), 800_000.0 * (1.0 + past), height);
+        let end = Point3::new(599_880.0, 799_840.0, height);
+        let windows = clip_line_to_face_extent(&topo, cap, start, end, tol, false);
+        for p in windows.iter().flatten().flat_map(|&(from, to)| [from, to]) {
+            let out = (p - center).length() - radius;
+            assert!(out <= tol, "at {height:e}: {out:e} past the rim");
+        }
+        assert!(!kept || windows.is_some_and(|w| w.len() == 1));
+    }
+}
+
 /// A point between a chord of a wire's polygon and its arc is read on the
 /// arc: inside a convex outline (a D of a semicircle and its diameter,
 /// traversed either way), and inside a round hole, where the polygon alone
