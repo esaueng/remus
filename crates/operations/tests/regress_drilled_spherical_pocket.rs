@@ -308,3 +308,85 @@ fn fuse_section_across_equator() {
 fn fuse_annular_cap() {
     check_trimmed_fuse(PocketTrim::AnnularCap);
 }
+
+// End offsets are positive past the corresponding spherical parallel.
+// The lower one is below the stock. The upper one can remove a thin
+// annulus with area pi * (z² - h²) at height z above the ball centre.
+fn finite_drill(scale: f64, frame: Mat4, lower: f64, upper: f64) {
+    use remus_io::arena_io::serialize_solids;
+
+    let radius = 1.5_f64;
+    let h = (BALL.powi(2) - radius.powi(2)).sqrt();
+    let side = 12.0 * scale;
+    let mut topo = Topology::new();
+    let stock = make_box(&mut topo, side, side, side).unwrap();
+    let ball = make_sphere(&mut topo, BALL * scale, 32).unwrap();
+    let length = (h + lower) + (h + upper);
+    let drill = make_cylinder(&mut topo, radius * scale, length * scale).unwrap();
+    let at = |z| frame * Mat4::translation(6.0 * scale, 6.0 * scale, z * scale);
+    transform_solid(&mut topo, stock, &frame).unwrap();
+    transform_solid(&mut topo, ball, &at(HEIGHT)).unwrap();
+    transform_solid(&mut topo, drill, &at(HEIGHT - (h + lower))).unwrap();
+    let pocket = cut(&mut topo, stock, ball);
+    let stock_volume = 12_f64.powi(3) - PI * (BALL + HEIGHT).powi(2) * (2.0 * BALL - HEIGHT) / 3.0;
+    let drill_volume = PI * radius.powi(2) * length;
+    let excess = upper.max(0.0);
+    let common = PI * excess.powi(2) * (h + excess / 3.0);
+    let union = stock_volume + drill_volume - common;
+    let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    let before = serialize_solids(&topo, &[pocket, drill]).unwrap();
+    for (op, a, b, expected) in [
+        (BooleanOp::Cut, pocket, drill, stock_volume - common),
+        (BooleanOp::Cut, drill, pocket, drill_volume - common),
+        (BooleanOp::Fuse, pocket, drill, union),
+        (BooleanOp::Fuse, drill, pocket, union),
+    ] {
+        let mut t = topo.clone();
+        let result = boolean_with_context(&mut t, op, a, b, &context);
+        if let Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. }) = result {
+            assert!(
+                !matches!(op, BooleanOp::Cut) || lower > 0.0 || upper > 0.0,
+                "contained cut refused at scale {scale}"
+            );
+            assert_eq!(serialize_solids(&t, &[pocket, drill]).unwrap(), before);
+            continue;
+        }
+        let result = result.unwrap();
+        assert!(matches!(result.quality, BooleanQuality::Exact));
+        let actual = mass_properties(&t, result.solid).unwrap().mass / scale.powi(3);
+        assert!(
+            (actual - expected).abs() < 2e-6,
+            "{op:?} at {scale}, ends {lower}, {upper}: {actual} vs {expected}"
+        );
+        assert!(validate_solid(&t, result.solid).unwrap().is_valid());
+        if matches!(op, BooleanOp::Cut) && lower < 0.0 && upper < 0.0 {
+            assert_eq!(
+                remus_topology::explorer::solid_entity_counts(&t, result.solid).unwrap(),
+                remus_topology::explorer::solid_entity_counts(&topo, a).unwrap()
+            );
+            if a == pocket {
+                assert!(
+                    serialize_solids(&t, &[result.solid]).unwrap()
+                        == serialize_solids(&topo, &[pocket]).unwrap(),
+                    "contained drill changed the pocket at scale {scale}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn finite_drill_across_both_spherical_parallels() {
+    let rotated = Mat4::rotation_x(0.7) * Mat4::rotation_z(1.1);
+    for (scale, frame) in [
+        (1.0, Mat4::identity()),
+        (1.0, rotated),
+        (10.0, Mat4::translation(-23.0, -12.0, 13.0)),
+    ] {
+        for lower in [-1e-6, 0.0, 1e-6] {
+            for upper in [-1e-6, 0.0, 1e-6] {
+                finite_drill(scale, frame, lower, upper);
+            }
+        }
+    }
+}

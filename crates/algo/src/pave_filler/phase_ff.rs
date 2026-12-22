@@ -1252,7 +1252,7 @@ fn perform_seeded(
                 );
             }
             // Decide both parallels together, before either can disappear
-            // from this face pair's box. A partial proof changes neither.
+            // from this face pair's box. An empty assignment drops both.
             let parallel = disc_cap::finite_wall_section(
                 topo,
                 (fa, surf_a, &faces_a),
@@ -1263,11 +1263,7 @@ fn perform_seeded(
             let raw_curves: Vec<RawCurve> = raw_curves
                 .into_iter()
                 .enumerate()
-                .filter_map(|(i, raw)| {
-                    parallel
-                        .is_none_or(|(index, here)| here && i == index)
-                        .then_some(raw)
-                })
+                .filter_map(|(i, raw)| parallel.is_none_or(|keep| keep[i]).then_some(raw))
                 .filter(|raw| {
                     in_both_filter_keeps(topo, fa, fb, surf_a, surf_b, raw, bb_a, bb_b, tol, traced)
                 })
