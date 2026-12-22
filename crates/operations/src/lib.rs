@@ -109,6 +109,7 @@ pub mod distance {
     // The facade combines lower-level queries with a native operation
     // that also needs the boolean engine (RFC 0007).
     mod boundary;
+    pub(crate) mod exact_trim;
     mod material;
     #[cfg(test)]
     mod maximum_tests;

@@ -24,7 +24,9 @@
 //! the largest tolerance any of its vertices or edges states, or the largest
 //! measured deviation of the stored boundary from its face's
 //! carrier (including joint displacement at plane intersections), whichever is greater: a vertex stored `5e-5` below its plane with
-//! a `1e-4` tolerance widens its operand by `1e-4`. Operands that touch, or
+//! a `1e-4` tolerance widens its operand by `1e-4`. Where a wall meets a
+//! plane or another wall, the deviation is charged over the sine of their
+//! angle, whatever its size (see `widening`). Operands that touch, or
 //! come within that clearance, are never certified, whatever their stored
 //! numbers say: a touch within tolerance cannot be told from an overlap of
 //! the same size. Anything the certificates cannot read (NURBS faces,
@@ -69,7 +71,7 @@ const SUPPORT_BUDGET: usize = 1 << 22;
 /// distance from a line and greatest distance from a point have closed forms
 /// (or closed-form upper bounds).
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Atom {
+pub(super) enum Atom {
     /// A vertex, or a control point of a rational edge with positive weights.
     Point(Point3),
     /// A whole circle; an arc lies on it.
@@ -102,7 +104,7 @@ fn along(n: Vec3, p: Point3, o: Point3) -> f64 {
 
 impl Atom {
     /// Greatest `n · (x − o)` over the atom.
-    fn support(&self, n: Vec3, o: Point3) -> f64 {
+    pub(super) fn support(&self, n: Vec3, o: Point3) -> f64 {
         match *self {
             Self::Point(p) => along(n, p, o),
             Self::Circle {
@@ -148,7 +150,7 @@ impl Atom {
     }
 
     /// A point of the atom where `n · x` is greatest (any one on a tie).
-    fn support_point(&self, n: Vec3) -> Point3 {
+    pub(super) fn support_point(&self, n: Vec3) -> Point3 {
         // The unit part of `n` square to `k`, or some unit vector square to
         // `k` when `n` runs along it. Read as `k × (n × k)`, which stays square
         // to `k` to rounding however nearly `n` runs along it (subtracting the
@@ -193,7 +195,7 @@ impl Atom {
 
     /// An upper bound of the distance from the line through `o` along `k`
     /// over the atom (exact for points, balls and circles square to `k`).
-    fn reach_from_line(&self, o: Point3, k: Vec3) -> f64 {
+    pub(super) fn reach_from_line(&self, o: Point3, k: Vec3) -> f64 {
         match *self {
             Self::Point(p) => across(p - o, k),
             Self::Circle { center, radius, .. } => across(center - o, k) + radius,
@@ -214,7 +216,7 @@ impl Atom {
 
     /// An upper bound of the distance from `s` over the atom (exact for
     /// points, balls and circles).
-    fn reach_from_point(&self, s: Point3) -> f64 {
+    pub(super) fn reach_from_point(&self, s: Point3) -> f64 {
         match *self {
             Self::Point(p) => (p - s).length(),
             Self::Circle {
@@ -300,8 +302,8 @@ impl Atom {
 /// A bound of one operand: atoms whose convex hull contains its material,
 /// and the directions and centres the direction search starts from.
 #[derive(Debug, Default)]
-struct Hull {
-    atoms: Vec<Atom>,
+pub(super) struct Hull {
+    pub(super) atoms: Vec<Atom>,
     /// Planar face normals and carrier axes.
     directions: Vec<Vec3>,
     /// Centres of circles, spheres and tori.
@@ -315,7 +317,7 @@ struct Hull {
     /// The measured part of `uncertainty`: how far the stored boundary lies
     /// from its carriers (vertices, circles and plane junctions), without
     /// the tolerances the entities state.
-    measured: f64,
+    pub(super) measured: f64,
     /// A bound on the world magnitudes `measured` was read at (carrier
     /// scales plus the L1 magnitudes and radii of the atoms): its rounding
     /// is at most `ROUNDING` times this.
@@ -351,14 +353,39 @@ impl Hull {
     /// largest measured deviation of its vertices and circles (also
     /// ellipses and spline control points on planes) from its carrier.
     /// On cylinder and cone walls only lines and circles qualify.
-    fn of(topo: &Topology, solid: SolidId) -> Option<Self> {
-        let faces = remus_topology::explorer::solid_faces(topo, solid).ok()?;
+    pub(super) fn of(topo: &Topology, solid: SolidId) -> Option<Self> {
+        Self::of_boundary(
+            topo,
+            &remus_topology::explorer::solid_faces(topo, solid).ok()?,
+            &remus_topology::explorer::solid_vertices(topo, solid).ok()?,
+            &remus_topology::explorer::solid_edges(topo, solid).ok()?,
+        )
+    }
+
+    /// [`Hull::of`] for one face: what holds the face, not the material. Its
+    /// `measured` leaves out the solid's plane junctions.
+    pub(super) fn of_face(topo: &Topology, face: remus_topology::face::FaceId) -> Option<Self> {
+        let edges = remus_topology::explorer::face_edges(topo, face).ok()?;
+        let mut vertices = Vec::with_capacity(edges.len());
+        for &edge in &edges {
+            vertices.push(topo.edge(edge).ok()?.start());
+            vertices.push(topo.edge(edge).ok()?.end());
+        }
+        Self::of_boundary(topo, &[face], &vertices, &edges)
+    }
+
+    fn of_boundary(
+        topo: &Topology,
+        faces: &[remus_topology::face::FaceId],
+        vertices: &[remus_topology::vertex::VertexId],
+        edges: &[remus_topology::edge::EdgeId],
+    ) -> Option<Self> {
         if faces.is_empty() {
             return None;
         }
         let mut hull = Self::default();
         let mut uses = Vec::new();
-        for &fid in &faces {
+        for &fid in faces {
             let face = topo.face(fid).ok()?;
             let surface = face.surface();
             match surface {
@@ -412,7 +439,7 @@ impl Hull {
         plane_junctions(&mut uses, &mut hull.measured)?;
         widen(&mut hull.uncertainty, hull.measured)?;
         // Each vertex once (an edge list names every vertex at least twice).
-        for vid in remus_topology::explorer::solid_vertices(topo, solid).ok()? {
+        for &vid in vertices {
             let vertex = topo.vertex(vid).ok()?;
             hull.atoms.push(Atom::Point(vertex.point()));
             widen(&mut hull.uncertainty, vertex.tolerance())?;
@@ -420,7 +447,7 @@ impl Hull {
                 return None;
             }
         }
-        for eid in remus_topology::explorer::solid_edges(topo, solid).ok()? {
+        for &eid in edges {
             let edge = topo.edge(eid).ok()?;
             if let Some(tolerance) = edge.tolerance() {
                 widen(&mut hull.uncertainty, tolerance)?;
@@ -486,7 +513,7 @@ impl Hull {
         (!hull.atoms.is_empty()).then_some(hull)
     }
 
-    fn support(&self, n: Vec3, o: Point3) -> f64 {
+    pub(super) fn support(&self, n: Vec3, o: Point3) -> f64 {
         self.atoms
             .iter()
             .map(|atom| atom.support(n, o))
@@ -504,21 +531,21 @@ impl Hull {
         best.1
     }
 
-    fn extent(&self, o: Point3) -> f64 {
+    pub(super) fn extent(&self, o: Point3) -> f64 {
         self.atoms
             .iter()
             .map(|atom| atom.extent(o))
             .fold(0.0, f64::max)
     }
 
-    fn reach_from_line(&self, o: Point3, k: Vec3) -> f64 {
+    pub(super) fn reach_from_line(&self, o: Point3, k: Vec3) -> f64 {
         self.atoms
             .iter()
             .map(|atom| atom.reach_from_line(o, k))
             .fold(0.0, f64::max)
     }
 
-    fn reach_from_point(&self, s: Point3) -> f64 {
+    pub(super) fn reach_from_point(&self, s: Point3) -> f64 {
         self.atoms
             .iter()
             .map(|atom| atom.reach_from_point(s))
@@ -526,7 +553,7 @@ impl Hull {
     }
 
     /// Middle of the atoms' centres and points: a local origin.
-    fn middle(&self) -> Point3 {
+    pub(super) fn middle(&self) -> Point3 {
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
         for atom in &self.atoms {
@@ -557,7 +584,7 @@ impl Hull {
 /// its apex, a boundary that does not wind round the apex bounds a region
 /// without it. A boundary that winds round it (a pointed cone's base) or
 /// anything else read keeps the apex.
-fn cone_face_reaches_apex(
+pub(in crate::boolean) fn cone_face_reaches_apex(
     topo: &Topology,
     face: remus_topology::face::FaceId,
     cone: &remus_math::surfaces::ConicalSurface,
@@ -642,6 +669,22 @@ fn cone_face_reaches_apex(
     turns.abs() >= 1e-6
 }
 
+/// How far past its atoms' hull a solid's material may reach: what its
+/// boundary was measured to be off its carriers, or how far the corners of
+/// those lie from the stored ones where a wall meets a plane or another wall
+/// at an angle, whichever is more; `None` when nothing bounds the corners
+/// (see [`junction`](super::junction)).
+///
+/// Corners are read whatever the size of the deviation: one no larger than
+/// the rounding of the world coordinates moves a flat enough corner past any
+/// tolerance. Planes' corners are in [`Hull::measured`] already. Of spheres
+/// and tori the hull holds the whole carrier, and with it their corners.
+fn widening(topo: &Topology, solid: SolidId, hull: &Hull) -> Option<f64> {
+    let reach = 2.0 * hull.extent(hull.middle());
+    let corners = super::junction::charge_walls(topo, solid, reach, hull.measured)?;
+    Some(corners.max(hull.measured))
+}
+
 /// Whether `a` and `b` are certified apart by more than `margin` (the
 /// caller's linear tolerance) plus both operands' boundary uncertainty, so
 /// their regularized intersection is empty. Never for operands that touch
@@ -659,14 +702,31 @@ pub(in crate::boolean) fn interiors_disjoint(
         return false;
     };
     let clearance = margin + hull_a.uncertainty + hull_b.uncertainty;
-    if !clearance.is_finite() {
-        return false;
-    }
-    separated_by_a_plane(&hull_a, &hull_b, clearance)
-        || [(a, &hull_b), (b, &hull_a)]
+    let pair = [(a, &hull_a), (b, &hull_b)];
+    // The corners last: most operands are not apart to begin with.
+    clearance.is_finite()
+        && holds_apart(topo, pair, clearance)
+        && widening(topo, a, &hull_a)
+            .zip(widening(topo, b, &hull_b))
+            .is_some_and(|(in_a, in_b)| {
+                let wider = margin + hull_a.uncertainty.max(in_a) + hull_b.uncertainty.max(in_b);
+                wider <= clearance || holds_apart(topo, pair, wider)
+            })
+}
+
+/// Whether a plane, a torus's hole or a spherical cavity holds the operands
+/// apart by more than `clearance`.
+fn holds_apart(
+    topo: &Topology,
+    [(a, hull_a), (b, hull_b)]: [(SolidId, &Hull); 2],
+    clearance: f64,
+) -> bool {
+    let ways = [(a, hull_b), (b, hull_a)];
+    separated_by_a_plane(hull_a, hull_b, clearance)
+        || ways
             .into_iter()
             .any(|(body, other)| clear_of_torus(topo, body, other, clearance))
-        || [(a, &hull_b), (b, &hull_a)]
+        || ways
             .into_iter()
             .any(|(body, other)| inside_a_spherical_cavity(topo, body, other, clearance))
 }
@@ -679,11 +739,12 @@ pub(in crate::boolean) fn interiors_disjoint(
 /// interiors. The rounding allowed is `ROUNDING` times the configuration's
 /// extent and its distance from the world origin, which bounds how far
 /// placing the operands rounded a contact into them. The stored boundaries
-/// are charged their measured deviation from their carriers, but not the
-/// tolerances their entities state: a stated tolerance permits a contact to
-/// be read within it, it does not move the carriers. Shared material past
-/// the rounding allowed, which is at most `envelope` (a slab `5e-9` deep
-/// on a unit part at the origin, a ball sunk `1e-6` into a box), is never
+/// are charged their measured deviation from their carriers, or how far that
+/// moves the corners of those (see [`widening`]), but not the tolerances
+/// their entities state: a stated tolerance permits a contact to be read
+/// within it, it does not move the carriers. Shared material past the rounding allowed, which
+/// is at most `envelope` (a slab `5e-9` deep on a unit part at the origin, a
+/// ball sunk `1e-6` into a box), is never
 /// certified, and nothing is where the rounding allowed passes
 /// `envelope` (a configuration so far from the origin that its coordinates'
 /// spacing hides material the caller's tolerance must see).
@@ -709,13 +770,15 @@ pub(in crate::boolean) fn interiors_meet_within_rounding(
     if !(clearance.is_finite() && permitted <= envelope) {
         return false;
     }
-    separated_by_a_plane(&hull_a, &hull_b, clearance)
-        || [(a, &hull_b), (b, &hull_a)]
-            .into_iter()
-            .any(|(body, other)| clear_of_torus(topo, body, other, clearance))
-        || [(a, &hull_b), (b, &hull_a)]
-            .into_iter()
-            .any(|(body, other)| inside_a_spherical_cavity(topo, body, other, clearance))
+    let pair = [(a, &hull_a), (b, &hull_b)];
+    // The corners last: most operands are not apart to begin with.
+    holds_apart(topo, pair, clearance)
+        && widening(topo, a, &hull_a)
+            .zip(widening(topo, b, &hull_b))
+            .is_some_and(|(in_a, in_b)| {
+                let wider = in_a + in_b - permitted;
+                wider <= clearance || holds_apart(topo, pair, wider)
+            })
 }
 
 /// Whether `a` is certified to lie inside `b`, but for the rounding of the
@@ -724,9 +787,9 @@ pub(in crate::boolean) fn interiors_meet_within_rounding(
 /// (within the rounding and its measured deviation), so its material is
 /// exactly the intersection of those half-spaces. A closed solid whose
 /// boundary lies in that convex set and on its planes is the whole set.
-/// `a`'s hull, widened by its measured deviation, must then reach past no
-/// plane by more than the rounding, and that rounding must stay within
-/// `envelope`. A ball touching a box face from inside is certified; one
+/// `a`'s hull, widened by its measured deviation or how far that moves the
+/// corners of its carriers (see [`widening`]), must then reach past no plane
+/// by more than the rounding, and that rounding must stay within `envelope`. A ball touching a box face from inside is certified; one
 /// poking `5e-9` out of it is not, nor a box poking `1e-6` out of another
 /// `10¹⁰` from the origin, where the rounding passes the envelope.
 pub(in crate::boolean) fn inside_within_rounding(
@@ -779,29 +842,35 @@ pub(in crate::boolean) fn inside_within_rounding(
         return false;
     }
     let origin = Point3::new(0.0, 0.0, 0.0);
-    planes.into_iter().all(|(n, d)| {
-        let length = n.length();
-        if !(length.is_finite() && (0.5..=2.0).contains(&length)) {
-            return false;
-        }
-        // The plane's offset from the local origin.
-        let c = d - n.dot(o - origin);
-        let reach = rounding + ROUNDING * d.abs();
-        // Each plane's allowance, as a distance, stays within the envelope.
-        if reach.is_nan() || reach > envelope * length {
-            return false;
-        }
-        // `b`'s whole boundary on the face's inner side, within the
-        // rounding and its own deviation of the plane; and `b` not flat
-        // along `n` within that band, where the face's orientation alone
-        // would decide which side is material.
-        let within_b = reach + hull_b.measured * length;
-        if !(hull_b.support(n, o) - c <= within_b && hull_b.support(-n, o) + c > within_b) {
-            return false;
-        }
-        let past = (hull_a.support(n, o) - c) / length;
-        past.is_finite() && past + hull_a.measured <= reach / length
-    })
+    let holds = |widened: f64| {
+        planes.iter().all(|&(n, d)| {
+            let length = n.length();
+            if !(length.is_finite() && (0.5..=2.0).contains(&length)) {
+                return false;
+            }
+            // The plane's offset from the local origin.
+            let c = d - n.dot(o - origin);
+            let reach = rounding + ROUNDING * d.abs();
+            // Each plane's allowance, as a distance, stays within the envelope.
+            if reach.is_nan() || reach > envelope * length {
+                return false;
+            }
+            // `b`'s whole boundary on the face's inner side, within the
+            // rounding and its own deviation of the plane; and `b` not flat
+            // along `n` within that band, where the face's orientation alone
+            // would decide which side is material.
+            let within_b = reach + hull_b.measured * length;
+            if !(hull_b.support(n, o) - c <= within_b && hull_b.support(-n, o) + c > within_b) {
+                return false;
+            }
+            let past = (hull_a.support(n, o) - c) / length;
+            past.is_finite() && past + widened <= reach / length
+        })
+    };
+    // The corners last: most operands do not lie inside to begin with.
+    holds(hull_a.measured)
+        && widening(topo, a, &hull_a)
+            .is_some_and(|widened| widened <= hull_a.measured || holds(widened))
 }
 
 /// What a direction `n` proves beyond `clearance`: the gap
@@ -1095,7 +1164,7 @@ fn distance_iteration(
 /// A plane along which the operands' convex hulls, each widened by its
 /// uncertainty, are apart by more than `clearance` less the uncertainties
 /// (the caller's margin), after the evaluation's rounding is taken off.
-fn separated_by_a_plane(a: &Hull, b: &Hull, clearance: f64) -> bool {
+pub(super) fn separated_by_a_plane(a: &Hull, b: &Hull, clearance: f64) -> bool {
     let o = a.middle();
     let o = Point3::new(
         0.5 * o.x() + 0.5 * b.middle().x(),
