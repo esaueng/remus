@@ -38,6 +38,9 @@ use super::reuse;
 use super::shared_chord::{FaceTriangles, split_shared_interior_chords};
 use super::{MERGE_GRID, point_merge_key};
 
+#[cfg(test)]
+mod open_circle_tests;
+
 const MAX_PLANAR_CONTACT_CANDIDATE_PAIRS: usize = 4_000_000;
 
 /// Synchronize a qualified cylinder-rim arc to the face's angular step.
@@ -2027,8 +2030,7 @@ fn build_boundary_plan(
             // trim authority from endpoints. Edges the plan never sampled
             // (no authority) fall back to a direct query; lines never reach
             // this arm, so a missing domain there skips the edge.
-            let (t_min, t_max, is_closed) = if let Some(authority) = plan.authorities.get(&edge_idx)
-            {
+            let (start, end, is_closed) = if let Some(authority) = plan.authorities.get(&edge_idx) {
                 let Some(domain) = authority.domain else {
                     continue;
                 };
@@ -2049,7 +2051,23 @@ fn build_boundary_plan(
             let index = pool_index.get_or_insert_with(|| {
                 super::pool_index::PoolIndex::new(&plan.merged.positions, refine_tol)
             });
-            let range = (!is_closed && t_min < t_max).then_some((t_min - 1e-8, t_max + 1e-8));
+            // project returns a principal angle. An open trim is a directed
+            // interval of at most one turn, even when it descends or crosses
+            // the atan2 cut. Measure progress from its stored start. Reduce
+            // a lifted start as the sampler does (sin/cos), so even a large
+            // phase cannot swallow a small angular offset in subtraction.
+            let span = end - start;
+            let phase = if is_closed || start.abs() <= std::f64::consts::PI {
+                start
+            } else {
+                start.sin().atan2(start.cos())
+            };
+            let progress =
+                |angle: f64| ((angle - phase) * span.signum()).rem_euclid(std::f64::consts::TAU);
+            let range = (!is_closed).then_some((
+                phase.min(phase + span) - 1e-8,
+                phase.max(phase + span) + 1e-8,
+            ));
             let candidates = index
                 .as_ref()
                 .and_then(|index| index.circle_candidates(circle, range));
@@ -2079,15 +2097,20 @@ fn build_boundary_plan(
                 if dist >= refine_tol {
                     continue;
                 }
-                let in_range = if is_closed {
-                    true
-                } else if t_min < t_max {
-                    t >= t_min - 1e-8 && t <= t_max + 1e-8
+                let key = if is_closed {
+                    t
                 } else {
-                    t >= t_min - 1e-8 || t <= t_max + 1e-8
+                    let offset = progress(t);
+                    // Only split the interior. The angular padding on the
+                    // index walk can reach past a vertex by more than the
+                    // linear weld tolerance on a large circle.
+                    if !(offset > 0.0 && offset < span.abs()) {
+                        continue;
+                    }
+                    offset
                 };
-                if in_range && !circle_owners.apart(edge_idx, gid32, dist, tol_linear) {
-                    insertions.push((t, gid32));
+                if !circle_owners.apart(edge_idx, gid32, dist, tol_linear) {
+                    insertions.push((key, gid32));
                 }
             }
 
@@ -2098,6 +2121,29 @@ fn build_boundary_plan(
             insertions.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
             insertions.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-8);
 
+            plan.metrics.contact_circle_insertions += insertions.len();
+            if !is_closed {
+                // The sampled chain already runs start to end, including
+                // pinned vertices. Merge in that order. Only a geometric
+                // seam split can lack a retained sample parameter.
+                let params = &plan.edge_params[&edge_idx];
+                let mut refined = Vec::with_capacity(existing_gids_vec.len() + insertions.len());
+                let mut contacts = insertions.into_iter().peekable();
+                for (i, &gid) in existing_gids_vec.iter().enumerate() {
+                    let offset = params[i].map_or_else(
+                        || progress(circle.project(plan.merged.positions[gid as usize])),
+                        |t| (t - start).abs(),
+                    );
+                    while let Some((_, id)) = contacts.next_if(|&(at, _)| at < offset) {
+                        refined.push(id);
+                    }
+                    refined.push(gid);
+                }
+                plan.edge_chains.insert(edge_idx, refined);
+                continue;
+            }
+
+            // Keep the established cyclic ordering for closed circles.
             let mut all_with_t: Vec<(f64, u32)> = existing_gids_vec
                 .iter()
                 .map(|&gid| {
@@ -2105,7 +2151,6 @@ fn build_boundary_plan(
                     (circle.project(pos), gid)
                 })
                 .collect();
-            plan.metrics.contact_circle_insertions += insertions.len();
             all_with_t.extend(insertions);
             all_with_t.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut seen_gids = DetHashSet::default();
