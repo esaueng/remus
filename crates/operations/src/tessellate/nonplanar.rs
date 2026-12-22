@@ -7907,10 +7907,9 @@ fn sphere_conic_loop_on_sphere(
         let Some(c) = sphere_boundary_conic(edge.curve()) else {
             return Ok(false);
         };
-        let Ok((a, b)) = edge.strict_domain() else {
-            return Ok(false);
-        };
-        if end != next_start || (b - a).abs() > std::f64::consts::TAU {
+        // strict_domain limits open arcs to one turn and checks numerical
+        // closure for anchored full turns, whose span can round above TAU.
+        if end != next_start || edge.strict_domain().is_err() {
             return Ok(false);
         }
         let d = c.center - sphere.center();
@@ -8160,8 +8159,52 @@ fn sphere_holes_separated(
     true
 }
 
-/// A complete native equator and qualified inner loops bound a holed
-/// hemisphere. Each inner loop must be a native conic or certified NURBS
+/// A plane clipping a hemisphere leaves an equatorial arc and a small
+/// circle arc (either may be partitioned). Along the equator the bounded
+/// region lies to the left of the directed arc, so its sense selects the
+/// pole even when the clipping arc cuts off that pole. Check the *whole*
+/// outer loop against that hemisphere before using its stereographic chart.
+fn clipped_equator_side(
+    topo: &Topology,
+    sphere: &remus_math::surfaces::SphericalSurface,
+    outer: &[OrientedEdge],
+) -> Result<Option<f64>, crate::OperationsError> {
+    if !sphere_conic_loop_on_sphere(topo, sphere, outer)? {
+        return Ok(None);
+    }
+    let mut side = None;
+    let mut clipped = false;
+    for oriented in outer {
+        let edge = topo.edge(oriented.edge())?;
+        let EdgeCurve::Circle(circle) = edge.curve() else {
+            return Ok(None);
+        };
+        if (circle.center() - sphere.center()).length() > sphere.radius() * 1e-10
+            || circle.normal().cross(sphere.z_axis()).length() > 1e-10
+        {
+            clipped = true;
+            continue;
+        }
+        let (a, b) = crate::authoritative_edge_domain(edge, "clipped equator")?;
+        let turn = (b - a)
+            * circle.u_axis().cross(circle.v_axis()).dot(sphere.z_axis())
+            * if oriented.is_forward() { 1.0 } else { -1.0 };
+        if !turn.is_finite() || turn == 0.0 || side.is_some_and(|s| s * turn < 0.0) {
+            return Ok(None);
+        }
+        side = Some(turn.signum());
+    }
+    if clipped
+        && let Some(sign) = side
+        && sphere_native_arcs_in_hemisphere(topo, sphere, outer, sign)?
+    {
+        return Ok(side);
+    }
+    Ok(None)
+}
+
+/// A complete or clipped native equator and qualified holes bound a
+/// hemisphere patch. Each inner loop must be a native conic or certified NURBS
 /// loop on the same hemisphere, sampled strictly inside the equator and
 /// outside every other inner loop. Project from the excluded pole, constrain
 /// all shared loops, and accept only a triangulation with every boundary
@@ -8186,7 +8229,15 @@ fn tessellate_sphere_holed_hemisphere_shared(
         Vec::new(),
         FaceSurface::Sphere(sphere.clone()),
     );
-    let Some(side) = analytic_sphere_equator_direction(topo, &equator)? else {
+    let outer = topo.wire(face.outer_wire())?;
+    let equator_side = analytic_sphere_equator_direction(topo, &equator)?;
+    let side = if let Some(side) = equator_side {
+        side
+    } else if outer.is_closed()
+        && let Some(side) = clipped_equator_side(topo, sphere, outer.edges())?
+    {
+        side
+    } else {
         return Ok(false);
     };
     let mut hole_wires = Vec::with_capacity(face.inner_wires().len());
@@ -8205,13 +8256,18 @@ fn tessellate_sphere_holed_hemisphere_shared(
     let result = (|| {
         let boundary = collect_boundary_loop(
             topo,
-            topo.wire(face.outer_wire())?.edges(),
+            outer.edges(),
             deflection,
             angular_tol,
             edge_global_indices,
             merged,
             point_to_global,
         )?;
+        if equator_side.is_none()
+            && sphere_boundary_hemisphere(sphere, &boundary, &merged.positions) != Some(side)
+        {
+            return Ok(false);
+        }
         let mut holes = Vec::with_capacity(hole_wires.len());
         for hole_edges in &hole_wires {
             let hole = collect_boundary_loop(
@@ -8271,8 +8327,8 @@ fn tessellate_sphere_holed_hemisphere_shared(
 /// sphere. Primitive spheres with polygonal equators retain their existing
 /// dispatch and triangle semantics.
 ///
-/// A complete native equator with qualified disjoint inner loops uses the bounded
-/// holed-hemisphere chart above. All other inner-wire faces defer unchanged.
+/// A complete or clipped equator with qualified disjoint inner loops uses the
+/// bounded hemisphere chart above. Other inner-wire faces defer unchanged.
 ///
 /// Returns `Ok(true)` when the face was tessellated here;
 /// `Ok(false)` defers to the CDT/snap path.

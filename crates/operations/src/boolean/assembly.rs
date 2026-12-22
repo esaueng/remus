@@ -2201,7 +2201,8 @@ fn validate_boolean_result_checked(
     let mut edge_uses: HashMap<usize, usize> = HashMap::default();
     let nm_dump = std::env::var("BK_DUMP_NM").is_ok();
     let mut edge_by_idx: HashMap<usize, remus_topology::edge::EdgeId> = HashMap::default();
-    for fid in remus_topology::explorer::solid_faces(topo, solid)? {
+    let faces = remus_topology::explorer::solid_faces(topo, solid)?;
+    for &fid in &faces {
         let face = topo.face(fid)?;
         for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
             let wire = topo.wire(wid)?;
@@ -2296,27 +2297,25 @@ fn validate_boolean_result_checked(
     // A cut through the point leaves several lumps in the outer shell; only
     // the multi-region acceptance may let them through, and only once they
     // are proven disjoint (see [`refusing_issues`]).
-    let has_apex = remus_topology::explorer::solid_faces(topo, solid)?
-        .iter()
-        .any(|&fid| {
-            let Ok(face) = topo.face(fid) else {
-                return false;
-            };
-            let remus_topology::face::FaceSurface::Cone(cone) = face.surface() else {
-                return false;
-            };
-            topo.wire(face.outer_wire()).is_ok_and(|wire| {
-                wire.edges().iter().any(|oe| {
-                    topo.edge(oe.edge()).is_ok_and(|edge| {
-                        [edge.start(), edge.end()].iter().any(|&vid| {
-                            topo.vertex(vid).is_ok_and(|vertex| {
-                                (vertex.point() - cone.apex()).length() <= vertex.tolerance()
-                            })
+    let has_apex = faces.iter().any(|&fid| {
+        let Ok(face) = topo.face(fid) else {
+            return false;
+        };
+        let remus_topology::face::FaceSurface::Cone(cone) = face.surface() else {
+            return false;
+        };
+        topo.wire(face.outer_wire()).is_ok_and(|wire| {
+            wire.edges().iter().any(|oe| {
+                topo.edge(oe.edge()).is_ok_and(|edge| {
+                    [edge.start(), edge.end()].iter().any(|&vid| {
+                        topo.vertex(vid).is_ok_and(|vertex| {
+                            (vertex.point() - cone.apex()).length() <= vertex.tolerance()
                         })
                     })
                 })
             })
-        });
+        })
+    });
     if has_apex {
         let report = remus_check::validate::validate_solid(
             topo,
@@ -2331,6 +2330,24 @@ fn validate_boolean_result_checked(
             log::debug!("pointed-cone result rejected: {refusing:?}");
             return Err(crate::OperationsError::InvalidInput {
                 reason: "pointed-cone boolean result violates native topology validation".into(),
+            });
+        }
+    }
+
+    // A section can close through the wrong chart of a periodic wall. For
+    // instance, a straight chord of a cap can also occur on the side of a
+    // circular loft, or a fitted plane section can miss the side between
+    // its endpoints. Two uses per edge do not detect either error. Check
+    // trimmed periodic spline walls at the boundary sampler's resolution.
+    // A complete band has already established its rims and seam.
+    for &fid in &faces {
+        if let FaceSurface::Nurbs(s) = topo.face(fid)?.surface()
+            && (s.is_periodic_u() || s.is_periodic_v())
+            && !remus_check::properties::face_integrator::nurbs_face_is_full_turn_band(topo, fid)?
+            && !crate::measure::boundary_lies_on_faces(topo, &[fid], tolerance.linear)?
+        {
+            return Err(crate::OperationsError::InvalidInput {
+                reason: "boolean result could not place a trim on its periodic spline face".into(),
             });
         }
     }
