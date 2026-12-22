@@ -132,6 +132,34 @@ fn boundary_weld_band(edges: &[OrientedPCurveEdge], linear: f64) -> f64 {
     local_weld_band(linear, extent)
 }
 
+/// A chord anchored at a rim corner must retain its other exact split
+/// on the arc. Use the input endpoints: snapping the first of two near
+/// misses must not turn it into evidence for keeping the second.
+fn anchored_rim_split(
+    boundary: &[OrientedPCurveEdge],
+    sections: &[SectionEdge],
+    start: bool,
+) -> bool {
+    let [chord] = sections else {
+        return false;
+    };
+    if !matches!(chord.curve_3d, EdgeCurve::Line) {
+        return false;
+    }
+    let corner = if start { chord.end } else { chord.start };
+    let incident = |e: &OrientedPCurveEdge, x: Point3| {
+        (x - e.start_3d).length() <= 1e-12 || (x - e.end_3d).length() <= 1e-12
+    };
+    boundary
+        .iter()
+        .any(|e| matches!(e.curve_3d, EdgeCurve::Line) && incident(e, corner))
+        && [chord.start, chord.end].iter().all(|&x| {
+            boundary
+                .iter()
+                .any(|e| matches!(e.curve_3d, EdgeCurve::Circle(_)) && incident(e, x))
+        })
+}
+
 /// Parameter `t` in `(0,1)` along segment `a0->a1` where it crosses segment
 /// `b0->b1` in 2D, for a crossing strictly interior to `a` and within (or at
 /// the ends of) `b`. `None` if parallel or out of range.
@@ -8834,23 +8862,7 @@ fn split_face_2d_impl(
             let mut moved = false;
             for pick_start in [true, false] {
                 let p = if pick_start { s.start } else { s.end };
-                // When a chord runs between two near-corner splits,
-                // keep the exact circle anchors. Welding to a second
-                // corner strands the intervening arc on just one face.
-                let other = if pick_start { s.end } else { s.start };
-                if sections.len() == 1
-                    && matches!(s.curve_3d, EdgeCurve::Line)
-                    && boundary_edges.iter().any(|e| {
-                        matches!(e.curve_3d, EdgeCurve::Line)
-                            && ((other - e.start_3d).length() <= weld
-                                || (other - e.end_3d).length() <= weld)
-                    })
-                    && boundary_edges.iter().any(|e| {
-                        matches!(e.curve_3d, EdgeCurve::Circle(_))
-                            && ((p - e.start_3d).length() <= 1e-12
-                                || (p - e.end_3d).length() <= 1e-12)
-                    })
-                {
+                if anchored_rim_split(&boundary_edges, sections, pick_start) {
                     continue;
                 }
                 let snapped = anchors

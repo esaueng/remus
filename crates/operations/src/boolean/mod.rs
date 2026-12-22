@@ -238,7 +238,54 @@ fn exact_result_is_acceptable(
                 && (op != BooleanOp::Intersect
                     || intersect_multi_region_semantically_safe(topo, result, a, b, tol))))
         && material.agree(topo, op, a, b, &[result], tol)
+        && split_rims_are_trimmed(topo, [a, b], result)
         && free_of_tangent_line_contact(topo, op, a, b, result, tol)
+}
+
+/// A weld can leave the right circle with no authority for which arc
+/// bounds the wall. Check the finished split after healing, so temporary
+/// edges repaired or discarded during assembly do not veto a valid result.
+fn split_rims_are_trimmed(topo: &Topology, inputs: [SolidId; 2], result: SolidId) -> bool {
+    let Ok(solid) = topo.solid(result) else {
+        return false;
+    };
+    let shells = std::iter::once(solid.outer_shell()).chain(solid.inner_shells().iter().copied());
+    for shell in shells {
+        let Ok(shell) = topo.shell(shell) else {
+            return false;
+        };
+        for &fid in shell.faces() {
+            let Ok(face) = topo.face(fid) else {
+                return false;
+            };
+            if !matches!(face.surface(), FaceSurface::Cylinder(_)) {
+                continue;
+            }
+            for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+            {
+                let Ok(wire) = topo.wire(wid) else {
+                    return false;
+                };
+                for oe in wire.edges() {
+                    let id = oe.edge();
+                    let Ok(edge) = topo.edge(id) else {
+                        return false;
+                    };
+                    if !edge.is_closed()
+                        && edge.trim().is_none()
+                        && matches!(edge.curve(), EdgeCurve::Circle(_))
+                        && !inputs.iter().any(|&input| {
+                            remus_topology::explorer::solid_edges(topo, input)
+                                .is_ok_and(|edges| edges.contains(&id))
+                        })
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Whether `result` keeps no line along which a face of `a` is tangent to a
@@ -2153,7 +2200,10 @@ fn finish_boolean(
                 let euler_ok = hollow_ok
                     && ((euler_eff == 2 && inner_wire_count == 0)
                         || (euler_balanced(euler_eff, inner_wire_count, 1) && closed_manifold));
-                let material_ok = |topo: &Topology| material.agree(topo, op, a, b, &[result], tol);
+                let material_ok = |topo: &Topology| {
+                    material.agree(topo, op, a, b, &[result], tol)
+                        && split_rims_are_trimmed(topo, [a, b], result)
+                };
                 if euler_ok
                     && open_shell_ok
                     && operands_are_represented(topo, op, result, a, b, tol)

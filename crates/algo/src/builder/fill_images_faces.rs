@@ -1452,10 +1452,16 @@ fn welded_rim_chord(
     let cap = topo.face(cap).ok()?;
     if !matches!(curve.curve, EdgeCurve::Ellipse(_))
         || !matches!(wall.surface(), FaceSurface::Cylinder(_))
-        || !matches!(cap.surface(), FaceSurface::Plane { .. })
     {
         return None;
     }
+    let FaceSurface::Plane {
+        normal: cap_normal,
+        d: cap_d,
+    } = cap.surface()
+    else {
+        return None;
+    };
     let FaceSurface::Plane { normal, d } = topo.face(plane).ok()?.surface() else {
         return None;
     };
@@ -1577,7 +1583,10 @@ fn welded_rim_chord(
             exit
         };
         let bound = if ends.contains(&x) { weld } else { tol };
-        if signed(x).abs() > tol
+        // Signed distance is affine on a line, so these endpoint bounds
+        // certify the entire chord on each incident plane.
+        if (cap_normal.dot(x - Point3::new(0., 0., 0.)) - cap_d).abs() > tol
+            || signed(x).abs() > tol
             || (c.evaluate(c.project(x)) - x).length() > tol
             || (x - crossing).length() > bound
         {

@@ -612,3 +612,199 @@ fn sector_with_both_ends_close_to_rim_corners() {
 fn small_segment_leaving_through_the_flat_side() {
     corner_wedge(0.01, -5e-8, Rim::BottomSegment { tilt: 45. }, [0.; 3]);
 }
+
+/// A sector with two crossings very close to its radial sides.
+/// Signed distances along the rim are positive inside the arc. The box
+/// occupies the half space above its slanted bottom over the entire sector.
+fn sector_pair(
+    half_angle: f64,
+    radius: f64,
+    height: f64,
+    tilt: f64,
+    level: f64,
+    gaps: [f64; 2],
+    frame: (Point3, [Vec3; 3]),
+) -> (Topology, SolidId, SolidId) {
+    let mut topo = Topology::new();
+    let (origin, [x, y, z]) = frame;
+    let a = half_angle.to_radians();
+    let point = |t: f64| origin + x * (radius * t.cos()) + y * (radius * t.sin());
+    let wire = make_polygon_wire(
+        &mut topo,
+        &[point(-a), point(a), origin],
+        Tolerance::new().linear,
+    )
+    .unwrap();
+    let id = topo.wire(wire).unwrap().edges()[0].edge();
+    let edge = topo.edge_mut(id).unwrap();
+    edge.set_curve(EdgeCurve::Circle(
+        Circle3D::with_axes(origin, z, radius, x, y).unwrap(),
+    ));
+    edge.set_trim(Some((-a, a)));
+    let face = make_planar_face_from_wire(&mut topo, wire).unwrap();
+    let sector = extrude_preserving_curves(&mut topo, face, z, height * radius).unwrap();
+
+    let [left, right] = gaps;
+    let (sy, sx) = (-a + left / radius).sin_cos();
+    let (ey, ex) = (a - right / radius).sin_cos();
+    let (dx, dy) = (ex - sx, ey - sy);
+    let length = dx.hypot(dy);
+    let (nx, ny) = (dy / length * tilt.signum(), -dx / length * tilt.signum());
+    let radial = x * nx + y * ny;
+    let (sin, cos) = tilt.abs().to_radians().sin_cos();
+    let d = sin * (nx * sx + ny * sy) + cos * level;
+    let normal = radial * sin + z * cos;
+    let along = z.cross(radial);
+    let up = normal.cross(along);
+    let corner =
+        origin + normal * (d * radius) - along * (0.47 * 12. * radius) - up * (0.53 * 12. * radius);
+    let side = 12. * radius;
+    let cube = make_box(&mut topo, side, side, side).unwrap();
+    let xyz = |v: Vec3| [v.x(), v.y(), v.z()];
+    place(
+        &mut topo,
+        cube,
+        xyz(corner - Point3::new(0., 0., 0.)),
+        xyz(along),
+        xyz(up),
+        xyz(normal),
+    );
+    (topo, sector, cube)
+}
+
+fn flat_frame() -> (Point3, [Vec3; 3]) {
+    let (s, c) = 1_f64.sin_cos();
+    (
+        Point3::new(0., 0., 0.),
+        [
+            Vec3::new(c, s, 0.),
+            Vec3::new(-s, c, 0.),
+            Vec3::new(0., 0., 1.),
+        ],
+    )
+}
+
+// Independent volumes below integrate the clipped column height over
+// the sector in polar coordinates, at unit radius. Along each ray the
+// height is affine in radius, clamped to [0, height]. Integrate r times
+// that height piecewise, then integrate over angle by adaptive Simpson.
+fn check_sector(
+    mut pair: (Topology, SolidId, SolidId),
+    radius: f64,
+    op: BooleanOp,
+    cube_first: bool,
+    expected: f64,
+    allow_refusal: bool,
+) {
+    let (topo, sector, cube) = &mut pair;
+    let (a, b) = if cube_first {
+        (*cube, *sector)
+    } else {
+        (*sector, *cube)
+    };
+    let result = boolean_with_context(topo, op, a, b, &exact_only());
+    if allow_refusal
+        && matches!(
+            result,
+            Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
+        )
+    {
+        return;
+    }
+    let out = result.unwrap();
+    assert!(matches!(out.quality, BooleanQuality::Exact));
+    assert!(validate_solid(topo, out.solid).unwrap().is_valid());
+    let tol = Tolerance::new().linear;
+    let volume = mass_properties(topo, out.solid).unwrap().mass / radius.powi(3);
+    assert!(
+        (volume - expected).abs() < tol / radius,
+        "{op:?} {volume} vs {expected}"
+    );
+    for id in solid_faces(topo, out.solid).unwrap() {
+        let face = topo.face(id).unwrap();
+        if let FaceSurface::Cylinder(c) = face.surface() {
+            for oe in topo.wire(face.outer_wire()).unwrap().edges() {
+                let edge = topo.edge(oe.edge()).unwrap();
+                let p = topo.vertex(edge.start()).unwrap().point();
+                let q = topo.vertex(edge.end()).unwrap().point();
+                let (lo, hi) = edge.strict_domain().unwrap();
+                let mid = edge
+                    .curve()
+                    .evaluate_with_endpoints(f64::midpoint(lo, hi), p, q);
+                let v = mid - c.origin();
+                assert!(((v - c.axis() * v.dot(c.axis())).length() - c.radius()).abs() < tol);
+            }
+        }
+    }
+}
+
+#[test]
+fn sector_separate_splits_near_two_corners() {
+    let pair = sector_pair(75., 0.1, 1., -20., 1., [9e-7, 2e-7], flat_frame());
+    let common = 0.0078506857905437;
+    for cube_first in [false, true] {
+        check_sector(
+            pair.clone(),
+            0.1,
+            BooleanOp::Intersect,
+            cube_first,
+            common,
+            false,
+        );
+    }
+    check_sector(pair, 0.1, BooleanOp::Cut, true, 1728. - common, false);
+}
+
+#[test]
+fn sector_cut_remains_measurable() {
+    let pair = sector_pair(75., 10., 3., 30., 0., [2e-7, 1.1e-7], flat_frame());
+    check_sector(pair, 10., BooleanOp::Cut, false, 0.0124524392744458, false);
+}
+
+#[test]
+fn sector_side_exit_cannot_close_a_false_union() {
+    let pair = sector_pair(75., 10., 1., -5., 0., [2e-5, -1.5e-7], flat_frame());
+    check_sector(pair, 10., BooleanOp::Fuse, true, 1728.0285846856104, true);
+}
+
+#[test]
+fn sector_chord_cannot_replace_a_wall_section() {
+    let frame = (
+        Point3::new(22.801406915987954, 173.27016730932849, -6.304687412244903),
+        [
+            Vec3::new(
+                -0.7569569958436421,
+                -0.6053961815551331,
+                -0.24599099536737692,
+            ),
+            Vec3::new(0.6113265422828206, -0.7890454014747966, 0.06072242676316551),
+            Vec3::new(
+                -0.23085918899601837,
+                -0.1044165588876665,
+                0.9673681910659245,
+            ),
+        ],
+    );
+    let pair = sector_pair(75., 10., 3., -30., 0., [3e-6, 3e-6], frame);
+    check_sector(
+        pair,
+        10.,
+        BooleanOp::Intersect,
+        false,
+        3.73835595793835,
+        true,
+    );
+}
+
+#[test]
+fn sector_half_turn_keeps_an_authoritative_trim() {
+    let pair = sector_pair(90., 1., 1., 30., 1., [2e-7, -1.1e-7], flat_frame());
+    check_sector(
+        pair,
+        1.,
+        BooleanOp::Intersect,
+        false,
+        0.384900138649265,
+        true,
+    );
+}
