@@ -18,8 +18,6 @@
 //! refuses the edit. The result passes strict validation, has a closed
 //! manifold mesh and changes the volume on the side the band's convexity
 //! calls for, or the edit refuses; the caller runs it in a transaction.
-//!
-//! Native only, like the bounded read it starts from.
 
 use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};

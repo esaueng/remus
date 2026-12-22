@@ -3173,11 +3173,143 @@ fn betti_disjoint_components_and_isolated_vertex_contacts() {
     assert_eq!(read(&[a, [1., 1., 1.0_f64.next_up()]]).unwrap(), [2, 0, 0]);
     assert_eq!(read(&[a, b, c, d]).unwrap(), [1, 1, 0]);
     assert_eq!(read(&[c, d, b, a]).unwrap(), [1, 1, 0]);
-    // Edge contacts require an additional geometric proof.
+    assert_eq!(read(&[a, [1., 1., 0.]]).unwrap(), [1, 0, 0]);
+    // A third piece might meet the segment. Never reduce it to a point.
     assert!(matches!(
-        read(&[a, [1., 1., 0.]]),
+        read(&[a, [1., 1., 0.], b]),
         Err(crate::OperationsError::Unsupported { .. })
     ));
+}
+
+fn assembled(t: &mut Topology, a: SolidId, b: SolidId) -> SolidId {
+    use remus_topology::{shell::Shell, solid::Solid};
+    let mut faces = explorer::solid_faces(t, a).unwrap();
+    faces.extend(explorer::solid_faces(t, b).unwrap());
+    let shell = t.add_shell(Shell::new(faces).unwrap());
+    t.add_solid(Solid::new(shell, vec![]))
+}
+
+fn placed(t: &mut Topology, body: SolidId, [x, y, z]: [f64; 3]) {
+    crate::transform::transform_solid(t, body, &remus_math::mat::Mat4::translation(x, y, z))
+        .unwrap();
+}
+
+fn unsupported(t: &Topology, body: SolidId) {
+    assert!(matches!(
+        solid_betti_numbers(t, body),
+        Err(crate::OperationsError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn betti_complete_cuboids_only_join_along_their_actual_common_segment() {
+    use crate::primitives::make_box;
+    for s in [0.125, 1., 128.] {
+        for offset in [0., 8192.] {
+            for (dy, joins) in [(2., true), (1., false)] {
+                let mut t = Topology::new();
+                let a = make_box(&mut t, s, 2. * s, 3. * s).unwrap();
+                let b = make_box(&mut t, 2. * s, s, 2. * s).unwrap();
+                placed(&mut t, a, [offset; 3]);
+                placed(&mut t, b, [offset + s, offset + dy * s, offset + 2. * s]);
+                let body = assembled(&mut t, b, a);
+                if !joins {
+                    unsupported(&t, body); // unsewn face contact
+                    continue;
+                }
+                assert_eq!(solid_betti_numbers(&t, body).unwrap(), [1, 0, 0]);
+                // Same vertices and incidence, but a supporting plane is wrong.
+                let id = explorer::solid_faces(&t, a).unwrap()[0];
+                t.face_mut(id).unwrap().set_surface(FaceSurface::Plane {
+                    normal: Vec3::new(0., 0., -1.),
+                    d: -offset - s,
+                });
+                unsupported(&t, body);
+            }
+        }
+    }
+}
+
+#[test]
+fn betti_ball_pairs_require_separation_or_exact_external_tangency() {
+    use crate::primitives::make_sphere;
+    for s in [0.125, 1., 128.] {
+        for (x, y, want) in [
+            (0., 3., Some(1)),
+            (2.5, 2.5, Some(2)),
+            (0., 2.75, None),
+            (0., 0.5, None),
+        ] {
+            let mut t = Topology::new();
+            let a = make_sphere(&mut t, s, 8).unwrap();
+            let b = make_sphere(&mut t, 2. * s, 8).unwrap();
+            placed(&mut t, a, [-64. * s; 3]);
+            placed(&mut t, b, [(x - 64.) * s, (y - 64.) * s, -64. * s]);
+            let body = assembled(&mut t, b, a);
+            if let Some(pieces) = want {
+                assert_eq!(solid_betti_numbers(&t, body).unwrap(), [pieces, 0, 0]);
+            } else {
+                unsupported(&t, body);
+            }
+        }
+    }
+    // Both exact sums round to 2, one from above and one from below.
+    for r in [1.0_f64.next_down(), 1.0_f64.next_up()] {
+        let mut t = Topology::new();
+        let a = make_sphere(&mut t, 1., 8).unwrap();
+        let b = make_sphere(&mut t, r, 8).unwrap();
+        placed(&mut t, b, [2., 0., 0.]);
+        let body = assembled(&mut t, a, b);
+        unsupported(&t, body);
+    }
+}
+
+#[test]
+fn betti_ball_in_a_ring_keeps_the_tunnel() {
+    use crate::primitives::{make_sphere, make_torus};
+    for offset in [0., 1024.] {
+        for x in [2., 4., 5.] {
+            let mut t = Topology::new();
+            let ring = make_torus(&mut t, 6., 1., 8).unwrap();
+            let ball = make_sphere(&mut t, 1., 8).unwrap();
+            placed(&mut t, ring, [offset; 3]);
+            placed(&mut t, ball, [offset + x, offset, offset]);
+            let body = assembled(&mut t, ring, ball);
+            if x < 4. {
+                assert_eq!(solid_betti_numbers(&t, body).unwrap(), [2, 1, 0]);
+            } else {
+                unsupported(&t, body); // tangent or crossing the tube
+            }
+        }
+    }
+}
+
+#[test]
+fn betti_island_needs_a_complete_void_and_strict_clearance() {
+    use crate::primitives::{make_box, make_sphere};
+    for (radius, x) in [(4., 6.), (4., 8.), (4., 9.), (5., 6.)] {
+        let mut t = Topology::new();
+        let wall = make_box(&mut t, 10., 10., 10.).unwrap();
+        let ball = make_sphere(&mut t, 1., 8).unwrap();
+        placed(&mut t, ball, [x, 5., 5.]);
+        let body = assembled(&mut t, wall, ball);
+        unsupported(&t, body); // nested material
+        let hollow = make_sphere(&mut t, radius, 8).unwrap();
+        placed(&mut t, hollow, [5.; 3]);
+        let cavity = t.solid(hollow).unwrap().outer_shell();
+        t.solid_mut(body).unwrap().add_inner_shell(cavity);
+        unsupported(&t, body); // outer orientation
+        for fid in t.shell(cavity).unwrap().faces().to_vec() {
+            t.face_mut(fid).unwrap().set_reversed(true);
+        }
+        if radius < 5. && x < 8. {
+            assert_eq!(solid_betti_numbers(&t, body).unwrap(), [2, 0, 1]);
+            let face = t.face(t.shell(cavity).unwrap().faces()[0]).unwrap();
+            let edge = t.wire(face.outer_wire()).unwrap().edges()[0].edge();
+            t.edge_mut(edge).unwrap().set_trim(Some((0., 0.1)));
+        }
+        unsupported(&t, body);
+    }
 }
 
 #[test]

@@ -4,8 +4,8 @@
 //! [`feature_at`] reads the feature a face belongs to, read-only:
 //!
 //! - [`Feature::Blend`]: a constant-radius fillet or an equal-distance
-//!   chamfer of a recognized blend group ([`crate::blend_cluster`]), or, in
-//!   native builds, a NURBS rolling-ball band [`crate::blend_face`] bounds
+//!   chamfer of a recognized blend group ([`crate::blend_cluster`]), or a
+//!   NURBS rolling-ball band [`crate::blend_face`] bounds
 //!   within the exactness policy's tiers (an imported pipe tee's run-out
 //!   bands).
 //! - [`Feature::Axial`]: a through or blind hole, a counterbore, a
@@ -41,9 +41,7 @@
 //! The heuristic [`crate::feature_recognition`] list stays as a UI hint;
 //! this model is the edit input.
 //!
-//! Tier: core (reads and edits live handles). The bounded blend read is
-//! native only, as in [`crate::resize_blend`]: in the browser kernel such a
-//! face reads as [`Feature::Faces`].
+//! Tier: core (reads live face handles and journals the rebuilt solid).
 
 mod axial;
 mod blend;

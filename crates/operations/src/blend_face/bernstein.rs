@@ -38,6 +38,24 @@ fn choose(n: usize, k: usize) -> f64 {
     value.round()
 }
 
+/// The same degree pairs recur across every patch of the band. Cache only
+/// the small products, independent of the surface or its coefficients.
+/// Larger degrees keep the original calculation and allocation bounds.
+fn product_weights(a: usize, b: usize) -> impl Fn(usize, usize) -> f64 {
+    use std::sync::OnceLock;
+    const N: usize = 17;
+    static TABLE: [[OnceLock<Vec<f64>>; N]; N] = [const { [const { OnceLock::new() }; N] }; N];
+    let weight = move |i, j| choose(a, i) * choose(b, j) / choose(a + b, i + j);
+    let cached = TABLE.get(a).and_then(|row| row.get(b)).map(|slot| {
+        slot.get_or_init(|| {
+            (0..=a)
+                .flat_map(|i| (0..=b).map(move |j| weight(i, j)))
+                .collect()
+        })
+    });
+    move |i, j| cached.map_or_else(|| weight(i, j), |table| table[i * (b + 1) + j])
+}
+
 impl Poly {
     /// A polynomial from exact coefficients (rows along `u`).
     pub(super) fn from_rows(rows: &[Vec<f64>]) -> Self {
@@ -78,12 +96,14 @@ impl Poly {
         let dv = self.dv + other.dv;
         let mut coef = vec![0.0; (du + 1) * (dv + 1)];
         let mut abs = vec![0.0; (du + 1) * (dv + 1)];
+        let u_weight = product_weights(self.du, other.du);
+        let v_weight = product_weights(self.dv, other.dv);
         for i in 0..=self.du {
             for k in 0..=other.du {
-                let cu = choose(self.du, i) * choose(other.du, k) / choose(du, i + k);
+                let cu = u_weight(i, k);
                 for j in 0..=self.dv {
                     for l in 0..=other.dv {
-                        let cv = choose(self.dv, j) * choose(other.dv, l) / choose(dv, j + l);
+                        let cv = v_weight(j, l);
                         let factor = cu * cv;
                         let at = (i + k) * (dv + 1) + j + l;
                         coef[at] += factor * self.at(i, j) * other.at(k, l);
@@ -116,27 +136,29 @@ impl Poly {
     pub(super) fn add_scaled(&self, other: &Self, scale: f64) -> Self {
         let du = self.du.max(other.du);
         let dv = self.dv.max(other.dv);
-        let a = self.elevated(du, dv);
-        let b = other.elevated(du, dv);
-        let coef = a
-            .coef
-            .iter()
-            .zip(&b.coef)
-            .map(|(x, y)| scale.mul_add(*y, *x))
-            .collect();
-        let abs = a
-            .abs
-            .iter()
-            .zip(&b.abs)
-            .map(|(x, y)| scale.abs().mul_add(*y, *x))
-            .collect();
-        Self {
-            du,
-            dv,
-            coef,
-            abs,
-            steps: a.steps.max(b.steps) + 2.0,
-        }
+        let mut a = self.elevated(du, dv);
+        let elevated;
+        let b = if (other.du, other.dv) == (du, dv) {
+            other
+        } else {
+            elevated = other.elevated(du, dv);
+            &elevated
+        };
+        // Multiplication by ±1 is exact. Avoid a software FMA on wasm
+        // for these sums, retaining a fused rounding for every other scale.
+        let add = |x: &mut [f64], y: &[f64], factor: f64| {
+            for (x, y) in x.iter_mut().zip(y) {
+                *x = if factor.abs().to_bits() == 1.0_f64.to_bits() {
+                    factor * *y + *x
+                } else {
+                    factor.mul_add(*y, *x)
+                };
+            }
+        };
+        add(&mut a.coef, &b.coef, scale);
+        add(&mut a.abs, &b.abs, scale.abs());
+        a.steps = a.steps.max(b.steps) + 2.0;
+        a
     }
 
     /// The rounding charge for a coefficient with companion `abs`.
@@ -245,6 +267,52 @@ mod tests {
             }
         }
         sum
+    }
+
+    #[test]
+    fn cached_and_uncached_weights_match_the_direct_product_bit_for_bit() {
+        for a in 0..=18 {
+            for b in 0..=18 {
+                let weight = product_weights(a, b);
+                for i in 0..=a {
+                    for j in 0..=b {
+                        let direct = choose(a, i) * choose(b, j) / choose(a + b, i + j);
+                        assert_eq!(weight(i, j).to_bits(), direct.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_sums_keep_the_fused_coefficients_and_rounding_charges() {
+        let small = Poly::from_rows(&[vec![0.0, -0.0], vec![1.0, -1.0]]);
+        let large = Poly::from_rows(&[
+            vec![-0.0, 0.0],
+            vec![1.0_f64.next_up(), -1.0_f64.next_up()],
+            vec![1.0_f64.next_down(), -1.0_f64.next_down()],
+        ]);
+        for (a, b) in [(&small, &large), (&large, &small), (&large, &large)] {
+            let left = a.elevated(2, 1);
+            let right = b.elevated(2, 1);
+            for scale in [1.0, -1.0, 1.0_f64.next_up(), -1.0_f64.next_down()] {
+                let sum = a.add_scaled(b, scale);
+                for i in 0..left.coef.len() {
+                    assert_eq!(
+                        sum.coef[i].to_bits(),
+                        scale.mul_add(right.coef[i], left.coef[i]).to_bits()
+                    );
+                    assert_eq!(
+                        sum.abs[i].to_bits(),
+                        scale.abs().mul_add(right.abs[i], left.abs[i]).to_bits()
+                    );
+                }
+                assert_eq!(
+                    sum.steps.to_bits(),
+                    (left.steps.max(right.steps) + 2.0).to_bits()
+                );
+            }
+        }
     }
 
     #[test]

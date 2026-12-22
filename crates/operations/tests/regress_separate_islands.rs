@@ -11,7 +11,7 @@
 //! a probe on it, clear of every surface read, stands in one.
 //!
 //! Every union is held to its closed-form volume, both validators, a closed
-//! manifold mesh, its Betti numbers (two pieces, one void, where the reader answers) and ray-cast
+//! manifold mesh, its Betti numbers (two pieces, one void) and ray-cast
 //! probes in the ball, in the gap round it, in the box's material and
 //! outside, at three scales, near and far from the origin, in both operand
 //! orders. A ball crossing the cavity wall still fuses into one lump.
@@ -132,15 +132,11 @@ fn check(what: &str, topo: &Topology, body: SolidId, case: &Island) {
         1,
         "{what}: cavity shells"
     );
-    // Two pieces, one void. The Betti reader cannot yet certify that the
-    // island's box, inside the hollow box's, holds no contact, and refuses.
-    match solid_betti_numbers(topo, body) {
-        Ok(betti) => assert_eq!(betti, [2, 0, 1], "{what}: Betti numbers"),
-        Err(e) => assert!(
-            matches!(e, remus_operations::OperationsError::Unsupported { .. }),
-            "{what}: {e}"
-        ),
-    }
+    assert_eq!(
+        solid_betti_numbers(topo, body).unwrap(),
+        [2, 0, 1],
+        "{what}: Betti numbers"
+    );
     let volume = case.volume();
     let mesh = tessellate_solid(topo, body, 0.002 * case.w).unwrap();
     assert_eq!(boundary_edge_count(&mesh), 0, "{what}: open mesh");

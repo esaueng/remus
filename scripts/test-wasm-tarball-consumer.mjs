@@ -174,7 +174,7 @@ try {
   part(() => runNextKernelCorrectnessPackaged(packageExports));
   part(() => runMaximumDistancePackaged(packageExports));
   part(() => runDraftAnalysisPackaged(packageExports));
-  part(() => runFeatureModelPackaged(packageExports));
+  part(() => runFeatureModelPackaged({ ...packageExports, ...ioExports }));
   part(() => runWasmParserReferencesPackaged(packageExports));
   part(() => runVariableFilletInputPackaged(packageExports));
   part(() => runVariableFilletBoundariesPackaged(packageExports));
