@@ -243,6 +243,7 @@ pub fn build_wire_loops_with_winding(
                 // Skip the reverse of the arriving edge (prevents U-turns
                 // along section edges that appear as forward+backward pairs).
                 let candidate = &edges[entry.edge_idx];
+                let cw = turn_score(incoming_angle, entry.angle);
                 if quantize_uv_periodic(candidate.end_uv, tol, u_period, v_period) == arriving_start
                 {
                     // Check if this is truly the reverse edge (same line, opposite direction).
@@ -262,13 +263,16 @@ pub fn build_wire_loops_with_winding(
                         && !distinct
                         && (u_periodic
                             || v_periodic
+                            // A lens on the material side turns left from
+                            // travel (right for a clockwise boundary). A
+                            // smaller sweep closes an exterior lens instead.
+                            || cw <= std::f64::consts::PI
                             || !arc_and_chord(current_edge, candidate, tol))
                     {
                         continue;
                     }
                 }
 
-                let cw = turn_score(incoming_angle, entry.angle);
                 if cw < best_cw {
                     best_cw = cw;
                     best_idx = Some(entry.edge_idx);
@@ -327,12 +331,6 @@ fn arc_and_chord(a: &OrientedPCurveEdge, b: &OrientedPCurveEdge, tol: f64) -> bo
     let (EdgeCurve::Circle(circle), EdgeCurve::Line) = (&arc.curve_3d, &line.curve_3d) else {
         return false;
     };
-    // Restore a section chord cutting a circular rim. The converse is
-    // unsafe: a circular section can bow outside a straight boundary on
-    // coincident caps, creating a second region beyond the original face.
-    if arc.source_topo_edge.is_none() || line.source_edge_idx.is_none() {
-        return false;
-    }
     let mid = line.start_3d + (line.end_3d - line.start_3d) * 0.5;
     (a.start_3d - b.end_3d).length() <= tol
         && (a.end_3d - b.start_3d).length() <= tol

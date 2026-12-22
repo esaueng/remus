@@ -2575,6 +2575,34 @@ fn build_section_edges(
         })
         .unwrap_or_default();
 
+    // A polygon inscribed in a disc has no material beyond the
+    // circle. The rim touches only at vertices, even when a seam
+    // divides the arc over a short chord. Threading either half in
+    // can replace the chord and falsely pair the exterior segment.
+    let inscribed = |circle: &remus_math::curves::Circle3D| {
+        let FaceSurface::Plane { normal, d } = face.surface() else {
+            return false;
+        };
+        let offset = normal.dot(circle.center() - Point3::new(0., 0., 0.)) - d;
+        let tilt = normal
+            .dot(circle.u_axis())
+            .hypot(normal.dot(circle.v_axis()));
+        offset.abs() + circle.radius() * tilt <= tol
+            && topo.wire(face.outer_wire()).is_ok_and(|wire| {
+                wire.edges().iter().all(|oe| {
+                    topo.edge(oe.edge()).is_ok_and(|edge| {
+                        matches!(edge.curve(), EdgeCurve::Line)
+                            && [edge.start(), edge.end()].into_iter().all(|id| {
+                                topo.vertex(id).is_ok_and(|v| {
+                                    ((v.point() - circle.center()).length() - circle.radius()).abs()
+                                        <= tol
+                                })
+                            })
+                    })
+                })
+            })
+    };
+
     let mut sections = Vec::new();
     // Closed curved sections already threaded into this face.
     let mut emitted_closed: Vec<EdgeCurve> = Vec::new();
@@ -2642,9 +2670,14 @@ fn build_section_edges(
                 // tooth outline that only touches it at the tips, or runs
                 // along it over flush tip lands. Threaded in, it weaves a
                 // phantom region from the outline out to the circle.
-                if matches!(curve_ds.curve, EdgeCurve::Circle(_))
-                    && let Some(material) = &plane_material
-                    && curved_section_misses_material(material, &sample_curve_interior(curve_ds))
+                if let EdgeCurve::Circle(circle) = &curve_ds.curve
+                    && (inscribed(circle)
+                        || plane_material.as_ref().is_some_and(|material| {
+                            curved_section_misses_material(
+                                material,
+                                &sample_curve_interior(curve_ds),
+                            )
+                        }))
                 {
                     continue;
                 }
@@ -2929,11 +2962,31 @@ fn build_section_edges(
                         let point = circle.evaluate(parameter);
                         (normal.dot(point - Point3::new(0.0, 0.0, 0.0)) - d).abs() > tol
                     });
-                    if off_plane {
+                    if off_plane || inscribed(circle) {
                         continue;
                     }
                 }
 
+                // An inscribed wall leaves material toward the disc centre and
+                // exposes the circular segment outside its chord. The sampled
+                // rim can clip that chord short or miss it between samples.
+                // Use convexity of the full disc only for a resolved segment.
+                let rim_chord = matches!(edge.curve(), EdgeCurve::Line)
+                    && face.inner_wires().is_empty()
+                    && opposing_face
+                        .and_then(|id| topo.face(id).ok()?.effective_plane_normal())
+                        .is_some_and(|normal| {
+                            cap_disc_circle(topo, face_id).is_some_and(|circle| {
+                                let mid = raw_start + (raw_end - raw_start) * 0.5;
+                                let on_rim = |p: Point3| {
+                                    (circle.evaluate(circle.project(p)) - p).length() <= tol
+                                };
+                                normal.dot(mid - circle.center()) > tol
+                                    && (mid - circle.center()).length() < circle.radius() - tol
+                                    && on_rim(raw_start)
+                                    && on_rim(raw_end)
+                            })
+                        });
                 let intervals: Vec<(Point3, Point3)> = if matches!(edge.curve(), EdgeCurve::Line)
                     && let Some(other) = *opposing_face
                     && let Some(chord) = welded_rim_chord(
@@ -2946,9 +2999,13 @@ fn build_section_edges(
                     ) {
                     vec![chord]
                 } else if matches!(edge.curve(), EdgeCurve::Line) {
-                    let Some(clipped_list) =
+                    let clipped_list = if rim_chord {
+                        vec![(raw_start, raw_end)]
+                    } else if let Some(spans) =
                         clip_line_to_face_boundary(topo, face_id, raw_start, raw_end, tol)
-                    else {
+                    {
+                        spans
+                    } else {
                         continue;
                     };
                     // Also clip each piece to the OPPOSING FF face so a wide
@@ -3004,12 +3061,13 @@ fn build_section_edges(
                     // rim, and the whole fuse fell back to the mesh boolean (the
                     // top-row-merged compartment bin).
                     let interior_samples: Vec<Point3> = {
-                        const SAMPLES: usize = 9;
+                        const SAMPLES: u32 = 9;
                         let (t0, t1) = edge_domain;
                         (1..SAMPLES)
-                            .map(|k| {
-                                #[allow(clippy::cast_precision_loss)]
-                                let frac = k as f64 / SAMPLES as f64;
+                            .map(|k| f64::from(k) / f64::from(SAMPLES))
+                            // The ninths miss a chord's greatest departure.
+                            .chain(rim_chord.then_some(0.5))
+                            .map(|frac| {
                                 edge.curve().evaluate_with_endpoints(
                                     (t1 - t0).mul_add(frac, t0),
                                     start,

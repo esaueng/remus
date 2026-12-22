@@ -831,36 +831,41 @@ fn sector_half_turn_keeps_an_authoritative_trim() {
     );
 }
 
-/// The prisms share only a cap. The disc's arc bows outside the blank
-/// across its shortest side. Counting that arc and the side as a second
-/// region of the blank adds an exterior lens with two misoriented edges.
-#[test]
-fn touching_caps_do_not_add_an_exterior_lens_to_a_cut() {
+fn disc_and_prism(r: f64, h: f64, points: &[Point3], height: f64) -> (Topology, SolidId, SolidId) {
     use remus_operations::extrude::extrude;
     use remus_topology::builder::make_circle_edge;
     use remus_topology::face::Face;
     use remus_topology::wire::{OrientedEdge, Wire};
 
-    for scale in [1.0_f64, 0.01, 100.0] {
-        let mut topo = Topology::new();
-        let z = Vec3::new(0.0, 0.0, 1.0);
-        let (r, h) = (4.0 * scale, 2.0 * scale);
-        // Leave the seam away from the short chord at +x.
-        let edge = make_circle_edge(&mut topo, Point3::new(0.0, 0.0, 0.0), z, r, 1e-7).unwrap();
-        let rim = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
-        let cap = topo.add_face(Face::new(
-            rim,
-            vec![],
-            FaceSurface::Plane { normal: z, d: 0.0 },
-        ));
-        let disc = extrude(&mut topo, cap, z, h).unwrap();
+    let mut topo = Topology::new();
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    // Leave the seam away from the short chord at +x.
+    let edge = make_circle_edge(&mut topo, Point3::new(0.0, 0.0, 0.0), z, r, 1e-7).unwrap();
+    let rim = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+    let cap = topo.add_face(Face::new(
+        rim,
+        vec![],
+        FaceSurface::Plane { normal: z, d: 0.0 },
+    ));
+    let disc = extrude(&mut topo, cap, z, h).unwrap();
 
+    let wire = make_polygon_wire(&mut topo, points, 1e-7).unwrap();
+    let base = make_planar_face_from_wire(&mut topo, wire).unwrap();
+    let prism = extrude(&mut topo, base, z, height).unwrap();
+    (topo, disc, prism)
+}
+
+/// The prisms share only a cap. The disc's arc bows outside the blank
+/// across its shortest side. Counting that arc and the side as a second
+/// region of the blank adds an exterior lens with two misoriented edges.
+#[test]
+fn touching_caps_do_not_add_an_exterior_lens_to_a_cut() {
+    for scale in [1.0_f64, 0.01, 100.0] {
+        let (r, h) = (4.0 * scale, 2.0 * scale);
         let a = (1.0 - 1.01e-7 / r).acos();
         let angles = [-a, a, 0.65, 1.6, 3.2, 4.1, 5.3];
         let points = angles.map(|t| Point3::new(r * t.cos(), r * t.sin(), -h));
-        let wire = make_polygon_wire(&mut topo, &points, 1e-7).unwrap();
-        let base = make_planar_face_from_wire(&mut topo, wire).unwrap();
-        let prism = extrude(&mut topo, base, z, h).unwrap();
+        let (topo, disc, prism) = disc_and_prism(r, h, &points, h);
         let area = 0.5
             * r
             * r
@@ -888,4 +893,100 @@ fn touching_caps_do_not_add_an_exterior_lens_to_a_cut() {
             assert!((volume - expected).abs() < 1e-12 * expected);
         }
     }
+}
+
+/// The near edge of the rectangle is a chord. The arc on its material
+/// side has to close the segment, even though it comes from a section.
+#[test]
+fn overlapping_rectangle_keeps_the_circular_segment() {
+    let (r, x) = (4.0_f64, 3.99_f64);
+    let b = (r * r - x * x).sqrt();
+    let segment = r * r * (x / r).acos() - x * b;
+    for side in [1.0, -1.0] {
+        let points =
+            [(x, -b), (6., -b), (6., b), (x, b)].map(|(u, v)| Point3::new(side * u, side * v, 1.));
+        let (topo, disc, rect) = disc_and_prism(r, 2., &points, 1.);
+        for (lhs, rhs) in [(rect, disc), (disc, rect)] {
+            let mut t = topo.clone();
+            let out = boolean_with_context(&mut t, BooleanOp::Intersect, lhs, rhs, &exact_only())
+                .unwrap();
+            assert!(matches!(out.quality, BooleanQuality::Exact));
+            assert!(validate_solid(&t, out.solid).unwrap().is_valid());
+            assert_eq!(solid_faces(&t, out.solid).unwrap().len(), 4);
+            let volume = mass_properties(&t, out.solid).unwrap().mass;
+            assert!((volume - segment).abs() < 1e-12);
+        }
+    }
+}
+
+/// A touching union retains the exposed disc between each chord and
+/// the rim. Volume alone barely responds if a chord replaces a short arc.
+#[test]
+fn touching_caps_keep_the_exposed_disc_in_a_fuse() {
+    let r = 4.0_f64;
+    let a = (1.0 - 1.01e-7 / r).acos();
+    for angles in [
+        &[-a, a, 0.65, 1.6, 3.2, 4.1, 5.3][..],
+        &[-a, a, 1.55, 3.2 - a, 3.2 + a, 4.85],
+    ] {
+        let points: Vec<_> = angles
+            .iter()
+            .map(|t| Point3::new(r * t.cos(), r * t.sin(), -2.))
+            .collect();
+        let (mut topo, disc, prism) = disc_and_prism(r, 2., &points, 2.);
+        // This cylinder has its seam directly above the short chord.
+        let seam = make_cylinder(&mut topo, r, 2.).unwrap();
+        let expected = 2. * std::f64::consts::PI * r * r
+            + r * r
+                * angles
+                    .iter()
+                    .zip(angles.iter().cycle().skip(1))
+                    .map(|(u, v)| (v - u).sin())
+                    .sum::<f64>();
+        for (lhs, rhs) in [(prism, disc), (disc, prism), (prism, seam), (seam, prism)] {
+            let mut t = topo.clone();
+            let out =
+                boolean_with_context(&mut t, BooleanOp::Fuse, lhs, rhs, &exact_only()).unwrap();
+            assert!(matches!(out.quality, BooleanQuality::Exact));
+            assert!(validate_solid(&t, out.solid).unwrap().is_valid());
+            let volume = mass_properties(&t, out.solid).unwrap().mass;
+            assert!((volume - expected).abs() < 1e-10);
+            let faces = solid_faces(&t, out.solid).unwrap();
+            assert_eq!(faces.len(), 2 * angles.len() + 3);
+            let wall = faces
+                .into_iter()
+                .find(|&id| matches!(t.face(id).unwrap().surface(), FaceSurface::Cylinder(_)))
+                .unwrap();
+            for id in remus_topology::explorer::face_edges(&t, wall).unwrap() {
+                let edge = t.edge(id).unwrap();
+                let p = t.vertex(edge.start()).unwrap().point();
+                let q = t.vertex(edge.end()).unwrap().point();
+                // The seam runs axially. Every rim piece must be circular.
+                if (p.z() - q.z()).abs() < 1e-7 {
+                    assert!(matches!(edge.curve(), EdgeCurve::Circle(_)));
+                }
+            }
+        }
+    }
+}
+
+/// Two shallow chords meet on the rim. The two lens floors are real
+/// material boundaries, even if an open pair of wall fragments is discarded.
+#[test]
+fn adjacent_chords_leave_both_segment_floors() {
+    let r = 4.0_f64;
+    let a = (1.0 - 1.01e-7 / r).acos();
+    let (x, y) = (r * (2. * a).cos(), r * (2. * a).sin());
+    let points = [(x, -y), (6., -y), (6., y), (x, y), (r, 0.)].map(|(u, v)| Point3::new(u, v, 1.));
+    let (mut t, disc, prism) = disc_and_prism(r, 2., &points, 1.);
+    let out = boolean_with_context(&mut t, BooleanOp::Cut, disc, prism, &exact_only()).unwrap();
+    assert!(matches!(out.quality, BooleanQuality::Exact));
+    assert!(validate_solid(&t, out.solid).unwrap().is_valid());
+    let expected = 2. * r * r * (std::f64::consts::PI - (a - a.sin() * a.cos()));
+    assert!((mass_properties(&t, out.solid).unwrap().mass - expected).abs() < 1e-11);
+    let floors = solid_faces(&t, out.solid).unwrap().into_iter().filter(|&id| {
+        let face = t.face(id).unwrap();
+        matches!(face.surface(), FaceSurface::Plane { normal, d } if (normal.z().abs() - 1.).abs() < 1e-12 && (d.abs() - 1.).abs() < 1e-12)
+    }).count();
+    assert_eq!(floors, 2);
 }
