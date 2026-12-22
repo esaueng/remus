@@ -139,19 +139,22 @@ pub(super) fn section_through_apex(
     let rim = v_max * c;
     let dip = rim * (1.0 - ratio.abs());
     // What the numbers round: the plane's lean over the cone's length, and
-    // the coordinates of the apex the plane's equation reads. Far out the
-    // second is no longer nothing beside the rim, and what the plane cuts
-    // there is left to the general section.
+    // the coordinates of the apex the plane's equation reads. A cut no deeper
+    // than that is none, as long as that is within the tolerance too. Over a
+    // longer cone (one 1e11 long rounds by 2e-5), or farther out, a cut so
+    // shallow may be real: nothing beyond one spacing is read as none there,
+    // and what cannot be told is left to the general section.
     let read = |n: f64, at: f64| (n * at).abs();
-    let own = 16.0 * f64::EPSILON * v_max;
+    let spacing = f64::EPSILON * v_max;
+    let own = (16.0 * spacing).min(tol).max(spacing);
     let placed = 16.0
         * f64::EPSILON
         * (read(normal.x(), apex.x()) + read(normal.y(), apex.y()) + read(normal.z(), apex.z()));
-    let touches = dip.max(0.0) + offset.abs() / across <= own + placed.min(1e-12 * rim);
+    let touches = dip.max(0.0) + offset.abs() / across <= own + placed.min(1e-12 * rim).min(tol);
     if touches || (dip < 0.0 && reach <= tol) {
         return Some(Vec::new());
     }
-    if dip <= tol.min(1e-9 * rim).max(own + placed) || 2.0 * reach > tol {
+    if dip <= tol.min(1e-9 * rim).max(4.0f64.mul_add(spacing, placed)) || 2.0 * reach > tol {
         return None;
     }
     let e1 = radial * (1.0 / across);
@@ -435,11 +438,34 @@ mod tests {
                     section_through_apex(&cone, normal, d, Some((0.0, 1e11)), 1e11, 1e-7)
                         .map(|found| found.len())
                 };
-                assert_eq!(read(0.0, 0.0), Some(0), "{axis:?} {turn}");
+                assert_ne!(read(0.0, 0.0), Some(2), "{axis:?} {turn}");
                 assert_ne!(read(1e12, 0.0), Some(2), "{axis:?} {turn}");
                 let leans = [2e-8, -2e-8].map(|lean| read(0.0, lean));
                 assert!(leans.contains(&Some(2)), "{axis:?} {turn}: {leans:?}");
             }
+        }
+    }
+
+    /// A plane that cuts 3.1e-4 into the rim of a needle 2e11 long, fourteen
+    /// times what one spacing of its numbers moves it by, holds two rulings
+    /// 5 apart there, both on the plane and the cone (re-check of #2927).
+    #[test]
+    fn a_shallow_cut_of_a_long_needle_is_not_read_as_a_touch() {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let half_angle = std::f64::consts::FRAC_PI_2 - 1e-7;
+        let cone = ConicalSurface::new(origin, Vec3::new(0.0, 0.0, 1.0), half_angle).unwrap();
+        let normal = Vec3::new(1.0, 0.0, -9.999_999_701_961_939e-8);
+        let found = section_through_apex(&cone, normal, 0.0, Some((0.0, 1e11)), 2e11, 1e-7);
+        let found = found.unwrap();
+        assert_eq!(found.len(), 2);
+        assert!((found[0].p_end - found[1].p_end).length() > 4.0);
+        for ruling in &found {
+            let end = ruling.p_end;
+            let from = end - origin;
+            assert!(normal.dot(from).abs() < 1e-4, "{end:?} is off the plane");
+            let (sine, cosine) = half_angle.sin_cos();
+            let off = end.x().hypot(end.y()) * sine - end.z() * cosine;
+            assert!(off.abs() < 1e-4, "{end:?} is {off} off the cone");
         }
     }
 
