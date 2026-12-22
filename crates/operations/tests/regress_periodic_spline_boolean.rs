@@ -358,6 +358,60 @@ fn an_extra_plane_is_not_evidence_that_a_torus_was_subtracted() {
     }
 }
 
+// The tube centre circle passes through (0, 3s, 0) in the cutter. The
+// blank covers the whole positive half with respect to its lower plane's
+// normal. A corner bore stays outside the entire torus even after rotation.
+fn cut_split_blank(scale: f64, bored: bool) {
+    use remus_operations::boolean::boolean;
+    use remus_operations::classify::{PointClassification, classify_point};
+    use remus_operations::primitives::make_cylinder;
+
+    let mut t = Topology::new();
+    let tool = make_torus(&mut t, 3. * scale, 1.25 * scale, 32).unwrap();
+    let side = 12. * scale;
+    let mut blank = make_box(&mut t, side, side, side).unwrap();
+    if bored {
+        let bore = make_cylinder(&mut t, 0.5 * scale, 20. * scale).unwrap();
+        transform_solid(&mut t, bore, &Mat4::translation(scale, scale, -4. * scale)).unwrap();
+        blank = boolean(&mut t, BooleanOp::Cut, blank, bore).unwrap();
+    }
+    let pose = Mat4::rotation_y(0.12) * Mat4::translation(-6. * scale, -6. * scale, -1.25 * scale);
+    transform_solid(&mut t, blank, &pose).unwrap();
+    let mass = mass_properties(&t, blank).unwrap().mass;
+    let p = Point3::new(0., 3. * scale, 0.);
+    let inside = |t: &Topology, s| classify_point(t, s, p, 0.01 * scale, 1e-7).unwrap();
+    assert_eq!(inside(&t, blank), PointClassification::Inside);
+    assert_eq!(inside(&t, tool), PointClassification::Inside);
+    let mut ctx = OperationContext::new();
+    ctx.fallback = FallbackPolicy::ExactOnly;
+    let before = t.num_faces();
+    match boolean_with_context(&mut t, BooleanOp::Cut, blank, tool, &ctx) {
+        Ok(out) => {
+            assert_eq!(out.quality, BooleanQuality::Exact);
+            assert_eq!(inside(&t, out.solid), PointClassification::Outside);
+            let removed = mass - mass_properties(&t, out.solid).unwrap().mass;
+            let half = 3. * std::f64::consts::PI.powi(2) * 1.25_f64.powi(2) * scale.powi(3);
+            assert!((half..=2. * half).contains(&removed), "removed {removed}");
+        }
+        Err(OperationsError::ExactOnlyUnattainable { .. }) => assert_eq!(t.num_faces(), before),
+        Err(e) => panic!("unexpected error {e:?}"),
+    }
+}
+
+#[test]
+fn a_split_blank_at_small_scale_must_lose_the_tools_interior() {
+    for scale in [0.1, 0.05] {
+        cut_split_blank(scale, false);
+    }
+}
+
+#[test]
+fn a_distant_bore_does_not_mask_a_missing_cut() {
+    for scale in [1., 0.1] {
+        cut_split_blank(scale, true);
+    }
+}
+
 // A cone touches the top face of this box along one generator. Their
 // interiors are disjoint. The splitter misses a spline on that plane,
 // but selection keeps no faces and the independent separation proof

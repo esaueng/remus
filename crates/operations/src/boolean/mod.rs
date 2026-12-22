@@ -4327,9 +4327,9 @@ fn xform_from_canonical_z(world_origin: Point3, axis: Vec3) -> remus_math::mat::
 
 /// A cut can split a blank's face, discard an open fragment of the tool
 /// and close the split with both halves of the original face. If the
-/// result has gained faces but still uses only the blank's planes, test
-/// the material it kept. Exact carrier matches are a cheap trigger only:
-/// a split on its own is never a reason to reject a solid.
+/// result has gained faces but its surfaces all look like copies of the
+/// blank's, test the material it kept. An unchanged bore or fillet on
+/// another side of the blank must not disable the test.
 fn split_blank_keeps_tool(
     topo: &Topology,
     result: SolidId,
@@ -4338,19 +4338,26 @@ fn split_blank_keeps_tool(
     blank: &[FaceId],
     tol: remus_math::tolerance::Tolerance,
 ) -> bool {
-    let plane = |&id: &FaceId| {
-        let FaceSurface::Plane { normal, d } = topo.face(id).ok()?.surface() else {
-            return None;
+    // A split copies the carrier. A short key keeps the scan linear even
+    // on large blanks. A collision can only request an extra material
+    // test, never establish either equality or overlap on its own.
+    let hint = |&id: &FaceId| {
+        let s = topo.face(id).ok()?.surface();
+        let at = |p: Point3, size| [p.x(), p.y(), p.z(), size];
+        let key = match s {
+            FaceSurface::Plane { normal, d } => [normal.x(), normal.y(), normal.z(), *d],
+            FaceSurface::Cylinder(c) => at(c.origin(), c.radius()),
+            FaceSurface::Sphere(s) => at(s.center(), s.radius()),
+            FaceSurface::Cone(c) => at(c.apex(), c.half_angle()),
+            FaceSurface::Torus(t) => at(t.center(), t.major_radius()),
+            FaceSurface::Nurbs(n) => at(*n.control_points().first()?.first()?, 0.),
         };
-        Some([normal.x(), normal.y(), normal.z(), *d].map(f64::to_bits))
+        Some((std::mem::discriminant(s), key.map(f64::to_bits)))
     };
-    if !faces.iter().all(|id| plane(id).is_some()) {
-        return false;
-    }
-    let planes: HashSet<_> = blank.iter().filter_map(plane).collect();
+    let carriers: HashSet<_> = blank.iter().filter_map(hint).collect();
     if !faces
         .iter()
-        .all(|id| plane(id).is_some_and(|p| planes.contains(&p)))
+        .all(|id| hint(id).is_some_and(|p| carriers.contains(&p)))
     {
         return false;
     }
@@ -4546,12 +4553,17 @@ fn overlap_grid_witnesses_material(
     if extent.x() <= tol.linear || extent.y() <= tol.linear || extent.z() <= tol.linear {
         return false;
     }
-    // A boundary margin of twice the deflection keeps every counted probe
-    // outside the band where the chordal mesh and the exact surface disagree.
-    let deflection = probe_deflection(extent.length());
-    let margin = (2.0 * deflection).max(tol.linear);
-    let mut in_a = crate::classify::RobustClassifier::new(topo, a, deflection, margin);
-    let mut in_b = crate::classify::RobustClassifier::new(topo, b, deflection, margin);
+    // A fixed 0.1 mesh can put an entire small tool inside the two-chord
+    // boundary margin. Limit each deflection by that solid's own size,
+    // so a tiny overlap does not force a fine mesh over a large blank.
+    let usual = probe_deflection(extent.length());
+    let classifier = |solid, bounds: remus_math::aabb::Aabb3| {
+        let size = (bounds.max - bounds.min).length();
+        let deflection = usual.min(size / 128.).max(tol.linear);
+        crate::classify::RobustClassifier::new(topo, solid, deflection, 2. * deflection)
+    };
+    let mut in_a = classifier(a, a_box);
+    let mut in_b = classifier(b, b_box);
     #[allow(clippy::cast_precision_loss)]
     let at = |i: usize| (i as f64 + 0.5) / OVERLAP_GRID as f64;
     for i in 0..OVERLAP_GRID {
