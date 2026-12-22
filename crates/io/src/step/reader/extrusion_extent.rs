@@ -8,6 +8,7 @@
 //! it has to be built over the stretch the face's boundary runs along.
 
 use remus_math::curves::{Hyperbola3D, Parabola3D};
+use remus_math::nurbs::projection::project_point_to_surface;
 use remus_math::nurbs::{NurbsCurve, NurbsSurface};
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
@@ -24,12 +25,19 @@ use crate::IoError;
 /// built. The parameters keep their meaning, so the file's pcurves still
 /// apply.
 ///
-/// The stretch is bounded, never sampled. `v` is read along a direction the
-/// swept curve is level in ([`level_direction`]): every boundary edge between
-/// its ends in closed form (a spline by the control points its trim reaches),
-/// less the curve's own reach that way. It is exact for a planar curve, and
-/// otherwise at most that reach too long, which the unbounded surface it
-/// stands for allows.
+/// `v` is read along a direction the swept curve is level in
+/// ([`level_direction`]): every boundary edge between its ends in closed form
+/// (a spline by the control points its trim reaches), less the curve's own
+/// reach that way. So the stretch is a bound, nothing in it sampled, and for a
+/// planar curve it is exact.
+///
+/// For any other curve that bound is up to the reach too long, by parts of the
+/// curve the face may never use, and a longer sweep can run over itself: a
+/// coil swept along its axis covers its next turn, and a point there no longer
+/// has one `u`. So such a patch stands where it already carries the boundary.
+/// Otherwise it is rebuilt over the bound where the excess is a small part of
+/// the wall, or over what the boundary uses where the sweep cannot meet itself
+/// ([`one_way_stretch`]).
 ///
 /// A patch is rebuilt only where its rounding stays inside the linear
 /// tolerance. Past that (a wall or an unused part of its curve some 3e7 mm
@@ -38,12 +46,13 @@ pub(super) fn over_boundary(
     topo: &Topology,
     patch: &NurbsSurface,
     offset: Vec3,
-    wires: impl IntoIterator<Item = WireId>,
+    wires: impl IntoIterator<Item = WireId, IntoIter: Clone>,
 ) -> Result<Option<NurbsSurface>, IoError> {
+    let wires = wires.into_iter();
     let origin = patch.control_points()[0][0];
     let direction = level_direction(patch, offset);
     let mut boundary = Reach::EMPTY;
-    for wire in wires {
+    for wire in wires.clone() {
         for oriented in topo.wire(wire)?.edges() {
             let edge = topo.edge(oriented.edge())?;
             let start = topo.vertex(edge.start())?.point();
@@ -61,7 +70,7 @@ pub(super) fn over_boundary(
         }
     }
     let profile = profile_reach(patch, direction);
-    let (low, high) = (boundary.low - profile.high, boundary.high - profile.low);
+    let (mut low, mut high) = (boundary.low - profile.high, boundary.high - profile.low);
     let length = offset.length();
     let tolerance = Tolerance::new().linear;
     // The largest number the stretch is read from or the patch evaluated at.
@@ -85,6 +94,18 @@ pub(super) fn over_boundary(
     if !reaches_past || (high - low) * length <= SWEEP_LENGTH_EPS {
         return Ok(None);
     }
+    if profile.length() > slack {
+        let edges = sampled_edges(topo, wires)?;
+        if carries(patch, &edges) {
+            return Ok(None);
+        }
+        if profile.length() > boundary.length() * SMALL_PART {
+            let Some(used) = one_way_stretch(patch, offset, direction, &edges) else {
+                return Ok(None);
+            };
+            (low, high) = (low.max(used.0), high.min(used.1));
+        }
+    }
 
     let grid = patch
         .control_points()
@@ -105,6 +126,98 @@ pub(super) fn over_boundary(
     })
 }
 
+/// The part of a wall's height a patch may run past it without asking whether
+/// it meets itself there (two stretches of the curve that close in height lie
+/// over each other along the wall itself), and the part of its reach a curve
+/// may keep along a direction it counts as level in.
+const SMALL_PART: f64 = 1e-3;
+
+/// Points along each edge of the boundary, its ends included.
+fn sampled_edges(
+    topo: &Topology,
+    wires: impl Iterator<Item = WireId>,
+) -> Result<Vec<Vec<Point3>>, IoError> {
+    const STEPS: u32 = 16;
+    let mut edges = Vec::new();
+    for wire in wires {
+        for oriented in topo.wire(wire)?.edges() {
+            let edge = topo.edge(oriented.edge())?;
+            let start = topo.vertex(edge.start())?.point();
+            let end = topo.vertex(edge.end())?.point();
+            // `over_boundary` has read every domain by now.
+            let Ok((first, last)) = edge.strict_domain() else {
+                continue;
+            };
+            let at = |step| (last - first).mul_add(f64::from(step) / f64::from(STEPS), first);
+            edges.push(
+                (0..=STEPS)
+                    .map(|step| edge.curve().evaluate_with_endpoints(at(step), start, end))
+                    .collect(),
+            );
+        }
+    }
+    Ok(edges)
+}
+
+/// Whether `patch` lies within the linear tolerance of every sampled point. A
+/// boundary that leaves it between two of them is read as carried, and the
+/// patch stands as built.
+fn carries(patch: &NurbsSurface, edges: &[Vec<Point3>]) -> bool {
+    let tolerance = Tolerance::new().linear;
+    edges.iter().flatten().all(|&point| {
+        project_point_to_surface(patch, point, tolerance)
+            .is_ok_and(|foot| foot.distance <= tolerance)
+    })
+}
+
+/// The stretch of `v` the sampled boundary runs along, widened by its largest
+/// step beside each sample, when the swept curve runs one way across the
+/// sweep: its control points advance strictly along its chord there. The
+/// weights being positive, the curve crosses no plane more often than they
+/// do, so no line along the sweep meets it twice, no length of sweep covers a
+/// point twice, and each point has one foot on the curve.
+fn one_way_stretch(
+    patch: &NurbsSurface,
+    offset: Vec3,
+    direction: Vec3,
+    edges: &[Vec<Point3>],
+) -> Option<(f64, f64)> {
+    let poles = || patch.control_points().iter().map(|column| column[0]);
+    let chord = poles().next_back()? - poles().next()?;
+    let across = chord - offset * (chord.dot(offset) / offset.dot(offset));
+    let least = Tolerance::new().linear * across.length();
+    if !poles()
+        .zip(poles().skip(1))
+        .all(|(from, to)| (to - from).dot(across) > least)
+    {
+        return None;
+    }
+    let (first, last) = patch.domain_u();
+    let height = |point: Point3| {
+        // Halving the domain resolves the foot to the last bit of `u`.
+        let (mut before, mut after) = (first, last);
+        for _ in 0..f64::MANTISSA_DIGITS {
+            let middle = 0.5 * (before + after);
+            if (point - patch.evaluate(middle, 0.0)).dot(across) > 0.0 {
+                before = middle;
+            } else {
+                after = middle;
+            }
+        }
+        (point - patch.evaluate(0.5 * (before + after), 0.0)).dot(direction)
+    };
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for edge in edges {
+        let heights: Vec<f64> = edge.iter().map(|&point| height(point)).collect();
+        for pair in heights.windows(2) {
+            let step = (pair[1] - pair[0]).abs();
+            low = low.min(pair[0].min(pair[1]) - step);
+            high = high.max(pair[0].max(pair[1]) + step);
+        }
+    }
+    Some((low, high))
+}
+
 /// How far the swept curve reaches along `direction` from its first control
 /// point, by all of them.
 fn profile_reach(patch: &NurbsSurface, direction: Vec3) -> Reach {
@@ -117,10 +230,10 @@ fn profile_reach(patch: &NurbsSurface, direction: Vec3) -> Reach {
 }
 
 /// A direction `w` with `w · offset = 1`, so that `v = w · P - w · C(u)` for a
-/// point `P` of the surface, along which the swept curve `C` reaches as little
-/// as the candidates allow: square to the curve's plane, square to the curve
-/// where it is straight, or the sweep itself. Any of them bounds `v`; the
-/// choice only decides how tightly.
+/// point `P` of the surface, along which the swept curve `C` is level: square
+/// to the curve's plane, or square to the curve where it is straight. Failing
+/// both, the sweep itself. Any of them bounds `v`, but one that leans off the
+/// sweep magnifies the rounding, so it has to be level to be worth it.
 fn level_direction(patch: &NurbsSurface, offset: Vec3) -> Vec3 {
     let poles = || patch.control_points().iter().map(|column| column[0]);
     let origin = patch.control_points()[0][0];
@@ -135,6 +248,7 @@ fn level_direction(patch: &NurbsSurface, offset: Vec3) -> Vec3 {
     let across = offset - chord * (offset.dot(chord) / chord.dot(chord));
     let mut best = offset * (1.0 / offset.dot(offset));
     let mut least = profile_reach(patch, best).length();
+    let level = least * SMALL_PART;
     for candidate in [across, normal] {
         // The curve may be a point, straight, or lie along the sweep.
         let scale = 1.0 / candidate.dot(offset);
@@ -142,7 +256,7 @@ fn level_direction(patch: &NurbsSurface, offset: Vec3) -> Vec3 {
             continue;
         }
         let reach = profile_reach(patch, candidate * scale).length();
-        if reach < least {
+        if reach <= level && reach < least {
             (best, least) = (candidate * scale, reach);
         }
     }
@@ -360,24 +474,50 @@ mod tests {
         }
     }
 
-    /// The face uses the first segment alone. The rest only bounds how much
-    /// longer than its wall the patch may be.
+    /// The face uses the first segment alone. Where the rest runs one way the
+    /// patch is as tall as the wall needs, however far the rest reaches.
     #[test]
     fn an_unused_part_of_the_curve_never_costs_the_wall_its_accuracy() {
         let step = Vec3::new(0.0, 0.0, 1.0);
         for (far, moved) in [(1e3, true), (1e6, true), (1e9, false), (1e18, false)] {
             let mut poles = segment(0.0).to_vec();
-            poles.extend([
-                Point3::new(4.0, 2.0, far),
-                Point3::new(0.0, 2.0, -far),
-                Point3::new(0.0, 0.0, far),
-            ]);
-            let patch = rebuilt(&poles, step, [0.0, 1.0]);
+            poles.extend([Point3::new(6.0, 2.0, far), Point3::new(8.0, 0.0, -far)]);
+            let patch = rebuilt(&poles, step, [0.0, 5.0]);
             assert_eq!(patch.is_some(), moved, "{far:e}");
             if let Some(patch) = patch {
-                let off = (patch.evaluate(0.5, 1.0) - Point3::new(2.0, 0.0, 1.0)).length();
-                assert!(off < 1e-9, "{far:e}: {off:e} off");
+                let (low, high) = patch.domain_v();
+                assert!(low <= 0.0 && high >= 5.0 && high - low < 6.0, "{far:e}");
+                for z in [0.0, 5.0] {
+                    let off = (patch.evaluate(0.5, z) - Point3::new(2.0, 0.0, z)).length();
+                    assert!(off < 1e-9, "{far:e}: {off:e} off");
+                }
             }
+        }
+    }
+
+    /// Past the face the curve comes back over the wall at another height, so
+    /// a longer sweep would cover it twice.
+    #[test]
+    fn a_curve_that_comes_back_over_the_wall_leaves_the_patch_as_built() {
+        for far in [1.0, 1e3, 1e6] {
+            for reach in [1.0, 5.0] {
+                let mut poles = segment(0.0).to_vec();
+                poles.extend([Point3::new(4.0, 2.0, far), Point3::new(0.0, 0.0, far)]);
+                let step = Vec3::new(0.0, 0.0, 1.0);
+                assert!(rebuilt(&poles, step, [0.0, reach]).is_none(), "{far:e}");
+            }
+        }
+    }
+
+    /// A patch that carries its wall stands, though the curve is not level and
+    /// the bound on the stretch leaves it.
+    #[test]
+    fn a_patch_that_carries_its_wall_stands() {
+        let mut poles = segment(0.0).to_vec();
+        poles.push(Point3::new(8.0, 0.0, 100.0));
+        for (height, moved) in [(1.0, false), (1.001, true)] {
+            let patch = rebuilt(&poles, Vec3::new(0.0, 0.0, 1.0), [0.0, height]);
+            assert_eq!(patch.is_some(), moved, "{height}");
         }
     }
 }

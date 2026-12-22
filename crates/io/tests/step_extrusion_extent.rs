@@ -35,12 +35,19 @@ const B: f64 = 25.0;
 const HEIGHT: f64 = 5.0;
 
 /// The curve a wall is swept from.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Profile {
     /// The upper half of the `A` by `B` ellipse.
     Ellipse,
     /// A quadratic arch `(-A, 0)`, `(0, 2B)`, `(A, 0)`.
     Arch,
+    /// The arch from a twisted curve that rises and falls by about this much.
+    RisingArch(f64),
+    /// The arch as the first span of a spline whose second span, which no
+    /// face uses, runs on past it to this height.
+    ArchRunningOn(f64),
+    /// The same with a second span that comes back over the arch's start.
+    ArchComingBack(f64),
 }
 
 /// A half plate from `z = 0` to `HEIGHT` leaning by `lean` in `x` over its
@@ -71,7 +78,7 @@ impl Plate {
             * match self.profile {
                 Profile::Ellipse => PI * A * B / 2.0,
                 // A parabolic segment of chord `2A` and rise `B`.
-                Profile::Arch => 4.0 / 3.0 * A * B,
+                _ => 4.0 / 3.0 * A * B,
             }
     }
 
@@ -86,8 +93,16 @@ impl Plate {
             step.vertex(at(A, HEIGHT)),
         ];
         // The curved rims run from +A to -A, counter-clockwise from above.
-        let low_curve = self.curve(&mut step, shift(0.0), 0.0);
-        let top_curve = self.curve(&mut step, shift(HEIGHT), HEIGHT);
+        // The rims are the swept curve moved up, unless it is out of level.
+        let rim = match self.profile {
+            Profile::RisingArch(_) => Self {
+                profile: Profile::Arch,
+                ..self
+            },
+            _ => self,
+        };
+        let low_curve = rim.curve(&mut step, shift(0.0), 0.0);
+        let top_curve = rim.curve(&mut step, shift(HEIGHT), HEIGHT);
         let low = step.edge(corners[1], corners[0], low_curve);
         let top = step.edge(corners[3], corners[2], top_curve);
         let low_chord = step.line(corners[0], at(-A, 0.0), corners[1], at(A, 0.0));
@@ -144,6 +159,40 @@ impl Plate {
                     "B_SPLINE_CURVE_WITH_KNOTS('',2,(#{},#{},#{}),.UNSPECIFIED.,.F.,.F.,(3,3),\
                      (0.,1.),.UNSPECIFIED.)",
                     poles[0], poles[1], poles[2]
+                ))
+            }
+            // As a cubic: three control points always lie in a plane.
+            Profile::RisingArch(rise) => {
+                let poles = [
+                    [A, 0.0, 0.0],
+                    [A / 3.0, 4.0 / 3.0 * B, rise],
+                    [-A / 3.0, 4.0 / 3.0 * B, -rise],
+                    [-A, 0.0, 0.3 * rise],
+                ]
+                .map(|[px, py, pz]| step.point([px + x, py, pz + z]));
+                step.add(&format!(
+                    "B_SPLINE_CURVE_WITH_KNOTS('',3,(#{},#{},#{},#{}),.UNSPECIFIED.,.F.,.F.,\
+                     (4,4),(0.,1.),.UNSPECIFIED.)",
+                    poles[0], poles[1], poles[2], poles[3]
+                ))
+            }
+            Profile::ArchRunningOn(far) | Profile::ArchComingBack(far) => {
+                let [next, last] = match self.profile {
+                    Profile::ArchComingBack(_) => [-A, A],
+                    _ => [-1.5 * A, -2.0 * A],
+                };
+                let poles = [
+                    [A, 0.0, 0.0],
+                    [0.0, 2.0 * B, 0.0],
+                    [-A, 0.0, 0.0],
+                    [next, -10.0, 0.0],
+                    [last, 0.0, far],
+                ]
+                .map(|[px, py, pz]| step.point([px + x, py, pz + z]));
+                step.add(&format!(
+                    "B_SPLINE_CURVE_WITH_KNOTS('',2,(#{},#{},#{},#{},#{}),.UNSPECIFIED.,.F.,.F.,\
+                     (3,2,3),(0.,1.,2.),.UNSPECIFIED.)",
+                    poles[0], poles[1], poles[2], poles[3], poles[4]
                 ))
             }
         }
@@ -417,4 +466,43 @@ fn an_imported_half_ellipse_wall_can_be_cut() {
         Profile::Ellipse,
         A * B / 2.0 * (t.acos() - t * t.mul_add(-t, 1.0).sqrt()),
     );
+}
+
+/// A curve that is not level: the stretch depends on where along it the wall
+/// runs, and a part no face uses may lie far from the wall.
+#[test]
+fn a_wall_swept_from_a_curve_out_of_level_is_carried() {
+    for profile in [
+        Profile::RisingArch(1.0),
+        Profile::RisingArch(-40.0),
+        Profile::ArchRunningOn(1.0),
+        Profile::ArchRunningOn(1e3),
+        Profile::ArchRunningOn(-1e6),
+    ] {
+        let plate = Plate::new(profile, 0.0, 1.0, false);
+        let (topo, solid) = import(plate);
+        assert_sound(&topo, solid, plate.volume(), &format!("{profile:?}"));
+        if let Profile::ArchRunningOn(_) = profile {
+            let (low, high) = wall(&topo, solid).domain_v();
+            assert!(high - low < 6.0, "{profile:?}: swept from {low} to {high}");
+        }
+    }
+}
+
+/// The second span comes back over the arch's start at another height, so a
+/// longer sweep would cover the wall's edge twice. Swept over the wall alone it
+/// does not, and that patch stands. (A longer one measured 187 000 times the
+/// plate at 2e7 mm.)
+#[test]
+fn a_wall_its_patch_already_carries_keeps_that_patch() {
+    for far in [1.0, 100.0, -1e3, 2e7] {
+        let plate = Plate::new(Profile::ArchComingBack(far), 0.0, HEIGHT, false);
+        let (topo, solid) = import(plate);
+        assert_eq!(wall(&topo, solid).domain_v(), (0.0, 1.0), "{far:e}");
+        let measured = solid_volume(&topo, solid, 0.01).unwrap();
+        assert!(
+            (measured - plate.volume()).abs() < 1e-9 * plate.volume(),
+            "{far:e}: volume {measured}"
+        );
+    }
 }
