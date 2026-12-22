@@ -19,9 +19,14 @@ repository. The
   margin of a world-aligned box face, the box test alone now requires
   a strict gap. Another coordinate plane can independently establish
   support at the rim or apex. Comparing the rim with the plane accounts
-  for rounding when storing the centre along the plane normal. A sideways
-  translation can no longer hide a locally resolved penetration in that
-  band after an empty face selection.
+  for rounding when storing the centre along the plane normal. A composed
+  placement can also round the apex and face to adjacent coordinates.
+  The check requires the disk to confirm that reading. An intentional
+  one-step offset that produces the same stored geometry also reads as
+  contact. At a corner on the supporting plane, errors within that plane
+  do not count as motion along its normal. A sideways translation can
+  no longer hide a locally resolved penetration in that band after an
+  empty face selection.
   The exact engine may still refuse to build a thin wedge or to certify
   contact when placement prevents the cone from being classified.
 

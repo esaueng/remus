@@ -3,6 +3,7 @@
 //! from that selection (or its failure) enters the proof.
 use remus_algo::classifier::AnalyticClassifier;
 use remus_math::curves::Circle3D;
+use remus_math::surfaces::ConicalSurface;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::edge::EdgeCurve;
@@ -61,16 +62,16 @@ pub(in crate::boolean) fn assess(
 
 /// For withholding a shortcut only. These two faces alone cannot qualify
 /// the trim, shell or any positive proof of separation.
-fn apex_and_rim(topo: &Topology, solid: SolidId) -> Option<(Point3, &Circle3D)> {
+fn wall_and_rim(topo: &Topology, solid: SolidId) -> Option<(&ConicalSurface, &Circle3D)> {
     let shell = topo.shell(topo.solid(solid).ok()?.outer_shell()).ok()?;
     let &[a, b] = shell.faces() else {
         return None;
     };
-    let (mut apex, mut cap) = (None, None);
+    let (mut cone, mut cap) = (None, None);
     for id in [a, b] {
         let face = topo.face(id).ok()?;
         match face.surface() {
-            FaceSurface::Cone(wall) => apex = Some(wall.apex()),
+            FaceSurface::Cone(wall) => cone = Some(wall),
             FaceSurface::Plane { .. } => cap = Some(face.outer_wire()),
             FaceSurface::Cylinder(_)
             | FaceSurface::Sphere(_)
@@ -84,14 +85,15 @@ fn apex_and_rim(topo: &Topology, solid: SolidId) -> Option<(Point3, &Circle3D)> 
     let EdgeCurve::Circle(rim) = topo.edge(edge.edge()).ok()?.curve() else {
         return None;
     };
-    Some((apex?, rim))
+    Some((cone?, rim))
 }
 
 /// If the apex and a disk extreme both fit in the box contact band,
 /// their projections differ by at most twice its width. Read the actual
 /// rim, including the rounding of its placement.
 fn near_box_axes(topo: &Topology, solid: SolidId, linear: f64) -> Option<[bool; 3]> {
-    let (apex, rim) = apex_and_rim(topo, solid)?;
+    let (wall, rim) = wall_and_rim(topo, solid)?;
+    let apex = wall.apex();
     let offset = rim.center() - apex;
     let world = (apex - Point3::new(0., 0., 0.)).length();
     let margin = 2. * linear + 32. * f64::EPSILON * (world + offset.length() + rim.radius());
@@ -124,7 +126,8 @@ fn coordinate_intrusion(
     tol: Tolerance,
 ) -> Option<bool> {
     use remus_algo::classifier::try_build_analytic_classifier_with_tolerance;
-    let (apex, rim) = apex_and_rim(topo, cone)?;
+    let (wall, rim) = wall_and_rim(topo, cone)?;
+    let apex = wall.apex();
     if !matches!(
         try_build_analytic_classifier_with_tolerance(topo, poly, tol)?,
         AnalyticClassifier::Box { .. } | AnalyticClassifier::ConvexPolyhedron { .. }
@@ -138,12 +141,20 @@ fn coordinate_intrusion(
             return None;
         };
         if let Some(i) = coordinate_axis(*n) {
-            let (local, placed) = coordinate_rounding(slant, rim, i);
             let tip = n.dot(apex - Point3::new(0., 0., 0.)) - d;
-            let disk = tip + rim_rise(*n, offset, rim);
+            let rise = rim_rise(*n, offset, rim);
+            let disk = tip + rise;
+            let budget = coordinate_rounding(
+                slant,
+                rim.center().0[i],
+                *d,
+                tip,
+                rise,
+                generator_slope(*n, wall),
+            );
             if tip.abs() <= tol.linear
                 && disk.abs() <= tol.linear
-                && (tip < -local || disk < -placed)
+                && (tip < -budget.tip || disk < -budget.disk)
             {
                 return Some(true);
             }
@@ -156,15 +167,53 @@ fn rim_rise(n: Vec3, offset: Vec3, rim: &Circle3D) -> f64 {
     n.dot(offset) - rim.radius() * n.dot(rim.u_axis()).hypot(n.dot(rim.v_axis()))
 }
 
-/// The apex and the plane are compared directly. The disk extremum also
-/// uses a centre stored one radial reach away from the contact. Its last
-/// placement can round that coordinate by half a spacing (take the larger
-/// spacing at a binade boundary). Charge this only on the disk side, and
-/// only along the separating axis. Tangential coordinates do not contribute.
-fn coordinate_rounding(slant: f64, rim: &Circle3D, axis: usize) -> (f64, f64) {
+fn generator_slope(n: Vec3, wall: &ConicalSurface) -> f64 {
+    let (sin, cos) = wall.half_angle().sin_cos();
+    sin * n.dot(wall.axis()) - cos * n.cross(wall.axis()).length()
+}
+
+struct CoordinateRounding {
+    tip: f64,
+    disk: f64,
+    composed: bool,
+}
+
+/// The disk support uses a stored centre. Its last placement can round
+/// the tested coordinate by half a spacing (use the larger spacing at
+/// a binade boundary). Tangential coordinates contribute nothing.
+///
+/// For a composed placement the centre translation is rounded *before*
+/// adding the rotated height to get the apex. The face coordinate d is
+/// rounded independently. A common support can therefore put the apex
+/// at d.next_down(): their rounding cells meet half a step below d.
+/// Admit only this adjacent pair and only for a parallel wall whose disk
+/// independently corroborates the rounding direction. The disk must lie
+/// above the stored tip within its half-step rounding cell (plus local
+/// arithmetic), and within the centre and face half-steps of the plane.
+/// Never add a face allowance to a tilt about an on-plane apex.
+fn coordinate_rounding(
+    slant: f64,
+    centre: f64,
+    d: f64,
+    tip: f64,
+    rise: f64,
+    slope: f64,
+) -> CoordinateRounding {
     let local = 8. * f64::EPSILON * slant;
-    let c = rim.center().0[axis].abs();
-    (local, local + 0.5 * (c.next_up() - c))
+    let c = centre.abs();
+    let disk = local + 0.5 * (c.next_up() - c);
+    let step = d - d.next_down();
+    let composed = tip < -local
+        && tip >= -step
+        && slope.abs() <= 16. * f64::EPSILON
+        && rise > 0.
+        && rise <= local + 0.5 * step;
+    let half = if composed { 0.5 * step } else { 0. };
+    CoordinateRounding {
+        tip: local + 2. * half,
+        disk: disk + half,
+        composed,
+    }
 }
 
 /// Validate domains and report whether an edge has a loose stated tolerance.
@@ -224,8 +273,7 @@ fn generator_plane(
     let wall = wall?;
     let (rim, start, end, anchor) = rim?;
     let apex = wall.apex();
-    let k = wall.axis();
-    let (sin, cos) = wall.half_angle().sin_cos();
+    let sin = wall.half_angle().sin();
     let offset = rim.center() - apex;
     let slant = offset.length().hypot(rim.radius());
     let origin = Point3::new(0., 0., 0.);
@@ -247,7 +295,7 @@ fn generator_plane(
         };
         // A unit generator has minimum projection sin(a) n.k - cos(a)
         // |n x k|. Check the stored rim too, using its own two axes.
-        let slope = sin * n.dot(k) - cos * n.cross(k).length();
+        let slope = generator_slope(*n, wall);
         let rise = rim_rise(*n, offset, rim);
         let tip = n.dot(apex - origin) - d;
         let axis = coordinate_axis(*n);
@@ -287,26 +335,28 @@ fn generator_plane(
         // The wall is ruled from the apex to the cap. Bound its slant
         // by the entire rim's maximum axial distance divided by sin(a).
         if let Some(i) = axis {
-            let (local, placed) = coordinate_rounding(slant, rim, i);
+            let budget = coordinate_rounding(slant, rim.center().0[i], *d, tip, rise, slope);
             let max_slant = (offset.length() + rim.radius()) / sin;
-            let upper = high + separation::planar_deviation(topo, poly)?;
+            let upper =
+                separation::planar_upper(topo, poly, apex, *n, super::ENVELOPE * tol.linear)?;
             if max_slant.is_finite()
                 && max_slant > 0.
-                && placed <= super::ENVELOPE * tol.linear
-                && tip >= -local
-                && upper <= local
-                && upper <= rise + placed
-                && (endpoint || upper <= slope * max_slant + local)
+                && budget.disk.max(budget.tip) <= super::ENVELOPE * tol.linear
+                && tip >= -budget.tip
+                && upper <= budget.tip
+                && upper <= rise + budget.disk
+                && (endpoint || upper <= slope * max_slant + budget.tip)
                 && solid_vertices(topo, cone).ok()?.iter().all(|&v| {
                     topo.vertex(v)
-                        .is_ok_and(|p| n.dot(p.point() - apex) + local >= upper)
+                        .is_ok_and(|p| n.dot(p.point() - apex) + budget.tip >= upper)
                 })
             {
-                if !endpoint {
+                if !endpoint && !budget.composed {
                     return Some(true);
                 }
-                // At a lone rim or apex contact the wall slope need
-                // not vanish. Require the full carrier certificate too.
+                // Also require the full carrier certificate at a lone
+                // rim or apex contact, or if using the adjacent rounding
+                // cells. This preserves its limit on far placements.
                 if separation::interiors_meet_within_rounding(
                     topo,
                     poly,
@@ -347,6 +397,26 @@ mod tests {
     use crate::transform::transform_solid;
     use remus_algo::classifier::try_build_analytic_classifier;
     use remus_math::mat::Mat4;
+
+    #[test]
+    fn planar_projection_keeps_the_normal_component_of_trim_error() {
+        let mut t = Topology::new();
+        let p = make_box(&mut t, 4., 3., 2.).unwrap();
+        let n = Vec3::new(0., 0., 1.);
+        let origin = Point3::new(0., 0., 2.);
+        let top = solid_faces(&t, p).unwrap().into_iter().find(|&id| {
+            matches!(t.face(id).unwrap().surface(), FaceSurface::Plane {normal, ..} if *normal == n)
+        }).unwrap();
+        // The corners have not moved. A displaced horizontal carrier
+        // must still count against support, even below the trim tolerance.
+        let shift = 1e-10;
+        t.face_mut(top).unwrap().set_surface(FaceSurface::Plane {
+            normal: n,
+            d: 2. + shift,
+        });
+        assert!(separation::planar_upper(&t, p, origin, n, 1e-9).unwrap() >= shift);
+        assert!(separation::planar_upper(&t, p, origin, n, 1e-11).is_none());
+    }
 
     #[test]
     fn requires_a_complete_rim_and_resolved_placement() {

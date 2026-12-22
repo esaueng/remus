@@ -475,3 +475,132 @@ fn a_tilt_about_the_apex_can_put_only_the_disk_past_the_budget() {
     );
     require_material_or_refusal(&mut t, p, c);
 }
+
+fn turn_normal() -> Mat4 {
+    // A proper rotation sending +z to -x and +x to +z.
+    Mat4([
+        [0., 0., -1., 0.],
+        [0., 1., 0., 0.],
+        [1., 0., 0., 0.],
+        [0., 0., 0., 1.],
+    ])
+}
+
+#[test]
+fn composed_placement_rounds_the_tip_and_the_plate_separately() {
+    use remus_topology::{explorer::solid_faces, face::FaceSurface};
+    let h = 0.2;
+    for shift in [39.6_f64, -64.1] {
+        let top = shift + h;
+        let step = top - top.next_down();
+        // The plate rounds (shift + h) up. The tip is formed by adding the
+        // rotated height to the already rounded translation of the base centre.
+        assert_eq!(
+            ((shift + (h + 0.24)) - 0.24).to_bits(),
+            top.next_down().to_bits()
+        );
+        // Explicitly placing the generator one step below the stored
+        // face gives the same centre. The B-Rep cannot distinguish those
+        // two intentions. A further step down must fail the check.
+        assert_eq!(
+            (shift + (h + 0.24)).to_bits(),
+            (top.next_down() + 0.24).to_bits()
+        );
+        for turn in [Mat4::identity(), turn_normal()] {
+            let pose = turn * Mat4::translation(-45., 26.1, shift);
+            for gap in [0., step, -step] {
+                let (mut t, p, c) = on_plate(0.1, h, h + gap, pose);
+                let n = remus_math::vec::Vec3::new(turn.0[0][2], turn.0[1][2], turn.0[2][2]);
+                let tip = solid_faces(&t, c)
+                    .unwrap()
+                    .into_iter()
+                    .find_map(|f| {
+                        if let FaceSurface::Cone(wall) = t.face(f).unwrap().surface() {
+                            Some(n.dot(wall.apex() - remus_math::vec::Point3::new(0., 0., 0.)))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap();
+                assert_eq!(tip.to_bits(), (top.next_down() + gap).to_bits());
+                if gap < 0. {
+                    require_material_or_refusal(&mut t, p, c);
+                } else {
+                    assert_empty(&mut t, p, c, &OperationContext::new());
+                    assert_empty(
+                        &mut t,
+                        p,
+                        c,
+                        &OperationContext::new().with_fallback(FallbackPolicy::ExactOnly),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn adjacent_coordinates_alone_do_not_qualify_far_placements() {
+    // The disk again lies above a tip one step below the plane, but
+    // placement exceeds the full carrier certificate's rounding ceiling.
+    for h in [1e6_f64, 1e7] {
+        assert!(h - h.next_down() > 1e-10);
+        assert!(h.next_down() + 2.4 - h.next_down() > 3. * 0.8);
+        for turn in [Mat4::identity(), turn_normal()] {
+            let (mut t, p, c) = on_plate(1., h, h.next_down(), turn);
+            require_material_or_refusal(&mut t, p, c);
+        }
+    }
+}
+
+#[test]
+fn sloping_prism_sides_do_not_move_the_supporting_plane() {
+    use remus_math::vec::{Point3, Vec3};
+    use remus_operations::extrude::extrude;
+    use remus_topology::{
+        builder::make_polygon_wire,
+        face::{Face, FaceSurface},
+    };
+    let exact = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    // The generator runs from x=-2.5 to +2.5 at z=0. Put either the
+    // prism's top underneath it or the right flat against its foot.
+    for beside in [false, true] {
+        for turn in [Mat4::identity(), turn_normal()] {
+            for gap in [0., 1e-9, -1e-9] {
+                let mut t = Topology::new();
+                let z = if beside { 0. } else { -2. - gap };
+                let dx = if beside { -8.5 - gap } else { 0. };
+                let corners = [
+                    (6., -3.),
+                    (6., 3.),
+                    (0., 6.),
+                    (-6., 3.),
+                    (-6., -3.),
+                    (0., -6.),
+                ]
+                .map(|(x, y)| Point3::new(x + dx, y, z));
+                let wire = make_polygon_wire(&mut t, &corners, 1e-7).unwrap();
+                let normal = Vec3::new(0., 0., 1.);
+                let face = t.add_face(Face::new(wire, vec![], FaceSurface::Plane { normal, d: z }));
+                let p = extrude(&mut t, face, normal, 2.).unwrap();
+                let c = make_cone(&mut t, 3., 0., 4.).unwrap();
+                transform_solid(
+                    &mut t,
+                    c,
+                    &(Mat4::translation(-4.5, -4., -2.) * tilt(1., 0.)),
+                )
+                .unwrap();
+                let pose = turn * Mat4::translation(100.1, 50.2, 0.);
+                for solid in [p, c] {
+                    transform_solid(&mut t, solid, &pose).unwrap();
+                }
+                if gap < 0. {
+                    require_material_or_refusal(&mut t, p, c);
+                } else {
+                    assert_empty(&mut t, p, c, &exact);
+                    assert_empty(&mut t, p, c, &OperationContext::new());
+                }
+            }
+        }
+    }
+}
