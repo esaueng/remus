@@ -4117,7 +4117,7 @@ mod cone_trim_tests {
 
     use super::*;
     use crate::cone_trim::ConeOutlines;
-    use crate::cone_trim::fixtures::{cone, face, turn_wire};
+    use crate::cone_trim::fixtures::{cone, face, lift_first_arc, turn_wire};
 
     #[test]
     fn a_ray_through_a_frustums_hole_does_not_cross_its_lateral() {
@@ -4152,5 +4152,46 @@ mod cone_trim_tests {
         assert_eq!(radial(3.0, 1.0), (0, false));
         assert!(radial(0.3, 6.5).1);
         assert!(radial(0.1, 5.0).1);
+    }
+
+    /// A hole's rim 5e-8 off a nearly flat cone, inside its vertices' 1e-7:
+    /// rays through the cone a few microns either side of the hole's edge
+    /// (the review of #2910) are counted right or not relied on.
+    #[test]
+    fn a_shallow_cones_hole_is_not_misplaced_by_its_rims_tolerance() {
+        let surface = remus_math::surfaces::ConicalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1e-3,
+        )
+        .unwrap();
+        for off in [5e-8, -5e-8] {
+            let mut topo = Topology::new();
+            let outer = turn_wire(&mut topo, &surface, 2.0, 10.0);
+            let id = face(&mut topo, &surface, outer, &[((1.499, 1.501), (5.0, 8.0))]);
+            let hole = topo.face(id).unwrap().inner_wires()[0];
+            lift_first_arc(&mut topo, hole, &surface, off);
+            let outlines = ConeOutlines::of_trimmed_face(
+                &topo,
+                topo.face(id).unwrap(),
+                &surface,
+                Tolerance::default(),
+            )
+            .unwrap();
+            let down = |v: f64| {
+                let hit = surface.evaluate(1.5, v);
+                let from = hit + Vec3::new(0.0, 0.0, 1.0);
+                let dir = Vec3::new(0.0, 0.0, -1.0);
+                // The ray meets the lower nappe as well, off the face.
+                ray_trimmed_cone_crossings(from, dir, &surface, &outlines, Tolerance::default())
+            };
+            for step in [1e-5, 2e-5, 3e-5, 1e-4, 6e-4] {
+                let (hole, wall) = (down(5.0 + step), down(5.0 - step));
+                assert!(hole == (0, false) || hole.1, "{step} in the hole: {hole:?}");
+                assert!(wall == (1, false) || wall.1, "{step} on the wall: {wall:?}");
+            }
+            assert_eq!(down(6.5), (0, false));
+            assert_eq!(down(4.0), (1, false));
+        }
     }
 }

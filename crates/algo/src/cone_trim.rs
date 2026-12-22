@@ -20,25 +20,42 @@
 //!
 //! # Certificate
 //!
-//! A wire is read as a polyline of samples lifted continuously into the
-//! cone's `(u, v)` chart ([`ChartLoop`]). Write `L` for the model-space
-//! polyline, `s` for its certified deviation from the wire, and `X` for the
-//! curve on the cone whose chart image is the polygon of the lifted samples.
-//! On one chord the cone's parametrization `apex + v g(u)`, with `|g'|` and
+//! A point is read at its foot on one nappe: with `h` its height over the
+//! apex along the axis and `r` its distance from the axis, the foot of the
+//! perpendicular to the generator lies `v = r cos a + h sin a` along it, and
+//! the point stands `|h cos a - r sin a|` off it. The foot moves no farther
+//! than the point does, however flat the cone, and so does its angle `u`: an
+//! error `d` in the point turns it by `d / r`, an arc of `d`. (The carrier's
+//! own projection takes `v = h / sin a`, which multiplies any error in the
+//! height by `1 / sin a`.) So the rounding of a foot is one of model space,
+//! and is charged as one.
+//!
+//! A wire is read as a polyline of samples whose feet are lifted continuously
+//! into the `(u, v)` chart ([`ChartLoop`]). Write `L` for the model-space
+//! polyline, `s` for its certified deviation from the wire, `o` for the
+//! farthest a sample stands off its foot, rounding included, and `X` for the
+//! curve on the cone whose chart image is the polygon of the lifted feet. On
+//! one chord the cone's parametrization `apex + v g(u)`, with `|g'|` and
 //! `|g''|` at most 1, gives `|X''| <= 2 |du dv| + |v| du^2`, so `X` stays
-//! within `e = max (2 |du dv| + |v| du^2) / 8` of `L`. The straight homotopy
-//! from the wire to `X` therefore stays within `s + e` of `L`, and its
-//! nearest points on the cone within twice that. While that reach is well
-//! under the wire's distance from the cone's axis, the nearest point is
-//! unique and continuous, so a carrier point farther than the reach from `L`
-//! is on the same side of the wire as of the polygon.
+//! within `e = max (2 |du dv| + |v| du^2) / 8` of the chord between its ends'
+//! feet, and within `e + o` of `L`. The straight homotopy from the wire to
+//! `X` therefore stays within `max (s, e + o)` of `L` and within `s + e + o`
+//! of the cone, and its feet within `2 (s + e + o)` of `L`. While that reach
+//! is well under the wire's distance from the cone's axis, the foot is unique
+//! and continuous. A point whose own foot is farther than the reach from `L`
+//! is then on the same side of the wire as of the polygon. The foot is as far
+//! from `L` as the point is, less at most how far the point stands off.
+//!
+//! None of this assumes that a wire lies on the cone, or a point on it: both
+//! distances are measured. A point near both nappes, or near neither, is not
+//! decided.
 
 use std::cell::OnceCell;
 use std::f64::consts::TAU;
 
 use remus_math::surfaces::ConicalSurface;
 use remus_math::tolerance::Tolerance;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point2, Point3};
 use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::{Face, FaceId, FaceSurface};
@@ -55,6 +72,11 @@ const BOUNDARY_BAND: f64 = 10.0;
 /// extent.
 const REFINED_ERROR_RATIO: f64 = 1e-4;
 
+/// Rounding of a foot and of the distances compared with it, as a multiple of
+/// the unit roundoff at the largest coordinate read: some twenty operations
+/// on coordinates and unit vectors.
+const FOOT_ROUNDING: f64 = 64.0 * f64::EPSILON;
+
 /// Largest share of a wire's distance from the cone's axis its reach may be.
 const REACH_SHARE: f64 = 0.25;
 
@@ -70,18 +92,97 @@ pub enum Side {
     Unknown,
 }
 
+/// One nappe of a cone: `1` along its axis, `-1` against it.
+#[derive(Clone, Copy)]
+struct Nappe(f64);
+
+const NAPPES: [Nappe; 2] = [Nappe(1.0), Nappe(-1.0)];
+
+/// The foot of a point on one nappe of a cone.
+struct Foot {
+    /// Slant distance from the apex, negative on the lower nappe.
+    v: f64,
+    /// Distance of the point from this nappe's generator, and from the other
+    /// nappe's in the same half-plane through the axis.
+    off: f64,
+    off_other: f64,
+    /// Bound on the rounding of the foot and of these distances.
+    rounding: f64,
+}
+
+impl Foot {
+    fn of(cone: &ConicalSurface, nappe: Nappe, p: Point3) -> Self {
+        let to_point = p - cone.apex();
+        let along = cone.axis().dot(to_point);
+        let h = nappe.0 * along;
+        let r = (to_point - cone.axis() * along).length();
+        let (sin, cos) = cone.half_angle().sin_cos();
+        let scale =
+            p.0.iter()
+                .chain(&cone.apex().0)
+                .fold(0.0_f64, |scale, x| scale.max(x.abs()));
+        Self {
+            v: nappe.0 * r.mul_add(cos, h * sin),
+            off: h.mul_add(cos, -(r * sin)).abs(),
+            off_other: h.mul_add(cos, r * sin).abs(),
+            rounding: FOOT_ROUNDING * scale,
+        }
+    }
+
+    /// `None` for a point on this nappe and clear of the other. Otherwise the
+    /// side of a wire on this nappe it lies on: outside when it is on the
+    /// other nappe and clear of this one, unknown when it is on both or on
+    /// neither.
+    fn elsewhere(&self, band: f64) -> Option<Side> {
+        let near = band + self.rounding;
+        match (self.off <= near, self.off_other <= near) {
+            (true, false) => None,
+            (false, true) => Some(Side::Outside),
+            // Also for distances that are not numbers.
+            (true, true) | (false, false) => Some(Side::Unknown),
+        }
+    }
+}
+
 /// One wire's outline, on one nappe of the cone, and how far its polygon can
 /// be trusted.
 struct Outline {
+    /// The wire's samples, `uv` their feet.
     chart: ChartLoop,
-    /// Points farther than this from the outline are decided by its polygon.
+    nappe: Nappe,
+    band: f64,
+    /// Points whose feet are farther than this from the outline are decided
+    /// by its polygon.
     reach: f64,
 }
 
 impl Outline {
     /// `chart` as a certified outline on `cone`; `None` when it comes too
-    /// near the cone's axis for its reach, or lies on both nappes.
-    fn certified(cone: &ConicalSurface, chart: ChartLoop, band: f64) -> Option<Self> {
+    /// near the cone's axis for its reach.
+    fn certified(cone: &ConicalSurface, mut chart: ChartLoop, band: f64) -> Option<Self> {
+        // The nappe the samples stand off the least.
+        let read = |nappe| {
+            let feet: Vec<Foot> = chart
+                .pts
+                .iter()
+                .map(|&p| Foot::of(cone, nappe, p))
+                .collect();
+            let off = feet
+                .iter()
+                .fold(0.0_f64, |off, foot| off.max(foot.off + foot.rounding));
+            (nappe, feet, off)
+        };
+        let [upper, lower] = NAPPES.map(read);
+        let (nappe, feet, off) = if upper.2 <= lower.2 { upper } else { lower };
+
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (uv, foot) in chart.uv.iter_mut().zip(&feet) {
+            *uv = Point2::new(uv.x(), foot.v);
+            (lo, hi) = (lo.min(foot.v), hi.max(foot.v));
+        }
+        chart.lo = Point2::new(chart.lo.x(), lo);
+        chart.hi = Point2::new(chart.hi.x(), hi);
+
         let n = chart.uv.len();
         let mut lift = 0.0_f64;
         for i in 0..n {
@@ -90,21 +191,27 @@ impl Outline {
             let v = a.y().abs().max(b.y().abs());
             lift = lift.max((2.0 * du).mul_add(dv, v * du * du) / 8.0);
         }
-        let reach = 2.0f64.mul_add(chart.sagitta + lift, band);
-        let nearest = if chart.lo.y() > 0.0 {
-            chart.lo.y()
-        } else {
-            -chart.hi.y()
-        };
+        let reach = 2.0f64.mul_add(chart.sagitta + lift + off, band);
+        // Every foot's slant distance is positive on the nappe itself.
+        let nearest = (nappe.0 * lo).min(nappe.0 * hi);
         // Also false for a reach that is not a number.
-        (reach <= REACH_SHARE * nearest * cone.half_angle().cos()).then_some(Self { chart, reach })
+        (reach <= REACH_SHARE * nearest * cone.half_angle().cos()).then_some(Self {
+            chart,
+            nappe,
+            band,
+            reach,
+        })
     }
 
-    fn side(&self, p: Point3, uv: (f64, f64)) -> Side {
+    fn side(&self, cone: &ConicalSurface, p: Point3, u: f64) -> Side {
+        let foot = Foot::of(cone, self.nappe, p);
+        if let Some(side) = foot.elsewhere(self.band) {
+            return side;
+        }
         let near = self.chart.distance(p);
-        if near.is_nan() || near <= self.reach {
+        if near.is_nan() || near <= self.reach + foot.off + 2.0 * foot.rounding {
             Side::Unknown
-        } else if self.chart.contains(uv, false) {
+        } else if self.chart.contains((u, foot.v), false) {
             Side::Inside
         } else {
             Side::Outside
@@ -117,7 +224,8 @@ impl Outline {
 enum Outer {
     Outline(Outline),
     Pointed {
-        /// Slant distance of the rim, negative on the lower nappe.
+        nappe: Nappe,
+        /// Slant distance of the rim's foot, negative on the lower nappe.
         rim: f64,
         /// Slant distance from the rim or the apex within which a point is
         /// not decided.
@@ -126,13 +234,19 @@ enum Outer {
 }
 
 impl Outer {
-    fn side(&self, p: Point3, uv: (f64, f64)) -> Side {
+    fn side(&self, cone: &ConicalSurface, p: Point3, u: f64) -> Side {
         match self {
-            Self::Outline(outline) => outline.side(p, uv),
-            Self::Pointed { rim, band } => {
+            Self::Outline(outline) => outline.side(cone, p, u),
+            Self::Pointed { nappe, rim, band } => {
+                let foot = Foot::of(cone, *nappe, p);
+                if let Some(side) = foot.elsewhere(*band) {
+                    return side;
+                }
+                let band = band + foot.off + foot.rounding;
                 // Slant distance inward of the rim, and up from the apex.
-                let (inward, up) = (rim.abs() - uv.1 * rim.signum(), uv.1 * rim.signum());
-                if inward > *band && up > *band {
+                let up = nappe.0 * foot.v;
+                let inward = nappe.0 * rim - up;
+                if inward > band && up > band {
                     Side::Inside
                 } else if inward < -band || up < -band {
                     Side::Outside
@@ -195,15 +309,15 @@ impl ConeOutlines {
 
     /// Which side of the face's boundary the carrier point `p` lies on.
     pub fn side(&self, cone: &ConicalSurface, p: Point3) -> Side {
-        let uv = cone.project_point(p);
+        let (u, _) = cone.project_point(p);
         let mut on_face = true;
-        match self.outer.as_ref().map(|outer| outer.side(p, uv)) {
+        match self.outer.as_ref().map(|outer| outer.side(cone, p, u)) {
             Some(Side::Outside) => return Side::Outside,
             Some(Side::Inside) => {}
             Some(Side::Unknown) | None => on_face = false,
         }
         for hole in &self.holes {
-            match hole.as_ref().map(|outline| outline.side(p, uv)) {
+            match hole.as_ref().map(|outline| outline.side(cone, p, u)) {
                 Some(Side::Inside) => return Side::Outside,
                 Some(Side::Outside) => {}
                 Some(Side::Unknown) | None => on_face = false,
@@ -276,7 +390,7 @@ fn pointed_lateral(
     tol: Tolerance,
 ) -> Option<Outer> {
     let stated = stated_tolerance(topo, wire, tol)?;
-    let mut rim: Option<f64> = None;
+    let mut rim: Option<(Nappe, Foot)> = None;
     let mut turned = 0.0;
     let mut reaches_apex = false;
     let mut seams: Vec<(EdgeId, bool)> = Vec::new();
@@ -286,12 +400,19 @@ fn pointed_lateral(
             EdgeCurve::Circle(circle) => {
                 let to_centre = circle.center() - cone.apex();
                 let off_axis = to_centre - cone.axis() * cone.axis().dot(to_centre);
-                let (_, v) = cone.project_point(circle.evaluate(0.0));
                 let tilt = circle.normal().cross(cone.axis()).length() * circle.radius();
+                let start = circle.evaluate(0.0);
+                let [upper, lower] = NAPPES.map(|nappe| (nappe, Foot::of(cone, nappe, start)));
+                let arc = if upper.1.off <= lower.1.off {
+                    upper
+                } else {
+                    lower
+                };
+                let (v, off) = (arc.1.v, arc.1.off);
                 if off_axis.length() > stated
                     || tilt > stated
-                    || (cone.radius_at(v).abs() - circle.radius()).abs() > stated
-                    || (*rim.get_or_insert(v) - v).abs() > stated
+                    || off > stated
+                    || (rim.get_or_insert(arc).1.v - v).abs() > stated
                 {
                     return None;
                 }
@@ -317,10 +438,15 @@ fn pointed_lateral(
             && seams.contains(&(edge, !forward))
     });
     // A seam run both ways encloses nothing, wherever it goes.
-    let rim = rim?;
-    let band = BOUNDARY_BAND * stated / cone.half_angle().sin().abs();
-    (paired && reaches_apex && (turned.abs() - TAU).abs() <= 1e-9 && rim.abs() > 2.0 * band)
-        .then_some(Outer::Pointed { rim, band })
+    let (nappe, foot) = rim?;
+    // Every arc's feet lie within a few stated tolerances of this one's.
+    let band = BOUNDARY_BAND * stated + foot.rounding;
+    (paired && reaches_apex && (turned.abs() - TAU).abs() <= 1e-9 && nappe.0 * foot.v > 2.0 * band)
+        .then_some(Outer::Pointed {
+            nappe,
+            rim: foot.v,
+            band,
+        })
 }
 
 /// The trim of one cone face for phase EF, read on first use and refined only

@@ -95,3 +95,20 @@ pub fn face(topo: &mut Topology, cone: &ConicalSurface, outer: WireId, holes: &[
         .collect();
     topo.add_face(Face::new(outer, inner, FaceSurface::Cone(cone.clone())))
 }
+
+/// Moves the circle of `wire`'s first edge `off` along the cone's axis,
+/// leaving its vertices where they are.
+pub fn lift_first_arc(topo: &mut Topology, wire: WireId, cone: &ConicalSurface, off: f64) {
+    let id = topo.wire(wire).unwrap().edges()[0].edge();
+    let edge = topo.edge(id).unwrap();
+    let domain = edge.strict_domain().unwrap();
+    let EdgeCurve::Circle(circle) = edge.curve() else {
+        return;
+    };
+    let centre = circle.center() + cone.axis() * off;
+    let lifted =
+        Circle3D::new_with_ref(centre, circle.normal(), circle.radius(), circle.u_axis()).unwrap();
+    let edge = topo.edge_mut(id).unwrap();
+    edge.set_curve(EdgeCurve::Circle(lifted));
+    edge.set_trim(Some(domain));
+}

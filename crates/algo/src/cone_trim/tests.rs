@@ -2,7 +2,9 @@
 //! of the rectangles themselves.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use super::fixtures::{Cell, cell_wire, cone, face, rim_wire, turn_wire};
+use remus_math::vec::Vec3;
+
+use super::fixtures::{Cell, cell_wire, cone, face, lift_first_arc, rim_wire, turn_wire};
 use super::*;
 
 const ORIGIN: Point3 = Point3::new(0.0, 0.0, 0.0);
@@ -194,4 +196,89 @@ fn only_a_holed_or_unrectangular_face_is_trimmed() {
         let plain = topo.face(id).unwrap();
         assert!(ConeOutlines::of_trimmed_face(&topo, plain, &cone, Tolerance::new()).is_none());
     }
+}
+
+/// A nearly flat cone about the z axis, where the height alone places a
+/// point along its generator only to a thousand times the height's error.
+fn shallow() -> ConicalSurface {
+    ConicalSurface::new(ORIGIN, Vec3::new(0.0, 0.0, 1.0), 1e-3).unwrap()
+}
+
+const NARROW: Cell = ((1.49, 1.51), (4.0, 9.0));
+
+/// The review of #2910: a rim 5e-8 off its cone, inside its vertices' 1e-7,
+/// moved 5e-5 along the generator in the chart, and a point of the face 1e-5
+/// in from it read as off the face; moved the other way, a point off the face
+/// read as on it.
+#[test]
+fn a_shallow_cones_rim_standing_off_within_tolerance_misplaces_nothing() {
+    let cone = shallow();
+    for off in [5e-8, -5e-8] {
+        let mut topo = Topology::new();
+        let outer = cell_wire(&mut topo, &cone, NARROW);
+        lift_first_arc(&mut topo, outer, &cone, off);
+        let id = face(&mut topo, &cone, outer, &[]);
+        let trim = ConeTrim::new(id, cone.clone(), Tolerance::new());
+        for step in [1e-6, 3e-6, 1e-5, 3e-5, 1e-4, 1e-3] {
+            let (on, below) = (
+                cone.evaluate(1.5, 4.0 + step),
+                cone.evaluate(1.5, 4.0 - step),
+            );
+            assert!(!trim.excludes(&topo, on), "{step} in, rim off by {off}");
+            assert!(!trim.includes(&topo, below), "{step} out, rim off by {off}");
+        }
+        // Well clear of the rim both sides are decided.
+        assert!(trim.includes(&topo, cone.evaluate(1.5, 4.1)));
+        assert!(trim.excludes(&topo, cone.evaluate(1.5, 3.9)));
+    }
+}
+
+/// The same with the rim exact and the point 5e-8 off the cone.
+#[test]
+fn a_point_standing_off_a_shallow_cone_within_tolerance_is_not_misread() {
+    let cone = shallow();
+    let mut topo = Topology::new();
+    let outer = cell_wire(&mut topo, &cone, NARROW);
+    let id = face(&mut topo, &cone, outer, &[]);
+    let trim = ConeTrim::new(id, cone.clone(), Tolerance::new());
+    for off in [5e-8, -5e-8] {
+        for step in [3e-6, 1e-5, 3e-5] {
+            let by = cone.normal(1.5, 4.0) * off;
+            assert!(!trim.excludes(&topo, cone.evaluate(1.5, 4.0 + step) + by));
+            assert!(!trim.includes(&topo, cone.evaluate(1.5, 4.0 - step) + by));
+        }
+    }
+}
+
+/// Oblique cones flatter and flatter, at the origin and far from it, with
+/// nothing displaced: only the rounding of the projection is left to
+/// misplace a point.
+#[test]
+fn rounding_on_an_oblique_shallow_cone_misplaces_nothing() {
+    let mut decided = 0;
+    for off in [0.0, 1e3, 1e5] {
+        for angle in [1e-2, 1e-4, 1e-6, 1e-8, 1e-10, 1e-12, 1e-14] {
+            let apex = Point3::new(off, -off, off);
+            let cone = ConicalSurface::new(apex, Vec3::new(1.0, 2.0, 3.0), angle).unwrap();
+            let mut topo = Topology::new();
+            let outer = cell_wire(&mut topo, &cone, PATCH);
+            let id = face(&mut topo, &cone, outer, &[]);
+            let trim = ConeTrim::new(id, cone.clone(), Tolerance::new());
+            for u in [0.6, 1.0, 1.5, 2.0, 2.4] {
+                for step in [1e-5, 1e-3, 1e-2, 0.1, 2.0] {
+                    for v in [4.0 + step, 9.0 - step] {
+                        let p = cone.evaluate(u, v);
+                        assert!(!trim.excludes(&topo, p), "{off} {angle} ({u}, {v})");
+                        decided += usize::from(trim.includes(&topo, p));
+                    }
+                    for v in [4.0 - step, 9.0 + step] {
+                        let p = cone.evaluate(u, v);
+                        assert!(!trim.includes(&topo, p), "{off} {angle} ({u}, {v})");
+                        decided += usize::from(trim.excludes(&topo, p));
+                    }
+                }
+            }
+        }
+    }
+    assert!(decided > 500, "{decided} decided");
 }
