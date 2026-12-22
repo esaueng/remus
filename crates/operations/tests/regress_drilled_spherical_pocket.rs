@@ -184,7 +184,7 @@ fn near_rim_clearance_in_other_frames() {
 
 #[derive(Clone, Copy)]
 enum PocketTrim {
-    Rewound { tool_too: bool },
+    Rewound { pocket: bool, tool: bool },
     AcrossEquator,
     AnnularCap,
 }
@@ -231,12 +231,16 @@ fn check_trimmed_fuse(trim: PocketTrim) {
         transform_solid(&mut topo, solid, &frame).unwrap();
     }
     let pocket = cut(&mut topo, stock, ball);
-    if let PocketTrim::Rewound { tool_too } = trim {
-        let faces = solid_faces(&topo, pocket).unwrap();
-        topo.reverse_face_boundaries(&faces).unwrap();
-        if tool_too {
-            let faces = solid_faces(&topo, tool).unwrap();
-            topo.reverse_face_boundaries(&faces).unwrap();
+    if let PocketTrim::Rewound {
+        pocket: first,
+        tool: second,
+    } = trim
+    {
+        for (solid, rewind) in [(pocket, first), (tool, second)] {
+            if rewind {
+                let faces = solid_faces(&topo, solid).unwrap();
+                topo.reverse_face_boundaries(&faces).unwrap();
+            }
         }
     }
     assert!(validate_solid(&topo, pocket).unwrap().is_valid());
@@ -289,9 +293,9 @@ fn check_trimmed_fuse(trim: PocketTrim) {
 }
 
 #[test]
-fn fuse_rewound_pocket() {
-    for tool_too in [false, true] {
-        check_trimmed_fuse(PocketTrim::Rewound { tool_too });
+fn fuse_rewound_pocket_or_drill() {
+    for (pocket, tool) in [(true, false), (false, true), (true, true)] {
+        check_trimmed_fuse(PocketTrim::Rewound { pocket, tool });
     }
 }
 

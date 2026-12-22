@@ -104,29 +104,37 @@ pub(super) fn finite_wall_section(
     else {
         return Ok(None);
     };
-    if perforated {
-        // A cap-plane section can run through the opening. Only single
-        // discs also have the complementary exclusion in inside_ball.
-        let Some(caps) =
-            super::circular_cap_clip::owned_caps_in(topo, || tool.iter().copied(), wall, context)?
+    let caps =
+        super::circular_cap_clip::owned_caps_in(topo, || tool.iter().copied(), wall, context)?;
+    if let Some(caps) = caps {
+        if perforated
+            && !caps.iter().any(|&cap| {
+                super::circular_cap_clip::closed_disc(topo, cap, tol)
+                    .is_some_and(|disc| inside_ball(&disc, sphere, tol))
+            })
+        {
+            return Ok(None);
+        }
+        let super::ShellWinding::Measured(wall_left) =
+            crate::classifier::sphere_patch::shell_winding(topo, &caps)?
         else {
             return Ok(None);
         };
-        if !caps.iter().any(|&cap| {
-            super::circular_cap_clip::closed_disc(topo, cap, tol)
-                .is_some_and(|disc| inside_ball(&disc, sphere, tol))
-        }) {
-            return Ok(None);
-        }
-        // The spherical splitter winds a closed parallel like the
-        // parent's equator. The periodic wall splitter normalises the
-        // new band to its surface chart, even on a rewound tool. For
-        // a right-wound pocket they would use the same edge direction.
-        if super::scoped_sphere_winding(owner) == Some(super::ShellWinding::Measured(false)) {
+        // The spherical loop follows its parent equator. The periodic
+        // splitter fixes the band direction in the cylinder chart,
+        // independently of either shell. A right-wound parent would
+        // repeat a traversal on the new parallel or on a retained rim.
+        if !wall_left
+            || super::scoped_sphere_winding(owner) == Some(super::ShellWinding::Measured(false))
+        {
             return Err(super::AlgoError::FaceSplitFailed(
-                "sphere and wall require incompatible traversals of the shared parallel".into(),
+                "incompatible boundary traversals in sphere and cylinder split".into(),
             ));
         }
+    } else if perforated {
+        // An annular cap can carry its own section inside the pocket
+        // opening. The full-disc exclusion does not cover that section.
+        return Ok(None);
     }
     Ok(Some((index, owner == fid)))
 }
