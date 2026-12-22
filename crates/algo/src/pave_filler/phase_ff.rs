@@ -3464,7 +3464,12 @@ fn edges_leave_gap_free(
         topo.edge(edge).is_ok_and(|edge| match edge.curve() {
             EdgeCurve::Line | EdgeCurve::Circle(_) => certain(edge.start()) && certain(edge.end()),
             EdgeCurve::NurbsCurve(n) => {
+                // Cutting the trim out blends poles by their weights, and
+                // weights at the ends of the number range round it off the
+                // curve.
+                let blends = |w: &f64| (1e-100..1e100).contains(w);
                 let range = edge.strict_domain().ok();
+                let range = range.filter(|_| n.weights().iter().all(blends));
                 let kept = range.and_then(|range| crate::chart_trim::nurbs_span(n, range));
                 kept.is_some_and(|kept| {
                     let mut spans = kept.control_points().windows(kept.degree() + 1);

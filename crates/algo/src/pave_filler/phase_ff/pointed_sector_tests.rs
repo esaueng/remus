@@ -226,6 +226,61 @@ fn a_trimmed_spline_rim_is_read_over_its_trim() {
     }
 }
 
+/// A rim is a circle whatever its weights share as a factor, and the wall is
+/// read alike. A factor so small that the weights are whole numbers of the
+/// smallest `f64` rounds the poles the trim is cut out by: they no longer hold
+/// the rim, and nothing is proven. Nor is it, whatever the weights, where the
+/// rim runs round half a turn between two samples.
+#[test]
+fn weights_too_small_to_blend_prove_nothing() {
+    // The circle in arcs between Pythagorean points, its weights whole.
+    let poles = [
+        (1.0, 0.0),
+        (1.0, 4.0 / 3.0),
+        (-7.0 / 25.0, 24.0 / 25.0),
+        (-1.0, 3.0 / 4.0),
+        (-1.0, 0.0),
+        (-1.0, -4.0 / 3.0),
+        (7.0 / 25.0, -24.0 / 25.0),
+        (1.0, -3.0 / 4.0),
+        (1.0, 0.0),
+    ]
+    .map(|(x, y)| Point3::new(x, y, 0.0));
+    let (even, uneven) = ([0.25, 0.5, 0.75], [5e-4, 1e-3, 0.9]);
+    let mut clear = 0;
+    for (factor, inner, blends) in [
+        (1.0, even, true),
+        (2_f64.powi(300), even, true),
+        (2_f64.powi(-300), even, true),
+        (f64::from_bits(16), even, false),
+        (f64::from_bits(1), even, false),
+        (1.0, uneven, false),
+        (f64::from_bits(1), uneven, false),
+    ] {
+        let weights = [5.0, 3.0, 5.0, 4.0, 5.0, 3.0, 5.0, 4.0, 5.0].map(|w| w * factor);
+        let mut knots = vec![0.0; 3];
+        knots.extend(inner.iter().flat_map(|&u| [u, u]));
+        knots.extend([1.0; 3]);
+        let rim = NurbsCurve::new(2, knots, poles.to_vec(), weights.to_vec()).unwrap();
+        let last = rim.evaluate(0.7);
+        let sweep = last.y().atan2(last.x()).rem_euclid(TAU);
+        let (mut topo, _, wall) = pointed_sector(0.0, sweep, 1, 0.0);
+        let trimmed = with_spline_rim(&mut topo, wall, &rim, (0.0, 0.7));
+        for i in 0..40 {
+            let along = f64::from(i) / 40.0;
+            let got = proven(&topo, trimmed, along);
+            let want = if blends {
+                proven(&topo, wall, along)
+            } else {
+                [false; 3]
+            };
+            assert_eq!(got, want, "weights times {factor:e}, {inner:?}, at {along}");
+            clear += u32::from(got[0]);
+        }
+    }
+    assert!(clear > 0);
+}
+
 /// So far out that the coordinates are whole numbers, a wall of radius 5
 /// that runs all the way round has samples at a few angles only. The gap they
 /// seem to leave holds wall, so nothing is clear of it.
