@@ -3047,6 +3047,87 @@ impl FaceExtent {
         }
     }
 
+    /// Whether a whole curve lies in the stretch round its axis that a
+    /// cylinder or cone wall does not cover, proven by the planes through the
+    /// axis at the ends of that stretch and, for a wall of less than half a
+    /// turn, the one that faces its middle. A spline is read by its control
+    /// points and a conic by its extremes, so nothing is sampled. The ends come
+    /// from samples along the wall's edges, so a curve within a thousandth of
+    /// a radian of a plane is not counted as past it.
+    fn clear_round_the_axis(&self, curve: &EdgeCurve, tol: Tolerance) -> bool {
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+        let Self::Analytic {
+            surface,
+            u_gap: Some((from, to)),
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let (origin, x, y) = match surface {
+            FaceSurface::Cylinder(c) => (c.origin(), c.x_axis(), c.y_axis()),
+            FaceSurface::Cone(c) => (c.apex(), c.x_axis(), c.y_axis()),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Nurbs(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => return false,
+        };
+        // How far the curve lies past the half plane at `angle`, at the least
+        // and at the most, in the sense of growing angles.
+        let past = |angle: f64| -> Option<(f64, f64)> {
+            let across = y * angle.cos() - x * angle.sin();
+            let conic = |center: Point3, major: Vec3, minor: Vec3| {
+                let middle = (center - origin).dot(across);
+                let reach = major.dot(across).hypot(minor.dot(across));
+                (middle - reach, middle + reach)
+            };
+            match curve {
+                EdgeCurve::Circle(c) => Some(conic(
+                    c.center(),
+                    c.u_axis() * c.radius(),
+                    c.v_axis() * c.radius(),
+                )),
+                EdgeCurve::Ellipse(e) => Some(conic(
+                    e.center(),
+                    e.u_axis() * e.semi_major(),
+                    e.v_axis() * e.semi_minor(),
+                )),
+                EdgeCurve::NurbsCurve(n) if n.weights().iter().all(|&w| w > 0.0) => {
+                    let empty = (f64::INFINITY, f64::NEG_INFINITY);
+                    let heights = n.control_points().iter().map(|&p| (p - origin).dot(across));
+                    Some(heights.fold(empty, |(low, high), h| (low.min(h), high.max(h))))
+                }
+                EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::Line
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_) => None,
+            }
+        };
+        // Where the wall faces, a quarter turn back: `past` it is how far a
+        // point lies on the wall's side of the axis.
+        let bare = (to - from).rem_euclid(TAU);
+        let facing = f64::midpoint(TAU, -bare) + to - FRAC_PI_2;
+        let (Some(first), Some(last), Some(ahead), Some(aside)) = (
+            past(*from),
+            past(*to),
+            past(facing),
+            past(facing + FRAC_PI_2),
+        ) else {
+            return false;
+        };
+        let farthest = |(low, high): (f64, f64)| low.abs().max(high.abs());
+        let clear = 1e-3_f64.mul_add(farthest(ahead).hypot(farthest(aside)), tol.linear);
+        let (after_first, before_last) = (first.0 > clear, last.1 < -clear);
+        // Less than half a turn is what the first two half spaces share, more
+        // is all but what the other two share.
+        if bare < PI {
+            after_first && before_last
+        } else {
+            after_first || before_last || ahead.1 < -clear
+        }
+    }
+
     /// Like `contains`, but requires the point to sit INSIDE the true face
     /// window by at least `depth` (no boundary margin credit). Distinguishes a
     /// section that genuinely crosses the window interior from one that only
@@ -3355,6 +3436,9 @@ fn face_circumferential_u_gap(
             let f = i as f64 / N_GAP as f64;
             let t = t0 + (t1 - t0) * f;
             let pt = edge.curve().evaluate_with_endpoints(t, sp, ep);
+            if crate::classifier::is_cone_apex(surface, pt) {
+                continue;
+            }
             if let Some((u, _)) = surface.project_point(pt) {
                 u_samples.push(u);
             }
@@ -4128,15 +4212,16 @@ fn restrict_curves_to_faces(
                 // proven to lie wholly inside a hole of the planar face of
                 // the pair: that holds no point of the face, and kept it
                 // would be cut into both faces (a narrow torus band's
-                // window asks for such a grid).
-                if !(closed
-                    && closed_circle_inside_plane_hole(
-                        topo,
-                        [(fa, surf_a), (fb, surf_b)],
-                        &raw,
-                        tol,
-                    ))
-                {
+                // window asks for such a grid). Nor when it lies clear of
+                // the stretch round its axis a wall covers: a wall that runs
+                // to a cone's apex narrows to nothing, so every section asks
+                // for such a grid there.
+                let faces = [(fa, surf_a), (fb, surf_b)];
+                let off_a_face = (closed
+                    && closed_circle_inside_plane_hole(topo, faces, &raw, tol))
+                    || ext_a.clear_round_the_axis(&raw.curve, tol)
+                    || ext_b.clear_round_the_axis(&raw.curve, tol);
+                if !off_a_face {
                     out.push(raw);
                 }
                 continue;
@@ -17521,6 +17606,9 @@ mod span_off_outline_tests;
 
 #[cfg(test)]
 mod cylinder_span_off_face_tests;
+
+#[cfg(test)]
+mod pointed_sector_tests;
 
 #[cfg(test)]
 mod shared_apex_tests {

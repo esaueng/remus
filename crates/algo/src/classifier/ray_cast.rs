@@ -1658,7 +1658,9 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
                     let (u, v) = cone.project_point(*p);
                     pv_min = pv_min.min(v);
                     pv_max = pv_max.max(v);
-                    u_samples.push(u);
+                    if !is_cone_apex(face.surface(), *p) {
+                        u_samples.push(u);
+                    }
                 }
                 if pv_min.is_finite() && pv_max > pv_min {
                     // As in the cylinder path above: no closed circle edge
@@ -2837,6 +2839,14 @@ pub fn u_in_gap(u: f64, gap: (f64, f64)) -> bool {
     } else {
         u > lo + eps || u < hi - eps
     }
+}
+
+/// Whether `p` lies on the apex of a cone, to the linear tolerance. The apex
+/// has no longitude: the one its projection answers is arbitrary, and must not
+/// count among the angles a face's boundary covers.
+pub fn is_cone_apex(surface: &remus_topology::face::FaceSurface, p: Point3) -> bool {
+    matches!(surface, remus_topology::face::FaceSurface::Cone(cone)
+        if (p - cone.apex()).length() <= Tolerance::default().linear)
 }
 
 /// Largest angular gap between sorted circumferential samples — the arc the
