@@ -12,9 +12,64 @@ use remus_math::tolerance::Tolerance;
 use remus_math::vec::Point3;
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
-use remus_topology::face::FaceId;
+use remus_topology::face::{FaceId, FaceSurface};
 
 use super::{AlgoError, SphereTrim, sphere_face_left};
+
+/// The faces opposite an all-planar tool, if either operand is one.
+pub(super) fn planar_tool_target<'a>(
+    topo: &Topology,
+    a: &'a [FaceId],
+    b: &'a [FaceId],
+) -> Option<&'a [FaceId]> {
+    let planar = |faces: &[FaceId]| {
+        faces.iter().all(|&id| {
+            topo.face(id)
+                .is_ok_and(|f| matches!(f.surface(), FaceSurface::Plane { .. }))
+        })
+    };
+    if planar(a) {
+        Some(b)
+    } else if planar(b) {
+        Some(a)
+    } else {
+        None
+    }
+}
+
+/// Only extend the filter to oblique sections of plane-trimmed balls.
+/// Parallel cuts can bound a complete band. Keep their existing partition.
+pub(super) fn oblique(
+    topo: &Topology,
+    faces: &[FaceId],
+    sphere: &SphericalSurface,
+    circle: &Circle3D,
+    tol: Tolerance,
+) -> bool {
+    faces.iter().all(|&id| {
+        topo.face(id).is_ok_and(|face| match face.surface() {
+            FaceSurface::Sphere(_) => true,
+            FaceSurface::Plane { normal, d } => {
+                let sine = normal.cross(circle.normal()).length();
+                let signed = |p: Point3| {
+                    let h = (p - Point3::new(0., 0., 0.)).dot(*normal) - d;
+                    if face.is_reversed() { -h } else { h }
+                };
+                // A wide cap can keep a partial equator with the
+                // complete section as a hole. Its collar still needs
+                // the neighbouring patch's partition. Only proceed
+                // when the section reaches past the base plane.
+                sine > tol.angular
+                    && (signed(sphere.center()) > tol.linear
+                        || signed(circle.center()) + sine * circle.radius() > tol.linear)
+            }
+            FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Torus(_)
+            | FaceSurface::Nurbs(_) => false,
+        })
+    })
+}
 
 /// A section disjoint from every boundary arc is on one side of the trim
 /// for its entire turn. A single decisive trim reading then suffices. This

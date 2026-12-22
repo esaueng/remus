@@ -722,7 +722,13 @@ pub fn boolean_for_healing(
     remus_topology::transaction::run_transacted(topo, |topo| {
         let tol = context.tolerance;
         let chord = crate::builder::sphere_cap::chord(topo, solid_a, solid_b, tol);
-        let result = boolean_with_context_impl(topo, op, solid_a, solid_b, context, true)?;
+        // With both discs on the minor side, the union leaves a
+        // single spherical region. Its raw loop can be reversed before
+        // healing. A larger cap can also leave a complementary patch,
+        // so retain the pre-healing check there.
+        let defer = op == BooleanOp::Intersect
+            || (op == BooleanOp::Fuse && chord.is_some_and(|c| c.minor_caps));
+        let result = boolean_with_context_impl(topo, op, solid_a, solid_b, context, defer)?;
         Ok((result, AssemblyCheck { chord, tol }))
     })
 }
@@ -775,7 +781,7 @@ fn boolean_with_context_impl(
 
     // Stage 3: BOP selection + assembly
     context.check_cancelled()?;
-    let (store_topo, store_result) = if heal && op == BooleanOp::Intersect {
+    let (store_topo, store_result) = if heal {
         builder.build_candidate(op, true)?
     } else {
         builder.build_result(op)?

@@ -1050,21 +1050,8 @@ fn crossing_intersections_survive_same_domain_healing() {
     ] {
         let mut topo = Topology::new();
         let (a, b) = framed_caps(&mut topo, angles, axis, fa, fb);
-        // The triangle between the two poles and a rim crossing gives
-        // the two disc half-angles and the angle between their normals
-        // on the sphere. Gauss-Bonnet gives the unit-sphere lens area.
-        // Integrate x·n/3 over it and the two circular segments.
-        let [alpha, beta, theta] = angles;
-        let (sa, ca) = alpha.sin_cos();
-        let (sb, cb) = beta.sin_cos();
-        let (st, ct) = theta.sin_cos();
-        let aa = ((cb - ct * ca) / (st * sa)).acos();
-        let ab = ((ca - ct * cb) / (st * sb)).acos();
-        let ac = ((ct - ca * cb) / (sa * sb)).acos();
-        let patch = 2.0 * (PI - ac - aa * ca - ab * cb);
-        let segment = |a: f64| a - a.sin() * a.cos();
-        let want = (patch - ca * sa * sa * segment(aa) - cb * sb * sb * segment(ab)) / 3.0;
-        let chord = 2.0 * sa * aa.sin();
+        let theta = angles[2];
+        let (want, chord) = crossing_lens(angles);
         let result = boolean(&mut topo, BooleanOp::Intersect, a, b);
         let (verdict, note, mass) = judge(&mut topo, result, want, 1.0, Some((chord, theta)), 1);
         assert_eq!(verdict, Verdict::Right, "case {id}: {note}");
@@ -1107,4 +1094,570 @@ fn separated_caps_preserve_the_small_blank() {
             .unwrap()
             .is_valid()
     );
+}
+
+fn crossing_lens(angles: [f64; 3]) -> (f64, f64) {
+    // The triangle between the two poles and a rim crossing gives
+    // the two disc half-angles and the angle between their normals
+    // on the sphere. Gauss-Bonnet gives the unit-sphere lens area.
+    // Integrate x·n/3 over it and the two circular segments.
+    let [alpha, beta, theta] = angles;
+    let (sa, ca) = alpha.sin_cos();
+    let (sb, cb) = beta.sin_cos();
+    let (st, ct) = theta.sin_cos();
+    let aa = ((cb - ct * ca) / (st * sa)).acos();
+    let ab = ((ca - ct * cb) / (st * sb)).acos();
+    let ac = ((ct - ca * cb) / (sa * sb)).acos();
+    let patch = 2.0 * (PI - ac - aa * ca - ab * cb);
+    let segment = |a: f64| a - a.sin() * a.cos();
+    let want = (patch - ca * sa * sa * segment(aa) - cb * sb * sb * segment(ab)) / 3.0;
+    let chord = 2.0 * sa * aa.sin();
+    (want, chord)
+}
+
+/// Turn a translated cap about the ball centre. Subtracting the pivot,
+/// turning and adding it back can move one carrier by a few ulps.
+#[test]
+fn moved_caps_preserve_material_and_healed_unions() {
+    use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+    for (id, angles, [x, y, z], [tl, ph, spin], [u, v, w]) in [
+        (
+            13,
+            [
+                0.564_984_689_707_808_8,
+                1.894_987_833_966_131_2,
+                2.900_083_296_362_573,
+            ],
+            [
+                -3.721_743_833_730_816,
+                -4.312_584_657_088_436,
+                6.068_144_335_633_214,
+            ],
+            [
+                2.590_364_709_238_919_3,
+                1.802_375_307_346_803_2,
+                2.134_804_502_172_623,
+            ],
+            [
+                5.465_937_300_781_49,
+                0.162_728_184_419_713_15,
+                1.062_521_066_088_799_6,
+            ],
+        ),
+        (
+            126,
+            [
+                2.127_196_991_989_740_7,
+                1.473_801_531_402_099_6,
+                0.329_592_068_338_203_2,
+            ],
+            [
+                10.698_249_717_862_45,
+                2.142_952_074_814_985_5,
+                13.791_049_843_899_984,
+            ],
+            [
+                2.497_441_312_076_044_4,
+                5.258_314_188_516_598,
+                1.727_742_691_532_481,
+            ],
+            [
+                5.153_312_639_434_826_5,
+                2.817_074_556_308_805,
+                3.076_799_759_886_631_7,
+            ],
+        ),
+        (
+            432,
+            [
+                2.269_865_875_960_248,
+                0.837_413_747_249_697_6,
+                0.112_477_993_862_200_31,
+            ],
+            [
+                10.045_870_321_383_727,
+                -13.520_097_803_548_845,
+                -4.063_771_007_996_388_5,
+            ],
+            [
+                0.705_708_997_721_230_6,
+                3.562_172_532_058_787,
+                2.387_140_018_774_013,
+            ],
+            [
+                0.998_177_689_792_894_2,
+                2.343_475_327_518_230_5,
+                0.804_680_608_996_301_9,
+            ],
+        ),
+        (
+            95,
+            [
+                1.305_009_569_913_217_4,
+                1.072_103_850_806_032_3,
+                2.205_622_216_337_699_3,
+            ],
+            [
+                16.942_696_152_439_19,
+                -11.353_985_096_517_532,
+                -11.667_712_225_873_398,
+            ],
+            [
+                2.540_432_879_200_155_4,
+                1.997_019_073_929_518_4,
+                2.739_109_689_766_488,
+            ],
+            [
+                1.531_954_020_149_037_1,
+                0.901_155_494_878_360_7,
+                5.593_107_937_025_862,
+            ],
+        ),
+        (
+            140,
+            [
+                1.469_835_825_312_964,
+                1.448_310_414_149_659_2,
+                0.973_176_626_628_126_1,
+            ],
+            [
+                -0.277_370_849_915_826_06,
+                1.754_029_736_824_733_7,
+                8.129_507_289_171_983,
+            ],
+            [
+                2.657_629_456_526_880_8,
+                1.769_829_310_803_121_6,
+                2.156_799_390_937_662,
+            ],
+            [
+                3.101_629_658_831_205_6,
+                2.064_941_905_629_183_3,
+                5.999_257_497_851_571,
+            ],
+        ),
+        (
+            200,
+            [
+                2.463_944_496_036_061_7,
+                0.638_114_571_385_879_3,
+                2.193_041_463_407_827_2,
+            ],
+            [
+                -9.695_178_792_296_906,
+                -14.298_575_819_606_057,
+                1.508_335_628_889_842_2,
+            ],
+            [
+                0.524_894_247_014_785_3,
+                3.805_790_470_710_980_4,
+                1.079_073_859_667_584_2,
+            ],
+            [
+                5.661_601_372_567_572_5,
+                1.814_003_733_468_793_7,
+                0.775_554_740_021_281,
+            ],
+        ),
+        (
+            308,
+            [
+                2.087_495_646_785_918_3,
+                1.440_246_327_348_767_8,
+                1.728_527_578_363_433_7,
+            ],
+            [
+                0.113_998_525_238_947_93,
+                -18.158_023_960_490_553,
+                -0.271_043_284_564_459_7,
+            ],
+            [
+                2.769_841_275_464_556_5,
+                0.627_852_953_886_738_3,
+                1.172_129_914_145_177,
+            ],
+            [
+                0.854_799_201_815_520_6,
+                0.836_162_465_010_954_3,
+                4.503_947_787_211_953,
+            ],
+        ),
+        (
+            442,
+            [
+                1.074_293_858_012_336_7,
+                0.689_092_488_054_222_9,
+                2.321_525_927_425_933_7,
+            ],
+            [
+                5.322_167_182_349_613,
+                -4.393_434_614_906_23,
+                13.041_744_555_389_5,
+            ],
+            [
+                2.397_506_860_287_869_7,
+                0.343_486_390_221_285_46,
+                2.851_271_524_073_450_5,
+            ],
+            [
+                1.100_082_069_535_484_3,
+                2.041_719_331_525_515,
+                2.022_516_035_745_273_4,
+            ],
+        ),
+        (
+            574,
+            [
+                1.352_651_494_601_794_5,
+                0.899_258_310_149_790_3,
+                2.381_473_273_222_664_7,
+            ],
+            [
+                -7.869_531_000_706_85,
+                16.607_890_099_613_122,
+                9.001_203_333_047_677,
+            ],
+            [
+                1.969_414_602_991_516_7,
+                5.960_124_944_178_018,
+                2.188_740_634_055_408_8,
+            ],
+            [
+                0.350_951_400_311_254_6,
+                1.359_920_524_320_883_6,
+                5.219_854_161_059_459,
+            ],
+        ),
+        (
+            226,
+            [
+                1.291_965_629_225_652_7,
+                0.655_224_248_867_205_5,
+                2.901_302_830_064_971_2,
+            ],
+            [
+                19.745_547_477_484_138,
+                14.364_852_300_224_044,
+                -4.775_636_019_645_4,
+            ],
+            [
+                1.507_003_595_971_11,
+                5.144_214_824_697_094_5,
+                1.240_651_730_458_192_8,
+            ],
+            [
+                4.809_703_089_964_63,
+                2.756_230_686_451_518_7,
+                5.467_115_309_195_353,
+            ],
+        ),
+    ] {
+        let [alpha, beta, theta]: [f64; 3] = angles;
+        let at = Placement {
+            frame: Mat4::rotation_z(u) * Mat4::rotation_y(v) * Mat4::rotation_z(w),
+            ..placements()[0].1
+        };
+        let shift = Mat4::translation(x, y, z);
+        let pivot = |angle| {
+            shift * Mat4::rotation_z(ph) * Mat4::rotation_y(angle) * Mat4::translation(-x, -y, -z)
+        };
+        for (turn, moved) in [(false, false), (true, false), (true, true)] {
+            // Pin the placements which reached the bad assembly.
+            let exercise = match id {
+                95 | 226 | 442 => moved,
+                140 => turn,
+                200 | 308 => turn && !moved,
+                574 => !turn,
+                _ => true,
+            };
+            if !exercise {
+                continue;
+            }
+            let mut topo = Topology::new();
+            let mut make = |at: Placement, angle: f64, radius, rotation: Option<f64>| {
+                let axis = rotation.map_or((angle, ph), |r| (angle - r, 0.0));
+                let id = box_cap(&mut topo, at, axis, radius).unwrap();
+                transform_solid(&mut topo, id, &shift).unwrap();
+                if let Some(r) = rotation {
+                    transform_solid(&mut topo, id, &pivot(r)).unwrap();
+                }
+                id
+            };
+            let (a, b) = if id == 226 {
+                // Both frames and both rotations are independent.
+                let [i, j, k] = [
+                    1.915_890_329_704_741,
+                    0.046_072_729_359_867_504,
+                    5.765_007_175_435_683,
+                ];
+                let other = Placement {
+                    frame: Mat4::rotation_z(i) * Mat4::rotation_y(j) * Mat4::rotation_z(k),
+                    ..at
+                };
+                (
+                    make(at, tl, alpha, Some(spin)),
+                    make(other, tl + theta, beta, Some(spin * 0.71)),
+                )
+            } else {
+                (
+                    make(at, tl, alpha, None),
+                    make(at, tl + theta, beta, turn.then_some(spin)),
+                )
+            };
+            let mut place = shift;
+            if moved {
+                let m = Mat4::translation(3.3, -1.7, 0.9) * Mat4::rotation_x(0.7);
+                transform_solid(&mut topo, a, &m).unwrap();
+                transform_solid(&mut topo, b, &m).unwrap();
+                place = m * place;
+            }
+            let va = cap_volume(1., alpha);
+            let vb = cap_volume(1., beta);
+            let (op, want, chord, pieces) = if theta > alpha + beta {
+                if id == 13 {
+                    (BooleanOp::Cut, va, None, 1)
+                } else {
+                    (BooleanOp::Fuse, va + vb, None, 2)
+                }
+            } else if theta + beta < alpha {
+                (BooleanOp::Fuse, va, None, 1)
+            } else {
+                let (lens, length) = crossing_lens(angles);
+                let segment = Some((length, theta));
+                if matches!(id, 200 | 308) {
+                    (BooleanOp::Intersect, lens, segment, 1)
+                } else {
+                    (BooleanOp::Fuse, va + vb - lens, segment, 1)
+                }
+            };
+            let solid = match boolean(&mut topo, op, a, b) {
+                // A shared outer/inner seam or unverified disjoint
+                // shell must refuse if it cannot be repaired.
+                Err(OperationsError::ExactOnlyUnattainable { .. })
+                    if matches!(id, 200 | 308 | 442) =>
+                {
+                    continue;
+                }
+                Ok(solid) => solid,
+                Err(e) => panic!("case {id} {turn} {moved}: {e}"),
+            };
+            let (verdict, note, mass) = judge(&mut topo, Ok(solid), want, 1., chord, pieces);
+            assert_eq!(verdict, Verdict::Right, "case {id}: {note}");
+            assert!((mass.unwrap() - want).abs() < 1e-8, "case {id}: {note}");
+            assert!(
+                remus_operations::validate::validate_solid(&topo, solid)
+                    .unwrap()
+                    .is_valid()
+            );
+            let da = direction(tilt(tl, ph));
+            let db = direction(tilt(tl + theta, ph));
+            for d in [
+                da,
+                -da,
+                db,
+                -db,
+                (da + db).normalize().unwrap(),
+                (da - db).normalize().unwrap(),
+            ] {
+                let p = d * 0.98;
+                let (left, right) = (p.dot(da) > alpha.cos(), p.dot(db) > beta.cos());
+                let inside = match op {
+                    BooleanOp::Fuse => left || right,
+                    BooleanOp::Intersect => left && right,
+                    BooleanOp::Cut => left && !right,
+                };
+                let world = place.mul_point(Point3::new(0., 0., 0.) + p);
+                let expected = if inside {
+                    PointClassification::Inside
+                } else {
+                    PointClassification::Outside
+                };
+                assert_eq!(
+                    classify_point(&topo, solid, world, &ClassifyOptions::default()).unwrap(),
+                    expected,
+                    "case {id} at {world:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The modelling tolerance does not establish that two balls are
+/// identical. A real displacement along the pole makes B protrude past A.
+#[test]
+fn centre_rounding_is_distinct_from_modelling_tolerance() {
+    use remus_algo::{CapRelation, cap_relation};
+    use remus_math::tolerance::Tolerance;
+    let tol = Tolerance::default();
+    let at = placements()[0].1;
+    for delta in [
+        0.0,
+        f64::EPSILON,
+        64.0 * f64::EPSILON,
+        tol.linear * 0.99,
+        tol.linear,
+        tol.linear * 1.01,
+    ] {
+        let mut topo = Topology::new();
+        let a = dome(&mut topo, at, (0., 0.), 1.1, 0.8);
+        let b = dome(&mut topo, at, (0., 0.), 0.4, 1.1);
+        transform_solid(&mut topo, b, &Mat4::translation(0., 0., delta)).unwrap();
+        let pair = cap_relation(&topo, a, b, tol);
+        if delta <= f64::EPSILON {
+            assert_eq!(pair, Some(CapRelation::BInsideA));
+        } else {
+            assert_eq!(pair, None, "offset {delta}");
+            for op in [BooleanOp::Fuse, BooleanOp::Cut, BooleanOp::Intersect] {
+                assert!(
+                    matches!(
+                        boolean(&mut topo, op, a, b),
+                        Err(OperationsError::ExactOnlyUnattainable { .. })
+                    ),
+                    "distinct spheres at offset {delta} for {op:?}"
+                );
+            }
+        }
+        if delta > 0. {
+            let tight = Tolerance {
+                linear: delta * 0.5,
+                ..tol
+            };
+            assert_eq!(cap_relation(&topo, a, b, tight), None);
+        }
+    }
+}
+
+/// A complete, tilted inner circle approaches the chart pole. Its
+/// longitude samples cannot be swept all the way to the equator.
+#[test]
+fn nested_union_keeps_the_tilted_hemisphere_hole() {
+    use remus_operations::tessellate::{is_watertight, tessellate_solid};
+    let mut topo = Topology::new();
+    let alpha = 2.462_311_124_096_417_3;
+    let axis = (1.679_265_156_285_105_5, 2.472_683_607_426_149_3);
+    let at = Placement {
+        frame: Mat4::rotation_z(2.083_437_158_851_944_5)
+            * Mat4::rotation_y(2.198_587_645_687_497)
+            * Mat4::rotation_z(5.388_472_631_877_367),
+        ..placements()[0].1
+    };
+    let a = box_cap(&mut topo, at, axis, alpha).unwrap();
+    let b = dome(&mut topo, at, axis, 0.6, 0.4);
+    let union = boolean(&mut topo, BooleanOp::Fuse, a, b).unwrap();
+    let expected = cap_volume(1., alpha);
+    for id in [a, union] {
+        assert!((mass_properties(&topo, id).unwrap().mass - expected).abs() < 1e-8);
+        let mesh = tessellate_solid(&topo, id, 0.003).unwrap();
+        assert!(is_watertight(&mesh));
+        let volume: f64 = mesh
+            .indices
+            .chunks_exact(3)
+            .map(|c| {
+                let p = |i: usize| mesh.positions[c[i] as usize] - at.centre;
+                p(0).dot(p(1).cross(p(2))) / 6.
+            })
+            .sum();
+        assert!(
+            (volume - expected).abs() < 0.03,
+            "mesh {volume}, expected {expected}"
+        );
+    }
+}
+
+/// A tilted box can contribute a complete off-face circle even when
+/// none of its material reaches the cap (box sweep 908).
+#[test]
+fn oblique_box_clear_of_cap_does_not_cut_it() {
+    let mut topo = Topology::new();
+    let alpha = 0.292_318_505_073_710_54_f64.acos();
+    let axis = (2.889_918_417_108_909_4, 4.965_521_789_734_785);
+    let a = box_cap(&mut topo, placements()[0].1, axis, alpha).unwrap();
+    let h = 0.935_782_785_964_410_9;
+    let turn = tilt(1.003_951_935_962_334, 3.943_282_935_674_841_6);
+    assert!(direction(turn).dot(direction(tilt(axis.0, axis.1))).acos() > alpha + f64::acos(h));
+    let tool = make_box(&mut topo, 4., 4., 4.).unwrap();
+    transform_solid(&mut topo, tool, &(turn * Mat4::translation(-2., -2., h))).unwrap();
+    let cut = boolean(&mut topo, BooleanOp::Cut, a, tool).unwrap();
+    assert!((mass_properties(&topo, cut).unwrap().mass - cap_volume(1., alpha)).abs() < 1e-8);
+}
+
+/// Discarding a parallel section can expose a complementary spherical
+/// patch on a later oblique cut (box sweep 438). Either step may refuse.
+#[test]
+fn parallel_cut_then_mirrored_cap_never_gains_material() {
+    let mut topo = Topology::new();
+    let alpha = 0.435_739_186_055_462_97_f64.acos();
+    let axis = (0.509_571_034_722_786_8, 5.355_313_410_213_763);
+    let a = box_cap(&mut topo, placements()[0].1, axis, alpha).unwrap();
+    let cut = |topo: &mut Topology, s, turn: Mat4, h| {
+        let tool = make_box(topo, 4., 4., 4.).unwrap();
+        transform_solid(topo, tool, &(turn * Mat4::translation(-2., -2., h))).unwrap();
+        match boolean(topo, BooleanOp::Cut, s, tool) {
+            Ok(id) => Some(id),
+            Err(OperationsError::ExactOnlyUnattainable { .. }) => None,
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let Some(blank) = cut(
+        &mut topo,
+        a,
+        tilt(PI - axis.0, axis.1 + PI),
+        0.452_698_944_080_271_95,
+    ) else {
+        return;
+    };
+    assert!((mass_properties(&topo, blank).unwrap().mass - cap_volume(1., alpha)).abs() < 1e-8);
+    let mirrored = remus_operations::mirror::mirror(
+        &mut topo,
+        blank,
+        Point3::new(0., 0., 0.),
+        Vec3::new(1., 0., 0.),
+    )
+    .unwrap();
+    let turn = tilt(3.075_424_698_919_566_6, 2.988_424_093_074_766);
+    let h = 0.080_503_830_288_281_45;
+    if let Some(id) = cut(&mut topo, mirrored, turn, h) {
+        let theta = direction(tilt(axis.0, PI - axis.1))
+            .dot(direction(turn))
+            .acos();
+        let (lens, _) = crossing_lens([alpha, h.acos(), theta]);
+        let expected = cap_volume(1., alpha) - lens;
+        assert!((mass_properties(&topo, id).unwrap().mass - expected).abs() < 1e-8);
+    }
+}
+
+/// In a wide cap a plane can leave a complete section inside one
+/// patch while its neighbour still needs that section (box sweep 635).
+#[test]
+fn oblique_hole_in_a_wide_cap_is_exact_or_refused() {
+    let mut topo = Topology::new();
+    let at = Placement {
+        frame: Mat4::rotation_z(1.421_835_321_630_418_5)
+            * Mat4::rotation_y(1.698_568_229_595_985_6)
+            * Mat4::rotation_z(0.851_058_910_439_153_7),
+        ..placements()[0].1
+    };
+    let ball = make_sphere(&mut topo, 1., 8).unwrap();
+    at.moved(&mut topo, ball, at.frame);
+    let first = tilt(0.404_991_330_933_570_7, 4.424_397_762_296_237);
+    let second = tilt(2.052_448_426_359_508_6, 1.188_648_704_099_543_7);
+    let cut = |topo: &mut Topology, s, turn: Mat4, h| {
+        let tool = make_box(topo, 4., 4., 4.).unwrap();
+        at.moved(topo, tool, turn * Mat4::translation(-2., -2., h));
+        boolean(topo, BooleanOp::Cut, s, tool)
+    };
+    let h1 = 0.266_982_992_152_698_44;
+    let h2 = 0.429_416_077_328_138_47;
+    let blank = cut(&mut topo, ball, first, h1).unwrap();
+    let alpha = f64::acos(-h1);
+    let beta = f64::acos(h2);
+    assert!((-direction(first)).dot(direction(second)).acos() + beta < alpha);
+    match cut(&mut topo, blank, second, h2) {
+        Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
+        Ok(solid) => {
+            let want = cap_volume(1., alpha) - cap_volume(1., beta);
+            assert!((mass_properties(&topo, solid).unwrap().mass - want).abs() < 1e-8);
+        }
+        Err(e) => panic!("{e}"),
+    }
 }

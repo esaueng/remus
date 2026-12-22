@@ -1310,10 +1310,25 @@ fn boolean_with_context_impl(
     let unreached_apex = holds_unreached_cone_apex(topo, a) || holds_unreached_cone_apex(topo, b);
 
     let cap_pair = remus_algo::cap_relation(topo, a, b, tol);
-    // With strict clearance the other rim cannot cut the blank, even
-    // where a sphere seam splits the blank's base circle into several arcs.
-    if cap_pair == Some(CapRelation::Separate) && op == BooleanOp::Cut {
-        return crate::copy::copy_solid(topo, a);
+    // There is no shared material to classify. In particular a seam
+    // on the larger blank must not make a smaller component disappear
+    // from a union. Keep both components, with independent topology.
+    if cap_pair == Some(CapRelation::Separate) {
+        return match op {
+            BooleanOp::Cut => crate::copy::copy_solid(topo, a),
+            BooleanOp::Intersect => Ok(topo.add_empty_solid()),
+            BooleanOp::Fuse => {
+                let left = crate::copy::copy_solid(topo, a)?;
+                let right = crate::copy::copy_solid(topo, b)?;
+                let union = crate::compound_ops::merge_disjoint_solids(topo, &[left, right])?;
+                if !crate::validate::validate_solid(topo, union)?.is_valid() {
+                    return Err(exact_only_refusal(
+                        "could not validate the separate cap components",
+                    ));
+                }
+                Ok(union)
+            }
+        };
     }
     let contained = match cap_pair {
         Some(CapRelation::AInsideB) => Some((a, b)),
@@ -1321,17 +1336,15 @@ fn boolean_with_context_impl(
         _ => None,
     };
     if let Some((inner, outer)) = contained {
-        // Containment is strict at the discs. A single cap without any
-        // inner trims can be reused directly, without changing its seams.
+        // Strict containment makes the entire cap the result, including
+        // a hemisphere whose inner wire is the rim of its base disc.
         let keep = match op {
             BooleanOp::Fuse => Some(outer),
             BooleanOp::Intersect => Some(inner),
             BooleanOp::Cut if inner == a => return Ok(topo.add_empty_solid()),
             BooleanOp::Cut => None,
         };
-        if let Some(keep) = keep
-            && solid_inner_wire_count(topo, keep)? == 0
-        {
+        if let Some(keep) = keep {
             return crate::copy::copy_solid(topo, keep);
         }
     }
@@ -2154,15 +2167,7 @@ fn finish_boolean(
                 } else {
                     inner_wire_count_pre
                 };
-                // A holed hemisphere can admit a second lump inside its
-                // missing cap. Require the complete solid to pass the
-                // overlap check too, not just each shell separately.
-                let caps_ok = check.is_none_or(|c| c.verify(topo, result).is_ok())
-                    && (op != BooleanOp::Fuse
-                        || inner_wire_count == 0
-                        || remus_algo::cap_relation(topo, a, b, tol)
-                            != Some(remus_algo::CapRelation::Separate)
-                        || crate::validate::validate_solid(topo, result)?.is_valid());
+                let caps_ok = check.is_none_or(|c| c.verify(topo, result).is_ok());
                 // `is_closed_manifold` walks every face/edge of the result; the
                 // hollow gate, the genus-acceptance gate, and the multi-region
                 // gate below all need it on the same (post-unify) topology, so

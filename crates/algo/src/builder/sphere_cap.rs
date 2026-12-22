@@ -34,6 +34,10 @@ fn cap(topo: &Topology, solid: SolidId, tol: Tolerance) -> Option<Cap<'_>> {
 }
 
 fn cap_faces<'a>(topo: &'a Topology, faces: &[FaceId], tol: Tolerance) -> Option<Cap<'a>> {
+    // A spherical seam may split a patch, but an edge cannot be an
+    // interior loop of *both* patches. Such a pair punches out material
+    // even when its uses have opposite orientations and the disc matches.
+    let mut holes = DetHashSet::default();
     let mut disc = None;
     let mut sphere: Option<&SphericalSurface> = None;
     for &fid in faces {
@@ -43,6 +47,13 @@ fn cap_faces<'a>(topo: &'a Topology, faces: &[FaceId], tol: Tolerance) -> Option
             FaceSurface::Sphere(s) => {
                 if face.is_reversed() || sphere.is_some_and(|other| !same_ball(s, other, tol)) {
                     return None;
+                }
+                for &wire in face.inner_wires() {
+                    for edge in topo.wire(wire).ok()?.edges() {
+                        if !holes.insert(edge.edge()) {
+                            return None;
+                        }
+                    }
                 }
                 sphere = Some(s);
             }
@@ -215,23 +226,50 @@ fn components(topo: &Topology, id: SolidId, tol: Tolerance) -> Option<Vec<Cap<'_
     Some(caps)
 }
 
+/// A rigid placement can round the centre differently in the two
+/// frames. Bound the affine dot products and translation by their
+/// coordinate scale, never by modelling tolerance alone.
+fn coincident(a: &SphericalSurface, b: &SphericalSurface, tol: Tolerance) -> bool {
+    let r = a.radius().min(b.radius());
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let scale = (a.center() - origin)
+        .length()
+        .max((b.center() - origin).length())
+        .max(r);
+    let linear = (8.0 * f64::EPSILON * scale)
+        .min(tol.angular * r)
+        .min(tol.linear);
+    let radial = (16.0 * f64::EPSILON * r).min(tol.linear);
+    (a.center() - b.center()).length() <= linear && (a.radius() - b.radius()).abs() <= radial
+}
+
 fn relation(a: &Cap<'_>, b: &Cap<'_>, tol: Tolerance) -> Option<CapRelation> {
-    let radius = a.sphere.radius();
-    if a.sphere.center() != b.sphere.center()
-        || (radius - b.sphere.radius()).abs() > (16.0 * f64::EPSILON * radius).min(tol.linear)
-    {
+    if !same_ball(a.sphere, b.sphere, tol) {
         return None;
     }
-    let theta = a.axis.cross(b.axis).length().atan2(a.axis.dot(b.axis));
-    let round = (16.0 * f64::EPSILON)
-        .min(tol.angular)
-        .min(tol.linear / radius);
+    let radius = a.sphere.radius().min(b.sphere.radius());
+    let sine = a.axis.cross(b.axis).length();
+    let theta = sine.atan2(a.axis.dot(b.axis));
     let (alpha, beta) = (a.angle(), b.angle());
     let gap = theta - (alpha + beta);
     let margin = tol.angular.max(tol.linear / radius);
-    if gap > margin {
-        Some(CapRelation::Separate)
-    } else if gap >= -round {
+    // Project B onto A's axis. When theta > beta, the maximum
+    // projection is on B's rim, in the meridian towards A. Either
+    // base plane can prove separation, even for displaced centres.
+    let clears = |first: &Cap<'_>, second: &Cap<'_>| {
+        (first.rim.center() - second.rim.center()).dot(first.axis)
+            > second.rim.radius() * sine + tol.linear
+    };
+    if gap > margin && (clears(a, b) || clears(b, a)) {
+        return Some(CapRelation::Separate);
+    }
+    if !coincident(a.sphere, b.sphere, tol) {
+        return None;
+    }
+    let round = (16.0 * f64::EPSILON)
+        .min(tol.angular)
+        .min(tol.linear / radius);
+    if gap >= -round && a.sphere.center() == b.sphere.center() {
         Some(CapRelation::ExternalContact)
     } else if theta + alpha + margin < beta {
         Some(CapRelation::AInsideB)
@@ -337,7 +375,16 @@ pub(super) fn verify_nested(
     let (Some(left), Some(right)) = (cap(topo, a, tol), cap(topo, b, tol)) else {
         return Ok(());
     };
-    let (outer, inner, cut_outer) = match relation(&left, &right, tol) {
+    let pair = relation(&left, &right, tol);
+    if pair.is_none()
+        && same_ball(left.sphere, right.sphere, tol)
+        && !coincident(left.sphere, right.sphere, tol)
+    {
+        return Err(AlgoError::FaceSplitFailed(
+            "spherical cap carriers differ within modelling tolerance".into(),
+        ));
+    }
+    let (outer, inner, cut_outer) = match pair {
         Some(CapRelation::BInsideA) => (&left, &right, true),
         Some(CapRelation::AInsideB) => (&right, &left, false),
         _ => return Ok(()),
@@ -371,13 +418,14 @@ pub(super) fn verify_nested(
 pub struct Chord {
     ends: [Point3; 2],
     normals: [Vec3; 2],
+    pub(crate) minor_caps: bool,
 }
 
 /// All four booleans need both sides of the same chord whenever the two
 /// rims cross. A coincident rim, a touch or a nested cap needs no chord.
 pub fn chord(topo: &Topology, a: SolidId, b: SolidId, tol: Tolerance) -> Option<Chord> {
     let (a, b) = (cap(topo, a, tol)?, cap(topo, b, tol)?);
-    if !same_ball(a.sphere, b.sphere, tol) {
+    if !coincident(a.sphere, b.sphere, tol) {
         return None;
     }
     // Test the rims in the ball's own coordinates. Subtracting the two
@@ -409,6 +457,7 @@ pub fn chord(topo: &Topology, a: SolidId, b: SolidId, tol: Tolerance) -> Option<
     Some(Chord {
         ends: [c.evaluate(phase - turn), c.evaluate(phase + turn)],
         normals: [c.normal(), n],
+        minor_caps: a.height(a.axis) > tol.linear && b.height(b.axis) > tol.linear,
     })
 }
 
@@ -422,6 +471,7 @@ pub fn verify(
     let Some(Chord {
         ends: [start, end],
         normals: [na, nb],
+        ..
     }) = chord
     else {
         return Ok(());
@@ -438,6 +488,27 @@ pub fn verify(
             return Err(AlgoError::FaceSplitFailed(
                 "crossing spherical caps have inconsistent rim orientations".into(),
             ));
+        }
+        // Healing can join two sphere patches but leave the common
+        // seam in both the outer and an inner loop of the same face.
+        // That is not an annulus, even when every edge use balances.
+        for &id in &faces {
+            let face = topo.face(id)?;
+            if matches!(face.surface(), FaceSurface::Sphere(_)) && !face.inner_wires().is_empty() {
+                let outer = topo.wire(face.outer_wire())?.edges();
+                for &hole in face.inner_wires() {
+                    if topo
+                        .wire(hole)?
+                        .edges()
+                        .iter()
+                        .any(|e| outer.iter().any(|o| e.edge() == o.edge()))
+                    {
+                        return Err(AlgoError::FaceSplitFailed(
+                            "crossing cap trims share an edge between outer and inner loops".into(),
+                        ));
+                    }
+                }
+            }
         }
         for (id, faces) in index.edge_faces_iter() {
             let [fa, fb] = faces else { continue };
