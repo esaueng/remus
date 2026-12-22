@@ -5,8 +5,8 @@
   "failed": 7,
   "stages": {
     "boolean": {
-      "passed": 44,
-      "failed": 6
+      "passed": 43,
+      "failed": 7
     },
     "read": {
       "passed": 44,
@@ -27,15 +27,15 @@
   },
   "failure_categories": {
     "invalid_input": 6,
-    "tolerance_violation": 1
+    "invalid_topology": 1
   },
   "failure_details": {
     "first_failure_codes": {
+      "boolean": {
+        "operation_invalid_topology": 1
+      },
       "read": {
         "step_parse_error": 6
-      },
-      "tessellate": {
-        "tessellation_not_watertight": 1
       }
     },
     "import_families": {
@@ -43,6 +43,6 @@
       "face_boundary": 1
     }
   },
-  "boolean_exact": 26,
-  "boolean_approximate": 18
+  "boolean_exact": 28,
+  "boolean_approximate": 15
 }
