@@ -754,5 +754,11 @@ fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
             }
         }
     }
-    None
+    // At an apex there is no preferred azimuth. The opposite witness
+    // supplies one even when rounding the short gap to world coordinates
+    // turns it across the boundary of the apex's normal cone. Try the
+    // wall normal there, still subject to the whole-body support bound.
+    let n = other.wall_normal(foot)?;
+    let bound = support(if swap { -n } else { n });
+    bounded_gap(pa, pb, lower.max(bound))
 }

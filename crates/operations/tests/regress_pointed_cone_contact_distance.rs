@@ -795,3 +795,35 @@ fn a_cone_rim_next_to_an_almost_parallel_box_edge() {
         assert!((hit.point_b - pb).length() < 1e-10);
     }
 }
+
+// A box corner is one gap along the outward normal of a cone ruling
+// through the apex. That ruling's tangent plane and the support plane
+// of the box are parallel, and the apex and corner attain the gap.
+// Far from the origin, subtracting their rounded positions can turn
+// the direction far enough to select the opposite end of the ruling.
+#[test]
+fn a_corner_above_a_distant_cone_tip() {
+    let block = Body {
+        frame: frame([0.; 3], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]),
+        shape: Shape::Box([1., 2., 3.]),
+    };
+    let r = 0.09;
+    let h = 3.;
+    let n = v([0.6 * h, 0.8 * h, r]).normalize().unwrap();
+    for gap in [3e-5, 3e-7, 3e-8] {
+        let cone = Body {
+            frame: Frame {
+                origin: Point3::new(0., 0., -h) - n * gap,
+                ..block.frame
+            },
+            shape: Shape::Cone(r, 0., h),
+        };
+        for turn in [
+            Mat4::rotation_x(0.),
+            Mat4::rotation_y(-1.1) * Mat4::rotation_x(0.4),
+        ] {
+            let scene = (1., turn, v([30000., 10000., -20000.]));
+            check(block.scaled(&scene), cone.scaled(&scene), gap, 1e-10, "tip");
+        }
+    }
+}
