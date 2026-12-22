@@ -59,7 +59,7 @@ use remus_math::nurbs::surface::DerivativeScratch;
 use remus_math::quadrature::gauss_legendre_points;
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::traits::{ParametricCurve, ParametricSurface};
-use remus_math::vec::{Point3, Vec3};
+use remus_math::vec::{Point2, Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::face::Face;
@@ -247,7 +247,23 @@ pub(super) fn check_sections(
     for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         for oriented in topo.wire(wire)?.edges() {
             let edge = topo.edge(oriented.edge())?;
+            let limit = edge.tolerance().unwrap_or(tol.linear).min(tol.relative * r);
             let (center, u, v) = match edge.curve() {
+                EdgeCurve::Line => {
+                    // A generator has constant radial vector. The triangle
+                    // inequality bounds its departure over the entire edge,
+                    // including the middle of a chord with both ends on the wall.
+                    let a = topo.vertex(edge.start())?.point();
+                    let b = topo.vertex(edge.end())?.point();
+                    let error =
+                        (radial(a - cylinder.origin()).length() - r).abs() + radial(b - a).length();
+                    if !error.is_finite() || error > limit {
+                        return Err(CheckError::IntegrationFailed(
+                            "cannot qualify line trim as a generator of its cylinder".into(),
+                        ));
+                    }
+                    continue;
+                }
                 EdgeCurve::Circle(c) => {
                     (c.center(), c.u_axis() * c.radius(), c.v_axis() * c.radius())
                 }
@@ -256,10 +272,9 @@ pub(super) fn check_sections(
                     e.u_axis() * e.semi_major(),
                     e.v_axis() * e.semi_minor(),
                 ),
-                EdgeCurve::Line
-                | EdgeCurve::NurbsCurve(_)
-                | EdgeCurve::Parabola(_)
-                | EdgeCurve::Hyperbola(_) => continue,
+                EdgeCurve::NurbsCurve(_) | EdgeCurve::Parabola(_) | EdgeCurve::Hyperbola(_) => {
+                    continue;
+                }
             };
             // For c + u cos(t) + v sin(t), replace v by a quarter-turn
             // of u. The replacement traces a circle of radius |u| and
@@ -270,7 +285,6 @@ pub(super) fn check_sections(
             let error = radial(center - cylinder.origin()).length()
                 + (u.length() - r).abs()
                 + (v - quarter).length().min((v + quarter).length());
-            let limit = edge.tolerance().unwrap_or(tol.linear).min(tol.relative * r);
             if !error.is_finite() || error > limit {
                 return Err(CheckError::IntegrationFailed(
                     "cannot qualify conic trim as a section of its cylinder".into(),
@@ -279,6 +293,82 @@ pub(super) fn check_sections(
         }
     }
     Ok(())
+}
+
+/// The whole-face area check cannot distinguish a tiny extra subtraction.
+/// Check the guard polygons themselves. Once their boundaries are disjoint,
+/// one point per pocket suffices to check containment and nesting. A wrapping
+/// rim separates bands instead of enclosing a planar polygon.
+pub(super) fn valid_pockets(uv: &super::FaceUv, holes: usize) -> bool {
+    use std::f64::consts::TAU;
+    if uv.pockets.len() + uv.bands.len() != holes {
+        return false;
+    }
+    let wraps = uv.boundary.u_winding().abs() >= TAU - super::WRAP_EPS;
+    let rim = wraps.then(|| uv.boundary.clone().oriented_along_u());
+    for (i, pocket) in uv.pockets.iter().enumerate() {
+        let p = pocket.points[0];
+        let contains = |other: &super::UvLoop| other.encloses_with(None, p.x(), p.y(), true);
+        if !wraps && (!contains(&uv.boundary) || outlines_touch(pocket, &uv.boundary, false)) {
+            return false;
+        }
+        let mut inside = !wraps;
+        for band in rim.iter().chain(&uv.bands) {
+            if outlines_touch(pocket, band, true) {
+                return false;
+            }
+            inside ^= band.strands_above(None, p.x(), p.y()) % 2 == 1;
+        }
+        if !inside {
+            return false;
+        }
+        for other in &uv.pockets[..i] {
+            let q = other.points[0];
+            if contains(other)
+                || pocket.encloses_with(None, q.x(), q.y(), true)
+                || outlines_touch(pocket, other, false)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Compare each pair of segments in the nearest periodic image. Shortest
+/// angular steps span at most pi, so no farther image can overlap the pair.
+/// Closed boxes and strict sidedness reject coincident and touching edges.
+fn outlines_touch(pocket: &super::UvLoop, other: &super::UvLoop, wraps: bool) -> bool {
+    use remus_math::predicates::orient2d;
+    use std::f64::consts::TAU;
+    let (lo, hi) = other.v_extent();
+    let same_side = |x: f64, y: f64| (x > 0. && y > 0.) || (x < 0. && y < 0.);
+    for i in 0..pocket.points.len() {
+        let (a, b) = pocket.crossing_segment(i, false);
+        let bottom = a.y().min(b.y());
+        let top = a.y().max(b.y());
+        if top < lo || bottom > hi {
+            continue;
+        }
+        for j in 0..other.points.len() {
+            let (c, d) = other.crossing_segment(j, wraps);
+            if top < c.y().min(d.y()) || bottom > c.y().max(d.y()) {
+                continue;
+            }
+            let shift = TAU * super::unwrap_turns(a.x().midpoint(b.x()) - c.x().midpoint(d.x()));
+            let c = Point2::new(c.x() + shift, c.y());
+            let d = Point2::new(d.x() + shift, d.y());
+            if a.x().max(b.x()) < c.x().min(d.x()) || a.x().min(b.x()) > c.x().max(d.x()) {
+                continue;
+            }
+            if !same_side(orient2d(a, b, c), orient2d(a, b, d))
+                && !same_side(orient2d(c, d, a), orient2d(c, d, b))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The face's contribution and vector area by Green's theorem, with the

@@ -526,3 +526,95 @@ fn fragmented_wall_requires_conics_and_splines_on_the_cylinder() {
             .contains("conic trim")
     );
 }
+
+#[test]
+fn fragmented_wall_refuses_chords_with_both_ends_on_the_wall() {
+    let s = cylinder();
+    let mut topo = Topology::new();
+    let face = perforated_wall(&mut topo, &s, 24);
+    let outer = topo.face(face).unwrap().outer_wire();
+    let mut holes = topo.face(face).unwrap().inner_wires().to_vec();
+    let pocket = uv_rect_wire(&mut topo, &s, (0.05, 0.25), (1., 9.), false);
+    for index in [1, 3] {
+        let id = topo.wire(pocket).unwrap().edges()[index].edge();
+        let edge = topo.edge_mut(id).unwrap();
+        edge.set_curve(EdgeCurve::Line);
+        edge.set_trim(None);
+    }
+    holes.push(pocket);
+    let bad = topo.add_face(Face::new(outer, holes, FaceSurface::Cylinder(s)));
+    assert!(integrate_face(&topo, bad, 8).is_err());
+    assert!(integrate_face_area(&topo, bad, 8).is_err());
+}
+
+#[test]
+fn fragmented_wall_qualifies_small_pockets_independently_of_area() {
+    let s = cylinder();
+    let mut topo = Topology::new();
+    let face = perforated_wall(&mut topo, &s, 16);
+    let outer = topo.face(face).unwrap().outer_wire();
+    let mut holes = topo.face(face).unwrap().inner_wires().to_vec();
+    holes.push(uv_rect_wire(&mut topo, &s, (0.1, 0.4), (5., 5.02), false));
+    let valid = topo.add_face(Face::new(
+        outer,
+        holes.clone(),
+        FaceSurface::Cylinder(s.clone()),
+    ));
+    assert_close(
+        integrate_face(&topo, valid, 8).unwrap().area,
+        79.97,
+        80.,
+        "small pocket",
+    );
+    // Each extra subtraction is smaller than the whole-face area check.
+    // Use distinct edges even for the coincident outlines.
+    for (u, v) in [
+        ((2.5, 2.8), (5., 5.02)),     // outside
+        ((1.9, 2.2), (5., 5.02)),     // crosses the rim
+        ((0.1, 0.4), (5., 5.02)),     // duplicate
+        ((0.2, 0.3), (5.005, 5.015)), // nested
+        ((0.3, 0.45), (5.01, 5.03)),  // partial overlap
+    ] {
+        let mut invalid = holes.clone();
+        invalid.push(uv_rect_wire(&mut topo, &s, u, v, false));
+        let bad = topo.add_face(Face::new(outer, invalid, FaceSurface::Cylinder(s.clone())));
+        assert!(integrate_face(&topo, bad, 8).is_err(), "{u:?} {v:?}");
+        assert!(integrate_face_area(&topo, bad, 8).is_err());
+    }
+}
+
+#[test]
+fn fragmented_wall_charges_the_prepared_fitted_rim_once() {
+    let s = cylinder();
+    let mut topo = Topology::new();
+    // Interpolate a UV ellipse on the wall with more than 128 cubic spans.
+    let points: Vec<_> = (0..=140)
+        .map(|i| {
+            let angle = TAU * f64::from(i) / 140.;
+            s.evaluate(1. + 0.95 * angle.cos(), 5. + 4.95 * angle.sin())
+        })
+        .collect();
+    let curve = remus_math::nurbs::fitting::interpolate(&points, 3).unwrap();
+    let trim = curve.domain();
+    let start = topo.add_vertex(Vertex::new(points[0], TOL));
+    let mut edge = Edge::new(start, start, EdgeCurve::NurbsCurve(curve));
+    edge.set_trim(Some(trim));
+    let rim = topo.add_edge(edge);
+    let outer = topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, true)], true).unwrap());
+    let holes = (0..16)
+        .map(|i| {
+            let v = 1.5 + f64::from(i) * 0.4;
+            uv_rect_wire(&mut topo, &s, (0.7, 1.3), (v, v + 0.2), false)
+        })
+        .collect();
+    let face = topo.add_face(Face::new(outer, holes, FaceSurface::Cylinder(s)));
+    let area = R * (std::f64::consts::PI * 0.95 * 4.95 - 16. * 0.6 * 0.2);
+    let reading = integrate_face(&topo, face, 8).unwrap();
+    // The spline approximates the ellipse.
+    assert!((reading.area - area).abs() < 1e-6 * area);
+    assert!((reading.volume - R * area / 3.).abs() < 1e-6 * area);
+    assert_eq!(
+        integrate_face_area(&topo, face, 8).unwrap().to_bits(),
+        reading.area.to_bits()
+    );
+}

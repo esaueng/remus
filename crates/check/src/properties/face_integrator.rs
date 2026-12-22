@@ -1332,6 +1332,11 @@ fn integrate_face_impl(
                 holes.as_deref(),
                 None,
             )?;
+            if cylinder_guard && !cylinder_green::valid_pockets(&uv, face.inner_wires().len()) {
+                return Err(CheckError::IntegrationFailed(
+                    "cannot qualify cylinder pockets against the trim outlines".into(),
+                ));
+            }
             // Fixed cylinder rows can share their normal and any proven
             // constant density. Each quadrature weight still contributes in
             // its original order (see `cylinder_row_tests`).
@@ -4904,27 +4909,29 @@ fn face_uv_bounds_with_outline(
         const { assert!(crate::util::CYLINDER_LOOP_LIMIT <= MAX_TRIM_POINTS) }
         // A torus face's loops take the samples its integration level gives
         // them (see [`torus_trim_samples`]), which already fit the budget.
-        let mut closed_samples = match loops {
-            Some(loops) => trim_loop_samples(Some(loops), face.outer_wire()),
-            None => {
-                crate::util::cylinder_loop_samples(topo, face, face.outer_wire(), TRIM_SAMPLES)?
+        // A prepared outline has already been charged to its face.
+        let (points, junctions) = if let Some((points, junctions)) = prepared_outline {
+            (points.to_vec(), junctions.to_vec())
+        } else {
+            let mut closed_samples = match loops {
+                Some(loops) => trim_loop_samples(Some(loops), face.outer_wire()),
+                None => {
+                    crate::util::cylinder_loop_samples(topo, face, face.outer_wire(), TRIM_SAMPLES)?
+                }
+            };
+            if closed_samples > TRIM_SAMPLES
+                && !face.inner_wires().is_empty()
+                && closed_samples - TRIM_SAMPLES > check_trim_point_budget(topo, face)?
+            {
+                closed_samples = TRIM_SAMPLES;
             }
-        };
-        if closed_samples > TRIM_SAMPLES
-            && !face.inner_wires().is_empty()
-            && closed_samples - TRIM_SAMPLES > check_trim_point_budget(topo, face)?
-        {
-            closed_samples = TRIM_SAMPLES;
-        }
-        let (points, junctions) = match prepared_outline {
-            Some((points, junctions)) => (points.to_vec(), junctions.to_vec()),
-            None => crate::util::wire_polygon_curve_sampled_with_junctions(
+            crate::util::wire_polygon_curve_sampled_with_junctions(
                 topo,
                 face.outer_wire(),
                 closed_samples,
                 TRIM_SAMPLES,
                 &[],
-            )?,
+            )?
         };
         let projected: Vec<(f64, f64)> = points.into_iter().map(project).collect();
         (
