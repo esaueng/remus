@@ -37,6 +37,7 @@ mod disc_cap;
 mod plane_line_holes;
 mod plane_section_certificate;
 mod revolved_rims;
+mod sphere_section;
 mod torus_extent;
 mod torus_oval;
 pub use torus_extent::torus_section_winding;
@@ -657,8 +658,21 @@ fn perform_seeded(
     let mut windings = DetHashMap::default();
     crate::classifier::sphere_face_windings(topo, solid_a, &mut windings)?;
     crate::classifier::sphere_face_windings(topo, solid_b, &mut windings)?;
-    let _windings = SphereWindingScope::enter(windings);
 
+    // An off-patch section can still partition a neighbouring
+    // coincident sphere. A planar tool has no such patch.
+    let trimmed = if windings.is_empty() {
+        None
+    } else {
+        sphere_section::planar_tool_target(topo, &faces_a, &faces_b)
+    };
+    let separated_caps = !windings.is_empty()
+        && trimmed.is_none()
+        && matches!(
+            crate::cap_relation(topo, solid_a, solid_b, tol),
+            Some(crate::CapRelation::Separate | crate::CapRelation::ExternalContact)
+        );
+    let _windings = SphereWindingScope::enter(windings);
     // Pre-compute face AABBs for rejection. A face of `a` whose conservative
     // box misses every face of `b` keeps that box instead: every pair it
     // forms is rejected either way (see `compute_face_bboxes_against`).
@@ -1519,6 +1533,33 @@ fn perform_seeded(
                 if let EdgeCurve::Circle(circle) = &raw.curve {
                     let is_closed = (raw.p_start - raw.p_end).length() < tol.linear;
                     if is_closed {
+                        // An unsplit section would become an internal loop, even
+                        // when it lies on the sphere but off its trimmed face.
+                        let sphere_face =
+                            if let (FaceSurface::Sphere(s), FaceSurface::Plane { .. }) =
+                                (surf_a, surf_b)
+                            {
+                                Some((fa, s))
+                            } else if let (FaceSurface::Plane { .. }, FaceSurface::Sphere(s)) =
+                                (surf_a, surf_b)
+                            {
+                                Some((fb, s))
+                            } else {
+                                None
+                            };
+                        if let Some((fid, sphere)) = sphere_face
+                            && (separated_caps
+                                || trimmed.is_some_and(|faces| {
+                                    sphere_section::oblique(topo, faces, sphere, circle, tol)
+                                        || sphere_section::opened_cavity(
+                                            topo, faces, sphere, circle, tol,
+                                        )
+                                        .is_some()
+                                }))
+                            && sphere_section::outside(topo, fid, sphere, circle, tol)?
+                        {
+                            continue;
+                        }
                         let (crossings, contacts) =
                             closed_circle_boundary_crossings(topo, fa, fb, circle, tol)?;
                         if crossings.len() >= 2 {

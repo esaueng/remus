@@ -702,7 +702,7 @@ pub fn boolean_with_context(
     context: &OperationContext,
 ) -> Result<SolidId, AlgoError> {
     remus_topology::transaction::run_transacted(topo, |topo| {
-        boolean_with_context_impl(topo, op, solid_a, solid_b, context)
+        boolean_with_context_impl(topo, op, solid_a, solid_b, context, None)
     })
 }
 
@@ -727,12 +727,76 @@ pub fn boolean_with_tolerance(
     boolean_with_context(topo, op, solid_a, solid_b, &context)
 }
 
+/// Final assembly check for a candidate undergoing same-domain healing.
+///
+/// The raw intersection can still have overlapping sphere faces sharing
+/// a rim three ways. Check the chord and orientations on the healed shell.
+#[must_use]
+pub struct AssemblyCheck {
+    selection: Option<(SolidId, SolidId)>,
+    chord: Option<crate::builder::sphere_cap::Chord>,
+    tol: Tolerance,
+}
+
+impl AssemblyCheck {
+    /// # Errors
+    /// Refuses crossing caps whose final shell lost the chord or its orientation.
+    pub fn verify(&self, topo: &Topology, solid: SolidId) -> Result<(), AlgoError> {
+        if let Some((a, b)) = self.selection {
+            crate::builder::sphere_cap::verify_selection(topo, a, b, &[solid], self.tol)?;
+        }
+        crate::builder::sphere_cap::verify(topo, &[solid], self.chord, self.tol)
+    }
+}
+
+/// Return the GFA candidate together with its required post-healing check.
+///
+/// # Errors
+/// Propagates failures of the intersection, splitting and assembly stages.
+pub fn boolean_for_healing(
+    topo: &mut Topology,
+    op: BooleanOp,
+    solid_a: SolidId,
+    solid_b: SolidId,
+    context: &OperationContext,
+) -> Result<(SolidId, AssemblyCheck), AlgoError> {
+    remus_topology::transaction::run_transacted(topo, |topo| {
+        let tol = context.tolerance;
+        let chord = crate::builder::sphere_cap::chord(topo, solid_a, solid_b, tol);
+        // With both discs on the minor side, the union leaves a
+        // single spherical region. Its raw loop can be reversed before
+        // healing. A larger cap can also leave a complementary patch,
+        // so retain the pre-healing check there.
+        let defer = op == BooleanOp::Intersect
+            || (op == BooleanOp::Fuse && chord.is_some_and(|c| c.minor_caps));
+        let selection = crate::builder::sphere_cap::disconnected(topo, solid_a, solid_b, tol)
+            .then_some((solid_a, solid_b));
+        let result = boolean_with_context_impl(
+            topo,
+            op,
+            solid_a,
+            solid_b,
+            context,
+            Some((defer, selection.is_some())),
+        )?;
+        Ok((
+            result,
+            AssemblyCheck {
+                selection,
+                chord,
+                tol,
+            },
+        ))
+    })
+}
+
 fn boolean_with_context_impl(
     topo: &mut Topology,
     op: BooleanOp,
     solid_a: SolidId,
     solid_b: SolidId,
     context: &OperationContext,
+    healing: Option<(bool, bool)>,
 ) -> Result<SolidId, AlgoError> {
     context.check_cancelled()?;
     let _touching = TouchingResults::enter_if(context);
@@ -774,7 +838,12 @@ fn boolean_with_context_impl(
 
     // Stage 3: BOP selection + assembly
     context.check_cancelled()?;
-    let (store_topo, store_result) = builder.build_result(op)?;
+    let (store_topo, store_result) = if let Some((defer_chord, defer_selection)) = healing {
+        builder.defer_cap_selection = defer_selection;
+        builder.build_candidate(op, defer_chord)?
+    } else {
+        builder.build_result(op)?
+    };
     store.topo = store_topo;
 
     // Export result solid back to the caller's topology
@@ -1320,7 +1389,7 @@ pub fn boolean_with_face_origins(
     solid_b: SolidId,
 ) -> Result<(SolidId, FaceOriginIndices), AlgoError> {
     remus_topology::transaction::run_transacted(topo, |topo| {
-        boolean_with_face_origins_impl(topo, op, solid_a, solid_b)
+        boolean_with_face_origins_impl(topo, op, solid_a, solid_b, false)
     })
 }
 
@@ -1334,6 +1403,7 @@ fn boolean_with_face_origins_impl(
     op: BooleanOp,
     solid_a: SolidId,
     solid_b: SolidId,
+    defer_selection: bool,
 ) -> Result<(SolidId, FaceOriginIndices), AlgoError> {
     // Same up-front refusal as `boolean_with_tolerance`; see that function.
     reject_unsupported_curves(topo, solid_a)?;
@@ -1358,6 +1428,7 @@ fn boolean_with_face_origins_impl(
         store.solid_b,
         tol,
     );
+    builder.defer_cap_selection = defer_selection;
     builder.perform()?;
 
     let (store_topo, store_result, store_origins, _lineage) =
@@ -2022,8 +2093,80 @@ pub fn boolean_with_entity_evolution(
     solid_b: SolidId,
 ) -> Result<(SolidId, EntityEvolution), AlgoError> {
     remus_topology::transaction::run_transacted(topo, |topo| {
-        boolean_with_entity_evolution_impl(topo, op, solid_a, solid_b)
+        boolean_with_entity_evolution_impl(topo, op, solid_a, solid_b, false)
     })
+}
+
+/// A boolean whose caller checks the selected material after export.
+///
+/// The oriented rim inventory alone cannot detect a hole in the wrong
+/// spherical patch. Keep raw builder checks for callers without this
+/// additional check. A refusal rolls back the export and its history.
+pub struct CheckedSelection<F> {
+    /// Boolean to perform.
+    pub op: BooleanOp,
+    /// First operand.
+    pub a: SolidId,
+    /// Second operand.
+    pub b: SolidId,
+    /// Verify all output regions together against both operands.
+    pub check: F,
+}
+
+impl<F: FnOnce(&Topology, &[SolidId]) -> Result<(), AlgoError>> CheckedSelection<F> {
+    fn run<T>(
+        self,
+        topo: &mut Topology,
+        build: impl FnOnce(&mut Topology, bool) -> Result<(T, Vec<SolidId>), AlgoError>,
+    ) -> Result<T, AlgoError> {
+        remus_topology::transaction::run_transacted(topo, |topo| {
+            let tol = Tolerance::default();
+            let defer = crate::builder::sphere_cap::disconnected(topo, self.a, self.b, tol);
+            let (value, solids) = build(topo, defer)?;
+            if defer {
+                crate::builder::sphere_cap::verify_selection(topo, self.a, self.b, &solids, tol)?;
+            }
+            (self.check)(topo, &solids)?;
+            Ok(value)
+        })
+    }
+
+    /// As [`boolean_with_face_origins`], with the caller's material check.
+    ///
+    /// # Errors
+    /// Returns an error on GFA, provenance or material check failure.
+    pub fn faces(self, topo: &mut Topology) -> Result<(SolidId, FaceOriginIndices), AlgoError> {
+        let (op, a, b) = (self.op, self.a, self.b);
+        self.run(topo, |topo, defer| {
+            let (solid, origins) = boolean_with_face_origins_impl(topo, op, a, b, defer)?;
+            Ok(((solid, origins), vec![solid]))
+        })
+    }
+
+    /// As [`boolean_with_entity_evolution`], with the caller's material check.
+    ///
+    /// # Errors
+    /// Returns an error on GFA, provenance or material check failure.
+    pub fn entities(self, topo: &mut Topology) -> Result<(SolidId, EntityEvolution), AlgoError> {
+        let (op, a, b) = (self.op, self.a, self.b);
+        self.run(topo, |topo, defer| {
+            let (solid, evolution) = boolean_with_entity_evolution_impl(topo, op, a, b, defer)?;
+            Ok(((solid, evolution), vec![solid]))
+        })
+    }
+
+    /// As [`boolean_regions_with_entity_evolution`], checking all regions together.
+    ///
+    /// # Errors
+    /// Returns an error on GFA, provenance or material check failure.
+    pub fn regions(self, topo: &mut Topology) -> Result<Vec<BooleanRegion>, AlgoError> {
+        let (op, a, b) = (self.op, self.a, self.b);
+        self.run(topo, |topo, defer| {
+            let regions = boolean_regions_with_entity_evolution_impl(topo, op, a, b, defer)?;
+            let solids = regions.iter().map(|r| r.solid).collect();
+            Ok((regions, solids))
+        })
+    }
 }
 
 /// [`boolean_with_entity_evolution`] without the transaction wrapper.
@@ -2035,6 +2178,7 @@ fn boolean_with_entity_evolution_impl(
     op: BooleanOp,
     solid_a: SolidId,
     solid_b: SolidId,
+    defer_selection: bool,
 ) -> Result<(SolidId, EntityEvolution), AlgoError> {
     reject_unsupported_curves(topo, solid_a)?;
     reject_unsupported_curves(topo, solid_b)?;
@@ -2060,6 +2204,7 @@ fn boolean_with_entity_evolution_impl(
         store.solid_b,
         tol,
     );
+    builder.defer_cap_selection = defer_selection;
     builder.perform()?;
 
     // The returned log includes both the perform-phase records and the
@@ -2096,7 +2241,7 @@ pub fn boolean_regions_with_entity_evolution(
     solid_b: SolidId,
 ) -> Result<Vec<BooleanRegion>, AlgoError> {
     remus_topology::transaction::run_transacted(topo, |topo| {
-        boolean_regions_with_entity_evolution_impl(topo, op, solid_a, solid_b)
+        boolean_regions_with_entity_evolution_impl(topo, op, solid_a, solid_b, false)
     })
 }
 
@@ -2109,6 +2254,7 @@ fn boolean_regions_with_entity_evolution_impl(
     op: BooleanOp,
     solid_a: SolidId,
     solid_b: SolidId,
+    defer_selection: bool,
 ) -> Result<Vec<BooleanRegion>, AlgoError> {
     reject_unsupported_curves(topo, solid_a)?;
     reject_unsupported_curves(topo, solid_b)?;
@@ -2131,6 +2277,7 @@ fn boolean_regions_with_entity_evolution_impl(
         store.solid_b,
         tolerance,
     );
+    builder.defer_cap_selection = defer_selection;
     builder.perform()?;
     let (store_topo, store_regions, store_origins, builder_lineage) =
         builder.build_result_regions_with_origins(op)?;

@@ -813,6 +813,40 @@ fn sphere_boundary_normal(edges: &[OrientedPCurveEdge]) -> Option<remus_math::ve
     normal.normalize().ok()
 }
 
+/// A reversed cavity wall can retain only an arc of its equator.
+/// Its traversal gives the oriented hemisphere normal even when the
+/// opening leaves too few vertices for a polygon normal. Use this chart
+/// only for a section lying strictly inside that hemisphere.
+fn cavity_chart_normal(
+    surface: &FaceSurface,
+    edges: &[OrientedPCurveEdge],
+    section: &EdgeCurve,
+    tol: f64,
+) -> Option<remus_math::vec::Vec3> {
+    let (FaceSurface::Sphere(sphere), EdgeCurve::Circle(circle)) = (surface, section) else {
+        return None;
+    };
+    let mut axis = None;
+    for edge in edges {
+        let EdgeCurve::Circle(c) = &edge.curve_3d else {
+            return None;
+        };
+        if (c.center() - sphere.center()).length() <= tol
+            && (c.radius() - sphere.radius()).abs() <= tol
+        {
+            if axis.is_some() {
+                return None;
+            }
+            let (a, b) = edge.traversal_domain();
+            axis = Some(c.u_axis().cross(c.v_axis()) * (b - a).signum());
+        }
+    }
+    let n = axis?;
+    ((circle.center() - sphere.center()).dot(n)
+        > circle.radius() * circle.normal().cross(n).length() + tol)
+        .then_some(n)
+}
+
 /// Twice the signed area of a loop after orthographic projection onto `normal`.
 ///
 /// Circle integrals are analytic; marched NURBS spans use Gaussian quadrature.
@@ -4285,8 +4319,13 @@ pub(super) fn split_face_with_internal_loops(
         let signed_area = if let [edge] = loop_edges.as_slice()
             && matches!(edge.curve_3d, EdgeCurve::Circle(_))
             && original_inner_wires.is_empty()
-            && is_sphere_equator_partition(surface, boundary_edges, tol_3d)
-            && let Some(normal) = sphere_boundary_normal(boundary_edges)
+            && let Some(normal) = (if is_sphere_equator_partition(surface, boundary_edges, tol_3d) {
+                sphere_boundary_normal(boundary_edges)
+            } else if reversed {
+                cavity_chart_normal(surface, boundary_edges, &edge.curve_3d, tol_3d)
+            } else {
+                None
+            })
             && let Some(area) = sphere_loop_projected_area(loop_edges, normal)
             && area.abs() > tol_3d * tol_3d
         {
