@@ -4475,9 +4475,12 @@ impl MaterialLoop {
         };
         // A short arc's middle lies across its chord from its centre. One so
         // flat that rounding puts it on the centre's side would be read as the
-        // rest of its circle: it is read as its chord. How far that is from
-        // the arc comes with it.
-        let flat = |edge: &PlanarLoopEdge| match *edge {
+        // rest of its circle: it is read as its chord. So is a short arc the
+        // window runs clear of on both sides of its chord: which is read makes
+        // no difference there, and the rest of its circle, which bounds
+        // nothing, may pass through the window. How far the chord is from the
+        // arc comes with it.
+        let chord_of = |edge: &PlanarLoopEdge| match *edge {
             PlanarLoopEdge::Arc {
                 center,
                 radius,
@@ -4492,29 +4495,36 @@ impl MaterialLoop {
                     (chord.x() * to.y() - chord.y() * to.x()) / chord.length()
                 };
                 let bulge = beside(mid);
-                (bulge * beside(center) >= 0.0 && bulge.abs() < 0.5 * radius).then(|| {
-                    let off = bulge.abs() + chord.length_squared() / (8.0 * radius);
-                    (PlanarLoopEdge::Segment(start, end), off)
-                })
+                let off = bulge.abs() + chord.length_squared() / (8.0 * radius);
+                let straight = PlanarLoopEdge::Segment(start, end);
+                let clear = 2.0f64.mul_add(off, 16.0f64.mul_add(placed(edge), band));
+                let read = if bulge * beside(center) >= 0.0 {
+                    bulge.abs() < 0.5 * radius
+                } else {
+                    segment_to_loop_edge_distance(a, b, straight, clear) > clear
+                };
+                read.then_some((straight, off))
             }
             _ => None,
         };
+        let chords: Vec<_> = stored.iter().map(chord_of).collect();
         let edges: Vec<PlanarLoopEdge> = stored
             .iter()
-            .map(|edge| flat(edge).map_or(*edge, |(chord, _)| chord))
+            .zip(&chords)
+            .map(|(edge, chord)| chord.map_or(*edge, |(straight, _)| straight))
             .collect();
-        let in_doubt = |(edge, read): (&PlanarLoopEdge, &PlanarLoopEdge)| {
+        let in_doubt = |((edge, chord), read): ((&PlanarLoopEdge, &Option<_>), &_)| {
             let clear = 16.0f64.mul_add(placed(edge), band);
             (placed(edge) > 0.25 * self.line_band
-                || flat(edge).is_some_and(|(_, off)| off > 0.5 * reach))
+                || chord.is_some_and(|(_, off): (PlanarLoopEdge, f64)| off > 0.5 * reach))
                 && segment_to_loop_edge_distance(a, b, *read, clear) <= clear
         };
-        if stored.iter().zip(&edges).any(in_doubt) {
+        if stored.iter().zip(&chords).zip(&edges).any(in_doubt) {
             return false;
         }
         let side_clear_of = |p: remus_math::vec::Point2, line_band: f64, arc_band: f64| {
-            let clear = stored.iter().zip(&edges).all(|(edge, read)| {
-                flat(edge).is_none() || point_to_loop_edge_distance(p, *read) > arc_band
+            let clear = chords.iter().zip(&edges).all(|(chord, read)| {
+                chord.is_none() || point_to_loop_edge_distance(p, *read) > arc_band
             });
             clear
                 .then(|| self.side_among(&edges, p, line_band, arc_band))

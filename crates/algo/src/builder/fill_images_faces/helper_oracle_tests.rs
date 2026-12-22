@@ -1933,6 +1933,67 @@ fn a_shallow_arc_into_the_face_is_not_read_as_its_chord() {
     }
 }
 
+/// The circle of a shallow side 10 away passes through the middle of a thin
+/// slice, which is not on that side: the slice was left undecided and lost
+/// (re-check of #2924).
+#[test]
+fn the_rest_of_a_far_sides_circle_does_not_bound_a_window() {
+    use crate::builder::classify_2d::PlanarLoopEdge;
+    use remus_math::vec::Point2;
+    let (x, far) = (-4.9998_f64, 14e6);
+    let round = |turn: f64| Point2::new(5.0 * turn.cos(), 5.0 * turn.sin());
+    let side = |at: f64| Point2::new(at, (far * far - (at - x) * (at - x)).sqrt() - far);
+    let start = std::f64::consts::FRAC_PI_2 + std::f64::consts::PI / 192.0;
+    let ends = [start, start + std::f64::consts::PI].map(round);
+    let corners = [
+        ends[0],
+        ends[1],
+        Point2::new(9.0, -5.0),
+        side(9.0),
+        side(5.0),
+        Point2::new(5.0, 5.0),
+    ];
+    let edges: Vec<PlanarLoopEdge> = (0..6)
+        .map(|i| {
+            let (from, to) = (corners[i], corners[(i + 1) % 6]);
+            match i {
+                0 => PlanarLoopEdge::Arc {
+                    center: Point2::new(0.0, 0.0),
+                    radius: 5.0,
+                    start: from,
+                    mid: round(start + std::f64::consts::FRAC_PI_2),
+                    end: to,
+                },
+                3 => PlanarLoopEdge::Arc {
+                    center: Point2::new(x, -far),
+                    radius: far,
+                    start: from,
+                    mid: side(7.0),
+                    end: to,
+                },
+                _ => PlanarLoopEdge::Segment(from, to),
+            }
+        })
+        .collect();
+    let face = MaterialLoop {
+        poly: corners.to_vec(),
+        straight: vec![false, true, true, false, true, true],
+        line_band: 1e-7,
+        exact: Some(edges),
+    };
+    let half = (25.0 - x * x).sqrt();
+    let [low, high] = [-half, half].map(|y| Point2::new(x, y));
+    assert!(face.holds_window(low, high, 1e-15) && face.holds_window(high, low, 1e-15));
+    // Past the rim the slice is still refused, and so is a window across the
+    // shallow side itself.
+    let past = Point2::new(x, half + 1e-5);
+    assert!(!face.holds_window(low, past, 1e-15) && !face.holds_window(past, low, 1e-15));
+    let [below, above] = [-1.0, 1.0].map(|y| Point2::new(7.0, y));
+    assert!(!face.holds_window(below, above, 1e-15) && !face.holds_window(above, below, 1e-15));
+    let on_it = side(7.0);
+    assert!(face.holds_window(below, on_it, 1e-15) && face.holds_window(on_it, below, 1e-15));
+}
+
 /// A side cut from a circle of radius 1e10 is placed by numbers that round by
 /// 2e-6, so no window is held to it: one that started 7.9e-7 outside the face
 /// was (re-check of #2924).
