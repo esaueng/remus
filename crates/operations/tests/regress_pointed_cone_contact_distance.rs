@@ -497,3 +497,35 @@ fn ball_over_a_rotated_box_diagonal() {
         }
     }
 }
+
+// The two long sides of a thin triangle have almost the same direction.
+// A second projection of a witness on the top face must keep that witness.
+#[test]
+fn gaps_above_slender_faces() {
+    let axes = |o| frame(o, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    for width in [0.001, 0.0001] {
+        let block = Body {
+            frame: axes([0.0; 3]),
+            shape: Shape::Box([2.0, width, 1.0]),
+        };
+        for angle in [0.1, -0.6, 1.3] {
+            let turn = Mat4::rotation_z(angle) * Mat4::rotation_y(-1.1) * Mat4::rotation_x(0.4);
+            let scene = (1.0, turn, Vec3::new(0.0, 0.0, 0.0));
+            for [x, y] in [[1.8, 0.9], [0.6, 0.2], [0.6, 0.7]] {
+                for gap in [0.5, 0.0] {
+                    let ball = Body {
+                        frame: axes([x, y * width, 1.2 + gap]),
+                        shape: Shape::Ball(0.2),
+                    };
+                    check(
+                        ball.scaled(&scene),
+                        block.scaled(&scene),
+                        gap,
+                        1e-12,
+                        &format!("width {width}, rotation {angle}, ({x}, {y}), gap {gap}"),
+                    );
+                }
+            }
+        }
+    }
+}

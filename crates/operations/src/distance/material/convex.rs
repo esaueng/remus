@@ -138,11 +138,25 @@ impl Polytope {
                 return Ok(None);
             }
         }
+        // Use the longest edge as the base for projection. Rotate once
+        // per facet, preserving the orientation for the containment test.
+        let mut facets = body.triangles(topo)?;
+        for facet in &mut facets {
+            let [a, b, c] = *facet;
+            let ab = (b - a).length_squared();
+            let bc = (c - b).length_squared();
+            let ca = (a - c).length_squared();
+            if bc > ab && bc >= ca {
+                facet.rotate_left(1);
+            } else if ca > ab {
+                facet.rotate_right(1);
+            }
+        }
         Ok(Some(Self {
             planes,
             vertices: body.vertices.clone(),
             edges,
-            facets: body.triangles(topo)?,
+            facets,
             scale,
         }))
     }
@@ -193,18 +207,23 @@ impl Polytope {
             let (ab, ac, ap) = (b - a, c - a, p - a);
             let n = ab.cross(ac);
             let area2 = n.length_squared();
-            if area2 > 0.0 {
-                let u = ap.cross(ac).dot(n) / area2;
-                let v = ab.cross(ap).dot(n) / area2;
-                // A foot on a fan diagonal can round outside both
-                // triangles. Keep a bounded candidate on each instead
-                // of dropping both. This clips the weights, not the
-                // distance: true boundary edges are projected below.
-                if u.is_finite() && v.is_finite() {
-                    let u = u.clamp(0.0, 1.0);
-                    let v = v.clamp(0.0, 1.0 - u);
-                    consider(a + ab * u + ac * v);
-                }
+            if area2 <= 0.0 {
+                continue;
+            }
+            // Independent area ratios can lose digits on a slender
+            // triangle and move the foot along the long axis. Match the
+            // height first, then project the remaining displacement along
+            // the base. An error in the height fraction then acts over the
+            // short altitude. Clamp both weights so even a foot rounding
+            // across a shared fan diagonal yields a bounded candidate.
+            let v = ab.cross(ap).dot(n) / area2;
+            if !v.is_finite() {
+                continue;
+            }
+            let v = v.clamp(0.0, 1.0);
+            let u = (ap - ac * v).dot(ab) / ab.length_squared();
+            if u.is_finite() {
+                consider(a + ab * u.clamp(0.0, 1.0 - v) + ac * v);
             }
         }
         for &(s, e) in &self.edges {
