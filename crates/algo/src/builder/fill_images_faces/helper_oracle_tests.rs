@@ -1898,6 +1898,41 @@ fn a_side_flatter_than_its_rounding_does_not_turn_its_face_inside_out() {
     }
 }
 
+/// A side that bulges 1.8e-7 into the face is no chord: a window started
+/// 1.4e-7 outside it, and was held to its chord (re-check of #2924).
+#[test]
+fn a_shallow_arc_into_the_face_is_not_read_as_its_chord() {
+    use crate::builder::classify_2d::PlanarLoopEdge;
+    use remus_math::vec::Point2;
+    let radius = 14e6;
+    let foot = -2.25 * 2.25 / (2.0 * radius);
+    let corners = [(-2.25, foot), (2.25, foot), (2.25, 5.0), (-2.25, 5.0)];
+    let corners = corners.map(|(x, y)| Point2::new(x, y));
+    let mut edges = vec![PlanarLoopEdge::Arc {
+        center: Point2::new(0.0, -radius),
+        radius,
+        start: corners[0],
+        mid: Point2::new(0.0, 0.0),
+        end: corners[1],
+    }];
+    for i in 1..4 {
+        edges.push(PlanarLoopEdge::Segment(corners[i], corners[(i + 1) % 4]));
+    }
+    let face = MaterialLoop {
+        poly: corners.to_vec(),
+        straight: vec![false, true, true, true],
+        line_band: 1e-7,
+        exact: Some(edges),
+    };
+    let inside = Point2::new(0.0, 1.0);
+    for (y, held) in [(-1.4e-7, false), (-0.9e-7, true), (0.0, true)] {
+        let end = Point2::new(0.0, y);
+        for (a, b) in [(end, inside), (inside, end)] {
+            assert_eq!(face.holds_window(a, b, 1e-15), held, "from {y}");
+        }
+    }
+}
+
 /// A side cut from a circle of radius 1e10 is placed by numbers that round by
 /// 2e-6, so no window is held to it: one that started 7.9e-7 outside the face
 /// was (re-check of #2924).

@@ -4473,25 +4473,40 @@ impl MaterialLoop {
                 4.0 * f64::EPSILON * (radius + center.x().abs().max(center.y().abs()))
             }
         };
-        // One flatter than that has its middle on either side of its chord, and
-        // read as it stands may be the rest of its circle: it is its chord.
+        // A short arc's middle lies across its chord from its centre. One so
+        // flat that rounding puts it on the centre's side would be read as the
+        // rest of its circle: it is read as its chord. How far that is from
+        // the arc comes with it.
         let flat = |edge: &PlanarLoopEdge| match *edge {
             PlanarLoopEdge::Arc {
-                start, mid, end, ..
+                center,
+                radius,
+                start,
+                mid,
+                end,
+                ..
             } => {
-                let (chord, to) = (end - start, mid - start);
-                let bulge = (chord.x() * to.y() - chord.y() * to.x()).abs() / chord.length();
-                (bulge <= 8.0 * placed(edge)).then_some(PlanarLoopEdge::Segment(start, end))
+                let chord = end - start;
+                let beside = |p: remus_math::vec::Point2| {
+                    let to = p - start;
+                    (chord.x() * to.y() - chord.y() * to.x()) / chord.length()
+                };
+                let bulge = beside(mid);
+                (bulge * beside(center) >= 0.0 && bulge.abs() < 0.5 * radius).then(|| {
+                    let off = bulge.abs() + chord.length_squared() / (8.0 * radius);
+                    (PlanarLoopEdge::Segment(start, end), off)
+                })
             }
             _ => None,
         };
         let edges: Vec<PlanarLoopEdge> = stored
             .iter()
-            .map(|edge| flat(edge).unwrap_or(*edge))
+            .map(|edge| flat(edge).map_or(*edge, |(chord, _)| chord))
             .collect();
         let in_doubt = |(edge, read): (&PlanarLoopEdge, &PlanarLoopEdge)| {
             let clear = 16.0f64.mul_add(placed(edge), band);
-            placed(edge) > 0.25 * self.line_band
+            (placed(edge) > 0.25 * self.line_band
+                || flat(edge).is_some_and(|(_, off)| off > 0.5 * reach))
                 && segment_to_loop_edge_distance(a, b, *read, clear) <= clear
         };
         if stored.iter().zip(&edges).any(in_doubt) {
