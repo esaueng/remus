@@ -1,0 +1,358 @@
+//! Closed-form areas and volumes of spline walls whose boundary meets the
+//! carrier's own seam: a notch in a rim beside a doubled seam, a patch across
+//! the seam with no slit, a hole across it, closed in either parameter over
+//! periods of 1, 7 and a full turn.
+
+// Chart corners are compared as written.
+#![allow(clippy::unwrap_used, clippy::float_cmp)]
+
+use super::*;
+use remus_math::curves::Circle3D;
+use remus_math::surfaces::{CylindricalSurface, ToroidalSurface};
+use remus_topology::edge::{Edge, EdgeId};
+use remus_topology::vertex::{Vertex, VertexId};
+use remus_topology::wire::{OrientedEdge, Wire, WireId};
+use std::f64::consts::{FRAC_1_SQRT_2, TAU};
+
+const RADIUS: f64 = 2.0;
+const HEIGHT: f64 = 5.0;
+
+/// The nine poles and weights of a unit circle.
+const ROUND: [(f64, f64, f64); 9] = [
+    (1.0, 0.0, 1.0),
+    (1.0, 1.0, FRAC_1_SQRT_2),
+    (0.0, 1.0, 1.0),
+    (-1.0, 1.0, FRAC_1_SQRT_2),
+    (-1.0, 0.0, 1.0),
+    (-1.0, -1.0, FRAC_1_SQRT_2),
+    (0.0, -1.0, 1.0),
+    (1.0, -1.0, FRAC_1_SQRT_2),
+    (1.0, 0.0, 1.0),
+];
+
+fn quarters() -> Vec<f64> {
+    vec![
+        0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+    ]
+}
+
+/// The same surface with its parameters exchanged, or scaled to a period of
+/// `period` along the closed ones.
+fn restated(s: &NurbsSurface, period: f64, transpose: bool) -> NurbsSurface {
+    let scaled = |knots: &[f64], closed: bool| -> Vec<f64> {
+        let (a, b) = (knots[0], knots[knots.len() - 1]);
+        let to = if closed { period } else { b - a };
+        let at = |k: f64| {
+            if k == b { to } else { (k - a) / (b - a) * to }
+        };
+        knots.iter().map(|&k| at(k)).collect()
+    };
+    let (ku, kv) = (
+        scaled(s.knots_u(), s.is_periodic_u()),
+        scaled(s.knots_v(), s.is_periodic_v()),
+    );
+    let (net, weights) = (s.control_points().to_vec(), s.weights().to_vec());
+    if !transpose {
+        return NurbsSurface::new(s.degree_u(), s.degree_v(), ku, kv, net, weights).unwrap();
+    }
+    let columns = 0..net[0].len();
+    let turned = columns.clone().map(|j| net.iter().map(|r| r[j]).collect());
+    let heavy = columns.map(|j| weights.iter().map(|r| r[j]).collect());
+    NurbsSurface::new(
+        s.degree_v(),
+        s.degree_u(),
+        kv,
+        ku,
+        turned.collect(),
+        heavy.collect(),
+    )
+    .unwrap()
+}
+
+/// An edge's curve and trim.
+type Drawn = (EdgeCurve, Option<(f64, f64)>);
+
+/// Wires drawn through corners `(a, b)` of a chart whose iso lines are lines
+/// or circles, every edge between two corners made once.
+struct Drawing<'a> {
+    topo: Topology,
+    at: &'a dyn Fn(f64, f64) -> Point3,
+    /// The curve from one corner to the next.
+    edge: &'a dyn Fn((f64, f64), (f64, f64)) -> Drawn,
+    vertices: Vec<(Point3, VertexId)>,
+    edges: Vec<(Point3, Point3, Point3, EdgeId)>,
+}
+
+impl Drawing<'_> {
+    fn vertex(&mut self, p: Point3) -> VertexId {
+        let known = self.vertices.iter().find(|(q, _)| (*q - p).length() < 1e-9);
+        if let Some(&(_, v)) = known {
+            return v;
+        }
+        let v = self.topo.add_vertex(Vertex::new(p, 1e-7));
+        self.vertices.push((p, v));
+        v
+    }
+
+    fn wire(&mut self, corners: &[(f64, f64)]) -> WireId {
+        let mut uses = Vec::new();
+        for (i, &from) in corners.iter().enumerate() {
+            let to = corners[(i + 1) % corners.len()];
+            if i + 1 == corners.len() && from == to {
+                break;
+            }
+            let ends = [from, to].map(|(a, b)| (self.at)(a, b));
+            let middle = (self.at)(f64::midpoint(from.0, to.0), f64::midpoint(from.1, to.1));
+            let same = |p: Point3, q: Point3| (p - q).length() < 1e-9;
+            let known = self.edges.iter().find(|(p, q, m, _)| {
+                same(*m, middle)
+                    && ((same(*p, ends[0]) && same(*q, ends[1]))
+                        || (same(*p, ends[1]) && same(*q, ends[0])))
+            });
+            if let Some(&(p, .., edge)) = known {
+                uses.push(OrientedEdge::new(edge, same(p, ends[0])));
+                continue;
+            }
+            let [a, b] = ends.map(|p| self.vertex(p));
+            let (curve, trim) = (self.edge)(from, to);
+            let mut edge = Edge::new(a, b, curve);
+            edge.set_trim(trim);
+            let edge = self.topo.add_edge(edge);
+            self.edges.push((ends[0], ends[1], middle, edge));
+            uses.push(OrientedEdge::new(edge, true));
+        }
+        self.topo.add_wire(Wire::new(uses, true).unwrap())
+    }
+}
+
+/// A closed loop of corners, the last joined to the first.
+type Corners = Vec<(f64, f64)>;
+
+/// A circle about `axis`, its angles the chart's own.
+fn circle(center: Point3, axis: Vec3, radius: f64, zero: Vec3) -> EdgeCurve {
+    EdgeCurve::Circle(Circle3D::new_with_ref(center, axis, radius, zero).unwrap())
+}
+
+/// The areas and volumes about the origin of a face at the orders the callers
+/// use, held to `area` and `volume`.
+fn holds(topo: &Topology, face: FaceId, area: f64, volume: f64, what: &str) {
+    // Boundary samples are projected onto the carrier to a few 1e-9, and three
+    // points a cell read a rational quarter turn to about 1e-8.
+    for (order, within) in [(3, 2e-8), (5, 1e-8), (8, 1e-8)] {
+        let read = integrate_face(topo, face, order).unwrap();
+        for (got, want) in [(read.area, area), (read.volume.abs(), volume)] {
+            assert!(
+                (got - want).abs() < within * want,
+                "{what}, order {order}: {got}, not {want}"
+            );
+        }
+        let alone = integrate_face_area(topo, face, order).unwrap();
+        assert!((alone - area).abs() < within * area, "{what}: area {alone}");
+    }
+}
+
+#[test]
+fn a_cylinder_wall_cut_across_its_own_seam_measures_its_closed_form() {
+    let wall =
+        CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), RADIUS);
+    let wall = wall.unwrap();
+    let at = |a: f64, z: f64| wall.evaluate(a, z);
+    let zero = at(0.0, 0.0) - Point3::new(0.0, 0.0, 0.0);
+    let across = at(0.25 * TAU, 0.0) - Point3::new(0.0, 0.0, 0.0);
+    let pole = |x: f64, y: f64, z: f64| Point3::new(0.0, 0.0, z) + zero * x + across * y;
+    let net = NurbsSurface::new(
+        2,
+        1,
+        quarters(),
+        vec![0.0, 0.0, 1.0, 1.0],
+        ROUND
+            .map(|(x, y, _)| vec![pole(x, y, 0.0), pole(x, y, HEIGHT)])
+            .to_vec(),
+        ROUND.map(|(.., w)| vec![w; 2]).to_vec(),
+    )
+    .unwrap();
+    let edge = |(a, z): (f64, f64), (b, y): (f64, f64)| {
+        if a == b {
+            assert!(z != y);
+            return (EdgeCurve::Line, None);
+        }
+        let rim = circle(
+            Point3::new(0.0, 0.0, z),
+            Vec3::new(0.0, 0.0, 1.0),
+            RADIUS,
+            zero,
+        );
+        (rim, Some((a, b)))
+    };
+    // Each region by its corners, with the turn it covers times its height.
+    let band = |slit: f64, from: f64, to: f64, deep: f64| -> Corners {
+        vec![
+            (slit, 0.0),
+            (from, 0.0),
+            (from, deep),
+            (to, deep),
+            (to, 0.0),
+            (slit + TAU, 0.0),
+            (slit + TAU, HEIGHT),
+            (slit, HEIGHT),
+        ]
+    };
+    let boxed =
+        |a: f64, b: f64, z: f64, y: f64| -> Corners { vec![(a, z), (b, z), (b, y), (a, y)] };
+    let whole = |slit: f64| boxed(slit, slit + TAU, 0.0, HEIGHT);
+    let cases: Vec<(&str, Corners, Vec<Corners>, f64)> = vec![
+        (
+            "a notch beside the seam",
+            band(0.0, 3.2, 6.2, 2.6),
+            vec![],
+            TAU * HEIGHT - 3.0 * 2.6,
+        ),
+        (
+            "a notch across the seam",
+            band(1.0, 6.0, 6.9, 1.5),
+            vec![],
+            TAU * HEIGHT - 0.9 * 1.5,
+        ),
+        (
+            "a patch clear of the seam",
+            boxed(1.5, 2.9, 1.0, 3.5),
+            vec![],
+            1.4 * 2.5,
+        ),
+        (
+            "a patch across the seam",
+            boxed(-0.5, 0.9, 1.0, 3.5),
+            vec![],
+            1.4 * 2.5,
+        ),
+        (
+            "a patch over half a turn",
+            boxed(2.0, 7.5, 0.0, 3.5),
+            vec![],
+            5.5 * 3.5,
+        ),
+        (
+            "a hole across the seam",
+            whole(1.0),
+            vec![boxed(-0.3, 0.4, 1.0, 2.0)],
+            TAU * HEIGHT - 0.7,
+        ),
+        (
+            "two holes in a slit wall",
+            whole(0.0),
+            vec![boxed(5.0, 6.0, 1.0, 2.0), boxed(0.5, 1.0, 3.0, 4.0)],
+            TAU * HEIGHT - 1.5,
+        ),
+        (
+            "a holed patch across the seam",
+            boxed(-2.0, 2.5, 0.0, HEIGHT),
+            vec![boxed(-0.3, 0.4, 1.0, 2.0), boxed(-1.5, -1.0, 1.0, 4.0)],
+            4.5 * HEIGHT - 0.7 - 1.5,
+        ),
+    ];
+    for transpose in [false, true] {
+        for period in [1.0, 7.0, TAU] {
+            let surface = restated(&net, period, transpose);
+            for (what, outer, holes, spread) in &cases {
+                for start in 0..outer.len() {
+                    let mut drawing = Drawing {
+                        topo: Topology::new(),
+                        at: &at,
+                        edge: &edge,
+                        vertices: vec![],
+                        edges: vec![],
+                    };
+                    let mut outer = outer.clone();
+                    outer.rotate_left(start);
+                    let outer = drawing.wire(&outer);
+                    let mut inner = Vec::new();
+                    for hole in holes {
+                        let mut hole = hole.clone();
+                        hole.reverse();
+                        inner.push(drawing.wire(&hole));
+                    }
+                    let mut topo = drawing.topo;
+                    let face = Face::new(outer, inner, FaceSurface::Nurbs(surface.clone()));
+                    let face = topo.add_face(face);
+                    let area = RADIUS * spread;
+                    let what = format!("{what}, period {period}, transposed {transpose}, {start}");
+                    holds(&topo, face, area, area * RADIUS / 3.0, &what);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_ring_patch_across_both_seams_measures_its_closed_form() {
+    let (major, minor) = (5.0, 1.5);
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let ring = ToroidalSurface::new(origin, major, minor).unwrap();
+    let at = |u: f64, v: f64| ring.evaluate(u, v);
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let out = |a: f64| (at(a, 0.0) - origin) * (1.0 / (major + minor));
+    let pole = |(x, y, _): (f64, f64, f64), (c, s, _): (f64, f64, f64)| {
+        let reach = minor.mul_add(c, major);
+        origin + out(0.0) * (x * reach) + out(0.25 * TAU) * (y * reach) + up * (minor * s)
+    };
+    let net = NurbsSurface::new(
+        2,
+        2,
+        quarters(),
+        quarters(),
+        ROUND.map(|p| ROUND.map(|q| pole(p, q)).to_vec()).to_vec(),
+        ROUND.map(|p| ROUND.map(|q| p.2 * q.2).to_vec()).to_vec(),
+    )
+    .unwrap();
+    let edge = |(a, v): (f64, f64), (b, w): (f64, f64)| {
+        if a == b {
+            let out = out(a);
+            let center = origin + out * major;
+            return (circle(center, out.cross(up), minor, out), Some((v, w)));
+        }
+        let center = origin + up * (minor * v.sin());
+        let reach = minor.mul_add(v.cos(), major);
+        (circle(center, up, reach, at(0.0, v) - center), Some((a, b)))
+    };
+    // The patch's area and its volume about the ring's centre.
+    let of = |a: f64, b: f64, v: f64, w: f64| {
+        let sines = w.sin() - v.sin();
+        let squares = 0.5 * (w - v) + 0.25 * ((2.0 * w).sin() - (2.0 * v).sin());
+        let area = minor * (b - a) * (major * (w - v) + minor * sines);
+        let flux = (major * major + minor * minor) * sines
+            + major * minor * (w - v)
+            + major * minor * squares;
+        (area, minor * (b - a) * flux / 3.0)
+    };
+    let (outer, hole) = ((-0.4, 0.7, -0.5, 0.6), (-0.2, 0.3, -0.25, 0.1));
+    let corners = |(a, b, v, w): (f64, f64, f64, f64)| vec![(a, v), (b, v), (b, w), (a, w)];
+    let (whole, cut) = (
+        of(outer.0, outer.1, outer.2, outer.3),
+        of(hole.0, hole.1, hole.2, hole.3),
+    );
+    for period in [1.0, 7.0] {
+        let surface = restated(&net, period, false);
+        for holed in [false, true] {
+            let mut drawing = Drawing {
+                topo: Topology::new(),
+                at: &at,
+                edge: &edge,
+                vertices: vec![],
+                edges: vec![],
+            };
+            let rim = drawing.wire(&corners(outer));
+            let mut inside = corners(hole);
+            inside.reverse();
+            let inner = if holed {
+                vec![drawing.wire(&inside)]
+            } else {
+                vec![]
+            };
+            let mut topo = drawing.topo;
+            let face = topo.add_face(Face::new(rim, inner, FaceSurface::Nurbs(surface.clone())));
+            let less = if holed { cut } else { (0.0, 0.0) };
+            let what = format!("period {period}, holed {holed}");
+            holds(&topo, face, whole.0 - less.0, whole.1 - less.1, &what);
+        }
+    }
+}

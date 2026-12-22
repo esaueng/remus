@@ -40,6 +40,8 @@ mod adaptive;
 #[cfg(test)]
 mod anisotropic_tests;
 mod boundary_area;
+#[cfg(test)]
+mod closed_carrier_tests;
 mod cone_green;
 #[cfg(test)]
 mod cone_green_tests;
@@ -90,7 +92,7 @@ mod torus_green;
 
 pub use fan_bound::PlanarFanBound;
 use loop_index::{IntervalIndex, winding_number_over};
-use periodic_nurbs_trim::{LiftedNurbsTrim, periodic_nurbs_trim_tolerance};
+use periodic_nurbs_trim::{LiftedNurbsTrim, closed_carrier};
 use remus_math::fma::FusedMulAdd;
 
 /// Components a fixed-rule volume reader consumes from each quadrature point.
@@ -1915,9 +1917,9 @@ fn integrate_face_impl(
                     )
                 );
             }
-            let stated = periodic_nurbs_trim_tolerance(topo, face, s)?;
-            let projector = match stated {
-                Some(stated) => NurbsTrimProjector::audited(s, stated),
+            let closed = closed_carrier(topo, face, s)?;
+            let projector = match closed {
+                Some(closed) => NurbsTrimProjector::audited(s, closed.stated),
                 None => NurbsTrimProjector::new(s),
             };
             let project = nurbs_trim_projection(&projector);
@@ -1937,12 +1939,13 @@ fn integrate_face_impl(
                 u: knot_axis_patch_scale(s.knots_u(), full.0),
                 v: knot_axis_patch_scale(s.knots_v(), full.1),
             };
-            if stated.is_some()
-                && !projector.audit_failed()
-                && let Some(trim) = outline
-                    .as_ref()
-                    .and_then(|o| LiftedNurbsTrim::new(o, full.0))
-            {
+            let lifted = match (closed, &outline) {
+                (Some(closed), Some(outline)) => {
+                    LiftedNurbsTrim::new(topo, face_id, outline, &project, closed, full)?
+                }
+                _ => None,
+            };
+            if let Some(trim) = lifted.filter(|_| !projector.audit_failed()) {
                 return by_area_mode!(
                     area_only,
                     AREA_ONLY,

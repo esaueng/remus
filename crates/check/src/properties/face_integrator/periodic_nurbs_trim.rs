@@ -1,120 +1,235 @@
-//! Integration on the native knot spans of a seam-crossing ruled NURBS face.
+//! Integration on the native knot spans of a NURBS face that meets its
+//! carrier's own seam.
+//!
+//! A carrier closed in `u` or `v` has two images of every point of its seam,
+//! and the projection of a boundary sample there returns either. Read as it
+//! comes, a boundary that crosses the seam, or runs along it once each way,
+//! collapses or folds. Each sample is lifted here by whole periods beside the
+//! one before it, each hole then beside the outer wire, and the region so
+//! drawn is integrated window by window on the carrier's own knots.
 
 use super::{
-    CheckError, DEGENERATE_UV_AREA, Face, FaceContribution, IntegrationRule, NurbsSurface, Outline,
-    PatchScale, Point2, Topology, UvBounds, UvLoop, UvTrim, add_contribution, integrate_parametric,
-    natural_rectangle::clamped,
+    CheckError, DEGENERATE_UV_AREA, Face, FaceContribution, FaceId, ISO_EDGE_PARAMETER_TOLERANCE,
+    IntegrationRule, NurbsSurface, Outline, PatchScale, Point2, Point3, TRIM_SAMPLES, Topology,
+    UvBounds, UvLoop, UvTrim, add_contribution, integrate_parametric, natural_rectangle::clamped,
 };
 use remus_math::tolerance::Tolerance;
 use remus_topology::edge::EdgeCurve;
 
-/// Only consider a hole-free face with one periodic axis and straight v
-/// generators. The existing trim budget bounds projection work before this
-/// is called. Every edge must supply its own span before we can use its samples.
-pub(super) fn periodic_nurbs_trim_tolerance(
+/// The carrier's period along each parameter it is closed in, and the largest
+/// tolerance the face's boundary states.
+#[derive(Clone, Copy)]
+pub(super) struct ClosedCarrier {
+    period: [Option<f64>; 2],
+    pub(super) stated: f64,
+}
+
+/// Whether a face can be read across its carrier's seam: a clamped carrier
+/// closed in at least one parameter, whose two images of the seam have the
+/// same parameters along it, and every edge with its own span. The existing
+/// trim budget bounds projection work before this is called.
+pub(super) fn closed_carrier(
     topo: &Topology,
     face: &Face,
     surface: &NurbsSurface,
-) -> Result<Option<f64>, CheckError> {
-    if !face.inner_wires().is_empty()
-        || !surface.is_periodic_u()
-        || surface.is_periodic_v()
-        || surface.degree_v() != 1
-        || surface.control_points()[0].len() != 2
-        || !clamped(surface.knots_u(), surface.degree_u(), surface.domain_u())
-        // Matching poles alone do not give the same v at both u-images:
-        // different end weights can reparameterize the straight generator.
-        || surface.weights().first() != surface.weights().last()
+) -> Result<Option<ClosedCarrier>, CheckError> {
+    let weights = surface.weights();
+    // Matching poles alone do not give the same parameter at both images:
+    // different end weights can reparameterize the seam.
+    let axes = [
+        (
+            surface.is_periodic_u(),
+            clamped(surface.knots_u(), surface.degree_u(), surface.domain_u())
+                && weights.first() == weights.last(),
+            surface.domain_u(),
+        ),
+        (
+            surface.is_periodic_v(),
+            clamped(surface.knots_v(), surface.degree_v(), surface.domain_v())
+                && weights.iter().all(|row| row.first() == row.last()),
+            surface.domain_v(),
+        ),
+    ];
+    if !(axes[0].0 || axes[1].0) || axes.iter().any(|&(closed, same, _)| closed && !same) {
+        return Ok(None);
+    }
+    let period = axes.map(|(closed, _, (a, b))| closed.then_some(b - a));
+    if period
+        .iter()
+        .flatten()
+        .any(|p| !(p.is_finite() && *p > 0.0))
     {
         return Ok(None);
     }
     let mut stated = Tolerance::new().linear;
-    for oriented in topo.wire(face.outer_wire())?.edges() {
-        let edge = topo.edge(oriented.edge())?;
-        let Ok((a, b)) = edge.strict_domain() else {
-            return Ok(None);
-        };
-        // The closed-NURBS sampler traces the full curve. Its samples only
-        // represent the edge if the authoritative trim covers that domain.
-        if let EdgeCurve::NurbsCurve(curve) = edge.curve()
-            && edge.start() == edge.end()
-            && (a, b) != curve.domain()
-        {
-            return Ok(None);
+    for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+        for oriented in topo.wire(wire)?.edges() {
+            let edge = topo.edge(oriented.edge())?;
+            let Ok((a, b)) = edge.strict_domain() else {
+                return Ok(None);
+            };
+            // The closed-NURBS sampler traces the full curve. Its samples
+            // only represent the edge if the authoritative trim covers that
+            // domain.
+            if let EdgeCurve::NurbsCurve(curve) = edge.curve()
+                && edge.start() == edge.end()
+                && (a, b) != curve.domain()
+            {
+                return Ok(None);
+            }
+            stated = stated
+                .max(edge.tolerance().unwrap_or(0.0))
+                .max(topo.vertex(edge.start())?.tolerance())
+                .max(topo.vertex(edge.end())?.tolerance());
         }
-        stated = stated
-            .max(edge.tolerance().unwrap_or(0.0))
-            .max(topo.vertex(edge.start())?.tolerance())
-            .max(topo.vertex(edge.end())?.tolerance());
     }
-    Ok(stated.is_finite().then_some(stated))
+    Ok(stated
+        .is_finite()
+        .then_some(ClosedCarrier { period, stated }))
+}
+
+/// A closed boundary with each sample lifted beside the one before it.
+struct LiftedLoop {
+    points: Vec<Point2>,
+    bounds: UvBounds,
+    /// Whether any sample was moved off the parameters it was projected to.
+    moved: bool,
+}
+
+/// Lift neighbouring samples by the carrier's periods. `None` unless every
+/// step is shorter than half a period, and the loop closes on its first
+/// sample without going round the carrier and spans at most one turn, so each
+/// slice represents the face once.
+fn lift(samples: &[(f64, f64)], period: [Option<f64>; 2], domain: UvBounds) -> Option<LiftedLoop> {
+    if samples.len() < 3 {
+        return None;
+    }
+    let mut points: Vec<[f64; 2]> = samples.iter().map(|&(u, v)| [u, v]).collect();
+    let mut moved = false;
+    let mut bounds = [(0.0, 0.0); 2];
+    for (axis, range) in [domain.0, domain.1].into_iter().enumerate() {
+        let first = points[0][axis];
+        let (mut turns, mut previous) = (0.0, first);
+        let mut extent = (first, first);
+        for point in &mut points {
+            let read = point[axis];
+            if !read.is_finite() {
+                return None;
+            }
+            if let Some(period) = period[axis] {
+                if !(range.0 <= read && read <= range.1) {
+                    return None;
+                }
+                let step = (read - previous) / period;
+                let turn = step.round();
+                if (step - turn).abs() >= 0.5 {
+                    return None;
+                }
+                turns -= turn;
+                moved |= turns != 0.0;
+                previous = read;
+                point[axis] = f64::mul_add(turns, period, read);
+            }
+            extent = (extent.0.min(point[axis]), extent.1.max(point[axis]));
+        }
+        if let Some(period) = period[axis] {
+            let last = points[points.len() - 1][axis];
+            if (last - first).abs() >= period * 0.5
+                || extent.1 - extent.0 > period * (1.0 + ISO_EDGE_PARAMETER_TOLERANCE)
+            {
+                return None;
+            }
+        }
+        bounds[axis] = extent;
+    }
+    Some(LiftedLoop {
+        points: points.into_iter().map(|[u, v]| Point2::new(u, v)).collect(),
+        bounds: (bounds[0], bounds[1]),
+        moved,
+    })
 }
 
 pub(super) struct LiftedNurbsTrim {
     boundary: UvLoop,
+    pockets: Vec<UvLoop>,
     bounds: UvBounds,
+    period: [Option<f64>; 2],
 }
 
 impl LiftedNurbsTrim {
-    /// Lift neighbouring samples using the carrier's period. Require a
-    /// closed outline spanning at most one turn, so each vertical slice
-    /// represents the face once.
+    /// The face's region with every wire lifted, or `None` when the outer
+    /// wire meets no seam (its samples are then their own images), when it or
+    /// a hole cannot be lifted, or when a hole lies in no one image of the
+    /// region.
     ///
     /// A seam-aligned ruling can move from one end of the native window to
     /// the other without widening the bounds. Use the sample's turn to
     /// decide whether the outline needed lifting.
-    pub(super) fn new(outline: &Outline, domain: (f64, f64)) -> Option<Self> {
-        let period = domain.1 - domain.0;
-        if !period.is_finite() || period <= 0.0 || outline.points.len() < 3 {
-            return None;
+    pub(super) fn new(
+        topo: &Topology,
+        face: FaceId,
+        outline: &Outline,
+        project: &dyn Fn(Point3) -> (f64, f64),
+        carrier: ClosedCarrier,
+        domain: UvBounds,
+    ) -> Result<Option<Self>, CheckError> {
+        let period = carrier.period;
+        let Some(outer) = lift(&outline.points, period, domain).filter(|outer| outer.moved) else {
+            return Ok(None);
+        };
+        let mut bounds = outer.bounds;
+        let mut boundary = UvLoop::new(outer.points, false, false);
+        if boundary.area() <= DEGENERATE_UV_AREA {
+            return Ok(None);
         }
-        let (first_u, first_v) = outline.points[0];
-        let mut turns = 0.0;
-        let mut moved = false;
-        let mut previous = first_u;
-        let mut points = Vec::with_capacity(outline.points.len());
-        let mut bounds = ((first_u, first_u), (first_v, first_v));
-        for &(u, v) in &outline.points {
-            if !(domain.0 <= u && u <= domain.1 && v.is_finite()) {
-                return None;
-            }
-            let step = (u - previous) / period;
-            let turn = step.round();
-            if (step - turn).abs() >= 0.5 {
-                return None;
-            }
-            turns -= turn;
-            moved |= turns != 0.0;
-            previous = u;
-            let lifted = turns.mul_add(period, u);
-            bounds.0 = (bounds.0.0.min(lifted), bounds.0.1.max(lifted));
-            bounds.1 = (bounds.1.0.min(v), bounds.1.1.max(v));
-            points.push(Point2::new(lifted, v));
-        }
-        let ((lo, hi), (bottom, top)) = bounds;
-        let closed = (points.last()?.x() - first_u).abs() < period * 0.5;
-        if !(moved && closed && bottom < top)
-            || hi - lo > period * (1.0 + super::ISO_EDGE_PARAMETER_TOLERANCE)
-        {
-            return None;
-        }
-        let twice_area = points
-            .windows(2)
-            .map(|pair| {
-                let a = pair[0];
-                let b = pair[1];
-                (a.x() - first_u) * (b.y() - first_v) - (b.x() - first_u) * (a.y() - first_v)
-            })
-            .sum::<f64>();
-        if twice_area.abs() <= 2.0 * DEGENERATE_UV_AREA {
-            return None;
-        }
-        let mut boundary = UvLoop::new(points, false, false);
         boundary.mark_junctions(&outline.junctions);
-        // Allow seam endpoints projected on slightly different u values to
-        // close the loop, but integrate at most one copy of each parameter.
-        bounds.0.1 = hi.min(lo + period);
-        Some(Self { boundary, bounds })
+        let mut pockets = Vec::new();
+        for (_, (hole, junctions)) in crate::util::face_hole_polygons_curve_sampled_with_junctions(
+            topo,
+            face,
+            &|_| TRIM_SAMPLES,
+            TRIM_SAMPLES,
+        )? {
+            let samples: Vec<_> = hole.into_iter().map(project).collect();
+            let Some(hole) = lift(&samples, period, domain) else {
+                return Ok(None);
+            };
+            // The one image of the hole that lies in the region's window.
+            let beside = |axis: usize, (lo, hi): (f64, f64), (from, to): (f64, f64)| {
+                let Some(period) = period[axis] else {
+                    return Some(0.0);
+                };
+                let turns = ((f64::midpoint(from, to) - f64::midpoint(lo, hi)) / period).round();
+                let slack = period * ISO_EDGE_PARAMETER_TOLERANCE;
+                let shift = turns * period;
+                (from - slack <= lo + shift && hi + shift <= to + slack).then_some(shift)
+            };
+            let (Some(du), Some(dv)) = (
+                beside(0, hole.bounds.0, bounds.0),
+                beside(1, hole.bounds.1, bounds.1),
+            ) else {
+                return Ok(None);
+            };
+            let moved = hole.points.iter();
+            let moved = moved.map(|p| Point2::new(p.x() + du, p.y() + dv));
+            let mut pocket = UvLoop::new(moved.collect(), false, false);
+            pocket.mark_junctions(&junctions);
+            pockets.push(pocket);
+        }
+        // Allow seam endpoints projected on slightly different parameters to
+        // close the loop, but integrate at most one copy of each.
+        if let Some(period) = period[0] {
+            bounds.0.1 = bounds.0.1.min(bounds.0.0 + period);
+        }
+        if let Some(period) = period[1] {
+            bounds.1.1 = bounds.1.1.min(bounds.1.0 + period);
+        }
+        Ok(Some(Self {
+            boundary,
+            pockets,
+            bounds,
+            period,
+        }))
     }
 
     pub(super) fn integrate<const AREA_ONLY: bool>(
@@ -124,53 +239,65 @@ impl LiftedNurbsTrim {
         sign: f64,
         scale: PatchScale,
     ) -> Result<FaceContribution, CheckError> {
-        let ((lo, hi), v_range) = self.bounds;
-        let (u0, u1) = surface.domain_u();
-        let period = u1 - u0;
-        let shift = ((lo - u0) / period).floor() * period;
-        let seam = u1 + shift;
-        let integrate_window = |a: f64, b: f64, shift: f64, flux| {
-            let mut boundary = self.boundary.clone();
-            for p in &mut boundary.points {
-                *p = Point2::new(p.x() - shift, p.y());
-            }
-            integrate_parametric::<_, AREA_ONLY>(
-                surface,
-                (a, b),
-                v_range,
-                IntegrationRule { flux, ..rule },
-                sign,
-                &UvTrim::new(Some(&boundary), &[], &[], false),
-                scale,
-            )
-        };
         // Each window is back in the knot domain. Quadrature must see the
         // actual knot spans on either side of the seam, since a NURBS
         // evaluator clamps an out-of-domain parameter.
-        let first_flux = std::cell::Cell::new(None);
-        let mut sum = integrate_window(
-            (lo - shift).max(u0),
-            (hi.min(seam) - shift).min(u1),
-            shift,
-            rule.flux.map(|_| &first_flux),
-        )?;
-        let mut total_flux = first_flux.get();
-        if hi > seam {
-            let second_flux = std::cell::Cell::new(None);
-            add_contribution(
-                &mut sum,
-                &integrate_window(
-                    u0,
-                    (u0 + (hi - seam)).min(u1),
-                    shift + period,
-                    rule.flux.map(|_| &second_flux),
-                )?,
+        let windows = |axis: usize, (lo, hi): (f64, f64), (from, to): (f64, f64)| {
+            let Some(period) = self.period[axis] else {
+                return [Some((lo, hi, 0.0)), None];
+            };
+            let shift = ((lo - from) / period).floor() * period;
+            let seam = to + shift;
+            let first = (
+                (lo - shift).max(from),
+                (hi.min(seam) - shift).min(to),
+                shift,
             );
-            total_flux = total_flux.zip(second_flux.get()).map(|(a, b)| a + b);
+            let second = (from, (from + (hi - seam)).min(to), shift + period);
+            [Some(first), (hi > seam).then_some(second)]
+        };
+        let across = windows(1, self.bounds.1, surface.domain_v());
+        let mut sum: Option<FaceContribution> = None;
+        let mut total_flux = None;
+        for (u0, u1, du) in windows(0, self.bounds.0, surface.domain_u())
+            .into_iter()
+            .flatten()
+        {
+            for (v0, v1, dv) in across.into_iter().flatten() {
+                let moved = |loop_: &UvLoop| {
+                    let mut loop_ = loop_.clone();
+                    for p in &mut loop_.points {
+                        *p = Point2::new(p.x() - du, p.y() - dv);
+                    }
+                    loop_
+                };
+                let boundary = moved(&self.boundary);
+                let pockets: Vec<_> = self.pockets.iter().map(moved).collect();
+                let flux = std::cell::Cell::new(None);
+                let part = integrate_parametric::<_, AREA_ONLY>(
+                    surface,
+                    (u0, u1),
+                    (v0, v1),
+                    IntegrationRule {
+                        flux: rule.flux.map(|_| &flux),
+                        ..rule
+                    },
+                    sign,
+                    &UvTrim::new(Some(&boundary), &pockets, &[], false),
+                    scale,
+                )?;
+                if let Some(sum) = &mut sum {
+                    add_contribution(sum, &part);
+                    total_flux = total_flux.zip(flux.get()).map(|(a, b)| a + b);
+                } else {
+                    sum = Some(part);
+                    total_flux = flux.get();
+                }
+            }
         }
         if let Some(flux) = total_flux {
             rule.record_flux(flux);
         }
-        Ok(sum)
+        sum.ok_or_else(|| CheckError::IntegrationFailed("a face with no window".into()))
     }
 }
