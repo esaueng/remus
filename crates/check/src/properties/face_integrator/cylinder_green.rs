@@ -231,6 +231,56 @@ pub(super) fn pieces(lo: f64, hi: f64, count: usize) -> impl Iterator<Item = (f6
     (0..count).map(move |k| (step.mul_add(k as f64, lo), step.mul_add((k + 1) as f64, lo)))
 }
 
+/// Qualify the angular grid used only when the ordinary trim exceeds its
+/// budget. A conic section projects normally to a circle about the axis,
+/// so its parameter advances the cylinder angle one for one, either way.
+/// Check the whole carrier: two endpoints on the wall are insufficient.
+pub(super) fn check_sections(
+    topo: &Topology,
+    face: &Face,
+    cylinder: &CylindricalSurface,
+) -> Result<(), CheckError> {
+    let axis = cylinder.axis();
+    let radial = |d: Vec3| d - axis * d.dot(axis);
+    let r = cylinder.radius();
+    let tol = remus_math::tolerance::Tolerance::new();
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oriented in topo.wire(wire)?.edges() {
+            let edge = topo.edge(oriented.edge())?;
+            let (center, u, v) = match edge.curve() {
+                EdgeCurve::Circle(c) => {
+                    (c.center(), c.u_axis() * c.radius(), c.v_axis() * c.radius())
+                }
+                EdgeCurve::Ellipse(e) => (
+                    e.center(),
+                    e.u_axis() * e.semi_major(),
+                    e.v_axis() * e.semi_minor(),
+                ),
+                EdgeCurve::Line
+                | EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::Hyperbola(_) => continue,
+            };
+            // For c + u cos(t) + v sin(t), replace v by a quarter-turn
+            // of u. The replacement traces a circle of radius |u| and
+            // moves every point by at most the basis mismatch.
+            let u = radial(u);
+            let v = radial(v);
+            let quarter = axis.cross(u);
+            let error = radial(center - cylinder.origin()).length()
+                + (u.length() - r).abs()
+                + (v - quarter).length().min((v + quarter).length());
+            let limit = edge.tolerance().unwrap_or(tol.linear).min(tol.relative * r);
+            if !error.is_finite() || error > limit {
+                return Err(CheckError::IntegrationFailed(
+                    "cannot qualify conic trim as a section of its cylinder".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The face's contribution and vector area by Green's theorem, with the
 /// certificate of its fitted edges.
 ///

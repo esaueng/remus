@@ -1186,6 +1186,7 @@ fn integrate_face_impl(
 ) -> Result<FaceContribution, CheckError> {
     let face = topo.face(face_id)?;
     let mut partition_samples = None;
+    let mut cylinder_guard = false;
     if !matches!(face.surface(), FaceSurface::Plane { .. }) {
         // Extent and UV bounds sample curves before trim construction.
         if let Err(error) = check_trim_point_budget(topo, face) {
@@ -1246,7 +1247,20 @@ fn integrate_face_impl(
                     )
                 );
             }
-            if partition_samples.is_none() {
+            // A cylinder section can arrive in many short elliptic arcs.
+            // Budget those by half-turns for the independent UV guard only:
+            // every conic step is at most TAU / TRIM_SAMPLES for a section
+            // of at most one turn. The returned Green integral still reads
+            // every edge over its own domain at the original orders.
+            // Explicit refinement must still integrate the requested domain.
+            if let FaceSurface::Cylinder(cylinder) = face.surface()
+                && rule.requested_refinement().is_none()
+                && is_trim_budget_error(&error)
+            {
+                trim_point_budget(topo, face, true)?;
+                cylinder_green::check_sections(topo, face, cylinder)?;
+                cylinder_guard = true;
+            } else if partition_samples.is_none() {
                 return Err(error);
             }
         }
@@ -1281,16 +1295,42 @@ fn integrate_face_impl(
                 (0.0, std::f64::consts::TAU),
                 face_boundary_v_extent(topo, face_id, s)?,
             );
-            let ((u_range, v_range), outline) =
-                face_uv_bounds(topo, face_id, &|p| s.project_point(p), true, false, full)?;
-            let uv = build_face_uv(
+            let project = |p| s.project_point(p);
+            let (outer, holes) = if cylinder_guard {
+                let polygon = |wire| crate::util::cylinder_guard_polygon(topo, wire, TRIM_SAMPLES);
+                let outer = polygon(face.outer_wire())?;
+                let holes = face
+                    .inner_wires()
+                    .iter()
+                    .copied()
+                    .map(polygon)
+                    .collect::<Result<Vec<_>, _>>()?;
+                (Some(outer), Some(holes))
+            } else {
+                (None, None)
+            };
+            let ((u_range, v_range), outline) = face_uv_bounds_with_outline(
                 topo,
                 face_id,
-                |p| s.project_point(p),
+                &project,
+                true,
+                false,
+                full,
+                outer
+                    .as_ref()
+                    .map(|(pts, corners)| (pts.as_slice(), corners.as_slice())),
+                None,
+            )?;
+            let (uv, _) = build_face_uv_with_holes(
+                topo,
+                face_id,
+                &project,
                 outline,
                 true,
                 false,
-                true,
+                WrappingHoles::Bands,
+                holes.as_deref(),
+                None,
             )?;
             // Fixed cylinder rows can share their normal and any proven
             // constant density. Each quadrature weight still contributes in
@@ -1431,9 +1471,14 @@ fn integrate_face_impl(
                     return Ok(exact);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                if !guard_only {
+                if !guard_only && !cylinder_guard {
                     return Ok(sampled);
                 }
+            }
+            // No fallback to the guard grid. Keep the original refusal on
+            // disagreement or when any boundary certificate is unavailable.
+            if cylinder_guard {
+                return Err(trim_budget_error());
             }
             #[cfg(not(target_arch = "wasm32"))]
             let sampled = sample(rule.moments)?;
@@ -2609,12 +2654,22 @@ fn is_trim_budget_error(error: &CheckError) -> bool {
 
 /// Return the remaining allowance after charging the default outlines.
 fn check_trim_point_budget(topo: &Topology, face: &Face) -> Result<usize, CheckError> {
+    trim_point_budget(topo, face, false)
+}
+
+fn trim_point_budget(
+    topo: &Topology,
+    face: &Face,
+    cylinder_guard: bool,
+) -> Result<usize, CheckError> {
     let mut trim_points = 0_usize;
     for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         let wire = topo.wire(wire_id)?;
         for oriented_edge in wire.edges() {
             let edge = topo.edge(oriented_edge.edge())?;
-            let samples = if matches!(edge.curve(), EdgeCurve::Line) {
+            let samples = if cylinder_guard {
+                crate::util::cylinder_guard_samples(edge, TRIM_SAMPLES)
+            } else if matches!(edge.curve(), EdgeCurve::Line) {
                 1
             } else {
                 TRIM_SAMPLES

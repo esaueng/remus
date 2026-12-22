@@ -27,13 +27,15 @@
 
 use std::f64::consts::TAU;
 
-use remus_check::properties::face_integrator::{integrate_face, integrate_face_area};
+use remus_check::properties::face_integrator::{
+    integrate_face, integrate_face_area, integrate_face_with_options,
+};
 use remus_math::curves::Circle3D;
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve};
-use remus_topology::face::{Face, FaceSurface};
+use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
 
@@ -391,4 +393,136 @@ fn oversized_curved_outer_wire_is_rejected_before_sampling() {
             "unexpected error: {error}"
         );
     }
+}
+
+fn perforated_wall(topo: &mut Topology, s: &CylindricalSurface, count: i32) -> FaceId {
+    let outer = uv_rect_wire(topo, s, (0.0, 2.0), (0.0, 10.0), true);
+    let holes = (0..count)
+        .map(|i| {
+            let v = 0.1 + f64::from(i) * 0.3;
+            uv_rect_wire(topo, s, (0.5, 1.5), (v, v + 0.25), false)
+        })
+        .collect();
+    topo.add_face(Face::new(outer, holes, FaceSurface::Cylinder(s.clone())))
+}
+
+/// Sixteen pockets and the rim need 34 short arcs. The boundary integral
+/// sees their original domains even when the uniform trim grid cannot fit.
+#[test]
+fn many_short_arcs_keep_the_cylinder_boundary_reading() {
+    let s = cylinder();
+    let mut topo = Topology::new();
+    let face = perforated_wall(&mut topo, &s, 16);
+    let expected = R * (2.0 * 10.0 - 16.0 * 0.25);
+    let reading = integrate_face(&topo, face, 8).unwrap();
+    assert_close(reading.area, expected, expected, "perforated area");
+    assert_close(
+        reading.volume,
+        R * expected / 3.0,
+        expected,
+        "perforated volume",
+    );
+    assert_eq!(
+        integrate_face_area(&topo, face, 8).unwrap().to_bits(),
+        reading.area.to_bits()
+    );
+
+    let refine = remus_check::properties::PropertiesOptions {
+        max_depth: 1,
+        ..Default::default()
+    };
+    assert!(integrate_face_with_options(&topo, face, &refine).is_err());
+
+    // Even the half-turn grid would cost 64 * 64 + 64 points.
+    let over = perforated_wall(&mut topo, &s, 31);
+    assert!(
+        integrate_face(&topo, over, 8)
+            .unwrap_err()
+            .to_string()
+            .contains("trim exceeds the 4096-point")
+    );
+
+    // An extra copy of a pocket cancels twice in the boundary sum, only
+    // once in the sampled domain. Neither reading may be returned.
+    let outer = topo.face(face).unwrap().outer_wire();
+    let mut doubled = topo.face(face).unwrap().inner_wires().to_vec();
+    doubled.push(doubled[0]);
+    let bad = topo.add_face(Face::new(outer, doubled, FaceSurface::Cylinder(s.clone())));
+    assert!(integrate_face(&topo, bad, 8).is_err());
+    assert!(integrate_face_area(&topo, bad, 8).is_err());
+}
+
+#[test]
+fn fragmented_wall_requires_conics_and_splines_on_the_cylinder() {
+    let s = cylinder();
+    let mut topo = Topology::new();
+    let face = perforated_wall(&mut topo, &s, 16);
+    let outer = topo.face(face).unwrap().outer_wire();
+    let expected = R * (2.0 * 10.0 - 16.0 * 0.25);
+
+    // Replace the top arc with an oblique section. It runs from u=2
+    // down to 0 at z=10+cos(u-1)-cos(1), with the same endpoints.
+    let top = topo.wire(outer).unwrap().edges()[2].edge();
+    let z = Vec3::new(0., 0., 1.);
+    let mid = s.normal(1., 0.);
+    let ellipse = remus_math::curves::Ellipse3D::new_with_ref(
+        Point3::new(0., 0., 10. - 1_f64.cos()),
+        z * R - mid,
+        R.hypot(1.),
+        R,
+        mid * R + z,
+    )
+    .unwrap();
+    let edge = topo.edge_mut(top).unwrap();
+    edge.set_curve(EdgeCurve::Ellipse(ellipse));
+    edge.set_trim(Some((1., -1.)));
+    let expected = expected + 2. * R * (1_f64.sin() - 1_f64.cos());
+
+    // A fitted axial side still carries the same area and volume. Bow
+    // it off the wall and the fitted-edge check must veto the reading.
+    let side = topo.wire(outer).unwrap().edges()[1].edge();
+    let a = s.evaluate(2.0, 0.0);
+    let b = s.evaluate(2.0, 10.0);
+    for offset in [0.0, 1.0] {
+        let middle = s.evaluate(2.0, 5.0) + s.normal(2.0, 5.0) * offset;
+        let curve = remus_math::nurbs::curve::NurbsCurve::new(
+            2,
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![a, middle, b],
+            vec![1.; 3],
+        )
+        .unwrap();
+        let edge = topo.edge_mut(side).unwrap();
+        edge.set_curve(EdgeCurve::NurbsCurve(curve));
+        edge.set_trim(Some((0., 1.)));
+        let fitted = integrate_face(&topo, face, 8);
+        if offset == 0.0 {
+            let fitted = fitted.unwrap();
+            assert_close(fitted.volume, R * expected / 3.0, expected, "fitted volume");
+            assert_close(
+                integrate_face_area(&topo, face, 8).unwrap(),
+                expected,
+                expected,
+                "fitted area",
+            );
+        } else {
+            assert!(fitted.is_err());
+            assert!(integrate_face_area(&topo, face, 8).is_err());
+        }
+    }
+
+    // A semicircle on the chord has the same endpoints but leaves the
+    // wall. The angular step argument cannot be used on it.
+    topo.edge_mut(side).unwrap().set_curve(EdgeCurve::Line);
+    let center = Point3::new(0., 0., 10.) + mid * (R * 1_f64.cos());
+    let circle = Circle3D::new_with_ref(center, -z, R * 1_f64.sin(), z.cross(mid)).unwrap();
+    let edge = topo.edge_mut(top).unwrap();
+    edge.set_curve(EdgeCurve::Circle(circle));
+    edge.set_trim(Some((0., std::f64::consts::PI)));
+    assert!(
+        integrate_face(&topo, face, 8)
+            .unwrap_err()
+            .to_string()
+            .contains("conic trim")
+    );
 }
