@@ -741,7 +741,7 @@ fn check_sector(
 #[test]
 fn sector_separate_splits_near_two_corners() {
     let pair = sector_pair(75., 0.1, 1., -20., 1., [9e-7, 2e-7], flat_frame());
-    let common = 0.0078506857905437;
+    let common = 0.007_850_685_790_543_7;
     for cube_first in [false, true] {
         check_sector(
             pair.clone(),
@@ -758,30 +758,52 @@ fn sector_separate_splits_near_two_corners() {
 #[test]
 fn sector_cut_remains_measurable() {
     let pair = sector_pair(75., 10., 3., 30., 0., [2e-7, 1.1e-7], flat_frame());
-    check_sector(pair, 10., BooleanOp::Cut, false, 0.0124524392744458, false);
+    check_sector(
+        pair,
+        10.,
+        BooleanOp::Cut,
+        false,
+        0.012_452_439_274_445_8,
+        false,
+    );
 }
 
 #[test]
 fn sector_side_exit_cannot_close_a_false_union() {
     let pair = sector_pair(75., 10., 1., -5., 0., [2e-5, -1.5e-7], flat_frame());
-    check_sector(pair, 10., BooleanOp::Fuse, true, 1728.0285846856104, true);
+    check_sector(
+        pair,
+        10.,
+        BooleanOp::Fuse,
+        true,
+        1_728.028_584_685_610_4,
+        true,
+    );
 }
 
 #[test]
 fn sector_chord_cannot_replace_a_wall_section() {
     let frame = (
-        Point3::new(22.801406915987954, 173.27016730932849, -6.304687412244903),
+        Point3::new(
+            22.801_406_915_987_954,
+            173.270_167_309_328_49,
+            -6.304_687_412_244_903,
+        ),
         [
             Vec3::new(
-                -0.7569569958436421,
-                -0.6053961815551331,
-                -0.24599099536737692,
+                -0.756_956_995_843_642_1,
+                -0.605_396_181_555_133_1,
+                -0.245_990_995_367_376_92,
             ),
-            Vec3::new(0.6113265422828206, -0.7890454014747966, 0.06072242676316551),
             Vec3::new(
-                -0.23085918899601837,
-                -0.1044165588876665,
-                0.9673681910659245,
+                0.611_326_542_282_820_6,
+                -0.789_045_401_474_796_6,
+                0.060_722_426_763_165_51,
+            ),
+            Vec3::new(
+                -0.230_859_188_996_018_37,
+                -0.104_416_558_887_666_5,
+                0.967_368_191_065_924_5,
             ),
         ],
     );
@@ -791,7 +813,7 @@ fn sector_chord_cannot_replace_a_wall_section() {
         10.,
         BooleanOp::Intersect,
         false,
-        3.73835595793835,
+        3.738_355_957_938_35,
         true,
     );
 }
@@ -804,7 +826,7 @@ fn sector_half_turn_keeps_an_authoritative_trim() {
         1.,
         BooleanOp::Intersect,
         false,
-        0.384900138649265,
+        0.384_900_138_649_265,
         true,
     );
 }
