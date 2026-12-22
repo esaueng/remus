@@ -4460,6 +4460,24 @@ impl MaterialLoop {
                 radius * sine
             }
         };
+        // How far from the window's end a crossing `along` from it may lie, at
+        // the smallest angle the points' own places allow. Where they allow
+        // none, the section may touch the edge: an arc's crossings then lie no
+        // farther from its foot than half the longest chord it may cut off.
+        let place_of_crossing = |edge, sine: f64, along: f64, length: f64| {
+            let least = sine - 2.0 * slack * (1.0 / length + 1.0 / extent(edge, sine));
+            if least > 0.0 {
+                return 2.0_f64.mul_add(slack / least, along);
+            }
+            match edge {
+                PlanarLoopEdge::Segment(..) => f64::INFINITY,
+                PlanarLoopEdge::Arc { radius, .. } | PlanarLoopEdge::Circle { radius, .. } => {
+                    let half = radius * sine;
+                    let doubt = slack * (1.0 + 2.0 * half / length);
+                    along + half + (half * half + 4.0 * radius * doubt).sqrt()
+                }
+            }
+        };
         let at_an_end = |edge, (q, sine): (remus_math::vec::Point2, f64)| {
             let corners = match edge {
                 PlanarLoopEdge::Segment(p, q) => [Some(p), Some(q)],
@@ -4469,16 +4487,15 @@ impl MaterialLoop {
             [(a, b), (b, a)].into_iter().any(|(end, other)| {
                 let along = (q - end).length();
                 let grazes = (along - reach) * sine <= 2.0 * slack && along * sine <= reach;
-                // As far along the section as the crossing may lie, at the
-                // smallest angle the points' own places allow.
                 let inward = other - end;
-                let least = sine - 2.0 * slack * (1.0 / inward.length() + 1.0 / extent(edge, sine));
-                let farthest = 2.0_f64.mul_add(slack / least, along);
+                let farthest = place_of_crossing(edge, sine, along, inward.length());
+                // A corner across the face from the section may stand level
+                // with it: one twice as far away is farther from the crossing
+                // than the crossing's place is in doubt.
                 let on_the_way = |corner: remus_math::vec::Point2| {
+                    let away = (corner - end).length();
                     let ahead = (corner - end).dot(inward) / inward.length();
-                    ahead > 0.0
-                        && (corner - end).length() > reach
-                        && (least <= 0.0 || ahead <= farthest)
+                    ahead > 0.0 && ahead <= farthest && away > reach && away <= 2.0 * farthest
                 };
                 (along <= reach || grazes) && !corners.into_iter().flatten().any(on_the_way)
             })
