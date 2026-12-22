@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 
 /// The protocol tag on every request and response.
 pub const PROTOCOL: &str = "lupabench/1";
-/// The history format this adapter replays.
+/// The history format of extrusions alone.
 pub const HISTORY_FORMAT: &str = "lupabench.history/1";
+/// The history format that adds revolve, fillet and chamfer.
+pub const HISTORY_FORMAT_2: &str = "lupabench.history/2";
 
 /// A 2D point in a sketch frame, millimetres.
 pub type P2 = [f64; 2];
@@ -154,7 +156,51 @@ pub enum Operation {
     Intersect,
 }
 
-/// A history feature.
+/// An axis in model space.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Axis {
+    /// A point on it.
+    pub origin: P3,
+    /// Its direction (unit); positive angles are right-handed about it.
+    pub direction: P3,
+}
+
+/// How a blend names sharp edges of the body before it (see
+/// [`crate::select`]).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EdgeSelector {
+    /// Every sharp edge.
+    All,
+    /// The one edge that passes through a point.
+    Through {
+        /// The point.
+        point: P3,
+    },
+    /// The one edge whose centre is nearest to a point.
+    Nearest {
+        /// The point.
+        point: P3,
+    },
+    /// The straight edges parallel to a direction, either way.
+    Parallel {
+        /// The direction (unit).
+        direction: P3,
+    },
+    /// The edges whose centre lies farthest along a direction.
+    Extreme {
+        /// The direction (unit).
+        direction: P3,
+    },
+    /// The edges of the faces whose centre lies farthest along a direction.
+    Face {
+        /// The direction (unit).
+        direction: P3,
+    },
+}
+
+/// A history feature. All but [`Feature::Extrude`] need
+/// [`HISTORY_FORMAT_2`].
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Feature {
@@ -172,12 +218,73 @@ pub enum Feature {
         /// End offset.
         to: f64,
     },
+    /// Profiles turned about an axis in their plane from angle `from` to
+    /// angle `to`, radians; angle 0 is the sketch plane.
+    Revolve {
+        /// Source name.
+        #[serde(default)]
+        name: String,
+        /// The profiles.
+        profiles: Vec<SketchProfile>,
+        /// The combination.
+        operation: Operation,
+        /// The axis.
+        axis: Axis,
+        /// Start angle.
+        from: f64,
+        /// End angle.
+        to: f64,
+    },
+    /// A ball of `radius` rolled along edges of the body so far.
+    Fillet {
+        /// Source name.
+        #[serde(default)]
+        name: String,
+        /// The radius.
+        radius: f64,
+        /// The edges.
+        edges: Vec<EdgeSelector>,
+    },
+    /// Edges of the body so far cut back by `distance` on both faces.
+    Chamfer {
+        /// Source name.
+        #[serde(default)]
+        name: String,
+        /// The distance on each face, measured across the edge.
+        distance: f64,
+        /// The edges.
+        edges: Vec<EdgeSelector>,
+    },
+}
+
+impl Feature {
+    /// The feature's `type`.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Extrude { .. } => "extrude",
+            Self::Revolve { .. } => "revolve",
+            Self::Fillet { .. } => "fillet",
+            Self::Chamfer { .. } => "chamfer",
+        }
+    }
+}
+
+/// The feature types a history of `format` may hold, or `None` for a format
+/// this adapter does not replay.
+#[must_use]
+pub fn feature_types(format: &str) -> Option<&'static [&'static str]> {
+    match format {
+        HISTORY_FORMAT => Some(&["extrude"]),
+        HISTORY_FORMAT_2 => Some(&["extrude", "revolve", "fillet", "chamfer"]),
+        _ => None,
+    }
 }
 
 /// A replay history.
 #[derive(Debug, Clone, Deserialize)]
 pub struct History {
-    /// [`HISTORY_FORMAT`].
+    /// [`HISTORY_FORMAT`] or [`HISTORY_FORMAT_2`].
     pub format: String,
     /// The features.
     pub features: Vec<Feature>,
