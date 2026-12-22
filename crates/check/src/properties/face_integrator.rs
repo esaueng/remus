@@ -2532,8 +2532,57 @@ impl<'a> NurbsTrimProjector<'a> {
                     far.set(true);
                 }
             }
+            found = found.map(|foot| self.sharpened(p, foot));
         }
         found
+    }
+
+    /// `foot` taken down to rounding. The projection stops within its linear
+    /// tolerance of the sample, and which side of that it stops on follows the
+    /// order the samples come in, so one boundary stored two ways would read
+    /// differently. A foot that moves over the seam stays as it was. One that
+    /// ends a rounding short of a side of the domain is put on it, where the
+    /// carrier passes as near the sample: a side read with a rounding's dents
+    /// would break the integral at each of them.
+    fn sharpened(
+        &self,
+        p: Point3,
+        foot: remus_math::nurbs::projection::SurfaceProjection,
+    ) -> remus_math::nurbs::projection::SurfaceProjection {
+        use remus_math::nurbs::projection::project_point_to_surface_seeded;
+        let s = self.surface;
+        let magnitude = p.x().abs().max(p.y().abs()).max(p.z().abs());
+        let rounding = 8.0 * f64::EPSILON * magnitude.max(self.retry / TRIM_PROJECTION_RETRY);
+        let beside = |from: f64, to: f64, (lo, hi): (f64, f64)| (to - from).abs() < 0.5 * (hi - lo);
+        let finer = project_point_to_surface_seeded(s, p, rounding, (foot.u, foot.v))
+            .ok()
+            .filter(|finer| {
+                finer.distance <= foot.distance
+                    && beside(foot.u, finer.u, s.domain_u())
+                    && beside(foot.v, finer.v, s.domain_v())
+            })
+            .unwrap_or(foot);
+        let side = |at: f64, (lo, hi): (f64, f64)| {
+            let near = 16.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(hi - lo);
+            let ends = [lo, hi].into_iter().find(|end| (at - end).abs() <= near);
+            ends.unwrap_or(at)
+        };
+        let (u, v) = (side(finer.u, s.domain_u()), side(finer.v, s.domain_v()));
+        if (u, v) == (finer.u, finer.v) {
+            return finer;
+        }
+        let point = s.evaluate(u, v);
+        let distance = (point - p).length();
+        if distance <= finer.distance + rounding {
+            remus_math::nurbs::projection::SurfaceProjection {
+                u,
+                v,
+                point,
+                distance,
+            }
+        } else {
+            finer
+        }
     }
 }
 
