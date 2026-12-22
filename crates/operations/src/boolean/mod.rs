@@ -8,6 +8,7 @@
 pub mod assembly;
 #[cfg(not(target_arch = "wasm32"))]
 mod box_fuse;
+mod component_pairs;
 pub(crate) mod empty_proof;
 mod fallback_rulings;
 #[cfg(not(target_arch = "wasm32"))]
@@ -860,9 +861,7 @@ pub(super) fn timer_elapsed_ms(_t: f64) -> f64 {
 pub(crate) use crate::polygon::sample_edge_curve;
 pub use crate::polygon::{face_polygon, wire_polygon, wire_polygon_closed_subloops};
 use crate::validate::COMPONENT_OVERLAP_MARGIN_MM;
-use crate::validate::island::{
-    MAX_COMPONENT_TRIANGLE_TESTS, component_triangles, stands_in_air, triangles_enclose_points,
-};
+use crate::validate::island::{component_triangles, stands_in_air, triangles_enclose_points};
 use remus_math::det_hash::{DetHashMap as HashMap, DetHashSet as HashSet};
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -7237,47 +7236,13 @@ fn components_are_disjoint_pieces_around(
             let Some(b_triangles) = cached_meshes[j].as_ref() else {
                 return false;
             };
-            let triangle_bounds = |tri: [Point3; 3]| {
-                tri.into_iter().fold(
-                    (
-                        Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
-                        Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
-                    ),
-                    |(min, max), p| {
-                        (
-                            Point3::new(min.x().min(p.x()), min.y().min(p.y()), min.z().min(p.z())),
-                            Point3::new(max.x().max(p.x()), max.y().max(p.y()), max.z().max(p.z())),
-                        )
-                    },
-                )
-            };
-            for &a in a_triangles {
-                let (a_min, a_max) = triangle_bounds(a);
-                for &b in b_triangles {
-                    let (b_min, b_max) = triangle_bounds(b);
-                    if a_min.x() > b_max.x() + eps
-                        || a_max.x() + eps < b_min.x()
-                        || a_min.y() > b_max.y() + eps
-                        || a_max.y() + eps < b_min.y()
-                        || a_min.z() > b_max.z() + eps
-                        || a_max.z() + eps < b_min.z()
-                    {
-                        continue;
-                    }
-                    if triangle_tests >= MAX_COMPONENT_TRIANGLE_TESTS {
-                        return false;
-                    }
-                    triangle_tests += 1;
-                    if crate::mesh_boolean::triangle_surfaces_intersect_off_contacts(
-                        a,
-                        b,
-                        eps,
-                        &shared_contacts,
-                        eps * 100.0,
-                    ) {
-                        return false;
-                    }
-                }
+            if !component_pairs::surfaces_clear(
+                a_triangles,
+                b_triangles,
+                &shared_contacts,
+                &mut triangle_tests,
+            ) {
+                return false;
             }
 
             let (outer, inner) = if contains(aabbs[i], aabbs[j]) {
