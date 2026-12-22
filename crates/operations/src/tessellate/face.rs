@@ -556,14 +556,7 @@ pub(super) fn tessellate_with_uvs_floor(
                 let seamless_cap = plane_section
                     && !reaches_apex
                     && cone_wire_winds_without_seam(topo, wire, cone, deflection, angular_tol)?;
-                let section_mesh = if plane_section && (reaches_apex || seamless_cap) {
-                    super::nonplanar::tessellate_band_face_local(
-                        topo,
-                        face_data,
-                        deflection,
-                        angular_tol,
-                    )?
-                } else if plane_section {
+                let chart = || {
                     cone_chart_cdt(
                         topo,
                         face,
@@ -572,17 +565,33 @@ pub(super) fn tessellate_with_uvs_floor(
                         deflection,
                         angular_tol,
                         curvature_floor,
-                    )?
+                    )
+                };
+                let fan = || {
+                    super::nonplanar::tessellate_band_face_local(
+                        topo,
+                        face_data,
+                        deflection,
+                        angular_tol,
+                    )
+                };
+                // A sector fans too, unless its rim steps along a ruling.
+                let sector = remus_check::util::cone_sector_walk(topo, face_data)?.is_some();
+                let section_mesh = if sector {
+                    match fan()? {
+                        Some(mesh) => Some(mesh),
+                        None => chart()?,
+                    }
+                } else if plane_section && (reaches_apex || seamless_cap) {
+                    fan()?
+                } else if plane_section {
+                    chart()?
                 } else {
                     None
                 };
                 let try_local = wire.edges().iter().any(|oe| {
-                    topo.edge(oe.edge()).is_ok_and(|e| {
-                        matches!(e.curve(), EdgeCurve::NurbsCurve(_))
-                            || (wire.edges().len() == 3
-                                && !e.is_closed()
-                                && matches!(e.curve(), EdgeCurve::Circle(_)))
-                    })
+                    topo.edge(oe.edge())
+                        .is_ok_and(|e| matches!(e.curve(), EdgeCurve::NurbsCurve(_)))
                 });
                 if let Some(mesh) = section_mesh {
                     Ok(mesh)
