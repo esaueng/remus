@@ -1447,6 +1447,46 @@ fn a_lens_arc_thinner_than_the_rim_polygons_sagitta_is_in_the_caps_material() {
     }
 }
 
+/// A chord nearer a round cap's rim than the rim's polygon is cut whole into
+/// the cap, for any depth down to a hundred tolerances and wherever the rim's
+/// own vertex lies. Its line carried on past the rim is clipped there, and a
+/// line that passes the rim outside holds nothing.
+#[test]
+fn a_straight_section_between_a_rim_and_its_polygon_is_in_the_cap() {
+    let radius = 6.0_f64;
+    let tol = 1e-7;
+    for center in [Point3::new(0.0, 0.0, 2.0), Point3::new(400.0, -700.0, 2.0)] {
+        for depth in [1e-1, 1e-2, 3e-3, 1e-3, 1e-4, 1e-5] {
+            for turn in [0.0_f64, 0.01, 0.02, 0.05, 0.7, 3.0] {
+                let mut topo = Topology::new();
+                let cap = disc(&mut topo, center, radius, None);
+                let (out, along) = (
+                    remus_math::vec::Vec3::new(turn.cos(), turn.sin(), 0.0),
+                    remus_math::vec::Vec3::new(-turn.sin(), turn.cos(), 0.0),
+                );
+                let half = (depth * (2.0 * radius - depth)).sqrt();
+                let foot = center + out * (radius - depth);
+                let clip = |reach: f64, foot: Point3| {
+                    let (a, b) = (foot - along * reach, foot + along * reach);
+                    clip_line_to_face_extent(&topo, cap, a, b, tol, false)
+                };
+                for reach in [half, 1.5 * half] {
+                    let windows = clip(reach, foot).expect("a chord of the cap");
+                    let [(start, end)] = windows[..] else {
+                        panic!("{depth:e} at {turn}: {windows:?}");
+                    };
+                    for (got, want) in [(start, -half), (end, half)] {
+                        let off = (got - (foot + along * want)).length();
+                        assert!(off < 1e-6, "{depth:e} at {turn}: {off:e} off");
+                    }
+                }
+                let outside = clip(half, center + out * (radius + depth));
+                assert!(outside.is_none(), "{depth:e} past the rim: {outside:?}");
+            }
+        }
+    }
+}
+
 /// A point between a chord of a wire's polygon and its arc is read on the
 /// arc: inside a convex outline (a D of a semicircle and its diameter,
 /// traversed either way), and inside a round hole, where the polygon alone

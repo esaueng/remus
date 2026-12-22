@@ -4858,6 +4858,29 @@ fn window_borders(crossings: &[f64], crossings_ext: &[f64]) -> Vec<f64> {
     borders
 }
 
+/// How far rounding may have moved `mid`, a midpoint on the section
+/// `line_start + t line_dir`, once it is projected into `frame`.
+///
+/// The midpoint is formed in model coordinates: its rounding there, and in
+/// the projection (the offset from the frame's origin and its dot products),
+/// can carry it across an edge, so every reading of it widens its bands by
+/// that rounding (2³⁵ out, coordinates spaced 7.6e-6 apart round a midpoint
+/// 2e-6 inside a rim to 1.8e-6 outside, past the arc band).
+fn midpoint_rounding(
+    frame: &crate::builder::plane_frame::PlaneFrame,
+    line_start: Point3,
+    line_dir: remus_math::vec::Vec3,
+    mid: Point3,
+) -> f64 {
+    let norm = |x: f64, y: f64, z: f64| x.abs() + y.abs() + z.abs();
+    let from_origin = mid - frame.origin();
+    32.0 * f64::EPSILON
+        * (norm(line_start.x(), line_start.y(), line_start.z())
+            + norm(line_dir.x(), line_dir.y(), line_dir.z())
+            + norm(mid.x(), mid.y(), mid.z())
+            + norm(from_origin.x(), from_origin.y(), from_origin.z()))
+}
+
 /// The side of a plane face's outer wire each window between consecutive
 /// `borders` of the section `line_start + t line_dir` lies on, read at its
 /// midpoint on the wire's own lines and arcs (`None` for a window that
@@ -4877,20 +4900,7 @@ fn exact_window_sides(
         .windows(2)
         .map(|w| {
             let mid = line_start + line_dir * f64::midpoint(w[0], w[1]);
-            // The midpoint is formed in model coordinates: its rounding
-            // there, and in the projection (the offset from the frame's
-            // origin and its dot products), can carry it across an edge, so
-            // every reading of it widens its bands by that rounding (2³⁵
-            // out, coordinates spaced 7.6e-6 apart round a midpoint 2e-6
-            // inside a rim to 1.8e-6 outside, past the arc band).
-            let norm = |x: f64, y: f64, z: f64| x.abs() + y.abs() + z.abs();
-            let from_origin = mid - m.frame.origin();
-            let rounding = 32.0
-                * f64::EPSILON
-                * (norm(line_start.x(), line_start.y(), line_start.z())
-                    + norm(line_dir.x(), line_dir.y(), line_dir.z())
-                    + norm(mid.x(), mid.y(), mid.z())
-                    + norm(from_origin.x(), from_origin.y(), from_origin.z()));
+            let rounding = midpoint_rounding(&m.frame, line_start, line_dir, mid);
             let mid = m.frame.project(mid);
             let side = m
                 .outer
@@ -5304,6 +5314,19 @@ fn clip_line_to_face_extent(
                 })
                 .collect()
         } else {
+            // The polygon lies inside a convex rim by its sagitta, so a
+            // window between a chord and its arc reads as outside it: a
+            // plane within 3.2e-3 of a radius-6 rim left the caps whole, and
+            // the slice it cuts off was refused for want of them. Such a
+            // window is read on the wire's own lines and arcs.
+            let material = std::cell::OnceCell::new();
+            let beyond_a_chord = |mid: Point3, mid_uv| {
+                let rounding = midpoint_rounding(frame, line_start, line_dir, mid);
+                material
+                    .get_or_init(|| PlaneMaterial::new(topo, face, tol))
+                    .as_ref()
+                    .is_some_and(|m| m.outer.exact_side_within(mid_uv, rounding) == Some(true))
+            };
             borders
                 .windows(2)
                 .filter_map(|w| {
@@ -5316,7 +5339,8 @@ fn clip_line_to_face_extent(
                     // is unreliable.
                     let inside = crate::builder::classify_2d::point_in_polygon_2d(mid_uv, poly)
                         || crate::builder::classify_2d::distance_to_polygon_boundary(mid_uv, poly)
-                            <= crate::builder::classify_2d::boundary_eps(poly);
+                            <= crate::builder::classify_2d::boundary_eps(poly)
+                        || beyond_a_chord(mid, mid_uv);
                     inside.then_some((w[0], w[1]))
                 })
                 .collect()
