@@ -45,6 +45,9 @@
 //!   reversed wall from `E` to that cap, and the cap, reversed, as the
 //!   hole's floor.
 
+mod axial_section;
+pub(super) use axial_section::try_section;
+
 use remus_math::aabb::Aabb3;
 use remus_math::compact_sort::CompactSort;
 use remus_math::curves::Circle3D;
@@ -595,20 +598,9 @@ fn pierced_face(
             }
             nearest = nearest.min(clear);
         }
-        let mut polygon = Vec::new();
-        for oriented in wire.edges() {
-            if !sample_edge(
-                topo,
-                oriented.edge(),
-                oriented.is_forward(),
-                nearest * 0.5,
-                &frame,
-                &mut polygon,
-            )? {
-                return Ok(None);
-            }
-        }
-        let encloses = winding_number(&polygon) != 0;
+        let Some(encloses) = encloses_origin(topo, wire, &frame, nearest * 0.5)? else {
+            return Ok(None);
+        };
         if index == 0 {
             inside_outer = encloses;
         } else if encloses {
@@ -620,6 +612,30 @@ fn pierced_face(
         s,
         normal,
     }))
+}
+
+/// The caller bounds the sagitta strictly below the loop's distance
+/// from the frame origin, so no chord can change the winding there.
+fn encloses_origin(
+    topo: &Topology,
+    wire: &remus_topology::wire::Wire,
+    frame: &PlaneFrame,
+    sagitta: f64,
+) -> Result<Option<bool>, crate::OperationsError> {
+    let mut polygon = Vec::new();
+    for oriented in wire.edges() {
+        if !sample_edge(
+            topo,
+            oriented.edge(),
+            oriented.is_forward(),
+            sagitta,
+            frame,
+            &mut polygon,
+        )? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(winding_number(&polygon) != 0))
 }
 
 /// Distance from `center` (on the face plane) to an edge of the face, or
