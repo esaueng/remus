@@ -154,7 +154,10 @@ pub(super) fn section_through_apex(
     if touches || (dip < 0.0 && reach <= tol) {
         return Some(Vec::new());
     }
-    if dip <= tol.min(1e-9 * rim).max(4.0f64.mul_add(spacing, placed)) || 2.0 * reach > tol {
+    // Both move the plane along its normal, and the cut by that over `across`:
+    // on a cone 2e-8 from flat, 5e7 times as far.
+    let told = 4.0f64.mul_add(spacing, placed) / across;
+    if dip <= tol.min(1e-9 * rim).max(told) || 2.0 * reach > tol {
         return None;
     }
     let e1 = radial * (1.0 / across);
@@ -466,6 +469,43 @@ mod tests {
             let (sine, cosine) = half_angle.sin_cos();
             let off = end.x().hypot(end.y()) * sine - end.z() * cosine;
             assert!(off.abs() < 1e-4, "{end:?} is {off} off the cone");
+        }
+    }
+
+    /// A plane that meets a flat cone at its apex alone, a third of a spacing
+    /// of its normal from touching it along a ruling, holds no two rulings:
+    /// its lean across the axis rounds by as much as any number, and the cut
+    /// moves by that over so small a lean (re-check of #2927).
+    #[test]
+    fn a_plane_beside_tangent_to_a_flat_cone_cuts_no_rulings() {
+        let axis = Vec3::new(1.0, 3.0, 4.0);
+        for (apex, half_angle, v_max, normal, d) in [
+            (
+                Point3::new(0.0, 0.0, 0.0),
+                0.03,
+                2e11,
+                Vec3::new(
+                    -0.216_888_213_283_375_7,
+                    -0.602_497_560_351_223_3,
+                    -0.768_086_058_140_342_4,
+                ),
+                0.0,
+            ),
+            (
+                Point3::new(524_288.0, 0.0, 0.0),
+                2e-8,
+                0.338_573_595_058_365,
+                Vec3::new(
+                    -0.196_116_144_219_018_8,
+                    -0.588_348_390_143_399_7,
+                    -0.784_464_549_735_891_5,
+                ),
+                -102_821.341_020_300_93,
+            ),
+        ] {
+            let cone = ConicalSurface::new(apex, axis, half_angle).unwrap();
+            let found = section_through_apex(&cone, normal, d, Some((0.0, v_max)), v_max, 1e-7);
+            assert_ne!(found.map(|found| found.len()), Some(2), "{half_angle}");
         }
     }
 
