@@ -58,6 +58,26 @@ repository. The
   `details.hint`. [Using Remus from an AI agent](docs/ai-agents.md) lists
   the operations and rules to give a model.
 
+* **Boolean results on smooth lofts and split planes.** A box cutting a
+  circular loft could leave a straight chord across its side. A cut could
+  also split the box face and silently leave the whole box intact. The
+  exact path now checks trims on periodic spline walls and looks for
+  retained tool material when a cut adds faces that appear to reuse the
+  blank's surfaces. The check follows the size of the overlap, even
+  for a small tool on a large blank. It checks separate tool components
+  against the whole result, so a remote bore cannot hide a missed cut.
+  A ring tool is checked along its whole tube. The cut refuses a result
+  whose own faces pass through the tube with material beside them, even
+  when other arcs of the ring were removed or other features disappear.
+  Shallow cuts
+  also check the part of the tube just inside a stock plane, even if
+  some faces from the ring survive. An approximate
+  ring cut must also pass solid validation after the final winding
+  correction. Sampling can miss defects between probes. The operation refuses
+  an exact result when a plane loses a spline section and assembly
+  discards an open shell fragment. The selected fallback policy still
+  applies.
+
 * **Box and sphere cuts (#2305).** When a sphere cuts through the sides
   of a box just below its top, the exact cut now keeps the four small
   corner pieces as separate solids alongside the lower piece. Earlier

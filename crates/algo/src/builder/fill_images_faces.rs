@@ -79,6 +79,7 @@ pub fn fill_images_faces(
     context: &OperationContext,
     lineage: &mut super::split_types::EdgeLineageLog,
 ) -> Result<Vec<SubFace>, AlgoError> {
+    crate::gfa::begin_partition();
     let mut sub_faces = Vec::new();
 
     // Shared edge cache: (face_id, source_edge_idx) → EdgeId. Ensures section

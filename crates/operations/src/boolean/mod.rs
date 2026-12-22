@@ -1087,6 +1087,34 @@ fn boolean_with_operation_context(
     if remus_algo::gfa::TouchingResults::relaxed_count() != relaxed_before && !*used_fallback {
         touching::require_valid(topo, result)?;
     }
+    // The exact gate can now send a narrow ring cut to the mesh path.
+    // A coarse mesh may miss the tube or stitch a planar hole with the
+    // wrong nesting. Check the final body, after winding normalization.
+    if *used_fallback
+        && op == BooleanOp::Cut
+        && topo
+            .solid(b)
+            .and_then(|solid| topo.shell(solid.outer_shell()))?
+            .faces()
+            .iter()
+            .any(|&id| ring_carrier(topo, id).is_some())
+    {
+        if !crate::validate::validate_solid(topo, result)?.is_valid() {
+            return Err(crate::OperationsError::Unsupported {
+                operation: "boolean",
+                reason: "the approximate ring cut failed solid validation".into(),
+            });
+        }
+        let faces = remus_topology::explorer::solid_faces(topo, result)?;
+        let blank = remus_topology::explorer::solid_faces(topo, a)?;
+        if kept_ring_material(topo, result, [a, b], &faces, &blank, context.tolerance) {
+            return Err(crate::OperationsError::Unsupported {
+                operation: "boolean",
+                reason: "the approximate cut kept material inside the ring tool".into(),
+            });
+        }
+        context.check_cancelled()?;
+    }
     Ok(result)
 }
 
@@ -4350,6 +4378,405 @@ fn xform_from_canonical_z(world_origin: Point3, axis: Vec3) -> remus_math::mat::
     translate * rot
 }
 
+fn ring_carrier(topo: &Topology, id: FaceId) -> Option<&remus_math::surfaces::ToroidalSurface> {
+    let FaceSurface::Torus(t) = topo.face(id).ok()?.surface() else {
+        return None;
+    };
+    (t.major_radius() > t.minor_radius()).then_some(t)
+}
+
+/// A shallow cut can leave the centre circle wholly outside the stock.
+/// The point on that circle farthest into a planar half-space is along
+/// the projection of the inward normal onto the circle's plane. Through
+/// that point the tube reaches another minor radius into the half-space.
+/// Probe halfway from the cutting plane to this support, even when the
+/// result has kept some other patches of the same torus.
+fn ring_cap_probe(
+    topo: &Topology,
+    face: FaceId,
+    t: &remus_math::surfaces::ToroidalSurface,
+) -> Option<(Point3, f64)> {
+    let face = topo.face(face).ok()?;
+    let FaceSurface::Plane { normal, d } = face.surface() else {
+        return None;
+    };
+    let scale = if face.is_reversed() { 1. } else { -1. } / normal.length();
+    let inward = *normal * scale;
+    let axis = t.z_axis();
+    let radial = (inward - axis * inward.dot(axis))
+        .normalize()
+        .unwrap_or_else(|_| t.x_axis());
+    let centre = t.center() + radial * t.major_radius();
+    let gap = *d * scale - inward.dot(centre - Point3::new(0., 0., 0.));
+    let r = t.minor_radius();
+    (gap.abs() < r).then(|| (centre + inward * (0.5 * (gap + r)), r - gap))
+}
+
+/// Where the circle `centre + u cos θ + v sin θ` meets a carrier. Planes
+/// and spheres give one harmonic in θ, solved in closed form. The other
+/// analytic carriers use the signed distance to their own foot point,
+/// bracketed at 64 angles. A spline carrier returns no point.
+fn circle_crossings(centre: Point3, u: Vec3, v: Vec3, surface: &FaceSurface) -> Vec<Point3> {
+    let at = |angle: f64| {
+        let (s, c) = angle.sin_cos();
+        centre + u * c + v * s
+    };
+    let harmonic = |a: f64, b: f64, c: f64, scale: f64| {
+        let amplitude = a.hypot(b);
+        if amplitude.max(c.abs()) <= 64. * f64::EPSILON * scale {
+            // The whole circle lies on the carrier.
+            let quarter = std::f64::consts::FRAC_PI_2;
+            return (0..4).map(|i| at(f64::from(i) * quarter)).collect();
+        }
+        if c.abs() >= amplitude {
+            return Vec::new();
+        }
+        let (middle, half) = (b.atan2(a), (-c / amplitude).acos());
+        vec![at(middle - half), at(middle + half)]
+    };
+    match surface {
+        FaceSurface::Plane { normal, d } => {
+            let level = normal.dot(centre - Point3::new(0., 0., 0.));
+            harmonic(
+                normal.dot(u),
+                normal.dot(v),
+                level - d,
+                normal.length() * u.length() + level.abs() + d.abs(),
+            )
+        }
+        FaceSurface::Sphere(sphere) => {
+            let w = centre - sphere.center();
+            let (rr, ww, uu) = (sphere.radius().powi(2), w.dot(w), u.dot(u));
+            harmonic(2. * w.dot(u), 2. * w.dot(v), ww + uu - rr, ww + uu + rr)
+        }
+        FaceSurface::Cylinder(_) | FaceSurface::Cone(_) | FaceSurface::Torus(_) => {
+            let side = |angle: f64| {
+                let p = at(angle);
+                let (a, b) = surface.project_point(p)?;
+                Some((p - surface.evaluate(a, b)?).dot(surface.normal(a, b)))
+            };
+            let step = std::f64::consts::TAU / 64.;
+            let mut found = Vec::new();
+            let mut before = side(0.);
+            for i in 0..64 {
+                let (mut low, mut high) = (f64::from(i) * step, f64::from(i + 1) * step);
+                let after = side(high);
+                if let (Some(a), Some(b)) = (before, after)
+                    && (a < 0.) != (b < 0.)
+                {
+                    for _ in 0..48 {
+                        let middle = f64::midpoint(low, high);
+                        if side(middle).is_some_and(|m| (m < 0.) == (a < 0.)) {
+                            low = middle;
+                        } else {
+                            high = middle;
+                        }
+                    }
+                    found.push(at(f64::midpoint(low, high)));
+                }
+                before = after;
+            }
+            found
+        }
+        FaceSurface::Nurbs(_) => Vec::new(),
+    }
+}
+
+/// Points beside each place where a result face passes through the inside
+/// of a ring tool.
+///
+/// No face of a correct cut enters the tool. A fragment of the tube left in
+/// the blank ends on faces that do, whatever its angle around the ring and
+/// however many other fragments were removed. Follow the centre circle and
+/// eight circles halfway to the wall, and keep a crossing only within the
+/// face's own trims. The crossing selects a candidate. Points a quarter and
+/// a hundredth of the tube's radius to either side then go through the same
+/// material test as every other probe, so a coarse reading of the trim
+/// cannot reject a cut by itself. A correct cut normally selects none.
+fn ring_crossing_probes(
+    topo: &Topology,
+    faces: &[FaceId],
+    t: &remus_math::surfaces::ToroidalSurface,
+) -> Vec<(Point3, f64)> {
+    use remus_check::classify::PreparedFaceTrim;
+
+    let r = t.minor_radius();
+    let circle = |radial: f64, axial: f64| {
+        let reach = t.major_radius() + radial;
+        (
+            t.center() + t.z_axis() * axial,
+            t.x_axis() * reach,
+            t.y_axis() * reach,
+        )
+    };
+    let centre = circle(0., 0.);
+    let halfway: Vec<_> = (0..8)
+        .map(|i| {
+            let (s, c) = (f64::from(i) * std::f64::consts::FRAC_PI_4).sin_cos();
+            circle(0.5 * r * c, 0.5 * r * s)
+        })
+        .collect();
+    let mut probes = Vec::new();
+    for &id in faces {
+        let Ok(face) = topo.face(id) else { continue };
+        let surface = face.surface();
+        // The iterative crossings follow only the centre circle.
+        let others = match surface {
+            FaceSurface::Plane { .. } | FaceSurface::Sphere(_) => halfway.as_slice(),
+            FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Torus(_)
+            | FaceSurface::Nurbs(_) => &[],
+        };
+        let mut trim = None;
+        for &(c, u, v) in std::iter::once(&centre).chain(others) {
+            for p in circle_crossings(c, u, v, surface) {
+                if trim.is_none() {
+                    trim = Some(PreparedFaceTrim::new(topo, id));
+                }
+                if !matches!(&trim, Some(Ok(trim)) if matches!(trim.contains(p), Ok(true))) {
+                    continue;
+                }
+                let normal = match surface {
+                    FaceSurface::Plane { normal, .. } => *normal,
+                    FaceSurface::Cylinder(_)
+                    | FaceSurface::Cone(_)
+                    | FaceSurface::Sphere(_)
+                    | FaceSurface::Torus(_)
+                    | FaceSurface::Nurbs(_) => match surface.project_point(p) {
+                        Some((a, b)) => surface.normal(a, b),
+                        None => continue,
+                    },
+                };
+                let Ok(normal) = normal.normalize() else {
+                    continue;
+                };
+                for offset in [0.25, -0.25, 0.01, -0.01] {
+                    probes.push((p + normal * (offset * r), r));
+                }
+            }
+        }
+    }
+    probes
+}
+
+/// A second cut can remove faces at the same time as the first one
+/// splits them. Even per-carrier counts can cancel. A narrow ring fused
+/// to a bar can also fit entirely between the overlap grid's probes.
+/// Probe each ring's centre circle on the tube's own scale, independently
+/// of face counts and components. A surviving patch of the ring shows only
+/// that some of it was cut, so it leaves the centre probes in place. A ring
+/// carrier missing from the result adds probes halfway to the wall.
+/// The carrier supplies candidate points only. Trims, holes and other
+/// parts of both solids still decide whether a point is a contradiction.
+fn kept_ring_material(
+    topo: &Topology,
+    result: SolidId,
+    [stock, tool]: [SolidId; 2],
+    faces: &[FaceId],
+    blank: &[FaceId],
+    tol: remus_math::tolerance::Tolerance,
+) -> bool {
+    use remus_check::classify::{ClassifyOptions, PointClassification, PreparedSolid};
+
+    let Ok(shell) = topo.solid(tool).and_then(|s| topo.shell(s.outer_shell())) else {
+        return false;
+    };
+    let ring = |&id: &FaceId| ring_carrier(topo, id);
+    let key = |t: &remus_math::surfaces::ToroidalSurface| {
+        (
+            t.center().0.map(f64::to_bits),
+            t.z_axis().0.map(f64::to_bits),
+            t.major_radius().to_bits(),
+            t.minor_radius().to_bits(),
+        )
+    };
+    let mut rings = shell.faces().iter().filter_map(ring).peekable();
+    if rings.peek().is_none() {
+        return false;
+    }
+    let present: HashSet<_> = faces.iter().filter_map(ring).map(key).collect();
+    let mut seen = HashSet::default();
+    let mut probes = rings
+        .filter(|t| seen.insert(key(t)))
+        .flat_map(|t| {
+            let r = t.minor_radius();
+            let along = blank.iter().filter_map(move |&id| {
+                ring_cap_probe(topo, id, t).map(|(p, depth)| (p, depth.min(r), false))
+            });
+            // A probe at a fixed angle says nothing about where the stock
+            // ends. The ray vote of a correct cut can misread a point in
+            // the open part of the tube, so a retained arc must also lie
+            // in the stock itself.
+            let survives = present.contains(&key(t));
+            let used = if survives { 1 } else { 5 };
+            let crossing = std::iter::once_with(move || ring_crossing_probes(topo, faces, t))
+                .flatten()
+                .map(|(p, depth)| (p, depth, false));
+            let tube = (0..8).flat_map(move |i| {
+                let (s, c) = (f64::from(i) * std::f64::consts::FRAC_PI_4).sin_cos();
+                let radial = t.x_axis() * c + t.y_axis() * s;
+                let centre = t.center() + radial * t.major_radius();
+                [
+                    centre,
+                    centre + t.z_axis() * (0.5 * r),
+                    centre - t.z_axis() * (0.5 * r),
+                    centre + radial * (0.5 * r),
+                    centre - radial * (0.5 * r),
+                ]
+                .into_iter()
+                .take(used)
+                .map(move |p| (p, r, survives))
+            });
+            along.chain(crossing).chain(tube)
+        })
+        .peekable();
+    if probes.peek().is_none() {
+        return false;
+    }
+    let (Ok(kept), Ok(cutter)) = (
+        PreparedSolid::prepare(topo, result),
+        PreparedSolid::prepare(topo, tool),
+    ) else {
+        return false;
+    };
+    // The ray vote can cross a triangulated opening an odd number
+    // of times even outside the solid. For a polyhedron the boundary
+    // loops span the actual faces, so the signed solid angles give an
+    // independent second reading. A curved face needs its own carrier.
+    let polyhedron = faces
+        .iter()
+        .all(|&f| topo.face(f).is_ok_and(|f| f.surface().is_planar()))
+        && remus_topology::explorer::solid_edges(topo, result).is_ok_and(|edges| {
+            edges.into_iter().all(|e| {
+                topo.edge(e)
+                    .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Line))
+            })
+        });
+    let mut whole = None;
+    probes.any(|(p, depth, in_stock)| {
+        let opts = ClassifyOptions {
+            tolerance: tol.linear.max(1e-4 * depth),
+            ..Default::default()
+        };
+        matches!(
+            kept.classify_point(p, &opts),
+            Ok(PointClassification::Inside)
+        ) && matches!(
+            cutter.classify_point(p, &opts),
+            Ok(PointClassification::Inside)
+        ) && (!polyhedron
+            || matches!(
+                remus_check::classify::classify_point_winding(topo, result, p, &opts),
+                Ok(PointClassification::Inside)
+            ))
+            && (!in_stock
+                || whole
+                    .get_or_insert_with(|| PreparedSolid::prepare(topo, stock))
+                    .as_ref()
+                    .is_ok_and(|s| {
+                        matches!(s.classify_point(p, &opts), Ok(PointClassification::Inside))
+                    }))
+    })
+}
+
+/// A cut can split a blank's face, discard an open fragment of the tool
+/// and close the split with both halves of the original face. If the
+/// result has more faces on one of the blank's carriers than the blank
+/// had, test the material it kept. A distant bore in the blank, or another
+/// component of the tool that cut its own hole, cannot vouch for this split.
+fn split_blank_keeps_tool(
+    topo: &Topology,
+    result: SolidId,
+    tool: SolidId,
+    faces: &[FaceId],
+    blank: &[FaceId],
+    tol: remus_math::tolerance::Tolerance,
+) -> bool {
+    use remus_check::classify::{ClassifyOptions, PointClassification, PreparedSolid};
+
+    // A split copies the carrier. A short key keeps the scan linear even
+    // on large blanks. A collision can only request an extra material
+    // test, never establish either equality or overlap on its own.
+    let hint = |&id: &FaceId| {
+        let s = topo.face(id).ok()?.surface();
+        let at = |p: Point3, size| [p.x(), p.y(), p.z(), size];
+        let key = match s {
+            FaceSurface::Plane { normal, d } => [normal.x(), normal.y(), normal.z(), *d],
+            FaceSurface::Cylinder(c) => at(c.origin(), c.radius()),
+            FaceSurface::Sphere(s) => at(s.center(), s.radius()),
+            FaceSurface::Cone(c) => at(c.apex(), c.half_angle()),
+            FaceSurface::Torus(t) => at(t.center(), t.major_radius()),
+            FaceSurface::Nurbs(n) => at(*n.control_points().first()?.first()?, 0.),
+        };
+        Some((std::mem::discriminant(s), key.map(f64::to_bits)))
+    };
+    let mut remaining = HashMap::default();
+    for key in blank.iter().filter_map(hint) {
+        *remaining.entry(key).or_insert(0_usize) += 1;
+    }
+    let mut split = false;
+    for key in faces.iter().filter_map(hint) {
+        if let Some(n) = remaining.get_mut(&key) {
+            if *n == 0 {
+                split = true;
+                break;
+            }
+            *n -= 1;
+        }
+    }
+    if !split {
+        return false;
+    }
+    let (Ok(r_box), Ok(b_box)) = (
+        crate::measure::solid_bounding_box(topo, result),
+        crate::measure::solid_bounding_box(topo, tool),
+    ) else {
+        return false;
+    };
+    // Test the result itself. Removing one of two separate parts can
+    // legitimately leave only faces on planes of the original blank.
+    if overlap_grid_witnesses_material(topo, result, tool, r_box, b_box, tol) {
+        return true;
+    }
+    // A remote drill can space every probe in the combined box outside
+    // the piece that was dropped. Probe each piece on its own scale,
+    // against both complete solids (including their cavities). Prepare
+    // once per solid and avoid meshing a large assembly at a small
+    // component's deflection.
+    let parts = assembly::face_components(topo, tool);
+    if parts.len() < 2 {
+        return false;
+    }
+    let (Ok(kept), Ok(cutter)) = (
+        PreparedSolid::prepare(topo, result),
+        PreparedSolid::prepare(topo, tool),
+    ) else {
+        return false;
+    };
+    parts.iter().any(|faces| {
+        let Ok(part) = crate::measure::face_set_bounding_box(topo, faces) else {
+            return false;
+        };
+        let Some((step, mut points)) = overlap_grid(r_box, part, tol) else {
+            return false;
+        };
+        let opts = ClassifyOptions {
+            tolerance: 2. * step,
+            ..Default::default()
+        };
+        points.any(|p| {
+            matches!(
+                cutter.classify_point(p, &opts),
+                Ok(PointClassification::Inside)
+            ) && matches!(
+                kept.classify_point(p, &opts),
+                Ok(PointClassification::Inside)
+            )
+        })
+    })
+}
+
 /// Whether a GFA result still accounts for both operands.
 ///
 /// A well-formed shell that quietly LOST an operand passes every structural
@@ -4379,9 +4806,8 @@ fn operands_are_represented(
     b: SolidId,
     tol: remus_math::tolerance::Tolerance,
 ) -> bool {
-    // Every early exit below accepts, so take the cheap ones before measuring
-    // the result: Intersect is never checked, and a Cut whose face count
-    // changed has removed something.
+    // Avoid measuring the result for intersections and for most cuts
+    // whose face count changed. An extra face can be just a split.
     match op {
         BooleanOp::Intersect => return true,
         BooleanOp::Cut => {
@@ -4391,8 +4817,12 @@ fn operands_are_represented(
             ) else {
                 return true;
             };
+            if kept_ring_material(topo, result, [a, b], &r_faces, &a_faces, tol) {
+                return false;
+            }
             if r_faces.len() != a_faces.len() {
-                return true;
+                return r_faces.len() < a_faces.len()
+                    || !split_blank_keeps_tool(topo, result, b, &r_faces, &a_faces, tol);
             }
         }
         BooleanOp::Fuse => {}
@@ -4419,10 +4849,8 @@ fn operands_are_represented(
             })
         }
         BooleanOp::Cut => {
-            // Only a result that is face-for-face (checked above) and
-            // box-for-box the blank can have removed nothing, so the interior
-            // probe runs on that case alone: a blind pocket keeps the blank's
-            // box but adds its walls, and a through trim changes the box.
+            // For equal face counts, run the interior probes only if the
+            // result also kept the blank's box.
             let Ok(a_box) = crate::measure::solid_bounding_box(topo, a) else {
                 return true;
             };
@@ -4519,6 +4947,40 @@ fn overlap_grid_witnesses_material(
     b_box: remus_math::aabb::Aabb3,
     tol: remus_math::tolerance::Tolerance,
 ) -> bool {
+    let Some((deflection, mut points)) = overlap_grid(a_box, b_box, tol) else {
+        return false;
+    };
+    // Switch to the prepared ray classifier if this would need a mesh
+    // finer than one part in 1024 of a solid's diagonal. This caps mesh
+    // refinement even for a tiny overlap with a large curved solid.
+    let classifier = |solid, bounds: remus_math::aabb::Aabb3| {
+        let analytic = deflection < (bounds.max - bounds.min).length() / 1024.;
+        let mut probe =
+            crate::classify::RobustClassifier::new(topo, solid, deflection, 2. * deflection);
+        move |p| {
+            if analytic {
+                probe.fallback_ray_cast(p)
+            } else {
+                probe.classify(p)
+            }
+        }
+    };
+    let mut in_a = classifier(a, a_box);
+    let mut in_b = classifier(b, b_box);
+    points.any(|p| {
+        matches!(in_b(p), Ok(crate::classify::PointClassification::Inside))
+            && matches!(in_a(p), Ok(crate::classify::PointClassification::Inside))
+    })
+}
+
+/// Deflection and probe points in the overlap. The witnesses are spaced
+/// over this region. Both margins must follow that spacing, or a large
+/// blank hides an entire small tool.
+fn overlap_grid(
+    a_box: remus_math::aabb::Aabb3,
+    b_box: remus_math::aabb::Aabb3,
+    tol: remus_math::tolerance::Tolerance,
+) -> Option<(f64, impl Iterator<Item = Point3>)> {
     let lo = Point3::new(
         a_box.min.x().max(b_box.min.x()),
         a_box.min.y().max(b_box.min.y()),
@@ -4531,37 +4993,20 @@ fn overlap_grid_witnesses_material(
     );
     let extent = hi - lo;
     if extent.x() <= tol.linear || extent.y() <= tol.linear || extent.z() <= tol.linear {
-        return false;
+        return None;
     }
-    // A boundary margin of twice the deflection keeps every counted probe
-    // outside the band where the chordal mesh and the exact surface disagree.
-    let deflection = probe_deflection(extent.length());
-    let margin = (2.0 * deflection).max(tol.linear);
-    let mut in_a = crate::classify::RobustClassifier::new(topo, a, deflection, margin);
-    let mut in_b = crate::classify::RobustClassifier::new(topo, b, deflection, margin);
-    #[allow(clippy::cast_precision_loss)]
-    let at = |i: usize| (i as f64 + 0.5) / OVERLAP_GRID as f64;
-    for i in 0..OVERLAP_GRID {
-        for j in 0..OVERLAP_GRID {
-            for k in 0..OVERLAP_GRID {
-                let p = Point3::new(
-                    extent.x().mul_add(at(i), lo.x()),
-                    extent.y().mul_add(at(j), lo.y()),
-                    extent.z().mul_add(at(k), lo.z()),
-                );
-                if matches!(
-                    in_b.classify(p),
-                    Ok(crate::classify::PointClassification::Inside)
-                ) && matches!(
-                    in_a.classify(p),
-                    Ok(crate::classify::PointClassification::Inside)
-                ) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    let span = extent.length();
+    let deflection = probe_deflection(span).min(span / 128.).max(tol.linear);
+    let points = (0..OVERLAP_GRID.pow(3)).map(move |index| {
+        #[allow(clippy::cast_precision_loss)]
+        let at = |n: usize| ((n % OVERLAP_GRID) as f64 + 0.5) / OVERLAP_GRID as f64;
+        Point3::new(
+            extent.x().mul_add(at(index / OVERLAP_GRID.pow(2)), lo.x()),
+            extent.y().mul_add(at(index / OVERLAP_GRID), lo.y()),
+            extent.z().mul_add(at(index), lo.z()),
+        )
+    });
+    Some((deflection, points))
 }
 
 /// Whether a GFA result stays inside the space its operands allow it.
