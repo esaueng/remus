@@ -13,6 +13,11 @@ use super::{
     IntegrationRule, NurbsSurface, Outline, PatchScale, Point2, Point3, TRIM_SAMPLES, Topology,
     UvBounds, UvLoop, UvTrim, add_contribution, integrate_parametric, natural_rectangle::clamped,
 };
+use remus_geometry::extrema::segment_segment_distance;
+use remus_math::fma::FusedMulAdd;
+use remus_math::nurbs::basis::{basis_funs, find_span};
+use remus_math::nurbs::curve::NurbsCurve;
+use remus_math::nurbs::decompose::curve_to_bezier_segments;
 use remus_math::tolerance::Tolerance;
 use remus_topology::edge::EdgeCurve;
 
@@ -91,141 +96,529 @@ pub(super) fn closed_carrier(
 /// A closed boundary with each sample lifted beside the one before it.
 struct LiftedLoop {
     points: Vec<Point2>,
+    junctions: Vec<usize>,
     bounds: UvBounds,
     /// Whether any sample was moved off the parameters it was projected to.
     moved: bool,
 }
 
+/// A chart point.
+type Chart = (f64, f64);
+
 /// Chart parameters of the point halfway along the chord between two boundary
 /// samples, given by theirs.
-type Between<'a> = &'a dyn Fn((f64, f64), (f64, f64)) -> (f64, f64);
+type Between<'a> = &'a dyn Fn(Chart, Chart) -> Chart;
 
-/// How far the boundary runs along one parameter between neighbouring
-/// samples, in periods: the seam is met on the way, or the longer way round
-/// is the true one, where the samples between say so. A straight edge has
-/// none of its own, and may span most of a period. `spent` counts the points
-/// read.
-struct Way<'a> {
-    axis: usize,
-    period: f64,
-    between: Between<'a>,
-    spent: &'a std::cell::Cell<usize>,
+const fn read((u, v): Chart, axis: usize) -> f64 {
+    if axis == 0 { u } else { v }
 }
 
-/// The most points read between the samples of one face.
-const MOST_BETWEEN: usize = 8192;
+/// The parameters lifted along `axis`.
+const fn chart(axis: usize, along: f64, other: f64) -> Chart {
+    if axis == 0 {
+        (along, other)
+    } else {
+        (other, along)
+    }
+}
 
-impl Way<'_> {
-    fn along(&self, from: (f64, f64), to: (f64, f64)) -> f64 {
-        let read = |p: (f64, f64)| if self.axis == 0 { p.0 } else { p.1 };
-        let step = (read(to) - read(from)) / self.period;
-        step - step.round()
+/// Everything within `radius` of a segment.
+#[derive(Clone, Copy)]
+struct Capsule {
+    from: Point3,
+    to: Point3,
+    radius: f64,
+}
+
+impl Capsule {
+    /// Round points whose hull it is to hold, from the first to the last.
+    fn round(points: &[Point3]) -> Option<Self> {
+        let (&from, &to) = (points.first()?, points.last()?);
+        let radius = points
+            .iter()
+            .map(|&p| segment_segment_distance(from, to, p, p).0)
+            .fold(0.0, f64::max);
+        Some(Self { from, to, radius })
     }
 
-    /// The way from `from` to `to`, halved until no part spans more than an
-    /// eighth of the period, and at least `levels` times.
-    fn traced(&self, from: (f64, f64), to: (f64, f64), levels: u32, depth: u32) -> Option<f64> {
+    /// Round two capsules, one after the other.
+    fn join(self, next: Self) -> Self {
+        let (from, to) = (self.from, next.to);
+        let off = |c: Self| {
+            [c.from, c.to]
+                .map(|p| segment_segment_distance(from, to, p, p).0)
+                .into_iter()
+                .fold(0.0, f64::max)
+                + c.radius
+        };
+        Self {
+            from,
+            to,
+            radius: off(self).max(off(next)),
+        }
+    }
+}
+
+/// A line of the carrier that holds one parameter and runs its whole width
+/// along the other, in capsules, each level joining the one before it by twos.
+struct AcrossLine {
+    /// The parameter it holds.
+    at: f64,
+    levels: Vec<Vec<Capsule>>,
+}
+
+/// Homogeneous poles.
+type Poles = Vec<[f64; 4]>;
+
+/// Halve a Bezier piece until its capsule is slim, or `depth` is spent.
+fn slim(poles: &[[f64; 4]], fat: f64, depth: u32, found: &mut Vec<Capsule>) -> Option<()> {
+    let points: Vec<_> = poles
+        .iter()
+        .map(|p| Point3::new(p[0] / p[3], p[1] / p[3], p[2] / p[3]))
+        .collect();
+    let capsule = Capsule::round(&points)?;
+    if capsule.radius <= fat || depth == 0 {
+        found.push(capsule);
+        return Some(());
+    }
+    let mut row: Poles = poles.to_vec();
+    let (mut left, mut right) = (vec![*row.first()?], vec![*row.last()?]);
+    while row.len() > 1 {
+        row = row
+            .windows(2)
+            .map(|pair| std::array::from_fn(|k| f64::midpoint(pair[0][k], pair[1][k])))
+            .collect();
+        left.push(*row.first()?);
+        right.push(*row.last()?);
+    }
+    right.reverse();
+    slim(&left, fat, depth - 1, found)?;
+    slim(&right, fat, depth - 1, found)
+}
+
+impl AcrossLine {
+    /// The line at `at` of the clamped parameter `axis`; `None` where its
+    /// poles do not bound it.
+    fn new(surface: &NurbsSurface, axis: usize, at: f64) -> Option<Self> {
+        let (net, weights) = (surface.control_points(), surface.weights());
+        let (knots, degree, along, order) = if axis == 0 {
+            let along = (surface.knots_v(), surface.degree_v());
+            (surface.knots_u(), surface.degree_u(), along.0, along.1)
+        } else {
+            let along = (surface.knots_u(), surface.degree_u());
+            (surface.knots_v(), surface.degree_v(), along.0, along.1)
+        };
+        let count = knots.len() - degree - 1;
+        let span = find_span(count, degree, at, knots);
+        let basis = basis_funs(span, at, degree, knots);
+        let poles: Poles = (0..along.len() - order - 1)
+            .map(|j| {
+                let mut sum = [0.0; 4];
+                for (k, share) in basis.iter().enumerate() {
+                    let i = span - degree + k;
+                    let (row, column) = if axis == 0 { (i, j) } else { (j, i) };
+                    let (p, w) = (net[row][column], share * weights[row][column]);
+                    for (to, x) in sum.iter_mut().zip([p.x(), p.y(), p.z(), 1.0]) {
+                        *to = x.fma(w, *to);
+                    }
+                }
+                sum
+            })
+            .collect();
+        if !poles
+            .iter()
+            .all(|p| p[3] > 0.0 && p.iter().all(|x| x.is_finite()))
+        {
+            return None;
+        }
+        let points: Vec<_> = poles
+            .iter()
+            .map(|p| Point3::new(p[0] / p[3], p[1] / p[3], p[2] / p[3]))
+            .collect();
+        let mut pieces = Vec::new();
+        if poles.len() <= order + 32 {
+            // Few spans: their own hulls may be as wide as the carrier.
+            let far = Capsule::round(&points)?;
+            let fat = ((far.to - far.from).length() + far.radius) / 64.0;
+            let line = NurbsCurve::new(
+                order,
+                along.to_vec(),
+                points,
+                poles.iter().map(|p| p[3]).collect(),
+            );
+            for piece in curve_to_bezier_segments(&line.ok()?).ok()? {
+                let poles: Poles = piece
+                    .control_points()
+                    .iter()
+                    .zip(piece.weights())
+                    .map(|(p, &w)| [p.x() * w, p.y() * w, p.z() * w, w])
+                    .collect();
+                slim(&poles, fat, 8, &mut pieces)?;
+            }
+        } else {
+            for hull in points.windows(order + 1) {
+                pieces.push(Capsule::round(hull)?);
+            }
+        }
+        let mut levels = vec![pieces];
+        while let Some(last) = levels.last()
+            && last.len() > 1
+        {
+            let next = last
+                .chunks(2)
+                .map(|pair| pair.iter().skip(1).fold(pair[0], |a, &b| a.join(b)))
+                .collect();
+            levels.push(next);
+        }
+        Some(Self { at, levels })
+    }
+
+    /// Whether every point of it is farther than `reach` from a segment.
+    fn clear_of(&self, from: Point3, to: Point3, reach: f64) -> bool {
+        let Some(top) = self.levels.len().checked_sub(1) else {
+            return false;
+        };
+        let mut open: Vec<_> = (0..self.levels[top].len()).map(|i| (top, i)).collect();
+        while let Some((level, i)) = open.pop() {
+            let Some(c) = self.levels[level].get(i) else {
+                continue;
+            };
+            let apart = segment_segment_distance(from, to, c.from, c.to).0 - c.radius;
+            if apart > reach {
+                continue;
+            }
+            if level == 0 {
+                return false;
+            }
+            open.extend([(level - 1, 2 * i), (level - 1, 2 * i + 1)]);
+        }
+        true
+    }
+}
+
+/// The lines a boundary is read against, as shares of the period: the seam,
+/// then those farthest from the ones before.
+const ACROSS: [f64; 8] = [0.0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875];
+
+/// The most points read between the samples of one face.
+const MOST_BETWEEN: usize = 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Points read between samples by the test's thread.
+    pub(super) static READ_BETWEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A side of a carrier that is one point.
+#[derive(Clone, Copy)]
+struct Pole {
+    /// The parameter across the side: its value there and on the far side.
+    at: f64,
+    far: f64,
+    point: Point3,
+}
+
+/// The sides along `axis` whose control points lie within `reach` of one
+/// point.
+fn poles(surface: &NurbsSurface, axis: usize, reach: f64) -> impl Iterator<Item = Pole> + '_ {
+    let net = surface.control_points();
+    let (low, high) = if axis == 0 {
+        surface.domain_v()
+    } else {
+        surface.domain_u()
+    };
+    [(low, high, false), (high, low, true)]
+        .into_iter()
+        .filter_map(move |(at, far, last)| {
+            let side: Vec<Point3> = if axis == 0 {
+                let of = |row: &Vec<Point3>| if last { row.last() } else { row.first() }.copied();
+                net.iter().filter_map(of).collect()
+            } else {
+                if last { net.last() } else { net.first() }?.clone()
+            };
+            let point = *side.first()?;
+            side.iter()
+                .all(|&p| (p - point).length() <= reach)
+                .then_some(Pole { at, far, point })
+        })
+}
+
+/// Points of a carrier inside its knot spans, from where a projection that
+/// missed may start again.
+///
+/// At a knot the carrier's speed is the next span's, so a step from there for
+/// a point on the other side may pass over it. At a pole the carrier does not
+/// move along the side at all, and a step that lands there never leaves it.
+pub(super) struct InsideSpans {
+    /// The parameters tried along each axis.
+    places: [Vec<f64>; 2],
+    points: Vec<(Chart, Point3)>,
+}
+
+impl InsideSpans {
+    /// Places tried in each knot span, and the most points kept.
+    const PLACES: u32 = 4;
+    const MOST: usize = 1 << 14;
+
+    pub(super) fn new(surface: &NurbsSurface) -> Self {
+        let places = [surface.knots_u(), surface.knots_v()].map(|knots| {
+            let spans = knots.windows(2).filter(|pair| pair[0] < pair[1]);
+            let inside = |pair: &[f64]| {
+                let (from, width) = (pair[0], pair[1] - pair[0]);
+                (0..Self::PLACES)
+                    .map(move |k| width.fma((f64::from(k) + 0.5) / f64::from(Self::PLACES), from))
+            };
+            spans.flat_map(inside).collect::<Vec<f64>>()
+        });
+        let mut points = Vec::new();
+        if places[0].len().saturating_mul(places[1].len()) <= Self::MOST {
+            for &u in &places[0] {
+                let row = places[1].iter().map(|&v| ((u, v), surface.evaluate(u, v)));
+                points.extend(row);
+            }
+        }
+        Self { places, points }
+    }
+
+    /// The nearest of the points to `p`, and beside each pole the nearest
+    /// place as far from the pole as `p`.
+    pub(super) fn seeds(&self, surface: &NurbsSurface, p: Point3) -> Vec<Chart> {
+        let off = |&(_, q): &(Chart, Point3)| (q - p).length_squared();
+        let nearest = self.points.iter().min_by(|a, b| off(a).total_cmp(&off(b)));
+        let mut seeds: Vec<Chart> = nearest.map(|&(at, _)| at).into_iter().collect();
+        for (axis, places) in self.places.iter().enumerate() {
+            for pole in poles(surface, axis, Tolerance::new().linear) {
+                let away = (p - pole.point).length();
+                let across = |along: f64| {
+                    let (mut near, mut far) = (pole.at, pole.far);
+                    for _ in 0..40 {
+                        let middle = f64::midpoint(near, far);
+                        let (u, v) = chart(axis, along, middle);
+                        if (surface.evaluate(u, v) - pole.point).length() < away {
+                            near = middle;
+                        } else {
+                            far = middle;
+                        }
+                    }
+                    f64::midpoint(near, far)
+                };
+                let Some(level) = places.first().map(|&along| across(along)) else {
+                    continue;
+                };
+                let off = |along: f64| {
+                    let (u, v) = chart(axis, along, level);
+                    (surface.evaluate(u, v) - p).length_squared()
+                };
+                let nearest = places.iter().copied();
+                let nearest = nearest.min_by(|&a, &b| off(a).total_cmp(&off(b)));
+                seeds.extend(nearest.map(|along| chart(axis, along, across(along))));
+            }
+        }
+        seeds
+    }
+}
+
+/// Which way round a closed carrier a boundary runs from one sample to the
+/// next.
+///
+/// Two samples lie on a closed parameter in two ways, one over its seam. The
+/// boundary between them stays near their chord, so where a line across the
+/// carrier keeps clear of that chord, the boundary does not cross the line,
+/// and it runs the one way that does not either. A shorter way in the
+/// parameter tells nothing: knots may put most of the period on a sliver of
+/// the carrier.
+struct Rounds<'a> {
+    surface: &'a NurbsSurface,
+    period: [Option<f64>; 2],
+    domain: UvBounds,
+    /// How far a sample may stand off the boundary it was taken from.
+    reach: f64,
+    between: Between<'a>,
+    lines: [[std::cell::OnceCell<Option<AcrossLine>>; ACROSS.len()]; 2],
+    /// Points read between samples so far.
+    spent: std::cell::Cell<usize>,
+}
+
+impl<'a> Rounds<'a> {
+    fn new(
+        surface: &'a NurbsSurface,
+        carrier: ClosedCarrier,
+        domain: UvBounds,
+        between: Between<'a>,
+    ) -> Self {
+        Self {
+            surface,
+            period: carrier.period,
+            domain,
+            reach: 2.0 * carrier.stated,
+            between,
+            lines: std::array::from_fn(|_| std::array::from_fn(|_| std::cell::OnceCell::new())),
+            spent: std::cell::Cell::new(0),
+        }
+    }
+
+    /// The whole periods to take off the plain difference of two samples
+    /// along `axis`; `None` where no line across tells the way.
+    fn turns(&self, axis: usize, from: Chart, to: Chart, depth: u32) -> Option<f64> {
+        let period = self.period[axis]?;
+        let start = [self.domain.0, self.domain.1][axis].0;
+        let [a, b] = [from, to].map(|(u, v)| self.surface.evaluate(u, v));
+        let (x, y) = (read(from, axis), read(to, axis));
+        // A sampled arc bows off its chord by far less than this.
+        let reach = (b - a).length().fma(0.125, self.reach);
+        for (share, line) in ACROSS.iter().zip(&self.lines[axis]) {
+            let line = line
+                .get_or_init(|| AcrossLine::new(self.surface, axis, period.fma(*share, start)))
+                .as_ref()?;
+            if line.clear_of(a, b, reach) {
+                let crossed = x.min(y) < line.at && line.at < x.max(y);
+                return Some(if crossed { (y - x).signum() } else { 0.0 });
+            }
+        }
         if depth == 0 || self.spent.get() >= MOST_BETWEEN {
             return None;
         }
         self.spent.set(self.spent.get() + 1);
+        #[cfg(test)]
+        READ_BETWEEN.with(|n| n.set(n.get() + 1));
         let middle = (self.between)(from, to);
-        let halves = [self.along(from, middle), self.along(middle, to)];
-        if halves.iter().any(|half| !half.is_finite()) {
+        // A foot farther off than that is not between them.
+        let foot = self.surface.evaluate(middle.0, middle.1);
+        if (foot - (a + (b - a) * 0.5)).length() > reach {
             return None;
         }
-        if levels <= 1 && halves.iter().all(|half| half.abs() <= 0.125) {
-            return Some(halves[0] + halves[1]);
-        }
-        let first = self.traced(from, middle, levels.saturating_sub(1), depth - 1)?;
-        let second = self.traced(middle, to, levels.saturating_sub(1), depth - 1)?;
-        Some(first + second)
+        let halves = [
+            self.turns(axis, from, middle, depth - 1)?,
+            self.turns(axis, middle, to, depth - 1)?,
+        ];
+        Some(halves[0] + halves[1])
     }
 
-    /// The whole periods to take off the plain difference of two samples. An
-    /// edge with no sample between its ends is read at three points at least.
-    fn turns(&self, from: (f64, f64), to: (f64, f64), whole_edge: bool) -> Option<f64> {
-        let read = |p: (f64, f64)| if self.axis == 0 { p.0 } else { p.1 };
-        let plain = (read(to) - read(from)) / self.period;
-        if !whole_edge && plain.abs() <= 0.125 {
-            return Some(0.0);
-        }
-        let traced = self.traced(from, to, if whole_edge { 2 } else { 1 }, 12)?;
-        Some((plain - traced).round())
-    }
-}
-
-/// Lift neighbouring samples by the carrier's periods. `None` unless the way
-/// between each two is told, and the loop closes on its first sample without
-/// going round the carrier and spans at most one turn, so each slice
-/// represents the face once. `junctions` are the samples edges start at.
-fn lift(
-    samples: &[(f64, f64)],
-    junctions: &[usize],
-    period: [Option<f64>; 2],
-    domain: UvBounds,
-    between: Between<'_>,
-) -> Option<LiftedLoop> {
-    let count = samples.len();
-    if count < 3 {
-        return None;
-    }
-    let mut starts = vec![false; count];
-    for &at in junctions {
-        *starts.get_mut(at)? = true;
-    }
-    let spent = std::cell::Cell::new(0);
-    let mut points: Vec<[f64; 2]> = samples.iter().map(|&(u, v)| [u, v]).collect();
-    let mut moved = false;
-    let mut bounds = [(0.0, 0.0); 2];
-    for (axis, range) in [domain.0, domain.1].into_iter().enumerate() {
-        let first = points[0][axis];
-        if !points.iter().all(|point| point[axis].is_finite()) {
-            return None;
-        }
-        let mut extent = (first, first);
-        if let Some(period) = period[axis] {
-            if !points
-                .iter()
-                .all(|point| (range.0..=range.1).contains(&point[axis]))
-            {
+    /// Lift neighbouring samples by the carrier's periods. `None` unless the
+    /// way between each two is told, and the loop closes on its first sample
+    /// without going round the carrier and spans at most one turn, so each
+    /// slice represents the face once. `junctions` are the samples edges
+    /// start at, `sides` those of edges along the carrier's own sides, which
+    /// run straight in its parameters.
+    ///
+    /// A sample on a pole has no parameter of its own. The boundary comes to
+    /// the pole at one and leaves it at another, and the way between them is
+    /// the one that closes the loop, which tells it for one visit only. Such
+    /// a loop counts as moved: read as projected, it cuts the pole off.
+    fn lift(&self, samples: &[Chart], junctions: &[usize], sides: &[usize]) -> Option<LiftedLoop> {
+        let count = samples.len();
+        let domain = [self.domain.0, self.domain.1];
+        for (axis, period) in self.period.iter().enumerate() {
+            let inside = |&p: &Chart| {
+                let x = read(p, axis);
+                x.is_finite()
+                    && (period.is_none() || (domain[axis].0..=domain[axis].1).contains(&x))
+            };
+            if !samples.iter().all(inside) {
                 return None;
             }
-            let way = Way {
-                axis,
-                period,
-                between,
-                spent: &spent,
+        }
+        let marked = |at: &[usize]| {
+            let mut marks = vec![false; count];
+            for &i in at {
+                if let Some(mark) = marks.get_mut(i) {
+                    *mark = true;
+                }
+            }
+            marks
+        };
+        let (junctions, sides) = (marked(junctions), marked(sides));
+        // The one run of samples on a pole, and where: the boundary is read
+        // from past it round to before it.
+        let mut pole = None;
+        let mut on_pole = vec![false; count];
+        for axis in 0..2 {
+            if self.period[axis].is_none() {
+                continue;
+            }
+            for Pole { at, point, .. } in poles(self.surface, axis, 0.5 * self.reach) {
+                let mut met = false;
+                for (&(u, v), on) in samples.iter().zip(&mut on_pole) {
+                    if (self.surface.evaluate(u, v) - point).length() <= self.reach {
+                        (met, *on) = (true, true);
+                    }
+                }
+                if met && pole.replace((axis, at)).is_some() {
+                    return None;
+                }
+            }
+        }
+        let leaves = (0..count).filter(|&i| on_pole[i] && !on_pole[(i + 1) % count]);
+        let leaves: Vec<_> = leaves.collect();
+        let first = match (pole, leaves.as_slice()) {
+            (None, _) => 0,
+            (Some(_), &[last]) => (last + 1) % count,
+            _ => return None,
+        };
+        let kept: Vec<usize> = (0..count)
+            .map(|k| (first + k) % count)
+            .take_while(|&i| !on_pole[i])
+            .collect();
+        if kept.len() < 3 {
+            return None;
+        }
+        let mut points: Vec<[f64; 2]> =
+            kept.iter().map(|&i| [samples[i].0, samples[i].1]).collect();
+        let mut moved = pole.is_some();
+        for axis in 0..2 {
+            let Some(period) = self.period[axis] else {
+                continue;
             };
-            let step = |i: usize| {
-                let next = (i + 1) % count;
-                way.turns(samples[i], samples[next], starts[i] && starts[next])
+            let step = |k: usize| {
+                let (i, next) = (kept[k], kept[(k + 1) % kept.len()]);
+                if sides[i] {
+                    return Some(0.0);
+                }
+                self.turns(axis, samples[i], samples[next], 16)
             };
             let mut turns = 0.0;
-            for i in 1..count {
-                turns -= step(i - 1)?;
+            for k in 1..kept.len() {
+                turns -= step(k - 1)?;
                 moved |= turns != 0.0;
-                points[i][axis] = f64::mul_add(turns, period, points[i][axis]);
+                points[k][axis] = turns.fma(period, points[k][axis]);
             }
-            if turns - step(count - 1)? != 0.0 {
+            if pole.is_none() && turns - step(kept.len() - 1)? != 0.0 {
                 return None;
             }
         }
-        for point in &points {
-            extent = (extent.0.min(point[axis]), extent.1.max(point[axis]));
+        let mut starts: Vec<usize> = kept
+            .iter()
+            .enumerate()
+            .filter(|&(_, &i)| junctions[i])
+            .map(|(k, _)| k)
+            .collect();
+        if let Some((axis, at)) = pole {
+            let ends = [points[points.len() - 1][axis], points[0][axis]];
+            for along in ends {
+                let (u, v) = chart(axis, along, at);
+                starts.push(points.len());
+                points.push([u, v]);
+            }
         }
-        if let Some(period) = period[axis]
-            && extent.1 - extent.0 > period * (1.0 + ISO_EDGE_PARAMETER_TOLERANCE)
-        {
-            return None;
+        let mut bounds = [(0.0, 0.0); 2];
+        for (axis, extent) in bounds.iter_mut().enumerate() {
+            let along = points.iter().map(|p| p[axis]);
+            *extent = along.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                (lo.min(x), hi.max(x))
+            });
+            if self.period[axis].is_some_and(|period| {
+                extent.1 - extent.0 > period * (1.0 + ISO_EDGE_PARAMETER_TOLERANCE)
+            }) {
+                return None;
+            }
         }
-        bounds[axis] = extent;
+        Some(LiftedLoop {
+            points: points.into_iter().map(|[u, v]| Point2::new(u, v)).collect(),
+            junctions: starts,
+            bounds: (bounds[0], bounds[1]),
+            moved,
+        })
     }
-    Some(LiftedLoop {
-        points: points.into_iter().map(|[u, v]| Point2::new(u, v)).collect(),
-        bounds: (bounds[0], bounds[1]),
-        moved,
-    })
 }
 
 /// The area a lifted loop encloses, read about its first point: products of
@@ -262,15 +655,16 @@ impl LiftedNurbsTrim {
     /// decide whether the outline needed lifting.
     pub(super) fn new(
         topo: &Topology,
-        face: FaceId,
+        (face, surface): (FaceId, &NurbsSurface),
         outline: &Outline,
-        project: &dyn Fn(Point3) -> (f64, f64),
+        project: &dyn Fn(Point3) -> Chart,
         between: Between<'_>,
         carrier: ClosedCarrier,
         domain: UvBounds,
     ) -> Result<Option<Self>, CheckError> {
         let period = carrier.period;
-        let outer = lift(&outline.points, &outline.junctions, period, domain, between);
+        let rounds = Rounds::new(surface, carrier, domain, between);
+        let outer = rounds.lift(&outline.points, &outline.junctions, &outline.sides);
         let Some(outer) = outer.filter(|outer| outer.moved) else {
             return Ok(None);
         };
@@ -279,7 +673,7 @@ impl LiftedNurbsTrim {
         }
         let mut bounds = outer.bounds;
         let mut boundary = UvLoop::new(outer.points, false, false);
-        boundary.mark_junctions(&outline.junctions);
+        boundary.mark_junctions(&outer.junctions);
         let mut pockets = Vec::new();
         for (_, (hole, junctions)) in crate::util::face_hole_polygons_curve_sampled_with_junctions(
             topo,
@@ -288,7 +682,7 @@ impl LiftedNurbsTrim {
             TRIM_SAMPLES,
         )? {
             let samples: Vec<_> = hole.into_iter().map(project).collect();
-            let Some(hole) = lift(&samples, &junctions, period, domain, between) else {
+            let Some(hole) = rounds.lift(&samples, &junctions, &[]) else {
                 return Ok(None);
             };
             // The one image of the hole that lies in the region's window.
@@ -310,7 +704,7 @@ impl LiftedNurbsTrim {
             let moved = hole.points.iter();
             let moved = moved.map(|p| Point2::new(p.x() + du, p.y() + dv));
             let mut pocket = UvLoop::new(moved.collect(), false, false);
-            pocket.mark_junctions(&junctions);
+            pocket.mark_junctions(&hole.junctions);
             pockets.push(pocket);
         }
         // Allow seam endpoints projected on slightly different parameters to

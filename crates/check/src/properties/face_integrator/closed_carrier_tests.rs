@@ -360,7 +360,8 @@ fn a_ring_patch_across_both_seams_measures_its_closed_form() {
 /// A square prism's walls as one spline closed round it, whose first side
 /// takes most of the period: a straight edge along that side spans more than
 /// half of it, with no sample between its ends. The seam stands at a corner,
-/// or halfway along the side, where the edge crosses it.
+/// or halfway along the side, where the edge crosses it, or most of the period
+/// lies on a stretch of the side 0.2 long.
 #[test]
 fn a_straight_edge_over_most_of_a_period_keeps_its_own_side() {
     let square = [(0.0, 1.0), (10.0, 1.0), (10.0, 11.0), (0.0, 11.0)];
@@ -380,7 +381,20 @@ fn a_straight_edge_over_most_of_a_period_keeps_its_own_side() {
         .to_vec(),
         vec![3.0, 3.4, 3.5, 3.6, 3.7, 4.0],
     );
-    for (corners, breaks) in [at_a_corner, halfway] {
+    let on_a_stretch = (
+        [
+            square[0],
+            (5.9, 1.0),
+            (6.1, 1.0),
+            square[1],
+            square[2],
+            square[3],
+            square[0],
+        ]
+        .to_vec(),
+        vec![0.0, 0.0001, 0.995, 0.997, 0.998, 0.999, 1.0],
+    );
+    for (corners, breaks) in [at_a_corner, halfway, on_a_stretch] {
         let row = |z: f64| -> Vec<Point3> {
             let up = |&(x, y): &(f64, f64)| Point3::new(x, y, z);
             corners.iter().map(up).collect()
@@ -401,7 +415,7 @@ fn a_straight_edge_over_most_of_a_period_keeps_its_own_side() {
             } else {
                 surface.clone()
             };
-            for (from, to) in [(1.25, 9.0), (0.5, 9.5), (4.0, 9.75), (0.25, 5.5)] {
+            for (from, to) in [(1.0, 9.0), (0.5, 9.5), (4.0, 9.75), (0.25, 5.5)] {
                 let at = |x: f64, z: f64| Point3::new(x, 1.0, z);
                 // The rising edges are splines, so the outline is sampled.
                 let edge = |(x, z): (f64, f64), (w, y): (f64, f64)| {
@@ -414,7 +428,7 @@ fn a_straight_edge_over_most_of_a_period_keeps_its_own_side() {
                         remus_math::nurbs::curve::NurbsCurve::new(2, knots, poles, vec![1.0; 3]);
                     (EdgeCurve::NurbsCurve(curve.unwrap()), Some((0.0, 1.0)))
                 };
-                for start in 0..4 {
+                for start in [0, 1, 6, 7] {
                     let mut drawing = Drawing {
                         topo: Topology::new(),
                         at: &at,
@@ -423,7 +437,10 @@ fn a_straight_edge_over_most_of_a_period_keeps_its_own_side() {
                         edges: vec![],
                     };
                     let mut corners = vec![(from, 0.4), (to, 0.4), (to, 1.4), (from, 1.4)];
-                    corners.rotate_left(start);
+                    corners.rotate_left(start % 4);
+                    if start >= 4 {
+                        corners.reverse();
+                    }
                     let wire = drawing.wire(&corners);
                     let mut topo = drawing.topo;
                     let face =
@@ -483,5 +500,121 @@ fn a_patch_across_the_seam_of_far_knots_measures_its_closed_form() {
         assert!((read.area - 1.16).abs() < 1e-6, "{}", read.area);
         let volume = 1.16 * RADIUS / 3.0;
         assert!((read.volume.abs() - volume).abs() < 1e-6, "{}", read.volume);
+    }
+}
+
+/// A side of a square prism whose level edges come in 1,500 straight pieces
+/// each: every piece is short beside the carrier, so nothing is read between
+/// its ends.
+#[test]
+fn an_edge_in_many_pieces_costs_no_more_projections() {
+    // The seam stands halfway along the side.
+    let corners = [
+        (5.0, 1.0),
+        (10.0, 1.0),
+        (10.0, 11.0),
+        (0.0, 11.0),
+        (0.0, 1.0),
+        (5.0, 1.0),
+    ];
+    let row = |z: f64| corners.map(|(x, y)| Point3::new(x, y, z)).to_vec();
+    let surface = NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.8, 0.85, 0.9, 0.95, 1.0, 1.0],
+        vec![row(0.0), row(2.0)],
+        vec![vec![1.0; 6]; 2],
+    )
+    .unwrap();
+    let at = |x: f64, z: f64| Point3::new(x, 1.0, z);
+    let edge = |(x, z): (f64, f64), (w, y): (f64, f64)| {
+        if x != w {
+            return (EdgeCurve::Line, None);
+        }
+        let poles = [z, f64::midpoint(z, y), y].map(|z| at(x, z)).to_vec();
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let curve = remus_math::nurbs::curve::NurbsCurve::new(2, knots, poles, vec![1.0; 3]);
+        (EdgeCurve::NurbsCurve(curve.unwrap()), Some((0.0, 1.0)))
+    };
+    let mut drawing = Drawing {
+        topo: Topology::new(),
+        at: &at,
+        edge: &edge,
+        vertices: vec![],
+        edges: vec![],
+    };
+    let share = |i: u32| 8.0f64.mul_add(f64::from(i) / 1500.0, 1.0);
+    let there = (0..=1500).map(|i| (share(i), 0.4));
+    let back = (0..=1500).rev().map(|i| (share(i), 1.4));
+    let wire = drawing.wire(&there.chain(back).collect::<Corners>());
+    let mut topo = drawing.topo;
+    let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface)));
+    let read_between = || super::periodic_nurbs_trim::READ_BETWEEN.with(std::cell::Cell::get);
+    let before = read_between();
+    let read = integrate_face(&topo, face, 5).unwrap();
+    assert!((read.area - 8.0).abs() < 1e-7, "{}", read.area);
+    assert!(read_between() - before < 32, "{}", read_between() - before);
+}
+
+/// Sectors of a hemisphere from a latitude to its pole, which is one side of
+/// the carrier shrunk to a point: a sample there may project to any longitude.
+#[test]
+fn a_sector_up_to_a_pole_across_the_seam_measures_its_closed_form() {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let quarter = [(1.0, 0.0, 1.0), (1.0, 1.0, FRAC_1_SQRT_2), (0.0, 1.0, 1.0)];
+    let pole = |(c, s, _): (f64, f64, f64), (x, y, _): (f64, f64, f64)| {
+        Point3::new(RADIUS * c * x, RADIUS * c * y, RADIUS * s)
+    };
+    let net = NurbsSurface::new(
+        2,
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        quarters(),
+        quarter.map(|p| ROUND.map(|q| pole(p, q)).to_vec()).to_vec(),
+        quarter.map(|p| ROUND.map(|q| p.2 * q.2).to_vec()).to_vec(),
+    )
+    .unwrap();
+    let out = |a: f64| Vec3::new(a.cos(), a.sin(), 0.0);
+    let at = |a: f64, b: f64| origin + (out(a) * b.cos() + up * b.sin()) * RADIUS;
+    let edge = |(a, b): (f64, f64), (c, d): (f64, f64)| {
+        if b == d {
+            let level = origin + up * (RADIUS * b.sin());
+            let rim = circle(level, up, RADIUS * b.cos(), Vec3::new(1.0, 0.0, 0.0));
+            return (rim, Some((a, c)));
+        }
+        // The corner at the pole stands at no longitude of its own.
+        let out = out(if b > 1.5 { c } else { a });
+        (circle(origin, out.cross(up), RADIUS, out), Some((b, d)))
+    };
+    for transpose in [false, true] {
+        for period in [1.0, TAU] {
+            let surface = restated(&net, period, transpose);
+            for (from, to) in [(-0.8, 0.2), (0.5, 1.5), (-1.5, 2.5), (2.0, 7.5), (0.0, 1.0)] {
+                for start in [0, 1, 5] {
+                    let mut drawing = Drawing {
+                        topo: Topology::new(),
+                        at: &at,
+                        edge: &edge,
+                        vertices: vec![],
+                        edges: vec![],
+                    };
+                    let mut corners = vec![(from, 0.2), (to, 0.2), (to, 0.25 * TAU)];
+                    corners.rotate_left(start % 3);
+                    if start >= 3 {
+                        corners.reverse();
+                    }
+                    let wire = drawing.wire(&corners);
+                    let mut topo = drawing.topo;
+                    let face = Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone()));
+                    let face = topo.add_face(face);
+                    let area = RADIUS * RADIUS * (to - from) * (1.0 - 0.2_f64.sin());
+                    let what =
+                        format!("{from} to {to}, period {period}, transposed {transpose}, {start}");
+                    holds(&topo, face, area, area * RADIUS / 3.0, &what);
+                }
+            }
+        }
     }
 }
