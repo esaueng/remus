@@ -11,6 +11,8 @@ use remus_topology::shell::ShellId;
 
 use super::{ComponentExtent, EdgeCurve, FaceId, FaceSurface, Point3, Topology};
 
+pub(super) mod cylinder;
+
 pub(super) enum Relation {
     Separate,
     Joined,
@@ -185,7 +187,16 @@ fn spheres(a: &SphericalSurface, b: &SphericalSurface) -> Option<Relation> {
 // of its rectangle visited cyclically. The caller already checked edge
 // incidences, vertex links and wire continuity.
 fn cuboid(topo: &Topology, faces: &[FaceId], bounds: Aabb3) -> bool {
-    if faces.len() != 6 || (0..3).any(|i| bounds.min.0[i] >= bounds.max.0[i]) {
+    faces.len() == 6 && box_sides(topo, faces, bounds, None)
+}
+
+fn box_sides(
+    topo: &Topology,
+    faces: &[FaceId],
+    bounds: Aabb3,
+    split: Option<(usize, bool)>,
+) -> bool {
+    if (0..3).any(|i| bounds.min.0[i] >= bounds.max.0[i]) {
         return false;
     }
     let mut seen = [[false; 2]; 3];
@@ -212,7 +223,6 @@ fn cuboid(topo: &Topology, faces: &[FaceId], bounds: Aabb3) -> bool {
             || normal.0[u] != 0.0
             || normal.0[v] != 0.0
             || *d != sign * level
-            || std::mem::replace(&mut seen[i][usize::from(high)], true)
         {
             return false;
         }
@@ -221,11 +231,35 @@ fn cuboid(topo: &Topology, faces: &[FaceId], bounds: Aabb3) -> bool {
         };
         // View from the outside, including on the three low sides.
         let (u, v) = if high { (u, v) } else { (v, u) };
-        if !wire.is_closed() || !rectangle(topo, wire.edges(), bounds, [i, u, v], level) {
+        if !wire.is_closed() {
+            return false;
+        }
+        let repeated = std::mem::replace(&mut seen[i][usize::from(high)], true);
+        if split == Some((i, high)) {
+            // A cap can split the contact side into planar panels.
+            // The other five rectangles leave precisely this perimeter.
+            // Every internal cut cancels by opposite edge incidence, so
+            // the panels together wind once over the whole rectangle,
+            // even when a cut is slanted or an edge subdivided.
+            if wire.edges().len() < 3
+                || !wire.edges().iter().all(|oe| {
+                    let Ok(edge) = topo.edge(oe.edge()) else {
+                        return false;
+                    };
+                    matches!(edge.curve(), EdgeCurve::Line)
+                        && edge.strict_domain().is_ok()
+                        && topo
+                            .vertex(oe.oriented_start(edge))
+                            .is_ok_and(|p| p.point().0[i] == level)
+                })
+            {
+                return false;
+            }
+        } else if repeated || !rectangle(topo, wire.edges(), bounds, [i, u, v], level) {
             return false;
         }
     }
-    true
+    seen.into_iter().flatten().all(|present| present)
 }
 
 // A boolean can split either end of the shared interval. Require every

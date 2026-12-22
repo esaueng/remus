@@ -3421,3 +3421,182 @@ fn coil_band_without_its_certified_grid_fails_closed() {
         assert_eq!(read(&t, &faces), (true, 0), "{gap}");
     }
 }
+
+#[test]
+fn betti_cylinder_generators_need_exact_support_and_common_height() {
+    use crate::primitives::{make_box, make_cylinder};
+    for s in [0.125, 1., 128.] {
+        for offset in [0., 1024. * s] {
+            for block in [true, false] {
+                // The cross sections are a radius-two disk or a rectangle
+                // ending at x=2, and a unit disk. The contact is over [1,5].
+                for (x, y, z, joins) in [
+                    (3., 0., 1., true),
+                    (-3., 0., 1., true),
+                    (3., 0., 6., false), // only one end point
+                    (3., 0., 7., false),
+                    (3., 3., 1., false), // misses the support in the other direction
+                    (2.875, 0., 1., false),
+                    (0., 0., 1., false),
+                ] {
+                    let mut t = Topology::new();
+                    let a = if block {
+                        let a = make_box(&mut t, 4. * s, 4. * s, 6. * s).unwrap();
+                        placed(&mut t, a, [offset - 2. * s, offset - 2. * s, offset]);
+                        a
+                    } else {
+                        let a = make_cylinder(&mut t, 2. * s, 6. * s).unwrap();
+                        placed(&mut t, a, [offset; 3]);
+                        a
+                    };
+                    let b = make_cylinder(&mut t, s, 4. * s).unwrap();
+                    placed(&mut t, b, [offset + x * s, offset + y * s, offset + z * s]);
+                    for (first, second) in [(a, b), (b, a)] {
+                        let body = assembled(&mut t, first, second);
+                        if joins {
+                            assert_eq!(solid_betti_numbers(&t, body).unwrap(), [1, 0, 0]);
+                        } else {
+                            unsupported(&t, body);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn betti_cylinder_rejects_rounded_tangencies_and_bad_rims() {
+    use crate::primitives::{make_box, make_cylinder};
+    for block in [true, false] {
+        // Both candidate sums 2 + r round to 3. Put the radial
+        // seam on the other axis so its vertex is represented exactly.
+        for r in [1.0_f64.next_down(), 1., 1.0_f64.next_up()] {
+            let mut t = Topology::new();
+            let a = if block {
+                let a = make_box(&mut t, 4., 4., 6.).unwrap();
+                placed(&mut t, a, [-2., -2., 0.]);
+                a
+            } else {
+                make_cylinder(&mut t, 2., 6.).unwrap()
+            };
+            let b = make_cylinder(&mut t, r, 4.).unwrap();
+            placed(&mut t, b, [0., 3., 1.]);
+            let ab = assembled(&mut t, a, b);
+            let ba = assembled(&mut t, b, a);
+            if r.to_bits() == 1.0_f64.to_bits() {
+                for body in [ab, ba] {
+                    assert_eq!(solid_betti_numbers(&t, body).unwrap(), [1, 0, 0]);
+                }
+                let face = explorer::solid_faces(&t, b).unwrap()[0];
+                let wire = t.face(face).unwrap().outer_wire();
+                let rim = t.wire(wire).unwrap().edges()[0].edge();
+                t.edge_mut(rim)
+                    .unwrap()
+                    .set_trim(Some((0., std::f64::consts::PI)));
+            }
+            for body in [ab, ba] {
+                unsupported(&t, body);
+            }
+        }
+    }
+}
+
+#[test]
+fn betti_cylinder_on_a_split_supporting_side() {
+    use crate::boolean::{BooleanOp, boolean_with_context};
+    use crate::primitives::{make_box, make_cylinder};
+    use remus_math::context::{FallbackPolicy, OperationContext};
+    for reverse in [false, true] {
+        let mut t = Topology::new();
+        let a = make_box(&mut t, 2., 4., 6.).unwrap();
+        let b = make_cylinder(&mut t, 1., 4.).unwrap();
+        placed(&mut t, b, [3., 2., 1.]);
+        let (a, b) = if reverse { (b, a) } else { (a, b) };
+        let mut ctx = OperationContext::new().with_touching_results(true);
+        ctx.fallback = FallbackPolicy::ExactOnly;
+        let union = boolean_with_context(&mut t, BooleanOp::Fuse, a, b, &ctx)
+            .unwrap()
+            .solid;
+        // The generator (2, 2, z), 1 <= z <= 5, lies in the x=2 side.
+        assert_eq!(solid_betti_numbers(&t, union).unwrap(), [1, 0, 0]);
+        let panels: Vec<_> = explorer::solid_faces(&t, union)
+            .unwrap()
+            .into_iter()
+            .filter(|&id| {
+                matches!(
+                    t.face(id).unwrap().surface(),
+                    FaceSurface::Plane { normal, .. } if *normal == Vec3::new(1., 0., 0.)
+                )
+            })
+            .collect();
+        assert!(panels.len() > 1);
+        // The same vertices and boundary, but one panel no longer
+        // lies on the supporting plane.
+        t.face_mut(panels[0])
+            .unwrap()
+            .set_surface(FaceSurface::Plane {
+                normal: Vec3::new(1., 0., 0.),
+                d: 2.0_f64.next_up(),
+            });
+        unsupported(&t, union);
+    }
+}
+
+#[test]
+fn betti_parallel_cylinders_with_a_subdivided_seam() {
+    use crate::boolean::{BooleanOp, boolean_with_context};
+    use crate::primitives::make_cylinder;
+    use remus_math::context::{FallbackPolicy, OperationContext};
+    for reverse in [false, true] {
+        let mut t = Topology::new();
+        let a = make_cylinder(&mut t, 2., 6.).unwrap();
+        let b = make_cylinder(&mut t, 1., 4.).unwrap();
+        placed(&mut t, b, [3., 0., 1.]);
+        let (a, b) = if reverse { (b, a) } else { (a, b) };
+        let mut ctx = OperationContext::new().with_touching_results(true);
+        ctx.fallback = FallbackPolicy::ExactOnly;
+        let union = boolean_with_context(&mut t, BooleanOp::Fuse, a, b, &ctx)
+            .unwrap()
+            .solid;
+        assert_eq!(solid_betti_numbers(&t, union).unwrap(), [1, 0, 0]);
+        let seam = explorer::solid_faces(&t, union)
+            .unwrap()
+            .into_iter()
+            .map(|id| t.wire(t.face(id).unwrap().outer_wire()).unwrap())
+            .find(|wire| wire.edges().len() > 4)
+            .unwrap()
+            .edges()[1];
+        let v = seam.oriented_end(t.edge(seam.edge()).unwrap());
+        // The ends still match both rims, but the seam bends off the wall.
+        t.vertex_mut(v)
+            .unwrap()
+            .set_point(Point3::new(2., 0.125, 1.));
+        unsupported(&t, union);
+    }
+}
+
+#[test]
+fn betti_cylinder_certificate_does_not_assign_voids_or_combine_contacts() {
+    use crate::primitives::{make_box, make_cylinder, make_sphere};
+    let mut t = Topology::new();
+    let wall = make_box(&mut t, 4., 4., 4.).unwrap();
+    let rod = make_cylinder(&mut t, 1., 2.).unwrap();
+    placed(&mut t, rod, [5., 2., 1.]);
+    let void = make_sphere(&mut t, 1., 8).unwrap();
+    placed(&mut t, void, [2.; 3]);
+    let cavity = t.solid(void).unwrap().outer_shell();
+    for id in t.shell(cavity).unwrap().faces().to_vec() {
+        t.face_mut(id).unwrap().set_reversed(true);
+    }
+    let other = make_cylinder(&mut t, 1., 2.).unwrap();
+    placed(&mut t, other, [-1., 2., 1.]);
+    for (a, b) in [(wall, rod), (rod, wall)] {
+        let body = assembled(&mut t, a, b);
+        assert_eq!(solid_betti_numbers(&t, body).unwrap(), [1, 0, 0]);
+        let three = assembled(&mut t, body, other);
+        unsupported(&t, three);
+        t.solid_mut(body).unwrap().add_inner_shell(cavity);
+        unsupported(&t, body);
+    }
+}
