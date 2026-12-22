@@ -305,38 +305,6 @@ fn carrier(surface: &FaceSurface) -> Option<FaceSurface> {
     }
 }
 
-/// How far `p` lies from `surface`.
-fn off(surface: &FaceSurface, p: Point3) -> f64 {
-    if let FaceSurface::Plane { normal, d } = surface {
-        return (along(p, *normal) - d).abs() / normal.length();
-    }
-    surface
-        .project_point(p)
-        .and_then(|(u, v)| surface.evaluate(u, v))
-        .map_or(f64::INFINITY, |on| (on - p).length())
-}
-
-/// Whether the boundary of `face` lies on `surface` to [`TIE`], looked at in
-/// [`BOUNDARY_SAMPLES`] steps along each edge.
-fn lies_on(topo: &Topology, face: FaceId, surface: &FaceSurface) -> Result<bool, Refusal> {
-    let face = topo.face(face).map_err(refuse)?;
-    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
-        for used in topo.wire(wire).map_err(refuse)?.edges() {
-            let edge = topo.edge(used.edge()).map_err(refuse)?;
-            let p0 = topo.vertex(edge.start()).map_err(refuse)?.point();
-            let p1 = topo.vertex(edge.end()).map_err(refuse)?.point();
-            let (t0, t1) = edge.domain_with_endpoints(p0, p1);
-            for i in 0..=BOUNDARY_SAMPLES {
-                let t = (t1 - t0).mul_add(f64::from(i) / f64::from(BOUNDARY_SAMPLES), t0);
-                if off(surface, edge.curve().evaluate_with_endpoints(t, p0, p1)) > TIE {
-                    return Ok(false);
-                }
-            }
-        }
-    }
-    Ok(true)
-}
-
 /// Whether two surfaces are both cylinders or cones, turned about one axis.
 fn coaxial(a: &FaceSurface, b: &FaceSurface) -> bool {
     let axis = |surface: &FaceSurface| match surface {
@@ -354,12 +322,74 @@ fn coaxial(a: &FaceSurface, b: &FaceSurface) -> bool {
 struct Lying {
     face: FaceId,
     carrier: Option<FaceSurface>,
+    /// Its first vertex in space, from which a plane is measured. Where Remus
+    /// measures it from depends on where the outline starts, and with it the
+    /// rounding.
+    corner: Point3,
 }
 
 impl Lying {
     fn read(topo: &Topology, face: FaceId) -> Result<Self, Refusal> {
-        let carrier = carrier(topo.face(face).map_err(refuse)?.surface());
-        Ok(Self { face, carrier })
+        let lying = topo.face(face).map_err(refuse)?;
+        let mut corner: Option<Point3> = None;
+        for wire in std::iter::once(lying.outer_wire()).chain(lying.inner_wires().iter().copied()) {
+            for used in topo.wire(wire).map_err(refuse)?.edges() {
+                // Both ends, since an edge may be used against its direction.
+                let edge = topo.edge(used.edge()).map_err(refuse)?;
+                for end in [edge.start(), edge.end()] {
+                    let p = topo.vertex(end).map_err(refuse)?.point();
+                    if corner.is_none_or(|first| in_order(p, first).is_lt()) {
+                        corner = Some(p);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            face,
+            carrier: carrier(lying.surface()),
+            // Only a closed surface could have no edges, and no plane is one.
+            corner: corner.unwrap_or(Point3::new(0.0, 0.0, 0.0)),
+        })
+    }
+
+    /// How far `p` lies from `carrier`, the surface of this face.
+    fn off(&self, carrier: &FaceSurface, p: Point3) -> f64 {
+        if let FaceSurface::Plane { normal, .. } = carrier {
+            return (p - self.corner).dot(*normal).abs() / normal.length();
+        }
+        carrier
+            .project_point(p)
+            .and_then(|(u, v)| carrier.evaluate(u, v))
+            .map_or(f64::INFINITY, |on| (on - p).length())
+    }
+
+    /// Whether the boundary of `face` lies on `carrier`, the surface of this
+    /// one, to [`TIE`]. A straight edge lies on a plane when its ends do; any
+    /// other is looked at in [`BOUNDARY_SAMPLES`] steps.
+    fn bears(&self, topo: &Topology, carrier: &FaceSurface, face: FaceId) -> Result<bool, Refusal> {
+        let flat = matches!(carrier, FaceSurface::Plane { .. });
+        let on = |p: Point3| self.off(carrier, p) <= TIE;
+        let face = topo.face(face).map_err(refuse)?;
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            for used in topo.wire(wire).map_err(refuse)?.edges() {
+                let edge = topo.edge(used.edge()).map_err(refuse)?;
+                let p0 = topo.vertex(edge.start()).map_err(refuse)?.point();
+                let p1 = topo.vertex(edge.end()).map_err(refuse)?.point();
+                let held = if flat && matches!(edge.curve(), EdgeCurve::Line) {
+                    on(p0) && on(p1)
+                } else {
+                    let (t0, t1) = edge.domain_with_endpoints(p0, p1);
+                    (0..=BOUNDARY_SAMPLES).all(|i| {
+                        let t = (t1 - t0).mul_add(f64::from(i) / f64::from(BOUNDARY_SAMPLES), t0);
+                        on(edge.curve().evaluate_with_endpoints(t, p0, p1))
+                    })
+                };
+                if !held {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Whether the surface of this face holds `other` to [`TIE`].
@@ -384,7 +414,7 @@ impl Lying {
             (FaceSurface::Plane { .. }, FaceSurface::Plane { .. })
         );
         let alike = planes || coaxial(a, b) || surfaces_equivalent(a, b, &SAME_SURFACE);
-        Ok(alike && lies_on(topo, other.face, a)?)
+        Ok(alike && self.bears(topo, a, other.face)?)
     }
 }
 
@@ -771,10 +801,12 @@ fn directions(topo: &Topology, pieces: &[Piece], members: &[usize]) -> Result<Ve
     if members.len() == 1 {
         return Ok(runs);
     }
-    let open: Vec<Point3> = ends
+    let mut open: Vec<Point3> = ends
         .values()
         .filter_map(|&(count, point)| (count == 1).then_some(point))
         .collect();
+    // From the same end wherever the outline starts, for the same rounding.
+    open.sort_by(|&a, &b| in_order(a, b));
     if let [a, b] = open[..] {
         let whole = (b - a).normalize().map_err(refuse)?;
         let on_it = |&(_, p): &(usize, Point3)| (p - a).cross(whole).length() <= TIE;

@@ -38,6 +38,11 @@ lupabench's `docs/protocol.md`.
   not, the edge is named if every piece runs along the direction, passed
   over if neither a piece nor that line does, and otherwise the selector is
   refused.
+- **At a limit**, a part that differs from one of these limits by no more
+  than double-precision rounding can fall on either side of it. In a tilted
+  sketch frame the same part can then be read differently when its outline is
+  written from another start or the other way round, since Remus rounds the
+  direction of a wall differently.
 - **Fillet** calls `fillet_cascade`. Where two runs meet beside an edge that
   stays sharp, the format has both run on until they meet, so
   `fillet_mitered` is called instead. A fillet that Remus would run on past

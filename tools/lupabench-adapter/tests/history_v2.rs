@@ -622,6 +622,42 @@ fn an_edge_in_pieces_is_parallel_to_what_all_of_it_is_parallel_to() {
 }
 
 #[test]
+fn a_bend_at_the_limit_reads_the_same_from_every_start() {
+    // Walls whose pieces part by 1e-6 to the last digit. Whether that is one
+    // wall is for rounding to say, but not for where the outline starts.
+    let slanted = [
+        [0.0, -100.0],
+        [200.0, 150.0],
+        [200.0, 200.0],
+        [130.035_4, 130.035_401_414_213_57],
+        [130.0, 130.000_000_636_396_1],
+        [30.0, 30.000_000_636_396_102],
+        [0.0, 0.0],
+    ];
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    named_from_anywhere(
+        &slanted,
+        &json!({"type": "parallel", "direction": [half, half, 0]}),
+    );
+    let start = [[0.0, -40.0], [20.0, -20.0]];
+    for wall in [
+        [
+            [20.0, 1.057_130_575_560_676_6e-6],
+            [9.722_280_266_311_73, 0.0],
+            [0.0, 0.0],
+        ],
+        [
+            [20.0, 0.0],
+            [12.767_049_355_450_773, 0.0],
+            [0.0, 1.765_123_250_920_035e-6],
+        ],
+    ] {
+        let outline: Vec<[f64; 2]> = start.into_iter().chain(wall).collect();
+        named_from_anywhere(&outline, &through(wall[1][0], 0.0));
+    }
+}
+
+#[test]
 fn a_selector_in_doubt_is_not_hidden_by_others() {
     // The plate has walls of 100 and 40 with a piece of 6 on both. The two
     // points name both edges that could be the nearest.
