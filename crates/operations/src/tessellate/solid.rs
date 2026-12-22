@@ -2133,18 +2133,28 @@ fn build_boundary_plan(
                 let mut refined = Vec::with_capacity(existing_gids_vec.len() + insertions.len());
                 let mut contacts = insertions.into_iter().peekable();
                 for (i, &gid) in existing_gids_vec.iter().enumerate() {
-                    let place = params[i].map_or_else(
-                        || {
-                            let pos = plan.merged.positions[gid as usize];
-                            let offset = progress(circle.project(pos));
-                            ends.place(offset, pos).unwrap_or((offset, 0.0))
-                        },
-                        |t| ((t - start).abs(), 0.0),
-                    );
+                    let pos = plan.merged.positions[gid as usize];
+                    let angle = params[i].unwrap_or_else(|| circle.project(pos));
+                    let offset = if params[i].is_some() {
+                        (angle - start).abs()
+                    } else {
+                        let offset = progress(angle);
+                        ends.place(offset, pos).map_or(offset, |place| place.0)
+                    };
+                    // Within the rounding of their angles, only the
+                    // difference of the two points tells which comes first.
+                    // On a short arc of a huge circle that is every sample.
+                    let precedes = |at: f64, id: u32| {
+                        if (at - offset).abs() > 2.0 * ANGLE_ROUNDING {
+                            return at < offset;
+                        }
+                        let ahead = plan.merged.positions[id as usize] - pos;
+                        ahead.dot(circle.tangent(angle)) * span.signum() < 0.0
+                    };
                     // Nothing follows the end vertex.
                     let at_end = i > 0 && i + 1 == existing_gids_vec.len();
                     while let Some((_, id)) =
-                        contacts.next_if(|&(at, _)| at_end || compare_places(at, place).is_lt())
+                        contacts.next_if(|&((at, _), id)| at_end || precedes(at, id))
                     {
                         refined.push(id);
                     }
@@ -2175,6 +2185,9 @@ fn build_boundary_plan(
     Ok(plan)
 }
 
+/// How far the rounding of two projected angles can move their difference.
+const ANGLE_ROUNDING: f64 = 4.0 * f64::EPSILON * std::f64::consts::TAU;
+
 /// Where a point lies along an open arc: its angular progress from the
 /// start, then, where that rounds onto an end, its signed length from the
 /// end's vertex along the arc.
@@ -2201,9 +2214,8 @@ impl OpenArcEnds {
     /// point lies. The difference of two nearby points can.
     fn place(&self, offset: f64, pos: Point3) -> Option<ArcPlace> {
         use std::f64::consts::{PI, TAU};
-        let rounding = 4.0 * f64::EPSILON * TAU;
-        let at_start = offset <= rounding || offset >= TAU - rounding;
-        let at_end = (offset - self.span).abs() <= rounding;
+        let at_start = offset <= ANGLE_ROUNDING || offset >= TAU - ANGLE_ROUNDING;
+        let at_end = (offset - self.span).abs() <= ANGLE_ROUNDING;
         let past_start = (pos - self.start.0).dot(self.start.1);
         let past_end = (pos - self.end.0).dot(self.end.1);
         let (after, before) = (past_start > 0.0, past_end < 0.0);

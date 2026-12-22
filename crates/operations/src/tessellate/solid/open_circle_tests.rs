@@ -10,7 +10,9 @@ use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::explorer::solid_faces;
-use remus_topology::face::FaceId;
+use remus_topology::face::{Face, FaceId, FaceSurface};
+use remus_topology::shell::Shell;
+use remus_topology::solid::Solid;
 use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
 
@@ -254,6 +256,199 @@ fn places_beside_an_end_keep_their_order_along_the_arc() {
         let inside = [-1e-5, 2e-5, 6e-5].map(|s| arc.place(0., point(s)).is_some());
         assert_eq!(inside, [false, true, false]);
     }
+}
+
+/// The chain of the arc `edges[0]`, as positions from its start.
+fn arc_chain(t: &Topology, edges: &[usize], deflection: f64, scan: bool) -> Vec<Point3> {
+    let (plan, _) = with_fallback(Some(scan), || {
+        build_boundary_plan(
+            t,
+            &BTreeMap::<usize, Vec<FaceId>>::new(),
+            &[],
+            edges,
+            None,
+            deflection,
+            0.35,
+            false,
+            None,
+        )
+        .unwrap()
+    });
+    plan.ordered_chain(edges[0], true)
+        .unwrap()
+        .iter()
+        .map(|&i| plan.merged.positions[i as usize])
+        .collect()
+}
+
+/// An arc 0.0075 long on a circle of radius 5e12: every sample lies within
+/// the rounding of both ends' angles. A contact still goes between the two
+/// samples it lies between.
+#[test]
+fn a_contact_on_an_arc_shorter_than_its_rounding_keeps_its_order() {
+    for x in [1.5e-4, 1.1e-3, 3e-3, 6.2e-3, 7.4e-3] {
+        for flip in [false, true] {
+            for scan in [false, true] {
+                let mut t = Topology::new();
+                let c = far_circle(5e12);
+                let at = |x: f64| Point3::new(x, 0., 0.);
+                let [v, w, p, q] = [at(0.), at(0.0075), at(x), Point3::new(x, 0.5, 0.)]
+                    .map(|p| t.add_vertex(Vertex::new(p, 1e-7)));
+                let (v, w, trim) = if flip {
+                    (w, v, (SHORT_ARC, 0.))
+                } else {
+                    (v, w, (0., SHORT_ARC))
+                };
+                let mut arc = Edge::new(v, w, EdgeCurve::Circle(c));
+                arc.set_trim(Some(trim));
+                let arc = t.add_edge(arc).index();
+                let alone = arc_chain(&t, &[arc], 1e-4, scan);
+                assert!(alone.len() > 2, "the arc has no interior sample");
+                let spur = t.add_edge(Edge::new(p, q, EdgeCurve::Line)).index();
+                let chain = arc_chain(&t, &[arc, spur], 1e-4, scan);
+                assert_eq!(chain.len(), alone.len() + 1);
+                assert!(chain.contains(&at(x)));
+                for pair in chain.windows(2) {
+                    assert!((pair[1].x() > pair[0].x()) != flip, "{x} {flip}: {chain:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A contact 2e-6 to 3e-4 before or after an interior sample of an arc 100
+/// long at radius 5e10, the trim plain or lifted by whole turns, where a
+/// parameter resolves 4e-5. It goes on the side of the sample it lies on.
+#[test]
+fn a_contact_beside_an_interior_sample_stays_on_its_side() {
+    use std::f64::consts::TAU;
+    let c = far_circle(5e10);
+    for lift in [0., TAU, -TAU, 3. * TAU] {
+        for (start, end) in [(lift, lift + 2e-9), (lift + 2e-9, lift)] {
+            for gap in [-3e-4, -5e-5, -2e-5, -2e-6, 2e-6, 2e-5, 5e-5, 3e-4] {
+                let mut t = Topology::new();
+                let [v, w] = [start, end].map(|u| t.add_vertex(Vertex::new(c.evaluate(u), 1e-7)));
+                let mut arc = Edge::new(v, w, EdgeCurve::Circle(c.clone()));
+                arc.set_trim(Some((start, end)));
+                let arc = t.add_edge(arc).index();
+                let alone = arc_chain(&t, &[arc], 1e-4, false);
+                let k = alone.len() / 2;
+                assert!(k > 0 && k + 1 < alone.len());
+                let contact = alone[k] + Vec3::new(gap * (end - start).signum(), 0., 0.);
+                let [p, q] = [contact, contact + Vec3::new(0., 0.5, 0.)]
+                    .map(|p| t.add_vertex(Vertex::new(p, 1e-7)));
+                let spur = t.add_edge(Edge::new(p, q, EdgeCurve::Line)).index();
+                for scan in [false, true] {
+                    let chain = arc_chain(&t, &[arc, spur], 1e-4, scan);
+                    assert_eq!(chain.len(), alone.len() + 1);
+                    let at = chain.iter().position(|&q| q == contact).unwrap();
+                    let expected = if gap < 0. { k } else { k + 1 };
+                    assert_eq!(at, expected, "{start}..{end} gap {gap}");
+                }
+            }
+        }
+    }
+}
+
+/// The angle of an arc 0.0075 long at radius 5e12.
+const SHORT_ARC: f64 = 1.5e-15;
+
+/// A circle running along +X through the origin at parameter zero.
+fn far_circle(radius: f64) -> Circle3D {
+    Circle3D::with_axes(
+        Point3::new(0., -radius, 0.),
+        Vec3::new(0., 0., -1.),
+        radius,
+        Vec3::new(0., 1., 0.),
+        Vec3::new(1., 0., 0.),
+    )
+    .unwrap()
+}
+
+/// A box whose lower front edge is that arc, with a cavity whose lowest
+/// vertex lies 2e-7 above it, before the arc's first interior sample.
+/// The vertex is a contact of the arc and the display mesh stays closed.
+#[test]
+fn a_contact_on_a_very_short_arc_leaves_the_display_mesh_closed() {
+    let mut t = Topology::new();
+    let solid = crate::primitives::make_box(&mut t, 0.0075, 1., 1.).unwrap();
+    let front = remus_topology::explorer::solid_edges(&t, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&e| {
+            let edge = t.edge(e).unwrap();
+            [edge.start(), edge.end()].iter().all(|&v| {
+                let p = t.vertex(v).unwrap().point();
+                p.y().abs() + p.z().abs() < 1e-12
+            })
+        })
+        .unwrap();
+    let forward = t
+        .vertex(t.edge(front).unwrap().start())
+        .unwrap()
+        .point()
+        .x()
+        < 1e-3;
+    let edge = t.edge_mut(front).unwrap();
+    edge.set_curve(EdgeCurve::Circle(far_circle(5e12)));
+    edge.set_trim(Some(if forward {
+        (0., SHORT_ARC)
+    } else {
+        (SHORT_ARC, 0.)
+    }));
+
+    let p = Point3::new(1.5e-4, 1e-9, 2e-7);
+    let s = 3e-5;
+    let corners = [
+        p,
+        p + Vec3::new(-s, s, s),
+        p + Vec3::new(s, s, s),
+        p + Vec3::new(0., 2. * s, s),
+    ];
+    let ids = corners.map(|p| t.add_vertex(Vertex::new(p, 1e-7)));
+    let mut lines = BTreeMap::new();
+    let mut line = |t: &mut Topology, a: usize, b: usize| {
+        let key = (a.min(b), a.max(b));
+        let id = *lines
+            .entry(key)
+            .or_insert_with(|| t.add_edge(Edge::new(ids[key.0], ids[key.1], EdgeCurve::Line)));
+        OrientedEdge::new(id, a < b)
+    };
+    let centre = corners
+        .iter()
+        .fold(Vec3::new(0., 0., 0.), |sum, &q| sum + (q - p) * 0.25);
+    let mut faces = Vec::new();
+    for [a, b, c] in [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]] {
+        // Wind each face so its normal points into the cavity.
+        let normal = (corners[b] - corners[a]).cross(corners[c] - corners[a]);
+        let inward = (p + centre) - corners[a];
+        let ([a, b, c], normal) = if normal.dot(inward) > 0. {
+            ([a, b, c], normal)
+        } else {
+            ([a, c, b], -normal)
+        };
+        let normal = normal.normalize().unwrap();
+        let d = normal.dot(corners[a] - Point3::new(0., 0., 0.));
+        let edges = vec![line(&mut t, a, b), line(&mut t, b, c), line(&mut t, c, a)];
+        let wire = t.add_wire(Wire::new(edges, true).unwrap());
+        faces.push(t.add_face(Face::new(wire, vec![], FaceSurface::Plane { normal, d })));
+    }
+    let cavity = t.add_shell(Shell::new(faces).unwrap());
+    let outer = t.solid(solid).unwrap().outer_shell();
+    let solid = t.add_solid(Solid::new(outer, vec![cavity]));
+    assert!(
+        crate::validate::validate_solid(&t, solid)
+            .unwrap()
+            .is_valid()
+    );
+    let volume = 0.0075
+        - (corners[1] - p)
+            .cross(corners[2] - p)
+            .dot(corners[3] - p)
+            .abs()
+            / 6.;
+    let audit = audit_display_mesh(&t, solid, 1e-4, 0.35);
+    assert!(audit.sound(1e-4, volume), "{audit:?}");
 }
 
 /// Split a cylinder's top circle at a non-diametric point. Its wall and
