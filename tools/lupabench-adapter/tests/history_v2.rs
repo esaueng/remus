@@ -433,6 +433,13 @@ fn walls_are_one_face_only_as_far_as_they_lie_on_one_surface() {
     };
     assert_eq!(stage, "select");
     assert!(reason.contains("ambiguous"), "{reason}");
+    // A piece 10 long that is off the wall by no more than 8e-7 is part of it.
+    let (edges, _) = named(
+        &json!([extrude(&split_wall(10.0, 100.000_015), "new", 0.0, 10.0)]),
+        &json!({"type": "through", "point": [10, 100, 10]}),
+    )
+    .unwrap();
+    assert_eq!(edges.len(), 2);
 }
 
 /// `outer` extruded by 10 on a plane at `origin`, turned to `x`, `y`, `z`.
@@ -456,22 +463,24 @@ fn split_wall(at: f64, end: f64) -> Value {
 
 const SQUARE: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
-/// The axes turned by 0.1 about `x` and then `z`.
+/// The axes turned by 0.2 about `x` and then by 0.7 about `z`.
 fn leaning() -> [[f64; 3]; 3] {
-    let (sin, cos) = 0.1_f64.sin_cos();
+    let ((sb, cb), (sa, ca)) = (0.2_f64.sin_cos(), 0.7_f64.sin_cos());
     [
-        [cos, sin, 0.0],
-        [-sin * cos, cos * cos, sin],
-        [sin * sin, -cos * sin, cos],
+        [ca, sa, 0.0],
+        [-sa * cb, ca * cb, sb],
+        [sa * sb, -ca * sb, cb],
     ]
 }
 
 #[test]
 fn a_flat_wall_far_from_the_origin_is_still_one_face() {
     // Close to 1 km out along every axis, however short one of its pieces.
-    let origin = [812_345.678, -912_345.678, 712_345.678];
+    // The direction of one 2e-3 long is only good to 1e-7 there, 2e-5 across
+    // the other.
+    let origin = [999_700.123_4, -999_700.567_8, 999_700.9];
     let [x, y, z] = leaning();
-    for at in [100.0_f64, 190.0, 10.0, 0.2] {
+    for at in [100.0_f64, 10.0, 0.2, 0.002, 199.998] {
         let point: Vec<f64> = (0..3)
             .map(|k| 10.0_f64.mul_add(z[k], at.mul_add(x[k], 100.0_f64.mul_add(y[k], origin[k]))))
             .collect();
@@ -482,6 +491,42 @@ fn a_flat_wall_far_from_the_origin_is_still_one_face() {
         .unwrap();
         assert_eq!(edges.len(), 2, "{at}");
         assert!((length - 200.0).abs() < 1e-8, "{at}: {length}");
+    }
+}
+
+#[test]
+fn a_slanted_wall_turned_in_two_pieces_is_one_face() {
+    // A cone by its generator, 130 long with a point near its foot, turned
+    // by 2 rad 900 m out. The start cap has the generator for an edge. Then
+    // the same with the short piece's foot off the line of the long one.
+    let origin = [900_000.123, -900_000.456, 900_000.789];
+    for (short, off, pieces) in [
+        (50.0, 0.0, Some(2)),
+        (0.002, 0.0, Some(2)),
+        (0.000_1, 0.0, Some(2)),
+        (50.0, 5e-7, Some(2)),
+        (50.0, 5e-6, None),
+        (0.002, 5e-6, None),
+    ] {
+        let along: f64 = short / 130.0;
+        let at = [50.0_f64.mul_add(-along, 100.0), 120.0 * along];
+        let foot = [100.0 + off * 12.0 / 13.0, off * 5.0 / 13.0];
+        let outline = polygon(&[[20.0, 0.0], foot, at, [50.0, 120.0], [20.0, 120.0]]);
+        let mut part = revolve(&[outline], "new", 0.0, 2.0);
+        part["axis"]["origin"] = json!(origin);
+        part["profiles"][0]["frame"]["origin"] = json!(origin);
+        let point = [origin[0] + at[0], origin[1], origin[2] + at[1]];
+        let found = named(&json!([part]), &json!({"type": "through", "point": point}));
+        match (found, pieces) {
+            (Ok((edges, length)), Some(pieces)) => {
+                assert_eq!(edges.len(), pieces, "{short} {off}");
+                assert!((length - 130.0).abs() < 1e-8, "{short} {off}: {length}");
+            }
+            (Err(Refusal::Refused { reason, .. }), None) => {
+                assert!(reason.contains("ambiguous"), "{short} {off}: {reason}");
+            }
+            (found, _) => panic!("{short} {off}: {found:?}"),
+        }
     }
 }
 
@@ -503,7 +548,7 @@ fn a_bend_is_no_less_a_bend_far_from_the_origin() {
         {"type": "line", "start": ends[0], "end": ends[1]}]});
     let shapes = [
         (split_wall(100.0, 100.000_005), [100.0, 100.0]),
-        (split_wall(10.0, 100.000_015), [10.0, 100.0]),
+        (split_wall(10.0, 100.000_04), [10.0, 100.0]),
         (round, [0.0, 0.0]),
     ];
     for (outer, at) in &shapes {
@@ -542,6 +587,17 @@ fn a_body_too_far_out_to_tell_its_faces_apart_is_refused() {
         assert_eq!(stage, "select");
         assert!(reason.contains("from the origin"), "{origin:?}: {reason}");
     }
+    // A rim that crosses the limit between its ends and its quarters.
+    let turned = [
+        [0.5_f64.sqrt(), 0.5_f64.sqrt(), 0.0],
+        [-0.5_f64.sqrt(), 0.5_f64.sqrt(), 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let rod = placed(&circle(0.0, 0.0, 100.0), [999_910.0, 0.0, 0.0], turned);
+    let Err(Refusal::Refused { reason, .. }) = named(&rod, &all) else {
+        panic!("a rim past the limit was named")
+    };
+    assert!(reason.contains("from the origin"), "{reason}");
     // Just inside, and with nothing to name, it is as good as any other.
     let inside = placed(&block, [999_980.0, 0.0, 0.0], SQUARE);
     assert_eq!(named(&inside, &all).unwrap().0.len(), 12);

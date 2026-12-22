@@ -268,6 +268,21 @@ fn face_box(topo: &Topology, solid: SolidId, b: &mut Aabb) -> Result<(), String>
     Ok(())
 }
 
+/// The box of a solid.
+///
+/// # Errors
+///
+/// The reason when Remus cannot read the solid.
+pub fn solid_box(topo: &Topology, solid: SolidId) -> Result<Aabb, String> {
+    let mut b = Aabb {
+        min: [f64::INFINITY; 3],
+        max: [f64::NEG_INFINITY; 3],
+    };
+    edge_box(topo, solid, &mut b)?;
+    face_box(topo, solid, &mut b)?;
+    Ok(b)
+}
+
 const fn kind(surface: &FaceSurface) -> &'static str {
     match surface {
         FaceSurface::Plane { .. } => "plane",

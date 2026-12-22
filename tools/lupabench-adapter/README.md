@@ -24,12 +24,13 @@ lupabench's `docs/protocol.md`.
   `remus_operations::revolve::revolve` from there.
 - **Edges** are named by geometry (`src/select.rs`), read as the format
   describes the body and not as Remus stores it: adjoining faces on one
-  surface count as one face, and adjoining edges between the same two faces
-  as one edge. Only edges more than 0.1 rad from smooth can be named. A
-  selector that names nothing, or that another kernel could read
-  differently, is refused. So is any selector on a body that reaches more
-  than 1 km from the origin along an axis: much farther out, rounding makes
-  a flat wall and a slightly bent one the same.
+  surface count as one face (when the surface of one of them holds both to
+  1e-6 mm), and adjoining edges between the same two faces as one edge.
+  Only edges more than 0.1 rad from smooth can be named. A selector that
+  names nothing, or that another kernel could read differently, is refused.
+  So is any selector on a body that reaches more than 1 km from the origin
+  along an axis: much farther out, rounding makes a flat wall and a slightly
+  bent one the same.
 - **Fillet** calls `fillet_cascade`. Where two runs meet beside an edge that
   stays sharp, the format has both run on until they meet, so
   `fillet_mitered` is called instead. A fillet that Remus would run on past

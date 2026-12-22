@@ -38,6 +38,7 @@ use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::VertexId;
 
+use crate::measure::solid_box;
 use crate::protocol::{EdgeSelector, P3};
 use crate::replay::{Refusal, SKETCH_TOLERANCE};
 
@@ -59,10 +60,9 @@ const SAME_SURFACE: Tolerance = Tolerance {
     relative: 1e-10,
 };
 /// How far from the origin a body may reach along any axis for its faces to
-/// be told apart, millimetres. Up to here the rounding of its coordinates
-/// stays below [`TIE`] even where a face is carried on to a thousand times
-/// its width. Far beyond, a flat wall and a slightly bent one can have the
-/// same coordinates.
+/// be told apart, millimetres. Up to here its coordinates are rounded by far
+/// less than [`TIE`]. Far beyond, a flat wall and a slightly bent one can
+/// have the same coordinates.
 const REACH: f64 = 1e6;
 /// Steps along each edge of a face when asking whether it lies on another
 /// face's surface.
@@ -334,12 +334,33 @@ fn lies_on(topo: &Topology, face: FaceId, surface: &FaceSurface) -> Result<bool,
     Ok(true)
 }
 
+/// Whether two surfaces are both cylinders or cones, turned about one axis.
+fn coaxial(a: &FaceSurface, b: &FaceSurface) -> bool {
+    let axis = |surface: &FaceSurface| match surface {
+        FaceSurface::Cylinder(c) => Some((c.origin(), c.axis())),
+        FaceSurface::Cone(c) => Some((c.apex(), c.axis())),
+        _ => None,
+    };
+    let (Some((p, d)), Some((q, e))) = (axis(a), axis(b)) else {
+        return false;
+    };
+    d.dot(e).abs() > 1.0 - SAME_SURFACE.angular && (q - p).cross(d).length() < SAME_SURFACE.linear
+}
+
 /// Whether two faces that share the point `p` lie on one surface, facing the
-/// same way. Nearly the same is not enough: two walls that bend by less than
-/// can be measured at the edge between them still part further along, so each
-/// face must lie on the other's surface as far as it reaches.
+/// same way.
+///
+/// That is whether the surface of one of them holds the boundary of the other
+/// to [`TIE`]. Their directions at `p` would not tell, since two walls that
+/// bend by less than can be measured there still part further along. The
+/// surface of either will do, because that of a very short piece says little
+/// about a long one.
+///
+/// Two planes that differ, or two cylinders or cones about one axis, meet in
+/// no more than a line or a circle, so one that holds the boundary of a face
+/// holds the face. Any other two surfaces must be equal to begin with.
 fn one_surface(topo: &Topology, a: FaceId, b: FaceId, p: Point3) -> Result<bool, Refusal> {
-    if angle(outward(topo, a, p)?, outward(topo, b, p)?) > PARALLEL {
+    if angle(outward(topo, a, p)?, outward(topo, b, p)?) > SMOOTH_ANGLE {
         return Ok(false);
     }
     let (sa, sb) = (
@@ -354,11 +375,12 @@ fn one_surface(topo: &Topology, a: FaceId, b: FaceId, p: Point3) -> Result<bool,
     let (Some(sa), Some(sb)) = (carrier(sa), carrier(sb)) else {
         return Ok(false);
     };
-    let alike = match (&sa, &sb) {
-        (FaceSurface::Plane { .. }, FaceSurface::Plane { .. }) => true,
-        _ => surfaces_equivalent(&sa, &sb, &SAME_SURFACE),
-    };
-    Ok(alike && lies_on(topo, a, &sb)? && lies_on(topo, b, &sa)?)
+    let planes = matches!(
+        (&sa, &sb),
+        (FaceSurface::Plane { .. }, FaceSurface::Plane { .. })
+    );
+    let alike = planes || coaxial(&sa, &sb) || surfaces_equivalent(&sa, &sb, &SAME_SURFACE);
+    Ok(alike && (lies_on(topo, a, &sb)? || lies_on(topo, b, &sa)?))
 }
 
 /// One sharp edge: the pieces the kernel keeps it in.
@@ -398,14 +420,6 @@ impl Body {
         let mut same_surface = Sets::new(faces.len());
         for id in solid_edges(topo, solid).map_err(refuse)? {
             let piece = Piece::read(topo, id)?;
-            for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
-                let p = piece.at(topo, fraction)?;
-                if [p.x(), p.y(), p.z()].iter().any(|c| c.abs() > REACH) {
-                    return Err(refuse(format!(
-                        "the body reaches more than {REACH} mm from the origin, too far to tell its faces apart"
-                    )));
-                }
-            }
             // A pole or apex kept as an edge has no length and no middle.
             if piece.length <= SKETCH_TOLERANCE {
                 continue;
@@ -762,6 +776,12 @@ pub fn select(
 ) -> Result<Selection, Refusal> {
     if selectors.is_empty() {
         return Err(refuse("no edges are selected"));
+    }
+    let reach = solid_box(topo, solid).map_err(refuse)?;
+    if reach.min.iter().chain(&reach.max).any(|c| c.abs() > REACH) {
+        return Err(refuse(format!(
+            "the body reaches more than {REACH} mm from the origin, too far to tell its faces apart"
+        )));
     }
     let body = Body::read(topo, solid)?;
     let mut chosen = BTreeSet::new();
