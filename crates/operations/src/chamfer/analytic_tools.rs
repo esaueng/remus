@@ -48,6 +48,134 @@ struct Tool {
     plane: Option<(Point3, Vec3)>,
     /// For a prism extended past its edge's ends: what it may remove.
     reach: Option<Reach>,
+    /// For a chip that is filled in: how it was swept.
+    sweep: Option<Sweep>,
+}
+
+/// The triangle a cutter is swept from, and its path along the edge.
+///
+/// The cutter only has to supply the chip between the edge and the bevel. Its
+/// third corner lies one setback behind the edge, so that its other two sides
+/// meet no face along a shared carrier. Where the chip is filled in, those two
+/// sides have to stay inside the body, and behind the floor of a blind hole
+/// thinner than the setback they come out below the part. Such a cut is kept
+/// only when neither of them shows in the result, and is otherwise tried again
+/// with the corner nearer the edge ([`Self::DEPTHS`]).
+#[derive(Clone, Copy)]
+struct Sweep {
+    /// The start of the edge.
+    edge: Point3,
+    /// The corner behind it.
+    behind: Point3,
+    /// The bevel's two sides.
+    contacts: [Point3; 2],
+    path: Path,
+}
+
+#[derive(Clone, Copy)]
+enum Path {
+    /// About an axis through a point, by an angle.
+    Turn(Point3, Vec3, f64),
+    /// Along a direction, for a length.
+    Run(Vec3, f64),
+}
+
+impl Sweep {
+    /// How far behind the edge the corner is tried, in setbacks. At the last,
+    /// the bare chip, the two sides lie along the edge's own faces, which the
+    /// boolean joins less readily, and which it cannot where the chip also
+    /// lies against the one of the next arc of a split rim.
+    const DEPTHS: [f64; 5] = [1.0, 0.25, 0.0625, 0.015_625, 0.0];
+
+    /// The same sweep with its corner at `depth`.
+    fn at_depth(mut self, depth: f64) -> Self {
+        self.behind = self.edge + (self.behind - self.edge) * depth;
+        self
+    }
+
+    /// The cutter.
+    fn solid(&self, topo: &mut Topology) -> Result<SolidId, OperationsError> {
+        let [first, second] = self.contacts;
+        let along = match self.path {
+            Path::Turn(centre, axis, _) => axis.cross(self.edge - centre),
+            Path::Run(direction, _) => direction,
+        };
+        let profile = triangle_along(topo, self.behind, first, second, along)?;
+        match self.path {
+            Path::Turn(centre, axis, angle) => {
+                crate::revolve::revolve(topo, profile, centre, axis, angle)
+            }
+            Path::Run(direction, length) => {
+                crate::extrude::extrude(topo, profile, direction, length)
+            }
+        }
+    }
+
+    /// Whether two points are the same point of the triangle, each somewhere
+    /// along the path.
+    fn same_station(&self, a: Point3, b: Point3) -> bool {
+        let apart = match self.path {
+            Path::Turn(centre, axis, _) => {
+                let [a, b] = [a - centre, b - centre];
+                let radius = |v: Vec3| v.cross(axis).length();
+                (radius(a) - radius(b)).hypot(axis.dot(a) - axis.dot(b))
+            }
+            Path::Run(direction, _) => (a - b).cross(direction).length(),
+        };
+        apart <= Tolerance::new().linear
+    }
+
+    /// The faces of the cutter that [`Self::behind`] swept: neither the bevel,
+    /// which does not touch it, nor an end, which has all three corners.
+    fn sides(&self, topo: &Topology, cutter: SolidId) -> Result<Vec<FaceId>, OperationsError> {
+        let mut sides = Vec::new();
+        for face in solid_faces(topo, cutter)? {
+            let mut touches = [false; 3];
+            let data = topo.face(face)?;
+            for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied())
+            {
+                for oe in topo.wire(wire)?.edges() {
+                    let edge = topo.edge(oe.edge())?;
+                    for vertex in [edge.start(), edge.end()] {
+                        let point = topo.vertex(vertex)?.point();
+                        for (touches, corner) in touches.iter_mut().zip([
+                            self.behind,
+                            self.contacts[0],
+                            self.contacts[1],
+                        ]) {
+                            *touches |= self.same_station(point, corner);
+                        }
+                    }
+                }
+            }
+            if touches[0] && !(touches[1] && touches[2]) {
+                sides.push(face);
+            }
+        }
+        Ok(sides)
+    }
+
+    /// Whether the result shows either of the two sides behind the edge.
+    fn shows_a_side(
+        &self,
+        topo: &Topology,
+        cutter: SolidId,
+        cut: &Cut,
+    ) -> Result<bool, OperationsError> {
+        let sides = self.sides(topo, cutter)?;
+        for face in solid_faces(topo, cut.solid)? {
+            // A face with its source on record names it; one without can only
+            // be told by its carrier.
+            let shows = match cut.sources.get(&face.index()) {
+                Some(source) => sides.iter().any(|side| side.index() == *source),
+                None => sides.iter().any(|&side| same_carrier(topo, face, side)),
+            };
+            if shows {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// The material an extended prism cutter may take: the chip of its own edge.
@@ -219,7 +347,7 @@ fn apply_tools(
             continue;
         }
         let cut = match &tool.reach {
-            None => cut_with(topo, current, tool, tool.solid, &origins)?,
+            None => swept_cut(topo, current, tool, &origins)?,
             Some(reach) => reached_cut(topo, current, tool, reach, &origins)?,
         };
         origins = cut.origins;
@@ -265,6 +393,8 @@ struct Cut {
     origins: BTreeMap<usize, Origin>,
     /// Result faces with a face of the cutter as their exact source.
     from_tool: BTreeSet<usize>,
+    /// The face each result face came from, where one was recorded.
+    sources: BTreeMap<usize, usize>,
     /// Result faces no source was recorded for (the plain boolean route).
     unsourced: BTreeSet<usize>,
     /// Whether the exact-provenance route built it.
@@ -341,7 +471,11 @@ fn cut_with(
     let mut next = BTreeMap::new();
     let mut from_tool = BTreeSet::new();
     let mut unsourced = BTreeSet::new();
+    let mut recorded = BTreeMap::new();
     for (out, source) in sources {
+        if let Some(source) = source {
+            recorded.insert(out, source);
+        }
         let origin = match source {
             None => {
                 unsourced.insert(out);
@@ -366,9 +500,56 @@ fn cut_with(
         solid: result,
         origins: next,
         from_tool,
+        sources: recorded,
         unsourced,
         faithful,
     })
+}
+
+/// Apply a cutter, and where it fills an edge in, with its corner behind the
+/// edge as deep as it can lie with the two sides that meet there staying out
+/// of the result.
+fn swept_cut(
+    topo: &mut Topology,
+    current: SolidId,
+    tool: &Tool,
+    origins: &BTreeMap<usize, Origin>,
+) -> Result<Cut, OperationsError> {
+    let Some(sweep) = tool.sweep else {
+        return cut_with(topo, current, tool, tool.solid, origins);
+    };
+    let mut refusal = None;
+    for depth in Sweep::DEPTHS {
+        // Only a side that shows is a reason to move the corner. A cutter that
+        // cannot be joined at all is refused as it stands: something is in the
+        // way of the bevel, and trying it four more times only takes longer.
+        let mut showed = refusal.is_some();
+        let attempt = remus_topology::transaction::run_transacted(topo, |t| {
+            let sweep = sweep.at_depth(depth);
+            let cutter = if refusal.is_none() {
+                tool.solid
+            } else {
+                sweep.solid(t)?
+            };
+            let cut = cut_with(t, current, tool, cutter, origins)?;
+            if depth > 0.0 && sweep.shows_a_side(t, cutter, &cut)? {
+                showed = true;
+                return Err(super::unsupported(
+                    "the part is thinner behind the chamfered edge than the cutter",
+                ));
+            }
+            Ok(cut)
+        });
+        match attempt {
+            Ok(cut) => return Ok(cut),
+            Err(error) if showed => {
+                log::debug!("analytic cutter {depth} setbacks deep refused: {error}");
+                refusal = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(refusal.unwrap_or_else(|| super::unsupported("no analytic cutter was tried")))
 }
 
 /// Why a cut was not kept: it reached past its edge, or it failed.
@@ -1226,6 +1407,7 @@ fn make_tool(
         }
     }
     let mut reach = None;
+    let mut sweep = None;
     let tool_solid = match data.curve() {
         EdgeCurve::Line if surfaces.iter().all(FaceSurface::is_planar) => {
             let direction = (b - a).normalize()?;
@@ -1238,43 +1420,12 @@ fn make_tool(
                     frames.outward2,
                     direction,
                 )?;
-            let prism = |topo: &mut Topology, global: bool| {
-                let bounds = crate::measure::conservative_solid_bounding_box(topo, solid)?;
-                let extension = if global {
-                    (bounds.max - bounds.min).length()
-                } else {
-                    0.0
-                };
-                let shift = a - middle - direction * extension;
-                let first = contact[0] + shift;
-                let second = contact[1] + shift;
-                let (apex, first, second) = if global {
-                    // The other two profile sides and both prism caps stay
-                    // strictly outside the complete body bounds. Only the
-                    // bevel plane can intersect it; its contacts are inside
-                    // tool edges, avoiding coincident tool vertices at
-                    // earlier chamfers.
-                    let reach = 2.0 * extension;
-                    let factor = reach / distances[0].min(distances[1]);
-                    (
-                        a - direction * extension - frames.into1 * reach - frames.into2 * reach,
-                        first + (first - second) * factor,
-                        second + (second - first) * factor,
-                    )
-                } else {
-                    (
-                        a - frames.into1 * distances[0] - frames.into2 * distances[1],
-                        first,
-                        second,
-                    )
-                };
-                let profile = triangle_along(topo, apex, first, second, direction)?;
-                crate::extrude::extrude(
-                    topo,
-                    profile,
-                    direction,
-                    (b - a).length() + 2.0 * extension,
-                )
+            let shift = a - middle;
+            let local = Sweep {
+                edge: a,
+                behind: a - frames.into1 * distances[0] - frames.into2 * distances[1],
+                contacts: [contact[0] + shift, contact[1] + shift],
+                path: Path::Run(direction, (b - a).length()),
             };
             if global {
                 reach = Some(Reach {
@@ -1295,7 +1446,7 @@ fn make_tool(
                         )?,
                         end_half_spaces(topo, solid, edge, data.end(), supports, direction, seeds)?,
                     ],
-                    local: prism(topo, false)?,
+                    local: local.solid(topo)?,
                 });
             }
             if !global
@@ -1311,8 +1462,30 @@ fn make_tool(
                 )?
             {
                 chip
+            } else if global {
+                // The other two profile sides and both prism caps stay
+                // strictly outside the complete body bounds. Only the bevel
+                // plane can intersect it; its contacts are inside tool edges,
+                // avoiding coincident tool vertices at earlier chamfers.
+                let bounds = crate::measure::conservative_solid_bounding_box(topo, solid)?;
+                let extension = (bounds.max - bounds.min).length();
+                let ahead = direction * extension;
+                let reach = 2.0 * extension;
+                let factor = reach / distances[0].min(distances[1]);
+                let [first, second] = local.contacts.map(|contact| contact - ahead);
+                let far = Sweep {
+                    edge: a - ahead,
+                    behind: a - ahead - frames.into1 * reach - frames.into2 * reach,
+                    contacts: [
+                        first + (first - second) * factor,
+                        second + (second - first) * factor,
+                    ],
+                    path: Path::Run(direction, (b - a).length() + 2.0 * extension),
+                };
+                far.solid(topo)?
             } else {
-                prism(topo, global)?
+                sweep = concave.then_some(local);
+                local.solid(topo)?
             }
         }
         EdgeCurve::Circle(circle) if analytic_rim(&surfaces, circle.normal()) => {
@@ -1325,14 +1498,14 @@ fn make_tool(
                     + axis.cross(v) * angle.sin()
                     + axis * axis.dot(v) * (1.0 - angle.cos())
             };
-            let profile = triangle_along(
-                topo,
-                rotate(middle - frames.into1 * distances[0] - frames.into2 * distances[1]),
-                rotate(contact[0]),
-                rotate(contact[1]),
-                axis.cross(circle.evaluate(lo) - circle.center()),
-            )?;
-            crate::revolve::revolve(topo, profile, circle.center(), axis, hi - lo)?
+            let turned = Sweep {
+                edge: rotate(middle),
+                behind: rotate(middle - frames.into1 * distances[0] - frames.into2 * distances[1]),
+                contacts: contact.map(rotate),
+                path: Path::Turn(circle.center(), axis, hi - lo),
+            };
+            sweep = concave.then_some(turned);
+            turned.solid(topo)?
         }
         EdgeCurve::Line
         | EdgeCurve::Circle(_)
@@ -1348,6 +1521,7 @@ fn make_tool(
         radial: matches!(data.curve(), EdgeCurve::Circle(_)),
         plane: None,
         reach,
+        sweep,
     }))
 }
 
@@ -1474,6 +1648,7 @@ fn corner_tools_with_distances(
             radial: false,
             plane: Some((points[1], normal)),
             reach: None,
+            sweep: None,
         });
     }
     Ok(result)

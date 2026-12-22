@@ -648,14 +648,15 @@ fn plane_cylinder_fillet_outward_passes_the_cylinder_radius() {
 }
 
 /// A hole's mouth chamfers out to `r_c + d1` on the plate at any size (#2919)
-/// and down into the material on the wall, however the plate is stored.
+/// and down into the material on the wall, however the plate is stored. A
+/// post's foot chamfers out as far, and up the wall (#2915).
 #[test]
-fn plane_cylinder_chamfer_at_a_mouth_follows_the_plate_outward_normal() {
-    for flipped in [false, true] {
+fn plane_cylinder_chamfer_around_a_rim_follows_the_plate_outward_normal() {
+    for (mouth, flipped) in [(true, false), (true, true), (false, false), (false, true)] {
         let mut topo = Topology::new();
-        let (spine, cyl, normal, plate, wall) = plate_rim(&mut topo, true, flipped);
+        let (spine, cyl, normal, plate, wall) = plate_rim(&mut topo, mouth, flipped);
         for (d1, d2) in [(0.4, 0.4), (1.9, 0.7), (2.0, 2.0), (5.0, 3.0)] {
-            let what = format!("flipped {flipped}, {d1} x {d2}");
+            let what = format!("mouth {mouth}, flipped {flipped}, {d1} x {d2}");
             let stripe =
                 plane_cylinder_chamfer(normal, 0.0, &cyl, &spine, &topo, d1, d2, plate, wall)
                     .unwrap()
@@ -668,9 +669,10 @@ fn plane_cylinder_chamfer_at_a_mouth_follows_the_plate_outward_normal() {
                 panic!("{what}: a circle on the plate expected");
             };
             assert!((on_plate.radius() - 2.0 - d1).abs() < 1e-12, "{what}");
+            let on_wall = if mouth { -d2 } else { d2 };
             for (contact, radius, height) in [
                 (&stripe.contact1, 2.0 + d1, 0.0),
-                (&stripe.contact2, 2.0, -d2),
+                (&stripe.contact2, 2.0, on_wall),
             ] {
                 for t in [0.0, 0.3, 0.8] {
                     let p = contact.evaluate(t);
@@ -682,18 +684,6 @@ fn plane_cylinder_chamfer_at_a_mouth_follows_the_plate_outward_normal() {
                 }
             }
         }
-    }
-
-    // At a post's foot the plate contact would have to run out as well, which
-    // this construction does not build: past `r_c` it declines.
-    let mut topo = Topology::new();
-    let (spine, cyl, normal, plate, wall) = plate_rim(&mut topo, false, false);
-    for d in [2.0, 5.0] {
-        assert!(
-            plane_cylinder_chamfer(normal, 0.0, &cyl, &spine, &topo, d, d, plate, wall)
-                .unwrap()
-                .is_none()
-        );
     }
 }
 
@@ -5913,4 +5903,73 @@ fn contact_direction_without_spine_in_wire_returns_none() {
         material_contact_direction(&topo, elsewhere, &spine, n1, tangent).is_none(),
         "a face without the spine edge must yield no traversal side"
     );
+}
+
+/// A rim's arc runs either way round its axis, over less than half a turn or
+/// more, across the angle's jump or not, and in one edge or several.
+#[test]
+fn a_spine_ends_along_its_own_arc() {
+    use remus_math::curves::Circle3D;
+    use std::f64::consts::{PI, TAU};
+
+    let centre = Point3::new(1.0, -2.0, 3.0);
+    let angle_at = |p: Point3| {
+        (p.y() - centre.y())
+            .atan2(p.x() - centre.x())
+            .rem_euclid(TAU)
+    };
+    for backwards in [false, true] {
+        for start in [0.0, 0.7, 3.0, 6.0] {
+            for sweep in [0.1, 0.5 * PI, 0.9 * PI, 1.1 * PI, 1.5 * PI, 1.9 * PI] {
+                for pieces in [1, 3] {
+                    // An edge runs forward on its own circle, so one that runs
+                    // backwards here lies on a circle facing the other way.
+                    let sign = if backwards { -1.0 } else { 1.0 };
+                    let circle = Circle3D::with_axes(
+                        centre,
+                        Vec3::new(0.0, 0.0, sign),
+                        2.0,
+                        Vec3::new(1.0, 0.0, 0.0),
+                        Vec3::new(0.0, sign, 0.0),
+                    )
+                    .unwrap();
+                    let mut topo = Topology::new();
+                    let at = |k: usize| {
+                        #[allow(clippy::cast_precision_loss)]
+                        let along = sweep * k as f64 / pieces as f64;
+                        start + sign * along
+                    };
+                    let vertices: Vec<_> = (0..=pieces)
+                        .map(|k| {
+                            let (sin, cos) = at(k).sin_cos();
+                            let point = centre + Vec3::new(2.0 * cos, 2.0 * sin, 0.0);
+                            topo.add_vertex(Vertex::new(point, 1e-7))
+                        })
+                        .collect();
+                    let edges: Vec<EdgeId> = vertices
+                        .windows(2)
+                        .map(|ends| {
+                            let curve = EdgeCurve::Circle(circle.clone());
+                            let mut edge = authoritative_edge(ends[0], ends[1], curve);
+                            let [from, to] =
+                                [ends[0], ends[1]].map(|v| topo.vertex(v).unwrap().point());
+                            let from = circle.project(from).rem_euclid(TAU);
+                            let run = (circle.project(to) - from).rem_euclid(TAU);
+                            edge.set_trim(Some((from, from + run)));
+                            topo.add_edge(edge)
+                        })
+                        .collect();
+                    let spine = Spine::from_chain(&topo, edges).unwrap();
+                    let first = angle_at(spine.evaluate(&topo, 0.0).unwrap());
+                    let end = spine_end_angle(&topo, &spine, first, angle_at).unwrap();
+                    assert!(
+                        (end - first - sign * sweep).abs() < 1e-9,
+                        "{sweep} from {start}, backwards: {backwards}, {pieces} edges: \
+                         ended {} on",
+                        end - first
+                    );
+                }
+            }
+        }
+    }
 }
