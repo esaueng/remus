@@ -180,8 +180,7 @@ pub(in crate::validate) fn joined(topo: &Topology, a: &[FaceId], b: &[FaceId]) -
             min[j] <= c.base.0[j]
                 && c.base.0[j] <= max[j]
                 && (exact_sum(c.base.0[i], c.radius) == (min[i], 0.0)
-                    && box_sides(topo, b, bounds, Some((i, false)))
-                    || exact_sum(c.base.0[i], -c.radius) == (max[i], 0.0)
-                        && box_sides(topo, b, bounds, Some((i, true))))
+                    || exact_sum(c.base.0[i], -c.radius) == (max[i], 0.0))
         })
+        && box_sides(topo, b, bounds)
 }

@@ -7,7 +7,7 @@
 #![allow(clippy::float_cmp)]
 
 use remus_math::{aabb::Aabb3, surfaces::SphericalSurface};
-use remus_topology::shell::ShellId;
+use remus_topology::{OrientedEdge, shell::ShellId};
 
 use super::{ComponentExtent, EdgeCurve, FaceId, FaceSurface, Point3, Topology};
 
@@ -187,19 +187,14 @@ fn spheres(a: &SphericalSurface, b: &SphericalSurface) -> Option<Relation> {
 // of its rectangle visited cyclically. The caller already checked edge
 // incidences, vertex links and wire continuity.
 fn cuboid(topo: &Topology, faces: &[FaceId], bounds: Aabb3) -> bool {
-    faces.len() == 6 && box_sides(topo, faces, bounds, None)
+    faces.len() == 6 && box_sides(topo, faces, bounds)
 }
 
-fn box_sides(
-    topo: &Topology,
-    faces: &[FaceId],
-    bounds: Aabb3,
-    split: Option<(usize, bool)>,
-) -> bool {
+fn box_sides(topo: &Topology, faces: &[FaceId], bounds: Aabb3) -> bool {
     if (0..3).any(|i| bounds.min.0[i] >= bounds.max.0[i]) {
         return false;
     }
-    let mut seen = [[false; 2]; 3];
+    let mut sides: [Vec<_>; 6] = std::array::from_fn(|_| Vec::new());
     for &id in faces {
         let Ok(face) = topo.face(id) else {
             return false;
@@ -210,7 +205,6 @@ fn box_sides(
         let Some(i) = normal.0.iter().position(|v| v.abs() == 1.0) else {
             return false;
         };
-        let (u, v) = ((i + 1) % 3, (i + 2) % 3);
         let sign = normal.0[i];
         let high = sign > 0.0;
         let level = if high {
@@ -220,8 +214,8 @@ fn box_sides(
         };
         if face.is_reversed()
             || !face.inner_wires().is_empty()
-            || normal.0[u] != 0.0
-            || normal.0[v] != 0.0
+            || normal.0[(i + 1) % 3] != 0.0
+            || normal.0[(i + 2) % 3] != 0.0
             || *d != sign * level
         {
             return false;
@@ -229,37 +223,124 @@ fn box_sides(
         let Ok(wire) = topo.wire(face.outer_wire()) else {
             return false;
         };
-        // View from the outside, including on the three low sides.
-        let (u, v) = if high { (u, v) } else { (v, u) };
         if !wire.is_closed() {
             return false;
         }
-        let repeated = std::mem::replace(&mut seen[i][usize::from(high)], true);
-        if split == Some((i, high)) {
-            // A cap can split the contact side into planar panels.
-            // The other five rectangles leave precisely this perimeter.
-            // Every internal cut cancels by opposite edge incidence, so
-            // the panels together wind once over the whole rectangle,
-            // even when a cut is slanted or an edge subdivided.
-            if wire.edges().len() < 3
-                || !wire.edges().iter().all(|oe| {
-                    let Ok(edge) = topo.edge(oe.edge()) else {
-                        return false;
-                    };
-                    matches!(edge.curve(), EdgeCurve::Line)
-                        && edge.strict_domain().is_ok()
-                        && topo
-                            .vertex(oe.oriented_start(edge))
-                            .is_ok_and(|p| p.point().0[i] == level)
-                })
-            {
-                return false;
-            }
-        } else if repeated || !rectangle(topo, wire.edges(), bounds, [i, u, v], level) {
+        sides[2 * i + usize::from(high)].push(wire.edges());
+    }
+    sides.iter().enumerate().all(|(side, panels)| {
+        let i = side / 2;
+        let (u, v) = ((i + 1) % 3, (i + 2) % 3);
+        // View from the outside, including on the three low sides.
+        let (axes, level) = if side % 2 == 1 {
+            ([i, u, v], bounds.max.0[i])
+        } else {
+            ([i, v, u], bounds.min.0[i])
+        };
+        match panels.as_slice() {
+            [] => false,
+            [edges] => rectangle(topo, edges, bounds, axes, level),
+            _ => panel_perimeter(topo, panels, bounds, axes, level)
+                .is_some_and(|edges| rectangle(topo, &edges, bounds, axes, level)),
+        }
+    })
+}
+
+// A cap cut may be slanted and subdivided. Prove a simple, positively
+// oriented strip without assuming those vertices are collinear. The
+// forward chain lies strictly below the backward chain. Thus a change
+// of direction requires an end wall, which can occur only at an extreme
+// and must advance consistently. Count one lap to exclude repeated strips.
+fn strip(points: &[Point3], x: usize, y: usize, sign: f64) -> bool {
+    let Some(bounds) = Aabb3::try_from_points(points.iter().copied()) else {
+        return false;
+    };
+    let (lo, hi) = (bounds.min.0[x], bounds.max.0[x]);
+    let mut laps = 0;
+    let mut bottom = f64::NEG_INFINITY;
+    let mut top = f64::INFINITY;
+    let mut p = points[points.len() - 1].0;
+    for point in points {
+        let q = point.0;
+        let (a, b) = (sign * p[y], sign * q[y]);
+        if p[x] < q[x] {
+            laps += usize::from(p[x] == lo);
+            bottom = bottom.max(a.max(b));
+        } else if p[x] > q[x] {
+            top = top.min(a.min(b));
+        } else if !(p[x] == lo && a > b || p[x] == hi && a < b) {
             return false;
         }
+        p = q;
     }
-    seen.into_iter().flatten().all(|present| present)
+    laps == 1 && bottom < top
+}
+
+// Internal cuts cancel only as opposite uses of the same edge on
+// this side. The remaining chain must be one full rectangle. Since
+// all panels wind positively, their winding numbers then sum to one
+// everywhere inside the side, ruling out gaps and overlapping interiors.
+fn panel_perimeter(
+    topo: &Topology,
+    panels: &[&[OrientedEdge]],
+    bounds: Aabb3,
+    [i, u, v]: [usize; 3],
+    level: f64,
+) -> Option<Vec<OrientedEdge>> {
+    use std::collections::BTreeMap;
+    let (lo, hi) = (bounds.min.0, bounds.max.0);
+    let mut cuts = BTreeMap::new();
+    let mut outgoing = BTreeMap::new();
+    for &panel in panels {
+        let mut vertices = Vec::with_capacity(panel.len());
+        for &oe in panel {
+            let edge = topo.edge(oe.edge()).ok()?;
+            if !matches!(edge.curve(), EdgeCurve::Line) || edge.strict_domain().is_err() {
+                return None;
+            }
+            let start = oe.oriented_start(edge);
+            let end = oe.oriented_end(edge);
+            let point = topo.vertex(start).ok()?.point();
+            if point.0[i] != level {
+                return None;
+            }
+            vertices.push(point);
+            let p = point.0;
+            let q = topo.vertex(end).ok()?.point().0;
+            if [u, v]
+                .into_iter()
+                .any(|j| p[j] == q[j] && (p[j] == lo[j] || p[j] == hi[j]))
+            {
+                if outgoing.insert(start, (oe, end)).is_some() {
+                    return None;
+                }
+            } else if let Some(forward) = cuts.remove(&oe.edge()) {
+                // The caller already requires two uses in the entire shell.
+                if forward == oe.is_forward() {
+                    return None;
+                }
+            } else {
+                cuts.insert(oe.edge(), oe.is_forward());
+            }
+        }
+        // Exchanging the axes reverses the viewing direction.
+        if !strip(&vertices, u, v, 1.) && !strip(&vertices, v, u, -1.) {
+            return None;
+        }
+    }
+    if !cuts.is_empty() {
+        return None;
+    }
+    // Consume every exterior edge exactly once on one closed walk.
+    let first = *outgoing.keys().next()?;
+    let mut current = first;
+    let mut perimeter = Vec::with_capacity(outgoing.len());
+    while !outgoing.is_empty() {
+        let (oe, next) = outgoing.remove(&current)?;
+        perimeter.push(oe);
+        current = next;
+    }
+    (current == first).then_some(perimeter)
 }
 
 // A boolean can split either end of the shared interval. Require every
@@ -303,4 +384,44 @@ fn rectangle(
         }
     }
     corners == 4
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn split_side_requires_exact_cancellation_and_one_perimeter() {
+    use remus_topology::{edge::Edge, vertex::Vertex};
+    // Two panels on z=0 separated by a slanted cut. For negative
+    // controls, give the right panel its own cut at a chosen offset.
+    for offset in [None, Some(0.), Some(f64::EPSILON), Some(-f64::EPSILON)] {
+        let mut t = Topology::new();
+        let mut vertex = |x, y| t.add_vertex(Vertex::new(Point3::new(x, y, 0.), 0.));
+        let (a, b, c, d) = (
+            vertex(0., 0.),
+            vertex(2., 0.),
+            vertex(2., 1.),
+            vertex(0., 1.),
+        );
+        let (p, q) = (vertex(1., 0.), vertex(1.5, 1.));
+        let (r, s) = offset.map_or((p, q), |dx| (vertex(1. + dx, 0.), vertex(1.5 + dx, 1.)));
+        let mut line = |v, w| OrientedEdge::new(t.add_edge(Edge::new(v, w, EdgeCurve::Line)), true);
+        let cut = line(p, q);
+        let left = [line(a, p), cut, line(q, d), line(d, a)];
+        let back = if offset.is_some() {
+            line(s, r)
+        } else {
+            OrientedEdge::new(cut.edge(), false)
+        };
+        let right = [line(r, b), line(b, c), line(c, s), back];
+        let extra = [line(a, b), line(b, c), line(c, d), line(d, a)];
+        let bounds = Aabb3::from_points([Point3::new(0., 0., -1.), Point3::new(2., 1., 0.)]);
+        let covers = |panels: &[&[OrientedEdge]]| {
+            panel_perimeter(&t, panels, bounds, [2, 0, 1], 0.)
+                .is_some_and(|edges| rectangle(&t, &edges, bounds, [2, 0, 1], 0.))
+        };
+        // Even coincident cuts must be opposite uses of the same edge.
+        assert_eq!(covers(&[&left, &right]), offset.is_none());
+        assert!(!covers(&[&left]));
+        assert!(!covers(&[&left, &right, &extra]));
+        assert!(!covers(&[&left, &right, &left]));
+    }
 }

@@ -151,7 +151,9 @@ pub fn euler_characteristic(
 /// meeting at a certified common vertex count as connected. For a pair
 /// of components this also recognizes a shared cuboid edge interval,
 /// exact axial sphere tangency, and an exact common generator segment
-/// of a capped cylinder and a cuboid or parallel cylinder. Separation
+/// of a native capped cylinder and a cuboid or parallel cylinder with
+/// coordinate-aligned axes and supports. Split box sides are supported
+/// for panels with two strictly separated monotone chains. Separation
 /// inside a spherical void or the central opening of a ring torus is
 /// also supported.
 ///

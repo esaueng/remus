@@ -3600,3 +3600,100 @@ fn betti_cylinder_certificate_does_not_assign_voids_or_combine_contacts() {
         unsupported(&t, body);
     }
 }
+
+#[test]
+fn betti_cylinder_on_two_subdivided_box_sides() {
+    use crate::boolean::{BooleanOp, boolean_with_context};
+    use crate::primitives::{make_box, make_cylinder};
+    use remus_math::context::{FallbackPolicy, OperationContext};
+
+    let mut ctx = OperationContext::new().with_touching_results(true);
+    ctx.fallback = FallbackPolicy::ExactOnly;
+    // The disk also reaches the plane y=2. Both sides split, but the
+    // entire intersection is still (2, y, z) for 1 <= z <= 5.
+    for (y, radius, turn) in [
+        (1., 1., false),
+        (0.5, 1.5, false),
+        (2., 1., false),
+        (1., 1., true),
+    ] {
+        for reverse in [false, true] {
+            let mut t = Topology::new();
+            let a = make_box(&mut t, 4., 4., 6.).unwrap();
+            placed(&mut t, a, [-2., -2., 0.]);
+            let b = make_cylinder(&mut t, radius, 4.).unwrap();
+            if turn {
+                // Put the seam at the contact, subdividing the cap cuts.
+                let half_turn = remus_math::mat::Mat4([
+                    [-1., 0., 0., 0.],
+                    [0., -1., 0., 0.],
+                    [0., 0., 1., 0.],
+                    [0., 0., 0., 1.],
+                ]);
+                crate::transform::transform_solid(&mut t, b, &half_turn).unwrap();
+            }
+            placed(&mut t, b, [2. + radius, y, 1.]);
+            let (a, b) = if reverse { (b, a) } else { (a, b) };
+            let union = boolean_with_context(&mut t, BooleanOp::Fuse, a, b, &ctx)
+                .unwrap()
+                .solid;
+            assert!(validate_solid(&t, union).unwrap().is_valid());
+            let faces = explorer::solid_faces(&t, union).unwrap();
+            for axis in [Vec3::new(1., 0., 0.), Vec3::new(0., 1., 0.)] {
+                let panels = faces.iter().filter(|&&id| {
+                    matches!(t.face(id).unwrap().surface(), FaceSurface::Plane { normal, .. } if *normal == axis)
+                });
+                assert!(panels.count() > 1);
+            }
+            assert_eq!(solid_betti_numbers(&t, union).unwrap(), [1, 0, 0]);
+
+            // Keep the actual divided box but move the cylinder one
+            // spacing clear or into it. Neither is a contact certificate.
+            let panels = faces
+                .into_iter()
+                .filter(|&id| {
+                    let face = t.face(id).unwrap();
+                    matches!(face.surface(), FaceSurface::Plane { .. })
+                        && t.wire(face.outer_wire()).unwrap().edges().len() >= 3
+                })
+                .collect();
+            let shell = t.add_shell(remus_topology::shell::Shell::new(panels).unwrap());
+            let block = t.add_solid(remus_topology::solid::Solid::new(shell, vec![]));
+            for x in [(2. + radius).next_down(), (2. + radius).next_up()] {
+                let rod = make_cylinder(&mut t, radius, 4.).unwrap();
+                placed(&mut t, rod, [x, y, 1.]);
+                let body = if reverse {
+                    assembled(&mut t, rod, block)
+                } else {
+                    assembled(&mut t, block, rod)
+                };
+                unsupported(&t, body);
+            }
+
+            // Change only a cut on the neighbouring side. Sliding the
+            // endpoint is harmless until the two cuts coincide or cross.
+            let cut_point = if turn {
+                Point3::new(2., -2., 1.)
+            } else {
+                Point3::new(-2., 2., 1.)
+            };
+            let cut = explorer::solid_vertices(&t, union)
+                .unwrap()
+                .into_iter()
+                .find(|&id| t.vertex(id).unwrap().point() == cut_point)
+                .unwrap();
+            t.vertex_mut(cut).unwrap().set_point(Point3::new(
+                cut_point.x(),
+                cut_point.y(),
+                1.0_f64.next_up(),
+            ));
+            assert_eq!(solid_betti_numbers(&t, union).unwrap(), [1, 0, 0]);
+            for z in [5., 5.0_f64.next_up()] {
+                t.vertex_mut(cut)
+                    .unwrap()
+                    .set_point(Point3::new(cut_point.x(), cut_point.y(), z));
+                unsupported(&t, union);
+            }
+        }
+    }
+}
