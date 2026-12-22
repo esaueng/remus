@@ -1107,7 +1107,7 @@ fn boolean_with_operation_context(
         }
         let faces = remus_topology::explorer::solid_faces(topo, result)?;
         let blank = remus_topology::explorer::solid_faces(topo, a)?;
-        if kept_ring_material(topo, result, b, &faces, &blank, context.tolerance) {
+        if kept_ring_material(topo, result, [a, b], &faces, &blank, context.tolerance) {
             return Err(crate::OperationsError::Unsupported {
                 operation: "boolean",
                 reason: "the approximate cut kept material inside the ring tool".into(),
@@ -4412,17 +4412,163 @@ fn ring_cap_probe(
     (gap.abs() < r).then(|| (centre + inward * (0.5 * (gap + r)), r - gap))
 }
 
+/// Where the circle `centre + u cos θ + v sin θ` meets a carrier. Planes
+/// and spheres give one harmonic in θ, solved in closed form. The other
+/// analytic carriers use the signed distance to their own foot point,
+/// bracketed at 64 angles. A spline carrier returns no point.
+fn circle_crossings(centre: Point3, u: Vec3, v: Vec3, surface: &FaceSurface) -> Vec<Point3> {
+    let at = |angle: f64| {
+        let (s, c) = angle.sin_cos();
+        centre + u * c + v * s
+    };
+    let harmonic = |a: f64, b: f64, c: f64, scale: f64| {
+        let amplitude = a.hypot(b);
+        if amplitude.max(c.abs()) <= 64. * f64::EPSILON * scale {
+            // The whole circle lies on the carrier.
+            let quarter = std::f64::consts::FRAC_PI_2;
+            return (0..4).map(|i| at(f64::from(i) * quarter)).collect();
+        }
+        if c.abs() >= amplitude {
+            return Vec::new();
+        }
+        let (middle, half) = (b.atan2(a), (-c / amplitude).acos());
+        vec![at(middle - half), at(middle + half)]
+    };
+    match surface {
+        FaceSurface::Plane { normal, d } => {
+            let level = normal.dot(centre - Point3::new(0., 0., 0.));
+            harmonic(
+                normal.dot(u),
+                normal.dot(v),
+                level - d,
+                normal.length() * u.length() + level.abs() + d.abs(),
+            )
+        }
+        FaceSurface::Sphere(sphere) => {
+            let w = centre - sphere.center();
+            let (rr, ww, uu) = (sphere.radius().powi(2), w.dot(w), u.dot(u));
+            harmonic(2. * w.dot(u), 2. * w.dot(v), ww + uu - rr, ww + uu + rr)
+        }
+        FaceSurface::Cylinder(_) | FaceSurface::Cone(_) | FaceSurface::Torus(_) => {
+            let side = |angle: f64| {
+                let p = at(angle);
+                let (a, b) = surface.project_point(p)?;
+                Some((p - surface.evaluate(a, b)?).dot(surface.normal(a, b)))
+            };
+            let step = std::f64::consts::TAU / 64.;
+            let mut found = Vec::new();
+            let mut before = side(0.);
+            for i in 0..64 {
+                let (mut low, mut high) = (f64::from(i) * step, f64::from(i + 1) * step);
+                let after = side(high);
+                if let (Some(a), Some(b)) = (before, after)
+                    && (a < 0.) != (b < 0.)
+                {
+                    for _ in 0..48 {
+                        let middle = f64::midpoint(low, high);
+                        if side(middle).is_some_and(|m| (m < 0.) == (a < 0.)) {
+                            low = middle;
+                        } else {
+                            high = middle;
+                        }
+                    }
+                    found.push(at(f64::midpoint(low, high)));
+                }
+                before = after;
+            }
+            found
+        }
+        FaceSurface::Nurbs(_) => Vec::new(),
+    }
+}
+
+/// Points beside each place where a result face passes through the inside
+/// of a ring tool.
+///
+/// No face of a correct cut enters the tool. A fragment of the tube left in
+/// the blank ends on faces that do, whatever its angle around the ring and
+/// however many other fragments were removed. Follow the centre circle and
+/// eight circles halfway to the wall, and keep a crossing only within the
+/// face's own trims. The crossing selects a candidate. Points a quarter and
+/// a hundredth of the tube's radius to either side then go through the same
+/// material test as every other probe, so a coarse reading of the trim
+/// cannot reject a cut by itself. A correct cut normally selects none.
+fn ring_crossing_probes(
+    topo: &Topology,
+    faces: &[FaceId],
+    t: &remus_math::surfaces::ToroidalSurface,
+) -> Vec<(Point3, f64)> {
+    use remus_check::classify::PreparedFaceTrim;
+
+    let r = t.minor_radius();
+    let circle = |radial: f64, axial: f64| {
+        let reach = t.major_radius() + radial;
+        (
+            t.center() + t.z_axis() * axial,
+            t.x_axis() * reach,
+            t.y_axis() * reach,
+        )
+    };
+    let centre = circle(0., 0.);
+    let halfway: Vec<_> = (0..8)
+        .map(|i| {
+            let (s, c) = (f64::from(i) * std::f64::consts::FRAC_PI_4).sin_cos();
+            circle(0.5 * r * c, 0.5 * r * s)
+        })
+        .collect();
+    let mut probes = Vec::new();
+    for &id in faces {
+        let Ok(face) = topo.face(id) else { continue };
+        let surface = face.surface();
+        // The iterative crossings follow only the centre circle.
+        let others = match surface {
+            FaceSurface::Plane { .. } | FaceSurface::Sphere(_) => halfway.as_slice(),
+            FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Torus(_)
+            | FaceSurface::Nurbs(_) => &[],
+        };
+        let mut trim = None;
+        for &(c, u, v) in std::iter::once(&centre).chain(others) {
+            for p in circle_crossings(c, u, v, surface) {
+                if trim.is_none() {
+                    trim = Some(PreparedFaceTrim::new(topo, id));
+                }
+                if !matches!(&trim, Some(Ok(trim)) if matches!(trim.contains(p), Ok(true))) {
+                    continue;
+                }
+                let normal = match surface {
+                    FaceSurface::Plane { normal, .. } => *normal,
+                    _ => match surface.project_point(p) {
+                        Some((a, b)) => surface.normal(a, b),
+                        None => continue,
+                    },
+                };
+                let Ok(normal) = normal.normalize() else {
+                    continue;
+                };
+                for offset in [0.25, -0.25, 0.01, -0.01] {
+                    probes.push((p + normal * (offset * r), r));
+                }
+            }
+        }
+    }
+    probes
+}
+
 /// A second cut can remove faces at the same time as the first one
 /// splits them. Even per-carrier counts can cancel. A narrow ring fused
 /// to a bar can also fit entirely between the overlap grid's probes.
-/// For a ring carrier missing from the result, probe its centre circle
-/// on the tube's own scale, independently of face counts and components.
+/// Probe each ring's centre circle on the tube's own scale, independently
+/// of face counts and components. A surviving patch of the ring shows only
+/// that some of it was cut, so it leaves the centre probes in place. A ring
+/// carrier missing from the result adds probes halfway to the wall.
 /// The carrier supplies candidate points only. Trims, holes and other
 /// parts of both solids still decide whether a point is a contradiction.
 fn kept_ring_material(
     topo: &Topology,
     result: SolidId,
-    tool: SolidId,
+    [stock, tool]: [SolidId; 2],
     faces: &[FaceId],
     blank: &[FaceId],
     tol: remus_math::tolerance::Tolerance,
@@ -4452,10 +4598,18 @@ fn kept_ring_material(
         .flat_map(|t| {
             let r = t.minor_radius();
             let along = blank.iter().filter_map(move |&id| {
-                ring_cap_probe(topo, id, t).map(|(p, depth)| (p, depth.min(r)))
+                ring_cap_probe(topo, id, t).map(|(p, depth)| (p, depth.min(r), false))
             });
-            let around = if present.contains(&key(t)) { 0 } else { 8 };
-            let tube = (0..around).flat_map(move |i| {
+            // A probe at a fixed angle says nothing about where the stock
+            // ends. The ray vote of a correct cut can misread a point in
+            // the open part of the tube, so a retained arc must also lie
+            // in the stock itself.
+            let survives = present.contains(&key(t));
+            let used = if survives { 1 } else { 5 };
+            let crossing = std::iter::once_with(move || ring_crossing_probes(topo, faces, t))
+                .flatten()
+                .map(|(p, depth)| (p, depth, false));
+            let tube = (0..8).flat_map(move |i| {
                 let (s, c) = (f64::from(i) * std::f64::consts::FRAC_PI_4).sin_cos();
                 let radial = t.x_axis() * c + t.y_axis() * s;
                 let centre = t.center() + radial * t.major_radius();
@@ -4467,9 +4621,10 @@ fn kept_ring_material(
                     centre - radial * (0.5 * r),
                 ]
                 .into_iter()
-                .map(move |p| (p, r))
+                .take(used)
+                .map(move |p| (p, r, survives))
             });
-            along.chain(tube)
+            along.chain(crossing).chain(tube)
         })
         .peekable();
     if probes.peek().is_none() {
@@ -4494,7 +4649,8 @@ fn kept_ring_material(
                     .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Line))
             })
         });
-    probes.any(|(p, depth)| {
+    let mut whole = None;
+    probes.any(|(p, depth, in_stock)| {
         let opts = ClassifyOptions {
             tolerance: tol.linear.max(1e-4 * depth),
             ..Default::default()
@@ -4510,6 +4666,13 @@ fn kept_ring_material(
                 remus_check::classify::classify_point_winding(topo, result, p, &opts),
                 Ok(PointClassification::Inside)
             ))
+            && (!in_stock
+                || whole
+                    .get_or_insert_with(|| PreparedSolid::prepare(topo, stock))
+                    .as_ref()
+                    .is_ok_and(|s| {
+                        matches!(s.classify_point(p, &opts), Ok(PointClassification::Inside))
+                    }))
     })
 }
 
@@ -4650,7 +4813,7 @@ fn operands_are_represented(
             ) else {
                 return true;
             };
-            if kept_ring_material(topo, result, b, &r_faces, &a_faces, tol) {
+            if kept_ring_material(topo, result, [a, b], &r_faces, &a_faces, tol) {
                 return false;
             }
             if r_faces.len() != a_faces.len() {

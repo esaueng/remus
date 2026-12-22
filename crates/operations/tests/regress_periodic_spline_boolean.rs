@@ -614,6 +614,54 @@ fn a_shallow_oblique_cut_must_reach_the_tube() {
     }
 }
 
+// One arc of the ring can be cut while another arc stays in the stock.
+// A face on the ring's carrier then survives beside the retained one. The
+// slot leaves the ring in several arcs. The points lie on or near the centre
+// circle inside the arc that a build kept, between the fixed probe angles.
+#[test]
+fn a_surviving_patch_of_the_ring_does_not_vouch_for_its_other_arcs() {
+    use remus_operations::boolean::boolean;
+    use remus_operations::classify::{PointClassification, classify_point};
+
+    for s in [30., 1., 0.1] {
+        let mut t = Topology::new();
+        let ring = make_torus(&mut t, 3. * s, 0.05 * s, 32).unwrap();
+        let block = make_box(&mut t, 12. * s, 12. * s, 12. * s).unwrap();
+        let slot = make_box(&mut t, 2. * s, 14. * s, 9. * s).unwrap();
+        transform_solid(&mut t, slot, &Mat4::translation(5. * s, -s, -s)).unwrap();
+        let blank = boolean(&mut t, BooleanOp::Cut, block, slot).unwrap();
+        let pose = Mat4::rotation_z(0.37)
+            * Mat4::rotation_y(0.03)
+            * Mat4::translation(-6. * s, -6. * s, -0.065 * s);
+        transform_solid(&mut t, blank, &pose).unwrap();
+        // Azimuths 133.35° and 270°, both inside the tube and the stock.
+        let probes = [
+            Point3::new(-2.061_072_038_4 * s, 2.183_336_016_2 * s, 0.),
+            Point3::new(0., -3. * s, 0.),
+        ];
+        let at = |t: &Topology, id, p| classify_point(t, id, p, 5e-5 * s, 1e-7).unwrap();
+        for p in probes {
+            assert_eq!(at(&t, blank, p), PointClassification::Inside);
+            assert_eq!(at(&t, ring, p), PointClassification::Inside);
+        }
+        let before = (t.num_faces(), t.num_solids());
+        let ctx = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+        match boolean_with_context(&mut t, BooleanOp::Cut, blank, ring, &ctx) {
+            Ok(out) => {
+                assert_eq!(out.quality, BooleanQuality::Exact);
+                assert!(validate_solid(&t, out.solid).unwrap().is_valid());
+                for p in probes {
+                    assert_eq!(at(&t, out.solid, p), PointClassification::Outside);
+                }
+            }
+            Err(OperationsError::ExactOnlyUnattainable { .. }) => {
+                assert_eq!((t.num_faces(), t.num_solids()), before);
+            }
+            Err(e) => panic!("scale {s}: {e:?}"),
+        }
+    }
+}
+
 // A cone touches the top face of this box along one generator. Their
 // interiors are disjoint. The splitter misses a spline on that plane,
 // but selection keeps no faces and the independent separation proof
