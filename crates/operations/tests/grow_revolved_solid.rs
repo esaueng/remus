@@ -14,8 +14,9 @@ use grow_support::{Oracle, Side, assert_refused, check_growth, region_distance, 
 use remus_math::compact_sort::CompactSort;
 use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
+use remus_math::surfaces::{CylindricalSurface, ToroidalSurface};
 use remus_math::vec::{Point3, Vec3};
-use remus_operations::{primitives, revolve, transform};
+use remus_operations::{offset_v2, primitives, revolve, transform};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::explorer::{face_edges, solid_faces};
@@ -399,4 +400,86 @@ fn a_rim_that_leans_off_its_level_refuses() {
     }
     assert!(leaned > 0);
     assert_refused(&mut topo, source, 0.5);
+}
+
+/// The round over an annular wall leans 9e-11 on its level rims: over a ring of
+/// radius 1e4 its crown is 9e-7 off the upright one. Upright, it grows.
+#[test]
+fn a_ring_round_that_leans_refuses() {
+    let ring = Body(vec![
+        Side::Line([9990.0, 0.0], [10010.0, 0.0]),
+        Side::Line([10010.0, 0.0], [10010.0, 5.0]),
+        Side::Arc([1e4, 5.0], 10.0, 0.0, PI),
+        Side::Line([9990.0, 5.0], [9990.0, 0.0]),
+    ]);
+    for lean in [0.0, 9e-11] {
+        let mut topo = Topology::new();
+        let source = ring.solid(&mut topo);
+        let mut leaned = 0;
+        for face in solid_faces(&topo, source).unwrap() {
+            let FaceSurface::Torus(t) = topo.face(face).unwrap().surface().clone() else {
+                continue;
+            };
+            let up = t.z_axis();
+            let axis = (up + up.cross(t.x_axis()) * lean).normalize().unwrap();
+            let leaning = ToroidalSurface::with_axis_and_ref_dir(
+                t.center(),
+                t.major_radius(),
+                t.minor_radius(),
+                axis,
+                t.x_axis(),
+            )
+            .unwrap();
+            topo.face_mut(face)
+                .unwrap()
+                .set_surface(FaceSurface::Torus(leaning));
+            leaned += 1;
+        }
+        assert!(leaned > 0);
+        if lean > 0.0 {
+            assert_refused(&mut topo, source, 0.5);
+        } else {
+            let grown = offset_v2::grow_solid(&mut topo, source, 0.5).unwrap();
+            // Pappus: the grown section's area, centred on the ring.
+            let own = 20.0 * 5.0 + PI * 10.0 * 10.0 / 2.0;
+            let area = own + (30.0 + PI * 10.0) * 0.5 + PI * 0.25;
+            assert_close(volume(&topo, grown), TAU * 1e4 * area);
+        }
+    }
+}
+
+/// A short boss whose axis leans 9e-11 stands 4e-10 off over its height, and
+/// its stored point 2e4 along that axis 1.8e-6. Neither tilts the wide plate
+/// under it.
+#[test]
+fn a_lean_too_small_for_its_own_face_does_not_matter() {
+    let body = boss(1e3, 20.0, 5.0, 8.0, 0.0);
+    let grown = |lean: f64, along: f64| {
+        let mut topo = Topology::new();
+        let source = body.solid(&mut topo);
+        let mut leaned = 0;
+        for face in solid_faces(&topo, source).unwrap() {
+            let FaceSurface::Cylinder(c) = topo.face(face).unwrap().surface().clone() else {
+                continue;
+            };
+            if c.radius() > 10.0 {
+                continue;
+            }
+            let axis = (c.axis() + c.x_axis() * lean).normalize().unwrap();
+            let middle = Point3::new(0.0, 0.0, 24.0);
+            let leaning = CylindricalSurface::new(middle + axis * along, axis, c.radius()).unwrap();
+            topo.face_mut(face)
+                .unwrap()
+                .set_surface(FaceSurface::Cylinder(leaning));
+            leaned += 1;
+        }
+        assert!(leaned > 0);
+        let grown = offset_v2::grow_solid(&mut topo, source, 0.5).unwrap();
+        volume(&topo, grown)
+    };
+    let upright = grown(0.0, 0.0);
+    for along in [0.0, 2e4, -2e4] {
+        let leaning = grown(9e-11, along);
+        assert!((leaning - upright).abs() < 1e-11 * upright);
+    }
 }

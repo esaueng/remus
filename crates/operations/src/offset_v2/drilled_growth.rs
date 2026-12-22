@@ -233,7 +233,10 @@ pub(super) fn recognize(topo: &Topology, solid: SolidId, distance: f64) -> Optio
         if a.cross(e3).length() * size[2] > tol {
             return None;
         }
-        let (x, y, _) = local(cylinder.origin());
+        // The axis at the middle of the block: its stored origin may lie so
+        // far along it that a harmless lean moves it aside there.
+        let (_, _, z) = local(cylinder.origin());
+        let (x, y, _) = local(cylinder.origin() + a * ((0.5 * size[2] - z) / a.dot(e3)));
         let radius = cylinder.radius();
         // Every vertex of the wall lies on one of its two rims.
         for vertex in face_vertices(topo, *id)? {

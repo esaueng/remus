@@ -39,6 +39,7 @@ use super::outline::{
     Chain, Joint, MIN_PIECE, Piece, Refusal, Source, WELD, area, grow, joint, merge_runs, right,
     turned_volume,
 };
+use super::reach::edge_reach;
 use super::unsupported;
 use crate::OperationsError;
 
@@ -46,8 +47,8 @@ use crate::OperationsError;
 const READ: f64 = 5e-9;
 /// Directions whose cross or dot product is below this may be parallel or
 /// square. They are read so only where the lean also stays within [`READ`]
-/// over the length it runs ([`level`]): 5e-11 over a height of 1e5 carries a
-/// wall 5e-6 off the outline, and keeps the volume.
+/// over the faces it carries: 5e-11 over a height of 1e5 carries a wall 5e-6
+/// off the outline, and keeps the volume.
 const PARALLEL: f64 = 1e-10;
 /// Relative volume agreement required of the source.
 const VOLUME_REL: f64 = 1e-9;
@@ -61,9 +62,31 @@ pub(super) struct Prism {
     outline: Vec<Chain>,
 }
 
-/// Whether a direction that leans by `lean` stands straight over `length`.
-fn level(lean: f64, length: f64) -> bool {
-    lean <= PARALLEL && lean * length <= READ
+/// The direction the side faces stand along: a round wall's axis, or square to
+/// two walls that turn from one another.
+fn upright(topo: &Topology, faces: &[FaceId], caps: (FaceId, FaceId), up: Vec3) -> Option<Vec3> {
+    let mut first: Option<Vec3> = None;
+    let mut found: Option<Vec3> = None;
+    for &id in faces.iter().filter(|&&id| id != caps.0 && id != caps.1) {
+        match topo.face(id).ok()?.surface() {
+            FaceSurface::Plane { normal, .. } => {
+                let along = first.get_or_insert(*normal).cross(*normal);
+                if found.is_none_or(|f| f.length() < along.length()) {
+                    found = Some(along);
+                }
+            }
+            FaceSurface::Cylinder(c) => {
+                found = Some(c.axis());
+                break;
+            }
+            FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_)
+            | FaceSurface::Nurbs(_) => return None,
+        }
+    }
+    let along = found.filter(|f| f.length() > 1e-3)?;
+    (along * along.dot(up).signum()).normalize().ok()
 }
 
 /// Read `solid` as a right prism, or `None` when it is anything else.
@@ -92,8 +115,12 @@ pub(super) fn recognize(topo: &Topology, solid: SolidId) -> Option<Prism> {
             .filter(|(id, n)| *id != top && n.cross(e3).length() <= PARALLEL)
             .map(|&(id, _)| id)
             .collect();
+        // A wide cap says best which way is up, on a tall prism its sides do.
         if let [bottom] = across[..]
-            && let Some(prism) = read(topo, solid, &faces, (top, bottom), e3)
+            && let Some(prism) = read(topo, solid, &faces, (top, bottom), e3).or_else(|| {
+                let e3 = upright(topo, &faces, (top, bottom), e3)?;
+                read(topo, solid, &faces, (top, bottom), e3)
+            })
         {
             return Some(prism);
         }
@@ -108,10 +135,6 @@ fn read(
     (top, bottom): (FaceId, FaceId),
     e3: Vec3,
 ) -> Option<Prism> {
-    let below = topo.face(bottom).ok()?.effective_plane_normal()?;
-    if below.dot(e3) > 0.0 {
-        return None;
-    }
     let corner = |face: FaceId| {
         let wire = topo.wire(topo.face(face).ok()?.outer_wire()).ok()?;
         let edge = topo.edge(wire.edges().first()?.edge()).ok()?;
@@ -122,6 +145,24 @@ fn read(
     if height.is_nan() || height < MIN_PIECE {
         return None;
     }
+    // Both caps are level: their edges, and their planes over those edges.
+    for (face, corner, side) in [(top, high, 1.0), (bottom, low, -1.0)] {
+        let face = topo.face(face).ok()?;
+        let normal = face.effective_plane_normal()?;
+        let lean = normal - e3 * normal.dot(e3);
+        if lean.length() > PARALLEL || normal.dot(e3) * side < 0.0 {
+            return None;
+        }
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            for oriented in topo.wire(wire).ok()?.edges() {
+                for along in [e3, lean] {
+                    if edge_reach(topo, oriented.edge(), corner, along)? > READ {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
     // Any direction across the axis measures the outline; take one off a
     // side face, so an axis-aligned part keeps round numbers.
     let mut e1 = None;
@@ -129,13 +170,15 @@ fn read(
         let face = topo.face(id).ok()?;
         match face.surface() {
             FaceSurface::Plane { normal, .. } => {
-                if !level(normal.dot(e3).abs(), height) {
+                let lean = normal.dot(e3).abs();
+                if lean > PARALLEL || lean * height > READ {
                     return None;
                 }
                 e1.get_or_insert(*normal);
             }
             FaceSurface::Cylinder(c) => {
-                if !level(c.axis().cross(e3).length(), height) {
+                let lean = c.axis().cross(e3).length();
+                if lean > PARALLEL || lean * height > READ {
                     return None;
                 }
                 e1.get_or_insert_with(|| c.x_axis());
@@ -172,19 +215,6 @@ fn read(
         let mut chain = read_loop(topo, &axis, height, wire, cap.is_reversed())?;
         merge_runs(&mut chain);
         outline.push(chain);
-    }
-    // The origin stands under a corner of the outline, so no two points of a
-    // cap are farther apart than twice the farthest one from it.
-    let reach = outline
-        .iter()
-        .flat_map(|chain| &chain.pieces)
-        .map(|piece| match *piece {
-            Piece::Line { a, .. } => (a - Point2::new(0.0, 0.0)).length(),
-            Piece::Arc { center, radius, .. } => (center - Point2::new(0.0, 0.0)).length() + radius,
-        })
-        .fold(0.0, f64::max);
-    if !level(below.cross(e3).length(), 2.0 * reach) {
-        return None;
     }
     let section: f64 = outline.iter().map(|c| area(&c.pieces)).sum();
     if area(&outline[0].pieces) <= 0.0
@@ -235,7 +265,7 @@ fn read_loop(
             EdgeCurve::Line => Piece::Line { a, b },
             EdgeCurve::Circle(circle) => {
                 let turn = circle.normal().dot(axis.e3).signum();
-                if !level(circle.normal().cross(axis.e3).length(), circle.radius()) {
+                if circle.normal().cross(axis.e3).length() > PARALLEL {
                     return None;
                 }
                 let (t0, t1) = edge.strict_domain().ok()?;

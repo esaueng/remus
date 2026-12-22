@@ -17,6 +17,7 @@ use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::{extrude, offset_v2, transform};
 use remus_topology::Topology;
+use remus_topology::explorer::{solid_faces, solid_vertices};
 use remus_topology::face::{Face, FaceSurface};
 use remus_topology::solid::SolidId;
 
@@ -354,28 +355,83 @@ fn growths_that_use_up_an_edge_or_meet_themselves_refuse() {
     keyed.refuses(0.3);
 }
 
-/// Walls square to within 5e-11 carry the lower outline 5e-6 away over a
-/// height of 1e5, and keep the volume. That is no right prism; over a height
-/// of 10 it is one to rounding.
+/// An outline drawn along a direction that leans 5e-11 is a right prism about
+/// that direction as long as its caps, narrow, are level across it to
+/// rounding. It grows about it: read upright, its far end was 5e-6 aside.
+/// Where the caps are as wide as the prism is tall, it is no right prism.
 #[test]
-fn walls_that_lean_off_the_outline_over_the_height_refuse() {
-    let leaning = |topo: &mut Topology, height: f64| {
+fn walls_that_lean_together_grow_along_their_lean() {
+    let leaning = |topo: &mut Topology, p: &Prism| {
         let up = Vec3::new(0.0, 0.0, 1.0);
-        let p = ell(6.0, 5.0, 2.0, 1.5, height);
         let lift = |p: [f64; 2]| Point3::new(p[0], p[1], 0.0);
         let wire = wire(topo, &p.loops[0], &lift, up);
         let surface = FaceSurface::Plane { normal: up, d: 0.0 };
         let face = topo.add_face(Face::new(wire, vec![], surface));
         let along = Vec3::new(5e-11, 0.0, 1.0);
-        (p, extrude::extrude(topo, face, along, height).unwrap())
+        extrude::extrude(topo, face, along, p.height).unwrap()
     };
-    for height in [1e3, 1e5] {
+    for height in [10.0, 1e3, 1e5] {
+        let p = ell(6.0, 5.0, 2.0, 1.5, height);
         let mut topo = Topology::new();
-        let (_, source) = leaning(&mut topo, height);
-        assert_refused(&mut topo, source, 0.6);
+        let source = leaning(&mut topo, &p);
+        let grown = offset_v2::grow_solid(&mut topo, source, 0.6).unwrap();
+        assert_close(volume(&topo, grown), p.grown_volume(0.6), 1e-9);
+        // Each cap moved out by itself: its corners stand over the source's.
+        for (z, aside) in [(-0.6, 0.0), (height + 0.6, 5e-11 * height)] {
+            let corners: Vec<Point3> = solid_vertices(&topo, grown)
+                .unwrap()
+                .into_iter()
+                .map(|v| topo.vertex(v).unwrap().point())
+                .filter(|p| (p.z() - z).abs() < 1e-6)
+                .collect();
+            assert!(corners.len() >= 6, "{} corners at {z}", corners.len());
+            for side in &p.loops[0] {
+                let [x, y] = side.at(0.0);
+                let off = corners
+                    .iter()
+                    .map(|c| (c.x() - x - aside).hypot(c.y() - y))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(off < 1e-9, "({x}, {y}) at {z}: {off:e} aside");
+            }
+        }
     }
     let mut topo = Topology::new();
-    let (p, source) = leaning(&mut topo, 10.0);
-    let grown = offset_v2::grow_solid(&mut topo, source, 0.6).unwrap();
-    assert_close(volume(&topo, grown), p.grown_volume(0.6), 1e-9);
+    let source = leaning(&mut topo, &ell(1e3, 1e3, 300.0, 200.0, 1e3));
+    assert_refused(&mut topo, source, 0.6);
+}
+
+/// A cap that leans 5e-11 is level where it is narrow that way, however long
+/// it is the other way or tall the prism, and is not over a length of 1e3.
+#[test]
+fn a_cap_is_level_or_not_over_its_own_extent() {
+    for (p, grows) in [
+        (ell(6.0, 1e3, 2.0, 1.5, 10.0), true),
+        (ell(6.0, 5.0, 2.0, 1.5, 1e3), true),
+        (ell(1e3, 6.0, 2.0, 1.5, 10.0), false),
+    ] {
+        for level in [0.0, p.height] {
+            let mut topo = Topology::new();
+            let source = p.solid(&mut topo, &Mat4::identity());
+            let mut leaned = 0;
+            for face in solid_faces(&topo, source).unwrap() {
+                let FaceSurface::Plane { normal, d } = *topo.face(face).unwrap().surface() else {
+                    continue;
+                };
+                if normal.z().abs() < 0.5 || (d * normal.z() - level).abs() > 1e-6 {
+                    continue;
+                }
+                let normal = (normal + Vec3::new(5e-11, 0.0, 0.0)).normalize().unwrap();
+                let surface = FaceSurface::Plane { normal, d };
+                topo.face_mut(face).unwrap().set_surface(surface);
+                leaned += 1;
+            }
+            assert_eq!(leaned, 1);
+            if grows {
+                let grown = offset_v2::grow_solid(&mut topo, source, 0.6).unwrap();
+                assert_close(volume(&topo, grown), p.grown_volume(0.6), 1e-9);
+            } else {
+                assert_refused(&mut topo, source, 0.6);
+            }
+        }
+    }
 }

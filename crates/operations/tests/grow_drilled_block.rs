@@ -7,9 +7,13 @@
 //! distance to the drilled block, computed point by point.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod grow_support;
+
 use std::f64::consts::PI;
 
+use grow_support::assert_refused;
 use remus_math::mat::Mat4;
+use remus_math::surfaces::CylindricalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::classify::{PointClassification, classify_points};
@@ -370,5 +374,63 @@ fn a_side_or_a_hole_that_leans_refuses() {
         ([0.0, 0.0], 1e-5),
     ] {
         assert!(grow(leans, hole).is_err(), "leans {leans:?}, hole {hole:e}");
+    }
+}
+
+/// A bore is where its axis runs through the block, not where the axis's
+/// stored point is: 20 000 along an axis that leans 2e-8, harmless over the
+/// block, that point is 4e-4 aside. A lean that takes the axis 4e-7 aside
+/// over the block refuses, although every rim vertex stands off it by the
+/// radius.
+#[test]
+fn a_bore_is_read_where_the_block_is() {
+    let part = Drilled {
+        size: [8.0, 6.0, 4.0],
+        holes: vec![(4.0, 3.0, 1.5)],
+    };
+    let bored = |lean: Vec3, along: f64| {
+        let mut topo = Topology::new();
+        let source = part.by_cuts(&mut topo);
+        let axis = (Vec3::new(0.0, 0.0, 1.0) + lean).normalize().unwrap();
+        let wall = solid_faces(&topo, source)
+            .unwrap()
+            .into_iter()
+            .find(|&f| matches!(topo.face(f).unwrap().surface(), FaceSurface::Cylinder(_)))
+            .unwrap();
+        let stored = Point3::new(4.0, 3.0, 2.0) + axis * along;
+        let seam = Vec3::new(1.0, 0.0, -lean.x()).normalize().unwrap();
+        let leaning = CylindricalSurface::with_ref_dir(stored, axis, 1.5, seam).unwrap();
+        topo.face_mut(wall)
+            .unwrap()
+            .set_surface(FaceSurface::Cylinder(leaning));
+        (topo, source)
+    };
+    for along in [0.0, 2e4, -2e4] {
+        for lean in [Vec3::new(2e-8, 0.0, 0.0), Vec3::new(0.0, 2e-8, 0.0)] {
+            let (mut topo, source) = bored(lean, along);
+            let grown = offset_v2::grow_solid(&mut topo, source, 0.5).unwrap();
+            let expected = part.grown_volume(0.5);
+            assert!((volume(&topo, grown) - expected).abs() < 1e-8 * expected);
+            let bores: Vec<CylindricalSurface> = solid_faces(&topo, grown)
+                .unwrap()
+                .into_iter()
+                .filter_map(|f| {
+                    let face = topo.face(f).unwrap();
+                    match face.surface() {
+                        FaceSurface::Cylinder(c) if face.is_reversed() => Some(c.clone()),
+                        _ => None,
+                    }
+                })
+                .collect();
+            let [bore] = &bores[..] else {
+                panic!("{} bores", bores.len());
+            };
+            let to = Point3::new(4.0, 3.0, 2.0) - bore.origin();
+            let off = to.cross(bore.axis()).length();
+            assert!(off < 1e-7, "{lean:?}, stored {along} along: {off:e} aside");
+        }
+        // Square to the seam, so the rims' vertices do not show it.
+        let (mut topo, source) = bored(Vec3::new(0.0, 1e-7, 0.0), along);
+        assert_refused(&mut topo, source, 0.5);
     }
 }

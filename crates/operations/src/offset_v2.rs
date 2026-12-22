@@ -13,6 +13,7 @@ mod bands;
 mod drilled_growth;
 mod outline;
 mod prism_growth;
+mod reach;
 mod revolved_growth;
 
 /// Map an `OffsetError` to the most appropriate `OperationsError` variant,

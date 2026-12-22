@@ -32,14 +32,15 @@ use super::bands::{Axis, full_turn};
 use super::outline::{
     Chain, MIN_PIECE, Piece, Refusal, WELD, grow, merge_runs, right, turned_volume,
 };
+use super::reach::{drift, edge_reach};
 use super::unsupported;
 use crate::OperationsError;
 
 /// How far a stored carrier may lie from the edges on it, or two readings of
 /// one carrier from each other.
 const READ: f64 = 1e-8;
-/// Directions whose cross product is below this may be parallel. A circle's
-/// lean must also stay within [`READ`] across its radius.
+/// Directions whose cross product is below this may be parallel. A lean must
+/// also stay within [`READ`] over the face or the edge that leans.
 const PARALLEL: f64 = 1e-10;
 /// Relative volume agreement required of the source and of the result.
 const VOLUME_REL: f64 = 1e-9;
@@ -74,13 +75,15 @@ enum Carrier {
 }
 
 impl Carrier {
-    fn same(&self, other: &Self) -> bool {
+    /// Whether two faces that reach over `heights` lie on one carrier.
+    fn same(&self, other: &Self, heights: [f64; 2]) -> bool {
         let near = |a: f64, b: f64| (a - b).abs() <= READ;
         match (self, other) {
             (Self::Plane { z: a }, Self::Plane { z: b })
             | (Self::Cylinder { r: a }, Self::Cylinder { r: b }) => near(*a, *b),
             (Self::Cone { apex: a, slope: s }, Self::Cone { apex: b, slope: t }) => {
-                near(*a, *b) && (s - t).abs() <= PARALLEL * (1.0 + s * s)
+                (s - t).abs() <= PARALLEL * (1.0 + s * s)
+                    && heights.into_iter().all(|z| near((z - a) * s, (z - b) * t))
             }
             (
                 Self::Round { major, z, r },
@@ -107,27 +110,57 @@ impl Carrier {
     }
 }
 
-/// The candidate axes: that of the first round face, or, on a body of planes
-/// and spheres, those of its circular edges.
+/// The candidate axes, as a point beside the body, a direction and one square
+/// to it.
+///
+/// The direction is that of the carrier that reaches farthest, so that a lean
+/// too small to matter on a short pin is not carried over a wide plate. The
+/// point is on the first round face's axis, or, on a body of planes and
+/// spheres, the centre of a circular edge.
 fn axes(topo: &Topology, faces: &[FaceData], edges: &[EdgeId]) -> Vec<(Point3, Vec3, Vec3)> {
+    let mut widest: Option<(f64, Vec3)> = None;
+    let mut first: Option<(Point3, Vec3)> = None;
     for face in faces {
-        match &face.surface {
-            FaceSurface::Cylinder(c) => return vec![(c.origin(), c.axis(), c.x_axis())],
-            FaceSurface::Cone(c) => return vec![(c.apex(), c.axis(), c.x_axis())],
-            FaceSurface::Torus(t) => return vec![(t.center(), t.z_axis(), t.x_axis())],
-            FaceSurface::Plane { .. } | FaceSurface::Sphere(_) | FaceSurface::Nurbs(_) => {}
+        let (reach, along, on) = match &face.surface {
+            FaceSurface::Plane { normal, .. } => (face.width(topo), *normal, None),
+            FaceSurface::Cylinder(c) => {
+                let [low, high] = face.heights(topo, c.origin(), c.axis());
+                let on = c.origin() + c.axis() * f64::midpoint(low, high);
+                (high - low, c.axis(), Some((on, c.x_axis())))
+            }
+            FaceSurface::Cone(c) => {
+                let [low, high] = face.heights(topo, c.apex(), c.axis());
+                let on = c.apex() + c.axis() * f64::midpoint(low, high);
+                (high - low, c.axis(), Some((on, c.x_axis())))
+            }
+            FaceSurface::Torus(t) => (
+                t.major_radius() + t.minor_radius(),
+                t.z_axis(),
+                Some((t.center(), t.x_axis())),
+            ),
+            FaceSurface::Sphere(_) | FaceSurface::Nurbs(_) => continue,
+        };
+        first = first.or(on);
+        if widest.is_none_or(|(most, _)| reach > most) {
+            widest = Some((reach, along));
         }
+    }
+    if let (Some((_, along)), Some((on, reference))) = (widest, first) {
+        return vec![(on, along, reference)];
     }
     let mut out: Vec<(Point3, Vec3, Vec3)> = Vec::new();
     for &id in edges {
         if let Ok(edge) = topo.edge(id)
             && let EdgeCurve::Circle(c) = edge.curve()
-            && !out.iter().any(|(p, n, _)| {
-                n.cross(c.normal()).length() <= PARALLEL
-                    && (*p - c.center()).cross(*n).length() <= READ
-            })
         {
-            out.push((c.center(), c.normal(), c.u_axis()));
+            let along = widest.map_or(c.normal(), |(_, along)| along);
+            if along.cross(c.normal()).length() <= PARALLEL
+                && !out.iter().any(|(p, n, _)| {
+                    n.cross(along).length() <= 0.0 && (*p - c.center()).cross(*n).length() <= READ
+                })
+            {
+                out.push((c.center(), along, c.u_axis()));
+            }
         }
         if out.len() >= 8 {
             break;
@@ -142,6 +175,68 @@ struct FaceData {
     /// Every boundary use: the edge and whether the face, seen from outside,
     /// runs it forward.
     uses: Vec<(EdgeId, bool)>,
+}
+
+impl FaceData {
+    /// How far the vertices and the circles of the face reach along `along`
+    /// from `on`, lowest and highest.
+    fn heights(&self, topo: &Topology, on: Point3, along: Vec3) -> [f64; 2] {
+        let mut span = [f64::INFINITY, f64::NEG_INFINITY];
+        let mut take = |p: Point3| {
+            let z = (p - on).dot(along);
+            span = [span[0].min(z), span[1].max(z)];
+        };
+        for edge in self.uses.iter().filter_map(|&(id, _)| topo.edge(id).ok()) {
+            for vertex in [edge.start(), edge.end()] {
+                if let Ok(vertex) = topo.vertex(vertex) {
+                    take(vertex.point());
+                }
+            }
+            if let EdgeCurve::Circle(c) = edge.curve() {
+                take(c.center());
+            }
+        }
+        span
+    }
+
+    /// How far the vertices and the circles of the face lie from the axis.
+    fn radius(&self, topo: &Topology, axis: &Axis) -> f64 {
+        let from = |p: Point3| {
+            let v = p - axis.origin;
+            (v - axis.e3 * v.dot(axis.e3)).length()
+        };
+        self.uses
+            .iter()
+            .filter_map(|&(id, _)| {
+                let edge = topo.edge(id).ok()?;
+                let [a, b] = [edge.start(), edge.end()].map(|v| topo.vertex(v));
+                let ends = from(a.ok()?.point()).max(from(b.ok()?.point()));
+                Some(match edge.curve() {
+                    EdgeCurve::Circle(c) => ends.max(from(c.center()) + c.radius()),
+                    EdgeCurve::Line
+                    | EdgeCurve::Ellipse(_)
+                    | EdgeCurve::Hyperbola(_)
+                    | EdgeCurve::Parabola(_)
+                    | EdgeCurve::NurbsCurve(_) => ends,
+                })
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// The largest radius or edge of the face.
+    fn width(&self, topo: &Topology) -> f64 {
+        self.uses
+            .iter()
+            .filter_map(|&(id, _)| {
+                let edge = topo.edge(id).ok()?;
+                if let EdgeCurve::Circle(c) = edge.curve() {
+                    return Some(c.radius());
+                }
+                let [a, b] = [edge.start(), edge.end()].map(|v| topo.vertex(v));
+                Some((a.ok()?.point() - b.ok()?.point()).length())
+            })
+            .fold(0.0, f64::max)
+    }
 }
 
 fn read_faces(topo: &Topology, solid: SolidId) -> Option<Vec<FaceData>> {
@@ -219,7 +314,9 @@ fn frame(
     })
 }
 
-fn carrier(axis: &Axis, surface: &FaceSurface) -> Option<Carrier> {
+/// The carrier of a face that lies on it within [`READ`] over its whole
+/// extent. `farthest` is the body's radius.
+fn carrier(topo: &Topology, axis: &Axis, face: &FaceData, farthest: f64) -> Option<Carrier> {
     let parallel = |v: Vec3| axis.e3.cross(v).length() <= PARALLEL;
     // Height of a point of the axis.
     let height = |p: Point3| {
@@ -227,31 +324,45 @@ fn carrier(axis: &Axis, surface: &FaceSurface) -> Option<Carrier> {
         let z = v.dot(axis.e3);
         ((v - axis.e3 * z).length() <= READ).then_some(z)
     };
-    match surface {
+    // The carrier's own axis, held to the body's where the face is.
+    let coaxial = |on: Point3, along: Vec3| {
+        parallel(along)
+            && face
+                .heights(topo, axis.origin, axis.e3)
+                .into_iter()
+                .all(|z| drift(axis.origin, axis.e3, on, along, z) <= READ)
+    };
+    match &face.surface {
         FaceSurface::Plane { normal, d } => {
             if !parallel(*normal) || (normal.length() - 1.0).abs() > 1e-12 {
                 return None;
             }
+            // On the axis, near the body: a leaning normal read at the world
+            // origin says little about the level there.
             let from_origin = axis.origin - Point3::new(0.0, 0.0, 0.0);
-            Some(Carrier::Plane {
-                z: (d - normal.dot(from_origin)) * normal.dot(axis.e3).signum(),
-            })
+            let z = (d - normal.dot(from_origin)) * normal.dot(axis.e3).signum();
+            let lean = *normal - axis.e3 * normal.dot(axis.e3);
+            for &(edge, _) in &face.uses {
+                let reach = edge_reach(topo, edge, axis.point(0.0, 0.0, z), lean)
+                    .unwrap_or_else(|| lean.length() * farthest);
+                if reach > READ {
+                    return None;
+                }
+            }
+            Some(Carrier::Plane { z })
         }
         FaceSurface::Cylinder(c) => {
-            let v = c.origin() - axis.origin;
-            let off = v - axis.e3 * v.dot(axis.e3);
-            (parallel(c.axis()) && off.length() <= READ)
-                .then(|| Carrier::Cylinder { r: c.radius() })
+            coaxial(c.origin(), c.axis()).then(|| Carrier::Cylinder { r: c.radius() })
         }
         FaceSurface::Cone(c) => {
-            if !parallel(c.axis()) {
+            if !coaxial(c.apex(), c.axis()) {
                 return None;
             }
             // `half_angle` is measured from the plane across the axis.
             let slope = 1.0 / c.half_angle().tan();
             (slope.is_finite() && slope > 1e-6).then_some(())?;
             Some(Carrier::Cone {
-                apex: height(c.apex())?,
+                apex: (c.apex() - axis.origin).dot(axis.e3),
                 slope,
             })
         }
@@ -261,7 +372,8 @@ fn carrier(axis: &Axis, surface: &FaceSurface) -> Option<Carrier> {
             r: s.radius(),
         }),
         FaceSurface::Torus(t) => {
-            if !parallel(t.z_axis()) {
+            let lean = axis.e3.cross(t.z_axis()).length();
+            if lean > PARALLEL || lean * (t.major_radius() + t.minor_radius()) > READ {
                 return None;
             }
             Some(Carrier::Round {
@@ -283,8 +395,10 @@ fn latitude(topo: &Topology, axis: &Axis, id: EdgeId) -> Option<(Point2, f64)> {
     };
     let v = circle.center() - axis.origin;
     let z = v.dot(axis.e3);
-    let lean = axis.e3.cross(circle.normal()).length();
-    if lean > PARALLEL || lean * circle.radius() > READ || (v - axis.e3 * z).length() > READ {
+    if axis.e3.cross(circle.normal()).length() > PARALLEL
+        || edge_reach(topo, id, circle.center(), axis.e3)? > READ
+        || (v - axis.e3 * z).length() > READ
+    {
         return None;
     }
     let (t0, t1) = edge.strict_domain().ok()?;
@@ -295,9 +409,13 @@ fn latitude(topo: &Topology, axis: &Axis, id: EdgeId) -> Option<(Point2, f64)> {
 }
 
 fn section(topo: &Topology, axis: &Axis, faces: &[FaceData], edges: &[EdgeId]) -> Option<Chain> {
+    let farthest = faces
+        .iter()
+        .map(|f| f.radius(topo, axis))
+        .fold(0.0, f64::max);
     let carriers: Vec<Carrier> = faces
         .iter()
-        .map(|f| carrier(axis, &f.surface))
+        .map(|f| carrier(topo, axis, f, farthest))
         .collect::<Option<_>>()?;
     // Join faces across edges that run inside one carrier.
     let mut group: Vec<usize> = (0..faces.len()).collect();
@@ -332,7 +450,9 @@ fn section(topo: &Topology, axis: &Axis, faces: &[FaceData], edges: &[EdgeId]) -
                 rounds.push((id, node, turn));
             }
             _ => {
-                if !carriers[a].same(&carriers[b]) {
+                let [low, high] = faces[a].heights(topo, axis.origin, axis.e3);
+                let [least, most] = faces[b].heights(topo, axis.origin, axis.e3);
+                if !carriers[a].same(&carriers[b], [low.min(least), high.max(most)]) {
                     return None;
                 }
                 let (from, to) = (group[a], group[b]);
