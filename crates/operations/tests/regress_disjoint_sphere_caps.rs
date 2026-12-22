@@ -2663,3 +2663,154 @@ fn nested_cut_preserves_box_behind_both_bases() {
     }
     assert!(found);
 }
+
+#[test]
+fn disconnected_caps_retain_certified_material() {
+    use remus_check::classify::{PointClassification as PC, classify_point};
+    use remus_operations::boolean::{
+        boolean_regions, boolean_with_entity_evolution, boolean_with_evolution,
+    };
+    use remus_operations::validate::validate_solid;
+    let mut failures = Vec::new();
+    for (case, alpha, angle) in [
+        ("pole", 0.7, 0.3),
+        ("wide", 1.68, 0.2),
+        ("both", 0.7, 0.2),
+        ("rim", 0.7, 0.35),
+    ] {
+        let mut t = Topology::new();
+        let at = Placement {
+            centre: Point3::new(0., 0., 0.),
+            radius: 1.,
+            frame: Mat4::identity(),
+        };
+        let cap = |t: &mut Topology, a, theta, roll| {
+            box_cap(
+                t,
+                Placement {
+                    frame: tilt(roll, roll),
+                    ..at
+                },
+                (theta, 0.),
+                a,
+            )
+            .unwrap()
+        };
+        let a = if case == "wide" {
+            dome(&mut t, at, (0., 0.), alpha, 0.7)
+        } else {
+            cap(&mut t, alpha, 0., 0.7)
+        };
+        let b = cap(&mut t, 0.3, angle, 1.2);
+        let (x, volume, probe, offset) = match case {
+            "both" => (
+                make_box(&mut t, 1., 1., 1.).unwrap(),
+                1.,
+                Point3::new(4.5, 4.5, 4.5),
+                Mat4::translation(4., 4., 4.),
+            ),
+            "rim" => (
+                make_box(&mut t, 0.08, 0.08, 0.08).unwrap(),
+                0.08_f64.powi(3),
+                Point3::new(alpha.sin() + 0.04, 0.04, alpha.cos() - 0.04),
+                Mat4::translation(alpha.sin(), 0., alpha.cos() - 0.08),
+            ),
+            _ => (
+                cap(&mut t, 0.2, 0., 0.4),
+                cap_volume(1., 0.2),
+                Point3::new(4., 4., 4.99),
+                Mat4::translation(4., 4., 4.),
+            ),
+        };
+        at.moved(&mut t, x, offset);
+        let a = packed(&mut t, a, x);
+        let b = if case == "both" {
+            let d = box_cap(
+                &mut t,
+                Placement {
+                    frame: tilt(0.4, 0.4),
+                    ..at
+                },
+                (2., 1.),
+                0.2,
+            )
+            .unwrap();
+            packed(&mut t, b, d)
+        } else {
+            b
+        };
+        for (op, l, r) in [
+            (BooleanOp::Cut, a, b),
+            (BooleanOp::Fuse, a, b),
+            (BooleanOp::Fuse, b, a),
+        ] {
+            for route in ["plain", "face", "entity", "regions"] {
+                if case == "rim" {
+                    if route != "regions" {
+                        continue;
+                    }
+                } else if op != BooleanOp::Cut {
+                    continue;
+                }
+                let want = cap_volume(1., alpha) + volume
+                    - if op == BooleanOp::Cut {
+                        cap_volume(1., 0.3)
+                    } else {
+                        0.
+                    };
+                let ans = match route {
+                    "plain" => boolean(&mut t, op, l, r).map(|s| vec![s]),
+                    "entity" => boolean_with_entity_evolution(&mut t, op, l, r).map(|s| vec![s.0]),
+                    "face" => boolean_with_evolution(&mut t, op, l, r).map(|s| vec![s.0]),
+                    _ => boolean_regions(&mut t, op, l, r)
+                        .map(|res| t.compound(res.compound).unwrap().solids().to_vec()),
+                };
+                let ss = match ans {
+                    Ok(ss) => ss,
+                    Err(e) => {
+                        failures.push(format!("{case} {op:?} {route} {e:?}"));
+                        continue;
+                    }
+                };
+                let v = ss
+                    .iter()
+                    .map(|&s| {
+                        assert!(validate_solid(&t, s).unwrap().is_valid());
+                        mass_properties(&t, s).unwrap().mass
+                    })
+                    .sum::<f64>();
+                if (v - want).abs() >= 1e-8 || !v.is_finite() {
+                    failures.push(format!("{case} {op:?} {route} {v} vs {want}"));
+                    continue;
+                }
+                for (p, inside) in [
+                    (probe, true),
+                    (at.centre + direction(tilt(-0.5, 0.)) * 0.98, true),
+                    (
+                        at.centre + direction(tilt(angle, 0.)) * 0.99,
+                        op == BooleanOp::Fuse,
+                    ),
+                    (at.centre + direction(tilt(2., 1.)) * 0.99, false),
+                ] {
+                    let mut n = 0;
+                    for &s in &ss {
+                        match classify_point(
+                            &t,
+                            s,
+                            p,
+                            &remus_check::classify::ClassifyOptions::default(),
+                        )
+                        .unwrap()
+                        {
+                            PC::Inside => n += 1,
+                            PC::Outside => {}
+                            PC::OnBoundary => panic!("boundary"),
+                        }
+                    }
+                    assert_eq!(n, usize::from(inside), "{case} {route} {p:?}");
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

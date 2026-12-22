@@ -538,15 +538,31 @@ pub fn boolean_with_entity_evolution(
                 BooleanOp::Intersect => remus_algo::bop::BooleanOp::Intersect,
             };
             let drops = remus_algo::gfa::SectionDropScope::enter();
-            let (result, evolution) =
-                if let Some(regions) = cap_regions::build(topo, op, solid_a, solid_b)? {
-                    cap_regions::join(topo, regions)?
-                } else {
-                    remus_algo::gfa::boolean_with_entity_evolution(topo, algo_op, solid_a, solid_b)
-                        .map_err(|error| {
-                            empty_proof::empty_or_error(topo, op, solid_a, solid_b, error, &drops)
-                        })?
-                };
+            let tol = remus_math::tolerance::Tolerance::new();
+            let plan = cap_regions::partition(topo, op, solid_a, solid_b, tol)?;
+            if let Some(plan) = &plan
+                && let Some(regions) = plan.build(topo, tol)?
+            {
+                if regions.is_empty() {
+                    return Err(crate::OperationsError::EmptyResult {
+                        reason: "no cap regions".into(),
+                    });
+                }
+                if let Ok((solid, evo)) = cap_regions::join(topo, regions)
+                    && require_exact_boolean_result(topo, op, solid_a, solid_b, solid, &drops)
+                        .is_ok()
+                {
+                    return Ok((solid, evo));
+                }
+            }
+            let proposal = if let Some(plan) = plan {
+                plan.selection(algo_op, solid_a, solid_b).entities(topo)
+            } else {
+                remus_algo::gfa::boolean_with_entity_evolution(topo, algo_op, solid_a, solid_b)
+            };
+            let (result, evolution) = proposal.map_err(|error| {
+                empty_proof::empty_or_error(topo, op, solid_a, solid_b, error, &drops)
+            })?;
             require_exact_boolean_result(topo, op, solid_a, solid_b, result, &drops)?;
             Ok((result, evolution))
         })
@@ -574,9 +590,20 @@ pub fn boolean_regions(
         remus_topology::transaction::run_transacted(topo, |topo| {
             refuse_uncertified_carrier_relation(topo, solid_a, solid_b)?;
             let drops = remus_algo::gfa::SectionDropScope::enter();
-            let regions = match cap_regions::build(topo, op, solid_a, solid_b)? {
-                Some(regions) => regions,
-                None => gfa_regions(topo, op, solid_a, solid_b, &drops)?,
+            let tol = remus_math::tolerance::Tolerance::new();
+            let plan = cap_regions::partition(topo, op, solid_a, solid_b, tol)?;
+            let regions = if let Some(p) = &plan
+                && let Some(regions) = p.build(topo, tol)?
+            {
+                regions
+            } else {
+                let regions = gfa_regions(topo, op, solid_a, solid_b, &drops, plan.as_ref())?;
+                if regions.is_empty()
+                    && let Some(p) = plan
+                {
+                    p.verify(topo, &[], tol)?;
+                }
+                regions
             };
             require_region_material(topo, op, solid_a, solid_b, &regions, &drops)?;
             require_regions_free_of_tangent_contact(topo, op, solid_a, solid_b, &regions)?;
@@ -601,6 +628,7 @@ fn gfa_regions(
     a: SolidId,
     b: SolidId,
     drops: &remus_algo::gfa::SectionDropScope,
+    plan: Option<&cap_regions::Plan>,
 ) -> Result<Vec<remus_algo::gfa::BooleanRegion>, crate::OperationsError> {
     let algo_op = match op {
         BooleanOp::Fuse => remus_algo::bop::BooleanOp::Fuse,
@@ -608,7 +636,12 @@ fn gfa_regions(
         BooleanOp::Intersect => remus_algo::bop::BooleanOp::Intersect,
     };
     let attempt = remus_topology::transaction::RollbackSnapshot::capture(topo);
-    match remus_algo::gfa::boolean_regions_with_entity_evolution(topo, algo_op, a, b) {
+    let selection = if let Some(plan) = plan {
+        plan.selection(algo_op, a, b).regions(topo)
+    } else {
+        remus_algo::gfa::boolean_regions_with_entity_evolution(topo, algo_op, a, b)
+    };
+    match selection {
         Ok(regions) => {
             attempt.commit(topo);
             Ok(regions)
@@ -825,7 +858,7 @@ fn boolean_compound_regions_once(
                         }
                         refuse_uncertified_carrier_relation(topo, solid_a, solid_b)?;
                         let drops = remus_algo::gfa::SectionDropScope::enter();
-                        let pair = gfa_regions(topo, op, solid_a, solid_b, &drops)?;
+                        let pair = gfa_regions(topo, op, solid_a, solid_b, &drops, None)?;
                         require_region_material(topo, op, solid_a, solid_b, &pair, &drops)?;
                         require_regions_free_of_tangent_contact(topo, op, solid_a, solid_b, &pair)?;
                         regions.extend(pair);
@@ -838,7 +871,7 @@ fn boolean_compound_regions_once(
                 for solid_a in members_a {
                     refuse_uncertified_carrier_relation(topo, solid_a, members_b[0])?;
                     let drops = remus_algo::gfa::SectionDropScope::enter();
-                    let pair = gfa_regions(topo, op, solid_a, members_b[0], &drops)?;
+                    let pair = gfa_regions(topo, op, solid_a, members_b[0], &drops, None)?;
                     require_region_material(topo, op, solid_a, members_b[0], &pair, &drops)?;
                     require_regions_free_of_tangent_contact(
                         topo,
@@ -1444,16 +1477,23 @@ fn boolean_with_context_impl(
         }
         return Ok(result);
     }
+    if let Some(plan) = cap_regions::partition(topo, op, a, b, tol)? {
+        if let Some(regions) = plan.build(topo, tol)? {
+            if regions.is_empty() {
+                return Ok(topo.add_empty_solid());
+            }
+            if let Ok((result, _)) = cap_regions::join(topo, regions) {
+                return Ok(result);
+            }
+        }
+        let result = finish_boolean(topo, op, [a, b], context, opts, used_fallback, None)?;
+        plan.verify(topo, &[result], tol)?;
+        return Ok(result);
+    }
     if cap_pair == Some(CapRelation::UnresolvedContact) {
-        let cause = if [a, b]
-            .iter()
-            .any(|&s| assembly::face_components(topo, s).len() > 1)
-        {
-            "could not certify spherical cap component partition"
-        } else {
-            "cannot distinguish cap contact from a thin lens"
-        };
-        return Err(exact_only_refusal(cause));
+        return Err(exact_only_refusal(
+            "cannot distinguish cap contact from a thin lens",
+        ));
     }
     // There is no shared interior. At a point contact only a union
     // pinches the result. Preserve the independent topology of both
@@ -1500,55 +1540,6 @@ fn boolean_with_context_impl(
         };
         if let Some(keep) = keep {
             return crate::copy::copy_solid(topo, keep);
-        }
-        // There is exactly one nested tool and all other components
-        // are clear. Keep those components verbatim. Selecting faces on
-        // the disconnected blank can silently discard a complete cap.
-        let pieces = assembly::face_components(topo, outer);
-        if pieces.len() > 1 {
-            let mut result = Vec::with_capacity(pieces.len());
-            let mut cuts = 0;
-            for faces in pieces {
-                let shell = topo.add_shell(remus_topology::shell::Shell::new(faces)?);
-                let raw = topo.add_solid(remus_topology::solid::Solid::new(shell, vec![]));
-                let piece = crate::copy::copy_solid(topo, raw)?;
-                if remus_algo::cap_relation(topo, piece, inner, tol) == Some(CapRelation::BInsideA)
-                {
-                    // Outside the annular chart, require the builder's
-                    // collar check. An empty selection cannot be a collar.
-                    let cut = if let Some(cut) = cap_regions::collar(topo, piece, inner, tol)? {
-                        cut.solid
-                    } else {
-                        match finish_boolean(
-                            topo,
-                            op,
-                            [piece, inner],
-                            context,
-                            opts,
-                            used_fallback,
-                            None,
-                        ) {
-                            Ok(s) if !topo.is_empty_solid(s) => s,
-                            Ok(_) | Err(crate::OperationsError::EmptyResult { .. }) => {
-                                return Err(exact_only_refusal("nested cut removed the outer cap"));
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    };
-                    cuts += 1;
-                    result.push(cut);
-                } else {
-                    result.push(piece);
-                }
-            }
-            if cuts != 1 {
-                return Err(exact_only_refusal("ambiguous nested cap component"));
-            }
-            let joined = crate::compound_ops::merge_disjoint_solids(topo, &result)?;
-            if !crate::validate::validate_solid(topo, joined)?.is_valid() {
-                return Err(exact_only_refusal("invalid nested cap assembly"));
-            }
-            return Ok(joined);
         }
     }
 
@@ -3394,6 +3385,42 @@ fn boolean_with_evolution_impl(
     // O(faces + vertices) per call; `boolean` re-runs it on the fallback,
     // which is accepted — deduplicating would mean threading the relation
     // through `boolean`'s public signature.
+    // Use the same component construction and its actual origins for
+    // the face-only result. The ordinary selector remains available when
+    // the components do not admit a direct construction.
+    let tol = remus_math::tolerance::Tolerance::new();
+    let plan = cap_regions::partition(topo, op, a, b, tol)?;
+    if let Some(p) = &plan
+        && let Some(regions) = p.build(topo, tol)?
+    {
+        let proposal = if regions.is_empty() {
+            Some((topo.add_empty_solid(), Vec::new()))
+        } else {
+            cap_regions::join(topo, regions)
+                .ok()
+                .map(|(s, h)| (s, h.faces))
+        };
+        if let Some((s, origins)) = proposal {
+            let mut evo = crate::evolution::EvolutionMap::exact();
+            let mut unused = solid_faces(topo, a)?
+                .into_iter()
+                .chain(solid_faces(topo, b)?)
+                .map(remus_topology::arena::Id::index)
+                .collect::<HashSet<_>>();
+            for (out, src) in origins {
+                if let Some(id) = src {
+                    unused.remove(&id);
+                    evo.add_modified(id, out);
+                } else {
+                    evo.add_unresolved(out, Vec::new());
+                }
+            }
+            for id in unused {
+                evo.add_deleted(id);
+            }
+            return Ok((s, evo));
+        }
+    }
     let trivial = a != b && {
         use remus_algo::classifier::try_build_analytic_classifier;
         let tol = remus_math::tolerance::Tolerance::new();
@@ -3414,9 +3441,12 @@ fn boolean_with_evolution_impl(
             BooleanOp::Intersect => remus_algo::bop::BooleanOp::Intersect,
         };
         let drops = remus_algo::gfa::SectionDropScope::enter();
-        if let Ok((result, origins)) =
+        let proposed = if let Some(plan) = &plan {
+            plan.selection(algo_op, a, b).faces(topo)
+        } else {
             remus_algo::gfa::boolean_with_face_origins(topo, algo_op, a, b)
-        {
+        };
+        if let Ok((result, origins)) = proposed {
             require_chart_certificates(&drops)?;
             // Apply the face-id-preserving result heals so the evolution result
             // is as correct as the standard boolean (manifold, no #801 wire
@@ -3436,6 +3466,9 @@ fn boolean_with_evolution_impl(
             // fall through to boolean()'s full pipeline (fast paths + mesh
             // fallback + validation), matching boolean()'s contract.
             if healed_ok
+                && plan
+                    .as_ref()
+                    .is_none_or(|p| p.verify(topo, &[result], tol).is_ok())
                 && exact_result_is_acceptable(
                     topo,
                     op,

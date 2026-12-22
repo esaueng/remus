@@ -318,6 +318,9 @@ fn log_subfaces_in_box(
 /// Owns both the `Topology` and `GfaArena`, mutating them as needed.
 /// After `perform()`, call `build_result()` to extract the results.
 pub struct Builder {
+    // Only for a GFA candidate that carries a mandatory selection check
+    // past export. Raw builder calls always check here.
+    pub(crate) defer_cap_selection: bool,
     /// The topology containing both solids (owned, mutable).
     topo: Topology,
     /// GFA transient state from the PaveFiller (owned).
@@ -382,6 +385,7 @@ impl Builder {
         context: &OperationContext,
     ) -> Self {
         Self {
+            defer_cap_selection: false,
             topo,
             arena,
             solid_a,
@@ -826,14 +830,16 @@ impl Builder {
             &cap_planes,
             &mut self.edge_lineage,
         )?;
-        sphere_cap::verify_assembly(
-            &self.topo,
-            self.solid_a,
-            self.solid_b,
-            &[solid_id],
-            op,
-            self.tol,
-        )?;
+        if !self.defer_cap_selection {
+            sphere_cap::verify_assembly(
+                &self.topo,
+                self.solid_a,
+                self.solid_b,
+                &[solid_id],
+                op,
+                self.tol,
+            )?;
+        }
         if !heal {
             let chord = sphere_cap::chord(&self.topo, self.solid_a, self.solid_b, self.tol);
             sphere_cap::verify(&self.topo, &[solid_id], chord, self.tol)?;
@@ -941,14 +947,16 @@ impl Builder {
             &cap_planes,
             &mut self.edge_lineage,
         )?;
-        sphere_cap::verify_assembly(
-            &self.topo,
-            self.solid_a,
-            self.solid_b,
-            &[solid_id],
-            op,
-            self.tol,
-        )?;
+        if !self.defer_cap_selection {
+            sphere_cap::verify_assembly(
+                &self.topo,
+                self.solid_a,
+                self.solid_b,
+                &[solid_id],
+                op,
+                self.tol,
+            )?;
+        }
         sphere_cap::verify(&self.topo, &[solid_id], chord, self.tol)?;
         Ok((self.topo, solid_id, origins, self.edge_lineage))
     }
@@ -992,14 +1000,16 @@ impl Builder {
             &cap_planes,
             &mut self.edge_lineage,
         )?;
-        sphere_cap::verify_assembly(
-            &self.topo,
-            self.solid_a,
-            self.solid_b,
-            &solids,
-            op,
-            self.tol,
-        )?;
+        if !self.defer_cap_selection {
+            sphere_cap::verify_assembly(
+                &self.topo,
+                self.solid_a,
+                self.solid_b,
+                &solids,
+                op,
+                self.tol,
+            )?;
+        }
         sphere_cap::verify(&self.topo, &solids, chord, self.tol)?;
         Ok((self.topo, solids, origins, self.edge_lineage))
     }

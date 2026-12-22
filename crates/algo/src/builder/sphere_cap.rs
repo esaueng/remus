@@ -36,6 +36,18 @@ fn cap(topo: &Topology, solid: SolidId, tol: Tolerance) -> Option<Cap<'_>> {
     cap_faces(topo, topo.shell(solid.outer_shell()).ok()?.faces(), tol)
 }
 
+/// Geometry of a complete spherical cap, using the same rim and patch
+/// checks as [`cap_relation`]. The axis points into the retained half-ball.
+#[must_use]
+pub fn cap_geometry(
+    topo: &Topology,
+    solid: SolidId,
+    tol: Tolerance,
+) -> Option<(&SphericalSurface, &Circle3D, Vec3)> {
+    let c = cap(topo, solid, tol)?;
+    Some((c.sphere, c.rim, c.axis))
+}
+
 fn cap_faces<'a>(topo: &'a Topology, faces: &[FaceId], tol: Tolerance) -> Option<Cap<'a>> {
     // A spherical seam may split a patch, but an edge cannot be an
     // interior loop of *both* patches. Such a pair punches out material
@@ -317,9 +329,16 @@ fn component_relation(left: &Parts<'_>, right: &Parts<'_>, tol: Tolerance) -> Op
             }
         }
     }
-    // Only a nested operation needs the additional clearance proofs.
-    // Leave unrelated different-carrier pairs on the general path.
-    ordinary |= remote && nested.is_none();
+    // An additional carrier can lie inside the shared ball while
+    // missing every trimmed cap. Keep that candidate on the checked
+    // component path instead of treating it as an unrelated boolean.
+    let shared = a_caps
+        .iter()
+        .any(|a| b_caps.iter().any(|b| same_ball(a.sphere, b.sphere, tol)));
+    if ordinary && shared {
+        return Some(CapRelation::UnresolvedContact);
+    }
+    ordinary |= remote && !shared;
     if mixed && !ordinary {
         for (x, y) in [(left, right), (right, left)] {
             for bounds in &x.others {
@@ -646,6 +665,127 @@ fn same_cap(got: &Cap<'_>, expected: &Cap<'_>, tol: Tolerance) -> bool {
         && (got.axis - expected.axis).length() <= tol.angular
         && (got.rim.center() - expected.rim.center()).length() <= tol.linear
         && (got.rim.radius() - expected.rim.radius()).abs() <= tol.linear
+}
+
+/// A disconnected candidate need not have the particular chart used by
+/// the direct collar constructor. Check all its oriented discs together.
+/// Each cap contributes its original disc, no disc, or a reversed tool
+/// disc. A crossing instead needs a resolved chord and split discs.
+fn verify_disconnected(
+    topo: &Topology,
+    left: &Parts<'_>,
+    right: &Parts<'_>,
+    solids: &[SolidId],
+    op: crate::bop::BooleanOp,
+    tol: Tolerance,
+) -> Result<(), AlgoError> {
+    use crate::bop::BooleanOp;
+    let fail = || {
+        AlgoError::FaceSplitFailed("disconnected cap selection contradicts the input rims".into())
+    };
+    let mut faces = Vec::new();
+    for &s in solids {
+        faces.extend(remus_topology::explorer::solid_faces(topo, s)?);
+    }
+    if !super::builder_solid::shell_orientation_is_consistent(topo, &faces) {
+        return Err(fail());
+    }
+    for (source, tools, blank) in [(left, right, true), (right, left, false)] {
+        for cap in &source.caps {
+            let mut inside = false;
+            let mut split = false;
+            for other in &tools.caps {
+                match relation(cap, other, tol) {
+                    Some(CapRelation::AInsideB) => inside = true,
+                    Some(CapRelation::UnresolvedContact) => return Err(fail()),
+                    Some(CapRelation::ExternalContact) if op == BooleanOp::Fuse => {
+                        return Err(fail());
+                    }
+                    None if same_ball(cap.sphere, other.sphere, tol) => {
+                        // Missing a lens can leave a completely valid closed
+                        // shell with the volume of the uncut operand. Require
+                        // the chord on the actual selected material.
+                        if !coincident(cap.sphere, other.sphere, tol) {
+                            return Err(fail());
+                        }
+                        if let Some(chord) = rim_chord(cap, other, tol) {
+                            verify(topo, solids, Some(chord), tol)?;
+                        }
+                        split = true;
+                    }
+                    _ => {}
+                }
+            }
+            if split {
+                // Neither input disc has to survive in its entirety.
+                continue;
+            }
+            let keep = match op {
+                BooleanOp::Fuse => !inside,
+                BooleanOp::Intersect => inside,
+                BooleanOp::Cut => blank != inside,
+            };
+            let normal = if op == BooleanOp::Cut && !blank {
+                cap.axis
+            } else {
+                -cap.axis
+            };
+            let mut found = false;
+            for &id in &faces {
+                let f = topo.face(id)?;
+                let Some(n) = f.effective_plane_normal() else {
+                    continue;
+                };
+                let Some(c) = disc_circle(topo, f, cap.sphere, tol) else {
+                    continue;
+                };
+                if (c.center() - cap.rim.center()).length() <= tol.linear
+                    && (c.radius() - cap.rim.radius()).abs() <= tol.linear
+                    && n.cross(normal).length() <= tol.angular
+                {
+                    if found || n.dot(normal) < 0. || !f.inner_wires().is_empty() {
+                        return Err(fail());
+                    }
+                    found = true;
+                }
+            }
+            if keep != found {
+                return Err(fail());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The caller is going to check the selected material after export.
+/// A disc split across coplanar faces can first become complete during
+/// healing. Check the oriented rims there, together with volume and
+/// membership, never on the intermediate split.
+pub fn disconnected(topo: &Topology, a: SolidId, b: SolidId, tol: Tolerance) -> bool {
+    let (Some(left), Some(right)) = (parts(topo, a, tol, false), parts(topo, b, tol, false)) else {
+        return false;
+    };
+    (!left.others.is_empty()
+        || !right.others.is_empty()
+        || left.caps.len() > 1
+        || right.caps.len() > 1)
+        && component_relation(&left, &right, tol).is_some()
+}
+
+pub fn verify_selection(
+    topo: &Topology,
+    a: SolidId,
+    b: SolidId,
+    solids: &[SolidId],
+    op: crate::bop::BooleanOp,
+    tol: Tolerance,
+) -> Result<(), AlgoError> {
+    let (Some(left), Some(right)) = (parts(topo, a, tol, false), parts(topo, b, tol, false)) else {
+        return Err(AlgoError::FaceSplitFailed(
+            "missing spherical cap operands".into(),
+        ));
+    };
+    verify_disconnected(topo, &left, &right, solids, op, tol)
 }
 
 /// The raw and provenance builders cannot copy operands as the operations
