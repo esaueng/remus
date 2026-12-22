@@ -22,6 +22,7 @@ use crate::fillet::RollingBallMode;
 pub(crate) mod preview_checks;
 mod refusal_location;
 pub(crate) mod ridge_continuation;
+mod rim_clearance;
 mod runout_clearance;
 
 pub use refusal_location::{RefusalSite, locate_blend_refusal};
@@ -846,7 +847,8 @@ fn validate_complete_blend(
     }
     let mut baseline = BlendBaseline::new(topo, input_solid);
     validate_blend_solid_against_input(&mut baseline, operation, result.solid)?;
-    validate_blend_volume(&mut baseline, operation, result.solid, edges, size)
+    validate_blend_volume(&mut baseline, operation, result.solid, edges, size)?;
+    rim_clearance::refuse_rim_band_crossings(topo, operation, result)
 }
 
 /// The baseline-regression half of [`validate_complete_blend`], for engines
