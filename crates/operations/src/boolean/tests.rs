@@ -1397,9 +1397,101 @@ fn cut_overlapping_tool_removes_material_via_gfa() {
     );
 }
 
+/// Exercise the component retry directly. The whole-blank GFA can also
+/// solve these simple pairs, bypassing the recovery under test.
+#[test]
+fn cut_multi_region_input_keeps_cavity_and_disjoint_component() {
+    let mut topo = Topology::new();
+    let block = crate::primitives::make_box(&mut topo, 3.0, 3.0, 3.0).unwrap();
+    let far = make_unit_cube_manifold_at(&mut topo, 10.0, 0.0, 0.0);
+    let blank = boolean(&mut topo, BooleanOp::Fuse, block, far).unwrap();
+    let tool = make_unit_cube_manifold_at(&mut topo, 1.0, 1.0, 1.0);
+    for ctx in [
+        exact_only_context(),
+        remus_math::context::OperationContext::new(),
+    ] {
+        let mut used = false;
+        let cut = cut_multi_region_input(
+            &mut topo,
+            blank,
+            tool,
+            2,
+            &ctx,
+            &boolean_options_from_context(&ctx),
+            &mut used,
+        )
+        .unwrap();
+        assert!(!used);
+        assert_eq!(topo.solid(cut).unwrap().inner_shells().len(), 1);
+        assert_eq!(assembly::face_components(&topo, cut).len(), 2);
+        assert_volume_near(&topo, cut, 27.0, 1e-9);
+        let air = Point3::new(1.5, 1.5, 1.5);
+        assert_eq!(
+            crate::classify::classify_point(&topo, cut, air, 0.01, 1e-7).unwrap(),
+            crate::classify::PointClassification::Outside
+        );
+        assert!((crate::measure::mass_properties(&topo, cut).unwrap().mass - 27.0).abs() < 1e-9);
+        assert!(
+            crate::validate::validate_solid(&topo, cut)
+                .unwrap()
+                .is_valid()
+        );
+    }
+}
+
+#[test]
+fn cut_multi_region_input_skips_swallowed_pieces_and_rolls_back_empty_cut() {
+    let mut topo = Topology::new();
+    let one = make_unit_cube_manifold_at(&mut topo, 1.0, 1.0, 1.0);
+    let two = make_unit_cube_manifold_at(&mut topo, 4.0, 1.0, 1.0);
+    let blank = boolean(&mut topo, BooleanOp::Fuse, one, two).unwrap();
+    let half = crate::primitives::make_box(&mut topo, 3.0, 3.0, 3.0).unwrap();
+    let whole = crate::primitives::make_box(&mut topo, 6.0, 3.0, 3.0).unwrap();
+    let counts = |t: &Topology| {
+        [
+            t.num_vertices(),
+            t.num_edges(),
+            t.num_wires(),
+            t.num_faces(),
+            t.num_shells(),
+            t.num_solids(),
+        ]
+    };
+    for ctx in [
+        exact_only_context(),
+        remus_math::context::OperationContext::new(),
+    ] {
+        let opts = boolean_options_from_context(&ctx);
+        let mut used = false;
+        let cut =
+            cut_multi_region_input(&mut topo, blank, half, 2, &ctx, &opts, &mut used).unwrap();
+        assert!(!used);
+        assert_volume_near(&topo, cut, 1.0, 1e-9);
+        let bounds = crate::measure::solid_bounding_box(&topo, cut).unwrap();
+        assert!((bounds.min.x() - 4.0).abs() < 1e-9);
+        let before = counts(&topo);
+        let recovery = remus_topology::transaction::run_transacted(&mut topo, |topo| {
+            cut_multi_region_input(topo, blank, whole, 2, &ctx, &opts, &mut used)
+        });
+        assert!(
+            matches!(recovery, Err(crate::OperationsError::EmptyResult { .. })),
+            "{recovery:?}"
+        );
+        assert_eq!(counts(&topo), before);
+        let result = boolean_with_context(&mut topo, BooleanOp::Cut, blank, whole, &ctx);
+        assert!(
+            matches!(result, Err(crate::OperationsError::EmptyResult { .. })),
+            "{result:?}"
+        );
+        assert_eq!(counts(&topo), before);
+        assert_volume_near(&topo, blank, 2.0, 1e-9);
+        assert_volume_near(&topo, whole, 54.0, 1e-9);
+    }
+}
+
 /// The multi-region Cut path must not run on a hollow input: `face_components`
-/// walks the outer shell only, and both the per-component split and the
-/// reassembly drop cavity faces, so a hollow solid would silently lose its
+/// walks the outer shell only. The split would omit existing cavity
+/// faces, so a hollow solid would silently lose its
 /// void. The gate must keep the cavity (single-shell GFA path) rather than
 /// route through `cut_multi_region_input`.
 ///
