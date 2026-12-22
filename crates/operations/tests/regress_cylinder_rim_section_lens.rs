@@ -24,14 +24,21 @@
 
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
 use remus_math::context::{FallbackPolicy, OperationContext};
+use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
-use remus_math::vec::Point3;
+use remus_math::tolerance::Tolerance;
+use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, BooleanQuality, boolean_with_context};
+use remus_operations::extrude::extrude_preserving_curves;
 use remus_operations::measure::mass_properties;
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::transform::transform_solid;
 use remus_operations::validate::{Severity, validate_solid};
 use remus_topology::Topology;
+use remus_topology::builder::{make_planar_face_from_wire, make_polygon_wire};
+use remus_topology::edge::EdgeCurve;
+use remus_topology::explorer::solid_faces;
+use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
 
 /// Cylinder radius and height (axis z, base at z = 0) at unit scale.
@@ -305,14 +312,6 @@ fn major_wedge_control() {
 /// Clip its left end by 4x + 3z >= -2 (unit coordinates). Both ends
 /// of the section ellipse land on the same rim at z = 0.
 fn clipped_slot(scale: f64, origin: [f64; 3], angle: f64, swap: bool) {
-    use remus_math::curves::Circle3D;
-    use remus_math::tolerance::Tolerance;
-    use remus_math::vec::Vec3;
-    use remus_operations::extrude::extrude_preserving_curves;
-    use remus_topology::builder::{make_planar_face_from_wire, make_polygon_wire};
-    use remus_topology::edge::EdgeCurve;
-    use remus_topology::explorer::solid_faces;
-    use remus_topology::face::FaceSurface;
     use std::f64::consts::{FRAC_PI_2, PI};
 
     let mut topo = Topology::new();
@@ -358,27 +357,7 @@ fn clipped_slot(scale: f64, origin: [f64; 3], angle: f64, swap: bool) {
     assert!(matches!(out.quality, BooleanQuality::Exact));
     assert!(validate_solid(&topo, out.solid).unwrap().is_valid());
 
-    // A shell can validate even with the flat chord on its cylindrical wall.
-    // Require the wall and the two-edge planar lens to share the ellipse.
-    let mut wall = None;
-    let mut lens = None;
-    for id in solid_faces(&topo, out.solid).unwrap() {
-        let face = topo.face(id).unwrap();
-        let edges = topo.wire(face.outer_wire()).unwrap().edges();
-        for oe in edges {
-            if matches!(topo.edge(oe.edge()).unwrap().curve(), EdgeCurve::Ellipse(_)) {
-                match face.surface() {
-                    FaceSurface::Cylinder(_) => wall = Some(oe.edge()),
-                    FaceSurface::Plane { .. } if edges.len() == 2 => lens = Some(oe.edge()),
-                    _ => {}
-                }
-            }
-        }
-    }
-    assert!(
-        wall.is_some() && wall == lens,
-        "wall {wall:?}, lens {lens:?}"
-    );
+    assert_shared_ellipse(&topo, out.solid, false);
 
     // Removed height = 4/3 (-x - 1/2) over the unit disc segment x < -1/2.
     let moment = 3_f64.sqrt() / 4.;
@@ -409,5 +388,137 @@ fn slot_wall_keeps_the_elliptic_section_across_chart_translations() {
         clipped_slot(0.1, [7., 21., -5.], 0., swap);
         clipped_slot(1., [0.; 3], 0., swap);
         clipped_slot(10., [7., 21., -5.], 1.2, swap);
+    }
+}
+
+fn assert_shared_ellipse(topo: &Topology, solid: SolidId, plane_hole: bool) {
+    // A shell can validate even with the flat chord on its cylindrical wall.
+    // Require the wall and the two-edge planar lens to share the ellipse.
+    let mut wall = None;
+    let mut lens = None;
+    for id in solid_faces(topo, solid).unwrap() {
+        let face = topo.face(id).unwrap();
+        let outer = face.outer_wire();
+        let wires = if plane_hole && matches!(face.surface(), FaceSurface::Plane { .. }) {
+            face.inner_wires()
+        } else {
+            std::slice::from_ref(&outer)
+        };
+        for &wire in wires {
+            let edges = topo.wire(wire).unwrap().edges();
+            for oe in edges {
+                if matches!(topo.edge(oe.edge()).unwrap().curve(), EdgeCurve::Ellipse(_)) {
+                    match face.surface() {
+                        FaceSurface::Cylinder(_) => wall = Some(oe.edge()),
+                        FaceSurface::Plane { .. } if edges.len() == 2 => lens = Some(oe.edge()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wall.is_some() && wall == lens,
+        "wall {wall:?}, lens {lens:?}"
+    );
+}
+
+/// Extrude a 120-degree circular segment. A plane inclined at 30 degrees
+/// cuts a wedge off the top, one end of the chord near the wall corner.
+fn corner_wedge(radius: f64, gap: f64) {
+    use std::f64::consts::{FRAC_PI_3, FRAC_PI_6};
+
+    let mut topo = Topology::new();
+    let (s, c) = 1.1_f64.sin_cos();
+    let x = Vec3::new(c, s, 0.);
+    let y = Vec3::new(-s, c, 0.);
+    let z = Vec3::new(0., 0., 1.);
+    let origin = Point3::new(0., 0., 0.);
+    let a = FRAC_PI_3;
+    let centre = origin + x * (radius * a.cos());
+    let half = y * (radius * a.sin());
+    let tol = Tolerance::new().linear;
+    let wire = make_polygon_wire(&mut topo, &[centre - half, centre + half, centre], tol).unwrap();
+    let id = topo.wire(wire).unwrap().edges()[0].edge();
+    let edge = topo.edge_mut(id).unwrap();
+    let circle = Circle3D::with_axes(origin, z, radius, x, y).unwrap();
+    edge.set_curve(EdgeCurve::Circle(circle));
+    edge.set_trim(Some((-a, a)));
+    let face = make_planar_face_from_wire(&mut topo, wire).unwrap();
+    let segment = extrude_preserving_curves(&mut topo, face, z, radius).unwrap();
+
+    let beta = 0.14_f64;
+    let axis = x * beta.cos() + y * beta.sin();
+    let alpha = a - gap / radius - beta;
+    let (sin, cos) = FRAC_PI_6.sin_cos();
+    let normal = axis * sin + z * cos;
+    let along = z.cross(axis);
+    let up = normal.cross(along);
+    let side = 10. * radius;
+    let corner = origin + axis * (radius * alpha.cos()) + z * radius - (along + up) * (0.5 * side);
+    let cube = make_box(&mut topo, side, side, side).unwrap();
+    let xyz = |v: Vec3| [v.x(), v.y(), v.z()];
+    place(
+        &mut topo,
+        cube,
+        xyz(corner - origin),
+        xyz(along),
+        xyz(up),
+        xyz(normal),
+    );
+
+    // Unit disc segment above the plane: integrate the height
+    // tan(30°) * (projection onto axis - cos(alpha)) over its footprint.
+    let area = alpha - alpha.sin() * alpha.cos();
+    let wedge = FRAC_PI_6.tan() * (2. / 3. * alpha.sin().powi(3) - alpha.cos() * area);
+    let rest = a - a.cos() * a.sin() - wedge;
+    for (op, lhs, rhs, expected) in [
+        (BooleanOp::Cut, segment, cube, rest),
+        (BooleanOp::Intersect, segment, cube, wedge),
+        (BooleanOp::Intersect, cube, segment, wedge),
+        (BooleanOp::Cut, cube, segment, 1000. - wedge),
+        (BooleanOp::Fuse, segment, cube, 1000. + rest),
+        (BooleanOp::Fuse, cube, segment, 1000. + rest),
+    ] {
+        let mut t = topo.clone();
+        let out = boolean_with_context(&mut t, op, lhs, rhs, &exact_only())
+            .unwrap_or_else(|e| panic!("{op:?} {radius} {gap} {lhs:?}: {e}"));
+        assert!(matches!(out.quality, BooleanQuality::Exact));
+        assert!(validate_solid(&t, out.solid).unwrap().is_valid());
+        let volume = mass_properties(&t, out.solid).unwrap().mass / radius.powi(3);
+        assert!(
+            (volume - expected).abs() < tol / radius,
+            "{op:?} {radius} {gap} {volume} vs {expected}"
+        );
+        // Where the cube remains, the lens bounds a hole in its bottom.
+        let plane_hole = op == BooleanOp::Fuse || (op == BooleanOp::Cut && lhs == cube);
+        assert_shared_ellipse(&t, out.solid, plane_hole);
+        if op == BooleanOp::Intersect {
+            // No extra arc sewn into the plane at a discarded split point.
+            let faces = solid_faces(&t, out.solid).unwrap();
+            assert_eq!(faces.len(), 3);
+            for id in faces {
+                let f = t.face(id).unwrap();
+                let edges = t.wire(f.outer_wire()).unwrap().edges();
+                assert_eq!(edges.len(), 2);
+                if matches!(f.surface(), FaceSurface::Cylinder(_)) {
+                    assert!(edges.iter().any(|oe| matches!(
+                        t.edge(oe.edge()).unwrap().curve(),
+                        EdgeCurve::Circle(_)
+                    )));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_wall_keeps_the_wedge_at_a_welded_rim_corner() {
+    for radius in [0.1, 0.01, 1.] {
+        // The rim crossing can be farther from the corner than the
+        // cutting plane. Also check a fully separated crossing.
+        for gap in [9e-8, 1.1e-7, 2e-7, 1e-3] {
+            corner_wedge(radius, gap);
+        }
     }
 }

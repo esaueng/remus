@@ -1404,6 +1404,108 @@ enum SectionSource {
     PaveBlock(PaveBlockId, Option<FaceId>),
 }
 
+/// A plane cuts a partial cylinder in an ellipse and its cap in a chord.
+/// If the ellipse already ends at a rim corner, the planar splitter welds
+/// the chord to that corner too. Do this *before* splitting the cap circle:
+/// otherwise the discarded clip point divides just the cap's arc and the
+/// assembler can stitch the extra piece into the cutting plane's lens.
+fn welded_rim_chord(
+    topo: &Topology,
+    arena: &GfaArena,
+    map: &DetHashMap<FaceId, Vec<SectionSource>>,
+    faces: [FaceId; 2],
+    chord: (Point3, Point3),
+    tol: f64,
+) -> Option<(Point3, Point3)> {
+    // Both faces must construct their line pcurve from the same chord.
+    // The cap has just the line, the cutting plane the line and ellipse.
+    let [cap, plane] = if map.get(&faces[0])?.len() == 2 {
+        [faces[1], faces[0]]
+    } else {
+        faces
+    };
+    let [SectionSource::PaveBlock(_, Some(other))] = map.get(&cap)?.as_slice() else {
+        return None;
+    };
+    if *other != plane {
+        return None;
+    }
+    let i = match map.get(&plane)?.as_slice() {
+        [SectionSource::Curve(i), SectionSource::PaveBlock(_, _)]
+        | [SectionSource::PaveBlock(_, _), SectionSource::Curve(i)] => *i,
+        _ => return None,
+    };
+    let curve = arena.curves.get(i)?;
+    let [pb] = curve.pave_blocks.as_slice() else {
+        return None;
+    };
+    let wall = if curve.face_a == plane {
+        curve.face_b
+    } else {
+        curve.face_a
+    };
+    let wall = topo.face(wall).ok()?;
+    let cap = topo.face(cap).ok()?;
+    if !matches!(curve.curve, EdgeCurve::Ellipse(_))
+        || !matches!(wall.surface(), FaceSurface::Cylinder(_))
+        || !matches!(cap.surface(), FaceSurface::Plane { .. })
+    {
+        return None;
+    }
+    let FaceSurface::Plane { normal, d } = topo.face(plane).ok()?.surface() else {
+        return None;
+    };
+    let pb = arena.pave_blocks.get(*pb)?;
+    let a = topo
+        .vertex(arena.resolve_vertex(pb.start.vertex))
+        .ok()?
+        .point();
+    let b = topo
+        .vertex(arena.resolve_vertex(pb.end.vertex))
+        .ok()?
+        .point();
+    let (p, q) = chord;
+    let weld = crate::section_tolerance::SPLIT_WELD_FACTOR * tol;
+    if (q - p).length() <= 2. * weld {
+        return None;
+    }
+    for (v, far) in [(a, b), (b, a)] {
+        // The corner must lie on both planes to linear tolerance. On a
+        // shallow cut the distance along the rim can be greater than that.
+        if (normal.dot(v - Point3::new(0., 0., 0.)) - d).abs() > tol {
+            continue;
+        }
+        let snapped = if (far - q).length() <= tol
+            && (v - p).length() > tol
+            && (v - p).length() <= weld
+        {
+            (v, q)
+        } else if (far - p).length() <= tol && (v - q).length() > tol && (v - q).length() <= weld {
+            (p, v)
+        } else {
+            continue;
+        };
+        for oe in topo.wire(cap.outer_wire()).ok()?.edges() {
+            let edge = topo.edge(oe.edge()).ok()?;
+            if matches!(edge.curve(), EdgeCurve::Circle(_))
+                && edge.start() != edge.end()
+                && [edge.start(), edge.end()]
+                    .iter()
+                    .any(|&id| topo.vertex(id).is_ok_and(|pt| pt.point() == v))
+                && topo
+                    .wire(wall.outer_wire())
+                    .ok()?
+                    .edges()
+                    .iter()
+                    .any(|e| e.edge() == oe.edge())
+            {
+                return Some(snapped);
+            }
+        }
+    }
+    None
+}
+
 /// Tolerance on `|t_range| - 2π` for treating a circle edge as a full circle.
 /// Angular (radian) comparison on a parameter span.
 const FULL_CIRCLE_T_TOL: f64 = 1e-9;
@@ -2769,6 +2871,19 @@ fn build_section_edges(
                                 }
                                 None => finals.push((cs, ce)),
                             }
+                        }
+                        if let [chord] = finals.as_mut_slice()
+                            && let Some(other) = *opposing_face
+                            && let Some(snapped) = welded_rim_chord(
+                                topo,
+                                arena,
+                                section_map,
+                                [face_id, other],
+                                *chord,
+                                tol,
+                            )
+                        {
+                            *chord = snapped;
                         }
                         finals
                     } else {

@@ -54,6 +54,53 @@ struct VertexEntry {
 // Public API
 // ---------------------------------------------------------------------------
 
+/// Vertex quantization is unchanged. A partial cylinder additionally
+/// needs the radius to compare a pcurve endpoint to a welded vertex.
+#[derive(Clone, Copy)]
+pub struct WireMetric {
+    pub tol: f64,
+    pub cylinder_radius: Option<f64>,
+}
+
+impl WireMetric {
+    fn orientation(self, edge: &OrientedPCurveEdge, start: Point2, end: Point2) -> Option<bool> {
+        let tol = self.tol;
+        if let Some(radius) = self.cylinder_radius {
+            // The fitted pcurve and the two unwrapped vertices can each
+            // use different turns. Compare the physical chord and axial
+            // separation at EACH end: either vertex may have been welded
+            // independently, and angular shifts scale inversely with radius.
+            let distance = |a: Point2, b: Point2| {
+                let du = a.x() - b.x();
+                let du = du - (du / TAU).round() * TAU;
+                let radial = radius * (2.0 * (0.5 * du).sin());
+                radial.hypot(a.y() - b.y())
+            };
+            // A physically distinct pair may still be one node in the
+            // wire graph (a short arc on a large rim). Preserve its
+            // existing unresolved-chord handling.
+            if (edge.end_uv - edge.start_uv).length_squared() <= tol * tol
+                || distance(edge.start_uv, edge.end_uv) <= tol
+            {
+                return None;
+            }
+            let fits = |a, b| distance(a, edge.start_uv) <= tol && distance(b, edge.end_uv) <= tol;
+            let forward = fits(start, end);
+            return (forward != fits(end, start)).then_some(forward);
+        }
+
+        // On other unwrapped charts retain the common translation test.
+        let chord = edge.end_uv - edge.start_uv;
+        let span = end - start;
+        (chord.length_squared() > tol * tol
+            && (span - chord)
+                .length_squared()
+                .min((span + chord).length_squared())
+                <= tol * tol)
+            .then(|| span.dot(chord) > 0.0)
+    }
+}
+
 /// Build closed wire loops from an unordered set of 2D edges.
 ///
 /// Each edge has start/end UV coordinates. The algorithm:
@@ -62,17 +109,17 @@ struct VertexEntry {
 /// 3. Traverses edges using the minimum clockwise angle rule.
 /// 4. Returns a list of closed loops, each a `Vec<OrientedPCurveEdge>`.
 ///
-/// `tol` is the UV-space tolerance for vertex deduplication.
+/// `metric.tol` is the UV-space tolerance for vertex deduplication.
 /// `u_periodic` and `v_periodic` indicate whether the surface parameter wraps
 /// (e.g. cylinder u in \[0, 2pi)). When `true`, UV coordinates are normalized
 /// into \[0, period) before quantizing, and edge angles correct for seam-crossing.
 pub fn build_wire_loops(
     edges: &[OrientedPCurveEdge],
-    tol: f64,
+    metric: WireMetric,
     u_periodic: bool,
     v_periodic: bool,
 ) -> Vec<Vec<OrientedPCurveEdge>> {
-    build_wire_loops_with_winding(edges, tol, u_periodic, v_periodic, false)
+    build_wire_loops_with_winding(edges, metric, u_periodic, v_periodic, false)
 }
 
 /// [`build_wire_loops`] with explicit boundary winding.
@@ -84,11 +131,12 @@ pub fn build_wire_loops(
 /// the mirrored minimum-counter-clockwise rule instead.
 pub fn build_wire_loops_with_winding(
     edges: &[OrientedPCurveEdge],
-    tol: f64,
+    metric: WireMetric,
     u_periodic: bool,
     v_periodic: bool,
     cw_boundary: bool,
 ) -> Vec<Vec<OrientedPCurveEdge>> {
+    let tol = metric.tol;
     if edges.is_empty() {
         return Vec::new();
     }
@@ -114,8 +162,8 @@ pub fn build_wire_loops_with_winding(
     for (idx, edge) in edges.iter().enumerate() {
         let start_key = quantize_uv_periodic(edge.start_uv, tol, u_period, v_period);
         let end_key = quantize_uv_periodic(edge.end_uv, tol, u_period, v_period);
-        let angle_out = edge_angle_at_vertex_periodic(edge, true, u_period, v_period, tol);
-        let angle_in = edge_angle_at_vertex_periodic(edge, false, u_period, v_period, tol);
+        let angle_out = edge_angle_at_vertex_periodic(edge, true, u_period, v_period, metric);
+        let angle_in = edge_angle_at_vertex_periodic(edge, false, u_period, v_period, metric);
         adj.entry(start_key).or_default().push(VertexEntry {
             edge_idx: idx,
             outgoing: true,
@@ -165,7 +213,7 @@ pub fn build_wire_loops_with_winding(
 
             // Incoming angle at the end vertex.
             let incoming_angle =
-                edge_angle_at_vertex_periodic(current_edge, false, u_period, v_period, tol);
+                edge_angle_at_vertex_periodic(current_edge, false, u_period, v_period, metric);
             let arriving_start =
                 quantize_uv_periodic(current_edge.start_uv, tol, u_period, v_period);
 
@@ -275,10 +323,11 @@ pub fn build_wire_loops_with_winding(
 /// reconciled.
 pub fn build_wire_loops_dcel(
     edges: &[OrientedPCurveEdge],
-    tol: f64,
+    metric: WireMetric,
     u_periodic: bool,
     v_periodic: bool,
 ) -> Vec<Vec<OrientedPCurveEdge>> {
+    let tol = metric.tol;
     if edges.is_empty() {
         return Vec::new();
     }
@@ -347,7 +396,7 @@ pub fn build_wire_loops_dcel(
     // broken by index for a strict, deterministic order).
     let mut node_out: DetHashMap<(i64, i64), Vec<(f64, usize)>> = DetHashMap::default();
     for (i, h) in halves.iter().enumerate() {
-        let ang = edge_angle_at_vertex_periodic(h, true, u_period, v_period, tol);
+        let ang = edge_angle_at_vertex_periodic(h, true, u_period, v_period, metric);
         node_out
             .entry(key_of(h.start_uv))
             .or_default()
@@ -646,10 +695,10 @@ fn edge_angle_at_vertex_periodic(
     at_start: bool,
     u_period: Option<f64>,
     v_period: Option<f64>,
-    tol: f64,
+    metric: WireMetric,
 ) -> f64 {
-    let chart_tol = (u_period.is_none() && v_period.is_none()).then_some(tol);
-    let (mut dx, mut dy) = pcurve_tangent_at_endpoint(edge, at_start, chart_tol);
+    let chart = (u_period.is_none() && v_period.is_none()).then_some(metric);
+    let (mut dx, mut dy) = pcurve_tangent_at_endpoint(edge, at_start, chart);
     if let Some(period) = u_period {
         let half = period * 0.5;
         if dx.abs() > half {
@@ -675,7 +724,7 @@ fn edge_angle_at_vertex_periodic(
 fn pcurve_tangent_at_endpoint(
     edge: &OrientedPCurveEdge,
     at_start: bool,
-    chart_tol: Option<f64>,
+    chart: Option<WireMetric>,
 ) -> (f64, f64) {
     use remus_math::curves2d::Curve2D;
 
@@ -699,27 +748,12 @@ fn pcurve_tangent_at_endpoint(
             let p_t0 = nurbs.evaluate(t0_raw);
             let p_tn = nurbs.evaluate(tn_raw);
             let d = |a: Point2, b: Point2| (a.x() - b.x()).hypot(a.y() - b.y());
-            // A partial band unwraps its UV vertices into one chart. The
-            // fitted pcurve can still be a whole turn away. When both
-            // ends lie on one rim, the sums of endpoint distances then
-            // tie in either direction. Match the directed displacements
-            // instead when a single translation accounts for both ends.
-            // Keep the endpoint rule on glued seams, unresolved chords
-            // and curves whose ends do not share a translation.
-            let chord = edge.end_uv - edge.start_uv;
-            let span = p_tn - p_t0;
-            let t0_at_start = if let Some(tol) = chart_tol
-                && chord.length_squared() > tol * tol
-                && (span - chord)
-                    .length_squared()
-                    .min((span + chord).length_squared())
-                    <= tol * tol
-            {
-                span.dot(chord) > 0.0
-            } else {
-                d(p_t0, edge.start_uv) + d(p_tn, edge.end_uv)
-                    <= d(p_tn, edge.start_uv) + d(p_t0, edge.end_uv)
-            };
+            let t0_at_start = chart
+                .and_then(|metric| metric.orientation(edge, p_t0, p_tn))
+                .unwrap_or_else(|| {
+                    d(p_t0, edge.start_uv) + d(p_tn, edge.end_uv)
+                        <= d(p_tn, edge.start_uv) + d(p_t0, edge.end_uv)
+                });
             let (t_start, t_end) = if t0_at_start {
                 (t0_raw, tn_raw)
             } else {
@@ -797,6 +831,11 @@ mod tests {
     use remus_math::curves2d::{Curve2D, Line2D};
     use remus_math::vec::Vec2;
     use remus_topology::edge::EdgeCurve;
+
+    const METRIC: WireMetric = WireMetric {
+        tol: 1e-7,
+        cylinder_radius: None,
+    };
 
     fn make_line_edge(start: Point2, end: Point2) -> OrientedPCurveEdge {
         let dir = Vec2::new(end.x() - start.x(), end.y() - start.y());
@@ -892,7 +931,7 @@ mod tests {
             make_line_edge(Point2::new(5.0, 10.0), Point2::new(5.0, 0.0)),
         ];
 
-        let loops = build_wire_loops(&edges, 1e-7, false, false);
+        let loops = build_wire_loops(&edges, METRIC, false, false);
 
         assert_eq!(loops.len(), 2, "expected 2 loops, got {}", loops.len());
         for (i, lp) in loops.iter().enumerate() {
@@ -914,7 +953,7 @@ mod tests {
             make_line_edge(Point2::new(0.0, 10.0), Point2::new(0.0, 0.0)),
         ];
 
-        let loops = build_wire_loops(&edges, 1e-7, false, false);
+        let loops = build_wire_loops(&edges, METRIC, false, false);
 
         assert_eq!(loops.len(), 1, "expected 1 loop, got {}", loops.len());
         assert_eq!(loops[0].len(), 4);
@@ -980,7 +1019,7 @@ mod tests {
             100,
         ));
 
-        let loops = build_wire_loops(&edges, 1e-7, false, false);
+        let loops = build_wire_loops(&edges, METRIC, false, false);
         assert_eq!(loops.len(), 2, "T-junction must split into two loops");
         for l in &loops {
             assert!(
@@ -999,7 +1038,7 @@ mod tests {
             make_line_edge(Point2::new(5.0, 10.0), Point2::new(0.0, 0.0)),
         ];
 
-        let loops = build_wire_loops(&edges, 1e-7, false, false);
+        let loops = build_wire_loops(&edges, METRIC, false, false);
         assert_eq!(loops.len(), 1);
         assert_eq!(loops[0].len(), 3);
     }
@@ -1025,6 +1064,42 @@ mod tests {
         let k5 = quantize_uv_periodic(p1, tol, None, None);
         let k6 = quantize_uv_periodic(p2, tol, None, None);
         assert_ne!(k5, k6, "non-periodic should keep them distinct");
+    }
+
+    #[test]
+    fn cylinder_endpoint_matching_uses_physical_welds_on_each_turn() {
+        for radius in [0.01, 0.1, 1., 100.] {
+            let metric = WireMetric {
+                cylinder_radius: Some(radius),
+                ..METRIC
+            };
+            let angle = metric.tol / radius;
+            // Half a turn with the right vertex in another window: the raw
+            // UV displacement points in exactly the wrong direction.
+            let edge = make_section_edge(Point2::new(TAU, 0.), Point2::new(TAU / 2., 0.), 0);
+            let left = Point2::new(0.75 * angle, 0.5 * metric.tol);
+            let right = Point2::new(TAU / 2. - 0.75 * angle, -0.5 * metric.tol);
+            assert_eq!(metric.orientation(&edge, left, right), Some(true));
+            assert_eq!(metric.orientation(&edge, right, left), Some(false));
+            for outside in [
+                Point2::new(1.1 * angle, 0.),
+                Point2::new(0.8 * angle, 0.8 * metric.tol),
+            ] {
+                assert_eq!(metric.orientation(&edge, outside, right), None);
+                assert_eq!(metric.orientation(&edge, right, outside), None);
+            }
+            let closed = make_section_edge(Point2::new(TAU, 0.), Point2::new(0., 0.), 0);
+            assert_eq!(metric.orientation(&closed, left, left), None);
+        }
+        // Two distinct sites on a large cylinder can share a wire node.
+        let metric = WireMetric {
+            cylinder_radius: Some(10.),
+            ..METRIC
+        };
+        let start = Point2::new(0., 0.);
+        let end = Point2::new(0.2 * metric.tol, 0.);
+        let short = make_section_edge(start, end, 0);
+        assert_eq!(metric.orientation(&short, start, end), None);
     }
 
     #[test]
@@ -1054,7 +1129,7 @@ mod tests {
             std::mem::swap(&mut twin.start_uv, &mut twin.end_uv);
             std::mem::swap(&mut twin.start_3d, &mut twin.end_3d);
             let angle =
-                |edge, at_start| edge_angle_at_vertex_periodic(edge, at_start, None, None, 1e-7);
+                |edge, at_start| edge_angle_at_vertex_periodic(edge, at_start, None, None, METRIC);
             assert!(angle(&section, true) < TAU / 4.);
             assert!(angle(&twin, true) > TAU / 4.);
             assert_eq!(
@@ -1071,13 +1146,13 @@ mod tests {
     #[test]
     fn edge_angle_periodic_wraps_large_du() {
         let edge = make_line_edge(Point2::new(6.0, 0.0), Point2::new(0.3, 0.0));
-        let angle = edge_angle_at_vertex_periodic(&edge, true, Some(TAU), None, 1e-7);
+        let angle = edge_angle_at_vertex_periodic(&edge, true, Some(TAU), None, METRIC);
         assert!(
             !(0.5..=TAU - 0.5).contains(&angle),
             "angle should be near 0 (rightward), got {angle}"
         );
 
-        let angle_raw = edge_angle_at_vertex_periodic(&edge, true, None, None, 1e-7);
+        let angle_raw = edge_angle_at_vertex_periodic(&edge, true, None, None, METRIC);
         assert!(
             (angle_raw - std::f64::consts::PI).abs() < 0.5,
             "non-periodic angle should be near pi, got {angle_raw}"
@@ -1093,7 +1168,7 @@ mod tests {
             make_line_edge(Point2::new(tau_05, 5.0), Point2::new(5.5, 5.0)),
             make_line_edge(Point2::new(5.5, 5.0), Point2::new(5.5, 0.0)),
         ];
-        let loops = build_wire_loops(&edges, 1e-7, true, false);
+        let loops = build_wire_loops(&edges, METRIC, true, false);
         assert_eq!(loops.len(), 1, "expected 1 loop, got {}", loops.len());
         assert_eq!(loops[0].len(), 4);
     }
@@ -1106,7 +1181,7 @@ mod tests {
             make_line_edge(Point2::new(10.0, 10.0), Point2::new(0.0, 10.0)),
             make_line_edge(Point2::new(0.0, 10.0), Point2::new(0.0, 0.0)),
         ];
-        let loops = build_wire_loops_dcel(&edges, 1e-7, false, false);
+        let loops = build_wire_loops_dcel(&edges, METRIC, false, false);
         assert_eq!(loops.len(), 1, "square must close as one loop");
         assert_eq!(loops[0].len(), 4);
     }
@@ -1124,7 +1199,7 @@ mod tests {
             make_section_edge(Point2::new(5.0, 0.0), Point2::new(5.0, 10.0), 6),
             make_section_edge(Point2::new(5.0, 10.0), Point2::new(5.0, 0.0), 6),
         ];
-        let loops = build_wire_loops_dcel(&edges, 1e-7, false, false);
+        let loops = build_wire_loops_dcel(&edges, METRIC, false, false);
         assert_eq!(
             loops.len(),
             2,
@@ -1168,7 +1243,7 @@ mod tests {
             make_section_edge(Point2::new(2.0, 0.0), Point2::new(2.0, 1.0), 200),
             make_section_edge(Point2::new(2.0, 1.0), Point2::new(2.0, 0.0), 200),
         ];
-        let loops = build_wire_loops_dcel(&edges, 1e-7, true, false);
+        let loops = build_wire_loops_dcel(&edges, METRIC, true, false);
         assert_eq!(
             loops.len(),
             3,
@@ -1209,7 +1284,7 @@ mod tests {
             make_section_edge(Point2::new(1.0, 0.0), Point2::new(1.0, 1.0), 100),
             make_section_edge(Point2::new(1.0, 1.0), Point2::new(1.0, 0.0), 100),
         ];
-        let loops = build_wire_loops_dcel(&edges, 1e-7, true, false);
+        let loops = build_wire_loops_dcel(&edges, METRIC, true, false);
         assert_eq!(
             loops.len(),
             1,

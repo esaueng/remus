@@ -66,7 +66,9 @@ use super::pcurve_compute::{
 };
 use super::plane_frame::PlaneFrame;
 use super::split_types::{OrientedPCurveEdge, SectionEdge, SplitSubFace, SurfaceInfo};
-use super::wire_builder::{build_wire_loops, build_wire_loops_dcel, build_wire_loops_with_winding};
+use super::wire_builder::{
+    WireMetric, build_wire_loops, build_wire_loops_dcel, build_wire_loops_with_winding,
+};
 
 thread_local! {
     /// Set while [`split_face_2d`] retries a planar face whose established
@@ -9839,8 +9841,16 @@ fn split_face_2d_impl(
         all_edges
     };
 
+    let metric = WireMetric {
+        tol: tol.linear,
+        cylinder_radius: if let FaceSurface::Cylinder(cyl) = &surface {
+            Some(cyl.radius())
+        } else {
+            None
+        },
+    };
     // Build wire loops via angular-sorting traversal.
-    let mut loops = build_wire_loops(&all_edges, tol.linear, u_periodic, v_periodic);
+    let mut loops = build_wire_loops(&all_edges, metric, u_periodic, v_periodic);
     // A promoted hole's pieces bound regions on both sides of the turn rule's
     // convention: the tooth spaces between internal gear teeth meet the bore
     // circle at the tip corners, where the default rule turns back up the
@@ -9852,7 +9862,7 @@ fn split_face_2d_impl(
             .any(|l| l.len() > 1 && loop_retraces_itself(l, tol.linear))
     {
         let mirrored =
-            build_wire_loops_with_winding(&all_edges, tol.linear, u_periodic, v_periodic, true);
+            build_wire_loops_with_winding(&all_edges, metric, u_periodic, v_periodic, true);
         if !mirrored
             .iter()
             .any(|l| l.len() > 1 && loop_retraces_itself(l, tol.linear))
@@ -9879,9 +9889,8 @@ fn split_face_2d_impl(
         if signed_area_2d(&boundary_pts) < 0.0 {
             cw_loops = true;
             if loops.len() <= 1 {
-                let retry = build_wire_loops_with_winding(
-                    &all_edges, tol.linear, u_periodic, v_periodic, true,
-                );
+                let retry =
+                    build_wire_loops_with_winding(&all_edges, metric, u_periodic, v_periodic, true);
                 if retry.len() > loops.len() {
                     loops = retry;
                 }
@@ -9920,7 +9929,7 @@ fn split_face_2d_impl(
         let area_of =
             |lp: &[OrientedPCurveEdge]| signed_area_2d(&sample_wire_loop_uv_via_frame(lp, frame));
         let boundary = &all_edges[..n_boundary_edges];
-        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, false, false);
+        let dcel = build_wire_loops_dcel(&all_edges, metric, false, false);
         let min_area = tol.linear * tol.linear;
         let regions = loops
             .iter()
@@ -9966,7 +9975,7 @@ fn split_face_2d_impl(
     {
         let area_of = |lp: &[OrientedPCurveEdge]| signed_area_2d(&sample_wire_loop_uv(lp));
         let boundary = &all_edges[..n_boundary_edges];
-        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, false, false);
+        let dcel = build_wire_loops_dcel(&all_edges, metric, false, false);
         let min_area = tol.linear * tol.linear;
         let boundary_area = area_of(boundary);
         let areas: Vec<f64> = dcel.iter().map(|lp| area_of(lp)).collect();
@@ -10386,7 +10395,7 @@ fn split_face_2d_impl(
         } else {
             all_edges.clone()
         };
-        let dcel = build_wire_loops_dcel(&dcel_input, tol.linear, u_periodic, v_periodic);
+        let dcel = build_wire_loops_dcel(&dcel_input, metric, u_periodic, v_periodic);
         // No pinch-split on the DCEL result: this branch is u-periodic by its
         // gate, and on a full-period face the band orbit legitimately
         // revisits the glued seam node with both visits stored at the same
@@ -10443,7 +10452,7 @@ fn split_face_2d_impl(
             // when it is strictly healthier — more loops and none of the broken
             // signatures.
             let retry =
-                build_wire_loops_with_winding(&all_edges, tol.linear, u_periodic, v_periodic, true);
+                build_wire_loops_with_winding(&all_edges, metric, u_periodic, v_periodic, true);
             // Adoption bar: zero degenerate areas, NO NEW broken flags relative to
             // the greedy result, and a strict improvement — either the greedy had
             // degenerate loops (which the retry cleared) or the retry partitions
@@ -10500,7 +10509,7 @@ fn split_face_2d_impl(
         // deleting the notch strip). The DCEL face trace enumerates the true
         // subdivision; adopt it only when it strictly refines the greedy
         // partition and is clean by every loop-health signature.
-        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, u_periodic, v_periodic);
+        let dcel = build_wire_loops_dcel(&all_edges, metric, u_periodic, v_periodic);
         // This branch is u-periodic by its gate: the pinch splitter is
         // unsafe on the glued seam graph (see the DCEL consult above), so
         // the trace is used as-is. The broken-loop flags are RELATIVE to the
@@ -10542,7 +10551,7 @@ fn split_face_2d_impl(
         // every boundary edge and is clean by the same health bars as the
         // duplicated-ring adoption (period-aware area, no duplicate cover, no
         // new self-cross or nesting); otherwise the greedy result stands.
-        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, u_periodic, v_periodic);
+        let dcel = build_wire_loops_dcel(&all_edges, metric, u_periodic, v_periodic);
         let boundary = &all_edges[..n_boundary_edges.min(all_edges.len())];
         if !loops_orphan_boundary_edges(&dcel, boundary, tol.linear)
             && !wire_loops_duplicate_cover(&dcel, tol.linear)
@@ -10575,7 +10584,7 @@ fn split_face_2d_impl(
         && (original_inner_wires.is_empty()
             || line_sections_clear_of_round_holes(sections, &original_inner_wires, tol.linear))
     {
-        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, false, false);
+        let dcel = build_wire_loops_dcel(&all_edges, metric, false, false);
         if dcel.len() > loops.len()
             && !wire_loops_have_degenerate_area(&dcel, tol.linear)
             && !wire_loops_self_cross(&dcel, tol.linear)
@@ -10605,7 +10614,7 @@ fn split_face_2d_impl(
         && matches!(&surface, FaceSurface::Cylinder(_))
         && wire_loops_self_cross(&loops, tol.linear)
     {
-        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, false, false);
+        let dcel = build_wire_loops_dcel(&all_edges, metric, false, false);
         if dcel.len() > loops.len()
             && !wire_loops_have_degenerate_area(&dcel, tol.linear)
             && !wire_loops_self_cross(&dcel, tol.linear)
