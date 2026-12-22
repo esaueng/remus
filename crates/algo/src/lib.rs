@@ -39,6 +39,7 @@ pub use memo::MemoStats;
 
 mod builder;
 pub mod classifier;
+mod cone_trim;
 mod conic_bounds;
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) mod section_tolerance;
