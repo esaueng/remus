@@ -61,6 +61,9 @@ const SAME_SURFACE: Tolerance = Tolerance {
 /// Steps along each edge of a face when asking whether it lies on another
 /// face's surface.
 const BOUNDARY_SAMPLES: u32 = 8;
+/// Roundings of a coordinate allowed between a face and the surface it lies
+/// on.
+const ROUNDINGS: f64 = 8.0;
 /// Chords per spline edge for its length and centre (then twice as many, to
 /// extrapolate from).
 const CHORDS: u32 = 512;
@@ -297,19 +300,28 @@ fn carrier(surface: &FaceSurface) -> Option<FaceSurface> {
     }
 }
 
-/// How far `p` lies from `surface`.
-fn off(surface: &FaceSurface, p: Point3) -> f64 {
-    if let FaceSurface::Plane { normal, d } = surface {
-        return (along(p, *normal) - d).abs() / normal.length();
+/// How far `q` lies from `surface`, which passes through `p`.
+fn off(surface: &FaceSurface, p: Point3, q: Point3) -> f64 {
+    if let FaceSurface::Plane { normal, .. } = surface {
+        // From a point of the plane and not from the origin, whose distance
+        // would swamp the answer for a part far from it.
+        return (q - p).dot(*normal).abs() / normal.length();
     }
     surface
-        .project_point(p)
+        .project_point(q)
         .and_then(|(u, v)| surface.evaluate(u, v))
-        .map_or(f64::INFINITY, |on| (on - p).length())
+        .map_or(f64::INFINITY, |on| (on - q).length())
 }
 
-/// Whether the whole boundary of `face` lies on `surface`.
-fn lies_on(topo: &Topology, face: FaceId, surface: &FaceSurface) -> Result<bool, Refusal> {
+/// Whether the whole boundary of `face` lies on `surface`, which passes
+/// through `p`: to [`TIE`], and to the rounding of the coordinates, which is
+/// more for a part very far from the origin.
+fn lies_on(
+    topo: &Topology,
+    face: FaceId,
+    surface: &FaceSurface,
+    p: Point3,
+) -> Result<bool, Refusal> {
     let face = topo.face(face).map_err(refuse)?;
     for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         for used in topo.wire(wire).map_err(refuse)?.edges() {
@@ -319,7 +331,9 @@ fn lies_on(topo: &Topology, face: FaceId, surface: &FaceSurface) -> Result<bool,
             let (t0, t1) = edge.domain_with_endpoints(p0, p1);
             for i in 0..=BOUNDARY_SAMPLES {
                 let t = (t1 - t0).mul_add(f64::from(i) / f64::from(BOUNDARY_SAMPLES), t0);
-                if off(surface, edge.curve().evaluate_with_endpoints(t, p0, p1)) > TIE {
+                let q = edge.curve().evaluate_with_endpoints(t, p0, p1);
+                let reach = (q - Point3::new(0.0, 0.0, 0.0)).length();
+                if off(surface, p, q) > (ROUNDINGS * f64::EPSILON).mul_add(reach, TIE) {
                     return Ok(false);
                 }
             }
@@ -352,7 +366,7 @@ fn one_surface(topo: &Topology, a: FaceId, b: FaceId, p: Point3) -> Result<bool,
         (FaceSurface::Plane { .. }, FaceSurface::Plane { .. }) => true,
         _ => surfaces_equivalent(&sa, &sb, &SAME_SURFACE),
     };
-    Ok(alike && lies_on(topo, a, &sb)? && lies_on(topo, b, &sa)?)
+    Ok(alike && lies_on(topo, a, &sb, p)? && lies_on(topo, b, &sa, p)?)
 }
 
 /// One sharp edge: the pieces the kernel keeps it in.

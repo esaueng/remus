@@ -448,6 +448,35 @@ fn walls_are_one_face_only_as_far_as_they_lie_on_one_surface() {
     assert!(reason.contains("ambiguous"), "{reason}");
 }
 
+#[test]
+fn a_flat_wall_far_from_the_origin_is_still_one_face() {
+    // The same straight wall in two pieces, leaning and 7e9 away, where a
+    // coordinate is rounded by about 1e-6.
+    let (sin, cos) = 0.1_f64.sin_cos();
+    let origin = [4_062_500_000.0, -5_000_000_000.0, 2_812_500_000.0];
+    let (x, y, z) = (
+        [cos, sin, 0.0],
+        [-sin * cos, cos * cos, sin],
+        [sin * sin, -cos * sin, cos],
+    );
+    let outline = [
+        [0.0, 0.0],
+        [200.0, 0.0],
+        [200.0, 100.0],
+        [100.0, 100.0],
+        [0.0, 100.0],
+    ];
+    let mut part = extrude(&polygon(&outline), "new", 0.0, 10.0);
+    part["profiles"][0]["frame"] = json!({"origin": origin, "x": x, "y": y, "z": z});
+    let point: Vec<f64> = (0..3)
+        .map(|k| 10.0_f64.mul_add(z[k], 100.0_f64.mul_add(x[k] + y[k], origin[k])))
+        .collect();
+    let (edges, length) =
+        named(&json!([part]), &json!({"type": "through", "point": point})).unwrap();
+    assert_eq!(edges.len(), 2);
+    assert!((length - 200.0).abs() < 1e-5, "{length}");
+}
+
 /// A strip 5 high whose top outline turns by `turn` at (10, 10).
 fn bent_strip(turn: f64) -> Value {
     let end = [10.0 + 10.0 * turn.cos(), 10.0 + 10.0 * turn.sin()];
