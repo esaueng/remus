@@ -1,7 +1,6 @@
-//! A partial revolve of a profile with a vertex on the axis used to bound
-//! each planar sector cap with a zero-radius rational arc: a point-sized
-//! NURBS edge whose three control points coincide. Older documents still hold
-//! it ([`put_back_point_arcs`]). Its moments are rounding noise,
+//! A partial revolve of a profile with a vertex on the axis bounds each
+//! planar sector cap with a zero-radius rational arc: a point-sized NURBS
+//! edge whose three control points coincide. Its moments are rounding noise,
 //! so the planar reader's adaptive rule never converged on it about an
 //! off-origin axis and the whole cap fell to the 128-chord polygon: a half
 //! frustum about an axis through (0.05, 0.03, 0.01) failed closure, and an
@@ -20,11 +19,8 @@
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::*;
-use remus_math::nurbs::curve::NurbsCurve;
 use remus_topology::builder::make_polygon_wire;
-use remus_topology::edge::Edge;
 use remus_topology::face::Face;
-use remus_topology::wire::{OrientedEdge, Wire};
 
 #[derive(Clone, Copy, Debug)]
 enum Profile {
@@ -62,60 +58,6 @@ impl Case {
     }
 }
 
-/// Give each sector cap of a partial turn about the axis `dir` (a unit
-/// vector) through `axis` the arc of no length it used to have at its corner
-/// there, turned through `step` with the rounding that leaves. The number of
-/// caps.
-pub(super) fn put_back_point_arcs(
-    topo: &mut Topology,
-    solid: SolidId,
-    axis: Point3,
-    dir: Vec3,
-    step: f64,
-) -> u32 {
-    let mut caps = 0;
-    for face in remus_topology::explorer::solid_faces(topo, solid).unwrap() {
-        let data = topo.face(face).unwrap();
-        let FaceSurface::Plane { normal, .. } = *data.surface() else {
-            continue;
-        };
-        if normal.cross(dir).length() > 1e-9 {
-            continue;
-        }
-        let mut edges = topo.wire(data.outer_wire()).unwrap().edges().to_vec();
-        let ends = edges.iter().map(|oe| {
-            let edge = topo.edge(oe.edge()).unwrap();
-            let id = oe.oriented_end(edge);
-            (id, topo.vertex(id).unwrap().point())
-        });
-        let (at, (corner, point)) = ends
-            .enumerate()
-            .find(|(_, (_, p))| (*p - axis).cross(dir).length() < 1e-9)
-            .unwrap();
-        // The turn about the axis leaves the corner's rounding.
-        let turned = |angle: f64| {
-            let arm = point - axis;
-            let (sin, cos) = angle.sin_cos();
-            axis + (arm * cos + dir.cross(arm) * sin + dir * (dir.dot(arm) * (1.0 - cos)))
-        };
-        let arc = NurbsCurve::new(
-            2,
-            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-            vec![point, turned(step / 2.0), turned(step)],
-            vec![1.0, (step / 2.0).cos(), 1.0],
-        )
-        .unwrap();
-        let mut arc = Edge::new(corner, corner, EdgeCurve::NurbsCurve(arc));
-        arc.set_trim(Some((0.0, 1.0)));
-        let arc = topo.add_edge(arc);
-        edges.insert(at + 1, OrientedEdge::new(arc, true));
-        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
-        topo.set_face_boundary_wires(face, wire, vec![]).unwrap();
-        caps += 1;
-    }
-    caps
-}
-
 fn build(topo: &mut Topology, case: &Case) -> SolidId {
     let (r0, r1, h) = case.profile.dims(case.scale);
     let a = case.axis;
@@ -135,12 +77,7 @@ fn build(topo: &mut Topology, case: &Case) -> SolidId {
             d: -e2.dot(a - Point3::new(0.0, 0.0, 0.0)),
         },
     ));
-    let solid = crate::revolve::revolve(topo, face, a, d, case.angle).unwrap();
-    // A segment turns at most a quarter turn, with a cap at either end.
-    let segments = (case.angle / FRAC_PI_2).ceil();
-    let caps = put_back_point_arcs(topo, solid, a, d, case.angle / segments);
-    assert!((segments - 0.5 * f64::from(caps)).abs() < 1e-12);
-    solid
+    crate::revolve::revolve(topo, face, a, d, case.angle).unwrap()
 }
 
 /// `∫₀ʰ f(z) dz` by Boole's rule: exact through degree 5.

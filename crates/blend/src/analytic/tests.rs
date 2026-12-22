@@ -563,6 +563,140 @@ fn plane_cylinder_fillet_inward_is_bounded_by_the_cylinder_radius() {
     }
 }
 
+/// A radius 2 rim in the plane `z = 0`, an inner loop of a 20 x 20 plate whose
+/// material fills `z < 0`: a hole drilled down through it (`hole`), or a post
+/// standing up on it. The plate's face is stored with its outward normal, or
+/// `flipped` and marked reversed.
+fn plate_rim(
+    topo: &mut Topology,
+    hole: bool,
+    flipped: bool,
+) -> (
+    Spine,
+    remus_math::surfaces::CylindricalSurface,
+    Vec3,
+    FaceId,
+    FaceId,
+) {
+    use remus_math::curves::Circle3D;
+    use remus_math::surfaces::CylindricalSurface;
+
+    let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let circle = Circle3D::new(origin, up, 2.0).unwrap();
+    let v = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+    let rim = topo.add_edge(authoritative_edge(v, v, EdgeCurve::Circle(circle)));
+    let spine = Spine::from_single_edge(topo, rim).unwrap();
+
+    let corners = [(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)]
+        .map(|(x, y)| topo.add_vertex(Vertex::new(Point3::new(x, y, 0.0), 1e-7)));
+    // Round the outside the plate runs counter-clockwise seen from above, and
+    // round the rim clockwise; a reversed face stores both the other way.
+    let sides: Vec<OrientedEdge> = (0..4)
+        .map(|i| {
+            let i = if flipped { 3 - i } else { i };
+            let side = authoritative_edge(corners[i], corners[(i + 1) % 4], EdgeCurve::Line);
+            OrientedEdge::new(topo.add_edge(side), !flipped)
+        })
+        .collect();
+    let outer = topo.add_wire(Wire::new(sides, true).unwrap());
+    let inner = topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, flipped)], true).unwrap());
+    let normal = if flipped { -up } else { up };
+    let mut plate = Face::new(outer, vec![inner], FaceSurface::Plane { normal, d: 0.0 });
+    plate.set_reversed(flipped);
+    let plate = topo.add_face(plate);
+
+    // The wall uses the rim against the plate, and a hole's wall is reversed.
+    let cylinder = CylindricalSurface::new(origin, up, 2.0).unwrap();
+    let wall_wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, !hole)], true).unwrap());
+    let mut wall = Face::new(wall_wire, vec![], FaceSurface::Cylinder(cylinder.clone()));
+    wall.set_reversed(hole);
+    let wall = topo.add_face(wall);
+    (spine, cylinder, normal, plate, wall)
+}
+
+/// Around a post's foot and a hole's mouth the ball's centre circle has radius
+/// `r_c + r`, so the cylinder's radius bounds neither (#2918).
+#[test]
+fn plane_cylinder_fillet_outward_passes_the_cylinder_radius() {
+    for hole in [false, true] {
+        for flipped in [false, true] {
+            let mut topo = Topology::new();
+            let (spine, cyl, normal, plate, wall) = plate_rim(&mut topo, hole, flipped);
+            // The fillet dispatcher hands over the plate's inward normal.
+            let inward = if flipped { normal } else { -normal };
+            for radius in [1.9, 2.0, 5.0] {
+                let what = format!("hole {hole}, flipped {flipped}, r {radius}");
+                let stripe =
+                    plane_cylinder_fillet(inward, 0.0, &cyl, &spine, &topo, radius, plate, wall)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{what}: declined"))
+                        .stripe;
+                let FaceSurface::Torus(torus) = &stripe.surface else {
+                    panic!("{what}: a torus expected");
+                };
+                assert!(
+                    (torus.major_radius() - 2.0 - radius).abs() < 1e-12,
+                    "{what}"
+                );
+                // In the material under a hole's mouth, over the plate at a
+                // post's foot.
+                let height = if hole { -radius } else { radius };
+                assert!((torus.center().z() - height).abs() < 1e-12, "{what}");
+            }
+        }
+    }
+}
+
+/// A hole's mouth chamfers out to `r_c + d1` on the plate at any size (#2919)
+/// and down into the material on the wall, however the plate is stored.
+#[test]
+fn plane_cylinder_chamfer_at_a_mouth_follows_the_plate_outward_normal() {
+    for flipped in [false, true] {
+        let mut topo = Topology::new();
+        let (spine, cyl, normal, plate, wall) = plate_rim(&mut topo, true, flipped);
+        for (d1, d2) in [(0.4, 0.4), (1.9, 0.7), (2.0, 2.0), (5.0, 3.0)] {
+            let what = format!("flipped {flipped}, {d1} x {d2}");
+            let stripe =
+                plane_cylinder_chamfer(normal, 0.0, &cyl, &spine, &topo, d1, d2, plate, wall)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{what}: declined"))
+                    .stripe;
+            let FaceSurface::Cone(cone) = &stripe.surface else {
+                panic!("{what}: a cone expected");
+            };
+            let Curve2D::Circle(on_plate) = &stripe.pcurve1 else {
+                panic!("{what}: a circle on the plate expected");
+            };
+            assert!((on_plate.radius() - 2.0 - d1).abs() < 1e-12, "{what}");
+            for (contact, radius, height) in [
+                (&stripe.contact1, 2.0 + d1, 0.0),
+                (&stripe.contact2, 2.0, -d2),
+            ] {
+                for t in [0.0, 0.3, 0.8] {
+                    let p = contact.evaluate(t);
+                    assert!((p.x().hypot(p.y()) - radius).abs() < 1e-9, "{what}: {p:?}");
+                    assert!((p.z() - height).abs() < 1e-9, "{what}: {p:?}");
+                    let (u, v) = ParametricSurface::project_point(cone, p);
+                    let on_cone = ParametricSurface::evaluate(cone, u, v);
+                    assert!((on_cone - p).length() < 1e-9, "{what}: {p:?} off the band");
+                }
+            }
+        }
+    }
+
+    // At a post's foot the plate contact would have to run out as well, which
+    // this construction does not build: past `r_c` it declines.
+    let mut topo = Topology::new();
+    let (spine, cyl, normal, plate, wall) = plate_rim(&mut topo, false, false);
+    for d in [2.0, 5.0] {
+        assert!(
+            plane_cylinder_chamfer(normal, 0.0, &cyl, &spine, &topo, d, d, plate, wall)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
 /// Concave plane-cone fillet ("tapered hole through plate") emits a
 /// torus with `major = r_p − r·cot(α/2)` (the convex case is
 /// `r_p + r·cot(α/2)`). Direct helper test mirroring the
