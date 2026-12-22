@@ -4,8 +4,11 @@
 //! face's outer bound from the certified loop-nesting reader when the file's
 //! `FACE_OUTER_BOUND` tag is certainly wrong. The reader decides how loops
 //! nest once they are projected onto the plane, and reads every edge it is
-//! given. Three things it does not certify are checked here first, and a
-//! face that fails any of them keeps its tags, as before the retag existed:
+//! given. Three things it does not certify are checked here first. A face
+//! that fails any of them keeps its tags, as before the retag existed, if it
+//! is within the limits every face used to have; a larger one, which those
+//! limits refused, is never built on an unchecked tag
+//! (`StepBuilder::require_checked_outer`):
 //!
 //! - [`bounds_in_budget`]: the reader extracts every Bézier span of every
 //!   NURBS edge before its work limit applies, at a cost growing with the
@@ -17,7 +20,9 @@
 //! - [`loop_is_simple`]: the reader certifies loops apart from each other,
 //!   never a loop apart from itself. The bound taken as outer is certified
 //!   to be a simple closed curve up to its tolerance. Only lines and
-//!   circular arcs are read; any other edge on that bound keeps the tags.
+//!   circular arcs are read; any other edge leaves it uncertified, except
+//!   that a face past those limits may have one whole ellipse there
+//!   ([`is_whole_ellipse`]).
 //!
 //! "Simple up to its tolerance": edges that share no vertex never come within
 //! their margins of each other, and edges that share a vertex meet only near
@@ -304,6 +309,21 @@ fn arc_piece(arc: Arc2, from: f64, span: f64, a: P2, b: P2) -> Piece {
 /// to meet nowhere else.
 pub(super) fn loop_is_simple(topo: &Topology, wire: WireId, normal: Vec3) -> bool {
     loop_is_simple_inner(topo, wire, normal).unwrap_or(false)
+}
+
+/// Whether `wire` is one whole ellipse: a simple closed curve, which
+/// [`loop_is_simple`] does not read.
+pub(super) fn is_whole_ellipse(topo: &Topology, wire: WireId) -> bool {
+    let Ok([oriented]) = topo.wire(wire).map(remus_topology::wire::Wire::edges) else {
+        return false;
+    };
+    topo.edge(oriented.edge()).is_ok_and(|edge| {
+        matches!(edge.curve(), EdgeCurve::Ellipse(_))
+            && edge.is_closed()
+            && edge
+                .strict_domain()
+                .is_ok_and(|(from, to)| ((to - from).abs() - TAU).abs() <= 1e-9)
+    })
 }
 
 #[allow(clippy::too_many_lines)]

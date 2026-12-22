@@ -1,6 +1,7 @@
 //! A planar face bounded by one whole circle and nothing else (a disc cap),
 //! read in closed form against a circle lying in its plane, to prove spans
-//! of that circle off the cap.
+//! of that circle off the cap. For a plane against a sphere, first exclude
+//! a disc strictly inside the ball, even if the section has no split points.
 //!
 //! The split-circle writer keeps a span when its midpoint lies in both
 //! faces' boxes. A disc's box holds its corners, so a span from the cap's
@@ -26,13 +27,524 @@
 use std::f64::consts::{PI, TAU};
 
 use remus_math::curves::Circle3D;
+use remus_math::surfaces::{CylindricalSurface, SphericalSurface};
 use remus_math::tolerance::Tolerance;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
-use remus_topology::face::FaceId;
+use remus_topology::face::{FaceId, FaceSurface};
 
 use crate::section_tolerance::SectionTolerance;
+
+/// A sphere can cut the plane through a disc without touching the disc.
+/// The section circle may still run through the corners of the disc's box.
+/// By convexity the farthest point is on the rim. Maximise the squared
+/// distance there directly, without constructing the section near a pole.
+fn inside_ball(disc: &Circle3D, sphere: &SphericalSurface, tol: Tolerance) -> bool {
+    let origin = Point3::new(0., 0., 0.);
+    let scale = (disc.center() - origin).length()
+        + (sphere.center() - origin).length()
+        + disc.radius()
+        + sphere.radius();
+    // closed_disc allows the rim to sit up to tol.linear off the plane.
+    let band = SectionTolerance::at(tol.linear, scale).band;
+    farthest_distance(disc, sphere) + tol.linear + band < sphere.radius()
+}
+
+fn farthest_distance(disc: &Circle3D, sphere: &SphericalSurface) -> f64 {
+    let d = disc.center() - sphere.center();
+    let r = disc.radius();
+    let (u, v) = (disc.u_axis(), disc.v_axis());
+    let radial = d.dot(u).hypot(d.dot(v));
+    // The qualified disc frame is orthonormal up to rounding. Bound
+    // |u cos t + v sin t|² using |2 cos t sin t| <= 1.
+    let stretch = u.dot(u).max(v.dot(v)) + u.dot(v).abs();
+    (d.dot(d) + r * r * stretch + 2.0 * r * radial).sqrt()
+}
+
+/// Along each ruling of a finite cylinder, distance from the ball
+/// centre is greatest at a boundary. The same holds along a chord of
+/// a planar cap. Whole supporting circles bound their arcs too, so a
+/// hole in the cap or a subdivision of a rim needs no special case.
+fn boundary_inside_ball(
+    topo: &Topology,
+    tool: &[FaceId],
+    sphere: &SphericalSurface,
+    tol: Tolerance,
+) -> Result<bool, super::AlgoError> {
+    for &id in tool {
+        let face = topo.face(id)?;
+        let lateral = matches!(face.surface(), FaceSurface::Cylinder(_));
+        if !lateral && !matches!(face.surface(), FaceSurface::Plane { .. }) {
+            return Ok(false);
+        }
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            let boundary = topo.wire(wire)?;
+            if !boundary.is_closed() || boundary.edges().is_empty() {
+                return Ok(false);
+            }
+            for usage in boundary.edges() {
+                let edge = topo.edge(usage.edge())?;
+                if let EdgeCurve::Circle(circle) = edge.curve() {
+                    if !inside_ball(circle, sphere, tol) {
+                        return Ok(false);
+                    }
+                } else if lateral && matches!(edge.curve(), EdgeCurve::Line) {
+                    // A straight seam lies in the convex hull of its ends.
+                    for end in [edge.start(), edge.end()] {
+                        let point = topo.vertex(end)?.point();
+                        let origin = Point3::new(0., 0., 0.);
+                        let scale = (point - origin).length()
+                            + (sphere.center() - origin).length()
+                            + sphere.radius();
+                        let band = SectionTolerance::at(tol.linear, scale).band;
+                        if (point - sphere.center()).length() + tol.linear + band >= sphere.radius()
+                        {
+                            return Ok(false);
+                        }
+                    }
+                } else {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// For a disc-plane section, apply the same finite-wall test as for
+/// its adjacent cylinder. Ownership of both discs is checked below.
+fn disc_wall<'a>(
+    topo: &'a Topology,
+    cap: FaceId,
+    tool: &[FaceId],
+    tol: Tolerance,
+) -> Option<(FaceId, &'a CylindricalSurface)> {
+    super::circular_cap_clip::closed_disc(topo, cap, tol)?;
+    let rim = topo.wire(topo.face(cap).ok()?.outer_wire()).ok()?.edges()[0].edge();
+    tool.iter().find_map(|&id| {
+        let face = topo.face(id).ok()?;
+        let FaceSurface::Cylinder(cyl) = face.surface() else {
+            return None;
+        };
+        topo.wire(face.outer_wire())
+            .ok()?
+            .edges()
+            .iter()
+            .any(|u| u.edge() == rim)
+            .then_some((id, cyl))
+    })
+}
+
+/// Which of the two parallels belong to this face pair. An empty
+/// assignment also excludes a disc-plane section at a contacting rim.
+/// Decide before filtering either circle. Removing the lower branch
+/// alone would offer a crossing upper parallel whole to both hemispheres.
+pub(super) fn finite_wall_section(
+    topo: &Topology,
+    a: (FaceId, &FaceSurface, &[FaceId]),
+    b: (FaceId, &FaceSurface, &[FaceId]),
+    raw: &[super::RawCurve],
+    context: &super::OperationContext,
+) -> Result<Option<[bool; 2]>, super::AlgoError> {
+    let ((fid, FaceSurface::Sphere(sphere), faces), (other, surface, tool)) =
+        (if matches!(a.1, FaceSurface::Sphere(_)) {
+            (a, b)
+        } else {
+            (b, a)
+        })
+    else {
+        return Ok(None);
+    };
+    if raw.is_empty()
+        || raw.len() > 2
+        || !matches!(
+            surface,
+            FaceSurface::Cylinder(_) | FaceSurface::Plane { .. }
+        )
+    {
+        return Ok(None);
+    }
+    let tol = context.tolerance;
+    let mut patches = Vec::new();
+    let mut perforated = false;
+    let mut equatorial = true;
+    for &id in faces {
+        let face = topo.face(id)?;
+        if let FaceSurface::Sphere(other) = face.surface()
+            && other.center() == sphere.center()
+            && other.radius().to_bits() == sphere.radius().to_bits()
+        {
+            patches.push(id);
+            perforated |= !face.inner_wires().is_empty();
+            equatorial &= remus_topology::sphere_trim::circular_sphere_equator_partition(
+                topo,
+                other,
+                topo.wire(face.outer_wire())?.edges(),
+                tol.linear,
+            );
+        }
+    }
+    // Prove the entire tool contained before dropping sections of
+    // annular or subdivided faces. A single such face may be part
+    // of a longer tool which still cuts the pocket.
+    if patches.len() != faces.len() && boundary_inside_ball(topo, tool, sphere, tol)? {
+        return Ok(Some([false; 2]));
+    }
+    if matches!(surface, FaceSurface::Plane { .. })
+        && let Some(disc) = super::circular_cap_clip::closed_disc(topo, other, tol)
+        && inside_ball(&disc, sphere, tol)
+    {
+        return Ok(Some([false; 2]));
+    }
+    let (wall, cyl, parallels) = if let (FaceSurface::Cylinder(cyl), [a, b]) = (surface, raw) {
+        let (EdgeCurve::Circle(a), EdgeCurve::Circle(b)) = (&a.curve, &b.curve) else {
+            return Ok(None);
+        };
+        (other, cyl, Some([a, b]))
+    } else if let (FaceSurface::Plane { .. }, [section]) = (surface, raw)
+        && matches!(section.curve, EdgeCurve::Circle(_))
+        && let Some((wall, cyl)) = disc_wall(topo, other, tool, tol)
+    {
+        (wall, cyl, None)
+    } else {
+        return Ok(None);
+    };
+    let Some(limits) = super::circular_cap_clip::cylinder_limits(topo, wall, cyl, tol) else {
+        return Ok(None);
+    };
+    let caps =
+        super::circular_cap_clip::owned_caps_in(topo, || tool.iter().copied(), wall, context)?;
+    let mut opening = None;
+    if patches.len() != faces.len() {
+        // An annular end can itself hold a section inside the pocket
+        // opening. The full-disc exclusion does not cover that section.
+        let Some(ids) = &caps else { return Ok(None) };
+        if wall == other || ids.contains(&other) {
+            match drill_contact(topo, &patches, sphere, cyl, ids, limits, tol)? {
+                Contact::Clear => return Ok(Some([false; 2])),
+                Contact::Opening(direction) => {
+                    if wall != other {
+                        return Ok(Some([false; 2]));
+                    }
+                    opening = Some(direction);
+                }
+                Contact::Ordinary => {}
+            }
+        }
+    }
+    let Some(pair) = parallels else {
+        return Ok(None);
+    };
+    let index = match pair.map(|c| {
+        past_cylinder_rim(c, sphere, cyl, limits, tol)
+            || opening.is_some_and(|direction| (c.center() - sphere.center()).dot(direction) > 0.0)
+    }) {
+        [true, false] => 1,
+        [false, true] => 0,
+        [true, true] => return Ok(Some([false; 2])),
+        [false, false] => return Ok(None),
+    };
+    let live = pair[index];
+    let Some(reach) = interior_reach(sphere, cyl, limits, live, tol) else {
+        return Ok(None);
+    };
+    let owner = match zone_owner(
+        topo,
+        &patches,
+        live.center(),
+        cyl.axis(),
+        reach,
+        live.evaluate(0.0),
+    )? {
+        Zone::Opening => return Ok(Some([false; 2])),
+        Zone::AcrossTrims => return Ok(None),
+        Zone::Face(owner) => owner,
+    };
+    // The periodic splitter can assign a whole unsplit parallel to
+    // an equatorial partition. Leave other partitions to ordinary
+    // clipping, even if the point query identified just one owner.
+    if !equatorial {
+        return Ok(None);
+    }
+    if let Some(caps) = caps {
+        if perforated
+            && opening.is_none()
+            && !caps.iter().any(|&cap| {
+                super::circular_cap_clip::closed_disc(topo, cap, tol)
+                    .is_some_and(|disc| inside_ball(&disc, sphere, tol))
+            })
+        {
+            return Ok(None);
+        }
+        let super::ShellWinding::Measured(wall_left) =
+            crate::classifier::sphere_patch::shell_winding(topo, &caps)?
+        else {
+            return Ok(None);
+        };
+        // The spherical loop follows its parent equator. The periodic
+        // splitter fixes the band direction in the cylinder chart,
+        // independently of either shell. A right-wound parent would
+        // repeat a traversal on the new parallel or on a retained rim.
+        if !wall_left
+            || super::scoped_sphere_winding(owner) == Some(super::ShellWinding::Measured(false))
+        {
+            return Err(super::AlgoError::FaceSplitFailed(
+                "incompatible boundary traversals in sphere and cylinder split".into(),
+            ));
+        }
+    }
+    let mut keep = [false; 2];
+    keep[index] = owner == fid;
+    Ok(Some(keep))
+}
+
+enum Contact {
+    Ordinary,
+    Clear,
+    /// No section at this end. The opposite end extends past the pole.
+    Opening(Vec3),
+}
+
+/// A closed cylinder can stop inside the ball at both ends, or exit
+/// through an opening. The wall and its end planes must agree: a plane
+/// section at a coincident rim is not another split of the disc.
+fn drill_contact(
+    topo: &Topology,
+    patches: &[FaceId],
+    sphere: &SphericalSurface,
+    cyl: &CylindricalSurface,
+    caps: &[FaceId],
+    (lo, hi): (f64, f64),
+    tol: Tolerance,
+) -> Result<Contact, super::AlgoError> {
+    let axis = cyl.axis();
+    let delta = sphere.center() - cyl.origin();
+    let centre = delta.dot(axis);
+    let r = sphere.radius();
+    let origin = Point3::new(0., 0., 0.);
+    let scale = (cyl.origin() - origin).length()
+        + (sphere.center() - origin).length()
+        + r
+        + lo.abs()
+        + hi.abs();
+    let band = SectionTolerance::at(tol.linear, scale).band;
+    let rounding = 32.0 * f64::EPSILON * scale;
+    // Only a coaxial drill spanning the centre.
+    if !(lo + band < centre
+        && centre + band < hi
+        && cyl.radius() + band < r
+        && delta.cross(axis).length() <= rounding
+        && rounding < tol.linear)
+    {
+        return Ok(Contact::Ordinary);
+    }
+    let far = (hi - centre).max(centre - lo);
+    let through = far > r + band;
+    if !through && far + band >= r {
+        return Ok(Contact::Ordinary);
+    }
+    for &id in caps {
+        let Some(disc) = super::circular_cap_clip::closed_disc(topo, id, tol) else {
+            return Ok(Contact::Ordinary);
+        };
+        // At an end contact the entire rim must lie inside the ball
+        // or on its boundary to linear precision. Also bound the
+        // cap's radial excess in the section plane: near a pole,
+        // small sphere residuals alone do not bound that excess.
+        let d = disc.center() - sphere.center();
+        let end = d.dot(axis).abs()
+            + disc.radius() * axis.dot(disc.u_axis()).hypot(axis.dot(disc.v_axis()));
+        if through && end + band >= r {
+            continue;
+        }
+        let reach = (disc.radius() + d.cross(axis).length())
+            .max(cyl.radius() + delta.cross(axis).length())
+            + rounding;
+        let slice = (r * r - (end + rounding).powi(2)).sqrt();
+        if !through
+            && farthest_distance(&disc, sphere) + rounding <= r + tol.linear
+            && reach <= slice + tol.linear
+        {
+            continue;
+        }
+        // Potential contact is confined to the spherical zone between
+        // the first possible wall intersection and the end plane. Prove
+        // that the entire zone lies in an opening, including its rims.
+        let direction = axis * d.dot(axis).signum();
+        let outer = cyl.radius() + delta.cross(axis).length() + band;
+        let start = (r * r - outer * outer).sqrt() - band;
+        let inner = (cyl.radius() - delta.cross(axis).length() - band).max(0.0);
+        let stop = (end + tol.linear).max((r * r - inner * inner).sqrt()) + band;
+        if !(start > 0.0 && start < stop && stop < r) {
+            return Ok(Contact::Ordinary);
+        }
+        let mid = (start + stop) * 0.5;
+        let centre = sphere.center() + direction * mid;
+        let point = centre + cyl.x_axis() * (r * r - mid * mid).sqrt();
+        match zone_owner(
+            topo,
+            patches,
+            centre,
+            direction,
+            (stop - start) * 0.5,
+            point,
+        )? {
+            Zone::AcrossTrims => return Ok(Contact::Ordinary),
+            Zone::Opening if through => return Ok(Contact::Opening(direction)),
+            Zone::Opening => {}
+            Zone::Face(_) if through => return Ok(Contact::Ordinary),
+            Zone::Face(_) => {
+                // Wall and end would cut nested rings out of this
+                // patch. Independent closed loops cannot assign them.
+                return Err(unresolved_wall());
+            }
+        }
+    }
+    Ok(if through {
+        Contact::Ordinary
+    } else {
+        Contact::Clear
+    })
+}
+
+fn unresolved_wall() -> super::AlgoError {
+    super::AlgoError::FaceSplitFailed("undecided finite sphere and cylinder section".into())
+}
+
+/// Axial extent of a parallel proved wholly inside the wall.
+fn interior_reach(
+    sphere: &SphericalSurface,
+    cyl: &CylindricalSurface,
+    (lo, hi): (f64, f64),
+    live: &Circle3D,
+    tol: Tolerance,
+) -> Option<f64> {
+    let axis = cyl.axis();
+    let origin = Point3::new(0., 0., 0.);
+    let scale = (cyl.origin() - origin).length()
+        + (sphere.center() - origin).length()
+        + sphere.radius()
+        + lo.abs()
+        + hi.abs();
+    let band = SectionTolerance::at(tol.linear, scale).band;
+    let spread = |c: &Circle3D| c.radius() * axis.dot(c.u_axis()).hypot(axis.dot(c.v_axis()));
+    // For a lateral axis offset d admitted by the coaxial solver,
+    // |z_actual² - z²| <= 2rd + d². Divide by a lower bound for
+    // |z_actual| + |z|, allowing for axial coordinate rounding.
+    let d = (sphere.center() - cyl.origin()).cross(axis).length() + band;
+    let z = (live.center() - sphere.center()).dot(axis).abs() - band;
+    let shift = d * (2.0 * cyl.radius() + d);
+    let reach = spread(live) + tol.linear + band + shift / z;
+    let height = (live.center() - cyl.origin()).dot(axis);
+    if !(z > 0.0 && shift < z * z && height - reach > lo && height + reach < hi) {
+        return None;
+    }
+    Some(reach)
+}
+
+enum Zone {
+    Opening,
+    Face(FaceId),
+    AcrossTrims,
+}
+
+/// A connected spherical zone clear of every trim stays on one side
+/// of each. Compare entire axial ranges, including the inner wires.
+/// One witness then identifies its owner, or proves it in an opening.
+fn zone_owner(
+    topo: &Topology,
+    patches: &[FaceId],
+    centre: Point3,
+    axis: Vec3,
+    reach: f64,
+    witness: Point3,
+) -> Result<Zone, super::AlgoError> {
+    let spread = |c: &Circle3D| c.radius() * axis.dot(c.u_axis()).hypot(axis.dot(c.v_axis()));
+    let mut owner = None;
+    for &id in patches {
+        let face = topo.face(id)?;
+        let FaceSurface::Sphere(other) = face.surface() else {
+            return Ok(Zone::AcrossTrims);
+        };
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            let boundary = topo.wire(wire)?;
+            if !boundary.is_closed() {
+                return Ok(Zone::AcrossTrims);
+            }
+            for usage in boundary.edges() {
+                let EdgeCurve::Circle(c) = topo.edge(usage.edge())?.curve() else {
+                    return Ok(Zone::AcrossTrims);
+                };
+                let separation = (centre - c.center()).dot(axis).abs() - spread(c);
+                if !separation.is_finite() || separation <= reach {
+                    return Ok(Zone::AcrossTrims);
+                }
+            }
+        }
+        let Some(left) = super::sphere_face_left(id) else {
+            return Ok(Zone::AcrossTrims);
+        };
+        let Some(trim) = super::SphereTrim::build(topo, face, other, left)? else {
+            return Ok(Zone::AcrossTrims);
+        };
+        let Some(inside) = trim.contains(witness) else {
+            return Ok(Zone::AcrossTrims);
+        };
+        if inside && owner.replace(id).is_some() {
+            return Ok(Zone::AcrossTrims);
+        }
+    }
+    Ok(owner.map_or(Zone::Opening, Zone::Face))
+}
+
+/// The coaxial solver returns both circles on the infinite cylinder.
+/// If a rim lies strictly inside the ball, the branch beyond it cannot
+/// cut the finite wall. Check the entire parallel, since the solver can
+/// also return circles for an axis slightly off the sphere centre.
+fn past_cylinder_rim(
+    section: &Circle3D,
+    sphere: &SphericalSurface,
+    cyl: &CylindricalSurface,
+    (lo, hi): (f64, f64),
+    tol: Tolerance,
+) -> bool {
+    let axis = cyl.axis();
+    let height = |p: Point3| (p - cyl.origin()).dot(axis);
+    let v = height(section.center());
+    let spread = section.radius() * axis.dot(section.u_axis()).hypot(axis.dot(section.v_axis()));
+    // Include the full height uncertainty of a qualified rim and the
+    // rounding of axial coordinates, even for a distant stored origin.
+    let origin = Point3::new(0., 0., 0.);
+    let scale = (cyl.origin() - origin).length()
+        + (sphere.center() - origin).length()
+        + sphere.radius()
+        + lo.abs()
+        + hi.abs();
+    let band = SectionTolerance::at(tol.linear, scale).band;
+    let reach = spread + tol.linear + band;
+    let centre = height(sphere.center());
+    let end = if v + reach < lo && lo + band < centre {
+        lo
+    } else if v - reach > hi && hi - band > centre {
+        hi
+    } else {
+        return false;
+    };
+    // cylinder_limits qualifies two full rims and bounds their axial
+    // excursion by tol.linear. Use the actual cylinder radius, not the
+    // distance inferred from the nominal section circle.
+    let Ok(rim) = Circle3D::with_axes(
+        cyl.origin() + axis * end,
+        axis,
+        cyl.radius(),
+        cyl.x_axis(),
+        cyl.y_axis(),
+    ) else {
+        return false;
+    };
+    farthest_distance(&rim, sphere) + tol.linear + band < sphere.radius()
+}
 
 /// A disc cap against a section circle in its plane, where the circle
 /// crosses the rim transversally or misses the disc by more than the band.
@@ -249,6 +761,71 @@ mod tests {
     fn cap(topo: &mut Topology, forward: bool) -> remus_topology::face::FaceId {
         let wire = circle_wire(topo, &circle((0.0, 0.0), 8.0), forward);
         topo.add_face(Face::new(wire, Vec::new(), plane_at(0.0)))
+    }
+
+    #[test]
+    fn disc_must_clear_the_sphere_even_at_its_farthest_point() {
+        use remus_math::surfaces::SphericalSurface;
+
+        let tol = Tolerance::new();
+        // With the sphere centre four above the plane, its section has
+        // radius three. The farthest rim point lies along the offset.
+        for x in [0.0, 1e6] {
+            let sphere = SphericalSurface::new(Point3::new(x, 0.0, 4.0), 5.0).unwrap();
+            for (radius, inside) in [
+                (1.99, true),
+                (2.0 - tol.linear, false),
+                (2.0, false),
+                (2.0 + tol.linear, false),
+                (2.5, false),
+            ] {
+                let rim = circle((x + 0.6, 0.8), radius);
+                assert_eq!(super::inside_ball(&rim, &sphere, tol), inside);
+            }
+            // The section fits entirely inside the disc.
+            assert!(!super::inside_ball(&circle((x, 0.0), 4.0), &sphere, tol));
+        }
+    }
+
+    #[test]
+    fn a_sphere_section_must_clear_the_finite_wall_and_the_whole_rim() {
+        use remus_math::surfaces::{CylindricalSurface, SphericalSurface};
+
+        // Radius three meets a radius-five ball at heights ±4. A
+        // slight axis offset can bring a real branch back onto a rim
+        // even when the nominal circle alone appears clear.
+        let origin = Point3::new(0., 0., 0.);
+        let cyl = CylindricalSurface::new(origin, Z, 3.).unwrap();
+        let tol = Tolerance::new();
+        for sign in [-1., 1.] {
+            let section = Circle3D::new(Point3::new(0., 0., sign * 4.), Z, 3.).unwrap();
+            let misses = |gap: f64, offset| {
+                let ball = SphericalSurface::new(Point3::new(offset, 0., 0.), 5.).unwrap();
+                let end = 4. - gap;
+                super::past_cylinder_rim(&section, &ball, &cyl, (-end, end), tol)
+            };
+            assert!(misses(3e-7, 0.));
+            assert!(!misses(3e-7, 1e-7));
+            assert!(!misses(0., 0.));
+            assert!(!misses(tol.linear, 0.));
+            assert!(!misses(-1e-6, 0.));
+        }
+
+        // Near the equator the same offset brings part of the actual
+        // branch onto the wall despite an apparent axial clearance.
+        let radius = 24_f64.sqrt();
+        let cyl = CylindricalSurface::new(origin, Z, radius).unwrap();
+        let section = Circle3D::new(Point3::new(0., 0., 1.), Z, radius).unwrap();
+        let ball = SphericalSurface::new(Point3::new(1e-7, 0., 0.), 5.).unwrap();
+        let end = 1. - 3e-7;
+        assert!((radius + 1e-7).hypot(end) > 5.);
+        assert!(!super::past_cylinder_rim(
+            &section,
+            &ball,
+            &cyl,
+            (-end, end),
+            tol
+        ));
     }
 
     /// A ⌀6 hole centred on the ⌀16 cap's rim. It crosses the rim at

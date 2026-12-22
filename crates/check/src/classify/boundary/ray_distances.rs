@@ -21,6 +21,7 @@ use remus_topology::explorer::solid_faces;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
+use super::bezier_trim::{Control, MAX_BISECTIONS, bisect_controls, wall_spline};
 use super::{CapHolesRead, PreparedFaceTrim, cylinder_cap_band::CylinderCapBand, ray_surface};
 use crate::CheckError;
 use crate::distance::{edge, face_bounds::FaceBound, plane_trim::PlanarTrim};
@@ -1672,95 +1673,6 @@ impl SpindleSheet {
     }
 }
 
-/// A positive-weight rational Bézier in coordinates relative to the axis
-/// origin. Keeping Euclidean points lets adjacent spans share *identical*
-/// ends even when their homogeneous scales differ.
-#[derive(Clone, Copy)]
-struct Control {
-    point: Vec3,
-    weight: f64,
-}
-
-impl Control {
-    fn blend(self, other: Self, left: f64, t: f64) -> Self {
-        let a = left * self.weight;
-        let b = t * other.weight;
-        Self {
-            point: self.point * (a / (a + b)) + other.point * (b / (a + b)),
-            weight: a + b,
-        }
-    }
-}
-
-/// One clipped knot span at a time, as in the loop nesting proof. The
-/// blossom at a repeated p-i times and b repeated i times gives control i.
-/// Reading just the active window avoids whole-curve knot insertion for
-/// each span of a long fitted section.
-fn wall_spline(
-    curve: &NurbsCurve,
-    origin: Point3,
-    lo: f64,
-    hi: f64,
-) -> Result<Vec<Vec<Control>>, CheckError> {
-    curve.validate()?;
-    let p = curve.degree();
-    let knots = curve.knots();
-    if p == 0
-        || p > 32
-        || knots.windows(2).any(|k| k[0] > k[1])
-        || !(knots[knots.len() - 1] - knots[0]).is_finite()
-    {
-        return Err(refused("unsupported ray trim spline"));
-    }
-    let mut pieces = Vec::new();
-    for k in p..curve.control_points().len() {
-        let (a, b) = (knots[k].max(lo), knots[k + 1].min(hi));
-        if a >= b {
-            continue;
-        }
-        let scale = curve.weights()[k - p..=k]
-            .iter()
-            .copied()
-            .fold(0., f64::max);
-        let window: Vec<_> = (k - p..=k)
-            .map(|i| Control {
-                point: curve.control_points()[i] - origin,
-                weight: curve.weights()[i] / scale,
-            })
-            .collect();
-        if window
-            .iter()
-            .any(|c| !c.weight.is_normal() || c.weight <= 0.0)
-        {
-            return Err(refused("unresolved ray trim weights"));
-        }
-        let mut piece = Vec::with_capacity(p + 1);
-        let mut work = window.clone();
-        for i in 0..=p {
-            work.copy_from_slice(&window);
-            for level in 1..=p {
-                let t = if level <= p - i { a } else { b };
-                for j in (level..=p).rev() {
-                    let g = k - p + j;
-                    // Computing one coefficient as 1 minus the other
-                    // loses an endpoint term that a large weight amplifies.
-                    let upper = knots[g + p + 1 - level];
-                    let width = upper - knots[g];
-                    let alpha = (t - knots[g]) / width;
-                    let beta = (upper - t) / width;
-                    if !(0.0..=1.0).contains(&alpha) || !(0.0..=1.0).contains(&beta) {
-                        return Err(refused("unresolved ray trim knot"));
-                    }
-                    work[j] = work[j - 1].blend(work[j], beta, alpha);
-                }
-            }
-            piece.push(work[p]);
-        }
-        pieces.push(piece);
-    }
-    Ok(pieces)
-}
-
 /// The circular/elliptical arc's middle control is the intersection of
 /// its end tangents, with weight cos(half sweep). Split before a half turn
 /// so all weights are positive. A hyperbola uses cosh in place of cos.
@@ -1988,34 +1900,18 @@ impl WallPiece {
             } else {
                 control[n].point
             };
-            let gap = (joint - control[0].point)
-                .length()
-                .max((next - control[n].point).length());
-            let mut scale = origin.0.into_iter().map(f64::abs).fold(0., f64::max);
-            for c in &control {
-                if !c.point.length().is_finite() || !c.weight.is_normal() || c.weight <= 0.0 {
-                    return Err(refused("invalid ray trim control"));
-                }
-                scale = scale.max(c.point.length());
-            }
-            // The same topological vertex supplies the half-open sign on
-            // both sides of a join. Moving either end by at most gap moves
-            // the rational curve by at most gap, by positivity.
-            // Allow for the blossom and up to MAX_BISECTIONS de Casteljau
-            // triangles, each of degree n in convex combinations.
-            let levels =
-                (MAX_BISECTIONS + 1) * u32::try_from(n).map_err(|_| refused("ray trim degree"))?;
-            let rounding = (128.0 + 8.0 * f64::from(levels)) * f64::EPSILON * scale;
-            if gap > tol.max(start.tolerance()).max(end.tolerance()) + rounding {
-                return Err(refused("disconnected curved ray trim"));
-            }
-            control[0].point = joint;
-            control[n].point = next;
+            let error = super::bezier_trim::join(
+                &mut control,
+                origin,
+                joint,
+                next,
+                tol.max(start.tolerance()).max(end.tolerance()),
+            )?;
             joint = next;
             out.push(Self {
                 control,
                 edge: id,
-                error: rounding + gap + fit,
+                error: error + fit,
             });
         }
         Ok(())
@@ -2109,8 +2005,6 @@ struct Ruling {
     height: f64,
 }
 
-const MAX_BISECTIONS: u32 = 48;
-
 impl Ruling {
     fn crosses(&self, control: &[Control], error: f64, angular: f64, depth: u32) -> Option<bool> {
         let mut positive = true;
@@ -2148,96 +2042,21 @@ impl Ruling {
     }
 }
 
-/// Both halves start at the original endpoints and run to the midpoint.
-fn bisect_controls(control: &[Control]) -> Option<(Vec<Control>, Vec<Control>)> {
-    let mut work = control.to_vec();
-    let mut left = vec![*control.first()?];
-    let mut right = vec![*control.last()?];
-    for n in (1..control.len()).rev() {
-        for j in 0..n {
-            work[j] = work[j].blend(work[j + 1], 0.5, 0.5);
-        }
-        left.push(work[0]);
-        right.push(work[n - 1]);
-    }
-    Some((left, right))
-}
-
 /// Closed fitted sections on a ring torus. Work on a cylinder cut through
 /// a proved gap in azimuth, leaving the tube angle periodic. No sampled
 /// polygon or assumption that the section is a single-valued graph.
 mod torus_sections {
     use super::{
         CheckError, Control, EdgeCurve, FaceId, MAX_BISECTIONS, Point3, Ray, Topology,
-        ToroidalSurface, Vec3, WallPiece, bisect_controls, refused,
+        ToroidalSurface, WallPiece, bisect_controls, refused,
     };
     use remus_math::compact_sort::CompactSort;
     use remus_topology::wire::OrientedEdge;
     use std::f64::consts::{PI, TAU};
 
-    fn wrap(angle: f64) -> f64 {
-        (angle + PI).rem_euclid(TAU) - PI
-    }
-
-    struct Chart {
-        u: f64,
-        v: f64,
-        du: f64,
-        dv: f64,
-    }
+    use super::super::bezier_trim::{Chart, wrap};
 
     impl Chart {
-        // Both projections (x,y) and (hypot(x,y)-R,z) are nonexpanding.
-        // A ball of radius b about the first control therefore subtends
-        // at most asin(b/r) in each chart. Charge the departure from the
-        // carrier too: distance to the tube is itself 1-Lipschitz.
-        fn enclose(t: &ToroidalSurface, p: Vec3, radius: f64, error: f64) -> Option<Self> {
-            let x = p.dot(t.x_axis());
-            let y = p.dot(t.y_axis());
-            let z = p.dot(t.z_axis());
-            let rho = x.hypot(y);
-            let radial = rho - t.major_radius();
-            let tube = radial.hypot(z);
-            let b = 2. * radius
-                + error
-                + (tube - t.minor_radius()).abs()
-                + 128. * f64::EPSILON * t.major_radius();
-            // Stay away from both projection poles, and keep even a
-            // straddling span clear of the opposite angle's branch cut.
-            if !b.is_finite() || b >= 0.5 * rho.min(tube) {
-                return None;
-            }
-            Some(Self {
-                u: y.atan2(x),
-                v: z.atan2(radial),
-                du: (b / rho).asin(),
-                dv: (b / tube).asin(),
-            })
-        }
-
-        fn hull(t: &ToroidalSurface, control: &[Control], error: f64) -> Option<Self> {
-            let p = control.first()?.point;
-            let radius = control
-                .iter()
-                .map(|c| (c.point - p).length())
-                .fold(0., f64::max);
-            Self::enclose(t, p, radius, error)
-        }
-
-        // Signed intersections with a constant-v line, regardless of u.
-        // Shared endpoints have identical half-open signs. Multiple roots
-        // and tangencies within the span cancel in the signed count.
-        fn step(&self, t: &ToroidalSurface, control: &[Control], v: f64) -> Option<i32> {
-            let a = wrap(self.v - v);
-            if a.abs() > self.dv {
-                return Some(0);
-            }
-            let p = control.last()?.point;
-            let r = p.dot(t.x_axis()).hypot(p.dot(t.y_axis())) - t.major_radius();
-            let b = wrap(p.dot(t.z_axis()).atan2(r) - v);
-            Some(i32::from(b > 0.) - i32::from(a > 0.))
-        }
-
         fn crossings(
             &self,
             t: &ToroidalSurface,

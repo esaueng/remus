@@ -1073,7 +1073,7 @@ fn memoized(topo: &Topology, face: FaceId, request: Request) -> Result<Answer, C
     Ok(answer)
 }
 
-/// Whether `face` is a cylinder or cone face with a fitted (NURBS) trim, the
+/// Whether `face` has a supported fitted (NURBS) trim, the
 /// faces whose full contribution the uncached integrator reads on their
 /// boundary where a flux-collecting reading samples the trim. Unreadable
 /// faces answer `false`; the integrator reports their error.

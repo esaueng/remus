@@ -39,6 +39,7 @@ mod plane_section_certificate;
 mod revolved_rims;
 mod sphere_section;
 mod torus_extent;
+mod torus_oval;
 pub use torus_extent::torus_section_winding;
 
 /// Default number of samples for NURBS intersection.
@@ -1265,8 +1266,19 @@ fn perform_seeded(
                     raw_curves.len()
                 );
             }
+            // Decide both parallels together, before either can disappear
+            // from this face pair's box. An empty assignment drops both.
+            let parallel = disc_cap::finite_wall_section(
+                topo,
+                (fa, surf_a, &faces_a),
+                (fb, surf_b, &faces_b),
+                &raw_curves,
+                context,
+            )?;
             let raw_curves: Vec<RawCurve> = raw_curves
                 .into_iter()
+                .enumerate()
+                .filter_map(|(i, raw)| parallel.is_none_or(|keep| keep[i]).then_some(raw))
                 .filter(|raw| {
                     in_both_filter_keeps(topo, fa, fb, surf_a, surf_b, raw, bb_a, bb_b, tol, traced)
                 })
@@ -1290,19 +1302,26 @@ fn perform_seeded(
             // along a shared cap then reaches far past it and slits the
             // partner face's wire. Keep only the in-both span (curves only).
             let before_restrict = raw_curves.len();
-            let raw_curves = restrict_curves_to_faces(
-                topo,
-                fa,
-                fb,
-                surf_a,
-                surf_b,
-                band_a,
-                band_b,
-                raw_curves,
-                tol,
-                junction_registry,
-                &mut face_extents,
-            )?;
+            // A proven whole parallel already has its trim assignment.
+            // Re-reading the equator as an oriented convex polygon would
+            // lose the shell winding used to decide that assignment.
+            let raw_curves = if parallel.is_some() {
+                raw_curves
+            } else {
+                restrict_curves_to_faces(
+                    topo,
+                    fa,
+                    fb,
+                    surf_a,
+                    surf_b,
+                    band_a,
+                    band_b,
+                    raw_curves,
+                    tol,
+                    junction_registry,
+                    &mut face_extents,
+                )?
+            };
             validate_raw_curve_collection("phase_ff face restriction", &raw_curves)?;
             let raw_curves = if let (FaceSurface::Cylinder(first), FaceSurface::Cylinder(second)) =
                 (surf_a, surf_b)
@@ -10009,7 +10028,7 @@ fn compute_raw_curves_banded(
                     &analytic,
                     bbox_b,
                     v_range_b.is_some_and(|(v0, _)| v0.abs() <= context.tolerance.linear),
-                    context.tolerance,
+                    context,
                 )
             } else {
                 Ok(Vec::new())
@@ -10024,7 +10043,7 @@ fn compute_raw_curves_banded(
                     &analytic,
                     bbox_a,
                     v_range_a.is_some_and(|(v0, _)| v0.abs() <= context.tolerance.linear),
-                    context.tolerance,
+                    context,
                 )
             } else {
                 Ok(Vec::new())
@@ -10625,8 +10644,9 @@ fn plane_analytic_intersection(
     analytic: &analytic_intersection::AnalyticSurface<'_>,
     analytic_bbox: &Aabb3,
     includes_apex: bool,
-    tolerance: Tolerance,
+    context: &OperationContext,
 ) -> Result<Vec<RawCurve>, AlgoError> {
+    let tolerance = context.tolerance;
     let cone_v_max = match analytic {
         analytic_intersection::AnalyticSurface::Cone(cone) => {
             let apex = cone.apex();
@@ -10662,6 +10682,13 @@ fn plane_analytic_intersection(
     let exact_curves =
         analytic_intersection::exact_plane_analytic_bounded(*analytic, normal, d, cone_v_max)?;
 
+    if let analytic_intersection::AnalyticSurface::Torus(ring) = analytic
+        && let [analytic_intersection::ExactIntersectionCurve::Points(points)] =
+            exact_curves.as_slice()
+        && let Some(oval) = torus_oval::fit(ring, normal, d, points, context)?
+    {
+        return Ok(vec![oval]);
+    }
     let mut results = Vec::new();
     for exact in exact_curves {
         match exact {
