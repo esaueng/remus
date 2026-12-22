@@ -83,6 +83,7 @@ mod sphere_circular_band;
 mod sphere_iso_trim;
 mod sphere_latitude;
 mod torus_band_rims;
+mod torus_folded_band;
 
 pub use fan_bound::PlanarFanBound;
 use loop_index::{IntervalIndex, winding_number_over};
@@ -2695,6 +2696,32 @@ fn trim_point_budget(
     Ok(MAX_TRIM_POINTS - trim_points)
 }
 
+/// Whether `wire`, projected onto `torus`, winds a whole period of either
+/// angle.
+fn torus_wire_winds_a_period(
+    topo: &Topology,
+    torus: &remus_math::surfaces::ToroidalSurface,
+    wire: remus_topology::wire::WireId,
+) -> Result<bool, CheckError> {
+    use std::f64::consts::{PI, TAU};
+    let points = crate::util::wire_polygon_curve_sampled(topo, wire, TRIM_SAMPLES, TRIM_SAMPLES)?;
+    let Some(&first) = points.first() else {
+        return Ok(false);
+    };
+    let uv: Vec<_> = points
+        .iter()
+        .chain(std::iter::once(&first))
+        .map(|&p| torus.project_point(p))
+        .collect();
+    let turn = |a: f64, b: f64| (b - a + PI).rem_euclid(TAU) - PI;
+    let (mut du, mut dv) = (0.0, 0.0);
+    for pair in uv.windows(2) {
+        du += turn(pair[0].0, pair[1].0);
+        dv += turn(pair[0].1, pair[1].1);
+    }
+    Ok(du.abs() > PI || dv.abs() > PI)
+}
+
 /// Integrate a torus face that is not a whole tube band, reading each trim
 /// loop with the closed samples `loops` gives it, [`TRIM_SAMPLES`] for every
 /// loop when it is `None`.
@@ -2775,6 +2802,17 @@ fn integrate_torus_trim(
             )
         );
     }
+    // The reading below drops a hole that winds a whole period (it takes
+    // such a loop for a seam of the chart). A face it reaches with one is a
+    // band no band reader resolved: dropping its rim would integrate the
+    // wrong region, so it is refused.
+    for &wire in face.inner_wires() {
+        if torus_wire_winds_a_period(topo, s, wire)? {
+            return Err(CheckError::IntegrationFailed(
+                "unresolved torus band: a hole winds a period".into(),
+            ));
+        }
+    }
     let ((mut u_range, mut v_range), outline) =
         face_uv_bounds_with_outline(topo, face_id, &project, true, true, full, None, loops)?;
     // A torus is periodic in `v` as well, so the trimming boundary has
@@ -2821,7 +2859,44 @@ fn integrate_torus_trim(
         u_range = bounds(Point2::x);
         v_range = bounds(Point2::y);
     }
-    align_torus_pockets(&mut uv, (u_range, v_range), face.inner_wires().len())?;
+    // The window is the outline's extent, read from sampled vertices that lie
+    // on the torus only within their stated tolerance: a face moved 3e4 out
+    // and back read its `v` window 8e-13 wider than a period, which the
+    // pocket alignment below refuses to read. A window wider than a period by
+    // no more than that tolerance's angle is one period.
+    let mut stated = 0.0_f64;
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oe in topo.wire(wire)?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            for vertex in [edge.start(), edge.end()] {
+                stated = stated.max(topo.vertex(vertex)?.tolerance());
+            }
+        }
+    }
+    let narrowest = s
+        .minor_radius()
+        .min((s.major_radius() - s.minor_radius()).abs())
+        .max(s.minor_radius() * 1e-3);
+    let slack = stated / narrowest;
+    for range in [&mut u_range, &mut v_range] {
+        let width = range.1 - range.0;
+        if width > std::f64::consts::TAU && width <= std::f64::consts::TAU + slack {
+            range.1 = range.0 + std::f64::consts::TAU;
+        }
+    }
+    let aligned = align_torus_pockets(&mut uv, (u_range, v_range), face.inner_wires().len())?;
+    // A pocket left wholly outside the window in `v` holds no quadrature
+    // point: integrating would drop it.
+    if !aligned
+        && uv.pockets.iter().any(|pocket| {
+            let (lo, hi) = pocket.v_extent();
+            hi < v_range.0 || lo > v_range.1
+        })
+    {
+        return Err(CheckError::IntegrationFailed(
+            "unresolved torus pocket outside its chart window".into(),
+        ));
+    }
     by_area_mode!(
         area_only,
         AREA_ONLY,
@@ -3249,15 +3324,18 @@ fn integrate_torus_tube_band(
     if edge_count.saturating_mul(TRIM_SAMPLES) > MAX_TRIM_POINTS {
         return Err(trim_budget_error());
     }
-    let mut wires = Vec::with_capacity(2);
-    for wire in [face.outer_wire(), face.inner_wires()[0]] {
-        let points =
-            crate::util::wire_polygon_curve_sampled(topo, wire, TRIM_SAMPLES, TRIM_SAMPLES)?;
-        if points.len() < 3 {
-            return Ok(None);
+    let sample = |samples| -> Result<_, CheckError> {
+        let mut wires = Vec::with_capacity(2);
+        for wire in [face.outer_wire(), face.inner_wires()[0]] {
+            let points = crate::util::wire_polygon_curve_sampled(topo, wire, samples, samples)?;
+            let uv: Vec<_> = points.into_iter().map(|p| torus.project_point(p)).collect();
+            wires.push(uv);
         }
-        let uv: Vec<_> = points.into_iter().map(|p| torus.project_point(p)).collect();
-        wires.push(uv);
+        Ok(wires)
+    };
+    let wires = sample(TRIM_SAMPLES)?;
+    if wires.iter().any(|rim| rim.len() < 3) {
+        return Ok(None);
     }
     // Each rim as `(wrapped angle, other angle)` samples sorted on the wrapped
     // angle, with the signed turn it makes; `None` unless both rims wrap
@@ -3309,10 +3387,38 @@ fn integrate_torus_tube_band(
     // both keeps the reading it had before the major family existed.
     let (wraps_tube, rings, windings) = match rings_wrapping(true) {
         Some((rings, windings)) => (true, rings, windings),
-        None => match rings_wrapping(false) {
-            Some((rings, windings)) => (false, rings, windings),
-            None => return Ok(None),
-        },
+        None => {
+            if let Some((rings, windings)) = rings_wrapping(false) {
+                (false, rings, windings)
+            } else {
+                // Rims that bound a band but fold back over the angle they
+                // wrap are read slice by slice; the general trimmed reading
+                // would drop the rim that winds a period.
+                for wraps_tube in [true, false] {
+                    if let Some(band) = torus_folded_band::FoldedBand::new(&wires, wraps_tube) {
+                        // On smooth rim segments chord error scales with the
+                        // square of the spacing. Refine folded bands by up to
+                        // two halvings, retaining the original nodes and cap.
+                        let samples = folded_rim_samples(edge_count);
+                        let band = if samples > TRIM_SAMPLES {
+                            torus_folded_band::FoldedBand::new(&sample(samples)?, wraps_tube)
+                                .ok_or_else(|| {
+                                    CheckError::IntegrationFailed(
+                                        "unresolved refined folded torus band".into(),
+                                    )
+                                })?
+                        } else {
+                            band
+                        };
+                        return integrate_folded_torus_band(
+                            area_only, torus, &band, wraps_tube, rule, sign,
+                        )
+                        .map(Some);
+                    }
+                }
+                return Ok(None);
+            }
+        }
     };
     // The material lies left of the outer rim in the right-handed `(u, v)`
     // chart. Walking `-v` puts it toward `+u`; walking `+u` puts it toward
@@ -3488,6 +3594,113 @@ fn integrate_torus_tube_band(
         }
         return Ok(Some(acc.finish(sign)));
     }
+}
+
+/// Nested chord levels for the two folded rims together. Each curved
+/// edge contributes exactly `samples` points, each straight edge one.
+fn folded_rim_samples(edge_count: usize) -> usize {
+    let mut samples = TRIM_SAMPLES;
+    while samples < 4 * TRIM_SAMPLES && edge_count.saturating_mul(2 * samples) <= MAX_TRIM_POINTS {
+        samples *= 2;
+    }
+    samples
+}
+
+/// Integrate a torus band whose rims fold back over the angle they wrap
+/// ([`torus_folded_band`]): at each abscissa of the wrapped angle, over every
+/// arc of the other angle the slice holds. A slice the rims do not bound as a
+/// band refuses the face.
+#[allow(clippy::cast_precision_loss)]
+fn integrate_folded_torus_band(
+    area_only: bool,
+    torus: &remus_math::surfaces::ToroidalSurface,
+    band: &torus_folded_band::FoldedBand,
+    wraps_tube: bool,
+    rule: IntegrationRule<'_>,
+    sign: f64,
+) -> Result<FaceContribution, CheckError> {
+    let unresolved = || CheckError::IntegrationFailed("unresolved folded torus band".into());
+    let inner_scale = if wraps_tube {
+        PatchScale::ANGULAR.u
+    } else {
+        PatchScale::ANGULAR.v
+    };
+    if let Some(options) = rule.requested_refinement() {
+        let failed = std::cell::Cell::new(false);
+        let spans = |outer: f64| {
+            band.slice(outer).map_or_else(
+                |_| {
+                    failed.set(true);
+                    Vec::new()
+                },
+                |arcs| arcs.into_iter().map(|(a, span)| (a, a + span)).collect(),
+            )
+        };
+        let result = adaptive::integrate_sliced(
+            torus,
+            &adaptive::Sliced {
+                breaks: &band.breaks,
+                inner_knots: &[],
+                outer_scale: f64::INFINITY,
+                inner_scale,
+                spans: &spans,
+                outer_is_v: wraps_tube,
+            },
+            sign,
+            options,
+            rule.reference,
+            None,
+        );
+        if failed.get() {
+            return Err(unresolved());
+        }
+        return result;
+    }
+    let gauss = gauss_legendre_points(rule.order);
+    let mut acc = Accumulator {
+        moments: rule.moments,
+        ..Accumulator::default()
+    };
+    let mut scratch = DerivativeScratch::new();
+    let reference = rule.reference;
+    by_area_mode!(
+        area_only,
+        AREA_ONLY,
+        for interval in band.breaks.windows(2) {
+            let outer_scale = (interval[1] - interval[0]) / 2.0;
+            let outer_mid = f64::midpoint(interval[0], interval[1]);
+            for g_outer in gauss {
+                let outer = outer_scale.fma(g_outer.x, outer_mid);
+                for (a, span) in band.slice(outer).map_err(|_| unresolved())? {
+                    let patches = patch_count(span, inner_scale);
+                    let step = span / patches as f64;
+                    for patch in 0..patches {
+                        let mid = a + (patch as f64 + 0.5) * step;
+                        for g_inner in gauss {
+                            let inner = (step / 2.0).fma(g_inner.x, mid);
+                            let (u, v) = if wraps_tube {
+                                (inner, outer)
+                            } else {
+                                (outer, inner)
+                            };
+                            acc.add::<_, AREA_ONLY>(
+                                torus,
+                                u,
+                                v,
+                                g_inner.w * g_outer.w * step / 2.0 * outer_scale,
+                                reference,
+                                &mut scratch,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    );
+    if !area_only {
+        rule.record_flux(acc.flux(sign));
+    }
+    Ok(acc.finish(sign))
 }
 
 /// A face boundary loop projected into its surface's UV domain.
