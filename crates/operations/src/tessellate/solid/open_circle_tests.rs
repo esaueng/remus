@@ -350,6 +350,39 @@ fn a_contact_beside_an_interior_sample_stays_on_its_side() {
     }
 }
 
+/// An arc of radius 1e9 whose end vertices are pinned 2e-5 inside its trim,
+/// within their tolerance, and a contact between one of them and the end of
+/// the trim beside it. The chain still starts and ends at its vertices.
+#[test]
+fn a_contact_past_a_pinned_vertex_stays_inside_the_chain() {
+    let c = far_circle(1e9);
+    let at = |x: f64| Point3::new(x, 0., 0.);
+    for x in [-1.2e-5, 0.015 + 1.2e-5] {
+        for flip in [false, true] {
+            for scan in [false, true] {
+                let mut t = Topology::new();
+                let mut ends = [(0., -2e-14), (0.015, 1.502e-11)];
+                if flip {
+                    ends.reverse();
+                }
+                let contact = Point3::new(x, 2e-7, 2e-7);
+                let [v, w] = ends.map(|(x, _)| t.add_vertex(Vertex::new(at(x), 2.2e-5)));
+                let [p, q] = [contact, contact + Vec3::new(0., 0.5, 0.)]
+                    .map(|p| t.add_vertex(Vertex::new(p, 1e-7)));
+                let mut arc = Edge::new(v, w, EdgeCurve::Circle(c.clone()));
+                arc.set_trim(Some((ends[0].1, ends[1].1)));
+                let arc = t.add_edge(arc).index();
+                let spur = t.add_edge(Edge::new(p, q, EdgeCurve::Line)).index();
+                let chain = arc_chain(&t, &[arc, spur], 1e-4, scan);
+                let last = chain.len() - 1;
+                assert_eq!((chain[0], chain[last]), (at(ends[0].0), at(ends[1].0)));
+                let beside = if (x < 0.) == flip { last - 1 } else { 1 };
+                assert_eq!(chain[beside], contact, "{x} {flip}: {chain:?}");
+            }
+        }
+    }
+}
+
 /// The angle of an arc 0.0075 long at radius 5e12.
 const SHORT_ARC: f64 = 1.5e-15;
 

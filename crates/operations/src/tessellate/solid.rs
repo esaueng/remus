@@ -2151,10 +2151,12 @@ fn build_boundary_plan(
                         let ahead = plan.merged.positions[id as usize] - pos;
                         ahead.dot(circle.tangent(angle)) * span.signum() < 0.0
                     };
-                    // Nothing follows the end vertex.
-                    let at_end = i > 0 && i + 1 == existing_gids_vec.len();
+                    // Nothing comes before the start vertex or after the
+                    // end vertex, though either may be pinned a little
+                    // inside the trim.
+                    let at_end = i + 1 == existing_gids_vec.len();
                     while let Some((_, id)) =
-                        contacts.next_if(|&((at, _), id)| at_end || precedes(at, id))
+                        contacts.next_if(|&((at, _), id)| i > 0 && (at_end || precedes(at, id)))
                     {
                         refined.push(id);
                     }
