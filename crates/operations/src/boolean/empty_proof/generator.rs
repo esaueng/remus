@@ -28,36 +28,40 @@ pub(in crate::boolean) fn assess(
     tol: Tolerance,
 ) -> Support {
     use AnalyticClassifier::{Box, ConvexAnalytic, ConvexPolyhedron};
-    let (poly, cone, cp, cc) = match (ca, cb) {
-        (
-            Some(p @ (Box { .. } | ConvexPolyhedron { .. })),
-            c @ (Some(ConvexAnalytic { .. }) | None),
-        ) => (a, b, p, c),
-        (
-            c @ (Some(ConvexAnalytic { .. }) | None),
-            Some(p @ (Box { .. } | ConvexPolyhedron { .. })),
-        ) => (b, a, p, c),
-        _ => return Support::Other,
-    };
-    // Withhold the box contact margin independently of qualification.
-    // The classifier can decline a cone placed far along a coordinate
-    // axis. That must not turn a possible thin wedge into an empty result.
-    let Some(near) = near_box_axes(topo, cone, tol.linear) else {
-        return Support::Other;
-    };
-    // Only a qualified cone can prove emptiness. Require the actual full
-    // turn, doubled generator, apex and cap on the carrier, and a closed
-    // all-line planar operand. Neither classifier is itself a bound.
-    if cc.is_some_and(|c| qualified_convex_container(topo, cone, c))
-        && qualified_convex_container(topo, poly, cp)
-        && generator_plane(topo, poly, cone, tol, near) == Some(true)
-    {
-        Support::Empty
-    } else if near.contains(&true) {
-        Support::Unresolved
-    } else {
-        Support::Other
+    for (poly, cone, cp, cc) in [(a, b, ca, cb), (b, a, cb, ca)] {
+        if !matches!(cc, Some(ConvexAnalytic { .. }) | None) {
+            continue;
+        }
+        let Some(near) = near_box_axes(topo, cone, tol.linear) else {
+            continue;
+        };
+        let classified = matches!(cp, Some(Box { .. } | ConvexPolyhedron { .. }));
+        if !classified && (!near.contains(&true) || !all_planar(topo, poly)) {
+            continue;
+        }
+        // A convex classifier may decline either a stepped block or a
+        // very shallow ridge. Withhold the box margin in both cases.
+        // Only the independent cap bound below can qualify such a shell.
+        if cc.is_some_and(|c| qualified_convex_container(topo, cone, c))
+            && (!classified || cp.is_some_and(|p| qualified_convex_container(topo, poly, p)))
+            && generator_plane(topo, poly, cone, tol, near, classified) == Some(true)
+        {
+            return Support::Empty;
+        }
+        if near.contains(&true) {
+            return Support::Unresolved;
+        }
     }
+    Support::Other
+}
+
+fn all_planar(topo: &Topology, solid: SolidId) -> bool {
+    solid_faces(topo, solid).is_ok_and(|faces| {
+        faces.into_iter().all(|id| {
+            topo.face(id)
+                .is_ok_and(|f| matches!(f.surface(), FaceSurface::Plane { .. }))
+        })
+    })
 }
 
 /// For withholding a shortcut only. These two faces alone cannot qualify
@@ -125,37 +129,52 @@ fn coordinate_intrusion(
     poly: SolidId,
     tol: Tolerance,
 ) -> Option<bool> {
-    use remus_algo::classifier::try_build_analytic_classifier_with_tolerance;
     let (wall, rim) = wall_and_rim(topo, cone)?;
     let apex = wall.apex();
-    if !matches!(
-        try_build_analytic_classifier_with_tolerance(topo, poly, tol)?,
-        AnalyticClassifier::Box { .. } | AnalyticClassifier::ConvexPolyhedron { .. }
-    ) {
+    if !all_planar(topo, poly) {
         return None;
     }
     let offset = rim.center() - apex;
     let slant = offset.length().hypot(rim.radius());
+    let origin = Point3::new(0., 0., 0.);
+    let crosses = |n: Vec3, i: usize, d: f64| {
+        let tip = n.dot(apex - origin) - d;
+        let rise = rim_rise(n, offset, rim);
+        let disk = tip + rise;
+        let budget = coordinate_rounding(
+            slant,
+            rim.center().0[i],
+            d,
+            tip,
+            rise,
+            generator_slope(n, wall),
+        );
+        tip.abs() <= tol.linear
+            && disk.abs() <= tol.linear
+            && (tip < -budget.tip || disk < -budget.disk)
+    };
     for id in solid_faces(topo, poly).ok()? {
         let FaceSurface::Plane { normal: n, d } = topo.face(id).ok()?.surface() else {
             return None;
         };
-        if let Some(i) = coordinate_axis(*n) {
-            let tip = n.dot(apex - Point3::new(0., 0., 0.)) - d;
-            let rise = rim_rise(*n, offset, rim);
-            let disk = tip + rise;
-            let budget = coordinate_rounding(
-                slant,
-                rim.center().0[i],
-                *d,
-                tip,
-                rise,
-                generator_slope(*n, wall),
-            );
-            if tip.abs() <= tol.linear
-                && disk.abs() <= tol.linear
-                && (tip < -budget.tip || disk < -budget.disk)
-            {
+        if coordinate_axis(*n).is_some_and(|i| crosses(*n, i, *d)) {
+            return Some(true);
+        }
+    }
+    // A ridge need have no face perpendicular to the tested axis.
+    // Check the extreme stored coordinate too, only as a veto.
+    for (i, near) in near_box_axes(topo, cone, tol.linear)?
+        .into_iter()
+        .enumerate()
+    {
+        if near {
+            let mut n = Vec3::new(0., 0., 0.);
+            n.0[i] = offset.0[i].signum();
+            let mut high = f64::NEG_INFINITY;
+            for v in solid_vertices(topo, poly).ok()? {
+                high = high.max(n.dot(topo.vertex(v).ok()?.point() - origin));
+            }
+            if crosses(n, i, high) {
                 return Some(true);
             }
         }
@@ -248,6 +267,7 @@ fn generator_plane(
     cone: SolidId,
     tol: Tolerance,
     near: [bool; 3],
+    classified: bool,
 ) -> Option<bool> {
     let mut loose = false;
     let mut wall = None;
@@ -337,8 +357,21 @@ fn generator_plane(
         if let Some(i) = axis {
             let budget = coordinate_rounding(slant, rim.center().0[i], *d, tip, rise, slope);
             let max_slant = (offset.length() + rim.radius()) / sin;
-            let upper =
-                separation::planar_upper(topo, poly, apex, *n, super::ENVELOPE * tol.linear)?;
+            let envelope = super::ENVELOPE * tol.linear;
+            let upper = if classified {
+                separation::planar_upper(topo, poly, apex, *n, envelope)
+            } else {
+                None
+            };
+            let Some(upper) = upper.or_else(|| {
+                if parallel && !endpoint && !budget.composed {
+                    separation::cap_upper(topo, poly, apex, *n, envelope)
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
             if max_slant.is_finite()
                 && max_slant > 0.
                 && budget.disk.max(budget.tip) <= super::ENVELOPE * tol.linear
@@ -368,15 +401,17 @@ fn generator_plane(
             }
             continue;
         }
-        if loose {
-            continue;
+        if classified
+            && !loose
+            && separation::interiors_meet_within_rounding(
+                topo,
+                poly,
+                cone,
+                super::ENVELOPE * tol.linear,
+            )
+        {
+            return Some(true);
         }
-        return Some(separation::interiors_meet_within_rounding(
-            topo,
-            poly,
-            cone,
-            super::ENVELOPE * tol.linear,
-        ));
     }
     Some(false)
 }

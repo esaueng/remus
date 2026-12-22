@@ -664,3 +664,148 @@ fn coarser_centre_spacing_can_hide_a_two_step_penetration() {
         require_material_or_refusal(&mut t, p, c);
     }
 }
+
+// Centre the generator from x = -2.5 to 2.5 at the given height.
+fn horizontal_cone(t: &mut Topology, z: f64) -> SolidId {
+    let c = make_cone(t, 3., 0., 4.).unwrap();
+    transform_solid(t, c, &(Mat4::translation(-4.5, -4., -2.) * tilt(1., z))).unwrap();
+    c
+}
+
+#[test]
+fn a_step_clear_of_the_generator_does_not_hide_a_wedge() {
+    use remus_operations::boolean::{BooleanOp::Cut, boolean};
+    let mut t = Topology::new();
+    let block = make_box(&mut t, 12., 10., 2.).unwrap();
+    transform_solid(&mut t, block, &Mat4::translation(-6., -5., -2.)).unwrap();
+    let tool = make_box(&mut t, 3., 20., 1.).unwrap();
+    transform_solid(&mut t, tool, &Mat4::translation(4.5, -10., -1.)).unwrap();
+    let p = boolean(&mut t, Cut, block, tool).unwrap();
+    assert!(remus_algo::classifier::try_build_analytic_classifier(&t, p).is_none());
+    for gap in [0., 1e-9, -1e-12, -9e-8] {
+        let c = horizontal_cone(&mut t, gap);
+        if gap < 0. {
+            require_material_or_refusal(&mut t, p, c);
+        } else {
+            assert_empty(
+                &mut t,
+                p,
+                c,
+                &OperationContext::new().with_fallback(FallbackPolicy::ExactOnly),
+            );
+            for (a, b) in [(p, c), (c, p)] {
+                assert!(matches!(
+                    boolean_regions(&mut t, Intersect, a, b),
+                    Err(OperationsError::EmptyResult { .. })
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unclassified_ridge_above_the_generator_has_material() {
+    use remus_math::vec::Point3;
+    use remus_operations::primitives::make_convex_hull;
+    let mut t = Topology::new();
+    let mut points: Vec<_> = [(6., -5.), (6., 5.), (-6., 5.), (-6., -5.)]
+        .into_iter()
+        .flat_map(|(x, y)| [Point3::new(x, y, 2.), Point3::new(1.2 * x, 1.2 * y, 0.)])
+        .collect();
+    for x in [-6., 6.] {
+        points.push(Point3::new(x, 0., 2. + 1e-10));
+    }
+    let p = make_convex_hull(&mut t, &points).unwrap();
+    assert!(remus_algo::classifier::try_build_analytic_classifier(&t, p).is_none());
+    let c = horizontal_cone(&mut t, 2.);
+    require_material_or_refusal(&mut t, p, c);
+}
+
+// Replace only the two triangles on top of a hull with the quadrilateral
+// bounded by their four exterior edges. The side diagonals stay in place.
+fn quad_top(t: &mut Topology, hull: SolidId) -> SolidId {
+    use remus_math::vec::Vec3;
+    use remus_topology::{
+        explorer::solid_faces,
+        face::{Face, FaceSurface},
+        shell::Shell,
+        solid::Solid,
+        wire::Wire,
+    };
+    let n = Vec3::new(0., 0., 1.);
+    let mut sides = Vec::new();
+    let mut edges = Vec::new();
+    for id in solid_faces(t, hull).unwrap() {
+        let face = t.face(id).unwrap();
+        if matches!(face.surface(),FaceSurface::Plane{normal,..} if normal.z()>0.99) {
+            edges.extend_from_slice(t.wire(face.outer_wire()).unwrap().edges());
+        } else {
+            sides.push(id);
+        }
+    }
+    let mut rim: Vec<_> = edges
+        .iter()
+        .filter(|e| edges.iter().filter(|q| q.edge() == e.edge()).count() == 1)
+        .copied()
+        .collect();
+    assert_eq!(rim.len(), 4);
+    for i in 1..4 {
+        let prev = rim[i - 1];
+        let e = t.edge(prev.edge()).unwrap();
+        let v = if prev.is_forward() {
+            e.end()
+        } else {
+            e.start()
+        };
+        let next = rim[i..]
+            .iter()
+            .position(|oe| {
+                let e = t.edge(oe.edge()).unwrap();
+                v == if oe.is_forward() { e.start() } else { e.end() }
+            })
+            .unwrap();
+        rim.swap(i, i + next);
+    }
+    let w = t.add_wire(Wire::new(rim, true).unwrap());
+    sides.push(t.add_face(Face::new(
+        w,
+        vec![],
+        FaceSurface::Plane { normal: n, d: 0. },
+    )));
+    let shell = t.add_shell(Shell::new(sides).unwrap());
+    t.add_solid(Solid::new(shell, vec![]))
+}
+
+#[test]
+fn a_level_cap_bounds_rounded_sides_and_mixed_facets() {
+    use remus_math::vec::Point3;
+    use remus_operations::primitives::make_convex_hull;
+    for mixed in [false, true] {
+        let mut t = Topology::new();
+        let points: Vec<_> = [(6., -5.), (6., 5.), (-6., 5.), (-6., -5.)]
+            .into_iter()
+            .flat_map(|(x, y)| [Point3::new(x, y, 0.), Point3::new(1.5 * x, 1.5 * y, -2.)])
+            .collect();
+        let hull = make_convex_hull(&mut t, &points).unwrap();
+        let p = if mixed {
+            quad_top(&mut t, hull)
+        } else {
+            transform_solid(&mut t, hull, &Mat4::rotation_z(10_f64.to_radians())).unwrap();
+            hull
+        };
+        for gap in [0., -1e-9] {
+            let c = horizontal_cone(&mut t, gap);
+            if gap < 0. {
+                require_material_or_refusal(&mut t, p, c);
+            } else {
+                assert_empty(
+                    &mut t,
+                    p,
+                    c,
+                    &OperationContext::new().with_fallback(FallbackPolicy::ExactOnly),
+                );
+                assert_empty(&mut t, p, c, &OperationContext::new());
+            }
+        }
+    }
+}

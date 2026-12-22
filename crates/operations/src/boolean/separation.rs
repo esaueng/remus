@@ -3,6 +3,10 @@
 //! material search also proves separation using whole support functions.
 
 #[cfg(not(target_arch = "wasm32"))]
+mod cap;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use cap::upper as cap_upper;
+#[cfg(not(target_arch = "wasm32"))]
 mod facets;
 #[cfg(not(target_arch = "wasm32"))]
 mod material;

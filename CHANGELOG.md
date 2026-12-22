@@ -28,7 +28,11 @@ repository. The
   no longer hide a locally resolved penetration in that band after an
   empty face selection. A triangulated planar side can also establish
   contact when its triangles are exactly coplanar and all independent
-  corner intersections are bounded. If the centre has coarser spacing
+  corner intersections are bounded. A closed polygonal shell with a
+  level cap at each vertex can establish support even with sloping
+  side facets or a step away from the contact. A shallow ridge or
+  step that prevents convex classification no longer restores the box
+  contact margin. If the centre has coarser spacing
   than the plane and the disk falls below an already lowered apex,
   nominal contact can still be refused.
   The exact engine may still refuse to build a thin wedge or to certify
