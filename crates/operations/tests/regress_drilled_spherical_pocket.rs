@@ -460,9 +460,17 @@ fn parallel_crossing_a_seam_or_exiting_an_opening() {
 
 #[test]
 fn wide_cylinder_inside_an_intact_ball() {
+    check_inside_ball(1.999, 0.001);
+}
+
+#[test]
+fn narrow_cylinder_just_inside_both_poles() {
+    check_inside_ball(0.4, 3e-7);
+}
+
+fn check_inside_ball(r: f64, clearance: f64) {
     let mut topo = Topology::new();
-    let r = 1.999_f64;
-    let half = (BALL.powi(2) - r.powi(2)).sqrt() - 0.001;
+    let half = (BALL.powi(2) - r.powi(2)).sqrt() - clearance;
     let sphere = make_sphere(&mut topo, BALL, 32).unwrap();
     let drill = make_cylinder(&mut topo, r, 2.0 * half).unwrap();
     for (id, z) in [(sphere, 0.0), (drill, -half)] {
@@ -496,5 +504,69 @@ fn annular_drill_inside_a_through_pocket() {
     let union = volume + PI * (1.5_f64.powi(2) - 0.825_f64.powi(2)) * 2.4;
     for (a, b) in [(pocket, tube), (tube, pocket)] {
         exact_volume(&topo, BooleanOp::Fuse, a, b, union);
+    }
+}
+
+#[test]
+fn contacting_rim_on_a_rotated_pocket() {
+    check_pocket_rim(0.3, 1.999, 0.);
+}
+
+#[test]
+fn nested_rims_on_one_hemisphere() {
+    check_pocket_rim(0., 1.99, 0.);
+    check_pocket_rim(0., 1.99, 1e-6);
+}
+
+fn check_pocket_rim(angle: f64, radius: f64, clearance: f64) {
+    use remus_check::classify::{
+        PointClassification::{Inside, Outside},
+        classify_point,
+    };
+    use remus_math::vec::Point3;
+
+    let mut topo = Topology::new();
+    let h = (BALL.powi(2) - radius.powi(2)).sqrt();
+    let at = |z| Mat4::translation(6.0, 6.0, z);
+    let stock = make_box(&mut topo, 12., 12., 12. + HEIGHT).unwrap();
+    transform_solid(&mut topo, stock, &Mat4::translation(0., 0., -HEIGHT)).unwrap();
+    let sphere = make_sphere(&mut topo, BALL, 32).unwrap();
+    transform_solid(&mut topo, sphere, &(at(0.) * Mat4::rotation_y(angle))).unwrap();
+    let pocket = cut(&mut topo, stock, sphere);
+    let drill = make_cylinder(&mut topo, radius, 2.5 + h - clearance).unwrap();
+    transform_solid(&mut topo, drill, &at(-h + clearance)).unwrap();
+    let cap = |s: f64| PI * s * s * (BALL - s / 3.);
+    let stock_volume = 144. * (12. + HEIGHT) - cap(BALL + HEIGHT);
+    let removed = PI * radius.powi(2) * (2.5 - h) - cap(BALL - h);
+    let union = stock_volume - removed + PI * radius.powi(2) * (2.5 + h - clearance);
+    let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    for (op, expected, material) in [
+        (BooleanOp::Cut, stock_volume - removed, Outside),
+        (BooleanOp::Fuse, union, Inside),
+    ] {
+        let mut t = topo.clone();
+        let result = boolean_with_context(&mut t, op, pocket, drill, &context);
+        if let Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. }) = result {
+            continue;
+        }
+        let result = result.unwrap();
+        assert!(matches!(result.quality, BooleanQuality::Exact));
+        assert!(validate_solid(&t, result.solid).unwrap().is_valid());
+        let point = Point3::new(7.9, 6., 1.);
+        assert_eq!(
+            classify_point(
+                &t,
+                result.solid,
+                point,
+                &remus_check::classify::ClassifyOptions::default()
+            )
+            .unwrap(),
+            material
+        );
+        let mass = mass_properties(&t, result.solid).unwrap().mass;
+        assert!(
+            (mass - expected).abs() < 2e-6,
+            "{op:?} {mass} vs {expected}"
+        );
     }
 }

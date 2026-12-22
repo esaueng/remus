@@ -188,10 +188,8 @@ pub(super) fn finite_wall_section(
     // Prove the entire tool contained before dropping sections of
     // annular or subdivided faces. A single such face may be part
     // of a longer tool which still cuts the pocket.
-    if boundary_inside_ball(topo, tool, sphere, tol)? {
-        // Keep the intact ball's ordinary cavity construction. Its
-        // shell classifier can need the disc-plane subdivisions.
-        return Ok((patches.len() != faces.len()).then_some([false; 2]));
+    if patches.len() != faces.len() && boundary_inside_ball(topo, tool, sphere, tol)? {
+        return Ok(Some([false; 2]));
     }
     if matches!(surface, FaceSurface::Plane { .. })
         && let Some(disc) = super::circular_cap_clip::closed_disc(topo, other, tol)
