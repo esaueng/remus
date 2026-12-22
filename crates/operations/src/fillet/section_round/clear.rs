@@ -114,16 +114,29 @@ fn ball_clears(body: &Body<'_>, face: FaceId, ball: &Ball) -> Option<()> {
             let (low, high) = spread(hull.points.iter().map(|&at| (at - origin).dot(up)));
             low >= length - body.linear
                 || high <= body.linear
-                || hull_stays_off(&flattened(body, &hull.points), ball.centre, least)
+                || parted(&flattened(body, &hull.points), ball.centre, least).is_some()
         }
-        Stand::Turned { .. } => {
-            let (x, y) = (ball.centre.x(), ball.centre.y());
-            ring_clears(
-                body,
-                &hull.points,
-                (x - ball.radius, x + ball.radius),
-                (y - ball.radius, y + ball.radius),
-            )
+        Stand::Turned { origin, up } => {
+            // On the axis's side of the ball: the distance from the axis is
+            // convex, so against a way that leans to the axis the hull is
+            // nearest at one of its points.
+            let turned = flattened(body, &hull.points);
+            let within = parted(&turned, ball.centre, least).is_some_and(|way| way.x() <= 0.0);
+            // On the far side: no point is nearer the axis than it is along
+            // one level way from it.
+            let sum = hull
+                .points
+                .iter()
+                .fold(Vec3::new(0.0, 0.0, 0.0), |sum, &at| sum + (at - origin));
+            within
+                || (sum - up * sum.dot(up)).normalize().is_ok_and(|level| {
+                    let beyond: Vec<Vec2> = hull
+                        .points
+                        .iter()
+                        .map(|&at| Vec2::new((at - origin).dot(level), (at - origin).dot(up)))
+                        .collect();
+                    parted(&beyond, ball.centre, least).is_some_and(|way| way.x() >= 0.0)
+                })
         }
     };
     clear.then_some(())
@@ -179,37 +192,30 @@ fn within_stretch(body: &Body<'_>, face: FaceId) -> Option<Vec<Piece>> {
     }])
 }
 
-/// Whether a line parts the hull of `points` from the circle of `radius`
-/// about `centre`. The way to look is refined toward the hull's nearest
-/// point to the centre.
-fn hull_stays_off(points: &[Vec2], centre: Vec2, radius: f64) -> bool {
-    let Some(&first) = points.first() else {
-        return false;
-    };
+/// The unit way out from `centre` along which every one of `points` lies
+/// `radius` or more from it, if one is found: a line square to it parts their
+/// hull from the circle. The way is refined toward the hull's nearest point.
+fn parted(points: &[Vec2], centre: Vec2, radius: f64) -> Option<Vec2> {
+    let &first = points.first()?;
     let mut near = first - centre;
     for _ in 0..64 {
-        let Ok(way) = near.normalize() else {
-            return false;
-        };
-        let Some(lowest) = points
+        let way = near.normalize().ok()?;
+        let lowest = points
             .iter()
             .map(|&at| at - centre)
-            .min_by(|a, b| a.dot(way).total_cmp(&b.dot(way)))
-        else {
-            return false;
-        };
+            .min_by(|a, b| a.dot(way).total_cmp(&b.dot(way)))?;
         if lowest.dot(way) >= radius {
-            return true;
+            return Some(way);
         }
         // The point of the segment to `lowest` nearest the centre.
         let step = lowest - near;
         let square = step.dot(step);
         if square <= 0.0 {
-            return false;
+            return None;
         }
         near = near + step * (-near.dot(step) / square).clamp(0.0, 1.0);
     }
-    false
+    None
 }
 
 /// The least and greatest of `values`.

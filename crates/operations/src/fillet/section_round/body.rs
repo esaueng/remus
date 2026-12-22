@@ -549,9 +549,9 @@ impl<'a> Body<'a> {
                         -std::f64::consts::FRAC_PI_2 - angle
                     }
                 } else if ccw {
-                    std::f64::consts::PI
+                    std::f64::consts::TAU
                 } else {
-                    -std::f64::consts::PI
+                    -std::f64::consts::TAU
                 };
                 Piece::Arc {
                     centre,
@@ -582,7 +582,9 @@ impl<'a> Body<'a> {
             if let Some((at, _)) = self.boundary(id) {
                 circles += 1;
                 let walked = whole.walk(at);
+                // A circle used twice is a seam within the face, not its end.
                 if id != over
+                    && times.get(&id) == Some(&1)
                     && walked > self.linear
                     && nearest.is_none_or(|(near, _)| walked < near)
                 {
@@ -594,10 +596,17 @@ impl<'a> Body<'a> {
             }
         }
         let piece = nearest.map_or(whole, |(walked, _)| whole.first(walked));
-        let sphere_or_flat = matches!(leaving.trace, Trace::Arc { centre, .. } if centre.x() == 0.0)
-            || leaving.way.x() < -1e-9;
-        if nearest.is_none() && !sphere_or_flat {
-            return None;
+        if let Some((_, far)) = nearest {
+            // The face comes back from its other end toward this one.
+            let back = self.leaving(face, far)?.way;
+            (back.dot(piece.arrives()?) < 0.0).then_some(())?;
+        } else {
+            // Only the axis can end it then: a tube has no end there.
+            let reaches_axis = match leaving.trace {
+                Trace::Line { .. } => leaving.way.x() < -1e-9,
+                Trace::Arc { centre, .. } => centre.x() == 0.0,
+            };
+            reaches_axis.then_some(())?;
         }
         Some(Side {
             face,

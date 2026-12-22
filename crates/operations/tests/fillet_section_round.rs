@@ -25,7 +25,7 @@ use remus_operations::classify::{PointClassification, classify_points};
 use remus_operations::distance::point_to_edge;
 use remus_operations::extrude::extrude;
 use remus_operations::measure::mass_properties;
-use remus_operations::primitives::{make_box, make_cylinder};
+use remus_operations::primitives::{make_box, make_cylinder, make_torus};
 use remus_operations::revolve::revolve;
 use remus_operations::tessellate::tessellate_solid;
 use remus_operations::transform::{rotation_degrees, transform_solid};
@@ -873,6 +873,202 @@ fn a_ridden_step_ends_before_the_tread_widens() {
     );
 }
 
+/// [`overhung`] at 8.8, reaching to `x = 12`, with a round bead of 0.5 about
+/// `centre` on a neck under it: one arc of 340°, or cut in two at `cut`.
+fn beaded(centre: P, cut: Option<f64>) -> (Vec<Seg>, P) {
+    let (r, open) = (0.5, 10.0_f64.to_radians());
+    let half = r * open.sin();
+    let start = PI / 2.0 + open;
+    let sweep = TAU - 2.0 * open;
+    let bead = |start: f64, sweep: f64| Seg::Arc {
+        c: centre,
+        r,
+        start,
+        sweep,
+    };
+    let foot = |x: f64| (x, r.mul_add(open.cos(), centre.1));
+    let (left, right) = (centre.0 - half, centre.0 + half);
+    let mut outline = vec![
+        line((0.0, 0.0), (9.0, 0.0)),
+        line((9.0, 0.0), (9.0, 4.0)),
+        line((9.0, 4.0), (7.5, 4.0)),
+        line((7.5, 4.0), (7.5, 8.8)),
+        line((7.5, 8.8), (left, 8.8)),
+        line((left, 8.8), foot(left)),
+    ];
+    match cut {
+        Some(at) => {
+            let first = at.to_radians() - start;
+            outline.extend([bead(start, first), bead(start + first, sweep - first)]);
+        }
+        None => outline.push(bead(start, sweep)),
+    }
+    outline.extend([
+        line(foot(right), (right, 8.8)),
+        line((right, 8.8), (12.0, 8.8)),
+        line((12.0, 8.8), (12.0, 10.3)),
+        line((12.0, 10.3), (0.0, 10.3)),
+        line((0.0, 10.3), (0.0, 0.0)),
+    ]);
+    (outline, (7.5, 4.0))
+}
+
+/// The outline with the ledge's foot rounded at 2, the ball riding its rim:
+/// `outline` runs `(9, 4)`, `(7.5, 4)`, and on up the wall.
+fn foot_rounded(outline: &[Seg]) -> Vec<Seg> {
+    let centre = (9.5, 4.0 + 3.75_f64.sqrt());
+    let mut after = outline.to_vec();
+    after[2] = arc(centre, (9.0, 4.0), (7.5, centre.1));
+    after[3] = line((7.5, centre.1), outline[3].at(1.0));
+    after
+}
+
+/// A bead of more than half a turn hung clear of the ball stops nothing, on
+/// either side of it and wherever its face is cut; nor does a hollow of the
+/// same shape under a ball that rides inside the material.
+#[test]
+fn a_bead_clear_of_a_ridden_ball_changes_nothing() {
+    for (centre, cut) in [
+        ((8.2, 8.2), None),
+        ((8.2, 8.2), Some(280.0)),
+        ((10.8, 8.2), None),
+    ] {
+        let (before, foot) = beaded(centre, cut);
+        let after = foot_rounded(&before);
+        for kind in [Kind::Prism, Kind::Turned] {
+            check(&Case {
+                name: "bead clear of the ball",
+                kind,
+                before: vec![before.clone()],
+                picks: vec![foot],
+                radius: 2.0,
+                after: vec![after.clone()],
+            });
+        }
+    }
+    let (before, top) = keyhole(2.53);
+    let mut after = before.clone();
+    after[7] = arc((6.4, 4.8), (8.0, 6.0), (6.4, 6.8));
+    after[8] = line((6.4, 6.8), (0.0, 6.8));
+    for kind in [Kind::Prism, Kind::Turned] {
+        check(&Case {
+            name: "hollow clear of the ball",
+            kind,
+            before: vec![before.clone()],
+            picks: vec![top],
+            radius: 2.0,
+            after: vec![after.clone()],
+        });
+    }
+}
+
+/// The step of [`grooved`] over a keyhole: a round hollow of 0.5 about
+/// `(5.1, y)`, open to the bottom through a slot. A ball of 2 riding the
+/// step's foot from inside has its centre at `(6.4, 4.8)`.
+fn keyhole(y: f64) -> (Vec<Seg>, P) {
+    let (x, r, open) = (5.1, 0.5, 10.0_f64.to_radians());
+    let half = r * open.sin();
+    let head = r.mul_add(-open.cos(), y);
+    let outline = vec![
+        line((0.0, 0.0), (x - half, 0.0)),
+        line((x - half, 0.0), (x - half, head)),
+        Seg::Arc {
+            c: (x, y),
+            r,
+            start: -PI / 2.0 - open,
+            sweep: 2.0 * open - TAU,
+        },
+        line((x + half, head), (x + half, 0.0)),
+        line((x + half, 0.0), (11.0, 0.0)),
+        line((11.0, 0.0), (11.0, 6.0)),
+        line((11.0, 6.0), (8.0, 6.0)),
+        line((8.0, 6.0), (8.0, 6.8)),
+        line((8.0, 6.8), (0.0, 6.8)),
+        line((0.0, 6.8), (0.0, 0.0)),
+    ];
+    (outline, (8.0, 6.8))
+}
+
+/// A bead fused on as a whole torus keeps the torus's own seams inside its
+/// arc: they are not where its face ends.
+#[test]
+fn a_bead_with_its_seams_in_it_is_read_whole() {
+    // Under `(9.5, 5.94)`, the ball's centre: the first bead stands in the
+    // ball by 0.004, on the far side of its own seam.
+    for (x, z, builds) in [
+        (8.2, 8.066_051_49, false),
+        (10.8, 8.066_051_49, false),
+        (8.2, 8.2, true),
+        (10.8, 8.2, true),
+    ] {
+        let mut topo = Topology::new();
+        let mut drum = |radius: f64, low: f64, high: f64| {
+            let drum = make_cylinder(&mut topo, radius, high - low).unwrap();
+            transform_solid(&mut topo, drum, &Mat4::translation(0.0, 0.0, low)).unwrap();
+            drum
+        };
+        let (roof, plate) = (drum(12.0, z + 0.45, 10.3), drum(9.0, 0.0, 4.0));
+        let boss = drum(7.5, 3.0, 9.0);
+        let bead = make_torus(&mut topo, x, 0.5, 32).unwrap();
+        transform_solid(&mut topo, bead, &Mat4::translation(0.0, 0.0, z)).unwrap();
+        let solid = [bead, boss, plate].into_iter().fold(roof, |body, part| {
+            boolean(&mut topo, BooleanOp::Fuse, body, part).unwrap()
+        });
+        refused_or_filled(&mut topo, solid, builds, &format!("bead at ({x}, {z})"));
+    }
+}
+
+/// Round the foot at `(7.5, 4)` of a turned part by 2: refused with nothing
+/// changed, or built with what the ball leaves under it filled.
+fn refused_or_filled(topo: &mut Topology, solid: SolidId, builds: bool, label: &str) {
+    let edge = edge_at(topo, solid, Point3::new(0.0, 7.5, 4.0));
+    let source = mass_properties(topo, solid).unwrap().mass;
+    let before = live_state(topo);
+    let result = fillet_cascade(topo, solid, &[edge], 2.0);
+    assert_eq!(result.is_ok(), builds, "{label}");
+    let Ok(result) = result else {
+        assert_eq!(live_state(topo), before, "{label}: changed");
+        return;
+    };
+    assert_sound(topo, result.solid, label, 1.0);
+    let (outline, _) = overhung(8.5);
+    let turned = |segs: &[Seg]| segs.iter().map(Seg::turned).sum::<f64>();
+    let expected = source + turned(&foot_rounded(&outline)) - turned(&outline);
+    let volume = mass_properties(topo, result.solid).unwrap().mass;
+    assert!(
+        (volume - expected).abs() <= 1e-9 * expected,
+        "{label}: volume {volume} against {expected}"
+    );
+}
+
+/// A tab hung beside the ball, near enough for a box about the ball to hold
+/// it, stops nothing; one that reaches into the ball does.
+#[test]
+fn a_tab_beside_a_ridden_ball_stops_it_only_from_inside() {
+    for (x, builds) in [
+        (7.65, true),
+        (11.05, true),
+        (8.4, false),
+        (9.5, false),
+        (10.4, false),
+    ] {
+        for turn in [0.0, 40.0] {
+            let mut topo = Topology::new();
+            let mut roof = overhung(8.5).0;
+            roof[4] = line((7.5, 8.5), (12.0, 8.5));
+            roof[5] = line((12.0, 8.5), (12.0, 10.0));
+            roof[6] = line((12.0, 10.0), (0.0, 10.0));
+            let base = built(&mut topo, &[roof], Kind::Turned, 1.0);
+            let tab = make_box(&mut topo, 0.2, 0.4, 1.5).unwrap();
+            let spin = rotation_degrees(Vec3::new(0.0, 0.0, 1.0), turn, Point3::new(0.0, 0.0, 0.0));
+            let place = spin.unwrap() * Mat4::translation(x, -0.2, 7.3);
+            transform_solid(&mut topo, tab, &place).unwrap();
+            let solid = boolean(&mut topo, BooleanOp::Fuse, base, tab).unwrap();
+            refused_or_filled(&mut topo, solid, builds, &format!("tab at {x}, {turn}°"));
+        }
+    }
+}
+
 /// Both tips of a lens between two arcs, in one call.
 #[test]
 fn both_tips_of_a_lens_round_between_its_arcs() {
@@ -1134,6 +1330,14 @@ fn a_round_that_does_not_fit_refuses_and_changes_nothing() {
             vec![foot],
             2.0,
         ));
+        // A bead's lowest side stands 1.996 from the ball's centre, on the
+        // stretch of its arc past three quarters of a turn from one end.
+        for (x, cut) in [(8.2, None), (8.2, Some(280.0)), (10.8, None)] {
+            let (outline, foot) = beaded((x, 8.066_051_49), cut);
+            cases.push(("a bead in the ball", kind, vec![outline], vec![foot], 2.0));
+        }
+        let (outline, top) = keyhole(2.670_394_85);
+        cases.push(("a hollow in the ball", kind, vec![outline], vec![top], 2.0));
         let (outline, top) = grooved(4.0);
         cases.push(("a groove in the ball", kind, vec![outline], vec![top], 2.0));
     }
