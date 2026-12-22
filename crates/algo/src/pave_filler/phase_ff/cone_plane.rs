@@ -125,6 +125,12 @@ pub(super) fn section_through_apex(
         return None;
     }
     let axis = cone.axis();
+    // A direction stated 1e-162 long rounds as it is made a unit one, and
+    // keeps neither its length nor its way.
+    let unit = |v: Vec3| (v.length() - 1.0).abs() <= 1e-12;
+    if !(unit(normal) && unit(axis)) {
+        return None;
+    }
     let along = normal.dot(axis);
     let radial = normal - axis * along;
     let across = radial.length();
@@ -506,6 +512,27 @@ mod tests {
             let cone = ConicalSurface::new(apex, axis, half_angle).unwrap();
             let found = section_through_apex(&cone, normal, d, Some((0.0, v_max)), v_max, 1e-7);
             assert_ne!(found.map(|found| found.len()), Some(2), "{half_angle}");
+        }
+    }
+
+    /// Directions so short that their lengths round, the axis a fifth longer
+    /// than a unit one once made such, tell no section: both planes miss the
+    /// cone but for its apex, by 1.2e7 and by 3.5e-5 at its rim (re-check of
+    /// #2927).
+    #[test]
+    fn directions_too_short_to_be_made_unit_ones_tell_no_section() {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let short = Vec3::new(0.0, 0.0, 1.667_069_062_113_808e-162);
+        let cone = ConicalSurface::new(origin, short, 1.5).unwrap();
+        for (normal, v_max) in [
+            (
+                Vec3::new(0.0, 2.622_855_324_392_391_3e-162, 2.482_116_335_667_67e-163),
+                2e11,
+            ),
+            (Vec3::new(0.0, 1.0, 0.0946), 1.0),
+        ] {
+            let found = section_through_apex(&cone, normal, 0.0, Some((0.0, v_max)), v_max, 1e-7);
+            assert!(found.is_none(), "{v_max}");
         }
     }
 
