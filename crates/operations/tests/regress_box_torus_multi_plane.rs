@@ -885,3 +885,62 @@ fn tilted_folded_rims_match_clipped_tube_volumes() {
         }
     }
 }
+
+/// The first block cuts a folded band from the tube. A disjoint block at
+/// the back cuts one disc. Treating all three loops as discs still paired
+/// every edge, but left an open mesh and measured 349.87 instead of 351.60.
+#[test]
+fn winding_rims_and_an_independent_disc() {
+    let case = chain_case();
+    let t = case.torus;
+    let back = Frame {
+        origin: [0, 1, 2].map(|i| t.origin[i] - 6.0 * t.x[i] - 4.0 * t.y[i] - 2.0 * t.z[i]),
+        ..t
+    };
+    let size = [2.1, 8.0, 4.0];
+    let boxes = [(case.boxf, case.size), (back, size)];
+    let want: f64 = boxes
+        .iter()
+        .map(|&(frame, dims)| {
+            dims.iter().product::<f64>() - torus_in_box(t, case.major, case.minor, frame, dims)
+        })
+        .sum();
+    let mut ctx = OperationContext::new().with_touching_results(true);
+    ctx.fallback = FallbackPolicy::ExactOnly;
+    for swap in [false, true] {
+        let mut topo = Topology::new();
+        let [a, b] = boxes.map(|(frame, [x, y, z])| {
+            let block = make_box(&mut topo, x, y, z).unwrap();
+            transform_solid(&mut topo, block, &frame.matrix()).unwrap();
+            block
+        });
+        let (a, b) = if swap { (b, a) } else { (a, b) };
+        let blank = boolean_with_context(&mut topo, BooleanOp::Fuse, a, b, &ctx)
+            .unwrap()
+            .solid;
+        let tool = make_torus(&mut topo, case.major, case.minor, 32).unwrap();
+        transform_solid(&mut topo, tool, &t.matrix()).unwrap();
+        let cut = boolean_with_context(&mut topo, BooleanOp::Cut, blank, tool, &ctx)
+            .unwrap()
+            .solid;
+        assert!(validate_solid(&topo, cut).unwrap().is_valid());
+        for got in [
+            mass_properties(&topo, cut).unwrap().mass,
+            solid_volume(&topo, cut, 0.01).unwrap(),
+        ] {
+            assert!((got - want).abs() < 5e-4, "{got} for {want}");
+        }
+        assert!(is_watertight(&tessellate_solid(&topo, cut, 0.01).unwrap()));
+        let faces = remus_topology::explorer::solid_faces(&topo, cut).unwrap();
+        let mut holes: Vec<_> = faces
+            .iter()
+            .filter_map(|&id| {
+                let f = topo.face(id).unwrap();
+                matches!(f.surface(), remus_topology::face::FaceSurface::Torus(_))
+                    .then_some(f.inner_wires().len())
+            })
+            .collect();
+        holes.sort_unstable();
+        assert_eq!(holes, [0, 1], "one disc and one two-rim band");
+    }
+}

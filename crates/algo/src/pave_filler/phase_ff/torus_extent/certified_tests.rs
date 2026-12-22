@@ -940,3 +940,35 @@ fn recognized_rectangle_must_hold_the_certified_hull() {
 
 /// F2 regressions: band provenance, not width, decides the whole-tube paths.
 mod band_proof;
+
+/// A splitter section has no topology edge yet. Its directed trims decide
+/// the winding, including a disc crossing both parameter seams.
+#[test]
+fn section_winding_reads_directed_trims_before_assembly() {
+    let frame = Frame::tilted();
+    let torus = frame.torus();
+    let bottom = EdgeCurve::Circle(parallel(&frame, -0.2));
+    let top = EdgeCurve::Circle(parallel(&frame, 0.2));
+    let left = EdgeCurve::Circle(meridian(&frame, -0.3));
+    let right = EdgeCurve::Circle(meridian(&frame, 0.3));
+    let around = [(&bottom, (0.0, PI)), (&bottom, (PI, TAU))];
+    assert_eq!(
+        torus_section_winding(&torus, around.into_iter()),
+        Some((1, 0))
+    );
+    let reverse = [(&right, (TAU, PI)), (&right, (PI, 0.0))];
+    assert_eq!(
+        torus_section_winding(&torus, reverse.into_iter()),
+        Some((0, -1))
+    );
+    let disc = [
+        (&bottom, (-0.3, 0.3)),
+        (&right, (-0.2, 0.2)),
+        (&top, (0.3, -0.3)),
+        (&left, (0.2, -0.2)),
+    ];
+    assert_eq!(
+        torus_section_winding(&torus, disc.into_iter()),
+        Some((0, 0))
+    );
+}

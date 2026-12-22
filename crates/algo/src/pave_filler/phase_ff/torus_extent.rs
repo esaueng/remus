@@ -58,6 +58,7 @@ use remus_topology::face::FaceId;
 use crate::error::AlgoError;
 
 mod lift;
+pub(crate) use lift::torus_section_winding;
 
 use lift::{Carrier, LoopLift};
 
