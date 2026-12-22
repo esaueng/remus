@@ -8,6 +8,7 @@
 pub mod assembly;
 #[cfg(not(target_arch = "wasm32"))]
 mod box_fuse;
+mod component_pairs;
 pub(crate) mod empty_proof;
 mod fallback_rulings;
 #[cfg(not(target_arch = "wasm32"))]
@@ -876,9 +877,7 @@ pub(super) fn timer_elapsed_ms(_t: f64) -> f64 {
 pub(crate) use crate::polygon::sample_edge_curve;
 pub use crate::polygon::{face_polygon, wire_polygon, wire_polygon_closed_subloops};
 use crate::validate::COMPONENT_OVERLAP_MARGIN_MM;
-use crate::validate::island::{
-    MAX_COMPONENT_TRIANGLE_TESTS, component_triangles, stands_in_air, triangles_enclose_points,
-};
+use crate::validate::island::{component_triangles, stands_in_air, triangles_enclose_points};
 use remus_math::det_hash::{DetHashMap as HashMap, DetHashSet as HashSet};
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -1595,6 +1594,12 @@ fn boolean_with_context_impl(
                     reason: "containment shortcut: unexpected state".into(),
                 }),
             };
+        }
+
+        if let Some(result) =
+            local_cut::try_section(topo, op, [a, b], [ca.as_ref(), cb.as_ref()], tol)?
+        {
+            return Ok(result);
         }
 
         // Coaxial-cylinder merge shortcut: when both A and B are simple
@@ -2524,18 +2529,38 @@ fn finish_boolean(
     // into per-component cuts and recombining preserves the missing
     // pieces. Cut distributes over disjoint union; Fuse/Intersect have
     // more complex interaction semantics so we leave those to mesh.
-    // Gated to inputs WITHOUT inner (cavity) shells: `face_components`
-    // walks the outer shell only, and both the per-component split and the
-    // reassembly below drop cavity faces — a hollow input would silently
-    // lose its void (same hazard the Fuse tool gate below names).
+    // Only split a blank without cavities: face_components walks the
+    // outer shell alone. A cut can itself create cavities in a component,
+    // which the reassembly below preserves.
     if op == BooleanOp::Cut && topo.solid(a).is_ok_and(|s| s.inner_shells().is_empty()) {
         let components = crate::boolean::assembly::face_components(topo, a);
-        if components.len() >= 2
-            && components_are_disjoint_pieces(topo, &components)
-            && let Ok(result) =
-                cut_multi_region_input(topo, a, b, components.len(), context, opts, used_fallback)
-        {
-            return Ok(result);
+        if components.len() >= 2 && components_are_disjoint_pieces(topo, &components) {
+            let mut retry_used_fallback = false;
+            let retry = remus_topology::transaction::run_transacted(topo, |topo| {
+                cut_multi_region_input(
+                    topo,
+                    a,
+                    b,
+                    components.len(),
+                    context,
+                    opts,
+                    &mut retry_used_fallback,
+                )
+            });
+            match retry {
+                Ok(result) => {
+                    *used_fallback |= retry_used_fallback;
+                    return Ok(result);
+                }
+                // An empty cut is the answer, not a failed recovery. Do
+                // not retry malformed inputs or exhausted work budgets.
+                Err(
+                    error @ (crate::OperationsError::EmptyResult { .. }
+                    | crate::OperationsError::InvalidInput { .. }),
+                ) => return Err(error),
+                Err(error) if stops_the_operation(&error) => return Err(error),
+                Err(_) => {}
+            }
         }
     }
 
@@ -7391,47 +7416,13 @@ fn components_are_disjoint_pieces_around(
             let Some(b_triangles) = cached_meshes[j].as_ref() else {
                 return false;
             };
-            let triangle_bounds = |tri: [Point3; 3]| {
-                tri.into_iter().fold(
-                    (
-                        Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
-                        Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
-                    ),
-                    |(min, max), p| {
-                        (
-                            Point3::new(min.x().min(p.x()), min.y().min(p.y()), min.z().min(p.z())),
-                            Point3::new(max.x().max(p.x()), max.y().max(p.y()), max.z().max(p.z())),
-                        )
-                    },
-                )
-            };
-            for &a in a_triangles {
-                let (a_min, a_max) = triangle_bounds(a);
-                for &b in b_triangles {
-                    let (b_min, b_max) = triangle_bounds(b);
-                    if a_min.x() > b_max.x() + eps
-                        || a_max.x() + eps < b_min.x()
-                        || a_min.y() > b_max.y() + eps
-                        || a_max.y() + eps < b_min.y()
-                        || a_min.z() > b_max.z() + eps
-                        || a_max.z() + eps < b_min.z()
-                    {
-                        continue;
-                    }
-                    if triangle_tests >= MAX_COMPONENT_TRIANGLE_TESTS {
-                        return false;
-                    }
-                    triangle_tests += 1;
-                    if crate::mesh_boolean::triangle_surfaces_intersect_off_contacts(
-                        a,
-                        b,
-                        eps,
-                        &shared_contacts,
-                        eps * 100.0,
-                    ) {
-                        return false;
-                    }
-                }
+            if !component_pairs::surfaces_clear(
+                a_triangles,
+                b_triangles,
+                &shared_contacts,
+                &mut triangle_tests,
+            ) {
+                return false;
             }
 
             let (outer, inner) = if contains(aabbs[i], aabbs[j]) {
@@ -7530,7 +7521,8 @@ fn cut_multi_region_input(
     let components = crate::boolean::assembly::face_components(topo, a);
     debug_assert_eq!(components.len(), comp_count);
 
-    let mut per_component_results: Vec<SolidId> = Vec::with_capacity(components.len());
+    let mut outer_faces = Vec::new();
+    let mut cavities = Vec::new();
     for comp_faces in components {
         // Copy the component's faces into a fresh single-component solid
         // so the boolean engine sees a connected manifold.
@@ -7540,7 +7532,7 @@ fn cut_multi_region_input(
         // input — GFA's pavefiller can stumble on shared vertex IDs across
         // what it considers a single "solid A".
         let comp_solid = crate::copy::copy_solid(topo, comp_solid_raw)?;
-        match boolean_with_operation_context(
+        let result = match boolean_with_operation_context(
             topo,
             BooleanOp::Cut,
             comp_solid,
@@ -7549,30 +7541,32 @@ fn cut_multi_region_input(
             opts,
             used_fallback,
         ) {
-            Ok(r) => per_component_results.push(r),
-            Err(
-                crate::OperationsError::EmptyResult { .. }
-                | crate::OperationsError::InvalidInput { .. },
-            ) => {
-                per_component_results.push(comp_solid);
-            }
-            Err(e) => return Err(e),
-        }
+            // A disjoint cut already returns a copy. EmptyResult means
+            // this piece contributes no material under the caller's
+            // policy. InvalidInput (including mesh limits) proves neither.
+            Ok(result) => result,
+            Err(crate::OperationsError::EmptyResult { .. }) => continue,
+            Err(error) => return Err(error),
+        };
+
+        let solid = topo.solid(result)?;
+        outer_faces.extend_from_slice(topo.shell(solid.outer_shell())?.faces());
+        cavities.extend_from_slice(solid.inner_shells());
     }
 
-    // Combine all per-component results into a single multi-region solid.
-    // Collect every face from every result into one outer shell. The
-    // results are pairwise disjoint by construction (each came from a
-    // disjoint input component cut by the same tool), so a single shell
-    // containing all their faces is a valid manifold representation.
-    let mut all_faces: Vec<remus_topology::face::FaceId> = Vec::new();
-    for &r in &per_component_results {
-        let r_data = topo.solid(r)?;
-        for &fid in topo.shell(r_data.outer_shell())?.faces() {
-            all_faces.push(fid);
-        }
+    if outer_faces.is_empty() {
+        return Err(crate::OperationsError::EmptyResult {
+            reason: "Cut removed every component of the blank".into(),
+        });
     }
-    make_solid_from_face_subset(topo, &all_faces)
+
+    // Only outer faces belong to the combined outer shell. The copies
+    // own disjoint geometry, so keep each new cavity as its own shell.
+    let result = make_solid_from_face_subset(topo, &outer_faces)?;
+    for shell in cavities {
+        topo.solid_mut(result)?.add_inner_shell(shell);
+    }
+    Ok(result)
 }
 
 /// Build a new solid whose outer shell consists exactly of the given

@@ -39,6 +39,7 @@ mod plane_section_certificate;
 mod revolved_rims;
 mod sphere_section;
 mod torus_extent;
+pub use torus_extent::torus_section_winding;
 
 /// Default number of samples for NURBS intersection.
 const NURBS_SAMPLES: usize = 32;

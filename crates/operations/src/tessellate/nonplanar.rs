@@ -1627,6 +1627,21 @@ pub(super) fn tessellate_torus_notch_band(
     if face_data.inner_wires().len() != 1 {
         return Ok(false);
     }
+    // A rim that folds back over the tube angle is no function of it: the
+    // rows below, swept across `v`-sorted rings, would join samples the wire
+    // does not join.
+    if torus_folded_band::tessellate_folded_torus_band(
+        topo,
+        face_data,
+        torus,
+        deflection,
+        angular_tol,
+        edge_global_indices,
+        merged,
+        point_to_global,
+    )? {
+        return Ok(true);
+    }
     let t1 = torus.clone();
     let t2 = torus.clone();
     let project = move |p: Point3| t1.project_point(p);
@@ -5392,7 +5407,11 @@ pub(super) fn validate_interior_grid_size(
     n_v: usize,
 ) -> Result<(), crate::OperationsError> {
     let candidates = n_u.saturating_sub(1).checked_mul(n_v.saturating_sub(1));
-    if candidates.is_none_or(|count| count > MAX_INTERIOR_GRID_POINTS) {
+    validate_interior_point_count(candidates.unwrap_or(usize::MAX))
+}
+
+fn validate_interior_point_count(count: usize) -> Result<(), crate::OperationsError> {
+    if count > MAX_INTERIOR_GRID_POINTS {
         return Err(crate::OperationsError::InvalidInput {
             reason: format!(
                 "non-planar face tessellation grid exceeds the {MAX_INTERIOR_GRID_POINTS}-point work limit"
@@ -7075,6 +7094,7 @@ pub(super) mod cone_fold_repair;
 mod cylinder_strip;
 mod narrow_band;
 mod sheared_chart;
+mod torus_folded_band;
 
 pub(super) use narrow_band::tessellate_narrow_ruled_band_shared;
 #[cfg(test)]

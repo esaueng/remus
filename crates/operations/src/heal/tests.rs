@@ -2875,3 +2875,59 @@ fn unify_merges_a_pointed_cone_split_at_half_height() {
         "{after} against {before}"
     );
 }
+
+/// The boundary walk uses directed endpoints only. Exercise both the
+/// retained ruling of two half-patches and a pre-existing split seam with
+/// closed rims, with a separate opening in the wall. Order must not matter.
+#[test]
+fn unify_band_walk_includes_both_rims_from_every_start() {
+    use remus_topology::vertex::Vertex;
+
+    let mut topo = Topology::new();
+    let points = (0..8)
+        .map(|i| topo.add_vertex(Vertex::new(Point3::new(f64::from(i), 0.0, 0.0), 1e-7)))
+        .collect::<Vec<_>>();
+    let mut edge = |a: usize, b: usize| {
+        OrientedEdge::new(
+            topo.add_edge(Edge::new(points[a], points[b], EdgeCurve::Line)),
+            true,
+        )
+    };
+    let reverse = |oe: OrientedEdge| OrientedEdge::new(oe.edge(), false);
+    let opening = [edge(5, 6), edge(6, 7), edge(7, 5)];
+    let seam = edge(0, 1);
+    let halves = [
+        seam,
+        edge(1, 2),
+        edge(3, 0),
+        reverse(seam),
+        edge(2, 1),
+        edge(0, 3),
+    ];
+    let upper = edge(1, 4);
+    let stacked = [
+        edge(0, 0),
+        seam,
+        upper,
+        edge(4, 4),
+        reverse(upper),
+        reverse(seam),
+    ];
+    for band in [halves, stacked] {
+        let mut input = [band.as_slice(), &opening].concat();
+        for _ in 0..input.len() {
+            let loops = order_edges_into_loops(&topo, &input, true).unwrap();
+            assert_eq!(loops.len(), 2, "{loops:?}");
+            let wall = loops
+                .iter()
+                .find(|l| l.iter().any(|e| e.edge() == seam.edge()))
+                .unwrap();
+            assert_eq!(wall.len(), band.len());
+            assert!(band.iter().all(|oe| {
+                wall.iter()
+                    .any(|e| e.edge() == oe.edge() && e.is_forward() == oe.is_forward())
+            }));
+            input.rotate_left(1);
+        }
+    }
+}

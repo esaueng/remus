@@ -4161,6 +4161,23 @@ pub(super) fn split_face_with_internal_loops(
         loops.iter().map(Vec::len).collect::<Vec<_>>()
     );
 
+    // This emitter gives each loop a disc. A loop winding either
+    // period of a ring torus cannot bound one, even if another section
+    // on the same face really is a disc. In particular two winding rims
+    // and a separate pocket bypass the two-rim band splitter. Decline
+    // that partition so a disjoint input can be cut by component.
+    if let FaceSurface::Torus(torus) = surface
+        && torus.major_radius() > torus.minor_radius()
+        && loops.iter().any(|edges| {
+            let trims = edges.iter().map(|e| (&e.curve_3d, e.traversal_domain()));
+            crate::pave_filler::phase_ff::torus_section_winding(torus, trims) != Some((0, 0))
+        })
+    {
+        return Err(AlgoError::ClassificationFailed(
+            "unresolved torus disc winding".into(),
+        ));
+    }
+
     // Deepened-opening union: a later cut's internal loop can OVERLAP an
     // existing inner wire (the cutter re-opens an area an earlier cut already
     // opened, offset slightly — the snapClip slot stack's 0.01 ledge margins).

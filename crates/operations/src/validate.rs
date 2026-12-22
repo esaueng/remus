@@ -148,13 +148,16 @@ pub fn euler_characteristic(
 /// periodic sides identified by seam edges. This reads the topology without
 /// validating the geometry or integrating the volume. The caller supplies
 /// the shell roles and correct placement of the voids. Separate components
-/// meeting at a certified common vertex count as connected.
+/// meeting at a certified common vertex count as connected. For a pair
+/// of components this also recognizes a shared cuboid edge interval or
+/// exact axial sphere tangency, and separation inside a spherical void
+/// or the central opening of a ring torus.
 ///
 /// # Errors
 ///
 /// Missing topology propagates a lookup error. Inconsistent incidences,
 /// more than 4,096 outer component pairs and contacts that cannot be resolved
-/// from the component bounds and stored vertices return an unsupported result.
+/// from the bounds, vertices or supported analytic carriers return an unsupported result.
 pub fn solid_betti_numbers(
     topo: &Topology,
     solid: SolidId,
@@ -201,7 +204,7 @@ pub fn solid_betti_numbers(
             }
         }
     }
-    let (pieces, cycles) = betti_contacts(topo, &parts)?;
+    let (pieces, cycles) = betti_contacts(topo, &parts, body.inner_shells())?;
     Ok([pieces, tunnels + cycles, voids])
 }
 
@@ -335,6 +338,7 @@ impl ComponentExtent {
 fn betti_contacts(
     topo: &Topology,
     parts: &[Vec<FaceId>],
+    inner: &[remus_topology::shell::ShellId],
 ) -> Result<(u64, u64), crate::OperationsError> {
     use std::collections::{BTreeMap, BTreeSet};
     if parts.len() == 1 {
@@ -351,8 +355,18 @@ fn betti_contacts(
     let mut contacts = BTreeMap::<_, BTreeSet<usize>>::new();
     for (i, a) in extents.iter().enumerate() {
         for (j, b) in extents[..i].iter().enumerate() {
-            if let Some(point) = a.contact(b)? {
-                contacts.entry(point).or_default().extend([i, j]);
+            match a.contact(b) {
+                Ok(Some(point)) => {
+                    contacts.entry(point).or_default().extend([i, j]);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return match betti_pair::certify(topo, parts, &extents, inner) {
+                        Some(betti_pair::Relation::Separate) => Ok((2, 0)),
+                        Some(betti_pair::Relation::Joined) => Ok((1, 0)),
+                        None => Err(error),
+                    };
+                }
             }
         }
     }
@@ -2978,6 +2992,7 @@ pub(crate) fn any_vertex_of(topo: &Topology, faces: &[FaceId]) -> Option<Point3>
     None
 }
 
+mod betti_pair;
 mod cavity_placement;
 pub(crate) mod island;
 

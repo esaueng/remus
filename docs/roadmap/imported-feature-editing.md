@@ -439,14 +439,17 @@ only the groups that reach it. Each face's bounded read is kept per thread
 while the topology is unchanged, so recognizing from every face of a part
 reads each face once.
 
-Tier: the bounded read is `native` for now; recognition stays `core`.
-Linked into the browser kernel it adds about 38 KiB gzip (105 KiB raw),
-which was past the 6.00 MiB gzip hard limit when it landed; the limit is now
-10 MiB (#2815). Certifying a large imported band still takes seconds (about
-9 s for each R10 tee band in the optimized test build), so in the browser
-such a face stays unrecognized and fails closed, as before. Bringing it to
-the browser now needs a faster read, or a lazy module that returns readings
-to the kernel.
+Tier: core for the bounded read and resize in `featureAt` and `editFeature`.
+The edit must recheck the selected band against live face handles, rebuild
+it in the same topology transaction and record the result in the journal.
+Keep the general browser blend-group scan unchanged. Only the explicit
+feature query and resize need the whole-face certificate. Reuse Bernstein
+product weights to reduce the cost of that proof without changing its
+bounds or subdivision policy. On a private copy or replay, reuse a successful
+two-cylinder proof only after matching the entire spline net, knots, weights,
+degrees, orientation, supports and measured radius bit for bit. Rediscover
+the face handles, adjacency and band membership for each edit. Keep at most
+four such proofs per thread. A first read of a large band can take seconds.
 
 Crossing cylinders (the tee) still refuse with `NoSharpForm`: their sharp
 edge has no carrier in `SharpCarrier`. For equal radii it is two exact half
@@ -526,7 +529,7 @@ Phase 5b landed the first slice (`feature_model.rs`): `Blend`, `Axial`,
 - **Blend.** A face of a recognized blend group reads as the reblend stage
   holding it (its members, radius or distance, root supports, convexity).
   A NURBS face the group route refuses but `blend_face` bounds reads as a
-  bounded band (native only) with `Approximate` quality: its bound, tier
+  bounded band with `Approximate` quality: its bound, tier
   and faces.
 - **Axial.** Coaxial cylinder and cone faces, bounded only by straight
   rulings and coaxial circles, with planes square to the axis between and
@@ -594,12 +597,9 @@ Phase 5a, landed for two rows of this table:
   only then is it copied back, so a refusal allocates nothing in the
   caller's arena. `resize_blend_with_quality` reports the edit as
   `ResizeBlendQuality::Approximate` with the measured radius, the largest
-  bound, the tier and the replaced faces (`resize_blend` exposes the same
-  result directly; journaled resize and OpenZCAD disclosure follow in
-  Phase 6). Native only, like the bounded read: the browser kernel keeps
-  refusing. The R10 fixture's edit takes about 35 s in the `ci-test` build;
-  about a third of it is the group route's recognition on its private copy,
-  which reads both bands before refusing at the sharp edge.
+  bound, the tier and the replaced faces. In the browser, use `editFeature`
+  for this route so the journaled edit reports its quality. The legacy
+  `resizeBlend` binding has no quality field and still refuses fitted bands.
 
 Phase 5b adds one entry point for every row above but the countersink
 angle and drafts: `edit_feature(topo, solid, &FeatureEditSpec)`, in

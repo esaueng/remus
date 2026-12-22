@@ -139,3 +139,123 @@ fn cylinder_faces(topo: &Topology, solid: remus_topology::solid::SolidId) -> usi
         .filter(|f| matches!(topo.face(**f).unwrap().surface(), FaceSurface::Cylinder(_)))
         .count()
 }
+
+/// The bore crosses the join of two full bands, away from their aligned
+/// seams. The merged wall needs one seam connecting both circular rims,
+/// plus one inner wire for the blind bore.
+#[test]
+fn stacked_bands_with_a_cross_drill_keep_both_rims() {
+    let mut topo = Topology::new();
+    let exact = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    let shaft = make_cylinder(&mut topo, 15.0, 40.0).unwrap();
+    let drill = make_cylinder(&mut topo, 3.0, 25.0).unwrap();
+    let placement =
+        Mat4::translation(0.0, -25.0, 20.0) * Mat4::rotation_x(-std::f64::consts::FRAC_PI_2);
+    transform_solid(&mut topo, drill, &placement).unwrap();
+    let part = boolean_with_context(&mut topo, BooleanOp::Cut, shaft, drill, &exact)
+        .unwrap()
+        .solid;
+    let before = mass_properties(&topo, part).unwrap().mass;
+    let walls = |topo: &Topology| {
+        remus_topology::explorer::solid_faces(topo, part)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| {
+                let surface = topo.face(f).unwrap().surface();
+                matches!(surface, FaceSurface::Cylinder(c) if c.radius() > 14.0)
+            })
+            .collect::<Vec<_>>()
+    };
+    let original = walls(&topo)[0];
+    split_drilled_wall(&mut topo, part, original);
+    assert_eq!(walls(&topo).len(), 2);
+    assert!(validate_solid(&topo, part).unwrap().is_valid());
+    assert!(unify_faces(&mut topo, part).unwrap() > 0);
+    let merged = walls(&topo);
+    assert_eq!(merged.len(), 1);
+    let wall = topo.face(merged[0]).unwrap();
+    assert_eq!(wall.inner_wires().len(), 1);
+    let outer = topo.wire(wall.outer_wire()).unwrap();
+    assert_eq!(
+        outer
+            .edges()
+            .iter()
+            .filter(|oe| {
+                let edge = topo.edge(oe.edge()).unwrap();
+                edge.start() == edge.end()
+            })
+            .count(),
+        2
+    );
+    assert!(validate_solid(&topo, part).unwrap().is_valid());
+    let after = mass_properties(&topo, part).unwrap().mass;
+    assert!(
+        (after - before).abs() < before * 1e-9,
+        "{before} -> {after}"
+    );
+    let mesh = tessellate_solid_with_tolerance(&topo, part, 0.02, 0.1).unwrap();
+    assert_eq!(mesh_defects(&mesh), (0, 0));
+}
+
+/// Split the wall at the bore's equator, using the two vertices the
+/// intersection already has there. Leave the bore and both caps intact.
+fn split_drilled_wall(
+    topo: &mut Topology,
+    solid: remus_topology::solid::SolidId,
+    wall: remus_topology::face::FaceId,
+) {
+    use remus_math::{curves::Circle3D, vec::Vec3};
+    use remus_topology::{
+        edge::{Edge, EdgeCurve},
+        face::Face,
+        shell::Shell,
+        vertex::Vertex,
+        wire::{OrientedEdge, Wire},
+    };
+    let face = topo.face(wall).unwrap();
+    assert!(!face.is_reversed());
+    let surface = face.surface().clone();
+    let [bottom, seam, top, _] =
+        <[_; 4]>::try_from(topo.wire(face.outer_wire()).unwrap().edges()).unwrap();
+    let [bl, tl, tr, br] =
+        <[_; 4]>::try_from(topo.wire(face.inner_wires()[0]).unwrap().edges()).unwrap();
+    let left = tl.oriented_start(topo.edge(tl.edge()).unwrap());
+    let right = br.oriented_start(topo.edge(br.edge()).unwrap());
+    let (foot, head) = {
+        let e = topo.edge(seam.edge()).unwrap();
+        (e.start(), e.end())
+    };
+    let mid = topo.add_vertex(Vertex::new(Point3::new(15.0, 0.0, 20.0), 1e-7));
+    let circle =
+        Circle3D::new(Point3::new(0.0, 0.0, 20.0), Vec3::new(0.0, 0.0, 1.0), 15.0).unwrap();
+    let mut arc = |a, b| {
+        let t = circle.project(topo.vertex(a).unwrap().point());
+        let end = circle.project(topo.vertex(b).unwrap().point());
+        let mut edge = Edge::new(a, b, EdgeCurve::Circle(circle.clone()));
+        edge.set_trim(Some((t, t + (end - t).rem_euclid(std::f64::consts::TAU))));
+        topo.add_edge(edge)
+    };
+    let first = arc(mid, left);
+    let last = arc(right, mid);
+    let low = topo.add_edge(Edge::new(foot, mid, EdgeCurve::Line));
+    let high = topo.add_edge(Edge::new(mid, head, EdgeCurve::Line));
+    let f = |e| OrientedEdge::new(e, true);
+    let r = |e| OrientedEdge::new(e, false);
+    let mut band = |edges| {
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        topo.add_face(Face::new(wire, vec![], surface.clone()))
+    };
+    let lower = band(vec![bottom, f(low), r(last), br, bl, r(first), r(low)]);
+    let upper = band(vec![f(first), tl, tr, f(last), f(high), top, r(high)]);
+    let shell = topo.solid(solid).unwrap().outer_shell();
+    let faces = topo
+        .shell(shell)
+        .unwrap()
+        .faces()
+        .iter()
+        .copied()
+        .filter(|&id| id != wall)
+        .chain([lower, upper])
+        .collect();
+    *topo.shell_mut(shell).unwrap() = Shell::new(faces).unwrap();
+}

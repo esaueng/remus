@@ -608,7 +608,9 @@ fn rim_trims_and_cap_orientation_are_read_from_the_solid() {
 
 #[test]
 fn tilted_cavities_and_unequal_rims_keep_the_general_route() {
-    // A residual tilt far above rounding is not a parallel pair.
+    // A residual tilt far above rounding is not a parallel pair. The two
+    // rods are skew convex bodies, whose support-function bound closes on
+    // the gap across the axes, 4 - 1 - 0.5.
     let mut t = Topology::new();
     let a = make_cylinder(&mut t, 1.0, 4.0).unwrap();
     let b = make_cylinder(&mut t, 0.5, 4.0).unwrap();
@@ -619,7 +621,8 @@ fn tilted_cavities_and_unequal_rims_keep_the_general_route() {
     )
     .unwrap();
     for (first, second) in [(a, b), (b, a)] {
-        assert!(material_distance(&t, first, second).is_err());
+        let hit = material_distance(&t, first, second).unwrap();
+        assert!((hit.distance - 2.5).abs() < 1e-8);
     }
 
     // A rod inside another's cavity is never measured to the outer wall.
