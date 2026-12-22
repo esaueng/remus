@@ -377,8 +377,10 @@ impl Circle3D {
                     push_if_unique(p);
                 }
             }
-        } else if h0 * h1 <= tol * tol {
-            // Segment crosses the circle's plane (or touches it). Solve
+        } else if h0 * h1 <= 0.0 || h0.abs() < tol || h1.abs() < tol {
+            // Segment crosses the circle's plane, or has an end within `tol`
+            // of it, on either side: an end on the plane lies to one side of
+            // it by rounding alone. Solve
             // for the unique s where signed-distance = 0:
             //   h0 + s*(h1 - h0) = 0  →  s = h0 / (h0 - h1)
             let denom = h0 - h1;

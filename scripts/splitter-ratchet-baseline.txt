@@ -26,6 +26,7 @@
 # Ledger: `raise <metric> +<n> <roadmap-anchor> <reason>`, where the anchor is
 # the row's `<a id>` in docs/kernel-maturity/roadmap.md (for example `o-o2-3d`).
 raise mod.dispatch_returns.split_face_2d_impl +1 o-o2-3d torus meridian bands (a band along the ring cut across by section loops that wind the tube, ordered like levels on a cylinder wall), until torus faces move onto the arrangement
+raise mod.dispatch_returns.split_face_2d_impl +1 o-o2-3d cone sectors between rulings that all meet at the apex, where the chart has no angle to order them by, until the arrangement can open a chart at its singular point
 raise special_cases.entry_points +1 o-o2-3d torus meridian bands, until torus faces move onto the arrangement
 raise special_cases.pub_fns +1 o-o2-3d torus meridian bands, until torus faces move onto the arrangement
 raise special_cases.production_lines +12 o-o2-3d internal-loop disc on a plane sampled inside a loop that is not convex (a section rectangle notched by a dimple's arc; the sampler lives in sampling.rs), until plane faces with internal loops move onto the arrangement

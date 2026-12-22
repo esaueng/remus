@@ -1,7 +1,9 @@
-//! Rational sections of a cone by planes parallel to its axis.
-use super::RawCurve;
+//! Sections of a cone by planes parallel to its axis (rational hyperbolas)
+//! and by planes through its apex (rulings).
+use super::{RawCurve, circle_bbox};
 use remus_math::{
     aabb::Aabb3,
+    curves::Circle3D,
     nurbs::curve::NurbsCurve,
     surfaces::ConicalSurface,
     vec::{Point3, Vec3},
@@ -79,6 +81,128 @@ pub(super) fn parallel_section(
     }])
 }
 
+/// How deep a plane through the apex may cut into the cone's far rim, as a
+/// fraction of the rim's radius, and still count as touching the cone along
+/// one ruling: the band `plane_cylinder_parallel_lines` reads a tangent plane
+/// of a cylinder by. Never deeper than the linear tolerance, whatever the
+/// size of the cone.
+const TANGENT_BAND: f64 = 1e-9;
+
+/// The section of a cone by a plane through its apex: the two rulings the
+/// plane holds, from the apex out to `v_max`. Empty where the plane meets the
+/// cone at the apex alone or touches it along one ruling, neither of which
+/// splits a face.
+///
+/// `None` where the plane misses the apex by more than `tol`, as the apex
+/// vertex is not on the plane for the earlier phases either, and for a face
+/// whose generator interval `band` reaches below the apex, which the ruling
+/// splitter leaves alone.
+///
+/// A generator `g(u) = a sin α + cos α (x cos u + y sin u)` lies in the plane
+/// where `n · g(u) = 0`, that is `|p| cos(u − φ) = −(n · a) tan α` with `p`
+/// the part of `n` square to the axis `a` and `φ` its angle.
+pub(super) fn section_through_apex(
+    cone: &ConicalSurface,
+    normal: Vec3,
+    d: f64,
+    band: Option<(f64, f64)>,
+    v_max: f64,
+    tol: f64,
+) -> Option<Vec<RawCurve>> {
+    let length = normal.length();
+    if !length.is_finite() || length <= 0.0 || !v_max.is_finite() || v_max <= 0.0 {
+        return None;
+    }
+    if band.is_some_and(|(low, _)| low < -tol) {
+        return None;
+    }
+    let normal = normal * (1.0 / length);
+    let apex = cone.apex();
+    let offset = d / length - normal.dot(apex - Point3::new(0.0, 0.0, 0.0));
+    if !offset.is_finite() || offset.abs() > tol {
+        return None;
+    }
+    let axis = cone.axis();
+    let along = normal.dot(axis);
+    let radial = normal - axis * along;
+    let across = radial.length();
+    let (s, c) = cone.half_angle().sin_cos();
+    if across * c <= f64::EPSILON {
+        return Some(Vec::new());
+    }
+    let ratio = -(along * s) / (across * c);
+    // The plane passes `ratio` of the rim's radius from the axis there.
+    if ratio.abs() > 1.0 - TANGENT_BAND.min(tol / (v_max * c)) {
+        return Some(Vec::new());
+    }
+    let e1 = radial * (1.0 / across);
+    let e2 = axis.cross(e1);
+    let half = (1.0 - ratio * ratio).sqrt();
+    Some(
+        [half, -half]
+            .into_iter()
+            .map(|side| {
+                let ruling = axis * s + (e1 * ratio + e2 * side) * c;
+                let end = apex + ruling * v_max;
+                RawCurve {
+                    curve: EdgeCurve::Line,
+                    bbox: Aabb3::from_points([apex, end]),
+                    t_range: (0.0, v_max),
+                    p_start: apex,
+                    p_end: end,
+                }
+            })
+            .collect(),
+    )
+}
+
+/// The circle a plane square to the cone's axis but for rounding cuts from
+/// it, about where the axis meets the plane; empty where that is behind the
+/// apex.
+///
+/// A placement turns a plane's normal and a cone's axis by a few roundings
+/// each, and the closed form of `remus_math` names the section a circle only
+/// within four of them, and an ellipse from `1e-12` rad: between the two it
+/// is left to a sampled chain, whose fitted spline does not split a wall
+/// from rim to rim. The circle lies in the plane, and off the cone by at most
+/// the tilt over its radius, along the axis and across it.
+///
+/// `None` for any other plane, one through the apex among them.
+pub(super) fn section_across(
+    cone: &ConicalSurface,
+    normal: Vec3,
+    d: f64,
+    tol: f64,
+) -> Option<Vec<RawCurve>> {
+    let axis = cone.axis();
+    let tilt = normal.cross(axis).length() / normal.length();
+    if !(4.0 * f64::EPSILON..1e-12).contains(&tilt) {
+        return None;
+    }
+    let apex = cone.apex();
+    let height = (d - normal.dot(apex - Point3::new(0.0, 0.0, 0.0))) / normal.dot(axis);
+    if !height.is_finite() || height.abs() <= tol {
+        return None;
+    }
+    if height < 0.0 {
+        return Some(Vec::new());
+    }
+    let slope = cone.half_angle().tan().recip();
+    let radius = height * slope;
+    if tilt * radius * slope.max(1.0) > tol / 16.0 {
+        return None;
+    }
+    let circle = Circle3D::new(apex + axis * height, normal, radius).ok()?;
+    let t_range = (0.0, std::f64::consts::TAU);
+    Some(vec![RawCurve {
+        bbox: circle_bbox(&circle),
+        p_start: circle.evaluate(t_range.0),
+        p_end: circle.evaluate(t_range.1),
+        curve: EdgeCurve::Circle(circle),
+        t_range,
+    }])
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -135,5 +259,150 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// The two rulings of a plane through the apex run from there to the far
+    /// end, for any placement.
+    #[test]
+    fn a_plane_through_the_apex_holds_two_rulings() {
+        let apex = Point3::new(13.0, -7.0, 9.0);
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        for axis in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.6, 0.0, -0.8)] {
+            for half_angle in [0.2, 1.0, 1.4] {
+                let cone = ConicalSurface::new(apex, axis, half_angle).unwrap();
+                for band in [(0.0, 8.0), (3.0, 8.0)] {
+                    for (u0, u1) in [(0.3, 2.0), (1.0, 1.0 + 3.0), (4.0, 4.001)] {
+                        // The plane through two rulings picked by hand.
+                        let [a, b] = [u0, u1].map(|u| cone.evaluate(u, 1.0) - apex);
+                        let normal = a.cross(b) * 7.0;
+                        let d = normal.dot(apex - origin);
+                        let found =
+                            section_through_apex(&cone, normal, d, Some(band), 8.0, 1e-7).unwrap();
+                        assert_eq!(found.len(), 2);
+                        for want in [a, b] {
+                            let miss = found
+                                .iter()
+                                .map(|curve| (curve.p_end - apex - want * 8.0).length())
+                                .fold(f64::INFINITY, f64::min);
+                            assert!(miss < 1e-9, "{axis:?} {half_angle} {u0} {u1}: {miss}");
+                        }
+                        for curve in found {
+                            assert!(matches!(curve.curve, EdgeCurve::Line));
+                            assert!((curve.p_start - apex).length() < 1e-15);
+                            assert!((curve.t_range.1 - 8.0).abs() < 1e-15);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A plane that meets the cone at its apex alone, or along one ruling,
+    /// splits nothing. One that misses the apex, and a face that reaches below
+    /// it, are left to the other readings.
+    #[test]
+    fn only_a_plane_through_the_apex_is_read_as_rulings() {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let cone = ConicalSurface::new(origin, Vec3::new(0.0, 0.0, 1.0), 1.0).unwrap();
+        let read = |normal: Vec3, d: f64, band: (f64, f64)| {
+            section_through_apex(&cone, normal, d, Some(band), 8.0, 1e-7).map(|found| found.len())
+        };
+        let up = (0.0, 8.0);
+        let square = Vec3::new(0.0, 0.0, 1.0);
+        let tangent = cone.normal(0.4, 1.0);
+        assert_eq!(read(square, 0.0, up), Some(0));
+        assert_eq!(read(tangent, 0.0, up), Some(0));
+        assert_eq!(read(tangent - square * 0.01, 0.0, up), Some(0));
+        assert_eq!(read(tangent + square * 0.01, 0.0, up), Some(2));
+        let along = Vec3::new(1.0, 0.0, 0.0);
+        assert_eq!(read(along, 0.9e-7, up), Some(2));
+        assert_eq!(read(along, 1.1e-7, up), None);
+        for band in [(-8.0, 8.0), (-8.0, 0.0), (-8.0, -3.0)] {
+            assert_eq!(read(along, 0.0, band), None);
+        }
+        assert_eq!(read(along, f64::NAN, up), None);
+        assert!(section_through_apex(&cone, along, 0.0, Some(up), f64::NAN, 1e-7).is_none());
+    }
+
+    /// A plane that dips into a cone's rim by more than the linear tolerance
+    /// is no tangent one, however large the cone.
+    #[test]
+    fn a_large_cone_is_touched_only_within_the_tolerance() {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let cone = ConicalSurface::new(origin, Vec3::new(0.0, 0.0, 1.0), 1.0).unwrap();
+        for (radius, depth, rulings) in [
+            (1e4, 5e-7, 2),
+            (1e4, 5e-8, 0),
+            (1e6, 5e-7, 2),
+            (1.0, 5e-9, 2),
+            (1.0, 5e-10, 0),
+        ] {
+            // The plane passes `radius − depth` from the axis at the rim.
+            let height = radius * 1.0_f64.tan();
+            let normal = Vec3::new(height, 0.0, -(radius - depth));
+            let slant = radius / 1.0_f64.cos();
+            let found =
+                section_through_apex(&cone, normal, 0.0, Some((0.0, slant)), slant, 1e-7).unwrap();
+            assert_eq!(found.len(), rulings, "{depth} into a rim of {radius}");
+        }
+    }
+
+    /// A plane turned from square by a few roundings cuts the circle the cone
+    /// has at that height, on either side of its own normal.
+    #[test]
+    fn a_plane_square_but_for_rounding_cuts_a_circle() {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let apex = Point3::new(13.0, -7.0, 9.0);
+        for axis in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.6, 0.0, -0.8)] {
+            let across = axis.cross(Vec3::new(0.0, 1.0, 0.0));
+            for half_angle in [0.2, 1.0, 1.4] {
+                let cone = ConicalSurface::new(apex, axis, half_angle).unwrap();
+                for (tilt, length) in [(1e-15, 1.0), (3e-14, -5.0), (9e-13, 0.1)] {
+                    let normal = (axis + across * tilt) * length;
+                    let d = normal.dot(apex + axis * 8.0 - origin);
+                    let found = section_across(&cone, normal, d, 1e-7).unwrap();
+                    assert_eq!(found.len(), 1);
+                    let EdgeCurve::Circle(circle) = &found[0].curve else {
+                        unreachable!()
+                    };
+                    assert!((circle.radius() - 8.0 / half_angle.tan()).abs() < 1e-10);
+                    for k in 0..16 {
+                        let point = circle.evaluate(f64::from(k) * 0.4);
+                        let relative = point - apex;
+                        let axial = relative.dot(axis);
+                        let radial = (relative - axis * axial).length();
+                        assert!((normal.dot(point - origin) - d).abs() < 1e-12 * length.abs());
+                        assert!((radial - axial / half_angle.tan()).abs() < 1e-7 / 16.0);
+                    }
+                    let behind = normal.dot(apex - axis * 8.0 - origin);
+                    assert!(
+                        section_across(&cone, normal, behind, 1e-7)
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Planes the closed forms already read, ones through the apex and ones
+    /// whose circle would leave the cone by more than its share of the
+    /// tolerance are not read as circles.
+    #[test]
+    fn only_a_plane_nearly_square_is_read_as_a_circle() {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let cone = ConicalSurface::new(origin, Vec3::new(0.0, 0.0, 1.0), 1.0).unwrap();
+        let read = |tilt: f64, height: f64| {
+            section_across(&cone, Vec3::new(tilt, 0.0, 1.0), height, 1e-7).is_some()
+        };
+        assert!(read(1e-14, 8.0));
+        assert!(!read(0.0, 8.0));
+        assert!(!read(2e-12, 8.0));
+        assert!(!read(1e-14, 0.0));
+        assert!(!read(1e-14, 0.9e-7));
+        assert!(read(1e-14, 1e5));
+        assert!(!read(9e-13, 1e5));
+        assert!(!read(1e-14, f64::NAN));
+        assert!(!read(f64::NAN, 8.0));
     }
 }

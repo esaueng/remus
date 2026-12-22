@@ -144,6 +144,29 @@ fn circle_intersect_segment_polygon_vertex_on_circle() {
 }
 
 #[test]
+fn circle_intersect_segment_ending_on_the_circle_whichever_side_rounding_puts_it() {
+    // A cone's ruling from its rim up to its apex, eight high. Its foot lies
+    // on the rim's plane but for rounding, a little above or below it.
+    let c = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 6.0).unwrap();
+    let apex = Point3::new(0.0, 0.0, 8.0);
+    for lift in [0.0, 2e-15, -2e-15, 1e-9, -1e-9, 5e-8, -5e-8] {
+        let foot = Point3::new(0.0, 6.0, lift);
+        for (start, end) in [(foot, apex), (apex, foot)] {
+            let hits = c.intersect_segment(start, end, 1e-7);
+            assert_eq!(hits.len(), 1, "foot {lift:e} off the plane");
+            let (p, t) = hits[0];
+            assert!((p - foot).length() < 1e-7);
+            assert!((c.evaluate(t) - foot).length() < 1e-7);
+        }
+    }
+    // One that ends clear of the plane does not reach the circle.
+    for lift in [2e-7, 1e-3] {
+        let foot = Point3::new(0.0, 6.0, lift);
+        assert!(c.intersect_segment(foot, apex, 1e-7).is_empty());
+    }
+}
+
+#[test]
 fn circle_intersect_segment_no_crossing() {
     // Segment fully on one side of circle's plane, no crossing.
     let c = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0).unwrap();

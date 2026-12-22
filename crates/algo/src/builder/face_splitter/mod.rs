@@ -25,6 +25,7 @@ mod closed_form_split_tests;
 mod closed_loops_separation_tests;
 #[cfg(test)]
 mod cone_apex_cap_tests;
+mod cone_rulings;
 mod containment;
 mod conversion;
 mod edge_splitting;
@@ -8190,6 +8191,22 @@ fn split_face_2d_impl(
     } else {
         sections
     };
+
+    // A cone face cut by rulings alone (planes through its apex) falls into
+    // the sectors between them.
+    if original_inner_wires.is_empty()
+        && let Some(sectors) = cone_rulings::split_cone_by_rulings(
+            &surface,
+            &boundary_edges,
+            sections,
+            rank,
+            reversed,
+            face_id,
+            tol.linear,
+        )?
+    {
+        return Ok(sectors);
+    }
 
     // If no section edges, the face is unsplit -- return as-is with original holes.
     let relocated_cone_seam = if original_inner_wires.is_empty()
