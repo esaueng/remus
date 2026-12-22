@@ -14,7 +14,7 @@
 //!   settles the whole sector. It is left out only when every one of them
 //!   reads off the face;
 //! - a sphere face, and one on a torus that meets its own axis, is covered
-//!   by its whole carrier, a NURBS face by its whole surface.
+//!   by its whole carrier.
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -22,9 +22,7 @@ use remus_math::compact_sort::CompactSort;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::face::FaceSurface;
 
-use crate::distance::exact_trim::{
-    Frame, Patch, Piece, halve, homogeneous, projected, surface_patches,
-};
+use crate::distance::exact_trim::{Frame, Patch, Piece, halve, homogeneous, projected};
 
 /// An edge of a face: its pieces, and how far it lies from the carrier where
 /// a closed form bounds that.
@@ -407,7 +405,7 @@ pub(super) fn cover(
         Some(out)
     };
     match surface {
-        FaceSurface::Plane { .. } => None,
+        FaceSurface::Plane { .. } | FaceSurface::Nurbs(_) => None,
         FaceSurface::Cylinder(c) => {
             let axes = Axes::new(frame.local(c.origin()), c.axis())?;
             let radius = c.radius();
@@ -576,6 +574,5 @@ pub(super) fn cover(
             }
             Some((out, 0.0))
         }
-        FaceSurface::Nurbs(surface) => Some((surface_patches(surface, frame)?, 0.0)),
     }
 }

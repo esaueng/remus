@@ -18,7 +18,9 @@
 //! Farther out, or on larger parts, nothing is certified.
 //!
 //! Everything measured is charged against it: how far the stored boundaries
-//! lie from their carriers, and how far moving a plane shifted it.
+//! lie from their carriers, how much farther the carriers' own corners may
+//! lie from the stored ones (see [`junction`]; a corner not certified leaves
+//! nothing certified), and how far moving a plane shifted it.
 
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
@@ -27,6 +29,7 @@ use remus_topology::explorer::{solid_faces, solid_vertices};
 use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
 
+use super::junction;
 use super::material::{Atom, Hull, separated_by_a_plane};
 use super::{ROUNDING, across, plane_offset};
 
@@ -96,7 +99,14 @@ impl Pair {
         let (hull_a, hull_b) = (Hull::of(&topo, a)?, Hull::of(&topo, b)?);
         let origin = Point3::new(0.0, 0.0, 0.0);
         let rounding = ROUNDING * (hull_a.extent(origin) + hull_b.extent(origin));
-        let measured = hull_a.measured + hull_b.measured + shift;
+        // The carriers' own corners, too, which the hulls do not hold.
+        let corner = |solid: SolidId, hull: &Hull| {
+            let corners = junction::charge(&topo, solid, 2.0 * hull.extent(origin))?;
+            (!corners.loose).then_some(corners.moved)
+        };
+        let measured = hull_a.measured.max(corner(a, &hull_a)?)
+            + hull_b.measured.max(corner(b, &hull_b)?)
+            + shift;
         // Numbers off by what was measured place a contact no better.
         let allowed = PLACED * largest + 2.0 * (rounding + measured);
         (allowed + rounding <= limit && measured.is_finite()).then_some(Self {

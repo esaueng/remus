@@ -14,7 +14,8 @@ use remus_math::vec::{Point3, Vec3};
 
 use crate::distance::exact_trim::{Budget, Patch, halve, projected};
 
-use super::body::{Carriers, JUNCTION};
+use super::body::Carriers;
+use crate::boolean::separation::junction::JUNCTION;
 
 /// Halvings any one piece may take.
 const MAX_DEPTH: u32 = 60;
@@ -128,7 +129,7 @@ impl Tree {
     /// piece drawn onto the carrier and the piece's own height on it, lie
     /// within the piece's hull widened by twice what any point of the piece
     /// can lie from the carrier: its distance from the piece's middle plus
-    /// that from there to one point of the carrier. The latter counts
+    /// that from there to one point of the carrier. That counts
     /// [`JUNCTION`] times, for the corner the carrier makes with the edge's
     /// other face.
     pub(super) fn push(
@@ -199,7 +200,7 @@ impl Tree {
                     .iter()
                     .map(|&p| (p - middle).length())
                     .fold(0.0, f64::max);
-                JUNCTION * carriers.distance(carrier, middle)? + 2.0 * reach
+                JUNCTION * (carriers.distance(carrier, middle)? + reach) + reach
             }
             None => 0.0,
         };

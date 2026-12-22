@@ -86,11 +86,6 @@ fn bodies(topo: &mut Topology) -> Vec<(&'static str, SolidId)> {
         "open ring",
         crate::revolve::revolve(topo, profile, origin, axis, 1.3 * PI).unwrap(),
     ));
-    let profile = make_planar_face(topo, &corners, 1e-7).unwrap();
-    out.push((
-        "coil",
-        crate::helix::helical_sweep_in_place(topo, profile, origin, axis, 1.6, 1.4).unwrap(),
-    ));
     out.push(("flat-sided bend", flat_sided_bend(topo)));
     out
 }
@@ -150,6 +145,19 @@ fn flat_joints_are_no_corners() {
     assert_eq!(corner([1.0, -1.0, 1.0]), None);
 }
 
+/// A fitted wall's corners are not certified, so nothing is read of it.
+#[test]
+fn a_fitted_wall_is_not_read() {
+    let mut topo = Topology::new();
+    let corners =
+        [(2.0, -0.5), (3.0, -0.5), (3.0, 0.5), (2.0, 0.5)].map(|(x, z)| Point3::new(x, 0.0, z));
+    let profile = make_planar_face(&mut topo, &corners, 1e-7).unwrap();
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let coil = crate::helix::helical_sweep_in_place(&mut topo, profile, origin, axis, 1.6, 1.4);
+    assert!(Body::read(&topo, coil.unwrap(), &Frame::at(origin)).is_none());
+}
+
 /// No point of a face reads as clear of the pieces that stand for the
 /// boundary, wherever the body lies.
 #[test]
@@ -179,7 +187,7 @@ fn covers_hold_every_point_of_their_faces() {
                     FaceSurface::Cylinder(_) | FaceSurface::Cone(_) => ((0.0, TAU), (-7.0, 7.0)),
                     FaceSurface::Sphere(_) => ((0.0, TAU), (-FRAC_PI_2, FRAC_PI_2)),
                     FaceSurface::Torus(_) => ((0.0, TAU), (0.0, TAU)),
-                    FaceSurface::Nurbs(n) => (n.domain_u(), n.domain_v()),
+                    FaceSurface::Nurbs(_) => panic!("{name}: a fitted wall"),
                 };
                 let trim = remus_check::classify::PreparedFaceTrim::new(&topo, face).unwrap();
                 for i in 0..23 {

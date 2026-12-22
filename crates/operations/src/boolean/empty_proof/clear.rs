@@ -22,6 +22,12 @@
 //! segment's crossings with the boundary, itself proven clear of everything
 //! it does not cross.
 //!
+//! That last charge is a fixed multiple of the measured distance, so it is
+//! made only where the carriers are certified to cross steeply enough for it
+//! along the whole of every edge and at every vertex, or to run on smoothly
+//! through it (see `separation::junction`). A solid with any other corner,
+//! or with a spline face, whose corners nothing certifies, is not read.
+//!
 //! The proof reads nothing of the boolean's sections, so it holds whatever
 //! the section handling left out. Operands that touch, or come within those
 //! tolerances, are never read as clear.

@@ -13,6 +13,8 @@ pub(super) use contact::{fills_a_gap, inside_convex_tool};
 #[cfg(not(target_arch = "wasm32"))]
 mod facets;
 #[cfg(not(target_arch = "wasm32"))]
+pub(super) mod junction;
+#[cfg(not(target_arch = "wasm32"))]
 mod material;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use material::{
@@ -174,6 +176,22 @@ pub(super) fn face_deviation(
     edges_deviation(topo, &edges, surface, uses)
 }
 
+/// How far a straight edge between two points of a wall about an axis may
+/// sink into it: nothing along a ruling. Seen along the axis from the
+/// farther end the edge reaches at least as far out as its chord does.
+fn sagitta(o: Point3, k: Vec3, [p, q]: [Point3; 2]) -> Option<f64> {
+    let k = k.normalize().ok()?;
+    let out = |p: Point3| k.cross((p - o).cross(k));
+    let (a, b) = (out(p), out(q));
+    let (near, far) = (a.length().min(b.length()), a.length().max(b.length()));
+    let turned = a
+        .normalize()
+        .and_then(|a| Ok((a - b.normalize()?).length_squared()))
+        .unwrap_or(f64::INFINITY);
+    let sunk = (2.0 * near).min(0.25 * far * turned);
+    sunk.is_finite().then_some(sunk)
+}
+
 /// [`face_deviation`] of some of a face's edges, on a plane, cylinder or
 /// cone.
 pub(super) fn edges_deviation(
@@ -194,6 +212,15 @@ pub(super) fn edges_deviation(
         }
         FaceSurface::Cylinder(_)
         | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => None,
+    };
+    // The axis a cylinder or cone wall runs about.
+    let about = match surface {
+        FaceSurface::Cylinder(c) => Some((c.origin(), c.axis())),
+        FaceSurface::Cone(c) => Some((c.apex(), c.axis())),
+        FaceSurface::Plane { .. }
         | FaceSurface::Sphere(_)
         | FaceSurface::Torus(_)
         | FaceSurface::Nurbs(_) => None,
@@ -221,6 +248,19 @@ pub(super) fn edges_deviation(
                 // Vertices alone cannot bound a curved rim's departure
                 // from its wall between anchors.
                 return None;
+            }
+            if let (EdgeCurve::Line, Some((o, k))) = (edge.curve(), about) {
+                let ends = [
+                    topo.vertex(edge.start()).ok()?.point(),
+                    topo.vertex(edge.end()).ok()?.point(),
+                ];
+                let off = distance_to_carrier(surface, ends[0])?
+                    .max(distance_to_carrier(surface, ends[1])?);
+                let size = magnitude(ends[0]).max(magnitude(ends[1]));
+                widen(
+                    &mut deviation,
+                    sagitta(o, k, ends)? + off + ROUNDING * (size + scale),
+                )?;
             }
             if let EdgeCurve::Circle(c) = edge.curve() {
                 // A seam vertex can agree exactly even if the opposite

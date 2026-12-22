@@ -667,6 +667,23 @@ pub(in crate::boolean) fn cone_face_reaches_apex(
     turns.abs() >= 1e-6
 }
 
+/// How much farther than its atoms' hull and `measured` the corners of a
+/// solid's own carriers may reach, which its stored edges do not show where
+/// a wall meets a plane or another wall at an angle; `None` when nothing
+/// bounds it (see [`junction`](super::junction)).
+///
+/// A boundary off its carriers by rounding alone (a few units in the last
+/// place past what [`Hull::measured`] charges every reading), as every exact
+/// body's is, is charged none of it: the rounding a certificate allows is
+/// for that. Of spheres and tori the hull holds the whole carrier, and with
+/// it their corners.
+fn corners(topo: &Topology, solid: SolidId, hull: &Hull) -> Option<f64> {
+    if hull.measured <= 1.25 * ROUNDING * hull.world {
+        return Some(0.0);
+    }
+    super::junction::charge_walls(topo, solid, 2.0 * hull.extent(hull.middle()))
+}
+
 /// Whether `a` and `b` are certified apart by more than `margin` (the
 /// caller's linear tolerance) plus both operands' boundary uncertainty, so
 /// their regularized intersection is empty. Never for operands that touch
@@ -684,14 +701,22 @@ pub(in crate::boolean) fn interiors_disjoint(
         return false;
     };
     let clearance = margin + hull_a.uncertainty + hull_b.uncertainty;
-    if !clearance.is_finite() {
-        return false;
-    }
-    separated_by_a_plane(&hull_a, &hull_b, clearance)
-        || [(a, &hull_b), (b, &hull_a)]
+    clearance.is_finite() && holds_apart(topo, [(a, &hull_a), (b, &hull_b)], clearance)
+}
+
+/// Whether a plane, a torus's hole or a spherical cavity holds the operands
+/// apart by more than `clearance`.
+fn holds_apart(
+    topo: &Topology,
+    [(a, hull_a), (b, hull_b)]: [(SolidId, &Hull); 2],
+    clearance: f64,
+) -> bool {
+    let ways = [(a, hull_b), (b, hull_a)];
+    separated_by_a_plane(hull_a, hull_b, clearance)
+        || ways
             .into_iter()
             .any(|(body, other)| clear_of_torus(topo, body, other, clearance))
-        || [(a, &hull_b), (b, &hull_a)]
+        || ways
             .into_iter()
             .any(|(body, other)| inside_a_spherical_cavity(topo, body, other, clearance))
 }
@@ -704,11 +729,12 @@ pub(in crate::boolean) fn interiors_disjoint(
 /// interiors. The rounding allowed is `ROUNDING` times the configuration's
 /// extent and its distance from the world origin, which bounds how far
 /// placing the operands rounded a contact into them. The stored boundaries
-/// are charged their measured deviation from their carriers, but not the
-/// tolerances their entities state: a stated tolerance permits a contact to
-/// be read within it, it does not move the carriers. Shared material past
-/// the rounding allowed, which is at most `envelope` (a slab `5e-9` deep
-/// on a unit part at the origin, a ball sunk `1e-6` into a box), is never
+/// are charged their measured deviation from their carriers, and what the
+/// [`corners`] of those add to it, but not the tolerances their entities
+/// state: a stated tolerance permits a contact to be read within it, it does
+/// not move the carriers. Shared material past the rounding allowed, which
+/// is at most `envelope` (a slab `5e-9` deep on a unit part at the origin, a
+/// ball sunk `1e-6` into a box), is never
 /// certified, and nothing is where the rounding allowed passes
 /// `envelope` (a configuration so far from the origin that its coordinates'
 /// spacing hides material the caller's tolerance must see).
@@ -734,13 +760,15 @@ pub(in crate::boolean) fn interiors_meet_within_rounding(
     if !(clearance.is_finite() && permitted <= envelope) {
         return false;
     }
-    separated_by_a_plane(&hull_a, &hull_b, clearance)
-        || [(a, &hull_b), (b, &hull_a)]
-            .into_iter()
-            .any(|(body, other)| clear_of_torus(topo, body, other, clearance))
-        || [(a, &hull_b), (b, &hull_a)]
-            .into_iter()
-            .any(|(body, other)| inside_a_spherical_cavity(topo, body, other, clearance))
+    let pair = [(a, &hull_a), (b, &hull_b)];
+    // The corners last: most operands are not apart to begin with.
+    holds_apart(topo, pair, clearance)
+        && corners(topo, a, &hull_a)
+            .zip(corners(topo, b, &hull_b))
+            .is_some_and(|(in_a, in_b)| {
+                let more = in_a + in_b;
+                more <= 0.0 || holds_apart(topo, pair, clearance + more)
+            })
 }
 
 /// Whether `a` is certified to lie inside `b`, but for the rounding of the
@@ -749,9 +777,9 @@ pub(in crate::boolean) fn interiors_meet_within_rounding(
 /// (within the rounding and its measured deviation), so its material is
 /// exactly the intersection of those half-spaces. A closed solid whose
 /// boundary lies in that convex set and on its planes is the whole set.
-/// `a`'s hull, widened by its measured deviation, must then reach past no
-/// plane by more than the rounding, and that rounding must stay within
-/// `envelope`. A ball touching a box face from inside is certified; one
+/// `a`'s hull, widened by its measured deviation and the [`corners`] of its
+/// carriers, must then reach past no plane by more than the rounding, and
+/// that rounding must stay within `envelope`. A ball touching a box face from inside is certified; one
 /// poking `5e-9` out of it is not, nor a box poking `1e-6` out of another
 /// `10¹⁰` from the origin, where the rounding passes the envelope.
 pub(in crate::boolean) fn inside_within_rounding(
@@ -803,6 +831,9 @@ pub(in crate::boolean) fn inside_within_rounding(
     if planes.is_empty() || !(rounding.is_finite() && 2.0 * rounding <= envelope) {
         return false;
     }
+    let Some(corners) = corners(topo, a, &hull_a) else {
+        return false;
+    };
     let origin = Point3::new(0.0, 0.0, 0.0);
     planes.into_iter().all(|(n, d)| {
         let length = n.length();
@@ -825,7 +856,7 @@ pub(in crate::boolean) fn inside_within_rounding(
             return false;
         }
         let past = (hull_a.support(n, o) - c) / length;
-        past.is_finite() && past + hull_a.measured <= reach / length
+        past.is_finite() && past + hull_a.measured + corners <= reach / length
     })
 }
 

@@ -26,6 +26,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use remus_math::context::{CancellationToken, FallbackPolicy, OperationContext};
 use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
+use remus_math::surfaces::{SphericalSurface, ToroidalSurface};
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::OperationsError;
 use remus_operations::boolean::{
@@ -33,16 +34,21 @@ use remus_operations::boolean::{
     boolean_with_entity_evolution, boolean_with_evolution,
 };
 use remus_operations::exact_sweep::{ExactSweepOptions, sweep_exact, sweep_exact_with_options};
+use remus_operations::heal::convert_to_bspline;
 use remus_operations::helix::helical_sweep_in_place;
 use remus_operations::journal_ops::boolean_journaled;
 use remus_operations::measure::solid_volume;
 use remus_operations::primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
 use remus_operations::revolve::revolve;
 use remus_operations::transform::transform_solid;
+use remus_operations::validate::validate_solid;
 use remus_topology::builder::{make_circle_edge, make_line_edge, make_planar_face};
 use remus_topology::compound::Compound;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
+use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::{Face, FaceId, FaceSurface};
+use remus_topology::shell::Shell;
+use remus_topology::solid::Solid;
 use remus_topology::topology::live_state;
 use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
@@ -306,7 +312,8 @@ const INTERLEAVED: [Family; 5] = [
         "rod in a coil",
         BooleanOp::Intersect,
         rod_in_a_coil,
-        true,
+        // Nothing certifies the corners of a fitted wall.
+        false,
         false,
     ),
     family(
@@ -365,7 +372,7 @@ const INSCRIBED: [Family; 6] = [
 
 const SWEPT_BLANKS: [Family; 2] = [
     family("hook in a box", BooleanOp::Cut, hook_in_a_box, true, false),
-    family("twisted bar", BooleanOp::Cut, twisted_bar, true, false),
+    family("twisted bar", BooleanOp::Cut, twisted_bar, false, false),
 ];
 
 /// Seeded numbers (SplitMix64).
@@ -484,34 +491,47 @@ fn placed(family: &Family, s: f64, gap: f64, by: &Mat4) -> (Topology, SolidId, S
     (topo, a, b)
 }
 
+/// Families the exact engine takes seconds over.
+const SLOW: [&str; 2] = ["rod in a hook", "hook in a box"];
+
 /// Clear pairs and contacts come back empty at three scales, as built,
 /// turned, and turned a long way out; intersections in either order, a cut
 /// the other way round never.
-fn assert_empty(families: &[Family]) {
+fn assert_empty(families: Vec<&'static Family>) {
     let mut wrong = Vec::new();
     for family in families {
         let mut rng = Rng(7);
-        for s in [0.1, 1.0, 10.0] {
-            for out in [0.0, 20.0 * s, 3e4] {
+        // Slow ones meet every size and every placement once, clear of the
+        // other operand and one of them the other way round; the rest every
+        // size at every placement.
+        let slow = SLOW.contains(&family.name);
+        for (i, s) in [0.1, 1.0, 10.0].into_iter().enumerate() {
+            for (j, out) in [0.0, 20.0 * s, 3e4].into_iter().enumerate() {
+                if slow && i + j != 2 {
+                    continue;
+                }
                 let by = if out > 0.0 {
                     rng.motion(out)
                 } else {
                     Mat4::identity()
                 };
                 for (gap, proven) in [(0.05 * s, family.clear), (0.0, family.contact)] {
+                    if slow && !proven {
+                        continue;
+                    }
                     let label = format!("{} at {s}, gap {gap}, {out} out", family.name);
                     let (mut topo, a, b) = placed(family, s, gap, &by);
                     let forward = plain(&mut topo, family.op, a, b);
-                    let back = plain(&mut topo, family.op, b, a);
+                    let back = (!slow || i == 1).then(|| plain(&mut topo, family.op, b, a));
                     let proven = proven && (gap > 0.0 || out < 1e4);
                     if forward == Answer::Built || (proven && forward != Answer::Empty) {
                         let why = refusal(&mut topo, family.op, a, b);
                         wrong.push(format!("{label}: {forward:?} {why}"));
                     }
-                    if family.op == BooleanOp::Intersect && forward != back {
+                    if family.op == BooleanOp::Intersect && back.is_some_and(|b| b != forward) {
                         wrong.push(format!("{label}: {forward:?}, swapped {back:?}"));
                     }
-                    if family.op == BooleanOp::Cut && back == Answer::Empty {
+                    if family.op == BooleanOp::Cut && back == Some(Answer::Empty) {
                         wrong.push(format!("{label}: the tool less the blank reads empty"));
                     }
                 }
@@ -523,22 +543,22 @@ fn assert_empty(families: &[Family]) {
 
 #[test]
 fn interleaved_operands_share_nothing() {
-    assert_empty(&INTERLEAVED);
+    assert_empty(all_but_fitted(&INTERLEAVED));
 }
 
 #[test]
 fn loose_and_fitted_keys_share_nothing() {
-    assert_empty(&LOOSE);
+    assert_empty(all_but_fitted(&LOOSE));
 }
 
 #[test]
 fn inscribed_blanks_are_cut_away() {
-    assert_empty(&INSCRIBED);
+    assert_empty(all_but_fitted(&INSCRIBED));
 }
 
 #[test]
 fn swept_blanks_are_cut_away() {
-    assert_empty(&SWEPT_BLANKS);
+    assert_empty(all_but_fitted(&SWEPT_BLANKS));
 }
 
 /// Every route reads a clear pair, and a contact it can prove, alike, and
@@ -570,6 +590,18 @@ fn every_route_reads_the_empty_result() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Operands with flat spline faces run on a flattened copy, whose empty
+/// result comes back as the empty solid.
+#[test]
+fn flat_spline_faces_leave_an_empty_result_empty() {
+    let key = &LOOSE[0];
+    let (mut topo, body, plug) = placed(key, 1.0, 0.05, &Mat4::identity());
+    convert_to_bspline(&mut topo, body).unwrap();
+    for (a, b) in [(body, plug), (plug, body)] {
+        assert_eq!(plain(&mut topo, key.op, a, b), Answer::Empty);
+    }
 }
 
 /// A boolean cancelled before its proof reports the cancellation, not an
@@ -615,8 +647,7 @@ impl Tally {
 
 const SIZES: [f64; 7] = [1e-3, 1e-2, 0.1, 1.0, 10.0, 100.0, 1e3];
 
-/// Pairs that share between `1e-9` and `1e-3` of material, at any size from
-/// a
+/// Pairs that share between `1e-9` and `1e-3` of material, at any size from a
 /// thousandth to a thousand, turned and up to `1e6` out, never read as
 /// empty; the same pairs that far apart are never built.
 fn sweep(families: &[&Family], seed: u64, count: usize, sizes: &[f64]) {
@@ -645,7 +676,7 @@ fn sweep(families: &[&Family], seed: u64, count: usize, sizes: &[f64]) {
             let back = plain(&mut topo, family.op, b, a);
             shared.count(back);
             let mut answers = vec![("plain", forward), ("swapped", back)];
-            if i % 4 == 0 {
+            if i % 4 == 3 {
                 answers.extend(routes(&mut topo, family.op, a, b));
             }
             // Before it runs the exact engine, the plain route takes a ball
@@ -673,8 +704,9 @@ fn sweep(families: &[&Family], seed: u64, count: usize, sizes: &[f64]) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The families the exact engine takes seconds over at a thousandth of the
-/// size, to march their fitted walls: the sweeps leave that size to the soak.
+/// The families with fitted walls, whose corners nothing certifies: they are
+/// refused however clear they are. The exact engine takes seconds over each,
+/// so only the soak sweeps them.
 fn fitted() -> [&'static Family; 2] {
     [&INTERLEAVED[2], &SWEPT_BLANKS[1]]
 }
@@ -689,7 +721,12 @@ fn all_but_fitted(families: &'static [Family]) -> Vec<&'static Family> {
 
 #[test]
 fn shared_slivers_of_interleaved_operands_are_never_empty() {
-    sweep(&all_but_fitted(&INTERLEAVED), 101, 24, &SIZES);
+    sweep(&all_but_fitted(&INTERLEAVED)[..2], 101, 12, &SIZES);
+}
+
+#[test]
+fn shared_slivers_of_rings_and_rods_are_never_empty() {
+    sweep(&all_but_fitted(&INTERLEAVED)[2..], 106, 12, &SIZES);
 }
 
 #[test]
@@ -699,17 +736,17 @@ fn shared_slivers_of_keys_are_never_empty() {
 
 #[test]
 fn slivers_past_a_tool_are_never_empty() {
-    sweep(&all_but_fitted(&INSCRIBED), 103, 40, &SIZES);
+    sweep(&all_but_fitted(&INSCRIBED)[..3], 103, 20, &SIZES);
+}
+
+#[test]
+fn slivers_past_a_round_tool_are_never_empty() {
+    sweep(&all_but_fitted(&INSCRIBED)[3..], 107, 40, &SIZES);
 }
 
 #[test]
 fn slivers_of_swept_blanks_are_never_empty() {
     sweep(&all_but_fitted(&SWEPT_BLANKS), 104, 24, &SIZES);
-}
-
-#[test]
-fn slivers_of_fitted_walls_are_never_empty() {
-    sweep(&fitted(), 105, 4, &SIZES[3..6]);
 }
 
 /// The sweeps above from further seeds; `EMPTY_SWEEP_SEED` and
@@ -738,4 +775,371 @@ fn slivers_soak() {
         }
         scope.spawn(|| sweep(&fitted(), seed * 1_000 + 500, count.div_ceil(20), &SIZES));
     });
+}
+
+/// State a tolerance of `1e-5` for every edge and vertex of `solid`, and move
+/// its one planar face facing along `facing` out by `by`: the carriers' own
+/// corner leaves the stored edge by `by` over the sine of their angle.
+fn displaced(topo: &mut Topology, solid: SolidId, facing: Vec3, by: f64) {
+    for vertex in solid_vertices(topo, solid).unwrap() {
+        topo.vertex_mut(vertex)
+            .unwrap()
+            .set_tolerance(1e-5)
+            .unwrap();
+    }
+    for edge in solid_edges(topo, solid).unwrap() {
+        topo.edge_mut(edge)
+            .unwrap()
+            .set_tolerance(Some(1e-5))
+            .unwrap();
+    }
+    let mut moved = 0;
+    for face in solid_faces(topo, solid).unwrap() {
+        let data = topo.face(face).unwrap();
+        let FaceSurface::Plane { normal, d } = *data.surface() else {
+            continue;
+        };
+        let sense = if data.is_reversed() { -1.0 } else { 1.0 };
+        if (normal * sense).dot(facing) > 1.0 - 1e-6 {
+            let surface = FaceSurface::Plane {
+                normal,
+                d: d + sense * by,
+            };
+            topo.face_mut(face).unwrap().set_surface(surface);
+            moved += 1;
+        }
+    }
+    assert_eq!(moved, 1, "one face faces along {facing:?}");
+}
+
+/// A cone so flat that its base plane, stored `5e-6` off the rim, meets the
+/// wall `0.01` farther out: past the tool, which holds every stored edge.
+#[test]
+fn a_flat_cones_own_corner_is_not_cut_away() {
+    let mut topo = Topology::new();
+    let blank = make_cone(&mut topo, 2.0, 0.0, 0.001).unwrap();
+    displaced(&mut topo, blank, -Z, 5e-6);
+    let report = remus_operations::validate::validate_solid(&topo, blank).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    let tool = make_cylinder(&mut topo, 2.001, 1.0).unwrap();
+    shifted(&mut topo, tool, 0.0, 0.0, -0.5);
+    for (route, answer) in routes(&mut topo, BooleanOp::Cut, blank, tool) {
+        assert_ne!(answer, Answer::Empty, "{route}");
+    }
+}
+
+/// Builds the tool, given the corner's angle, that reaches the given length
+/// past the stored corner.
+type Tool = fn(&mut Topology, f64, f64) -> SolidId;
+
+/// A blank whose planar face, facing along the direction returned, meets a
+/// curved face at the angle given, and a tool that holds its stored edges.
+struct Corner {
+    name: &'static str,
+    blank: fn(&mut Topology, f64) -> (SolidId, Vec3),
+    /// How far the corner moves out when the plane does.
+    gain: fn(f64, f64) -> f64,
+    tool: Tool,
+}
+
+/// A cylinder about the z axis from well below the origin to well above it.
+fn pillar(topo: &mut Topology, radius: f64) -> SolidId {
+    let tool = make_cylinder(topo, radius, 4.0).unwrap();
+    shifted(topo, tool, 0.0, 0.0, -2.0)
+}
+
+/// What a flat cap of a unit radius on a round of radius `r` gains when its
+/// plane moves `by` towards the round's centre.
+fn cap_gain(angle: f64, by: f64) -> f64 {
+    // sqrt(r² - (h - by)²) - 1 with r² - h² = 1, h = r cos.
+    let more = by * (2.0 / angle.tan() - by);
+    more / ((1.0 + more).sqrt() + 1.0)
+}
+
+fn flat_cone(topo: &mut Topology, angle: f64) -> (SolidId, Vec3) {
+    (make_cone(topo, 1.0, 0.0, angle.tan()).unwrap(), -Z)
+}
+
+/// A cylinder's segment two units wide, a unit long.
+fn segment(topo: &mut Topology, angle: f64) -> (SolidId, Vec3) {
+    let (radius, back) = (1.0 / angle.sin(), 1.0 / angle.tan());
+    let round = arc(topo, p(-back, 0.0, 0.0), radius, -angle, angle);
+    let (start, end) = {
+        let edge = topo.edge(round).unwrap();
+        (edge.start(), edge.end())
+    };
+    let chord = topo.add_edge(Edge::new(end, start, EdgeCurve::Line));
+    let edges = vec![
+        OrientedEdge::new(round, true),
+        OrientedEdge::new(chord, true),
+    ];
+    let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+    let face = topo.add_face(Face::new(
+        wire,
+        vec![],
+        FaceSurface::Plane { normal: Z, d: 0.0 },
+    ));
+    let solid = remus_operations::extrude::extrude(topo, face, Z, 1.0).unwrap();
+    (solid, -X)
+}
+
+/// A half space as a box: `out` is the way out of what it leaves.
+fn beyond(topo: &mut Topology, at: Point3, out: Vec3, size: f64) -> SolidId {
+    let tool = make_box(topo, size, size, size).unwrap();
+    shifted(topo, tool, -0.5 * size, -0.5 * size, 0.0);
+    let tilt = out.x().atan2(out.z());
+    moved(topo, tool, &Mat4::rotation_y(tilt));
+    shifted(topo, tool, at.x(), at.y(), at.z())
+}
+
+/// A unit cylinder under a cap that meets its wall at `angle` at the top.
+fn oblique_rod(topo: &mut Topology, angle: f64) -> (SolidId, Vec3) {
+    let length = 2.0 / angle.tan();
+    let rod = make_cylinder(topo, 1.0, length + 2.0).unwrap();
+    let out = Vec3::new(-angle.cos(), 0.0, angle.sin());
+    let tool = beyond(topo, p(-1.0, 0.0, 1.0), out, 4.0 * (length + 2.0));
+    let solid = boolean(topo, BooleanOp::Cut, rod, tool).unwrap();
+    (solid, out)
+}
+
+/// What a round carrier about the z axis and the plane `z = 0` bound above
+/// it: the plane's face within circles of the radii given, the largest first.
+fn dome(topo: &mut Topology, carrier: FaceSurface, radii: &[f64]) -> (SolidId, Vec3) {
+    let mut wires = [Vec::new(), Vec::new()];
+    for (i, &radius) in radii.iter().enumerate() {
+        let rim = make_circle_edge(topo, p(0.0, 0.0, 0.0), Z, radius, 1e-7).unwrap();
+        // Round the dome's outward normal with the material on the left, and
+        // the other way round the plane's.
+        for (wires, ahead) in wires.iter_mut().zip([i == 0, i != 0]) {
+            let wire = Wire::new(vec![OrientedEdge::new(rim, ahead)], true).unwrap();
+            wires.push(topo.add_wire(wire));
+        }
+    }
+    let plane = FaceSurface::Plane { normal: -Z, d: 0.0 };
+    let faces = wires
+        .into_iter()
+        .zip([carrier, plane])
+        .map(|(wires, surface)| topo.add_face(Face::new(wires[0], wires[1..].to_vec(), surface)))
+        .collect();
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    let solid = topo.add_solid(Solid::new(shell, vec![]));
+    let report = validate_solid(topo, solid).unwrap();
+    assert!(report.is_valid(), "{:?}", report.issues);
+    (solid, -Z)
+}
+
+/// The cap of a ball over a plane.
+fn ball_cap(topo: &mut Topology, angle: f64) -> (SolidId, Vec3) {
+    let center = p(0.0, 0.0, -1.0 / angle.tan());
+    let ball = SphericalSurface::new(center, 1.0 / angle.sin()).unwrap();
+    dome(topo, FaceSurface::Sphere(ball), &[1.0])
+}
+
+/// How far out the ring's core runs, in tube radii.
+const RING: f64 = 3.0;
+
+/// The top of a ring over a plane: two rims, a unit either side of the core.
+fn ring_cap(topo: &mut Topology, angle: f64) -> (SolidId, Vec3) {
+    let (tube, center) = (1.0 / angle.sin(), p(0.0, 0.0, -1.0 / angle.tan()));
+    let ring = ToroidalSurface::new(center, RING * tube, tube).unwrap();
+    let radii = [RING * tube + 1.0, RING * tube - 1.0];
+    dome(topo, FaceSurface::Torus(ring), &radii)
+}
+
+const CORNERS: [Corner; 5] = [
+    Corner {
+        name: "cone and plane",
+        blank: flat_cone,
+        gain: |angle, by| by / angle.tan(),
+        tool: |topo, _, past| pillar(topo, 1.0 + past),
+    },
+    Corner {
+        name: "cylinder and plane along a ruling",
+        blank: segment,
+        gain: cap_gain,
+        tool: |topo, _, past| {
+            let tool = make_box(topo, 4.0, 2.0 + 2.0 * past, 4.0).unwrap();
+            shifted(topo, tool, -2.0, -1.0 - past, -2.0)
+        },
+    },
+    Corner {
+        name: "cylinder and oblique plane",
+        blank: oblique_rod,
+        gain: |angle, by| by / angle.sin(),
+        tool: |topo, angle, past| {
+            // Notched: a box is read by the shortcuts for convex operands,
+            // before any proof, on some routes.
+            let height = 2.0 + 2.0 / angle.tan() + past;
+            let block = make_box(topo, 6.0, 4.0, height).unwrap();
+            let notch = make_box(topo, 1.0, 1.0, 1.0).unwrap();
+            shifted(topo, notch, 5.0, 1.5, 0.5);
+            let tool = boolean(topo, BooleanOp::Cut, block, notch).unwrap();
+            shifted(topo, tool, -2.0, -2.0, -1.0)
+        },
+    },
+    Corner {
+        name: "sphere and plane",
+        blank: ball_cap,
+        gain: cap_gain,
+        tool: |topo, _, past| pillar(topo, 1.0 + past),
+    },
+    Corner {
+        name: "torus and plane",
+        blank: ring_cap,
+        gain: cap_gain,
+        tool: |topo, angle, past| pillar(topo, RING / angle.sin() + 1.0 + past),
+    },
+];
+
+/// Curved and planar faces that meet at anything from `1e-4` to half a
+/// radian, the plane stored up to the stated tolerance off their edge: the
+/// tool holds every stored edge, and never reads as holding the blank while
+/// the carriers' own corner stands out of it.
+fn never_empty_past_a_tool(corner: &Corner) {
+    never_empty(corner, BooleanOp::Cut, corner.tool);
+}
+
+fn never_empty(corner: &Corner, op: BooleanOp, tool: Tool) {
+    let mut wrong = Vec::new();
+    let mut asked = 0;
+    for step in 0..10 {
+        let angle = 1e-4 * 5000.0_f64.powf(f64::from(step) / 9.0);
+        for by in [1e-7, 1e-6, 1e-5] {
+            let mut topo = Topology::new();
+            let (blank, facing) = (corner.blank)(&mut topo, angle);
+            displaced(&mut topo, blank, facing, by);
+            let gain = (corner.gain)(angle, by);
+            for share in [0.9, 0.2] {
+                // Past the tool by more than the linear tolerance.
+                if share * gain <= 1.5e-7 {
+                    continue;
+                }
+                let tool = tool(&mut topo, angle, (1.0 - share) * gain);
+                let entities = boolean_with_entity_evolution(&mut topo, op, blank, tool);
+                let entities = answer(&topo, entities.map(|r| r.0));
+                let plain = plain(&mut topo, op, blank, tool);
+                for (route, answer) in [("plain", plain), ("entity history", entities)] {
+                    asked += 1;
+                    if answer == Answer::Empty {
+                        wrong.push(format!(
+                            "{} at {angle:.1e}, {by:.0e} off, {:.1e} out: {route}",
+                            corner.name,
+                            share * gain
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(asked > 100, "{asked}");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A slab with a hole of the shape of the corner's tool.
+fn holed(topo: &mut Topology, tool: SolidId) -> SolidId {
+    let slab = make_box(topo, 10.0, 10.0, 3.0).unwrap();
+    shifted(topo, slab, -5.0, -5.0, -1.5);
+    boolean(topo, BooleanOp::Cut, slab, tool).unwrap()
+}
+
+/// The same corners in a hole, whose wall the carriers' own corner enters.
+#[test]
+fn corners_in_a_hole_are_never_empty() {
+    let round: Tool = |topo, angle, past| {
+        let tool = (CORNERS[0].tool)(topo, angle, past);
+        holed(topo, tool)
+    };
+    let square: Tool = |topo, angle, past| {
+        let tool = (CORNERS[1].tool)(topo, angle, past);
+        holed(topo, tool)
+    };
+    for (corner, hole) in CORNERS.iter().zip([round, square]) {
+        never_empty(corner, BooleanOp::Intersect, hole);
+        let mut topo = Topology::new();
+        let (blank, facing) = (corner.blank)(&mut topo, 0.5);
+        displaced(&mut topo, blank, facing, 1e-6);
+        let hole = hole(&mut topo, 0.5, 0.05);
+        let read = plain(&mut topo, BooleanOp::Intersect, blank, hole);
+        assert_eq!(read, Answer::Empty, "{}", corner.name);
+    }
+}
+
+#[test]
+fn corners_of_cones_past_a_tool_are_never_empty() {
+    never_empty_past_a_tool(&CORNERS[0]);
+}
+
+#[test]
+fn corners_of_cylinders_along_a_ruling_past_a_tool_are_never_empty() {
+    never_empty_past_a_tool(&CORNERS[1]);
+}
+
+#[test]
+fn corners_of_cylinders_under_an_oblique_plane_past_a_tool_are_never_empty() {
+    never_empty_past_a_tool(&CORNERS[2]);
+}
+
+#[test]
+fn corners_of_balls_past_a_tool_are_never_empty() {
+    never_empty_past_a_tool(&CORNERS[3]);
+}
+
+#[test]
+fn corners_of_rings_past_a_tool_are_never_empty() {
+    never_empty_past_a_tool(&CORNERS[4]);
+}
+
+/// The same corners at half a radian, their plane as far off, in a tool well
+/// clear of them: still cut away, but for the round carriers, which are read
+/// whole.
+#[test]
+fn certified_corners_are_cut_away() {
+    for corner in &CORNERS[..3] {
+        for by in [0.0, 1e-6, 1e-5] {
+            let mut topo = Topology::new();
+            let (blank, facing) = (corner.blank)(&mut topo, 0.5);
+            displaced(&mut topo, blank, facing, by);
+            let tool = (corner.tool)(&mut topo, 0.5, 0.05);
+            let read = plain(&mut topo, BooleanOp::Cut, blank, tool);
+            assert_eq!(read, Answer::Empty, "{}, {by} off", corner.name);
+        }
+    }
+}
+
+/// A flat cone against planes, whose certificates read hulls of the stored
+/// boundary: a box that ends, or starts, between its stored rim and its
+/// carriers' own. Asked of the entity route, which reads no shortcut for
+/// convex operands before the proof.
+#[test]
+fn a_flat_cones_own_corner_is_not_read_past_a_plane() {
+    let mut wrong = Vec::new();
+    for height in [2e-5, 2e-4, 2e-3, 2e-2, 0.2] {
+        for by in [6e-10, 5e-9, 1e-7, 1e-6, 1e-5] {
+            for share in [0.9, 0.5] {
+                let gain = 2.0 * by / height;
+                let past = (1.0 - share) * gain;
+                if share * gain <= 1.5e-7 {
+                    continue;
+                }
+                let mut topo = Topology::new();
+                let blank = make_cone(&mut topo, 2.0, 0.0, height).unwrap();
+                displaced(&mut topo, blank, -Z, by);
+                let r = 2.0 + past;
+                let around = make_box(&mut topo, 2.0 * r, 2.0 * r, 1.0).unwrap();
+                shifted(&mut topo, around, -r, -r, -0.5);
+                let beside = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+                shifted(&mut topo, beside, r, -0.5, -0.5);
+                for (op, tool) in [(BooleanOp::Cut, around), (BooleanOp::Intersect, beside)] {
+                    let read = boolean_with_entity_evolution(&mut topo, op, blank, tool);
+                    if answer(&topo, read.map(|r| r.0)) == Answer::Empty {
+                        wrong.push(format!(
+                            "{op:?} at {height}, {by:.0e} off, {:.1e} shared",
+                            share * gain
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

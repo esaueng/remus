@@ -6,23 +6,22 @@
 //! vertex of the part, so the hulls round with the part's size and only the
 //! shift itself with its distance from the origin.
 
-use remus_math::compact_sort::CompactSort;
 use remus_math::det_hash::DetHashMap;
-use remus_math::nurbs::projection::project_point_to_surface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::edge::{EdgeCurve, EdgeId};
+use remus_topology::edge::EdgeId;
 use remus_topology::explorer::{face_edges, solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::VertexId;
 
+use crate::boolean::separation::junction::{self, JUNCTION, SMOOTH, edge_deviation};
 use crate::boolean::separation::{
-    PlaneUse, ROUNDING, across, cone_face_reaches_apex, distance_to_carrier, edges_deviation,
-    face_deviation, magnitude, plane_junctions,
+    PlaneUse, ROUNDING, cone_face_reaches_apex, distance_to_carrier, face_deviation, magnitude,
+    plane_junctions,
 };
 use crate::distance::exact_trim::{
-    Budget, FaceContext, Frame, Patch, Piece, edge_pieces, homogeneous, projected, surface_patches,
+    Budget, FaceContext, Frame, Piece, edge_pieces, homogeneous, projected,
 };
 
 use super::cover::{Rim, cover};
@@ -33,12 +32,6 @@ const MAX_PIECES: usize = 1 << 14;
 /// Rounding of the local coordinates, relative to the operand's extent: far
 /// more than the few hundred roundings any of them takes.
 const PAD: f64 = 1e-12;
-/// How many times farther than either is off their common edge the corner of
-/// two carriers may lie: by both over the sine of their angle, so this holds
-/// down to 7 degrees. Corners of planes alone are read exactly.
-pub(super) const JUNCTION: f64 = 16.0;
-/// The most two planes may be turned to run on as one.
-const SAME_PLANE: f64 = 1e-8;
 /// Directions and points tried to decide a side.
 const MAX_DIRECTIONS: usize = 12;
 const SPREAD_DIRECTIONS: usize = 96;
@@ -54,150 +47,9 @@ impl Carriers<'_> {
     /// No less than the distance from a local point to one point of the
     /// carrier.
     pub(super) fn distance(&self, carrier: usize, local: Point3) -> Option<f64> {
-        let surface = *self.surfaces.get(carrier)?;
         let p = self.origin + (local - Point3::new(0.0, 0.0, 0.0));
-        let distance = if let FaceSurface::Nurbs(surface) = surface {
-            let foot = project_point_to_surface(surface, p, 1e-12).ok()?;
-            // Wherever the projection stopped, it is a point of the surface.
-            (surface.evaluate(foot.u, foot.v) - p).length()
-        } else {
-            distance_to_carrier(surface, p)?
-        };
+        let distance = distance_to_carrier(self.surfaces.get(carrier)?, p)?;
         let bound = distance + ROUNDING * magnitude(p);
-        bound.is_finite().then_some(bound)
-    }
-}
-
-/// How far a circle lies from a sphere or torus at most, when it is one of
-/// the torus's parallels or meridians; `None` for any other edge.
-fn circle_deviation(surface: &FaceSurface, curve: &EdgeCurve) -> Option<f64> {
-    let EdgeCurve::Circle(circle) = curve else {
-        return None;
-    };
-    let (c, n, r) = (circle.center(), circle.normal(), circle.radius());
-    let bound = match surface {
-        FaceSurface::Sphere(sphere) => {
-            let d = c - sphere.center();
-            let square = d.length_squared() + r * r;
-            let swing = 2.0 * r * across(d, n);
-            let off = |s: f64| (s.max(0.0).sqrt() - sphere.radius()).abs();
-            off(square - swing).max(off(square + swing))
-        }
-        FaceSurface::Torus(torus) => {
-            let k = torus.z_axis().normalize().ok()?;
-            let n = n.normalize().ok()?;
-            let d = c - torus.center();
-            let (major, minor) = (torus.major_radius(), torus.minor_radius());
-            let height = d.dot(k);
-            let radial = d - k * height;
-            // Turned square to the axis and centred on it, a parallel.
-            let parallel =
-                across(d, k) + 2.0 * r * across(n, k) + ((r - major).hypot(height) - minor).abs();
-            // Centred on the core circle and turned across it, a meridian.
-            let meridian = radial.normalize().map_or(f64::INFINITY, |out| {
-                (radial.length() - major).hypot(height)
-                    + 2.0 * r * across(n, k.cross(out))
-                    + (r - minor).abs()
-            });
-            let bound = parallel.min(meridian);
-            // Anything else is measured piece by piece.
-            if bound > 1e-3 * minor {
-                return None;
-            }
-            bound
-        }
-        FaceSurface::Plane { .. }
-        | FaceSurface::Cylinder(_)
-        | FaceSurface::Cone(_)
-        | FaceSurface::Nurbs(_) => return None,
-    };
-    let scale = ROUNDING * (magnitude(c) + r);
-    // Rounding of a square root near zero is that of its square's root; a
-    // sphere's circle stays a radius away from it.
-    bound.is_finite().then_some(bound + 4.0 * scale)
-}
-
-/// The curves a NURBS carrier's patches end on, to find the edges that are
-/// such curves: a swept wall's rails and end sections are.
-struct Borders {
-    /// Each curve both ways round, in order of its first point's `x`.
-    curves: Vec<Piece>,
-}
-
-/// The most two control points of one curve may lie apart, and how much
-/// their weights' ratio may change along it.
-const SAME_POINT: f64 = 1e-7;
-const SAME_WEIGHT: f64 = 1e-12;
-
-impl Borders {
-    fn of(net: &[Patch]) -> Self {
-        let mut curves = Vec::new();
-        for patch in net {
-            let column = |j: usize| patch.iter().map(|row| row[j]).collect::<Piece>();
-            let (Some(first), Some(last)) = (patch.first(), patch.last()) else {
-                continue;
-            };
-            for curve in [
-                first.clone(),
-                last.clone(),
-                column(0),
-                column(first.len() - 1),
-            ] {
-                curves.push(curve.iter().rev().copied().collect());
-                curves.push(curve);
-            }
-        }
-        curves.compact_sort_by(|a: &Piece, b: &Piece| {
-            projected(a[0]).x().total_cmp(&projected(b[0]).x())
-        });
-        Self { curves }
-    }
-
-    /// How far an edge lies from the carrier at most, when each of its
-    /// pieces is one of the curves: same degree, weights in one ratio, and
-    /// control points close together.
-    ///
-    /// With equal weights two rational curves differ at each parameter by a
-    /// weighted mean of their control points' differences. Weights off by a
-    /// share `s` move such a mean by no more than `2 s / (1 - s)` of the
-    /// control points' spread.
-    fn deviation(&self, pieces: &[Piece]) -> Option<f64> {
-        let mut most = 0.0_f64;
-        for piece in pieces {
-            let first = projected(*piece.first()?);
-            let from = self
-                .curves
-                .partition_point(|c| projected(c[0]).x() < first.x() - SAME_POINT);
-            let near = self.curves[from..]
-                .iter()
-                .take_while(|c| projected(c[0]).x() <= first.x() + SAME_POINT)
-                .filter_map(|c| Self::between(piece, c))
-                .fold(f64::INFINITY, f64::min);
-            if near > SAME_POINT {
-                return None;
-            }
-            most = most.max(near);
-        }
-        Some(most)
-    }
-
-    fn between(a: &Piece, b: &Piece) -> Option<f64> {
-        if a.len() != b.len() {
-            return None;
-        }
-        let ratio = b[0][3] / a[0][3];
-        let first = projected(a[0]);
-        let (mut apart, mut spread) = (0.0_f64, 0.0_f64);
-        for (&p, &q) in a.iter().zip(b) {
-            let steady = (q[3] / (p[3] * ratio) - 1.0).abs() <= SAME_WEIGHT;
-            if !(p[3] > 0.0 && q[3] > 0.0 && steady) {
-                return None;
-            }
-            let (p, q) = (projected(p), projected(q));
-            apart = apart.max((p - q).length());
-            spread = spread.max((p - first).length());
-        }
-        let bound = apart + 8.0 * SAME_WEIGHT * spread;
         bound.is_finite().then_some(bound)
     }
 }
@@ -231,6 +83,12 @@ impl<'a> Body<'a> {
         let faces = solid_faces(topo, solid).ok()?;
         if faces.is_empty() || faces.len() > MAX_PIECES {
             return None;
+        }
+        // Nothing certifies the corners a fitted carrier makes.
+        for &face in &faces {
+            if matches!(topo.face(face).ok()?.surface(), FaceSurface::Nurbs(_)) {
+                return None;
+            }
         }
         let point = |v: VertexId| Some(frame.local(topo.vertex(v).ok()?.point()));
         let (mut stated, mut measured) = (0.0_f64, 0.0_f64);
@@ -314,27 +172,10 @@ impl<'a> Body<'a> {
             }
             let carrier = body.carriers.surfaces.len();
             body.carriers.surfaces.push(surface);
-            let net = match surface {
-                FaceSurface::Nurbs(surface) => surface_patches(surface, frame)?,
-                FaceSurface::Plane { .. }
-                | FaceSurface::Cylinder(_)
-                | FaceSurface::Cone(_)
-                | FaceSurface::Sphere(_)
-                | FaceSurface::Torus(_) => Vec::new(),
-            };
-            let borders = Borders::of(&net);
             let mut rims = Vec::new();
             for e in edges {
                 let list = pieces.get(&e)?;
-                let deviation = match surface {
-                    FaceSurface::Cylinder(_) | FaceSurface::Cone(_) => {
-                        edges_deviation(topo, &[e], surface, &mut Vec::new())
-                    }
-                    FaceSurface::Nurbs(_) => borders.deviation(list),
-                    FaceSurface::Plane { .. } | FaceSurface::Sphere(_) | FaceSurface::Torus(_) => {
-                        circle_deviation(surface, topo.edge(e).ok()?.curve())
-                    }
-                };
+                let deviation = edge_deviation(topo, e, surface);
                 if let Some(deviation) = deviation {
                     measured = measured.max(deviation);
                 } else {
@@ -367,11 +208,7 @@ impl<'a> Body<'a> {
                 let p = frame.origin + (local - Point3::new(0.0, 0.0, 0.0));
                 remus_check::classify::surface_point_in_face(topo, face, p).ok()
             };
-            let (patches, near_apex) = if matches!(surface, FaceSurface::Nurbs(_)) {
-                (net, 0.0)
-            } else {
-                cover(surface, &rims, holds_apex, frame, &on_face)?
-            };
+            let (patches, near_apex) = cover(surface, &rims, holds_apex, frame, &on_face)?;
             missed = missed.max(near_apex);
             for patch in patches {
                 let node = body.tree.push(patch, None, 0, &body.carriers)?;
@@ -406,7 +243,9 @@ impl<'a> Body<'a> {
         let mut corners = flat_joints_merged(&corners, &outward, 4.0 * extent);
         let mut corner = 0.0;
         plane_junctions(&mut corners, &mut corner)?;
-        let measured = corner.max(JUNCTION * measured);
+        // Curved carriers' corners likewise, where they are certified.
+        let curved = junction::charge(topo, solid, 4.0 * extent)?.moved;
+        let measured = corner.max(curved).max(JUNCTION * measured);
         body.slack = stated + measured + missed + 4.0 * frame.error + PAD * extent;
         // An empty box would hold no point, and read everything outside it.
         if !body.slack.is_finite() || (0..3).any(|k| body.low[k] > body.high[k]) {
@@ -550,7 +389,7 @@ impl<'a> Body<'a> {
 /// The planes at each vertex, those that run on as one through it read as
 /// one, as a swept wall does from a straight run into a bend.
 ///
-/// Turned by no more than [`SAME_PLANE`], and facing out of the solid the
+/// Turned by no more than [`SMOOTH`], and facing out of the solid the
 /// same way, such planes make no corner: where exactly they cross is rounding,
 /// but wherever it is, either lies off the other by no more than their
 /// distances at the vertex and the turn over the solid's `reach`. Facing
@@ -568,7 +407,7 @@ pub(super) fn flat_joints_merged(
         let turn = |n: Vec3| n.cross(out).length() + 128.0 * f64::EPSILON;
         let along = known
             .iter()
-            .find(|&&(_, n)| n != out && n.dot(out) > 0.0 && turn(n) <= SAME_PLANE);
+            .find(|&&(_, n)| n != out && n.dot(out) > 0.0 && turn(n) <= SMOOTH);
         if let Some(&(i, n)) = along {
             let first = kept[i].1;
             kept.push((vertex, first, off + turn(n) * reach));
