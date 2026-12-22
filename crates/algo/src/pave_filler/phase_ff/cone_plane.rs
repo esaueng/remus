@@ -138,20 +138,20 @@ pub(super) fn section_through_apex(
     // or take its own offset, and as much nearer the apex.
     let rim = v_max * c;
     let dip = rim * (1.0 - ratio.abs());
-    // What the plane's equation rounds: only the coordinates it reads. Far out
-    // that is no longer nothing beside the rim, and what the plane cuts there
-    // is left to the general section.
+    // What the numbers round: the plane's lean over the cone's length, and
+    // the coordinates of the apex the plane's equation reads. Far out the
+    // second is no longer nothing beside the rim, and what the plane cuts
+    // there is left to the general section.
     let read = |n: f64, at: f64| (n * at).abs();
-    let size = read(normal.x(), apex.x())
-        + read(normal.y(), apex.y())
-        + read(normal.z(), apex.z())
-        + v_max;
-    let rounding = (16.0 * f64::EPSILON * size).min(1e-12 * rim);
-    let touches = dip.max(0.0) + offset.abs() / across <= rounding;
+    let own = 16.0 * f64::EPSILON * v_max;
+    let placed = 16.0
+        * f64::EPSILON
+        * (read(normal.x(), apex.x()) + read(normal.y(), apex.y()) + read(normal.z(), apex.z()));
+    let touches = dip.max(0.0) + offset.abs() / across <= own + placed.min(1e-12 * rim);
     if touches || (dip < 0.0 && reach <= tol) {
         return Some(Vec::new());
     }
-    if dip <= tol.min(1e-9 * rim) || 2.0 * reach > tol {
+    if dip <= tol.min(1e-9 * rim).max(own + placed) || 2.0 * reach > tol {
         return None;
     }
     let e1 = radial * (1.0 / across);
@@ -406,6 +406,40 @@ mod tests {
         for to in [(0.0, 0.0, 0.0), (1e3, 0.0, -7e2), (0.0, 1e8, 0.0)] {
             let to = Vec3::new(to.0, to.1, to.2);
             assert_eq!(read(to, touching, 0.0), Some(0), "{to:?}");
+        }
+    }
+
+    /// A needle of a cone, 1e11 long and 1e4 in radius, touched along one
+    /// ruling: the plane's lean rounds by 1e-5 over that length, so the two
+    /// rulings its numbers give, 0.2 apart at the rim, are none (re-check of
+    /// #2927). A plane that really cuts it holds two, and one placed too far
+    /// out to tell is left to the general section.
+    #[test]
+    fn a_plane_touching_a_needle_of_a_cone_holds_no_rulings() {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let half_angle = std::f64::consts::FRAC_PI_2 - 1e-7;
+        for axis in [
+            Vec3::new(1.0, 3.0, 4.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(-2.0, 0.3, 1.0),
+        ] {
+            for turn in 0..40 {
+                let turn = 0.079 + 0.157 * f64::from(turn);
+                let read = |out: f64, lean: f64| {
+                    let apex = origin + Vec3::new(0.3, -1.0, 0.7) * out;
+                    let cone = ConicalSurface::new(apex, axis, half_angle).unwrap();
+                    let touching = cone.normal(turn, 1.0).normalize().unwrap();
+                    let normal = touching + cone.axis() * lean;
+                    let normal = normal * (1.0 / normal.length());
+                    let d = normal.dot(apex - origin);
+                    section_through_apex(&cone, normal, d, Some((0.0, 1e11)), 1e11, 1e-7)
+                        .map(|found| found.len())
+                };
+                assert_eq!(read(0.0, 0.0), Some(0), "{axis:?} {turn}");
+                assert_ne!(read(1e12, 0.0), Some(2), "{axis:?} {turn}");
+                let leans = [2e-8, -2e-8].map(|lean| read(0.0, lean));
+                assert!(leans.contains(&Some(2)), "{axis:?} {turn}: {leans:?}");
+            }
         }
     }
 
