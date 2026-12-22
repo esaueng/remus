@@ -149,9 +149,13 @@ pub fn euler_characteristic(
 /// validating the geometry or integrating the volume. The caller supplies
 /// the shell roles and correct placement of the voids. Separate components
 /// meeting at a certified common vertex count as connected. For a pair
-/// of components this also recognizes a shared cuboid edge interval or
-/// exact axial sphere tangency, and separation inside a spherical void
-/// or the central opening of a ring torus.
+/// of components this also recognizes a shared cuboid edge interval,
+/// exact axial sphere tangency, and an exact common generator segment
+/// of a native capped cylinder and a cuboid or parallel cylinder with
+/// coordinate-aligned axes and supports. Split box sides are supported
+/// for panels with two strictly separated monotone chains. Separation
+/// inside a spherical void or the central opening of a ring torus is
+/// also supported.
 ///
 /// # Errors
 ///
@@ -347,6 +351,14 @@ fn betti_contacts(
     // Bound pair work as in the outer component validation pass.
     if parts.len().saturating_mul(parts.len().saturating_sub(1)) / 2 > 4096 {
         return Err(betti_unsupported("component contact budget exceeded"));
+    }
+    // General cylinder projections have no certified face bound. A
+    // complete pair can instead prove its intersection on the carriers.
+    if let [a, b] = parts
+        && inner.is_empty()
+        && betti_pair::cylinder::joined(topo, a, b)
+    {
+        return Ok((1, 0));
     }
     let extents = parts
         .iter()
