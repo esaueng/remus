@@ -38,6 +38,7 @@ use remus_math::vec::Vec3;
 use crate::BlendError;
 use crate::section::CircSection;
 
+mod fit_memo;
 mod smooth_patch;
 
 use remus_math::nurbs::generator::{BossCornerBall, SurfaceGenerator};
@@ -829,8 +830,20 @@ pub fn recorded_section(record: &BossCornerBall, t: f64) -> CircSection {
 
 /// The equal-radius corner's smooth carrier, with the record cap
 /// reconstruction regenerates its sections from: refused where the corner
-/// folds.
+/// folds. A corner asked for again is served from [`fit_memo`].
 fn recorded_patch(
+    frame: CornerFrame,
+    boss_radius: f64,
+    radius: f64,
+    seam: Option<f64>,
+) -> Result<smooth_patch::SmoothPatch, BlendError> {
+    fit_memo::patch(fit_memo::Key::new(frame, boss_radius, radius, seam), || {
+        fitted_patch(frame, boss_radius, radius, seam)
+    })
+}
+
+/// [`recorded_patch`], always fitted afresh.
+fn fitted_patch(
     frame: CornerFrame,
     boss_radius: f64,
     radius: f64,

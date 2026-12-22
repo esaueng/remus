@@ -38,6 +38,7 @@
 //! the true maximum within a few percent of the sampled one).
 
 use remus_math::compact_sort::CompactSort;
+use remus_math::fma::FusedMulAdd as _;
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::vec::{Point3, Vec3};
@@ -82,6 +83,7 @@ type Homogeneous = [f64; 4];
 type Net = [Homogeneous; 3];
 
 /// The fitted corner carrier.
+#[derive(Clone)]
 pub(super) struct SmoothPatch {
     /// Degree (2, 3) carrier; `v` is the corner station `t`.
     pub surface: NurbsSurface,
@@ -148,7 +150,7 @@ fn combine(terms: &[(f64, &Net)]) -> Net {
     for (scale, net) in terms {
         for (row, source) in out.iter_mut().zip(net.iter()) {
             for (value, s) in row.iter_mut().zip(source) {
-                *value = scale.mul_add(*s, *value);
+                *value = scale.fma(*s, *value);
             }
         }
     }
@@ -218,33 +220,43 @@ fn evaluate(nets: &[Net; 4], u: f64, s: f64) -> Point3 {
         for (k, row) in net.iter().enumerate() {
             let basis = bv[i] * bu[k];
             for (value, h) in sum.iter_mut().zip(row) {
-                *value = basis.mul_add(*h, *value);
+                *value = basis.fma(*h, *value);
             }
         }
     }
     Point3::new(sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3])
 }
 
-/// Distance of `point` from the exact section's circle.
-fn off_circle(section: &CircSection, point: Point3) -> Result<f64, BlendError> {
-    let axis = (section.p1 - section.center)
+/// The unit axis of the exact section's circle.
+fn circle_axis(section: &CircSection) -> Result<Vec3, BlendError> {
+    Ok((section.p1 - section.center)
         .cross(section.p2 - section.center)
-        .normalize()?;
+        .normalize()?)
+}
+
+/// Distance of `point` from the exact section's circle, whose axis is
+/// [`circle_axis`].
+fn off_circle(section: &CircSection, axis: Vec3, point: Point3) -> f64 {
     let d = point - section.center;
     let height = d.dot(axis);
     let planar = (d - axis * height).length();
-    Ok((planar - section.radius).hypot(height))
+    (planar - section.radius).hypot(height)
 }
 
 /// Largest deviation of the surface `at(u, v)` over `[t0, t1]` from the
 /// exact sections (whole patch) and contacts (rows), at `samples` interior
 /// stations.
+///
+/// Sampling stops at the first station past `limit`: the deviations returned
+/// then only show that the limit is exceeded. Up to the limit they are the
+/// largest over every sample.
 #[allow(clippy::cast_precision_loss)]
 fn measure<F, S>(
     section: &F,
     at: S,
     (t0, t1): (f64, f64),
     samples: usize,
+    limit: f64,
 ) -> Result<(f64, f64), BlendError>
 where
     F: Fn(f64) -> Result<(CircSection, SectionRate), BlendError>,
@@ -252,15 +264,19 @@ where
 {
     let (mut surface, mut contact) = (0.0f64, 0.0f64);
     for j in 1..samples {
-        let v = (t1 - t0).mul_add(j as f64 / samples as f64, t0);
+        let v = (t1 - t0).fma(j as f64 / samples as f64, t0);
         let (exact, _) = section(v)?;
+        let axis = circle_axis(&exact)?;
         for i in 0..=U_SAMPLES {
             let u = i as f64 / U_SAMPLES as f64;
-            surface = surface.max(off_circle(&exact, at(u, v))?);
+            surface = surface.max(off_circle(&exact, axis, at(u, v)));
         }
         contact = contact
             .max((at(0.0, v) - exact.p1).length())
             .max((at(1.0, v) - exact.p2).length());
+        if surface.max(contact) > limit {
+            break;
+        }
     }
     Ok((surface.max(contact), contact))
 }
@@ -311,6 +327,7 @@ where
     pending.reverse();
     // Accepted stations, increasing; the pending stack's top is the next
     // span's far end.
+    let limit = target * ACCEPT_SHARE;
     let mut accepted = vec![pending.pop().ok_or_else(|| invalid("no stations"))?];
     while let Some(next) = pending.pop() {
         let here = accepted[accepted.len() - 1];
@@ -323,12 +340,13 @@ where
                 |u, v| evaluate(&nets, u, (v - here.t) / span),
                 (here.t, next.t),
                 V_SAMPLES,
+                limit,
             )?
             .0
         } else {
             f64::INFINITY
         };
-        if error <= target * ACCEPT_SHARE {
+        if error <= limit {
             accepted.push(next);
             continue;
         }
@@ -350,13 +368,14 @@ where
             |u, v| surface.evaluate(u, v),
             (pair[0], pair[1]),
             V_SAMPLES,
+            f64::INFINITY,
         )?;
         deviation = deviation.max(whole);
         contact_deviation = contact_deviation.max(contact);
     }
     // The assembled carrier, sampled as the spans were: the same half of
     // the target, up to the rounding between the two evaluations.
-    if deviation > target * ACCEPT_SHARE * (1.0 + 1e-6) {
+    if deviation > limit * (1.0 + 1e-6) {
         return Err(invalid("boss corner patch exceeds its deviation target"));
     }
     Ok(SmoothPatch {
@@ -675,10 +694,10 @@ mod tests {
                 for j in 1..4 * V_SAMPLES {
                     let v = (pair[1] - pair[0]).mul_add(j as f64 / (4 * V_SAMPLES) as f64, pair[0]);
                     let exact = section_at(frame, boss, radius, v);
+                    let axis = circle_axis(&exact).unwrap();
                     for i in 0..=4 * U_SAMPLES {
                         let u = i as f64 / (4 * U_SAMPLES) as f64;
-                        dense =
-                            dense.max(off_circle(&exact, patch.surface.evaluate(u, v)).unwrap());
+                        dense = dense.max(off_circle(&exact, axis, patch.surface.evaluate(u, v)));
                     }
                 }
             }
@@ -688,6 +707,49 @@ mod tests {
                 patch.deviation
             );
             assert!(dense <= goal, "R{boss}/r{radius}: dense {dense} vs {goal}");
+        }
+    }
+
+    /// Stopping at the limit never changes a verdict: a limited measurement
+    /// passes exactly the spans a full one passes, and returns the full one's
+    /// deviations, bit for bit, for each of them.
+    #[test]
+    fn a_limited_measurement_decides_as_the_full_one() {
+        for (boss, radius, origin) in CASES.into_iter().chain([EXTREME]) {
+            let frame = frame(origin);
+            let section = |t: f64| Ok(rolling_section(frame, boss, radius, t));
+            let limit = target(boss, radius, origin) * ACCEPT_SHARE;
+            let (mut passed, mut failed) = (0, 0);
+            for spans in [8_u32, 32, 128, 512] {
+                for k in 0..spans {
+                    let ends = [k, k + 1].map(|i| f64::from(i) / f64::from(spans));
+                    let [a, b] = ends.map(|t| station(&section, t).unwrap());
+                    let nets = bezier(&a, &b);
+                    let measured = |limit: f64| {
+                        measure(
+                            &section,
+                            |u, v| evaluate(&nets, u, (v - a.t) / (b.t - a.t)),
+                            (a.t, b.t),
+                            V_SAMPLES,
+                            limit,
+                        )
+                        .unwrap()
+                    };
+                    let (full, limited) = (measured(f64::INFINITY), measured(limit));
+                    if full.0 <= limit {
+                        passed += 1;
+                        assert_eq!(
+                            [full.0, full.1].map(f64::to_bits),
+                            [limited.0, limited.1].map(f64::to_bits),
+                            "R{boss}/r{radius} span {k} of {spans}"
+                        );
+                    } else {
+                        failed += 1;
+                        assert!(limited.0 > limit, "R{boss}/r{radius} span {k} of {spans}");
+                    }
+                }
+            }
+            assert!(passed > 0 && failed > 0, "R{boss}/r{radius}");
         }
     }
 
