@@ -1938,9 +1938,17 @@ fn a_shallow_arc_into_the_face_is_not_read_as_its_chord() {
 /// (re-check of #2924).
 #[test]
 fn the_rest_of_a_far_sides_circle_does_not_bound_a_window() {
+    // From 4e7 on, that circle is placed no better than a quarter of the
+    // tolerance, which matters only to a window beside the side itself.
+    for far in [14e6, 25e6, 4e7, 6e7, 1e9] {
+        windows_beside_the_rest_of_a_circle(far);
+    }
+}
+
+fn windows_beside_the_rest_of_a_circle(far: f64) {
     use crate::builder::classify_2d::PlanarLoopEdge;
     use remus_math::vec::Point2;
-    let (x, far) = (-4.9998_f64, 14e6);
+    let x = -4.9998_f64;
     let round = |turn: f64| Point2::new(5.0 * turn.cos(), 5.0 * turn.sin());
     let side = |at: f64| Point2::new(at, (far * far - (at - x) * (at - x)).sqrt() - far);
     let start = std::f64::consts::FRAC_PI_2 + std::f64::consts::PI / 192.0;
@@ -1990,8 +1998,10 @@ fn the_rest_of_a_far_sides_circle_does_not_bound_a_window() {
     assert!(!face.holds_window(low, past, 1e-15) && !face.holds_window(past, low, 1e-15));
     let [below, above] = [-1.0, 1.0].map(|y| Point2::new(7.0, y));
     assert!(!face.holds_window(below, above, 1e-15) && !face.holds_window(above, below, 1e-15));
+    // One that ends on it is held only where the side is placed well enough.
     let on_it = side(7.0);
-    assert!(face.holds_window(below, on_it, 1e-15) && face.holds_window(on_it, below, 1e-15));
+    let held = [(below, on_it), (on_it, below)].map(|(a, b)| face.holds_window(a, b, 1e-15));
+    assert_eq!(held, [far < 2e7; 2], "{far}");
 }
 
 /// The section's line, followed 13 past a thin slice, meets the chord of a
@@ -2053,9 +2063,12 @@ fn a_far_sides_chord_does_not_cross_a_window() {
     let level = |x: f64| 6e-9f64.mul_add(x - 15.0, -0.0002);
     let half = (25.0 - 4.9998f64 * 4.9998).sqrt();
     let [low, high] = [-half, half].map(|x| Point2::new(15.0 + x, level(15.0 + x)));
-    assert!(face.holds_window(low, high, 1e-15) && face.holds_window(high, low, 1e-15));
-    let past = Point2::new(high.x() + 1e-5, level(high.x() + 1e-5));
-    assert!(!face.holds_window(low, past, 1e-15) && !face.holds_window(past, low, 1e-15));
+    // At the slack of a face 3.5e6 out.
+    for slack in [1e-15, 4e-8, 8e-8] {
+        assert!(face.holds_window(low, high, slack) && face.holds_window(high, low, slack));
+        let past = Point2::new(high.x() + 1e-5, level(high.x() + 1e-5));
+        assert!(!face.holds_window(low, past, slack) && !face.holds_window(past, low, slack));
+    }
 }
 
 /// A side cut from a circle of radius 1e10 is placed by numbers that round by

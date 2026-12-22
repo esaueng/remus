@@ -4515,11 +4515,18 @@ impl MaterialLoop {
         let edges = read_with(&flat);
         let in_doubt = |((edge, chord), read): ((&PlanarLoopEdge, &Option<_>), &_)| {
             let clear = 16.0f64.mul_add(placed(edge), band);
-            (placed(edge) > 0.25 * self.line_band
-                || chord.is_some_and(|(_, off): (PlanarLoopEdge, f64)| off > 0.5 * reach))
+            // Beside the rest of an arc's circle its distance is not known. No
+            // point of an arc is farther from its chord than its middle is.
+            let beside = |&(straight, off, flat): &(PlanarLoopEdge, f64, bool)| {
+                let runs = segment_to_loop_edge_distance(a, b, straight, clear) <= clear + off;
+                runs && (placed(edge) > 0.25 * self.line_band || (flat && off > 0.5 * reach))
+            };
+            chord
+                .as_ref()
+                .map_or_else(|| placed(edge) > 0.25 * self.line_band, beside)
                 && segment_to_loop_edge_distance(a, b, *read, clear) <= clear
         };
-        if stored.iter().zip(&flat).zip(&edges).any(in_doubt) {
+        if stored.iter().zip(&chords).zip(&edges).any(in_doubt) {
             return false;
         }
         let side_on =
