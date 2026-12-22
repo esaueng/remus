@@ -48,6 +48,7 @@ use remus_topology::solid::{Solid, SolidId};
 use remus_topology::vertex::{Vertex, VertexId};
 use remus_topology::wire::{OrientedEdge, Wire};
 
+use super::reach::step;
 use crate::OperationsError;
 
 /// Directions closer than this (in `1 − cos`) are one direction.
@@ -236,7 +237,8 @@ pub(super) fn recognize(topo: &Topology, solid: SolidId, distance: f64) -> Optio
         // The axis at the middle of the block: its stored origin may lie so
         // far along it that a harmless lean moves it aside there.
         let (_, _, z) = local(cylinder.origin());
-        let (x, y, _) = local(cylinder.origin() + a * ((0.5 * size[2] - z) / a.dot(e3)));
+        let run = (0.5 * size[2] - z) / cylinder.axis().dot(e3);
+        let (x, y, _) = local(step(cylinder.origin(), cylinder.axis(), run));
         let radius = cylinder.radius();
         // Every vertex of the wall lies on one of its two rims.
         for vertex in face_vertices(topo, *id)? {

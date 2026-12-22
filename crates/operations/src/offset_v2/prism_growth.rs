@@ -39,7 +39,7 @@ use super::outline::{
     Chain, Joint, MIN_PIECE, Piece, Refusal, Source, WELD, area, grow, joint, merge_runs, right,
     turned_volume,
 };
-use super::reach::edge_reach;
+use super::reach::{edge_reach, step};
 use super::unsupported;
 use crate::OperationsError;
 
@@ -128,6 +128,26 @@ pub(super) fn recognize(topo: &Topology, solid: SolidId) -> Option<Prism> {
     None
 }
 
+/// How far a point stands off a face's stored plane or cylinder.
+fn stray(surface: &FaceSurface, p: Point3) -> Option<f64> {
+    match surface {
+        FaceSurface::Plane { normal, d } => {
+            let unit = (normal.length() - 1.0).abs() <= 1e-12;
+            unit.then(|| (normal.dot(p - Point3::new(0.0, 0.0, 0.0)) - d).abs())
+        }
+        FaceSurface::Cylinder(c) => {
+            let run = (p - c.origin()).dot(c.axis());
+            let out = p - step(c.origin(), c.axis(), run);
+            let out = out - c.axis() * out.dot(c.axis());
+            Some((out.length() - c.radius()).abs())
+        }
+        FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => None,
+    }
+}
+
 fn read(
     topo: &Topology,
     solid: SolidId,
@@ -148,6 +168,9 @@ fn read(
     // Both caps are level: their edges, and their planes over those edges.
     for (face, corner, side) in [(top, high, 1.0), (bottom, low, -1.0)] {
         let face = topo.face(face).ok()?;
+        if stray(face.surface(), corner)? > READ {
+            return None;
+        }
         let normal = face.effective_plane_normal()?;
         let lean = normal - e3 * normal.dot(e3);
         if lean.length() > PARALLEL || normal.dot(e3) * side < 0.0 {
@@ -193,9 +216,23 @@ fn read(
             for oriented in topo.wire(wire).ok()?.edges() {
                 let edge = topo.edge(oriented.edge()).ok()?;
                 for v in [edge.start(), edge.end()] {
-                    let z = (topo.vertex(v).ok()?.point() - high).dot(e3);
-                    if z.abs() > READ && (z + height).abs() > READ {
+                    let p = topo.vertex(v).ok()?.point();
+                    let z = (p - high).dot(e3);
+                    if (z.abs() > READ && (z + height).abs() > READ)
+                        || stray(face.surface(), p)? > READ
+                    {
                         return None;
+                    }
+                }
+                // An arc that shares its ends with the wall may still bulge
+                // off it.
+                if let EdgeCurve::Circle(circle) = edge.curve() {
+                    let (t0, t1) = edge.strict_domain().ok()?;
+                    for part in [0.25, 0.5, 0.75] {
+                        let p = circle.evaluate((t1 - t0).mul_add(part, t0));
+                        if stray(face.surface(), p)? > READ {
+                            return None;
+                        }
                     }
                 }
             }

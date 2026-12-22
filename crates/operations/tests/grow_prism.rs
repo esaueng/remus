@@ -14,10 +14,13 @@ use grow_support::{
     Oracle, Side, assert_close, assert_refused, check_growth, region_distance, volume, wire,
 };
 use remus_math::mat::Mat4;
+use remus_math::nurbs::curve::NurbsCurve;
+use remus_math::surfaces::CylindricalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::{extrude, offset_v2, transform};
 use remus_topology::Topology;
-use remus_topology::explorer::{solid_faces, solid_vertices};
+use remus_topology::edge::{EdgeCurve, EdgeId};
+use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::{Face, FaceSurface};
 use remus_topology::solid::SolidId;
 
@@ -433,5 +436,114 @@ fn a_cap_is_level_or_not_over_its_own_extent() {
                 assert_refused(&mut topo, source, 0.6);
             }
         }
+    }
+}
+
+/// A stored carrier stands where its numbers put it, not where the edges on it
+/// do: a cap that leans 5e-11 about the world's origin is 5e-8 off a rim 1000
+/// along, however narrow the rim is there, and a wall or a round moved 2e-8
+/// aside is off the outline. Each grows once it is back on its edges.
+#[test]
+fn a_carrier_off_its_edges_refuses() {
+    let away = Mat4::translation(1e3, 0.0, 0.0);
+    let p = plate(8.0, 6.0, 1.0, &[([3.0, 3.0], 1.0)], 1.5, 0.6);
+    let expected = p.grown_volume(0.6);
+    let grown = |change: &dyn Fn(&FaceSurface) -> Option<FaceSurface>| {
+        let mut topo = Topology::new();
+        let source = p.solid(&mut topo, &away);
+        let mut changed = 0;
+        for face in solid_faces(&topo, source).unwrap() {
+            if let Some(surface) = change(topo.face(face).unwrap().surface()) {
+                topo.face_mut(face).unwrap().set_surface(surface);
+                changed += 1;
+            }
+        }
+        assert_eq!(changed, 1);
+        (topo, source)
+    };
+    let grows = |(mut topo, source): (Topology, SolidId)| {
+        let grown = offset_v2::grow_solid(&mut topo, source, 0.6).unwrap();
+        assert_close(volume(&topo, grown), expected, 1e-9);
+    };
+    let refuses = |(mut topo, source): (Topology, SolidId)| {
+        assert_refused(&mut topo, source, 0.6);
+    };
+    let leaning = |level: f64, over: f64| {
+        move |surface: &FaceSurface| {
+            let FaceSurface::Plane { normal, d } = *surface else {
+                return None;
+            };
+            if normal.z().abs() < 0.5 || (d * normal.z() - level).abs() > 1e-6 {
+                return None;
+            }
+            let normal = (normal + Vec3::new(5e-11, 0.0, 0.0)).normalize().unwrap();
+            let d = normal.x().mul_add(over, d);
+            Some(FaceSurface::Plane { normal, d })
+        }
+    };
+    for level in [0.0, 1.5] {
+        refuses(grown(&leaning(level, 0.0)));
+        grows(grown(&leaning(level, 1e3)));
+    }
+    let wall = |aside: f64| {
+        move |surface: &FaceSurface| match *surface {
+            FaceSurface::Plane { normal, d } if normal.y() < -0.5 => Some(FaceSurface::Plane {
+                normal,
+                d: d + aside,
+            }),
+            _ => None,
+        }
+    };
+    refuses(grown(&wall(2e-8)));
+    grows(grown(&wall(1e-9)));
+    let hole = |aside: f64, wider: f64| {
+        move |surface: &FaceSurface| match surface {
+            FaceSurface::Cylinder(c) if (c.origin().x() - 1003.0).abs() < 1e-6 => {
+                let at = c.origin() + Vec3::new(0.0, aside, 0.0);
+                let c =
+                    CylindricalSurface::with_ref_dir(at, c.axis(), c.radius() + wider, c.x_axis());
+                Some(FaceSurface::Cylinder(c.unwrap()))
+            }
+            _ => None,
+        }
+    };
+    // Square to the seam, where the rim's one vertex does not show it.
+    refuses(grown(&hole(2e-8, 0.0)));
+    refuses(grown(&hole(0.0, 2e-8)));
+    grows(grown(&hole(1e-9, 1e-9)));
+}
+
+/// An edge of the upper cap stored as a spline of degree one is the line it
+/// draws. The outline is read from the lower one, on lines and arcs only.
+#[test]
+fn a_straight_spline_on_a_cap_changes_nothing() {
+    let p = ell(6.0, 5.0, 2.0, 1.5, 3.0);
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let turned = transform::rotation_degrees(up, 30.0, Point3::new(0.0, 0.0, 0.0)).unwrap()
+        * Mat4::translation(20.0, -7.0, 3.0);
+    for placement in [Mat4::identity(), turned] {
+        let mut topo = Topology::new();
+        let source = p.solid(&mut topo, &placement);
+        let upper = placement.mul_point(Point3::new(0.0, 0.0, 3.0)).z();
+        let on_level = |topo: &Topology, id: EdgeId| {
+            let edge = topo.edge(id).unwrap();
+            [edge.start(), edge.end()]
+                .iter()
+                .all(|&v| (topo.vertex(v).unwrap().point().z() - upper).abs() < 1e-6)
+        };
+        let id = solid_edges(&topo, source)
+            .unwrap()
+            .into_iter()
+            .find(|&id| on_level(&topo, id))
+            .unwrap();
+        let edge = topo.edge(id).unwrap();
+        let ends = [edge.start(), edge.end()].map(|v| topo.vertex(v).unwrap().point());
+        let line =
+            NurbsCurve::new(1, vec![0.0, 0.0, 1.0, 1.0], ends.to_vec(), vec![1.0, 1.0]).unwrap();
+        let edge = topo.edge_mut(id).unwrap();
+        edge.set_curve(EdgeCurve::NurbsCurve(line));
+        edge.set_trim(Some((0.0, 1.0)));
+        let grown = offset_v2::grow_solid(&mut topo, source, 0.6).unwrap_or_else(|e| panic!("{e}"));
+        assert_close(volume(&topo, grown), p.grown_volume(0.6), 1e-9);
     }
 }

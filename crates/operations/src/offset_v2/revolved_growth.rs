@@ -32,7 +32,7 @@ use super::bands::{Axis, full_turn};
 use super::outline::{
     Chain, MIN_PIECE, Piece, Refusal, WELD, grow, merge_runs, right, turned_volume,
 };
-use super::reach::{drift, edge_reach};
+use super::reach::{drift, edge_reach, step};
 use super::unsupported;
 use crate::OperationsError;
 
@@ -125,12 +125,12 @@ fn axes(topo: &Topology, faces: &[FaceData], edges: &[EdgeId]) -> Vec<(Point3, V
             FaceSurface::Plane { normal, .. } => (face.width(topo), *normal, None),
             FaceSurface::Cylinder(c) => {
                 let [low, high] = face.heights(topo, c.origin(), c.axis());
-                let on = c.origin() + c.axis() * f64::midpoint(low, high);
+                let on = step(c.origin(), c.axis(), f64::midpoint(low, high));
                 (high - low, c.axis(), Some((on, c.x_axis())))
             }
             FaceSurface::Cone(c) => {
                 let [low, high] = face.heights(topo, c.apex(), c.axis());
-                let on = c.apex() + c.axis() * f64::midpoint(low, high);
+                let on = step(c.apex(), c.axis(), f64::midpoint(low, high));
                 (high - low, c.axis(), Some((on, c.x_axis())))
             }
             FaceSurface::Torus(t) => (
@@ -361,6 +361,13 @@ fn carrier(topo: &Topology, axis: &Axis, face: &FaceData, farthest: f64) -> Opti
             // `half_angle` is measured from the plane across the axis.
             let slope = 1.0 / c.half_angle().tan();
             (slope.is_finite() && slope > 1e-6).then_some(())?;
+            // Tipped, a cone also climbs on one side by the lean over its
+            // radius: nothing on a steep one, all of the lean on a shallow
+            // one, however little the axis drifts over its height.
+            let tipped = axis.e3.cross(c.axis()).length() * face.radius(topo, axis);
+            if tipped * slope / slope.hypot(1.0) > READ {
+                return None;
+            }
             Some(Carrier::Cone {
                 apex: (c.apex() - axis.origin).dot(axis.e3),
                 slope,

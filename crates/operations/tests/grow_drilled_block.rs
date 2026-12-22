@@ -434,3 +434,71 @@ fn a_bore_is_read_where_the_block_is() {
         assert_refused(&mut topo, source, 0.5);
     }
 }
+
+/// Stepping back from an axis point stored 2^31 along a turned bore's axis
+/// must not round the bore aside: a coordinate there has 2e-7 between two
+/// numbers. Of the points that far out, one is taken whose stored line runs
+/// through the bore's middle to 1e-9, so any other place is the reading's.
+#[test]
+fn a_bore_stored_far_along_a_turned_axis_stays_in_place() {
+    // `a b - c d`, rounded once or twice.
+    let minus = |a: f64, b: f64, c: f64, d: f64| {
+        let cd = c * d;
+        a.mul_add(b, -cd) + (-c).mul_add(d, cd)
+    };
+    let part = Drilled {
+        size: [8.0, 6.0, 4.0],
+        holes: vec![(4.0, 3.0, 1.5)],
+    };
+    let placement =
+        transform::rotation_degrees(Vec3::new(0.0, 1.0, 0.0), 37.0, Point3::new(0.0, 0.0, 0.0))
+            .unwrap();
+    let middle = placement.mul_point(Point3::new(4.0, 3.0, 2.0));
+    let mut topo = Topology::new();
+    let source = part.by_cuts(&mut topo);
+    transform::transform_solid(&mut topo, source, &placement).unwrap();
+    let (wall, bore) = solid_faces(&topo, source)
+        .unwrap()
+        .into_iter()
+        .find_map(|f| match topo.face(f).unwrap().surface() {
+            FaceSurface::Cylinder(c) => Some((f, c.clone())),
+            _ => None,
+        })
+        .unwrap();
+    let axis = bore.axis();
+    assert!(axis.y().abs() < 1e-15);
+    // How far the stored line passes `middle` by, in the plane of the turn:
+    // each point against the origin, as their difference is rounded too.
+    let past = |on: Point3| minus(on.x(), axis.z(), on.z(), axis.x());
+    let aside = |on: Point3| (past(on) - past(middle)).abs();
+    let far = 2.0_f64.powi(31);
+    let mut grew = 0;
+    for i in 0..40_000 {
+        let stored = middle + axis * (far + f64::from(i));
+        if aside(stored) > 1e-9 {
+            continue;
+        }
+        let surface = CylindricalSurface::with_ref_dir(stored, axis, 1.5, bore.x_axis()).unwrap();
+        let mut topo = topo.clone();
+        topo.face_mut(wall)
+            .unwrap()
+            .set_surface(FaceSurface::Cylinder(surface));
+        let Ok(grown) = offset_v2::grow_solid(&mut topo, source, 0.5) else {
+            continue;
+        };
+        for face in solid_faces(&topo, grown).unwrap() {
+            let face = topo.face(face).unwrap();
+            if let FaceSurface::Cylinder(c) = face.surface()
+                && face.is_reversed()
+            {
+                let off = aside(c.origin());
+                assert!(off < 1e-8, "{i}: the bore moved {off:e} aside");
+            }
+        }
+        grew += 1;
+        if grew == 8 {
+            break;
+        }
+    }
+    assert!(grew == 8, "{grew}");
+}

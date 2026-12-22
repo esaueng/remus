@@ -14,7 +14,7 @@ use grow_support::{Oracle, Side, assert_refused, check_growth, region_distance, 
 use remus_math::compact_sort::CompactSort;
 use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
-use remus_math::surfaces::{CylindricalSurface, ToroidalSurface};
+use remus_math::surfaces::{ConicalSurface, CylindricalSurface, ToroidalSurface};
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::{offset_v2, primitives, revolve, transform};
 use remus_topology::Topology;
@@ -481,5 +481,54 @@ fn a_lean_too_small_for_its_own_face_does_not_matter() {
     for along in [0.0, 2e4, -2e4] {
         let leaning = grown(9e-11, along);
         assert!((leaning - upright).abs() < 1e-11 * upright);
+    }
+}
+
+/// A cone 1000 wide that rises 0.1 and leans 9e-11 about its tip drifts 1e-11
+/// over its height and climbs 9e-8 at its rim: not a solid of revolution. The
+/// same lean on a steep cone as tall as it is wide moves its wall 2e-10. The
+/// cone tops a post on a wide plate, so the volume alone does not show it.
+#[test]
+fn a_shallow_cone_that_leans_refuses() {
+    let hat = |plate: f64, r: f64, rise: f64| {
+        Body(vec![
+            Side::Line([0.0, 0.0], [plate, 0.0]),
+            Side::Line([plate, 0.0], [plate, 5.0]),
+            Side::Line([plate, 5.0], [r, 5.0]),
+            Side::Line([r, 5.0], [r, 15.0]),
+            Side::Line([r, 15.0], [0.0, 15.0 + rise]),
+        ])
+    };
+    for (plate, r, rise, lean, grows) in [
+        (1e5, 1e3, 0.1, 0.0, true),
+        (1e5, 1e3, 0.1, 5e-12, true),
+        (1e5, 1e3, 0.1, 9e-11, false),
+        (1e3, 2.0, 2.0, 9e-11, true),
+    ] {
+        let mut topo = Topology::new();
+        let source = hat(plate, r, rise).solid(&mut topo);
+        let mut leaned = 0;
+        for face in solid_faces(&topo, source).unwrap() {
+            let FaceSurface::Cone(c) = topo.face(face).unwrap().surface().clone() else {
+                continue;
+            };
+            let axis = (c.axis() + c.axis().cross(c.x_axis()) * lean)
+                .normalize()
+                .unwrap();
+            let leaning =
+                ConicalSurface::with_ref_dir(c.apex(), axis, c.half_angle(), c.x_axis()).unwrap();
+            topo.face_mut(face)
+                .unwrap()
+                .set_surface(FaceSurface::Cone(leaning));
+            leaned += 1;
+        }
+        assert!(leaned > 0);
+        if grows {
+            let grown = offset_v2::grow_solid(&mut topo, source, 0.5)
+                .unwrap_or_else(|e| panic!("{r} wide, leaning {lean}: {e}"));
+            assert!(volume(&topo, grown) > PI * plate * plate * 6.0);
+        } else {
+            assert_refused(&mut topo, source, 0.5);
+        }
     }
 }

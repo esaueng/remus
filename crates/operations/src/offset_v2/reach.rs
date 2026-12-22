@@ -12,7 +12,8 @@ use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 
 /// The largest `|(p - on) . along|` over the points `p` of an edge: exact for
-/// a line and a circular arc, `None` for any other curve.
+/// a line and an arc of a circle or an ellipse, the control hull's for a
+/// spline, `None` for any other curve.
 pub(super) fn edge_reach(topo: &Topology, id: EdgeId, on: Point3, along: Vec3) -> Option<f64> {
     let edge = topo.edge(id).ok()?;
     let height = |p: Point3| (p - on).dot(along);
@@ -24,45 +25,77 @@ pub(super) fn edge_reach(topo: &Topology, id: EdgeId, on: Point3, along: Vec3) -
     match edge.curve() {
         EdgeCurve::Line => Some(reach),
         EdgeCurve::Circle(circle) => {
-            let (t0, t1) = edge.strict_domain().ok()?;
-            let (low, high) = (t0.min(t1), t0.max(t1));
-            // `height(centre) + swing cos(t - phase)`.
-            let (a, b) = (circle.u_axis().dot(along), circle.v_axis().dot(along));
-            let (middle, swing) = (height(circle.center()), circle.radius() * a.hypot(b));
-            let phase = b.atan2(a);
-            let mut turning = ((low - phase) / PI).ceil();
-            let mut reach = reach;
-            for t in [low, high] {
-                reach = reach.max(swing.mul_add((t - phase).cos(), middle).abs());
-            }
-            // The first two turning points are its highest and its lowest.
-            for _ in 0..2 {
-                if phase + turning * PI <= high {
-                    let side = if turning.rem_euclid(2.0) < 0.5 {
-                        1.0
-                    } else {
-                        -1.0
-                    };
-                    reach = reach.max((middle + side * swing).abs());
-                }
-                turning += 1.0;
-            }
-            Some(reach)
+            let u = circle.radius() * circle.u_axis().dot(along);
+            let v = circle.radius() * circle.v_axis().dot(along);
+            let turns = arc_reach(height(circle.center()), u, v, edge.strict_domain().ok()?);
+            Some(reach.max(turns))
         }
-        EdgeCurve::NurbsCurve(_)
-        | EdgeCurve::Ellipse(_)
-        | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => None,
+        EdgeCurve::Ellipse(ellipse) => {
+            let u = ellipse.semi_major() * ellipse.u_axis().dot(along);
+            let v = ellipse.semi_minor() * ellipse.v_axis().dot(along);
+            let turns = arc_reach(height(ellipse.center()), u, v, edge.strict_domain().ok()?);
+            Some(reach.max(turns))
+        }
+        EdgeCurve::NurbsCurve(curve) => {
+            let weights = curve.weights();
+            if !weights.iter().all(|&w| w.is_finite() && w > 0.0) {
+                return None;
+            }
+            let hull = curve.control_points().iter().map(|&p| height(p).abs());
+            Some(hull.fold(reach, f64::max))
+        }
+        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => None,
     }
+}
+
+/// The largest `|middle + u cos t + v sin t|` for `t` between `t0` and `t1`.
+fn arc_reach(middle: f64, u: f64, v: f64, (t0, t1): (f64, f64)) -> f64 {
+    let at = |t: f64| (middle + u * t.cos() + v * t.sin()).abs();
+    let reach = at(t0).max(at(t1));
+    let (start, sweep) = if t0 <= t1 {
+        (t0, t1 - t0)
+    } else {
+        (t1, t0 - t1)
+    };
+    // The crest is at the angle of `(u, v)`. How far the arc starts past it is
+    // read from the start's own sine and cosine: whole turns of a parameter
+    // far from zero would round it away.
+    let (sin, cos) = start.sin_cos();
+    let past = (sin * u - cos * v).atan2(cos * u + sin * v);
+    let swing = u.hypot(v);
+    // Crests and troughs take turns every half turn from there on.
+    let first = (past / PI).ceil();
+    [first, first + 1.0]
+        .into_iter()
+        .filter(|turn| turn.mul_add(PI, -past) <= sweep)
+        .map(|turn| {
+            let side = if turn.rem_euclid(2.0) < 0.5 {
+                swing
+            } else {
+                -swing
+            };
+            (middle + side).abs()
+        })
+        .fold(reach, f64::max)
+}
+
+/// The point `run` along `direction` from `from`, each coordinate rounded
+/// once. A carrier's stored point may lie 2e9 along its axis; stepping back
+/// from there in two roundings leaves the axis by 1e-7.
+pub(super) fn step(from: Point3, direction: Vec3, run: f64) -> Point3 {
+    Point3::new(
+        direction.x().mul_add(run, from.x()),
+        direction.y().mul_add(run, from.y()),
+        direction.z().mul_add(run, from.z()),
+    )
 }
 
 /// How far the line through `on` along `direction` is from the one through
 /// `origin` along the unit vector `e3`, at a height `z` over `origin`.
 pub(super) fn drift(origin: Point3, e3: Vec3, on: Point3, direction: Vec3, z: f64) -> f64 {
-    let from = on - origin;
-    let run = (z - from.dot(e3)) / direction.dot(e3);
-    let at = from + direction * run;
-    (at - e3 * z).length()
+    let run = (z - (on - origin).dot(e3)) / direction.dot(e3);
+    let at = step(on, direction, run) - origin;
+    (at - e3 * at.dot(e3)).length()
 }
 
 #[cfg(test)]
@@ -71,7 +104,8 @@ mod tests {
 
     use std::f64::consts::{FRAC_PI_2, TAU};
 
-    use remus_math::curves::Circle3D;
+    use remus_math::curves::{Circle3D, Ellipse3D};
+    use remus_math::nurbs::curve::NurbsCurve;
     use remus_topology::edge::Edge;
     use remus_topology::vertex::Vertex;
 
@@ -110,6 +144,101 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Far from zero a parameter carries whole turns of rounding, and the arc
+    /// is still the one its sine and cosine say.
+    #[test]
+    fn an_arc_is_read_where_its_parameters_put_it() {
+        let far = 2.0_f64.powi(52);
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        for shift in [0.0, far, -far, 1e15, -1e15, 7e13] {
+            for start in 0..12 {
+                for sweep in [0.25, 0.5, 1.0, 2.0, 4.0, 6.0] {
+                    let t0 = shift + f64::from(start);
+                    let t1 = t0 + sweep;
+                    // Fine enough where the parameter still has the digits;
+                    // from the start's own angle where it has not.
+                    let angle = t0.sin().atan2(t0.cos());
+                    let sampled = (0..=4000)
+                        .map(|i| (angle + (t1 - t0) * f64::from(i) / 4000.0).cos().abs())
+                        .fold(0.0, f64::max);
+                    for ends in [(t0, t1), (t1, t0)] {
+                        let reach = arc_reach(0.0, x.x(), 0.0, ends);
+                        assert!(
+                            (reach - sampled).abs() < 1e-5 && reach > sampled - 1e-12,
+                            "{ends:?}: {reach}, sampled {sampled}"
+                        );
+                    }
+                }
+            }
+        }
+        // A crest just inside an arc half a radian long, 2^52 before zero.
+        let phase = -1.75_f64;
+        let (u, v) = (5.01e-9 * phase.cos(), 5.01e-9 * phase.sin());
+        let sampled = (0..=4000)
+            .map(|i| {
+                let t = (-far).sin().atan2((-far).cos()) + 0.5 * f64::from(i) / 4000.0;
+                u.mul_add(t.cos(), v * t.sin()).abs()
+            })
+            .fold(0.0, f64::max);
+        let reach = arc_reach(0.0, u, v, (-far, -far + 0.5));
+        assert!(
+            (reach - sampled).abs() < 1e-14,
+            "{reach}, sampled {sampled}"
+        );
+    }
+
+    #[test]
+    fn an_ellipse_and_a_spline_reach_as_far_as_their_samples() {
+        let mut topo = Topology::new();
+        let on = Point3::new(0.1, 0.2, 0.3);
+        let along = Vec3::new(0.2, -0.5, 0.7);
+        let ellipse = Ellipse3D::new_with_ref(
+            Point3::new(1.0, -2.0, 0.5),
+            Vec3::new(0.3, -0.4, 1.0),
+            3.0,
+            1.0,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        for trim in [(0.3, 2.0), (-1.0, 4.0), (5.0, 1.0)] {
+            let [a, b] =
+                [trim.0, trim.1].map(|t| topo.add_vertex(Vertex::new(ellipse.evaluate(t), 1e-7)));
+            let mut edge = Edge::new(a, b, EdgeCurve::Ellipse(ellipse.clone()));
+            edge.set_trim(Some(trim));
+            let id = topo.add_edge(edge);
+            let reach = edge_reach(&topo, id, on, along).unwrap();
+            let sampled = (0..=4000)
+                .map(|i| {
+                    let t = trim.0 + (trim.1 - trim.0) * f64::from(i) / 4000.0;
+                    (ellipse.evaluate(t) - on).dot(along).abs()
+                })
+                .fold(0.0, f64::max);
+            assert!(
+                (reach - sampled).abs() < 1e-5 && reach > sampled - 1e-12,
+                "{trim:?}: {reach}, sampled {sampled}"
+            );
+        }
+        let points = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 4.0, -2.0),
+            Point3::new(3.0, 0.0, 1.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let spline = |weight: f64| {
+            NurbsCurve::new(2, knots.clone(), points.clone(), vec![1.0, weight, 1.0]).unwrap()
+        };
+        let ends = [points[0], points[2]].map(|p| topo.add_vertex(Vertex::new(p, 1e-7)));
+        let mut edge = Edge::new(ends[0], ends[1], EdgeCurve::NurbsCurve(spline(2.0)));
+        edge.set_trim(Some((0.0, 1.0)));
+        let id = topo.add_edge(edge);
+        let reach = edge_reach(&topo, id, on, along).unwrap();
+        let hull = points
+            .iter()
+            .map(|&p| (p - on).dot(along).abs())
+            .fold(0.0, f64::max);
+        assert!((reach - hull).abs() < 1e-15);
     }
 
     #[test]
