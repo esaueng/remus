@@ -518,9 +518,11 @@ fn arcs(
 ///
 /// Gauss–Bonnet needs a closed loop, and an arc's own trim may end a gap `d`
 /// short of the vertex its turn is read at: an angle `d / radial`, without
-/// limit as the arc's circle shrinks. So each sweep is read to that vertex,
-/// about the same axis as the turn. The gap then enters only through the
-/// arc's height, and costs the area no more than about `d` times the sweep.
+/// limit as the arc's circle shrinks. The direction a turn leaves a vertex in
+/// is off by such an angle too, `d` being the rounding of that vertex. So each
+/// sweep runs between the two directions its turns were read with. A gap at
+/// either end then enters only through the arc's height, and costs the area
+/// no more than about `d` times the sweep.
 fn corner_area(sides: &[Arc], roundoff: f64) -> Option<f64> {
     let margin = 64.0 * roundoff;
     let mut area = TAU;
@@ -550,7 +552,8 @@ fn corner_area(sides: &[Arc], roundoff: f64) -> Option<f64> {
             }
         }
         let (s, c) = a.sweep.sin_cos();
-        let end = a.axis.cross(a.start) * c - a.start * s;
+        let from = a.axis.cross(a.point(0.0));
+        let end = from * c + a.axis.cross(from) * s;
         let gap = end.cross(u).dot(a.axis).atan2(end.dot(u));
         area -= sin.atan2(u.dot(v)) + a.height * (a.sweep + gap);
     }

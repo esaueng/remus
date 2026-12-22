@@ -693,16 +693,24 @@ fn a_corner_past_the_misfit_budget_keeps_its_sampled_outline() {
 /// `width` apart, up to a small circle about the pole at height `top`. That
 /// circle is stated on a sphere `scaled` times too large, its arc ends `short` radians
 /// before the last meridian, and the last meridian runs `past` it.
-fn polar_strip(
+fn polar_strip(centre: Point3, width: f64, top: f64, misfit: [f64; 3]) -> (Topology, FaceId) {
+    let rho = ((1. - top) * (1. + top)).sqrt();
+    turned_strip(centre, Mat4::identity(), width, [top, rho], misfit)
+}
+
+/// The same strip turned by `m`, its small circle at height `top` and of
+/// radius `rho`.
+fn turned_strip(
     centre: Point3,
+    m: Mat4,
     width: f64,
-    top: f64,
+    [top, rho]: [f64; 2],
     [scaled, short, past]: [f64; 3],
 ) -> (Topology, FaceId) {
-    let [x, y, z] = [(1., 0., 0.), (0., 1., 0.), (0., 0., 1.)].map(|(a, b, c)| Vec3::new(a, b, c));
+    let [x, y, z] = [(1., 0., 0.), (0., 1., 0.), (0., 0., 1.)]
+        .map(|(a, b, c)| direction(m, Vec3::new(a, b, c)));
     let along = x * width.cos() + y * width.sin();
-    let rho = ((1. - top) * (1. + top)).sqrt();
-    let up = top.asin();
+    let up = top.atan2(rho);
     let circle = |c, axis, r, start| Circle3D::new_with_ref(c, axis, r, start).unwrap();
     let spans = [
         (circle(centre, z, 1., x), 0., width),
@@ -770,6 +778,34 @@ fn a_misfit_corner_reads_the_same_wherever_it_lies() {
     assert!((near.volume - 0.35 * top / 3.).abs() < 1e-11);
     assert!((near.volume - far.volume).abs() < 1e-11);
     assert!((near.area - far.area).abs() < 1e-11);
+}
+
+/// On a tilted rim of radius 3e-9 the rounding of a vertex turns the direction
+/// its turn leaves in by about 1e-8. A sweep read from the arc's own start kept
+/// that angle in the area; between the directions of its two turns it cancels.
+#[test]
+fn a_tiny_tilted_rim_is_read_between_its_turns() {
+    let (width, rho) = (2.8, 3e-9_f64);
+    let m = Mat4::rotation_y(0.39) * Mat4::rotation_x(0.27);
+    let read = |x: f64, misfit| {
+        let centre = Point3::new(x, 0., 0.);
+        let (t, id) = turned_strip(centre, m, width, [1., rho], misfit);
+        integrate_face_fixed_about(&t, id, 8, centre).unwrap()
+    };
+    // The first is read on its rounding alone, the others to their misfit.
+    let turn = 1e-13 / rho;
+    for misfit in [[0.; 3], [1e-14, turn, 0.], [1e-14, -turn, 0.]] {
+        for x in [0., 128.] {
+            let got = read(x, misfit);
+            let label = format!("misfit {misfit:?} at {x}");
+            assert!(
+                (got.area - width).abs() < 2e-11,
+                "{label}: area off {:e}",
+                got.area - width
+            );
+            assert!((got.volume - width / 3.).abs() < 2e-11, "{label}");
+        }
+    }
 }
 
 /// `32 * f64::EPSILON * 1e-310` is zero, a budget no factor ever widens.
