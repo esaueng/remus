@@ -334,6 +334,68 @@ fn weights_that_differ_too_much_to_blend_prove_nothing() {
     assert!(clear > 0);
 }
 
+/// The end of a rim may run through a third of a turn between knots closer
+/// than any cutoff on their distance. Cutting the rim to its trim has to blend
+/// there too, or the rim seems to end where that stretch begins and the wall
+/// to be clear of what covers it.
+#[test]
+fn a_rim_that_ends_between_close_knots_is_read_to_its_end() {
+    // Two turns of twice the arc tangent of 2, the first even in its
+    // parameter and the second in the square of it, as poles of degree 4.
+    let turn = 2.0 * 2_f64.atan();
+    let pole = |start: f64, weight: f64, (s, squared): (f64, f64)| {
+        let (x, y) = (1.0 - squared, 2.0 * s);
+        let (sin, cos) = start.sin_cos();
+        let turned = [x * cos - y * sin, x * sin + y * cos, 1.0 + squared];
+        turned.map(|along| along * weight)
+    };
+    let squares = [0.0, 0.0, 1.0 / 6.0, 0.5, 1.0];
+    let lines = [0.0, 0.25, 0.5, 0.75, 1.0].iter().zip(squares);
+    let first = lines.map(|(y, yy)| pole(0.0, 1.0, (2.0 * y, 4.0 * yy)));
+    // The second reaches 2 in the middle of its stretch, where the trim ends.
+    let fourths = [0.0, 0.0, 0.0, 0.0, 1.0];
+    let second = squares.iter().zip(fourths);
+    let second = second.map(|(yy, y4)| pole(turn, 5.0, (8.0 * yy, 64.0 * y4)));
+    let second: Vec<_> = second.collect();
+    let halved = second.windows(2).map(|pair| {
+        let middle = |i: usize| f64::midpoint(pair[0][i], pair[1][i]);
+        [middle(0), middle(1), middle(2)]
+    });
+    // The rim rests between the two, so its samples reach the end of the
+    // first, and again past the trim.
+    let rest = [second[0]; 4];
+    let poles = first.chain(rest).chain(halved).chain([second[4]; 5]);
+    let poles: Vec<_> = poles.collect();
+    let weights: Vec<_> = poles.iter().map(|p| p[2]).collect();
+    let poles = poles.iter().map(|p| [p[0] / p[2], p[1] / p[2]]);
+    let poles: Vec<_> = poles.map(|[x, y]| Point3::new(x, y, 0.0)).collect();
+    let sweep = 2.0 * turn;
+    let end = Point3::new(sweep.cos(), sweep.sin(), 0.0);
+    let mut clear = 0;
+    for h in [0.5, 1e-3, 1e-14, 2_f64.powi(-52), 1e-20] {
+        let mut knots = vec![-1.0; 5];
+        knots.extend([-0.75, -0.75, -0.75, -0.75, -h, -h, -h, -h]);
+        knots.extend([0.0, h, h, h, h, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        let rim = NurbsCurve::new(4, knots, poles.clone(), weights.clone()).unwrap();
+        for t in [-1.0, -0.8, -h, -0.7 * h, -0.2 * h, 0.0] {
+            let on = rim.evaluate(t) - Point3::new(0.0, 0.0, 0.0);
+            assert!((on.length() - 1.0).abs() < 1e-12, "{h:e}: off at {t:e}");
+        }
+        assert!((rim.evaluate(0.0) - end).length() < 1e-12);
+        let (mut topo, _, wall) = pointed_sector(0.0, sweep, 1, 0.0);
+        let trimmed = with_spline_rim(&mut topo, wall, &rim, (-1.0, 0.0));
+        for i in 0..40 {
+            let along = f64::from(i) / 40.0;
+            let got = proven(&topo, trimmed, along);
+            if along * TAU < sweep {
+                assert_eq!(got, [false; 3], "{h:e}: dropped at {along}");
+            }
+            clear += u32::from(got[0]);
+        }
+    }
+    assert!(clear > 0);
+}
+
 /// So far out that the coordinates are whole numbers, a wall of radius 5
 /// that runs all the way round has samples at a few angles only. The gap they
 /// seem to leave holds wall, so nothing is clear of it.

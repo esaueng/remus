@@ -75,11 +75,13 @@ fn insert_with_multiplicity(
 
         // Compute new points in the affected region.
         for i in (ck - p + 1)..=ck {
+            // However short the interval, its knots are distinct and the blend
+            // is exact to rounding: only an empty one has no blend.
             let denom = current_knots[i + p] - current_knots[i];
-            let alpha = if denom.abs() < KNOT_EPS {
-                0.0
-            } else {
+            let alpha = if denom > 0.0 {
                 (u - current_knots[i]) / denom
+            } else {
+                0.0
             };
             let prev = current_qw[i - 1];
             let curr = current_qw[i];
@@ -1023,6 +1025,46 @@ mod tests {
         let joint = c.evaluate(knot);
         for p in [left.evaluate(knot), right.evaluate(knot)] {
             assert!((p - joint).length() < 1e-12);
+        }
+    }
+
+    /// A split at a knot whose neighbours stand closer than `KNOT_EPS` blends
+    /// between them all the same. The blend used to be left out, and the
+    /// halves ended at the pole before the split point.
+    #[test]
+    fn curve_split_at_a_knot_among_close_ones_ends_on_the_curve() {
+        for h in [1e-3, 1e-14, 2_f64.powi(-52), 1e-20, 1e-200] {
+            let ends = [1.0; 4];
+            let mut knots = ends.map(|k: f64| -k).to_vec();
+            knots.extend([-2.0 * h, -h, 0.0, h, 2.0 * h]);
+            knots.extend(ends);
+            let poles = [
+                (0.0, 0.0),
+                (1.0, 2.0),
+                (3.0, 3.0),
+                (5.0, -1.0),
+                (7.0, 4.0),
+                (8.0, 0.0),
+                (9.0, 1.0),
+                (9.0, 5.0),
+                (6.0, 6.0),
+            ];
+            let poles = poles.map(|(x, y)| Point3::new(x, y, 0.0)).to_vec();
+            let weights = vec![1.0, 2.0, 1.0, 3.0, 1.0, 2.0, 1.0, 2.0, 1.0];
+            let c = NurbsCurve::new(3, knots, poles, weights).expect("valid curve");
+            let (left, right) = curve_split(&c, 0.0).expect("interior split");
+            let on = c.evaluate(0.0);
+            let last = left.control_points().last().expect("poles");
+            for end in [last, &right.control_points()[0]] {
+                assert!((*end - on).length() < 1e-12, "{h:e}: {end:?}, not {on:?}");
+            }
+            for (half, far) in [(&left, -1.0), (&right, 1.0)] {
+                for t in [0.25 * h, h, 1.5 * h, 2.0 * h, 0.01, 0.5, 1.0] {
+                    let t = far * t;
+                    let off = (half.evaluate(t) - c.evaluate(t)).length();
+                    assert!(off < 1e-12, "{h:e}: {off:e} off at {t:e}");
+                }
+            }
         }
     }
 
