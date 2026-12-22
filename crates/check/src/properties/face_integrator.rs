@@ -1918,7 +1918,7 @@ fn integrate_face_impl(
                 );
             }
             let closed = closed_carrier(topo, face, s)?;
-            let projector = match closed {
+            let projector = match &closed {
                 Some(closed) => NurbsTrimProjector::audited(s, closed.stated),
                 None => NurbsTrimProjector::new(s),
             };
@@ -1939,13 +1939,15 @@ fn integrate_face_impl(
                 u: knot_axis_patch_scale(s.knots_u(), full.0),
                 v: knot_axis_patch_scale(s.knots_v(), full.1),
             };
-            let lifted = match (closed, &outline) {
+            let lifted = match (&closed, &outline) {
                 (Some(closed), Some(outline)) => {
-                    // Points of a chord are off the carrier by its sagitta,
-                    // so they are no part of the audit.
+                    // Points of a chord are off the carrier by its sagitta, so
+                    // they are no part of the audit; any foot will do that they
+                    // stand square to.
                     let halfway = std::cell::OnceCell::new();
                     let between = |a: (f64, f64), b: (f64, f64)| {
-                        let projector = halfway.get_or_init(|| NurbsTrimProjector::new(s));
+                        let projector =
+                            halfway.get_or_init(|| NurbsTrimProjector::audited(s, f64::INFINITY));
                         let (p, q) = (s.evaluate(a.0, a.1), s.evaluate(b.0, b.1));
                         nurbs_trim_projection(projector)(p + (q - p) * 0.5)
                     };
@@ -2519,16 +2521,27 @@ impl<'a> NurbsTrimProjector<'a> {
             let missed = |foot: Option<SurfaceProjection>| {
                 foot.is_none_or(|foot| foot.distance.is_nan() || foot.distance > reach)
             };
-            if missed(found) {
+            // Within the stated reach, a point the sample does not stand
+            // square to is where the search came to rest, not a foot: beside
+            // a pole, the pole itself.
+            let astray = |foot: Option<SurfaceProjection>| {
+                foot.is_some_and(|foot| {
+                    let gap = p - foot.point;
+                    foot.distance > seam_reach(p, 0.0)
+                        && s.normal(foot.u, foot.v)
+                            .is_ok_and(|n| gap.cross(n).length() > 0.1 * gap.length())
+                })
+            };
+            if missed(found) || astray(found) {
                 let inside = self
                     .inside
                     .get_or_init(|| periodic_nurbs_trim::InsideSpans::new(s));
                 let feet = inside.seeds(s, p).into_iter();
                 let mut feet =
                     feet.filter_map(|seed| project_point_to_surface_seeded(s, p, 1e-7, seed).ok());
-                if let Some(foot) = feet.find(|&foot| !missed(Some(foot))) {
+                if let Some(foot) = feet.find(|&foot| !missed(Some(foot)) && !astray(Some(foot))) {
                     found = Some(foot);
-                } else {
+                } else if missed(found) {
                     far.set(true);
                 }
             }

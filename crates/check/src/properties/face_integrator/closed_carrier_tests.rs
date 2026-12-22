@@ -557,17 +557,14 @@ fn an_edge_in_many_pieces_costs_no_more_projections() {
     assert!(read_between() - before < 32, "{}", read_between() - before);
 }
 
-/// Sectors of a hemisphere from a latitude to its pole, which is one side of
-/// the carrier shrunk to a point: a sample there may project to any longitude.
-#[test]
-fn a_sector_up_to_a_pole_across_the_seam_measures_its_closed_form() {
-    let origin = Point3::new(0.0, 0.0, 0.0);
-    let up = Vec3::new(0.0, 0.0, 1.0);
+/// The upper half of the ball of `RADIUS` about the origin, round its axis
+/// along `u` and up a quarter turn along `v`.
+fn dome() -> NurbsSurface {
     let quarter = [(1.0, 0.0, 1.0), (1.0, 1.0, FRAC_1_SQRT_2), (0.0, 1.0, 1.0)];
     let pole = |(c, s, _): (f64, f64, f64), (x, y, _): (f64, f64, f64)| {
         Point3::new(RADIUS * c * x, RADIUS * c * y, RADIUS * s)
     };
-    let net = NurbsSurface::new(
+    NurbsSurface::new(
         2,
         2,
         vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
@@ -575,40 +572,77 @@ fn a_sector_up_to_a_pole_across_the_seam_measures_its_closed_form() {
         quarter.map(|p| ROUND.map(|q| pole(p, q)).to_vec()).to_vec(),
         quarter.map(|p| ROUND.map(|q| p.2 * q.2).to_vec()).to_vec(),
     )
-    .unwrap();
-    let out = |a: f64| Vec3::new(a.cos(), a.sin(), 0.0);
-    let at = |a: f64, b: f64| origin + (out(a) * b.cos() + up * b.sin()) * RADIUS;
-    let edge = |(a, b): (f64, f64), (c, d): (f64, f64)| {
-        if b == d {
-            let level = origin + up * (RADIUS * b.sin());
-            let rim = circle(level, up, RADIUS * b.cos(), Vec3::new(1.0, 0.0, 0.0));
-            return (rim, Some((a, c)));
-        }
-        // The corner at the pole stands at no longitude of its own.
-        let out = out(if b > 1.5 { c } else { a });
-        (circle(origin, out.cross(up), RADIUS, out), Some((b, d)))
+    .unwrap()
+}
+
+/// The direction of a longitude.
+fn out(a: f64) -> Vec3 {
+    Vec3::new(a.cos(), a.sin(), 0.0)
+}
+
+/// The dome's point at a longitude and a latitude.
+fn on_dome(a: f64, b: f64) -> Point3 {
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    Point3::new(0.0, 0.0, 0.0) + (out(a) * b.cos() + up * b.sin()) * RADIUS
+}
+
+/// The latitude or the meridian from one corner of the dome to the next.
+fn dome_edge((a, b): (f64, f64), (c, d): (f64, f64)) -> Drawn {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    if b == d {
+        let level = origin + up * (RADIUS * b.sin());
+        let rim = circle(level, up, RADIUS * b.cos(), Vec3::new(1.0, 0.0, 0.0));
+        return (rim, Some((a, c)));
+    }
+    // The corner at the pole stands at no longitude of its own.
+    let out = out(if b > d { c } else { a });
+    (circle(origin, out.cross(up), RADIUS, out), Some((b, d)))
+}
+
+/// A face of the dome through `corners`, whose vertices that `loose` names
+/// state the tolerance it gives them.
+fn dome_face(
+    surface: &NurbsSurface,
+    corners: &[(f64, f64)],
+    loose: &dyn Fn(Point3) -> Option<f64>,
+) -> (Topology, FaceId) {
+    let mut drawing = Drawing {
+        topo: Topology::new(),
+        at: &on_dome,
+        edge: &dome_edge,
+        vertices: vec![],
+        edges: vec![],
     };
+    let wire = drawing.wire(corners);
+    let Drawing {
+        mut topo, vertices, ..
+    } = drawing;
+    for (p, vertex) in vertices {
+        if let Some(stated) = loose(p) {
+            *topo.vertex_mut(vertex).unwrap() = Vertex::new(p, stated);
+        }
+    }
+    let face = Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone()));
+    let face = topo.add_face(face);
+    (topo, face)
+}
+
+/// Sectors of a hemisphere from a latitude to its pole, which is one side of
+/// the carrier shrunk to a point: a sample there may project to any longitude.
+#[test]
+fn a_sector_up_to_a_pole_across_the_seam_measures_its_closed_form() {
     for transpose in [false, true] {
         for period in [1.0, TAU] {
-            let surface = restated(&net, period, transpose);
+            let surface = restated(&dome(), period, transpose);
             for (from, to) in [(-0.8, 0.2), (0.5, 1.5), (-1.5, 2.5), (2.0, 7.5), (0.0, 1.0)] {
                 for start in [0, 1, 5] {
-                    let mut drawing = Drawing {
-                        topo: Topology::new(),
-                        at: &at,
-                        edge: &edge,
-                        vertices: vec![],
-                        edges: vec![],
-                    };
                     let mut corners = vec![(from, 0.2), (to, 0.2), (to, 0.25 * TAU)];
                     corners.rotate_left(start % 3);
                     if start >= 3 {
                         corners.reverse();
                     }
-                    let wire = drawing.wire(&corners);
-                    let mut topo = drawing.topo;
-                    let face = Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone()));
-                    let face = topo.add_face(face);
+                    let (topo, face) = dome_face(&surface, &corners, &|_| None);
                     let area = RADIUS * RADIUS * (to - from) * (1.0 - 0.2_f64.sin());
                     let what =
                         format!("{from} to {to}, period {period}, transposed {transpose}, {start}");
@@ -617,4 +651,75 @@ fn a_sector_up_to_a_pole_across_the_seam_measures_its_closed_form() {
             }
         }
     }
+}
+
+/// Sectors that stop short of the pole keep their upper rim, however near it
+/// runs and whatever a vertex of the boundary states.
+#[test]
+fn a_sector_short_of_a_pole_keeps_its_upper_rim() {
+    let surface = restated(&dome(), 1.0, false);
+    for short in [0.3, 0.05, 0.005, 5e-4, 5e-5] {
+        for (from, to) in [(-0.8, 0.2), (0.5, 1.5), (-1.5, 2.5)] {
+            let top = 0.25 * TAU - short;
+            let corners = [(from, 0.2), (to, 0.2), (to, top), (from, top)];
+            // No vertex, a lower one, and one of the upper rim itself, whose
+            // tolerance then reaches the pole.
+            for loose in [
+                None,
+                Some((0, 0.006)),
+                Some((3, 0.006)),
+                Some((2, 2.4 * short)),
+            ] {
+                let stated = |p: Point3| {
+                    let (corner, stated) = loose?;
+                    let (a, b): (f64, f64) = corners[corner];
+                    ((p - on_dome(a, b)).length() < 1e-9).then_some(stated)
+                };
+                let (topo, face) = dome_face(&surface, &corners, &stated);
+                let area = RADIUS * RADIUS * (to - from) * (top.sin() - 0.2_f64.sin());
+                let what = format!("{from} to {to}, {short} short, {loose:?}");
+                holds(&topo, face, area, area * RADIUS / 3.0, &what);
+            }
+        }
+    }
+}
+
+/// Two meridians that end a hair short of the pole, at a vertex that states so.
+#[test]
+fn a_loose_vertex_at_a_pole_stands_for_it() {
+    let surface = restated(&dome(), 1.0, false);
+    let (from, to, short) = (-0.8, 0.2, 1e-4);
+    let edge = |p: (f64, f64), q: (f64, f64)| {
+        let (curve, trim) = dome_edge(p, q);
+        let end = 0.25 * TAU - short;
+        (
+            curve,
+            trim.map(|(a, b)| {
+                if p.1 == q.1 {
+                    (a, b)
+                } else {
+                    (a.min(end), b.min(end))
+                }
+            }),
+        )
+    };
+    let mut drawing = Drawing {
+        topo: Topology::new(),
+        at: &on_dome,
+        edge: &edge,
+        vertices: vec![],
+        edges: vec![],
+    };
+    let wire = drawing.wire(&[(from, 0.2), (to, 0.2), (to, 0.25 * TAU)]);
+    let Drawing {
+        mut topo, vertices, ..
+    } = drawing;
+    for (p, vertex) in vertices {
+        if p.z() > 1.9 {
+            *topo.vertex_mut(vertex).unwrap() = Vertex::new(p, 3e-4);
+        }
+    }
+    let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface)));
+    let area = RADIUS * RADIUS * (to - from) * (1.0 - 0.2_f64.sin());
+    holds(&topo, face, area, area * RADIUS / 3.0, "a hair short");
 }

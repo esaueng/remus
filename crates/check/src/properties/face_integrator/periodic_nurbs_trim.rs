@@ -16,17 +16,17 @@ use super::{
 use remus_geometry::extrema::segment_segment_distance;
 use remus_math::fma::FusedMulAdd;
 use remus_math::nurbs::basis::{basis_funs, find_span};
-use remus_math::nurbs::curve::NurbsCurve;
-use remus_math::nurbs::decompose::curve_to_bezier_segments;
 use remus_math::tolerance::Tolerance;
 use remus_topology::edge::EdgeCurve;
 
-/// The carrier's period along each parameter it is closed in, and the largest
-/// tolerance the face's boundary states.
-#[derive(Clone, Copy)]
+/// The carrier's period along each parameter it is closed in, and what the
+/// face's boundary states.
 pub(super) struct ClosedCarrier {
     period: [Option<f64>; 2],
+    /// The largest tolerance of any vertex or edge.
     pub(super) stated: f64,
+    /// Each vertex with more than the linear tolerance, and its own.
+    loose: Vec<(Point3, f64)>,
 }
 
 /// Whether a face can be read across its carrier's seam: a clamped carrier
@@ -67,6 +67,7 @@ pub(super) fn closed_carrier(
         return Ok(None);
     }
     let mut stated = Tolerance::new().linear;
+    let mut loose = Vec::new();
     for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
         for oriented in topo.wire(wire)?.edges() {
             let edge = topo.edge(oriented.edge())?;
@@ -82,15 +83,21 @@ pub(super) fn closed_carrier(
             {
                 return Ok(None);
             }
-            stated = stated
-                .max(edge.tolerance().unwrap_or(0.0))
-                .max(topo.vertex(edge.start())?.tolerance())
-                .max(topo.vertex(edge.end())?.tolerance());
+            stated = stated.max(edge.tolerance().unwrap_or(0.0));
+            for vertex in [edge.start(), edge.end()] {
+                let vertex = topo.vertex(vertex)?;
+                stated = stated.max(vertex.tolerance());
+                if vertex.tolerance() > Tolerance::new().linear {
+                    loose.push((vertex.point(), vertex.tolerance()));
+                }
+            }
         }
     }
-    Ok(stated
-        .is_finite()
-        .then_some(ClosedCarrier { period, stated }))
+    Ok(stated.is_finite().then_some(ClosedCarrier {
+        period,
+        stated,
+        loose,
+    }))
 }
 
 /// A closed boundary with each sample lifted beside the one before it.
@@ -165,22 +172,24 @@ struct AcrossLine {
     /// The parameter it holds.
     at: f64,
     levels: Vec<Vec<Capsule>>,
+    /// The Bezier piece in each capsule of the first level.
+    pieces: Vec<Poles>,
 }
 
 /// Homogeneous poles.
 type Poles = Vec<[f64; 4]>;
 
-/// Halve a Bezier piece until its capsule is slim, or `depth` is spent.
-fn slim(poles: &[[f64; 4]], fat: f64, depth: u32, found: &mut Vec<Capsule>) -> Option<()> {
+/// A capsule round a Bezier piece.
+fn capsule(poles: &[[f64; 4]]) -> Option<Capsule> {
     let points: Vec<_> = poles
         .iter()
         .map(|p| Point3::new(p[0] / p[3], p[1] / p[3], p[2] / p[3]))
         .collect();
-    let capsule = Capsule::round(&points)?;
-    if capsule.radius <= fat || depth == 0 {
-        found.push(capsule);
-        return Some(());
-    }
+    Capsule::round(&points)
+}
+
+/// The two halves of a Bezier piece.
+fn halves(poles: &[[f64; 4]]) -> Option<[Poles; 2]> {
     let mut row: Poles = poles.to_vec();
     let (mut left, mut right) = (vec![*row.first()?], vec![*row.last()?]);
     while row.len() > 1 {
@@ -192,8 +201,63 @@ fn slim(poles: &[[f64; 4]], fat: f64, depth: u32, found: &mut Vec<Capsule>) -> O
         right.push(*row.last()?);
     }
     right.reverse();
-    slim(&left, fat, depth - 1, found)?;
-    slim(&right, fat, depth - 1, found)
+    Some([left, right])
+}
+
+/// Halve a Bezier piece until its capsule is slim, or `depth` is spent.
+fn slim(poles: Poles, fat: f64, depth: u32, found: &mut Vec<(Capsule, Poles)>) -> Option<()> {
+    let round = capsule(&poles)?;
+    if round.radius <= fat || depth == 0 {
+        found.push((round, poles));
+        return Some(());
+    }
+    for half in halves(&poles)? {
+        slim(half, fat, depth - 1, found)?;
+    }
+    Some(())
+}
+
+/// Whether every point of a Bezier piece is farther than `reach` from a
+/// segment, halving it where its capsule cannot tell.
+fn piece_clear(poles: &[[f64; 4]], (from, to): (Point3, Point3), reach: f64, depth: u32) -> bool {
+    let Some(c) = capsule(poles) else {
+        return false;
+    };
+    if segment_segment_distance(from, to, c.from, c.to).0 - c.radius > reach {
+        return true;
+    }
+    // A point of the piece itself this near settles it.
+    if depth == 0 || segment_segment_distance(from, to, c.from, c.from).0 <= reach {
+        return false;
+    }
+    halves(poles).is_some_and(|halves| {
+        halves
+            .iter()
+            .all(|half| piece_clear(half, (from, to), reach, depth - 1))
+    })
+}
+
+/// The Bezier piece of a spline over the knot span `span`, by blossoms: a
+/// pole of it is the spline's multi-affine form at the span's two ends, each
+/// as often as the pole's place says.
+fn span_piece(knots: &[f64], order: usize, poles: &[[f64; 4]], span: usize) -> Poles {
+    let (from, to) = (knots[span], knots[span + 1]);
+    (0..=order)
+        .map(|ends| {
+            let mut row: Poles = poles[span - order..=span].to_vec();
+            for level in 1..=order {
+                let t = if level <= ends { to } else { from };
+                for i in 0..=order - level {
+                    let left = span - order + level + i;
+                    let (a, b) = (knots[left], knots[left + order + 1 - level]);
+                    let share = (t - a) / (b - a);
+                    let (low, high) = (row[i], row[i + 1]);
+                    row[i] = std::array::from_fn(|k| (1.0 - share).fma(low[k], share * high[k]));
+                }
+            }
+            row[0]
+        })
+        .collect()
 }
 
 impl AcrossLine {
@@ -231,36 +295,27 @@ impl AcrossLine {
         {
             return None;
         }
-        let points: Vec<_> = poles
-            .iter()
-            .map(|p| Point3::new(p[0] / p[3], p[1] / p[3], p[2] / p[3]))
+        let spans: Vec<usize> = (order..poles.len())
+            .filter(|&i| along[i] < along[i + 1])
             .collect();
-        let mut pieces = Vec::new();
-        if poles.len() <= order + 32 {
-            // Few spans: their own hulls may be as wide as the carrier.
-            let far = Capsule::round(&points)?;
-            let fat = ((far.to - far.from).length() + far.radius) / 64.0;
-            let line = NurbsCurve::new(
-                order,
-                along.to_vec(),
-                points,
-                poles.iter().map(|p| p[3]).collect(),
-            );
-            for piece in curve_to_bezier_segments(&line.ok()?).ok()? {
-                let poles: Poles = piece
-                    .control_points()
-                    .iter()
-                    .zip(piece.weights())
-                    .map(|(p, &w)| [p.x() * w, p.y() * w, p.z() * w, w])
-                    .collect();
-                slim(&poles, fat, 8, &mut pieces)?;
-            }
+        // Few spans: their own capsules may be as wide as the carrier.
+        let far = capsule(&poles)?;
+        let (fat, depth) = if spans.len() <= 32 {
+            (((far.to - far.from).length() + far.radius) / 64.0, 8)
         } else {
-            for hull in points.windows(order + 1) {
-                pieces.push(Capsule::round(hull)?);
-            }
+            (f64::INFINITY, 0)
+        };
+        let mut found = Vec::with_capacity(spans.len());
+        for span in spans {
+            slim(
+                span_piece(along, order, &poles, span),
+                fat,
+                depth,
+                &mut found,
+            )?;
         }
-        let mut levels = vec![pieces];
+        let (capsules, pieces) = found.into_iter().unzip();
+        let mut levels: Vec<Vec<Capsule>> = vec![capsules];
         while let Some(last) = levels.last()
             && last.len() > 1
         {
@@ -270,7 +325,7 @@ impl AcrossLine {
                 .collect();
             levels.push(next);
         }
-        Some(Self { at, levels })
+        Some(Self { at, levels, pieces })
     }
 
     /// Whether every point of it is farther than `reach` from a segment.
@@ -288,6 +343,10 @@ impl AcrossLine {
                 continue;
             }
             if level == 0 {
+                let poles = self.pieces.get(i);
+                if poles.is_some_and(|poles| piece_clear(poles, (from, to), reach, 40)) {
+                    continue;
+                }
                 return false;
             }
             open.extend([(level - 1, 2 * i), (level - 1, 2 * i + 1)]);
@@ -299,6 +358,9 @@ impl AcrossLine {
 /// The lines a boundary is read against, as shares of the period: the seam,
 /// then those farthest from the ones before.
 const ACROSS: [f64; 8] = [0.0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875];
+
+/// How far a sample's foot may stand off the boundary it was taken from.
+const SLACK: f64 = 2e-7;
 
 /// The most points read between the samples of one face.
 const MOST_BETWEEN: usize = 1024;
@@ -431,8 +493,8 @@ struct Rounds<'a> {
     surface: &'a NurbsSurface,
     period: [Option<f64>; 2],
     domain: UvBounds,
-    /// How far a sample may stand off the boundary it was taken from.
-    reach: f64,
+    /// The vertices the boundary states a tolerance for, with that.
+    loose: &'a [(Point3, f64)],
     between: Between<'a>,
     lines: [[std::cell::OnceCell<Option<AcrossLine>>; ACROSS.len()]; 2],
     /// Points read between samples so far.
@@ -442,7 +504,7 @@ struct Rounds<'a> {
 impl<'a> Rounds<'a> {
     fn new(
         surface: &'a NurbsSurface,
-        carrier: ClosedCarrier,
+        carrier: &'a ClosedCarrier,
         domain: UvBounds,
         between: Between<'a>,
     ) -> Self {
@@ -450,7 +512,7 @@ impl<'a> Rounds<'a> {
             surface,
             period: carrier.period,
             domain,
-            reach: 2.0 * carrier.stated,
+            loose: &carrier.loose,
             between,
             lines: std::array::from_fn(|_| std::array::from_fn(|_| std::cell::OnceCell::new())),
             spent: std::cell::Cell::new(0),
@@ -465,7 +527,7 @@ impl<'a> Rounds<'a> {
         let [a, b] = [from, to].map(|(u, v)| self.surface.evaluate(u, v));
         let (x, y) = (read(from, axis), read(to, axis));
         // A sampled arc bows off its chord by far less than this.
-        let reach = (b - a).length().fma(0.125, self.reach);
+        let reach = (b - a).length().fma(0.125, SLACK);
         for (share, line) in ACROSS.iter().zip(&self.lines[axis]) {
             let line = line
                 .get_or_init(|| AcrossLine::new(self.surface, axis, period.fma(*share, start)))
@@ -536,10 +598,25 @@ impl<'a> Rounds<'a> {
             if self.period[axis].is_none() {
                 continue;
             }
-            for Pole { at, point, .. } in poles(self.surface, axis, 0.5 * self.reach) {
+            for Pole { at, point, .. } in poles(self.surface, axis, 0.5 * SLACK) {
+                let away: Vec<f64> = samples
+                    .iter()
+                    .map(|&(u, v)| (self.surface.evaluate(u, v) - point).length())
+                    .collect();
                 let mut met = false;
-                for (&(u, v), on) in samples.iter().zip(&mut on_pole) {
-                    if (self.surface.evaluate(u, v) - point).length() <= self.reach {
+                for (i, on) in on_pole.iter_mut().enumerate() {
+                    // A vertex may state that it stands for the pole. The
+                    // edges that meet there then come from farther off: a
+                    // corner of a rim close round the pole is none.
+                    let stands = || {
+                        let sides = [away[(i + 1) % count], away[(i + count - 1) % count]];
+                        junctions[i]
+                            && sides.iter().all(|&side| side >= 4.0 * away[i])
+                            && self.loose.iter().any(|&(vertex, stated)| {
+                                (vertex - point).length().max(away[i]) <= stated
+                            })
+                    };
+                    if away[i] <= SLACK || stands() {
                         (met, *on) = (true, true);
                     }
                 }
@@ -659,7 +736,7 @@ impl LiftedNurbsTrim {
         outline: &Outline,
         project: &dyn Fn(Point3) -> Chart,
         between: Between<'_>,
-        carrier: ClosedCarrier,
+        carrier: &ClosedCarrier,
         domain: UvBounds,
     ) -> Result<Option<Self>, CheckError> {
         let period = carrier.period;
