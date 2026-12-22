@@ -857,7 +857,7 @@ pub(super) fn curve_proved(
 /// Winding of a section loop before the splitter has made topology edges.
 /// Read the traversal trims, including their direction. A zero winding in
 /// both angles is necessary for a loop to bound a disc on a ring torus.
-pub(crate) fn torus_section_winding<'a>(
+pub fn torus_section_winding<'a>(
     torus: &ToroidalSurface,
     edges: impl Iterator<Item = (&'a EdgeCurve, (f64, f64))>,
 ) -> Option<(i64, i64)> {
