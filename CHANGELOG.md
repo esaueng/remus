@@ -8,6 +8,19 @@ repository. The
 
 ## Unreleased
 
+* **Spherical pockets.** A tilted cut can leave a complete circular hole
+  inside a spherical face bounded by two arcs. Area, volume and mass
+  properties now include the inner rim when its entire cap is strictly
+  inside both sides. A narrow opening could previously disappear from
+  the numerical integration, or the volume query could refuse the solid.
+  Before accepting that new volume, the kernel also checks that every
+  edge of each shell is matched, and checks the shell's boundary and
+  integral. A failed check leaves the volume unsupported.
+  When a cut meets three sides at a corner, the kernel measures the
+  spherical triangle directly. If a sphere seam divides it, the same
+  rule handles a four-arc patch after checking the opposite sides
+  stay apart.
+
 * **Behavior change for boundary normals (`solid_boundary_normals`,
   `nearest_boundary_curvatures`).** A point within the linear tolerance
   (1e-7) of a sharp edge, or within the edge's tolerance where that is
