@@ -1808,6 +1808,60 @@ fn a_window_beside_a_corner_or_a_far_arcs_circle_is_kept() {
     held(clip(&two, end, start), to, start);
 }
 
+/// A side cut from a circle of radius 1e10 is placed by numbers that round by
+/// 2e-6, so no window is held to it: one that started 7.9e-7 outside the face
+/// was (re-check of #2924).
+#[test]
+fn a_window_ending_on_an_arc_its_numbers_do_not_place_is_not_held() {
+    let (tol, z) = (1e-7, 1e6);
+    let x_axis = remus_math::vec::Vec3::new(1.0, 0.0, 0.0);
+    let round = |x: f64, y: f64, r: f64| {
+        Circle3D::new_with_ref(Point3::new(x, y, z), Z, r, x_axis).unwrap()
+    };
+    let right = (
+        round(0.0, 0.0, 1.0),
+        1.578_608_906_269_939,
+        -1.556_654_173_327_385_5,
+    );
+    let far = 9_999_999_999.992_188;
+    let left = (
+        round(far, -7.391_862_811_845_229e-7, 1e10),
+        3.141_592_653_694_793,
+        3.141_592_653_489_796,
+    );
+    let mut topo = Topology::new();
+    let corners = [
+        right.0.evaluate(right.1),
+        right.0.evaluate(right.2),
+        left.0.evaluate(left.1),
+    ];
+    let v = corners.map(|p| topo.add_vertex(Vertex::new(p, tol)));
+    let mut arc = |ends: (
+        remus_topology::vertex::VertexId,
+        remus_topology::vertex::VertexId,
+    ),
+                   (circle, from, to): (Circle3D, f64, f64)| {
+        let mut edge = Edge::with_tolerance(ends.0, ends.1, EdgeCurve::Circle(circle), None);
+        edge.set_trim(Some((from, to)));
+        topo.add_edge(edge)
+    };
+    let (right, left) = (arc((v[0], v[1]), right), arc((v[2], v[0]), left));
+    let foot = topo.add_edge(Edge::new(v[1], v[2], EdgeCurve::Line));
+    let uses = [right, foot, left].map(|edge| OrientedEdge::new(edge, true));
+    let wire = topo.add_wire(Wire::new(uses.to_vec(), true).unwrap());
+    let face = topo.add_face(Face::new(wire, vec![], z_plane(z)));
+    let ends = [-0.007_912_5, 0.044_241_782_065_920_054].map(|x| Point3::new(x, 0.9999, z));
+    for (start, end) in [(ends[0], ends[1]), (ends[1], ends[0])] {
+        for (from, to) in
+            clip_line_to_face_extent(&topo, face, start, end, tol, false).unwrap_or_default()
+        {
+            for p in [from, to] {
+                assert!(p.x() > -0.007_812_6, "{p:?} lies outside the face");
+            }
+        }
+    }
+}
+
 /// A corner across the face from the section, whose foot on it lies 1e-6 past
 /// a crossing, says nothing of that crossing (re-check of #2924): neither for
 /// an arc met at a small angle nor for a side met square.

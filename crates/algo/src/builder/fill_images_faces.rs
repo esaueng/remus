@@ -4450,6 +4450,22 @@ impl MaterialLoop {
         let Some(edges) = self.exact.as_ref().filter(|_| slack <= self.line_band) else {
             return false;
         };
+        // An arc is read from its centre and radius, whose rounding places it:
+        // by 2e-6 for a side cut from a circle of radius 1e10. A window is not
+        // held to one placed no better than a quarter of the tolerance.
+        let placed = |edge: &PlanarLoopEdge| match edge {
+            PlanarLoopEdge::Segment(..) => 0.0,
+            PlanarLoopEdge::Arc { center, radius, .. }
+            | PlanarLoopEdge::Circle { center, radius, .. } => {
+                4.0 * f64::EPSILON * (radius + center.x().abs().max(center.y().abs()))
+            }
+        };
+        if edges
+            .iter()
+            .any(|edge| placed(edge) > 0.25 * self.line_band)
+        {
+            return false;
+        }
         let reach = self.line_band - slack;
         let band = EXACT_ARC_BAND_FACTOR * self.line_band + slack;
         // How long a stretch the edge's direction at a crossing is known over:
