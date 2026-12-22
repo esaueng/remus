@@ -529,3 +529,34 @@ fn gaps_above_slender_faces() {
         }
     }
 }
+
+// A tiny tilt in the line from a ball to its foot is magnified over
+// the whole edge by the support bound. Include points near both ends.
+#[test]
+fn small_ball_beside_a_long_rotated_edge() {
+    let axes = |o| frame(o, [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+    let turn = Mat4::rotation_z(0.1) * Mat4::rotation_y(-1.1) * Mat4::rotation_x(0.4);
+    let scene = (1., turn, Vec3::new(0., 0., 0.));
+    for (height, radius, gap) in [(10., 0.01, 0.001), (30., 0.05, 0.01), (100., 0.1, 0.001)] {
+        let block = Body {
+            frame: axes([0.; 3]),
+            shape: Shape::Box([2., 1., height]),
+        };
+        for along in [0.3, 0.5, 0.7, 0.001, 0.999] {
+            for distance in [gap, 0.] {
+                let k = (radius + distance) / std::f64::consts::SQRT_2;
+                let ball = Body {
+                    frame: axes([2. + k, 1. + k, height * along]),
+                    shape: Shape::Ball(radius),
+                };
+                check(
+                    block.scaled(&scene),
+                    ball.scaled(&scene),
+                    distance,
+                    1e-12,
+                    &format!("height {height}, radius {radius}, along {along}, gap {distance}"),
+                );
+            }
+        }
+    }
+}

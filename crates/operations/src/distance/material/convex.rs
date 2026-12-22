@@ -161,6 +161,22 @@ impl Polytope {
         }))
     }
 
+    /// A ball's centre and its foot on a long edge can round a little
+    /// apart along that edge. Even a tiny tilt in the proposed direction
+    /// can cost the support bound the tilt times the whole edge length.
+    /// Try the normal component too. Proximity to the line only selects
+    /// directions to try; the support of the whole body still decides.
+    fn edge_normals(&self, foot: Point3, radial: Vec3) -> impl Iterator<Item = Vec3> + '_ {
+        let band = ROUNDING * self.scale;
+        self.edges.iter().filter_map(move |&(a, b)| {
+            let axis = unit(b - a)?;
+            if (foot - a).cross(axis).length() > band {
+                return None;
+            }
+            unit(axis.cross(radial).cross(axis))
+        })
+    }
+
     fn inside(&self, p: Point3, band: f64) -> bool {
         self.planes
             .iter()
@@ -516,9 +532,11 @@ fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
     }
     // Along any unit `u` from `b` towards `a`, the gap is at least
     // `min u·a - max u·b`.
-    let lower = directions
+    let support = |u: Vec3| a.lowest(u) + b.lowest(-u);
+    let mut lower = directions
         .iter()
-        .map(|&u| a.lowest(u) + b.lowest(-u))
+        .copied()
+        .map(support)
         .fold(f64::NEG_INFINITY, f64::max);
     // Contact or overlap: a point both bodies hold. Witnesses that merely
     // lie close prove neither. A separating support takes precedence:
@@ -548,6 +566,20 @@ fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
         || !b.holds(pb, allowance)
     {
         return None;
+    }
+    if upper - lower > 2.0 * allowance || lower <= allowance {
+        let normals = match (a, b) {
+            (Shape::Polytope(poly), Shape::Ball { centre, .. }) => {
+                Some(poly.edge_normals(pa, pa - *centre))
+            }
+            (Shape::Ball { centre, .. }, Shape::Polytope(poly)) => {
+                Some(poly.edge_normals(pb, *centre - pb))
+            }
+            _ => None,
+        };
+        if let Some(normals) = normals {
+            lower = normals.map(support).fold(lower, f64::max);
+        }
     }
     if !above(lower, allowance) || above((upper - lower).abs(), 2.0 * allowance) {
         return None;
