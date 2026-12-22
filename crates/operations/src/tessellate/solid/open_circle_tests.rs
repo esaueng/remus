@@ -118,7 +118,9 @@ fn a_contact_that_rounds_onto_the_end_stays_before_it() {
             .map(|u| t.add_vertex(Vertex::new(c.evaluate(u), 1e-7)));
         let [end, near] = [last, contact].map(|v| t.vertex(v).unwrap().point());
         assert!(((end - near).length() - 5e-6).abs() < 1e-9);
-        assert_eq!((c.project(near) - start).abs(), start.abs());
+        // The contact's angle from the start rounds onto the end exactly.
+        let turned = (c.project(near) - start).abs();
+        assert_eq!(turned.to_bits(), start.abs().to_bits());
         let mut arc = Edge::new(first, last, EdgeCurve::Circle(c));
         arc.set_trim(Some((start, 0.)));
         let arc = t.add_edge(arc).index();
