@@ -1577,6 +1577,91 @@ fn a_grazing_window_ends_on_the_rim_to_its_coordinates_rounding() {
     }
 }
 
+/// A chord far enough inside a rim to be told from a touch keeps its window
+/// wherever the rim lies: rounding moves the place it crosses the rim along
+/// the chord by more than the tolerance (re-check of #2924: a chord 1e-4
+/// inside a radius-600 rim 1e6 out was dropped, its end 1.0000001e-7 from
+/// the crossing), and across the rim by no more than that rounding.
+#[test]
+fn a_shallow_chord_far_from_the_origin_keeps_its_window() {
+    let tol = 1e-7;
+    let clip = |center: Point3, radius: f64, start: Point3, end: Point3| {
+        let mut topo = Topology::new();
+        let cap = disc(&mut topo, center, radius, None);
+        clip_line_to_face_extent(&topo, cap, start, end, tol, false)
+    };
+    let check = |center: Point3, radius: f64, start: Point3, end: Point3, what: &str| {
+        let along = (end - start).normalize().unwrap();
+        let foot = start + along * (center - start).dot(along);
+        let depth = radius - (foot - center).length();
+        let half = (depth * (2.0 * radius - depth)).sqrt();
+        let windows = clip(center, radius, start, end);
+        let windows = windows.unwrap_or_else(|| panic!("{what}: the chord is lost"));
+        // A corner of the rim's polygon may part the window in two.
+        for pair in windows.windows(2) {
+            assert!(
+                (pair[1].0 - pair[0].1).length() <= tol,
+                "{what}: {windows:?}"
+            );
+        }
+        let (from, to) = (windows[0].0, windows[windows.len() - 1].1);
+        for p in [from, to] {
+            let out = ((p - center).length() - radius).abs();
+            assert!(out <= tol, "{what}: {out:e} off the rim");
+        }
+        let length = (to - from).length();
+        // The rounding of the coordinates over the angle the chord meets
+        // the rim at, at both ends.
+        let slack = 64.0 * f64::EPSILON * (center.x().abs() + center.y().abs() + 8.0 * radius);
+        let room = 2.0 * slack * radius / half + tol;
+        assert!((length - 2.0 * half).abs() < room, "{what}: {length} long");
+    };
+    check(
+        Point3::new(1e6, 0.0, 0.0),
+        600.0,
+        Point3::new(1_000_599.995_155_597_6, 2.441_978_589_643_549, 0.0),
+        Point3::new(1_000_599.990_025_976_9, 3.481_196_370_954_189_8, 0.0),
+        "the reviewed chord",
+    );
+    let mut state = 0x2924_u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        #[allow(clippy::cast_precision_loss)]
+        let unit = (state >> 11) as f64 / (1_u64 << 53) as f64;
+        unit
+    };
+    for i in 0..4000 {
+        // The rim's own polygon stands 5.4e-4 of its radius inside it.
+        let radius = 10.0_f64.powf(5.0 * next());
+        // Past about 5e6 the coordinates round by more than the reading's
+        // bands allow, and no window is held.
+        let out = 10.0_f64.powf(6.4 * next());
+        let place = TAU * next();
+        let center = Point3::new(out * place.cos(), out * place.sin(), 0.0);
+        // Nearer the rim than about 3e-6 of its radius the polygon's own band
+        // decides: a stretch that far outside counts as on the rim.
+        let shallow = (6e-6 * radius).max(2e-6).ln();
+        let depth = ((5e-4 * radius).max(3e-6).ln() - shallow)
+            .mul_add(next(), shallow)
+            .exp();
+        let turn = TAU * next();
+        let radial = remus_math::vec::Vec3::new(turn.cos(), turn.sin(), 0.0);
+        let along = remus_math::vec::Vec3::new(-turn.sin(), turn.cos(), 0.0);
+        let half = (depth * (2.0 * radius - depth)).sqrt();
+        let foot = center + radial * (radius - depth);
+        // The section runs in from well outside the rim, and out again.
+        let (before, after) = (0.7 * next() + 1.5, 0.7 * next() + 1.5);
+        let (start, end) = (
+            foot - along * (half * before),
+            foot + along * (half * after),
+        );
+        let what = format!("{i}: {depth:e} inside a radius-{radius:e} rim {out:e} out");
+        check(center, radius, start, end, &what);
+    }
+}
+
 /// A section that starts 1.5e-7 past a rim, nearer than the window search
 /// tells from its start, is not kept from there (re-check of #2924): the
 /// crossing it stands past is more than the tolerance away. A start on the

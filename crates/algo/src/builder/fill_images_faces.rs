@@ -4419,10 +4419,13 @@ impl MaterialLoop {
     /// that end, 1.5e-7 past a radius-1e6 rim); where it passes the
     /// tolerance, nothing is held (2^35 out, a window ran 2.5e-6 past).
     ///
-    /// Where the section grazes an arc, a crossing's place along it is known
-    /// no better than the rounding of a coordinate over the grazing angle
-    /// (3.7e-5 for one spacing at 1e6 and an angle of 3.2e-6). An end may lie
-    /// that far from it along the section, but on the rim to that rounding.
+    /// Where the section meets an edge at a small angle, a crossing's place
+    /// along it is known no better than `slack` over the sine of that angle,
+    /// here and in the caller's search (3.7e-5 for one spacing at 1e6 and an
+    /// angle of 3.2e-6). An end may lie that much farther from the crossing
+    /// along the section, as long as the section leaves the edge by no more
+    /// than the tolerance between the two (a chord 1e-4 inside a radius-600
+    /// rim 1e6 out was lost for an end 1e-7 along it from its crossing).
     fn holds_window(
         &self,
         a: remus_math::vec::Point2,
@@ -4434,8 +4437,12 @@ impl MaterialLoop {
         };
         let reach = self.line_band - slack;
         let band = EXACT_ARC_BAND_FACTOR * self.line_band + slack;
-        let at_an_end =
-            |q: remus_math::vec::Point2| (q - a).length() <= reach || (q - b).length() <= reach;
+        let at_an_end = |(q, sine): (remus_math::vec::Point2, f64)| {
+            [a, b].into_iter().any(|end| {
+                let along = (q - end).length();
+                along <= reach || (along - reach) * sine <= 2.0 * slack && along * sine <= reach
+            })
+        };
         self.exact_side_within(a + (b - a) * 0.5, slack) == Some(true)
             && [a, b]
                 .into_iter()
@@ -4865,15 +4872,16 @@ fn foot_is_on_arc(
     side * cross(chord, mid - start) > 0.0 || side.abs() <= band * chord.length()
 }
 
-/// Where the segment `a..b` meets one wire edge: at most two points, with
-/// the ends of both counted in, and an arc's ends widened by `band`. A
-/// segment lying along a straight edge meets it nowhere.
+/// Where the segment `a..b` meets one wire edge: at most two points, each
+/// with the sine of the angle it meets the edge at, with the ends of both
+/// counted in, and an arc's ends widened by `band`. A segment lying along a
+/// straight edge meets it nowhere.
 fn segment_loop_edge_crossings(
     a: remus_math::vec::Point2,
     b: remus_math::vec::Point2,
     edge: crate::builder::classify_2d::PlanarLoopEdge,
     band: f64,
-) -> [Option<remus_math::vec::Point2>; 2] {
+) -> [Option<(remus_math::vec::Point2, f64)>; 2] {
     use crate::builder::classify_2d::PlanarLoopEdge;
     use remus_math::predicates::orient2d;
     let (center, radius, arc) = match edge {
@@ -4884,7 +4892,9 @@ fn segment_loop_edge_crossings(
             if along || apart(from, to) || apart(orient2d(p, q, a), orient2d(p, q, b)) {
                 return [None, None];
             }
-            return [Some(p + (q - p) * (from / (from - to))), None];
+            let (d, e) = (b - a, q - p);
+            let sine = (d.x() * e.y() - d.y() * e.x()).abs() / (d.length() * e.length());
+            return [Some((p + e * (from / (from - to)), sine)), None];
         }
         PlanarLoopEdge::Circle { center, radius, .. } => (center, radius, None),
         PlanarLoopEdge::Arc {
@@ -4905,12 +4915,13 @@ fn segment_loop_edge_crossings(
     if height > radius {
         return [None, None];
     }
-    let half = ((radius - height) * (radius + height)).sqrt() / length;
-    [foot - half, foot + half].map(|t| {
+    let half = ((radius - height) * (radius + height)).sqrt();
+    [-half, half].map(|along| {
+        let t = foot + along / length;
         let q = a + d * t;
         ((0.0..=1.0).contains(&t)
             && arc.is_none_or(|arc| foot_is_on_arc(q, (center, radius), arc, band)))
-        .then_some(q)
+        .then_some((q, half / radius))
     })
 }
 
