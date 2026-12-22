@@ -156,6 +156,9 @@ fn a_contact_that_rounds_onto_the_end_stays_before_it() {
     }
 }
 
+/// Start, end, points at these angles, the one kept, whether at the start.
+type EndCase<'a> = (f64, f64, &'a [f64], Option<f64>, bool);
+
 /// Points within the rounding of an angle of a radius 5e10 arc's end. Their
 /// angles cannot tell which side of the vertex they lie on, up to 1e-4 away,
 /// but their positions can. Keep exactly the ones on the arc, beside that end,
@@ -165,8 +168,7 @@ fn a_contact_that_rounds_onto_the_end_stays_before_it() {
 fn contacts_within_the_rounding_of_an_end_are_placed_by_position() {
     let radius = 5e10;
     let almost_full = 6.283_185_307_179_582;
-    // Start, end, points at these angles, the one kept, whether at the start.
-    let cases: [(f64, f64, &[f64], Option<f64>, bool); 5] = [
+    let cases: [EndCase<'_>; 5] = [
         (0., 2., &[-2e-15, 4e-15], Some(4e-15), true),
         (-2., 0., &[2e-15], None, false),
         (0., almost_full, &[-1e-15], None, false),
