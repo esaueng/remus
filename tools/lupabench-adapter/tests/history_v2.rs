@@ -448,33 +448,90 @@ fn walls_are_one_face_only_as_far_as_they_lie_on_one_surface() {
     assert!(reason.contains("ambiguous"), "{reason}");
 }
 
+/// `outer` extruded by 10 on a plane at `origin`, turned to `x`, `y`, `z`.
+fn placed(outer: &Value, origin: [f64; 3], [x, y, z]: [[f64; 3]; 3]) -> Value {
+    let mut part = extrude(outer, "new", 0.0, 10.0);
+    part["profiles"][0]["frame"] = json!({"origin": origin, "x": x, "y": y, "z": z});
+    json!([part])
+}
+
 #[test]
 fn a_flat_wall_far_from_the_origin_is_still_one_face() {
     // The same straight wall in two pieces, leaning and 7e9 away, where a
-    // coordinate is rounded by about 1e-6.
+    // coordinate is rounded by about 1e-6. The direction of a short piece is
+    // the less certain for it.
     let (sin, cos) = 0.1_f64.sin_cos();
     let origin = [4_062_500_000.0, -5_000_000_000.0, 2_812_500_000.0];
-    let (x, y, z) = (
+    let axes = [
         [cos, sin, 0.0],
         [-sin * cos, cos * cos, sin],
         [sin * sin, -cos * sin, cos],
-    );
-    let outline = [
+    ];
+    for at in [100.0_f64, 190.0, 10.0, 5.0] {
+        let outline = [
+            [0.0, 0.0],
+            [200.0, 0.0],
+            [200.0, 100.0],
+            [at, 100.0],
+            [0.0, 100.0],
+        ];
+        let [x, y, z] = axes;
+        let point: Vec<f64> = (0..3)
+            .map(|k| 10.0_f64.mul_add(z[k], at.mul_add(x[k], 100.0_f64.mul_add(y[k], origin[k]))))
+            .collect();
+        let (edges, length) = named(
+            &placed(&polygon(&outline), origin, axes),
+            &json!({"type": "through", "point": point}),
+        )
+        .unwrap();
+        assert_eq!(edges.len(), 2, "{at}");
+        assert!((length - 200.0).abs() < 1e-5, "{at}: {length}");
+    }
+}
+
+#[test]
+fn a_bend_is_no_less_a_bend_far_from_the_origin() {
+    // Far out along the walls, or along the edge between them, nothing is
+    // rounded across them. Far out across them a coordinate is rounded by
+    // 5e-7, a tenth of the bend.
+    let bent = polygon(&[
         [0.0, 0.0],
         [200.0, 0.0],
-        [200.0, 100.0],
+        [200.0, 100.000_005],
         [100.0, 100.0],
         [0.0, 100.0],
+    ]);
+    // Two arcs that carry on from each other at (0, 0), of radii 8e-7 apart:
+    // 1.4e-6 apart by the end of the arc.
+    let radii = [100.0, 100.000_000_8];
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let ends = [
+        [-radii[0] * half, -radii[0] * (1.0 + half)],
+        [radii[1] * half, -radii[1] * (1.0 + half)],
     ];
-    let mut part = extrude(&polygon(&outline), "new", 0.0, 10.0);
-    part["profiles"][0]["frame"] = json!({"origin": origin, "x": x, "y": y, "z": z});
-    let point: Vec<f64> = (0..3)
-        .map(|k| 10.0_f64.mul_add(z[k], 100.0_f64.mul_add(x[k] + y[k], origin[k])))
-        .collect();
-    let (edges, length) =
-        named(&json!([part]), &json!({"type": "through", "point": point})).unwrap();
-    assert_eq!(edges.len(), 2);
-    assert!((length - 200.0).abs() < 1e-5, "{length}");
+    let round = json!({"segments": [
+        {"type": "arc", "start": ends[1], "end": [0, 0], "center": [0, -radii[1]],
+            "radius": radii[1], "ccw": true},
+        {"type": "arc", "start": [0, 0], "end": ends[0], "center": [0, -radii[0]],
+            "radius": radii[0], "ccw": true},
+        {"type": "line", "start": ends[0], "end": ends[1]}]});
+    let far = 4e9;
+    let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for (outer, at, origin) in [
+        (&bent, [100.0, 100.0], [far, 0.0, 0.0]),
+        (&bent, [100.0, 100.0], [0.0, far, 0.0]),
+        (&bent, [100.0, 100.0], [0.0, 0.0, far]),
+        (&round, [0.0, 0.0], [0.0, 0.0, far]),
+    ] {
+        let point = [origin[0] + at[0], origin[1] + at[1], origin[2] + 10.0];
+        let through = json!({"type": "through", "point": point});
+        let Err(Refusal::Refused { stage, reason }) = named(&placed(outer, origin, axes), &through)
+        else {
+            panic!("two faces were read as one at {origin:?}")
+        };
+        assert_eq!(stage, "select");
+        assert!(reason.contains("ambiguous"), "{origin:?}: {reason}");
+    }
 }
 
 /// A strip 5 high whose top outline turns by `turn` at (10, 10).
