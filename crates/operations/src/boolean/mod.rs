@@ -396,6 +396,7 @@ pub(crate) fn require_exact_boolean_result(
     // The history routes assemble rather than copy the caps. Two
     // complete discs alone do not certify the joined shell's validity.
     if op == BooleanOp::Fuse
+        && a != b
         && remus_algo::cap_relation(topo, a, b, remus_math::tolerance::Tolerance::new())
             == Some(remus_algo::CapRelation::Separate)
         && !crate::validate::validate_solid(topo, result)?.is_valid()
@@ -511,10 +512,9 @@ pub(crate) fn with_thin_cap_lens_retry<T>(
 /// surface of [`remus_algo::gfa::boolean_with_entity_evolution`].
 ///
 /// Exact path only: there is no approximate fallback, because a mesh
-/// fallback has no construction records. Like the underlying entry
-/// point, identical operands are not special-cased; the result must pass
-/// the same semantic gate as the other exact-only paths, so a GFA result
-/// that comes back open or misclassified is refused rather than returned.
+/// fallback has no construction records. For the same solid ID, a copy
+/// gives the exact entity correspondence without splitting coincident
+/// faces. Distinct solids still go through the exact material gate.
 /// For journaled history use [`crate::journal_ops::boolean_journaled`],
 /// which records the same events into the evolution journal.
 ///
@@ -532,6 +532,11 @@ pub fn boolean_with_entity_evolution(
     with_thin_cap_lens_retry(topo, |topo| {
         remus_topology::transaction::run_transacted(topo, |topo| {
             check_history_operands(topo, op, solid_a, solid_b)?;
+            if solid_a == solid_b {
+                let copy = identity_copy(topo, op, solid_a)?;
+                validate_boolean_result(topo, copy.solid)?;
+                return Ok((copy.solid, copy.evolution));
+            }
             let algo_op = match op {
                 BooleanOp::Fuse => remus_algo::bop::BooleanOp::Fuse,
                 BooleanOp::Cut => remus_algo::bop::BooleanOp::Cut,
@@ -541,7 +546,7 @@ pub fn boolean_with_entity_evolution(
             let tol = remus_math::tolerance::Tolerance::new();
             let plan = cap_regions::partition(topo, op, solid_a, solid_b, tol)?;
             if let Some(plan) = &plan
-                && let Some(regions) = plan.build(topo, tol)?
+                && let Some(regions) = plan.build(topo, tol, Some(&exact_only_context()))?
             {
                 if regions.is_empty() {
                     return Err(crate::OperationsError::EmptyResult {
@@ -589,11 +594,19 @@ pub fn boolean_regions(
     with_thin_cap_lens_retry(topo, |topo| {
         remus_topology::transaction::run_transacted(topo, |topo| {
             check_history_operands(topo, op, solid_a, solid_b)?;
+            if solid_a == solid_b && topo.solid(solid_a)?.inner_shells().is_empty() {
+                let mut regions = Vec::new();
+                for faces in assembly::face_components(topo, solid_a) {
+                    let component = cap_regions::shell_solid(topo, faces)?;
+                    regions.push(identity_copy(topo, op, component)?);
+                }
+                return finish_boolean_regions(topo, op, regions, &[solid_a]);
+            }
             let drops = remus_algo::gfa::SectionDropScope::enter();
             let tol = remus_math::tolerance::Tolerance::new();
             let plan = cap_regions::partition(topo, op, solid_a, solid_b, tol)?;
             let regions = if let Some(p) = &plan
-                && let Some(regions) = p.build(topo, tol)?
+                && let Some(regions) = p.build(topo, tol, None)?
             {
                 regions
             } else {
@@ -726,6 +739,21 @@ fn finish_boolean_regions(
     let solids = regions.iter().map(|region| region.solid).collect();
     let compound = topo.add_compound(remus_topology::compound::Compound::new(solids));
     Ok(BooleanRegionsResult { compound, regions })
+}
+
+fn identity_copy(
+    topo: &mut Topology,
+    op: BooleanOp,
+    solid: SolidId,
+) -> Result<remus_algo::gfa::BooleanRegion, crate::OperationsError> {
+    if op == BooleanOp::Cut {
+        return Err(crate::OperationsError::EmptyResult {
+            reason: "Cut of identical solids".into(),
+        });
+    }
+    Ok(cap_regions::copied(
+        crate::copy::copy_solid_with_entity_map(topo, solid)?,
+    ))
 }
 
 fn identity_boolean_region(
@@ -1465,87 +1493,6 @@ fn boolean_with_context_impl(
     // discloses the fallback, so none of the routes before it may run.
     let unreached_apex = holds_unreached_cone_apex(topo, a) || holds_unreached_cone_apex(topo, b);
 
-    // Two opposite disc planes can be a same-domain interface even
-    // when the stored half-spaces prove there is no common interior.
-    // Only fusion needs the shared wire. Let the builder resolve it and
-    // check the complete sphere, preserving the actual face history.
-    let cap_pair = remus_algo::cap_relation(topo, a, b, tol);
-    if op == BooleanOp::Fuse
-        && cap_pair == Some(CapRelation::Separate)
-        && opposing_cap_planes(topo, a, b, tol)
-    {
-        let result = finish_boolean(topo, op, [a, b], context, opts, used_fallback, None)?;
-        if !*used_fallback && !crate::validate::validate_solid(topo, result)?.is_valid() {
-            return Err(exact_only_refusal("invalid complementary cap union"));
-        }
-        return Ok(result);
-    }
-    if let Some(plan) = cap_regions::partition(topo, op, a, b, tol)? {
-        if let Some(regions) = plan.build(topo, tol)? {
-            if regions.is_empty() {
-                return Ok(topo.add_empty_solid());
-            }
-            if let Ok((result, _)) = cap_regions::join(topo, regions) {
-                return Ok(result);
-            }
-        }
-        let result = finish_boolean(topo, op, [a, b], context, opts, used_fallback, None)?;
-        plan.verify(topo, &[result], tol)?;
-        return Ok(result);
-    }
-    if cap_pair == Some(CapRelation::UnresolvedContact) {
-        return Err(exact_only_refusal(
-            "cannot distinguish cap contact from a thin lens",
-        ));
-    }
-    // There is no shared interior. At a point contact only a union
-    // pinches the result. Preserve the independent topology of both
-    // pieces instead of letting selection drop a cap at a sphere seam.
-    if matches!(
-        cap_pair,
-        Some(CapRelation::Separate | CapRelation::ExternalContact)
-    ) {
-        return match op {
-            BooleanOp::Cut => crate::copy::copy_solid(topo, a),
-            BooleanOp::Intersect => Ok(topo.add_empty_solid()),
-            BooleanOp::Fuse => {
-                if cap_pair == Some(CapRelation::ExternalContact) {
-                    if !context.allow_touching_results {
-                        return Err(tangent_contact_error(context));
-                    }
-                    remus_algo::gfa::TouchingResults::note_relaxed();
-                }
-                let left = crate::copy::copy_solid(topo, a)?;
-                let right = crate::copy::copy_solid(topo, b)?;
-                let union = crate::compound_ops::merge_disjoint_solids(topo, &[left, right])?;
-                if !crate::validate::validate_solid(topo, union)?.is_valid() {
-                    return Err(exact_only_refusal(
-                        "could not validate the separate cap components",
-                    ));
-                }
-                Ok(union)
-            }
-        };
-    }
-    let contained = match cap_pair {
-        Some(CapRelation::AInsideB) => Some((a, b)),
-        Some(CapRelation::BInsideA) => Some((b, a)),
-        _ => None,
-    };
-    if let Some((inner, outer)) = contained {
-        // Strict containment makes the entire cap the result, including
-        // a hemisphere whose inner wire is the rim of its base disc.
-        let keep = match op {
-            BooleanOp::Fuse => Some(outer),
-            BooleanOp::Intersect => Some(inner),
-            BooleanOp::Cut if inner == a => return Ok(topo.add_empty_solid()),
-            BooleanOp::Cut => None,
-        };
-        if let Some(keep) = keep {
-            return crate::copy::copy_solid(topo, keep);
-        }
-    }
-
     // A straight drilled hole — through two parallel planar faces, or blind
     // into one — clear of the rest of the blank, is built by local surgery
     // instead of re-running the GFA over every face (see `local_cut`). It
@@ -2049,6 +1996,87 @@ fn boolean_with_context_impl(
         let merged = crate::compound_ops::merge_disjoint_solids(topo, &[copy_a, copy_b])?;
         log::debug!("Fuse short-circuited via disjoint shell merge");
         return Ok(merged);
+    }
+
+    // Two opposite disc planes can be a same-domain interface even
+    // when the stored half-spaces prove there is no common interior.
+    // Only fusion needs the shared wire. Let the builder resolve it and
+    // check the complete sphere, preserving the actual face history.
+    let cap_pair = remus_algo::cap_relation(topo, a, b, tol);
+    if op == BooleanOp::Fuse
+        && cap_pair == Some(CapRelation::Separate)
+        && opposing_cap_planes(topo, a, b, tol)
+    {
+        let result = finish_boolean(topo, op, [a, b], context, opts, used_fallback, None)?;
+        if !*used_fallback && !crate::validate::validate_solid(topo, result)?.is_valid() {
+            return Err(exact_only_refusal("invalid complementary cap union"));
+        }
+        return Ok(result);
+    }
+    if let Some(plan) = cap_regions::partition(topo, op, a, b, tol)? {
+        if let Some(regions) = plan.build(topo, tol, Some(context))? {
+            if regions.is_empty() {
+                return Ok(topo.add_empty_solid());
+            }
+            if let Ok((result, _)) = cap_regions::join(topo, regions) {
+                return Ok(result);
+            }
+        }
+        let result = finish_boolean(topo, op, [a, b], context, opts, used_fallback, None)?;
+        plan.verify(topo, &[result], tol)?;
+        return Ok(result);
+    }
+    if cap_pair == Some(CapRelation::UnresolvedContact) {
+        return Err(exact_only_refusal(
+            "cannot distinguish cap contact from a thin lens",
+        ));
+    }
+    // There is no shared interior. At a point contact only a union
+    // pinches the result. Preserve the independent topology of both
+    // pieces instead of letting selection drop a cap at a sphere seam.
+    if matches!(
+        cap_pair,
+        Some(CapRelation::Separate | CapRelation::ExternalContact)
+    ) {
+        return match op {
+            BooleanOp::Cut => crate::copy::copy_solid(topo, a),
+            BooleanOp::Intersect => Ok(topo.add_empty_solid()),
+            BooleanOp::Fuse => {
+                if cap_pair == Some(CapRelation::ExternalContact) {
+                    if !context.allow_touching_results {
+                        return Err(tangent_contact_error(context));
+                    }
+                    remus_algo::gfa::TouchingResults::note_relaxed();
+                }
+                let left = crate::copy::copy_solid(topo, a)?;
+                let right = crate::copy::copy_solid(topo, b)?;
+                let union = crate::compound_ops::merge_disjoint_solids(topo, &[left, right])?;
+                if !crate::validate::validate_solid(topo, union)?.is_valid() {
+                    return Err(exact_only_refusal(
+                        "could not validate the separate cap components",
+                    ));
+                }
+                Ok(union)
+            }
+        };
+    }
+    let contained = match cap_pair {
+        Some(CapRelation::AInsideB) => Some((a, b)),
+        Some(CapRelation::BInsideA) => Some((b, a)),
+        _ => None,
+    };
+    if let Some((inner, outer)) = contained {
+        // Strict containment makes the entire cap the result, including
+        // a hemisphere whose inner wire is the rim of its base disc.
+        let keep = match op {
+            BooleanOp::Fuse => Some(outer),
+            BooleanOp::Intersect => Some(inner),
+            BooleanOp::Cut if inner == a => return Ok(topo.add_empty_solid()),
+            BooleanOp::Cut => None,
+        };
+        if let Some(keep) = keep {
+            return crate::copy::copy_solid(topo, keep);
+        }
     }
 
     // Recognise flat NURBS walls/edges as analytic planes/lines so the engine's
@@ -3405,13 +3433,25 @@ fn boolean_with_evolution_impl(
     // O(faces + vertices) per call; `boolean` re-runs it on the fallback,
     // which is accepted — deduplicating would mean threading the relation
     // through `boolean`'s public signature.
+    let trivial = a != b && {
+        use remus_algo::classifier::try_build_analytic_classifier;
+        let tol = remus_math::tolerance::Tolerance::new();
+        let ca = try_build_analytic_classifier(topo, a);
+        let cb = try_build_analytic_classifier(topo, b);
+        let rel = detect_trivial_relation(topo, a, b, ca.as_ref(), cb.as_ref(), tol);
+        rel.identical || rel.a_in_b || rel.b_in_a || rel.uncertified_carrier_relation
+    };
     // Use the same component construction and its actual origins for
     // the face-only result. The ordinary selector remains available when
     // the components do not admit a direct construction.
     let tol = remus_math::tolerance::Tolerance::new();
-    let plan = cap_regions::partition(topo, op, a, b, tol)?;
+    let plan = if a == b || trivial {
+        None
+    } else {
+        cap_regions::partition(topo, op, a, b, tol)?
+    };
     if let Some(p) = &plan
-        && let Some(regions) = p.build(topo, tol)?
+        && let Some(regions) = p.build(topo, tol, Some(&exact_only_context()))?
     {
         let proposal = if regions.is_empty() {
             Some((topo.add_empty_solid(), Vec::new()))
@@ -3441,14 +3481,6 @@ fn boolean_with_evolution_impl(
             return Ok((s, evo));
         }
     }
-    let trivial = a != b && {
-        use remus_algo::classifier::try_build_analytic_classifier;
-        let tol = remus_math::tolerance::Tolerance::new();
-        let ca = try_build_analytic_classifier(topo, a);
-        let cb = try_build_analytic_classifier(topo, b);
-        let rel = detect_trivial_relation(topo, a, b, ca.as_ref(), cb.as_ref(), tol);
-        rel.identical || rel.a_in_b || rel.b_in_a || rel.uncertified_carrier_relation
-    };
     if a != b && !trivial {
         let input_indices: Vec<usize> = solid_faces(topo, a)?
             .into_iter()

@@ -20,12 +20,15 @@ use remus_math::{
 };
 use remus_topology::{shell::Shell, solid::Solid};
 
-fn shell_solid(topo: &mut Topology, faces: Vec<FaceId>) -> Result<SolidId, OperationsError> {
+pub(super) fn shell_solid(
+    topo: &mut Topology,
+    faces: Vec<FaceId>,
+) -> Result<SolidId, OperationsError> {
     let shell = topo.add_shell(Shell::new(faces)?);
     Ok(topo.add_solid(Solid::new(shell, vec![])))
 }
 
-fn copied(copy: CopiedSolidEntities) -> BooleanRegion {
+pub(super) fn copied(copy: CopiedSolidEntities) -> BooleanRegion {
     let mut evolution = EntityEvolution {
         faces: copy
             .face_map
@@ -66,7 +69,7 @@ struct Component {
 
 pub(super) struct Plan {
     pieces: Vec<Piece>,
-    direct: bool,
+    contact: bool,
     uncertain: Vec<[SolidId; 2]>,
     caps: Vec<Cap>,
     operands: [Vec<SolidId>; 2],
@@ -201,6 +204,9 @@ pub(super) fn partition(
     b: SolidId,
     tol: Tolerance,
 ) -> Result<Option<Plan>, OperationsError> {
+    if a == b || t.is_empty_solid(a) || t.is_empty_solid(b) {
+        return Ok(None);
+    }
     let pair = remus_algo::cap_relation(t, a, b, tol);
     if pair.is_none() {
         return Ok(None);
@@ -225,10 +231,22 @@ pub(super) fn partition(
             .collect::<Result<Vec<_>, OperationsError>>()
     };
     let (mut left, mut right) = (split(left)?, split(right)?);
-    let mut direct = true;
+    let mut contact = false;
     let mut uncertain = Vec::new();
     for x in &mut left {
         for y in &mut right {
+            // A shared component contributes exactly once to a union
+            // or intersection and cancels in a difference. The source
+            // faces identify it even when the shell IDs are different.
+            let faces = |s| {
+                t.solid(s)
+                    .and_then(|s| t.shell(s.outer_shell()))
+                    .map(Shell::faces)
+            };
+            if faces(x.solid)? == faces(y.solid)? {
+                x.inside = true;
+                continue;
+            }
             match remus_algo::cap_relation(t, x.solid, y.solid, tol) {
                 Some(CapRelation::AInsideB) => {
                     x.inside = true;
@@ -240,14 +258,11 @@ pub(super) fn partition(
                 }
                 Some(CapRelation::Separate) => {}
                 None if separated(t, x.solid, y.solid, tol) => {}
-                None => {
+                None | Some(CapRelation::UnresolvedContact) => {
                     // Incomplete information does not mean separation.
                     uncertain.push([x.solid, y.solid]);
-                    direct = false;
                 }
-                Some(CapRelation::ExternalContact | CapRelation::UnresolvedContact) => {
-                    direct = false;
-                }
+                Some(CapRelation::ExternalContact) => contact = true,
             }
         }
     }
@@ -279,7 +294,7 @@ pub(super) fn partition(
     }
     Ok(Some(Plan {
         pieces,
-        direct,
+        contact,
         uncertain,
         caps,
         operands,
@@ -292,9 +307,22 @@ impl Plan {
         &self,
         t: &mut Topology,
         tol: Tolerance,
+        joined: Option<&remus_math::context::OperationContext>,
     ) -> Result<Option<Vec<BooleanRegion>>, OperationsError> {
-        if !self.direct {
+        if !self.uncertain.is_empty() {
             return Ok(None);
+        }
+        // A point contact pinches a single joined solid. Separate
+        // regions retain their own topology and undergo the ordinary
+        // per-region validation and inter-region contact checks.
+        if self.contact
+            && self.op == BooleanOp::Fuse
+            && let Some(context) = joined
+        {
+            if !context.allow_touching_results {
+                return Err(super::tangent_contact_error(context));
+            }
+            remus_algo::gfa::TouchingResults::note_relaxed();
         }
         let mut regions = Vec::with_capacity(self.pieces.len());
         for piece in &self.pieces {
@@ -361,7 +389,7 @@ impl Plan {
         solids: &[SolidId],
         tol: Tolerance,
     ) -> Result<(), OperationsError> {
-        let mut volume = 0.;
+        let mut volume = Some(0.);
         for &s in solids {
             if t.is_empty_solid(s) {
                 continue;
@@ -369,9 +397,11 @@ impl Plan {
             if !crate::validate::validate_solid(t, s)?.is_valid() {
                 return Err(exact_only_refusal("invalid spherical cap assembly"));
             }
-            volume += crate::measure::mass_properties(t, s)?.mass;
+            volume = volume
+                .zip(crate::measure::mass_properties(t, s).ok())
+                .map(|(v, m)| v + m.mass);
         }
-        if let Some((want, scale)) = self.expected(t, tol) {
+        if let (Some(volume), Some((want, scale))) = (volume, self.expected(t, tol)) {
             // Known nested or disjoint components fix the total. For an
             // unclassified pair the overlap is bounded by each component's
             // volume. Never assume an unclassified extra was copied whole.
@@ -575,7 +605,7 @@ pub(super) fn collar(
         copies.face_map.get(&base.index()),
         copies.face_map.get(&tool.index()),
     ) else {
-        return Err(exact_only_refusal("missing copied cap disc"));
+        return Ok(None);
     };
     topo.face_mut(cut)?.compose_orientation(true);
     let mut boundary = |id| -> Result<_, crate::OperationsError> {

@@ -733,7 +733,7 @@ pub fn boolean_with_tolerance(
 /// a rim three ways. Check the chord and orientations on the healed shell.
 #[must_use]
 pub struct AssemblyCheck {
-    selection: Option<(SolidId, SolidId, BooleanOp)>,
+    selection: Option<(SolidId, SolidId)>,
     chord: Option<crate::builder::sphere_cap::Chord>,
     tol: Tolerance,
 }
@@ -742,8 +742,8 @@ impl AssemblyCheck {
     /// # Errors
     /// Refuses crossing caps whose final shell lost the chord or its orientation.
     pub fn verify(&self, topo: &Topology, solid: SolidId) -> Result<(), AlgoError> {
-        if let Some((a, b, op)) = self.selection {
-            crate::builder::sphere_cap::verify_selection(topo, a, b, &[solid], op, self.tol)?;
+        if let Some((a, b)) = self.selection {
+            crate::builder::sphere_cap::verify_selection(topo, a, b, &[solid], self.tol)?;
         }
         crate::builder::sphere_cap::verify(topo, &[solid], self.chord, self.tol)
     }
@@ -770,7 +770,7 @@ pub fn boolean_for_healing(
         let defer = op == BooleanOp::Intersect
             || (op == BooleanOp::Fuse && chord.is_some_and(|c| c.minor_caps));
         let selection = crate::builder::sphere_cap::disconnected(topo, solid_a, solid_b, tol)
-            .then_some((solid_a, solid_b, op));
+            .then_some((solid_a, solid_b));
         let result = boolean_with_context_impl(
             topo,
             op,
@@ -2124,9 +2124,7 @@ impl<F: FnOnce(&Topology, &[SolidId]) -> Result<(), AlgoError>> CheckedSelection
             let defer = crate::builder::sphere_cap::disconnected(topo, self.a, self.b, tol);
             let (value, solids) = build(topo, defer)?;
             if defer {
-                crate::builder::sphere_cap::verify_selection(
-                    topo, self.a, self.b, &solids, self.op, tol,
-                )?;
+                crate::builder::sphere_cap::verify_selection(topo, self.a, self.b, &solids, tol)?;
             }
             (self.check)(topo, &solids)?;
             Ok(value)

@@ -2814,3 +2814,114 @@ fn disconnected_caps_retain_certified_material() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+fn check_packed_routes(t: &mut Topology, op: BooleanOp, a: SolidId, b: SolidId, want: f64) {
+    use remus_operations::boolean::{
+        boolean_regions, boolean_with_entity_evolution, boolean_with_evolution,
+    };
+    for result in [
+        boolean(t, op, a, b).map(|s| vec![s]),
+        boolean_with_evolution(t, op, a, b).map(|r| vec![r.0]),
+        boolean_with_entity_evolution(t, op, a, b).map(|r| vec![r.0]),
+        boolean_regions(t, op, a, b).map(|r| r.regions.iter().map(|x| x.solid).collect()),
+    ] {
+        if want == 0. {
+            assert!(matches!(result, Err(OperationsError::EmptyResult { .. })));
+            continue;
+        }
+        let solids = result.unwrap();
+        let mut volume = 0.;
+        for s in solids {
+            assert!(
+                remus_operations::validate::validate_solid(t, s)
+                    .unwrap()
+                    .is_valid()
+            );
+            volume += mass_properties(t, s).unwrap().mass;
+        }
+        assert!((volume - want).abs() < 1e-10, "{op:?}: {volume} vs {want}");
+    }
+}
+
+#[test]
+fn packed_self_boolean_uses_the_original_material() {
+    let mut t = Topology::new();
+    let at = placements()[0].1;
+    let x = dome(&mut t, at, (0., 0.), 0.7, 2.1);
+    let y = dome(&mut t, at, (PI, 0.), 0.22, -2.1);
+    let a = packed(&mut t, x, y);
+    let want = cap_volume(1., 0.7) + cap_volume(1., 0.22);
+    for op in [BooleanOp::Fuse, BooleanOp::Intersect, BooleanOp::Cut] {
+        check_packed_routes(
+            &mut t,
+            op,
+            a,
+            a,
+            if op == BooleanOp::Cut { 0. } else { want },
+        );
+    }
+}
+
+#[test]
+fn packed_shared_component_contributes_once() {
+    let mut t = Topology::new();
+    let at = placements()[0].1;
+    let x = dome(&mut t, at, (0., 0.), 0.7, 2.1);
+    let y = dome(&mut t, at, (PI, 0.), 0.22, -2.1);
+    let c = make_box(&mut t, 1., 1., 1.).unwrap();
+    at.moved(&mut t, c, Mat4::translation(4., 4., 4.));
+    let a = packed(&mut t, x, c);
+    let b = packed(&mut t, y, c);
+    let (va, vb) = (cap_volume(1., 0.7), cap_volume(1., 0.22));
+    for (l, r, blank) in [(a, b, va), (b, a, vb)] {
+        check_packed_routes(&mut t, BooleanOp::Cut, l, r, blank);
+        check_packed_routes(&mut t, BooleanOp::Intersect, l, r, 1.);
+        check_packed_routes(&mut t, BooleanOp::Fuse, l, r, 1. + va + vb);
+    }
+}
+
+#[test]
+fn packed_contact_respects_the_option_in_either_order() {
+    use remus_math::context::{FallbackPolicy, OperationContext};
+    use remus_operations::boolean::{BooleanQuality, boolean_with_context};
+    let mut t = Topology::new();
+    let at = placements()[0].1;
+    let x = dome(&mut t, at, (0., 0.), 0.8, 2.1);
+    let b = dome(&mut t, at, (1.7, 0.), 0.9, -2.1);
+    let c = make_box(&mut t, 1., 1., 1.).unwrap();
+    at.moved(&mut t, c, Mat4::translation(4., 4., 4.));
+    let a = packed(&mut t, x, c);
+    let want = 1. + cap_volume(1., 0.8) + cap_volume(1., 0.9);
+    let ctx = OperationContext::new()
+        .with_fallback(FallbackPolicy::ExactOnly)
+        .with_touching_results(true);
+    for (l, r) in [(a, b), (b, a)] {
+        assert!(matches!(
+            boolean(&mut t, BooleanOp::Fuse, l, r),
+            Err(OperationsError::ExactOnlyUnattainable { .. })
+        ));
+        let result = boolean_with_context(&mut t, BooleanOp::Fuse, l, r, &ctx).unwrap();
+        assert_eq!(result.quality, BooleanQuality::Exact);
+        assert!((mass_properties(&t, result.solid).unwrap().mass - want).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn packed_box_can_cut_a_hole_in_the_other_base() {
+    let mut t = Topology::new();
+    let at = placements()[0].1;
+    let a = dome(&mut t, at, (0., 0.), 0.7, 2.1);
+    let y = dome(&mut t, at, (PI, 0.), 0.3, -2.1);
+    let c = make_box(&mut t, 0.2, 0.2, 0.2).unwrap();
+    at.moved(
+        &mut t,
+        c,
+        Mat4::translation(-0.1, -0.1, 0.7_f64.cos() - 0.1),
+    );
+    let b = packed(&mut t, y, c);
+    // The entire upper half of the cube lies inside the cap.
+    let want = cap_volume(1., 0.7) + cap_volume(1., 0.3) + 0.2_f64.powi(3) / 2.;
+    for (l, r) in [(a, b), (b, a)] {
+        check_packed_routes(&mut t, BooleanOp::Fuse, l, r, want);
+    }
+}

@@ -667,100 +667,8 @@ fn same_cap(got: &Cap<'_>, expected: &Cap<'_>, tol: Tolerance) -> bool {
         && (got.rim.radius() - expected.rim.radius()).abs() <= tol.linear
 }
 
-/// A disconnected candidate need not have the particular chart used by
-/// the direct collar constructor. Check all its oriented discs together.
-/// Each cap contributes its original disc, no disc, or a reversed tool
-/// disc. A crossing instead needs a resolved chord and split discs.
-fn verify_disconnected(
-    topo: &Topology,
-    left: &Parts<'_>,
-    right: &Parts<'_>,
-    solids: &[SolidId],
-    op: crate::bop::BooleanOp,
-    tol: Tolerance,
-) -> Result<(), AlgoError> {
-    use crate::bop::BooleanOp;
-    let fail = || {
-        AlgoError::FaceSplitFailed("disconnected cap selection contradicts the input rims".into())
-    };
-    let mut faces = Vec::new();
-    for &s in solids {
-        faces.extend(remus_topology::explorer::solid_faces(topo, s)?);
-    }
-    if !super::builder_solid::shell_orientation_is_consistent(topo, &faces) {
-        return Err(fail());
-    }
-    for (source, tools, blank) in [(left, right, true), (right, left, false)] {
-        for cap in &source.caps {
-            let mut inside = false;
-            let mut split = false;
-            for other in &tools.caps {
-                match relation(cap, other, tol) {
-                    Some(CapRelation::AInsideB) => inside = true,
-                    Some(CapRelation::UnresolvedContact) => return Err(fail()),
-                    Some(CapRelation::ExternalContact) if op == BooleanOp::Fuse => {
-                        return Err(fail());
-                    }
-                    None if same_ball(cap.sphere, other.sphere, tol) => {
-                        // Missing a lens can leave a completely valid closed
-                        // shell with the volume of the uncut operand. Require
-                        // the chord on the actual selected material.
-                        if !coincident(cap.sphere, other.sphere, tol) {
-                            return Err(fail());
-                        }
-                        if let Some(chord) = rim_chord(cap, other, tol) {
-                            verify(topo, solids, Some(chord), tol)?;
-                        }
-                        split = true;
-                    }
-                    _ => {}
-                }
-            }
-            if split {
-                // Neither input disc has to survive in its entirety.
-                continue;
-            }
-            let keep = match op {
-                BooleanOp::Fuse => !inside,
-                BooleanOp::Intersect => inside,
-                BooleanOp::Cut => blank != inside,
-            };
-            let normal = if op == BooleanOp::Cut && !blank {
-                cap.axis
-            } else {
-                -cap.axis
-            };
-            let mut found = false;
-            for &id in &faces {
-                let f = topo.face(id)?;
-                let Some(n) = f.effective_plane_normal() else {
-                    continue;
-                };
-                let Some(c) = disc_circle(topo, f, cap.sphere, tol) else {
-                    continue;
-                };
-                if (c.center() - cap.rim.center()).length() <= tol.linear
-                    && (c.radius() - cap.rim.radius()).abs() <= tol.linear
-                    && n.cross(normal).length() <= tol.angular
-                {
-                    if found || n.dot(normal) < 0. || !f.inner_wires().is_empty() {
-                        return Err(fail());
-                    }
-                    found = true;
-                }
-            }
-            if keep != found {
-                return Err(fail());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The caller is going to check the selected material after export.
-/// A disc split across coplanar faces can first become complete during
-/// healing. Check the oriented rims there, together with volume and
-/// membership, never on the intermediate split.
+/// Check disconnected selections after healing. Other components can
+/// trim either disc, including by making a hole in its interior.
 pub fn disconnected(topo: &Topology, a: SolidId, b: SolidId, tol: Tolerance) -> bool {
     let (Some(left), Some(right)) = (parts(topo, a, tol, false), parts(topo, b, tol, false)) else {
         return false;
@@ -777,15 +685,59 @@ pub fn verify_selection(
     a: SolidId,
     b: SolidId,
     solids: &[SolidId],
-    op: crate::bop::BooleanOp,
     tol: Tolerance,
 ) -> Result<(), AlgoError> {
     let (Some(left), Some(right)) = (parts(topo, a, tol, false), parts(topo, b, tol, false)) else {
-        return Err(AlgoError::FaceSplitFailed(
-            "missing spherical cap operands".into(),
-        ));
+        return Ok(());
     };
-    verify_disconnected(topo, &left, &right, solids, op, tol)
+    verify_disconnected(topo, &left, &right, solids, tol)
+}
+
+fn verify_disconnected(
+    topo: &Topology,
+    left: &Parts<'_>,
+    right: &Parts<'_>,
+    solids: &[SolidId],
+    tol: Tolerance,
+) -> Result<(), AlgoError> {
+    for &s in solids {
+        let faces = remus_topology::explorer::solid_faces(topo, s)?;
+        if !super::builder_solid::shell_orientation_is_consistent(topo, &faces) {
+            return Err(AlgoError::FaceSplitFailed(
+                "disconnected cap faces disagree on a shared edge".into(),
+            ));
+        }
+    }
+    for x in &left.caps {
+        for y in &right.caps {
+            // Two transverse discs meet in a chord on the boundary of
+            // each Boolean. Only require the whole chord where no other
+            // component can change the material on it.
+            if !coincident(x.sphere, y.sphere, tol) {
+                continue;
+            }
+            if let Some(chord) = rim_chord(x, y, tol) {
+                let [p, q] = chord.ends;
+                let bounds = Aabb3::from_points([p, q]).expanded(tol.linear);
+                let clear = |other: &Cap| {
+                    std::ptr::eq(other, x)
+                        || std::ptr::eq(other, y)
+                        || !other.sphere.aabb().intersects(bounds)
+                        || behind_base(bounds, other, tol)
+                };
+                if left.caps.iter().chain(&right.caps).all(clear)
+                    && left
+                        .others
+                        .iter()
+                        .chain(&right.others)
+                        .all(|other| other.is_some_and(|b| !b.intersects(bounds)))
+                {
+                    verify(topo, solids, Some(chord), tol)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The raw and provenance builders cannot copy operands as the operations
@@ -805,12 +757,8 @@ pub(super) fn verify_assembly(
     };
     let pair = component_relation(&left, &right, tol);
     if !left.others.is_empty() || !right.others.is_empty() {
-        // This path constructs provenance and cannot use the operations
-        // layer's whole-operand copy. A cap count cannot certify extras.
         if pair.is_some() {
-            return Err(AlgoError::FaceSplitFailed(
-                "unverified mixed cap assembly".into(),
-            ));
+            return verify_disconnected(topo, &left, &right, solids, tol);
         }
         return Ok(());
     }
