@@ -3,6 +3,12 @@
 //! material search also proves separation using whole support functions.
 
 #[cfg(not(target_arch = "wasm32"))]
+mod cap;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use cap::{oblique_upper, upper as cap_upper};
+#[cfg(not(target_arch = "wasm32"))]
+mod facets;
+#[cfg(not(target_arch = "wasm32"))]
 mod material;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use material::{
@@ -270,6 +276,10 @@ fn face_deviation(
 /// Maximum measured trim departure for the planar contact shortcut.
 /// An understated tolerance cannot make an off-plane vertex exact.
 pub(super) fn planar_deviation(topo: &Topology, solid: SolidId) -> Option<f64> {
+    Some(planar_junctions(topo, solid)?.0)
+}
+
+fn planar_junctions(topo: &Topology, solid: SolidId) -> Option<(f64, Vec<PlaneUse>)> {
     let mut uses = Vec::new();
     let mut bound = 0.;
     for id in remus_topology::explorer::solid_faces(topo, solid).ok()? {
@@ -280,7 +290,53 @@ pub(super) fn planar_deviation(topo: &Topology, solid: SolidId) -> Option<f64> {
         widen(&mut bound, face_deviation(topo, id, surface, &mut uses)?)?;
     }
     plane_junctions(&mut uses, &mut bound)?;
-    Some(bound)
+    Some((bound, uses))
+}
+
+/// Upper support relative to the apex along a signed coordinate axis.
+/// On a closed all-line polyhedron the extrema of each planar polygon
+/// occur at corners. At a trihedral corner incident on a plane normal
+/// to n, the carrier junction q satisfies n.(q - vertex) = d - n.vertex.
+/// Side-plane errors can move q within that plane but contribute nothing
+/// to this projection. Bound both the stored and carrier corner by charging
+/// that plane's measured residual. Keep the full pair/triple bound at
+/// every other corner and always check rank and overall trim displacement.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn planar_upper(
+    topo: &Topology,
+    solid: SolidId,
+    apex: Point3,
+    n: Vec3,
+    envelope: f64,
+) -> Option<f64> {
+    let Some((bound, uses)) = planar_junctions(topo, solid) else {
+        return facets::upper(topo, solid, apex, n, envelope);
+    };
+    if bound > envelope {
+        return None;
+    }
+    let mut upper = f64::NEG_INFINITY;
+    for group in uses.chunk_by(|a, b| a.0 == b.0) {
+        let p = topo.vertex(group[0].0).ok()?.point();
+        // Each incident plane occurs twice, once for each wire edge.
+        // Rank has already been checked by plane_junctions.
+        let mut charge = bound;
+        if group.len() == 6 {
+            let mut sides = group.iter().map(|u| u.1).filter(|&a| a != n);
+            if let Some(a) = sides.next()
+                && sides.any(|b| n.dot(a.cross(b)).abs() > 128. * f64::EPSILON)
+                && let Some(&(_, _, residual)) = group.iter().find(|u| u.1 == n)
+            {
+                charge = residual;
+            }
+        }
+        let projected = n.dot(p - apex) + charge;
+        if !projected.is_finite() {
+            return None;
+        }
+        upper = upper.max(projected);
+    }
+    upper.is_finite().then_some(upper)
 }
 
 /// A lower bound of the distance from `s` to a face's carrier surface.

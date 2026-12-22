@@ -514,7 +514,7 @@ pub fn boolean_with_entity_evolution(
 ) -> Result<(SolidId, EntityEvolution), crate::OperationsError> {
     with_thin_cap_lens_retry(topo, |topo| {
         remus_topology::transaction::run_transacted(topo, |topo| {
-            refuse_uncertified_carrier_relation(topo, solid_a, solid_b)?;
+            check_history_operands(topo, op, solid_a, solid_b)?;
             let algo_op = match op {
                 BooleanOp::Fuse => remus_algo::bop::BooleanOp::Fuse,
                 BooleanOp::Cut => remus_algo::bop::BooleanOp::Cut,
@@ -551,7 +551,7 @@ pub fn boolean_regions(
 ) -> Result<BooleanRegionsResult, crate::OperationsError> {
     with_thin_cap_lens_retry(topo, |topo| {
         remus_topology::transaction::run_transacted(topo, |topo| {
-            refuse_uncertified_carrier_relation(topo, solid_a, solid_b)?;
+            check_history_operands(topo, op, solid_a, solid_b)?;
             let drops = remus_algo::gfa::SectionDropScope::enter();
             let regions = gfa_regions(topo, op, solid_a, solid_b, &drops)?;
             require_region_material(topo, op, solid_a, solid_b, &regions, &drops)?;
@@ -799,7 +799,10 @@ fn boolean_compound_regions_once(
                         {
                             continue;
                         }
-                        refuse_uncertified_carrier_relation(topo, solid_a, solid_b)?;
+                        match check_history_operands(topo, op, solid_a, solid_b) {
+                            Err(crate::OperationsError::EmptyResult { .. }) => continue,
+                            other => other?,
+                        }
                         let drops = remus_algo::gfa::SectionDropScope::enter();
                         let pair = gfa_regions(topo, op, solid_a, solid_b, &drops)?;
                         require_region_material(topo, op, solid_a, solid_b, &pair, &drops)?;
@@ -812,7 +815,7 @@ fn boolean_compound_regions_once(
             BooleanOp::Cut if members_b.len() == 1 => {
                 let mut regions = Vec::new();
                 for solid_a in members_a {
-                    refuse_uncertified_carrier_relation(topo, solid_a, members_b[0])?;
+                    check_history_operands(topo, op, solid_a, members_b[0])?;
                     let drops = remus_algo::gfa::SectionDropScope::enter();
                     let pair = gfa_regions(topo, op, solid_a, members_b[0], &drops)?;
                     require_region_material(topo, op, solid_a, members_b[0], &pair, &drops)?;
@@ -1359,6 +1362,11 @@ fn boolean_with_context_impl(
     #[cfg(not(target_arch = "wasm32"))]
     let mut fuse_boxes = None;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut box_margin = tol.linear;
+    #[cfg(target_arch = "wasm32")]
+    let box_margin = tol.linear;
+
     // Detect A⊂B or B⊂A (including A=B) and handle directly. A positive
     // containment result requires an analytic classifier for the containing
     // operand; AABB enclosure alone is only a necessary condition.
@@ -1613,6 +1621,18 @@ fn boolean_with_context_impl(
             }
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        if op == BooleanOp::Intersect {
+            use empty_proof::generator::{Support, assess};
+            match assess(topo, [a, b], [ca.as_ref(), cb.as_ref()], tol) {
+                Support::Empty => return Ok(topo.add_empty_solid()),
+                // An axis-aligned generator can hide a real wedge inside
+                // the box contact margin. Require a strict gap instead.
+                Support::Unresolved => box_margin = 0.,
+                Support::Other => {}
+            }
+        }
+
         // A shared placement can hide a separating face from the world
         // AABBs. Prove emptiness here: a failed assembly with no selected
         // faces would not by itself establish an empty intersection.
@@ -1755,7 +1775,7 @@ fn boolean_with_context_impl(
         let bb_a = crate::measure::conservative_solid_bounding_box(topo, a).ok();
         let bb_b = crate::measure::conservative_solid_bounding_box(topo, b).ok();
         if let Some((a_box, b_box)) = bb_a.zip(bb_b)
-            && aabbs_separated(&a_box, &b_box, tol.linear)
+            && aabbs_separated(&a_box, &b_box, box_margin)
         {
             return Ok(topo.add_empty_solid());
         }
@@ -6745,8 +6765,11 @@ fn ambiguous_torus_enclosure(
         })
 }
 
-pub(crate) fn refuse_uncertified_carrier_relation(
+/// A history route cannot publish evolution for an empty intersection.
+/// A compound skips just that operand pair.
+pub(crate) fn check_history_operands(
     topo: &Topology,
+    op: BooleanOp,
     a: SolidId,
     b: SolidId,
 ) -> Result<(), crate::OperationsError> {
@@ -6762,6 +6785,17 @@ pub(crate) fn refuse_uncertified_carrier_relation(
             "the operands' carriers stand in a relation the engine does not certify",
         ))
     } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        if op == BooleanOp::Intersect
+            && empty_proof::generator::assess(topo, [a, b], [ca.as_ref(), cb.as_ref()], tol)
+                == empty_proof::generator::Support::Empty
+        {
+            return Err(crate::OperationsError::EmptyResult {
+                reason: empty_proof::empty_reason(op),
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = op;
         Ok(())
     }
 }

@@ -90,6 +90,41 @@ repository. The
   faces, including when the move reaches a rounded cap. Both edits could
   previously fail validation during history replay.
 
+* Native intersections now recognize an empty result when a planar solid
+  supports a complete pointed cone along a generator. A rotated pair could
+  previously fail shell assembly. The check uses the apex, the entire base
+  disk and all vertices of the planar solid, subject to the existing
+  rounding limits. Region and history calls report `EmptyResult` for this
+  contact without recording an operation. Several faces can be parallel
+  to generators of the same cone. The check continues past faces that
+  do not support it. When a whole generator could lie within the contact
+  margin of a world-aligned box face, the box test alone now requires
+  a strict gap. Another coordinate plane can independently establish
+  support at the rim or apex. Comparing the rim with the plane accounts
+  for rounding when storing the centre along the plane normal. A composed
+  placement can also round the apex and face to adjacent coordinates.
+  The check requires the disk to confirm that reading. An intentional
+  one-step offset that produces the same stored geometry also reads as
+  contact. At a corner on the supporting plane, errors within that plane
+  do not count as motion along its normal. A sideways translation can
+  no longer hide a locally resolved penetration in that band after an
+  empty face selection. A triangulated planar side can also establish
+  contact when its triangles are exactly coplanar and all independent
+  corner intersections are bounded. A closed polygonal shell with a
+  level cap at each vertex can establish support even with sloping
+  side facets or a step away from the contact. A shallow ridge or
+  step that prevents convex classification no longer restores the box
+  contact margin. A slightly tilted step can also establish support
+  when its complete boundary clears the cone within local rounding
+  and the general carrier check agrees. At a level face, an inward
+  offset within the existing arithmetic allowance (eight times machine
+  epsilon times the slant length at the tip) can read as contact.
+  If the centre has coarser spacing than the plane and the disk
+  falls below an already lowered apex,
+  nominal contact can still be refused.
+  The exact engine may still refuse to build a thin wedge or to certify
+  contact when placement prevents the cone from being classified.
+
 * **Exact sweeps (#2033).** `volume()` now reads a disc or tube swept
   round a whole circle, and a hollow section swept round an arc, at its
   exact volume. It used to read 0 or close to it. A closed sweep of a
