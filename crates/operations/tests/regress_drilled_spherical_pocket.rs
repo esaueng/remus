@@ -181,3 +181,126 @@ fn near_rim_clearance_in_other_frames() {
         check_rim(3e-7, 1.0, Mat4::identity(), tilt);
     }
 }
+
+#[derive(Clone, Copy)]
+enum PocketTrim {
+    Rewound { tool_too: bool },
+    AcrossEquator,
+    AnnularCap,
+}
+
+fn check_trimmed_fuse(trim: PocketTrim) {
+    use remus_io::arena_io::serialize_solids;
+    use remus_topology::explorer::solid_faces;
+
+    let root = |gap: f64| ((BALL - gap).powi(2) - (HEIGHT + 1.0).powi(2)).sqrt();
+    // Heights relative to the ball centre. The base is just above the
+    // lower intersection and the far end clears the ball.
+    let (radius, base, equator) = match trim {
+        PocketTrim::Rewound { .. } => (root(1e-3), -1.7, 0.0),
+        PocketTrim::AcrossEquator => (
+            1.9,
+            -(BALL * BALL - 1.9_f64.powi(2)).sqrt() + 1e-4,
+            PI / 2.0,
+        ),
+        PocketTrim::AnnularCap => (root(3e-7), -1.7, 0.0),
+    };
+    let tube = matches!(trim, PocketTrim::AnnularCap);
+    let frame = if tube {
+        Mat4::identity()
+    } else {
+        Mat4::rotation_x(0.7) * Mat4::rotation_z(1.1)
+    };
+    let mut topo = Topology::new();
+    let stock = make_box(&mut topo, 12.0, 12.0, 12.0).unwrap();
+    let ball = make_sphere(&mut topo, BALL, 32).unwrap();
+    let at = |z| Mat4::translation(6.0, 6.0, z);
+    transform_solid(&mut topo, ball, &(at(HEIGHT) * Mat4::rotation_y(equator))).unwrap();
+    let length = 2.8 - base;
+    let outer = 2.5_f64;
+    let tool = make_cylinder(&mut topo, if tube { outer } else { radius }, length).unwrap();
+    transform_solid(&mut topo, tool, &at(HEIGHT + base)).unwrap();
+    let tool = if tube {
+        let bore = make_cylinder(&mut topo, radius, length + 2.0).unwrap();
+        transform_solid(&mut topo, bore, &at(HEIGHT + base - 1.0)).unwrap();
+        cut(&mut topo, tool, bore)
+    } else {
+        tool
+    };
+    for solid in [stock, ball, tool] {
+        transform_solid(&mut topo, solid, &frame).unwrap();
+    }
+    let pocket = cut(&mut topo, stock, ball);
+    if let PocketTrim::Rewound { tool_too } = trim {
+        let faces = solid_faces(&topo, pocket).unwrap();
+        topo.reverse_face_boundaries(&faces).unwrap();
+        if tool_too {
+            let faces = solid_faces(&topo, tool).unwrap();
+            topo.reverse_face_boundaries(&faces).unwrap();
+        }
+    }
+    assert!(validate_solid(&topo, pocket).unwrap().is_valid());
+    assert!(validate_solid(&topo, tool).unwrap().is_valid());
+
+    // In units of pi, integrate the pocket slices filled by the tool.
+    // Up to the upper root a drill fills its disc, above it the entire
+    // slice. A tube fills the complement inside the pocket.
+    let primitive = |z: f64| BALL * BALL * z - z.powi(3) / 3.0;
+    let void = primitive(BALL) - primitive(-HEIGHT);
+    let height = (BALL * BALL - radius * radius).sqrt();
+    let fill = radius * radius * (height - base.max(-HEIGHT)) + primitive(BALL) - primitive(height);
+    let below = (-HEIGHT - base).max(0.0);
+    let missing = if tube {
+        fill - below * (outer * outer - radius * radius)
+    } else {
+        void - fill - below * radius * radius
+    };
+    if tube {
+        // On the intact ball the annulus actually cuts the sphere.
+        // Below its base the whole slice survives, then just the bore
+        // up to the upper root, then the entire top cap.
+        let mut t = topo.clone();
+        let remainder = cut(&mut t, ball, tool);
+        let volume = PI
+            * (primitive(base) - primitive(-BALL)
+                + radius * radius * (height - base)
+                + primitive(BALL)
+                - primitive(height));
+        assert!((mass_properties(&t, remainder).unwrap().mass - volume).abs() < 2e-6);
+    }
+    let expected = 12_f64.powi(3) - PI * missing;
+    let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    let before = serialize_solids(&topo, &[pocket, tool]).unwrap();
+    for (a, b) in [(pocket, tool), (tool, pocket)] {
+        let mut t = topo.clone();
+        match boolean_with_context(&mut t, BooleanOp::Fuse, a, b, &context) {
+            Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. }) => {
+                assert_eq!(serialize_solids(&t, &[pocket, tool]).unwrap(), before);
+            }
+            result => {
+                let result = result.unwrap();
+                assert!(matches!(result.quality, BooleanQuality::Exact));
+                let actual = mass_properties(&t, result.solid).unwrap().mass;
+                assert!((actual - expected).abs() < 2e-6, "{actual} vs {expected}");
+                assert!(validate_solid(&t, result.solid).unwrap().is_valid());
+            }
+        }
+    }
+}
+
+#[test]
+fn fuse_rewound_pocket() {
+    for tool_too in [false, true] {
+        check_trimmed_fuse(PocketTrim::Rewound { tool_too });
+    }
+}
+
+#[test]
+fn fuse_section_across_equator() {
+    check_trimmed_fuse(PocketTrim::AcrossEquator);
+}
+
+#[test]
+fn fuse_annular_cap() {
+    check_trimmed_fuse(PocketTrim::AnnularCap);
+}

@@ -1250,8 +1250,23 @@ fn perform_seeded(
                     raw_curves.len()
                 );
             }
+            // Decide both parallels together, before either can disappear
+            // from this face pair's box. A partial proof changes neither.
+            let parallel = disc_cap::finite_wall_section(
+                topo,
+                (fa, surf_a, &faces_a),
+                (fb, surf_b, &faces_b),
+                &raw_curves,
+                context,
+            )?;
             let raw_curves: Vec<RawCurve> = raw_curves
                 .into_iter()
+                .enumerate()
+                .filter_map(|(i, raw)| {
+                    parallel
+                        .is_none_or(|(index, here)| here && i == index)
+                        .then_some(raw)
+                })
                 .filter(|raw| {
                     in_both_filter_keeps(topo, fa, fb, surf_a, surf_b, raw, bb_a, bb_b, tol, traced)
                 })
@@ -1275,19 +1290,26 @@ fn perform_seeded(
             // along a shared cap then reaches far past it and slits the
             // partner face's wire. Keep only the in-both span (curves only).
             let before_restrict = raw_curves.len();
-            let raw_curves = restrict_curves_to_faces(
-                topo,
-                fa,
-                fb,
-                surf_a,
-                surf_b,
-                band_a,
-                band_b,
-                raw_curves,
-                tol,
-                junction_registry,
-                &mut face_extents,
-            )?;
+            // A proven whole parallel already has its trim assignment.
+            // Re-reading the equator as an oriented convex polygon would
+            // lose the shell winding used to decide that assignment.
+            let raw_curves = if parallel.is_some() {
+                raw_curves
+            } else {
+                restrict_curves_to_faces(
+                    topo,
+                    fa,
+                    fb,
+                    surf_a,
+                    surf_b,
+                    band_a,
+                    band_b,
+                    raw_curves,
+                    tol,
+                    junction_registry,
+                    &mut face_extents,
+                )?
+            };
             validate_raw_curve_collection("phase_ff face restriction", &raw_curves)?;
             let raw_curves = if let (FaceSurface::Cylinder(first), FaceSurface::Cylinder(second)) =
                 (surf_a, surf_b)
@@ -3884,36 +3906,14 @@ fn restrict_curves_to_faces(
     // Prove complete exclusion before the sampled mutual-extent filter. Using
     // the smaller patch in that filter would incorrectly discard narrow but
     // real sections between its fixed sample points.
-    let mut raw_curves = raw_curves;
     let mut sphere_patches = Vec::new();
-    for (fid, surface, other, partner) in [(fa, surf_a, fb, surf_b), (fb, surf_b, fa, surf_a)] {
+    for (fid, surface, other) in [(fa, surf_a, fb), (fb, surf_b, fa)] {
         if let FaceSurface::Sphere(sphere) = surface {
             if !raw_curves.is_empty()
                 && let Some(disc) = circular_cap_clip::closed_disc(topo, other, tol)
                 && disc_cap::inside_ball(&disc, sphere, tol)
             {
                 return Ok(Vec::new());
-            }
-            if let FaceSurface::Cylinder(cyl) = partner
-                && raw_curves
-                    .iter()
-                    .any(|raw| matches!(raw.curve, EdgeCurve::Circle(_)))
-                && let Some(limits) = circular_cap_clip::cylinder_limits(topo, other, cyl, tol)
-            {
-                let before = raw_curves.len();
-                raw_curves.retain(|raw| {
-                    !matches!(&raw.curve, EdgeCurve::Circle(circle)
-                        if disc_cap::past_cylinder_rim(circle, sphere, cyl, limits, tol))
-                });
-                // The surviving parallel can lie in both hemispheres'
-                // boxes after rotation. A pocket opening adds an inner
-                // wire, but its outer equator still bounds the face.
-                if raw_curves.len() < before
-                    && !raw_curves.is_empty()
-                    && let Some(axis) = disc_cap::holed_hemisphere_axis(topo, fid, sphere, cyl, tol)
-                {
-                    sphere_patches.push((sphere.center(), vec![axis]));
-                }
             }
             if let Some(normals) = convex_spherical_patch_normals(topo, fid, sphere, tol)? {
                 sphere_patches.push((sphere.center(), normals));

@@ -29,10 +29,10 @@ use std::f64::consts::{PI, TAU};
 use remus_math::curves::Circle3D;
 use remus_math::surfaces::{CylindricalSurface, SphericalSurface};
 use remus_math::tolerance::Tolerance;
-use remus_math::vec::{Point3, Vec3};
+use remus_math::vec::Point3;
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
-use remus_topology::face::FaceId;
+use remus_topology::face::{FaceId, FaceSurface};
 
 use crate::section_tolerance::SectionTolerance;
 
@@ -62,59 +62,155 @@ fn farthest_distance(disc: &Circle3D, sphere: &SphericalSurface) -> f64 {
     (d.dot(d) + r * r * stretch + 2.0 * r * radial).sqrt()
 }
 
-/// The outer wire of a perforated hemisphere can still rule out a
-/// section on the opposite side. The equator certificate proves a
-/// single directed turn, so the first arc gives the exact pole side.
-pub(super) fn holed_hemisphere_axis(
+/// The index of the one parallel on the finite wall, and whether this
+/// face owns it. Decide before filtering either circle. In particular,
+/// removing the lower branch alone would offer a crossing upper parallel
+/// whole to both hemispheres. An annular end can itself hold a section
+/// in a pocket opening, outside the trimmed sphere.
+pub(super) fn finite_wall_section(
     topo: &Topology,
-    fid: FaceId,
+    a: (FaceId, &FaceSurface, &[FaceId]),
+    b: (FaceId, &FaceSurface, &[FaceId]),
+    raw: &[super::RawCurve],
+    context: &super::OperationContext,
+) -> Result<Option<(usize, bool)>, super::AlgoError> {
+    let [first, second] = raw else {
+        return Ok(None);
+    };
+    let (EdgeCurve::Circle(first), EdgeCurve::Circle(second)) = (&first.curve, &second.curve)
+    else {
+        return Ok(None);
+    };
+    let ((fid, FaceSurface::Sphere(sphere), faces), (wall, FaceSurface::Cylinder(cyl), tool)) =
+        (if matches!(a.1, FaceSurface::Sphere(_)) {
+            (a, b)
+        } else {
+            (b, a)
+        })
+    else {
+        return Ok(None);
+    };
+    let tol = context.tolerance;
+    let Some(limits) = super::circular_cap_clip::cylinder_limits(topo, wall, cyl, tol) else {
+        return Ok(None);
+    };
+    let beyond = |circle| past_cylinder_rim(circle, sphere, cyl, limits, tol);
+    let (index, live) = match (beyond(first), beyond(second)) {
+        (true, false) => (1, second),
+        (false, true) => (0, first),
+        (false, false) | (true, true) => return Ok(None),
+    };
+    let Some((owner, perforated)) = parallel_owner(topo, faces, sphere, cyl, limits, live, tol)
+    else {
+        return Ok(None);
+    };
+    if perforated {
+        // A cap-plane section can run through the opening. Only single
+        // discs also have the complementary exclusion in inside_ball.
+        let Some(caps) =
+            super::circular_cap_clip::owned_caps_in(topo, || tool.iter().copied(), wall, context)?
+        else {
+            return Ok(None);
+        };
+        if !caps.iter().any(|&cap| {
+            super::circular_cap_clip::closed_disc(topo, cap, tol)
+                .is_some_and(|disc| inside_ball(&disc, sphere, tol))
+        }) {
+            return Ok(None);
+        }
+        // The spherical splitter winds a closed parallel like the
+        // parent's equator. The periodic wall splitter normalises the
+        // new band to its surface chart, even on a rewound tool. For
+        // a right-wound pocket they would use the same edge direction.
+        if super::scoped_sphere_winding(owner) == Some(super::ShellWinding::Measured(false)) {
+            return Err(super::AlgoError::FaceSplitFailed(
+                "sphere and wall require incompatible traversals of the shared parallel".into(),
+            ));
+        }
+    }
+    Ok(Some((index, owner == fid)))
+}
+
+/// A connected parallel clear of every trim stays on one side of each.
+/// Compare entire axial ranges, including the inner wires. Then one
+/// sphere-trim query per face suffices to identify its unique owner.
+fn parallel_owner(
+    topo: &Topology,
+    faces: &[FaceId],
     sphere: &SphericalSurface,
     cyl: &CylindricalSurface,
+    (lo, hi): (f64, f64),
+    live: &Circle3D,
     tol: Tolerance,
-) -> Option<Vec3> {
-    let face = topo.face(fid).ok()?;
-    let wire = topo.wire(face.outer_wire()).ok()?;
-    let edges = wire.edges();
-    if face.inner_wires().is_empty()
-        || !wire.is_closed()
-        || !remus_topology::sphere_trim::circular_sphere_equator_partition(
-            topo, sphere, edges, tol.linear,
-        )
-    {
-        return None;
-    }
-    let first = edges.first()?;
-    let edge = topo.edge(first.edge()).ok()?;
-    let EdgeCurve::Circle(equator) = edge.curve() else {
-        return None;
-    };
-    let normal = equator.normal();
-    // Project the equator onto the drill's normal plane. Its minor
-    // radius must clear the whole tool, including the axis offset the
-    // coaxial solver allows. Otherwise a true branch may cross the seam.
-    let axis = cyl.axis().normalize().ok()?;
-    let distance = (sphere.center() - cyl.origin()).cross(axis).length();
+) -> Option<(FaceId, bool)> {
+    let axis = cyl.axis();
     let origin = Point3::new(0., 0., 0.);
-    let scale =
-        (sphere.center() - origin).length() + (cyl.origin() - origin).length() + sphere.radius();
+    let scale = (cyl.origin() - origin).length()
+        + (sphere.center() - origin).length()
+        + sphere.radius()
+        + lo.abs()
+        + hi.abs();
     let band = SectionTolerance::at(tol.linear, scale).band;
-    if sphere.radius() * axis.dot(normal).abs() <= cyl.radius() + distance + band {
+    let spread = |c: &Circle3D| c.radius() * axis.dot(c.u_axis()).hypot(axis.dot(c.v_axis()));
+    // For a lateral axis offset d admitted by the coaxial solver,
+    // |z_actual² - z²| <= 2rd + d². Divide by a lower bound for
+    // |z_actual| + |z|, allowing for axial coordinate rounding.
+    let d = (sphere.center() - cyl.origin()).cross(axis).length() + band;
+    let z = (live.center() - sphere.center()).dot(axis).abs() - band;
+    let shift = d * (2.0 * cyl.radius() + d);
+    let reach = spread(live) + tol.linear + band + shift / z;
+    let height = (live.center() - cyl.origin()).dot(axis);
+    if !(z > 0.0 && shift < z * z && height - reach > lo && height + reach < hi) {
         return None;
     }
-    let (a, b) = edge.strict_domain().ok()?;
-    let forward = first.is_forward() == (b > a);
-    Some(if forward == super::sphere_face_left(fid)? {
-        normal
-    } else {
-        -normal
-    })
+    let mut owner = None;
+    let mut perforated = false;
+    for &id in faces {
+        let face = topo.face(id).ok()?;
+        let FaceSurface::Sphere(other) = face.surface() else {
+            continue;
+        };
+        if other.center() != sphere.center()
+            || other.radius().to_bits() != sphere.radius().to_bits()
+        {
+            continue;
+        }
+        perforated |= !face.inner_wires().is_empty();
+        let edges = topo.wire(face.outer_wire()).ok()?.edges();
+        if !remus_topology::sphere_trim::circular_sphere_equator_partition(
+            topo, other, edges, tol.linear,
+        ) {
+            return None;
+        }
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            let boundary = topo.wire(wire).ok()?;
+            if !boundary.is_closed() {
+                return None;
+            }
+            for usage in boundary.edges() {
+                let EdgeCurve::Circle(c) = topo.edge(usage.edge()).ok()?.curve() else {
+                    return None;
+                };
+                let separation = (live.center() - c.center()).dot(axis).abs() - spread(c);
+                if !separation.is_finite() || separation <= reach {
+                    return None;
+                }
+            }
+        }
+        let trim =
+            super::SphereTrim::build(topo, face, other, super::sphere_face_left(id)?).ok()??;
+        if trim.contains(live.evaluate(0.0))? && owner.replace(id).is_some() {
+            return None;
+        }
+    }
+    Some((owner?, perforated))
 }
 
 /// The coaxial solver returns both circles on the infinite cylinder.
 /// If a rim lies strictly inside the ball, the branch beyond it cannot
 /// cut the finite wall. Check the entire parallel, since the solver can
 /// also return circles for an axis slightly off the sphere centre.
-pub(super) fn past_cylinder_rim(
+fn past_cylinder_rim(
     section: &Circle3D,
     sphere: &SphericalSurface,
     cyl: &CylindricalSurface,
