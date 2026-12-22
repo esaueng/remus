@@ -579,7 +579,7 @@ pub fn boolean_with_entity_evolution(
     with_thin_cap_lens_retry(topo, |topo| {
         remus_topology::transaction::run_transacted(topo, |topo| {
             check_history_operands(topo, op, solid_a, solid_b)?;
-            if solid_a == solid_b {
+            if solid_a == solid_b && (op == BooleanOp::Cut || is_sound_whole(topo, solid_a)?) {
                 let copy = identity_copy(topo, op, solid_a)?;
                 validate_boolean_result(topo, copy.solid)?;
                 return Ok((copy.solid, copy.evolution));
@@ -641,7 +641,7 @@ pub fn boolean_regions(
     with_thin_cap_lens_retry(topo, |topo| {
         remus_topology::transaction::run_transacted(topo, |topo| {
             check_history_operands(topo, op, solid_a, solid_b)?;
-            if solid_a == solid_b {
+            if solid_a == solid_b && (op == BooleanOp::Cut || is_sound_whole(topo, solid_a)?) {
                 let pieces = assembly::face_components(topo, solid_a);
                 // One piece keeps its cavities. Which of several pieces a
                 // cavity belongs to is left to the engine.
@@ -797,11 +797,23 @@ fn finish_boolean_regions(
     Ok(BooleanRegionsResult { compound, regions })
 }
 
+/// Whether a copy of `solid` may stand for its union or intersection with
+/// itself on a route that publishes entity lineage: it validates strictly and
+/// every cavity is proven to lie in its material. Any other solid goes through
+/// the engine, whose own gates accept or refuse it.
+fn is_sound_whole(topo: &Topology, solid: SolidId) -> Result<bool, crate::OperationsError> {
+    Ok(crate::validate::validate_solid(topo, solid)?.is_valid()
+        && crate::validate::island::cavities_lie_inside(topo, solid)?)
+}
+
+/// The copy that is `solid` combined with itself, with its lineage.
 fn identity_copy(
     topo: &mut Topology,
     op: BooleanOp,
     solid: SolidId,
 ) -> Result<remus_algo::gfa::BooleanRegion, crate::OperationsError> {
+    // Read first, so a retired handle is not called an empty result.
+    topo.solid(solid)?;
     if op == BooleanOp::Cut {
         return Err(crate::OperationsError::EmptyResult {
             reason: "Cut of identical solids".into(),
@@ -3482,8 +3494,19 @@ fn boolean_with_evolution_impl(
     // `boolean` copies a solid combined with itself. The copy names each
     // face's one source, where matching the faces of `a` and of `b` by
     // geometry would name it twice.
+    //
+    // Whether the solid may be copied at all is that route's to say (it
+    // refuses a full rational turn whose sectors disagree about their shared
+    // meridian). Its own copy is dropped for one that records its sources.
     if a == b {
+        // Read first: the plain route calls a retired solid less itself empty.
+        topo.solid(a)?;
+        let attempt = remus_topology::transaction::RollbackSnapshot::capture(topo);
+        let plain = boolean(topo, op, a, b);
+        attempt.restore(topo);
+        plain?;
         let copy = identity_copy(topo, op, a)?;
+        normalize_hole_windings(topo, copy.solid, &[a, b])?;
         let mut evo = crate::evolution::EvolutionMap::exact();
         for (to, from) in copy.evolution.faces {
             if let Some(from) = from {

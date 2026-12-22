@@ -2985,3 +2985,80 @@ fn hollow_cap_combined_with_itself_keeps_its_cavity() {
     }
     check_packed_routes(&mut t, BooleanOp::Cut, a, a, 0.);
 }
+
+/// `outer` with the `size` cube at `corner` as its cavity, stored as given:
+/// nothing checks that the cube lies in the material.
+fn with_cube_cavity(
+    t: &mut Topology,
+    outer: SolidId,
+    size: f64,
+    corner: (f64, f64, f64),
+) -> SolidId {
+    let cube = make_box(t, size, size, size).unwrap();
+    transform_solid(t, cube, &Mat4::translation(corner.0, corner.1, corner.2)).unwrap();
+    // A larger block less the cube states the cube's shell facing inwards.
+    let block = make_box(t, 20., 20., 20.).unwrap();
+    transform_solid(t, block, &Mat4::translation(-10., -10., -10.)).unwrap();
+    let hollow = boolean(t, BooleanOp::Cut, block, cube).unwrap();
+    let cavity = t.solid(hollow).unwrap().inner_shells().to_vec();
+    assert_eq!(cavity.len(), 1);
+    let shell = t.solid(outer).unwrap().outer_shell();
+    t.add_solid(remus_topology::solid::Solid::new(shell, cavity))
+}
+
+/// A stored cavity outside its body bounds nothing: the routes that place
+/// cavities refuse the body, also when it is combined with itself. The one in
+/// the notch lies within the body's box. A cavity in the material stays.
+#[test]
+fn a_cavity_outside_its_body_is_not_copied_into_a_region() {
+    use remus_operations::boolean::{boolean_regions, boolean_with_entity_evolution};
+    let mut t = Topology::new();
+    let unit = make_box(&mut t, 1., 1., 1.).unwrap();
+    let beside = with_cube_cavity(&mut t, unit, 0.5, (2., 2., 2.));
+    let blank = make_box(&mut t, 2., 2., 2.).unwrap();
+    let corner = make_box(&mut t, 1.5, 1.5, 3.).unwrap();
+    transform_solid(&mut t, corner, &Mat4::translation(1., 1., -0.5)).unwrap();
+    let notched = boolean(&mut t, BooleanOp::Cut, blank, corner).unwrap();
+    let in_notch = with_cube_cavity(&mut t, notched, 0.4, (1.3, 1.3, 0.8));
+    let before = remus_topology::topology::live_state(&t);
+    for op in [BooleanOp::Fuse, BooleanOp::Intersect] {
+        for (name, body) in [("beside", beside), ("in the notch", in_notch)] {
+            let regions = boolean_regions(&mut t, op, body, body);
+            assert!(regions.is_err(), "{op:?} {name}");
+            let entities = boolean_with_entity_evolution(&mut t, op, body, body);
+            assert!(entities.is_err(), "{op:?} {name}");
+            assert_eq!(remus_topology::topology::live_state(&t), before);
+        }
+    }
+    let inside = with_cube_cavity(&mut t, notched, 0.4, (0.3, 0.3, 0.8));
+    for op in [BooleanOp::Fuse, BooleanOp::Intersect] {
+        check_packed_routes(&mut t, op, inside, inside, 6. - 0.064);
+        let regions = boolean_regions(&mut t, op, inside, inside).unwrap();
+        assert_eq!(regions.regions.len(), 1);
+        let whole = t.solid(regions.regions[0].solid).unwrap();
+        assert_eq!(whole.inner_shells().len(), 1);
+    }
+}
+
+/// A deleted operand is reported as missing, not as an empty difference.
+#[test]
+fn a_deleted_solid_less_itself_is_not_found() {
+    use remus_operations::boolean::{
+        boolean_regions, boolean_with_entity_evolution, boolean_with_evolution,
+    };
+    let mut t = Topology::new();
+    let cube = make_box(&mut t, 1., 1., 1.).unwrap();
+    t.delete_solid(cube).unwrap();
+    for op in [BooleanOp::Fuse, BooleanOp::Intersect, BooleanOp::Cut] {
+        for refusal in [
+            boolean_with_evolution(&mut t, op, cube, cube).unwrap_err(),
+            boolean_with_entity_evolution(&mut t, op, cube, cube).unwrap_err(),
+            boolean_regions(&mut t, op, cube, cube).unwrap_err(),
+        ] {
+            assert!(
+                refusal.to_string().contains("not found"),
+                "{op:?}: {refusal}"
+            );
+        }
+    }
+}
