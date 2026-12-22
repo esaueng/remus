@@ -4413,14 +4413,16 @@ impl MaterialLoop {
     /// not speak for the window: a crossing the caller's search missed (one
     /// 2e-10 round from the end of a radius-1e6 arc) left a window that ran
     /// 22 units past the rim. `slack` is how far the caller's arithmetic may
-    /// have moved the points.
+    /// have moved the points; past the linear tolerance it would excuse a
+    /// crossing that far from an end, so nothing is held (2^35 out, a window
+    /// ran 2.5e-6 past the rim).
     fn holds_window(
         &self,
         a: remus_math::vec::Point2,
         b: remus_math::vec::Point2,
         slack: f64,
     ) -> bool {
-        let Some(edges) = self.exact.as_ref() else {
+        let Some(edges) = self.exact.as_ref().filter(|_| slack <= self.line_band) else {
             return false;
         };
         let reach = self.line_band + slack;
