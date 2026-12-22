@@ -516,9 +516,14 @@ fn meets_axis_on_one_side(
         .chain(data.inner_wires().iter().copied())
         .enumerate()
     {
-        for oe in topo.wire(wire)?.edges() {
-            let corner = topo.vertex(topo.edge(oe.edge())?.start())?.point();
-            let (radius, _) = radial_axial(corner, axis_origin, axis);
+        let uses = topo.wire(wire)?.edges();
+        let corners = uses.iter().map(|oe| -> Result<_, crate::OperationsError> {
+            Ok(topo
+                .vertex(oe.oriented_start(topo.edge(oe.edge())?))?
+                .point())
+        });
+        for corner in corners {
+            let (radius, _) = radial_axial(corner?, axis_origin, axis);
             if radius < lin {
                 if index > 0 || radius > lin / 2.0 {
                     return Ok(false);
@@ -3802,15 +3807,27 @@ mod tests {
 
     /// A corner on the axis stays put only for a profile on one side of the
     /// axis whose holes stay clear of it, and only where the corner lies
-    /// within half the tolerance of the axis.
+    /// within half the tolerance of the axis. Which way the profile's edges
+    /// are stored has no say in it.
     #[test]
     fn a_profile_on_one_side_of_its_axis_keeps_its_corners_there() {
-        let meets = |outline: &[(f64, f64)], hole: &[(f64, f64)], lean: f64| {
+        let stored = |outline: &[(f64, f64)], hole: &[(f64, f64)], lean: f64, reversed: u32| {
             let mut topo = Topology::new();
             let place = |&(r, z): &(f64, f64)| Point3::new(r, lean * z, z);
             let mut wire = |corners: &[(f64, f64)]| {
-                let points: Vec<_> = corners.iter().map(place).collect();
-                remus_topology::builder::make_polygon_wire(&mut topo, &points, 1e-7).unwrap()
+                let ends = corners
+                    .iter()
+                    .map(|corner| Vertex::new(place(corner), 1e-7));
+                let ends: Vec<_> = ends.map(|end| topo.add_vertex(end)).collect();
+                let uses = (0..ends.len()).map(|i| {
+                    let (from, to) = (ends[i], ends[(i + 1) % ends.len()]);
+                    let forward = reversed >> i & 1 == 0;
+                    let (start, end) = if forward { (from, to) } else { (to, from) };
+                    let edge = topo.add_edge(Edge::new(start, end, EdgeCurve::Line));
+                    OrientedEdge::new(edge, forward)
+                });
+                let wire = Wire::new(uses.collect(), true).unwrap();
+                topo.add_wire(wire)
             };
             let outer = wire(outline);
             let holes: Vec<_> = (!hole.is_empty()).then(|| wire(hole)).into_iter().collect();
@@ -3820,6 +3837,13 @@ mod tests {
             let samples: Vec<_> = outline.iter().map(place).collect();
             let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
             meets_axis_on_one_side(&topo, face, &samples, normal, origin, up).unwrap()
+        };
+        let meets = |outline: &[(f64, f64)], hole: &[(f64, f64)], lean: f64| {
+            let answer = stored(outline, hole, lean, 0);
+            for reversed in 1..8 {
+                assert_eq!(stored(outline, hole, lean, reversed), answer, "{outline:?}");
+            }
+            answer
         };
         let cone = |foot: f64| [(foot, 0.0), (6.0, 0.0), (0.0, 8.0)];
         for (foot, kept) in [

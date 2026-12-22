@@ -3051,10 +3051,17 @@ impl FaceExtent {
     /// cylinder or cone wall does not cover, proven by the planes through the
     /// axis at the ends of that stretch and, for a wall of less than half a
     /// turn, the one that faces its middle. A spline is read by its control
-    /// points and a conic by its extremes, so nothing is sampled. The ends come
-    /// from samples along the wall's edges, so a curve within a thousandth of
-    /// a radian of a plane is not counted as past it.
-    fn clear_round_the_axis(&self, curve: &EdgeCurve, tol: Tolerance) -> bool {
+    /// points and a conic by its extremes, so nothing of it is sampled. The
+    /// stretch comes from samples along the edges of the wall, `face`, which
+    /// have to be proven to leave it free ([`edges_leave_gap_free`]). A curve
+    /// within a thousandth of a radian of a plane is not counted as past it.
+    fn clear_round_the_axis(
+        &self,
+        topo: &Topology,
+        face: FaceId,
+        curve: &EdgeCurve,
+        tol: Tolerance,
+    ) -> bool {
         use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
         let Self::Analytic {
@@ -3065,6 +3072,9 @@ impl FaceExtent {
         else {
             return false;
         };
+        if !edges_leave_gap_free(topo, face, surface, (*from, *to)) {
+            return false;
+        }
         let (origin, x, y) = match surface {
             FaceSurface::Cylinder(c) => (c.origin(), c.x_axis(), c.y_axis()),
             FaceSurface::Cone(c) => (c.apex(), c.x_axis(), c.y_axis()),
@@ -3389,6 +3399,70 @@ fn torus_v_in_band(v: f64, (lo, hi): (f64, f64)) -> bool {
         return true;
     }
     span >= 0.0 && (v - lo).rem_euclid(std::f64::consts::TAU) <= span
+}
+
+/// Whether the outer edges of a cylinder or cone wall are proven to stay out
+/// of `gap`, the stretch round its axis that samples along them found free.
+///
+/// The samples miss nothing of a ruling or a circle. A spline can run round
+/// half a turn between two of them, so it is read by its control points: each
+/// span lies between the angles of its own, where those face one side of the
+/// axis. An edge may reach half a thousandth of a radian into the gap, half of
+/// what [`FaceExtent::clear_round_the_axis`] keeps a section clear of its ends.
+fn edges_leave_gap_free(
+    topo: &Topology,
+    face: FaceId,
+    surface: &FaceSurface,
+    gap: (f64, f64),
+) -> bool {
+    use std::f64::consts::{PI, TAU};
+    const REACH: f64 = 5e-4;
+
+    let (origin, axis) = match surface {
+        FaceSurface::Cylinder(c) => (c.origin(), c.axis()),
+        FaceSurface::Cone(c) => (c.apex(), c.axis()),
+        FaceSurface::Plane { .. }
+        | FaceSurface::Nurbs(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => return false,
+    };
+    let zero = Point3::new(0.0, 0.0, 0.0);
+    // The angle of a point, unless its rounding could turn it noticeably.
+    let angle = |p: Point3| {
+        let arm = p - origin;
+        let from_axis = (arm - axis * arm.dot(axis)).length();
+        let rounding = 8.0 * f64::EPSILON * ((p - zero).length() + (origin - zero).length());
+        (rounding < 1e-5 * from_axis).then(|| surface.project_point(p).map(|(u, _)| u))?
+    };
+    let free = (gap.1 - gap.0).rem_euclid(TAU);
+    let stays_out = |poles: &[Point3]| {
+        let Some(first) = poles.first().and_then(|&p| angle(p)) else {
+            return false;
+        };
+        let (mut low, mut high) = (0.0_f64, 0.0_f64);
+        for &pole in poles {
+            let Some(u) = angle(pole) else {
+                return false;
+            };
+            let turn = (u - first + PI).rem_euclid(TAU) - PI;
+            (low, high) = (low.min(turn), high.max(turn));
+        }
+        let start = (first + low - gap.0).rem_euclid(TAU);
+        let end = start + (high - low);
+        high - low < 0.9 * PI && (end <= REACH || (start >= free - REACH && end <= TAU + REACH))
+    };
+    let leaves_free = |edge| {
+        topo.edge(edge).is_ok_and(|edge| match edge.curve() {
+            EdgeCurve::Line | EdgeCurve::Circle(_) => true,
+            EdgeCurve::NurbsCurve(n) => {
+                n.weights().iter().all(|&w| w > 0.0)
+                    && n.control_points().windows(n.degree() + 1).all(stays_out)
+            }
+            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
+        })
+    };
+    let outline = topo.face(face).and_then(|f| topo.wire(f.outer_wire()));
+    outline.is_ok_and(|wire| wire.edges().iter().all(|oe| leaves_free(oe.edge())))
 }
 
 /// Compute the excluded angular `u` gap of a cylinder/cone lateral face from
@@ -4219,8 +4293,8 @@ fn restrict_curves_to_faces(
                 let faces = [(fa, surf_a), (fb, surf_b)];
                 let off_a_face = (closed
                     && closed_circle_inside_plane_hole(topo, faces, &raw, tol))
-                    || ext_a.clear_round_the_axis(&raw.curve, tol)
-                    || ext_b.clear_round_the_axis(&raw.curve, tol);
+                    || ext_a.clear_round_the_axis(topo, fa, &raw.curve, tol)
+                    || ext_b.clear_round_the_axis(topo, fb, &raw.curve, tol);
                 if !off_a_face {
                     out.push(raw);
                 }

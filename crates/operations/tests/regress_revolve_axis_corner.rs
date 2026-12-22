@@ -22,7 +22,7 @@
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use remus_math::mat::Mat4;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::classify::{PointClassification, classify_point};
 use remus_operations::measure::{mass_properties, solid_surface_area, solid_volume};
@@ -35,9 +35,12 @@ use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
 use remus_topology::builder::make_polygon_wire;
+use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::{Face, FaceSurface};
 use remus_topology::solid::SolidId;
+use remus_topology::vertex::Vertex;
+use remus_topology::wire::{OrientedEdge, Wire};
 
 type Profile = &'static [(f64, f64)];
 
@@ -255,11 +258,21 @@ fn drill(
     at: f64,
 ) -> Result<(SolidId, Mat4), remus_operations::OperationsError> {
     let solid = revolved(topo, profile, 1.0, &Mat4::rotation_z(turn), sweep);
+    let place = Mat4::rotation_z(turn + at);
+    Ok((cut_blind_hole(topo, solid, &place)?, place))
+}
+
+/// The hole of radius 0.6 square to the axis at height 2.4, from 2.5 out along
+/// the placed `x` axis.
+fn cut_blind_hole(
+    topo: &mut Topology,
+    solid: SolidId,
+    place: &Mat4,
+) -> Result<SolidId, remus_operations::OperationsError> {
     let drill = make_cylinder(topo, 0.6, 6.0).unwrap();
     let across = Mat4::translation(2.5, 0.0, 2.4) * Mat4::rotation_y(FRAC_PI_2);
-    let place = Mat4::rotation_z(turn + at);
-    transform_solid(topo, drill, &(place * across)).unwrap();
-    Ok((boolean(topo, BooleanOp::Cut, solid, drill)?, place))
+    transform_solid(topo, drill, &(*place * across)).unwrap();
+    boolean(topo, BooleanOp::Cut, solid, drill)
 }
 
 /// The hole lies in one wall of the sector, clear of its rulings, and is cut
@@ -307,6 +320,48 @@ fn a_drilled_cone_sector_keeps_its_own_wall() {
                 }
             }
         }
+    }
+}
+
+/// A profile whose edges are stored against the way its wire runs them gives
+/// the same body: one apex, and a wall a hole can be drilled into.
+#[test]
+fn the_way_an_edge_is_stored_changes_nothing() {
+    let funnel = PROFILES[3].1;
+    let sweep = FRAC_PI_2;
+    for reversed in 0..8_u32 {
+        let mut topo = Topology::new();
+        let ends: Vec<_> = funnel
+            .iter()
+            .map(|&(r, z)| topo.add_vertex(Vertex::new(Point3::new(r, 0.0, z), 1e-7)))
+            .collect();
+        let uses = (0..3)
+            .map(|i| {
+                let (from, to) = (ends[i], ends[(i + 1) % 3]);
+                let forward = reversed >> i & 1 == 0;
+                let (start, end) = if forward { (from, to) } else { (to, from) };
+                let edge = topo.add_edge(Edge::new(start, end, EdgeCurve::Line));
+                OrientedEdge::new(edge, forward)
+            })
+            .collect();
+        let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+        let plane = FaceSurface::Plane {
+            normal: Vec3::new(0.0, -1.0, 0.0),
+            d: 0.0,
+        };
+        let face = topo.add_face(Face::new(wire, vec![], plane));
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let solid = revolve(&mut topo, face, origin, Vec3::new(0.0, 0.0, 1.0), sweep).unwrap();
+        let label = format!("edges {reversed:03b} reversed");
+        check(&label, &topo, solid, pappus(funnel, sweep), 0.05, false);
+        assert_eq!(solid_vertices(&topo, solid).unwrap().len(), 5, "{label}");
+        let part = cut_blind_hole(&mut topo, solid, &Mat4::rotation_z(0.8)).unwrap();
+        let volume = solid_volume(&topo, part, 0.05).unwrap();
+        let want = pappus(funnel, sweep).0 - drilled(0.6, 2.5, 2.4);
+        assert!(
+            (volume - want).abs() < 1e-7 * want,
+            "{label}: {volume}, not {want}"
+        );
     }
 }
 
