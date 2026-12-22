@@ -395,7 +395,7 @@ impl Half<'_> {
 // x along the cut normal's equatorial projection, y perpendicular.
 // At tube angle v, z=r sin(v), x=(h-c z)/s and
 // y²=(R+r cos(v))²-x². Each sign of y gives one branch.
-struct Chart {
+pub(in super::super) struct Chart {
     origin: Point3,
     x: Vec3,
     y: Vec3,
@@ -409,36 +409,38 @@ struct Chart {
 }
 
 #[derive(Clone, Copy)]
-struct Event {
-    fold: bool,
-    v: f64,
-    point: Point3,
+pub(in super::super) struct Event {
+    pub fold: bool,
+    pub v: f64,
+    pub point: Point3,
 }
 
-struct Arc {
-    a: Event,
-    b: Event,
-    sign: f64,
+#[derive(Clone, Copy)]
+pub(in super::super) struct Arc {
+    pub a: Event,
+    pub b: Event,
+    pub sign: f64,
 }
 
 impl Chart {
-    fn coordinates(&self, v: f64) -> (f64, f64, f64) {
+    pub(in super::super) fn coordinates(&self, v: f64) -> (f64, f64, f64) {
         let (sin, cos) = v.sin_cos();
         let z = self.r * sin;
         let x = (self.h - self.c * z) / self.s;
         let rho = self.big + self.r * cos;
         (x, z, (rho - x) * (rho + x))
     }
-    fn at(&self, v: f64, sign: f64) -> Point3 {
+    pub(in super::super) fn at(&self, v: f64, sign: f64) -> Point3 {
         let (x, z, q) = self.coordinates(v);
         self.origin + self.x * x + self.z * z + self.y * (sign * q.sqrt())
     }
 }
 
 impl Chart {
-    // `budget` is the error in the cut's height at the torus centre.
+    // `budget` is the error in the cut's height at the torus centre, and
+    // `limit` the largest error along the cut's trace, over the tube radius.
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(in super::super) fn new(
         origin: Point3,
         z: Vec3,
         n: Vec3,
@@ -448,11 +450,12 @@ impl Chart {
         c: f64,
         h: f64,
         budget: f64,
+        limit: f64,
     ) -> Result<Self> {
         let y = z.cross(n).normalize()?;
         let x = y.cross(z);
         let error = budget / s;
-        if !error.is_finite() || error > Tolerance::new().linear || error > 1e-9 * r {
+        if !error.is_finite() || error > Tolerance::new().linear || error > limit * r {
             return Err(refuse());
         }
         Ok(Self {
@@ -471,7 +474,7 @@ impl Chart {
 
     // The two factors of y² vanish on the two meridians ±x.
     // Solve each sinusoid exactly; a double root could be a node.
-    fn folds(&self) -> Result<[Vec<Event>; 2]> {
+    pub(in super::super) fn folds(&self) -> Result<[Vec<Event>; 2]> {
         let mut events = [Vec::new(), Vec::new()];
         for side in [-1., 1.] {
             let offset = self.h - side * self.big * self.s;
@@ -496,6 +499,46 @@ impl Chart {
             }
         }
         Ok(events)
+    }
+
+    // The tube angle of a point on the section and its ordinate `y`.
+    pub(in super::super) fn locate(&self, p: Point3) -> (f64, f64) {
+        let d = p - self.origin;
+        let y = d.dot(self.y);
+        let v = d.dot(self.z).atan2(d.dot(self.x).hypot(y) - self.big);
+        (v.rem_euclid(TAU), y)
+    }
+
+    // The section's direction at tube angle `v`, as `v` increases.
+    pub(in super::super) fn direction(&self, v: f64, sign: f64) -> Vec3 {
+        let (sin, cos) = v.sin_cos();
+        let (x, _, q) = self.coordinates(v);
+        let dz = self.r * cos;
+        let dx = -self.c * dz / self.s;
+        let dq = -2. * ((self.big + self.r * cos) * self.r * sin + x * dx);
+        self.x * dx + self.z * dz + self.y * (sign * dq / (2. * q.sqrt()))
+    }
+
+    // The area between an arc run with `v` increasing and its chord,
+    // counter-clockwise about the cut normal positive: Green's y dw with
+    // w the in-plane coordinate across y, whose rate is dz/s.
+    pub(in super::super) fn chord_area(&self, arc: &Arc) -> Result<f64> {
+        let across = self.z * self.s - self.x * self.c;
+        let [(ya, wa), (yb, wb)] = [arc.a.point, arc.b.point].map(|p| {
+            let d = p - self.origin;
+            (d.dot(self.y), d.dot(across))
+        });
+        let run = self.integrate(arc.a.v, arc.b.v, 0., PI, 0)?;
+        Ok(arc.sign * run + 0.5 * (ya + yb) * (wa - wb))
+    }
+
+    pub(in super::super) fn tube(&self) -> f64 {
+        self.r
+    }
+
+    // More than the length of any one arc of the section.
+    pub(in super::super) fn extent(&self) -> f64 {
+        TAU * (self.big + self.r)
     }
 
     // Where the cut crosses a circle of the torus lying in a plane
@@ -620,7 +663,7 @@ impl Half<'_> {
         let (big, r, z, origin) = (t.major_radius(), t.minor_radius(), t.z_axis(), t.center());
         let n = cut.normal;
         let budget = self.error + cut.height_roundoff(origin);
-        let chart = Chart::new(origin, z, n, big, r, s, c, h, budget)?;
+        let chart = Chart::new(origin, z, n, big, r, s, c, h, budget, 1e-9)?;
         let (y, error) = (chart.y, chart.error);
         let mut events = chart.folds()?;
 
@@ -707,7 +750,7 @@ impl Chart {
         Ok(self.integrate(a, b, lo, mid, depth + 1)? + self.integrate(a, b, mid, hi, depth + 1)?)
     }
 
-    fn subdivide(
+    pub(in super::super) fn subdivide(
         &self,
         arc: &Arc,
         points: &mut Vec<Point3>,
@@ -1052,7 +1095,7 @@ impl<'a> Wedge<'a> {
         let (big, r, z, origin) = (t.major_radius(), t.minor_radius(), t.z_axis(), t.center());
         let n = cut.normal;
         let budget = self.error + cut.height_roundoff(origin);
-        let chart = Chart::new(origin, z, n, big, r, s, c, h, budget)?;
+        let chart = Chart::new(origin, z, n, big, r, s, c, h, budget, 1e-9)?;
         let error = chart.error;
         if h.abs() <= 4. * error {
             return Err(refuse());
