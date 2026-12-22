@@ -327,6 +327,12 @@ fn arc_and_chord(a: &OrientedPCurveEdge, b: &OrientedPCurveEdge, tol: f64) -> bo
     let (EdgeCurve::Circle(circle), EdgeCurve::Line) = (&arc.curve_3d, &line.curve_3d) else {
         return false;
     };
+    // Restore a section chord cutting a circular rim. The converse is
+    // unsafe: a circular section can bow outside a straight boundary on
+    // coincident caps, creating a second region beyond the original face.
+    if arc.source_topo_edge.is_none() || line.source_edge_idx.is_none() {
+        return false;
+    }
     let mid = line.start_3d + (line.end_3d - line.start_3d) * 0.5;
     (a.start_3d - b.end_3d).length() <= tol
         && (a.end_3d - b.start_3d).length() <= tol

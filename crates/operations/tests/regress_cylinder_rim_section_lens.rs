@@ -830,3 +830,62 @@ fn sector_half_turn_keeps_an_authoritative_trim() {
         true,
     );
 }
+
+/// The prisms share only a cap. The disc's arc bows outside the blank
+/// across its shortest side. Counting that arc and the side as a second
+/// region of the blank adds an exterior lens with two misoriented edges.
+#[test]
+fn touching_caps_do_not_add_an_exterior_lens_to_a_cut() {
+    use remus_operations::extrude::extrude;
+    use remus_topology::builder::make_circle_edge;
+    use remus_topology::face::Face;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    for scale in [1.0_f64, 0.01, 100.0] {
+        let mut topo = Topology::new();
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let (r, h) = (4.0 * scale, 2.0 * scale);
+        // Leave the seam away from the short chord at +x.
+        let edge = make_circle_edge(&mut topo, Point3::new(0.0, 0.0, 0.0), z, r, 1e-7).unwrap();
+        let rim = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+        let cap = topo.add_face(Face::new(
+            rim,
+            vec![],
+            FaceSurface::Plane { normal: z, d: 0.0 },
+        ));
+        let disc = extrude(&mut topo, cap, z, h).unwrap();
+
+        let a = (1.0 - 1.01e-7 / r).acos();
+        let angles = [-a, a, 0.65, 1.6, 3.2, 4.1, 5.3];
+        let points = angles.map(|t| Point3::new(r * t.cos(), r * t.sin(), -h));
+        let wire = make_polygon_wire(&mut topo, &points, 1e-7).unwrap();
+        let base = make_planar_face_from_wire(&mut topo, wire).unwrap();
+        let prism = extrude(&mut topo, base, z, h).unwrap();
+        let area = 0.5
+            * r
+            * r
+            * angles
+                .iter()
+                .zip(angles.iter().cycle().skip(1))
+                .map(|(u, v)| (v - u).sin())
+                .sum::<f64>();
+        for (blank, tool, expected) in [
+            (prism, disc, area * h),
+            (disc, prism, std::f64::consts::PI * r * r * h),
+        ] {
+            let mut t = topo.clone();
+            let out =
+                boolean_with_context(&mut t, BooleanOp::Cut, blank, tool, &exact_only()).unwrap();
+            assert!(matches!(out.quality, BooleanQuality::Exact));
+            assert!(
+                validate_solid(&t, out.solid).unwrap().is_valid(),
+                "scale {scale}"
+            );
+            if blank == prism {
+                assert_eq!(solid_faces(&t, out.solid).unwrap().len(), angles.len() + 2);
+            }
+            let volume = mass_properties(&t, out.solid).unwrap().mass;
+            assert!((volume - expected).abs() < 1e-12 * expected);
+        }
+    }
+}
