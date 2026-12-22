@@ -390,3 +390,111 @@ fn finite_drill_across_both_spherical_parallels() {
         }
     }
 }
+
+fn exact_volume(topo: &Topology, op: BooleanOp, a: SolidId, b: SolidId, expected: f64) {
+    let mut t = topo.clone();
+    let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    let result = boolean_with_context(&mut t, op, a, b, &context).unwrap();
+    assert!(matches!(result.quality, BooleanQuality::Exact));
+    assert!(validate_solid(&t, result.solid).unwrap().is_valid());
+    let actual = mass_properties(&t, result.solid).unwrap().mass;
+    assert!(
+        (actual - expected).abs() < 2e-6,
+        "{op:?} {actual} vs {expected}"
+    );
+}
+
+#[test]
+fn parallel_crossing_a_seam_or_exiting_an_opening() {
+    let r = 1.5_f64;
+    let h = (BALL.powi(2) - r.powi(2)).sqrt();
+    for (tilt, two_openings, lo, hi) in [
+        (1.1, false, -1.2, 2.5),
+        (0.0, false, -h, 2.5),
+        (0.0, true, -1.2, 2.5),
+        (0.0, true, -2.5, 1.2),
+        (0.7, false, -1.5, 1.2),
+        (1.1, true, -1.2, 2.5),
+    ] {
+        let mut topo = Topology::new();
+        let at = |z| Mat4::translation(6.0, 6.0, z);
+        let height = if two_openings { 2.0 } else { 12.0 };
+        let stock = make_box(&mut topo, 12.0, 12.0, height).unwrap();
+        transform_solid(&mut topo, stock, &Mat4::translation(0.0, 0.0, -HEIGHT)).unwrap();
+        let ball = make_sphere(&mut topo, BALL, 32).unwrap();
+        transform_solid(&mut topo, ball, &(at(0.0) * Mat4::rotation_y(tilt))).unwrap();
+        let pocket = cut(&mut topo, stock, ball);
+        let drill = make_cylinder(&mut topo, r, hi - lo).unwrap();
+        transform_solid(&mut topo, drill, &at(lo)).unwrap();
+        let volume = PI * r * r * (hi - lo);
+        // Only the tall stock reaches the upper parallel. Above it
+        // the drill removes its full disc less the spherical cap.
+        let cap = |s: f64| PI * s * s * (BALL - s / 3.0);
+        let common = if !two_openings && hi > h {
+            PI * r * r * (hi - h) - cap(BALL - h)
+        } else {
+            0.0
+        };
+        exact_volume(&topo, BooleanOp::Cut, drill, pocket, volume - common);
+        let pocket_volume =
+            144.0 * height - cap(BALL + HEIGHT) + cap((BALL + HEIGHT - height).max(0.0));
+        if two_openings || tilt == 0.0 || common == 0.0 {
+            exact_volume(&topo, BooleanOp::Cut, pocket, drill, pocket_volume - common);
+        }
+        for (a, b) in [(pocket, drill), (drill, pocket)] {
+            if common > 0.0 {
+                exact_volume(&topo, BooleanOp::Intersect, a, b, common);
+            }
+            if two_openings || tilt == 0.0 || common == 0.0 {
+                exact_volume(
+                    &topo,
+                    BooleanOp::Fuse,
+                    a,
+                    b,
+                    pocket_volume + volume - common,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn wide_cylinder_inside_an_intact_ball() {
+    let mut topo = Topology::new();
+    let r = 1.999_f64;
+    let half = (BALL.powi(2) - r.powi(2)).sqrt() - 0.001;
+    let sphere = make_sphere(&mut topo, BALL, 32).unwrap();
+    let drill = make_cylinder(&mut topo, r, 2.0 * half).unwrap();
+    for (id, z) in [(sphere, 0.0), (drill, -half)] {
+        transform_solid(&mut topo, id, &Mat4::translation(6.0, 6.0, z)).unwrap();
+    }
+    let ball = 4.0 * PI * BALL.powi(3) / 3.0;
+    let cylinder = 2.0 * PI * r * r * half;
+    exact_volume(&topo, BooleanOp::Cut, sphere, drill, ball - cylinder);
+    for (a, b) in [(sphere, drill), (drill, sphere)] {
+        exact_volume(&topo, BooleanOp::Fuse, a, b, ball);
+        exact_volume(&topo, BooleanOp::Intersect, a, b, cylinder);
+    }
+}
+
+#[test]
+fn annular_drill_inside_a_through_pocket() {
+    let mut topo = Topology::new();
+    let stock = make_box(&mut topo, 12.0, 12.0, 2.0).unwrap();
+    transform_solid(&mut topo, stock, &Mat4::translation(0.0, 0.0, -HEIGHT)).unwrap();
+    let ball = make_sphere(&mut topo, BALL, 32).unwrap();
+    let outer = make_cylinder(&mut topo, 1.5, 2.4).unwrap();
+    let inner = make_cylinder(&mut topo, 0.825, 4.4).unwrap();
+    for (id, z) in [(ball, 0.0), (outer, -1.2), (inner, -2.2)] {
+        transform_solid(&mut topo, id, &Mat4::translation(6.0, 6.0, z)).unwrap();
+    }
+    let pocket = cut(&mut topo, stock, ball);
+    let tube = cut(&mut topo, outer, inner);
+    let slice = |z: f64| PI * z * (BALL * BALL - z * z / 3.0);
+    let volume = 288.0 - slice(2.0 - HEIGHT) + slice(-HEIGHT);
+    exact_volume(&topo, BooleanOp::Cut, pocket, tube, volume);
+    let union = volume + PI * (1.5_f64.powi(2) - 0.825_f64.powi(2)) * 2.4;
+    for (a, b) in [(pocket, tube), (tube, pocket)] {
+        exact_volume(&topo, BooleanOp::Fuse, a, b, union);
+    }
+}
