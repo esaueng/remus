@@ -822,42 +822,88 @@ impl<'a> Outline<'a> {
     /// straddle the ray, so the crossing count is odd. All crossings
     /// are on the same side in height or this trial is inconclusive.
     fn encloses(&self, other: &Self, s: &CylindricalSurface) -> Option<bool> {
+        use remus_math::compact_sort::CompactSort;
         use std::f64::consts::TAU;
-        let fitted = self.pieces.iter().any(|arc| arc.span.is_some());
-        // Bisections can align all the quarter points with knots on
-        // the opposite trim. Also try thirds for fitted pieces. Every
-        // trial uses one fixed source and direction for the whole ray.
-        other
-            .pieces
-            .iter()
-            .filter(|p| p.core > 0.)
-            .flat_map(|p| {
-                let offsets = [0., -0.5, 0.5, -1. / 3., 1. / 3.];
-                offsets
-                    .into_iter()
-                    .take(if fitted || p.span.is_some() { 5 } else { 3 })
-                    .map(move |offset| (p, p.mid + offset * p.core))
-            })
-            .find_map(|(p, u)| {
-                let d = s.normal(u, 0.);
-                let mut inside = false;
-                for arc in &self.pieces {
-                    let diff = u - arc.mid;
-                    let distance = (diff - TAU * super::unwrap_turns(diff)).abs();
-                    if distance > arc.half {
-                        continue;
-                    }
-                    if distance >= arc.core {
-                        return None;
-                    }
-                    let gap = (arc.h - p.h) + (arc.g - p.g).dot(d);
-                    if !gap.is_finite() || gap.abs() <= arc.error + p.error {
-                        return None;
-                    }
-                    inside ^= gap > 0.;
+        let trial = |p: &Piece<'_>, u: f64| {
+            let d = s.normal(u, 0.);
+            let mut inside = false;
+            for arc in &self.pieces {
+                let diff = u - arc.mid;
+                let distance = (diff - TAU * super::unwrap_turns(diff)).abs();
+                if distance > arc.half {
+                    continue;
                 }
-                Some(inside)
-            })
+                if distance >= arc.core {
+                    return None;
+                }
+                let gap = (arc.h - p.h) + (arc.g - p.g).dot(d);
+                if !gap.is_finite() || gap.abs() <= arc.error + p.error {
+                    return None;
+                }
+                inside ^= gap > 0.;
+            }
+            Some(inside)
+        };
+        let fitted = self.pieces.iter().any(|arc| arc.span.is_some());
+        let sources = || other.pieces.iter().filter(|p| p.core > 0.);
+        for p in sources() {
+            let offsets = [0., -0.5, 0.5, -1. / 3., 1. / 3.];
+            let count = if fitted || p.span.is_some() { 5 } else { 3 };
+            for offset in &offsets[..count] {
+                if let Some(inside) = trial(p, p.mid + offset * p.core) {
+                    return Some(inside);
+                }
+            }
+        }
+        if !fitted {
+            return None;
+        }
+
+        // Earlier pockets can split a fitted outline at every trial
+        // angle. Find the widest gap between uncertain endpoint bands
+        // in each source core. These are candidates only: recheck the
+        // entire ray with the same test, including near a periodic seam.
+        // With centres reduced to [-π, π), three copies cover all source
+        // cores (half-width at most π). Sort at most six bands per arc
+        // once, then one linear scan and at most one extra ray per source.
+        let reduce = |u| u - TAU * super::unwrap_turns(u);
+        let mut bands = Vec::new();
+        for arc in &self.pieces {
+            let core = arc.core.max(0.);
+            let mid = reduce(arc.mid);
+            for u in [mid - TAU, mid, mid + TAU] {
+                bands.push((u - arc.half, u - core));
+                bands.push((u + core, u + arc.half));
+            }
+        }
+        bands.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+        for p in sources() {
+            let mid = reduce(p.mid);
+            let (mut left, end) = (mid - p.core, mid + p.core);
+            let mut widest = (left, left);
+            for &(lo, hi) in &bands {
+                let right = lo.min(end);
+                if right - left > widest.1 - widest.0 {
+                    widest = (left, right);
+                }
+                left = left.max(hi);
+                if left >= end {
+                    break;
+                }
+            }
+            if end - left > widest.1 - widest.0 {
+                widest = (left, end);
+            }
+            let u = widest.0.midpoint(widest.1);
+            if widest.0 < u
+                && u < widest.1
+                && reduce(u - p.mid).abs() < p.core
+                && let Some(inside) = trial(p, u)
+            {
+                return Some(inside);
+            }
+        }
+        None
     }
 
     fn disjoint(

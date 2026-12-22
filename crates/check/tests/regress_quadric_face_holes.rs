@@ -1480,3 +1480,110 @@ fn parallel_fitted_trims_must_clear_each_other() {
         }
     }
 }
+
+#[test]
+fn fitted_subdivisions_do_not_change_pocket_containment() {
+    use remus_math::nurbs::curve::NurbsCurve;
+    use std::f64::consts::FRAC_PI_2;
+
+    let s = cylinder();
+    let mut t = Topology::new();
+    let width = 0.075;
+    let step = width / 32.;
+    let outer = fitted_quad(
+        &mut t,
+        &s,
+        [(0., 0.), (width, 0.), (width, 44.), (0., 40.)],
+        1e-6,
+        false,
+    );
+    // One Bézier span on the upper helix. Convert the degree-eight
+    // Taylor polynomial of the radial part to Bernstein coefficients.
+    let degree = 8;
+    let poles = (0..=degree)
+        .map(|k| {
+            let mut q = s.evaluate(width, 44.);
+            let mut c = 1.;
+            for j in 1..=k {
+                c *= -width * (k - j + 1) as f64 / ((degree - j + 1) * j) as f64;
+                q = q + s.normal(width + j as f64 * FRAC_PI_2, 0.) * (R * c);
+            }
+            q - s.axis() * (4. * k as f64 / degree as f64)
+        })
+        .collect();
+    let top = t.wire(outer).unwrap().edges()[2].edge();
+    let knots = [vec![0.; degree + 1], vec![width; degree + 1]].concat();
+    let curve = NurbsCurve::new(degree, knots, poles, vec![1.; degree + 1]).unwrap();
+    t.edge_mut(top)
+        .unwrap()
+        .set_curve(EdgeCurve::NurbsCurve(curve));
+    t.edge_mut(top).unwrap().set_trim(Some((0., width)));
+
+    // The upper pockets split the span at the midpoint, quarters and
+    // thirds of the lower pocket. None of those rays is conclusive.
+    let mut holes = Vec::new();
+    let mut area = R * (width * 42. - 12. * step * 2. - 15. * 0.8 * width * 0.15);
+    for node in [13., 14., 16., 18., 19.] {
+        let lo = node * step + 9e-10;
+        let hi = (node + 0.01) * step;
+        let height = 40. + 4. * lo / width - 2.5e-7;
+        holes.push(uv_rect_wire(&mut t, &s, (lo, hi), (39., height), false));
+        area -= R * (hi - lo) * (height - 39.);
+    }
+    for i in 0..15 {
+        let v = 0.2 + 0.5 * f64::from(i);
+        holes.push(uv_rect_wire(
+            &mut t,
+            &s,
+            (0.1 * width, 0.9 * width),
+            (v, v + 0.15),
+            false,
+        ));
+    }
+    for (index, shift) in [(5, 0.), (0, 0.), (10, 0.), (20, 0.), (20, 0.01 * step)] {
+        let mut wires = holes.clone();
+        let lower = uv_rect_wire(
+            &mut t,
+            &s,
+            (10. * step + shift, 22. * step + shift),
+            (18., 20.),
+            false,
+        );
+        wires.insert(index, lower);
+        let id = t.add_face(Face::new(outer, wires, FaceSurface::Cylinder(s.clone())));
+        assert_close(
+            integrate_face_area(&t, id, 8).unwrap(),
+            area,
+            1.,
+            "pocket area",
+        );
+        assert_close(
+            integrate_face(&t, id, 8).unwrap().area,
+            area,
+            1.,
+            "pocket moments",
+        );
+    }
+    // Another hole either crosses the lower boundary or is nested
+    // inside the removed material with the same winding.
+    holes.push(uv_rect_wire(
+        &mut t,
+        &s,
+        (10. * step, 22. * step),
+        (18., 20.),
+        false,
+    ));
+    for heights in [(19., 21.), (18.5, 19.5)] {
+        let mut wires = holes.clone();
+        wires.push(uv_rect_wire(
+            &mut t,
+            &s,
+            (13. * step, 15. * step),
+            heights,
+            false,
+        ));
+        let id = t.add_face(Face::new(outer, wires, FaceSurface::Cylinder(s.clone())));
+        assert!(integrate_face_area(&t, id, 8).is_err());
+        assert!(integrate_face(&t, id, 8).is_err());
+    }
+}
