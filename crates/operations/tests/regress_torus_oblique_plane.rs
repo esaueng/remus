@@ -5,15 +5,21 @@
 
 #![allow(clippy::unwrap_used)]
 
+use remus_check::properties::PropertiesOptions;
+use remus_check::properties::face_integrator::{integrate_face_about, integrate_face_area};
 use remus_math::context::{FallbackPolicy, OperationContext};
 use remus_math::mat::Mat4;
 use remus_math::quadrature::gauss_legendre_points;
+use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, BooleanQuality, boolean_with_context};
 use remus_operations::measure::{mass_properties, solid_surface_area, solid_volume};
 use remus_operations::primitives::{make_box, make_torus};
 use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
+use remus_topology::explorer::solid_faces;
+use remus_topology::face::FaceSurface;
+use remus_topology::solid::SolidId;
 use std::f64::consts::PI;
 
 const BIG: f64 = 3.;
@@ -180,4 +186,49 @@ fn oblique_ring_section_measures_the_small_cap_and_its_complement_at_scale() {
         check(0.06, 1.25, s, BooleanOp::Cut, true);
         check(0.36, 0.25, s, BooleanOp::Intersect, false);
     }
+}
+
+const TILT: f64 = 0.18;
+
+/// The cap of the ring below an inclined box standing 0.75 under its centre.
+fn small_cap(topo: &mut Topology) -> SolidId {
+    let ring = make_torus(topo, BIG, SMALL, 32).unwrap();
+    let blank = make_box(topo, 12., 12., 12.).unwrap();
+    let pose = Mat4::rotation_y(TILT) * Mat4::translation(-6., -6., -0.75);
+    transform_solid(topo, blank, &pose).unwrap();
+    let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    boolean_with_context(topo, BooleanOp::Cut, ring, blank, &context)
+        .unwrap()
+        .solid
+}
+
+/// A face's area is the same about every reference. A far one along the cut
+/// once sent the face back to its sampled trim, 1e-6 of the area away.
+#[test]
+fn torus_cut_area_does_not_depend_on_the_reference() {
+    let mut topo = Topology::new();
+    let cap = small_cap(&mut topo);
+    let face = solid_faces(&topo, cap)
+        .unwrap()
+        .into_iter()
+        .find(|&f| matches!(topo.face(f).unwrap().surface(), FaceSurface::Torus(_)))
+        .unwrap();
+    let (_, _, skin) = segment(TILT, 0.75, 4);
+    let options = PropertiesOptions::default();
+    let (sin, cos) = TILT.sin_cos();
+    let along = Vec3::new(cos, 0., -sin);
+    for direction in [along, Vec3::new(0., 1., 0.), Vec3::new(sin, 0., cos)] {
+        for distance in [0., 1e2, -1e4, 1e6, 1e8] {
+            let reference = Point3::new(0., 0., 0.) + direction * distance;
+            let area = integrate_face_about(&topo, face, &options, reference)
+                .unwrap()
+                .area;
+            assert!(
+                (area - skin).abs() < 1e-10 * skin,
+                "about {reference:?}: {area} vs {skin}"
+            );
+        }
+    }
+    let area = integrate_face_area(&topo, face, options.gauss_order).unwrap();
+    assert!((area - skin).abs() < 1e-10 * skin, "{area} vs {skin}");
 }

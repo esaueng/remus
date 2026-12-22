@@ -7,6 +7,8 @@
 //! ∫∫ f du dv = -∮ (∫_{v0}^v f(u,s) ds) du. The primitive is periodic in u.
 //! A control hull test keeps v on a single branch and excludes both windings.
 //! The ordinary trimmed reading still decides the region and the work limit.
+//! Both that check and the convergence check read about the torus's centre,
+//! so the caller's reference never changes which path measures the face.
 
 use std::f64::consts::{PI, TAU};
 
@@ -21,7 +23,7 @@ use remus_topology::face::Face;
 use super::cylinder_green::{
     EdgeMeasure, EdgeSpan, FittedEdges, GreenReading, finish, knot_pieces, readings_agree,
 };
-use super::{Accumulator, IntegrationRule};
+use super::{Accumulator, FaceContribution, IntegrationRule};
 use crate::CheckError;
 use crate::classify::boundary::paired_torus_seams;
 
@@ -40,13 +42,20 @@ pub(super) fn has_oval_trim(topo: &Topology, face: &Face) -> bool {
         matches!(e.curve(), EdgeCurve::NurbsCurve(c) if c.degree()==3 && c.control_points().len() % 3 == 1))
 }
 
+/// A boundary reading about the caller's reference, with the same reading
+/// about the torus's centre for the checks that accept it.
+pub(super) struct TorusReading {
+    pub(super) reading: GreenReading,
+    pub(super) central: FaceContribution,
+}
+
 pub(super) fn integrate(
     topo: &Topology,
     face: &Face,
     torus: &ToroidalSurface,
     rule: IntegrationRule<'_>,
     sign: f64,
-) -> Result<Option<GreenReading>, CheckError> {
+) -> Result<Option<TorusReading>, CheckError> {
     if torus.major_radius() <= torus.minor_radius() {
         return Ok(None);
     }
@@ -91,8 +100,12 @@ pub(super) fn integrate(
     else {
         return Ok(None);
     };
-    if !(fine.area * orientation * disk.orientation > 0.
-        && readings_agree(&coarse, &fine, torus.major_radius() + torus.minor_radius()))
+    if !(fine.central.area * orientation * disk.orientation > 0.
+        && readings_agree(
+            &coarse.central,
+            &fine.central,
+            torus.major_radius() + torus.minor_radius(),
+        ))
     {
         return Ok(None);
     }
@@ -103,14 +116,17 @@ pub(super) fn integrate(
     };
     let mut fitted = FittedEdges::default();
     fitted.add(
-        (&coarse, coarse_measure),
-        (&fine, fine_measure),
+        (&coarse.about, coarse_measure),
+        (&fine.about, fine_measure),
         span.end_reach(lo, hi, rule.reference),
     );
     if complement {
-        fine.absorb(&disk.complete_ring());
+        let ring = disk.complete_ring();
+        fine.about.absorb(&ring.about);
+        fine.central.absorb(&ring.central);
     }
-    Ok(finish(fine, sign, &fitted))
+    let central = fine.central.finish(sign);
+    Ok(finish(fine.about, sign, &fitted).map(|reading| TorusReading { reading, central }))
 }
 
 fn wrapped(angle: f64) -> f64 {
@@ -186,6 +202,15 @@ fn chart(torus: &ToroidalSurface, curve: &NurbsCurve, vertex: Point3) -> Option<
         .then_some(((high + low) * 0.5, signed.signum()))
 }
 
+/// The same quadrature summed about two points.
+#[derive(Default)]
+struct Sums {
+    /// About the caller's reference.
+    about: Accumulator,
+    /// About the torus's centre.
+    central: Accumulator,
+}
+
 struct Disk<'a> {
     torus: &'a ToroidalSurface,
     reference: Point3,
@@ -194,33 +219,38 @@ struct Disk<'a> {
 }
 
 impl Disk<'_> {
-    fn sample(&self, acc: &mut Accumulator, radial: Vec3, v: f64, weight: f64) {
+    fn sample(&self, sums: &mut Sums, radial: Vec3, v: f64, weight: f64) {
         let t = self.torus;
         let (s, c) = v.sin_cos();
         let rho = t.major_radius() + t.minor_radius() * c;
         let normal = radial * c + t.z_axis() * s;
         let p = t.center() + radial * rho + t.z_axis() * (t.minor_radius() * s);
         let jacobian = t.minor_radius() * rho;
-        acc.add_normal_sample::<false>(p, normal * jacobian, jacobian, weight, self.reference);
+        for (acc, reference) in [
+            (&mut sums.about, self.reference),
+            (&mut sums.central, t.center()),
+        ] {
+            acc.add_normal_sample::<false>(p, normal * jacobian, jacobian, weight, reference);
+        }
     }
 
     /// Each term is trigonometric of degree at most five in either
     /// angle. Eight equally spaced nodes sum every nonconstant mode to zero.
-    fn complete_ring(&self) -> Accumulator {
-        let mut acc = Accumulator::default();
+    fn complete_ring(&self) -> Sums {
+        let mut sums = Sums::default();
         let step = TAU / 8.;
         for i in 0..8 {
             let (s, c) = (f64::from(i) * step).sin_cos();
             let radial = self.torus.x_axis() * c + self.torus.y_axis() * s;
             for j in 0..8 {
-                self.sample(&mut acc, radial, f64::from(j) * step, step * step);
+                self.sample(&mut sums, radial, f64::from(j) * step, step * step);
             }
         }
-        acc
+        sums
     }
 
-    fn read(&self, curve: &NurbsCurve, pieces: usize) -> Option<(Accumulator, EdgeMeasure)> {
-        let mut acc = Accumulator::default();
+    fn read(&self, curve: &NurbsCurve, pieces: usize) -> Option<(Sums, EdgeMeasure)> {
+        let mut sums = Sums::default();
         let mut measure = EdgeMeasure::default();
         let t = self.torus;
         let (lo, hi) = curve.domain();
@@ -253,7 +283,7 @@ impl Disk<'_> {
                 let line_weight = -self.orientation * w * du * half_v;
                 for sp in inner {
                     self.sample(
-                        &mut acc,
+                        &mut sums,
                         radial,
                         half_v.mul_add(sp.x, self.v0 + half_v),
                         line_weight * sp.w,
@@ -261,6 +291,6 @@ impl Disk<'_> {
                 }
             }
         }
-        Some((acc, measure))
+        Some((sums, measure))
     }
 }
