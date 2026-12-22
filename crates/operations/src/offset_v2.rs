@@ -9,7 +9,12 @@ use remus_topology::solid::SolidId;
 use crate::OperationsError;
 use crate::evolution::EvolutionMap;
 
+mod bands;
 mod drilled_growth;
+mod outline;
+mod prism_growth;
+mod reach;
+mod revolved_growth;
 
 /// Map an `OffsetError` to the most appropriate `OperationsError` variant,
 /// preserving structured error information where possible.
@@ -585,12 +590,25 @@ fn smooth_growth(
 
 /// Grow material outward by a positive distance with rounded convex joints.
 ///
-/// An orthogonal block drilled through by circular holes that the growth
-/// narrows is built in closed form (rounded rims, narrowed bores); every
-/// other solid goes through [`offset_solid_arc_v2`].
+/// The result is the set of points within `distance` of the solid. An
+/// orthogonal block drilled through by circular holes that the growth narrows
+/// is built in closed form (rounded rims, narrowed bores); every other solid
+/// goes through [`offset_solid_arc_v2`]. Two families that engine refuses are
+/// then built in closed form as well:
+///
+/// - solids of revolution, by growing the meridian section, whatever its
+///   concave edges, rounds and bores and also where a bore closes or a face
+///   is used up;
+/// - right prisms on an outline of lines and arcs with holes, where every
+///   wall and convex corner keeps its place: creases between flat walls stay
+///   sharp, and a round hole may close, leaving a pit at each cap.
 ///
 /// # Errors
-/// Rejects non-positive distances and propagates [`offset_solid_arc_v2`] errors.
+/// Rejects non-positive distances. Any other solid keeps the refusal of
+/// [`offset_solid_arc_v2`], as does a growth below the linear tolerance; a
+/// growth of the two families whose closed form cannot be decided (a hole
+/// within 1000 linear tolerances of closing, a wall used up, walls that meet)
+/// is refused with that reason and the topology unchanged.
 pub fn grow_solid(
     topo: &mut Topology,
     solid: SolidId,
@@ -611,7 +629,46 @@ pub fn grow_solid(
             validate_offset_postcondition(topo, "arc offset", result, Some(distance), Some(solid))
         });
     }
-    offset_solid_arc_v2(topo, solid, distance)
+    let refusal = match offset_solid_arc_v2(topo, solid, distance) {
+        Err(refusal) => refusal,
+        grown @ Ok(_) => return grown,
+    };
+    if distance < remus_math::tolerance::Tolerance::new().linear {
+        return Err(refusal);
+    }
+    let revolved = revolved_growth::recognize(topo, solid);
+    let prism = if revolved.is_none() {
+        prism_growth::recognize(topo, solid)
+    } else {
+        None
+    };
+    remus_topology::transaction::run_transacted(topo, |topo| {
+        let result = match (&revolved, &prism) {
+            (Some(body), _) => revolved_growth::build(topo, body, distance)?,
+            (None, Some(prism)) => prism_growth::build(topo, prism, distance)?,
+            (None, None) => return Err(refusal),
+        };
+        validate_offset_postcondition(topo, "arc offset", result, Some(distance), Some(solid))
+    })
+}
+
+fn unsupported(reason: &str) -> OperationsError {
+    OperationsError::Unsupported {
+        operation: "arc offset",
+        reason: reason.into(),
+    }
+}
+
+/// Hold a constructed growth to its closed-form volume.
+fn hold_volume(topo: &Topology, solid: SolidId, expected: f64) -> Result<(), OperationsError> {
+    let volume = crate::measure::mass_properties(topo, solid)?.mass;
+    let off = (volume - expected).abs();
+    if off.is_nan() || off > 1e-9 * expected {
+        return Err(unsupported(&format!(
+            "the grown solid measured {volume}, its closed form is {expected}"
+        )));
+    }
+    Ok(())
 }
 
 /// Offset with arc joints (V2 pipeline).
