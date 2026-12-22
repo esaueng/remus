@@ -181,6 +181,11 @@ const MOST_STEPS_BACK: usize = 16;
 const MOST_TRIED: usize = 32;
 const MOST_LOOKED_AT: usize = 1 << 21;
 
+/// The highest degree of a curve read exactly, and the most spans of one read
+/// between its control points. Finding a point takes the square of the degree.
+const MOST_DEGREE: usize = 25;
+const MOST_SPANS: usize = 128;
+
 /// How far the boundary `wires` reach along `direction` from `origin`, or
 /// `None` where an edge does not state the stretch it runs along.
 fn boundary_reach(
@@ -242,8 +247,12 @@ type Range = (f64, f64);
 
 impl OneWay {
     /// `None` for any other curve, one that runs along the sweep for a stretch
-    /// included, and for one whose weights are too far apart to compute with.
+    /// included, for one whose weights are too far apart to compute with, and
+    /// for one of a degree past [`MOST_DEGREE`].
     fn new(patch: &NurbsSurface, offset: Vec3, direction: Vec3, rounding: f64) -> Option<Self> {
+        if patch.degree_u() > MOST_DEGREE {
+            return None;
+        }
         let poles = patch.control_points();
         let origin = poles[0][0];
         let frame = Frame3::from_normal(origin, offset).ok()?;
@@ -399,14 +408,19 @@ impl OneWay {
     }
 
     /// Points spread along each span of the curve, and its end: how far across
-    /// and how high they lie.
+    /// and how high they lie. The control points of a curve of many spans,
+    /// which lie close by it, stand for them.
     fn spread(&self) -> Vec<(f64, f64)> {
         let Rise { degree, knots, .. } = &self.advance;
         let last = self.advance.poles.len();
         let spans = knots[*degree..=last].windows(2);
         let spans: Vec<_> = spans.filter(|span| span[0] < span[1]).collect();
+        if spans.len() > MOST_SPANS {
+            let poles = self.advance.poles.iter().zip(&self.climb.poles);
+            return poles.map(|(across, high)| (across.0, high.0)).collect();
+        }
         // A curve of many spans has little room to dip inside one.
-        let each = (256 / spans.len()).clamp(2, 16);
+        let each = (2 * MOST_SPANS / spans.len()).clamp(2, 16);
         let params = spans.iter().flat_map(|span| {
             (0..each).map(move |i| {
                 let part = i as f64 / each as f64;
@@ -1157,6 +1171,46 @@ mod tests {
         let curve = OneWay::new(&patch, up, up, 1e-12).unwrap();
         let tried = curve.standing_out(&boundary.unwrap());
         assert!(tried.len() <= 2 * MOST_TRIED, "{} points", tried.len());
+    }
+
+    /// Evaluating a curve takes the square of its degree, at a point in every
+    /// span. A curve of many spans is ranked by its control points, and one of
+    /// too high a degree leaves the patch as built.
+    #[test]
+    fn a_curve_of_a_high_degree_is_read_at_a_few_points() {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        for (degree, spans) in [
+            (MOST_DEGREE, 1),
+            (MOST_DEGREE, MOST_SPANS),
+            (MOST_DEGREE, MOST_SPANS + 1),
+            (MOST_DEGREE, 1 << 14),
+            (MOST_DEGREE + 1, 1),
+            (100, 1 << 14),
+            (2000, 1),
+        ] {
+            let count = degree + spans;
+            let poles: Vec<_> = (0..count)
+                .map(|i| i as f64 / (count - 1) as f64)
+                .map(|at| Point3::new(4.0 * at, 0.0, -0.1 * (at * std::f64::consts::PI).sin()))
+                .collect();
+            let inner: Vec<_> = (1..spans).map(|i| i as f64).collect();
+            let ends = [0.0, spans as f64];
+            let patch = swept(degree, &inner, ends, &poles, &vec![1.0; count], up);
+            let label = format!("degree {degree}, {spans} spans");
+            let rebuilt = rebuilt_wall(&patch, up, 4.0, [0.0, 5.0]);
+            let Some(curve) = OneWay::new(&patch, up, up, 1e-12) else {
+                assert!(degree > MOST_DEGREE && rebuilt.is_none(), "{label}");
+                continue;
+            };
+            assert!(degree <= MOST_DEGREE, "{label}");
+            assert_carries_wall(&rebuilt.unwrap(), 1.0, 5.2, &label);
+            let spread = curve.spread();
+            let ranked = spread.iter().map(|point| point.1);
+            let poles = curve.climb.poles.iter().map(|pole| pole.0);
+            let evaluated = !ranked.eq(poles);
+            assert_eq!(evaluated, spans <= MOST_SPANS, "{label}");
+            assert!(!evaluated || spread.len() <= 2 * MOST_SPANS + 1, "{label}");
+        }
     }
 
     /// Weights count by their ratios, however small they are. Too far apart
