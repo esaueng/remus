@@ -1156,6 +1156,79 @@ fn cut_barely_inside_a_wide_ring_is_exact_or_refused() {
     }
 }
 
+/// The area a plane `h` from the axis cuts off the outer side of a ring:
+/// `∫ 2√(ρ² − h²) dz` with `ρ = R + √(r² − z²)` and `z = z₀ sin t`.
+fn outer_cap(big: f64, r: f64, h: f64) -> f64 {
+    let past = h - big;
+    let top = ((r - past) * (r + past)).sqrt();
+    let f = |t: f64| {
+        let w = (r * r - (top * t.sin()).powi(2)).sqrt();
+        let reach = top * t.cos();
+        2. * (reach * reach / (w + past) * (big + w + h)).sqrt() * reach
+    };
+    let steps = 2000;
+    let width = PI / f64::from(steps);
+    let sum: f64 = (0..=steps)
+        .map(|i| {
+            let weight = match i {
+                _ if i == 0 || i == steps => 1.,
+                _ if i % 2 == 1 => 4.,
+                _ => 2.,
+            };
+            weight * f(-0.5 * PI + width * f64::from(i))
+        })
+        .sum();
+    sum * width / 3.
+}
+
+/// A small ring far from the origin, cut 5 % of its width inside its outer
+/// equator. How far it lies along the plane does not change the cut's depth.
+#[test]
+fn a_ring_far_along_the_cutting_plane_reads_like_one_at_the_origin() {
+    let (big, r, h) = (0.015_625, 0.003_906_25, 0.017_578_125);
+    let truth = outer_cap(big, r, h);
+    assert!((truth / 9.355_382_552_983_99e-5 - 1.).abs() < 1e-12);
+    let read = |center: Point3, n: Vec3| {
+        let mut topo = Topology::new();
+        let ring = make_torus(&mut topo, big, r, 32).unwrap();
+        let place = Mat4::translation(center.x(), center.y(), center.z());
+        transform_solid(&mut topo, ring, &place).unwrap();
+        let at = center + n * h;
+        let depth = (at - center).dot(n);
+        let area = solid_section_area(&topo, ring, at, n)?;
+        assert!((area / outer_cap(big, r, depth) - 1.).abs() <= 1e-7);
+        let tolerance = 1e-5;
+        for q in solid_section_curves(&topo, ring, at, n, tolerance)?
+            .iter()
+            .flatten()
+        {
+            let q = *q - center;
+            let tube = (q.x().hypot(q.y()) - big).hypot(q.z()) - r;
+            assert!(tube.abs() <= tolerance && (q.dot(n) - depth).abs() <= tolerance);
+        }
+        Ok::<_, OperationsError>(())
+    };
+    let x = v(1., 0., 0.);
+    for far in [0., 500_000., -500_000.] {
+        // Along each axis of the plane, and at turns between them.
+        for (y, z) in [(1., 0.), (0., 1.), (0.6, 0.8), (-0.28, 0.96), (-0.8, 0.6)] {
+            read(p(0., far * y, far * z), x)
+                .unwrap_or_else(|e| panic!("{far:e} along {y}, {z}: {e}"));
+        }
+        // Where the depth itself reads the far coordinates, right or refused.
+        for (center, n) in [
+            (p(far, 0., 0.), x),
+            (p(-0.6 * far, 0.8 * far, 0.), v(0.8, 0.6, 0.)),
+            (p(0.6 * far, 0.8 * far, 0.), v(0.6, 0.8, 0.)),
+        ] {
+            if let Err(e) = read(center, n) {
+                assert!(matches!(e, OperationsError::Unsupported { .. }), "{e}");
+                assert!(far != 0., "{e}");
+            }
+        }
+    }
+}
+
 /// The same body turned and moved, with its wall's carrier stored far along
 /// the axis: ordinary cuts are answered as if it lay beside the wall.
 #[test]

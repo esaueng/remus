@@ -319,3 +319,44 @@ fn cuts_barely_inside_a_tangency_are_exact_or_refused() {
     assert!(lost.is_empty(), "{lost:?}");
     assert!(outlines > 300, "{outlines}");
 }
+
+/// Tiny balls and frustums moved far along the cutting plane. The depth of
+/// the cut is untouched, but the circles' own points round to the places the
+/// coordinates leave: an area past the last digits promised is refused.
+#[test]
+fn whole_circles_far_along_the_plane_are_exact_or_refused() {
+    let pi = std::f64::consts::PI;
+    let z = Vec3::new(0., 0., 1.);
+    let mut answered = 0;
+    for (out, r) in [(5e5, 1. / 256.), (4e6, 1. / 256.), (4e6, 1e-3), (1e4, 1e-3)] {
+        for i in 0..24 {
+            let i = f64::from(i);
+            let (sin, cos) = (1.7 * i).sin_cos();
+            let mut topo = Topology::new();
+            let t = &mut topo;
+            let ball = make_sphere(t, r, 32).unwrap();
+            let cone = make_cone(t, 2. * r, r, 2. * r).unwrap();
+            let h = r * (0.05 + 0.035 * i);
+            let at = Point3::new((out + i) * cos, (out + i) * sin, h);
+            for (solid, truth) in [
+                (ball, pi * (r - h) * (r + h)),
+                (cone, pi * (2. * r - 0.5 * h).powi(2)),
+            ] {
+                let place = Mat4::translation(at.x(), at.y(), 0.);
+                transform_solid(t, solid, &place).unwrap();
+                match Cut::new(at, z).unwrap().traced_area(t, solid) {
+                    Ok(area) => {
+                        answered += 1;
+                        let off = (area / truth - 1.).abs();
+                        assert!(off <= 1e-7, "{out:e} {r:e} {i}: {off:e} off");
+                    }
+                    Err(OperationsError::Unsupported { .. }) => {
+                        assert!(out > 1e6 || h > 0.5 * r, "{out:e} {r:e} {i}");
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+    }
+    assert!(answered >= 72, "{answered}");
+}

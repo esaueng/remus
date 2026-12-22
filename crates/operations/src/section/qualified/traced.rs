@@ -60,8 +60,12 @@ struct Plane {
     base: Point3,
     offset: f64,
     normal: Vec3,
-    /// How far rounding moves a height read at the body.
+    /// How far rounding moves a point placed on the body, and with it a
+    /// height or a distance read there.
     noise: f64,
+    /// How far rounding moves the plane's height at the body. Coordinates
+    /// along the plane, however large, do not enter it.
+    depth: f64,
     /// More than the distance between any two of the body's vertices.
     size: f64,
 }
@@ -74,13 +78,20 @@ impl Plane {
     /// The band around zero in which the height of a carrier's own point is
     /// not certain, for a point that may lie far from the body.
     fn band_at(&self, p: Point3) -> f64 {
-        4. * self.blur_at(p)
+        4. * (self.noise + 4. * f64::EPSILON * (p - self.base).length())
     }
 
-    /// How far rounding moves the height of such a point.
+    /// How far rounding moves the plane against a carrier read from `p`. A
+    /// far point counts whichever way it lies: a cone's angle rounds too, and
+    /// moves its wall by the distance from the apex.
     fn blur_at(&self, p: Point3) -> f64 {
-        self.noise + 4. * f64::EPSILON * (p - self.base).length()
+        self.depth + 4. * f64::EPSILON * (p - self.base).length()
     }
+}
+
+/// The size of the terms of `n · d`, which their sum rounds by.
+fn terms(n: Vec3, d: [f64; 3]) -> f64 {
+    n.0.into_iter().zip(d).map(|(n, d)| (n * d).abs()).sum()
 }
 
 /// Faces on one carrier with one outward side: a face split by a seam or an
@@ -512,11 +523,13 @@ fn measure(
         Some(&v) => topo.vertex(v)?.point(),
         None => return Err(unsupported("section of a body without edges")),
     };
-    let (mut size, mut reach) = (0_f64, 0_f64);
+    let (mut size, mut reach) = (0_f64, [0_f64; 3]);
     for &v in gaps.keys() {
         let p = topo.vertex(v)?.point();
         size = size.max(2. * (p - base).length());
-        reach = p.0.into_iter().map(f64::abs).fold(reach, f64::max);
+        for (reach, x) in reach.iter_mut().zip(p.0) {
+            *reach = reach.max(x.abs());
+        }
     }
     for &id in edges.keys() {
         match topo.edge(id)?.curve() {
@@ -556,7 +569,8 @@ fn measure(
         base,
         offset: cut.plane_residual(base)? / scale / norm,
         normal: cut.normal,
-        noise: f64::EPSILON * (2. * reach + 4. * size),
+        noise: f64::EPSILON * (2. * reach.into_iter().fold(0., f64::max) + 4. * size),
+        depth: f64::EPSILON * (2. * terms(cut.normal, reach) + 4. * size),
         size,
     };
     if !(plane.offset.is_finite() && size > 0. && plane.noise.is_finite())
@@ -1071,6 +1085,12 @@ impl<'b> Tracer<'b, '_> {
         if let Some(ends) = ends {
             // An end that moves turns the stretch about the other.
             total.area += ends.map(|i| self.nodes[i].error).iter().sum::<f64>() * 0.5 * length;
+        } else if let Some(arc @ Seg::Conic(_)) = segs.first() {
+            // The joints of a whole conic round along the plane. A torus loop
+            // is read from its centre, where what its joints round by cancels.
+            let p = arc.start().0.into_iter().zip(self.normal.0);
+            let flat = p.map(|(x, n)| x * x * (1. - n * n).max(0.)).sum::<f64>();
+            total.area += f64::EPSILON * flat.sqrt() * length;
         }
         Ok(())
     }
