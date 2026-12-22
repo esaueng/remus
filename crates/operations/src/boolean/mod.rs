@@ -10,6 +10,7 @@ pub mod assembly;
 mod box_fuse;
 mod cap_regions;
 mod component_pairs;
+mod edge_carriers;
 pub(crate) mod empty_proof;
 mod fallback_rulings;
 #[cfg(not(target_arch = "wasm32"))]
@@ -235,6 +236,7 @@ fn exact_result_is_acceptable(
         && operands_are_represented(topo, op, result, a, b, tol)
         && result_within_operand_bounds(topo, op, result, a, b, tol)
         && validate_boolean_result(topo, result).is_ok()
+        && edge_carriers::edges_keep_to_their_faces(topo, &[a, b], result, tol)
         && (components.len() < 2
             || (components_are_disjoint_pieces(topo, &components)
                 && (op != BooleanOp::Intersect
@@ -781,6 +783,12 @@ fn finish_boolean_regions(
         // face, edge and wire id, so the region's lineage stands.
         normalize_hole_windings(topo, region.solid, operands)?;
         validate_boolean_result(topo, region.solid)?;
+        let tol = remus_math::tolerance::Tolerance::new();
+        if !edge_carriers::edges_keep_to_their_faces(topo, operands, region.solid, tol) {
+            return Err(crate::OperationsError::InvalidInput {
+                reason: "a boolean region is bounded by an edge off its face".into(),
+            });
+        }
         if region
             .evolution
             .edges
@@ -2525,6 +2533,7 @@ fn finish_boolean(
                 let material_ok = |topo: &Topology| {
                     material.agree(topo, op, a, b, &[result], tol)
                         && split_rims_are_trimmed(topo, [a, b], result)
+                        && edge_carriers::edges_keep_to_their_faces(topo, &[a, b], result, tol)
                 };
                 if caps_ok
                     && euler_ok
@@ -3289,6 +3298,12 @@ fn fuse_cluster_with_context(
                 if drops.dropped() == 0
                     && validate_boolean_result_with_tolerance(topo, fused, context.tolerance)
                         .is_ok()
+                    && edge_carriers::edges_keep_to_their_faces(
+                        topo,
+                        cluster,
+                        fused,
+                        context.tolerance,
+                    )
                     && material_witness::MaterialChecks::of(&drops).union_agrees(
                         topo,
                         cluster,
