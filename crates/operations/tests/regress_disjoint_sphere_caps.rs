@@ -2261,14 +2261,17 @@ fn nested_caps_keep_every_remote_component() {
                 use remus_operations::tessellate::{is_watertight, tessellate_solid};
                 assert!(is_watertight(&tessellate_solid(&topo, s, 0.01).unwrap()));
             }
-            if let Ok((s, _)) = boolean_with_entity_evolution(&mut topo, op, x, y) {
-                check(&topo, &[s]);
+            match boolean_with_entity_evolution(&mut topo, op, x, y) {
+                Ok((s, _)) => check(&topo, &[s]),
+                Err(OperationsError::EmptyResult { .. }) if w == 0. => {}
+                Err(e) => panic!("entity {alpha} {op:?}: {e}"),
             }
-            if let Ok((s, _)) = boolean_with_evolution(&mut topo, op, x, y) {
-                check(&topo, &[s]);
-            }
-            if let Ok(r) = boolean_regions(&mut topo, op, x, y) {
-                check(&topo, topo.compound(r.compound).unwrap().solids());
+            let (s, _) = boolean_with_evolution(&mut topo, op, x, y).unwrap();
+            check(&topo, &[s]);
+            match boolean_regions(&mut topo, op, x, y) {
+                Ok(r) => check(&topo, topo.compound(r.compound).unwrap().solids()),
+                Err(OperationsError::EmptyResult { .. }) if w == 0. => {}
+                Err(e) => panic!("regions {alpha} {op:?}: {e}"),
             }
             if op == BooleanOp::Cut
                 && let Ok(s) = compound_cut(
@@ -2399,6 +2402,23 @@ fn curved_extras_need_whole_carrier_bounds() {
             (BooleanOp::Cut, b, ax, vb),
             (BooleanOp::Intersect, ax, b, 0.),
         ] {
+            use remus_operations::boolean::{boolean_regions, boolean_with_entity_evolution};
+            let entities = boolean_with_entity_evolution(&mut t, op, lhs, rhs);
+            let regions = boolean_regions(&mut t, op, lhs, rhs);
+            if w == 0. {
+                assert!(matches!(entities, Err(OperationsError::EmptyResult { .. })));
+                assert!(matches!(regions, Err(OperationsError::EmptyResult { .. })));
+            } else {
+                let (entity, _) = entities.unwrap();
+                assert!((mass_properties(&t, entity).unwrap().mass - w).abs() < 1e-8);
+                let mass = regions
+                    .unwrap()
+                    .regions
+                    .into_iter()
+                    .map(|r| mass_properties(&t, r.solid).unwrap().mass)
+                    .sum::<f64>();
+                assert!((mass - w).abs() < 1e-8);
+            }
             let s = boolean(&mut t, op, lhs, rhs).unwrap();
             if w == 0. {
                 assert!(t.is_empty_solid(s));
@@ -2421,4 +2441,225 @@ fn curved_extras_need_whole_carrier_bounds() {
         boolean(&mut t, BooleanOp::Intersect, ax, b),
         Err(OperationsError::ExactOnlyUnattainable { .. })
     ));
+}
+
+/// The operation returns separate solids on the region route and one
+/// solid on the other routes. The seam and pole of each input ball are
+/// different. Even an off-pole tool must remove exactly its own cap.
+#[test]
+fn nested_cut_carries_distant_cap_or_box_on_every_route() {
+    use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+    use remus_operations::boolean::{
+        EdgeEvent, EntityEvolution, VertexEvent, boolean_regions, boolean_with_entity_evolution,
+        boolean_with_evolution,
+    };
+    use remus_topology::explorer::{face_edges, face_vertices, solid_edges, solid_vertices};
+    use std::collections::BTreeSet;
+
+    let at = placements()[0].1;
+    let o = at.centre;
+    for (cap, angle) in [(true, 0.2), (false, 0.35), (false, 0.2)] {
+        let mut t = Topology::new();
+        let mut make = |alpha, theta, roll| {
+            box_cap(
+                &mut t,
+                Placement {
+                    frame: tilt(roll, roll),
+                    ..at
+                },
+                (theta, 0.),
+                alpha,
+            )
+            .unwrap()
+        };
+        let a = make(0.7, 0., 0.7);
+        let b = make(0.3, angle, 1.2);
+        let (x, volume, probe) = if cap {
+            (
+                make(0.2, 0., 0.4),
+                cap_volume(1., 0.2),
+                Point3::new(4., 4., 4.99),
+            )
+        } else {
+            (
+                make_box(&mut t, 1., 1., 1.).unwrap(),
+                1.,
+                Point3::new(4.5, 4.5, 4.5),
+            )
+        };
+        at.moved(&mut t, x, Mat4::translation(4., 4., 4.));
+        let ax = packed(&mut t, a, x);
+        let expected = cap_volume(1., 0.7) - cap_volume(1., 0.3) + volume;
+        let check = |t: &Topology, solids: &[SolidId]| {
+            let mut mass = 0.;
+            for &s in solids {
+                assert!(
+                    remus_operations::validate::validate_solid(t, s)
+                        .unwrap()
+                        .is_valid()
+                );
+                mass += mass_properties(t, s).unwrap().mass;
+            }
+            assert!((mass - expected).abs() < 1e-8, "{mass} vs {expected}");
+            for (point, inside) in [
+                (probe, true),
+                (o + direction(tilt(-0.5, 0.)) * 0.97, true),
+                (o + direction(tilt(angle, 0.)) * 0.99, false),
+                (o + direction(tilt(-0.5, 0.)) * 1.02, false),
+                (o, false),
+            ] {
+                let mut hits = 0;
+                for &s in solids {
+                    match classify_point(t, s, point, &ClassifyOptions::default()).unwrap() {
+                        PointClassification::Inside => hits += 1,
+                        PointClassification::Outside => {}
+                        state @ PointClassification::OnBoundary => {
+                            panic!("ambiguous material at {point:?}: {state:?}")
+                        }
+                    }
+                }
+                assert_eq!(hits, usize::from(inside), "{point:?}");
+            }
+        };
+        // Every edge and vertex comes directly from a disc or the
+        // unchanged piece. Only the annulus has no single parent face.
+        let history = |t: &Topology, records: &[(SolidId, &EntityEvolution)]| {
+            let mut sources = solid_faces(t, x).unwrap();
+            for s in [a, b] {
+                sources.extend(
+                    solid_faces(t, s)
+                        .unwrap()
+                        .into_iter()
+                        .filter(|&id| t.face(id).unwrap().effective_plane_normal().is_some()),
+                );
+            }
+            let mut faces: BTreeSet<_> = sources.iter().map(|f| f.index()).collect();
+            let mut edges: BTreeSet<_> = sources
+                .iter()
+                .flat_map(|&f| face_edges(t, f).unwrap())
+                .map(remus_topology::arena::Id::index)
+                .collect();
+            let mut vertices: BTreeSet<_> = sources
+                .iter()
+                .flat_map(|&f| face_vertices(t, f).unwrap())
+                .map(remus_topology::arena::Id::index)
+                .collect();
+            let mut walls = 0;
+            for &(s, h) in records {
+                let mut out_faces: BTreeSet<_> = solid_faces(t, s)
+                    .unwrap()
+                    .iter()
+                    .map(|f| f.index())
+                    .collect();
+                let mut out_edges: BTreeSet<_> = solid_edges(t, s)
+                    .unwrap()
+                    .iter()
+                    .map(|e| e.index())
+                    .collect();
+                let mut out_vertices: BTreeSet<_> = solid_vertices(t, s)
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.index())
+                    .collect();
+                for &(id, from) in &h.faces {
+                    assert!(out_faces.remove(&id));
+                    if let Some(source) = from {
+                        assert!(faces.remove(&source));
+                    } else {
+                        walls += 1;
+                        let wall = t.face(t.face_id_from_index(id).unwrap()).unwrap();
+                        assert!(
+                            matches!(wall.surface(), FaceSurface::Sphere(_)) && !wall.is_reversed()
+                        );
+                        assert_eq!(wall.inner_wires().len(), 1);
+                    }
+                }
+                for (id, event) in &h.edges {
+                    assert!(out_edges.remove(id));
+                    assert!(matches!(event,EdgeEvent::Preserved(src) if edges.remove(src)));
+                }
+                for (id, event) in &h.vertices {
+                    assert!(out_vertices.remove(id));
+                    assert!(matches!(event,VertexEvent::Preserved(src) if vertices.remove(src)));
+                }
+                assert!(out_faces.is_empty() && out_edges.is_empty() && out_vertices.is_empty());
+            }
+            assert_eq!(walls, 1);
+            assert!(faces.is_empty() && edges.is_empty() && vertices.is_empty());
+        };
+        let op = BooleanOp::Cut;
+        let plain = boolean(&mut t, op, ax, b).unwrap();
+        check(&t, &[plain]);
+        let (evolved, _) = boolean_with_evolution(&mut t, op, ax, b).unwrap();
+        check(&t, &[evolved]);
+        let (solid, h) = boolean_with_entity_evolution(&mut t, op, ax, b).unwrap();
+        check(&t, &[solid]);
+        history(&t, &[(solid, &h)]);
+        let result = boolean_regions(&mut t, op, ax, b).unwrap();
+        assert_eq!(result.regions.len(), 2);
+        check(&t, t.compound(result.compound).unwrap().solids());
+        history(
+            &t,
+            &result
+                .regions
+                .iter()
+                .map(|r| (r.solid, &r.evolution))
+                .collect::<Vec<_>>(),
+        );
+    }
+}
+
+/// A box can be inside the carrier ball yet wholly behind the base
+/// planes. Its contribution must survive in a separate region.
+#[test]
+fn nested_cut_preserves_box_behind_both_bases() {
+    use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+    let mut t = Topology::new();
+    let at = placements()[0].1;
+    let a = box_cap(
+        &mut t,
+        Placement {
+            frame: tilt(0.7, 0.7),
+            ..at
+        },
+        (0., 0.),
+        0.7,
+    )
+    .unwrap();
+    let b = box_cap(
+        &mut t,
+        Placement {
+            frame: tilt(1.2, 1.2),
+            ..at
+        },
+        (0.2, 0.),
+        0.3,
+    )
+    .unwrap();
+    let block = make_box(&mut t, 0.1, 0.1, 0.1).unwrap();
+    at.moved(&mut t, block, Mat4::translation(0., 0., -0.8));
+    let ax = packed(&mut t, a, block);
+    let out = remus_operations::boolean::boolean_regions(&mut t, BooleanOp::Cut, ax, b).unwrap();
+    assert_eq!(out.regions.len(), 2);
+    let mut found = false;
+    for region in out.regions {
+        let s = region.solid;
+        let contains_box = classify_point(
+            &t,
+            s,
+            Point3::new(0.05, 0.05, -0.75),
+            &ClassifyOptions::default(),
+        )
+        .unwrap()
+            == PointClassification::Inside;
+        let want = if contains_box {
+            assert!(!found);
+            found = true;
+            0.001
+        } else {
+            cap_volume(1., 0.7) - cap_volume(1., 0.3)
+        };
+        assert!((mass_properties(&t, s).unwrap().mass - want).abs() < 1e-8);
+    }
+    assert!(found);
 }

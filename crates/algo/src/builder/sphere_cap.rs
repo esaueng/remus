@@ -244,6 +244,22 @@ fn component_bounds(topo: &Topology, component: &[FaceId]) -> Option<Aabb3> {
     slack.is_finite().then(|| b.expanded(slack))
 }
 
+// A component inside the carrier ball can still be behind the base.
+// The corner with greatest inward projection must clear both the stored
+// plane and every point of the rim, even at a translated placement.
+fn behind_base(bb: Aabb3, cap: &Cap<'_>, tol: Tolerance) -> bool {
+    let n = cap.axis;
+    let support = Point3::new(
+        if n.x() > 0.0 { bb.max.x() } else { bb.min.x() },
+        if n.y() > 0.0 { bb.max.y() } else { bb.min.y() },
+        if n.z() > 0.0 { bb.max.z() } else { bb.min.z() },
+    );
+    let rim =
+        (cap.rim.center() - support).dot(n) - cap.rim.radius() * n.cross(cap.rim.normal()).length();
+    let round = crate::pave_filler::helpers::coordinate_slack(cap.sphere.aabb());
+    rim > tol.linear + round && cap.plane_height(support) > tol.linear + round
+}
+
 fn component_relation(left: &Parts<'_>, right: &Parts<'_>, tol: Tolerance) -> Option<CapRelation> {
     let mixed = !left.others.is_empty() || !right.others.is_empty();
     let (a_caps, b_caps) = (&left.caps, &right.caps);
@@ -255,6 +271,7 @@ fn component_relation(left: &Parts<'_>, right: &Parts<'_>, tol: Tolerance) -> Op
     let mut contact = false;
     let mut ordinary = false;
     let mut nested = None;
+    let mut remote = false;
     for a in a_caps {
         for b in b_caps {
             match relation(a, b, tol) {
@@ -286,10 +303,23 @@ fn component_relation(left: &Parts<'_>, right: &Parts<'_>, tol: Tolerance) -> Op
                     }
                     nested = Some(pair);
                 }
+                // Distinct carriers need no common-sphere partition if
+                // even their complete balls are separated.
+                None if !a
+                    .sphere
+                    .aabb()
+                    .expanded(tol.linear)
+                    .intersects(b.sphere.aabb()) =>
+                {
+                    remote = true;
+                }
                 None => ordinary = true,
             }
         }
     }
+    // Only a nested operation needs the additional clearance proofs.
+    // Leave unrelated different-carrier pairs on the general path.
+    ordinary |= remote && nested.is_none();
     if mixed && !ordinary {
         for (x, y) in [(left, right), (right, left)] {
             for bounds in &x.others {
@@ -299,6 +329,7 @@ fn component_relation(left: &Parts<'_>, right: &Parts<'_>, tol: Tolerance) -> Op
                 if y.caps.iter().any(|cap| {
                     bb.distance_squared_to_point(cap.sphere.center())
                         <= (cap.sphere.radius() + tol.linear).powi(2)
+                        && !(nested.is_some() && behind_base(*bb, cap, tol))
                 }) || y.others.iter().any(|other| {
                     other.is_none_or(|other| bb.expanded(tol.linear).intersects(other))
                 }) {

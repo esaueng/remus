@@ -8,6 +8,7 @@
 pub mod assembly;
 #[cfg(not(target_arch = "wasm32"))]
 mod box_fuse;
+mod cap_regions;
 mod component_pairs;
 pub(crate) mod empty_proof;
 mod fallback_rulings;
@@ -538,10 +539,14 @@ pub fn boolean_with_entity_evolution(
             };
             let drops = remus_algo::gfa::SectionDropScope::enter();
             let (result, evolution) =
-                remus_algo::gfa::boolean_with_entity_evolution(topo, algo_op, solid_a, solid_b)
-                    .map_err(|error| {
-                        empty_proof::empty_or_error(topo, op, solid_a, solid_b, error, &drops)
-                    })?;
+                if let Some(regions) = cap_regions::build(topo, op, solid_a, solid_b)? {
+                    cap_regions::join(topo, regions)?
+                } else {
+                    remus_algo::gfa::boolean_with_entity_evolution(topo, algo_op, solid_a, solid_b)
+                        .map_err(|error| {
+                            empty_proof::empty_or_error(topo, op, solid_a, solid_b, error, &drops)
+                        })?
+                };
             require_exact_boolean_result(topo, op, solid_a, solid_b, result, &drops)?;
             Ok((result, evolution))
         })
@@ -569,7 +574,10 @@ pub fn boolean_regions(
         remus_topology::transaction::run_transacted(topo, |topo| {
             refuse_uncertified_carrier_relation(topo, solid_a, solid_b)?;
             let drops = remus_algo::gfa::SectionDropScope::enter();
-            let regions = gfa_regions(topo, op, solid_a, solid_b, &drops)?;
+            let regions = match cap_regions::build(topo, op, solid_a, solid_b)? {
+                Some(regions) => regions,
+                None => gfa_regions(topo, op, solid_a, solid_b, &drops)?,
+            };
             require_region_material(topo, op, solid_a, solid_b, &regions, &drops)?;
             require_regions_free_of_tangent_contact(topo, op, solid_a, solid_b, &regions)?;
             finish_boolean_regions(topo, op, regions, &[solid_a, solid_b])
@@ -1368,82 +1376,6 @@ fn rewind_wire(
     Ok(())
 }
 
-/// For a certified nested pair, the two complete discs already bound
-/// the difference. Use the outer cap axis as the pole of a single
-/// spherical annulus. Only use this chart when both circles enclose
-/// that pole and the entire annulus is in its open hemisphere.
-fn nested_cap_collar(
-    topo: &mut Topology,
-    outer: SolidId,
-    inner: SolidId,
-    tol: remus_math::tolerance::Tolerance,
-) -> Result<Option<SolidId>, crate::OperationsError> {
-    use remus_math::surfaces::SphericalSurface;
-    use remus_topology::face::Face;
-    use remus_topology::wire::{OrientedEdge, Wire};
-
-    let disc = |s| {
-        let mut plane = None;
-        let mut ball = None;
-        for id in remus_topology::explorer::solid_faces(topo, s).ok()? {
-            let face = topo.face(id).ok()?;
-            if let FaceSurface::Sphere(surface) = face.surface() {
-                ball = Some((surface.center(), surface.radius()));
-            } else {
-                let edge = topo.wire(face.outer_wire()).ok()?.edges().first()?;
-                let EdgeCurve::Circle(c) = topo.edge(edge.edge()).ok()?.curve() else {
-                    return None;
-                };
-                plane = Some((id, -face.effective_plane_normal()?, c.center()));
-            }
-        }
-        Some((plane?, ball?))
-    };
-    let (Some(((base, axis, p), (center, radius))), Some(((tool, n, q), ball))) =
-        (disc(outer), disc(inner))
-    else {
-        return Ok(None);
-    };
-    if (center, radius) != ball
-        || (p - center).dot(axis) <= tol.linear
-        || ((center - q) + axis * radius).dot(n) <= tol.linear
-    {
-        return Ok(None);
-    }
-
-    // The outer piece is detached already. Reverse only a private
-    // copy of the tool disc, then oppose each effective disc traversal
-    // on the wall, sharing its exact edges even at a split rim.
-    let cut = crate::copy::copy_face(topo, tool)?;
-    topo.face_mut(cut)?.compose_orientation(true);
-    let mut boundary = |id| -> Result<_, crate::OperationsError> {
-        let face = topo.face(id)?;
-        let edges = topo.wire(face.outer_wire())?.edges();
-        let uses = if face.is_reversed() {
-            edges.to_vec()
-        } else {
-            edges
-                .iter()
-                .rev()
-                .map(|e| OrientedEdge::new(e.edge(), !e.is_forward()))
-                .collect()
-        };
-        Ok(topo.add_wire(Wire::new(uses, true)?))
-    };
-    let surface = SphericalSurface::with_axis(center, radius, axis)?;
-    let wall = Face::new(
-        boundary(base)?,
-        vec![boundary(cut)?],
-        FaceSurface::Sphere(surface),
-    );
-    let wall = topo.add_face(wall);
-    let shell = topo.add_shell(remus_topology::shell::Shell::new(vec![base, cut, wall])?);
-    Ok(Some(topo.add_solid(remus_topology::solid::Solid::new(
-        shell,
-        vec![],
-    ))))
-}
-
 fn opposing_cap_planes(
     topo: &Topology,
     a: SolidId,
@@ -1584,8 +1516,8 @@ fn boolean_with_context_impl(
                 {
                     // Outside the annular chart, require the builder's
                     // collar check. An empty selection cannot be a collar.
-                    let cut = if let Some(cut) = nested_cap_collar(topo, piece, inner, tol)? {
-                        cut
+                    let cut = if let Some(cut) = cap_regions::collar(topo, piece, inner, tol)? {
+                        cut.solid
                     } else {
                         match finish_boolean(
                             topo,

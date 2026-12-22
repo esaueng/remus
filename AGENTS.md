@@ -660,6 +660,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Exact graph solid with a clamped tensor-product B-spline roof | `primitives/height_field.rs`, `primitives/height_field_tests.rs` |
 | Independent carrier and manifold oracles for the sphere equator | `primitives/sphere_equator_tests.rs` |
 | Boolean (union/cut/intersect) | `boolean/` (mod, types, classify, assembly, tests, nway_pairs_tests, disjoint_witness_tests) |
+| Construction history for disconnected cap operations, including the annular wall of a nested cut | `boolean/cap_regions.rs` |
 | Booleans between caps of one ball, including contact, thin overlaps, wide nested caps, independent frames, seams, scale and placement, against cap and lens volumes and analytic chords (tests) | `operations/tests/regress_disjoint_sphere_caps.rs` |
 | A piece in a cavity read by the multi-region gate and strict validation on hand-assembled solids: a ball floating in a cavity and a ball in a hollow ball's own cavity are lumps; a ball buried in a floating ball, a box crossing a floating ball, a ball 0.001 into the cavity wall, one tangent to it and one 0.0005 wider than a box cavity are refused by both (tests) | `boolean/island_gate_tests.rs` |
 | Refine Boolean operand bounds with subdivided NURBS hulls | `boolean/operand_extent.rs` |
