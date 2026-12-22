@@ -6,6 +6,7 @@
 //! the edge is a whole circle and every face the round touches is a plane,
 //! cylinder, cone, sphere or torus about its axis, between whole circles.
 
+use remus_math::det_hash::DetHashMap;
 use remus_math::vec::{Point3, Vec2, Vec3};
 use remus_topology::Topology;
 use remus_topology::adjacency::AdjacencyIndex;
@@ -96,6 +97,29 @@ impl Stand {
         };
         let from = at - origin;
         (from - up * from.dot(up)).normalize().ok()
+    }
+}
+
+/// How many boundary uses reading a body for a round has visited.
+pub(super) mod work {
+    #[cfg(test)]
+    std::thread_local! {
+        static USES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Record a pass over `uses` boundary uses.
+    #[inline]
+    pub(in crate::fillet::section_round) fn read(uses: usize) {
+        #[cfg(test)]
+        USES.with(|count| count.set(count.get() + uses));
+        #[cfg(not(test))]
+        let _ = uses;
+    }
+
+    /// The count since it was last taken.
+    #[cfg(test)]
+    pub(in crate::fillet::section_round) fn taken() -> usize {
+        USES.with(std::cell::Cell::take)
     }
 }
 
@@ -210,6 +234,13 @@ impl<'a> Body<'a> {
         };
         body.boundary(edge)?;
         Some(body)
+    }
+
+    /// The edges that bound `face`, each once.
+    pub(super) fn edges_of(&self, face: FaceId) -> Option<Vec<EdgeId>> {
+        let edges = face_edges(self.topo, face).ok()?;
+        work::read(edges.len());
+        Some(edges)
     }
 
     /// Whether a line through `point` along `way` is the section's own
@@ -364,6 +395,7 @@ impl<'a> Body<'a> {
         let mut found = None;
         for wire in face_wires(self.topo, face).ok()? {
             let uses = self.topo.wire(wire).ok()?.edges();
+            work::read(uses.len());
             for (index, use_) in uses.iter().enumerate() {
                 if use_.edge() != edge {
                     continue;
@@ -405,7 +437,7 @@ impl<'a> Body<'a> {
         }
         let strip = count == 4 && self.topo.face(face).ok()?.inner_wires().is_empty();
         let to = if strip {
-            face_edges(self.topo, face).ok()?.into_iter().find(|&id| {
+            self.edges_of(face)?.into_iter().find(|&id| {
                 id != over
                     && far.iter().all(|&(_, edge, _)| edge != id)
                     && self.boundary(id).is_some()
@@ -529,18 +561,34 @@ impl<'a> Body<'a> {
                 }
             }
         };
+        // The boundary is read once, however many holes the face has.
+        let mut times: DetHashMap<EdgeId, u32> = DetHashMap::default();
+        let mut own = Vec::new();
+        for wire in face_wires(self.topo, face).ok()? {
+            let uses = self.topo.wire(wire).ok()?.edges();
+            work::read(uses.len());
+            for use_ in uses {
+                let count = times.entry(use_.edge()).or_insert(0);
+                if *count == 0 {
+                    own.push(use_.edge());
+                }
+                *count += 1;
+            }
+        }
         let mut nearest: Option<(f64, EdgeId)> = None;
         let mut plain = true;
-        for id in face_edges(self.topo, face).ok()? {
-            if id == over {
-                continue;
-            }
+        let mut circles = 0;
+        for id in own {
             if let Some((at, _)) = self.boundary(id) {
+                circles += 1;
                 let walked = whole.walk(at);
-                if walked > self.linear && nearest.is_none_or(|(near, _)| walked < near) {
+                if id != over
+                    && walked > self.linear
+                    && nearest.is_none_or(|(near, _)| walked < near)
+                {
                     nearest = Some((walked, id));
                 }
-            } else if self.use_of(face, id).is_some() {
+            } else if id != over && times.get(&id) == Some(&1) {
                 // Only a seam is used twice.
                 plain = false;
             }
@@ -551,11 +599,6 @@ impl<'a> Body<'a> {
         if nearest.is_none() && !sphere_or_flat {
             return None;
         }
-        let circles = face_edges(self.topo, face)
-            .ok()?
-            .into_iter()
-            .filter(|&id| self.boundary(id).is_some())
-            .count();
         Some(Side {
             face,
             trace: leaving.trace,

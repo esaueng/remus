@@ -525,7 +525,8 @@ fn crossing(a: P, r: f64, b: P, s: f64) -> P {
 
 /// Both corners of a short side, one after the other: the second keeps its
 /// radius as if the side ran on, and is trimmed against the first along a
-/// crease. The same outline as a prism and as a pocket in a block.
+/// crease. In a pocket of the same outline the ball stands in the first round,
+/// and the fillet refuses.
 #[test]
 fn a_second_convex_round_is_trimmed_against_the_first() {
     let (len, r1, r2) = (2.0, 1.4, 1.0);
@@ -554,7 +555,7 @@ fn a_second_convex_round_is_trimmed_against_the_first() {
         before: vec![before.clone()],
         picks: vec![(len, 0.0)],
         radius: r2,
-        after: vec![after.clone()],
+        after: vec![after],
     });
     let reversed = |segs: &[Seg]| -> Vec<Seg> {
         segs.iter()
@@ -570,15 +571,16 @@ fn a_second_convex_round_is_trimmed_against_the_first() {
             })
             .collect()
     };
+    // The same corner of a pocket is a fillet of the air: the ball would have
+    // to stand in the first round.
     let block = polygon(&[(-3.0, -3.0), (5.0, -3.0), (5.0, 10.0), (-3.0, 10.0)]);
-    check(&Case {
-        name: "short side of a pocket",
-        kind: Kind::Prism,
-        before: vec![block.clone(), reversed(&before)],
-        picks: vec![(len, 0.0)],
-        radius: r2,
-        after: vec![block, reversed(&after)],
-    });
+    assert_refused(&(
+        "short side of a pocket",
+        Kind::Prism,
+        vec![block, reversed(&before)],
+        vec![(len, 0.0)],
+        r2,
+    ));
 }
 
 /// A corner cut by a narrow face, both of the face's edges named: one round
@@ -693,6 +695,182 @@ fn a_top_round_rides_the_foot_of_a_low_step() {
             });
         }
     }
+}
+
+/// A ledge of 1.5 under a wall that comes back out `under` over it, and the
+/// corner at its foot. A ball of 2 rides the ledge's rim at 4, its centre
+/// over it by `√(2² − 0.5²)`, and reaches up to 7.94.
+fn overhung(under: f64) -> (Vec<Seg>, P) {
+    let outline = polygon(&[
+        (0.0, 0.0),
+        (9.0, 0.0),
+        (9.0, 4.0),
+        (7.5, 4.0),
+        (7.5, under),
+        (10.0, under),
+        (10.0, under + 1.5),
+        (0.0, under + 1.5),
+    ]);
+    (outline, (7.5, 4.0))
+}
+
+/// The top of a step of 0.8 over a tread, with a groove up to `top` in the
+/// material below, and the edge along it. A ball of 2 rides the step's foot
+/// at `(8, 6)` from inside, its centre at `(6.4, 4.8)`, and reaches down to
+/// 2.8.
+fn grooved(top: f64) -> (Vec<Seg>, P) {
+    let outline = polygon(&[
+        (0.0, 0.0),
+        (5.5, 0.0),
+        (5.5, top),
+        (7.0, top),
+        (7.0, 0.0),
+        (11.0, 0.0),
+        (11.0, 6.0),
+        (8.0, 6.0),
+        (8.0, 6.8),
+        (0.0, 6.8),
+    ]);
+    (outline, (8.0, 6.8))
+}
+
+/// A ball that rides the end of a face must fit there whole: what stands in
+/// it stops it even where the round's own fill or cut does not reach. Clear
+/// of the ball by a little, the same thing stops nothing.
+#[test]
+fn a_ridden_end_needs_room_for_the_whole_ball() {
+    let radius = 2.0;
+    for kind in [Kind::Prism, Kind::Turned] {
+        let rise = (radius * radius - 0.25_f64).sqrt();
+        let (before, foot) = overhung(8.5);
+        let centre = (9.5, 4.0 + rise);
+        let mut after = before.clone();
+        after[2] = arc(centre, (9.0, 4.0), (7.5, centre.1));
+        after[3] = line((7.5, centre.1), (7.5, 8.5));
+        check(&Case {
+            name: "under a clear overhang",
+            kind,
+            before: vec![before],
+            picks: vec![foot],
+            radius,
+            after: vec![after],
+        });
+
+        let (before, top) = grooved(2.5);
+        let centre = (6.4, 4.8);
+        let mut after = before.clone();
+        after[7] = arc(centre, (8.0, 6.0), (centre.0, 6.8));
+        after[8] = line((centre.0, 6.8), (0.0, 6.8));
+        check(&Case {
+            name: "over a clear groove",
+            kind,
+            before: vec![before],
+            picks: vec![top],
+            radius,
+            after: vec![after],
+        });
+    }
+}
+
+/// A bore within the ball of a convex round that rests against both its
+/// faces is no obstacle: the round takes only what lies outside the ball.
+#[test]
+fn a_bore_within_the_ball_of_a_convex_round_changes_nothing() {
+    let first = (14.0, 14.0);
+    let bore = |c: P| {
+        vec![
+            Seg::Arc {
+                c,
+                r: 1.0,
+                start: 0.0,
+                sweep: -PI,
+            },
+            Seg::Arc {
+                c,
+                r: 1.0,
+                start: PI,
+                sweep: -PI,
+            },
+        ]
+    };
+    // The short side of 6 between a round of 14 and one of 10.
+    let centre = (10.0, 10.0);
+    let meet = crossing(centre, 10.0, first, 14.0);
+    let before = vec![
+        line((14.0, 0.0), (20.0, 0.0)),
+        line((20.0, 0.0), (20.0, 70.0)),
+        line((20.0, 70.0), (0.0, 70.0)),
+        line((0.0, 70.0), (0.0, 14.0)),
+        arc(first, (0.0, 14.0), (14.0, 0.0)),
+    ];
+    let after = vec![
+        arc(centre, meet, (20.0, 10.0)),
+        line((20.0, 10.0), (20.0, 70.0)),
+        line((20.0, 70.0), (0.0, 70.0)),
+        line((0.0, 70.0), (0.0, 14.0)),
+        arc(first, (0.0, 14.0), meet),
+    ];
+    check(&Case {
+        name: "bore in the ball",
+        kind: Kind::Prism,
+        before: vec![before, bore((13.0, 8.0))],
+        picks: vec![(20.0, 0.0)],
+        radius: 10.0,
+        after: vec![after, bore((13.0, 8.0))],
+    });
+}
+
+/// A bar over part of the length only stops the ball as well, and one just
+/// past the ball does not.
+#[test]
+fn a_bar_across_part_of_the_stretch_stops_a_ridden_round() {
+    for (low, builds) in [(6.5, false), (7.9, false), (7.95, true)] {
+        let mut topo = Topology::new();
+        let base = built(&mut topo, &[overhung(12.0).0], Kind::Prism, 1.0);
+        let bar = make_box(&mut topo, 3.0, 1.0, 1.0).unwrap();
+        transform_solid(&mut topo, bar, &Mat4::translation(7.0, low, 1.0)).unwrap();
+        let solid = boolean(&mut topo, BooleanOp::Fuse, base, bar).unwrap();
+        let edge = edge_at(&topo, solid, Point3::new(7.5, 4.0, 1.5));
+        let before = live_state(&topo);
+        let result = fillet_cascade(&mut topo, solid, &[edge], 2.0);
+        assert_eq!(result.is_ok(), builds, "bar at {low}");
+        match result {
+            Ok(result) => assert_sound(&topo, result.solid, "past the bar", 1.0),
+            Err(_) => assert_eq!(live_state(&topo), before, "bar at {low}: changed"),
+        }
+    }
+}
+
+/// A boss across the middle of a wider plate, its top edge rounded wider than
+/// it is high: the plate's top runs past both ends of the boss and is wider
+/// there, under the ball, but not beside it.
+#[test]
+fn a_ridden_step_ends_before_the_tread_widens() {
+    let (radius, high): (f64, f64) = (2.0, 1.5);
+    let mut topo = Topology::new();
+    let plate = make_box(&mut topo, 12.0, 30.0, 6.0).unwrap();
+    let boss = make_box(&mut topo, 8.0, 20.0, 1.0 + high).unwrap();
+    transform_solid(&mut topo, boss, &Mat4::translation(0.0, 5.0, 5.0)).unwrap();
+    let solid = boolean(&mut topo, BooleanOp::Fuse, plate, boss).unwrap();
+    let edge = edge_at(&topo, solid, Point3::new(8.0, 15.0, 6.0 + high));
+    let result = fillet_cascade(&mut topo, solid, &[edge], radius).unwrap();
+    assert_sound(&topo, result.solid, "boss on a plate", 1.0);
+    // From the step's foot to the top, about the centre `run` in and
+    // `radius` under the top: the corner's box less what the ball keeps.
+    let run = (radius * radius - (radius - high).powi(2)).sqrt();
+    let centre = (8.0 - run, 6.0 + high - radius);
+    let taken = [
+        line((8.0, 6.0), (8.0, 6.0 + high)),
+        line((8.0, 6.0 + high), (centre.0, 6.0 + high)),
+        arc(centre, (centre.0, 6.0 + high), (8.0, 6.0)),
+    ];
+    let taken: f64 = taken.iter().map(Seg::area).sum();
+    let expected = 20.0_f64.mul_add(-taken, 12.0 * 30.0 * 6.0 + 8.0 * 20.0 * high);
+    let volume = mass_properties(&topo, result.solid).unwrap().mass;
+    assert!(
+        (volume - expected).abs() < 1e-9 * expected,
+        "{volume} against {expected}"
+    );
 }
 
 /// Both tips of a lens between two arcs, in one call.
@@ -812,6 +990,33 @@ fn a_cusp_between_a_plane_and_a_tangent_cylinder_rounds() {
 /// A name, the outline, the edges picked and the radius.
 type Refused = (&'static str, Kind, Vec<Vec<Seg>>, Vec<P>, f64);
 
+/// Refused at every size and placement, with the arena as it was.
+fn assert_refused((name, kind, loops, picks, radius): &Refused) {
+    for scale in [1e-2, 1.0, 1e2] {
+        // A hair of a hundredth of the size is within the tolerance.
+        if name.starts_with("a hair") && scale < 1.0 {
+            continue;
+        }
+        for (place, matrix, _) in placements(scale) {
+            let label = format!("{name} at {scale}, {place}");
+            let mut topo = Topology::new();
+            let base = built(&mut topo, loops, *kind, scale);
+            transform_solid(&mut topo, base, &matrix).unwrap();
+            let edges: Vec<EdgeId> = picks
+                .iter()
+                .map(|&p| {
+                    let p = lifted(*kind, p, scale, 0.37, 1.1);
+                    edge_at(&topo, base, matrix.mul_point(p))
+                })
+                .collect();
+            let before = live_state(&topo);
+            let result = fillet_cascade(&mut topo, base, &edges, radius * scale);
+            assert!(result.is_err(), "{label}: built");
+            assert_eq!(live_state(&topo), before, "{label}: changed");
+        }
+    }
+}
+
 /// Fillets no ball fits, or whose reach something else of the body stands
 /// in, refuse with the body as it was.
 #[test]
@@ -846,7 +1051,7 @@ fn a_round_that_does_not_fit_refuses_and_changes_nothing() {
         ]
     };
     let narrow = polygon(&[(0.0, 0.0), (9.0, 0.0), (9.0, 1.0), (0.0, 1.0)]);
-    let cases: Vec<Refused> = vec![
+    let mut cases: Vec<Refused> = vec![
         (
             "wider than the face beside it",
             Kind::Prism,
@@ -920,30 +1125,20 @@ fn a_round_that_does_not_fit_refuses_and_changes_nothing() {
             2.0,
         ),
     ];
-    for (name, kind, loops, picks, radius) in cases {
-        for scale in [1e-2, 1.0, 1e2] {
-            // A hair of a hundredth of the size is within the tolerance.
-            if name.starts_with("a hair") && scale < 1.0 {
-                continue;
-            }
-            for (place, matrix, _) in placements(scale) {
-                let label = format!("{name} at {scale}, {place}");
-                let mut topo = Topology::new();
-                let base = built(&mut topo, &loops, kind, scale);
-                transform_solid(&mut topo, base, &matrix).unwrap();
-                let edges: Vec<EdgeId> = picks
-                    .iter()
-                    .map(|&p| {
-                        let p = lifted(kind, p, scale, 0.37, 1.1);
-                        edge_at(&topo, base, matrix.mul_point(p))
-                    })
-                    .collect();
-                let before = live_state(&topo);
-                let result = fillet_cascade(&mut topo, base, &edges, radius * scale);
-                assert!(result.is_err(), "{label}: built");
-                assert_eq!(live_state(&topo), before, "{label}: changed");
-            }
-        }
+    for kind in [Kind::Prism, Kind::Turned] {
+        let (outline, foot) = overhung(6.5);
+        cases.push((
+            "an overhang in the ball",
+            kind,
+            vec![outline],
+            vec![foot],
+            2.0,
+        ));
+        let (outline, top) = grooved(4.0);
+        cases.push(("a groove in the ball", kind, vec![outline], vec![top], 2.0));
+    }
+    for case in &cases {
+        assert_refused(case);
     }
 }
 

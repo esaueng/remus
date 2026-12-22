@@ -8,7 +8,8 @@
 //!   way than the round: the ball rolls onto it;
 //! - a smooth end, with a side beyond that curves the same way: the ball
 //!   keeps its place, as if the side ran on, and the round is trimmed where
-//!   its circle crosses the side beyond;
+//!   its circle crosses the side beyond (a convex round only: a concave
+//!   one's ball would stand in that side, and [`super::clear`] refuses it);
 //! - a sharp end that is itself being rounded: the ball bridges the side
 //!   between the two corners and rests against the sides beyond it;
 //! - a sharp end the ball can touch from where it stands (a ball inside the
@@ -79,6 +80,9 @@ pub(super) struct Round {
     pub(super) ends: [End; 2],
     /// The faces the ball rests against or, riding, whose end it rides.
     pub(super) supports: [FaceId; 2],
+    /// Whether the ball is held by the end of a face rather than resting
+    /// against two.
+    pub(super) rides: bool,
     pub(super) centre: Vec2,
     /// From the end on the first side to the end on the second.
     pub(super) arc: Piece,
@@ -486,6 +490,7 @@ impl<S: Section> Planner<'_, S> {
         (centre, touches): (Vec2, [Vec2; 2]),
     ) -> Option<Round> {
         let full = self.arc(&sides, holds, centre, touches)?;
+        let rides = holds.iter().any(|hold| matches!(hold, Hold::Corner(_)));
         let mut ends = Vec::with_capacity(2);
         let mut supports = Vec::with_capacity(2);
         for which in 0..2 {
@@ -571,6 +576,7 @@ impl<S: Section> Planner<'_, S> {
             sides,
             ends,
             supports,
+            rides,
             centre,
             arc,
         })

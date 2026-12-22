@@ -65,3 +65,73 @@ pub fn section_round(
         face_origins: Some(built.origins),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use remus_math::curves::Circle3D;
+    use remus_math::vec::{Point3, Vec3};
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::explorer::solid_edges;
+    use remus_topology::face::{Face, FaceSurface};
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire, WireId};
+
+    use super::{body, section_round};
+    use crate::extrude::extrude;
+    use remus_topology::Topology;
+
+    fn circle(topo: &mut Topology, x: f64, y: f64, radius: f64) -> WireId {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let circle = Circle3D::new(Point3::new(x, y, 0.0), up, radius).unwrap();
+        let start = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+        let edge = topo.add_edge(Edge::new(start, start, EdgeCurve::Circle(circle)));
+        topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap())
+    }
+
+    /// The boundary uses read to round the top rim of a disc of radius 100
+    /// with `holes` through it, the nearest `0.8` from the rim, and whether
+    /// the round was built.
+    fn visits(holes: u32, radius: f64) -> (usize, bool) {
+        let mut topo = Topology::new();
+        let outer = circle(&mut topo, 0.0, 0.0, 100.0);
+        let mut inner = vec![circle(&mut topo, 98.7, 0.0, 0.5)];
+        for i in 1..holes {
+            let (row, column) = (i / 40, i % 40);
+            let (x, y) = (3.0 * f64::from(column), 3.0 * f64::from(row));
+            inner.push(circle(&mut topo, x - 58.5, y - 45.0, 0.5));
+        }
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let plane = FaceSurface::Plane { normal: up, d: 0.0 };
+        let face = topo.add_face(Face::new(outer, inner, plane));
+        let solid = extrude(&mut topo, face, up, 5.0).unwrap();
+        let rim = solid_edges(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&id| {
+                let edge = topo.edge(id).unwrap();
+                matches!(edge.curve(), EdgeCurve::Circle(circle)
+                    if circle.radius() > 99.0 && circle.center().z() > 4.0)
+            })
+            .unwrap();
+        body::work::taken();
+        let built = section_round(&mut topo, solid, &[rim], radius).is_some();
+        (body::work::taken(), built)
+    }
+
+    /// A cap is read a set number of times, however many holes it has,
+    /// whether its rim's round reaches one of them or not.
+    #[test]
+    fn scaling_a_rim_round_reads_its_cap_a_set_number_of_times() {
+        for (radius, builds) in [(2.0, false), (0.5, true)] {
+            let (few, built) = visits(100, radius);
+            assert_eq!(built, builds);
+            let (many, built) = visits(400, radius);
+            assert_eq!(built, builds);
+            assert!(few >= 100, "{few} uses read");
+            assert!(many <= 5 * few, "{many} uses read against {few}");
+            assert!(many <= 40 * 400, "{many} uses read");
+        }
+    }
+}

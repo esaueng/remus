@@ -3,10 +3,22 @@
 //! The faces the round rests against, takes or ends at are settled by the
 //! plan. Every other face must be shown clear of the region, exactly where it
 //! has a trace in the section and by a hull that holds it elsewhere.
+//!
+//! The ball must be able to stand where the plan puts it, too. A concave
+//! round is filled by a ball that rolls in the air, so material anywhere
+//! within the ball is in its way, whether or not the fill reaches it. A
+//! convex round is cut from outside, and the ball in the material only draws
+//! where the cut ends: a bore or the far side of a plate within the ball
+//! changes nothing, and what the round takes is all that must be clear. When
+//! the ball rides the end of a face, on either side of the boundary, only
+//! that end holds it, so it must fit there whole: an air gap stops one that
+//! rides inside the material as material stops one that rides in the air. A
+//! concave round trimmed against the face past a smooth end stands with its
+//! ball in that face, so it is refused by the same rule.
 
 use remus_math::vec::{Point3, Vec2, Vec3};
 use remus_topology::edge::{EdgeCurve, EdgeId};
-use remus_topology::explorer::{face_edges, solid_faces};
+use remus_topology::explorer::solid_faces;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
@@ -46,12 +58,174 @@ pub(super) fn proven(body: &Body<'_>, solid: SolidId, round: &Round) -> Option<(
         }
         settled.extend(caps);
     }
+    let ball = (!round.convex || round.rides).then_some(Ball {
+        centre: round.centre,
+        radius: round.arc_radius()?,
+    });
     for face in solid_faces(body.topo, solid).ok()? {
         if !settled.contains(&face) {
             face_clears(body, face, &region)?;
         }
+        if let Some(ball) = &ball
+            && !ends_of(body).contains(&face)
+        {
+            ball_clears(body, face, ball)?;
+        }
     }
     Some(())
+}
+
+/// The faces that end the stretch an upright round runs over: they bound it
+/// and do not enter it.
+fn ends_of(body: &Body<'_>) -> Vec<FaceId> {
+    match body.stand {
+        Stand::Upright { caps, .. } => caps.to_vec(),
+        Stand::Turned { .. } => Vec::new(),
+    }
+}
+
+/// The ball in the section, where the plan stands it.
+struct Ball {
+    centre: Vec2,
+    radius: f64,
+}
+
+/// Whether `face` provably enters the ball by no more than the tolerance
+/// anywhere along the stretch it rolls. What the ball rests against touches
+/// it.
+fn ball_clears(body: &Body<'_>, face: FaceId, ball: &Ball) -> Option<()> {
+    let least = ball.radius - body.linear;
+    let off = |piece: &Piece| piece.distance(ball.centre) >= least;
+    if let Some(traces) = traces(body, face)
+        && traces.iter().all(off)
+    {
+        return Some(());
+    }
+    if let Some(within) = within_stretch(body, face)
+        && within.iter().all(off)
+    {
+        return Some(());
+    }
+    let hull = FaceHull::read(body.topo, face)?;
+    let clear = match body.stand {
+        Stand::Upright {
+            origin, up, length, ..
+        } => {
+            let (low, high) = spread(hull.points.iter().map(|&at| (at - origin).dot(up)));
+            low >= length - body.linear
+                || high <= body.linear
+                || hull_stays_off(&flattened(body, &hull.points), ball.centre, least)
+        }
+        Stand::Turned { .. } => {
+            let (x, y) = (ball.centre.x(), ball.centre.y());
+            ring_clears(
+                body,
+                &hull.points,
+                (x - ball.radius, x + ball.radius),
+                (y - ball.radius, y + ball.radius),
+            )
+        }
+    };
+    clear.then_some(())
+}
+
+/// What a plane along an upright section's edge holds of `face` between the
+/// ends of the stretch: a segment over all of it, or no piece. A face that
+/// runs on past an end may be wider there.
+fn within_stretch(body: &Body<'_>, face: FaceId) -> Option<Vec<Piece>> {
+    let topo = body.topo;
+    let Stand::Upright {
+        origin, up, length, ..
+    } = body.stand
+    else {
+        return None;
+    };
+    let [Piece::Segment { from, to }] = traces(body, face)?[..] else {
+        return None;
+    };
+    let along = (to - from).normalize().ok()?;
+    let (low, high) = (body.linear, length - body.linear);
+    // At any height the face ends on its boundary, so what the boundary
+    // reaches between the two ends is all it reaches there.
+    let mut reached = Vec::new();
+    for id in body.edges_of(face)? {
+        let edge = topo.edge(id).ok()?;
+        let hull = edge_hull(topo, edge)?;
+        let height = |at: Point3| (at - origin).dot(up);
+        let (bottom, top) = spread(hull.iter().map(|&at| height(at)));
+        if top <= low || bottom >= high {
+            continue;
+        }
+        let straight = matches!(edge.curve(), EdgeCurve::Line) && top > bottom;
+        if let ([a, b], true) = (&hull[..], straight) {
+            let [t, u] = [low, high]
+                .map(|level| ((level - height(*a)) / (height(*b) - height(*a))).clamp(0.0, 1.0));
+            reached.extend([t, u].map(|t| *a + (*b - *a) * t));
+        } else {
+            reached.extend(hull);
+        }
+    }
+    if reached.is_empty() {
+        return Some(Vec::new());
+    }
+    let (first, last) = spread(
+        flattened(body, &reached)
+            .iter()
+            .map(|&at| (at - from).dot(along)),
+    );
+    Some(vec![Piece::Segment {
+        from: from + along * first,
+        to: from + along * last,
+    }])
+}
+
+/// Whether a line parts the hull of `points` from the circle of `radius`
+/// about `centre`. The way to look is refined toward the hull's nearest
+/// point to the centre.
+fn hull_stays_off(points: &[Vec2], centre: Vec2, radius: f64) -> bool {
+    let Some(&first) = points.first() else {
+        return false;
+    };
+    let mut near = first - centre;
+    for _ in 0..64 {
+        let Ok(way) = near.normalize() else {
+            return false;
+        };
+        let Some(lowest) = points
+            .iter()
+            .map(|&at| at - centre)
+            .min_by(|a, b| a.dot(way).total_cmp(&b.dot(way)))
+        else {
+            return false;
+        };
+        if lowest.dot(way) >= radius {
+            return true;
+        }
+        // The point of the segment to `lowest` nearest the centre.
+        let step = lowest - near;
+        let square = step.dot(step);
+        if square <= 0.0 {
+            return false;
+        }
+        near = near + step * (-near.dot(step) / square).clamp(0.0, 1.0);
+    }
+    false
+}
+
+/// The least and greatest of `values`.
+fn spread(values: impl Iterator<Item = f64>) -> (f64, f64) {
+    values.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), at| {
+        (low.min(at), high.max(at))
+    })
+}
+
+impl Round {
+    fn arc_radius(&self) -> Option<f64> {
+        match self.arc {
+            Piece::Arc { radius, .. } => Some(radius),
+            Piece::Segment { .. } => None,
+        }
+    }
 }
 
 /// The rest of the boundary of a side the round shortens to `walked` lies
@@ -72,7 +246,7 @@ fn rest_of_side(body: &Body<'_>, side: &super::plan::Side, walked: f64) -> Optio
         [edge.start(), edge.end()]
     };
     let upright = matches!(body.stand, Stand::Upright { .. });
-    for id in face_edges(topo, side.face).ok()? {
+    for id in body.edges_of(side.face)? {
         if seam_or_known(id)? {
             continue;
         }
@@ -96,7 +270,8 @@ fn rest_of_side(body: &Body<'_>, side: &super::plan::Side, walked: f64) -> Optio
                 (body.stand.flat(at) - side.piece.from()).dot(along) > walked + body.linear
             })
         } else {
-            ring_clears(body, &hull, &[side.piece.first(walked)])
+            let (across, along) = ring_of(&[side.piece.first(walked)]);
+            ring_clears(body, &hull, across, along)
         };
         clear.then_some(())?;
     }
@@ -130,7 +305,7 @@ fn rest_of_cap(body: &Body<'_>, cap: FaceId, round: &Round, region: &Region) -> 
         .filter(|end| end.whole)
         .map(|end| end.at)
         .collect();
-    for id in face_edges(topo, cap).ok()? {
+    for id in body.edges_of(cap)? {
         if body
             .edges
             .faces_for_edge(id)
@@ -235,35 +410,35 @@ fn flat_hulls_part(points: &[Vec2], region: &Region, margin: f64) -> bool {
     ways.into_iter()
         .filter_map(|way| way.normalize().ok())
         .any(|way| {
-            let range = |points: &[Vec2]| {
-                points
-                    .iter()
-                    .map(|at| at.dot(way))
-                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), at| {
-                        (low.min(at), high.max(at))
-                    })
-            };
+            let range = |points: &[Vec2]| spread(points.iter().map(|at| at.dot(way)));
             let ((low, high), (least, most)) = (range(points), range(&own));
             low - most > margin || least - high > margin
         })
 }
 
-/// Whether the hull of `points` provably misses the ring the `pieces` turn
-/// through about the section's axis.
-fn ring_clears(body: &Body<'_>, points: &[Point3], pieces: &[Piece]) -> bool {
+/// How far from a turned section's axis, and how high, the `pieces` reach.
+fn ring_of(pieces: &[Piece]) -> ((f64, f64), (f64, f64)) {
+    let ring: Vec<Vec2> = pieces.iter().flat_map(Piece::hull).collect();
+    (
+        spread(ring.iter().map(|at| at.x())),
+        spread(ring.iter().map(|at| at.y())),
+    )
+}
+
+/// Whether the hull of `points` provably misses the ring about the section's
+/// axis between the distances `near` and `far` from it and the heights `low`
+/// and `high`.
+fn ring_clears(
+    body: &Body<'_>,
+    points: &[Point3],
+    (near, far): (f64, f64),
+    (low, high): (f64, f64),
+) -> bool {
     let Stand::Turned { origin, up } = body.stand else {
         return false;
     };
-    let ring: Vec<Vec2> = pieces.iter().flat_map(Piece::hull).collect();
-    let range = |values: &mut dyn Iterator<Item = f64>| {
-        values.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), at| {
-            (low.min(at), high.max(at))
-        })
-    };
-    let (near, far) = range(&mut ring.iter().map(|at| at.x()));
-    let (low, high) = range(&mut ring.iter().map(|at| at.y()));
     let flat = flattened(body, points);
-    let (bottom, top) = range(&mut flat.iter().map(|at| at.y()));
+    let (bottom, top) = spread(flat.iter().map(|at| at.y()));
     if bottom > high + body.linear || top < low - body.linear {
         return true;
     }
@@ -295,18 +470,15 @@ fn face_clears(body: &Body<'_>, face: FaceId, region: &Region) -> Option<()> {
         Stand::Upright {
             origin, up, length, ..
         } => {
-            let (low, high) = hull
-                .points
-                .iter()
-                .map(|&at| (at - origin).dot(up))
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), at| {
-                    (low.min(at), high.max(at))
-                });
+            let (low, high) = spread(hull.points.iter().map(|&at| (at - origin).dot(up)));
             low > length + body.linear
                 || high < -body.linear
                 || flat_hulls_part(&flattened(body, &hull.points), region, body.linear)
         }
-        Stand::Turned { .. } => ring_clears(body, &hull.points, &region.pieces),
+        Stand::Turned { .. } => {
+            let (across, along) = ring_of(&region.pieces);
+            ring_clears(body, &hull.points, across, along)
+        }
     };
     clear.then_some(())
 }
@@ -315,7 +487,7 @@ fn face_clears(body: &Body<'_>, face: FaceId, region: &Region) -> Option<()> {
 /// carrier runs along an upright section or about a turned one's axis.
 fn traces(body: &Body<'_>, face: FaceId) -> Option<Vec<Piece>> {
     let topo = body.topo;
-    let edges = face_edges(topo, face).ok()?;
+    let edges = body.edges_of(face)?;
     if matches!(body.stand, Stand::Turned { .. }) {
         return edges
             .into_iter()
