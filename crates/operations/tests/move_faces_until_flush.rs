@@ -524,6 +524,163 @@ fn a_move_is_flush_within_the_linear_tolerance_only() {
     }
 }
 
+/// The band stays the linear tolerance wherever the part stands. It once
+/// grew with the coordinates, to 1e-4 at 1e8, and a move 4e-5 past the upper
+/// top came back as the box: the step gone, and the volume of another move.
+#[test]
+fn a_move_off_flush_is_never_flush_far_out() {
+    let cases: [(&str, Base, [f64; 3], f64, f64); 4] = [
+        ("raised", step, LOWER, 4.0, 160.0),
+        ("lowered", step, UPPER, -4.0, 160.0),
+        ("closed", slot, WALL, 4.0, 220.0),
+        ("filled", slot, FLOOR, 4.0, 220.0),
+    ];
+    for (name, build, on, flush, volume) in cases {
+        for far in [1e5, 1e6, 1e7, 1e8] {
+            for past in [1e-6, 1e-5, 4e-5, 1e-4] {
+                let place = ("far out", face_move_support::moved_out(far));
+                let mut part = Part::new(name, 1.0, place, build);
+                let face = part.nearest_face(on);
+                let (label, state) = (format!("{name} {past:e} past, {far:e} out"), part.state());
+                let slots = part.topo.allocated_slot_count();
+                // A top lowered past the other leaves a step; the rest run
+                // into the face they pass.
+                let distance = flush + past * flush.signum();
+                match move_faces(&mut part.topo, part.solid, &[face], distance) {
+                    Err(_) => {
+                        assert!(part.state() == state, "{label}");
+                        assert_eq!(part.topo.allocated_slot_count(), slots, "{label}");
+                    }
+                    Ok(result) => {
+                        assert!(flush < 0.0, "{label}: built");
+                        assert!(part.census(result).0 > 6, "{label}: the step is lost");
+                        let got = remus_operations::measure::solid_volume(&part.topo, result, 1e-2)
+                            .unwrap();
+                        let want = 20.0_f64.mul_add(distance, volume);
+                        // To the coordinates' rounding over the moved face.
+                        assert!(
+                            (got - want).abs() <= 20.0 * (1e-7 + 1e-15 * far),
+                            "{label}: volume {got}, not {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Lowered 4e-5 past the lower top at 1e8, the step is built.
+    let place = ("far out", face_move_support::moved_out(1e8));
+    let mut part = Part::new("the upper top lowered past", 1.0, place, step);
+    let face = part.nearest_face(UPPER);
+    let result = move_faces(&mut part.topo, part.solid, &[face], -4.00004).unwrap();
+    assert_eq!(part.census(result), (8, 18, 12));
+}
+
+/// A block with a boss across its corner, its top lowered to just under the
+/// boss's cap: the ring left standing between the two is as thin as the
+/// distance says, and the body is built with it or, where the exact boolean
+/// runs the two planes together, refused.
+#[test]
+fn a_top_lowered_just_under_a_boss_keeps_the_step() {
+    let build: Base = |topo, s| {
+        let body = block(topo, s, [20.0, -5.5, 0.0], [77.5, 58.0, 27.5]);
+        let boss = post(topo, s, [20.0, -1.75, 0.0], 9.0, 20.0);
+        with(topo, BooleanOp::Fuse, body, boss)
+    };
+    // The boss outside the block: its half past `x = 20` and the part of the
+    // other half past `y = -5.5`, 3.75 from the axis.
+    let segment = 81.0_f64.mul_add(
+        (3.75_f64 / 9.0).acos(),
+        -3.75 * (81.0 - 3.75 * 3.75_f64).sqrt(),
+    );
+    let outside = 0.5 * (81.0 * std::f64::consts::PI + segment);
+    let inside = 81.0_f64.mul_add(std::f64::consts::PI, -outside);
+    let top: f64 = 57.5 * 63.5;
+    for place in [
+        ("as built", remus_math::mat::Mat4::identity()),
+        ("far out", face_move_support::moved_out(9e3)),
+        ("very far out", face_move_support::moved_out(1e6)),
+    ] {
+        for (under, must_build) in [
+            (1.2e-7, false),
+            (2e-7, false),
+            (1e-6, false),
+            (1e-5, false),
+            (4e-5, true),
+            (1e-4, true),
+            (1e-3, true),
+            (0.1, true),
+        ] {
+            let mut part = Part::new("a top under a boss's cap", 1.0, place, build);
+            let face = part.nearest_face([60.0, 30.0, 27.5]);
+            let label = format!("{}, {under:e} under", part.label);
+            let state = part.state();
+            let result = match move_faces(&mut part.topo, part.solid, &[face], -7.5 - under) {
+                Ok(result) => result,
+                Err(error) => {
+                    assert!(!must_build, "{label}: {error}");
+                    assert!(part.state() == state, "{label}");
+                    continue;
+                }
+            };
+            let volume = remus_operations::measure::solid_volume(&part.topo, result, 1e-2).unwrap();
+            let want = top.mul_add(20.0 - under, 20.0 * outside) + inside * under;
+            assert!(
+                (volume - want).abs() <= 1e-11 * want,
+                "{label}: volume {volume}, not {want}"
+            );
+            // The block's top and the boss's cap, `under` apart.
+            let level = |face| {
+                let data = part.topo.face(face).unwrap();
+                let normal = data.effective_plane_normal()?;
+                let point = part.world([0.0, 0.0, 20.0]);
+                let remus_topology::face::FaceSurface::Plane { d, normal: stored } = data.surface()
+                else {
+                    return None;
+                };
+                (normal.z() > 0.5).then(|| d * stored.z() - point.z())
+            };
+            let levels: Vec<f64> = solid_faces(&part.topo, result)
+                .unwrap()
+                .into_iter()
+                .filter_map(level)
+                .collect();
+            for want in [0.0, -under] {
+                assert!(
+                    levels.iter().any(|level| (level - want).abs() < 1e-8),
+                    "{label}: no face at {want:e} in {levels:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A move the boxes along the axes refuse, that separating planes clear and
+/// the rebuild then refuses, retires no handle slots: it used to refuse
+/// before it built anything.
+#[test]
+fn a_cleared_move_that_does_not_build_leaves_no_slots() {
+    let (_, turned) = placements(1.0)[1];
+    let place = (
+        "turned, very far out",
+        face_move_support::moved_out(1e9) * turned,
+    );
+    let cases: [(&str, Base, [f64; 3], f64); 4] = [
+        ("raised part of the way", step, LOWER, 399.7),
+        ("lowered part of the way", step, UPPER, -399.7),
+        ("pushed part of the way", slot, WALL, 399.7),
+        ("floor raised part of the way", slot, FLOOR, 399.7),
+    ];
+    for (name, build, on, distance) in cases {
+        let mut part = Part::new(name, 100.0, place, build);
+        let face = part.nearest_face(on);
+        part.refuses(|topo, solid| move_faces(topo, solid, &[face], distance));
+        part.refuses(|topo, solid| move_faces_with_evolution(topo, solid, &[face], distance));
+        part.refuses(|topo, solid| move_faces_journaled(topo, solid, &[face], distance));
+        let mut prepared = PreparedFaceMove::prepare(&part.topo, part.solid, &[face]).unwrap();
+        part.refuses(|topo, _| prepared.move_faces(topo, distance));
+    }
+}
+
 /// Anything standing in the swept region, or in the faces the move would
 /// join, refuses.
 #[test]
@@ -755,24 +912,29 @@ fn a_blend_beside_the_move_refuses() {
     ];
     for (name, base, corner, on, distance) in cases {
         for round in [true, false] {
-            refused(
-                &format!("{name}, {}", if round { "rounded" } else { "chamfered" }),
-                &|topo, s| {
-                    let body = base(topo, s);
-                    let edge = along_z(topo, body, corner);
-                    if round {
-                        remus_operations::blend_ops::fillet_v2(topo, body, &[edge], 0.5)
-                            .unwrap()
-                            .solid
-                    } else {
-                        remus_operations::blend_ops::chamfer_v2(topo, body, &[edge], 0.5, 0.5)
-                            .unwrap()
-                            .solid
-                    }
-                },
-                on,
-                distance,
-            );
+            let build = |topo: &mut Topology, s: f64| {
+                let body = base(topo, s);
+                let edge = along_z(topo, body, corner);
+                if round {
+                    remus_operations::blend_ops::fillet_v2(topo, body, &[edge], 0.5)
+                        .unwrap()
+                        .solid
+                } else {
+                    remus_operations::blend_ops::chamfer_v2(topo, body, &[edge], 0.5, 0.5)
+                        .unwrap()
+                        .solid
+                }
+            };
+            let name = format!("{name}, {}", if round { "rounded" } else { "chamfered" });
+            for place in placements(1.0) {
+                let mut part = Part::new(&name, 1.0, place, build);
+                let face = part.face(on);
+                // The blend routes remove and rebuild the round in the
+                // caller's arena before they refuse.
+                part.refuses_after_a_rebuild(|topo, solid| {
+                    move_faces(topo, solid, &[face], distance)
+                });
+            }
         }
     }
 }

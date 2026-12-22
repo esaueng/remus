@@ -13,7 +13,11 @@
 //! step or gap under the tolerance from it: a caller computes the distance
 //! as a difference of two levels, which far from the origin carries their
 //! rounding. A move that ends farther from the plane, short of it or past
-//! it, is not flush and is left to the other routes.
+//! it, is not flush and is left to the other routes. The band is that
+//! tolerance wherever the part stands: the rounding of the two levels
+//! ([`rounding_at`]) counts against it, so a distance rounding cannot
+//! tell from flush is not flush either, and where rounding passes half the
+//! tolerance (from about `1e7` out) no move is.
 //!
 //! **The reading.** One face `F` moves, with no inner loop and only
 //! straight edges, and every face across an edge of it is a plane along the
@@ -55,7 +59,7 @@
 
 use super::{
     Descent, LEAN_TOLERANCE, Slab, Way, construct, construct_swapped, descent, gap, inward,
-    join_split_lines, section_corners, unified,
+    join_split_lines, rounding_at, section_corners, unified,
 };
 use crate::push_pull::hull_sweep::FaceHull;
 use crate::push_pull::wall_boolean::connected_like_source;
@@ -236,8 +240,10 @@ impl Flush {
             }
             // Across the move: only on the plane it ends on.
             let level = across_level(topo, *face, &slab, scale)?;
-            if (level - end).abs() > on {
-                return disagree("a face across the move touches it short of its end");
+            // Flush to the linear tolerance, rounding included: never to a
+            // band that grows with the coordinates.
+            if (level - end).abs() + rounding_at(slab.origin, scale) > tolerance.linear {
+                return disagree("a face across the move touches it off its end");
             }
             if along < 0.0 && way == Way::Inward {
                 return disagree("the move would leave nothing behind the moved face");
@@ -486,11 +492,11 @@ fn prism_of(
         .iter()
         .map(|point| (*point - origin).length())
         .fold(distance, f64::max);
-    let on = origin
-        .0
-        .iter()
-        .fold(scale, |most, value| most.max(value.abs()))
-        .mul_add(1e-12, tolerance.linear);
+    let rounding = rounding_at(origin, scale);
+    if rounding > 0.5 * tolerance.linear {
+        return disagree("the part stands too far out to tell a flush move from another");
+    }
+    let on = tolerance.linear + rounding;
     if points
         .iter()
         .any(|point| (*point - origin).dot(n).abs() > on)

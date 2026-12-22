@@ -266,6 +266,50 @@ fn a_boss_never_collapses_or_runs_into_anything() {
     }
 }
 
+/// So far out that the wall's rebuild fails its own checks: every route
+/// refuses, and none retires a handle slot, so the next vertex gets the
+/// handle it would have had without the edit. The rebuild once ran in the
+/// caller's arena.
+#[test]
+fn a_boss_that_does_not_rebuild_leaves_no_slots() {
+    let (_, turned) = placements(1.0)[1];
+    let place = (
+        "turned, very far out",
+        Mat4::translation(1e9, -8e8, 6e8) * turned,
+    );
+    for distance in [50.0, -50.0, 100.0] {
+        let mut part = Part::new("a boss very far out", 100.0, place, plate);
+        let wall = part.wall(3.0);
+        part.refuses(|topo, solid| move_faces(topo, solid, &[wall], distance));
+        part.refuses(|topo, solid| move_faces_with_evolution(topo, solid, &[wall], distance));
+        part.refuses(|topo, solid| move_faces_journaled(topo, solid, &[wall], distance));
+        part.refuses(|topo, solid| {
+            remus_operations::multi_move::move_faces_multi(topo, solid, &[wall], &[distance])
+        });
+        let mut prepared = PreparedFaceMove::prepare(&part.topo, part.solid, &[wall]).unwrap();
+        part.refuses(|topo, _| prepared.move_faces(topo, distance));
+        let FaceSurface::Cylinder(cylinder) = part.topo.face(wall).unwrap().surface().clone()
+        else {
+            panic!("a cylinder");
+        };
+        let wider = remus_math::surfaces::CylindricalSurface::with_ref_dir(
+            cylinder.origin(),
+            cylinder.axis(),
+            cylinder.radius() + distance,
+            cylinder.x_axis(),
+        )
+        .unwrap();
+        part.refuses(|topo, solid| {
+            remus_operations::replace_surface::replace_surface(
+                topo,
+                solid,
+                wall,
+                FaceSurface::Cylinder(wider),
+            )
+        });
+    }
+}
+
 /// An outward wall that is not a full turn between two circles keeps the
 /// typed refusal.
 #[test]

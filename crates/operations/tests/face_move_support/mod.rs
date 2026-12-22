@@ -75,6 +75,24 @@ impl Part {
         self.place.mul_point(Point3::new(x * s, y * s, z * s))
     }
 
+    /// The face nearest a point of the drawing, for a part so far out that
+    /// its coordinates' rounding passes [`Self::face`]'s.
+    pub fn nearest_face(&self, on: [f64; 3]) -> FaceId {
+        let point = self.world(on);
+        solid_faces(&self.topo, self.solid)
+            .unwrap()
+            .into_iter()
+            .filter_map(|face| {
+                remus_check::distance::point_to_face(&self.topo, point, face)
+                    .ok()
+                    .flatten()
+                    .map(|(distance, _)| (distance, face))
+            })
+            .min_by(|one, two| one.0.total_cmp(&two.0))
+            .unwrap()
+            .1
+    }
+
     /// The one face through a point of the drawing.
     pub fn face(&self, on: [f64; 3]) -> FaceId {
         let point = self.world(on);
@@ -193,8 +211,28 @@ impl Part {
         state.rsplit_once('\n').expect("several lines").0.to_owned()
     }
 
-    /// `edit` refuses and leaves the arena as it was. Returns the refusal.
+    /// `edit` refuses and leaves the arena as it was, down to its handle
+    /// slots: the next entity gets the handle it would have had. Returns the
+    /// refusal.
     pub fn refuses<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Topology, SolidId) -> Result<T, remus_operations::OperationsError>,
+    ) -> remus_operations::OperationsError {
+        let slots = self.topo.allocated_slot_count();
+        let error = self.refuses_after_a_rebuild(edit);
+        assert_eq!(
+            self.topo.allocated_slot_count(),
+            slots,
+            "{}: the refusal retired handle slots: {error}",
+            self.label
+        );
+        error
+    }
+
+    /// `edit` refuses and every live entity is as it was. The rebuild that
+    /// keeps the source's topology runs in the caller's arena, so where it
+    /// is what refuses, the slots it used stay retired. Returns the refusal.
+    pub fn refuses_after_a_rebuild<T>(
         &mut self,
         edit: impl FnOnce(&mut Topology, SolidId) -> Result<T, remus_operations::OperationsError>,
     ) -> remus_operations::OperationsError {

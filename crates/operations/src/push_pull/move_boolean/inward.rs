@@ -76,6 +76,11 @@
 //! the prism raised past the selection's plane (the operands overlap where
 //! the candidate's touch), the slab removed whole and each boss's part of
 //! it fused back, or the slab cut in two layers.
+//!
+//! Where a face beside the slab stands nearer the plane the move ends on
+//! than those probes can tell, the candidate also has to show the step
+//! between the two ([`Steps`]): the exact boolean can run such planes
+//! together, and it is the result that says whether it did.
 
 use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use remus_math::mat::Mat4;
@@ -94,7 +99,7 @@ use super::{
     PROBE_FACE_STRIDE, PROBES_PER_BODY, SURFACE_ABS, SURFACE_REL, Side, Slab, SourceReader, Way,
     bodies_agree, cap_samples, connected_like_source, descent, diagonal, disagree, edges_on_faces,
     face_interior_points, fixed_vertices, gap, left_out_trapezoids, local_box, prepare, prism,
-    read_section, section_corners, side, slab_boundary, slab_boundary_normals, sound,
+    read_section, rounding_at, section_corners, side, slab_boundary, slab_boundary_normals, sound,
     surface_points, touches_only,
 };
 use crate::boolean::{BooleanOp, boolean};
@@ -313,7 +318,7 @@ pub(super) fn rung(
     slab.origin = slab.origin - slab.n * depth;
     let bosses = read_bosses(source, solid, faces, &slab, &section.notches)?;
     left_out_in_bosses(&slab, &section.edges, &bosses)?;
-    ends_apart(source, solid, faces, &slab)?;
+    let steps = Steps::read(source, solid, faces, &slab)?;
 
     let reach = Reach::read(source, solid, faces, &slab, &bosses)?;
     let fixed = fixed_vertices(source, solid, faces)?;
@@ -338,6 +343,7 @@ pub(super) fn rung(
                 let mut attempt = || -> Result<(Topology, SolidId), Disagreement> {
                     let (topo, body) = finish.finished(&cut_topo, cut, &cut_descents, &fixed)?;
                     connected_like_source(source, solid, &topo, body)?;
+                    steps.kept(&topo, body, &slab)?;
                     matches_reading(source, solid, &topo, body, &slab, &grown, &bosses, seed)?;
                     let mut disagreements = Vec::new();
                     for (index, &witness) in WITNESSES.iter().enumerate() {
@@ -385,37 +391,104 @@ pub(super) fn rung(
     disagree(declines.join(" | "))
 }
 
-/// No face beside the slab lies on a plane that is off the one the move ends
-/// on by more than the tolerance and by less than the rung can tell apart
-/// from it ([`DECIDE_BANDS`] bands): the cut would run the two together, and
-/// the step between them would be lost. A face within the tolerance is
-/// [`super::flush`]'s.
-fn ends_apart(
-    topo: &Topology,
-    solid: SolidId,
-    faces: &[FaceId],
-    slab: &Slab,
-) -> Result<(), Disagreement> {
-    let band = SURFACE_REL.mul_add(diagonal(topo, solid)?, SURFACE_ABS);
-    for face in solid_faces(topo, solid)? {
-        if faces.contains(&face) || !topo.face(face)?.surface().is_planar() {
-            continue;
-        }
-        let Some(hull) = FaceHull::read(topo, face) else {
-            continue;
+/// The planar faces beside the slab, parallel to the plane the move ends on
+/// and off it by more than the tolerance but by less than the reading's
+/// probes can tell ([`DECIDE_BANDS`] bands), as levels from it. The exact
+/// boolean can run two planes that near together, and no probe would see
+/// the step between them gone, so the result is asked for it ([`Self::kept`]).
+struct Steps {
+    levels: Vec<f64>,
+    /// The band read: levels farther off are the probes' business.
+    near: f64,
+    /// How far a level may stand from the one it is.
+    exact: f64,
+}
+
+impl Steps {
+    fn read(
+        topo: &Topology,
+        solid: SolidId,
+        faces: &[FaceId],
+        slab: &Slab,
+    ) -> Result<Self, Disagreement> {
+        let part = diagonal(topo, solid)?;
+        let mut steps = Self {
+            levels: Vec::new(),
+            near: DECIDE_BANDS * SURFACE_REL.mul_add(part, SURFACE_ABS),
+            exact: Tolerance::new().linear + rounding_at(slab.origin, part),
         };
-        if !hull
-            .normal()
-            .is_some_and(|normal| normal.dot(slab.n).abs() >= 1.0 - Tolerance::new().angular)
-        {
-            continue;
+        for (face, level) in steps.beside(topo, solid, slab)? {
+            if !faces.contains(&face) && level.abs() > steps.exact {
+                steps.levels.push(level);
+            }
         }
-        let near = DECIDE_BANDS * band;
-        if gap(&hull, slab, -near, near) <= slab.on && gap(&hull, slab, -slab.on, slab.on) > 0.0 {
-            return disagree("the move ends too near a face beside it to keep them apart");
+        Ok(steps)
+    }
+
+    /// The planar faces of `solid` parallel to the slab's floor, within the
+    /// band of it and not beside its section, with their levels.
+    fn beside(
+        &self,
+        topo: &Topology,
+        solid: SolidId,
+        slab: &Slab,
+    ) -> Result<Vec<(FaceId, f64)>, Disagreement> {
+        let mut beside = Vec::new();
+        for face in solid_faces(topo, solid)? {
+            let FaceSurface::Plane { normal, d } = topo.face(face)?.surface() else {
+                continue;
+            };
+            let along = normal.dot(slab.n);
+            if along.abs() < (1.0 - Tolerance::new().angular) * normal.length() {
+                continue;
+            }
+            let level = (d - normal.dot(slab.origin - Point3::new(0.0, 0.0, 0.0))) / along;
+            if level.abs() <= self.near
+                && FaceHull::read(topo, face)
+                    .is_none_or(|hull| gap(&hull, slab, -self.near, self.near) <= slab.on)
+            {
+                beside.push((face, level));
+            }
+        }
+        Ok(beside)
+    }
+
+    /// `body` has a face on the plane the move ends on, and one on each of
+    /// the planes beside it, each at its own level, and no edge bounds two
+    /// of them: the riser between them is there.
+    fn kept(&self, topo: &Topology, body: SolidId, slab: &Slab) -> Result<(), Disagreement> {
+        if self.levels.is_empty() {
+            return Ok(());
+        }
+        let found = self.beside(topo, body, slab)?;
+        let kept = |level: f64| {
+            // Two levels may stand less than twice the allowance apart: the
+            // face found is the one nearest its level.
+            let nearest = |at: f64| {
+                self.levels
+                    .iter()
+                    .chain(&[0.0])
+                    .all(|other| (at - level).abs() <= (at - other).abs())
+            };
+            found
+                .iter()
+                .any(|&(_, at)| (at - level).abs() <= self.exact && nearest(at))
+        };
+        let mut level_of: std::collections::BTreeMap<usize, f64> =
+            std::collections::BTreeMap::new();
+        let mut riser = true;
+        for &(face, level) in &found {
+            for edge in face_edges(topo, face)? {
+                let first = *level_of.entry(edge.index()).or_insert(level);
+                riser &= (first - level).abs() <= rounding_at(slab.origin, self.near);
+            }
+        }
+        if riser && self.levels.iter().chain(&[0.0]).all(|&level| kept(level)) {
+            Ok(())
+        } else {
+            disagree("the result loses the step between the moved face and one beside it")
         }
     }
-    Ok(())
 }
 
 /// A witness's body with the [`Descent`] of its faces.

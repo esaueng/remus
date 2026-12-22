@@ -627,6 +627,14 @@ fn read_section(
     })
 }
 
+/// A bound on how far rounding moves the level of a plane read about
+/// `origin` from the plane's stored offset, on a part `scale` across: a few
+/// roundings of the products that make it up.
+fn rounding_at(origin: Point3, scale: f64) -> f64 {
+    let reach = origin.0.iter().fold(scale, |sum, value| sum + value.abs());
+    8.0 * f64::EPSILON * reach
+}
+
 /// How far `hull` is kept from the prism over the slab's section between the
 /// levels `lo` and `hi`: negative when no plane tried separates them.
 fn gap(hull: &FaceHull, slab: &Slab, lo: f64, hi: f64) -> f64 {
