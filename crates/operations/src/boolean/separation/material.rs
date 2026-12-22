@@ -69,7 +69,7 @@ const SUPPORT_BUDGET: usize = 1 << 22;
 /// distance from a line and greatest distance from a point have closed forms
 /// (or closed-form upper bounds).
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Atom {
+pub(super) enum Atom {
     /// A vertex, or a control point of a rational edge with positive weights.
     Point(Point3),
     /// A whole circle; an arc lies on it.
@@ -102,7 +102,7 @@ fn along(n: Vec3, p: Point3, o: Point3) -> f64 {
 
 impl Atom {
     /// Greatest `n · (x − o)` over the atom.
-    fn support(&self, n: Vec3, o: Point3) -> f64 {
+    pub(super) fn support(&self, n: Vec3, o: Point3) -> f64 {
         match *self {
             Self::Point(p) => along(n, p, o),
             Self::Circle {
@@ -148,7 +148,7 @@ impl Atom {
     }
 
     /// A point of the atom where `n · x` is greatest (any one on a tie).
-    fn support_point(&self, n: Vec3) -> Point3 {
+    pub(super) fn support_point(&self, n: Vec3) -> Point3 {
         // The unit part of `n` square to `k`, or some unit vector square to
         // `k` when `n` runs along it. Read as `k × (n × k)`, which stays square
         // to `k` to rounding however nearly `n` runs along it (subtracting the
@@ -193,7 +193,7 @@ impl Atom {
 
     /// An upper bound of the distance from the line through `o` along `k`
     /// over the atom (exact for points, balls and circles square to `k`).
-    fn reach_from_line(&self, o: Point3, k: Vec3) -> f64 {
+    pub(super) fn reach_from_line(&self, o: Point3, k: Vec3) -> f64 {
         match *self {
             Self::Point(p) => across(p - o, k),
             Self::Circle { center, radius, .. } => across(center - o, k) + radius,
@@ -214,7 +214,7 @@ impl Atom {
 
     /// An upper bound of the distance from `s` over the atom (exact for
     /// points, balls and circles).
-    fn reach_from_point(&self, s: Point3) -> f64 {
+    pub(super) fn reach_from_point(&self, s: Point3) -> f64 {
         match *self {
             Self::Point(p) => (p - s).length(),
             Self::Circle {
@@ -300,8 +300,8 @@ impl Atom {
 /// A bound of one operand: atoms whose convex hull contains its material,
 /// and the directions and centres the direction search starts from.
 #[derive(Debug, Default)]
-struct Hull {
-    atoms: Vec<Atom>,
+pub(super) struct Hull {
+    pub(super) atoms: Vec<Atom>,
     /// Planar face normals and carrier axes.
     directions: Vec<Vec3>,
     /// Centres of circles, spheres and tori.
@@ -315,7 +315,7 @@ struct Hull {
     /// The measured part of `uncertainty`: how far the stored boundary lies
     /// from its carriers (vertices, circles and plane junctions), without
     /// the tolerances the entities state.
-    measured: f64,
+    pub(super) measured: f64,
     /// A bound on the world magnitudes `measured` was read at (carrier
     /// scales plus the L1 magnitudes and radii of the atoms): its rounding
     /// is at most `ROUNDING` times this.
@@ -351,14 +351,39 @@ impl Hull {
     /// largest measured deviation of its vertices and circles (also
     /// ellipses and spline control points on planes) from its carrier.
     /// On cylinder and cone walls only lines and circles qualify.
-    fn of(topo: &Topology, solid: SolidId) -> Option<Self> {
-        let faces = remus_topology::explorer::solid_faces(topo, solid).ok()?;
+    pub(super) fn of(topo: &Topology, solid: SolidId) -> Option<Self> {
+        Self::of_boundary(
+            topo,
+            &remus_topology::explorer::solid_faces(topo, solid).ok()?,
+            &remus_topology::explorer::solid_vertices(topo, solid).ok()?,
+            &remus_topology::explorer::solid_edges(topo, solid).ok()?,
+        )
+    }
+
+    /// [`Hull::of`] for one face: what holds the face, not the material. Its
+    /// `measured` leaves out the solid's plane junctions.
+    pub(super) fn of_face(topo: &Topology, face: remus_topology::face::FaceId) -> Option<Self> {
+        let edges = remus_topology::explorer::face_edges(topo, face).ok()?;
+        let mut vertices = Vec::with_capacity(edges.len());
+        for &edge in &edges {
+            vertices.push(topo.edge(edge).ok()?.start());
+            vertices.push(topo.edge(edge).ok()?.end());
+        }
+        Self::of_boundary(topo, &[face], &vertices, &edges)
+    }
+
+    fn of_boundary(
+        topo: &Topology,
+        faces: &[remus_topology::face::FaceId],
+        vertices: &[remus_topology::vertex::VertexId],
+        edges: &[remus_topology::edge::EdgeId],
+    ) -> Option<Self> {
         if faces.is_empty() {
             return None;
         }
         let mut hull = Self::default();
         let mut uses = Vec::new();
-        for &fid in &faces {
+        for &fid in faces {
             let face = topo.face(fid).ok()?;
             let surface = face.surface();
             match surface {
@@ -412,7 +437,7 @@ impl Hull {
         plane_junctions(&mut uses, &mut hull.measured)?;
         widen(&mut hull.uncertainty, hull.measured)?;
         // Each vertex once (an edge list names every vertex at least twice).
-        for vid in remus_topology::explorer::solid_vertices(topo, solid).ok()? {
+        for &vid in vertices {
             let vertex = topo.vertex(vid).ok()?;
             hull.atoms.push(Atom::Point(vertex.point()));
             widen(&mut hull.uncertainty, vertex.tolerance())?;
@@ -420,7 +445,7 @@ impl Hull {
                 return None;
             }
         }
-        for eid in remus_topology::explorer::solid_edges(topo, solid).ok()? {
+        for &eid in edges {
             let edge = topo.edge(eid).ok()?;
             if let Some(tolerance) = edge.tolerance() {
                 widen(&mut hull.uncertainty, tolerance)?;
@@ -486,7 +511,7 @@ impl Hull {
         (!hull.atoms.is_empty()).then_some(hull)
     }
 
-    fn support(&self, n: Vec3, o: Point3) -> f64 {
+    pub(super) fn support(&self, n: Vec3, o: Point3) -> f64 {
         self.atoms
             .iter()
             .map(|atom| atom.support(n, o))
@@ -504,21 +529,21 @@ impl Hull {
         best.1
     }
 
-    fn extent(&self, o: Point3) -> f64 {
+    pub(super) fn extent(&self, o: Point3) -> f64 {
         self.atoms
             .iter()
             .map(|atom| atom.extent(o))
             .fold(0.0, f64::max)
     }
 
-    fn reach_from_line(&self, o: Point3, k: Vec3) -> f64 {
+    pub(super) fn reach_from_line(&self, o: Point3, k: Vec3) -> f64 {
         self.atoms
             .iter()
             .map(|atom| atom.reach_from_line(o, k))
             .fold(0.0, f64::max)
     }
 
-    fn reach_from_point(&self, s: Point3) -> f64 {
+    pub(super) fn reach_from_point(&self, s: Point3) -> f64 {
         self.atoms
             .iter()
             .map(|atom| atom.reach_from_point(s))
@@ -526,7 +551,7 @@ impl Hull {
     }
 
     /// Middle of the atoms' centres and points: a local origin.
-    fn middle(&self) -> Point3 {
+    pub(super) fn middle(&self) -> Point3 {
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
         for atom in &self.atoms {
@@ -557,7 +582,7 @@ impl Hull {
 /// its apex, a boundary that does not wind round the apex bounds a region
 /// without it. A boundary that winds round it (a pointed cone's base) or
 /// anything else read keeps the apex.
-fn cone_face_reaches_apex(
+pub(in crate::boolean) fn cone_face_reaches_apex(
     topo: &Topology,
     face: remus_topology::face::FaceId,
     cone: &remus_math::surfaces::ConicalSurface,
@@ -1095,7 +1120,7 @@ fn distance_iteration(
 /// A plane along which the operands' convex hulls, each widened by its
 /// uncertainty, are apart by more than `clearance` less the uncertainties
 /// (the caller's margin), after the evaluation's rounding is taken off.
-fn separated_by_a_plane(a: &Hull, b: &Hull, clearance: f64) -> bool {
+pub(super) fn separated_by_a_plane(a: &Hull, b: &Hull, clearance: f64) -> bool {
     let o = a.middle();
     let o = Point3::new(
         0.5 * o.x() + 0.5 * b.middle().x(),

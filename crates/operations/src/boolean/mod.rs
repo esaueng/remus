@@ -660,6 +660,8 @@ pub fn boolean_regions(
             let regions = if let Some(p) = &plan
                 && let Some(regions) = p.build(topo, tol, None)?
             {
+                require_region_material(topo, op, solid_a, solid_b, &regions, &drops)?;
+                require_regions_free_of_tangent_contact(topo, op, solid_a, solid_b, &regions)?;
                 regions
             } else {
                 let regions = gfa_regions(topo, op, solid_a, solid_b, &drops, plan.as_ref())?;
@@ -670,8 +672,6 @@ pub fn boolean_regions(
                 }
                 regions
             };
-            require_region_material(topo, op, solid_a, solid_b, &regions, &drops)?;
-            require_regions_free_of_tangent_contact(topo, op, solid_a, solid_b, &regions)?;
             finish_boolean_regions(topo, op, regions, &[solid_a, solid_b])
         })
     })
@@ -684,9 +684,11 @@ fn exact_only_refusal(cause: &str) -> crate::OperationsError {
     }
 }
 
-/// The regions of one exact region boolean of `a` and `b`: none when its
-/// face classification kept no face and the empty result is confirmed (see
-/// [`empty_proof`]), the GFA's error when it failed otherwise.
+/// The regions of one exact region boolean of `a` and `b`, held to the
+/// material and tangent-contact gates: none when its face classification
+/// kept no face and the empty result is confirmed (see [`empty_proof`], whose
+/// proofs answer for whatever the section handling left out), the GFA's
+/// error when it failed otherwise.
 fn gfa_regions(
     topo: &mut Topology,
     op: BooleanOp,
@@ -709,11 +711,13 @@ fn gfa_regions(
     match selection {
         Ok(regions) => {
             attempt.commit(topo);
+            require_region_material(topo, op, a, b, &regions, drops)?;
+            require_regions_free_of_tangent_contact(topo, op, a, b, &regions)?;
             Ok(regions)
         }
         Err(error) => {
             let tol = remus_math::tolerance::Tolerance::new();
-            if empty_proof::confirms_empty(topo, op, a, b, &error, drops, tol) {
+            if empty_proof::confirms_empty(topo, op, a, b, &error, drops, tol, &|| false) {
                 attempt.restore(topo);
                 Ok(Vec::new())
             } else {
@@ -955,8 +959,6 @@ fn boolean_compound_regions_once(
                         }
                         let drops = remus_algo::gfa::SectionDropScope::enter();
                         let pair = gfa_regions(topo, op, solid_a, solid_b, &drops, None)?;
-                        require_region_material(topo, op, solid_a, solid_b, &pair, &drops)?;
-                        require_regions_free_of_tangent_contact(topo, op, solid_a, solid_b, &pair)?;
                         regions.extend(pair);
                     }
                 }
@@ -968,14 +970,6 @@ fn boolean_compound_regions_once(
                     check_history_operands(topo, op, solid_a, members_b[0])?;
                     let drops = remus_algo::gfa::SectionDropScope::enter();
                     let pair = gfa_regions(topo, op, solid_a, members_b[0], &drops, None)?;
-                    require_region_material(topo, op, solid_a, members_b[0], &pair, &drops)?;
-                    require_regions_free_of_tangent_contact(
-                        topo,
-                        op,
-                        solid_a,
-                        members_b[0],
-                        &pair,
-                    )?;
                     regions.extend(pair);
                 }
                 finish_boolean_regions(topo, op, regions, &operands)
@@ -2691,10 +2685,12 @@ fn finish_boolean(
             return Err(crate::OperationsError::Algo(e));
         }
         Err(e) => {
-            // A face classification that kept no face, on a complete
-            // section set, is the empty result once the operands' material
-            // agrees (see `empty_proof`).
-            if empty_proof::confirms_empty(topo, op, a, b, &e, &drops, tol) {
+            // A face classification that kept no face is the empty result
+            // once a proof read from the operands agrees (see
+            // `empty_proof`).
+            if empty_proof::confirms_empty(topo, op, a, b, &e, &drops, tol, &|| {
+                context.check_cancelled().is_err()
+            }) {
                 exact_attempt.restore(topo);
                 log::debug!(
                     "GFA {op:?} kept no face in {:.1}ms: confirmed empty",
@@ -2708,6 +2704,8 @@ fn finish_boolean(
                     })
                 };
             }
+            // A proof the caller cut short is no refusal.
+            context.check_cancelled()?;
             log::warn!(
                 "GFA boolean failed in {:.1}ms ({e}), falling back",
                 timer_elapsed_ms(gfa_start)

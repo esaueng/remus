@@ -7,12 +7,17 @@ mod cap;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use cap::{oblique_upper, upper as cap_upper};
 #[cfg(not(target_arch = "wasm32"))]
+mod contact;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use contact::{fills_a_gap, inside_convex_tool};
+#[cfg(not(target_arch = "wasm32"))]
 mod facets;
 #[cfg(not(target_arch = "wasm32"))]
 mod material;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use material::{
-    inside_within_rounding, interiors_disjoint, interiors_meet_within_rounding,
+    cone_face_reaches_apex, inside_within_rounding, interiors_disjoint,
+    interiors_meet_within_rounding,
 };
 
 use remus_math::compact_sort::CompactSort;
@@ -36,11 +41,11 @@ fn above(value: f64, bound: f64) -> bool {
 /// (kept in `[0.5, 2]`), so its error is at most about `12 ε (E_A + E_B)`;
 /// the torus, ball and carrier distances below round fewer times on values
 /// within their own extents. `32 ε` leaves a margin of more than two.
-const ROUNDING: f64 = 32.0 * f64::EPSILON;
+pub(super) const ROUNDING: f64 = 32.0 * f64::EPSILON;
 
 /// Length of the part of `v` square to the (near-)unit vector `k`, read
 /// through the cross product so a point near the axis keeps its accuracy.
-fn across(v: Vec3, k: Vec3) -> f64 {
+pub(super) fn across(v: Vec3, k: Vec3) -> f64 {
     let k_len = k.length();
     if k_len > 0.0 {
         v.cross(k).length() / k_len
@@ -59,7 +64,7 @@ fn widen(bound: &mut f64, value: f64) -> Option<()> {
     Some(())
 }
 
-fn magnitude(p: Point3) -> f64 {
+pub(super) fn magnitude(p: Point3) -> f64 {
     p.x().abs() + p.y().abs() + p.z().abs()
 }
 
@@ -86,9 +91,9 @@ fn carrier_scale(surface: &FaceSurface) -> Option<f64> {
 // (ra + rb + rc) / |a . (b x c)|, since each cofactor has norm at
 // most one. Two planes similarly bound the distance to their line.
 // Charge the worst pair and triple. Unresolved rank skips the shortcut.
-type PlaneUse = (remus_topology::vertex::VertexId, Vec3, f64);
+pub(super) type PlaneUse = (remus_topology::vertex::VertexId, Vec3, f64);
 
-fn plane_junctions(uses: &mut [PlaneUse], bound: &mut f64) -> Option<()> {
+pub(super) fn plane_junctions(uses: &mut [PlaneUse], bound: &mut f64) -> Option<()> {
     uses.compact_sort_by(|a, b| a.0.cmp(&b.0));
     let same = |a: Vec3, b: Vec3| a == b || a == -b;
     for group in uses.chunk_by(|a, b| a.0 == b.0) {
@@ -156,7 +161,7 @@ fn plane_offset(n: Vec3, d: f64, p: Point3) -> Option<f64> {
 /// bound for its vertices and circular rims, and on a plane for entire
 /// ellipses and spline control hulls too. Sphere and torus faces are bounded
 /// by their whole carriers, so their boundary is not read.
-fn face_deviation(
+pub(super) fn face_deviation(
     topo: &Topology,
     face: remus_topology::face::FaceId,
     surface: &FaceSurface,
@@ -165,6 +170,18 @@ fn face_deviation(
     if matches!(surface, FaceSurface::Sphere(_) | FaceSurface::Torus(_)) {
         return Some(0.0);
     }
+    let edges = remus_topology::explorer::face_edges(topo, face).ok()?;
+    edges_deviation(topo, &edges, surface, uses)
+}
+
+/// [`face_deviation`] of some of a face's edges, on a plane, cylinder or
+/// cone.
+pub(super) fn edges_deviation(
+    topo: &Topology,
+    edges: &[remus_topology::edge::EdgeId],
+    surface: &FaceSurface,
+    uses: &mut Vec<PlaneUse>,
+) -> Option<f64> {
     let scale = carrier_scale(surface)?;
     // A plane's unit normal and offset, for its signed distances.
     let plane = match surface {
@@ -182,7 +199,7 @@ fn face_deviation(
         | FaceSurface::Nurbs(_) => None,
     };
     let mut deviation = 0.0_f64;
-    for eid in remus_topology::explorer::face_edges(topo, face).ok()? {
+    for &eid in edges {
         let edge = topo.edge(eid).ok()?;
         for vid in [edge.start(), edge.end()] {
             let vertex = topo.vertex(vid).ok()?;
@@ -340,7 +357,7 @@ pub(super) fn planar_upper(
 }
 
 /// A lower bound of the distance from `s` to a face's carrier surface.
-fn distance_to_carrier(surface: &FaceSurface, s: Point3) -> Option<f64> {
+pub(super) fn distance_to_carrier(surface: &FaceSurface, s: Point3) -> Option<f64> {
     let origin = Point3::new(0.0, 0.0, 0.0);
     let distance = match surface {
         FaceSurface::Plane { normal, d } => {
