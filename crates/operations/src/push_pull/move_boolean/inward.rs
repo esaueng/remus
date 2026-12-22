@@ -391,16 +391,68 @@ pub(super) fn rung(
     disagree(declines.join(" | "))
 }
 
-/// The planar faces beside the slab, parallel to the plane the move ends on
-/// and off it by more than the tolerance but by less than the reading's
-/// probes can tell ([`DECIDE_BANDS`] bands), as levels from it. The exact
-/// boolean can run two planes that near together, and no probe would see
-/// the step between them gone, so the result is asked for it ([`Self::kept`]).
+/// A plane across the slab's direction: `normal · p = d`, the normal along
+/// that direction, carried `shift` farther along it.
+///
+/// The gap between two of them is read from the difference of the stored
+/// offsets, which far from the origin has none of the rounding that a point
+/// of either plane or the sum `d + shift` has.
+#[derive(Debug, Clone, Copy)]
+struct Level {
+    normal: Vec3,
+    d: f64,
+    shift: f64,
+}
+
+impl Level {
+    /// The plane of `face`; `None` for a face that is not a plane across `n`.
+    fn of(topo: &Topology, face: FaceId, n: Vec3) -> Result<Option<Self>, Disagreement> {
+        let FaceSurface::Plane { normal, d } = *topo.face(face)?.surface() else {
+            return Ok(None);
+        };
+        let along = normal.dot(n);
+        if along.abs() < (1.0 - Tolerance::new().angular) * normal.length() {
+            return Ok(None);
+        }
+        // A unit normal is only turned round, which rounds nothing.
+        let scale = if (along.abs() - 1.0).abs() <= 1e-9 {
+            along.signum()
+        } else {
+            along.recip()
+        };
+        Ok(Some(Self {
+            normal: normal * scale,
+            d: d * scale,
+            shift: 0.0,
+        }))
+    }
+
+    /// How far `other` stands past this plane at `p`, a point near both.
+    fn gap(&self, other: &Self, p: Point3) -> f64 {
+        let lean = (other.normal - self.normal).dot(p - Point3::new(0.0, 0.0, 0.0));
+        (other.d - self.d) + (other.shift - self.shift) - lean
+    }
+
+    /// The farthest `other` stands from this plane over `points`.
+    fn farthest(&self, other: &Self, points: &[Point3]) -> f64 {
+        let gaps = points.iter().map(|&p| self.gap(other, p).abs());
+        gaps.fold(0.0, f64::max)
+    }
+}
+
+/// The plane the move ends on and the planes of the faces beside the slab
+/// that are nearly the same one: apart by more than the linear tolerance
+/// somewhere, but by less than the reading's probes can tell
+/// ([`DECIDE_BANDS`] bands). Each comes with the points its face is known at.
+/// The exact boolean can run two planes that near together, and no probe
+/// would see the step between them gone, so the result is asked for it
+/// ([`Self::kept`]).
 struct Steps {
-    levels: Vec<f64>,
-    /// The band read: levels farther off are the probes' business.
+    /// The moved plane first; empty where no face beside the slab is near.
+    planes: Vec<(Level, Vec<Point3>)>,
+    /// The band read: planes farther off are the probes' business.
     near: f64,
-    /// How far a level may stand from the one it is.
+    /// How far the result's own plane may stand from the one it is.
     exact: f64,
 }
 
@@ -411,124 +463,119 @@ impl Steps {
         faces: &[FaceId],
         slab: &Slab,
     ) -> Result<Self, Disagreement> {
+        let linear = Tolerance::new().linear;
         let part = diagonal(topo, solid)?;
         let mut steps = Self {
-            levels: Vec::new(),
+            planes: Vec::new(),
             near: DECIDE_BANDS * SURFACE_REL.mul_add(part, SURFACE_ABS),
-            exact: Tolerance::new().linear + rounding_at(slab.origin, part),
+            exact: linear + rounding_at(slab.origin, part),
         };
-        let Some(&moved) = faces.first() else {
-            return Ok(steps);
+        let moved = match faces.first() {
+            Some(&moved) => Level::of(topo, moved, slab.n)?,
+            None => None,
         };
-        // The distance asked for decides, not where the moved plane comes to
-        // lie: that is rounded, by a seventh of the tolerance 2e8 out. Past
-        // the linear tolerance the two are different planes, wherever the part
-        // stands, and a result without the step between them refuses.
-        let linear = Tolerance::new().linear;
-        for (face, level) in steps.beside(topo, solid, slab)? {
+        let Some(moved) = moved else {
+            return disagree("the moved face is no plane across the move");
+        };
+        let ends = Level {
+            shift: -slab.distance,
+            ..moved
+        };
+        let section: Vec<Point3> = slab
+            .section
+            .iter()
+            .map(|&[s, t]| slab.world([s, t, 0.0]))
+            .collect();
+        for (face, plane) in steps.beside(topo, solid, slab)? {
             if faces.contains(&face) {
                 continue;
             }
-            let asked = plane_gap(topo, moved, face, slab)? + slab.distance;
-            if asked.abs() > linear {
-                if level.abs() <= linear {
-                    return disagree("the step beside the move rounds to none out here");
+            let mut corners = Vec::new();
+            for edge in face_edges(topo, face)? {
+                let edge = topo.edge(edge)?;
+                for end in [edge.start(), edge.end()] {
+                    corners.push(topo.vertex(end)?.point());
                 }
-                steps.levels.push(level);
             }
+            if ends.farthest(&plane, &section) > linear || ends.farthest(&plane, &corners) > linear
+            {
+                steps.planes.push((plane, corners));
+            }
+        }
+        if !steps.planes.is_empty() {
+            steps.planes.insert(0, (ends, section));
         }
         Ok(steps)
     }
 
     /// The planar faces of `solid` parallel to the slab's floor, within the
-    /// band of it and not beside its section, with their levels.
+    /// band of it and not beside its section, with their planes.
     fn beside(
         &self,
         topo: &Topology,
         solid: SolidId,
         slab: &Slab,
-    ) -> Result<Vec<(FaceId, f64)>, Disagreement> {
+    ) -> Result<Vec<(FaceId, Level)>, Disagreement> {
         let mut beside = Vec::new();
         for face in solid_faces(topo, solid)? {
-            let FaceSurface::Plane { normal, d } = topo.face(face)?.surface() else {
+            let Some(plane) = Level::of(topo, face, slab.n)? else {
                 continue;
             };
-            let along = normal.dot(slab.n);
-            if along.abs() < (1.0 - Tolerance::new().angular) * normal.length() {
-                continue;
-            }
-            let level = (d - normal.dot(slab.origin - Point3::new(0.0, 0.0, 0.0))) / along;
+            let level = plane.d - plane.normal.dot(slab.origin - Point3::new(0.0, 0.0, 0.0));
             if level.abs() <= self.near
                 && FaceHull::read(topo, face)
                     .is_none_or(|hull| gap(&hull, slab, -self.near, self.near) <= slab.on)
             {
-                beside.push((face, level));
+                beside.push((face, plane));
             }
         }
         Ok(beside)
     }
 
-    /// `body` has a face on the plane the move ends on, and one on each of
-    /// the planes beside it, each at its own level, and no edge bounds two
-    /// of them: the riser between them is there.
+    /// Each of the planes has a face of `body` of its own, and where an edge
+    /// joins the faces of two of them, the two meet there to within the
+    /// linear tolerance: otherwise the riser between them is missing.
     fn kept(&self, topo: &Topology, body: SolidId, slab: &Slab) -> Result<(), Disagreement> {
-        if self.levels.is_empty() {
+        if self.planes.is_empty() {
             return Ok(());
         }
-        let found = self.beside(topo, body, slab)?;
-        let kept = |level: f64| {
-            // Two levels may stand less than twice the allowance apart: the
-            // face found is the one nearest its level.
-            let nearest = |at: f64| {
-                self.levels
-                    .iter()
-                    .chain(&[0.0])
-                    .all(|other| (at - level).abs() <= (at - other).abs())
-            };
-            found
-                .iter()
-                .any(|&(_, at)| (at - level).abs() <= self.exact && nearest(at))
-        };
-        let mut level_of: std::collections::BTreeMap<usize, f64> =
+        let mut found = vec![false; self.planes.len()];
+        let mut plane_at: std::collections::BTreeMap<usize, Level> =
             std::collections::BTreeMap::new();
-        let mut riser = true;
-        for &(face, level) in &found {
+        for (face, own) in self.beside(topo, body, slab)? {
+            // The plane a face is on is the nearest one.
+            let nearest = self
+                .planes
+                .iter()
+                .map(|(plane, points)| plane.farthest(&own, points))
+                .enumerate()
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((index, off)) = nearest else {
+                continue;
+            };
+            if off > self.exact {
+                continue;
+            }
+            found[index] = true;
+            let plane = self.planes[index].0;
             for edge in face_edges(topo, face)? {
-                let first = *level_of.entry(edge.index()).or_insert(level);
-                riser &= (first - level).abs() <= rounding_at(slab.origin, self.near);
+                let first = *plane_at.entry(edge.index()).or_insert(plane);
+                let data = topo.edge(edge)?;
+                let ends = [
+                    topo.vertex(data.start())?.point(),
+                    topo.vertex(data.end())?.point(),
+                ];
+                if first.farthest(&plane, &ends) > Tolerance::new().linear {
+                    return disagree("the result joins two planes without the step between them");
+                }
             }
         }
-        if riser && self.levels.iter().chain(&[0.0]).all(|&level| kept(level)) {
+        if found.iter().all(|&found| found) {
             Ok(())
         } else {
             disagree("the result loses the step between the moved face and one beside it")
         }
     }
-}
-
-/// How far the plane of `face` stands past the plane of `moved`, parallel to
-/// it, along the slab's direction. Taken as the difference of the two stored
-/// planes, which has none of the rounding a point of either has far out.
-fn plane_gap(
-    topo: &Topology,
-    moved: FaceId,
-    face: FaceId,
-    slab: &Slab,
-) -> Result<f64, Disagreement> {
-    let plane = |face| -> Result<(Vec3, f64), Disagreement> {
-        match topo.face(face)?.surface() {
-            FaceSurface::Plane { normal, d } if normal.dot(slab.n) < 0.0 => Ok((-*normal, -d)),
-            FaceSurface::Plane { normal, d } => Ok((*normal, *d)),
-            FaceSurface::Nurbs(_)
-            | FaceSurface::Cylinder(_)
-            | FaceSurface::Cone(_)
-            | FaceSurface::Sphere(_)
-            | FaceSurface::Torus(_) => disagree("a face beside the move is no plane"),
-        }
-    };
-    let ((n0, d0), (n1, d1)) = (plane(moved)?, plane(face)?);
-    let lean = (n1 - n0).dot(slab.origin - Point3::new(0.0, 0.0, 0.0));
-    Ok(((d1 - d0) - lean) / n1.dot(slab.n))
 }
 
 /// A witness's body with the [`Descent`] of its faces.

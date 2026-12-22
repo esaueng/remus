@@ -468,6 +468,44 @@ fn shortest_edge(topo: &Topology, body: SolidId) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// The most that two faces lying the same way, joined along an edge, stand
+/// apart there. Read from the difference of their stored planes, which has
+/// none of the rounding a coordinate has far out.
+fn widest_missing_step(topo: &Topology, body: SolidId) -> f64 {
+    use remus_topology::face::FaceSurface;
+    let mut on: std::collections::BTreeMap<usize, Vec<(remus_math::vec::Vec3, f64)>> =
+        std::collections::BTreeMap::new();
+    for face in solid_faces(topo, body).unwrap() {
+        let data = topo.face(face).unwrap();
+        let FaceSurface::Plane { normal, d } = data.surface() else {
+            continue;
+        };
+        for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
+            for edge in topo.wire(wire).unwrap().edges() {
+                let planes = on.entry(edge.edge().index()).or_default();
+                planes.push((*normal, *d));
+            }
+        }
+    }
+    let mut widest = 0.0_f64;
+    for edge in solid_edges(topo, body).unwrap() {
+        let Some(&[(n0, d0), (n1, d1)]) = on.get(&edge.index()).map(Vec::as_slice) else {
+            continue;
+        };
+        if n0.dot(n1).abs() < 1.0 - 1e-12 {
+            continue;
+        }
+        let sign = n0.dot(n1).signum();
+        let data = topo.edge(edge).unwrap();
+        for end in [data.start(), data.end()] {
+            let p = topo.vertex(end).unwrap().point();
+            let lean = (n1 * sign - n0).dot(p - remus_math::vec::Point3::new(0.0, 0.0, 0.0));
+            widest = widest.max((d1.mul_add(sign, -d0) - lean).abs());
+        }
+    }
+    widest
+}
+
 /// The rule for "flush": a move that ends within the linear tolerance
 /// (1e-7) of the plane it reaches ends on it exactly, on either side of it;
 /// one that ends farther off is never run together with it. It refuses, or
@@ -540,7 +578,7 @@ fn a_move_off_flush_is_never_flush_far_out() {
             // The first ones are past the tolerance by less than the
             // coordinates' rounding far out: at 2e8 a plane 1.03e-7 past
             // flush is stored 8.9e-8 past it.
-            for past in [1.03e-7, 1.2e-7, 2e-7, 1e-6, 1e-5, 4e-5, 1e-4] {
+            for past in [1.03e-7, 1.2e-7, 2e-7, 2.4e-7, 1e-6, 1e-5, 4e-5, 1e-4] {
                 let place = ("far out", face_move_support::moved_out(far));
                 let mut part = Part::new(name, 1.0, place, build);
                 let face = part.nearest_face(on);
@@ -556,7 +594,11 @@ fn a_move_off_flush_is_never_flush_far_out() {
                     }
                     Ok(result) => {
                         assert!(flush < 0.0, "{label}: built");
+                        // Six faces is the box. Seven can be too: the two tops
+                        // joined with no riser between them.
                         assert!(part.census(result).0 > 6, "{label}: the step is lost");
+                        let gap = widest_missing_step(&part.topo, result);
+                        assert!(gap <= 1e-7, "{label}: joined {gap:e} apart");
                         let got = remus_operations::measure::solid_volume(&part.topo, result, 1e-2)
                             .unwrap();
                         let want = 20.0_f64.mul_add(distance, volume);
@@ -576,6 +618,53 @@ fn a_move_off_flush_is_never_flush_far_out() {
     let face = part.nearest_face(UPPER);
     let result = move_faces(&mut part.topo, part.solid, &[face], -4.00004).unwrap();
     assert_eq!(part.census(result), (8, 18, 12));
+}
+
+/// Where two planes lean against each other, the gap that counts is the one
+/// where their faces meet: a tread leaning 5e-10 rad, met by the upper top
+/// 9.9e-8 above it, is joined, though the two stand 1.01e-7 apart at the far
+/// end of the step. Joined or stepped, no result leaves a riser out.
+#[test]
+fn a_leaning_tread_is_joined_where_the_tops_meet() {
+    let leaning = |topo: &mut Topology, s: f64| {
+        let mut outline = STEP;
+        outline[5][1] = 1.999_999_998;
+        prism(topo, s, &outline, WIDTH)
+    };
+    for far in [0.0, 1e6, 1e8, 2e8] {
+        for past in [-9e-8, 0.0, 5e-8, 9.386_772_9e-8, 1.2e-7, 2e-7, 1e-6, 1e-4] {
+            let place = ("far out", face_move_support::moved_out(far));
+            let mut part = Part::new("a leaning tread", 1.0, place, leaning);
+            let face = part.nearest_face(UPPER);
+            let (label, state) = (format!("{past:e} past, {far:e} out"), part.state());
+            match move_faces(&mut part.topo, part.solid, &[face], -4.0 - past) {
+                Err(error) => {
+                    // Within the tolerance by more than the stored planes'
+                    // rounding, the tops always join.
+                    let certain = 3e-16_f64.mul_add(far, past.abs()) < 9.5e-8;
+                    assert!(!certain, "{label}: {error}");
+                    assert!(part.state() == state, "{label}");
+                }
+                Ok(result) => {
+                    let gap = widest_missing_step(&part.topo, result);
+                    assert!(gap <= 1e-7, "{label}: joined {gap:e} apart");
+                    let got =
+                        remus_operations::measure::solid_volume(&part.topo, result, 1e-2).unwrap();
+                    let want = 20.0_f64.mul_add(-past, 80.0);
+                    assert!(
+                        (got - want).abs() <= 20.0 * (1e-7 + 1e-15 * far),
+                        "{label}: volume {got}, not {want}"
+                    );
+                }
+            }
+        }
+    }
+    // 2e8 out the stored planes meet 9.9e-8 apart, and the tops join.
+    let place = ("far out", face_move_support::moved_out(2e8));
+    let mut part = Part::new("a leaning tread", 1.0, place, leaning);
+    let face = part.nearest_face(UPPER);
+    let result = move_faces(&mut part.topo, part.solid, &[face], -4.000_000_093_867_729).unwrap();
+    assert_eq!(part.census(result), (7, 15, 10));
 }
 
 /// A block with a boss across its corner, its top lowered to just under the
