@@ -54,10 +54,12 @@ fn insert_with_multiplicity(
     }
 
     // Homogeneous control points.
+    let lift = blending_lift(cps, ws);
     let qw: Vec<[f64; 4]> = cps
         .iter()
         .zip(ws.iter())
-        .map(|(pt, &w)| [pt.x() * w, pt.y() * w, pt.z() * w, w])
+        .map(|(pt, &w)| (pt, w * lift))
+        .map(|(pt, w)| [pt.x() * w, pt.y() * w, pt.z() * w, w])
         .collect();
 
     // Iterative single-knot insertion.
@@ -117,9 +119,29 @@ fn insert_with_multiplicity(
             }
         })
         .collect();
-    let new_ws: Vec<f64> = current_qw.iter().map(|h| h[3]).collect();
+    let new_ws: Vec<f64> = current_qw.iter().map(|h| h[3] / lift).collect();
 
     NurbsCurve::new(p, current_knots, new_cps, new_ws)
+}
+
+/// The power of two that lifts a net's weights to where they blend.
+///
+/// Weights near the smallest number round off when they are blended, down to
+/// none at all. Lifted they blend as any others do, and as a blend lies between
+/// its weights, it is no lighter than the lighter one once set down again. One
+/// for every other net, and for one whose heaviest poles could not be lifted.
+fn blending_lift(poles: &[Point3], weights: &[f64]) -> f64 {
+    let lift = 2_f64.powi(600);
+    let reach = poles.iter().zip(weights).fold(0.0_f64, |reach, (p, &w)| {
+        let far = p.x().abs().max(p.y().abs()).max(p.z().abs()).max(1.0);
+        reach.max(far * w.abs())
+    });
+    let light = weights.iter().any(|&w| w.abs() < lift.recip());
+    if light && (reach * lift).is_finite() {
+        lift
+    } else {
+        1.0
+    }
 }
 
 /// Insert knot `u` in the u-direction of a surface `r` times.
@@ -1063,6 +1085,40 @@ mod tests {
                     let t = far * t;
                     let off = (half.evaluate(t) - c.evaluate(t)).length();
                     assert!(off < 1e-12, "{h:e}: {off:e} off at {t:e}");
+                }
+            }
+        }
+    }
+
+    /// Weights as small as numbers get blend like any others, whether the
+    /// knots stand close or apart. A blend of theirs used to round to no
+    /// weight, which refused the split.
+    #[test]
+    fn curve_split_blends_the_smallest_weights() {
+        let poles = [(0.0, 0.0), (1.4, 2.0), (3.0, 3.1), (5.0, -1.0), (7.0, 4.0)];
+        let poles = poles.map(|(x, y)| Point3::new(x, y, 0.3)).to_vec();
+        for h in [0.25, 2_f64.powi(-52)] {
+            for weights in [[1.0; 5], [1.0, 2.0, 1.0, 3.0, 1.0]] {
+                let split = |unit: f64| {
+                    let knots = vec![-1.0, -1.0, -1.0, 0.0, h, 1.0, 1.0, 1.0];
+                    let weights = weights.map(|w| w * unit).to_vec();
+                    let c = NurbsCurve::new(2, knots, poles.clone(), weights).expect("curve");
+                    curve_split(&c, h).expect("interior split")
+                };
+                let (plain, _) = split(1.0);
+                for unit in [1e-200, 1e-310, 5e-324] {
+                    let (left, right) = split(unit);
+                    assert!(
+                        left.weights()
+                            .iter()
+                            .chain(right.weights())
+                            .all(|&w| w > 0.0)
+                    );
+                    let ends = [left.control_points().last(), right.control_points().first()];
+                    let on = plain.control_points().last().expect("poles");
+                    for end in ends.map(|end| end.expect("poles")) {
+                        assert!((*end - *on).length() < 1e-12, "{h:e}, {unit:e}: {end:?}");
+                    }
                 }
             }
         }

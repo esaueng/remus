@@ -3465,14 +3465,17 @@ fn edges_leave_gap_free(
         topo.edge(edge).is_ok_and(|edge| match edge.curve() {
             EdgeCurve::Line | EdgeCurve::Circle(_) => certain(edge.start()) && certain(edge.end()),
             EdgeCurve::NurbsCurve(n) => {
-                // Cutting the trim out blends poles by their weights, and
-                // weights at the ends of the number range round it off the
-                // curve.
+                // Cutting the trim out blends poles by their weights and
+                // shares of a knot interval. Weights at the ends of the number
+                // range round it off the curve, and so does an interval past
+                // that range, of which every share is none.
                 let weights = n.weights().iter();
                 let (light, heavy) = weights.fold((f64::INFINITY, 0.0_f64), |(low, high), &w| {
                     (low.min(w), high.max(w))
                 });
-                if !(light > 1e-100 && heavy < 1e100) {
+                let ends = n.knots().first().zip(n.knots().last());
+                let measured = ends.is_some_and(|(a, b)| (b - a).is_finite());
+                if !(light > 1e-100 && heavy < 1e100 && measured) {
                     return false;
                 }
                 // Up to twice the degree of blends follow one another. Each

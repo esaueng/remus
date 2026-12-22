@@ -396,6 +396,33 @@ fn a_rim_that_ends_between_close_knots_is_read_to_its_end() {
     assert!(clear > 0);
 }
 
+/// A knot interval longer than the largest number has no shares, so a rim cut
+/// inside one is cut anywhere. It proves nothing, and one half as long does.
+#[test]
+fn knots_too_far_apart_to_measure_prove_nothing() {
+    let quarter = 0.25 * TAU;
+    let whole = quarters(3, &[1.0 / 3.0, 2.0 / 3.0]);
+    for (reach, proves) in [(1.0, true), (0.8e308, true), (1.7e308, false)] {
+        let far = |t: f64| (2.0 * t - 1.0) * reach;
+        let knots = whole.knots().iter().map(|&k| far(k)).collect();
+        let (poles, weights) = (whole.control_points(), whole.weights());
+        let rim = NurbsCurve::new(2, knots, poles.to_vec(), weights.to_vec()).unwrap();
+        for trim in [(0.0, 1.0), (0.1, 1.0), (0.0, 0.9), (0.45, 0.55)] {
+            let (mut topo, _, wall) = pointed_sector(0.0, 3.0 * quarter, 1, 0.0);
+            let trim = (far(trim.0), far(trim.1));
+            let trimmed = with_spline_rim(&mut topo, wall, &rim, trim);
+            let surface = topo.face(trimmed).unwrap().surface();
+            // The cone's axis points down, so its angles run the other way.
+            let gap = [TAU, 3.0 * quarter].map(|longitude| {
+                let p = Point3::new(longitude.cos(), longitude.sin(), 0.0);
+                surface.project_point(p).unwrap().0
+            });
+            let free = super::edges_leave_gap_free(&topo, trimmed, surface, (gap[0], gap[1]));
+            assert_eq!(free, proves, "{reach:e}, trimmed to {trim:?}");
+        }
+    }
+}
+
 /// So far out that the coordinates are whole numbers, a wall of radius 5
 /// that runs all the way round has samples at a few angles only. The gap they
 /// seem to leave holds wall, so nothing is clear of it.
