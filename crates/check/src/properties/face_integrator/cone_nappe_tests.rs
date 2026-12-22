@@ -35,16 +35,16 @@ use super::{
 /// A band of the cone with apex `apex`, axis `ẑ`, half-angle `a`, between
 /// generator distances `s0 < s1` and longitudes `φ0 < φ1`, on the nappe
 /// `sigma` (`+1` above the apex, `−1` below).
-struct Band {
-    apex: Point3,
-    a: f64,
-    s: (f64, f64),
-    phi: (f64, f64),
-    sigma: f64,
+pub(super) struct Band {
+    pub(super) apex: Point3,
+    pub(super) a: f64,
+    pub(super) s: (f64, f64),
+    pub(super) phi: (f64, f64),
+    pub(super) sigma: f64,
 }
 
 impl Band {
-    fn point(&self, phi: f64, s: f64) -> Point3 {
+    pub(super) fn point(&self, phi: f64, s: f64) -> Point3 {
         let (sin_a, cos_a) = self.a.sin_cos();
         self.apex
             + Vec3::new(
@@ -55,7 +55,7 @@ impl Band {
     }
 
     /// The independent reading of the band about `reference`.
-    fn oracle(&self, reference: Point3) -> FaceContribution {
+    pub(super) fn oracle(&self, reference: Point3) -> FaceContribution {
         let (sin_a, cos_a) = self.a.sin_cos();
         let mut c = zero();
         let gauss = gauss_legendre_points(20);
@@ -193,7 +193,7 @@ fn zero() -> FaceContribution {
     }
 }
 
-fn terms(c: &FaceContribution) -> [(&'static str, f64); 14] {
+pub(super) fn terms(c: &FaceContribution) -> [(&'static str, f64); 14] {
     [
         ("area", c.area),
         ("volume", c.volume),
@@ -213,7 +213,7 @@ fn terms(c: &FaceContribution) -> [(&'static str, f64); 14] {
 }
 
 /// Compare every term, each at its own dimension of `scale`.
-fn assert_close(
+pub(super) fn assert_close(
     label: &str,
     got: &FaceContribution,
     want: &FaceContribution,
@@ -238,7 +238,7 @@ fn assert_close(
 /// The carriers a face on nappe `sigma` can be written on: the one with its
 /// axis along `ẑ` (the face at `v = sigma s`) and the one with its axis
 /// reversed (at `v = −sigma s`).
-fn carriers(band: &Band) -> [(&'static str, ConicalSurface); 2] {
+pub(super) fn carriers(band: &Band) -> [(&'static str, ConicalSurface); 2] {
     let z = Vec3::new(0.0, 0.0, 1.0);
     [
         (

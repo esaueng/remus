@@ -723,6 +723,7 @@ pub(super) fn tessellate_revolved_with_holes(
     // Only a doubled use of the same edge is a removable chart seam. Two
     // distinct generator edges can bound a partial cone and must remain.
     let rim_only;
+    let sector = remus_check::util::cone_sector_walk(topo, face_data)?;
     let outer_wire = if let Some((_, apex_point)) = apex {
         let tol = remus_math::tolerance::Tolerance::default().linear;
         let boundary = full_outer_wire.edges();
@@ -753,7 +754,11 @@ pub(super) fn tessellate_revolved_with_holes(
             .zip(omit)
             .filter_map(|(&oriented, omit)| (!omit).then_some(oriented))
             .collect();
-        if kept.len() == boundary.len() || !is_closed_full_turn_circle_rim(topo, &kept)? {
+        if let Some(walk) = &sector {
+            // From the apex round to it, so the lift never runs through it.
+            rim_only = remus_topology::wire::Wire::new(walk.clone(), true)?;
+            &rim_only
+        } else if kept.len() == boundary.len() || !is_closed_full_turn_circle_rim(topo, &kept)? {
             full_outer_wire
         } else {
             rim_only = remus_topology::wire::Wire::new(kept, true)?;
@@ -778,7 +783,7 @@ pub(super) fn tessellate_revolved_with_holes(
     };
     let is_single_rim = |(lo, hi): (f64, f64)| hi - lo <= 1e-9 * (hi.abs() + lo.abs() + 1.0);
     let mut rim_v = v_span(&outer_uvs);
-    if !std::ptr::eq(outer_wire, full_outer_wire) && !is_single_rim(rim_v) {
+    if sector.is_none() && !std::ptr::eq(outer_wire, full_outer_wire) && !is_single_rim(rim_v) {
         // The rim check accepts arcs whose carriers agree within the linear
         // tolerance; one that sits off the others along the axis can still
         // spread the rim over more `v` than the apex synthesis below admits.
@@ -798,7 +803,18 @@ pub(super) fn tessellate_revolved_with_holes(
         rim_v = v_span(&outer_uvs);
     }
     let single_rim = is_single_rim(rim_v);
-    let mut collapse_apex_v: Option<f64> = None;
+    let mut collapse_apex_v: Option<f64> =
+        if let (Some(_), Some((v_apex, apex_point))) = (&sector, apex) {
+            // The apex is a segment of a sector's chart, from the ruling the walk
+            // arrives along to the one it left by.
+            outer_uvs[0] = (outer_uvs[1].0, v_apex);
+            let arriving = outer_uvs[outer_uvs.len() - 1].0;
+            all_positions.push(apex_point);
+            outer_uvs.push((arriving, v_apex));
+            Some(v_apex)
+        } else {
+            None
+        };
     let mut outer_u = outer_uvs
         .iter()
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(u, _)| {

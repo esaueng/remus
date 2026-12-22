@@ -33,6 +33,7 @@
 mod bound_budget;
 #[path = "reader/derived_pcurve.rs"]
 mod derived_pcurve;
+mod extrusion_extent;
 use super::pcurve_chart::{
     AffineTrace, PcurveTransform, affine_pcurve_line, cone_line_follows_edge, cone_offset, cone_uv,
     cone_vertex_uvs, transform_curve2d,
@@ -5032,6 +5033,16 @@ impl<'a> StepBuilder<'a> {
             )?;
         }
 
+        if let FaceSurface::Nurbs(patch) = &surface
+            && self.get_entity(surface_ref)?.kind == EntityKind::SurfaceOfLinearExtrusion
+        {
+            let offset = self.linear_extrusion_offset(surface_ref)?;
+            let wires = candidates.iter().map(|candidate| candidate.wire);
+            if let Some(patch) = extrusion_extent::over_boundary(self.topo, patch, offset, wires)? {
+                surface = FaceSurface::Nurbs(patch);
+            }
+        }
+
         if self.get_entity(surface_ref)?.kind.as_str() == "DEGENERATE_TOROIDAL_SURFACE" {
             if pending_by_wire
                 .values()
@@ -8114,9 +8125,11 @@ impl<'a> StepBuilder<'a> {
     ///
     /// A circle swept along its own normal is a cylinder and a line swept off
     /// its own direction is a plane; both collapse to the exact analytic
-    /// surface. Every other profile is bounded in the extrusion direction by
-    /// the `VECTOR`'s magnitude, so it converts to an exact tensor-product
-    /// NURBS surface — the profile in u, the sweep in v.
+    /// surface. Every other profile converts to an exact tensor-product NURBS
+    /// surface, the profile in u and the sweep in v. The surface is unbounded
+    /// in v and the `VECTOR`'s magnitude only scales it, so the one length
+    /// built here is the default: [`Self::build_face`] rebuilds it over the
+    /// stretch the face's boundary uses ([`extrusion_extent`]).
     fn build_surface_of_linear_extrusion(
         &self,
         surface_ref: u64,
@@ -8130,26 +8143,8 @@ impl<'a> StepBuilder<'a> {
             1,
             "swept_curve",
         )?;
-        let vector_ref = required_reference_attribute(
-            "SURFACE_OF_LINEAR_EXTRUSION",
-            surface_ref,
-            &slots,
-            2,
-            "extrusion_axis",
-        )?;
         let profile = self.build_swept_profile(curve_ref, 0)?;
-        let (direction, magnitude) = self.build_vector(vector_ref)?;
-        let direction = direction.normalize().map_err(|e| IoError::ParseError {
-            reason: format!("SURFACE_OF_LINEAR_EXTRUSION #{surface_ref} has a zero direction: {e}"),
-        })?;
-        if !(magnitude.is_finite() && magnitude.abs() > SWEEP_LENGTH_EPS) {
-            return Err(IoError::ParseError {
-                reason: format!(
-                    "SURFACE_OF_LINEAR_EXTRUSION #{surface_ref} extrudes by {magnitude}, \
-                     which sweeps no surface"
-                ),
-            });
-        }
+        let (direction, magnitude) = self.linear_extrusion_axis(surface_ref, &slots)?;
 
         if let Some(surface) = extrude_analytic(&profile, direction, surface_ref)? {
             return Ok(surface);
@@ -8177,6 +8172,44 @@ impl<'a> StepBuilder<'a> {
                 reason: format!("SURFACE_OF_LINEAR_EXTRUSION #{surface_ref}: {e}"),
             })?;
         Ok(FaceSurface::Nurbs(surface))
+    }
+
+    /// The unit direction and the magnitude of a
+    /// `SURFACE_OF_LINEAR_EXTRUSION`'s `VECTOR`, refused where it sweeps
+    /// nothing.
+    fn linear_extrusion_axis(
+        &self,
+        surface_ref: u64,
+        slots: &[AttrSlot<'_>],
+    ) -> Result<(Vec3, f64), IoError> {
+        let vector_ref = required_reference_attribute(
+            "SURFACE_OF_LINEAR_EXTRUSION",
+            surface_ref,
+            slots,
+            2,
+            "extrusion_axis",
+        )?;
+        let (direction, magnitude) = self.build_vector(vector_ref)?;
+        let direction = direction.normalize().map_err(|e| IoError::ParseError {
+            reason: format!("SURFACE_OF_LINEAR_EXTRUSION #{surface_ref} has a zero direction: {e}"),
+        })?;
+        if !(magnitude.is_finite() && magnitude.abs() > SWEEP_LENGTH_EPS) {
+            return Err(IoError::ParseError {
+                reason: format!(
+                    "SURFACE_OF_LINEAR_EXTRUSION #{surface_ref} extrudes by {magnitude}, \
+                     which sweeps no surface"
+                ),
+            });
+        }
+        Ok((direction, magnitude))
+    }
+
+    /// The step a `SURFACE_OF_LINEAR_EXTRUSION` advances per unit of `v`.
+    fn linear_extrusion_offset(&self, surface_ref: u64) -> Result<Vec3, IoError> {
+        let attrs = self.get_entity(surface_ref)?.attrs.clone();
+        let (direction, magnitude) =
+            self.linear_extrusion_axis(surface_ref, &split_attr_slots(&attrs))?;
+        Ok(direction * magnitude)
     }
 
     fn build_edge_loop(
