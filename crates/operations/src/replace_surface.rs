@@ -80,6 +80,7 @@ fn is_full_turn_boss(topo: &Topology, face: FaceId) -> bool {
 /// arenas. An accepted rebuild costs one more on a copy of the solid alone;
 /// only a refused one copies the document, to be named by the caller's own
 /// handles.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn boss_wall_rebuilds(
     topo: &Topology,
     solid: SolidId,
@@ -97,6 +98,7 @@ fn boss_wall_rebuilds(
     Ok(())
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn rebuild_with_entity_map(
     topo: &mut Topology,
     solid: SolidId,

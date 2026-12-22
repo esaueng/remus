@@ -691,6 +691,7 @@ pub(crate) fn seam_limit_or(
 /// A display-only frame ([`crate::blend_ops::set_display_only_blends`])
 /// checks only that every shell of the result is closed: the structure a
 /// display mesh needs. A kept result is built with the switch off.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn validate_moved_solid(
     topo: &Topology,
     faces: &[FaceId],
@@ -906,6 +907,7 @@ impl PreparedPlanarMove {
 
 /// [`check_prismatic_volume`] for an unprepared planar move from `solid` to
 /// `result`, where the move is prismatic; nothing on a display-only frame.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn check_offset_volume(
     topo: &Topology,
     solid: SolidId,
@@ -1296,6 +1298,7 @@ fn offset_faces_checked(
 /// private copy of `solid` through every check the edit runs after it: a
 /// rebuild refused in the caller's arena would retire handle slots there,
 /// which the boxes' refusal never did.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn clear_move_builds(
     topo: &Topology,
     solid: SolidId,
@@ -1310,6 +1313,7 @@ fn clear_move_builds(
 }
 
 /// `solid` alone in an arena of its own, with its image and that of `face`.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn private_copy(
     topo: &Topology,
     solid: SolidId,
@@ -1326,6 +1330,7 @@ pub(crate) fn private_copy(
 }
 
 /// [`offset_faces_checked`] once the source sweep is clear.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn offset_faces_rebuilt(
     topo: &mut Topology,
     solid: SolidId,
