@@ -1,5 +1,5 @@
 //! Blend features: a recognized blend group's re-blend stage, or a bounded
-//! NURBS rolling-ball band (native builds).
+//! NURBS rolling-ball band.
 
 use std::collections::BTreeSet;
 
@@ -129,7 +129,6 @@ fn from_cluster(context: &Context<'_>, seed: FaceId, cluster: &BlendCluster) -> 
 
 /// A NURBS band [`crate::blend_face`] bounds, read with every face of its
 /// band as a bounded resize reads it.
-#[cfg(not(target_arch = "wasm32"))]
 fn bounded(
     context: &Context<'_>,
     seed: FaceId,
@@ -196,17 +195,4 @@ fn bounded(
         volume: None,
         probe: None,
     }))
-}
-
-/// Bounded reads are not in the browser kernel: the face stays unnamed.
-#[cfg(target_arch = "wasm32")]
-#[allow(clippy::unnecessary_wraps)] // the native read's signature
-fn bounded(
-    _context: &Context<'_>,
-    _seed: FaceId,
-    refusal: String,
-) -> Result<Result<FeatureReading, String>, OperationsError> {
-    Ok(Err(format!(
-        "{refusal}; bounded blend reads are not in the browser kernel"
-    )))
 }

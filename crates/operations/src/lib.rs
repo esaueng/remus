@@ -129,7 +129,7 @@ pub mod distance {
         point_to_solid_batch, point_to_solid_distance, solid_to_solid_distance,
         solid_to_solid_maximum_distance, solid_to_solid_maximum_distance_with_context,
     };
-    pub(crate) use queries::{point_in_polygon_3d, point_to_face_distance};
+    pub(crate) use queries::{point_in_polygon_3d, point_to_face_distance, point_within_edge};
 }
 pub mod feature_recognition;
 pub mod measure;
