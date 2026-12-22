@@ -1230,3 +1230,103 @@ fn a_pocket_must_clear_the_rim_between_samples() {
         }
     }
 }
+
+#[test]
+fn a_pocket_must_clear_the_fitted_patch_between_samples() {
+    // The upper trim dips below its sampled chord near u=0. Even a
+    // pocket wholly above the trim can lie inside the guard polygon.
+    for reverse in [false, true] {
+        let s = if reverse {
+            CylindricalSurface::new(Point3::new(1., 2., 3.), Vec3::new(1., 2., 3.), R).unwrap()
+        } else {
+            cylinder()
+        };
+        let (lo, hi) = (-1.013, 1.9);
+        let curve = remus_math::nurbs::hermite_fit::fit_cubic_hermite(
+            |t| {
+                let u = hi - t;
+                let tangent = s.x_axis() * u.sin() - s.y_axis() * u.cos();
+                (
+                    s.evaluate(u, 4. - 4. * u.cos()),
+                    tangent * R - s.axis() * (4. * u.sin()),
+                )
+            },
+            0.,
+            hi - lo,
+            R + 4.,
+            1e-9,
+            4000,
+        )
+        .unwrap()
+        .curve;
+        for (bottom, top) in [(-1., -1e-5), (-1., 1e-5), (1e-5, 2e-5)] {
+            let mut t = Topology::new();
+            let (a, b) = curve.domain();
+            let [p, q, r, w] = [
+                s.evaluate(lo, -3.),
+                s.evaluate(hi, -3.),
+                curve.evaluate(a),
+                curve.evaluate(b),
+            ]
+            .map(|p| t.add_vertex(Vertex::new(p, TOL)));
+            let ring = Circle3D::new(s.origin() - s.axis() * 3., s.axis(), R).unwrap();
+            let lower = circle_edge(&mut t, p, q, ring);
+            let mut upper = if reverse {
+                Edge::new(w, r, EdgeCurve::NurbsCurve(curve.reversed()))
+            } else {
+                Edge::new(r, w, EdgeCurve::NurbsCurve(curve.clone()))
+            };
+            upper.set_trim(Some((a, b)));
+            let edges = vec![
+                OrientedEdge::new(lower, true),
+                OrientedEdge::new(t.add_edge(Edge::new(q, r, EdgeCurve::Line)), true),
+                OrientedEdge::new(t.add_edge(upper), !reverse),
+                OrientedEdge::new(t.add_edge(Edge::new(w, p, EdgeCurve::Line)), true),
+            ];
+            let outer = t.add_wire(Wire::new(edges, true).unwrap());
+            let mut holes: Vec<_> = (0..16)
+                .map(|i| {
+                    let v = -2.5 + f64::from(i) * 0.25;
+                    uv_rect_wire(&mut t, &s, (1.2, 1.8), (v, v + 0.125), false)
+                })
+                .collect();
+            let pocket = uv_rect_wire(&mut t, &s, (-0.001, 0.001), (bottom, top), false);
+            if reverse {
+                // Also compare two splines. The pocket's top is the same
+                // circular arc expressed as a rational quadratic.
+                let weight = 0.001_f64.cos();
+                let mid = s.origin() + s.axis() * top + s.x_axis() * (R / weight);
+                let arc = remus_math::nurbs::curve::NurbsCurve::new(
+                    2,
+                    vec![0., 0., 0., 1., 1., 1.],
+                    vec![s.evaluate(0.001, top), mid, s.evaluate(-0.001, top)],
+                    vec![1., weight, 1.],
+                )
+                .unwrap();
+                let id = t.wire(pocket).unwrap().edges()[1].edge();
+                let edge = t.edge_mut(id).unwrap();
+                edge.set_curve(EdgeCurve::NurbsCurve(arc));
+                edge.set_trim(Some((0., 1.)));
+            }
+            holes.push(pocket);
+            let face = t.add_face(Face::new(outer, holes, FaceSurface::Cylinder(s.clone())));
+            t.face_mut(face).unwrap().set_reversed(reverse);
+            let area = integrate_face_area(&t, face, 8);
+            let reading = integrate_face(&t, face, 8);
+            if top > 0. {
+                assert!(
+                    area.is_err() && reading.is_err(),
+                    "bottom={bottom}, reversed={reverse}"
+                );
+            } else {
+                let want = R
+                    * (7. * (hi - lo) - 4. * (hi.sin() - lo.sin()) - 1.2 - 0.002 * (top - bottom));
+                let sign = if reverse { -1. } else { 1. };
+                let reading = reading.unwrap();
+                assert!((area.unwrap() - want).abs() < 1e-8);
+                assert!((reading.area - want).abs() < 1e-8);
+                assert!((reading.volume - sign * R * want / 3.).abs() < 1e-8);
+            }
+        }
+    }
+}

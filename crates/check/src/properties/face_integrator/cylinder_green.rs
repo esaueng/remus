@@ -52,7 +52,9 @@
 //! needed: `u` enters only through the periodic surface point.
 
 mod exact_readings;
+mod fitted_clearance;
 mod fitted_readings;
+use fitted_clearance::Span;
 pub use fitted_readings::with_fitted_edge_readings;
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::nurbs::surface::DerivativeScratch;
@@ -611,7 +613,8 @@ fn nearby(value: f64) -> impl Iterator<Item = f64> {
 
 /// A periodic angular interval and an enclosure of the height there:
 /// h + g.normal(u) ± error. A ruling carries its entire height range.
-struct Piece {
+struct Piece<'a> {
+    span: Option<Span<'a>>,
     mid: f64,
     half: f64,
     // Inner angular half-width guaranteed to be covered by the arc.
@@ -621,7 +624,7 @@ struct Piece {
     error: f64,
 }
 
-impl Piece {
+impl Piece<'_> {
     fn read(
         topo: &Topology,
         s: &CylindricalSurface,
@@ -645,6 +648,7 @@ impl Piece {
             }
             return Some(Self {
                 mid,
+                span: None,
                 half: PI * (noise + drift) / radius,
                 core: 0.,
                 h: lo.midpoint(hi),
@@ -664,6 +668,7 @@ impl Piece {
         let mid = phase + sense * (a.sin().atan2(a.cos()) + (b - a) * 0.5);
         Some(Self {
             mid,
+            span: None,
             half: ((b - a).abs() * 0.5 + pad).min(PI),
             core: (b - a).abs() * 0.5 - pad,
             h: (section.center - s.origin()).dot(z),
@@ -738,14 +743,19 @@ impl Piece {
 /// boundary a disjoint pocket must stay on one side for all its pieces.
 /// For two contractible loops only require disjoint boundaries here;
 /// their nesting and winding are checked separately.
-struct Outline {
-    pieces: Vec<Piece>,
+struct Outline<'a> {
+    pieces: Vec<Piece<'a>>,
     ruled: bool,
-    fitted: bool,
 }
 
-impl Outline {
-    fn read(topo: &Topology, s: &CylindricalSurface, wire: WireId, wraps: bool) -> Option<Self> {
+impl<'a> Outline<'a> {
+    fn read(
+        topo: &'a Topology,
+        s: &CylindricalSurface,
+        wire: WireId,
+        wraps: bool,
+        remaining: &mut usize,
+    ) -> Option<Self> {
         let mut pieces = Vec::new();
         let mut ruled = false;
         let edges = topo.wire(wire).ok()?.edges();
@@ -776,10 +786,8 @@ impl Outline {
                     }
                 }
             }
-            // Fitted patches retain their existing spline and polygon
-            // checks. A wrapping band needs a height proof for every
-            // edge, so an unsupported piece cannot qualify there.
-            if !wraps && matches!(edge.curve(), EdgeCurve::NurbsCurve(_)) {
+            if !wraps && let EdgeCurve::NurbsCurve(curve) = edge.curve() {
+                Span::append(curve, edge.strict_domain().ok()?, s, &mut pieces, remaining)?;
                 continue;
             }
             ruled |= matches!(edge.curve(), EdgeCurve::Line);
@@ -794,11 +802,7 @@ impl Outline {
             }
             pieces.push(piece);
         }
-        Some(Self {
-            fitted: pieces.len() != edges.len(),
-            pieces,
-            ruled,
-        })
+        Some(Self { pieces, ruled })
     }
 
     fn above(&self, other: &Self, s: &CylindricalSurface) -> Option<bool> {
@@ -814,6 +818,9 @@ impl Outline {
     /// A pocket can sit entirely between a chord and its arc. After
     /// proving disjointness, determine nesting from one axial ray
     /// through the pocket, avoiding uncertain endpoint directions.
+    /// A fitted span need not be monotone: inside its core the ends
+    /// straddle the ray, so the crossing count is odd. All crossings
+    /// are on the same side in height or this trial is inconclusive.
     fn encloses(&self, other: &Self, s: &CylindricalSurface) -> Option<bool> {
         use std::f64::consts::TAU;
         // A split on the other outline may coincide with the midpoint.
@@ -845,16 +852,19 @@ impl Outline {
             })
     }
 
-    fn disjoint(&self, other: &Self, s: &CylindricalSurface, outer: bool) -> Option<()> {
+    fn disjoint(
+        &self,
+        other: &Self,
+        s: &CylindricalSurface,
+        outer: bool,
+        remaining: &mut usize,
+    ) -> Option<()> {
         for a in &self.pieces {
             for b in &other.pieces {
-                a.compare(b, s, &mut None)?;
+                a.separate(b, s, remaining)?;
             }
         }
-        if !self.fitted
-            && !other.fitted
-            && (self.encloses(other, s)? != outer || (!outer && other.encloses(self, s)?))
-        {
+        if self.encloses(other, s)? != outer || (!outer && other.encloses(self, s)?) {
             return None;
         }
         Some(())
@@ -873,7 +883,10 @@ fn section_order(
     let remus_topology::face::FaceSurface::Cylinder(s) = face.surface() else {
         return None;
     };
-    let mut rims: Vec<(Outline, Option<Rim>)> = Vec::new();
+    // Separate work cap for whole-span bounds. These do not sample
+    // the trim or change the point count used for integration.
+    let mut remaining = super::MAX_TRIM_POINTS;
+    let mut rims: Vec<(Outline<'_>, Option<Rim>)> = Vec::new();
     let mut contact = false;
     for (wire, turn) in outer_turn
         .map(|t| (face.outer_wire(), t))
@@ -883,7 +896,7 @@ fn section_order(
         if (turn.abs() - std::f64::consts::TAU).abs() > super::WRAP_EPS {
             return None;
         }
-        let outline = Outline::read(topo, s, wire, true)?;
+        let outline = Outline::read(topo, s, wire, true, &mut remaining)?;
         let rim = if outline.ruled {
             None
         } else {
@@ -923,10 +936,16 @@ fn section_order(
     }
     let mut patches = Vec::new();
     if outer_turn.is_none() {
-        patches.push(Outline::read(topo, s, face.outer_wire(), false)?);
+        patches.push(Outline::read(
+            topo,
+            s,
+            face.outer_wire(),
+            false,
+            &mut remaining,
+        )?);
     }
     for &wire in pockets {
-        let pocket = Outline::read(topo, s, wire, outer_turn.is_some())?;
+        let pocket = Outline::read(topo, s, wire, outer_turn.is_some(), &mut remaining)?;
         let mut inside = outer_turn.is_none();
         for (rim, _) in &rims {
             inside ^= rim.above(&pocket, s)?;
@@ -935,7 +954,7 @@ fn section_order(
             return None;
         }
         for (i, other) in patches.iter().enumerate() {
-            other.disjoint(&pocket, s, i == 0 && outer_turn.is_none())?;
+            other.disjoint(&pocket, s, i == 0 && outer_turn.is_none(), &mut remaining)?;
         }
         patches.push(pocket);
     }
