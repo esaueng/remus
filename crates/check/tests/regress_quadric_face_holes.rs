@@ -881,6 +881,7 @@ fn fragmented_sections_keep_their_order_after_rotation_and_splitting() {
         (cylinder(), 0.7, 0., 1., false, 0., 16, 0_f64),
         (cylinder(), 3.2, 0., 1., true, 0., 16, 0_f64),
         (moved, 0., 0., 0.8, true, 0., 16, 0_f64),
+        (tilted.clone(), 3.2, 0., 0.2, true, 0., 16, 0_f64),
         (tilted.clone(), 0.7, 0., 4., true, 0., 3, 0_f64),
         (tilted.clone(), 0.7, 0., 4., true, 0., 16, 0_f64),
         (tilted.clone(), 0., 0., 4., false, -1e-4, 16, 0_f64),
@@ -937,19 +938,174 @@ fn fragmented_sections_keep_their_order_after_rotation_and_splitting() {
 #[test]
 fn split_ruling_on_a_tilted_wall_cancels() {
     let s = CylindricalSurface::new(Point3::new(0., 0., 0.), Vec3::new(1., 2., 3.), R).unwrap();
-    let mut t = Topology::new();
-    let f = perforated_wall(&mut t, &s, 16);
-    let mut holes = t.face(f).unwrap().inner_wires().to_vec();
-    let outer = section_wire(&mut t, &s, (0., 0.), 0., false, true);
-    holes.push(section_wire(&mut t, &s, (10., 0.), 0., false, false));
-    let [a, m, b] = [0., 4., 10.].map(|v| t.add_vertex(Vertex::new(s.evaluate(0.3, v), TOL)));
-    let p = t.add_edge(Edge::new(a, m, EdgeCurve::Line));
-    let q = t.add_edge(Edge::new(m, b, EdgeCurve::Line));
-    let uses = [(p, true), (q, true), (q, false), (p, false)].map(|(e, f)| OrientedEdge::new(e, f));
-    holes.push(t.add_wire(Wire::new(uses.to_vec(), true).unwrap()));
-    let wall = t.add_face(Face::new(outer, holes, FaceSurface::Cylinder(s)));
-    let c = integrate_face(&t, wall, 8).unwrap();
-    let area = R * (TAU * 10. - 4.);
-    assert_close(c.area, area, area, "tilted seam area");
-    assert_close(c.volume, R * area / 3., area, "tilted seam volume");
+    for shift in [0., 4e-10] {
+        let mut t = Topology::new();
+        let f = perforated_wall(&mut t, &s, 16);
+        let mut holes = t.face(f).unwrap().inner_wires().to_vec();
+        let outer = section_wire(&mut t, &s, (0., 0.), 0., false, true);
+        holes.push(section_wire(&mut t, &s, (10., 0.), 0., false, false));
+        let [a, m, b] = [0., 4., 10.]
+            .map(|v| t.add_vertex(Vertex::new(s.evaluate(0.3 + shift * v / (10. * R), v), TOL)));
+        let p = t.add_edge(Edge::new(a, m, EdgeCurve::Line));
+        let q = t.add_edge(Edge::new(m, b, EdgeCurve::Line));
+        let uses =
+            [(p, true), (q, true), (q, false), (p, false)].map(|(e, f)| OrientedEdge::new(e, f));
+        holes.push(t.add_wire(Wire::new(uses.to_vec(), true).unwrap()));
+        let wall = t.add_face(Face::new(outer, holes, FaceSurface::Cylinder(s.clone())));
+        let c = integrate_face(&t, wall, 8).unwrap();
+        let area = R * (TAU * 10. - 4.);
+        assert_close(c.area, area, area, "tilted seam area");
+        assert_close(c.volume, R * area / 3., area, "tilted seam volume");
+    }
+}
+
+#[test]
+fn fragmented_rim_order_is_independent_of_arc_parameters() {
+    use remus_math::curves::Ellipse3D;
+    use std::f64::consts::PI;
+
+    let s = cylinder();
+    let (x, z) = (s.x_axis(), s.axis());
+    let q = 0.01_f64;
+    for gap in [-1e-5, -1e-9, 0., 1e-6] {
+        let h = 4. + gap;
+        let major = x * R - z * 4.;
+        let ellipse = |d| {
+            Ellipse3D::new_with_ref(s.origin() + z * h, z + x * (4. / R), major.length(), R, d)
+                .unwrap()
+        };
+        let e = ellipse(major);
+        // The same upper section, cut away from its minimum. The second
+        // half can have a different parameter origin or run backwards.
+        for (other, lo, hi, forward, whole) in [
+            (e.clone(), q, (q + TAU).next_up(), false, true),
+            (e.clone(), q, (q + TAU).next_down(), false, true),
+            (e.clone(), (q + PI).next_up(), q + TAU, false, false),
+            (e.clone(), q + PI + 1e-9, q + TAU, false, false),
+            (ellipse(-major), q, q + PI, false, false),
+            (e.reversed(), -q, PI - q, true, false),
+        ] {
+            let mut t = Topology::new();
+            let outer = ring_wire(&mut t, 0., true);
+            let a = t.add_vertex(Vertex::new(e.evaluate(q), TOL));
+            let mut uses = Vec::new();
+            let b = if whole {
+                a
+            } else {
+                let b = t.add_vertex(Vertex::new(e.evaluate(q + PI), TOL));
+                let mut first = Edge::new(a, b, EdgeCurve::Ellipse(e.clone()));
+                first.set_trim(Some((q, q + PI)));
+                uses.push(OrientedEdge::new(t.add_edge(first), false));
+                b
+            };
+            let (from, to) = if forward { (a, b) } else { (b, a) };
+            // Integrate the stored arcs, including a sub-tolerance
+            // junction gap. Snapping this gap would change the area.
+            let integral = |e: &Ellipse3D, a: f64, b: f64| {
+                h * (b - a) + e.semi_major() * e.u_axis().dot(z) * (b.sin() - a.sin())
+            };
+            let mut band = integral(&other, lo, hi);
+            if !whole {
+                band += integral(&e, q, q + PI);
+            }
+            let mut arc = Edge::new(from, to, EdgeCurve::Ellipse(other));
+            arc.set_trim(Some((lo, hi)));
+            uses.push(OrientedEdge::new(t.add_edge(arc), forward));
+            let mut holes = vec![t.add_wire(Wire::new(uses, true).unwrap())];
+            for i in 0..16 {
+                let v = 0.5 + f64::from(i) * 0.3;
+                holes.push(uv_rect_wire(&mut t, &s, (2.6, 3.6), (v, v + 0.25), false));
+            }
+            let wall = t.add_face(Face::new(outer, holes, FaceSurface::Cylinder(s.clone())));
+            let c = integrate_face(&t, wall, 8);
+            let area = integrate_face_area(&t, wall, 8);
+            if gap < 0. {
+                assert!(c.is_err() && area.is_err(), "crossing {gap} on {lo}..{hi}");
+            } else {
+                let expected = R * (band - 4.);
+                assert_close(area.unwrap(), expected, 1., "rim area");
+                assert_close(c.unwrap().volume, R * expected / 3., 1., "rim flux");
+            }
+        }
+    }
+}
+
+#[test]
+fn fragmented_wall_checks_each_band_for_crossings() {
+    let s = cylinder();
+    for gap in [-1e-5, 1e-5] {
+        let mut t = Topology::new();
+        let outer = ring_wire(&mut t, 0., true);
+        let mut holes = vec![
+            section_wire(&mut t, &s, (4. + gap, 4.), 0., true, false),
+            ring_wire(&mut t, 10., true),
+            ring_wire(&mut t, 12., false),
+        ];
+        for i in 0..16 {
+            let v = 0.5 + f64::from(i) * 0.3;
+            holes.push(uv_rect_wire(&mut t, &s, (2.6, 3.6), (v, v + 0.25), false));
+        }
+        let wall = t.add_face(Face::new(outer, holes, FaceSurface::Cylinder(s.clone())));
+        let c = integrate_face(&t, wall, 8);
+        let area = integrate_face_area(&t, wall, 8);
+        if gap < 0. {
+            assert!(c.is_err() && area.is_err());
+        } else {
+            let expected = R * (TAU * (6. + gap) - 4.);
+            assert_close(area.unwrap(), expected, expected, "two bands");
+            assert_close(c.unwrap().volume, R * expected / 3., expected, "two bands");
+        }
+    }
+}
+
+#[test]
+fn tilted_plane_section_can_touch_a_ring_away_from_the_origin() {
+    use remus_math::analytic_intersection::{
+        AnalyticSurface, ExactIntersectionCurve, exact_plane_analytic,
+    };
+    let s = CylindricalSurface::new(Point3::new(0., 0., 0.), Vec3::new(1., 2., 3.), R).unwrap();
+    let phi = 0.7;
+    let normal = (s.axis() + s.normal(phi, 0.) * (4. / R))
+        .normalize()
+        .unwrap();
+    for gap in [0., -1e-6] {
+        let mut t = Topology::new();
+        let outer = section_wire(&mut t, &s, (2., 0.), phi, true, true);
+        // The plane has height 6 + gap - 4 cos(u-phi).
+        let d = normal.dot(s.axis() * (6. + gap));
+        let curves = exact_plane_analytic(AnalyticSurface::Cylinder(&s), normal, d).unwrap();
+        let ExactIntersectionCurve::Ellipse(e) = &curves[0] else {
+            panic!("expected ellipse")
+        };
+        let v = t.add_vertex(Vertex::new(e.evaluate(0.01), TOL));
+        let mut edge = Edge::new(v, v, EdgeCurve::Ellipse(e.clone()));
+        edge.set_trim(Some((0.01, 0.01 + TAU)));
+        let rim = OrientedEdge::new(t.add_edge(edge), false);
+        let mut holes = vec![t.add_wire(Wire::new(vec![rim], true).unwrap())];
+        for i in 0..16 {
+            let v = 2.5 + f64::from(i) * 0.3;
+            holes.push(uv_rect_wire(
+                &mut t,
+                &s,
+                (phi + 2.6, phi + 3.6),
+                (v, v + 0.25),
+                false,
+            ));
+        }
+        let wall = t.add_face(Face::new(outer, holes, FaceSurface::Cylinder(s.clone())));
+        let c = integrate_face(&t, wall, 8);
+        let area = integrate_face_area(&t, wall, 8);
+        if gap < 0. {
+            assert!(c.is_err() && area.is_err());
+        } else {
+            let expected = R * (4. * TAU - 4.);
+            assert_close(area.unwrap(), expected, expected, "plane section area");
+            assert_close(
+                c.unwrap().volume,
+                R * expected / 3.,
+                expected,
+                "plane section flux",
+            );
+        }
+    }
 }
