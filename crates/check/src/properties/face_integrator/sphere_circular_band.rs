@@ -6,6 +6,7 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
+use remus_math::curves::Circle3D;
 use remus_math::quadrature::gauss_legendre_points;
 use remus_math::surfaces::SphericalSurface;
 use remus_math::vec::{Point3, Vec3};
@@ -383,16 +384,55 @@ impl Band {
 
 /// A directed circle arc on the unit sphere. Increasing angle about `axis`
 /// keeps the face to the left. Splits of one arc may change the seam.
-struct Arc {
-    axis: Vec3,
-    height: f64,
-    radial: f64,
-    start: Vec3,
-    sweep: f64,
+pub(super) struct Arc {
+    pub(super) axis: Vec3,
+    pub(super) height: f64,
+    pub(super) radial: f64,
+    pub(super) start: Vec3,
+    pub(super) sweep: f64,
 }
 
 impl Arc {
-    fn point(&self, angle: f64) -> Vec3 {
+    /// The circle run from parameter `a` to `b`, `None` where any part of
+    /// it departs from the sphere by more than `roundoff` radii.
+    pub(super) fn read(
+        c: &Circle3D,
+        (a, b): (f64, f64),
+        sphere: &SphericalSurface,
+        roundoff: f64,
+    ) -> Option<Self> {
+        let scale = sphere.radius().recip();
+        let (u, v) = (c.u_axis(), c.v_axis());
+        let axis = u.cross(v).normalize().ok()? * (b - a).signum();
+        let centre = (c.center() - sphere.center()) * scale;
+        // Recover the larger coordinate from the smaller one. Close to a
+        // pole one ulp in the axial offset can exceed the entire join
+        // budget after conversion to a small radius. Check the adjustment
+        // against the stored circle in the original length scale below.
+        let axial = centre.dot(axis);
+        let rho = c.radius() * scale;
+        let (height, radial) = if axial.abs() > FRAC_1_SQRT_2 {
+            (((1.0 - rho) * (1.0 + rho)).sqrt().copysign(axial), rho)
+        } else {
+            (axial, ((1.0 - axial) * (1.0 + axial)).sqrt())
+        };
+        let frame_error = (u.dot(u) - 1.0).abs() + (v.dot(v) - 1.0).abs() + 2.0 * u.dot(v).abs();
+        let departure = centre.cross(axis).length() + (radial - rho).abs() + (height - axial).abs();
+        if !(radial > 0.0 && frame_error <= 64.0 * f64::EPSILON && departure <= roundoff) {
+            return None;
+        }
+        let (s, c) = a.sin_cos();
+        let arc = Self {
+            axis,
+            height,
+            radial,
+            start: (u * c + v * s).normalize().ok()?,
+            sweep: (b - a).abs(),
+        };
+        (arc.sweep.is_finite() && arc.sweep > 0.0).then_some(arc)
+    }
+
+    pub(super) fn point(&self, angle: f64) -> Vec3 {
         let (s, c) = angle.sin_cos();
         self.axis * self.height + (self.start * c + self.axis.cross(self.start) * s) * self.radial
     }
@@ -415,6 +455,29 @@ impl Arc {
     fn full(&self) -> bool {
         (self.sweep - TAU).abs() <= 128.0 * f64::EPSILON * TAU
     }
+
+    /// Quadrature points along the arc, each with its conormal toward the
+    /// face times the arc length it stands for. The moments' integrands are
+    /// trigonometric polynomials through harmonic four. On at most
+    /// π/2 the order-12 Gauss remainder for each mode is below 1e-18.
+    fn samples(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        let pieces = (self.sweep / (PI * 0.5)).ceil() as usize;
+        let half = 0.5 * self.sweep / pieces as f64;
+        (0..pieces).flat_map(move |piece| {
+            gauss_legendre_points(12).iter().map(move |g| {
+                let n = self.point((2.0 * piece as f64 + 1.0 + g.x) * half);
+                (n, (self.axis - n * self.height) * (g.w * half))
+            })
+        })
+    }
+}
+
+/// The rounding of a sphere's stored placement, in units of its radius: at
+/// least 32 roundings, also where `f64::EPSILON * radius` underflows.
+pub(super) fn placement_roundoff(sphere: &SphericalSurface) -> f64 {
+    let radius = sphere.radius();
+    let placement = sphere.center().0.iter().fold(radius, |m, x| m.max(x.abs()));
+    (32.0 * f64::EPSILON * (placement / radius)).min(1e-10)
 }
 
 /// Read at most four contiguous circle runs. Check the actual evaluation
@@ -444,36 +507,7 @@ fn arcs(
         };
         let (a, b) = edge.strict_domain().ok()?;
         let (a, b) = if oe.is_forward() { (a, b) } else { (b, a) };
-        let (u, v) = (c.u_axis(), c.v_axis());
-        let axis = u.cross(v).normalize().ok()? * (b - a).signum();
-        let centre = (c.center() - sphere.center()) * scale;
-        // Recover the larger coordinate from the smaller one. Close to a
-        // pole one ulp in the axial offset can exceed the entire join
-        // budget after conversion to a small radius. Check the adjustment
-        // against the stored circle in the original length scale below.
-        let axial = centre.dot(axis);
-        let rho = c.radius() * scale;
-        let (height, radial) = if axial.abs() > FRAC_1_SQRT_2 {
-            (((1.0 - rho) * (1.0 + rho)).sqrt().copysign(axial), rho)
-        } else {
-            (axial, ((1.0 - axial) * (1.0 + axial)).sqrt())
-        };
-        let frame_error = (u.dot(u) - 1.0).abs() + (v.dot(v) - 1.0).abs() + 2.0 * u.dot(v).abs();
-        let departure = centre.cross(axis).length() + (radial - rho).abs() + (height - axial).abs();
-        if !(radial > 0.0 && frame_error <= 64.0 * f64::EPSILON && departure <= roundoff) {
-            return None;
-        }
-        let (s, c) = a.sin_cos();
-        let arc = Arc {
-            axis,
-            height,
-            radial,
-            start: (u * c + v * s).normalize().ok()?,
-            sweep: (b - a).abs(),
-        };
-        if !arc.sweep.is_finite() || arc.sweep <= 0.0 {
-            return None;
-        }
+        let arc = Arc::read(c, (a, b), sphere, roundoff)?;
         for (t, id) in [
             (0.0, oe.oriented_start(edge)),
             (arc.sweep, oe.oriented_end(edge)),
@@ -602,10 +636,7 @@ fn circular_domain(
     face: &Face,
     sphere: &SphericalSurface,
 ) -> Option<(Vec<Arc>, f64)> {
-    let radius = sphere.radius();
-    let placement = sphere.center().0.iter().fold(radius, |m, x| m.max(x.abs()));
-    // At least 32 roundings, also where `f64::EPSILON * radius` underflows.
-    let roundoff = (32.0 * f64::EPSILON * (placement / radius)).min(1e-10);
+    let roundoff = placement_roundoff(sphere);
     rounded_domain(topo, face, sphere, roundoff)
         .or_else(|| misfit_corner(topo, face, sphere, roundoff))
 }
@@ -752,50 +783,65 @@ pub(super) fn circular_patch(
     area_only: bool,
 ) -> Option<FaceContribution> {
     let (boundary, area) = circular_domain(topo, face, sphere)?;
+    if area_only {
+        let acc = Accumulator {
+            area: area * sphere.radius() * sphere.radius(),
+            ..Accumulator::default()
+        };
+        return Some(acc.finish(sign));
+    }
+    let moments = boundary_moments(boundary.iter().flat_map(Arc::samples), area);
+    let flux = if boundary.iter().all(Arc::full) {
+        // Each complete rim contributes its signed projected disk.
+        boundary.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, rim| {
+            sum + rim.axis * (PI * (rim.radial * sphere.radius()).powi(2))
+        })
+    } else {
+        moments[0][0] * (sphere.radius() * sphere.radius())
+    };
+    rule.record_flux(flux * sign);
+    Some(patch_terms(sphere, rule, area, flux, &moments).finish(sign))
+}
+
+/// A patch's terms about the caller's reference, from its solid angle, its
+/// vector area and the unit-sphere integrals of [`boundary_moments`].
+pub(super) fn patch_terms(
+    sphere: &SphericalSurface,
+    rule: IntegrationRule<'_>,
+    area: f64,
+    flux: Vec3,
+    moments: &[[Vec3; 4]; 3],
+) -> Accumulator {
     let radius = sphere.radius();
     let mut acc = Accumulator {
         area: area * radius * radius,
         ..Accumulator::default()
     };
-    if !area_only {
-        let offset = sphere.center() - rule.reference;
-        let moments = boundary_moments(&boundary, area);
-        let flux = if boundary.iter().all(Arc::full) {
-            // Each complete rim contributes its signed projected disk.
-            boundary.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, rim| {
-                sum + rim.axis * (PI * (rim.radial * radius).powi(2))
-            })
-        } else {
-            moments[0][0] * (radius * radius)
+    let offset = sphere.center() - rule.reference;
+    acc.vol = radius.mul_add(acc.area, offset.dot(flux)) / 3.0;
+    if rule.moments == MomentRequest::Full {
+        let centroid = offset * acc.area + flux * radius;
+        [acc.cx, acc.cy, acc.cz] = centroid.0;
+        // Same divergence primitives as accumulate_normal, expanded
+        // about the sphere centre: p_i = offset_i + R n_i.
+        let first = |i: usize| {
+            let [m1, m2, m3, _] = moments[i].map(|m| m.0[i]);
+            let x = offset.0[i];
+            (x * x * m1 + 2.0 * x * radius * m2 + radius * radius * m3) * radius * radius * 0.5
         };
-        acc.vol = radius.mul_add(acc.area, offset.dot(flux)) / 3.0;
-        rule.record_flux(flux * sign);
-        if rule.moments == MomentRequest::Full {
-            let centroid = offset * acc.area + flux * radius;
-            [acc.cx, acc.cy, acc.cz] = centroid.0;
-            // Same divergence primitives as accumulate_normal, expanded
-            // about the sphere centre: p_i = offset_i + R n_i.
-            let first = |i: usize| {
-                let [m1, m2, m3, _] = moments[i].map(|m| m.0[i]);
-                let x = offset.0[i];
-                (x * x * m1 + 2.0 * x * radius * m2 + radius * radius * m3) * radius * radius * 0.5
-            };
-            let second = |i: usize, j: usize| {
-                let [_, m2, m3, m4] = moments[i].map(|m| m.0[j]);
-                let x = offset.0[i];
-                offset.0[j] * first(i)
-                    + (x * x * m2 + 2.0 * x * radius * m3 + radius * radius * m4)
-                        * radius.powi(3)
-                        * 0.5
-            };
-            [acc.mx, acc.my, acc.mz] = [0, 1, 2].map(first);
-            [acc.qxx, acc.qyy, acc.qzz] = [0, 1, 2].map(|i| second(i, i) * (2.0 / 3.0));
-            acc.qxy = second(0, 1);
-            acc.qxz = second(0, 2);
-            acc.qyz = second(1, 2);
-        }
+        let second = |i: usize, j: usize| {
+            let [_, m2, m3, m4] = moments[i].map(|m| m.0[j]);
+            let x = offset.0[i];
+            offset.0[j] * first(i)
+                + (x * x * m2 + 2.0 * x * radius * m3 + radius * radius * m4) * radius.powi(3) * 0.5
+        };
+        [acc.mx, acc.my, acc.mz] = [0, 1, 2].map(first);
+        [acc.qxx, acc.qyy, acc.qzz] = [0, 1, 2].map(|i| second(i, i) * (2.0 / 3.0));
+        acc.qxy = second(0, 1);
+        acc.qxz = second(0, 2);
+        acc.qyz = second(1, 2);
     }
-    Some(acc.finish(sign))
+    acc
 }
 
 /// Solid angle on the unit sphere of the outer rim's cap less the cap
@@ -839,29 +885,14 @@ fn cap_difference(outer: &Arc, rim: &Arc, roundoff: f64) -> Option<(f64, f64)> {
 /// degree d, Δ_S f = Δ f − d(d+1) f. Integrate on the sphere patch and
 /// replace Δ_S f by its boundary derivative in the outward conormal
 /// dn × n. The remaining Euclidean Laplacian lowers the degree by two.
-fn boundary_moments(boundary: &[Arc], area: f64) -> [[Vec3; 4]; 3] {
-    let mut m = [[Vec3::new(0.0, 0.0, 0.0); 4]; 3];
-    for arc in boundary {
-        // Trigonometric polynomials through harmonic four. On at most
-        // π/2 the order-12 Gauss remainder for each mode is below 1e-18.
-        let pieces = (arc.sweep / (PI * 0.5)).ceil() as usize;
-        let half = 0.5 * arc.sweep / pieces as f64;
-        for piece in 0..pieces {
-            for g in gauss_legendre_points(12) {
-                let n = arc.point((2.0 * piece as f64 + 1.0 + g.x) * half);
-                // Negative outward conormal, including arc length.
-                let w = (arc.axis - n * arc.height) * (g.w * half);
-                for (i, row) in m.iter_mut().enumerate() {
-                    let x = n.0[i];
-                    let d = n * w.0[i];
-                    row[0] += w;
-                    row[1] += w * x + d;
-                    row[2] += (w * x + d * 2.0) * x;
-                    row[3] += (w * x + d * 3.0) * (x * x);
-                }
-            }
-        }
-    }
+///
+/// `samples` are points of the boundary with their negative outward
+/// conormals, arc length included (see [`Arc::samples`]).
+pub(super) fn boundary_moments(
+    samples: impl Iterator<Item = (Vec3, Vec3)>,
+    area: f64,
+) -> [[Vec3; 4]; 3] {
+    let mut m = conormal_sums(samples);
     // Δ(n_i^k n_j) = k(k−1) n_i^(k−2) n_j + 2k δ_ij n_i^(k−1).
     for (i, row) in m.iter_mut().enumerate() {
         row[0] = row[0] * 0.5;
@@ -871,6 +902,22 @@ fn boundary_moments(boundary: &[Arc], area: f64) -> [[Vec3; 4]; 3] {
         row[2] = (row[2] + row[0] * 2.0) * (1.0 / 12.0);
         row[3].0[i] += 6.0 * row[1].0[i];
         row[3] = (row[3] + row[1] * 6.0) * (1.0 / 20.0);
+    }
+    m
+}
+
+/// The boundary integrals of [`boundary_moments`], before the Laplacians.
+pub(super) fn conormal_sums(samples: impl Iterator<Item = (Vec3, Vec3)>) -> [[Vec3; 4]; 3] {
+    let mut m = [[Vec3::new(0.0, 0.0, 0.0); 4]; 3];
+    for (n, w) in samples {
+        for (i, row) in m.iter_mut().enumerate() {
+            let x = n.0[i];
+            let d = n * w.0[i];
+            row[0] += w;
+            row[1] += w * x + d;
+            row[2] += (w * x + d * 2.0) * x;
+            row[3] += (w * x + d * 3.0) * (x * x);
+        }
     }
     m
 }

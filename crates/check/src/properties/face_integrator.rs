@@ -82,6 +82,7 @@ mod prepared_trims;
 mod seamless_wrap_tests;
 mod smooth_trim;
 mod sphere_circular_band;
+mod sphere_green;
 mod sphere_iso_trim;
 mod sphere_latitude;
 mod torus_band_rims;
@@ -891,13 +892,17 @@ pub fn integrate_face_area(
     Ok(integrate_face_impl(true, topo, face_id, rule)?.area)
 }
 
-/// Whether `face` is a cylinder or cone face with a fitted (NURBS) trim: the
-/// faces whose moment readings take their boundary (`cylinder_green`,
-/// `cone_green`) where a sampled or flux-collecting reading chords the trim.
+/// Whether `face` is a cylinder or cone face with a fitted (NURBS) trim, or a
+/// sphere face with a trim read at its projection: the faces whose moment
+/// readings take their boundary (`cylinder_green`, `cone_green`,
+/// `sphere_green`) with a certificate, where a sampled reading chords the trim.
 /// Unreadable wires and edges answer `false`; the integrator reports them.
 pub(crate) fn has_fitted_curved_trim(face: &Face, topo: &Topology) -> bool {
     if matches!(face.surface(), FaceSurface::Torus(_)) {
         return torus_green::has_oval_trim(topo, face);
+    }
+    if let FaceSurface::Sphere(sphere) = face.surface() {
+        return sphere_green::has_fitted_trim(topo, face, sphere);
     }
     if !matches!(
         face.surface(),
@@ -1207,6 +1212,12 @@ fn integrate_face_impl(
                         if face.is_reversed() { -1.0 } else { 1.0 },
                         area_only,
                     )
+                {
+                    return Ok(exact);
+                }
+                if partition_samples.is_none()
+                    && let Some(exact) =
+                        sphere_boundary_reading(topo, face_id, sphere, rule, false)?
                 {
                     return Ok(exact);
                 }
@@ -1672,126 +1683,20 @@ fn integrate_face_impl(
             {
                 return Ok(exact);
             }
-            let mut framed = None;
-            for oriented in topo.wire(face.outer_wire())?.edges() {
-                let (center, axis, radius) = match topo.edge(oriented.edge())?.curve() {
-                    EdgeCurve::Circle(c) => (c.center(), c.normal(), c.radius()),
-                    EdgeCurve::Ellipse(c)
-                        if (c.semi_major() - c.semi_minor()).abs() <= s.radius() * 1e-10 =>
-                    {
-                        (c.center(), c.normal(), c.semi_major())
-                    }
-                    _ => continue,
-                };
-                if (center - s.center()).length() <= s.radius() * 1e-10
-                    && (radius - s.radius()).abs() <= s.radius() * 1e-10
-                {
-                    framed = Some(remus_math::surfaces::SphericalSurface::with_axis(
-                        s.center(),
-                        s.radius(),
-                        axis,
-                    )?);
-                    break;
-                }
-            }
-            if framed.is_none()
-                && topo.wire(face.outer_wire())?.edges().iter().all(|oe| {
-                    topo.edge(oe.edge())
-                        .is_ok_and(|edge| matches!(edge.curve(), EdgeCurve::Line))
-                })
+            if let Some(exact) =
+                sphere_boundary_reading(topo, face_id, s, rule, partition_samples.is_none())?
             {
-                let mut points = Vec::new();
-                for oe in topo.wire(face.outer_wire())?.edges() {
-                    let edge = topo.edge(oe.edge())?;
-                    points.push(topo.vertex(oe.oriented_start(edge))?.point() - s.center());
-                }
-                let mut axis = Vec3::new(0.0, 0.0, 0.0);
-                for i in 0..points.len() {
-                    axis += points[i].cross(points[(i + 1) % points.len()]);
-                }
-                if let Ok(axis) = axis.normalize()
-                    && points.iter().all(|p| p.dot(axis).abs() < s.radius() * 1e-9)
-                {
-                    framed = Some(remus_math::surfaces::SphericalSurface::with_axis(
-                        s.center(),
-                        s.radius(),
-                        axis,
-                    )?);
-                }
+                return Ok(exact);
             }
-            let s = framed.as_ref().unwrap_or(s);
-            let full = (
-                (0.0, std::f64::consts::TAU),
-                (-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2),
-            );
-            let ((u_range, v_range), outline) = face_uv_bounds_with_outline(
-                topo,
-                face_id,
-                &|p| s.project_point(p),
-                true,
-                false,
-                full,
-                partition_samples
-                    .as_ref()
-                    .map(|samples| (samples.outer.as_slice(), samples.outer_junctions.as_slice())),
-                None,
-            )?;
-            let (mut uv, align_polar_pockets) = build_face_uv_with_holes(
-                topo,
-                face_id,
-                &|p| s.project_point(p),
-                outline,
-                true,
-                false,
-                WrappingHoles::Polar,
-                partition_samples
-                    .as_ref()
-                    .map(|samples| samples.holes.as_slice()),
-                None,
-            )?;
-            let winding = uv.boundary.u_winding();
-            let (lo, hi) = uv.boundary.v_extent();
-            if winding.abs() >= std::f64::consts::TAU - WRAP_EPS && hi - lo > 1e-9 {
-                let u_bounds = uv.boundary.close_to_pole(winding, false)?;
-                uv.u_periodic = align_polar_pockets;
-                if align_polar_pockets {
-                    uv.align_pockets_u(u_bounds);
-                }
-                return by_area_mode!(
-                    area_only,
-                    AREA_ONLY,
-                    integrate_parametric::<_, AREA_ONLY>(
-                        s,
-                        u_bounds,
-                        full.1,
-                        rule,
-                        sign,
-                        &UvTrim::boundary_of(&uv),
-                        PatchScale::ANGULAR,
-                    )
-                );
-            }
-            if winding.abs() >= std::f64::consts::TAU - WRAP_EPS && align_polar_pockets {
-                let u_min = uv
-                    .boundary
-                    .points
-                    .iter()
-                    .map(|p| p.x())
-                    .fold(f64::INFINITY, f64::min);
-                uv.align_pockets_u((u_min, u_min + std::f64::consts::TAU));
-            }
-            by_area_mode!(
+            let framed = sphere_polar_frame(topo, face, s)?;
+            integrate_sphere_trim(
                 area_only,
-                AREA_ONLY,
-                integrate_with_trimming::<_, AREA_ONLY>(
-                    s,
-                    u_range,
-                    v_range,
-                    rule,
-                    sign,
-                    &uv,
-                    PatchScale::ANGULAR,
-                )
+                topo,
+                face_id,
+                framed.as_ref().unwrap_or(s),
+                rule,
+                sign,
+                partition_samples.as_ref(),
             )
         }
         FaceSurface::Torus(s) => {
@@ -2726,6 +2631,170 @@ fn trim_point_budget(
         }
     }
     Ok(MAX_TRIM_POINTS - trim_points)
+}
+
+/// The sphere in the polar frame its sampled trim is read in: about the axis
+/// of a great circle of the outer wire, `None` for the stored frame.
+fn sphere_polar_frame(
+    topo: &Topology,
+    face: &Face,
+    s: &remus_math::surfaces::SphericalSurface,
+) -> Result<Option<remus_math::surfaces::SphericalSurface>, CheckError> {
+    let mut framed = None;
+    for oriented in topo.wire(face.outer_wire())?.edges() {
+        let (center, axis, radius) = match topo.edge(oriented.edge())?.curve() {
+            EdgeCurve::Circle(c) => (c.center(), c.normal(), c.radius()),
+            EdgeCurve::Ellipse(c)
+                if (c.semi_major() - c.semi_minor()).abs() <= s.radius() * 1e-10 =>
+            {
+                (c.center(), c.normal(), c.semi_major())
+            }
+            _ => continue,
+        };
+        if (center - s.center()).length() <= s.radius() * 1e-10
+            && (radius - s.radius()).abs() <= s.radius() * 1e-10
+        {
+            framed = Some(remus_math::surfaces::SphericalSurface::with_axis(
+                s.center(),
+                s.radius(),
+                axis,
+            )?);
+            break;
+        }
+    }
+    if framed.is_none()
+        && topo.wire(face.outer_wire())?.edges().iter().all(|oe| {
+            topo.edge(oe.edge())
+                .is_ok_and(|edge| matches!(edge.curve(), EdgeCurve::Line))
+        })
+    {
+        let mut points = Vec::new();
+        for oe in topo.wire(face.outer_wire())?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            points.push(topo.vertex(oe.oriented_start(edge))?.point() - s.center());
+        }
+        let mut axis = Vec3::new(0.0, 0.0, 0.0);
+        for i in 0..points.len() {
+            axis += points[i].cross(points[(i + 1) % points.len()]);
+        }
+        if let Ok(axis) = axis.normalize()
+            && points.iter().all(|p| p.dot(axis).abs() < s.radius() * 1e-9)
+        {
+            framed = Some(remus_math::surfaces::SphericalSurface::with_axis(
+                s.center(),
+                s.radius(),
+                axis,
+            )?);
+        }
+    }
+    Ok(framed)
+}
+
+/// Integrate a sphere face over its sampled trim in `s`'s polar frame.
+/// `samples` replaces the outline read from the face's own edges.
+fn integrate_sphere_trim(
+    area_only: bool,
+    topo: &Topology,
+    face_id: FaceId,
+    s: &remus_math::surfaces::SphericalSurface,
+    rule: IntegrationRule<'_>,
+    sign: f64,
+    samples: Option<&sphere_latitude::PartitionSamples>,
+) -> Result<FaceContribution, CheckError> {
+    let full = (
+        (0.0, std::f64::consts::TAU),
+        (-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2),
+    );
+    let ((u_range, v_range), outline) = face_uv_bounds_with_outline(
+        topo,
+        face_id,
+        &|p| s.project_point(p),
+        true,
+        false,
+        full,
+        samples.map(|samples| (samples.outer.as_slice(), samples.outer_junctions.as_slice())),
+        None,
+    )?;
+    let (mut uv, align_polar_pockets) = build_face_uv_with_holes(
+        topo,
+        face_id,
+        &|p| s.project_point(p),
+        outline,
+        true,
+        false,
+        WrappingHoles::Polar,
+        samples.map(|samples| samples.holes.as_slice()),
+        None,
+    )?;
+    let winding = uv.boundary.u_winding();
+    let (lo, hi) = uv.boundary.v_extent();
+    if winding.abs() >= std::f64::consts::TAU - WRAP_EPS && hi - lo > 1e-9 {
+        let u_bounds = uv.boundary.close_to_pole(winding, false)?;
+        // The window starts at the outline's own cut. A pocket lies in it
+        // only once moved there, wherever its samples were unwrapped.
+        uv.u_periodic = !uv.pockets.is_empty();
+        uv.align_pockets_u(u_bounds);
+        return by_area_mode!(
+            area_only,
+            AREA_ONLY,
+            integrate_parametric::<_, AREA_ONLY>(
+                s,
+                u_bounds,
+                full.1,
+                rule,
+                sign,
+                &UvTrim::boundary_of(&uv),
+                PatchScale::ANGULAR,
+            )
+        );
+    }
+    if winding.abs() >= std::f64::consts::TAU - WRAP_EPS && align_polar_pockets {
+        let u_min = uv
+            .boundary
+            .points
+            .iter()
+            .map(|p| p.x())
+            .fold(f64::INFINITY, f64::min);
+        uv.align_pockets_u((u_min, u_min + std::f64::consts::TAU));
+    }
+    by_area_mode!(
+        area_only,
+        AREA_ONLY,
+        integrate_with_trimming::<_, AREA_ONLY>(
+            s,
+            u_range,
+            v_range,
+            rule,
+            sign,
+            &uv,
+            PatchScale::ANGULAR,
+        )
+    )
+}
+
+/// The sphere face's reading on its own boundary when it qualifies (see
+/// `sphere_green`). Explicit refinement requests keep the quadrature they
+/// ask for.
+fn sphere_boundary_reading(
+    topo: &Topology,
+    face_id: FaceId,
+    s: &remus_math::surfaces::SphericalSurface,
+    rule: IntegrationRule<'_>,
+    sampled: bool,
+) -> Result<Option<FaceContribution>, CheckError> {
+    if rule.requested_refinement().is_some() {
+        return Ok(None);
+    }
+    let face = topo.face(face_id)?;
+    let sign = if face.is_reversed() { -1.0 } else { 1.0 };
+    let framed = sphere_polar_frame(topo, face, s)?;
+    let frame = framed.as_ref().unwrap_or(s);
+    Ok(
+        sphere_green::integrate(topo, face_id, s, frame, rule, sign, sampled).map(|reading| {
+            rule.record_boundary_reading(reading.flux, reading.fitted);
+            reading.contribution
+        }),
+    )
 }
 
 /// Whether `wire`, projected onto `torus`, winds a whole period of either
@@ -3848,39 +3917,42 @@ impl UvLoop {
             })
     }
 
-    /// Close a winding sphere rim at its pole. Keep an outer rim's cut away
+    /// Close a winding sphere rim at its pole. Keep the rim's cut away
     /// from a longitude reversal so the closure cannot cross the outline.
     fn close_to_pole(&mut self, winding: f64, hole: bool) -> Result<(f64, f64), CheckError> {
         use std::f64::consts::{FRAC_PI_2, TAU};
 
-        if !hole {
-            let original = &self.points;
-            let mut suffix = vec![(f64::INFINITY, f64::NEG_INFINITY); original.len() + 1];
-            for (i, point) in original.iter().enumerate().rev() {
-                suffix[i] = (
-                    suffix[i + 1].0.min(point.x()),
-                    suffix[i + 1].1.max(point.x()),
-                );
-            }
-            let (mut prefix_min, mut prefix_max) = (f64::INFINITY, f64::NEG_INFINITY);
-            let cut = original
-                .iter()
-                .enumerate()
-                .find_map(|(i, point)| {
-                    let lo = suffix[i].0.min(prefix_min + winding);
-                    let hi = suffix[i].1.max(prefix_max + winding);
-                    if hi - lo <= TAU {
-                        return Some(i);
-                    }
-                    prefix_min = prefix_min.min(point.x());
-                    prefix_max = prefix_max.max(point.x());
-                    None
-                })
-                .ok_or_else(|| {
-                    CheckError::IntegrationFailed(
-                        "polar boundary cannot be represented in one longitude chart".into(),
-                    )
-                })?;
+        let original = &self.points;
+        let mut suffix = vec![(f64::INFINITY, f64::NEG_INFINITY); original.len() + 1];
+        for (i, point) in original.iter().enumerate().rev() {
+            suffix[i] = (
+                suffix[i + 1].0.min(point.x()),
+                suffix[i + 1].1.max(point.x()),
+            );
+        }
+        let (mut prefix_min, mut prefix_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        let cut = original
+            .iter()
+            .enumerate()
+            .find_map(|(i, point)| {
+                // The rim closes one turn on from its cut, so all of it must
+                // lie between the two: a fold past either would be left out.
+                let end = point.x() + winding;
+                let lo = suffix[i].0.min(prefix_min + winding).min(end);
+                let hi = suffix[i].1.max(prefix_max + winding).max(end);
+                if hi - lo <= TAU + 1e-9 {
+                    return Some(i);
+                }
+                prefix_min = prefix_min.min(point.x());
+                prefix_max = prefix_max.max(point.x());
+                None
+            })
+            .ok_or_else(|| {
+                CheckError::IntegrationFailed(
+                    "polar boundary cannot be represented in one longitude chart".into(),
+                )
+            })?;
+        if cut > 0 || !hole {
             let mut points = std::mem::take(&mut self.points);
             points.rotate_left(cut);
             let mut rim = Self::new(points, true, false);
@@ -4628,9 +4700,9 @@ fn build_face_uv_with_holes(
                     } else {
                         loop_.close_to_pole(winding, true)?;
                         pockets.push(loop_);
-                        // A former latitude candidate needs its own seam
-                        // aligned so the newly retained pocket covers a turn.
-                        align_polar_pockets |= hi - lo <= 1e-6;
+                        // Its seam is its own, and it must cover the
+                        // whole turn of the integration window.
+                        align_polar_pockets = true;
                     }
                 }
                 WrappingHoles::Ignore => {}
