@@ -8,6 +8,16 @@ repository. The
 
 ## Unreleased
 
+* Native intersections now recognize an empty result when a planar solid
+  supports a complete pointed cone along a generator. A rotated pair could
+  previously fail shell assembly. The check uses the apex, the entire base
+  disk and all vertices of the planar solid, subject to the existing
+  rounding limits. Region and history calls report `EmptyResult` for this
+  contact without recording an operation. Where the generator cuts into
+  the solid by less than the linear tolerance, the bounding box margin
+  alone can no longer erase the overlap. The exact engine may still
+  refuse to build that thin wedge.
+
 * **Behavior change for boundary normals (`solid_boundary_normals`,
   `nearest_boundary_curvatures`).** A point within the linear tolerance
   (1e-7) of a sharp edge, or within the edge's tolerance where that is

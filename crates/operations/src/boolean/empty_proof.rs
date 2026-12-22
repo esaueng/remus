@@ -26,6 +26,9 @@
 //!
 //! Anything else keeps its refusal, and the certificates are native only, so
 //! the browser kernel refuses these as before.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod generator;
+
 use remus_algo::error::AlgoError;
 use remus_algo::gfa::SectionDropScope;
 use remus_math::tolerance::Tolerance;
