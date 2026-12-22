@@ -48,13 +48,18 @@ use crate::IoError;
 ///
 /// A patch is rebuilt only where its rounding stays inside the linear
 /// tolerance. Past that (a wall or an unused part of its curve some 3e7 mm
-/// off) it could carry its face no better than the one built.
+/// off) it could carry its face no better than the one built. It also stands
+/// where the swept curve or an edge of the face is of a degree past
+/// [`MOST_DEGREE`], which would take too long to read.
 pub(super) fn over_boundary(
     topo: &Topology,
     patch: &NurbsSurface,
     offset: Vec3,
     wires: impl IntoIterator<Item = WireId, IntoIter: Clone>,
 ) -> Result<Option<NurbsSurface>, IoError> {
+    if patch.degree_u() > MOST_DEGREE {
+        return Ok(None);
+    }
     let wires = wires.into_iter();
     let level = level_direction(patch, offset);
     let mut stretch = stretch_along(topo, patch, offset, level, wires.clone())?;
@@ -181,13 +186,14 @@ const MOST_STEPS_BACK: usize = 16;
 const MOST_TRIED: usize = 32;
 const MOST_LOOKED_AT: usize = 1 << 21;
 
-/// The highest degree of a curve read exactly, and the most spans of one read
+/// The highest degree of a curve read at all, and the most spans of one read
 /// between its control points. Finding a point takes the square of the degree.
 const MOST_DEGREE: usize = 25;
 const MOST_SPANS: usize = 128;
 
 /// How far the boundary `wires` reach along `direction` from `origin`, or
-/// `None` where an edge does not state the stretch it runs along.
+/// `None` where an edge does not state the stretch it runs along or is of a
+/// degree past [`MOST_DEGREE`].
 fn boundary_reach(
     topo: &Topology,
     wires: impl Iterator<Item = WireId>,
@@ -211,6 +217,9 @@ fn boundary_reach(
             let Ok((first, last)) = edge.strict_domain() else {
                 return Ok(None);
             };
+            if matches!(edge.curve(), EdgeCurve::NurbsCurve(rim) if rim.degree() > MOST_DEGREE) {
+                return Ok(None);
+            }
             let trim = (first.min(last), first.max(last));
             include_interior(&mut boundary, edge.curve(), trim, origin, direction, |t| {
                 edge.curve().evaluate_with_endpoints(t, start, end)
@@ -247,12 +256,8 @@ type Range = (f64, f64);
 
 impl OneWay {
     /// `None` for any other curve, one that runs along the sweep for a stretch
-    /// included, for one whose weights are too far apart to compute with, and
-    /// for one of a degree past [`MOST_DEGREE`].
+    /// included, and for one whose weights are too far apart to compute with.
     fn new(patch: &NurbsSurface, offset: Vec3, direction: Vec3, rounding: f64) -> Option<Self> {
-        if patch.degree_u() > MOST_DEGREE {
-            return None;
-        }
         let poles = patch.control_points();
         let origin = poles[0][0];
         let frame = Frame3::from_normal(origin, offset).ok()?;
@@ -409,26 +414,36 @@ impl OneWay {
 
     /// Points spread along each span of the curve, and its end: how far across
     /// and how high they lie. The control points of a curve of many spans,
-    /// which lie close by it, stand for them.
+    /// which lie close by it, stand for them. Either may step back by a
+    /// rounding: each counts as no less far across than the one before it, as
+    /// they are searched in that order.
     fn spread(&self) -> Vec<(f64, f64)> {
         let Rise { degree, knots, .. } = &self.advance;
         let last = self.advance.poles.len();
         let spans = knots[*degree..=last].windows(2);
         let spans: Vec<_> = spans.filter(|span| span[0] < span[1]).collect();
-        if spans.len() > MOST_SPANS {
+        let mut points: Vec<(f64, f64)> = if spans.len() > MOST_SPANS {
             let poles = self.advance.poles.iter().zip(&self.climb.poles);
-            return poles.map(|(across, high)| (across.0, high.0)).collect();
+            poles.map(|(across, high)| (across.0, high.0)).collect()
+        } else {
+            // A curve of many spans has little room to dip inside one.
+            let each = (2 * MOST_SPANS / spans.len()).clamp(2, 16);
+            let params = spans.iter().flat_map(|span| {
+                (0..each).map(move |i| {
+                    let part = i as f64 / each as f64;
+                    (1.0 - part).mul_add(span[0], part * span[1])
+                })
+            });
+            let at =
+                |u: f64| [&self.advance, &self.climb].map(|rise| rise.triangle(u).1[*degree].0);
+            params.chain([knots[last]]).map(|u| at(u).into()).collect()
+        };
+        let mut reached = f64::NEG_INFINITY;
+        for (across, _) in &mut points {
+            reached = reached.max(*across);
+            *across = reached;
         }
-        // A curve of many spans has little room to dip inside one.
-        let each = (2 * MOST_SPANS / spans.len()).clamp(2, 16);
-        let params = spans.iter().flat_map(|span| {
-            (0..each).map(move |i| {
-                let part = i as f64 / each as f64;
-                (1.0 - part).mul_add(span[0], part * span[1])
-            })
-        });
-        let at = |u: f64| [&self.advance, &self.climb].map(|rise| rise.triangle(u).1[*degree].0);
-        params.chain([knots[last]]).map(|u| at(u).into()).collect()
+        points
     }
 
     /// How low and how high the curve gets from `margin` before it passes
@@ -1071,13 +1086,18 @@ mod tests {
 
     /// The boundary of the wall over the curve's first 4 mm whose foot lies at
     /// `z = 0` and whose top is a parabola from 4 mm up to `peak` and back.
-    fn arched_wall(topo: &mut Topology, peak: f64) -> WireId {
+    fn arched_wall(topo: &mut Topology, degree: usize, peak: f64) -> WireId {
         let corners = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]]
             .map(|[x, z]| topo.add_vertex(Vertex::new(Point3::new(x, 0.0, z), 1e-7)));
-        let poles = [[4.0, 4.0], [2.0, 2.0 * peak - 4.0], [0.0, 4.0]];
-        let poles = poles.map(|[x, z]| Point3::new(x, 0.0, z)).to_vec();
-        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-        let rim = NurbsCurve::new(2, knots, poles, vec![1.0; 3]).unwrap();
+        let poles: Vec<_> = (0..=degree)
+            .map(|i| {
+                let rise = (i * (degree - i)) as f64 / (degree * (degree - 1)) as f64;
+                let z = (4.0 * (peak - 4.0)).mul_add(rise, 4.0);
+                Point3::new(4.0 * (degree - i) as f64 / degree as f64, 0.0, z)
+            })
+            .collect();
+        let knots = [0.0, 1.0].map(|end| vec![end; degree + 1]).concat();
+        let rim = NurbsCurve::new(degree, knots, poles, vec![1.0; degree + 1]).unwrap();
         let edges = (0..4).map(|i| {
             let curve = match i {
                 2 => EdgeCurve::NurbsCurve(rim.clone()),
@@ -1102,7 +1122,7 @@ mod tests {
         let patch = swept(1, &[1.0, 2.0], [0.0, 3.0], &poles, &[1.0; 4], up);
         for (peak, moved) in [(5.0, false), (5.1, true)] {
             let mut topo = Topology::new();
-            let wire = arched_wall(&mut topo, peak);
+            let wire = arched_wall(&mut topo, 2, peak);
             let patch = over_boundary(&topo, &patch, up, [wire]).unwrap();
             assert_eq!(patch.is_some(), moved, "{peak}");
             if let Some(patch) = patch {
@@ -1198,12 +1218,10 @@ mod tests {
             let patch = swept(degree, &inner, ends, &poles, &vec![1.0; count], up);
             let label = format!("degree {degree}, {spans} spans");
             let rebuilt = rebuilt_wall(&patch, up, 4.0, [0.0, 5.0]);
-            let Some(curve) = OneWay::new(&patch, up, up, 1e-12) else {
-                assert!(degree > MOST_DEGREE && rebuilt.is_none(), "{label}");
-                continue;
-            };
-            assert!(degree <= MOST_DEGREE, "{label}");
-            assert_carries_wall(&rebuilt.unwrap(), 1.0, 5.2, &label);
+            assert_eq!(rebuilt.is_some(), degree <= MOST_DEGREE, "{label}");
+            let Some(rebuilt) = rebuilt else { continue };
+            assert_carries_wall(&rebuilt, 1.0, 5.2, &label);
+            let curve = OneWay::new(&patch, up, up, 1e-12).unwrap();
             let spread = curve.spread();
             let ranked = spread.iter().map(|point| point.1);
             let poles = curve.climb.poles.iter().map(|pole| pole.0);
@@ -1211,6 +1229,63 @@ mod tests {
             assert_eq!(evaluated, spans <= MOST_SPANS, "{label}");
             assert!(!evaluated || spread.len() <= 2 * MOST_SPANS + 1, "{label}");
         }
+    }
+
+    /// The same for the curves of the face's own boundary: a wall over a
+    /// straight foot, its top a rim that peaks 0.1 mm past the patch.
+    #[test]
+    fn a_rim_of_a_high_degree_leaves_the_patch_as_built() {
+        let up = Vec3::new(0.0, 0.0, 5.0);
+        let patch = swept(1, &[], [0.0, 1.0], &segment(0.0), &[1.0; 2], up);
+        for degree in [2, MOST_DEGREE, MOST_DEGREE + 1, 4096] {
+            let mut topo = Topology::new();
+            let wire = arched_wall(&mut topo, degree, 5.1);
+            let rebuilt = over_boundary(&topo, &patch, up, [wire]).unwrap();
+            assert_eq!(rebuilt.is_some(), degree <= MOST_DEGREE, "degree {degree}");
+            if let Some(patch) = rebuilt {
+                let (low, high) = patch.domain_v();
+                assert!(low <= 0.0 && high * 5.0 >= 5.1, "v in [{low}, {high}]");
+            }
+        }
+    }
+
+    /// Control points two roundings back from the ones before them are out of
+    /// order. Searching them as they stand found some past the end of a
+    /// straight edge. On a side that leans by a few roundings only, the point
+    /// of its line there lies well past the edge, and showed that the patch
+    /// misses a wall it carries.
+    #[test]
+    fn points_picked_from_an_edge_lie_on_it() {
+        let back = |x: f64, by: u32| (0..by).fold(x, |x, _| x.next_down());
+        let mut poles: Vec<_> = (0..136)
+            .map(|i| Point3::new(4.0 * f64::from(i) / 135.0, 0.0, 0.0))
+            .collect();
+        for i in (5..131).step_by(2) {
+            poles[i] = Point3::new(back(poles[i - 1].x(), 2), 0.0, 0.0);
+        }
+        let inner: Vec<_> = (1..133).map(f64::from).collect();
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let weights = vec![1.0; poles.len()];
+        let patch = swept(3, &inner, [0.0, 133.0], &poles, &weights, up);
+        let curve = OneWay::new(&patch, up, up, 1e-12).unwrap();
+        let mut picked = 0;
+        for pole in &poles[4..131] {
+            for (short, lean) in (0..6).flat_map(|short| (1..6).map(move |lean| (short, lean))) {
+                let end = back(pole.x().next_up().next_up(), short);
+                let ends = [(back(end, lean), 0.0), (end, 1.0)].map(|(x, z)| Vec3::new(x, 0.0, z));
+                for (start, end) in [(ends[0], ends[1]), (ends[1], ends[0])] {
+                    let boundary = Reach {
+                        lines: vec![(start, end)],
+                        ..Reach::EMPTY
+                    };
+                    for arm in curve.standing_out(&boundary) {
+                        assert!((0.0..=1.0).contains(&arm.z()), "{arm:?} on {ends:?}");
+                        picked += 1;
+                    }
+                }
+            }
+        }
+        assert!(picked > 0);
     }
 
     /// Weights count by their ratios, however small they are. Too far apart
