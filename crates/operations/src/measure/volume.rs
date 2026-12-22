@@ -1280,7 +1280,7 @@ fn ruled_band_rim_gap(
 /// of the edge's tolerance (its vertices' when it has none) and `floor` of the
 /// surface. A sampled check, at the integrator's own boundary density at most:
 /// an excursion between samples is one the integral does not read either.
-fn boundary_lies_on_faces(
+pub fn boundary_lies_on_faces(
     topo: &Topology,
     faces: &[FaceId],
     floor: f64,

@@ -4325,6 +4325,46 @@ fn xform_from_canonical_z(world_origin: Point3, axis: Vec3) -> remus_math::mat::
     translate * rot
 }
 
+/// A cut can split a blank's face, discard an open fragment of the tool
+/// and close the split with both halves of the original face. If the
+/// result has gained faces but still uses only the blank's planes, test
+/// the material it kept. Exact carrier matches are a cheap trigger only:
+/// a split on its own is never a reason to reject a solid.
+fn split_blank_keeps_tool(
+    topo: &Topology,
+    result: SolidId,
+    tool: SolidId,
+    faces: &[FaceId],
+    blank: &[FaceId],
+    tol: remus_math::tolerance::Tolerance,
+) -> bool {
+    let plane = |&id: &FaceId| {
+        let FaceSurface::Plane { normal, d } = topo.face(id).ok()?.surface() else {
+            return None;
+        };
+        Some([normal.x(), normal.y(), normal.z(), *d].map(f64::to_bits))
+    };
+    if !faces.iter().all(|id| plane(id).is_some()) {
+        return false;
+    }
+    let planes: HashSet<_> = blank.iter().filter_map(plane).collect();
+    if !faces
+        .iter()
+        .all(|id| plane(id).is_some_and(|p| planes.contains(&p)))
+    {
+        return false;
+    }
+    let (Ok(r_box), Ok(b_box)) = (
+        crate::measure::solid_bounding_box(topo, result),
+        crate::measure::solid_bounding_box(topo, tool),
+    ) else {
+        return false;
+    };
+    // Test the result itself. Removing one of two separate parts can
+    // legitimately leave only faces on planes of the original blank.
+    overlap_grid_witnesses_material(topo, result, tool, r_box, b_box, tol)
+}
+
 /// Whether a GFA result still accounts for both operands.
 ///
 /// A well-formed shell that quietly LOST an operand passes every structural
@@ -4354,9 +4394,8 @@ fn operands_are_represented(
     b: SolidId,
     tol: remus_math::tolerance::Tolerance,
 ) -> bool {
-    // Every early exit below accepts, so take the cheap ones before measuring
-    // the result: Intersect is never checked, and a Cut whose face count
-    // changed has removed something.
+    // Avoid measuring the result for intersections and for most cuts
+    // whose face count changed. An extra face can be just a split.
     match op {
         BooleanOp::Intersect => return true,
         BooleanOp::Cut => {
@@ -4367,7 +4406,8 @@ fn operands_are_represented(
                 return true;
             };
             if r_faces.len() != a_faces.len() {
-                return true;
+                return r_faces.len() < a_faces.len()
+                    || !split_blank_keeps_tool(topo, result, b, &r_faces, &a_faces, tol);
             }
         }
         BooleanOp::Fuse => {}
@@ -4394,10 +4434,8 @@ fn operands_are_represented(
             })
         }
         BooleanOp::Cut => {
-            // Only a result that is face-for-face (checked above) and
-            // box-for-box the blank can have removed nothing, so the interior
-            // probe runs on that case alone: a blind pocket keeps the blank's
-            // box but adds its walls, and a through trim changes the box.
+            // For equal face counts, run the interior probes only if the
+            // result also kept the blank's box.
             let Ok(a_box) = crate::measure::solid_bounding_box(topo, a) else {
                 return true;
             };
