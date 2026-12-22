@@ -2,13 +2,22 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use remus_algo::bop::BooleanOp as GfaOp;
+use remus_algo::error::AlgoError;
+use remus_algo::gfa::boolean_with_context;
 use remus_io::arena_io::{deserialize_solid, serialize_solid};
 use remus_io::step::{reader::read_step, writer::write_step};
+use remus_math::context::OperationContext;
+use remus_math::mat::Mat4;
 use remus_math::vec::Point3;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::classify::{PointClassification, classify_point};
 use remus_operations::measure::solid_volume;
+use remus_operations::primitives::make_cylinder;
+use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
+use remus_topology::edge::EdgeCurve;
+use remus_topology::explorer::solid_edges;
 use remus_topology::solid::SolidId;
 
 const TARGET: &str = include_str!("data/issue_1242_swept_tube_target.step");
@@ -49,40 +58,72 @@ fn curved_cut_serializes_and_round_trips_through_step() {
     );
 }
 
+/// A cap between the operation's tolerance and what a loose fit needs.
+const TIGHT_CAP: f64 = 2e-7;
+
+/// The curved cut once left a fitted section 4.9e-7 from its vertices and
+/// was refused under this cap. The section of the tube is now fitted onto
+/// the torus, so the same cut needs no loosened edge.
 #[test]
-fn curved_cut_refuses_when_the_fitted_edge_exceeds_the_entity_tolerance_cap() {
+fn curved_cut_ends_its_fitted_edges_on_their_vertices_under_a_tight_cap() {
     let mut topo = Topology::new();
     let target = read_one(&mut topo, TARGET);
     let tool = read_one(&mut topo, TOOL);
-    let counts = (
-        topo.num_vertices(),
-        topo.num_edges(),
-        topo.num_faces(),
-        topo.num_solids(),
-    );
-    let context = remus_math::context::OperationContext::new().with_max_entity_tolerance(2e-7);
+    let context = OperationContext::new().with_max_entity_tolerance(TIGHT_CAP);
 
-    let error = remus_algo::gfa::boolean_with_context(
-        &mut topo,
-        remus_algo::bop::BooleanOp::Cut,
-        target,
-        tool,
-        &context,
-    )
-    .expect_err("the measured edge deviation exceeds this operation's cap");
+    let cut = boolean_with_context(&mut topo, GfaOp::Cut, target, tool, &context)
+        .expect("every fitted edge ends within the cap");
 
-    assert!(
-        matches!(&error, remus_algo::error::AlgoError::FaceSplitFailed(reason)
-            if reason.contains("above the entity tolerance cap")),
-        "unexpected refusal: {error}"
-    );
-    assert_eq!(
+    let mut fitted = 0;
+    for id in solid_edges(&topo, cut).unwrap() {
+        let edge = topo.edge(id).unwrap();
+        let EdgeCurve::NurbsCurve(curve) = edge.curve() else {
+            continue;
+        };
+        fitted += 1;
+        let (from, to) = edge.strict_domain().unwrap();
+        for (t, vertex) in [(from, edge.start()), (to, edge.end())] {
+            let gap = (curve.evaluate(t) - topo.vertex(vertex).unwrap().point()).length();
+            assert!(gap < 1e-9, "{id:?} ends {gap:e} from its vertex");
+        }
+        assert!(
+            edge.tolerance().is_none_or(|stated| stated <= 1e-7),
+            "{id:?} was loosened"
+        );
+    }
+    assert!(fitted > 0, "the cut has no fitted section");
+}
+
+/// Two crossing cylinders whose fitted section ends 1.6e-6 from a vertex.
+/// The default cap admits that edge. The tight one refuses the cut and
+/// leaves the document as it was.
+#[test]
+fn crossing_cylinders_refuse_when_a_fitted_edge_exceeds_the_entity_tolerance_cap() {
+    let mut topo = Topology::new();
+    let blank = make_cylinder(&mut topo, 6.0, 20.0).unwrap();
+    let tool = make_cylinder(&mut topo, 5.0, 20.0).unwrap();
+    let placement = Mat4::translation(3.0, 0.0, -4.0) * Mat4::rotation_x(1.2);
+    transform_solid(&mut topo, tool, &placement).unwrap();
+    let counts = |topo: &Topology| {
         (
             topo.num_vertices(),
             topo.num_edges(),
             topo.num_faces(),
-            topo.num_solids()
-        ),
-        counts
+            topo.num_solids(),
+        )
+    };
+    let before = counts(&topo);
+
+    let context = OperationContext::new().with_max_entity_tolerance(TIGHT_CAP);
+    let error = boolean_with_context(&mut topo, GfaOp::Cut, blank, tool, &context)
+        .expect_err("the measured edge deviation exceeds this operation's cap");
+    assert!(
+        matches!(&error, AlgoError::FaceSplitFailed(reason)
+            if reason.contains("above the entity tolerance cap")),
+        "unexpected refusal: {error}"
     );
+    assert_eq!(counts(&topo), before);
+
+    boolean_with_context(&mut topo, GfaOp::Cut, blank, tool, &OperationContext::new())
+        .expect("the default cap admits the measured edge");
 }

@@ -7671,9 +7671,12 @@ mod tests {
         assert_eq!(topo.num_edges(), edge_count);
     }
 
-    /// Instantiate a fitted section whose stored vertices sit `offset` off
-    /// its ends, returning the stored claim and measured residual.
-    fn instantiate_offset_section(offset: f64) -> (Option<f64>, f64) {
+    /// Write a fitted section whose stored vertices sit `offset` off its
+    /// ends, under the entity tolerance cap `cap`.
+    fn write_offset_section(
+        offset: f64,
+        cap: f64,
+    ) -> (Topology, Result<remus_topology::edge::EdgeId, AlgoError>) {
         let trim = (0.2, 0.8);
         let mut edge = circle_wire_edge(Some(trim), true);
         let points: Vec<_> = (0..=6)
@@ -7690,15 +7693,15 @@ mod tests {
         let mut topo = Topology::new();
         let start_id = topo.add_vertex(Vertex::new(edge.start_3d + lift, 1e-7));
         let end_id = topo.add_vertex(Vertex::new(edge.end_3d + lift, 1e-7));
-        let (edge_id, _) = instantiate_wire_edge(
-            &mut topo,
-            start_id,
-            end_id,
-            &edge,
-            1e-7,
-            remus_math::context::DEFAULT_MAX_ENTITY_TOLERANCE,
-        )
-        .unwrap();
+        let written = instantiate_wire_edge(&mut topo, start_id, end_id, &edge, 1e-7, cap);
+        (topo, written.map(|(id, _)| id))
+    }
+
+    /// The claim stored for such a section and its measured residual.
+    fn instantiate_offset_section(offset: f64) -> (Option<f64>, f64) {
+        let (topo, written) =
+            write_offset_section(offset, remus_math::context::DEFAULT_MAX_ENTITY_TOLERANCE);
+        let edge_id = written.unwrap();
         let stored = topo.edge(edge_id).unwrap();
         let (t0, t1) = stored.strict_domain().unwrap();
         let start = topo.vertex(stored.start()).unwrap().point();
@@ -7729,6 +7732,23 @@ mod tests {
 
         // An exact edge keeps the operation tolerance.
         assert_eq!(instantiate_offset_section(0.0).0, Some(1e-7));
+    }
+
+    #[test]
+    fn final_edge_writer_refuses_a_residual_above_the_entity_tolerance_cap() {
+        let (topo, written) = write_offset_section(4.9e-7, 2e-7);
+        let error = written.expect_err("the residual exceeds the cap");
+        assert!(
+            matches!(&error, AlgoError::FaceSplitFailed(reason)
+                if reason.contains("above the entity tolerance cap")),
+            "unexpected refusal: {error}"
+        );
+        assert_eq!(topo.num_edges(), 0);
+
+        // The same section under a cap that covers it is stored.
+        assert!(write_offset_section(4.9e-7, 6e-7).1.is_ok());
+        // A section on its vertices never meets the cap.
+        assert!(write_offset_section(0.0, 2e-7).1.is_ok());
     }
 
     #[test]
