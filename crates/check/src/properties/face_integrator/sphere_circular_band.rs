@@ -25,6 +25,12 @@ mod tests;
 /// the edge's own tolerance and the section pair's disk defect budget.
 const MAX_RADIAL_PROJECTION: f64 = 1e-10;
 
+/// Largest distance, in units of the sphere radius, by which the arcs of a
+/// corner may miss the sphere, their vertices or each other. The closed form
+/// is off by about that much. The sampled outline read otherwise is off by
+/// its chords, some 1e-5 of the patch.
+const MAX_CORNER_MISFIT: f64 = 1e-10;
+
 /// Maximum normalized disk area defect relative to the normalized band
 /// volume. In the divergence integral each disk defect is also weighted
 /// by one third of its signed distance from the reference, in sphere radii.
@@ -587,6 +593,16 @@ fn circular_domain(
     let radius = sphere.radius();
     let placement = sphere.center().0.iter().fold(radius, |m, x| m.max(x.abs()));
     let roundoff = (32.0 * f64::EPSILON * placement / radius).min(1e-10);
+    rounded_domain(topo, face, sphere, roundoff)
+        .or_else(|| misfit_corner(topo, face, sphere, roundoff))
+}
+
+fn rounded_domain(
+    topo: &Topology,
+    face: &Face,
+    sphere: &SphericalSurface,
+    roundoff: f64,
+) -> Option<(Vec<Arc>, f64)> {
     let mut boundary = arcs(topo, face.outer_wire(), sphere, roundoff)?;
     let area = match (boundary.as_slice(), face.inner_wires()) {
         ([rim], []) if rim.full() => {
@@ -660,29 +676,58 @@ fn circular_domain(
         }
         _ => return None,
     };
-    // A small lens loses accuracy twice: the turn and curvature sums
-    // almost cancel, then the area and flux terms cancel in the volume.
-    // On the unit sphere a cap of height h has solid angle TAU*h and
-    // volume PI*h²*(1-h/3). The direction of a short rim is sensitive
-    // to position errors divided by its radius. Keep that noise three
-    // orders below h², or defer to the existing local integration frame.
-    // Use the same screen for the complementary patch and area queries.
-    let mut margin = (1e5 * roundoff).max(1e-6);
-    if let [a, b, ..] = boundary.as_slice()
-        && !a.full()
-    {
-        let mut radial = a.radial.min(b.radial);
-        if face.inner_wires().is_empty() {
-            for side in &boundary[2..] {
-                radial = radial.min(side.radial);
-            }
-        }
-        margin = margin.max(TAU * (1e3 * roundoff / radial).sqrt());
-    }
-    if !(margin..2.0 * TAU - margin).contains(&area) {
+    well_conditioned(&boundary, area, roundoff).then_some((boundary, area))
+}
+
+/// A corner whose arcs miss the sphere or each other by more than one
+/// placement's rounding, as where a blend rolls between faces cut from much
+/// larger bodies. The budget grows only as far as the misfit needs, since
+/// every margin of the closed form grows with it.
+fn misfit_corner(
+    topo: &Topology,
+    face: &Face,
+    sphere: &SphericalSurface,
+    roundoff: f64,
+) -> Option<(Vec<Arc>, f64)> {
+    if !face.inner_wires().is_empty() {
         return None;
     }
-    Some((boundary, area))
+    let wider = |budget: &f64| {
+        (*budget < MAX_CORNER_MISFIT).then(|| (32.0 * budget).min(MAX_CORNER_MISFIT))
+    };
+    for budget in std::iter::successors(wider(&roundoff), wider) {
+        let Some(boundary) = arcs(topo, face.outer_wire(), sphere, budget) else {
+            continue;
+        };
+        if !matches!(boundary.len(), 3 | 4) {
+            return None;
+        }
+        let area = corner_area(&boundary, budget)?;
+        return well_conditioned(&boundary, area, budget).then_some((boundary, area));
+    }
+    None
+}
+
+/// A small lens loses accuracy twice: the turn and curvature sums almost
+/// cancel, then the area and flux terms cancel in the volume. On the unit
+/// sphere a cap of height h has solid angle TAU*h and volume PI*h²*(1-h/3).
+/// The direction of a short rim is sensitive to position errors divided by
+/// its radius. Keep that noise three orders below h², or defer to the
+/// existing local integration frame. Use the same screen for the
+/// complementary patch and area queries.
+fn well_conditioned(boundary: &[Arc], area: f64, roundoff: f64) -> bool {
+    let mut margin = (1e5 * roundoff).max(1e-6);
+    if let [a, b, sides @ ..] = boundary
+        && !a.full()
+    {
+        // A hole follows the two sides of its lens and has its own checks.
+        let radial = sides
+            .iter()
+            .filter(|side| !side.full())
+            .fold(a.radial.min(b.radial), |least, side| least.min(side.radial));
+        margin = margin.max(TAU * (1e3 * roundoff / radial).sqrt());
+    }
+    (margin..2.0 * TAU - margin).contains(&area)
 }
 
 pub(super) fn circular_patch(

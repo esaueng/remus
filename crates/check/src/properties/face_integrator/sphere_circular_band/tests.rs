@@ -612,3 +612,79 @@ fn opposite_sides_can_cross_twice_despite_four_left_turns() {
     }
     assert!(corner_area(&sides, 32. * f64::EPSILON).is_none());
 }
+
+/// Each arc of a corner blend is stated by its own faces, so where those come
+/// out of larger bodies it misses the sphere by more than the corner's own
+/// placement rounds. The closed form is off by no more than the misfit.
+#[test]
+fn a_corner_whose_arcs_miss_the_sphere_is_read_to_its_misfit() {
+    let mut read = 0;
+    for radius in [0.001_f64, 1., 10.] {
+        for misfit in [1e-13, 1e-12, 1e-11, 6e-11] {
+            let (c, h) = (Point3::new(0., 0., 0.), 0.6 * radius);
+            let axes = [(1., 0., 0.), (0., 1., 0.), (0., 0., 1.)];
+            let [x, y, z] = axes.map(|(a, b, c)| Vec3::new(a, b, c));
+            let rho = (radius * radius - h * h).sqrt();
+            let arc = (h / radius).acos();
+            let off = misfit * radius / 3_f64.sqrt();
+            let circle = |centre: Point3, axis, r: f64, start, [dx, dy, dz]: [f64; 3]| {
+                let centre = centre + Vec3::new(dx, dy, dz) * off;
+                Circle3D::new_with_ref(centre, axis, r, start).unwrap()
+            };
+            let side = (y * rho + z * h) * radius.recip();
+            let spans = [
+                (circle(c + z * h, z, rho, x, [1., -1., 1.]), 0., FRAC_PI_2),
+                (circle(c, x, radius, side, [-1., 1., 1.]), 0., arc),
+                (circle(c, y, radius, z, [1., 1., -1.]), 0., arc),
+            ];
+            let (t, id) = patch(c, radius, z, spans);
+            let face = t.face(id).unwrap();
+            let FaceSurface::Sphere(sphere) = face.surface() else {
+                unreachable!()
+            };
+            assert!(rounded_domain(&t, face, sphere, 32. * f64::EPSILON).is_none());
+            let reference = Point3::new(-0.2 * radius, 0.5 * radius, 0.7 * radius);
+            let r2 = radius * radius;
+            let area = FRAC_PI_2 * radius * (radius - h);
+            let segment = 0.5 * (r2 * arc - h * rho);
+            let flux = Vec3::new(segment, segment, FRAC_PI_4 * rho * rho);
+            let volume = (radius * area + (c - reference).dot(flux)) / 3.;
+            let got = integrate_face_fixed_about(&t, id, 8, reference).unwrap();
+            let slack = 8. * misfit + 1e-13;
+            assert!(
+                (got.area - area).abs() < slack * r2,
+                "radius {radius}, misfit {misfit:e}: area off {:e}",
+                (got.area - area) / r2
+            );
+            assert!((got.volume - volume).abs() < slack * r2 * radius);
+            read += 1;
+        }
+    }
+    assert_eq!(read, 12);
+}
+
+#[test]
+fn a_corner_past_the_misfit_budget_keeps_its_sampled_outline() {
+    let (mut t, id) = quarter_cap(1., Mat4::identity(), 0.6, 0.);
+    let outer = t.face(id).unwrap().outer_wire();
+    let edge = t.wire(outer).unwrap().edges()[1].edge();
+    let EdgeCurve::Circle(circle) = t.edge(edge).unwrap().curve().clone() else {
+        unreachable!()
+    };
+    for (misfit, read) in [(5e-11, true), (2e-10, false)] {
+        let centre = circle.center() + circle.normal() * misfit;
+        let moved =
+            Circle3D::new_with_ref(centre, circle.normal(), circle.radius(), circle.u_axis())
+                .unwrap();
+        let trim = t.edge(edge).unwrap().trim();
+        t.edge_mut(edge)
+            .unwrap()
+            .set_curve(EdgeCurve::Circle(moved));
+        t.edge_mut(edge).unwrap().set_trim(trim);
+        let face = t.face(id).unwrap();
+        let FaceSurface::Sphere(sphere) = face.surface() else {
+            unreachable!()
+        };
+        assert_eq!(circular_domain(&t, face, sphere).is_some(), read);
+    }
+}
