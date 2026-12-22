@@ -2284,7 +2284,7 @@ fn about(p: Point3, reference: Point3) -> Vec3 {
 /// normalization will leave it: inner wires that repeat an oriented edge are
 /// skipped and dangling edges are pruned. That debris is dropped at assembly
 /// and must not make an otherwise consistent shell read inconsistent.
-fn shell_orientation_is_consistent(topo: &Topology, faces: &[FaceId]) -> bool {
+pub(super) fn shell_orientation_is_consistent(topo: &Topology, faces: &[FaceId]) -> bool {
     let mut uses: DetHashMap<EdgeId, (u32, u32)> = DetHashMap::default();
     for &fid in faces {
         let Ok(face) = topo.face(fid) else {

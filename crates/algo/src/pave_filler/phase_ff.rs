@@ -37,6 +37,7 @@ mod disc_cap;
 mod plane_line_holes;
 mod plane_section_certificate;
 mod revolved_rims;
+mod sphere_section;
 mod torus_extent;
 
 /// Default number of samples for NURBS intersection.
@@ -1499,6 +1500,25 @@ fn perform_seeded(
                 if let EdgeCurve::Circle(circle) = &raw.curve {
                     let is_closed = (raw.p_start - raw.p_end).length() < tol.linear;
                     if is_closed {
+                        // An unsplit section would become an internal loop, even
+                        // when it lies on the sphere but off its trimmed face.
+                        let sphere_face =
+                            if let (FaceSurface::Sphere(s), FaceSurface::Plane { .. }) =
+                                (surf_a, surf_b)
+                            {
+                                Some((fa, s))
+                            } else if let (FaceSurface::Plane { .. }, FaceSurface::Sphere(s)) =
+                                (surf_a, surf_b)
+                            {
+                                Some((fb, s))
+                            } else {
+                                None
+                            };
+                        if let Some((fid, sphere)) = sphere_face
+                            && sphere_section::outside(topo, fid, sphere, circle, tol)?
+                        {
+                            continue;
+                        }
                         let (crossings, contacts) =
                             closed_circle_boundary_crossings(topo, fa, fb, circle, tol)?;
                         if crossings.len() >= 2 {

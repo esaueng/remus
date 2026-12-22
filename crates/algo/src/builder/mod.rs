@@ -25,6 +25,7 @@ pub mod pcurve_compute;
 pub mod plane_frame;
 mod rotation_system;
 pub mod same_domain;
+mod sphere_cap;
 pub mod split_types;
 pub mod wire_builder;
 
@@ -811,12 +812,14 @@ impl Builder {
         log_subfaces_in_box(&self.topo, &self.sub_faces, &selected)?;
         log_source_face_partition(&self.topo, &self.sub_faces, &selected);
         let cap_planes = self.partial_overlap_cap_planes(&selected);
+        let chord = sphere_cap::chord(&self.topo, self.solid_a, self.solid_b, self.tol);
         let solid_id = assemble::assemble_solid(
             &mut self.topo,
             &selected,
             &cap_planes,
             &mut self.edge_lineage,
         )?;
+        sphere_cap::verify(&self.topo, &[solid_id], chord, self.tol)?;
         Ok((self.topo, solid_id))
     }
 
@@ -913,12 +916,14 @@ impl Builder {
         log_subfaces_in_box(&self.topo, &self.sub_faces, &selected)?;
         log_source_face_partition(&self.topo, &self.sub_faces, &selected);
         let cap_planes = self.partial_overlap_cap_planes(&selected);
+        let chord = sphere_cap::chord(&self.topo, self.solid_a, self.solid_b, self.tol);
         let (solid_id, origins) = assemble::assemble_solid_with_origins(
             &mut self.topo,
             &selected,
             &cap_planes,
             &mut self.edge_lineage,
         )?;
+        sphere_cap::verify(&self.topo, &[solid_id], chord, self.tol)?;
         Ok((self.topo, solid_id, origins, self.edge_lineage))
     }
 
@@ -954,12 +959,14 @@ impl Builder {
         log_subfaces_in_box(&self.topo, &self.sub_faces, &selected)?;
         log_source_face_partition(&self.topo, &self.sub_faces, &selected);
         let cap_planes = self.partial_overlap_cap_planes(&selected);
+        let chord = sphere_cap::chord(&self.topo, self.solid_a, self.solid_b, self.tol);
         let (solids, origins) = assemble::assemble_solids_with_origins(
             &mut self.topo,
             &selected,
             &cap_planes,
             &mut self.edge_lineage,
         )?;
+        sphere_cap::verify(&self.topo, &solids, chord, self.tol)?;
         Ok((self.topo, solids, origins, self.edge_lineage))
     }
 
