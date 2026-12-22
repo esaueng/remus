@@ -312,3 +312,303 @@ fn a_hole_spliced_into_the_rim_at_a_shared_vertex_is_read_on_its_circles() {
         }
     }
 }
+
+// The two great semicircles bound y >= 0, z >= 0. Their intersection
+// is a quarter sphere. Place the hole at a known angle from each side.
+fn holed_quarter(
+    radius: f64,
+    m: Mat4,
+    angle: f64,
+    tilt: f64,
+    count: usize,
+    reverse_rim: bool,
+) -> (Topology, FaceId, Point3, Vec3) {
+    let centre = m.mul_point(Point3::new(0., 0., 0.));
+    let x = direction(m, Vec3::new(1., 0., 0.));
+    let y = direction(m, Vec3::new(0., 1., 0.));
+    let z = direction(m, Vec3::new(0., 0., 1.));
+    let mut t = Topology::new();
+    let a = t.add_vertex(Vertex::new(centre + x * radius, 1e-7));
+    let b = t.add_vertex(Vertex::new(centre - x * radius, 1e-7));
+    let edges = [(a, b, z, x, y), (b, a, y, -x, z)]
+        .into_iter()
+        .map(|(start, end, axis, u, v)| {
+            let circle = Circle3D::with_axes(centre, axis, radius, u, v).unwrap();
+            let mut e = Edge::new(start, end, EdgeCurve::Circle(circle));
+            e.set_trim(Some((0., PI)));
+            OrientedEdge::new(t.add_edge(e), true)
+        })
+        .collect();
+    let outer = t.add_wire(Wire::new(edges, true).unwrap());
+    let pole = y * tilt.cos() + z * tilt.sin();
+    let axis = if reverse_rim { pole } else { -pole };
+    let rim = Circle3D::with_axes(
+        centre + pole * (radius * angle.cos()),
+        axis,
+        radius * angle.sin(),
+        x,
+        axis.cross(x),
+    )
+    .unwrap();
+    let hole = ring(&mut t, &rim, count);
+    let sphere = SphericalSurface::with_axis(centre, radius, z).unwrap();
+    let id = t.add_face(Face::new(outer, vec![hole], FaceSurface::Sphere(sphere)));
+    (t, id, centre, pole)
+}
+
+#[test]
+fn circular_hole_inside_two_semicircles_contributes_area_flux_and_moments() {
+    for radius in [0.001, 1., 10.] {
+        for m in placements(radius) {
+            for count in [1, 3] {
+                let angle = 0.4;
+                let (mut t, id, centre, pole) = holed_quarter(radius, m, angle, 0.6, count, false);
+                let r2 = radius * radius;
+                let area = PI * r2 - TAU * r2 * (1. - angle.cos());
+                // The two planar cut faces each contribute half a disk.
+                let flux = direction(m, Vec3::new(0., 1., 1.)) * (PI * r2 / 2.)
+                    - pole * (PI * r2 * angle.sin().powi(2));
+                let reference = centre + Vec3::new(0.4, -0.7, 0.2) * radius;
+                let expected = (centre - reference) * area + flux * radius;
+                let volume = (radius * area + (centre - reference).dot(flux)) / 3.;
+                let face = t.face(id).unwrap();
+                let FaceSurface::Sphere(sphere) = face.surface() else {
+                    unreachable!()
+                };
+                assert!(has_holed_lens(&t, face, sphere));
+                let surface = circular_patch(&t, face, sphere, rule(reference), 1., true).unwrap();
+                let reading = integrate_face_fixed_about(&t, id, 8, reference).unwrap();
+                assert!((surface.area - area).abs() < 1e-11 * r2);
+                assert!((reading.area - area).abs() < 1e-11 * r2);
+                assert!((reading.volume - volume).abs() < 1e-11 * r2 * radius);
+                let moment = Vec3::new(reading.centroid_x, reading.centroid_y, reading.centroid_z);
+                assert!((moment - expected).length() < 1e-11 * r2 * radius);
+                t.face_mut(id).unwrap().set_reversed(true);
+                let reverse = integrate_face_fixed_about(&t, id, 8, reference).unwrap();
+                assert_eq!(reading.area.to_bits(), reverse.area.to_bits());
+                assert_eq!((-reading.volume).to_bits(), reverse.volume.to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_hole_must_clear_both_sides_and_turn_clockwise_about_its_pole() {
+    for (angle, tilt, reverse) in [
+        (0.4, 0.39, false),
+        (0.4, FRAC_PI_2 - 0.39, false),
+        (0.4, 0.4, false),
+        (0.4, FRAC_PI_2 - 0.4, false),
+        (0.4, -0.6, false),
+        (0.4, 0.6, true),
+    ] {
+        let (t, id, centre, _) = holed_quarter(1., Mat4::identity(), angle, tilt, 2, reverse);
+        let face = t.face(id).unwrap();
+        let FaceSurface::Sphere(sphere) = face.surface() else {
+            unreachable!()
+        };
+        assert!(!has_holed_lens(&t, face, sphere));
+        assert!(circular_patch(&t, face, sphere, rule(centre), 1., false).is_none());
+    }
+}
+
+#[test]
+fn a_small_cap_just_clear_of_either_side_keeps_its_area() {
+    for angle in [0.0001_f64, 0.4] {
+        let gap = 1e-8;
+        for tilt in [angle + gap, FRAC_PI_2 - angle - gap] {
+            let (t, id, centre, _) = holed_quarter(1., Mat4::identity(), angle, tilt, 3, false);
+            let area = PI - TAU * angle.sin().powi(2) / (1. + angle.cos());
+            let face = t.face(id).unwrap();
+            let FaceSurface::Sphere(sphere) = face.surface() else {
+                unreachable!()
+            };
+            assert!(has_holed_lens(&t, face, sphere));
+            let read = integrate_face_fixed_about(&t, id, 8, centre).unwrap();
+            assert!((read.area - area).abs() < 1e-13);
+            assert!((read.volume - area / 3.).abs() < 1e-13);
+        }
+    }
+}
+
+/// A quarter of a cap cut out by two meridians. Start halfway round
+/// the small circle so the first and last edges form one side together.
+fn quarter_cap(radius: f64, m: Mat4, h: f64, extra: f64) -> (Topology, FaceId) {
+    let c = m.mul_point(Point3::new(0., 0., 0.));
+    let x = direction(m, Vec3::new(1., 0., 0.));
+    let y = direction(m, Vec3::new(0., 1., 0.));
+    let z = direction(m, Vec3::new(0., 0., 1.));
+    let rho = (radius * radius - h * h).sqrt();
+    let arc = (h / radius).acos();
+    let rim = Circle3D::new_with_ref(c + z * h, z, rho, x).unwrap();
+    let side = Circle3D::new_with_ref(c, x, radius, (y * rho + z * h) * radius.recip()).unwrap();
+    let end = Circle3D::new_with_ref(c, y, radius, z).unwrap();
+    let spans = [
+        (rim.clone(), FRAC_PI_4, FRAC_PI_2),
+        (side, 0., arc + extra),
+        (end, 0., arc),
+        (rim, 0., FRAC_PI_4),
+    ];
+    patch(c, radius, z, spans)
+}
+
+fn patch<const N: usize>(
+    c: Point3,
+    radius: f64,
+    z: Vec3,
+    spans: [(Circle3D, f64, f64); N],
+) -> (Topology, FaceId) {
+    let mut t = Topology::new();
+    let ids = spans
+        .each_ref()
+        .map(|(circle, a, _)| t.add_vertex(Vertex::new(circle.evaluate(*a), 1e-7)));
+    let edges = spans
+        .into_iter()
+        .enumerate()
+        .map(|(i, (curve, a, b))| {
+            let mut e = Edge::new(ids[i], ids[(i + 1) % ids.len()], EdgeCurve::Circle(curve));
+            e.set_trim(Some((a, b)));
+            OrientedEdge::new(t.add_edge(e), true)
+        })
+        .collect();
+    let outer = t.add_wire(Wire::new(edges, true).unwrap());
+    let sphere = SphericalSurface::with_axis(c, radius, z).unwrap();
+    let id = t.add_face(Face::new(outer, vec![], FaceSurface::Sphere(sphere)));
+    (t, id)
+}
+
+#[test]
+fn a_three_arc_corner_has_the_area_and_moments_of_a_quarter_cap() {
+    for radius in [0.001, 1., 10.] {
+        for m in placements(radius) {
+            for h in [0.6 * radius, 0., -0.6 * radius] {
+                let (mut t, id) = quarter_cap(radius, m, h, 0.);
+                let face = t.face(id).unwrap();
+                let FaceSurface::Sphere(sphere) = face.surface() else {
+                    unreachable!()
+                };
+                let c = sphere.center();
+                let reference = c + Vec3::new(-0.2, 0.5, 0.7) * radius;
+                let r2 = radius * radius;
+                let rho2 = r2 - h * h;
+                let area = FRAC_PI_2 * radius * (radius - h);
+                // By the divergence theorem the flux cancels that of
+                // a quarter disk and two half circular segments.
+                let segment = 0.5 * (r2 * (h / radius).acos() - h * rho2.sqrt());
+                let flux = direction(m, Vec3::new(segment, segment, FRAC_PI_4 * rho2));
+                let volume = (radius * area + (c - reference).dot(flux)) / 3.;
+                let moment = (c - reference) * area + flux * radius;
+                let patch = circular_patch(&t, face, sphere, rule(reference), 1., true).unwrap();
+                let reading = integrate_face_fixed_about(&t, id, 8, reference).unwrap();
+                let got = Vec3::new(reading.centroid_x, reading.centroid_y, reading.centroid_z);
+                assert!((patch.area - area).abs() < 1e-11 * r2);
+                assert!((reading.area - area).abs() < 1e-11 * r2);
+                assert!((reading.volume - volume).abs() < 1e-11 * r2 * radius);
+                assert!((got - moment).length() < 1e-11 * r2 * radius);
+                t.face_mut(id).unwrap().set_reversed(true);
+                let reverse = integrate_face_fixed_about(&t, id, 8, reference).unwrap();
+                assert_eq!(reading.area.to_bits(), reverse.area.to_bits());
+                assert_eq!((-reading.volume).to_bits(), reverse.volume.to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn an_extra_winding_does_not_bound_a_spherical_triangle() {
+    let (t, id) = quarter_cap(1., Mat4::identity(), 0.6, TAU);
+    let face = t.face(id).unwrap();
+    let FaceSurface::Sphere(sphere) = face.surface() else {
+        unreachable!()
+    };
+    assert!(circular_domain(&t, face, sphere).is_none());
+}
+
+// A spherical strip in the first quadrant. Both the top and bottom
+// edges are small circles, traversed in opposite senses about z.
+#[test]
+fn a_corner_divided_by_a_seam_can_have_four_sides() {
+    for radius in [0.001, 1., 10.] {
+        for m in placements(radius) {
+            let c = m.mul_point(Point3::new(0., 0., 0.));
+            let x = direction(m, Vec3::new(1., 0., 0.));
+            let y = direction(m, Vec3::new(0., 1., 0.));
+            let z = direction(m, Vec3::new(0., 0., 1.));
+            let h = radius * 0.6;
+            let rho = radius * 0.8;
+            let step = 2. * (h / radius).asin();
+            let arc = |axis, start| Circle3D::new_with_ref(c, axis, radius, start).unwrap();
+            let south = Circle3D::new_with_ref(c - z * h, z, rho, x).unwrap();
+            let north = Circle3D::new_with_ref(c + z * h, -z, rho, y).unwrap();
+            let (mut t, id) = patch(
+                c,
+                radius,
+                z,
+                [
+                    (south.clone(), FRAC_PI_4, FRAC_PI_2),
+                    (arc(x, y * 0.8 - z * 0.6), 0., step),
+                    (north, 0., FRAC_PI_2),
+                    (arc(y, x * 0.8 + z * 0.6), 0., step),
+                    (south, 0., FRAC_PI_4),
+                ],
+            );
+            let face = t.face(id).unwrap();
+            let FaceSurface::Sphere(sphere) = face.surface() else {
+                unreachable!()
+            };
+            let reference = c + Vec3::new(0.5, -0.1, 0.25) * radius;
+            // The planar side walls each occupy half a disk strip.
+            let flux = (x + y) * (h * rho + radius * radius * step / 2.);
+            let area = PI * h * radius;
+            let volume = (radius * area + (c - reference).dot(flux)) / 3.;
+            let moment = (c - reference) * area + flux * radius;
+            let direct = circular_patch(&t, face, sphere, rule(reference), 1., false).unwrap();
+            let r = integrate_face_fixed_about(&t, id, 8, reference).unwrap();
+            let got = Vec3::new(r.centroid_x, r.centroid_y, r.centroid_z);
+            assert!((direct.area - area).abs() < 1e-11 * radius.powi(2));
+            assert!((r.volume - volume).abs() < 1e-11 * radius.powi(3));
+            assert!((got - moment).length() < 1e-11 * radius.powi(3));
+            t.face_mut(id).unwrap().set_reversed(true);
+            let reverse = integrate_face_fixed_about(&t, id, 8, reference).unwrap();
+            assert_eq!(r.area.to_bits(), reverse.area.to_bits());
+            assert_eq!((-r.volume).to_bits(), reverse.volume.to_bits());
+        }
+    }
+}
+
+#[test]
+fn opposite_sides_can_cross_twice_despite_four_left_turns() {
+    // The cut x+y+z <= 1.25 contains both ends of the equator
+    // quadrant, but excludes its midpoint where x+y = sqrt(2).
+    let x = Vec3::new(1., 0., 0.);
+    let y = Vec3::new(0., 1., 0.);
+    let z = Vec3::new(0., 0., 1.);
+    let n = (-(x + y + z)).normalize().unwrap();
+    let h = (1.25 - (2_f64 - 1.25 * 1.25).sqrt()) * 0.5;
+    let a = y * (1.25 - h) + z * h;
+    let b = x * (1.25 - h) + z * h;
+    let arc = |axis: Vec3, p: Vec3, q: Vec3| {
+        let height = axis.dot(p);
+        let radial = (p - axis * height).length();
+        let start = (p - axis * height).normalize().unwrap();
+        let sweep = axis.cross(start).dot(q).atan2(start.dot(q)).rem_euclid(TAU);
+        Arc {
+            axis,
+            height,
+            radial,
+            start,
+            sweep,
+        }
+    };
+    let sides = [arc(z, x, y), arc(x, y, a), arc(n, a, b), arc(y, b, x)];
+    for (i, side) in sides.iter().enumerate() {
+        let next = &sides[(i + 1) % 4];
+        let p = next.point(0.);
+        assert!(side.axis.cross(p).cross(next.axis.cross(p)).dot(p) > 0.);
+        for j in [2, 3] {
+            let cap = &sides[(i + j) % 4];
+            assert!(cap.axis.dot(p) > cap.height);
+        }
+    }
+    assert!(corner_area(&sides, 32. * f64::EPSILON).is_none());
+}
