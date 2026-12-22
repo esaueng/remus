@@ -25,6 +25,7 @@ pub mod pcurve_compute;
 pub mod plane_frame;
 mod rotation_system;
 pub mod same_domain;
+pub mod sphere_cap;
 pub mod split_types;
 pub mod wire_builder;
 
@@ -317,6 +318,9 @@ fn log_subfaces_in_box(
 /// Owns both the `Topology` and `GfaArena`, mutating them as needed.
 /// After `perform()`, call `build_result()` to extract the results.
 pub struct Builder {
+    // Only for a GFA candidate that carries a mandatory selection check
+    // past export. Raw builder calls always check here.
+    pub(crate) defer_cap_selection: bool,
     /// The topology containing both solids (owned, mutable).
     topo: Topology,
     /// GFA transient state from the PaveFiller (owned).
@@ -381,6 +385,7 @@ impl Builder {
         context: &OperationContext,
     ) -> Self {
         Self {
+            defer_cap_selection: false,
             topo,
             arena,
             solid_a,
@@ -796,7 +801,15 @@ impl Builder {
     ///
     /// Returns [`AlgoError`] if face selection produces no faces or
     /// assembly fails.
-    pub fn build_result(mut self, op: BooleanOp) -> Result<(Topology, SolidId), AlgoError> {
+    pub fn build_result(self, op: BooleanOp) -> Result<(Topology, SolidId), AlgoError> {
+        self.build_candidate(op, false)
+    }
+
+    pub(crate) fn build_candidate(
+        mut self,
+        op: BooleanOp,
+        heal: bool,
+    ) -> Result<(Topology, SolidId), AlgoError> {
         let _phase = crate::perf::phase(crate::perf::PhaseKind::Assemble);
         let selected = bop::select_faces(
             &self.sub_faces,
@@ -817,6 +830,20 @@ impl Builder {
             &cap_planes,
             &mut self.edge_lineage,
         )?;
+        if !self.defer_cap_selection {
+            sphere_cap::verify_assembly(
+                &self.topo,
+                self.solid_a,
+                self.solid_b,
+                &[solid_id],
+                op,
+                self.tol,
+            )?;
+        }
+        if !heal {
+            let chord = sphere_cap::chord(&self.topo, self.solid_a, self.solid_b, self.tol);
+            sphere_cap::verify(&self.topo, &[solid_id], chord, self.tol)?;
+        }
         Ok((self.topo, solid_id))
     }
 
@@ -913,12 +940,24 @@ impl Builder {
         log_subfaces_in_box(&self.topo, &self.sub_faces, &selected)?;
         log_source_face_partition(&self.topo, &self.sub_faces, &selected);
         let cap_planes = self.partial_overlap_cap_planes(&selected);
+        let chord = sphere_cap::chord(&self.topo, self.solid_a, self.solid_b, self.tol);
         let (solid_id, origins) = assemble::assemble_solid_with_origins(
             &mut self.topo,
             &selected,
             &cap_planes,
             &mut self.edge_lineage,
         )?;
+        if !self.defer_cap_selection {
+            sphere_cap::verify_assembly(
+                &self.topo,
+                self.solid_a,
+                self.solid_b,
+                &[solid_id],
+                op,
+                self.tol,
+            )?;
+        }
+        sphere_cap::verify(&self.topo, &[solid_id], chord, self.tol)?;
         Ok((self.topo, solid_id, origins, self.edge_lineage))
     }
 
@@ -954,12 +993,24 @@ impl Builder {
         log_subfaces_in_box(&self.topo, &self.sub_faces, &selected)?;
         log_source_face_partition(&self.topo, &self.sub_faces, &selected);
         let cap_planes = self.partial_overlap_cap_planes(&selected);
+        let chord = sphere_cap::chord(&self.topo, self.solid_a, self.solid_b, self.tol);
         let (solids, origins) = assemble::assemble_solids_with_origins(
             &mut self.topo,
             &selected,
             &cap_planes,
             &mut self.edge_lineage,
         )?;
+        if !self.defer_cap_selection {
+            sphere_cap::verify_assembly(
+                &self.topo,
+                self.solid_a,
+                self.solid_b,
+                &solids,
+                op,
+                self.tol,
+            )?;
+        }
+        sphere_cap::verify(&self.topo, &solids, chord, self.tol)?;
         Ok((self.topo, solids, origins, self.edge_lineage))
     }
 

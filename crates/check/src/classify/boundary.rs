@@ -2512,6 +2512,14 @@ fn sphere_circle_patch_constraints(
             }
         }
         if !duplicate {
+            // Two circles can bound a union as well as a lens. The
+            // second arc of a union lies outside the first half-space.
+            // In that case let the oriented arc walk decide the trim.
+            if let Some(&(point, normal)) = constraints.first()
+                && (midpoint - point).dot(normal) < -HALF_SPACE_EPS
+            {
+                return Ok(None);
+            }
             constraints.push((circle.center(), half_normal));
         }
     }
