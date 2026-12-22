@@ -1662,6 +1662,78 @@ fn a_shallow_chord_far_from_the_origin_keeps_its_window() {
     }
 }
 
+/// A section that crosses an edge 1e-5 long at a grazing angle, near its
+/// corner, has no window from its start past that corner (re-check of #2924):
+/// the start is within the tolerance of the edge's line, not of the edge. The
+/// short edge is a line, or an arc of a radius-1000 circle. Nor does a window
+/// start on the far side of a notch that ends at the corner, on an edge in
+/// line with the short one.
+#[test]
+fn a_window_does_not_start_past_the_corner_of_the_edge_it_grazes() {
+    const LONG: f64 = 1e-5;
+    let tol = 1e-7;
+    let height = 1e6;
+    let at = |x: f64, y: f64| Point3::new(x, y, height);
+    let center = at(LONG + 0.002, -(1.0 - 0.002_f64 * 0.002).sqrt());
+    let circle = Circle3D::new(center, Z, 1.0).unwrap();
+    let from = circle.project(at(LONG, 0.0));
+    let notch = [at(-1e-3, 0.0), at(-2e-6, 0.0), at(-1e-6, -0.01)];
+    for (bend, before, past) in [
+        (None, &[][..], 4e-7),
+        (Some(1000.0_f64), &[][..], 4e-7),
+        (Some(-1000.0), &[][..], 4e-7),
+        (None, &notch[..], 2.05e-6),
+        (Some(1000.0), &notch[..], 2.05e-6),
+    ] {
+        let mut topo = Topology::new();
+        let mut points = before.to_vec();
+        points.extend([at(0.0, 0.0), at(LONG, 0.0), circle.evaluate(from - 4.3)]);
+        let n = points.len();
+        let v: Vec<_> = points
+            .iter()
+            .map(|&p| topo.add_vertex(Vertex::new(p, tol)))
+            .collect();
+        let mut wire = Vec::new();
+        for i in 0..n {
+            let ends = (v[i], v[(i + 1) % n]);
+            let arc = |circle: &Circle3D, trim| {
+                let curve = EdgeCurve::Circle(circle.clone());
+                let mut edge = Edge::with_tolerance(ends.0, ends.1, curve, None);
+                edge.set_trim(Some(trim));
+                edge
+            };
+            let edge = match bend {
+                _ if i == n - 2 => arc(&circle, (from, from - 4.3)),
+                Some(radius) if i == n - 3 => {
+                    let below = -radius.signum() * (radius * radius - 0.25 * LONG * LONG).sqrt();
+                    let bend = Circle3D::new(at(0.5 * LONG, below), Z, radius.abs()).unwrap();
+                    // The short way round, across the circle's own start too.
+                    let (t0, t1) = (bend.project(points[i]), bend.project(points[i + 1]));
+                    arc(&bend, (t0, t0 + (t1 - t0 + PI).rem_euclid(TAU) - PI))
+                }
+                _ => Edge::new(ends.0, ends.1, EdgeCurve::Line),
+            };
+            wire.push(OrientedEdge::new(topo.add_edge(edge), true));
+        }
+        let wire = topo.add_wire(Wire::new(wire, true).unwrap());
+        let face = topo.add_face(Face::new(wire, vec![], z_plane(height)));
+        let on = |x: f64| at(x, -5e-8 * (x - 0.5 * LONG));
+        for (start, end) in [(on(-past), on(600.0)), (on(600.0), on(-past))] {
+            let windows = clip_line_to_face_extent(&topo, face, start, end, tol, false);
+            // The outline's polygon counts what lies within 3e-6 of it as on
+            // it, a stretch of 5.5e-5 beside the corner here. The section
+            // leaves the face at 4e-3.
+            for (from, to) in windows.iter().flatten() {
+                let (low, high) = (from.x().min(to.x()), from.x().max(to.x()));
+                assert!(
+                    low > -tol || high < 1e-4,
+                    "{bend:?} from {past:e}: {low:e} to {high:e}"
+                );
+            }
+        }
+    }
+}
+
 /// A section that starts 1.5e-7 past a rim, nearer than the window search
 /// tells from its start, is not kept from there (re-check of #2924): the
 /// crossing it stands past is more than the tolerance away. A start on the

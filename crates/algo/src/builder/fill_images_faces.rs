@@ -4389,35 +4389,47 @@ impl MaterialLoop {
     /// that may lie across an edge is left undecided. `None` too for a
     /// `slack` that is not finite.
     fn exact_side_within(&self, p: remus_math::vec::Point2, slack: f64) -> Option<bool> {
-        use crate::builder::classify_2d::{distance_to_polygon_boundary, point_in_planar_loop};
         if !(slack.is_finite() && slack >= 0.0) {
             return None;
         }
+        let arc_band = EXACT_ARC_BAND_FACTOR * self.line_band + slack;
+        self.exact_side_clear_of(p, self.line_band + slack, arc_band)
+    }
+
+    /// [`MaterialLoop::exact_side`] for a point farther than `line_band` from
+    /// every straight edge and `arc_band` from every arc and vertex.
+    fn exact_side_clear_of(
+        &self,
+        p: remus_math::vec::Point2,
+        line_band: f64,
+        arc_band: f64,
+    ) -> Option<bool> {
+        use crate::builder::classify_2d::{distance_to_polygon_boundary, point_in_planar_loop};
         let edges = self.exact.as_ref()?;
         let n = self.poly.len();
         let clear_of_lines = (0..n).all(|i| {
             !self.straight[i]
                 || distance_to_polygon_boundary(p, &[self.poly[i], self.poly[(i + 1) % n]])
-                    > self.line_band + slack
+                    > line_band
         });
         if !clear_of_lines {
             return None;
         }
-        point_in_planar_loop(p, edges, EXACT_ARC_BAND_FACTOR * self.line_band + slack)
+        point_in_planar_loop(p, edges, arc_band)
     }
 
     /// Whether the window `a..b` of a section lies inside the loop from end
     /// to end, read on the loop's own lines and arcs: its midpoint is decided
-    /// inside, neither end is decided outside, and every crossing with an edge
-    /// is computed at one of its ends. The midpoint alone does not speak for
-    /// the window: a crossing the caller's search missed (one 2e-10 round
-    /// from the end of a radius-1e6 arc) left a window that ran 22 units past
-    /// the rim. `slack` is how far the caller's arithmetic may have moved the
-    /// points. With it, a crossing is at an end within the linear tolerance,
-    /// so no end lies farther than that past the edge it crosses (the caller
-    /// takes a crossing within 1e-9 of the section's length from its end for
-    /// that end, 1.5e-7 past a radius-1e6 rim); where it passes the
-    /// tolerance, nothing is held (2^35 out, a window ran 2.5e-6 past).
+    /// inside, neither end lies outside by more than the linear tolerance,
+    /// and every crossing with an edge is computed at one of its ends. The
+    /// midpoint alone does not speak for the window: a crossing the caller's
+    /// search missed (one 2e-10 round from the end of a radius-1e6 arc) left
+    /// a window that ran 22 units past the rim. `slack` is how far the
+    /// caller's arithmetic may have moved the points. With it, a crossing is
+    /// at an end within the linear tolerance (the caller takes a crossing
+    /// within 1e-9 of the section's length from its end for that end, 1.5e-7
+    /// past a radius-1e6 rim); where it passes the tolerance, nothing is held
+    /// (2^35 out, a window ran 2.5e-6 past).
     ///
     /// Where the section meets an edge at a small angle, a crossing's place
     /// along it is known no better than `slack` over the sine of that angle,
@@ -4425,33 +4437,55 @@ impl MaterialLoop {
     /// angle of 3.2e-6). An end may lie that much farther from the crossing
     /// along the section, as long as the section leaves the edge by no more
     /// than the tolerance between the two (a chord 1e-4 inside a radius-600
-    /// rim 1e6 out was lost for an end 1e-7 along it from its crossing).
+    /// rim 1e6 out was lost for an end 1e-7 along it from its crossing) and
+    /// the edge has no corner there, past which it does not bound the section
+    /// (a window ran 4e-7 out beyond the end of an edge 1e-5 long).
     fn holds_window(
         &self,
         a: remus_math::vec::Point2,
         b: remus_math::vec::Point2,
         slack: f64,
     ) -> bool {
+        use crate::builder::classify_2d::PlanarLoopEdge;
         let Some(edges) = self.exact.as_ref().filter(|_| slack <= self.line_band) else {
             return false;
         };
         let reach = self.line_band - slack;
         let band = EXACT_ARC_BAND_FACTOR * self.line_band + slack;
-        let at_an_end = |(q, sine): (remus_math::vec::Point2, f64)| {
-            [a, b].into_iter().any(|end| {
+        let at_an_end = |edge, (q, sine): (remus_math::vec::Point2, f64)| {
+            let corners = match edge {
+                PlanarLoopEdge::Segment(p, q) => [Some(p), Some(q)],
+                PlanarLoopEdge::Arc { start, end, .. } => [Some(start), Some(end)],
+                PlanarLoopEdge::Circle { .. } => [None, None],
+            };
+            [(a, b), (b, a)].into_iter().any(|(end, other)| {
                 let along = (q - end).length();
-                along <= reach || (along - reach) * sine <= 2.0 * slack && along * sine <= reach
+                let grazes = (along - reach) * sine <= 2.0 * slack && along * sine <= reach;
+                // As far along the section as the crossing may lie.
+                let farthest = 2.0_f64.mul_add(slack / sine, along);
+                let on_the_way = |corner: remus_math::vec::Point2| {
+                    let from_end = corner - end;
+                    from_end.dot(other - end) > 0.0
+                        && from_end.length() > reach
+                        && from_end.length() <= 2.0 * farthest
+                };
+                (along <= reach || grazes) && !corners.into_iter().flatten().any(on_the_way)
             })
         };
         self.exact_side_within(a + (b - a) * 0.5, slack) == Some(true)
-            && [a, b]
-                .into_iter()
-                .all(|end| self.exact_side_within(end, slack) != Some(false))
+            && [a, b].into_iter().all(|end| {
+                self.exact_side_clear_of(end, reach, reach)
+                    .unwrap_or_else(|| {
+                        edges
+                            .iter()
+                            .any(|&edge| point_to_loop_edge_distance(end, edge) <= reach)
+                    })
+            })
             && edges.iter().all(|&edge| {
-                segment_loop_edge_crossings(a, b, edge, band)
+                segment_loop_edge_crossings(a, b, edge, band, 2.0 * slack)
                     .into_iter()
                     .flatten()
-                    .all(at_an_end)
+                    .all(|crossing| at_an_end(edge, crossing))
             })
     }
 
@@ -4872,29 +4906,74 @@ fn foot_is_on_arc(
     side * cross(chord, mid - start) > 0.0 || side.abs() <= band * chord.length()
 }
 
+/// The distance of `p` from one wire edge. An arc's foot is told from the
+/// rest of its circle by how far it lies from the arc's middle, which holds
+/// for an arc too short to bulge past the rounding of its coordinates.
+fn point_to_loop_edge_distance(
+    p: remus_math::vec::Point2,
+    edge: crate::builder::classify_2d::PlanarLoopEdge,
+) -> f64 {
+    use crate::builder::classify_2d::{PlanarLoopEdge, distance_to_polygon_boundary};
+    match edge {
+        PlanarLoopEdge::Segment(start, end) => distance_to_polygon_boundary(p, &[start, end]),
+        PlanarLoopEdge::Circle { center, radius, .. } => ((p - center).length() - radius).abs(),
+        PlanarLoopEdge::Arc {
+            center,
+            radius,
+            start,
+            mid,
+            end,
+        } => {
+            let from = p - center;
+            let length = from.length();
+            let half = (start - mid).length().max((end - mid).length());
+            if length > 0.0 && (center + from * (radius / length) - mid).length() <= half {
+                (length - radius).abs()
+            } else {
+                (start - p).length().min((end - p).length())
+            }
+        }
+    }
+}
+
 /// Where the segment `a..b` meets one wire edge: at most two points, each
 /// with the sine of the angle it meets the edge at, with the ends of both
-/// counted in, and an arc's ends widened by `band`. A segment lying along a
-/// straight edge meets it nowhere.
+/// counted in, and an arc's ends widened by `band`. The segment is taken to
+/// run on past either end as far as moving it sideways by `aside` could move
+/// the crossing along it. A segment along a straight edge meets it nowhere.
 fn segment_loop_edge_crossings(
     a: remus_math::vec::Point2,
     b: remus_math::vec::Point2,
     edge: crate::builder::classify_2d::PlanarLoopEdge,
     band: f64,
+    aside: f64,
 ) -> [Option<(remus_math::vec::Point2, f64)>; 2] {
     use crate::builder::classify_2d::PlanarLoopEdge;
     use remus_math::predicates::orient2d;
+    let d = b - a;
+    let length = d.length();
+    if length <= 0.0 {
+        return [None, None];
+    }
+    let in_reach = |t: f64, sine: f64| {
+        let past = aside / (sine * length);
+        t >= -past && t <= 1.0 + past
+    };
     let (center, radius, arc) = match edge {
         PlanarLoopEdge::Segment(p, q) => {
             let (from, to) = (orient2d(a, b, p), orient2d(a, b, q));
-            let apart = |x: f64, y: f64| (x > 0.0 && y > 0.0) || (x < 0.0 && y < 0.0);
-            let along = from.abs() <= 0.0 && to.abs() <= 0.0;
-            if along || apart(from, to) || apart(orient2d(p, q, a), orient2d(p, q, b)) {
+            if (from > 0.0 && to > 0.0) || (from < 0.0 && to < 0.0) || from.abs() + to.abs() <= 0.0
+            {
                 return [None, None];
             }
-            let (d, e) = (b - a, q - p);
-            let sine = (d.x() * e.y() - d.y() * e.x()).abs() / (d.length() * e.length());
-            return [Some((p + e * (from / (from - to)), sine)), None];
+            let e = q - p;
+            let sine = (d.x() * e.y() - d.y() * e.x()).abs() / (length * e.length());
+            let meet = p + e * (from / (from - to));
+            let t = (meet - a).dot(d) / (length * length);
+            let touches = [a, b].map(|end| orient2d(p, q, end));
+            let crosses =
+                !(touches[0] > 0.0 && touches[1] > 0.0 || touches[0] < 0.0 && touches[1] < 0.0);
+            return [(crosses || in_reach(t, sine)).then_some((meet, sine)), None];
         }
         PlanarLoopEdge::Circle { center, radius, .. } => (center, radius, None),
         PlanarLoopEdge::Arc {
@@ -4905,23 +4984,18 @@ fn segment_loop_edge_crossings(
             end,
         } => (center, radius, Some((start, mid, end))),
     };
-    let d = b - a;
-    let length = d.length();
-    if length <= 0.0 {
-        return [None, None];
-    }
     let foot = (center - a).dot(d) / (length * length);
     let height = (a + d * foot - center).length();
     if height > radius {
         return [None, None];
     }
     let half = ((radius - height) * (radius + height)).sqrt();
+    let sine = half / radius;
     [-half, half].map(|along| {
         let t = foot + along / length;
         let q = a + d * t;
-        ((0.0..=1.0).contains(&t)
-            && arc.is_none_or(|arc| foot_is_on_arc(q, (center, radius), arc, band)))
-        .then_some((q, half / radius))
+        (in_reach(t, sine) && arc.is_none_or(|arc| foot_is_on_arc(q, (center, radius), arc, band)))
+            .then_some((q, sine))
     })
 }
 
