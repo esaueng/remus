@@ -797,6 +797,51 @@ fn polar_pair_rejects_inconsistent_meridian_uses() {
     }
 }
 
+/// The plain route refuses a turn whose sectors disagree about their shared
+/// meridian, also against itself. No route that copies the turn and names its
+/// sources may hand it back instead.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn polar_turn_with_inconsistent_meridian_uses_is_not_copied() {
+    use crate::boolean::{
+        BooleanOp::{Fuse, Intersect},
+        boolean, boolean_regions, boolean_with_entity_evolution, boolean_with_evolution,
+    };
+    let mut t = Topology::new();
+    let o = Point3::new(0., 0., 0.);
+    let (x, z) = (Vec3::new(1., 0., 0.), Vec3::new(0., 0., 1.));
+    let sound = turned(&mut t, o, x, z, 5., 2.);
+    let a = turned(&mut t, o, x, z, 5., 2.);
+    let shell = t.solid(a).unwrap().outer_shell();
+    let first = t.shell(shell).unwrap().faces()[0];
+    t.reverse_face_boundaries(&[first]).unwrap();
+    let refuse = |t: &mut Topology| {
+        for op in [Fuse, Intersect] {
+            for refusal in [
+                boolean(t, op, a, a).unwrap_err(),
+                boolean_with_evolution(t, op, a, a).unwrap_err(),
+            ] {
+                assert!(matches!(
+                    refusal,
+                    crate::OperationsError::InvalidInput { .. }
+                ));
+            }
+            boolean_with_entity_evolution(t, op, a, a).unwrap_err();
+            boolean_regions(t, op, a, a).unwrap_err();
+        }
+    };
+    // The first pass fills the surfaces' lazy caches, which `live_state` prints.
+    refuse(&mut t);
+    let before = remus_topology::topology::live_state(&t);
+    refuse(&mut t);
+    assert_eq!(remus_topology::topology::live_state(&t), before);
+    for op in [Fuse, Intersect] {
+        let (copy, evolution) = boolean_with_evolution(&mut t, op, sound, sound).unwrap();
+        assert!(validate::validate_solid(&t, copy).unwrap().is_valid());
+        assert_eq!(evolution.modified.len(), 4);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn polar_pair_equatorial_contact_is_independent_of_seam() {
