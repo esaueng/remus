@@ -1256,20 +1256,14 @@ pub fn cone_sector_walk(
         return Ok(None);
     }
     walk.rotate_left(leaving);
-    // One ruling out and back is a seam, whether one edge or two: both start
-    // from one vertex of the rim, or from two that only rounding tells apart.
-    // Rulings any further apart bound a sector, however thin it or the gap it
-    // leaves is.
+    // Rulings from one vertex of the rim are a seam, whether one edge or two.
+    // From two vertices they bound a sector, whose rim says how far it turns:
+    // how near its ends stand says nothing, as the sector or the gap it
+    // leaves may be thinner than any tolerance.
     let (first, last) = (walk[0], walk[walk.len() - 1]);
     let out = first.oriented_end(topo.edge(first.edge())?);
     let back = last.oriented_start(topo.edge(last.edge())?);
-    let (from, to) = (topo.vertex(out)?.point(), topo.vertex(back)?.point());
-    let apart = (from - apex).cross(to - apex).length() / (from - apex).length();
-    let coordinates = [apex, from, to].into_iter().flat_map(|point| point.0);
-    let farthest = coordinates.fold(0.0_f64, |most, x| most.max(x.abs()));
-    let one_ruling = out == back
-        || (apart <= 64.0 * f64::EPSILON * farthest && (from - apex).dot(to - apex) > 0.0);
-    Ok((!one_ruling && apart.is_finite()).then_some(walk))
+    Ok((out != back).then_some(walk))
 }
 
 /// Whether a cone face may hold its carrier's apex without its boundary

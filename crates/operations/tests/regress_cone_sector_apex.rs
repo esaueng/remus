@@ -206,18 +206,20 @@ fn a_frustum_sector_keeps_its_own_wall() {
     }
 }
 
-/// The wall of the cone of radius 1 and height 1 over `sweep` from longitude
-/// `from`, on its own: its three vertices and the face.
+/// The wall of the cone of radius 1 and height 1, its base `up` from the
+/// origin, over `sweep` from longitude `from`, on its own: its three vertices
+/// and the face.
 fn lone_wall(
     topo: &mut Topology,
+    up: f64,
     from: f64,
     sweep: f64,
     elliptic: bool,
 ) -> ([VertexId; 3], FaceId) {
     let z = Vec3::new(0.0, 0.0, 1.0);
-    let (base, apex) = (Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 1.0));
+    let (base, apex) = (Point3::new(0.0, 0.0, up), Point3::new(0.0, 0.0, up + 1.0));
     let mut vertex = |point| topo.add_vertex(Vertex::new(point, 1e-7));
-    let on_rim = |turn: f64| Point3::new(turn.cos(), turn.sin(), 0.0);
+    let on_rim = |turn: f64| Point3::new(turn.cos(), turn.sin(), up);
     let ends = [on_rim(from), on_rim(from + sweep), apex].map(&mut vertex);
     let circle = Circle3D::new(base, z, 1.0).unwrap();
     let start = circle.project(on_rim(from));
@@ -242,26 +244,32 @@ fn lone_wall(
 }
 
 /// A wall of `θ` on its own has the area `θ / √2`, however thin it or the gap
-/// it leaves is, and whichever of its vertices is loose enough to reach the
-/// apex.
+/// it leaves is, whichever of its vertices is loose enough to reach the apex,
+/// and however far out it stands.
 #[test]
 fn a_lone_wall_meshes_between_its_own_rulings() {
     let deflection = 0.002;
-    for (sweep, tolerance) in [
-        (5e-8, 1e-7),
-        (TAU - 5e-8, 1e-7),
-        (0.4, 1e-7),
-        (0.4, 2.0),
-        (3.9, 2.0),
+    for (up, sweep, tolerance) in [
+        (0.0, 5e-8, 1e-7),
+        (0.0, TAU - 5e-8, 1e-7),
+        (0.0, TAU, 1e-7),
+        (0.0, 0.4, 1e-7),
+        (0.0, 0.4, 2.0),
+        (0.0, 3.9, 2.0),
+        // Rulings nearer to each other than the roundings of the height.
+        (1e8, 5e-7, 1e-7),
+        (1e8, TAU - 5e-7, 1e-7),
+        (1e8, 5e-8, 1e-7),
+        (1e8, TAU - 5e-8, 1e-7),
     ] {
         for (from, loose, elliptic) in [0.7, 2.7]
             .into_iter()
             .flat_map(|from| (0..3).map(move |loose| (from, loose)))
             .flat_map(|(from, loose)| [false, true].map(|elliptic| (from, loose, elliptic)))
         {
-            let label = format!("{sweep} from {from}, {tolerance} at {loose}, {elliptic}");
+            let label = format!("{sweep} from {from}, {up} up, {tolerance} at {loose}, {elliptic}");
             let mut topo = Topology::new();
-            let (ends, face) = lone_wall(&mut topo, from, sweep, elliptic);
+            let (ends, face) = lone_wall(&mut topo, up, from, sweep, elliptic);
             let vertex = topo.vertex_mut(ends[loose]).unwrap();
             vertex.set_tolerance(tolerance).unwrap();
             let want = sweep / 2.0_f64.sqrt();

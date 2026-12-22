@@ -308,23 +308,32 @@ fn a_drilled_sector_leaves_its_hole_out() {
     }
 }
 
-/// Two rulings of a sector may lie closer than the linear tolerance, across
-/// the sector or across the gap it leaves. They are two all the same.
+/// Two rulings of a sector may lie closer than the linear tolerance, or than
+/// the rounding of the face's own height, across the sector or across the gap
+/// it leaves. They are two all the same, and a whole turn between them that
+/// closes on no vertex is one too.
 #[test]
-fn a_sector_or_a_gap_thinner_than_the_tolerance_is_no_seam() {
-    let thin = 5e-8;
-    for rim in [vec![thin], vec![TAU - thin], vec![2.0, TAU - 2.0 - thin]] {
-        for from in [0.7, 3.1] {
-            let sector = Sector {
-                apex: Point3::new(0.2, -0.3, 0.1),
-                a: 0.6,
-                sigma: 1.0,
-                from,
-                rim: rim.iter().map(|&sweep| (sweep, 1.4)).collect(),
-                hole: None,
-            };
-            // A rounding of a coordinate, over the width of the thin one.
-            assert_reads(&format!("{rim:?} from {from}"), &sector, 1e-7);
+fn rulings_from_two_vertices_bound_a_sector_however_near() {
+    for (up, thin) in [(0.1, 5e-8), (1e8 + 1.0, 5e-7), (1e8 + 1.0, 5e-8)] {
+        for rim in [
+            vec![thin],
+            vec![TAU - thin],
+            vec![2.0, TAU - 2.0 - thin],
+            vec![TAU],
+            vec![2.0, TAU - 2.0],
+        ] {
+            for from in [0.7, 3.1] {
+                let sector = Sector {
+                    apex: Point3::new(0.2, -0.3, up),
+                    a: TAU / 8.0,
+                    sigma: -1.0,
+                    from,
+                    rim: rim.iter().map(|&sweep| (sweep, 2.0_f64.sqrt())).collect(),
+                    hole: None,
+                };
+                // A rounding of a coordinate, over the width of the thin one.
+                assert_reads(&format!("{rim:?} from {from}, {up} up"), &sector, 1e-7);
+            }
         }
     }
 }
@@ -413,20 +422,25 @@ fn only_a_face_between_two_rulings_is_a_sector() {
             &mut topo,
             carriers(&sector.band((0.0, 1.0), (0.0, 1.0)))[0].1.clone(),
         );
-        if !split {
-            // One seam, used both ways.
-            let (surface, old) = {
-                let data = topo.face(face).unwrap();
-                (data.surface().clone(), data.outer_wire())
-            };
-            let mut uses = topo.wire(old).unwrap().edges().to_vec();
-            let last = uses.len() - 1;
-            uses[last] = OrientedEdge::new(uses[0].edge(), !uses[0].is_forward());
-            let wire = topo.add_wire(Wire::new(uses, true).unwrap());
-            let closed = topo.add_face(Face::new(wire, vec![], surface));
-            return cone_sector_walk(&topo, topo.face(closed).unwrap()).unwrap();
-        }
-        cone_sector_walk(&topo, topo.face(face).unwrap()).unwrap()
+        // Back along the ruling the walk leaves by, on the same edge or on
+        // another between the same two vertices.
+        let (surface, old) = {
+            let data = topo.face(face).unwrap();
+            (data.surface().clone(), data.outer_wire())
+        };
+        let mut uses = topo.wire(old).unwrap().edges().to_vec();
+        let last = uses.len() - 1;
+        uses[last] = if split {
+            let ruling = topo.edge(uses[0].edge()).unwrap();
+            let ends = [uses[0].oriented_end(ruling), uses[0].oriented_start(ruling)];
+            let back = Edge::new(ends[0], ends[1], EdgeCurve::Line);
+            OrientedEdge::new(topo.add_edge(back), true)
+        } else {
+            OrientedEdge::new(uses[0].edge(), !uses[0].is_forward())
+        };
+        let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+        let closed = topo.add_face(Face::new(wire, vec![], surface));
+        cone_sector_walk(&topo, topo.face(closed).unwrap()).unwrap()
     };
     assert!(whole(true).is_none() && whole(false).is_none());
     let band = Band {
