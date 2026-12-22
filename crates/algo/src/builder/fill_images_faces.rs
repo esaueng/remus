@@ -4475,11 +4475,8 @@ impl MaterialLoop {
         };
         // A short arc's middle lies across its chord from its centre. One so
         // flat that rounding puts it on the centre's side would be read as the
-        // rest of its circle: it is read as its chord. So is a short arc the
-        // window runs clear of on both sides of its chord: which is read makes
-        // no difference there, and the rest of its circle, which bounds
-        // nothing, may pass through the window. How far the chord is from the
-        // arc comes with it.
+        // rest of its circle: it is read as its chord. How far that is from
+        // the arc comes with it, and whether the arc is so flat.
         let chord_of = |edge: &PlanarLoopEdge| match *edge {
             PlanarLoopEdge::Arc {
                 center,
@@ -4496,39 +4493,65 @@ impl MaterialLoop {
                 };
                 let bulge = beside(mid);
                 let off = bulge.abs() + chord.length_squared() / (8.0 * radius);
-                let straight = PlanarLoopEdge::Segment(start, end);
-                let clear = 2.0f64.mul_add(off, 16.0f64.mul_add(placed(edge), band));
-                let read = if bulge * beside(center) >= 0.0 {
-                    bulge.abs() < 0.5 * radius
-                } else {
-                    segment_to_loop_edge_distance(a, b, straight, clear) > clear
-                };
-                read.then_some((straight, off))
+                let flat = bulge * beside(center) >= 0.0 && bulge.abs() < 0.5 * radius;
+                Some((PlanarLoopEdge::Segment(start, end), off, flat))
             }
             _ => None,
         };
         let chords: Vec<_> = stored.iter().map(chord_of).collect();
-        let edges: Vec<PlanarLoopEdge> = stored
+        let flat: Vec<_> = chords
             .iter()
-            .zip(&chords)
-            .map(|(edge, chord)| chord.map_or(*edge, |(straight, _)| straight))
+            .map(|chord| {
+                chord
+                    .filter(|&(.., flat)| flat)
+                    .map(|(at, off, _)| (at, off))
+            })
             .collect();
+        let read_with = |chords: &[Option<(PlanarLoopEdge, f64)>]| -> Vec<PlanarLoopEdge> {
+            let each = stored.iter().zip(chords);
+            each.map(|(edge, chord)| chord.map_or(*edge, |(straight, _)| straight))
+                .collect()
+        };
+        let edges = read_with(&flat);
         let in_doubt = |((edge, chord), read): ((&PlanarLoopEdge, &Option<_>), &_)| {
             let clear = 16.0f64.mul_add(placed(edge), band);
             (placed(edge) > 0.25 * self.line_band
                 || chord.is_some_and(|(_, off): (PlanarLoopEdge, f64)| off > 0.5 * reach))
                 && segment_to_loop_edge_distance(a, b, *read, clear) <= clear
         };
-        if stored.iter().zip(&chords).zip(&edges).any(in_doubt) {
+        if stored.iter().zip(&flat).zip(&edges).any(in_doubt) {
             return false;
         }
+        let side_on =
+            |read: &[PlanarLoopEdge], p: remus_math::vec::Point2, line_band: f64, arc_band: f64| {
+                let clear = flat.iter().zip(&edges).all(|(chord, read)| {
+                    chord.is_none() || point_to_loop_edge_distance(p, *read) > arc_band
+                });
+                clear
+                    .then(|| self.side_among(read, p, line_band, arc_band))
+                    .flatten()
+            };
+        // The rest of a short arc's circle bounds nothing, but a point on it
+        // is not decided. One farther from the chord than the arc bows has the
+        // chord and the arc on the same side, so the chord may stand for the
+        // arc in counting the loop round the point, and nowhere else.
         let side_clear_of = |p: remus_math::vec::Point2, line_band: f64, arc_band: f64| {
-            let clear = chords.iter().zip(&edges).all(|(chord, read)| {
-                chord.is_none() || point_to_loop_edge_distance(p, *read) > arc_band
-            });
-            clear
-                .then(|| self.side_among(&edges, p, line_band, arc_band))
-                .flatten()
+            side_on(&edges, p, line_band, arc_band).or_else(|| {
+                let far = stored
+                    .iter()
+                    .zip(&chords)
+                    .zip(&flat)
+                    .map(|((edge, chord), flat)| {
+                        let (straight, off, _) = (*chord)?;
+                        let clear = 2.0f64.mul_add(off, 16.0f64.mul_add(placed(edge), band));
+                        flat.or_else(|| {
+                            (point_to_loop_edge_distance(p, straight) > clear.max(arc_band))
+                                .then_some((straight, off))
+                        })
+                    });
+                let far = far.collect::<Vec<_>>();
+                side_on(&read_with(&far), p, line_band, arc_band)
+            })
         };
         // How long a stretch the edge's direction at a crossing is known over:
         // a circle's is read from half the chord it cuts off.

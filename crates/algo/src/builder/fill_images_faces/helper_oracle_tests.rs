@@ -1994,6 +1994,70 @@ fn the_rest_of_a_far_sides_circle_does_not_bound_a_window() {
     assert!(face.holds_window(below, on_it, 1e-15) && face.holds_window(on_it, below, 1e-15));
 }
 
+/// The section's line, followed 13 past a thin slice, meets the chord of a
+/// shallow side but not the side: read as its chord there too, the side cost
+/// the slice (re-check of #2924).
+#[test]
+fn a_far_sides_chord_does_not_cross_a_window() {
+    use crate::builder::classify_2d::PlanarLoopEdge;
+    use remus_math::vec::Point2;
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let center = Point2::new(15.0, -5.0);
+    let round = |turn: f64| {
+        Point2::new(
+            5.0f64.mul_add(turn.cos(), 15.0),
+            5.0f64.mul_add(turn.sin(), -5.0),
+        )
+    };
+    let start = PI / 192.0;
+    let dip = -0.000_200_078;
+    let corners = [
+        round(start),
+        round(start + PI),
+        Point2::new(5.0, -5.0),
+        Point2::new(4.0, dip),
+        Point2::new(0.0, dip),
+        Point2::new(0.0, -10.0),
+        Point2::new(20.0, -10.0),
+    ];
+    let count = corners.len();
+    let edges: Vec<PlanarLoopEdge> = (0..count)
+        .map(|i| {
+            let (from, to) = (corners[i], corners[(i + 1) % count]);
+            match i {
+                0 => PlanarLoopEdge::Arc {
+                    center,
+                    radius: 5.0,
+                    start: from,
+                    mid: round(start + FRAC_PI_2),
+                    end: to,
+                },
+                3 => PlanarLoopEdge::Arc {
+                    center: Point2::new(2.0, dip - 0.2 + 10.1),
+                    radius: 10.1,
+                    start: from,
+                    mid: Point2::new(2.0, dip - 0.2),
+                    end: to,
+                },
+                _ => PlanarLoopEdge::Segment(from, to),
+            }
+        })
+        .collect();
+    let face = MaterialLoop {
+        poly: corners.to_vec(),
+        straight: vec![false, true, true, false, true, true, true],
+        line_band: 1e-7,
+        exact: Some(edges),
+    };
+    // Where the line `y = -0.0002 + 6e-9 (x - 15)` meets the round rim.
+    let level = |x: f64| 6e-9f64.mul_add(x - 15.0, -0.0002);
+    let half = (25.0 - 4.9998f64 * 4.9998).sqrt();
+    let [low, high] = [-half, half].map(|x| Point2::new(15.0 + x, level(15.0 + x)));
+    assert!(face.holds_window(low, high, 1e-15) && face.holds_window(high, low, 1e-15));
+    let past = Point2::new(high.x() + 1e-5, level(high.x() + 1e-5));
+    assert!(!face.holds_window(low, past, 1e-15) && !face.holds_window(past, low, 1e-15));
+}
+
 /// A side cut from a circle of radius 1e10 is placed by numbers that round by
 /// 2e-6, so no window is held to it: one that started 7.9e-7 outside the face
 /// was (re-check of #2924).
