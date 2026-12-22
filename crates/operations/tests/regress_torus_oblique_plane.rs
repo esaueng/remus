@@ -19,7 +19,7 @@ use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::explorer::solid_faces;
-use remus_topology::face::{Face, FaceSurface};
+use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::shell::Shell;
 use remus_topology::solid::{Solid, SolidId};
 use remus_topology::vertex::Vertex;
@@ -273,4 +273,72 @@ fn an_open_shell_whose_area_vectors_cancel_has_no_volume() {
     assert!(!validate_solid(&topo, open).unwrap().is_valid());
     let volume = solid_volume(&topo, open, 0.05);
     assert!(volume.is_err(), "{volume:?}");
+}
+
+/// Splits one straight edge of a face without an oval at its middle, on
+/// that face only. The rest of the body keeps the whole edge.
+fn split_on_one_face(topo: &mut Topology, faces: &mut [FaceId]) {
+    let straight = |topo: &Topology, id: FaceId| {
+        let wire = topo.wire(topo.face(id).unwrap().outer_wire()).unwrap();
+        let mut edges = wire.edges().iter();
+        edges.all(|oe| matches!(topo.edge(oe.edge()).unwrap().curve(), EdgeCurve::Line))
+    };
+    let index = faces.iter().position(|&id| straight(topo, id)).unwrap();
+    let face = topo.face(faces[index]).unwrap();
+    let (surface, inner) = (face.surface().clone(), face.inner_wires().to_vec());
+    let reversed = face.is_reversed();
+    let mut edges = topo.wire(face.outer_wire()).unwrap().edges().to_vec();
+    let first = edges[0];
+    let edge = topo.edge(first.edge()).unwrap();
+    let mut ends = [edge.start(), edge.end()];
+    if !first.is_forward() {
+        ends.reverse();
+    }
+    let [a, b] = ends.map(|v| topo.vertex(v).unwrap().point());
+    let middle = topo.add_vertex(Vertex::new(a + (b - a) * 0.5, 1e-7));
+    let halves = [(ends[0], middle), (middle, ends[1])]
+        .map(|(a, b)| topo.add_edge(Edge::new(a, b, EdgeCurve::Line)))
+        .map(|id| OrientedEdge::new(id, true));
+    edges.splice(0..1, halves);
+    let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+    let mut face = Face::new(wire, inner, surface);
+    face.set_reversed(reversed);
+    faces[index] = topo.add_face(face);
+}
+
+/// An edge split on one of its two faces only is used once, and so are its
+/// halves. The body is unsewn there and still closed, so it is measured, by
+/// the general route. The split sits on the outer shell or on a cavity's.
+#[test]
+fn an_edge_split_on_one_face_does_not_open_the_shell() {
+    let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    let mut topo = Topology::new();
+    let ring = make_torus(&mut topo, BIG, SMALL, 32).unwrap();
+    let blank = make_box(&mut topo, 12., 12., 12.).unwrap();
+    let pose = Mat4::rotation_y(TILT) * Mat4::translation(-6., -6., -0.75);
+    transform_solid(&mut topo, blank, &pose).unwrap();
+    let fused = boolean_with_context(&mut topo, BooleanOp::Fuse, ring, blank, &context)
+        .unwrap()
+        .solid;
+    let whole = solid_volume(&topo, fused, 0.05).unwrap();
+    let mut faces = solid_faces(&topo, fused).unwrap();
+    split_on_one_face(&mut topo, &mut faces);
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    let split = topo.add_solid(Solid::new(shell, vec![]));
+    let volume = solid_volume(&topo, split, 0.05).unwrap();
+    assert!((volume - whole).abs() < 1e-6 * whole, "{volume} vs {whole}");
+
+    let hole = make_box(&mut topo, 1., 1., 1.).unwrap();
+    transform_solid(&mut topo, hole, &(pose * Mat4::translation(5., 5., 5.))).unwrap();
+    let mut walls = solid_faces(&topo, hole).unwrap();
+    for &id in &walls {
+        let face = topo.face_mut(id).unwrap();
+        face.set_reversed(!face.is_reversed());
+    }
+    split_on_one_face(&mut topo, &mut walls);
+    let cavity = topo.add_shell(Shell::new(walls).unwrap());
+    let outer = topo.solid(fused).unwrap().outer_shell();
+    let hollow = topo.add_solid(Solid::new(outer, vec![cavity]));
+    let volume = solid_volume(&topo, hollow, 0.05).unwrap();
+    assert!((volume - whole + 1.).abs() < 1e-6 * whole, "{volume}");
 }

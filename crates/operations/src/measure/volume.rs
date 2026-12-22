@@ -889,10 +889,11 @@ fn planar_torus_oval(topo: &Topology, faces: &[FaceId]) -> Option<(FaceId, f64)>
 enum ShellBoundary {
     /// Every edge is used exactly twice.
     Closed,
-    /// Not closed edge by edge, though every edge used once lies on
-    /// another one, as in a body that was never sewn.
+    /// Not closed edge by edge, but no gap was found either. Edges used
+    /// once may run along each other, as in a body that was never sewn or
+    /// has an edge split on one of its faces only.
     Unsewn,
-    /// Some edge is used once and no other lies between its ends.
+    /// Some edge is used once and no other such edge runs along it.
     Open,
 }
 
@@ -921,20 +922,33 @@ fn shell_boundary(
             }
         }
         let mut free = Vec::new();
-        for (edge, _) in uses.into_iter().filter(|&(_, n)| n == 1) {
-            let edge = topo.edge(edge)?;
+        for (id, _) in uses.into_iter().filter(|&(_, n)| n == 1) {
+            let edge = topo.edge(id)?;
             let (a, b) = (topo.vertex(edge.start())?, topo.vertex(edge.end())?);
             let tol = a.tolerance().max(b.tolerance());
-            free.push((a.point(), b.point(), tol));
+            let tol = edge.tolerance().map_or(tol, |stated| tol.max(stated));
+            let mid = edge.strict_domain().ok().map(|(t0, t1)| {
+                let t = f64::midpoint(t0, t1);
+                edge.curve()
+                    .evaluate_with_endpoints(t, a.point(), b.point())
+            });
+            free.push((id, mid, tol));
         }
-        let paired = |i: usize| {
-            let (a, b, tol) = free[i];
-            free.iter().enumerate().any(|(j, &(c, d, other))| {
-                let near = |p: Point3, q: Point3| (p - q).length() <= tol + other;
-                i != j && ((near(a, c) && near(b, d)) || (near(a, d) && near(b, c)))
+        // Each edge is compared with every other one. A body with more
+        // loose edges than this was never sewn.
+        if free.len() > 256 {
+            continue;
+        }
+        let alone = |&(id, mid, tol): &(EdgeId, Option<Point3>, f64)| {
+            mid.is_some_and(|mid| {
+                free.iter().all(|&(other, _, reach)| {
+                    other == id
+                        || crate::distance::point_to_edge(topo, mid, other)
+                            .is_ok_and(|near| near.distance > tol + reach)
+                })
             })
         };
-        if !(0..free.len()).all(paired) {
+        if free.iter().any(alone) {
             return Ok(ShellBoundary::Open);
         }
     }
