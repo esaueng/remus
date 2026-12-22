@@ -31,8 +31,8 @@ use crate::IoError;
 /// otherwise at most that reach too long, which the unbounded surface it
 /// stands for allows.
 ///
-/// A patch is rebuilt only where its rounding stays well inside the linear
-/// tolerance. Past that (a wall or an unused part of its curve some 1e7 mm
+/// A patch is rebuilt only where its rounding stays inside the linear
+/// tolerance. Past that (a wall or an unused part of its curve some 3e7 mm
 /// off) it could carry its face no better than the one built.
 pub(super) fn over_boundary(
     topo: &Topology,
@@ -64,13 +64,16 @@ pub(super) fn over_boundary(
     let (low, high) = (boundary.low - profile.high, boundary.high - profile.low);
     let length = offset.length();
     let tolerance = Tolerance::new().linear;
-    // The largest numbers the stretch is read from and the patch evaluated
-    // at. A reading along a direction leaning off the sweep magnifies their
-    // rounding by its lean.
-    let size = origin.0.iter().fold(0.0_f64, |most, x| most.max(x.abs()))
-        + boundary.farthest
-        + profile.farthest
-        + low.abs().max(high.abs()) * length;
+    // The largest number the stretch is read from or the patch evaluated at.
+    // Reading a height and evaluating a point there take some 16 roundings of
+    // it, and a direction leaning off the sweep magnifies them by its lean.
+    let size = origin
+        .0
+        .iter()
+        .fold(boundary.farthest.max(profile.farthest), |most, x| {
+            most.max(x.abs())
+        })
+        .max(low.abs().max(high.abs()) * length);
     let lean = direction.length() * length;
     let resolved = 16.0 * f64::EPSILON * size * lean <= tolerance;
     if !resolved {
@@ -299,15 +302,50 @@ mod tests {
 
     #[test]
     fn a_wall_far_along_its_sweep_is_read_from_its_curve() {
-        for level in [0.0, 1e3, -1e6, 5e6] {
-            let step = 0.09375;
-            let patch = rebuilt(&segment(level), Vec3::new(0.0, 0.0, step), [-1.0, 1.0]).unwrap();
-            for z in [-1.0, 0.25, 1.0] {
-                let got = patch.evaluate(0.5, (z - level) / step);
-                let off = (got - Point3::new(2.0, 0.0, z)).length();
-                assert!(off < 1e-7 / 4.0, "level {level}, z {z}: {off:e} off");
+        for level in [0.0, 1e3, -1e6, 5e6, 1e7, -2.7e7] {
+            for step in [0.09375, 1.0] {
+                let patch =
+                    rebuilt(&segment(level), Vec3::new(0.0, 0.0, step), [0.0, 5.0]).unwrap();
+                for z in [0.0, 1.25, 5.0] {
+                    let got = patch.evaluate(0.5, (z - level) / step);
+                    let off = (got - Point3::new(2.0, 0.0, z)).length();
+                    assert!(off < 1e-7 / 4.0, "level {level}, z {z}: {off:e} off");
+                }
             }
         }
+    }
+
+    /// Walls whose sweep leans up to 60 degrees off their curve's normal, at
+    /// every size up to the largest that is rebuilt.
+    #[test]
+    fn a_rebuilt_leaning_wall_ends_on_its_rims() {
+        let (mut state, mut built, mut left) = (0x9e37_79b9_7f4a_7c15_u64, 0, 0);
+        let mut unit = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        for _ in 0..4000 {
+            let level = 10_f64.powf(4.0 + 4.0 * unit());
+            let step = 10_f64.powf(2.0 * unit() - 1.0);
+            let lean = (2.0 * unit() - 1.0) * std::f64::consts::FRAC_PI_3;
+            let offset = Vec3::new(lean.sin(), 0.0, lean.cos()) * step;
+            let Some(patch) = rebuilt(&segment(level), offset, [0.0, 5.0]) else {
+                // A lean of 60 degrees doubles both the rounding and how far
+                // along the sweep the wall lies.
+                assert!(level > 7e6, "a wall {level:e} from its curve is left");
+                left += 1;
+                continue;
+            };
+            built += 1;
+            let (low, high) = patch.domain_v();
+            for (v, z) in [(low, 0.0), (high, 5.0)] {
+                let off = (patch.evaluate(0.5, v).z() - z).abs();
+                assert!(off < 1e-7, "level {level:e}, lean {lean}: {off:e} off");
+            }
+        }
+        assert!(built > 2000 && left > 200, "{built} built, {left} left");
     }
 
     /// At 1e10 mm one rounding of a coordinate is 2e-6 mm. Knots 1e308 apart
