@@ -24,8 +24,8 @@ use crate::analytic;
 use crate::blend_func::{BorrowedEvolRadBlend, ConstRadBlend};
 use crate::body_edit::{BodyEdit, EditScope};
 use crate::builder_utils::{
-    FlippedNormalSurface, RimRun, add_certified_curve_edge, add_contact_circle, cylinder_of,
-    face_axial_range, plane_of, project_onto_axis, radial_distance, rebuild_rim_wall,
+    FlippedNormalSurface, RimRun, add_certified_curve_edge, add_contact_circle, crossed_cap_loop,
+    cylinder_of, face_axial_range, plane_of, project_onto_axis, radial_distance, rebuild_rim_wall,
     refuse_non_line_rim_neighbors, refuse_non_line_rim_run_neighbors, rim_wire,
     surface_ref_or_adapter, wall_band_obstruction, wire_radial_extremum,
 };
@@ -2037,6 +2037,47 @@ fn assemble_closed_rim(
         }
     }
 
+    // The same for the cap's loops: the contact has to clear them as the rims
+    // assembled so far have left them.
+    let current_cap = face_replacements
+        .get(&rim.plane_face)
+        .copied()
+        .unwrap_or(rim.plane_face);
+    let rim_loop = {
+        let cap = topo.face(current_cap)?;
+        if rim.rim_is_inner {
+            *cap.inner_wires()
+                .iter()
+                .find(|&&wid| {
+                    topo.wire(wid)
+                        .is_ok_and(|w| w.edges().iter().any(|oe| oe.edge() == rim.rim.first()))
+                })
+                .ok_or(BlendError::TrimmingFailure {
+                    face: rim.plane_face,
+                })?
+        } else {
+            cap.outer_wire()
+        }
+    };
+    if let Some(reach) = crossed_cap_loop(
+        topo,
+        current_cap,
+        rim_loop,
+        (rim.plate_circle.center(), rim.plate_circle.normal()),
+        rim.plate_circle.radius(),
+        rim.rim_is_inner,
+    )? {
+        let requested_radius = torus.minor_radius();
+        let overlap = (rim.plate_circle.radius() - reach).abs();
+        return Err(BlendError::CliffEncountered {
+            edge: rim.rim.first(),
+            face: rim.plane_face,
+            requested_radius,
+            available_radius: (requested_radius - overlap).max(0.0),
+            margin_only: false,
+        });
+    }
+
     // The contacts: two closed contact circles (start == end → degenerate)
     // and the minor-circle seam between them. A rim the fuse split into arcs
     // (left in an inner wire of a unified wall, see `RimRun::rebuilds_on`)
@@ -2088,27 +2129,9 @@ fn assemble_closed_rim(
     // rebuilt face an empty inner-wire list would fill in every hole — a
     // drilled flange's rim cap would lose its bore and bolt openings, and each
     // bore wall would lose the face it pairs with, opening the shell.
-    let cap_orig = topo.face(
-        face_replacements
-            .get(&rim.plane_face)
-            .copied()
-            .unwrap_or(rim.plane_face),
-    )?;
+    let cap_orig = topo.face(current_cap)?;
     let cap_orig_outer = cap_orig.outer_wire();
     let cap_orig_inner = cap_orig.inner_wires().to_vec();
-    let rim_loop = if rim.rim_is_inner {
-        *cap_orig_inner
-            .iter()
-            .find(|&&wid| {
-                topo.wire(wid)
-                    .is_ok_and(|w| w.edges().iter().any(|oe| oe.edge() == rim.rim.first()))
-            })
-            .ok_or(BlendError::TrimmingFailure {
-                face: rim.plane_face,
-            })?
-    } else {
-        cap_orig_outer
-    };
     // The sense the cap runs round the rim, against the rim circle the
     // contacts were built on: for a single closed edge, its use flag.
     let cap_forward = rim
