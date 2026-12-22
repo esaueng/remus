@@ -606,11 +606,75 @@ fn a_band_that_runs_through_a_pocket_is_not_built() {
     }
 }
 
+/// The second review's case: a chamfer far wider than it is deep. Everything
+/// about its band has to be read against its depth, not against the hole's
+/// radius of 200.
+#[test]
+fn a_shallow_wide_chamfer_is_measured_by_its_depth() {
+    let bored = |topo: &mut Topology| {
+        let plate = block(topo, [-2000.0, -2000.0, -9.0], [2000.0, 2000.0, 0.0]);
+        let drill = rod(topo, 200.0, -10.0, 1.0);
+        cut(topo, plate, drill)
+    };
+    // At 290 from the axis the first band is 0.000098 deep and the second,
+    // narrower than the hole's radius, 0.000112.
+    for (setback, depth, pocket, clear) in [
+        (300.0, 0.000_14, [0.000_042, 0.000_084], false),
+        (150.0, 0.000_28, [0.000_04, 0.000_1], false),
+        (300.0, 0.000_14, [0.01, 0.02], true),
+        (150.0, 0.000_28, [0.01, 0.02], true),
+    ] {
+        let mut topo = Topology::new();
+        let plate = bored(&mut topo);
+        let mill = block(
+            &mut topo,
+            [290.0, -100.0, -pocket[1]],
+            [2200.0, 100.0, -pocket[0]],
+        );
+        let solid = cut(&mut topo, plate, mill);
+        let rim: Vec<EdgeId> = solid_edges(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .filter(|&edge| {
+                matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Circle(c)
+                    if c.center().z().abs() < 1e-9)
+            })
+            .collect();
+        assert_eq!(rim.len(), 1);
+        let adjacency = topo.build_adjacency(solid).unwrap();
+        let first = adjacency.faces_for_edge(rim[0])[0];
+        let plate_first = matches!(
+            topo.face(first).unwrap().surface(),
+            FaceSurface::Plane { .. }
+        );
+        let (d1, d2) = if plate_first {
+            (setback, depth)
+        } else {
+            (depth, setback)
+        };
+        let what = format!("{setback} x {depth} over a pocket at {pocket:?}");
+        if clear {
+            let result = chamfer_v2(&mut topo, solid, &rim, d1, d2);
+            assert!(result.is_ok(), "{what}: {:?}", result.err());
+        } else {
+            assert_refused(&mut topo, &what, |topo| {
+                chamfer_v2(topo, solid, &rim, d1, d2)
+            });
+            let axis = Vec3::new(0.3, -0.7, 0.5);
+            let turned = rotation_degrees(axis, 37.0, Point3::new(0.0, 0.0, 0.0)).unwrap();
+            transform_solid(&mut topo, solid, &turned).unwrap();
+            assert_refused(&mut topo, &format!("{what}, turned"), |topo| {
+                chamfer_v2(topo, solid, &rim, d1, d2)
+            });
+        }
+    }
+}
+
 /// A shelf over a post's foot stands in a fillet's way as a pocket does.
 #[test]
 fn a_foot_fillet_does_not_run_through_a_shelf() {
     // At x = 3 the fillet of 3 is 0.764 high.
-    for (bottom, clear) in [(0.5, false), (0.77, true)] {
+    for (bottom, clear) in [(0.5, false), (0.763, false), (0.765, true)] {
         let mut topo = Topology::new();
         let foot = boss(&mut topo);
         let bracket = block(&mut topo, [8.0, -2.0, -1.0], [10.0, 2.0, 2.0]);

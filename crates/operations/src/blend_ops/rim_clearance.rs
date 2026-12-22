@@ -18,7 +18,7 @@
 //! face stays out of holds none of it, and a nearest point of the face inside
 //! the ring is a crossing. A crossing is a point of the face itself, so a
 //! blend is never refused on an estimate. A cell that stays unsettled down to
-//! [`FINEST`] of the band, as where a face only touches it, proves nothing;
+//! [`FINEST`] of the ring, as where a face only touches it, proves nothing;
 //! see [`refuse_rim_band_crossings`] for when that is refused as well.
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -36,11 +36,13 @@ use remus_topology::wire::OrientedEdge;
 
 use crate::OperationsError;
 
-/// How far into the ring a point must lie to cross it, relative to the band's
-/// size: past the rounding of a nearest point, far below any real overlap.
+/// How far into the ring a point must lie to cross it, relative to the ring's
+/// thinner side: past the rounding of a nearest point, far below any real
+/// overlap.
 const DEPTH: f64 = 1e-5;
-/// The size, relative to the band's, at which a cell is left unsettled.
-const FINEST: f64 = 1e-3;
+/// The size, relative to the ring's thinner side, at which a cell is left
+/// unsettled.
+const FINEST: f64 = 1e-4;
 /// Distance queries one face may take before it is left unsettled.
 const QUERIES: usize = 1 << 13;
 /// Two directions are the same axis within this sine.
@@ -315,18 +317,17 @@ impl Ring {
         let plate_height = (d - normal.dot(origin - Point3::new(0.0, 0.0, 0.0))) / normal.dot(axis);
 
         // The contacts are the arcs the band's boundary makes about the axis:
-        // those in the plate's plane and those off it.
-        let mut on_plate = Vec::new();
-        let mut on_wall = Vec::new();
+        // those in the plate's plane and those off it. Only the arcs
+        // themselves say how far off that is: a chamfer may be any amount
+        // shallower than the rim is wide.
+        let mut arcs = Vec::new();
         for used in topo.wire(band_face.outer_wire())?.edges() {
-            if let Some(arc) = Arc::of(topo, used.edge(), &frame)? {
-                if (arc.at[1] - plate_height).abs() <= 1e-6 * arc.at[0] {
-                    on_plate.push(arc);
-                } else {
-                    on_wall.push(arc);
-                }
-            }
+            arcs.extend(Arc::of(topo, used.edge(), &frame)?);
         }
+        let off_plate = |arc: &Arc| (arc.at[1] - plate_height).abs();
+        let farthest = arcs.iter().map(off_plate).fold(0.0, f64::max);
+        let (on_plate, on_wall): (Vec<_>, Vec<_>) =
+            arcs.iter().partition(|arc| off_plate(arc) < 0.5 * farthest);
         let mut rings = Vec::new();
         for (plate_arc, wall_arc) in on_plate
             .iter()
@@ -337,19 +338,19 @@ impl Ring {
             if frame.read(centre).0[0] > 1e-6 * size {
                 continue;
             }
-            let corner = match &wall_surface {
-                FaceSurface::Cone(c) => {
-                    let (sin, cos) = c.half_angle().sin_cos();
-                    [plate_height.abs() * cos / sin, plate_height]
-                }
-                _ => [on_wall[0], plate_height],
+            let corner = if let FaceSurface::Cone(c) = &wall_surface {
+                let (sin, cos) = c.half_angle().sin_cos();
+                [plate_height.abs() * cos / sin, plate_height]
+            } else {
+                [on_wall[0], plate_height]
             };
-            let ball = match band_face.surface() {
-                FaceSurface::Torus(t) => Some((
+            let ball = if let FaceSurface::Torus(t) = band_face.surface() {
+                Some((
                     [t.major_radius(), frame.read(t.center()).0[1]],
                     t.minor_radius(),
-                )),
-                _ => None,
+                ))
+            } else {
+                None
             };
             let outward = on_plate[0] - corner[0];
             for sweep in plate_arc.shared(wall_arc) {
@@ -371,6 +372,14 @@ impl Ring {
         (p[0] - q[0]).hypot(p[1] - q[1])
     }
 
+    /// The shorter of the ring's two sides on the supports. A chamfer's may
+    /// be far shorter than its band, and nothing in the ring is thicker.
+    fn thinner_side(&self) -> f64 {
+        let [corner, p, q] = self.corners;
+        let side = |end: Meridian| (end[0] - corner[0]).hypot(end[1] - corner[1]);
+        side(p).min(side(q))
+    }
+
     fn range(&self, coordinate: usize) -> (f64, f64) {
         let values = self.corners.map(|c| c[coordinate]);
         (
@@ -379,12 +388,21 @@ impl Ring {
         )
     }
 
-    /// A box about the whole turn of the ring.
+    /// The box of the ring's whole turn. A circle about the axis reaches out by
+    /// its radius times the sine of the axis's angle to a coordinate, so the
+    /// box is no taller than the ring where the axis runs along one.
     fn bound(&self) -> Aabb3 {
         let (_, out) = self.range(0);
         let (low, high) = self.range(1);
-        let ends = [low, high].map(|s| self.frame.origin + self.frame.axis * s);
-        Aabb3::from_points(ends).expanded(out)
+        let Frame { origin, axis, .. } = self.frame;
+        let reach = |a: f64| out * (1.0 - a * a).max(0.0).sqrt();
+        let reach = Vec3::new(reach(axis.x()), reach(axis.y()), reach(axis.z()));
+        Aabb3::from_points(
+            [low, high]
+                .map(|s| origin + axis * s)
+                .into_iter()
+                .flat_map(|p| [p - reach, p + reach]),
+        )
     }
 
     fn point(&self, [out, along]: Meridian, angle: f64) -> Point3 {
@@ -462,6 +480,7 @@ impl Ring {
     /// Search the ring for `face`.
     fn reached_by(&self, topo: &Topology, face: FaceId) -> Reach {
         let size = self.size();
+        let thin = self.thinner_side();
         let (out_low, out_high) = self.range(0);
         let (along_low, along_high) = self.range(1);
         // One look from the middle settles a face far from the whole ring.
@@ -514,7 +533,7 @@ impl Ring {
             }
             match point_to_face(topo, self.point(section, at[2]), face) {
                 Ok(Some((distance, nearest))) => {
-                    if self.depth(nearest) > DEPTH * size {
+                    if self.depth(nearest) > DEPTH * thin {
                         return Reach::Crosses(nearest);
                     }
                     if distance > radius {
@@ -525,7 +544,7 @@ impl Ring {
                 // This one point could not be read; its neighbours may be.
                 Err(_) => {}
             }
-            if radius < FINEST * size {
+            if radius < FINEST * thin {
                 unsettled = true;
                 continue;
             }
@@ -561,9 +580,13 @@ fn loose_bound(topo: &Topology, face: FaceId) -> Result<Option<Aabb3>, Operation
         return Ok(Some(bound.aabb));
     }
     let data = topo.face(face)?;
-    let (origin, axis) = match data.surface() {
-        FaceSurface::Cylinder(c) => (c.origin(), c.axis()),
-        FaceSurface::Cone(c) => (c.apex(), c.axis()),
+    // The carrier's radius: a fixed part, and what it gains along the axis.
+    let (origin, axis, fixed, gain) = match data.surface() {
+        FaceSurface::Cylinder(c) => (c.origin(), c.axis(), c.radius(), 0.0),
+        FaceSurface::Cone(c) => {
+            let (sin, cos) = c.half_angle().sin_cos();
+            (c.apex(), c.axis(), 0.0, cos / sin)
+        }
         FaceSurface::Plane { .. }
         | FaceSurface::Nurbs(_)
         | FaceSurface::Sphere(_)
@@ -588,14 +611,7 @@ fn loose_bound(topo: &Topology, face: FaceId) -> Result<Option<Aabb3>, Operation
             }
         }
     }
-    let radius = match data.surface() {
-        FaceSurface::Cylinder(c) => c.radius(),
-        FaceSurface::Cone(c) => {
-            let (sin, cos) = c.half_angle().sin_cos();
-            low.abs().max(high.abs()) * cos / sin
-        }
-        _ => return Ok(None),
-    };
+    let radius = fixed + gain * low.abs().max(high.abs());
     if !(low <= high && radius.is_finite()) {
         return Ok(None);
     }
