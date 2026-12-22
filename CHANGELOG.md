@@ -8,6 +8,12 @@ repository. The
 
 ## Unreleased
 
+* **Spherical pockets.** A tilted cut can leave a complete circular hole
+  inside a spherical face bounded by two arcs. Area, volume and mass
+  properties now include the inner rim when its entire cap is strictly
+  inside both sides. A narrow opening could previously disappear from
+  the numerical integration, or the volume query could refuse the solid.
+
 * **Behavior change for boundary normals (`solid_boundary_normals`,
   `nearest_boundary_curvatures`).** A point within the linear tolerance
   (1e-7) of a sharp edge, or within the edge's tolerance where that is
