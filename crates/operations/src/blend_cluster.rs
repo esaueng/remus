@@ -85,8 +85,8 @@
 //!   exist; recognition alone reports it with its bound. Only a group that
 //!   reaches such a face is affected: each face is read on its own, so a
 //!   face that is neither proven nor bounded refuses only the groups that
-//!   reach it. Native only for now: the browser kernel does not carry the
-//!   certificates, so there such a face stays unrecognized, as before.
+//!   reach it. Only native group scans perform this proof. In the browser
+//!   the feature model requests it separately for a selected band.
 //!
 //! A face the group reaches that looks like a blend but fails these checks is
 //! a typed refusal ([`BlendClusterError::UnrecognizedMember`]), never silently
@@ -601,7 +601,7 @@ enum Form {
     },
     /// A NURBS face [`crate::blend_face`] read: its radius, the faces each
     /// rail was certified on (ascending), its convexity, its bound and tier.
-    /// Never built in the browser kernel, where the bounded read is left out.
+    /// Never built by the browser's group scan.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Bounded {
         radius: f64,
@@ -2076,10 +2076,8 @@ fn bounded_read(
     )
 }
 
-/// Bounded reads are native only: the browser kernel has no budget for the
-/// certificates' code (about 38 KiB gzip) nor their seconds on a large
-/// imported band, so there a face no exact or measured read proves stays
-/// unrecognized, failing closed as before.
+/// Reserve the cost of a whole-band proof for explicit feature queries
+/// and edits. The browser's general group scan still fails closed.
 #[cfg(target_arch = "wasm32")]
 #[allow(clippy::unnecessary_wraps)] // Matches the native `bounded_read` signature.
 fn bounded_read(
@@ -2088,7 +2086,9 @@ fn bounded_read(
     _adjacency: &AdjacencyIndex,
     _face: FaceId,
 ) -> Result<Result<Form, String>, OperationsError> {
-    Ok(Err("bounded reads are not in the browser kernel".into()))
+    Ok(Err(
+        "bounded reads are disabled in the browser group scan".into()
+    ))
 }
 
 /// How a bounded face meets neighbour `other` (whose form is `other_form`)
