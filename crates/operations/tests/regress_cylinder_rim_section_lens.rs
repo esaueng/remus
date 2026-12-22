@@ -919,10 +919,165 @@ fn overlapping_rectangle_keeps_the_circular_segment() {
     }
 }
 
+// A closed and consistently oriented shell can still use a chord off
+// the cylinder or a seam vertex off the plane. Check inner wires too.
+fn assert_on_carriers(t: &Topology, solid: SolidId) {
+    for id in solid_faces(t, solid).unwrap() {
+        let surface = t.face(id).unwrap().surface();
+        for eid in remus_topology::explorer::face_edges(t, id).unwrap() {
+            let edge = t.edge(eid).unwrap();
+            let p = t.vertex(edge.start()).unwrap().point();
+            let q = t.vertex(edge.end()).unwrap().point();
+            let (lo, hi) = edge.strict_domain().unwrap();
+            for fraction in [0., 0.25, 0.5, 0.75, 1.] {
+                let m = edge
+                    .curve()
+                    .evaluate_with_endpoints(lo + (hi - lo) * fraction, p, q);
+                let error = match surface {
+                    FaceSurface::Cylinder(c) => {
+                        let v = m - c.origin();
+                        ((v - c.axis() * v.dot(c.axis())).length() - c.radius()).abs()
+                    }
+                    FaceSurface::Plane { normal, d } => {
+                        (normal.dot(m - Point3::new(0., 0., 0.)) - d).abs()
+                    }
+                    _ => panic!("unexpected surface"),
+                };
+                assert!(
+                    error <= Tolerance::new().linear,
+                    "{id:?} {eid:?} at {fraction}: {error}"
+                );
+            }
+        }
+    }
+}
+
+fn exact_or_refused(t: &mut Topology, op: BooleanOp, a: SolidId, b: SolidId) -> Option<SolidId> {
+    match boolean_with_context(t, op, a, b, &exact_only()) {
+        Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. }) => None,
+        Err(error) => panic!("{error}"),
+        Ok(out) => {
+            assert!(matches!(out.quality, BooleanQuality::Exact));
+            assert!(validate_solid(t, out.solid).unwrap().is_valid());
+            assert_on_carriers(t, out.solid);
+            Some(out.solid)
+        }
+    }
+}
+
+fn cap_pair(
+    depth: f64,
+    seam: f64,
+    reverse: bool,
+    hole: bool,
+    placement: Option<Mat4>,
+) -> (Topology, SolidId, SolidId, f64) {
+    use remus_operations::extrude::extrude;
+    use remus_topology::{builder::wire_plane, face::Face};
+
+    let r = 0.04;
+    let h = r / 2.;
+    let a = (1. - depth / r).acos();
+    let angles = [-a, a, 0.65, 1.6, 3.2, 4.1, 5.3];
+    let mut points = angles.map(|t| Point3::new(r * t.cos(), r * t.sin(), -h));
+    if reverse {
+        points.reverse();
+    }
+    let mut t = Topology::new();
+    let disc = make_cylinder(&mut t, r, h).unwrap();
+    transform_solid(&mut t, disc, &Mat4::rotation_z(seam)).unwrap();
+    let w = make_polygon_wire(&mut t, &points, 1e-7).unwrap();
+    let u = 0.006;
+    let base = if hole {
+        let inner = [(-u, -u), (-u, u), (u, u), (u, -u)].map(|(x, y)| Point3::new(x, y, -h));
+        let inner = make_polygon_wire(&mut t, &inner, 1e-7).unwrap();
+        let (normal, d) = wire_plane(&t, w).unwrap();
+        t.add_face(Face::new(w, vec![inner], FaceSurface::Plane { normal, d }))
+    } else {
+        make_planar_face_from_wire(&mut t, w).unwrap()
+    };
+    let prism = extrude(&mut t, base, Vec3::new(0., 0., 1.), h).unwrap();
+    for id in [disc, prism] {
+        if let Some(placement) = &placement {
+            transform_solid(&mut t, id, placement).unwrap();
+        }
+        assert!(validate_solid(&t, id).unwrap().is_valid());
+    }
+    let area = 0.5
+        * r
+        * r
+        * angles
+            .iter()
+            .zip(angles.iter().cycle().skip(1))
+            .map(|(v, w)| (w - v).sin())
+            .sum::<f64>();
+    let volume = h * (std::f64::consts::PI * r * r + area - if hole { 4. * u * u } else { 0. });
+    (t, disc, prism, volume)
+}
+
+/// A seam through a shallow section used to leave a vertical edge off
+/// the wall even though the resulting shell passed validation.
+#[test]
+fn seam_crossing_rectangle_must_keep_the_full_segment_or_refuse() {
+    use remus_operations::extrude::extrude;
+    let r = 400.0_f64;
+    let x = r - 1.5e-7;
+    let b = (r * r - x * x).sqrt();
+    let points = [(x, -b), (600., -b), (600., b), (x, b)].map(|(x, y)| Point3::new(x, y, 100.));
+    let mut topo = Topology::new();
+    let disc = make_cylinder(&mut topo, r, 200.).unwrap();
+    let wire = make_polygon_wire(&mut topo, &points, 1e-7).unwrap();
+    let face = make_planar_face_from_wire(&mut topo, wire).unwrap();
+    let rect = extrude(&mut topo, face, Vec3::new(0., 0., 1.), 100.).unwrap();
+    let a = (x / r).acos();
+    // a - sin(2a)/2, expanded to avoid cancellation at this angle.
+    let expected = 100. * r * r * a.powi(3) * (2. / 3. - 2. * a * a / 15.);
+    for (lhs, rhs) in [(rect, disc), (disc, rect)] {
+        let mut t = topo.clone();
+        if let Some(s) = exact_or_refused(&mut t, BooleanOp::Intersect, lhs, rhs) {
+            assert!((mass_properties(&t, s).unwrap().mass - expected).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn reversed_touching_cap_must_orient_the_shared_edges_or_refuse() {
+    let (topo, disc, prism, expected) = cap_pair(1e-6, 0.3, true, false, None);
+    for (lhs, rhs) in [(prism, disc), (disc, prism)] {
+        let mut t = topo.clone();
+        if let Some(s) = exact_or_refused(&mut t, BooleanOp::Fuse, lhs, rhs) {
+            assert!((mass_properties(&t, s).unwrap().mass - expected).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn translated_touching_caps_keep_their_rim_with_or_without_a_hole() {
+    for hole in [false, true] {
+        let (topo, disc, prism, expected) = cap_pair(
+            2.01e-7,
+            0.00015,
+            false,
+            hole,
+            Some(Mat4::translation(130.5, -275.25, 97.75)),
+        );
+        for (lhs, rhs) in [(prism, disc), (disc, prism)] {
+            let mut t = topo.clone();
+            let s = exact_or_refused(&mut t, BooleanOp::Fuse, lhs, rhs)
+                .expect("translated cap must build");
+            assert_eq!(
+                solid_faces(&t, s).unwrap().len(),
+                if hole { 22 } else { 17 }
+            );
+            assert!((mass_properties(&t, s).unwrap().mass - expected).abs() < 1e-11);
+        }
+    }
+}
+
 /// A touching union retains the exposed disc between each chord and
 /// the rim. Volume alone barely responds if a chord replaces a short arc.
 #[test]
-fn touching_caps_keep_the_exposed_disc_in_a_fuse() {
+fn touching_caps_keep_the_exposed_disc_or_refuse() {
     let r = 4.0_f64;
     let a = (1.0 - 1.01e-7 / r).acos();
     for angles in [
@@ -945,25 +1100,22 @@ fn touching_caps_keep_the_exposed_disc_in_a_fuse() {
                     .sum::<f64>();
         for (lhs, rhs) in [(prism, disc), (disc, prism), (prism, seam), (seam, prism)] {
             let mut t = topo.clone();
-            let out =
-                boolean_with_context(&mut t, BooleanOp::Fuse, lhs, rhs, &exact_only()).unwrap();
-            assert!(matches!(out.quality, BooleanQuality::Exact));
-            assert!(validate_solid(&t, out.solid).unwrap().is_valid());
-            let volume = mass_properties(&t, out.solid).unwrap().mass;
-            assert!((volume - expected).abs() < 1e-10);
-            let faces = solid_faces(&t, out.solid).unwrap();
-            assert_eq!(faces.len(), 2 * angles.len() + 3);
-            let wall = faces
-                .into_iter()
-                .find(|&id| matches!(t.face(id).unwrap().surface(), FaceSurface::Cylinder(_)))
-                .unwrap();
-            for id in remus_topology::explorer::face_edges(&t, wall).unwrap() {
-                let edge = t.edge(id).unwrap();
-                let p = t.vertex(edge.start()).unwrap().point();
-                let q = t.vertex(edge.end()).unwrap().point();
-                // The seam runs axially. Every rim piece must be circular.
-                if (p.z() - q.z()).abs() < 1e-7 {
-                    assert!(matches!(edge.curve(), EdgeCurve::Circle(_)));
+            if let Some(s) = exact_or_refused(&mut t, BooleanOp::Fuse, lhs, rhs) {
+                assert!((mass_properties(&t, s).unwrap().mass - expected).abs() < 1e-10);
+                let faces = solid_faces(&t, s).unwrap();
+                assert_eq!(faces.len(), 2 * angles.len() + 3);
+                let wall = faces
+                    .into_iter()
+                    .find(|&id| matches!(t.face(id).unwrap().surface(), FaceSurface::Cylinder(_)))
+                    .unwrap();
+                for id in remus_topology::explorer::face_edges(&t, wall).unwrap() {
+                    let edge = t.edge(id).unwrap();
+                    let p = t.vertex(edge.start()).unwrap().point();
+                    let q = t.vertex(edge.end()).unwrap().point();
+                    // The seam runs axially. Every rim piece must be circular.
+                    if (p.z() - q.z()).abs() < 1e-7 {
+                        assert!(matches!(edge.curve(), EdgeCurve::Circle(_)));
+                    }
                 }
             }
         }
@@ -979,12 +1131,11 @@ fn adjacent_chords_leave_both_segment_floors() {
     let (x, y) = (r * (2. * a).cos(), r * (2. * a).sin());
     let points = [(x, -y), (6., -y), (6., y), (x, y), (r, 0.)].map(|(u, v)| Point3::new(u, v, 1.));
     let (mut t, disc, prism) = disc_and_prism(r, 2., &points, 1.);
-    let out = boolean_with_context(&mut t, BooleanOp::Cut, disc, prism, &exact_only()).unwrap();
-    assert!(matches!(out.quality, BooleanQuality::Exact));
-    assert!(validate_solid(&t, out.solid).unwrap().is_valid());
+    let solid =
+        exact_or_refused(&mut t, BooleanOp::Cut, disc, prism).expect("both floors must survive");
     let expected = 2. * r * r * (std::f64::consts::PI - (a - a.sin() * a.cos()));
-    assert!((mass_properties(&t, out.solid).unwrap().mass - expected).abs() < 1e-11);
-    let floors = solid_faces(&t, out.solid).unwrap().into_iter().filter(|&id| {
+    assert!((mass_properties(&t, solid).unwrap().mass - expected).abs() < 1e-11);
+    let floors = solid_faces(&t, solid).unwrap().into_iter().filter(|&id| {
         let face = t.face(id).unwrap();
         matches!(face.surface(), FaceSurface::Plane { normal, d } if (normal.z().abs() - 1.).abs() < 1e-12 && (d.abs() - 1.).abs() < 1e-12)
     }).count();

@@ -2968,26 +2968,6 @@ fn build_section_edges(
                     }
                 }
 
-                // An inscribed wall leaves material toward the disc centre and
-                // exposes the circular segment outside its chord. The sampled
-                // rim can clip that chord short or miss it between samples.
-                // Use convexity of the full disc only for a resolved segment.
-                let rim_chord = matches!(edge.curve(), EdgeCurve::Line)
-                    && face.inner_wires().is_empty()
-                    && opposing_face
-                        .and_then(|id| topo.face(id).ok()?.effective_plane_normal())
-                        .is_some_and(|normal| {
-                            cap_disc_circle(topo, face_id).is_some_and(|circle| {
-                                let mid = raw_start + (raw_end - raw_start) * 0.5;
-                                let on_rim = |p: Point3| {
-                                    (circle.evaluate(circle.project(p)) - p).length() <= tol
-                                };
-                                normal.dot(mid - circle.center()) > tol
-                                    && (mid - circle.center()).length() < circle.radius() - tol
-                                    && on_rim(raw_start)
-                                    && on_rim(raw_end)
-                            })
-                        });
                 let intervals: Vec<(Point3, Point3)> = if matches!(edge.curve(), EdgeCurve::Line)
                     && let Some(other) = *opposing_face
                     && let Some(chord) = welded_rim_chord(
@@ -3000,13 +2980,9 @@ fn build_section_edges(
                     ) {
                     vec![chord]
                 } else if matches!(edge.curve(), EdgeCurve::Line) {
-                    let clipped_list = if rim_chord {
-                        vec![(raw_start, raw_end)]
-                    } else if let Some(spans) =
+                    let Some(clipped_list) =
                         clip_line_to_face_boundary(topo, face_id, raw_start, raw_end, tol)
-                    {
-                        spans
-                    } else {
+                    else {
                         continue;
                     };
                     // Also clip each piece to the OPPOSING FF face so a wide
@@ -3062,13 +3038,12 @@ fn build_section_edges(
                     // rim, and the whole fuse fell back to the mesh boolean (the
                     // top-row-merged compartment bin).
                     let interior_samples: Vec<Point3> = {
-                        const SAMPLES: u32 = 9;
+                        const SAMPLES: usize = 9;
                         let (t0, t1) = edge_domain;
                         (1..SAMPLES)
-                            .map(|k| f64::from(k) / f64::from(SAMPLES))
-                            // The ninths miss a chord's greatest departure.
-                            .chain(rim_chord.then_some(0.5))
-                            .map(|frac| {
+                            .map(|k| {
+                                #[allow(clippy::cast_precision_loss)]
+                                let frac = k as f64 / SAMPLES as f64;
                                 edge.curve().evaluate_with_endpoints(
                                     (t1 - t0).mul_add(frac, t0),
                                     start,

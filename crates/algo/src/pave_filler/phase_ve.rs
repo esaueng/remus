@@ -135,9 +135,7 @@ fn check_vertex_edge_pairs(
         let vertex = topo.vertex(resolved_vid)?;
         let pos = vertex.point();
         let vtol = vertex.tolerance();
-        let vertex_excess =
-            super::helpers::vertex_tolerance_excess(topo, resolved_vid, tol.linear)?;
-        let mut seam_rims = None;
+        let _ = super::helpers::vertex_tolerance_excess(topo, resolved_vid, tol.linear)?;
 
         for (edge_idx, &eid) in edges.iter().enumerate() {
             crate::perf::bump_ve_pair_visited();
@@ -180,37 +178,6 @@ fn check_vertex_edge_pairs(
             let combined_tol =
                 super::helpers::tolerance_band(tol.linear, [vtol, *edge_tolerance_excess])?;
             if dist <= combined_tol {
-                // The incidence band includes both the vertex ball and the
-                // edge tube. Do not bend a chord out of its own tube to
-                // pass through the seam of the circle it cuts. Its two
-                // endpoints already give the true rim intersections.
-                if matches!(edge.curve(), EdgeCurve::Line)
-                    && dist > tol.linear + vertex_excess + *edge_tolerance_excess
-                    && seam_rims
-                        .get_or_insert_with(|| {
-                            arena
-                                .edge_pave_blocks
-                                .keys()
-                                .filter_map(|&id| {
-                                    let rim = topo.edge(id).ok()?;
-                                    let EdgeCurve::Circle(c) = rim.curve() else {
-                                        return None;
-                                    };
-                                    (rim.start() == rim.end()
-                                        && arena.resolve_vertex(rim.start()) == resolved_vid)
-                                        .then_some(c)
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .iter()
-                        .any(|c| {
-                            [pos, start_pos, end_pos]
-                                .into_iter()
-                                .all(|p| (c.evaluate(c.project(p)) - p).length() <= tol.linear)
-                        })
-                {
-                    continue;
-                }
                 let pave = Pave::new(resolved_vid, param);
                 if let Some(pb_ids) = arena.edge_pave_blocks.get(&eid) {
                     let pb_ids_copy: Vec<_> = pb_ids.clone();

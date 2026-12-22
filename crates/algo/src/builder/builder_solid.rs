@@ -7066,12 +7066,14 @@ fn merge_duplicate_edges(
                         continue;
                     }
                 }
+                // A seam vertex can bend a split line out of its plane
+                // even when both pieces are close to the rim. Check the
+                // actual segment on every carrier when the line wins.
+                // For a retained short arc, use its interpolation bound
+                // instead of testing the entire supporting conic.
                 let same_arc = mixed_line_conic
-                    && if matches!(canon_edge.curve(), EdgeCurve::Line) {
-                        arc_matches_line(topo, canon_edge, dup_edge)?
-                    } else {
-                        arc_matches_line(topo, dup_edge, canon_edge)?
-                    };
+                    && !matches!(canon_edge.curve(), EdgeCurve::Line)
+                    && arc_matches_line(topo, dup_edge, canon_edge)?;
                 if (mixed_line_conic && !same_arc) || mixed_circle_ellipse {
                     // Include the faces of same-kind aliases absorbed in
                     // phase one, as well as both original uses.
