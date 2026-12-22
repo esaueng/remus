@@ -826,19 +826,11 @@ impl Builder {
             &cap_planes,
             &mut self.edge_lineage,
         )?;
-        sphere_cap::verify_external(
+        sphere_cap::verify_assembly(
             &self.topo,
             self.solid_a,
             self.solid_b,
             &[solid_id],
-            op,
-            self.tol,
-        )?;
-        sphere_cap::verify_nested(
-            &self.topo,
-            self.solid_a,
-            self.solid_b,
-            solid_id,
             op,
             self.tol,
         )?;
@@ -949,7 +941,7 @@ impl Builder {
             &cap_planes,
             &mut self.edge_lineage,
         )?;
-        sphere_cap::verify_external(
+        sphere_cap::verify_assembly(
             &self.topo,
             self.solid_a,
             self.solid_b,
@@ -1000,7 +992,7 @@ impl Builder {
             &cap_planes,
             &mut self.edge_lineage,
         )?;
-        sphere_cap::verify_external(
+        sphere_cap::verify_assembly(
             &self.topo,
             self.solid_a,
             self.solid_b,

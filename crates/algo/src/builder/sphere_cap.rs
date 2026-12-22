@@ -204,8 +204,8 @@ pub fn cap_relation(
     b: SolidId,
     tol: Tolerance,
 ) -> Option<CapRelation> {
-    let left = parts(topo, a, tol)?;
-    let right = parts(topo, b, tol)?;
+    let left = parts(topo, a, tol, false)?;
+    let right = parts(topo, b, tol, false)?;
     component_relation(&left, &right, tol)
 }
 
@@ -214,26 +214,34 @@ struct Parts<'a> {
     others: Vec<Option<Aabb3>>,
 }
 
-// A remote component must neither suppress a crossing nor license a
-// copy of overlapping operands. A planar polyhedron with straight edges
-// lies inside the bounds of its vertices. Curved extras remain unknown.
-fn polyhedron_bounds(topo: &Topology, component: &[FaceId]) -> Option<Aabb3> {
-    let mut points = Vec::new();
+// On a bounded plane or cylinder every point lies on a line segment
+// between boundary points (use a ruling on a cylinder). Bound the whole
+// boundary curve, including the interior of a closed rim. A sphere or
+// torus can bulge beyond every boundary point, so use the full carrier.
+fn component_bounds(topo: &Topology, component: &[FaceId]) -> Option<Aabb3> {
+    use crate::pave_filler::helpers::{conservative_curve_aabb, coordinate_slack};
+    let mut bounds = None;
+    let mut include = |b: Aabb3| bounds = Some(bounds.map_or(b, |a: Aabb3| a.union(b)));
     for &id in component {
-        let face = topo.face(id).ok()?;
-        if !matches!(face.surface(), FaceSurface::Plane { .. }) {
-            return None;
-        }
-        for oe in topo.wire(face.outer_wire()).ok()?.edges() {
-            let edge = topo.edge(oe.edge()).ok()?;
-            if !matches!(edge.curve(), EdgeCurve::Line) {
-                return None;
+        match topo.face(id).ok()?.surface() {
+            FaceSurface::Sphere(s) => include(s.aabb()),
+            FaceSurface::Torus(t) => include(t.aabb()),
+            FaceSurface::Plane { .. } | FaceSurface::Cylinder(_) => {
+                for eid in remus_topology::explorer::face_edges(topo, id).ok()? {
+                    let e = topo.edge(eid).ok()?;
+                    include(conservative_curve_aabb(
+                        e.curve(),
+                        topo.vertex(e.start()).ok()?.point(),
+                        topo.vertex(e.end()).ok()?.point(),
+                    )?);
+                }
             }
-            points.push(topo.vertex(edge.start()).ok()?.point());
-            points.push(topo.vertex(edge.end()).ok()?.point());
+            FaceSurface::Cone(_) | FaceSurface::Nurbs(_) => return None,
         }
     }
-    Aabb3::try_from_points(points)
+    let b = bounds?;
+    let slack = coordinate_slack(b);
+    slack.is_finite().then(|| b.expanded(slack))
 }
 
 fn component_relation(left: &Parts<'_>, right: &Parts<'_>, tol: Tolerance) -> Option<CapRelation> {
@@ -246,6 +254,7 @@ fn component_relation(left: &Parts<'_>, right: &Parts<'_>, tol: Tolerance) -> Op
     // needing ordinary selection, check the rest for unresolved lenses.
     let mut contact = false;
     let mut ordinary = false;
+    let mut nested = None;
     for a in a_caps {
         for b in b_caps {
             match relation(a, b, tol) {
@@ -262,7 +271,22 @@ fn component_relation(left: &Parts<'_>, right: &Parts<'_>, tol: Tolerance) -> Op
                 {
                     return Some(CapRelation::UnresolvedContact);
                 }
-                Some(CapRelation::AInsideB | CapRelation::BInsideA) | None => ordinary = true,
+                Some(pair @ (CapRelation::AInsideB | CapRelation::BInsideA)) => {
+                    // A pairwise containment licenses a whole-operand copy
+                    // only if the contained operand is exactly this cap.
+                    // In particular, remote pieces on both sides need a
+                    // partition, even if every other pair is separated.
+                    let inside = if pair == CapRelation::AInsideB {
+                        left
+                    } else {
+                        right
+                    };
+                    if nested.is_some() || inside.caps.len() != 1 || !inside.others.is_empty() {
+                        return Some(CapRelation::UnresolvedContact);
+                    }
+                    nested = Some(pair);
+                }
+                None => ordinary = true,
             }
         }
     }
@@ -283,6 +307,13 @@ fn component_relation(left: &Parts<'_>, right: &Parts<'_>, tol: Tolerance) -> Op
             }
         }
     }
+    if let Some(pair) = nested {
+        return Some(if contact || ordinary {
+            CapRelation::UnresolvedContact
+        } else {
+            pair
+        });
+    }
     match (contact, ordinary) {
         (true, true) => Some(CapRelation::UnresolvedContact),
         (true, false) => Some(CapRelation::ExternalContact),
@@ -292,11 +323,43 @@ fn component_relation(left: &Parts<'_>, right: &Parts<'_>, tol: Tolerance) -> Op
 }
 
 fn components(topo: &Topology, id: SolidId, tol: Tolerance) -> Option<Vec<Cap<'_>>> {
-    let parts = parts(topo, id, tol)?;
+    let parts = parts(topo, id, tol, true)?;
     parts.others.is_empty().then_some(parts.caps)
 }
 
-fn parts(topo: &Topology, id: SolidId, tol: Tolerance) -> Option<Parts<'_>> {
+// A complete, oriented base disc does not certify its spherical wall.
+// A foreign rim can also close against a second spherical face, adding
+// no disc at all. Every arc of every returned patch must stay in the
+// cap's material half-space. The axial projection is a sinusoid; its
+// minimum is at an endpoint or the first minimum inside the trim.
+fn within_cap(topo: &Topology, faces: &[FaceId], cap: &Cap<'_>, tol: Tolerance) -> Option<()> {
+    for &fid in faces {
+        for eid in remus_topology::explorer::face_edges(topo, fid).ok()? {
+            let edge = topo.edge(eid).ok()?;
+            let EdgeCurve::Circle(c) = edge.curve() else {
+                return None;
+            };
+            let (a, b) = edge.strict_domain().ok()?;
+            let (lo, hi) = (a.min(b), a.max(b));
+            let h = (c.center() - cap.rim.center()).dot(cap.axis);
+            let u = c.radius() * c.u_axis().dot(cap.axis);
+            let v = c.radius() * c.v_axis().dot(cap.axis);
+            let first = lo + ((-v).atan2(-u) - lo).rem_euclid(std::f64::consts::TAU);
+            let height = |t: f64| h + u * t.cos() + v * t.sin();
+            let min = if first <= hi {
+                h - u.hypot(v)
+            } else {
+                height(lo).min(height(hi))
+            };
+            if !min.is_finite() || min < -tol.linear {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+fn parts(topo: &Topology, id: SolidId, tol: Tolerance, check_trims: bool) -> Option<Parts<'_>> {
     let solid = topo.solid(id).ok()?;
     let faces = topo.shell(solid.outer_shell()).ok()?.faces();
     if !solid.inner_shells().is_empty() {
@@ -339,9 +402,12 @@ fn parts(topo: &Topology, id: SolidId, tol: Tolerance) -> Option<Parts<'_>> {
             i += 1;
         }
         if let Some(cap) = cap_faces(topo, &component, tol) {
+            if check_trims {
+                within_cap(topo, &component, &cap, tol)?;
+            }
             caps.push(cap);
         } else {
-            others.push(polyhedron_bounds(topo, &component));
+            others.push(component_bounds(topo, &component));
         }
     }
     (!caps.is_empty()).then_some(Parts { caps, others })
@@ -554,7 +620,7 @@ fn same_cap(got: &Cap<'_>, expected: &Cap<'_>, tol: Tolerance) -> bool {
 /// The raw and provenance builders cannot copy operands as the operations
 /// path can. Check the entire set of selected components, including when
 /// the region builder put each in a different solid.
-pub(super) fn verify_external(
+pub(super) fn verify_assembly(
     topo: &Topology,
     a: SolidId,
     b: SolidId,
@@ -563,7 +629,7 @@ pub(super) fn verify_external(
     tol: Tolerance,
 ) -> Result<(), AlgoError> {
     use crate::bop::BooleanOp;
-    let (Some(left), Some(right)) = (parts(topo, a, tol), parts(topo, b, tol)) else {
+    let (Some(left), Some(right)) = (parts(topo, a, tol, false), parts(topo, b, tol, false)) else {
         return Ok(());
     };
     let pair = component_relation(&left, &right, tol);
@@ -578,6 +644,41 @@ pub(super) fn verify_external(
         return Ok(());
     }
     let (left, right) = (left.caps, right.caps);
+    if let Some(nesting @ (CapRelation::AInsideB | CapRelation::BInsideA)) = pair {
+        let (inner, outer) = if nesting == CapRelation::AInsideB {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let expected = match op {
+            BooleanOp::Fuse => outer,
+            BooleanOp::Intersect => inner,
+            BooleanOp::Cut if nesting == CapRelation::AInsideB => Vec::new(),
+            BooleanOp::Cut => {
+                // Only a single, certified collar can be built directly.
+                // The operations layer cuts a disconnected blank in parts.
+                if let ([cap], [solid]) = (outer.as_slice(), solids)
+                    && nested_cut(topo, *solid, cap, &inner[0], tol).is_some()
+                {
+                    return Ok(());
+                }
+                return Err(AlgoError::FaceSplitFailed(
+                    "nested spherical caps lost a complete oriented disc or its supporting patch"
+                        .into(),
+                ));
+            }
+        };
+        return verify_components(topo, solids, expected, tol);
+    }
+    if let ([a], [b]) = (left.as_slice(), right.as_slice())
+        && pair.is_none()
+        && same_ball(a.sphere, b.sphere, tol)
+        && !coincident(a.sphere, b.sphere, tol)
+    {
+        return Err(AlgoError::FaceSplitFailed(
+            "spherical cap carriers differ within modelling tolerance".into(),
+        ));
+    }
     let facing = matches!((left.as_slice(), right.as_slice()),
         ([a], [b]) if facing_discs(a, b, tol));
     if op == BooleanOp::Fuse && facing {
@@ -621,11 +722,20 @@ pub(super) fn verify_external(
         Some(CapRelation::Separate | CapRelation::ExternalContact) => {}
         _ => return Ok(()),
     }
-    let mut expected = match op {
+    let expected = match op {
         BooleanOp::Intersect => Vec::new(),
         BooleanOp::Cut => left,
         BooleanOp::Fuse => left.into_iter().chain(right).collect(),
     };
+    verify_components(topo, solids, expected, tol)
+}
+
+fn verify_components(
+    topo: &Topology,
+    solids: &[SolidId],
+    mut expected: Vec<Cap<'_>>,
+    tol: Tolerance,
+) -> Result<(), AlgoError> {
     for &solid in solids {
         if topo.is_empty_solid(solid) {
             continue;
@@ -649,54 +759,6 @@ pub(super) fn verify_external(
         ));
     }
     Ok(())
-}
-
-pub(super) fn verify_nested(
-    topo: &Topology,
-    a: SolidId,
-    b: SolidId,
-    result: SolidId,
-    op: crate::bop::BooleanOp,
-    tol: Tolerance,
-) -> Result<(), AlgoError> {
-    use crate::bop::BooleanOp;
-    let (Some(left), Some(right)) = (cap(topo, a, tol), cap(topo, b, tol)) else {
-        return Ok(());
-    };
-    let pair = relation(&left, &right, tol);
-    if pair.is_none()
-        && same_ball(left.sphere, right.sphere, tol)
-        && !coincident(left.sphere, right.sphere, tol)
-    {
-        return Err(AlgoError::FaceSplitFailed(
-            "spherical cap carriers differ within modelling tolerance".into(),
-        ));
-    }
-    let (outer, inner, cut_outer) = match pair {
-        Some(CapRelation::BInsideA) => (&left, &right, true),
-        Some(CapRelation::AInsideB) => (&right, &left, false),
-        _ => return Ok(()),
-    };
-    let verified = match op {
-        BooleanOp::Cut if cut_outer => nested_cut(topo, result, outer, inner, tol).is_some(),
-        BooleanOp::Cut => topo.is_empty_solid(result),
-        BooleanOp::Fuse | BooleanOp::Intersect => {
-            let expected = if op == BooleanOp::Fuse { outer } else { inner };
-            components(topo, result, tol).is_some_and(|pieces| {
-                let [got] = pieces.as_slice() else {
-                    return false;
-                };
-                same_cap(got, expected, tol)
-            })
-        }
-    };
-    if verified {
-        Ok(())
-    } else {
-        Err(AlgoError::FaceSplitFailed(
-            "nested spherical caps lost a complete oriented disc or its supporting patch".into(),
-        ))
-    }
 }
 
 #[derive(Clone, Copy)]

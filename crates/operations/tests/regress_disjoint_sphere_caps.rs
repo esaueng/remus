@@ -2130,3 +2130,295 @@ fn a_resolved_slit_is_not_an_interface() {
         Err(e) => panic!("{e:?}"),
     }
 }
+
+/// A tilted B lies strictly inside A. The uncut cap C can disappear
+/// even when the remaining faces form a valid solid.
+#[test]
+fn nested_caps_keep_every_remote_component() {
+    use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+    use remus_operations::boolean::{
+        boolean_compound_regions, boolean_regions, boolean_with_entity_evolution,
+        boolean_with_evolution, compound_cut,
+    };
+    use remus_topology::compound::Compound;
+    let zyz = |a, b, c| Mat4::rotation_z(a) * Mat4::rotation_y(b) * Mat4::rotation_z(c);
+    for (alpha, frame, base) in [
+        (0.604, zyz(1.872, 2.577, 3.191), zyz(0.322, 2.371, 0.795)),
+        (0.749, zyz(3.856, 0.825, 1.136), zyz(5.855, 2.977, 1.635)),
+        (0.457, zyz(4.844, 0.006, 3.418), zyz(4.533, 0.204, 4.044)),
+        // The disc count and volume of A were both right here, but
+        // the region builder had put B's rim into the remote cap C.
+        (
+            0.543_127_332_329_094_2,
+            zyz(
+                5.645_658_321_504_313,
+                1.981_491_830_852_971,
+                2.746_721_180_845_085,
+            ),
+            zyz(
+                5.984_034_412_919_655,
+                1.382_529_426_086_859_5,
+                5.953_861_860_566_147,
+            ),
+        ),
+        (
+            0.537_261_888_273_028_2,
+            zyz(
+                3.143_472_579_529_328_6,
+                1.469_815_153_470_922_7,
+                5.361_617_843_208_374,
+            ),
+            zyz(
+                4.708_930_994_105_483,
+                0.642_465_545_472_427_2,
+                1.214_472_033_667_972_6,
+            ),
+        ),
+    ] {
+        let mut topo = Topology::new();
+        let mut make = |angle: f64, axis: Mat4| {
+            let ball = make_sphere(&mut topo, 1., 8).unwrap();
+            transform_solid(&mut topo, ball, &frame).unwrap();
+            let block = make_box(&mut topo, 4., 4., 4.).unwrap();
+            transform_solid(
+                &mut topo,
+                block,
+                &(axis * Mat4::translation(-2., -2., angle.cos())),
+            )
+            .unwrap();
+            boolean(&mut topo, BooleanOp::Intersect, ball, block).unwrap()
+        };
+        let mb = base * Mat4::rotation_y(0.3 * alpha);
+        let mc = base * Mat4::rotation_y(-(alpha + 0.6));
+        let a = make(alpha, base);
+        let b = make(0.4 * alpha, mb);
+        let c = make(0.2, mc);
+        let ac = boolean(&mut topo, BooleanOp::Fuse, a, c).unwrap();
+        let va = cap_volume(1., alpha) + cap_volume(1., 0.2);
+        let vb = cap_volume(1., alpha * 0.4);
+        let probes = [base * Mat4::rotation_y(-0.6 * alpha), mb, mc]
+            .map(|m| Point3::new(0., 0., 0.) + direction(m) * 0.99);
+        for (op, x, y, w, mask) in [
+            (BooleanOp::Cut, ac, b, va - vb, [true, false, true]),
+            (BooleanOp::Cut, b, ac, 0., [false; 3]),
+            (BooleanOp::Fuse, ac, b, va, [true; 3]),
+            (BooleanOp::Fuse, b, ac, va, [true; 3]),
+            (BooleanOp::Intersect, ac, b, vb, [false, true, false]),
+            (BooleanOp::Intersect, b, ac, vb, [false, true, false]),
+        ] {
+            let check = |t: &Topology, pieces: &[SolidId]| {
+                let mut discs = match op {
+                    BooleanOp::Fuse => vec![-direction(base), -direction(mc)],
+                    BooleanOp::Intersect => vec![-direction(mb)],
+                    BooleanOp::Cut if x == ac => {
+                        vec![-direction(base), -direction(mc), direction(mb)]
+                    }
+                    BooleanOp::Cut => vec![],
+                };
+                let mut mass = 0.;
+                let mut seen = [false; 3];
+                for &solid in pieces {
+                    if t.is_empty_solid(solid) {
+                        continue;
+                    }
+                    assert!(
+                        remus_operations::validate::validate_solid(t, solid)
+                            .unwrap()
+                            .is_valid()
+                    );
+                    for id in solid_faces(t, solid).unwrap() {
+                        let f = t.face(id).unwrap();
+                        if let Some(n) = f.effective_plane_normal() {
+                            let index = discs
+                                .iter()
+                                .position(|&want| (n - want).length() < 1e-10)
+                                .expect("unexpected disc or reversed material");
+                            discs.swap_remove(index);
+                        } else {
+                            assert!(
+                                matches!(f.surface(), FaceSurface::Sphere(_)) && !f.is_reversed()
+                            );
+                        }
+                    }
+                    mass += mass_properties(t, solid).unwrap().mass;
+                    for (hit, point) in seen.iter_mut().zip(probes) {
+                        let state =
+                            classify_point(t, solid, point, &ClassifyOptions::default()).unwrap();
+                        assert!(matches!(
+                            state,
+                            PointClassification::Inside | PointClassification::Outside
+                        ));
+                        *hit |= state == PointClassification::Inside;
+                    }
+                }
+                assert!((mass - w).abs() < 1e-8, "{alpha} {op:?}: {mass} vs {w}");
+                assert!(discs.is_empty(), "missing oriented disc");
+                assert_eq!(seen, mask);
+            };
+            let s = boolean(&mut topo, op, x, y).unwrap();
+            check(&topo, &[s]);
+            if op == BooleanOp::Cut && x == ac {
+                use remus_operations::tessellate::{is_watertight, tessellate_solid};
+                assert!(is_watertight(&tessellate_solid(&topo, s, 0.01).unwrap()));
+            }
+            if let Ok((s, _)) = boolean_with_entity_evolution(&mut topo, op, x, y) {
+                check(&topo, &[s]);
+            }
+            if let Ok((s, _)) = boolean_with_evolution(&mut topo, op, x, y) {
+                check(&topo, &[s]);
+            }
+            if let Ok(r) = boolean_regions(&mut topo, op, x, y) {
+                check(&topo, topo.compound(r.compound).unwrap().solids());
+            }
+            if op == BooleanOp::Cut
+                && let Ok(s) = compound_cut(
+                    &mut topo,
+                    x,
+                    &[y],
+                    remus_operations::boolean::BooleanOptions::default(),
+                )
+            {
+                check(&topo, &[s]);
+            }
+            for split in [false, true] {
+                let members = |solid| {
+                    if split && solid == ac {
+                        vec![a, c]
+                    } else {
+                        vec![solid]
+                    }
+                };
+                let p = topo.add_compound(Compound::new(members(x)));
+                let q = topo.add_compound(Compound::new(members(y)));
+                if let Ok(r) = boolean_compound_regions(&mut topo, op, p, q) {
+                    check(&topo, topo.compound(r.compound).unwrap().solids());
+                }
+            }
+        }
+    }
+}
+
+/// Pack independently built disjoint pieces into the single-solid
+/// representation, without invoking the boolean under test for setup.
+fn packed(t: &mut Topology, a: SolidId, b: SolidId) -> SolidId {
+    use remus_topology::{shell::Shell, solid::Solid};
+    let mut faces = solid_faces(t, a).unwrap();
+    faces.extend(solid_faces(t, b).unwrap());
+    let shell = t.add_shell(Shell::new(faces).unwrap());
+    t.add_solid(Solid::new(shell, vec![]))
+}
+
+#[test]
+fn nested_both_operands_can_have_remote_pieces() {
+    use remus_operations::boolean::{boolean_regions, boolean_with_entity_evolution};
+    for (_, at) in placements() {
+        let mut t = Topology::new();
+        let r = at.radius;
+        let a = dome(&mut t, at, (0., 0.), 0.7, 0.2);
+        let b = dome(&mut t, at, (0.2, 0.), 0.3, 0.7);
+        let c = dome(&mut t, at, (-1.4, 0.), 0.2, 0.5);
+        let d = dome(&mut t, at, (1.6, 0.), 0.25, 0.1);
+        let block = make_box(&mut t, r, r, r).unwrap();
+        at.moved(&mut t, block, Mat4::translation(4. * r, 4. * r, 4. * r));
+        let bd = packed(&mut t, b, d);
+        let av = cap_volume(r, 0.7);
+        let bv = cap_volume(r, 0.3);
+        let dv = cap_volume(r, 0.25);
+        for (extra, cv) in [(c, cap_volume(r, 0.2)), (block, r.powi(3))] {
+            let ac = packed(&mut t, a, extra);
+            for (q, qv) in [(b, 0.), (bd, dv)] {
+                for (op, lhs, rhs, expected) in [
+                    (BooleanOp::Fuse, ac, q, av + cv + qv),
+                    (BooleanOp::Fuse, q, ac, av + cv + qv),
+                    (BooleanOp::Cut, ac, q, av + cv - bv),
+                    (BooleanOp::Cut, q, ac, qv),
+                    (BooleanOp::Intersect, ac, q, bv),
+                    (BooleanOp::Intersect, q, ac, bv),
+                ] {
+                    let check = |t: &Topology, solids: &[SolidId]| {
+                        let got = solids
+                            .iter()
+                            .filter(|&&s| !t.is_empty_solid(s))
+                            .map(|&s| {
+                                assert!(
+                                    remus_operations::validate::validate_solid(t, s)
+                                        .unwrap()
+                                        .is_valid()
+                                );
+                                mass_properties(t, s).unwrap().mass
+                            })
+                            .sum::<f64>();
+                        assert!(
+                            (got - expected).abs() < 1e-7 * r.powi(3),
+                            "{r} {op:?}: {got} vs {expected}"
+                        );
+                    };
+                    match boolean(&mut t, op, lhs, rhs) {
+                        Ok(s) => check(&t, &[s]),
+                        Err(OperationsError::ExactOnlyUnattainable { .. }) if q == bd => {}
+                        Err(e) => panic!("{r} {op:?}: {e}"),
+                    }
+                    if let Ok((s, _)) = boolean_with_entity_evolution(&mut t, op, lhs, rhs) {
+                        check(&t, &[s]);
+                    }
+                    if let Ok(out) = boolean_regions(&mut t, op, lhs, rhs) {
+                        check(&t, t.compound(out.compound).unwrap().solids());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn curved_extras_need_whole_carrier_bounds() {
+    use remus_operations::primitives::{make_cylinder, make_torus};
+    let mut t = Topology::new();
+    let at = placements()[0].1;
+    let a = dome(&mut t, at, (PI, 0.), 0.5, 0.);
+    let b = dome(&mut t, at, (0., 0.), 0.6, 0.);
+    let (va, vb) = (cap_volume(1., 0.5), cap_volume(1., 0.6));
+    for (x, vx) in [
+        (make_cylinder(&mut t, 0.5, 1.).unwrap(), PI / 4.),
+        (make_sphere(&mut t, 0.5, 8).unwrap(), PI / 6.),
+        (
+            make_torus(&mut t, 0.6, 0.2, 16).unwrap(),
+            2. * PI * PI * 0.6 * 0.04,
+        ),
+    ] {
+        at.moved(
+            &mut t,
+            x,
+            Mat4::translation(4., 4., 4.) * Mat4::rotation_y(0.73),
+        );
+        let ax = packed(&mut t, a, x);
+        for (op, lhs, rhs, w) in [
+            (BooleanOp::Fuse, ax, b, va + vb + vx),
+            (BooleanOp::Fuse, b, ax, va + vb + vx),
+            (BooleanOp::Cut, ax, b, va + vx),
+            (BooleanOp::Cut, b, ax, vb),
+            (BooleanOp::Intersect, ax, b, 0.),
+        ] {
+            let s = boolean(&mut t, op, lhs, rhs).unwrap();
+            if w == 0. {
+                assert!(t.is_empty_solid(s));
+                continue;
+            }
+            assert!(
+                remus_operations::validate::validate_solid(&t, s)
+                    .unwrap()
+                    .is_valid()
+            );
+            assert!((mass_properties(&t, s).unwrap().mass - w).abs() < 1e-8);
+        }
+    }
+    // The cylinder reaches into B between the rim vertices. Accepting
+    // it as separate would leave an empty intersection.
+    let x = make_cylinder(&mut t, 0.5, 0.2).unwrap();
+    at.moved(&mut t, x, Mat4::translation(0.8, 0., 0.9));
+    let ax = packed(&mut t, a, x);
+    assert!(matches!(
+        boolean(&mut t, BooleanOp::Intersect, ax, b),
+        Err(OperationsError::ExactOnlyUnattainable { .. })
+    ));
+}
