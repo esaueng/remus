@@ -417,11 +417,23 @@ impl Steps {
             near: DECIDE_BANDS * SURFACE_REL.mul_add(part, SURFACE_ABS),
             exact: Tolerance::new().linear + rounding_at(slab.origin, part),
         };
-        // Past the linear tolerance a level is another plane, wherever the
-        // part stands: one that only rounding carries past it asks for a
-        // step the result may lack, and the move refuses.
+        let Some(&moved) = faces.first() else {
+            return Ok(steps);
+        };
+        // The distance asked for decides, not where the moved plane comes to
+        // lie: that is rounded, by a seventh of the tolerance 2e8 out. Past
+        // the linear tolerance the two are different planes, wherever the part
+        // stands, and a result without the step between them refuses.
+        let linear = Tolerance::new().linear;
         for (face, level) in steps.beside(topo, solid, slab)? {
-            if !faces.contains(&face) && level.abs() > Tolerance::new().linear {
+            if faces.contains(&face) {
+                continue;
+            }
+            let asked = plane_gap(topo, moved, face, slab)? + slab.distance;
+            if asked.abs() > linear {
+                if level.abs() <= linear {
+                    return disagree("the step beside the move rounds to none out here");
+                }
                 steps.levels.push(level);
             }
         }
@@ -492,6 +504,31 @@ impl Steps {
             disagree("the result loses the step between the moved face and one beside it")
         }
     }
+}
+
+/// How far the plane of `face` stands past the plane of `moved`, parallel to
+/// it, along the slab's direction. Taken as the difference of the two stored
+/// planes, which has none of the rounding a point of either has far out.
+fn plane_gap(
+    topo: &Topology,
+    moved: FaceId,
+    face: FaceId,
+    slab: &Slab,
+) -> Result<f64, Disagreement> {
+    let plane = |face| -> Result<(Vec3, f64), Disagreement> {
+        match topo.face(face)?.surface() {
+            FaceSurface::Plane { normal, d } if normal.dot(slab.n) < 0.0 => Ok((-*normal, -d)),
+            FaceSurface::Plane { normal, d } => Ok((*normal, *d)),
+            FaceSurface::Nurbs(_)
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => disagree("a face beside the move is no plane"),
+        }
+    };
+    let ((n0, d0), (n1, d1)) = (plane(moved)?, plane(face)?);
+    let lean = (n1 - n0).dot(slab.origin - Point3::new(0.0, 0.0, 0.0));
+    Ok(((d1 - d0) - lean) / n1.dot(slab.n))
 }
 
 /// A witness's body with the [`Descent`] of its faces.

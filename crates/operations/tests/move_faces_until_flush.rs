@@ -536,10 +536,11 @@ fn a_move_off_flush_is_never_flush_far_out() {
         ("filled", slot, FLOOR, 4.0, 220.0),
     ];
     for (name, build, on, flush, volume) in cases {
-        for far in [1e5, 1e6, 5e6, 1e7, 1e8] {
-            // The first two are past the tolerance by less than the
-            // coordinates' rounding far out.
-            for past in [1.2e-7, 2e-7, 1e-6, 1e-5, 4e-5, 1e-4] {
+        for far in [1e5, 1e6, 5e6, 1e7, 1e8, 2e8] {
+            // The first ones are past the tolerance by less than the
+            // coordinates' rounding far out: at 2e8 a plane 1.03e-7 past
+            // flush is stored 8.9e-8 past it.
+            for past in [1.03e-7, 1.2e-7, 2e-7, 1e-6, 1e-5, 4e-5, 1e-4] {
                 let place = ("far out", face_move_support::moved_out(far));
                 let mut part = Part::new(name, 1.0, place, build);
                 let face = part.nearest_face(on);
