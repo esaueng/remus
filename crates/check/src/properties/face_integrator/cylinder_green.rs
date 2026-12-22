@@ -235,29 +235,51 @@ pub(super) fn pieces(lo: f64, hi: f64, count: usize) -> impl Iterator<Item = (f6
 /// budget. A conic section projects normally to a circle about the axis,
 /// so its parameter advances the cylinder angle one for one, either way.
 /// Check the whole carrier: two endpoints on the wall are insufficient.
+/// Return whether the conic centers need the placement allowance, so
+/// their angular rates must be read at their projected radii.
 pub(super) fn check_sections(
     topo: &Topology,
     face: &Face,
     cylinder: &CylindricalSurface,
-) -> Result<(), CheckError> {
+) -> Result<bool, CheckError> {
+    let mut project_sections = false;
     let axis = cylinder.axis();
     let radial = |d: Vec3| d - axis * d.dot(axis);
     let r = cylinder.radius();
     let tol = remus_math::tolerance::Tolerance::new();
+    // Surface evaluation adds two radial components and the axial
+    // step to the origin. Allow four epsilons at that construction
+    // scale per stored position (three additions and the products).
+    // Coordinate roundoff never increases the edge tolerance itself.
+    let origin_scale = (cylinder.origin() - Point3::new(0., 0., 0.)).length();
+    let rounding =
+        |p: Point3| 4. * f64::EPSILON * (origin_scale + (p - cylinder.origin()).length() + r);
     for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         for oriented in topo.wire(wire)?.edges() {
             let edge = topo.edge(oriented.edge())?;
-            let limit = edge.tolerance().unwrap_or(tol.linear).min(tol.relative * r);
             let (center, u, v) = match edge.curve() {
                 EdgeCurve::Line => {
-                    // A generator has constant radial vector. The triangle
-                    // inequality bounds its departure over the entire edge,
-                    // including the middle of a chord with both ends on the wall.
-                    let a = topo.vertex(edge.start())?.point();
-                    let b = topo.vertex(edge.end())?.point();
-                    let error =
-                        (radial(a - cylinder.origin()).length() - r).abs() + radial(b - a).length();
-                    if !error.is_finite() || error > limit {
+                    let a = topo.vertex(edge.start())?;
+                    let b = topo.vertex(edge.end())?;
+                    let limit = edge.effective_tolerance(a.tolerance().max(b.tolerance()));
+                    let (a, b) = (a.point(), b.point());
+                    // Translation of a ruling changes its radial offset,
+                    // not its direction. Bound departure over the segment
+                    // by the triangle inequality, but never give a chord
+                    // the full positional tolerance for its radial drift.
+                    let step = b - a;
+                    let drift = radial(step).length();
+                    let error = (radial(a - cylinder.origin()).length() - r).abs() + drift;
+                    let noise = rounding(a) + rounding(b);
+                    let resolution = tol.relative * r + noise;
+                    if !limit.is_finite()
+                        || !error.is_finite()
+                        || !resolution.is_finite()
+                        || resolution >= r
+                        || error > limit
+                        || drift > resolution
+                        || step.dot(axis).abs() <= noise.max(drift)
+                    {
                         return Err(CheckError::IntegrationFailed(
                             "cannot qualify line trim as a generator of its cylinder".into(),
                         ));
@@ -282,39 +304,59 @@ pub(super) fn check_sections(
             let u = radial(u);
             let v = radial(v);
             let quarter = axis.cross(u);
-            let error = radial(center - cylinder.origin()).length()
-                + (u.length() - r).abs()
-                + (v - quarter).length().min((v + quarter).length());
-            if !error.is_finite() || error > limit {
+            let basis_error =
+                (u.length() - r).abs() + (v - quarter).length().min((v + quarter).length());
+            let error = radial(center - cylinder.origin()).length() + basis_error;
+            let resolution = tol.relative * r + rounding(center);
+            let limit = edge.tolerance().unwrap_or(tol.linear).min(resolution);
+            if !error.is_finite()
+                || !resolution.is_finite()
+                || resolution >= r
+                || basis_error > tol.relative * r
+                || error > limit
+            {
                 return Err(CheckError::IntegrationFailed(
                     "cannot qualify conic trim as a section of its cylinder".into(),
                 ));
             }
+            project_sections |= error > tol.relative * r;
         }
     }
-    Ok(())
+    Ok(project_sections)
 }
 
 /// The whole-face area check cannot distinguish a tiny extra subtraction.
 /// Check the guard polygons themselves. Once their boundaries are disjoint,
 /// one point per pocket suffices to check containment and nesting. A wrapping
 /// rim separates bands instead of enclosing a planar polygon.
-pub(super) fn valid_pockets(uv: &super::FaceUv, holes: usize) -> bool {
+pub(super) fn valid_pockets(uv: &super::FaceUv, band_windings: &[f64]) -> bool {
     use std::f64::consts::TAU;
-    if uv.pockets.len() + uv.bands.len() != holes {
+    let winding = uv.boundary.u_winding();
+    let wraps = winding.abs() >= TAU - super::WRAP_EPS;
+    let rim = wraps.then(|| uv.boundary.clone().oriented_along_u());
+    if let Some(rim) = &rim {
+        if !valid_bands(rim, winding, &uv.bands, band_windings) {
+            return false;
+        }
+    } else if !uv.bands.is_empty() || signed_area(&uv.boundary) <= 0. {
+        // A full turn cannot be enclosed by a contractible patch.
         return false;
     }
-    let wraps = uv.boundary.u_winding().abs() >= TAU - super::WRAP_EPS;
-    let rim = wraps.then(|| uv.boundary.clone().oriented_along_u());
     for (i, pocket) in uv.pockets.iter().enumerate() {
+        // UvTrim excludes every pocket (no planar island parity).
+        // Green must subtract each one before applying the face sense.
+        if signed_area(pocket) >= 0. {
+            return false;
+        }
         let p = pocket.points[0];
         let contains = |other: &super::UvLoop| other.encloses_with(None, p.x(), p.y(), true);
-        if !wraps && (!contains(&uv.boundary) || outlines_touch(pocket, &uv.boundary, false)) {
+        if !wraps && (!contains(&uv.boundary) || outlines_touch(pocket, &uv.boundary, false, false))
+        {
             return false;
         }
         let mut inside = !wraps;
         for band in rim.iter().chain(&uv.bands) {
-            if outlines_touch(pocket, band, true) {
+            if outlines_touch(pocket, band, false, true) {
                 return false;
             }
             inside ^= band.strands_above(None, p.x(), p.y()) % 2 == 1;
@@ -326,7 +368,7 @@ pub(super) fn valid_pockets(uv: &super::FaceUv, holes: usize) -> bool {
             let q = other.points[0];
             if contains(other)
                 || pocket.encloses_with(None, q.x(), q.y(), true)
-                || outlines_touch(pocket, other, false)
+                || outlines_touch(pocket, other, false, false)
             {
                 return false;
             }
@@ -335,16 +377,72 @@ pub(super) fn valid_pockets(uv: &super::FaceUv, holes: usize) -> bool {
     true
 }
 
+fn signed_area(outline: &super::UvLoop) -> f64 {
+    let Some(&origin) = outline.points.first() else {
+        return 0.;
+    };
+    let area = outline
+        .points
+        .windows(2)
+        .map(|pair| remus_math::predicates::orient2d(origin, pair[0], pair[1]))
+        .sum::<f64>()
+        * 0.5;
+    if area.is_finite() { area } else { 0. }
+}
+
+/// Disjoint single-turn rims enclose material in alternate bands. Each
+/// must run in +u below material and -u above it. Count the other rims
+/// above a point on this one, using the same parity as the trim.
+fn valid_bands(
+    rim: &super::UvLoop,
+    winding: f64,
+    bands: &[super::UvLoop],
+    windings: &[f64],
+) -> bool {
+    use std::f64::consts::TAU;
+    if bands.len().is_multiple_of(2) {
+        return false;
+    }
+    let rims = || std::iter::once(rim).chain(bands);
+    for (i, (band, turn)) in rims()
+        .zip(std::iter::once(winding).chain(windings.iter().copied()))
+        .enumerate()
+    {
+        if (turn.abs() - TAU).abs() > super::WRAP_EPS {
+            return false;
+        }
+        let p = band.points[0];
+        let mut above = 0;
+        for (j, other) in rims().enumerate() {
+            if j < i && outlines_touch(band, other, true, true) {
+                return false;
+            }
+            if j != i {
+                above += other.strands_above(None, p.x(), p.y());
+            }
+        }
+        if (turn > 0.) == above.is_multiple_of(2) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Compare each pair of segments in the nearest periodic image. Shortest
 /// angular steps span at most pi, so no farther image can overlap the pair.
 /// Closed boxes and strict sidedness reject coincident and touching edges.
-fn outlines_touch(pocket: &super::UvLoop, other: &super::UvLoop, wraps: bool) -> bool {
+fn outlines_touch(
+    first: &super::UvLoop,
+    other: &super::UvLoop,
+    first_wraps: bool,
+    wraps: bool,
+) -> bool {
     use remus_math::predicates::orient2d;
     use std::f64::consts::TAU;
     let (lo, hi) = other.v_extent();
     let same_side = |x: f64, y: f64| (x > 0. && y > 0.) || (x < 0. && y < 0.);
-    for i in 0..pocket.points.len() {
-        let (a, b) = pocket.crossing_segment(i, false);
+    for i in 0..first.points.len() {
+        let (a, b) = first.crossing_segment(i, first_wraps);
         let bottom = a.y().min(b.y());
         let top = a.y().max(b.y());
         if top < lo || bottom > hi {
@@ -390,19 +488,20 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     // The reading does not depend on the rule's order: within an operation
     // that keeps exact-trim readings, a second order reads the first's.
     exact_readings::read(topo, face, cylinder, rule, sign, AREA_ONLY, || {
-        integrate_boundary(topo, face, cylinder, rule, sign, AREA_ONLY)
+        integrate_boundary(topo, face, cylinder, rule, sign, AREA_ONLY, false)
     })
 }
 
 // Select the edge accumulator after the shared domain and orientation checks.
 #[inline(never)]
-fn integrate_boundary(
+pub(super) fn integrate_boundary(
     topo: &Topology,
     face: &Face,
     cylinder: &CylindricalSurface,
     rule: &IntegrationRule<'_>,
     sign: f64,
     area_only: bool,
+    project_sections: bool,
 ) -> Result<Option<GreenReading>, CheckError> {
     let fresh = || Accumulator {
         moments: rule.moments,
@@ -456,6 +555,7 @@ fn integrate_boundary(
                         &intervals,
                         &mut acc,
                         &mut EdgeMeasure::default(),
+                        project_sections,
                     )
                 ) {
                     return Ok(None);
@@ -665,8 +765,15 @@ impl Reading<'_> {
             &coarse_pieces,
             &mut coarse,
             &mut coarse_measure,
-        ) || !self.edge::<false>(span, direction, &fine_pieces, &mut fine, &mut fine_measure)
-        {
+            true,
+        ) || !self.edge::<false>(
+            span,
+            direction,
+            &fine_pieces,
+            &mut fine,
+            &mut fine_measure,
+            true,
+        ) {
             return None;
         }
         let converged = readings_agree(&coarse, &fine, length_scale);
@@ -687,6 +794,7 @@ impl Reading<'_> {
         intervals: &[(f64, f64)],
         acc: &mut Accumulator,
         measure: &mut EdgeMeasure,
+        project: bool,
     ) -> bool {
         let mut scratch = DerivativeScratch::new();
         let edge_points = gauss_legendre_points(EDGE_ORDER);
@@ -711,8 +819,11 @@ impl Reading<'_> {
                 // The angular rate of the projected point: ∂P/∂u has the
                 // radius's length, so a point at radial distance ρ moves in u
                 // at r/ρ times `dp·∂P/∂u / |∂P/∂u|²`. Exact trims lie on the
-                // surface (ρ = r) and keep the plain quotient.
-                let (rate_scale, off) = if matches!(span.curve, EdgeCurve::NurbsCurve(_)) {
+                // surface (ρ = r) and keep the plain quotient. A center
+                // displaced by placement rounding needs the same correction
+                // as a fitted section: even a small rate bias accumulates
+                // across the rims of several narrow pockets.
+                let (rate_scale, off) = if project {
                     let offset = point - cylinder.origin();
                     let rho = (offset - self.axis * offset.dot(self.axis)).length();
                     let off = (rho - cylinder.radius()).abs();

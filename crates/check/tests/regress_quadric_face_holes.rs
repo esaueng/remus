@@ -95,8 +95,8 @@ fn uv_rect_wire(
     // descends, so its ring must be about `−z` or the edge names the MAJOR arc
     // — the complement of the patch this loop is meant to bound.
     let ring = |vv: f64, up: bool| {
-        let axis = Vec3::new(0.0, 0.0, if up { 1.0 } else { -1.0 });
-        Circle3D::new(Point3::new(0.0, 0.0, vv), axis, R).unwrap()
+        let axis = if up { s.axis() } else { -s.axis() };
+        Circle3D::new(s.origin() + s.axis() * vv, axis, s.radius()).unwrap()
     };
     let e0 = circle_edge(topo, a, b, ring(v0, true));
     let e1 = topo.add_edge(Edge::new(b, c, EdgeCurve::Line));
@@ -617,4 +617,121 @@ fn fragmented_wall_charges_the_prepared_fitted_rim_once() {
         integrate_face_area(&topo, face, 8).unwrap().to_bits(),
         reading.area.to_bits()
     );
+}
+
+#[test]
+fn fragmented_wall_rejects_additive_pockets_and_rings_crossing_the_patch() {
+    let s = cylinder();
+    let mut topo = Topology::new();
+    let face = perforated_wall(&mut topo, &s, 16);
+    let outer = topo.face(face).unwrap().outer_wire();
+    let holes = topo.face(face).unwrap().inner_wires().to_vec();
+    let mut additive = holes.clone();
+    additive.push(uv_rect_wire(&mut topo, &s, (0.1, 0.4), (5., 5.02), true));
+    let mut crossing = holes;
+    crossing.push(ring_wire(&mut topo, 6., false));
+    crossing.push(ring_wire(&mut topo, 6.001, true));
+    for wires in [additive, crossing] {
+        let bad = topo.add_face(Face::new(outer, wires, FaceSurface::Cylinder(s.clone())));
+        assert!(integrate_face(&topo, bad, 8).is_err());
+        assert!(integrate_face_area(&topo, bad, 8).is_err());
+    }
+}
+
+#[test]
+fn fragmented_wall_distinguishes_a_doubled_ruling_from_a_collapsed_hole() {
+    let s = cylinder();
+    let mut topo = Topology::new();
+    let face = perforated_wall(&mut topo, &s, 16);
+    let outer = ring_wire(&mut topo, 0., true);
+    let far = ring_wire(&mut topo, 10., false);
+    let seam = |wire| {
+        topo.edge(topo.wire(wire).unwrap().edges()[0].edge())
+            .unwrap()
+            .start()
+    };
+    let (a, b) = (seam(outer), seam(far));
+    let line = topo.add_edge(Edge::new(a, b, EdgeCurve::Line));
+    let other = topo.add_edge(Edge::new(a, b, EdgeCurve::Line));
+    for back in [line, other] {
+        let slit = topo.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(line, true),
+                    OrientedEdge::new(back, false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+        let mut holes = topo.face(face).unwrap().inner_wires().to_vec();
+        holes.extend([far, slit]);
+        let wall = topo.add_face(Face::new(outer, holes, FaceSurface::Cylinder(s.clone())));
+        let result = integrate_face(&topo, wall, 8);
+        if back == line {
+            let area = R * (TAU * 10. - 4.);
+            let reading = result.unwrap();
+            assert_close(reading.area, area, area, "slit");
+            assert_close(reading.volume, area * R / 3., area, "slit flux");
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
+fn fragmented_wall_uses_the_generator_tolerance_for_radial_offset() {
+    let s = cylinder();
+    let mut topo = Topology::new();
+    let face = perforated_wall(&mut topo, &s, 24);
+    let wire = topo.face(face).unwrap().inner_wires()[0];
+    let side = topo.wire(wire).unwrap().edges()[0].edge();
+    let edge = topo.edge(side).unwrap();
+    for v in [edge.start(), edge.end()] {
+        let p = topo.vertex(v).unwrap().point();
+        topo.vertex_mut(v)
+            .unwrap()
+            .set_point(p + s.normal(0.5, 0.) * (TOL / 2.));
+    }
+    assert_close(
+        integrate_face(&topo, face, 8).unwrap().area,
+        70.,
+        70.,
+        "offset ruling",
+    );
+    topo.edge_mut(side)
+        .unwrap()
+        .set_tolerance(Some(TOL / 4.))
+        .unwrap();
+    assert!(integrate_face(&topo, face, 8).is_err());
+}
+
+#[test]
+fn fragmented_wall_flux_tracks_tilt_placement_and_face_sense() {
+    for (axis, r, x) in [
+        (Vec3::new(0., 0., 1.), 0.5, 1e7),
+        (Vec3::new(1., 2., 3.), 0.25, 1e7),
+        (Vec3::new(1., 2., 3.), 0.5, 1e7),
+        (Vec3::new(1., 2., 3.), 5., 1e6),
+    ] {
+        let origin = Point3::new(x + 0.1, 0.3, 0.);
+        let s = CylindricalSurface::new(origin, axis, r).unwrap();
+        let mut topo = Topology::new();
+        let face = perforated_wall(&mut topo, &s, 16);
+        // Both angular intervals are symmetric about 1. The integral
+        // of the unit normal on [1-h,1+h] is 2 sin(h) times its midpoint.
+        let area = r * 16.;
+        let radial = (origin - Point3::new(0., 0., 0.)).dot(s.normal(1., 0.));
+        let flux = r * (area + radial * 2. * (10. * 1_f64.sin() - 4. * 0.5_f64.sin())) / 3.;
+        for reversed in [false, true] {
+            topo.face_mut(face).unwrap().set_reversed(reversed);
+            let reading = integrate_face(&topo, face, 8).unwrap();
+            let expected = if reversed { -flux } else { flux };
+            assert!((reading.area - area).abs() < 1e-8 * area, "{reading:?}");
+            assert!(
+                (reading.volume - expected).abs() < 1e-8 * flux.abs(),
+                "{reading:?} vs {expected}"
+            );
+        }
+    }
 }

@@ -1187,6 +1187,7 @@ fn integrate_face_impl(
     let face = topo.face(face_id)?;
     let mut partition_samples = None;
     let mut cylinder_guard = false;
+    let mut project_sections = false;
     if !matches!(face.surface(), FaceSurface::Plane { .. }) {
         // Extent and UV bounds sample curves before trim construction.
         if let Err(error) = check_trim_point_budget(topo, face) {
@@ -1258,7 +1259,7 @@ fn integrate_face_impl(
                 && is_trim_budget_error(&error)
             {
                 trim_point_budget(topo, face, true)?;
-                cylinder_green::check_sections(topo, face, cylinder)?;
+                project_sections = cylinder_green::check_sections(topo, face, cylinder)?;
                 cylinder_guard = true;
             } else if partition_samples.is_none() {
                 return Err(error);
@@ -1328,15 +1329,14 @@ fn integrate_face_impl(
                 outline,
                 true,
                 false,
-                WrappingHoles::Bands,
+                if cylinder_guard {
+                    WrappingHoles::GuardedBands
+                } else {
+                    WrappingHoles::Bands
+                },
                 holes.as_deref(),
                 None,
             )?;
-            if cylinder_guard && !cylinder_green::valid_pockets(&uv, face.inner_wires().len()) {
-                return Err(CheckError::IntegrationFailed(
-                    "cannot qualify cylinder pockets against the trim outlines".into(),
-                ));
-            }
             // Fixed cylinder rows can share their normal and any proven
             // constant density. Each quadrature weight still contributes in
             // its original order (see `cylinder_row_tests`).
@@ -1401,7 +1401,14 @@ fn integrate_face_impl(
                 && let Some(reading) = by_area_mode!(
                     area_only,
                     AREA_ONLY,
-                    cylinder_green::integrate::<AREA_ONLY>(topo, face, s, &rule, sign)
+                    if project_sections {
+                        // The exact-trim cache has no projection mode.
+                        cylinder_green::integrate_boundary(
+                            topo, face, s, &rule, sign, AREA_ONLY, true,
+                        )
+                    } else {
+                        cylinder_green::integrate::<AREA_ONLY>(topo, face, s, &rule, sign)
+                    }
                 )?
             {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -4257,6 +4264,7 @@ where
 
 enum WrappingHoles {
     Bands,
+    GuardedBands,
     Polar,
     Ignore,
 }
@@ -4323,6 +4331,7 @@ fn build_face_uv_with_holes(
     let mut pockets = Vec::new();
     let mut bands = Vec::new();
     let mut hole_vs = Vec::new();
+    let mut band_windings = Vec::new();
     let mut align_polar_pockets = false;
     let flat_outer = if matches!(wrapping_holes, WrappingHoles::Polar) {
         let winding = boundary.u_winding();
@@ -4353,7 +4362,12 @@ fn build_face_uv_with_holes(
         let winding = if u_periodic { loop_.u_winding() } else { 0.0 };
         if winding.abs() >= std::f64::consts::TAU - WRAP_EPS {
             match wrapping_holes {
-                WrappingHoles::Bands => bands.push(loop_.oriented_along_u()),
+                WrappingHoles::Bands | WrappingHoles::GuardedBands => {
+                    if matches!(wrapping_holes, WrappingHoles::GuardedBands) {
+                        band_windings.push(winding);
+                    }
+                    bands.push(loop_.oriented_along_u());
+                }
                 WrappingHoles::Polar => {
                     let (lo, hi) = loop_.v_extent();
                     // Preserve the latitude rectangle when both boundaries
@@ -4377,6 +4391,19 @@ fn build_face_uv_with_holes(
             }
         } else if loop_.area() > DEGENERATE_UV_AREA {
             pockets.push(loop_);
+        } else if matches!(wrapping_holes, WrappingHoles::GuardedBands) {
+            // A unified boss wall can store its seam as a zero-area slit.
+            // check_sections already proved the line is a ruling. Only two
+            // opposite uses of that same edge cancel identically.
+            let edges = topo.wire(wire)?.edges();
+            if !matches!(edges, [a, b] if a.edge() == b.edge()
+                && a.is_forward() != b.is_forward()
+                && matches!(topo.edge(a.edge())?.curve(), EdgeCurve::Line))
+            {
+                return Err(CheckError::IntegrationFailed(
+                    "cannot qualify collapsed cylinder pocket".into(),
+                ));
+            }
         }
     }
     // A face is its outer wire minus its holes; keeping the face's own wires
@@ -4397,6 +4424,12 @@ fn build_face_uv_with_holes(
         hole_vs,
         seamless_outer,
     };
+    if matches!(wrapping_holes, WrappingHoles::GuardedBands)
+        && !cylinder_green::valid_pockets(&uv, &band_windings)
+    {
+        // No qualified replacement for the original grid.
+        return Err(trim_budget_error());
+    }
     smooth_trim::mark_turns(&mut uv);
     Ok((uv, align_polar_pockets))
 }
