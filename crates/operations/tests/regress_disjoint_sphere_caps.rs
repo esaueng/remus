@@ -2925,3 +2925,63 @@ fn packed_box_can_cut_a_hole_in_the_other_base() {
         check_packed_routes(&mut t, BooleanOp::Fuse, l, r, want);
     }
 }
+
+/// Every face of the operand has one successor, and every result face one
+/// source of its own kind.
+#[test]
+fn packed_self_boolean_names_each_face_once() {
+    use remus_operations::boolean::boolean_with_evolution;
+    use remus_operations::evolution::EvolutionOrigin;
+    use remus_topology::explorer::solid_faces;
+    let mut t = Topology::new();
+    let at = placements()[0].1;
+    let x = dome(&mut t, at, (0., 0.), 0.7, 2.1);
+    let y = dome(&mut t, at, (PI, 0.), 0.22, -2.1);
+    let caps = packed(&mut t, x, y);
+    let cube = make_box(&mut t, 1., 1., 1.).unwrap();
+    for a in [caps, cube] {
+        for op in [BooleanOp::Fuse, BooleanOp::Intersect] {
+            let (result, evolution) = boolean_with_evolution(&mut t, op, a, a).unwrap();
+            assert_eq!(evolution.origin, EvolutionOrigin::Construction);
+            assert!(evolution.deleted.is_empty() && evolution.unresolved.is_empty());
+            let mut left: Vec<_> = solid_faces(&t, result).unwrap();
+            for from in solid_faces(&t, a).unwrap() {
+                let to = &evolution.modified[&from.index()];
+                assert_eq!(to.len(), 1, "{op:?}: {to:?}");
+                let slot = left.iter().position(|f| f.index() == to[0]).unwrap();
+                let kept = left.swap_remove(slot);
+                let tag = |f| t.face(f).unwrap().surface().type_tag();
+                assert_eq!(tag(from), tag(kept));
+            }
+            assert!(left.is_empty());
+        }
+    }
+}
+
+/// A cavity stays with its cap when the cap is combined with itself.
+#[test]
+fn hollow_cap_combined_with_itself_keeps_its_cavity() {
+    let mut t = Topology::new();
+    let at = placements()[0].1;
+    let cap = dome(&mut t, at, (0., 0.), 0.7, 2.1);
+    let cube = make_box(&mut t, 0.1, 0.1, 0.1).unwrap();
+    at.moved(&mut t, cube, Mat4::translation(-0.05, -0.05, 0.8));
+    // The cavity is the cube's own shell, facing inwards. A larger block
+    // less the cube states it that way.
+    let block = make_box(&mut t, 4., 4., 4.).unwrap();
+    at.moved(&mut t, block, Mat4::translation(-2., -2., -2.));
+    let hollow = boolean(&mut t, BooleanOp::Cut, block, cube).unwrap();
+    let cavity = t.solid(hollow).unwrap().inner_shells().to_vec();
+    assert_eq!(cavity.len(), 1);
+    let outer = t.solid(cap).unwrap().outer_shell();
+    let a = t.add_solid(remus_topology::solid::Solid::new(outer, cavity));
+    let want = cap_volume(1., 0.7) - 0.001;
+    for op in [BooleanOp::Fuse, BooleanOp::Intersect] {
+        check_packed_routes(&mut t, op, a, a, want);
+        let regions = remus_operations::boolean::boolean_regions(&mut t, op, a, a).unwrap();
+        assert_eq!(regions.regions.len(), 1);
+        let whole = t.solid(regions.regions[0].solid).unwrap();
+        assert_eq!(whole.inner_shells().len(), 1);
+    }
+    check_packed_routes(&mut t, BooleanOp::Cut, a, a, 0.);
+}

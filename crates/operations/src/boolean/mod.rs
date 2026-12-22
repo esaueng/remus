@@ -594,13 +594,22 @@ pub fn boolean_regions(
     with_thin_cap_lens_retry(topo, |topo| {
         remus_topology::transaction::run_transacted(topo, |topo| {
             check_history_operands(topo, op, solid_a, solid_b)?;
-            if solid_a == solid_b && topo.solid(solid_a)?.inner_shells().is_empty() {
-                let mut regions = Vec::new();
-                for faces in assembly::face_components(topo, solid_a) {
-                    let component = cap_regions::shell_solid(topo, faces)?;
-                    regions.push(identity_copy(topo, op, component)?);
+            if solid_a == solid_b {
+                let pieces = assembly::face_components(topo, solid_a);
+                // One piece keeps its cavities. Which of several pieces a
+                // cavity belongs to is left to the engine.
+                if op == BooleanOp::Cut || pieces.len() == 1 {
+                    let whole = identity_copy(topo, op, solid_a)?;
+                    return finish_boolean_regions(topo, op, vec![whole], &[solid_a]);
                 }
-                return finish_boolean_regions(topo, op, regions, &[solid_a]);
+                if topo.solid(solid_a)?.inner_shells().is_empty() {
+                    let mut regions = Vec::new();
+                    for faces in pieces {
+                        let component = cap_regions::shell_solid(topo, faces)?;
+                        regions.push(identity_copy(topo, op, component)?);
+                    }
+                    return finish_boolean_regions(topo, op, regions, &[solid_a]);
+                }
             }
             let drops = remus_algo::gfa::SectionDropScope::enter();
             let tol = remus_math::tolerance::Tolerance::new();
@@ -3420,20 +3429,33 @@ fn boolean_with_evolution_impl(
 ) -> Result<(SolidId, crate::evolution::EvolutionMap), crate::OperationsError> {
     use remus_topology::explorer::solid_faces;
 
+    // `boolean` copies a solid combined with itself. The copy names each
+    // face's one source, where matching the faces of `a` and of `b` by
+    // geometry would name it twice.
+    if a == b {
+        let copy = identity_copy(topo, op, a)?;
+        let mut evo = crate::evolution::EvolutionMap::exact();
+        for (to, from) in copy.evolution.faces {
+            if let Some(from) = from {
+                evo.add_modified(from, to);
+            }
+        }
+        return Ok((copy.solid, evo));
+    }
+
     // Faithful path: the GFA reports each result face's true input source.
-    // Identical/contained operand pairs must NOT take it: those are the
+    // Coincident/contained operand pairs must NOT take it: those are the
     // fully-coincident-boundary configurations `boolean` short-circuits
     // precisely because the raw GFA mis-splits them — coincident walls drop
     // into an open shell whose position-duplicate free edges pass the
     // by-edge-id validation gate (every edge id used ≤ 2×), so the broken
     // result would be returned as "valid". Route them through `boolean`'s
     // shortcuts below; the geometry heuristic attributes a copied result's
-    // faces exactly (normal + centroid match 1:1). Detection only runs for
-    // a != b (a == b skips the faithful path regardless) and its cost is
+    // faces exactly (normal + centroid match 1:1). Detection costs
     // O(faces + vertices) per call; `boolean` re-runs it on the fallback,
     // which is accepted — deduplicating would mean threading the relation
     // through `boolean`'s public signature.
-    let trivial = a != b && {
+    let trivial = {
         use remus_algo::classifier::try_build_analytic_classifier;
         let tol = remus_math::tolerance::Tolerance::new();
         let ca = try_build_analytic_classifier(topo, a);
@@ -3445,7 +3467,7 @@ fn boolean_with_evolution_impl(
     // the face-only result. The ordinary selector remains available when
     // the components do not admit a direct construction.
     let tol = remus_math::tolerance::Tolerance::new();
-    let plan = if a == b || trivial {
+    let plan = if trivial {
         None
     } else {
         cap_regions::partition(topo, op, a, b, tol)?
@@ -3481,7 +3503,7 @@ fn boolean_with_evolution_impl(
             return Ok((s, evo));
         }
     }
-    if a != b && !trivial {
+    if !trivial {
         let input_indices: Vec<usize> = solid_faces(topo, a)?
             .into_iter()
             .chain(solid_faces(topo, b)?)
@@ -3555,7 +3577,7 @@ fn boolean_with_evolution_impl(
     }
 
     // Fallback: geometry heuristic over the standard boolean result. Reached
-    // for identical operands, a GFA error, or a GFA result that failed
+    // for coincident operands, a GFA error, or a GFA result that failed
     // validation — the EvolutionMap is then approximate, not faithful.
     log::debug!("boolean_with_evolution: faithful GFA provenance unavailable, using heuristic");
     let input_faces_a = collect_face_signatures(topo, a)?;
