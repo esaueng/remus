@@ -2055,7 +2055,7 @@ pub(super) fn tessellate_latitude_band_shared(
         | FaceSurface::Cylinder(_)
         | FaceSurface::Cone(_) => return Ok(false),
     };
-    let Some(floor) = collect_var_v_ring(
+    let Some((floor, max_gap)) = collect_var_v_ring(
         topo,
         variable_wid,
         project.as_ref(),
@@ -2067,6 +2067,31 @@ pub(super) fn tessellate_latitude_band_shared(
     else {
         return Ok(false);
     };
+    // Near a pole, adjacent rim samples can span a large longitude
+    // interval. Sweeping those columns out to the equator would carry
+    // the same angular gap into every row, violating the chord budget.
+    // Prefer the checked hemisphere chart for a tilted circular hole.
+    // If that chart declines, keep the collar's boundary-preserving path.
+    #[allow(clippy::cast_precision_loss)]
+    let coarse_at_equator = max_gap * full_circle_cols as f64 > std::f64::consts::TAU;
+    if variable_wid == inner_wid
+        && coarse_at_equator
+        && let FaceSurface::Sphere(sphere) = face_data.surface()
+        && let [rim] = topo.wire(inner_wid)?.edges()
+        && matches!(topo.edge(rim.edge())?.curve(), EdgeCurve::Circle(_))
+        && tessellate_sphere_holed_hemisphere_shared(
+            topo,
+            face_data,
+            sphere,
+            deflection,
+            angular_tol,
+            edge_global_indices,
+            merged,
+            point_to_global,
+        )?
+    {
+        return Ok(true);
+    }
     // The collar must straddle the cap (the floor sits on the far side of the
     // cap latitude). Reject a near-flat outer wire (would be Case 1).
     let floor_v_min = floor.iter().map(|r| r.1).fold(f64::INFINITY, f64::min);
@@ -2324,7 +2349,7 @@ fn collect_constant_v_ring(
 /// longitude fully but at a non-constant `v`.
 type VarRing = Vec<(f64, f64, u32)>;
 
-/// Collect a wire's shared boundary vertices as a longitude-sorted [`VarRing`],
+/// Collect a wire's longitude-sorted [`VarRing`] and largest longitude gap,
 /// or `None` if the wire is not a closed loop winding the carrier's axis once,
 /// monotonically in longitude (built only from lines, circles, or NURBS
 /// sections). Unlike [`collect_constant_v_ring`], the latitude may vary with
@@ -2352,7 +2377,7 @@ fn collect_var_v_ring(
     clearance: f64,
     edge_global_indices: &DetHashMap<usize, Vec<u32>>,
     merged: &TriangleMesh,
-) -> Result<Option<VarRing>, crate::OperationsError> {
+) -> Result<Option<(VarRing, f64)>, crate::OperationsError> {
     let wire = topo.wire(wire_id)?;
     let mut gids: Vec<u32> = Vec::new();
     for oe in wire.edges() {
@@ -2414,7 +2439,7 @@ fn collect_var_v_ring(
     if max_gap > std::f64::consts::PI {
         return Ok(None);
     }
-    Ok(Some(ring))
+    Ok(Some((ring, max_gap)))
 }
 
 /// Whether a [`VarRing`]'s samples, given in wire order by their offsets from
