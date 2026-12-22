@@ -46,6 +46,9 @@ enum Profile {
     /// The arch as the first span of a spline whose second span, which no
     /// face uses, runs on past it to this height.
     ArchRunningOn(f64),
+    /// The same with a second span that first turns square to the chord: two
+    /// of the control points lie side by side across the sweep.
+    ArchTurningOff(f64),
     /// The same with a second span that comes back over the arch's start.
     ArchComingBack(f64),
 }
@@ -176,9 +179,12 @@ impl Plate {
                     poles[0], poles[1], poles[2], poles[3]
                 ))
             }
-            Profile::ArchRunningOn(far) | Profile::ArchComingBack(far) => {
+            Profile::ArchRunningOn(far)
+            | Profile::ArchTurningOff(far)
+            | Profile::ArchComingBack(far) => {
                 let [next, last] = match self.profile {
                     Profile::ArchComingBack(_) => [-A, A],
+                    Profile::ArchTurningOff(_) => [-A, -2.0 * A],
                     _ => [-1.5 * A, -2.0 * A],
                 };
                 let poles = [
@@ -478,11 +484,13 @@ fn a_wall_swept_from_a_curve_out_of_level_is_carried() {
         Profile::ArchRunningOn(1.0),
         Profile::ArchRunningOn(1e3),
         Profile::ArchRunningOn(-1e6),
+        Profile::ArchTurningOff(1.0),
+        Profile::ArchTurningOff(-1e6),
     ] {
         let plate = Plate::new(profile, 0.0, 1.0, false);
         let (topo, solid) = import(plate);
         assert_sound(&topo, solid, plate.volume(), &format!("{profile:?}"));
-        if let Profile::ArchRunningOn(_) = profile {
+        if !matches!(profile, Profile::RisingArch(_)) {
             let (low, high) = wall(&topo, solid).domain_v();
             assert!(high - low < 6.0, "{profile:?}: swept from {low} to {high}");
         }

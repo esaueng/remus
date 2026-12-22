@@ -8,7 +8,6 @@
 //! it has to be built over the stretch the face's boundary runs along.
 
 use remus_math::curves::{Hyperbola3D, Parabola3D};
-use remus_math::nurbs::projection::project_point_to_surface;
 use remus_math::nurbs::{NurbsCurve, NurbsSurface};
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
@@ -27,17 +26,17 @@ use crate::IoError;
 ///
 /// `v` is read along a direction the swept curve is level in
 /// ([`level_direction`]): every boundary edge between its ends in closed form
-/// (a spline by the control points its trim reaches), less the curve's own
+/// (a spline by the control points of its trimmed part), less the curve's own
 /// reach that way. So the stretch is a bound, nothing in it sampled, and for a
 /// planar curve it is exact.
 ///
 /// For any other curve that bound is up to the reach too long, by parts of the
 /// curve the face may never use, and a longer sweep can run over itself: a
 /// coil swept along its axis covers its next turn, and a point there no longer
-/// has one `u`. So such a patch stands where it already carries the boundary.
-/// Otherwise it is rebuilt over the bound where the excess is a small part of
-/// the wall, or over what the boundary uses where the sweep cannot meet itself
-/// ([`one_way_stretch`]).
+/// has one `u`. Where the excess is a small part of the wall that cannot
+/// happen. Nor can it, whatever the excess, where the curve runs one way
+/// across the sweep, and there only the part of it the face uses is counted
+/// ([`used_reach`]). Any other patch stands as built.
 ///
 /// A patch is rebuilt only where its rounding stays inside the linear
 /// tolerance. Past that (a wall or an unused part of its curve some 3e7 mm
@@ -51,60 +50,45 @@ pub(super) fn over_boundary(
     let wires = wires.into_iter();
     let origin = patch.control_points()[0][0];
     let direction = level_direction(patch, offset);
-    let mut boundary = Reach::EMPTY;
-    for wire in wires.clone() {
-        for oriented in topo.wire(wire)?.edges() {
-            let edge = topo.edge(oriented.edge())?;
-            let start = topo.vertex(edge.start())?.point();
-            let end = topo.vertex(edge.end())?.point();
-            boundary.include(start - origin, direction);
-            boundary.include(end - origin, direction);
-            // Without the stretch an edge runs along there is no bound.
-            let Ok((first, last)) = edge.strict_domain() else {
-                return Ok(None);
-            };
-            let trim = (first.min(last), first.max(last));
-            include_interior(&mut boundary, edge.curve(), trim, origin, direction, |t| {
-                edge.curve().evaluate_with_endpoints(t, start, end)
-            });
-        }
-    }
+    let Some(boundary) = boundary_reach(topo, wires.clone(), origin, direction)? else {
+        return Ok(None);
+    };
     let profile = profile_reach(patch, direction);
-    let (mut low, mut high) = (boundary.low - profile.high, boundary.high - profile.low);
     let length = offset.length();
     let tolerance = Tolerance::new().linear;
-    // The largest number the stretch is read from or the patch evaluated at.
+    let slack = tolerance / length;
+    // Also leaves the patch alone when there is no boundary to read.
+    let reaches_past = |(low, high): (f64, f64)| low < -slack || high > 1.0 + slack;
+    let mut stretch = (boundary.low - profile.high, boundary.high - profile.low);
+    if !reaches_past(stretch) {
+        return Ok(None);
+    }
     // Reading a height and evaluating a point there take some 16 roundings of
-    // it, and a direction leaning off the sweep magnifies them by its lean.
+    // the largest number they start from, and more past degree 4.
+    let rounding = f64::EPSILON * 16.0_f64.max(4.0 * patch.degree_u() as f64);
+    let reach = boundary.farthest.max(profile.farthest);
+    if profile.length() > slack.max(boundary.length() * SMALL_PART) {
+        let Some(used) = used_reach(topo, patch, offset, direction, wires, rounding * reach)?
+        else {
+            return Ok(None);
+        };
+        stretch = (boundary.low - used.1, boundary.high - used.0);
+        if !reaches_past(stretch) {
+            return Ok(None);
+        }
+    }
+    let (low, high) = stretch;
+    // The largest number the stretch is read from or the patch evaluated at. A
+    // direction leaning off the sweep magnifies the roundings by its lean.
     let size = origin
         .0
         .iter()
-        .fold(boundary.farthest.max(profile.farthest), |most, x| {
-            most.max(x.abs())
-        })
+        .fold(reach, |most, x| most.max(x.abs()))
         .max(low.abs().max(high.abs()) * length);
     let lean = direction.length() * length;
-    let resolved = 16.0 * f64::EPSILON * size * lean <= tolerance;
-    if !resolved {
+    let resolved = rounding * size * lean <= tolerance;
+    if !resolved || (high - low) * length <= SWEEP_LENGTH_EPS {
         return Ok(None);
-    }
-    let slack = tolerance / length;
-    // Also leaves the patch alone when there is no boundary to read.
-    let reaches_past = low < -slack || high > 1.0 + slack;
-    if !reaches_past || (high - low) * length <= SWEEP_LENGTH_EPS {
-        return Ok(None);
-    }
-    if profile.length() > slack {
-        let edges = sampled_edges(topo, wires)?;
-        if carries(patch, &edges) {
-            return Ok(None);
-        }
-        if profile.length() > boundary.length() * SMALL_PART {
-            let Some(used) = one_way_stretch(patch, offset, direction, &edges) else {
-                return Ok(None);
-            };
-            (low, high) = (low.max(used.0), high.min(used.1));
-        }
     }
 
     let grid = patch
@@ -132,90 +116,193 @@ pub(super) fn over_boundary(
 /// may keep along a direction it counts as level in.
 const SMALL_PART: f64 = 1e-3;
 
-/// Points along each edge of the boundary, its ends included.
-fn sampled_edges(
+/// How far the boundary `wires` reach along `direction` from `origin`, or
+/// `None` where an edge does not state the stretch it runs along.
+fn boundary_reach(
     topo: &Topology,
     wires: impl Iterator<Item = WireId>,
-) -> Result<Vec<Vec<Point3>>, IoError> {
-    const STEPS: u32 = 16;
-    let mut edges = Vec::new();
+    origin: Point3,
+    direction: Vec3,
+) -> Result<Option<Reach>, IoError> {
+    let mut boundary = Reach::EMPTY;
     for wire in wires {
         for oriented in topo.wire(wire)?.edges() {
             let edge = topo.edge(oriented.edge())?;
             let start = topo.vertex(edge.start())?.point();
             let end = topo.vertex(edge.end())?.point();
-            // `over_boundary` has read every domain by now.
+            boundary.include(start - origin, direction);
+            boundary.include(end - origin, direction);
             let Ok((first, last)) = edge.strict_domain() else {
-                continue;
+                return Ok(None);
             };
-            let at = |step| (last - first).mul_add(f64::from(step) / f64::from(STEPS), first);
-            edges.push(
-                (0..=STEPS)
-                    .map(|step| edge.curve().evaluate_with_endpoints(at(step), start, end))
-                    .collect(),
-            );
+            let trim = (first.min(last), first.max(last));
+            include_interior(&mut boundary, edge.curve(), trim, origin, direction, |t| {
+                edge.curve().evaluate_with_endpoints(t, start, end)
+            });
         }
     }
-    Ok(edges)
+    Ok(Some(boundary))
 }
 
-/// Whether `patch` lies within the linear tolerance of every sampled point. A
-/// boundary that leaves it between two of them is read as carried, and the
-/// patch stands as built.
-fn carries(patch: &NurbsSurface, edges: &[Vec<Point3>]) -> bool {
-    let tolerance = Tolerance::new().linear;
-    edges.iter().flatten().all(|&point| {
-        project_point_to_surface(patch, point, tolerance)
-            .is_ok_and(|foot| foot.distance <= tolerance)
-    })
-}
-
-/// The stretch of `v` the sampled boundary runs along, widened by its largest
-/// step beside each sample, when the swept curve runs one way across the
-/// sweep: its control points advance strictly along its chord there. The
-/// weights being positive, the curve crosses no plane more often than they
-/// do, so no line along the sweep meets it twice, no length of sweep covers a
-/// point twice, and each point has one foot on the curve.
-fn one_way_stretch(
+/// The lowest and the highest the swept curve gets along `direction` over the
+/// part of it the boundary `wires` use, when it runs one way across the sweep:
+/// its control points never go back along its chord there by more than
+/// `rounding`. The weights being positive, the curve crosses no plane more
+/// often than they do, so no line along the sweep meets it twice: no length of
+/// sweep covers a point twice, and each point has one foot on the curve.
+/// `None` for any other curve, one that runs along the sweep for a stretch
+/// included.
+fn used_reach(
+    topo: &Topology,
     patch: &NurbsSurface,
     offset: Vec3,
     direction: Vec3,
-    edges: &[Vec<Point3>],
-) -> Option<(f64, f64)> {
-    let poles = || patch.control_points().iter().map(|column| column[0]);
-    let chord = poles().next_back()? - poles().next()?;
+    wires: impl Iterator<Item = WireId>,
+    rounding: f64,
+) -> Result<Option<(f64, f64)>, IoError> {
+    let poles = patch.control_points();
+    let origin = poles[0][0];
+    let chord = poles[poles.len() - 1][0] - origin;
     let across = chord - offset * (chord.dot(offset) / offset.dot(offset));
-    let least = Tolerance::new().linear * across.length();
-    if !poles()
-        .zip(poles().skip(1))
-        .all(|(from, to)| (to - from).dot(across) > least)
-    {
-        return None;
+    let Ok(across) = across.normalize() else {
+        return Ok(None);
+    };
+    let read = |direction| {
+        Rise::new(
+            patch.degree_u(),
+            patch.knots_u(),
+            poles
+                .iter()
+                .zip(patch.weights())
+                .map(|(column, weights)| ((column[0] - origin).dot(direction), weights[0])),
+        )
+    };
+    let (advance, climb) = (read(across), read(direction));
+    let least = Tolerance::new().linear;
+    let advances = advance
+        .poles
+        .windows(2)
+        .all(|pair| pair[1].0 - pair[0].0 >= -rounding);
+    // A span whose control points all lie on one line along the sweep.
+    let runs_along = (0..poles.len() - patch.degree_u()).any(|first| {
+        let last = first + patch.degree_u();
+        let span = Rise::range(&climb.poles[first..=last]);
+        advance.knots[last] < advance.knots[last + 1]
+            && advance.poles[last].0 - advance.poles[first].0 <= least
+            && span.is_none_or(|(low, high)| (high - low) * offset.length() > least)
+    });
+    if !advances || runs_along {
+        return Ok(None);
     }
-    let (first, last) = patch.domain_u();
-    let height = |point: Point3| {
-        // Halving the domain resolves the foot to the last bit of `u`.
-        let (mut before, mut after) = (first, last);
-        for _ in 0..f64::MANTISSA_DIGITS {
-            let middle = 0.5 * (before + after);
-            if (point - patch.evaluate(middle, 0.0)).dot(across) > 0.0 {
+    let Some(boundary) = boundary_reach(topo, wires, origin, across)? else {
+        return Ok(None);
+    };
+    let first = advance.crossing(boundary.low - rounding);
+    let last = advance.crossing(boundary.high + rounding);
+    let (Some((first, _)), Some((_, last))) = (first, last) else {
+        return Ok(None);
+    };
+    Ok(Rise::range(&climb.cut(first, last).poles))
+}
+
+/// A rational spline read along one direction: the height and the weight of
+/// each control point. The weights being positive, the curve lies between the
+/// lowest and the highest of them, and closely so once it is cut to the part
+/// that matters. Knots are compared exactly, however short their spans.
+struct Rise {
+    degree: usize,
+    knots: Vec<f64>,
+    poles: Poles,
+}
+
+/// Heights and weights of control points.
+type Poles = Vec<(f64, f64)>;
+
+impl Rise {
+    fn new(degree: usize, knots: &[f64], poles: impl Iterator<Item = (f64, f64)>) -> Self {
+        Self {
+            degree,
+            knots: knots.to_vec(),
+            poles: poles.collect(),
+        }
+    }
+
+    /// The lowest and the highest of `poles`, unless one overflowed.
+    fn range(poles: &[(f64, f64)]) -> Option<(f64, f64)> {
+        let empty = (f64::INFINITY, f64::NEG_INFINITY);
+        poles.iter().try_fold(empty, |(low, high), &(height, _)| {
+            height
+                .is_finite()
+                .then(|| (low.min(height), high.max(height)))
+        })
+    }
+
+    /// De Boor's triangle at `u`: the span it starts from, the control points
+    /// that end the curve at `u`, and those that start it there.
+    fn triangle(&self, u: f64) -> (usize, Poles, Poles) {
+        let degree = self.degree;
+        let past = self.knots.partition_point(|&knot| knot <= u);
+        let mut span = past.clamp(degree + 1, self.poles.len()) - 1;
+        while span > degree && self.knots[span] >= self.knots[span + 1] {
+            span -= 1;
+        }
+        let base = span - degree;
+        let mut row = self.poles[base..=span].to_vec();
+        let mut after = vec![row[degree]];
+        for level in 1..=degree {
+            for i in (level..=degree).rev() {
+                let (from, to) = (self.knots[base + i], self.knots[span + 1 + i - level]);
+                let part = (u - from) / (to - from);
+                let ((low, light), (high, heavy)) = (row[i - 1], row[i]);
+                let weight = (1.0 - part).mul_add(light, part * heavy);
+                row[i] = ((part * heavy / weight).mul_add(high - low, low), weight);
+            }
+            after.push(row[degree]);
+        }
+        after.reverse();
+        (span, row, after)
+    }
+
+    /// The parameters just before and just after the height passes `level`, on
+    /// a curve that only rises; an end of the curve where it never does.
+    /// `None` where evaluating it overflows.
+    fn crossing(&self, level: f64) -> Option<(f64, f64)> {
+        let (mut before, mut after) = (self.knots[self.degree], self.knots[self.poles.len()]);
+        for _ in 0..64 {
+            let middle = f64::midpoint(before, after);
+            if middle <= before || middle >= after {
+                break;
+            }
+            let (height, _) = self.triangle(middle).1[self.degree];
+            if !height.is_finite() {
+                return None;
+            }
+            if height < level {
                 before = middle;
             } else {
                 after = middle;
             }
         }
-        (point - patch.evaluate(0.5 * (before + after), 0.0)).dot(direction)
-    };
-    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
-    for edge in edges {
-        let heights: Vec<f64> = edge.iter().map(|&point| height(point)).collect();
-        for pair in heights.windows(2) {
-            let step = (pair[1] - pair[0]).abs();
-            low = low.min(pair[0].min(pair[1]) - step);
-            high = high.max(pair[0].max(pair[1]) + step);
-        }
+        Some((before, after))
     }
-    Some((low, high))
+
+    /// The part of the curve over `[first, last]`.
+    fn cut(mut self, first: f64, last: f64) -> Self {
+        let ends = self.degree + 1;
+        if last < self.knots[self.poles.len()] {
+            let (span, before, _) = self.triangle(last);
+            self.poles.truncate(span - self.degree);
+            self.poles.extend(before);
+            self.knots.truncate(span + 1);
+            self.knots.extend(std::iter::repeat_n(last, ends));
+        }
+        if first > self.knots[self.degree] {
+            let (span, _, after) = self.triangle(first);
+            self.poles.splice(..=span, after);
+            self.knots.splice(..=span, std::iter::repeat_n(first, ends));
+        }
+        self
+    }
 }
 
 /// How far the swept curve reaches along `direction` from its first control
@@ -336,8 +423,21 @@ fn include_interior(
             }
         }
         EdgeCurve::NurbsCurve(curve) => {
+            let heights = curve
+                .control_points()
+                .iter()
+                .zip(curve.weights())
+                .map(|(&pole, &weight)| ((pole - origin).dot(direction), weight));
+            let trimmed = Rise::new(curve.degree(), curve.knots(), heights).cut(first, last);
+            let range = Rise::range(&trimmed.poles);
             for point in reached_control_points(curve, first, last) {
-                reach.include(point - origin, direction);
+                match range {
+                    Some(_) => reach.farthest = reach.farthest.max((point - origin).length()),
+                    None => reach.include(point - origin, direction),
+                }
+            }
+            if let Some((low, high)) = range {
+                (reach.low, reach.high) = (reach.low.min(low), reach.high.max(high));
             }
         }
     }
@@ -386,13 +486,26 @@ mod tests {
     /// The sweep by `offset` of the polyline through `poles` over `v` in
     /// `[0, 1]`, and what its rectangle from `low` to `high` along the first
     /// 4 mm of it is rebuilt to.
-    fn rebuilt(poles: &[Point3], offset: Vec3, [low, high]: [f64; 2]) -> Option<NurbsSurface> {
-        let count = poles.len();
-        let mut knots = vec![0.0];
-        knots.extend((0..count).map(|i| i as f64));
-        knots.push((count - 1) as f64);
+    fn rebuilt(poles: &[Point3], offset: Vec3, height: [f64; 2]) -> Option<NurbsSurface> {
+        let inner: Vec<f64> = (1..poles.len() - 1).map(|i| i as f64).collect();
+        let ends = [0.0, (poles.len() - 1) as f64];
+        rebuilt_spline(1, &inner, ends, poles, offset, height)
+    }
+
+    /// The same for the spline of `degree` over the `inner` knots.
+    fn rebuilt_spline(
+        degree: usize,
+        inner: &[f64],
+        ends: [f64; 2],
+        poles: &[Point3],
+        offset: Vec3,
+        [low, high]: [f64; 2],
+    ) -> Option<NurbsSurface> {
+        let mut knots = vec![ends[0]; degree + 1];
+        knots.extend(inner);
+        knots.extend(vec![ends[1]; degree + 1]);
         let patch = NurbsSurface::new(
-            1,
+            degree,
             1,
             knots,
             vec![0.0, 0.0, 1.0, 1.0],
@@ -400,14 +513,43 @@ mod tests {
                 .iter()
                 .map(|&pole| vec![pole, pole + offset])
                 .collect(),
-            vec![vec![1.0; 2]; count],
+            vec![vec![1.0; 2]; poles.len()],
         )
         .unwrap();
-        let corners =
-            [(0.0, low), (4.0, low), (4.0, high), (0.0, high)].map(|(x, z)| Point3::new(x, 0.0, z));
+        // The wall runs along the curve's first 4 mm, whichever way that is.
+        let ahead = poles[1] - poles[0];
+        let ahead = Vec3::new(ahead.x(), ahead.y(), 0.0).normalize().unwrap() * 4.0;
+        let foot = Point3::new(0.0, 0.0, 0.0);
+        let up = |z| Vec3::new(0.0, 0.0, z);
+        let corners = [
+            foot + up(low),
+            foot + ahead + up(low),
+            foot + ahead + up(high),
+            foot + up(high),
+        ];
         let mut topo = Topology::new();
         let wire = make_polygon_wire(&mut topo, &corners, 1e-7).unwrap();
         over_boundary(&topo, &patch, offset, [wire]).unwrap()
+    }
+
+    /// The first 4 mm of the curve carry their wall from `0` to `5`, and the
+    /// patch is at most `most` tall.
+    fn assert_carries_wall(patch: &NurbsSurface, step: f64, most: f64, label: &str) {
+        let ((first, last), (low, high)) = (patch.domain_u(), patch.domain_v());
+        assert!((high - low) * step < most, "{label}: v in [{low}, {high}]");
+        for i in 0..=4000 {
+            let u = f64::from(i).mul_add((last - first) / 4000.0, first);
+            let at = patch.evaluate(u, 0.0);
+            if at.x().hypot(at.y()) > 4.0 {
+                break;
+            }
+            for z in [0.0, 5.0] {
+                let v = (z - at.z()) / step;
+                assert!(v > low - 1e-9 && v < high + 1e-9, "{label}: v = {v} at {u}");
+                let off = (patch.evaluate(u, v).z() - z).abs();
+                assert!(off < 1e-9, "{label}: {off:e} off at {u}");
+            }
+        }
     }
 
     fn segment(z: f64) -> [Point3; 2] {
@@ -518,6 +660,127 @@ mod tests {
         for (height, moved) in [(1.0, false), (1.001, true)] {
             let patch = rebuilt(&poles, Vec3::new(0.0, 0.0, 1.0), [0.0, height]);
             assert_eq!(patch.is_some(), moved, "{height}");
+        }
+    }
+
+    /// The curve's middle is out of level by 2 mm over a twenty-fifth of its
+    /// length: what a sampled boundary steps over.
+    #[test]
+    fn a_narrow_dip_in_the_curve_is_carried() {
+        let mut poles =
+            [0.0, 1.0, 2.0, 2.05, 2.1, 2.15, 3.0, 4.0].map(|x| Point3::new(x, 0.0, 0.0));
+        poles[4] = Point3::new(2.1, 0.0, -4.0);
+        for step in [1.0, 5.0] {
+            let inner = [0.25, 0.51, 0.52, 0.54, 0.55];
+            let offset = Vec3::new(0.0, 0.0, step);
+            let patch = rebuilt_spline(2, &inner, [0.0, 1.0], &poles, offset, [0.0, 5.0]).unwrap();
+            assert_carries_wall(&patch, step, 9.5, "dip");
+        }
+    }
+
+    /// Two control points of the unused second span lie side by side across
+    /// the sweep, exactly or (on a turned copy) to rounding. The curve still
+    /// runs one way there.
+    #[test]
+    fn control_points_side_by_side_leave_a_curve_one_way() {
+        for turn in [0.0, 0.7, 2.1, 4.0] {
+            let (sin, cos) = f64::sin_cos(turn);
+            let poles = [
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [4.0, 0.0, 0.0],
+                [4.0, -10.0, 0.0],
+                [8.0, 0.0, 1.0],
+            ]
+            .map(|[x, y, z]| Point3::new(x * cos - y * sin, x * sin + y * cos, z));
+            let step = Vec3::new(0.0, 0.0, 1.0);
+            let patch = rebuilt_spline(2, &[1.0, 1.0], [0.0, 2.0], &poles, step, [0.0, 5.0]);
+            assert_carries_wall(&patch.unwrap(), 1.0, 5.1, &format!("turned {turn}"));
+        }
+    }
+
+    /// A stretch straight along the sweep has no one foot for a point on it.
+    #[test]
+    fn a_curve_that_runs_along_the_sweep_leaves_the_patch_as_built() {
+        let mut poles = segment(0.0).to_vec();
+        poles.extend([Point3::new(4.0, 0.0, 2.0), Point3::new(8.0, 0.0, 2.0)]);
+        assert!(rebuilt(&poles, Vec3::new(0.0, 0.0, 1.0), [0.0, 5.0]).is_none());
+        // One no longer than the tolerance is one point.
+        poles[2] = Point3::new(4.0, 0.0, 5e-8);
+        poles[3] = Point3::new(8.0, 0.0, 100.0);
+        let patch = rebuilt(&poles, Vec3::new(0.0, 0.0, 1.0), [0.0, 5.0]).unwrap();
+        assert_carries_wall(&patch, 1.0, 5.1, "short step");
+    }
+
+    /// Knots carry no size: two of these add up past the largest float.
+    #[test]
+    fn a_curve_is_cut_over_knots_of_any_size() {
+        let mut poles = segment(0.0).to_vec();
+        poles.push(Point3::new(8.0, 0.0, 100.0));
+        for scale in [1e-300, 1e-12, 1.0, 1e12, 1e308] {
+            let (inner, ends) = ([1.05 * scale], [scale, 1.1 * scale]);
+            let step = Vec3::new(0.0, 0.0, 1.0);
+            let patch = rebuilt_spline(1, &inner, ends, &poles, step, [0.0, 5.0]).unwrap();
+            assert_carries_wall(&patch, 1.0, 5.1, &format!("knots {scale:e}"));
+        }
+    }
+
+    /// Against the evaluated curve: a cut ends on it, holds every point of its
+    /// part, and on parts of a hundredth of the curve holds little else.
+    #[test]
+    fn a_cut_curve_lies_between_its_control_points() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut unit = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        for case in 0..400 {
+            let degree = [1, 2, 3, 5, 12][case % 5];
+            let inner = (4.0 * unit()) as usize * (1 + case % 2);
+            let count = degree + 1 + inner;
+            // Every other case doubles its inner knots, and every third is
+            // not clamped.
+            let mut knots: Vec<f64> = (0..inner)
+                .map(|i| (1 + i / (1 + case % 2)) as f64)
+                .collect();
+            let past = knots.last().map_or(1.0, |last| last + 1.0);
+            for i in 0..=degree {
+                let out = if case % 3 == 0 { i as f64 } else { 0.0 };
+                knots.insert(0, -out);
+                knots.push(past + out);
+            }
+            let poles: Vec<Point3> = (0..count)
+                .map(|_| Point3::new(unit(), unit(), 10.0 * unit() - 5.0))
+                .collect();
+            let weights: Vec<f64> = (0..count).map(|_| 0.2 + 3.0 * unit()).collect();
+            let curve =
+                NurbsCurve::new(degree, knots.clone(), poles.clone(), weights.clone()).unwrap();
+            let heights = poles.iter().map(|pole| pole.z()).zip(weights);
+            let (start, end) = (knots[degree], knots[count]);
+            let first = (end - start).mul_add(0.99 * unit(), start);
+            let last = first + (end - start) / 100.0;
+            let cut = Rise::new(degree, &knots, heights).cut(first, last);
+            assert_eq!(cut.knots.len(), cut.poles.len() + degree + 1, "case {case}");
+            let (low, high) = Rise::range(&cut.poles).unwrap();
+            let at = |i: i32| {
+                curve
+                    .evaluate(f64::from(i).mul_add((last - first) / 64.0, first))
+                    .z()
+            };
+            for (pole, i) in [(cut.poles[0], 0), (cut.poles[cut.poles.len() - 1], 64)] {
+                assert!((pole.0 - at(i)).abs() < 1e-11, "case {case}");
+            }
+            let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+            for i in 0..=64 {
+                (least, most) = (least.min(at(i)), most.max(at(i)));
+            }
+            assert!(low < least + 1e-11 && high > most - 1e-11, "case {case}");
+            assert!(
+                high - low < 1.5 * (most - least) + 0.1,
+                "case {case}: {low}..{high}, {least}..{most}"
+            );
         }
     }
 }
