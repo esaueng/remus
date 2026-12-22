@@ -20,7 +20,13 @@ use remus_operations::{
     transform::transform_solid,
     validate::validate_solid,
 };
-use remus_topology::{Topology, explorer::solid_faces, face::FaceSurface, solid::SolidId};
+use remus_topology::{
+    Topology,
+    explorer::solid_faces,
+    face::FaceSurface,
+    shell::Shell,
+    solid::{Solid, SolidId},
+};
 
 const R: f64 = 2.;
 const OFFSET: f64 = 1.75;
@@ -179,6 +185,35 @@ fn a_measurable_pocket_does_not_certify_the_rest_of_the_solid() {
             ..
         })
     ));
+}
+
+/// The two sides of the block facing along x have equal and opposite vector
+/// areas. Without them the sum over the other faces still cancels.
+#[test]
+fn opposite_missing_sides_do_not_leave_a_volume() {
+    let mut t = Topology::new();
+    let block = make_box(&mut t, 20., 20., 20.).unwrap();
+    let (blank, tool) = pocket_and_plane(&mut t, block);
+    let cut = exact(&mut t, BooleanOp::Cut, blank, tool);
+    let mut faces = solid_faces(&t, cut).unwrap();
+    let count = faces.len();
+    faces.retain(|&id| {
+        !matches!(t.face(id).unwrap().surface(),
+            FaceSurface::Plane { normal, .. } if normal.x().abs() > 0.99)
+    });
+    assert_eq!(count - faces.len(), 2);
+    let shell = t.add_shell(Shell::new(faces).unwrap());
+    let open = t.add_solid(Solid::new(shell, vec![]));
+    assert!(!validate_solid(&t, open).unwrap().is_valid());
+    for deflection in [0.05, 0.001] {
+        assert!(matches!(
+            solid_volume(&t, open, deflection),
+            Err(remus_operations::OperationsError::Unsupported {
+                operation: "solid_volume",
+                ..
+            })
+        ));
+    }
 }
 
 #[test]

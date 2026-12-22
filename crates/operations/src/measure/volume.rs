@@ -2062,8 +2062,14 @@ fn analytic_faces_solid_volume(
 
     if qualify_shells {
         // Falling through to an unchecked sum or an open mesh here would
-        // accept the same unqualified boundary by another route.
-        return qualified_face_integral_volume(topo, solid)?
+        // accept the same unqualified boundary by another route. Two missing
+        // faces can have opposite vector areas, so closure of the sum does
+        // not show that the boundary itself is closed.
+        let paired = shell_edges_are_paired(topo, solid)?;
+        return paired
+            .then(|| qualified_face_integral_volume(topo, solid))
+            .transpose()?
+            .flatten()
             .map(Some)
             .ok_or_else(|| crate::OperationsError::Unsupported {
                 operation: "solid_volume",
@@ -2089,6 +2095,32 @@ fn analytic_faces_solid_volume(
         total += properties.volume;
     }
     Ok(Some(total.abs()))
+}
+
+/// Whether each shell of `solid` runs along every edge as often one way as
+/// the other, counting a reversed face's uses the other way round. A free
+/// edge or an inconsistently wound neighbour leaves a use unmatched. Sheets
+/// touching along an edge use it in matched pairs.
+fn shell_edges_are_paired(topo: &Topology, solid: SolidId) -> Result<bool, crate::OperationsError> {
+    let data = topo.solid(solid)?;
+    for shell in std::iter::once(data.outer_shell()).chain(data.inner_shells().iter().copied()) {
+        let mut balance = std::collections::BTreeMap::new();
+        for &fid in topo.shell(shell)?.faces() {
+            let face = topo.face(fid)?;
+            for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+            {
+                for oe in topo.wire(wid)?.edges() {
+                    let forward = oe.is_forward() != face.is_reversed();
+                    *balance.entry(oe.edge().index()).or_insert(0_i64) +=
+                        if forward { 1 } else { -1 };
+                }
+            }
+        }
+        if balance.values().any(|&uses| uses != 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Exact volume of a fully-analytic SURFACE-OF-REVOLUTION solid (cone / cylinder

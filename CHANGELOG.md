@@ -13,8 +13,9 @@ repository. The
   properties now include the inner rim when its entire cap is strictly
   inside both sides. A narrow opening could previously disappear from
   the numerical integration, or the volume query could refuse the solid.
-  Before accepting that new volume, the kernel also checks the boundary
-  and integral of each shell. A failed check leaves the volume unsupported.
+  Before accepting that new volume, the kernel also checks that every
+  edge of each shell is matched, and checks the shell's boundary and
+  integral. A failed check leaves the volume unsupported.
   When a cut meets three sides at a corner, the kernel measures the
   spherical triangle directly. If a sphere seam divides it, the same
   rule handles a four-arc patch after checking the opposite sides
