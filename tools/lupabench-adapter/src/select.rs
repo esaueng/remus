@@ -58,6 +58,12 @@ const SAME_SURFACE: Tolerance = Tolerance {
     angular: 1e-9,
     relative: 1e-10,
 };
+/// How far from the origin a body may reach along any axis for its faces to
+/// be told apart, millimetres. Up to here the rounding of its coordinates
+/// stays below [`TIE`] even where a face is carried on to a thousand times
+/// its width. Far beyond, a flat wall and a slightly bent one can have the
+/// same coordinates.
+const REACH: f64 = 1e6;
 /// Steps along each edge of a face when asking whether it lies on another
 /// face's surface.
 const BOUNDARY_SAMPLES: u32 = 8;
@@ -172,19 +178,15 @@ impl Piece {
         Ok(self.curve(topo)?.evaluate_with_endpoints(t, p0, p1))
     }
 
-    /// The unit tangent of its curve a `fraction` of the way along.
-    fn tangent(&self, topo: &Topology, fraction: f64) -> Result<Vec3, Refusal> {
-        let t = (self.domain.1 - self.domain.0).mul_add(fraction, self.domain.0);
-        let [p0, p1] = self.points;
-        self.curve(topo)?
-            .tangent_with_endpoints(t, p0, p1)
-            .normalize()
-            .map_err(refuse)
-    }
-
     /// The unit direction in which the edge leaves its end `side`.
     fn leaving(&self, topo: &Topology, side: usize) -> Result<Vec3, Refusal> {
-        let tangent = self.tangent(topo, [0.0, 1.0][side])?;
+        let t = [self.domain.0, self.domain.1][side];
+        let [p0, p1] = self.points;
+        let tangent = self
+            .curve(topo)?
+            .tangent_with_endpoints(t, p0, p1)
+            .normalize()
+            .map_err(refuse)?;
         let along = if self.domain.1 >= self.domain.0 {
             tangent
         } else {
@@ -301,57 +303,42 @@ fn carrier(surface: &FaceSurface) -> Option<FaceSurface> {
     }
 }
 
-/// How far `q` lies from `surface`, which passes through `p`, and how far
-/// apart the neighbouring values of its coordinates put points there.
-fn off(surface: &FaceSurface, p: Point3, q: Point3) -> Option<(f64, f64)> {
-    let (on, normal) = if let FaceSurface::Plane { normal, .. } = surface {
-        // From a point of the plane and not from the origin, whose distance
-        // would swamp the answer for a part far from it.
-        (p, *normal)
-    } else {
-        let (u, v) = surface.project_point(q)?;
-        (surface.evaluate(u, v)?, surface.normal(u, v))
-    };
-    let normal = normal.normalize().ok()?;
-    // Only across the surface: a wall that runs far from the origin is no
-    // less exact in its own thickness.
-    let across = [
-        (normal.x(), q.x()),
-        (normal.y(), q.y()),
-        (normal.z(), q.z()),
-    ];
-    let step = |c: f64| c.abs().next_up() - c.abs();
-    let spacing = across.iter().map(|&(n, c)| n.abs() * step(c)).sum();
-    Some(((q - on).dot(normal).abs(), spacing))
+/// How far `p` lies from `surface`.
+fn off(surface: &FaceSurface, p: Point3) -> f64 {
+    if let FaceSurface::Plane { normal, d } = surface {
+        return (along(p, *normal) - d).abs() / normal.length();
+    }
+    surface
+        .project_point(p)
+        .and_then(|(u, v)| surface.evaluate(u, v))
+        .map_or(f64::INFINITY, |on| (on - p).length())
 }
 
-/// Points along the whole boundary of `face`.
-fn boundary(topo: &Topology, face: FaceId) -> Result<Vec<Point3>, Refusal> {
+/// Whether the whole boundary of `face` lies on `surface`.
+fn lies_on(topo: &Topology, face: FaceId, surface: &FaceSurface) -> Result<bool, Refusal> {
     let face = topo.face(face).map_err(refuse)?;
-    let mut points = Vec::new();
     for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         for used in topo.wire(wire).map_err(refuse)?.edges() {
             let edge = topo.edge(used.edge()).map_err(refuse)?;
             let p0 = topo.vertex(edge.start()).map_err(refuse)?.point();
             let p1 = topo.vertex(edge.end()).map_err(refuse)?.point();
             let (t0, t1) = edge.domain_with_endpoints(p0, p1);
-            points.extend((0..=BOUNDARY_SAMPLES).map(|i| {
+            for i in 0..=BOUNDARY_SAMPLES {
                 let t = (t1 - t0).mul_add(f64::from(i) / f64::from(BOUNDARY_SAMPLES), t0);
-                edge.curve().evaluate_with_endpoints(t, p0, p1)
-            }));
+                if off(surface, edge.curve().evaluate_with_endpoints(t, p0, p1)) > TIE {
+                    return Ok(false);
+                }
+            }
         }
     }
-    Ok(points)
+    Ok(true)
 }
 
-/// Whether two faces that share the edge `piece` lie on one surface, facing
-/// the same way. Nearly the same is not enough: two walls that bend by less
-/// than can be measured at the edge between them still part further along, so
-/// each face must lie on the other's surface as far as it reaches. That is to
-/// [`TIE`], and to the rounding of the coordinates, which is more for a part
-/// very far from the origin.
-fn one_surface(topo: &Topology, a: FaceId, b: FaceId, piece: &Piece) -> Result<bool, Refusal> {
-    let p = piece.at(topo, 0.5)?;
+/// Whether two faces that share the point `p` lie on one surface, facing the
+/// same way. Nearly the same is not enough: two walls that bend by less than
+/// can be measured at the edge between them still part further along, so each
+/// face must lie on the other's surface as far as it reaches.
+fn one_surface(topo: &Topology, a: FaceId, b: FaceId, p: Point3) -> Result<bool, Refusal> {
     if angle(outward(topo, a, p)?, outward(topo, b, p)?) > PARALLEL {
         return Ok(false);
     }
@@ -371,25 +358,7 @@ fn one_surface(topo: &Topology, a: FaceId, b: FaceId, piece: &Piece) -> Result<b
         (FaceSurface::Plane { .. }, FaceSurface::Plane { .. }) => true,
         _ => surfaces_equivalent(&sa, &sb, &SAME_SURFACE),
     };
-    if !alike {
-        return Ok(false);
-    }
-
-    let (qa, qb) = (boundary(topo, a)?, boundary(topo, b)?);
-    let along = piece.tangent(topo, 0.5)?;
-    let away = |q: Point3| (q - p).cross(along).length();
-    let lies_on = |face: &[Point3], surface: &FaceSurface, own: &[Point3]| {
-        // Every point is rounded by up to half the spacing: `q`, and the two
-        // that set the slope of the surface, whose share grows as it is
-        // carried on past the face it was made for. More than that no
-        // rounding of one flat wall can explain.
-        let width = own.iter().map(|&q| away(q)).fold(TIE, f64::max);
-        face.iter().all(|&q| {
-            off(surface, p, q)
-                .is_some_and(|(off, spacing)| off <= spacing.mul_add(1.0 + away(q) / width, TIE))
-        })
-    };
-    Ok(lies_on(&qa, &sb, &qb) && lies_on(&qb, &sa, &qa))
+    Ok(alike && lies_on(topo, a, &sb)? && lies_on(topo, b, &sa)?)
 }
 
 /// One sharp edge: the pieces the kernel keeps it in.
@@ -429,6 +398,14 @@ impl Body {
         let mut same_surface = Sets::new(faces.len());
         for id in solid_edges(topo, solid).map_err(refuse)? {
             let piece = Piece::read(topo, id)?;
+            for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let p = piece.at(topo, fraction)?;
+                if [p.x(), p.y(), p.z()].iter().any(|c| c.abs() > REACH) {
+                    return Err(refuse(format!(
+                        "the body reaches more than {REACH} mm from the origin, too far to tell its faces apart"
+                    )));
+                }
+            }
             // A pole or apex kept as an edge has no length and no middle.
             if piece.length <= SKETCH_TOLERANCE {
                 continue;
@@ -436,7 +413,7 @@ impl Body {
             let beside: Vec<usize> = around.get(&id).into_iter().flatten().copied().collect();
             for (i, &a) in beside.iter().enumerate() {
                 for &b in &beside[i + 1..] {
-                    if one_surface(topo, faces[a], faces[b], &piece)? {
+                    if one_surface(topo, faces[a], faces[b], piece.at(topo, 0.5)?)? {
                         same_surface.join(a, b);
                     }
                 }

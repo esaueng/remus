@@ -27,7 +27,9 @@ lupabench's `docs/protocol.md`.
   surface count as one face, and adjoining edges between the same two faces
   as one edge. Only edges more than 0.1 rad from smooth can be named. A
   selector that names nothing, or that another kernel could read
-  differently, is refused.
+  differently, is refused. So is any selector on a body that reaches more
+  than 1 km from the origin along an axis: much farther out, rounding makes
+  a flat wall and a slightly bent one the same.
 - **Fillet** calls `fillet_cascade`. Where two runs meet beside an edge that
   stays sharp, the format has both run on until they meet, so
   `fillet_mitered` is called instead. A fillet that Remus would run on past

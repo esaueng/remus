@@ -423,20 +423,7 @@ fn walls_are_one_face_only_as_far_as_they_lie_on_one_surface() {
     // are one, and so are their top edges. Off it by 5e-5 at the far end,
     // the walls turn by less than any angle told apart at the point itself,
     // but they are two, and the point names two edges.
-    let part = |end: f64| {
-        json!([extrude(
-            &polygon(&[
-                [0.0, 0.0],
-                [200.0, 0.0],
-                [200.0, end],
-                [100.0, 100.0],
-                [0.0, 100.0]
-            ]),
-            "new",
-            0.0,
-            10.0
-        )])
-    };
+    let part = |end: f64| json!([extrude(&split_wall(100.0, end), "new", 0.0, 10.0)]);
     let point = json!({"type": "through", "point": [100, 100, 10]});
     let (edges, length) = named(&part(100.0), &point).unwrap();
     assert_eq!(edges.len(), 2);
@@ -455,56 +442,51 @@ fn placed(outer: &Value, origin: [f64; 3], [x, y, z]: [[f64; 3]; 3]) -> Value {
     json!([part])
 }
 
-#[test]
-fn a_flat_wall_far_from_the_origin_is_still_one_face() {
-    // The same straight wall in two pieces, leaning and 7e9 away, where a
-    // coordinate is rounded by about 1e-6. The direction of a short piece is
-    // the less certain for it.
+/// A plate 200 x 100 whose far wall is in two pieces that meet at `at`, the
+/// second running on to `end`.
+fn split_wall(at: f64, end: f64) -> Value {
+    polygon(&[
+        [0.0, 0.0],
+        [200.0, 0.0],
+        [200.0, end],
+        [at, 100.0],
+        [0.0, 100.0],
+    ])
+}
+
+const SQUARE: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// The axes turned by 0.1 about `x` and then `z`.
+fn leaning() -> [[f64; 3]; 3] {
     let (sin, cos) = 0.1_f64.sin_cos();
-    let origin = [4_062_500_000.0, -5_000_000_000.0, 2_812_500_000.0];
-    let axes = [
+    [
         [cos, sin, 0.0],
         [-sin * cos, cos * cos, sin],
         [sin * sin, -cos * sin, cos],
-    ];
-    for at in [100.0_f64, 190.0, 10.0, 5.0] {
-        let outline = [
-            [0.0, 0.0],
-            [200.0, 0.0],
-            [200.0, 100.0],
-            [at, 100.0],
-            [0.0, 100.0],
-        ];
-        let [x, y, z] = axes;
+    ]
+}
+
+#[test]
+fn a_flat_wall_far_from_the_origin_is_still_one_face() {
+    // Close to 1 km out along every axis, however short one of its pieces.
+    let origin = [812_345.678, -912_345.678, 712_345.678];
+    let [x, y, z] = leaning();
+    for at in [100.0_f64, 190.0, 10.0, 0.2] {
         let point: Vec<f64> = (0..3)
             .map(|k| 10.0_f64.mul_add(z[k], at.mul_add(x[k], 100.0_f64.mul_add(y[k], origin[k]))))
             .collect();
         let (edges, length) = named(
-            &placed(&polygon(&outline), origin, axes),
+            &placed(&split_wall(at, 100.0), origin, leaning()),
             &json!({"type": "through", "point": point}),
         )
         .unwrap();
         assert_eq!(edges.len(), 2, "{at}");
-        assert!((length - 200.0).abs() < 1e-5, "{at}: {length}");
+        assert!((length - 200.0).abs() < 1e-8, "{at}: {length}");
     }
 }
 
 #[test]
 fn a_bend_is_no_less_a_bend_far_from_the_origin() {
-    // Far out along the walls, or along the edge between them, nothing is
-    // rounded across them. Far out across them neighbouring coordinates are
-    // 4.8e-7 apart, too little to straighten either bend: the short piece's
-    // end is 7.4e-7 off the line through the other two.
-    let bent = |at: f64, end: f64| {
-        polygon(&[
-            [0.0, 0.0],
-            [200.0, 0.0],
-            [200.0, end],
-            [at, 100.0],
-            [0.0, 100.0],
-        ])
-    };
-    let (even, uneven) = (bent(100.0, 100.000_005), bent(10.0, 100.000_015));
     // Two arcs that carry on from each other at (0, 0), of radii 8e-7 apart:
     // 1.4e-6 apart by the end of the arc.
     let radii = [100.0, 100.000_000_8];
@@ -519,24 +501,51 @@ fn a_bend_is_no_less_a_bend_far_from_the_origin() {
         {"type": "arc", "start": [0, 0], "end": ends[0], "center": [0, -radii[0]],
             "radius": radii[0], "ccw": true},
         {"type": "line", "start": ends[0], "end": ends[1]}]});
-    let far = 4e9;
-    let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    for (outer, at, origin) in [
-        (&even, [100.0, 100.0], [far, 0.0, 0.0]),
-        (&even, [100.0, 100.0], [0.0, far, 0.0]),
-        (&even, [100.0, 100.0], [0.0, 0.0, far]),
-        (&uneven, [10.0, 100.0], [0.0, far, 0.0]),
-        (&round, [0.0, 0.0], [0.0, 0.0, far]),
+    let shapes = [
+        (split_wall(100.0, 100.000_005), [100.0, 100.0]),
+        (split_wall(10.0, 100.000_015), [10.0, 100.0]),
+        (round, [0.0, 0.0]),
+    ];
+    for (outer, at) in &shapes {
+        for axis in 0..3 {
+            let mut origin = [0.0; 3];
+            origin[axis] = 999_000.0;
+            let point = [origin[0] + at[0], origin[1] + at[1], origin[2] + 10.0];
+            let through = json!({"type": "through", "point": point});
+            let Err(Refusal::Refused { stage, reason }) =
+                named(&placed(outer, origin, SQUARE), &through)
+            else {
+                panic!("two faces were read as one at {origin:?}")
+            };
+            assert_eq!(stage, "select");
+            assert!(reason.contains("ambiguous"), "{origin:?}: {reason}");
+        }
+    }
+}
+
+#[test]
+fn a_body_too_far_out_to_tell_its_faces_apart_is_refused() {
+    let block = rect(0.0, 0.0, 20.0, 20.0);
+    let all = json!({"type": "all"});
+    for (far, axis) in [
+        (999_990.0, 0),
+        (-1_000_010.0, 1),
+        (4e9, 2),
+        (17_179_869_087.0, 1),
     ] {
-        let point = [origin[0] + at[0], origin[1] + at[1], origin[2] + 10.0];
-        let through = json!({"type": "through", "point": point});
-        let Err(Refusal::Refused { stage, reason }) = named(&placed(outer, origin, axes), &through)
-        else {
-            panic!("two faces were read as one at {origin:?}")
+        let mut origin = [0.0; 3];
+        origin[axis] = far;
+        let part = placed(&block, origin, SQUARE);
+        let Err(Refusal::Refused { stage, reason }) = named(&part, &all) else {
+            panic!("edges were named at {origin:?}")
         };
         assert_eq!(stage, "select");
-        assert!(reason.contains("ambiguous"), "{origin:?}: {reason}");
+        assert!(reason.contains("from the origin"), "{origin:?}: {reason}");
     }
+    // Just inside, and with nothing to name, it is as good as any other.
+    let inside = placed(&block, [999_980.0, 0.0, 0.0], SQUARE);
+    assert_eq!(named(&inside, &all).unwrap().0.len(), 12);
+    assert!(body(&placed(&block, [4e9, 0.0, 0.0], SQUARE)).valid);
 }
 
 /// A strip 5 high whose top outline turns by `turn` at (10, 10).
