@@ -1160,8 +1160,8 @@ fn is_cone_sector(topo: &Topology, face: &Face, apex: Point3) -> Result<bool, Ch
     Ok(rulings == 2)
 }
 
-/// Whether the spherical face consists of two nested native circular sections
-/// that the face integrator measures in the cuts' own frames.
+/// Whether the face integrator measures a spherical band between native
+/// circles or between a two-arc boundary and a strictly interior circle.
 ///
 /// # Errors
 ///
@@ -1172,7 +1172,10 @@ pub fn is_circular_sphere_band(topo: &Topology, face_id: FaceId) -> Result<bool,
     let FaceSurface::Sphere(sphere) = face.surface() else {
         return Ok(false);
     };
-    Ok(sphere_circular_band::Band::read(topo, face, sphere)?.is_some())
+    Ok(
+        sphere_circular_band::Band::read(topo, face, sphere)?.is_some()
+            || sphere_circular_band::has_holed_lens(topo, face, sphere),
+    )
 }
 
 // Share the face and trim setup between area and moment requests. Only
@@ -1211,8 +1214,8 @@ fn integrate_face_impl(
                 }
                 partition_samples = sphere_latitude::partition_samples(topo, face, sphere)?;
                 // The equator coalescer leaves tilted small circles split.
-                // Their boundary integral needs at most two circular runs,
-                // with no sample grid, irrespective of the partition count.
+                // Integrate the outer arcs and any qualified inner circle
+                // directly, regardless of the number of edge partitions.
                 if partition_samples.is_none()
                     && let Some(exact) = sphere_circular_band::circular_patch(
                         topo,
