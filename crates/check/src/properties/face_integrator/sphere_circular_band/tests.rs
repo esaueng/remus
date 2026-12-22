@@ -688,3 +688,99 @@ fn a_corner_past_the_misfit_budget_keeps_its_sampled_outline() {
         assert_eq!(circular_domain(&t, face, sphere).is_some(), read);
     }
 }
+
+/// The strip of the unit sphere above the equator between two meridians
+/// `width` apart, up to a small circle about the pole at height `top`. That
+/// circle is stated on a sphere `scaled` times too large, its arc ends `short` radians
+/// before the last meridian, and the last meridian runs `past` it.
+fn polar_strip(
+    centre: Point3,
+    width: f64,
+    top: f64,
+    [scaled, short, past]: [f64; 3],
+) -> (Topology, FaceId) {
+    let [x, y, z] = [(1., 0., 0.), (0., 1., 0.), (0., 0., 1.)].map(|(a, b, c)| Vec3::new(a, b, c));
+    let along = x * width.cos() + y * width.sin();
+    let rho = ((1. - top) * (1. + top)).sqrt();
+    let up = top.asin();
+    let circle = |c, axis, r, start| Circle3D::new_with_ref(c, axis, r, start).unwrap();
+    let spans = [
+        (circle(centre, z, 1., x), 0., width),
+        (circle(centre, along.cross(z), 1., along), 0., up),
+        (
+            circle(
+                centre + z * (top * (1. + scaled)),
+                -z,
+                rho * (1. + scaled),
+                along,
+            ),
+            0.,
+            width - short,
+        ),
+        (
+            circle(centre, -x.cross(z), 1., x * rho + z * top),
+            -past,
+            up,
+        ),
+    ];
+    patch(centre, 1., z, spans)
+}
+
+/// Around a rim of radius 1e-5 a gap of 5e-11 is an angle of 5e-6, and the
+/// closed form read the strip that much too large or too small. It is off by
+/// no more than the misfit itself.
+#[test]
+fn a_gap_on_a_small_rim_costs_no_more_than_its_length() {
+    let origin = Point3::new(0., 0., 0.);
+    for depth in [1e-10_f64, 1e-8, 1e-4] {
+        let top = (1. - depth).sqrt();
+        let rho = depth.sqrt();
+        for turn in [5e-11 / rho, -5e-11 / rho, 0.] {
+            for past in [0., 5e-11] {
+                let (t, id) = polar_strip(origin, FRAC_PI_2, top, [5e-11, turn, past]);
+                let label = format!("depth {depth:e}, turn {turn:e}, past {past:e}");
+                let area = FRAC_PI_2 * top;
+                let got = integrate_face_fixed_about(&t, id, 8, origin).unwrap();
+                assert!((got.area - area).abs() < 1e-9, "{label}: area {}", got.area);
+                assert!((got.volume - area / 3.).abs() < 1e-9, "{label}");
+                // The integral of (x^4 + y^4 + z^4) / 3 over the strip.
+                let (cubed, fifth) = (top.powi(3) / 3., top.powi(5) / 5.);
+                let fourth = (0.75 * (top - 2. * cubed + fifth) + fifth) * FRAC_PI_2 / 3.;
+                let second =
+                    got.volume_second_x + got.volume_second_y + got.volume_second_z - fourth;
+                assert!(
+                    second.abs() < 1e-9,
+                    "{label}: second moments off {second:e}"
+                );
+            }
+        }
+    }
+}
+
+/// A reading moved to another placement is one the face would give there.
+#[test]
+fn a_misfit_corner_reads_the_same_wherever_it_lies() {
+    let top = (1. - 1e-10_f64).sqrt();
+    let read = |x: f64| {
+        let centre = Point3::new(x, 0., 0.);
+        let (t, id) = polar_strip(centre, 0.35, top, [2e-12, 2e-7, 0.]);
+        integrate_face_fixed_about(&t, id, 8, centre).unwrap()
+    };
+    let (near, far) = (read(0.), read(8192.));
+    assert!((near.volume - 0.35 * top / 3.).abs() < 1e-11);
+    assert!((near.volume - far.volume).abs() < 1e-11);
+    assert!((near.area - far.area).abs() < 1e-11);
+}
+
+/// `32 * f64::EPSILON * 1e-310` is zero, a budget no factor ever widens.
+#[test]
+fn a_corner_on_a_vanishing_sphere_returns() {
+    let radius = 1e-310;
+    let (c, z) = (Point3::new(0., 0., 0.), Vec3::new(0., 0., 1.));
+    let [x, y] = [(1., 0., 0.), (0., 1., 0.)].map(|(a, b, c)| Vec3::new(a, b, c));
+    let circle = |axis, start| Circle3D::new_with_ref(c, axis, radius, start).unwrap();
+    let spans = [(z, x), (x, y), (y, z)].map(|(axis, start)| (circle(axis, start), 0., FRAC_PI_2));
+    let (t, id) = patch(c, radius, z, spans);
+    let area = crate::properties::face_integrator::integrate_face_area(&t, id, 8);
+    assert!(area.is_ok_and(|area| area == 0.0));
+}

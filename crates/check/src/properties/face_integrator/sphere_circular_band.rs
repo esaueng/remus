@@ -515,6 +515,12 @@ fn arcs(
 /// endpoints are strictly inside, neither arc can leave and enter again.
 /// Opposite sides have no shared vertex, so also check the sole possible
 /// interior minimum of each arc's height in the other cap.
+///
+/// Gauss–Bonnet needs a closed loop, and an arc's own trim may end a gap `d`
+/// short of the vertex its turn is read at: an angle `d / radial`, without
+/// limit as the arc's circle shrinks. So each sweep is read to that vertex,
+/// about the same axis as the turn. The gap then enters only through the
+/// arc's height, and costs the area no more than about `d` times the sweep.
 fn corner_area(sides: &[Arc], roundoff: f64) -> Option<f64> {
     let margin = 64.0 * roundoff;
     let mut area = TAU;
@@ -543,7 +549,10 @@ fn corner_area(sides: &[Arc], roundoff: f64) -> Option<f64> {
                 return None;
             }
         }
-        area -= sin.atan2(u.dot(v)) + a.height * a.sweep;
+        let (s, c) = a.sweep.sin_cos();
+        let end = a.axis.cross(a.start) * c - a.start * s;
+        let gap = end.cross(u).dot(a.axis).atan2(end.dot(u));
+        area -= sin.atan2(u.dot(v)) + a.height * (a.sweep + gap);
     }
     Some(area)
 }
@@ -592,7 +601,8 @@ fn circular_domain(
 ) -> Option<(Vec<Arc>, f64)> {
     let radius = sphere.radius();
     let placement = sphere.center().0.iter().fold(radius, |m, x| m.max(x.abs()));
-    let roundoff = (32.0 * f64::EPSILON * placement / radius).min(1e-10);
+    // At least 32 roundings, also where `f64::EPSILON * radius` underflows.
+    let roundoff = (32.0 * f64::EPSILON * (placement / radius)).min(1e-10);
     rounded_domain(topo, face, sphere, roundoff)
         .or_else(|| misfit_corner(topo, face, sphere, roundoff))
 }
