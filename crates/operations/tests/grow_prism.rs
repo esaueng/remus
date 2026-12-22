@@ -607,3 +607,83 @@ fn a_spline_that_leaves_its_wall_refuses() {
         assert_refused(&mut topo, source, 0.6);
     }
 }
+
+/// The upper edge drawn the other way round, as a STEP file may store it.
+fn turn_splines_round(topo: &mut Topology, solid: SolidId) {
+    for id in solid_edges(topo, solid).unwrap() {
+        let edge = topo.edge(id).unwrap();
+        let EdgeCurve::NurbsCurve(curve) = edge.curve() else {
+            continue;
+        };
+        let (low, high) = edge.trim().unwrap();
+        let (degree, sum) = (curve.degree(), curve.domain().0 + curve.domain().1);
+        let knots = curve.knots().iter().rev().map(|k| sum - k).collect();
+        let points = curve.control_points().iter().rev().copied().collect();
+        let weights = curve.weights().iter().rev().copied().collect();
+        let turned = NurbsCurve::new(degree, knots, points, weights).unwrap();
+        let edge = topo.edge_mut(id).unwrap();
+        edge.set_curve(EdgeCurve::NurbsCurve(turned));
+        edge.set_trim(Some((sum - low, sum - high)));
+    }
+}
+
+/// A straight spline whose control points run past the edge's end, though the
+/// curve runs from end to end without turning back, is the straight edge.
+#[test]
+fn a_straight_spline_with_poles_past_its_end_changes_nothing() {
+    let expected = ell(6.0, 5.0, 2.0, 1.5, 3.0).grown_volume(0.6);
+    let curve = |a: Point3, b: Point3| {
+        let points = [0.0, 0.4, 1.1, 0.8, 1.0].map(|t| a + (b - a) * t).to_vec();
+        let knots = [vec![0.0; 5], vec![1.0; 5]].concat();
+        NurbsCurve::new(4, knots, points, vec![1.0; 5]).unwrap()
+    };
+    for turned in [false, true] {
+        let mut topo = Topology::new();
+        let source = ell_with_upper_spline(&mut topo, &Mat4::identity(), &curve);
+        if turned {
+            turn_splines_round(&mut topo, source);
+        }
+        let grown = offset_v2::grow_solid(&mut topo, source, 0.6).unwrap_or_else(|e| panic!("{e}"));
+        assert_close(volume(&topo, grown), expected, 1e-9);
+    }
+}
+
+/// A trim that starts a few roundings before a knot keeps what the spline
+/// draws there: poles 1e27 out bend it 7e-5 off the wall.
+#[test]
+fn a_spline_that_leaves_its_wall_beside_a_knot_refuses() {
+    let low = 1.0 - 5e-16;
+    let curve = |a: Point3, b: Point3| {
+        let high = 1e27;
+        let back = -high * (1.0 - low) / (2.0 * low);
+        let across = |by: f64| a + Vec3::new(0.0, by, 0.0);
+        let points = vec![across(high), across(back), a, a + (b - a) * 0.5, b];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+        NurbsCurve::new(2, knots, points, vec![1.0; 5]).unwrap()
+    };
+    for turned in [false, true] {
+        let mut topo = Topology::new();
+        let source = ell_with_upper_spline(&mut topo, &Mat4::identity(), &curve);
+        for id in solid_edges(&topo, source).unwrap() {
+            if matches!(topo.edge(id).unwrap().curve(), EdgeCurve::NurbsCurve(_)) {
+                topo.edge_mut(id).unwrap().set_trim(Some((low, 2.0)));
+            }
+        }
+        // The cap leans too little to matter over the prism, and enough over
+        // 1e27 to need the edge read.
+        for face in solid_faces(&topo, source).unwrap() {
+            let FaceSurface::Plane { normal, d } = *topo.face(face).unwrap().surface() else {
+                continue;
+            };
+            if normal.z() > 0.5 && (d - 3.0).abs() < 1e-6 {
+                let normal = Vec3::new(0.0, 5e-11, 1.0);
+                let surface = FaceSurface::Plane { normal, d };
+                topo.face_mut(face).unwrap().set_surface(surface);
+            }
+        }
+        if turned {
+            turn_splines_round(&mut topo, source);
+        }
+        assert_refused(&mut topo, source, 0.6);
+    }
+}
