@@ -3466,16 +3466,16 @@ fn edges_leave_gap_free(
             EdgeCurve::Line | EdgeCurve::Circle(_) => certain(edge.start()) && certain(edge.end()),
             EdgeCurve::NurbsCurve(n) => {
                 // Cutting the trim out blends poles by their weights and
-                // shares of a knot interval. Weights at the ends of the number
-                // range round it off the curve, and so does an interval past
-                // that range, of which every share is none.
+                // shares of a knot interval. Weights and knots at the ends of
+                // the number range round it off the curve, and knots out of
+                // order, by as little as their rounding, let a blend leave its
+                // poles.
                 let weights = n.weights().iter();
                 let (light, heavy) = weights.fold((f64::INFINITY, 0.0_f64), |(low, high), &w| {
                     (low.min(w), high.max(w))
                 });
-                let ends = n.knots().first().zip(n.knots().last());
-                let measured = ends.is_some_and(|(a, b)| (b - a).is_finite());
-                if !(light > 1e-100 && heavy < 1e100 && measured) {
+                let plain = n.knots().is_sorted() && n.knots().iter().all(|k| k.abs() < 1e100);
+                if !(light > 1e-100 && heavy < 1e100 && plain) {
                     return false;
                 }
                 // Up to twice the degree of blends follow one another. Each

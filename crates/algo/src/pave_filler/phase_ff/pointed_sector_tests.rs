@@ -397,14 +397,28 @@ fn a_rim_that_ends_between_close_knots_is_read_to_its_end() {
 }
 
 /// A knot interval longer than the largest number has no shares, so a rim cut
-/// inside one is cut anywhere. It proves nothing, and one half as long does.
+/// inside one is cut anywhere. It proves nothing. Nor does a rim whose knots
+/// step back, which a spline's may by a few units of rounding: an interval
+/// inside then outruns the whole, and a blend leaves its poles.
 #[test]
-fn knots_too_far_apart_to_measure_prove_nothing() {
+fn knots_out_of_range_or_order_prove_nothing() {
     let quarter = 0.25 * TAU;
     let whole = quarters(3, &[1.0 / 3.0, 2.0 / 3.0]);
-    for (reach, proves) in [(1.0, true), (0.8e308, true), (1.7e308, false)] {
+    let half = f64::MAX / 2.0;
+    for (reach, back, proves) in [
+        (1.0, 0, true),
+        (1e99, 0, true),
+        (1.0, 2, false),
+        (half, 2, false),
+        (1.7e308, 0, false),
+    ] {
         let far = |t: f64| (2.0 * t - 1.0) * reach;
-        let knots = whole.knots().iter().map(|&k| far(k)).collect();
+        let mut knots: Vec<f64> = whole.knots().iter().map(|&k| far(k)).collect();
+        // The knot before the last ones, `back` units past them.
+        let before = knots.iter().rposition(|&k| k < reach).unwrap();
+        if back > 0 {
+            knots[before] = f64::from_bits(reach.to_bits() + back);
+        }
         let (poles, weights) = (whole.control_points(), whole.weights());
         let rim = NurbsCurve::new(2, knots, poles.to_vec(), weights.to_vec()).unwrap();
         for trim in [(0.0, 1.0), (0.1, 1.0), (0.0, 0.9), (0.45, 0.55)] {
@@ -418,7 +432,7 @@ fn knots_too_far_apart_to_measure_prove_nothing() {
                 surface.project_point(p).unwrap().0
             });
             let free = super::edges_leave_gap_free(&topo, trimmed, surface, (gap[0], gap[1]));
-            assert_eq!(free, proves, "{reach:e}, trimmed to {trim:?}");
+            assert_eq!(free, proves, "{reach:e}, {back} back, trimmed to {trim:?}");
         }
     }
 }
