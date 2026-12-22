@@ -3257,15 +3257,18 @@ fn integrate_torus_tube_band(
     if edge_count.saturating_mul(TRIM_SAMPLES) > MAX_TRIM_POINTS {
         return Err(trim_budget_error());
     }
-    let mut wires = Vec::with_capacity(2);
-    for wire in [face.outer_wire(), face.inner_wires()[0]] {
-        let points =
-            crate::util::wire_polygon_curve_sampled(topo, wire, TRIM_SAMPLES, TRIM_SAMPLES)?;
-        if points.len() < 3 {
-            return Ok(None);
+    let sample = |samples| -> Result<_, CheckError> {
+        let mut wires = Vec::with_capacity(2);
+        for wire in [face.outer_wire(), face.inner_wires()[0]] {
+            let points = crate::util::wire_polygon_curve_sampled(topo, wire, samples, samples)?;
+            let uv: Vec<_> = points.into_iter().map(|p| torus.project_point(p)).collect();
+            wires.push(uv);
         }
-        let uv: Vec<_> = points.into_iter().map(|p| torus.project_point(p)).collect();
-        wires.push(uv);
+        Ok(wires)
+    };
+    let wires = sample(TRIM_SAMPLES)?;
+    if wires.iter().any(|rim| rim.len() < 3) {
+        return Ok(None);
     }
     // Each rim as `(wrapped angle, other angle)` samples sorted on the wrapped
     // angle, with the signed turn it makes; `None` unless both rims wrap
@@ -3326,6 +3329,20 @@ fn integrate_torus_tube_band(
                 // would drop the rim that winds a period.
                 for wraps_tube in [true, false] {
                     if let Some(band) = torus_folded_band::FoldedBand::new(&wires, wraps_tube) {
+                        // On smooth rim segments chord error scales with the
+                        // square of the spacing. Refine folded bands by up to
+                        // two halvings, retaining the original nodes and cap.
+                        let samples = folded_rim_samples(edge_count);
+                        let band = if samples > TRIM_SAMPLES {
+                            torus_folded_band::FoldedBand::new(&sample(samples)?, wraps_tube)
+                                .ok_or_else(|| {
+                                    CheckError::IntegrationFailed(
+                                        "unresolved refined folded torus band".into(),
+                                    )
+                                })?
+                        } else {
+                            band
+                        };
                         return integrate_folded_torus_band(
                             area_only, torus, &band, wraps_tube, rule, sign,
                         )
@@ -3510,6 +3527,16 @@ fn integrate_torus_tube_band(
         }
         return Ok(Some(acc.finish(sign)));
     }
+}
+
+/// Nested chord levels for the two folded rims together. Each curved
+/// edge contributes exactly `samples` points, each straight edge one.
+fn folded_rim_samples(edge_count: usize) -> usize {
+    let mut samples = TRIM_SAMPLES;
+    while samples < 4 * TRIM_SAMPLES && edge_count.saturating_mul(2 * samples) <= MAX_TRIM_POINTS {
+        samples *= 2;
+    }
+    samples
 }
 
 /// Integrate a torus band whose rims fold back over the angle they wrap

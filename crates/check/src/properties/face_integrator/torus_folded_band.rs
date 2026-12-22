@@ -37,9 +37,55 @@ struct Stretch {
     /// The other angle at the start and its (wrapped) change.
     other: f64,
     other_delta: f64,
+    /// Greatest lifted endpoint of any stretch in this node's subtree.
+    high: f64,
 }
 
 impl Stretch {
+    fn bounds(&self) -> (f64, f64) {
+        let end = self.start + self.delta;
+        (self.start.min(end), self.start.max(end))
+    }
+
+    /// In-place interval tree over the stretches sorted by lower endpoint.
+    /// Each sub-slice's median stores its maximum upper endpoint. Even if
+    /// many long folds overlap, storage stays linear in the trim budget.
+    fn index(stretches: &mut [Self]) -> f64 {
+        if stretches.is_empty() {
+            return f64::NEG_INFINITY;
+        }
+        let (left, rest) = stretches.split_at_mut(stretches.len() / 2);
+        let (node, right) = rest.split_at_mut(1);
+        let high = node[0]
+            .bounds()
+            .1
+            .max(Self::index(left))
+            .max(Self::index(right));
+        node[0].high = high;
+        high
+    }
+
+    /// Visit only intervals near the lifted query. The extra width covers
+    /// rounding the lift, its endpoint and the modular subtraction in
+    /// `crossing` (operands at most two turns). Only `crossing` admits a hit.
+    fn visit(stretches: &[Self], x: f64, f: &mut impl FnMut(&Self)) {
+        if stretches.is_empty() {
+            return;
+        }
+        let mid = stretches.len() / 2;
+        let node = &stretches[mid];
+        let pad = 8.0 * f64::EPSILON * TAU;
+        if x < stretches[0].bounds().0 - pad || x > node.high + pad {
+            return;
+        }
+        let (lo, hi) = node.bounds();
+        if x >= lo - pad && x <= hi + pad {
+            f(node);
+        }
+        Self::visit(&stretches[..mid], x, f);
+        Self::visit(&stretches[mid + 1..], x, f);
+    }
+
     /// The other angle where the stretch reaches wrapped angle `key`
     /// (in `[0, 2π)`), if it reaches it strictly inside.
     fn crossing(&self, key: f64) -> Option<f64> {
@@ -105,6 +151,7 @@ impl FoldedBand {
                         delta,
                         other: o0,
                         other_delta,
+                        high: 0.0,
                     });
                 }
             }
@@ -115,6 +162,8 @@ impl FoldedBand {
         if windings[0] * windings[1] >= 0.0 {
             return None;
         }
+        stretches.compact_sort_by(|a, b| a.bounds().0.total_cmp(&b.bounds().0));
+        Stretch::index(&mut stretches);
         breaks.compact_sort_by(f64::total_cmp);
         breaks.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
         Some(Self {
@@ -130,15 +179,17 @@ impl FoldedBand {
     /// each arc of the other angle, `span` in `(0, 2π)`.
     pub(super) fn slice(&self, key: f64) -> Result<Vec<(f64, f64)>, Unresolved> {
         let key = key.rem_euclid(TAU);
-        let mut points: Vec<(f64, bool)> = self
-            .stretches
-            .iter()
-            .filter_map(|stretch| {
-                let other = stretch.crossing(key)?;
-                let entering = (stretch.delta < 0.0) == self.entering_down;
-                Some((other.rem_euclid(TAU), entering))
-            })
-            .collect();
+        // Starts lie in [0, 2π] and a stretch spans at most π. At most
+        // one of these three lifts can reach any given stretch.
+        let mut points = Vec::new();
+        for x in [key - TAU, key, key + TAU] {
+            Stretch::visit(&self.stretches, x, &mut |stretch| {
+                if let Some(other) = stretch.crossing(key) {
+                    let entering = (stretch.delta < 0.0) == self.entering_down;
+                    points.push((other.rem_euclid(TAU), entering));
+                }
+            });
+        }
         if points.is_empty() || !points.len().is_multiple_of(2) {
             return Err(Unresolved);
         }
@@ -233,5 +284,54 @@ mod tests {
     fn rims_that_bound_no_band_are_not_read() {
         assert!(FoldedBand::new(&[rim(|_| 1.0, true, 16), rim(|_| 2.0, true, 16)], true).is_none());
         assert!(FoldedBand::new(&[rim(|v| v, true, 64), rim(|_| PI, false, 16)], true).is_none());
+    }
+
+    #[test]
+    fn folded_sampling_respects_the_total_trim_budget() {
+        use super::super::{MAX_TRIM_POINTS, TRIM_SAMPLES, folded_rim_samples};
+
+        for edges in 2..=MAX_TRIM_POINTS / TRIM_SAMPLES {
+            let samples = folded_rim_samples(edges);
+            assert!(edges * samples <= MAX_TRIM_POINTS);
+            assert!([1, 2, 4].contains(&(samples / TRIM_SAMPLES)));
+            assert!(samples == 4 * TRIM_SAMPLES || 2 * edges * samples > MAX_TRIM_POINTS);
+        }
+    }
+
+    /// Compare actual hits to a full scan at the seams, beside every
+    /// endpoint and inside each window. Both walks double back through
+    /// the seam, so chords on both neighbouring lifts must be visible.
+    #[test]
+    fn indexed_crossings_match_a_full_periodic_scan() {
+        use super::Stretch;
+        let mut wires = [
+            rim(|v| 0.5 + v.sin(), true, 128),
+            rim(|v| 3.0 + v.cos(), false, 128),
+        ];
+        for uv in wires.iter_mut().flatten() {
+            uv.1 -= 1.25 * uv.1.sin();
+        }
+        let band = FoldedBand::new(&wires, true).unwrap();
+        for pair in band.breaks.windows(2) {
+            for key in [
+                pair[0],
+                pair[0].next_up(),
+                pair[1].next_down(),
+                f64::midpoint(pair[0], pair[1]),
+            ] {
+                let hit = |s: &Stretch| {
+                    s.crossing(key)
+                        .map(|v| (s.delta.is_sign_positive(), v.to_bits()))
+                };
+                let mut expected: Vec<_> = band.stretches.iter().filter_map(hit).collect();
+                let mut found = Vec::new();
+                for x in [key - TAU, key, key + TAU] {
+                    Stretch::visit(&band.stretches, x, &mut |s| found.extend(hit(s)));
+                }
+                expected.sort_unstable();
+                found.sort_unstable();
+                assert_eq!(expected, found, "at {key}");
+            }
+        }
     }
 }

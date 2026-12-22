@@ -801,3 +801,87 @@ fn rotated_boxes_keep_the_right_band_and_share_only_the_rims() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// An oblique box edge inside the tube. The single-edge rim and the folded
+/// composite rim give opposite errors on the cut and intersection when
+/// replaced by coarse chart chords. Check both against radial integration.
+#[test]
+fn tilted_folded_rims_match_clipped_tube_volumes() {
+    for (major, minor, size, boxf) in [
+        (
+            4.0692340068932005,
+            0.8507069255653504,
+            [12.455507086390135, 13.000632458997506, 12.402466135347556],
+            Frame {
+                origin: [-2.476963975222362, -3.4567575332638465, -4.394940432628761],
+                x: [0.9835085338879955, 0.14763403200995764, 0.1044756256835455],
+                y: [
+                    -0.12786770725854404,
+                    0.9761167454469153,
+                    -0.17563014746496447,
+                ],
+                z: [
+                    -0.12790939453350875,
+                    0.15937469011924282,
+                    0.9788967744044652,
+                ],
+            },
+        ),
+        (
+            3.7184124088193773,
+            1.3804954371671447,
+            [6.78009178739737, 6.868914288756351, 13.011754274931201],
+            Frame {
+                origin: [0.5923774793169736, -5.077177968401628, -1.8019506940527266],
+                x: [-0.3299913698743301, 0.5453026897988433, -0.7705521866211331],
+                y: [
+                    -0.8951376469199586,
+                    0.07841610340209193,
+                    0.43883881755586795,
+                ],
+                z: [0.2997236875441493, 0.834563293720362, 0.4622443292237974],
+            },
+        ),
+    ] {
+        let torus = Frame {
+            origin: [0.0; 3],
+            x: [1.0, 0.0, 0.0],
+            y: [0.0, 1.0, 0.0],
+            z: [0.0, 0.0, 1.0],
+        };
+        let common = torus_in_box(torus, major, minor, boxf, size);
+        let vt = torus_volume(major, minor);
+        let vb = size.iter().product::<f64>();
+        let [x, y, z] = size;
+        let area = 2.0 * (x * y + x * z + y * z) + 4.0 * PI * PI * major * minor;
+        let budget = 10.0 * area * 1e-7 + 1e-9 * (vb + vt);
+        let mut ctx = OperationContext::new();
+        ctx.fallback = FallbackPolicy::ExactOnly;
+        for (op, box_first, want) in [
+            (BooleanOp::Cut, false, vt - common),
+            (BooleanOp::Intersect, false, common),
+            (BooleanOp::Fuse, false, vt + vb - common),
+            (BooleanOp::Cut, true, vb - common),
+        ] {
+            let mut topo = Topology::new();
+            let b = make_box(&mut topo, x, y, z).unwrap();
+            transform_solid(&mut topo, b, &boxf.matrix()).unwrap();
+            let t = make_torus(&mut topo, major, minor, 32).unwrap();
+            let (a, b) = if box_first { (b, t) } else { (t, b) };
+            let s = boolean_with_context(&mut topo, op, a, b, &ctx)
+                .unwrap()
+                .solid;
+            assert!(validate_solid(&topo, s).unwrap().is_valid());
+            for actual in [
+                mass_properties(&topo, s).unwrap().mass,
+                solid_volume(&topo, s, minor / 100.0).unwrap(),
+            ] {
+                let error = (actual - want).abs();
+                assert!(
+                    error <= budget && error <= 3e-6 * want,
+                    "major {major} {op:?} box first {box_first}: {actual} for {want}"
+                );
+            }
+        }
+    }
+}
