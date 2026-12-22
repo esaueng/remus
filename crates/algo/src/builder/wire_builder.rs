@@ -258,7 +258,12 @@ pub fn build_wire_loops_with_winding(
                             (EdgeCurve::Circle(_), EdgeCurve::Ellipse(_))
                                 | (EdgeCurve::Ellipse(_), EdgeCurve::Circle(_))
                         );
-                    if is_reverse && !distinct {
+                    if is_reverse
+                        && !distinct
+                        && (u_periodic
+                            || v_periodic
+                            || !arc_and_chord(current_edge, candidate, tol))
+                    {
                         continue;
                     }
                 }
@@ -307,6 +312,25 @@ pub fn build_wire_loops_with_winding(
     }
 
     loops
+}
+
+/// An arc and its chord can meet at a smaller angle than the U-turn
+/// filter allows. With opposite endpoints, a chord midpoint strictly
+/// inside the circle by more than tolerance proves a distinct return,
+/// even on a short arc. Measure in 3D so a chart scale cannot create a lens.
+fn arc_and_chord(a: &OrientedPCurveEdge, b: &OrientedPCurveEdge, tol: f64) -> bool {
+    let (arc, line) = if matches!(a.curve_3d, EdgeCurve::Line) {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    let (EdgeCurve::Circle(circle), EdgeCurve::Line) = (&arc.curve_3d, &line.curve_3d) else {
+        return false;
+    };
+    let mid = line.start_3d + (line.end_3d - line.start_3d) * 0.5;
+    (a.start_3d - b.end_3d).length() <= tol
+        && (a.end_3d - b.start_3d).length() <= tol
+        && (mid - circle.center()).length() < circle.radius() - tol
 }
 
 /// Deterministic DCEL-style face trace over an already-junction-split edge
