@@ -208,11 +208,29 @@ pub(super) fn recognize(topo: &Topology, solid: SolidId, distance: f64) -> Optio
         let q = p - origin;
         (q.dot(e1), q.dot(e2), q.dot(e3))
     };
+    // Every corner of a side lies on the block's. A side that leans by 1e-5
+    // about its middle keeps the volume, and its level where that middle is
+    // at the origin.
+    for &id in &faces {
+        let Some(n) = topo.face(id).ok()?.effective_plane_normal() else {
+            continue;
+        };
+        for vertex in face_vertices(topo, id)? {
+            let (x, y, z) = local(topo.vertex(vertex).ok()?.point());
+            for (at, along, length) in [(x, e1, size[0]), (y, e2, size[1]), (z, e3, size[2])] {
+                let side = n.dot(along);
+                let level = if side > 0.0 { length } else { 0.0 };
+                if side.abs() > 0.5 && (at - level).abs() > tol {
+                    return None;
+                }
+            }
+        }
+    }
 
     let mut holes: Vec<Hole> = Vec::new();
     for (id, cylinder) in &cylinders {
         let a = cylinder.axis().normalize().ok()?;
-        if a.dot(e3).abs() < 1.0 - PARALLEL {
+        if a.cross(e3).length() * size[2] > tol {
             return None;
         }
         let (x, y, _) = local(cylinder.origin());

@@ -321,3 +321,54 @@ fn growth_at_the_holes_radius_or_on_other_parts_refuses() {
     let expected = 1600.0 + (30.0 + 4.0 / 3.0) * PI;
     assert!((volume(&topo, rounded) - expected).abs() < 1e-7);
 }
+
+/// One side leaning by 1e-5 about its middle keeps the volume and, centred
+/// on the origin, its level; so does a hole that leans with the block's own
+/// volume. Neither is an orthogonal block.
+#[test]
+fn a_side_or_a_hole_that_leans_refuses() {
+    let (w, depth, h) = (8.0, 6.0, 4.0);
+    let along = Vec3::new(0.0, 1.0, 0.0);
+    let grow = |leans: [f64; 2], hole: f64| {
+        let mut topo = Topology::new();
+        let corner = |x: f64, z: f64| {
+            let lean = if x < 0.0 { leans[0] } else { leans[1] };
+            Point3::new(x + lean * z, -0.5 * depth, z)
+        };
+        let (x, z) = (0.5 * w, 0.5 * h);
+        let outline = [corner(-x, -z), corner(-x, z), corner(x, z), corner(x, -z)];
+        let wire = make_polygon_wire(&mut topo, &outline, 1e-7).unwrap();
+        let face = topo.add_face(Face::new(
+            wire,
+            Vec::new(),
+            FaceSurface::Plane {
+                normal: along,
+                d: -0.5 * depth,
+            },
+        ));
+        let block = remus_operations::extrude::extrude(&mut topo, face, along, depth).unwrap();
+        let tool = primitives::make_cylinder(&mut topo, 1.5, 3.0 * h).unwrap();
+        let placement =
+            transform::rotation_degrees(along, hole.to_degrees(), Point3::new(0.0, 0.0, 0.0))
+                .unwrap()
+                * Mat4::translation(0.0, 0.0, -1.5 * h);
+        transform::transform_solid(&mut topo, tool, &placement).unwrap();
+        let source = boolean(&mut topo, BooleanOp::Cut, block, tool).unwrap();
+        let grown = offset_v2::grow_solid(&mut topo, source, 0.5);
+        grown.map(|grown| volume(&topo, grown))
+    };
+    let part = Drilled {
+        size: [w, depth, h],
+        holes: vec![(0.5 * w, 0.5 * depth, 1.5)],
+    };
+    let expected = part.grown_volume(0.5);
+    assert!((grow([0.0, 0.0], 0.0).unwrap() - expected).abs() < 1e-8 * expected);
+    for (leans, hole) in [
+        ([1e-5, 0.0], 0.0),
+        ([0.0, 1e-5], 0.0),
+        ([-1e-5, 1e-5], 0.0),
+        ([0.0, 0.0], 1e-5),
+    ] {
+        assert!(grow(leans, hole).is_err(), "leans {leans:?}, hole {hole:e}");
+    }
+}

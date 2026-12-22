@@ -10,10 +10,12 @@ mod grow_support;
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use grow_support::{Oracle, Side, assert_refused, check_growth, region_distance, wire};
+use grow_support::{
+    Oracle, Side, assert_close, assert_refused, check_growth, region_distance, volume, wire,
+};
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
-use remus_operations::{extrude, transform};
+use remus_operations::{extrude, offset_v2, transform};
 use remus_topology::Topology;
 use remus_topology::face::{Face, FaceSurface};
 use remus_topology::solid::SolidId;
@@ -350,4 +352,30 @@ fn growths_that_use_up_an_edge_or_meet_themselves_refuse() {
         closed: vec![],
     };
     keyed.refuses(0.3);
+}
+
+/// Walls square to within 5e-11 carry the lower outline 5e-6 away over a
+/// height of 1e5, and keep the volume. That is no right prism; over a height
+/// of 10 it is one to rounding.
+#[test]
+fn walls_that_lean_off_the_outline_over_the_height_refuse() {
+    let leaning = |topo: &mut Topology, height: f64| {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let p = ell(6.0, 5.0, 2.0, 1.5, height);
+        let lift = |p: [f64; 2]| Point3::new(p[0], p[1], 0.0);
+        let wire = wire(topo, &p.loops[0], &lift, up);
+        let surface = FaceSurface::Plane { normal: up, d: 0.0 };
+        let face = topo.add_face(Face::new(wire, vec![], surface));
+        let along = Vec3::new(5e-11, 0.0, 1.0);
+        (p, extrude::extrude(topo, face, along, height).unwrap())
+    };
+    for height in [1e3, 1e5] {
+        let mut topo = Topology::new();
+        let (_, source) = leaning(&mut topo, height);
+        assert_refused(&mut topo, source, 0.6);
+    }
+    let mut topo = Topology::new();
+    let (p, source) = leaning(&mut topo, 10.0);
+    let grown = offset_v2::grow_solid(&mut topo, source, 0.6).unwrap();
+    assert_close(volume(&topo, grown), p.grown_volume(0.6), 1e-9);
 }

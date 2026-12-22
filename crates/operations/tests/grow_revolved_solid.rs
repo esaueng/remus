@@ -12,10 +12,13 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use grow_support::{Oracle, Side, assert_refused, check_growth, region_distance, volume, wire};
 use remus_math::compact_sort::CompactSort;
+use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::{primitives, revolve, transform};
 use remus_topology::Topology;
+use remus_topology::edge::EdgeCurve;
+use remus_topology::explorer::{face_edges, solid_faces};
 use remus_topology::face::{Face, FaceSurface};
 use remus_topology::solid::SolidId;
 
@@ -352,4 +355,48 @@ fn a_bore_too_near_the_growth_refuses() {
     }
     check(&tube, 1.0 - 1e-3);
     check(&tube, 1.0 + 1e-3);
+}
+
+/// A rim and its cap that lean 9e-11 stand up to 9e-7 off their level at a
+/// radius of 1e4: not a solid of revolution.
+#[test]
+fn a_rim_that_leans_off_its_level_refuses() {
+    let (radius, lean) = (1e4, 9e-11);
+    let mut topo = Topology::new();
+    let source = boss(radius, 20.0, 50.0, 30.0, 0.0).solid(&mut topo);
+    let leaning = |n: Vec3| Vec3::new(0.0, lean * n.z(), n.z()).normalize().unwrap();
+    let mut leaned = 0;
+    for face in solid_faces(&topo, source).unwrap() {
+        let FaceSurface::Plane { normal, d } = *topo.face(face).unwrap().surface() else {
+            continue;
+        };
+        if d.abs() > 1e-9 {
+            continue;
+        }
+        let normal = leaning(normal);
+        let surface = FaceSurface::Plane { normal, d: 0.0 };
+        topo.face_mut(face).unwrap().set_surface(surface);
+        for id in face_edges(&topo, face).unwrap() {
+            let edge = topo.edge(id).unwrap();
+            let EdgeCurve::Circle(flat) = edge.curve().clone() else {
+                continue;
+            };
+            let (ends, trim) = ([edge.start(), edge.end()], edge.strict_domain().unwrap());
+            let normal = leaning(flat.normal());
+            let along = flat.u_axis() - normal * flat.u_axis().dot(normal);
+            let circle =
+                Circle3D::new_with_ref(flat.center(), normal, flat.radius(), along).unwrap();
+            for (vertex, t) in ends.into_iter().zip([trim.0, trim.1]) {
+                topo.vertex_mut(vertex)
+                    .unwrap()
+                    .set_point(circle.evaluate(t));
+            }
+            let curve = EdgeCurve::Circle(circle);
+            topo.edge_mut(id).unwrap().set_curve(curve);
+            topo.edge_mut(id).unwrap().set_trim(Some(trim));
+            leaned += 1;
+        }
+    }
+    assert!(leaned > 0);
+    assert_refused(&mut topo, source, 0.5);
 }

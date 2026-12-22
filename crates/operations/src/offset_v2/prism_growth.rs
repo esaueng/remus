@@ -44,7 +44,10 @@ use crate::OperationsError;
 
 /// How far a stored vertex, carrier or level may lie from its reading.
 const READ: f64 = 5e-9;
-/// Directions whose cross or dot product is below this are parallel or square.
+/// Directions whose cross or dot product is below this may be parallel or
+/// square. They are read so only where the lean also stays within [`READ`]
+/// over the length it runs ([`level`]): 5e-11 over a height of 1e5 carries a
+/// wall 5e-6 off the outline, and keeps the volume.
 const PARALLEL: f64 = 1e-10;
 /// Relative volume agreement required of the source.
 const VOLUME_REL: f64 = 1e-9;
@@ -56,6 +59,11 @@ pub(super) struct Prism {
     axis: Axis,
     height: f64,
     outline: Vec<Chain>,
+}
+
+/// Whether a direction that leans by `lean` stands straight over `length`.
+fn level(lean: f64, length: f64) -> bool {
+    lean <= PARALLEL && lean * length <= READ
 }
 
 /// Read `solid` as a right prism, or `None` when it is anything else.
@@ -100,7 +108,8 @@ fn read(
     (top, bottom): (FaceId, FaceId),
     e3: Vec3,
 ) -> Option<Prism> {
-    if topo.face(bottom).ok()?.effective_plane_normal()?.dot(e3) > 0.0 {
+    let below = topo.face(bottom).ok()?.effective_plane_normal()?;
+    if below.dot(e3) > 0.0 {
         return None;
     }
     let corner = |face: FaceId| {
@@ -120,13 +129,13 @@ fn read(
         let face = topo.face(id).ok()?;
         match face.surface() {
             FaceSurface::Plane { normal, .. } => {
-                if normal.dot(e3).abs() > PARALLEL {
+                if !level(normal.dot(e3).abs(), height) {
                     return None;
                 }
                 e1.get_or_insert(*normal);
             }
             FaceSurface::Cylinder(c) => {
-                if c.axis().cross(e3).length() > PARALLEL {
+                if !level(c.axis().cross(e3).length(), height) {
                     return None;
                 }
                 e1.get_or_insert_with(|| c.x_axis());
@@ -163,6 +172,19 @@ fn read(
         let mut chain = read_loop(topo, &axis, height, wire, cap.is_reversed())?;
         merge_runs(&mut chain);
         outline.push(chain);
+    }
+    // The origin stands under a corner of the outline, so no two points of a
+    // cap are farther apart than twice the farthest one from it.
+    let reach = outline
+        .iter()
+        .flat_map(|chain| &chain.pieces)
+        .map(|piece| match *piece {
+            Piece::Line { a, .. } => (a - Point2::new(0.0, 0.0)).length(),
+            Piece::Arc { center, radius, .. } => (center - Point2::new(0.0, 0.0)).length() + radius,
+        })
+        .fold(0.0, f64::max);
+    if !level(below.cross(e3).length(), 2.0 * reach) {
+        return None;
     }
     let section: f64 = outline.iter().map(|c| area(&c.pieces)).sum();
     if area(&outline[0].pieces) <= 0.0
@@ -213,7 +235,7 @@ fn read_loop(
             EdgeCurve::Line => Piece::Line { a, b },
             EdgeCurve::Circle(circle) => {
                 let turn = circle.normal().dot(axis.e3).signum();
-                if circle.normal().cross(axis.e3).length() > PARALLEL {
+                if !level(circle.normal().cross(axis.e3).length(), circle.radius()) {
                     return None;
                 }
                 let (t0, t1) = edge.strict_domain().ok()?;

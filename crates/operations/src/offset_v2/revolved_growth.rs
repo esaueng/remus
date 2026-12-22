@@ -38,7 +38,8 @@ use crate::OperationsError;
 /// How far a stored carrier may lie from the edges on it, or two readings of
 /// one carrier from each other.
 const READ: f64 = 1e-8;
-/// Directions whose cross product is below this are parallel.
+/// Directions whose cross product is below this may be parallel. A circle's
+/// lean must also stay within [`READ`] across its radius.
 const PARALLEL: f64 = 1e-10;
 /// Relative volume agreement required of the source and of the result.
 const VOLUME_REL: f64 = 1e-9;
@@ -282,7 +283,8 @@ fn latitude(topo: &Topology, axis: &Axis, id: EdgeId) -> Option<(Point2, f64)> {
     };
     let v = circle.center() - axis.origin;
     let z = v.dot(axis.e3);
-    if axis.e3.cross(circle.normal()).length() > PARALLEL || (v - axis.e3 * z).length() > READ {
+    let lean = axis.e3.cross(circle.normal()).length();
+    if lean > PARALLEL || lean * circle.radius() > READ || (v - axis.e3 * z).length() > READ {
         return None;
     }
     let (t0, t1) = edge.strict_domain().ok()?;
