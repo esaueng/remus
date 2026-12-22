@@ -139,9 +139,9 @@ pub fn face_polygon(topo: &Topology, face_id: FaceId) -> Result<Vec<Point3>, Che
     // as a stand-alone loop: its chords can otherwise overlap the blend
     // or leave a gap, counting a single crossing twice or missing it.
     let sampling = if matches!(face.surface(), FaceSurface::Cylinder(_)) {
-        SplineSampling::CylinderRims
+        CurveSampling::CylinderRims
     } else {
-        SplineSampling::Uniform
+        CurveSampling::Uniform
     };
     walk_polygon_curve_sampled_except(
         topo,
@@ -201,7 +201,7 @@ pub fn face_trim_polygons(
         CLOSED_CURVE_SAMPLES,
         OPEN_CURVE_SAMPLES,
         &[],
-        SplineSampling::KnotSpans,
+        CurveSampling::KnotSpans,
         None,
     )?;
     Ok((outer, walk_hole_polygons(topo, &walks.holes)?))
@@ -223,7 +223,7 @@ pub fn face_trim_outer_polygon(
             CLOSED_CURVE_SAMPLES,
             OPEN_CURVE_SAMPLES,
             &[],
-            SplineSampling::KnotSpans,
+            CurveSampling::KnotSpans,
             None,
         ),
         None => face_polygon(topo, face_id),
@@ -276,7 +276,7 @@ fn walk_hole_polygons(
             fitted_loop_samples(topo, hole, CLOSED_CURVE_SAMPLES)?,
             OPEN_CURVE_SAMPLES,
             &[],
-            SplineSampling::KnotSpans,
+            CurveSampling::KnotSpans,
             None,
         )?;
         if poly.len() >= 3 {
@@ -375,7 +375,7 @@ pub(crate) fn wire_polygon_curve_sampled_except(
         closed_samples,
         open_samples,
         chords,
-        SplineSampling::Uniform,
+        CurveSampling::Uniform,
         None,
     )
 }
@@ -404,14 +404,52 @@ pub(crate) fn wire_polygon_curve_sampled_with_junctions(
         closed_samples,
         open_samples,
         chords,
-        SplineSampling::Uniform,
+        CurveSampling::Uniform,
+        Some(&mut junctions),
+    )?;
+    Ok((points, junctions))
+}
+
+/// Count used both to budget and to walk the independent cylinder guard.
+/// A half-turn or shorter open conic retains at least the angular resolution
+/// of a full circle. Splines have no such parameter bound.
+pub(crate) fn cylinder_guard_samples(edge: &remus_topology::edge::Edge, samples: usize) -> usize {
+    if matches!(edge.curve(), EdgeCurve::Line) {
+        1
+    } else if matches!(edge.curve(), EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_))
+        && edge.start() != edge.end()
+        && edge
+            .strict_domain()
+            .is_ok_and(|(a, b)| (b - a).abs() <= std::f64::consts::PI)
+    {
+        samples / 2
+    } else {
+        samples
+    }
+}
+
+/// The guard uses the usual wire traversal, junctions and seam convention.
+pub(crate) fn cylinder_guard_polygon(
+    topo: &Topology,
+    wire: remus_topology::wire::WireId,
+    samples: usize,
+) -> Result<JunctionPolygon, CheckError> {
+    let mut junctions = Vec::new();
+    let points = walk_polygon_curve_sampled_except(
+        topo,
+        topo.wire(wire)?.edges(),
+        samples,
+        samples,
+        &[],
+        CurveSampling::CylinderGuard,
         Some(&mut junctions),
     )?;
     Ok((points, junctions))
 }
 
 #[derive(Clone, Copy)]
-enum SplineSampling {
+enum CurveSampling {
+    CylinderGuard,
     Uniform,
     CylinderRims,
     KnotSpans,
@@ -421,7 +459,7 @@ enum SplineSampling {
 /// edges rather than a stored wire (a face boundary with its touching
 /// cycles spliced in, see [`face_trim_polygons`]).
 ///
-/// With `SplineSampling::KnotSpans`, NURBS edges also take [`KNOT_SPAN_SAMPLES`] samples
+/// With `CurveSampling::KnotSpans`, NURBS edges also take [`KNOT_SPAN_SAMPLES`] samples
 /// in every knot span they cover, so a span short in parameter but long on
 /// the curve (a rational circle whose quarter spans share a sliver of its
 /// domain) is never stepped over by one chord. The spliced walks use it;
@@ -437,13 +475,13 @@ fn walk_polygon_curve_sampled_except(
     closed_samples: usize,
     open_samples: usize,
     chords: &[remus_topology::edge::EdgeId],
-    sampling: SplineSampling,
+    sampling: CurveSampling,
     mut junctions: Option<&mut Vec<usize>>,
 ) -> Result<Vec<Point3>, CheckError> {
     let mut pts: Vec<Point3> = Vec::new();
     let mut prev_end: Option<remus_topology::vertex::VertexId> = None;
 
-    let knot_spans = matches!(sampling, SplineSampling::KnotSpans);
+    let knot_spans = matches!(sampling, CurveSampling::KnotSpans);
     for oe in walk {
         if let Some(junctions) = junctions.as_deref_mut() {
             junctions.push(pts.len());
@@ -514,7 +552,7 @@ fn walk_polygon_curve_sampled_except(
                 }
                 EdgeCurve::NurbsCurve(nc) => {
                     let closed_samples = match sampling {
-                        SplineSampling::CylinderRims => fitted_rim_samples(nc, closed_samples),
+                        CurveSampling::CylinderRims => fitted_rim_samples(nc, closed_samples),
                         _ => closed_samples,
                     };
                     let (u0, u1) = nc.domain();
@@ -580,6 +618,10 @@ fn walk_polygon_curve_sampled_except(
                 (start_vid, end_vid)
             } else {
                 (end_vid, start_vid)
+            };
+            let open_samples = match sampling {
+                CurveSampling::CylinderGuard => cylinder_guard_samples(edge, open_samples),
+                _ => open_samples,
             };
             let is_open_curve = open_samples > 1
                 && !matches!(curve, EdgeCurve::Line)
