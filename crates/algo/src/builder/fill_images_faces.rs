@@ -1405,6 +1405,212 @@ enum SectionSource {
     PaveBlock(PaveBlockId, Option<FaceId>),
 }
 
+/// When a plane cuts a partial cylinder at a rim corner, the ellipse
+/// and cap chord must meet at the same two vertices. Resolve the chord
+/// on both faces before splitting the rim. Clipping them independently
+/// can pick up an extension of the straight side as an extra crossing,
+/// or discard the chord altogether as a boundary retrace.
+fn welded_rim_chord(
+    topo: &Topology,
+    arena: &GfaArena,
+    map: &DetHashMap<FaceId, Vec<SectionSource>>,
+    faces: [FaceId; 2],
+    line: (Point3, Point3),
+    tol: f64,
+) -> Option<(Point3, Point3)> {
+    // The cap has just the line, the cutting plane the line and ellipse.
+    let [cap, plane] = if map.get(&faces[0])?.len() == 2 {
+        [faces[1], faces[0]]
+    } else {
+        faces
+    };
+    let [SectionSource::PaveBlock(id, Some(other))] = map.get(&cap)?.as_slice() else {
+        return None;
+    };
+    if *other != plane {
+        return None;
+    }
+    let i = match map.get(&plane)?.as_slice() {
+        [SectionSource::Curve(i), SectionSource::PaveBlock(j, _)]
+        | [SectionSource::PaveBlock(j, _), SectionSource::Curve(i)]
+            if id == j =>
+        {
+            *i
+        }
+        _ => return None,
+    };
+    let curve = arena.curves.get(i)?;
+    let [pb] = curve.pave_blocks.as_slice() else {
+        return None;
+    };
+    let wall = if curve.face_a == plane {
+        curve.face_b
+    } else {
+        curve.face_a
+    };
+    let wall = topo.face(wall).ok()?;
+    let cap_id = cap;
+    let cap = topo.face(cap).ok()?;
+    if !matches!(curve.curve, EdgeCurve::Ellipse(_))
+        || !matches!(wall.surface(), FaceSurface::Cylinder(_))
+    {
+        return None;
+    }
+    let FaceSurface::Plane {
+        normal: cap_normal,
+        d: cap_d,
+    } = cap.surface()
+    else {
+        return None;
+    };
+    let FaceSurface::Plane { normal, d } = topo.face(plane).ok()?.surface() else {
+        return None;
+    };
+    let pb = arena.pave_blocks.get(*pb)?;
+    let a = topo
+        .vertex(arena.resolve_vertex(pb.start.vertex))
+        .ok()?
+        .point();
+    let b = topo
+        .vertex(arena.resolve_vertex(pb.end.vertex))
+        .ok()?
+        .point();
+    let weld = crate::section_tolerance::SPLIT_WELD_FACTOR * tol;
+    if !cap.inner_wires().is_empty()
+        || !topo.face(plane).ok()?.inner_wires().is_empty()
+        || (b - a).length() <= 2. * weld
+    {
+        return None;
+    }
+    // Account for every crossing. A plane through the extension of
+    // the rim can cut a straight side instead. In that case the cap
+    // needs its actual side split, even very close to the corner.
+    let mut rim = None;
+    let mut side_exit = None;
+    let signed = |p: Point3| normal.dot(p - Point3::new(0., 0., 0.)) - d;
+    for oe in topo.wire(cap.outer_wire()).ok()?.edges() {
+        let edge = topo.edge(oe.edge()).ok()?;
+        match edge.curve() {
+            EdgeCurve::Circle(c)
+                if rim.is_none()
+                    && edge.start() != edge.end()
+                    && topo
+                        .wire(wall.outer_wire())
+                        .ok()?
+                        .edges()
+                        .iter()
+                        .any(|e| e.edge() == oe.edge()) =>
+            {
+                rim = Some((edge, c));
+            }
+            EdgeCurve::Line => {
+                let p = topo.vertex(edge.start()).ok()?.point();
+                let q = topo.vertex(edge.end()).ok()?.point();
+                let (dp, dq) = (signed(p), signed(q));
+                if dp == 0. && dq == 0. {
+                    return None;
+                }
+                if dp.is_sign_positive() != dq.is_sign_positive() {
+                    if side_exit.is_some() {
+                        return None;
+                    }
+                    side_exit = Some(([p, q], p + (q - p) * (dp / (dp - dq))));
+                }
+            }
+            EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return None,
+        }
+    }
+    let (edge, c) = rim?;
+    let ends = [
+        topo.vertex(edge.start()).ok()?.point(),
+        topo.vertex(edge.end()).ok()?.point(),
+    ];
+    let both_near = ends
+        .iter()
+        .all(|&end| (a - end).length().min((b - end).length()) <= weld);
+    if !both_near && !ends.contains(&a) && !ends.contains(&b) {
+        return None;
+    }
+    // Intersect the finite line first, before the cap clip can insert
+    // a second, almost coincident crossing at an extended straight side.
+    let spans = clip_line_to_face_boundary(topo, plane, line.0, line.1, tol)?;
+    let &[(start, end)] = spans.as_slice() else {
+        return None;
+    };
+    let (lo, hi) = edge.strict_domain().ok()?;
+    let hits = c.intersect_segment(start, end, tol);
+    let &[(p, t), (q, u)] = hits.as_slice() else {
+        return None;
+    };
+    // The same corner can be reported by both incident edges. Coalesce
+    // only an exact match, as in the planar anchor pass.
+    let corner = |x: Point3| ends.iter().any(|&end| (x - end).length() <= 1e-12);
+    if let Some((_, exit)) = side_exit {
+        if corner(exit) {
+            side_exit = None;
+        } else if faces[0] == cap_id {
+            return None;
+        }
+    }
+    let on_arc = |root: Point3, angle: f64| {
+        corner(root) || (angle - lo.min(hi)).rem_euclid(std::f64::consts::TAU) <= (hi - lo).abs()
+    };
+    if usize::from(on_arc(p, t)) + usize::from(on_arc(q, u)) + usize::from(side_exit.is_some()) != 2
+    {
+        return None;
+    }
+    let (v, w) = if (a - p).length() < (b - p).length() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    // Only an already welded corner may differ by more than linear
+    // tolerance along the rim. Both vertices must lie on both planes.
+    for (x, root, angle) in [(v, p, t), (w, q, u)] {
+        let crossing = if on_arc(root, angle) {
+            root
+        } else {
+            // Only the cutting plane reaches this branch. Its internal
+            // line and ellipse already weld in the planar splitter. Give
+            // the partition the same junction, leaving the cap untouched.
+            let (side, exit) = side_exit?;
+            if !side.contains(&x) || !ends.contains(&x) {
+                return None;
+            }
+            exit
+        };
+        let bound = if ends.contains(&x) { weld } else { tol };
+        // Signed distance is affine on a line, so these endpoint bounds
+        // certify the entire chord on each incident plane.
+        if (cap_normal.dot(x - Point3::new(0., 0., 0.)) - cap_d).abs() > tol
+            || signed(x).abs() > tol
+            || (c.evaluate(c.project(x)) - x).length() > tol
+            || (x - crossing).length() > bound
+        {
+            return None;
+        }
+    }
+    // Preserve a single already consistent interval within tolerance.
+    // The two-corner case can still vanish as a supposed retrace on
+    // the cap, even when the opposing clip sees the full chord.
+    if !both_near
+        && side_exit.is_none()
+        && (v - p).length() <= tol
+        && (w - q).length() <= tol
+        && let Some(parts) = clip_line_to_face_extent(topo, cap_id, start, end, tol, false)
+        && let [(left, right)] = parts.as_slice()
+        && (*left - v).length() <= tol
+        && (*right - w).length() <= tol
+    {
+        return None;
+    }
+    Some((v, w))
+}
+
 /// Tolerance on `|t_range| - 2π` for treating a circle edge as a full circle.
 /// Angular (radian) comparison on a parameter span.
 const FULL_CIRCLE_T_TOL: f64 = 1e-9;
@@ -2370,6 +2576,34 @@ fn build_section_edges(
         })
         .unwrap_or_default();
 
+    // A polygon inscribed in a disc has no material beyond the
+    // circle. The rim touches only at vertices, even when a seam
+    // divides the arc over a short chord. Threading either half in
+    // can replace the chord and falsely pair the exterior segment.
+    let inscribed = |circle: &remus_math::curves::Circle3D| {
+        let FaceSurface::Plane { normal, d } = face.surface() else {
+            return false;
+        };
+        let offset = normal.dot(circle.center() - Point3::new(0., 0., 0.)) - d;
+        let tilt = normal
+            .dot(circle.u_axis())
+            .hypot(normal.dot(circle.v_axis()));
+        offset.abs() + circle.radius() * tilt <= tol
+            && topo.wire(face.outer_wire()).is_ok_and(|wire| {
+                wire.edges().iter().all(|oe| {
+                    topo.edge(oe.edge()).is_ok_and(|edge| {
+                        matches!(edge.curve(), EdgeCurve::Line)
+                            && [edge.start(), edge.end()].into_iter().all(|id| {
+                                topo.vertex(id).is_ok_and(|v| {
+                                    ((v.point() - circle.center()).length() - circle.radius()).abs()
+                                        <= tol
+                                })
+                            })
+                    })
+                })
+            })
+    };
+
     let mut sections = Vec::new();
     // Closed curved sections already threaded into this face.
     let mut emitted_closed: Vec<EdgeCurve> = Vec::new();
@@ -2437,9 +2671,14 @@ fn build_section_edges(
                 // tooth outline that only touches it at the tips, or runs
                 // along it over flush tip lands. Threaded in, it weaves a
                 // phantom region from the outline out to the circle.
-                if matches!(curve_ds.curve, EdgeCurve::Circle(_))
-                    && let Some(material) = &plane_material
-                    && curved_section_misses_material(material, &sample_curve_interior(curve_ds))
+                if let EdgeCurve::Circle(circle) = &curve_ds.curve
+                    && (inscribed(circle)
+                        || plane_material.as_ref().is_some_and(|material| {
+                            curved_section_misses_material(
+                                material,
+                                &sample_curve_interior(curve_ds),
+                            )
+                        }))
                 {
                     continue;
                 }
@@ -2724,57 +2963,67 @@ fn build_section_edges(
                         let point = circle.evaluate(parameter);
                         (normal.dot(point - Point3::new(0.0, 0.0, 0.0)) - d).abs() > tol
                     });
-                    if off_plane {
+                    if off_plane || inscribed(circle) {
                         continue;
                     }
                 }
 
-                let intervals: Vec<(Point3, Point3)> =
-                    if matches!(edge.curve(), remus_topology::edge::EdgeCurve::Line) {
-                        let Some(clipped_list) =
-                            clip_line_to_face_boundary(topo, face_id, raw_start, raw_end, tol)
-                        else {
-                            continue;
-                        };
-                        // Also clip each piece to the OPPOSING FF face so a wide
-                        // face does not extend the section past the narrower
-                        // face's boundary. Adopt an opposing-clip endpoint ONLY
-                        // where it genuinely tightens (moves by > tol): a
-                        // flush/coincident opposing face re-derives the SAME
-                        // endpoint with sub-tolerance float noise, and snapping
-                        // to that noisy value shifts the section off the shared
-                        // corner vertex this face's clip landed on exactly (the
-                        // stacking-lip fuse regression). Interior split points
-                        // from a multi-window opposing clip are genuine and kept
-                        // as-is.
-                        let mut finals = Vec::new();
-                        for (cs, ce) in clipped_list {
-                            match opposing_face.and_then(|of| {
-                                clip_line_to_face_extent(topo, of, cs, ce, tol, false)
-                            }) {
-                                Some(subs) => {
-                                    let n = subs.len();
-                                    for (i, (ss, ee)) in subs.into_iter().enumerate() {
-                                        let s = if i == 0 && (ss - cs).length() <= tol {
-                                            cs
-                                        } else {
-                                            ss
-                                        };
-                                        let e = if i + 1 == n && (ee - ce).length() <= tol {
-                                            ce
-                                        } else {
-                                            ee
-                                        };
-                                        finals.push((s, e));
-                                    }
-                                }
-                                None => finals.push((cs, ce)),
-                            }
-                        }
-                        finals
-                    } else {
-                        vec![(raw_start, raw_end)]
+                let intervals: Vec<(Point3, Point3)> = if matches!(edge.curve(), EdgeCurve::Line)
+                    && let Some(other) = *opposing_face
+                    && let Some(chord) = welded_rim_chord(
+                        topo,
+                        arena,
+                        section_map,
+                        [face_id, other],
+                        (raw_start, raw_end),
+                        tol,
+                    ) {
+                    vec![chord]
+                } else if matches!(edge.curve(), EdgeCurve::Line) {
+                    let Some(clipped_list) =
+                        clip_line_to_face_boundary(topo, face_id, raw_start, raw_end, tol)
+                    else {
+                        continue;
                     };
+                    // Also clip each piece to the OPPOSING FF face so a wide
+                    // face does not extend the section past the narrower
+                    // face's boundary. Adopt an opposing-clip endpoint ONLY
+                    // where it genuinely tightens (moves by > tol): a
+                    // flush/coincident opposing face re-derives the SAME
+                    // endpoint with sub-tolerance float noise, and snapping
+                    // to that noisy value shifts the section off the shared
+                    // corner vertex this face's clip landed on exactly (the
+                    // stacking-lip fuse regression). Interior split points
+                    // from a multi-window opposing clip are genuine and kept
+                    // as-is.
+                    let mut finals = Vec::new();
+                    for (cs, ce) in clipped_list {
+                        match opposing_face
+                            .and_then(|of| clip_line_to_face_extent(topo, of, cs, ce, tol, false))
+                        {
+                            Some(subs) => {
+                                let n = subs.len();
+                                for (i, (ss, ee)) in subs.into_iter().enumerate() {
+                                    let s = if i == 0 && (ss - cs).length() <= tol {
+                                        cs
+                                    } else {
+                                        ss
+                                    };
+                                    let e = if i + 1 == n && (ee - ce).length() <= tol {
+                                        ce
+                                    } else {
+                                        ee
+                                    };
+                                    finals.push((s, e));
+                                }
+                            }
+                            None => finals.push((cs, ce)),
+                        }
+                    }
+                    finals
+                } else {
+                    vec![(raw_start, raw_end)]
+                };
                 let mut work: Vec<(Point3, Point3)> = intervals;
                 let mut work_i = 0;
                 while work_i < work.len() {
