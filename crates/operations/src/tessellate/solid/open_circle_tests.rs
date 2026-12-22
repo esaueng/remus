@@ -103,6 +103,57 @@ fn contacts_follow_the_trim_in_both_wire_directions() {
     }
 }
 
+/// A contact 5e-6 before the end of a radius 5e10 arc. The endpoint
+/// exclusion keeps it, but its angle from the start rounds to the whole
+/// span. It still belongs between the last sample and the end vertex. A
+/// point 50 units past the end does not.
+#[test]
+fn a_contact_that_rounds_onto_the_end_stays_before_it() {
+    let radius = 5e10;
+    for start in [-2., 2.] {
+        let mut t = Topology::new();
+        let c = Circle3D::new(Point3::new(0., 0., 0.), Vec3::new(0., 0., 1.), radius).unwrap();
+        let before = f64::copysign(1e-16, start);
+        let [first, last, contact, past] = [start, 0., before, -1e7 * before]
+            .map(|u| t.add_vertex(Vertex::new(c.evaluate(u), 1e-7)));
+        let [end, near] = [last, contact].map(|v| t.vertex(v).unwrap().point());
+        assert!(((end - near).length() - 5e-6).abs() < 1e-9);
+        assert_eq!((c.project(near) - start).abs(), start.abs());
+        let mut arc = Edge::new(first, last, EdgeCurve::Circle(c));
+        arc.set_trim(Some((start, 0.)));
+        let arc = t.add_edge(arc).index();
+        let line = t
+            .add_edge(Edge::new(contact, past, EdgeCurve::Line))
+            .index();
+        for floor in [false, true] {
+            for scan in [false, true] {
+                let (plan, _) = with_fallback(Some(scan), || {
+                    build_boundary_plan(
+                        &t,
+                        &BTreeMap::<usize, Vec<FaceId>>::new(),
+                        &[],
+                        &[arc, line],
+                        None,
+                        0.01 * radius,
+                        0.35,
+                        floor,
+                        None,
+                    )
+                    .unwrap()
+                });
+                assert_eq!(plan.metrics.contact_circle_insertions, 1, "{start}");
+                let chain = plan.ordered_chain(arc, true).unwrap();
+                let points: Vec<_> = chain
+                    .iter()
+                    .map(|&i| plan.merged.positions[i as usize])
+                    .collect();
+                assert_eq!(points.len(), plan.edge_points[&arc].len() + 1);
+                assert_eq!(points[points.len() - 2..], [near, end]);
+            }
+        }
+    }
+}
+
 /// Split a cylinder's top circle at a non-diametric point. Its wall and
 /// cap walk the very same arcs in opposite directions. No interior point
 /// of either arc is a contact of the other.

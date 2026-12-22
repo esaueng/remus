@@ -2100,14 +2100,22 @@ fn build_boundary_plan(
                 let key = if is_closed {
                     t
                 } else {
-                    let offset = progress(t);
                     // Only split the interior. The angular padding on the
                     // index walk can reach past a vertex by more than the
-                    // linear weld tolerance on a large circle.
-                    if !(offset > 0.0 && offset < span.abs()) {
+                    // linear weld tolerance on a large circle. The angle
+                    // itself rounds by a few units. When those exceed the
+                    // endpoint exclusion above, the angle cannot place a
+                    // contact on either side of the vertex. Keep it then,
+                    // next to that end.
+                    let rounding = 4.0 * f64::EPSILON * std::f64::consts::TAU;
+                    let offset = progress(t);
+                    if offset <= span.abs() + rounding {
+                        offset.min(span.abs())
+                    } else if offset >= std::f64::consts::TAU - rounding {
+                        0.0
+                    } else {
                         continue;
                     }
-                    offset
                 };
                 if !circle_owners.apart(edge_idx, gid32, dist, tol_linear) {
                     insertions.push((key, gid32));
@@ -2134,7 +2142,9 @@ fn build_boundary_plan(
                         || progress(circle.project(plan.merged.positions[gid as usize])),
                         |t| (t - start).abs(),
                     );
-                    while let Some((_, id)) = contacts.next_if(|&(at, _)| at < offset) {
+                    // Nothing follows the end vertex.
+                    let at_end = i > 0 && i + 1 == existing_gids_vec.len();
+                    while let Some((_, id)) = contacts.next_if(|&(at, _)| at_end || at < offset) {
                         refined.push(id);
                     }
                     refined.push(gid);
