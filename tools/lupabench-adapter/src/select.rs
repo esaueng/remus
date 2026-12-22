@@ -11,7 +11,8 @@
 //!   [`SMOOTH_ANGLE`] from smooth at the middle of the edge.
 //! - A selector that names nothing, or whose answer is a near tie that
 //!   another kernel could break the other way, is refused at the `select`
-//!   stage. The adapter never picks for itself.
+//!   stage. So is one whose answer depends on which of two walls a short
+//!   piece between them belongs to. The adapter never picks for itself.
 //! - A blend carries on along every edge that continues a named one with a
 //!   turn of at most [`SMOOTH_ANGLE`].
 //!
@@ -64,8 +65,8 @@ const SAME_SURFACE: Tolerance = Tolerance {
 /// less than [`TIE`]. Far beyond, a flat wall and a slightly bent one can
 /// have the same coordinates.
 const REACH: f64 = 1e6;
-/// Steps along each edge of a face when asking how far it strays from
-/// another face's surface.
+/// Steps along each edge of a face when asking whether it lies on another
+/// face's surface.
 const BOUNDARY_SAMPLES: u32 = 8;
 /// Chords per spline edge for its length and centre (then twice as many, to
 /// extrapolate from).
@@ -98,6 +99,7 @@ impl Sets {
 }
 
 /// One edge of the kernel's body, read once.
+#[derive(Clone)]
 struct Piece {
     id: EdgeId,
     /// Its vertices, where parameter `domain.0` and `domain.1` lie.
@@ -314,11 +316,10 @@ fn off(surface: &FaceSurface, p: Point3) -> f64 {
         .map_or(f64::INFINITY, |on| (on - p).length())
 }
 
-/// How far the boundary of `face` strays from `surface`, looked at in
+/// Whether the boundary of `face` lies on `surface` to [`TIE`], looked at in
 /// [`BOUNDARY_SAMPLES`] steps along each edge.
-fn strays(topo: &Topology, face: FaceId, surface: &FaceSurface) -> Result<f64, Refusal> {
+fn lies_on(topo: &Topology, face: FaceId, surface: &FaceSurface) -> Result<bool, Refusal> {
     let face = topo.face(face).map_err(refuse)?;
-    let mut farthest = 0.0_f64;
     for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         for used in topo.wire(wire).map_err(refuse)?.edges() {
             let edge = topo.edge(used.edge()).map_err(refuse)?;
@@ -327,12 +328,13 @@ fn strays(topo: &Topology, face: FaceId, surface: &FaceSurface) -> Result<f64, R
             let (t0, t1) = edge.domain_with_endpoints(p0, p1);
             for i in 0..=BOUNDARY_SAMPLES {
                 let t = (t1 - t0).mul_add(f64::from(i) / f64::from(BOUNDARY_SAMPLES), t0);
-                let p = edge.curve().evaluate_with_endpoints(t, p0, p1);
-                farthest = farthest.max(off(surface, p));
+                if off(surface, edge.curve().evaluate_with_endpoints(t, p0, p1)) > TIE {
+                    return Ok(false);
+                }
             }
         }
     }
-    Ok(farthest)
+    Ok(true)
 }
 
 /// Whether two surfaces are both cylinders or cones, turned about one axis.
@@ -360,92 +362,107 @@ impl Lying {
         Ok(Self { face, carrier })
     }
 
-    /// How far `other` strays from the surface of this face. Infinite when
-    /// the boundary of `other` does not settle that.
+    /// Whether the surface of this face holds `other` to [`TIE`].
     ///
     /// Two planes that differ, or two cylinders or cones about one axis, meet
     /// in no more than a line or a circle, so one that holds the boundary of
     /// a face holds the face. Any other two surfaces must be equal to begin
     /// with.
-    fn gap(&self, topo: &Topology, other: &Self) -> Result<f64, Refusal> {
+    fn holds(&self, topo: &Topology, other: &Self) -> Result<bool, Refusal> {
         let surface = |face: FaceId| topo.face(face).map(Face::surface).map_err(refuse);
         if let (FaceSurface::Nurbs(a), FaceSurface::Nurbs(b)) =
             (surface(self.face)?, surface(other.face)?)
             && a == b
         {
-            return Ok(0.0);
+            return Ok(true);
         }
         let (Some(a), Some(b)) = (&self.carrier, &other.carrier) else {
-            return Ok(f64::INFINITY);
+            return Ok(false);
         };
         let planes = matches!(
             (a, b),
             (FaceSurface::Plane { .. }, FaceSurface::Plane { .. })
         );
-        if planes || coaxial(a, b) || surfaces_equivalent(a, b, &SAME_SURFACE) {
-            strays(topo, other.face, a)
-        } else {
-            Ok(f64::INFINITY)
-        }
+        let alike = planes || coaxial(a, b) || surfaces_equivalent(a, b, &SAME_SURFACE);
+        Ok(alike && lies_on(topo, other.face, a)?)
     }
 }
 
-/// The faces that count as one, given the pairs that go on from each other
-/// across an edge.
+/// The ways to read which faces count as one, given the pairs that go on
+/// from each other across an edge.
 ///
 /// Faces are one when the surface of one of them holds them all to [`TIE`].
 /// Their directions at the edge would not tell, since two walls that bend by
 /// less than can be measured there still part further along. The surface of
 /// any of them will do, because that of a very short piece says little about
-/// a long one. But it must be one for all: a short piece can lie on each of
-/// two walls that are not on each other. It goes to the one it is nearer to.
-fn one_surface(
+/// a long one.
+///
+/// So each face's surface holds a group, and the largest groups are the
+/// faces the format means. There is one way to read that, unless a short
+/// piece lies on each of two walls that are not on each other. Then the
+/// first reading keeps such a piece apart from both, and the second joins
+/// everything it could belong to. Neither depends on the order of the faces.
+fn readings(
     topo: &Topology,
     faces: &[FaceId],
     pairs: &BTreeSet<(usize, usize)>,
-) -> Result<Sets, Refusal> {
+) -> Result<Vec<Sets>, Refusal> {
     let lying = faces
         .iter()
         .map(|&face| Lying::read(topo, face))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut near = Vec::new();
+    let mut beside = vec![Vec::new(); faces.len()];
     for &(a, b) in pairs {
-        let gap = lying[a]
-            .gap(topo, &lying[b])?
-            .min(lying[b].gap(topo, &lying[a])?);
-        if gap <= TIE {
-            near.push((gap, a, b));
-        }
+        beside[a].push(b);
+        beside[b].push(a);
     }
-    near.sort_by(|x, y| x.0.total_cmp(&y.0));
-
-    let mut sets = Sets::new(faces.len());
-    let mut members: Vec<Vec<usize>> = (0..faces.len()).map(|face| vec![face]).collect();
-    for (_, a, b) in near {
-        let (a, b) = (sets.root(a), sets.root(b));
-        if a == b {
-            continue;
-        }
-        let both = [&members[a][..], &members[b][..]].concat();
-        let mut held = false;
-        for &one in &both {
-            held = true;
-            for &other in &both {
-                if other != one && lying[one].gap(topo, &lying[other])? > TIE {
-                    held = false;
-                    break;
+    let mut held = BTreeSet::new();
+    for (index, one) in lying.iter().enumerate() {
+        let mut group = BTreeSet::from([index]);
+        let mut ahead = vec![index];
+        while let Some(at) = ahead.pop() {
+            for &next in &beside[at] {
+                if !group.contains(&next) && one.holds(topo, &lying[next])? {
+                    group.insert(next);
+                    ahead.push(next);
                 }
             }
-            if held {
-                break;
-            }
         }
-        if held {
-            sets.join(a, b);
-            members[sets.root(a)] = both;
+        held.insert(group);
+    }
+
+    // The largest groups each face is in.
+    let held: Vec<BTreeSet<usize>> = held.into_iter().collect();
+    let mut holding = vec![Vec::new(); faces.len()];
+    for (number, group) in held.iter().enumerate() {
+        for &face in group {
+            holding[face].push(number);
         }
     }
-    Ok(sets)
+    let within = |a: usize, b: usize| a != b && held[a].is_subset(&held[b]);
+    let largest: Vec<Vec<usize>> = holding
+        .iter()
+        .map(|groups| {
+            let inside = |a: usize| groups.iter().any(|&b| within(a, b));
+            groups.iter().copied().filter(|&a| !inside(a)).collect()
+        })
+        .collect();
+
+    let mut apart = Sets::new(faces.len());
+    let mut first: BTreeMap<&[usize], usize> = BTreeMap::new();
+    for (face, groups) in largest.iter().enumerate() {
+        apart.join(face, *first.entry(groups).or_insert(face));
+    }
+    if largest.iter().all(|groups| groups.len() == 1) {
+        return Ok(vec![apart]);
+    }
+    let mut together = Sets::new(faces.len());
+    for group in &held {
+        for &face in group {
+            together.join(face, group.first().copied().unwrap_or(face));
+        }
+    }
+    Ok(vec![apart, together])
 }
 
 /// One sharp edge: the pieces the kernel keeps it in.
@@ -467,7 +484,8 @@ struct Body {
 }
 
 impl Body {
-    fn read(topo: &Topology, solid: SolidId) -> Result<Self, Refusal> {
+    /// The body in every way its faces can be read, see [`readings`].
+    fn read(topo: &Topology, solid: SolidId) -> Result<Vec<Self>, Refusal> {
         let faces = solid_faces(topo, solid).map_err(refuse)?;
         let mut around: BTreeMap<EdgeId, BTreeSet<usize>> = BTreeMap::new();
         for (index, &face) in faces.iter().enumerate() {
@@ -480,7 +498,6 @@ impl Body {
             }
         }
 
-        // Faces on one surface are one face.
         let mut pieces = Vec::new();
         let mut going_on = BTreeSet::new();
         for id in solid_edges(topo, solid).map_err(refuse)? {
@@ -502,7 +519,21 @@ impl Body {
             }
             pieces.push(piece);
         }
-        let mut same_surface = one_surface(topo, &faces, &going_on)?;
+        readings(topo, &faces, &going_on)?
+            .into_iter()
+            .map(|same_surface| Self::with(topo, &faces, &around, pieces.clone(), same_surface))
+            .collect()
+    }
+
+    /// The body when the faces in each set of `same_surface` count as one.
+    /// `around` has the faces beside each edge, by their place in `faces`.
+    fn with(
+        topo: &Topology,
+        faces: &[FaceId],
+        around: &BTreeMap<EdgeId, BTreeSet<usize>>,
+        pieces: Vec<Piece>,
+        mut same_surface: Sets,
+    ) -> Result<Self, Refusal> {
         let mut numbers = BTreeMap::new();
         let mut groups: Vec<Vec<FaceId>> = Vec::new();
         let mut group_of = Vec::with_capacity(faces.len());
@@ -663,6 +694,27 @@ impl Body {
             return Err(refuse(format!("{selector:?} names no sharp edge")));
         }
         Ok(found)
+    }
+
+    /// The edges `selectors` name together, with every edge that carries on
+    /// from them.
+    fn selected(&self, topo: &Topology, selectors: &[EdgeSelector]) -> Result<Selection, Refusal> {
+        let mut chosen = BTreeSet::new();
+        for selector in selectors {
+            chosen.extend(self.named(topo, selector)?);
+        }
+        let meeting = self.meeting(topo)?;
+        let chosen = self.carried_on(&meeting, &chosen);
+        Ok(Selection {
+            mitred: meeting
+                .iter()
+                .any(|ends| corner_beside_a_sharp_edge(ends, &chosen)),
+            edges: chosen
+                .iter()
+                .flat_map(|&edge| &self.edges[edge].pieces)
+                .map(|&piece| self.pieces[piece].id)
+                .collect(),
+        })
     }
 
     /// The ends of sharp edges at each vertex: which edge, and the direction
@@ -853,21 +905,23 @@ pub fn select(
             "the body reaches more than {REACH} mm from the origin, too far to tell its faces apart"
         )));
     }
-    let body = Body::read(topo, solid)?;
-    let mut chosen = BTreeSet::new();
-    for selector in selectors {
-        chosen.extend(body.named(topo, selector)?);
+    let bodies = Body::read(topo, solid)?;
+    let mut found = Vec::with_capacity(bodies.len());
+    for body in &bodies {
+        found.push(body.selected(topo, selectors)?);
     }
-    let meeting = body.meeting(topo)?;
-    let chosen = body.carried_on(&meeting, &chosen);
-    Ok(Selection {
-        mitred: meeting
-            .iter()
-            .any(|ends| corner_beside_a_sharp_edge(ends, &chosen)),
-        edges: chosen
-            .iter()
-            .flat_map(|&edge| &body.edges[edge].pieces)
-            .map(|&piece| body.pieces[piece].id)
-            .collect(),
-    })
+    let same = |a: &Selection, b: &Selection| {
+        let edges = |s: &Selection| s.edges.iter().copied().collect::<BTreeSet<_>>();
+        a.mitred == b.mitred && edges(a) == edges(b)
+    };
+    if found.windows(2).any(|two| !same(&two[0], &two[1])) {
+        return Err(refuse(
+            "ambiguous: a face lies on each of two others that are not on one surface, and the \
+             edges named depend on which of them it belongs to",
+        ));
+    }
+    found
+        .into_iter()
+        .next()
+        .ok_or_else(|| refuse("a body without faces"))
 }

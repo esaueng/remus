@@ -28,6 +28,8 @@ lupabench's `docs/protocol.md`.
   to 1e-6 mm), and adjoining edges between the same two faces as one edge.
   Only edges more than 0.1 rad from smooth can be named. A selector that
   names nothing, or that another kernel could read differently, is refused.
+  That includes one whose answer depends on which of two walls a short piece
+  between them belongs to, when it lies on both and they not on each other.
   So is any selector on a body whose box, as the adapter reports it, reaches
   more than 1 km from the origin along an axis: much farther out, rounding
   makes a flat wall and a slightly bent one the same.

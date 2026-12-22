@@ -463,42 +463,127 @@ fn split_wall(at: f64, end: f64) -> Value {
 
 const SQUARE: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
+/// What `selector` names on `outline` extruded by 10, which must not depend
+/// on where the outline starts or which way round it runs: the length, or
+/// `None` when it is refused as ambiguous.
+fn named_from_anywhere(outline: &[[f64; 2]], selector: &Value) -> Option<f64> {
+    let mut answers = Vec::new();
+    for back in [false, true] {
+        for start in 0..outline.len() {
+            let mut outline = outline.to_vec();
+            outline.rotate_left(start);
+            if back {
+                outline.reverse();
+            }
+            let part = json!([extrude(&polygon(&outline), "new", 0.0, 10.0)]);
+            answers.push(match named(&part, selector) {
+                Ok((_, length)) => Some(length),
+                Err(Refusal::Refused { stage, reason }) => {
+                    assert_eq!(stage, "select");
+                    assert!(reason.contains("ambiguous"), "{reason}");
+                    None
+                }
+                Err(other) => panic!("{other:?}"),
+            });
+        }
+    }
+    let first = answers[0];
+    for answer in answers {
+        match (first, answer) {
+            (Some(a), Some(b)) => assert!((a - b).abs() < 1e-9, "{a} {b} {outline:?}"),
+            _ => assert_eq!(first, answer, "{outline:?}"),
+        }
+    }
+    first
+}
+
+fn through(x: f64, y: f64) -> Value {
+    json!({"type": "through", "point": [x, y, 10]})
+}
+
 #[test]
 fn a_short_piece_does_not_make_one_of_two_walls() {
     // Two walls that bend at (101, 100), 5e-5 off each other at the ends. A
-    // point 1 before the bend cuts a piece off the first that is within 5e-7
-    // of the second too. It belongs to the first, and the bend stays. The
-    // same with the point past the bend, on the second.
-    let through = |x: f64, y: f64| json!({"type": "through", "point": [x, y, 10]});
+    // point 1 before or past the bend cuts a piece off one of them that is
+    // within 5e-7 of the other too, so it could belong to either.
     let rise = 0.000_049_5 / 99.0;
-    let named = |wall: &[[f64; 2]], point: &Value| {
-        let mut outline = vec![[0.0, 0.0], [200.0, 0.0], [200.0, 100.000_049_5]];
-        outline.extend(wall);
-        outline.push([0.0, 100.0]);
-        named(
-            &json!([extrude(&polygon(&outline), "new", 0.0, 10.0)]),
-            point,
-        )
-    };
     let bend = [101.0, 100.0];
     let past = [102.0, 100.0 + rise];
     for wall in [&[bend][..], &[bend, [100.0, 100.0]], &[past, bend]] {
-        let Err(Refusal::Refused { stage, reason }) = named(wall, &through(101.0, 100.0)) else {
-            panic!("two walls were read as one with {wall:?}")
-        };
-        assert_eq!(stage, "select");
-        assert!(reason.contains("ambiguous"), "{wall:?}: {reason}");
+        let mut outline = vec![[0.0, 0.0], [200.0, 0.0], [200.0, 100.000_049_5]];
+        outline.extend(wall);
+        outline.push([0.0, 100.0]);
+        for &[x, y] in wall {
+            let length = named_from_anywhere(&outline, &through(x, y));
+            assert_eq!(length, None, "{wall:?} at {x}");
+        }
+        // Where it does not matter which, the piece is no obstacle. What is
+        // named carries on past the bend, which is nearly smooth.
+        for selector in [
+            through(50.0, 100.0),
+            json!({"type": "nearest", "point": [90, 130, 10]}),
+        ] {
+            let length = named_from_anywhere(&outline, &selector).unwrap();
+            assert!((length - 200.0).abs() < 1e-9, "{wall:?}: {length}");
+        }
     }
-    // The point itself is in the middle of one edge, and what is named there
-    // carries on past the bend, which is nearly smooth.
-    for (wall, point) in [
-        ([bend, [100.0, 100.0]], through(100.0, 100.0)),
-        ([past, bend], through(102.0, 100.0 + rise)),
-    ] {
-        let (edges, length) = named(&wall, &point).unwrap();
-        assert_eq!(edges.len(), 3);
-        assert!((length - 200.0).abs() < 1e-9, "{length}");
+}
+
+#[test]
+fn which_of_two_walls_a_piece_is_part_of_can_decide_the_nearest_edge() {
+    // Walls of 100 and 40 that bend by 5e-6 over 40, with 6 between them that
+    // are on both. Read as one, the long edge has its centre at x = 73, 48
+    // from the point. Read as three, the nearest of them is 53 away, and the
+    // edge across the block, at 52, is nearer.
+    let outline = [
+        [0.0, 0.0],
+        [146.0, 0.0],
+        [146.0, 100.000_005],
+        [106.0, 100.0],
+        [100.0, 100.0],
+        [0.0, 100.0],
+    ];
+    assert_eq!(named_from_anywhere(&outline, &through(100.0, 100.0)), None);
+    let nearest = |y: f64| json!({"type": "nearest", "point": [73, y, 10]});
+    assert_eq!(named_from_anywhere(&outline, &nearest(52.0)), None);
+    // Nearer to either side, both readings name the same.
+    for y in [80.0, 20.0] {
+        let length = named_from_anywhere(&outline, &nearest(y)).unwrap();
+        assert!((length - 146.0).abs() < 1e-9, "{y}: {length}");
     }
+}
+
+#[test]
+fn a_wall_is_one_face_when_any_of_its_pieces_holds_them_all() {
+    // The last piece lies on y = 0, which holds the other three to 9e-7. No
+    // two of those hold each other, so nothing joined pair by pair does.
+    let wall = [[200.0, 0.0], [101.0, -9e-7], [100.0, -2e-7]];
+    let mut outline = vec![[0.0, -100.0], [300.0, -100.0], [300.0, 0.0]];
+    outline.extend(wall);
+    outline.push([0.0, 8e-7]);
+    for [x, y] in wall {
+        let length = named_from_anywhere(&outline, &through(x, y)).unwrap();
+        assert!((length - 300.0).abs() < 1e-9, "{length}");
+    }
+}
+
+#[test]
+fn a_piece_as_near_to_one_wall_as_to_another_belongs_to_neither() {
+    // A facet of 1 between two wings that fall away from it alike.
+    let h = -31.0 / f64::from(1 << 23);
+    let outline = [
+        [-31.5, -100.0],
+        [31.5, -100.0],
+        [31.5, h],
+        [0.5, 0.0],
+        [-0.5, 0.0],
+        [-31.5, h],
+    ];
+    for x in [0.5, -0.5] {
+        assert_eq!(named_from_anywhere(&outline, &through(x, 0.0)), None);
+    }
+    let length = named_from_anywhere(&outline, &through(0.0, 0.0)).unwrap();
+    assert!((length - 63.0).abs() < 1e-9, "{length}");
 }
 
 /// The axes turned by 0.2 about `x` and then by 0.7 about `z`.
