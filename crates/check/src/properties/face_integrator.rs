@@ -1536,22 +1536,22 @@ fn integrate_face_impl(
                     })
                 })
             });
-            // How near the apex a boundary vertex that stands on it lies.
+            let sector = crate::util::cone_sector_walk(topo, face)?;
+            // How far off the apex the ends of a sector's rulings stand there.
             let mut apex_reach = 0.0_f64;
-            for oriented in topo.wire(face.outer_wire())?.edges() {
-                let edge = topo.edge(oriented.edge())?;
-                for vertex in [edge.start(), edge.end()] {
-                    let vertex = topo.vertex(vertex)?;
-                    let distance = (vertex.point() - s.apex()).length();
-                    if distance <= vertex.tolerance() {
-                        apex_reach = apex_reach.max(distance);
-                    }
+            if let Some([first, .., last]) = sector.as_deref() {
+                for vertex in [
+                    first.oriented_start(topo.edge(first.edge())?),
+                    last.oriented_end(topo.edge(last.edge())?),
+                ] {
+                    let distance = (topo.vertex(vertex)?.point() - s.apex()).length();
+                    apex_reach = apex_reach.max(distance);
                 }
             }
             // Keep the apex as a pole segment in this single chart. A second
             // shortest-step unwrap collapses that segment and integrates the
             // whole rectangular cone band, including the side-wall notch.
-            if polar_notch || crate::util::cone_sector_walk(topo, face)?.is_some() {
+            if polar_notch || sector.is_some() {
                 if let Some(polar) = outline.and_then(|mut outline| {
                     // Far from the origin the apex vertex projects to it only
                     // to rounding, which can pass the share of the face's

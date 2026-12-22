@@ -5359,11 +5359,13 @@ fn take_sector_apex(
     let Some(walk) = remus_check::util::cone_sector_walk(topo, face_data)? else {
         return Ok(None);
     };
+    let from_apex = |point: Point3| (point - cone.apex()).length();
     let leaving = topo.edge(walk[0].edge())?;
-    let tolerance = topo.vertex(walk[0].oriented_start(leaving))?.tolerance();
+    let apex = topo.vertex(walk[0].oriented_start(leaving))?.point();
+    let near = from_apex(apex) + remus_math::tolerance::Tolerance::new().linear;
     let at_apex: Vec<bool> = samples
         .iter()
-        .map(|sample| (sample.0 - cone.apex()).length() <= tolerance)
+        .map(|sample| from_apex(sample.0) <= near)
         .collect();
     let n = samples.len();
     let mut starts = (0..n).filter(|&i| !at_apex[i] && at_apex[(i + n - 1) % n]);

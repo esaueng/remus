@@ -12,7 +12,7 @@
 
 use std::f64::consts::TAU;
 
-use remus_math::curves::Circle3D;
+use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::surfaces::ConicalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -179,6 +179,16 @@ fn add(sum: &mut FaceContribution, part: &FaceContribution, sign: f64) {
 
 /// Every reader of `sector`, on either carrier, against the oracle.
 fn assert_reads(label: &str, sector: &Sector, relative: f64) {
+    assert_altered_reads(label, sector, relative, &|_, _| {});
+}
+
+/// The same once `alter` has changed how the face is stored.
+fn assert_altered_reads(
+    label: &str,
+    sector: &Sector,
+    relative: f64,
+    alter: &dyn Fn(&mut Topology, FaceId),
+) {
     let reach = sector.rim.iter().fold(0.0_f64, |most, arc| most.max(arc.1));
     let reference = sector.apex + Vec3::new(-0.7, 1.9, 0.4) * reach;
     let want = sector.oracle(reference);
@@ -186,6 +196,7 @@ fn assert_reads(label: &str, sector: &Sector, relative: f64) {
         let label = format!("{label}, {name}");
         let mut topo = Topology::new();
         let face = sector.face(&mut topo, carrier);
+        alter(&mut topo, face);
         let walk = cone_sector_walk(&topo, topo.face(face).unwrap()).unwrap();
         assert!(walk.is_some(), "{label}: not read as a sector");
         let got = integrate_face_fixed_about(&topo, face, 8, reference).unwrap();
@@ -292,6 +303,76 @@ fn a_drilled_sector_leaves_its_hole_out() {
                 };
                 let label = format!("{} arcs from {from}, nappe {sigma}", sweeps.len());
                 assert_reads(&label, &sector, 1e-9);
+            }
+        }
+    }
+}
+
+/// Two rulings of a sector may lie closer than the linear tolerance, across
+/// the sector or across the gap it leaves. They are two all the same.
+#[test]
+fn a_sector_or_a_gap_thinner_than_the_tolerance_is_no_seam() {
+    let thin = 5e-8;
+    for rim in [vec![thin], vec![TAU - thin], vec![2.0, TAU - 2.0 - thin]] {
+        for from in [0.7, 3.1] {
+            let sector = Sector {
+                apex: Point3::new(0.2, -0.3, 0.1),
+                a: 0.6,
+                sigma: 1.0,
+                from,
+                rim: rim.iter().map(|&sweep| (sweep, 1.4)).collect(),
+                hole: None,
+            };
+            // A rounding of a coordinate, over the width of the thin one.
+            assert_reads(&format!("{rim:?} from {from}"), &sector, 1e-7);
+        }
+    }
+}
+
+/// Any vertex may be loose enough to reach the apex from where it stands. The
+/// rim is stored as circles, or as ellipses with two equal axes.
+#[test]
+fn a_loose_vertex_moves_no_end_of_a_ruling() {
+    for (sweeps, vertices) in [(vec![0.4], 3), (vec![1.0, 2.5, 1.1], 5)] {
+        let sector = Sector {
+            apex: Point3::new(0.2, -0.3, 0.1),
+            a: 0.6,
+            sigma: 1.0,
+            from: 2.7,
+            rim: sweeps.iter().map(|&sweep| (sweep, 1.4)).collect(),
+            hole: None,
+        };
+        for loose in 0..vertices {
+            for elliptic in [false, true] {
+                let alter = |topo: &mut Topology, face: FaceId| {
+                    let wire = topo.face(face).unwrap().outer_wire();
+                    let uses = topo.wire(wire).unwrap().edges().to_vec();
+                    let edge = topo.edge(uses[loose].edge()).unwrap();
+                    let vertex = uses[loose].oriented_start(edge);
+                    let vertex = topo.vertex_mut(vertex).unwrap();
+                    vertex.set_tolerance(2.0).unwrap();
+                    for used in uses {
+                        let edge = topo.edge_mut(used.edge()).unwrap();
+                        let EdgeCurve::Circle(circle) = edge.curve().clone() else {
+                            continue;
+                        };
+                        if elliptic {
+                            let (radius, trim) = (circle.radius(), edge.trim());
+                            let (centre, normal) = (circle.center(), circle.normal());
+                            let ellipse = Ellipse3D::new_with_ref(
+                                centre,
+                                normal,
+                                radius,
+                                radius,
+                                circle.u_axis(),
+                            );
+                            edge.set_curve(EdgeCurve::Ellipse(ellipse.unwrap()));
+                            edge.set_trim(trim);
+                        }
+                    }
+                };
+                let label = format!("{sweeps:?}, vertex {loose} loose, elliptic {elliptic}");
+                assert_altered_reads(&label, &sector, 1e-9, &alter);
             }
         }
     }

@@ -13,7 +13,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::f64::consts::TAU;
+
+use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::mat::Mat4;
+use remus_math::surfaces::ConicalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::measure::{face_area, mass_properties, solid_volume};
 use remus_operations::revolve::revolve;
@@ -24,9 +28,12 @@ use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
 use remus_topology::builder::make_polygon_wire;
+use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::explorer::solid_faces;
 use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
+use remus_topology::vertex::{Vertex, VertexId};
+use remus_topology::wire::{OrientedEdge, Wire};
 
 /// Radius and height of the cone, and the radius of the hollow under it,
 /// before scaling.
@@ -196,5 +203,77 @@ fn a_frustum_sector_keeps_its_own_wall() {
         };
         let label = format!("{:.0} deg from {turn}", sweep.to_degrees());
         check(&label, &topo, solid, &want);
+    }
+}
+
+/// The wall of the cone of radius 1 and height 1 over `sweep` from longitude
+/// `from`, on its own: its three vertices and the face.
+fn lone_wall(
+    topo: &mut Topology,
+    from: f64,
+    sweep: f64,
+    elliptic: bool,
+) -> ([VertexId; 3], FaceId) {
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let (base, apex) = (Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 1.0));
+    let mut vertex = |point| topo.add_vertex(Vertex::new(point, 1e-7));
+    let on_rim = |turn: f64| Point3::new(turn.cos(), turn.sin(), 0.0);
+    let ends = [on_rim(from), on_rim(from + sweep), apex].map(&mut vertex);
+    let circle = Circle3D::new(base, z, 1.0).unwrap();
+    let start = circle.project(on_rim(from));
+    let axis = circle.u_axis();
+    let curve = if elliptic {
+        EdgeCurve::Ellipse(Ellipse3D::new_with_ref(base, z, 1.0, 1.0, axis).unwrap())
+    } else {
+        EdgeCurve::Circle(circle)
+    };
+    let mut rim = Edge::new(ends[0], ends[1], curve);
+    rim.set_trim(Some((start, start + sweep)));
+    let edges = [
+        rim,
+        Edge::new(ends[1], ends[2], EdgeCurve::Line),
+        Edge::new(ends[2], ends[0], EdgeCurve::Line),
+    ];
+    let uses = edges.map(|edge| OrientedEdge::new(topo.add_edge(edge), true));
+    let wire = topo.add_wire(Wire::new(uses.to_vec(), true).unwrap());
+    let cone = ConicalSurface::new(apex, -z, std::f64::consts::FRAC_PI_4).unwrap();
+    let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Cone(cone)));
+    (ends, face)
+}
+
+/// A wall of `θ` on its own has the area `θ / √2`, however thin it or the gap
+/// it leaves is, and whichever of its vertices is loose enough to reach the
+/// apex.
+#[test]
+fn a_lone_wall_meshes_between_its_own_rulings() {
+    let deflection = 0.002;
+    for (sweep, tolerance) in [
+        (5e-8, 1e-7),
+        (TAU - 5e-8, 1e-7),
+        (0.4, 1e-7),
+        (0.4, 2.0),
+        (3.9, 2.0),
+    ] {
+        for (from, loose, elliptic) in [0.7, 2.7]
+            .into_iter()
+            .flat_map(|from| (0..3).map(move |loose| (from, loose)))
+            .flat_map(|(from, loose)| [false, true].map(|elliptic| (from, loose, elliptic)))
+        {
+            let label = format!("{sweep} from {from}, {tolerance} at {loose}, {elliptic}");
+            let mut topo = Topology::new();
+            let (ends, face) = lone_wall(&mut topo, from, sweep, elliptic);
+            let vertex = topo.vertex_mut(ends[loose]).unwrap();
+            vertex.set_tolerance(tolerance).unwrap();
+            let want = sweep / 2.0_f64.sqrt();
+            let area = face_area(&topo, face, deflection).unwrap();
+            assert!((area - want).abs() < 1e-7 * want, "{label}: area {area}");
+            let mesh = tessellate(&topo, face, deflection).unwrap();
+            let (_, area) = volume_and_area(&mesh);
+            let slack = 2.0 * deflection * want;
+            assert!(
+                (area - want).abs() < slack,
+                "{label}: mesh {area}, not {want}"
+            );
+        }
     }
 }
