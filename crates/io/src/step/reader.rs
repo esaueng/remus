@@ -36,6 +36,8 @@ use super::pcurve_chart::{
     AffineTrace, PcurveTransform, affine_pcurve_line, cone_line_follows_edge, cone_offset, cone_uv,
     cone_vertex_uvs, transform_curve2d,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod facets;
 mod generator_record;
 mod null_step;
 mod outer_bound;
