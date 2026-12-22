@@ -471,6 +471,40 @@ fn ball_torus(centre: Point3, radius: f64, t: &ToroidalSurface) -> Option<(Point
 /// meet at a shallow angle.
 const ROUNDS: usize = 256;
 
+/// A common normal of an edge and a frustum wall is perpendicular to
+/// the edge and has a fixed component along the frustum axis. In the
+/// plane normal to the edge, that fixes one coordinate of a unit vector.
+/// Try both signs of the other coordinate. When a ruling nearly follows
+/// the edge, rounding can put the coordinate just past one. Its clamped
+/// value still proposes a direction for the whole-body support test.
+fn edge_wall_normals(span: Vec3, wall: &Frustum) -> Option<[Vec3; 2]> {
+    let edge = unit(span)?;
+    let across = edge.cross(wall.axis);
+    // The first cross product of two nearly parallel directions loses
+    // digits. Rebuild the tangent in the edge's normal plane, or its tiny
+    // edge component can spoil the support bound over a long edge.
+    let projected = unit(across.cross(edge))?;
+    let tangent = unit(edge.cross(projected))?;
+    let dr = wall.radii[0] - wall.radii[1];
+    let axial = dr / wall.height.hypot(dr);
+    let x = (axial / across.length()).clamp(-1., 1.);
+    let y = ((1. - x) * (1. + x)).sqrt();
+    Some([
+        unit(projected * x + tangent * y)?,
+        unit(projected * x - tangent * y)?,
+    ])
+}
+
+/// A point projected to the wall lies in the same axial plane as its
+/// foot and the wall normal. Intersect that plane with the segment to
+/// recover a witness when the distance gradient is lost to rounding.
+/// This is only a proposal, including when the intersection is ill conditioned.
+fn edge_wall_point(start: Point3, span: Vec3, wall: &Frustum, n: Vec3) -> Option<Point3> {
+    let side = wall.axis.cross(n);
+    let t = (wall.centres[0] - start).dot(side) / span.dot(side);
+    (0.0..=1.0).contains(&t).then(|| start + span * t)
+}
+
 /// Minimize the squared distance to a convex body on a segment. Its
 /// derivative at `p = start + t * span` is twice the dot product of the
 /// displacement from the nearest point with `span`. This is monotone,
@@ -587,7 +621,7 @@ fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
             }
         }
     }
-    let certify = |pa: Point3, pb: Point3, bound: f64| {
+    let bounded_gap = |pa: Point3, pb: Point3, bound: f64| {
         let allowance = reading(pa).max(reading(pb));
         let error = ((pb - pa).length() - bound).abs();
         if !above(bound, allowance)
@@ -606,7 +640,7 @@ fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
         .map(|(pa, pb)| ((pb - pa).length(), pa, pb))
         .filter(|(d, _, _)| d.is_finite())
         .min_by(|x, y| x.0.total_cmp(&y.0))?;
-    if let Some(hit) = certify(pa, pb, lower) {
+    if let Some(hit) = bounded_gap(pa, pb, lower) {
         return Some(hit);
     }
     let (poly, other, foot, direction, swap) = match (a, b) {
@@ -620,8 +654,11 @@ fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
         .edge_normals(foot, direction)
         .map(support)
         .fold(lower, f64::max);
-    let hit = certify(pa, pb, lower);
-    if hit.is_some() || !matches!(other, Shape::Frustum(_)) {
+    let hit = bounded_gap(pa, pb, lower);
+    let Shape::Frustum(wall) = other else {
+        return hit;
+    };
+    if hit.is_some() {
         return hit;
     }
     // Near a rim, alternating projections can creep along an edge.
@@ -630,18 +667,30 @@ fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
         let (p, q) = edge_pair(start, end, other);
         let (x, y) = if swap { (q, p) } else { (p, q) };
         let axis = end - start;
+        let facing = |n: Vec3| if swap { -n } else { n };
+        let normals = edge_wall_normals(axis, wall);
         let directions = [
             unit(x - y),
             unit(axis.cross(x - y).cross(axis)),
-            other.wall_normal(q).map(|n| if swap { -n } else { n }),
+            other.wall_normal(q).map(facing),
         ];
         lower = directions
             .into_iter()
             .flatten()
+            .chain(normals.into_iter().flatten().map(facing))
             .map(support)
             .fold(lower, f64::max);
-        if let Some(hit) = certify(x, y, lower) {
+        if let Some(hit) = bounded_gap(x, y, lower) {
             return Some(hit);
+        }
+        for n in normals.into_iter().flatten() {
+            if let Some(p) = edge_wall_point(start, axis, wall, n) {
+                let q = other.nearest(p);
+                let (x, y) = if swap { (q, p) } else { (p, q) };
+                if let Some(hit) = bounded_gap(x, y, lower) {
+                    return Some(hit);
+                }
+            }
         }
     }
     None

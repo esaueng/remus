@@ -622,7 +622,7 @@ fn tilted_cavities_and_unequal_rims_keep_the_general_route() {
     .unwrap();
     for (first, second) in [(a, b), (b, a)] {
         let hit = material_distance(&t, first, second).unwrap();
-        assert!((hit.distance - 2.5).abs() < 1e-8, "{hit:?}");
+        assert!((hit.distance - 2.5).abs() < 1e-8);
     }
 
     // A rod inside another's cavity is never measured to the outer wall.

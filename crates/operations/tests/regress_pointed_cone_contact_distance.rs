@@ -610,3 +610,51 @@ fn tilted_rim_beside_a_long_edge() {
         }
     }
 }
+
+// At two fifths of the ruling, the wall and the box edge have opposite
+// supporting normals. The facing points are exactly `gap` apart. Tilting
+// the ruling about the gap preserves this even when the squared distance
+// varies too little along the edge to locate the pair by subtraction.
+#[test]
+fn nearly_parallel_ruling_beside_a_long_edge() {
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let u = Vec3::new(q, q, 0.);
+    let turn = Mat4::rotation_z(0.1) * Mat4::rotation_y(-1.1) * Mat4::rotation_x(0.4);
+    let block = Body {
+        frame: frame([0.; 3], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]),
+        shape: Shape::Box([2., 1., 10.]),
+    };
+    let (radius, height) = (0.5_f64, 4.);
+    for top in [radius, 0.5 * radius, 0.] {
+        let (s, c) = (radius - top).atan2(height).sin_cos();
+        for tilt in [1e-6_f64, 1e-4, 0., 0.1] {
+            let ruling = Vec3::new(-q * tilt.sin(), q * tilt.sin(), tilt.cos());
+            let z = ruling * c - u * s;
+            let x = -(u * c + ruling * s);
+            for gap in [0.001, 1e-5] {
+                let rho = radius + (top - radius) * 0.4;
+                let wall = Body {
+                    frame: Frame {
+                        origin: Point3::new(2., 1., 5.) + u * gap - x * rho - z * (height * 0.4),
+                        x,
+                        y: z.cross(x),
+                        z,
+                    },
+                    shape: Shape::Cone(radius, top, height),
+                };
+                for rotation in [Mat4::identity(), turn] {
+                    let scene = (1., rotation, Vec3::new(0., 0., 0.));
+                    check(
+                        block.scaled(&scene),
+                        wall.scaled(&scene),
+                        gap,
+                        1e-12,
+                        &format!(
+                            "wall tilt {tilt}, upper radius {top}, gap {gap}, turn {rotation:?}"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
