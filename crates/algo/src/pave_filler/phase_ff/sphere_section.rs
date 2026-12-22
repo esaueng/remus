@@ -71,6 +71,103 @@ pub(super) fn oblique(
     })
 }
 
+/// A ball scooped out of planar stock can open through one wall. Its
+/// two reversed patches each have the shared equator and part of the
+/// opening as their outer wire. A second circle wholly behind that wall
+/// and clear of the equator belongs to only one of them. Keep the
+/// ordinary splitter in charge of parallel bands and crossing sections.
+pub(super) fn opened_cavity(
+    topo: &Topology,
+    faces: &[FaceId],
+    sphere: &SphericalSurface,
+    section: &Circle3D,
+    tol: Tolerance,
+) -> Option<()> {
+    let mut opening = None;
+    let mut patches = Vec::new();
+    let origin = Point3::new(0., 0., 0.);
+    for &id in faces {
+        let face = topo.face(id).ok()?;
+        match face.surface() {
+            FaceSurface::Sphere(s)
+                if face.is_reversed()
+                    && face.inner_wires().is_empty()
+                    && s.center() == sphere.center()
+                    && s.radius().to_bits() == sphere.radius().to_bits() =>
+            {
+                patches.push(face);
+            }
+            FaceSurface::Plane { normal, d } => {
+                let inward = -face.effective_plane_normal()?;
+                let height = (sphere.center() - origin).dot(inward)
+                    + if face.is_reversed() { -*d } else { *d };
+                if height > sphere.radius() + tol.linear {
+                    continue;
+                }
+                let sine = normal.cross(section.normal()).length();
+                if opening.is_some()
+                    || height <= tol.linear
+                    || height >= sphere.radius() - tol.linear
+                    || sine <= tol.angular
+                    || height + (section.center() - sphere.center()).dot(inward)
+                        <= section.radius() * sine + tol.linear
+                {
+                    return None;
+                }
+                opening = Some((inward, height));
+            }
+            FaceSurface::Sphere(_)
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Torus(_)
+            | FaceSurface::Nurbs(_) => return None,
+        }
+    }
+    let (inward, height) = opening?;
+    let [first, second] = patches.as_slice() else {
+        return None;
+    };
+    let mut seam = None;
+    let mut turn = 0.;
+    for face in [first, second] {
+        let mut equator = None;
+        let mut rim = false;
+        for oe in topo.wire(face.outer_wire()).ok()?.edges() {
+            let edge = topo.edge(oe.edge()).ok()?;
+            let EdgeCurve::Circle(c) = edge.curve() else {
+                return None;
+            };
+            let centre = c.center() - sphere.center();
+            if centre.length() <= tol.linear && (c.radius() - sphere.radius()).abs() <= tol.linear {
+                let sine = c.normal().cross(section.normal()).length();
+                if equator.is_some()
+                    || sine <= tol.angular
+                    || (section.center() - c.center()).dot(c.normal()).abs()
+                        <= section.radius() * sine + tol.linear
+                {
+                    return None;
+                }
+                equator = Some(oe.edge());
+            } else if (centre + inward * height).length() <= tol.linear
+                && c.normal().cross(inward).length() <= tol.angular
+                && (c.radius().hypot(height) - sphere.radius()).abs() <= tol.linear
+            {
+                let (a, b) = edge.strict_domain().ok()?;
+                turn += (a - b).abs();
+                rim = true;
+            } else {
+                return None;
+            }
+        }
+        let shared = equator?;
+        if !rim || seam.is_some_and(|id| id != shared) {
+            return None;
+        }
+        seam = Some(shared);
+    }
+    ((turn - TAU).abs() * sphere.radius() <= tol.linear).then_some(())
+}
+
 /// A section disjoint from every boundary arc is on one side of the trim
 /// for its entire turn. A single decisive trim reading then suffices. This
 /// also works for a wide cap, a face split at a seam, and a face with holes.

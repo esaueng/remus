@@ -1531,6 +1531,10 @@ fn perform_seeded(
                             && (separated_caps
                                 || trimmed.is_some_and(|faces| {
                                     sphere_section::oblique(topo, faces, sphere, circle, tol)
+                                        || sphere_section::opened_cavity(
+                                            topo, faces, sphere, circle, tol,
+                                        )
+                                        .is_some()
                                 }))
                             && sphere_section::outside(topo, fid, sphere, circle, tol)?
                         {
