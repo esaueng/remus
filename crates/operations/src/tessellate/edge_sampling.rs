@@ -772,6 +772,24 @@ pub(super) fn nurbs_runs_end_to_start(
     Ok(flipped < aligned)
 }
 
+/// Whether walking `range`, an edge's stored trim, from its first parameter to
+/// its second goes from the edge's end vertex to its start.
+///
+/// A sub-span is stored from the start vertex to the end one, descending where
+/// the curve runs the other way, so it never does. Only a whole knot domain can
+/// lie under traversal-order vertices (see [`nurbs_runs_end_to_start`]).
+pub(super) fn nurbs_trim_runs_backwards(
+    topo: &Topology,
+    edge: &remus_topology::edge::Edge,
+    nurbs: &remus_math::nurbs::curve::NurbsCurve,
+    range: (f64, f64),
+) -> Result<bool, crate::OperationsError> {
+    if nurbs_is_subspan(range, nurbs.domain()) {
+        return Ok(false);
+    }
+    nurbs_runs_end_to_start(topo, edge, nurbs)
+}
+
 /// Sample a wire into a list of 3D positions, skipping consecutive duplicates.
 pub fn sample_wire_positions(
     topo: &Topology,
@@ -917,8 +935,6 @@ pub fn sample_wire_positions(
                 // Endpoint-trimmed convention: sample only the edge's own
                 // sub-span of the stored curve (see `sample_edge`).
                 let (u0, u1) = crate::authoritative_edge_domain(edge, "NURBS wire sampling")?;
-                let full = nurbs.domain();
-                let is_subspan = (u0 - full.0).abs() > 1e-12 || (u1 - full.1).abs() > 1e-12;
                 let n_spans = nurbs
                     .control_points()
                     .len()
@@ -946,12 +962,8 @@ pub fn sample_wire_positions(
                     sag_n.max(turn_n)
                 }
                 .clamp(8, 4096);
-                let forward = if is_subspan {
-                    // Sub-spans are already endpoint-ordered start→end.
-                    oe.is_forward()
-                } else {
-                    oe.is_forward() != nurbs_runs_end_to_start(topo, edge, nurbs)?
-                };
+                let forward =
+                    oe.is_forward() != nurbs_trim_runs_backwards(topo, edge, nurbs, (u0, u1))?;
                 #[allow(clippy::cast_precision_loss)]
                 sample_curve_into(
                     &|t| nurbs.evaluate(t),

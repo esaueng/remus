@@ -1801,19 +1801,82 @@ fn quadric_face_has_nurbs_trim(topo: &Topology, fid: FaceId) -> bool {
             wire.edges().iter().any(|oe| {
                 topo.edge(oe.edge()).is_ok_and(|edge| {
                     matches!(edge.curve(), EdgeCurve::NurbsCurve(_))
-                        && !nurbs_edge_is_iso_v_parallel(topo, edge, surface)
+                        && !edge_is_iso_v_parallel(topo, edge, surface)
                 })
             })
         })
     })
 }
 
-/// Whether a NURBS edge on a quadric wall runs along one iso-`v` parallel
+/// Whether a cylinder or cone wall without holes, which the closed forms
+/// cannot integrate round its boundary, is not the rectangle
+/// `[u_min, u_max] x [v_min, v_max]` they would fall back to.
+///
+/// [`quadric_face_has_nurbs_trim`] and [`quadric_wall_is_notched_band`] each send a
+/// kind of trimmed wall elsewhere, and one conic or one stepped rim alone is
+/// integrated in closed form. A partial revolve's rims are NURBS arcs, which
+/// the closed forms decline; cut across at an angle, such a wall was read as
+/// its whole rectangle, up to 24 % heavy (#2916).
+///
+/// A rectangle's boundary is rulings and parallels at its two heights. An
+/// unresolvable edge counts as another boundary (fail closed).
+fn quadric_wall_leaves_its_rectangle(topo: &Topology, fid: FaceId, reference: Point3) -> bool {
+    let Ok(face) = topo.face(fid) else {
+        return false;
+    };
+    let surface = face.surface();
+    let closed_form = match surface {
+        FaceSurface::Cylinder(_) => line_circle_cylinder_signed_volume(topo, fid, reference),
+        FaceSurface::Cone(_) => line_circle_cone_signed_volume(topo, fid, reference),
+        FaceSurface::Plane { .. }
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => return false,
+    };
+    if closed_form.is_some() || !face.inner_wires().is_empty() {
+        return false;
+    }
+    let Ok(wire) = topo.wire(face.outer_wire()) else {
+        return false;
+    };
+    let mut heights: Vec<f64> = Vec::new();
+    for oriented in wire.edges() {
+        let Ok(edge) = topo.edge(oriented.edge()) else {
+            return true;
+        };
+        let along_the_chart = match edge.curve() {
+            EdgeCurve::Line => true,
+            EdgeCurve::Circle(_) | EdgeCurve::NurbsCurve(_) => {
+                edge_is_iso_v_parallel(topo, edge, surface)
+            }
+            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
+        };
+        if !along_the_chart {
+            return true;
+        }
+        for vertex in [edge.start(), edge.end()] {
+            let Some((_, v)) = topo
+                .vertex(vertex)
+                .ok()
+                .and_then(|vertex| surface.project_point(vertex.point()))
+            else {
+                return true;
+            };
+            heights.push(v);
+        }
+    }
+    let lo = heights.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let level = remus_math::tolerance::Tolerance::new().linear * 100.0;
+    heights.iter().any(|&v| (v - lo).min(hi - v) > level)
+}
+
+/// Whether an edge on a quadric wall runs along one iso-`v` parallel
 /// (a coaxial circle or arc) — the same boundary the Circle arm of the
 /// rectangle integrators accepts. Sampled along the edge, not at its
 /// endpoints, so an intersection curve that returns to its start height
 /// still reads as a trim. Unresolvable edges count as trims (fail closed).
-fn nurbs_edge_is_iso_v_parallel(
+fn edge_is_iso_v_parallel(
     topo: &Topology,
     edge: &remus_topology::edge::Edge,
     surface: &FaceSurface,
@@ -3861,9 +3924,8 @@ fn solid_volume_uncached(
     // already declines those faces (see `exact_boundary`). But that gate only
     // guards the exact path — when the direct path below is reached for
     // another reason (here: a reversed torus bore wall), the planes fall back
-    // to their OWN tessellation, whose NURBS-rim sampling walks the raw knot
-    // domain instead of the edge's trim span and drops ~1.5 mm² per face. A
-    // box bored by an oblique torus then reads ~3 % light (fuzz
+    // to their OWN tessellation, whose NURBS rims do not meet their
+    // neighbours'. A box bored by an oblique torus then read ~3 % light (fuzz
     // `modifier_ops`, 2026-09-13/16: 35.27 vs the mesh's 36.41) while the
     // closed whole-solid mesh — shared rim vertices, no per-face sampling —
     // measures it exactly. So when a NURBS face is present, prefer the closed
@@ -3921,9 +3983,16 @@ fn solid_volume_uncached(
         // wall, a NURBS face's own mesh), so the open case takes the exact
         // face integral instead — a countersunk bracket whose floor cap
         // cracked read 28.9 mm³ heavy through the rectangle.
-        if has_nurbs || has_quadric_nurbs_trim || has_non_band_sphere {
+        let reference = remus_check::properties::integration_reference(topo, solid)
+            .unwrap_or(Point3::new(0.0, 0.0, 0.0));
+        let has_trimmed_wall = remus_topology::explorer::solid_faces(topo, solid)?
+            .iter()
+            .any(|&fid| quadric_wall_leaves_its_rectangle(topo, fid, reference));
+        if has_nurbs || has_quadric_nurbs_trim || has_non_band_sphere || has_trimmed_wall {
             let why = if has_quadric_nurbs_trim {
                 "NURBS-trimmed quadric wall"
+            } else if has_trimmed_wall {
+                "quadric wall trimmed short of its rectangle"
             } else if has_nurbs {
                 "NURBS face"
             } else {
@@ -3934,10 +4003,9 @@ fn solid_volume_uncached(
             }
         }
         // Even without a NURBS face on the solid, a NURBS-TRIMMED plane falls
-        // back to its own tessellation below, which samples the raw knot
-        // domain rather than the edge trim (see above). Route those bodies to
-        // the closed mesh too — unless every face integrates in closed form,
-        // in which case no per-face mesh is built at all.
+        // back to its own tessellation below (see above). Route those bodies
+        // to the closed mesh too — unless every face integrates in closed
+        // form, in which case no per-face mesh is built at all.
         // Keep this fallback scoped to the torus-bore failure: on small
         // partial revolves the direct analytic integration is more accurate
         // than the closed mesh even when a planar cap declines this gate.
@@ -3957,9 +4025,8 @@ fn solid_volume_uncached(
                             .is_none_or(|exact| !exact.exact_boundary)
                 })
             })
-            // Open: the direct path's NURBS-rimmed planes would sample their
-            // raw knot domain (~3 % light), so the exact face integral —
-            // or a typed refusal for an unqualified torus trim — instead.
+            // Open: the exact face integral — or a typed refusal for an
+            // unqualified torus trim — instead of the direct path.
             && let Some(volume) = required_closed_mesh_volume(
                 topo,
                 solid,
@@ -4474,6 +4541,18 @@ fn line_circle_cylinder_signed_volume(
     Some(if face.is_reversed() { -volume } else { volume })
 }
 
+/// The middle of a NURBS edge: of the part of its curve the edge uses, which a
+/// boolean may have cut down to a fraction of the whole. The middle of the
+/// whole curve can lie beyond the edge, and widened a wall's angular range by
+/// what had been cut away (#2916).
+fn nurbs_edge_midpoint(
+    edge: &remus_topology::edge::Edge,
+    curve: &remus_math::nurbs::curve::NurbsCurve,
+) -> Point3 {
+    let (t0, t1) = edge.strict_domain().unwrap_or_else(|_| curve.domain());
+    curve.evaluate(f64::midpoint(t0, t1))
+}
+
 fn analytic_cylinder_signed_volume(
     topo: &Topology,
     face_id: FaceId,
@@ -4532,14 +4611,13 @@ fn analytic_cylinder_signed_volume(
                 u_vals.push(u);
             }
             // A revolution-band boundary is a rational NURBS arc, not an
-            // `EdgeCurve::Circle`. Sample its domain midpoint too, or a partial
+            // `EdgeCurve::Circle`. Sample its midpoint too, or a partial
             // (sub-2π) band has only its two endpoint angles, `compute_angular_range`
             // falls back to the full 2π, and the band over-counts (gh #968).
             if !edge.is_closed()
                 && let remus_topology::edge::EdgeCurve::NurbsCurve(nc) = edge.curve()
             {
-                let (t0, t1) = nc.domain();
-                let (u, _) = cyl.project_point(nc.evaluate(f64::midpoint(t0, t1)));
+                let (u, _) = cyl.project_point(nurbs_edge_midpoint(edge, nc));
                 u_vals.push(u);
             }
         }
@@ -5218,8 +5296,7 @@ fn rectangle_cone_signed_volume(
             if !edge.is_closed()
                 && let remus_topology::edge::EdgeCurve::NurbsCurve(nc) = edge.curve()
             {
-                let (t0, t1) = nc.domain();
-                let (u, v) = cone.project_point(nc.evaluate(f64::midpoint(t0, t1)));
+                let (u, v) = cone.project_point(nurbs_edge_midpoint(edge, nc));
                 if v.abs() > 1e-9 {
                     u_vals.push(u);
                 }
@@ -5539,8 +5616,7 @@ fn analytic_torus_signed_volume(
                         Some(circle_edge_midpoint(edge, circle, sv, ev))
                     }
                     remus_topology::edge::EdgeCurve::NurbsCurve(nc) => {
-                        let (t0, t1) = nc.domain();
-                        Some(nc.evaluate(f64::midpoint(t0, t1)))
+                        Some(nurbs_edge_midpoint(edge, nc))
                     }
                     // Only circle and swept-circle NURBS rims widen the
                     // angular range here. Straight lines and conic arcs add
@@ -6055,6 +6131,26 @@ fn planar_face_area_is_consistent(
     face_mesh_area_agrees(topo, face_id, area, probe, budget)
 }
 
+/// Whether some planar face's own tessellation covers another area than its
+/// lines and arcs enclose (see [`planar_face_area_is_consistent`]).
+fn has_mismeshed_flat_face(
+    topo: &Topology,
+    solid: SolidId,
+    deflection: f64,
+) -> Result<bool, crate::OperationsError> {
+    for face in remus_topology::explorer::solid_faces(topo, solid)? {
+        let Some(exact) = planar_face_signed_volume(topo, face)? else {
+            continue;
+        };
+        if exact.exact_boundary
+            && !planar_face_area_is_consistent(topo, face, exact.area, exact.arc_length, deflection)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The mesh half of [`planar_face_area_is_consistent`]: whether the face's
 /// own tessellation at `probe` has an area within `budget` of `area`.
 fn face_mesh_area_agrees(
@@ -6110,6 +6206,22 @@ pub fn volume_from_direct_face_tessellation(
     // Exact whenever the whole boundary integrates in closed form.
     if let Some(v) = exact_analytic_face_volume(topo, solid, deflection, false) {
         return Ok(v);
+    }
+    // A flat face whose own mesh covers another area than its boundary
+    // encloses has loops that do not bound one region: a boolean can cut a
+    // face along a line that crosses a hole and leave the hole whole in
+    // one piece. The sum over the faces still comes out right when each is
+    // integrated round its loops, but not from that piece's mesh, which
+    // read a bored prism 6.8 % heavy (#2916).
+    if has_mismeshed_flat_face(topo, solid, deflection)?
+        && let Some(volume) = required_closed_mesh_volume(
+            topo,
+            solid,
+            deflection,
+            "flat face its own mesh does not cover",
+        )?
+    {
+        return Ok(volume);
     }
 
     // Outer shell plus every cavity shell: a reversed cavity face's signed
