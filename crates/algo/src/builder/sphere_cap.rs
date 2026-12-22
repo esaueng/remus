@@ -21,6 +21,7 @@ use crate::error::AlgoError;
 struct Cap<'a> {
     rim: &'a Circle3D,
     axis: Vec3,
+    plane_offset: f64,
     sphere: &'a SphericalSurface,
 }
 
@@ -71,11 +72,20 @@ fn cap_faces<'a>(topo: &'a Topology, faces: &[FaceId], tol: Tolerance) -> Option
         return None;
     }
     let rim = disc_circle(topo, face, sphere, tol)?;
+    let FaceSurface::Plane { d, .. } = *face.surface() else {
+        return None;
+    };
     let axis = -face.effective_plane_normal()?;
+    let plane_offset = if face.is_reversed() { d } else { -d };
     if axis.cross(rim.normal()).length() > tol.angular {
         return None;
     }
-    Some(Cap { rim, axis, sphere })
+    Some(Cap {
+        rim,
+        axis,
+        plane_offset,
+        sphere,
+    })
 }
 
 fn disc_circle<'a>(
@@ -126,6 +136,31 @@ impl Cap<'_> {
         self.rim.radius().atan2(height)
     }
 
+    // A translated plane and a separately translated rim can disagree
+    // even if the reconstructed angular radius looks exactly tangent.
+    // Recover the stored plane height with product and sum residuals.
+    fn plane_height(&self, c: Point3) -> f64 {
+        let n = self.axis;
+        let (mut h, mut residual) = (self.plane_offset, 0.0);
+        for (x, y) in [(n.x(), c.x()), (n.y(), c.y()), (n.z(), c.z())] {
+            let product = -x * y;
+            let sum = h + product;
+            let part = sum - h;
+            residual += (-x).mul_add(y, -product) + ((h - (sum - part)) + (product - part));
+            h = sum;
+        }
+        h + residual
+    }
+
+    fn contact_height_agrees(&self, round: f64) -> bool {
+        let c = self.sphere.center();
+        let n = self.axis;
+        let height = self.height(n);
+        let budget = round * self.sphere.radius();
+        (self.plane_height(c) - height).abs() <= budget
+            && ((self.rim.center() - c).dot(n) - height).abs() <= budget
+    }
+
     fn height(&self, axis: Vec3) -> f64 {
         let radius = self.sphere.radius();
         let h = (self.rim.center() - self.sphere.center()).dot(axis);
@@ -143,8 +178,10 @@ impl Cap<'_> {
 pub enum CapRelation {
     /// A clear gap between the caps.
     Separate,
-    /// The two rims can touch externally, or lie within the caller's tolerance.
+    /// Two caps of one ball meet at a single external point.
     ExternalContact,
+    /// A near contact that cannot be distinguished from an overlap.
+    UnresolvedContact,
     /// A is strictly inside B, sharing only the spherical carrier.
     AInsideB,
     /// B is strictly inside A, sharing only the spherical carrier.
@@ -243,6 +280,38 @@ fn coincident(a: &SphericalSurface, b: &SphericalSurface, tol: Tolerance) -> boo
     (a.center() - b.center()).length() <= linear && (a.radius() - b.radius()).abs() <= radial
 }
 
+/// A point in both caps must satisfy both inward disc inequalities.
+/// Add them with positive weights proportional to the opposite rim
+/// radius. At tangency this normal points at the contact. If the
+/// resulting plane misses either ball, there is no shared point.
+///
+/// Use the weaker of the stored plane and the entire rim in each
+/// inequality. Charge the world-coordinate dot products, differences,
+/// weighted sum and support norm for rounding, including cancellation
+/// near a remote pivot. No assumption of equal centres is needed.
+fn strict_gap(a: &Cap<'_>, b: &Cap<'_>) -> bool {
+    let (wa, wb) = (b.rim.radius(), a.rim.radius());
+    let normal = a.axis * wa + b.axis * wb;
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let world = |cap: &Cap<'_>| (cap.sphere.center() - origin).length();
+    // Plane heights are compensated and rim offsets are subtracted
+    // before projection. The remaining products and sums are local.
+    // Retain a spacing at placement scale for rounding the stored
+    // coordinates, which the compensated read cannot recover.
+    let local =
+        a.sphere.radius().max(b.sphere.radius()) + (a.sphere.center() - b.sphere.center()).length();
+    let round = f64::EPSILON * (32.0 * local + world(a).max(world(b))) * (wa + wb);
+    [a, b].iter().any(|cap| {
+        let c = cap.sphere.center();
+        let lower = |disc: &Cap<'_>| {
+            let rim = (disc.rim.center() - c).dot(disc.axis)
+                - disc.rim.radius() * disc.axis.cross(disc.rim.normal()).length();
+            rim.min(disc.plane_height(c))
+        };
+        wa * lower(a) + wb * lower(b) > cap.sphere.radius() * normal.length() + round
+    })
+}
+
 fn relation(a: &Cap<'_>, b: &Cap<'_>, tol: Tolerance) -> Option<CapRelation> {
     if !same_ball(a.sphere, b.sphere, tol) {
         return None;
@@ -253,24 +322,30 @@ fn relation(a: &Cap<'_>, b: &Cap<'_>, tol: Tolerance) -> Option<CapRelation> {
     let (alpha, beta) = (a.angle(), b.angle());
     let gap = theta - (alpha + beta);
     let margin = tol.angular.max(tol.linear / radius);
-    // Project B onto A's axis. When theta > beta, the maximum
-    // projection is on B's rim, in the meridian towards A. Either
-    // base plane can prove separation, even for displaced centres.
-    let clears = |first: &Cap<'_>, second: &Cap<'_>| {
-        (first.rim.center() - second.rim.center()).dot(first.axis)
-            > second.rim.radius() * sine + tol.linear
-    };
-    if gap > margin && (clears(a, b) || clears(b, a)) {
-        return Some(CapRelation::Separate);
-    }
-    if !coincident(a.sphere, b.sphere, tol) {
-        return None;
-    }
     let round = (16.0 * f64::EPSILON)
         .min(tol.angular)
         .min(tol.linear / radius);
-    if gap >= -round && a.sphere.center() == b.sphere.center() {
-        Some(CapRelation::ExternalContact)
+    if gap > round && strict_gap(a, b) {
+        return Some(CapRelation::Separate);
+    }
+    if gap >= -margin {
+        // Complementary caps share an entire disc and must be assembled
+        // along it. They do not have an isolated point of contact.
+        if sine <= tol.angular && a.axis.dot(b.axis) < 0.0 && gap.abs() <= round {
+            return None;
+        }
+        if gap.abs() <= round
+            && a.sphere.center() == b.sphere.center()
+            && coincident(a.sphere, b.sphere, tol)
+            && a.contact_height_agrees(round)
+            && b.contact_height_agrees(round)
+        {
+            return Some(CapRelation::ExternalContact);
+        }
+        return Some(CapRelation::UnresolvedContact);
+    }
+    if !coincident(a.sphere, b.sphere, tol) {
+        None
     } else if theta + alpha + margin < beta {
         Some(CapRelation::AInsideB)
     } else if theta + beta + margin < alpha {
@@ -363,6 +438,71 @@ fn nested_cut(
     }
 }
 
+fn same_cap(got: &Cap<'_>, expected: &Cap<'_>, tol: Tolerance) -> bool {
+    same_ball(got.sphere, expected.sphere, tol)
+        && (got.axis - expected.axis).length() <= tol.angular
+        && (got.rim.center() - expected.rim.center()).length() <= tol.linear
+        && (got.rim.radius() - expected.rim.radius()).abs() <= tol.linear
+}
+
+/// The raw and provenance builders cannot copy operands as the operations
+/// path can. Check the entire set of selected components, including when
+/// the region builder put each in a different solid.
+pub(super) fn verify_external(
+    topo: &Topology,
+    a: SolidId,
+    b: SolidId,
+    solids: &[SolidId],
+    op: crate::bop::BooleanOp,
+    tol: Tolerance,
+) -> Result<(), AlgoError> {
+    use crate::bop::BooleanOp;
+    let (Some(left), Some(right)) = (cap(topo, a, tol), cap(topo, b, tol)) else {
+        return Ok(());
+    };
+    match relation(&left, &right, tol) {
+        Some(CapRelation::UnresolvedContact) => {
+            return Err(AlgoError::FaceSplitFailed(
+                "unresolved spherical cap contact".into(),
+            ));
+        }
+        Some(CapRelation::ExternalContact) if op == BooleanOp::Fuse => {
+            return Err(AlgoError::FaceSplitFailed(
+                "spherical caps meet at one point".into(),
+            ));
+        }
+        Some(CapRelation::Separate | CapRelation::ExternalContact) => {}
+        _ => return Ok(()),
+    }
+    let mut need_left = op != BooleanOp::Intersect;
+    let mut need_right = op == BooleanOp::Fuse;
+    for &solid in solids {
+        if topo.is_empty_solid(solid) {
+            continue;
+        }
+        let pieces = components(topo, solid, tol).ok_or_else(|| {
+            AlgoError::FaceSplitFailed("spherical cap assembly lost its closed components".into())
+        })?;
+        for piece in pieces {
+            if need_left && same_cap(&piece, &left, tol) {
+                need_left = false;
+            } else if need_right && same_cap(&piece, &right, tol) {
+                need_right = false;
+            } else {
+                return Err(AlgoError::FaceSplitFailed(
+                    "unexpected spherical cap component".into(),
+                ));
+            }
+        }
+    }
+    if need_left || need_right {
+        return Err(AlgoError::FaceSplitFailed(
+            "missing spherical cap component".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn verify_nested(
     topo: &Topology,
     a: SolidId,
@@ -398,10 +538,7 @@ pub(super) fn verify_nested(
                 let [got] = pieces.as_slice() else {
                     return false;
                 };
-                same_ball(got.sphere, expected.sphere, tol)
-                    && (got.axis - expected.axis).length() <= tol.angular
-                    && (got.rim.center() - expected.rim.center()).length() <= tol.linear
-                    && (got.rim.radius() - expected.rim.radius()).abs() <= tol.linear
+                same_cap(got, expected, tol)
             })
         }
     };

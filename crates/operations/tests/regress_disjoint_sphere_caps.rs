@@ -185,6 +185,12 @@ fn judge(
         }
         Err(e) => return (Verdict::Wrong, format!("unexpected error {e:?}"), None),
     };
+    if !remus_operations::validate::validate_solid(topo, solid)
+        .unwrap()
+        .is_valid()
+    {
+        return (Verdict::Wrong, "invalid complete solid".into(), None);
+    }
     let faces = solid_faces(topo, solid).unwrap();
     let planes = faces
         .iter()
@@ -1659,5 +1665,245 @@ fn oblique_hole_in_a_wide_cap_is_exact_or_refused() {
             assert!((mass_properties(&topo, solid).unwrap().mass - want).abs() < 1e-8);
         }
         Err(e) => panic!("{e}"),
+    }
+}
+
+/// Plane angle sums just below the axis separation used to enter the
+/// general splitter. A rotated blank could gain a hole or lose a whole
+/// component. Exercise both a common centre and a turned, translated cap.
+#[test]
+fn near_contact_keeps_both_caps() {
+    use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+    for (id, [alpha, beta], [x, y, z], [tl, ph, spin], [u, v, w]) in [
+        (
+            9,
+            [1.299_337_281_736_209_7, 0.912_279_003_980_340_3],
+            [0.0, 0.0, 0.0],
+            [
+                1.515_706_147_821_915_8,
+                5.815_912_771_218_138,
+                2.326_679_368_066_408_4,
+            ],
+            [
+                2.846_710_919_029_663_8,
+                2.093_429_129_952_706_4,
+                1.794_760_074_139_537_8,
+            ],
+        ),
+        (
+            111,
+            [1.062_994_010_054_546_5, 0.800_632_951_180_689_8],
+            [0.0, 0.0, 0.0],
+            [
+                1.258_019_301_801_838_6,
+                0.623_225_710_188_307_6,
+                1.374_965_960_741_982_4,
+            ],
+            [
+                1.056_733_683_929_437_2,
+                1.747_312_094_503_129_7,
+                1.186_521_183_299_419_8,
+            ],
+        ),
+        (
+            0,
+            [0.436_140_410_468_585_4, 1.140_352_216_311_482_8],
+            [
+                4.518_987_301_864_975,
+                -17.085_330_529_128_587,
+                -11.342_435_648_740_604,
+            ],
+            [
+                1.908_666_947_182_943_4,
+                0.810_875_151_486_903_5,
+                2.610_667_928_690_014_5,
+            ],
+            [
+                2.946_374_730_368_672_7,
+                2.665_588_204_958_148_7,
+                4.190_616_872_408_081,
+            ],
+        ),
+        (
+            10,
+            [0.897_464_812_797_872_4, 0.852_656_781_589_837_8],
+            [
+                18.336_842_685_062_592,
+                -16.373_224_146_704_324,
+                -0.687_672_779_959_545,
+            ],
+            [
+                1.674_371_587_220_151_4,
+                5.681_210_980_026_084,
+                0.757_579_616_342_936_2,
+            ],
+            [
+                0.405_450_996_934_268_8,
+                2.646_704_945_019_899,
+                3.364_022_882_147_375,
+            ],
+        ),
+    ] {
+        for (radius, gap) in [(1.0, 1e-8), (0.01, 1e-6), (100.0, 1e-9)] {
+            let mut topo = Topology::new();
+            let at = Placement {
+                radius,
+                frame: Mat4::rotation_z(u) * Mat4::rotation_y(v) * Mat4::rotation_z(w),
+                ..placements()[0].1
+            };
+            let theta = alpha + beta + gap;
+            let a = box_cap(&mut topo, at, (tl, ph), alpha).unwrap();
+            let b = box_cap(&mut topo, at, (tl + theta - spin, 0.), beta).unwrap();
+            let t = Mat4::translation(x, y, z);
+            for s in [a, b] {
+                transform_solid(&mut topo, s, &t).unwrap();
+            }
+            transform_solid(
+                &mut topo,
+                b,
+                &(t * Mat4::rotation_z(ph)
+                    * Mat4::rotation_y(spin)
+                    * Mat4::translation(-x, -y, -z)),
+            )
+            .unwrap();
+            let centre = Point3::new(x, y, z);
+            let probe = |angle: f64, axis| {
+                centre + direction(tilt(axis, ph)) * (radius * (1. + angle.cos()) * 0.5)
+            };
+            let pa = probe(alpha, tl);
+            let pb = probe(beta, tl + theta);
+            let va = cap_volume(radius, alpha);
+            let vb = cap_volume(radius, beta);
+            // Provenance routes assemble the selected faces themselves.
+            // They may refuse incomplete lineage, never return just A.
+            if radius > 0.5 && radius < 2.0 {
+                use remus_operations::boolean::{boolean_regions, boolean_with_entity_evolution};
+                let regions = boolean_regions(&mut topo, BooleanOp::Fuse, a, b);
+                if let Ok(regions) = regions {
+                    assert_eq!(regions.regions.len(), 2);
+                    let total: f64 = regions
+                        .regions
+                        .iter()
+                        .map(|r| mass_properties(&topo, r.solid).unwrap().mass)
+                        .sum();
+                    assert!((total - va - vb).abs() < 1e-7);
+                }
+                if let Ok((solid, _)) =
+                    boolean_with_entity_evolution(&mut topo, BooleanOp::Fuse, a, b)
+                {
+                    assert!(
+                        remus_operations::validate::validate_solid(&topo, solid)
+                            .unwrap()
+                            .is_valid()
+                    );
+                    assert!((mass_properties(&topo, solid).unwrap().mass - va - vb).abs() < 1e-7);
+                }
+            }
+            for (op, p, q, want, inside) in [
+                (BooleanOp::Fuse, a, b, va + vb, [true, true]),
+                (BooleanOp::Cut, a, b, va, [true, false]),
+                (BooleanOp::Cut, b, a, vb, [false, true]),
+                (BooleanOp::Intersect, a, b, 0., [false, false]),
+            ] {
+                let result = match boolean(&mut topo, op, p, q) {
+                    // The two pieces in 111 can each be valid while their
+                    // combined shell fails the whole-solid overlap check.
+                    // Never accept that union based on its correct mass.
+                    Err(OperationsError::ExactOnlyUnattainable { .. })
+                        if id == 111 && op == BooleanOp::Fuse =>
+                    {
+                        continue;
+                    }
+                    Ok(solid) => solid,
+                    Err(e) => panic!("case {id} r{radius} {op:?}: {e:?}"),
+                };
+                if want == 0. {
+                    assert!(topo.is_empty_solid(result));
+                    continue;
+                }
+                let mass = mass_properties(&topo, result).unwrap().mass;
+                assert!(
+                    (mass - want).abs() < 1e-7 * radius.powi(3),
+                    "case {id} r{radius} {op:?}: {mass} vs {want}"
+                );
+                assert!(
+                    remus_operations::validate::validate_solid(&topo, result)
+                        .unwrap()
+                        .is_valid()
+                );
+                for (point, present) in [pa, pb].into_iter().zip(inside) {
+                    assert_eq!(
+                        classify_point(&topo, result, point, &ClassifyOptions::default()).unwrap(),
+                        if present {
+                            PointClassification::Inside
+                        } else {
+                            PointClassification::Outside
+                        },
+                        "case {id} r{radius} {op:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A true point pinch requires the touching policy. Translating one
+/// carrier towards the other makes a lens, even though the original
+/// angular gap is positive and the centres are within linear tolerance.
+#[test]
+fn point_contact_obeys_policy_and_a_shift_can_close_the_gap() {
+    use remus_math::context::{FallbackPolicy, OperationContext};
+    use remus_operations::boolean::{BooleanQuality, boolean_with_context};
+    let at = placements()[0].1;
+    let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    let mut topo = Topology::new();
+    let a = dome(&mut topo, at, (0., 0.), 0.8, 2.1);
+    let b = dome(&mut topo, at, (1.7, 0.), 0.9, -2.1);
+    assert!(matches!(
+        boolean(&mut topo, BooleanOp::Fuse, a, b),
+        Err(OperationsError::ExactOnlyUnattainable { .. })
+    ));
+    assert!(matches!(
+        boolean_with_context(&mut topo, BooleanOp::Fuse, a, b, &OperationContext::new()),
+        Err(OperationsError::NonManifoldResult)
+    ));
+    let result = boolean_with_context(
+        &mut topo,
+        BooleanOp::Fuse,
+        a,
+        b,
+        &context.clone().with_touching_results(true),
+    )
+    .unwrap();
+    assert_eq!(result.quality, BooleanQuality::Exact);
+    assert!(
+        remus_operations::validate::validate_solid(&topo, result.solid)
+            .unwrap()
+            .is_valid()
+    );
+    let want = cap_volume(1., 0.8) + cap_volume(1., 0.9);
+    assert!((mass_properties(&topo, result.solid).unwrap().mass - want).abs() < 1e-9);
+
+    let b = dome(&mut topo, at, (1.7 + 1e-8, 0.), 0.9, -2.1);
+    let shift = 5e-8;
+    transform_solid(
+        &mut topo,
+        b,
+        &Mat4::translation(-shift * 0.8_f64.cos(), 0., shift * 0.8_f64.sin()),
+    )
+    .unwrap();
+    for allow in [false, true] {
+        for op in [BooleanOp::Fuse, BooleanOp::Cut, BooleanOp::Intersect] {
+            assert!(matches!(
+                boolean_with_context(
+                    &mut topo,
+                    op,
+                    a,
+                    b,
+                    &context.clone().with_touching_results(allow)
+                ),
+                Err(OperationsError::ExactOnlyUnattainable { .. })
+            ));
+        }
     }
 }

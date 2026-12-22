@@ -327,7 +327,13 @@ fn refuse_tangent_line_contact(
         return Ok(());
     }
     log::warn!("exact boolean result refused: its boundary touches itself at a tangent contact");
-    Err(match context.fallback {
+    Err(tangent_contact_error(context))
+}
+
+fn tangent_contact_error(
+    context: &remus_math::context::OperationContext,
+) -> crate::OperationsError {
+    match context.fallback {
         remus_math::context::FallbackPolicy::ExactOnly => {
             exact_only_refusal("the result touches itself at a tangent contact")
         }
@@ -335,7 +341,7 @@ fn refuse_tangent_line_contact(
         | remus_math::context::FallbackPolicy::ApproximateOnly { .. } => {
             crate::OperationsError::NonManifoldResult
         }
-    })
+    }
 }
 
 /// A failed certificate on an admitted chart cannot be repaired by material
@@ -384,6 +390,15 @@ pub(crate) fn require_exact_boolean_result(
     drops: &remus_algo::gfa::SectionDropScope,
 ) -> Result<(), crate::OperationsError> {
     require_chart_certificates(drops)?;
+    // The history routes assemble rather than copy the caps. Two
+    // complete discs alone do not certify the joined shell's validity.
+    if op == BooleanOp::Fuse
+        && remus_algo::cap_relation(topo, a, b, remus_math::tolerance::Tolerance::new())
+            == Some(remus_algo::CapRelation::Separate)
+        && !crate::validate::validate_solid(topo, result)?.is_valid()
+    {
+        return Err(exact_only_refusal("invalid assembled spherical cap union"));
+    }
     if exact_result_is_acceptable(
         topo,
         op,
@@ -1310,14 +1325,28 @@ fn boolean_with_context_impl(
     let unreached_apex = holds_unreached_cone_apex(topo, a) || holds_unreached_cone_apex(topo, b);
 
     let cap_pair = remus_algo::cap_relation(topo, a, b, tol);
-    // There is no shared material to classify. In particular a seam
-    // on the larger blank must not make a smaller component disappear
-    // from a union. Keep both components, with independent topology.
-    if cap_pair == Some(CapRelation::Separate) {
+    if cap_pair == Some(CapRelation::UnresolvedContact) {
+        return Err(exact_only_refusal(
+            "cannot distinguish cap contact from a thin lens",
+        ));
+    }
+    // There is no shared interior. At a point contact only a union
+    // pinches the result. Preserve the independent topology of both
+    // pieces instead of letting selection drop a cap at a sphere seam.
+    if matches!(
+        cap_pair,
+        Some(CapRelation::Separate | CapRelation::ExternalContact)
+    ) {
         return match op {
             BooleanOp::Cut => crate::copy::copy_solid(topo, a),
             BooleanOp::Intersect => Ok(topo.add_empty_solid()),
             BooleanOp::Fuse => {
+                if cap_pair == Some(CapRelation::ExternalContact) {
+                    if !context.allow_touching_results {
+                        return Err(tangent_contact_error(context));
+                    }
+                    remus_algo::gfa::TouchingResults::note_relaxed();
+                }
                 let left = crate::copy::copy_solid(topo, a)?;
                 let right = crate::copy::copy_solid(topo, b)?;
                 let union = crate::compound_ops::merge_disjoint_solids(topo, &[left, right])?;

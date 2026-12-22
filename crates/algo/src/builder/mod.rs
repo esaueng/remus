@@ -826,6 +826,14 @@ impl Builder {
             &cap_planes,
             &mut self.edge_lineage,
         )?;
+        sphere_cap::verify_external(
+            &self.topo,
+            self.solid_a,
+            self.solid_b,
+            &[solid_id],
+            op,
+            self.tol,
+        )?;
         sphere_cap::verify_nested(
             &self.topo,
             self.solid_a,
@@ -941,6 +949,14 @@ impl Builder {
             &cap_planes,
             &mut self.edge_lineage,
         )?;
+        sphere_cap::verify_external(
+            &self.topo,
+            self.solid_a,
+            self.solid_b,
+            &[solid_id],
+            op,
+            self.tol,
+        )?;
         sphere_cap::verify(&self.topo, &[solid_id], chord, self.tol)?;
         Ok((self.topo, solid_id, origins, self.edge_lineage))
     }
@@ -983,6 +999,14 @@ impl Builder {
             &selected,
             &cap_planes,
             &mut self.edge_lineage,
+        )?;
+        sphere_cap::verify_external(
+            &self.topo,
+            self.solid_a,
+            self.solid_b,
+            &solids,
+            op,
+            self.tol,
         )?;
         sphere_cap::verify(&self.topo, &solids, chord, self.tol)?;
         Ok((self.topo, solids, origins, self.edge_lineage))
