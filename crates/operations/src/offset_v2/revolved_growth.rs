@@ -153,7 +153,7 @@ fn axes(topo: &Topology, faces: &[FaceData], edges: &[EdgeId]) -> Vec<(Point3, V
         if let Ok(edge) = topo.edge(id)
             && let EdgeCurve::Circle(c) = edge.curve()
         {
-            let along = widest.map_or(c.normal(), |(_, along)| along);
+            let along = widest.map_or_else(|| c.normal(), |(_, along)| along);
             if along.cross(c.normal()).length() <= PARALLEL
                 && !out.iter().any(|(p, n, _)| {
                     n.cross(along).length() <= 0.0 && (*p - c.center()).cross(*n).length() <= READ
