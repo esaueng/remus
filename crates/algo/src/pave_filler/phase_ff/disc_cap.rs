@@ -1,6 +1,7 @@
 //! A planar face bounded by one whole circle and nothing else (a disc cap),
 //! read in closed form against a circle lying in its plane, to prove spans
-//! of that circle off the cap.
+//! of that circle off the cap. For a plane against a sphere, first exclude
+//! a disc strictly inside the ball, even if the section has no split points.
 //!
 //! The split-circle writer keeps a span when its midpoint lies in both
 //! faces' boxes. A disc's box holds its corners, so a span from the cap's
@@ -33,6 +34,33 @@ use remus_topology::edge::EdgeCurve;
 use remus_topology::face::FaceId;
 
 use crate::section_tolerance::SectionTolerance;
+
+/// A sphere can cut the plane through a disc without touching the disc.
+/// The section circle may still run through the corners of the disc's box.
+/// By convexity the farthest point is on the rim. Maximise the squared
+/// distance there directly, without constructing the section near a pole.
+pub(super) fn inside_ball(
+    disc: &Circle3D,
+    sphere: &remus_math::surfaces::SphericalSurface,
+    tol: Tolerance,
+) -> bool {
+    let d = disc.center() - sphere.center();
+    let r = disc.radius();
+    let (u, v) = (disc.u_axis(), disc.v_axis());
+    let radial = d.dot(u).hypot(d.dot(v));
+    // The qualified disc frame is orthonormal up to rounding. Bound
+    // |u cos t + v sin t|² using |2 cos t sin t| <= 1.
+    let stretch = u.dot(u).max(v.dot(v)) + u.dot(v).abs();
+    let far = (d.dot(d) + r * r * stretch + 2.0 * r * radial).sqrt();
+    let origin = Point3::new(0., 0., 0.);
+    let scale = (disc.center() - origin).length()
+        + (sphere.center() - origin).length()
+        + r
+        + sphere.radius();
+    let band = SectionTolerance::at(tol.linear, scale).band;
+    // closed_disc allows the rim to sit up to tol.linear off the plane.
+    far + tol.linear + band < sphere.radius()
+}
 
 /// A disc cap against a section circle in its plane, where the circle
 /// crosses the rim transversally or misses the disc by more than the band.
@@ -249,6 +277,30 @@ mod tests {
     fn cap(topo: &mut Topology, forward: bool) -> remus_topology::face::FaceId {
         let wire = circle_wire(topo, &circle((0.0, 0.0), 8.0), forward);
         topo.add_face(Face::new(wire, Vec::new(), plane_at(0.0)))
+    }
+
+    #[test]
+    fn disc_must_clear_the_sphere_even_at_its_farthest_point() {
+        use remus_math::surfaces::SphericalSurface;
+
+        let tol = Tolerance::new();
+        // With the sphere centre four above the plane, its section has
+        // radius three. The farthest rim point lies along the offset.
+        for x in [0.0, 1e6] {
+            let sphere = SphericalSurface::new(Point3::new(x, 0.0, 4.0), 5.0).unwrap();
+            for (radius, inside) in [
+                (1.99, true),
+                (2.0 - tol.linear, false),
+                (2.0, false),
+                (2.0 + tol.linear, false),
+                (2.5, false),
+            ] {
+                let rim = circle((x + 0.6, 0.8), radius);
+                assert_eq!(super::inside_ball(&rim, &sphere, tol), inside);
+            }
+            // The section fits entirely inside the disc.
+            assert!(!super::inside_ball(&circle((x, 0.0), 4.0), &sphere, tol));
+        }
     }
 
     /// A ⌀6 hole centred on the ⌀16 cap's rim. It crosses the rim at

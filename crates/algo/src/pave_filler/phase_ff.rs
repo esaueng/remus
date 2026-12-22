@@ -3885,11 +3885,17 @@ fn restrict_curves_to_faces(
     // the smaller patch in that filter would incorrectly discard narrow but
     // real sections between its fixed sample points.
     let mut sphere_patches = Vec::new();
-    for (fid, surface) in [(fa, surf_a), (fb, surf_b)] {
-        if let FaceSurface::Sphere(sphere) = surface
-            && let Some(normals) = convex_spherical_patch_normals(topo, fid, sphere, tol)?
-        {
-            sphere_patches.push((sphere.center(), normals));
+    for (fid, surface, other) in [(fa, surf_a, fb), (fb, surf_b, fa)] {
+        if let FaceSurface::Sphere(sphere) = surface {
+            if !raw_curves.is_empty()
+                && let Some(disc) = circular_cap_clip::closed_disc(topo, other, tol)
+                && disc_cap::inside_ball(&disc, sphere, tol)
+            {
+                return Ok(Vec::new());
+            }
+            if let Some(normals) = convex_spherical_patch_normals(topo, fid, sphere, tol)? {
+                sphere_patches.push((sphere.center(), normals));
+            }
         }
     }
     let raw_curves: Vec<_> = raw_curves
