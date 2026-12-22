@@ -1330,3 +1330,153 @@ fn a_pocket_must_clear_the_fitted_patch_between_samples() {
         }
     }
 }
+
+/// Edges in the developed wall are straight. Fit just the helices,
+/// optionally storing them with decreasing parameters.
+fn fitted_quad(
+    t: &mut Topology,
+    s: &CylindricalSurface,
+    corners: [(f64, f64); 4],
+    tolerance: f64,
+    reverse: bool,
+) -> remus_topology::wire::WireId {
+    let ids = corners.map(|(u, v)| t.add_vertex(Vertex::new(s.evaluate(u, v), TOL)));
+    let mut edges = Vec::new();
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        let (a, b) = (ids[i], ids[j]);
+        let (u, v) = corners[i];
+        let du = corners[j].0 - u;
+        let dv = corners[j].1 - v;
+        let mut edge = Edge::new(a, b, EdgeCurve::Line);
+        if du != 0. && dv == 0. {
+            let ring =
+                Circle3D::new_with_ref(s.origin() + s.axis() * v, s.axis(), s.radius(), s.x_axis())
+                    .unwrap();
+            edge.set_curve(EdgeCurve::Circle(ring));
+            edge.set_trim(Some((u, u + du)));
+        } else if du != 0. {
+            let curve = remus_math::nurbs::hermite_fit::fit_cubic_hermite(
+                |x| {
+                    let angle = u + x * du.signum();
+                    let tangent = s.y_axis() * angle.cos() - s.x_axis() * angle.sin();
+                    (
+                        s.evaluate(angle, v + x * dv / du.abs()),
+                        tangent * (s.radius() * du.signum()) + s.axis() * (dv / du.abs()),
+                    )
+                },
+                0.,
+                du.abs(),
+                s.radius(),
+                tolerance,
+                4000,
+            )
+            .unwrap()
+            .curve;
+            edge.set_curve(EdgeCurve::NurbsCurve(if reverse {
+                curve.reversed()
+            } else {
+                curve
+            }));
+            edge.set_trim(Some(if reverse {
+                (du.abs(), 0.)
+            } else {
+                (0., du.abs())
+            }));
+        }
+        edges.push(OrientedEdge::new(t.add_edge(edge), true));
+    }
+    t.add_wire(Wire::new(edges, true).unwrap())
+}
+
+#[test]
+fn separated_helical_slots_keep_their_containment_witness() {
+    for (start, reverse) in [(0.05, false), (0.0537, true)] {
+        let s = if reverse {
+            CylindricalSurface::new(Point3::new(1., 2., 3.), Vec3::new(1., 2., 3.), R).unwrap()
+        } else {
+            cylinder()
+        };
+        let mut t = Topology::new();
+        let outer = uv_rect_wire(&mut t, &s, (-0.2, 3.2), (0., 20.), true);
+        let mut slots: Vec<_> = (0..4)
+            .map(|i| {
+                let u = start + 0.4 * f64::from(i);
+                fitted_quad(
+                    &mut t,
+                    &s,
+                    [(u, 2.), (u + 1., 12.), (u + 1.2, 12.), (u + 0.2, 2.)],
+                    1e-4,
+                    reverse,
+                )
+            })
+            .collect();
+        for i in 0..12 {
+            let v = 12.5 + 7. * f64::from(i) / 12.;
+            slots.push(uv_rect_wire(
+                &mut t,
+                &s,
+                (1., 2.),
+                (v, v + 3.5 / 12.),
+                false,
+            ));
+        }
+        let f = t.add_face(Face::new(outer, slots, FaceSurface::Cylinder(s)));
+        t.face_mut(f).unwrap().set_reversed(reverse);
+        let area = R * (3.4 * 20. - 4. * 0.2 * 10. - 3.5);
+        let reading = integrate_face(&t, f, 8).unwrap();
+        assert_close(
+            integrate_face_area(&t, f, 8).unwrap(),
+            area,
+            area,
+            "slotted wall",
+        );
+        assert_close(reading.area, area, area, "slotted wall moments");
+        let sign = if reverse { -1. } else { 1. };
+        assert_close(
+            reading.volume,
+            sign * area * R / 3.,
+            area,
+            "slotted wall flux",
+        );
+    }
+}
+
+#[test]
+fn parallel_fitted_trims_must_clear_each_other() {
+    let s = cylinder();
+    for gap in [0.001, -0.001] {
+        let mut t = Topology::new();
+        // Both upper edges have slope 20. The pocket is inside only
+        // for a positive gap along the entire common angular interval.
+        let outer = fitted_quad(
+            &mut t,
+            &s,
+            [(-1.5, 0.), (1.5, 0.), (1.5, 70.), (-1.5, 10.)],
+            1e-6,
+            false,
+        );
+        let hole = fitted_quad(
+            &mut t,
+            &s,
+            [(-1., 9.), (-1., 20. - gap), (1., 60. - gap), (1., 9.)],
+            1e-6,
+            true,
+        );
+        let mut holes = vec![hole];
+        for i in 0..17 {
+            let v = 0.2 + 0.5 * f64::from(i);
+            holes.push(uv_rect_wire(&mut t, &s, (-0.5, 0.5), (v, v + 0.25), false));
+        }
+        let f = t.add_face(Face::new(outer, holes, FaceSurface::Cylinder(s.clone())));
+        let area = integrate_face_area(&t, f, 8);
+        let reading = integrate_face(&t, f, 8);
+        if gap > 0. {
+            let want = R * (3. * 40. - 2. * (31. - gap) - 17. * 0.25);
+            assert_close(area.unwrap(), want, want, "parallel trims");
+            assert_close(reading.unwrap().area, want, want, "parallel trim moments");
+        } else {
+            assert!(area.is_err() && reading.is_err());
+        }
+    }
+}

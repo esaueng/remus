@@ -96,6 +96,7 @@ impl<'a> Span<'a> {
         let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
         let mut angles = [0.; MAX_DEGREE + 1];
         let mut pad = 0_f64;
+        let mut bezier = [Vec3::new(0., 0., 0.); MAX_DEGREE + 1];
         for j in 0..=p {
             let mut work = poles;
             for level in 1..=p {
@@ -117,6 +118,7 @@ impl<'a> Span<'a> {
             if !radius.is_finite() || !q.z().is_finite() || radius <= noise {
                 return None;
             }
+            bezier[j] = q;
             pad = pad.max(PI * noise / radius);
             let angle = q.y().atan2(q.x());
             angles[j] = angle - TAU * super::super::unwrap_turns(angle - angles[0]);
@@ -132,7 +134,7 @@ impl<'a> Span<'a> {
         if half >= FRAC_PI_2 || !(high - low).is_finite() {
             return None;
         }
-        Some(Piece {
+        let mut piece = Piece {
             mid,
             half,
             core: (angles[p] - angles[0]).abs() * 0.5 - pad,
@@ -140,42 +142,76 @@ impl<'a> Span<'a> {
             error: (high - low) * 0.5 + noise,
             g: Vec3::new(0., 0., 0.),
             span: Some(self),
-        })
+        };
+        // Preserve the original slab test. Only a split requested by
+        // overlapping enclosures needs the tighter, sloping bound.
+        if self.depth > 0 {
+            piece.tighten(&bezier[..=p], s, noise);
+        }
+        Some(piece)
     }
-}
 
-impl Piece<'_> {
-    /// Only overlapping enclosures need refinement. Split the larger
-    /// fitted piece, requiring both children to clear the other boundary.
-    pub(super) fn separate(
-        &self,
-        other: &Self,
+    /// Partition the same stored parameter interval, charging each
+    /// new enclosure to the single face allowance.
+    pub(super) fn split(
+        pieces: &mut Vec<Piece<'a>>,
+        index: usize,
         s: &CylindricalSurface,
         remaining: &mut usize,
     ) -> Option<()> {
-        if self.compare(other, s, &mut None).is_some() {
-            return Some(());
-        }
-        let size = |a: &Self| a.half * s.radius() + a.error;
-        let (a, b) = if other.span.is_some() && (self.span.is_none() || size(other) > size(self)) {
-            (other, self)
-        } else {
-            (self, other)
-        };
-        let span = a.span?;
+        let span = pieces[index].span?;
         let middle = span.lo.midpoint(span.hi);
         if span.depth >= MAX_DEPTH || middle <= span.lo || middle >= span.hi {
             return None;
         }
-        for (lo, hi) in [(span.lo, middle), (middle, span.hi)] {
-            let child = Span {
-                lo,
-                hi,
-                depth: span.depth + 1,
-                ..span
-            };
-            child.bounds(s, remaining)?.separate(b, s, remaining)?;
-        }
+        let child = |lo, hi| Self {
+            lo,
+            hi,
+            depth: span.depth + 1,
+            ..span
+        };
+        pieces[index] = child(span.lo, middle).bounds(s, remaining)?;
+        pieces.push(child(middle, span.hi).bounds(s, remaining)?);
         Some(())
+    }
+}
+
+impl Piece<'_> {
+    /// Enclose height relative to a plane, using the same harmonic
+    /// representation as a conic. Let x be the radial coordinate along
+    /// the tangent at mid. For any slope m, z - m x is affine in the
+    /// local frame and is therefore bounded by its values at the poles.
+    /// Use the secant slope to cancel a common tilt where possible.
+    fn tighten(&mut self, poles: &[Vec3], s: &CylindricalSurface, noise: f64) {
+        let (sin, cos) = self.mid.sin_cos();
+        let x = |q: Vec3| cos * q.y() - sin * q.x();
+        let a = poles[0];
+        let b = poles[poles.len() - 1];
+        let dx = x(b) - x(a);
+        if dx.abs() <= noise {
+            return;
+        }
+        let m = (b.z() - a.z()) / dx;
+        let r = s.radius();
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut drift = 0_f64;
+        for &q in poles {
+            let residual = q.z() - m * x(q);
+            lo = lo.min(residual);
+            hi = hi.max(residual);
+            drift = drift.max((q.x().hypot(q.y()) - r).abs());
+        }
+        // Within the sector, the radius is at most r+drift and
+        // at least (r-drift) cos(half), by projection on its bisector.
+        // Replacing x with r sin(u-mid) thus changes x by at most
+        // (drift + r half²/2) half. Charge the pole and frame error
+        // also after multiplication by the slope.
+        let projection = (drift + 0.5 * r * self.half * self.half) * self.half;
+        let error = (hi - lo) * 0.5 + m.abs() * projection + 8. * noise * (1. + m.abs());
+        if error < self.error && error.is_finite() {
+            self.h = lo.midpoint(hi);
+            self.g = (s.y_axis() * cos - s.x_axis() * sin) * (m * r);
+            self.error = error;
+        }
     }
 }

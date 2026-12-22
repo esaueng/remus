@@ -823,13 +823,21 @@ impl<'a> Outline<'a> {
     /// are on the same side in height or this trial is inconclusive.
     fn encloses(&self, other: &Self, s: &CylindricalSurface) -> Option<bool> {
         use std::f64::consts::TAU;
-        // A split on the other outline may coincide with the midpoint.
-        // Each trial must be strictly inside the guaranteed interval.
+        let fitted = self.pieces.iter().any(|arc| arc.span.is_some());
+        // Bisections can align all the quarter points with knots on
+        // the opposite trim. Also try thirds for fitted pieces. Every
+        // trial uses one fixed source and direction for the whole ray.
         other
             .pieces
             .iter()
             .filter(|p| p.core > 0.)
-            .flat_map(|p| [p.mid, p.mid - 0.5 * p.core, p.mid + 0.5 * p.core].map(|u| (p, u)))
+            .flat_map(|p| {
+                let offsets = [0., -0.5, 0.5, -1. / 3., 1. / 3.];
+                offsets
+                    .into_iter()
+                    .take(if fitted || p.span.is_some() { 5 } else { 3 })
+                    .map(move |offset| (p, p.mid + offset * p.core))
+            })
             .find_map(|(p, u)| {
                 let d = s.normal(u, 0.);
                 let mut inside = false;
@@ -853,16 +861,36 @@ impl<'a> Outline<'a> {
     }
 
     fn disjoint(
-        &self,
-        other: &Self,
+        &mut self,
+        other: &mut Self,
         s: &CylindricalSurface,
         outer: bool,
         remaining: &mut usize,
     ) -> Option<()> {
-        for a in &self.pieces {
-            for b in &other.pieces {
-                a.separate(b, s, remaining)?;
+        // Keep the refined partition of both outlines. A trial ray
+        // through a sloping span needs the same local height bounds
+        // that proved separation, including on the ray's source wire.
+        // A split retains one child at the current index and appends
+        // its sibling. Retry the current pair. Earlier clearances of
+        // the parent hold for both children, so never restart a scan.
+        let mut i = 0;
+        while i < self.pieces.len() {
+            let mut j = 0;
+            while j < other.pieces.len() {
+                let a = &self.pieces[i];
+                let b = &other.pieces[j];
+                if a.compare(b, s, &mut None).is_some() {
+                    j += 1;
+                } else if b.span.is_some()
+                    && (a.span.is_none()
+                        || b.half * s.radius() + b.error > a.half * s.radius() + a.error)
+                {
+                    Span::split(&mut other.pieces, j, s, remaining)?;
+                } else {
+                    Span::split(&mut self.pieces, i, s, remaining)?;
+                }
             }
+            i += 1;
         }
         if self.encloses(other, s)? != outer || (!outer && other.encloses(self, s)?) {
             return None;
@@ -945,7 +973,7 @@ fn section_order(
         )?);
     }
     for &wire in pockets {
-        let pocket = Outline::read(topo, s, wire, outer_turn.is_some(), &mut remaining)?;
+        let mut pocket = Outline::read(topo, s, wire, outer_turn.is_some(), &mut remaining)?;
         let mut inside = outer_turn.is_none();
         for (rim, _) in &rims {
             inside ^= rim.above(&pocket, s)?;
@@ -953,8 +981,13 @@ fn section_order(
         if !inside {
             return None;
         }
-        for (i, other) in patches.iter().enumerate() {
-            other.disjoint(&pocket, s, i == 0 && outer_turn.is_none(), &mut remaining)?;
+        for (i, other) in patches.iter_mut().enumerate() {
+            other.disjoint(
+                &mut pocket,
+                s,
+                i == 0 && outer_turn.is_none(),
+                &mut remaining,
+            )?;
         }
         patches.push(pocket);
     }
