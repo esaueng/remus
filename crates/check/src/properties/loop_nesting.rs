@@ -167,7 +167,8 @@ pub enum NestingUndecided {
     /// Two loops are closer than their enclosures can resolve, yet not
     /// certified to be within their tolerances of each other.
     BelowResolution,
-    /// The face spent its [`nesting_work_limit`].
+    /// The face spent its [`nesting_work_limit`], or more of its loops lie
+    /// over each other than are compared.
     WorkLimit,
 }
 
@@ -204,6 +205,12 @@ pub const NESTING_BASE_WORK: usize = 1 << 23;
 
 /// Work a face may spend per piece it reads.
 pub const NESTING_WORK_PER_PIECE: usize = 1 << 12;
+
+/// Pairs of loops with overlapping boxes a face may have: they are held
+/// together while the nesting is decided. Loops nested in one another all
+/// overlap, so about 2,900 of those reach it; the holes of a plate mostly
+/// overlap nothing but its outline.
+const MAX_OVERLAPPING_PAIRS: usize = 1 << 22;
 
 /// The work a face whose inner wires read as `pieces` pieces may spend.
 #[must_use]
@@ -772,6 +779,9 @@ fn overlapping_pairs(ctx: &mut Ctx, loops: &[Loop]) -> Result<Vec<(usize, usize)
         active.retain(|&j| loops[j].bounds[2] + margin >= x0);
         for &j in &active {
             if boxes_overlap(loops[i].bounds, loops[j].bounds, margin) {
+                if pairs.len() == MAX_OVERLAPPING_PAIRS {
+                    return Err(Fail::Exhausted);
+                }
                 pairs.push((j.min(i), j.max(i)));
             }
         }
