@@ -126,6 +126,37 @@ impl Sector {
         topo.add_face(Face::new(outer, holes, surface))
     }
 
+    /// The closed face with its seam cut in two `near` the apex.
+    fn split_seam_face(&self, topo: &mut Topology, carrier: ConicalSurface, near: f64) -> FaceId {
+        let closed = self.closed_face(topo, carrier);
+        let face = topo.face(closed).unwrap();
+        let (surface, holes) = (face.surface().clone(), face.inner_wires().to_vec());
+        let uses = topo.wire(face.outer_wire()).unwrap().edges().to_vec();
+        let count = |edge| uses.iter().filter(|used| used.edge() == edge).count();
+        let seam = uses.iter().map(OrientedEdge::edge).find(|&e| count(e) == 2);
+        let seam = topo.edge(seam.unwrap()).unwrap();
+        let (apex, foot) = (seam.start(), seam.end());
+        let [top, base] = [apex, foot].map(|v| topo.vertex(v).unwrap().point());
+        let cut = top + (base - top) * (near / (base - top).length());
+        let cut = topo.add_vertex(Vertex::new(cut, 1e-7));
+        let halves = [(apex, cut), (cut, foot)]
+            .map(|(from, to)| topo.add_edge(Edge::new(from, to, EdgeCurve::Line)));
+        let mut split = Vec::new();
+        for used in &uses {
+            if count(used.edge()) == 1 {
+                split.push(*used);
+            } else {
+                let mut both = halves.map(|half| OrientedEdge::new(half, used.is_forward()));
+                if !used.is_forward() {
+                    both.reverse();
+                }
+                split.extend(both);
+            }
+        }
+        let outer = topo.add_wire(Wire::new(split, true).unwrap());
+        topo.add_face(Face::new(outer, holes, surface))
+    }
+
     fn face(&self, topo: &mut Topology, carrier: ConicalSurface) -> FaceId {
         let at = |topo: &mut Topology, phi: f64, s: f64| {
             let point = self.band((0.0, s), (0.0, 0.0)).point(phi, s);
@@ -373,6 +404,29 @@ fn a_whole_turn_with_a_stepped_rim_reads_its_own_outline() {
                 let label = format!("{rim:?} from {from}, nappe {sigma}, scale {scale}");
                 assert_built_reads(&label, &sector, 1e-9, &Sector::closed_face);
             }
+        }
+    }
+}
+
+/// The same wall with its seam cut in two within the tolerance of the apex:
+/// the short piece is all there, and the wall is still read by its own outline
+/// (review of #2927: a cut 5e-8 from the apex read as the whole cone).
+#[test]
+fn a_seam_cut_beside_the_apex_leaves_the_outline_alone() {
+    for sigma in [1.0, -1.0] {
+        for near in [1e-8, 5e-8, 9e-8, 2e-7, 0.3] {
+            let sector = Sector {
+                apex: Point3::new(2.0, -3.0, 1.0),
+                a: 0.6,
+                sigma,
+                from: 0.3,
+                rim: vec![(1.0, 2.5), (1.4, 1.0), (TAU - 2.4, 2.5)],
+                hole: None,
+            };
+            let label = format!("cut {near:e} from the apex, nappe {sigma}");
+            assert_built_reads(&label, &sector, 1e-9, &|sector, topo, carrier| {
+                sector.split_seam_face(topo, carrier, near)
+            });
         }
     }
 }

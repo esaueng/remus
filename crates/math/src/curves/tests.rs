@@ -168,6 +168,17 @@ fn circle_intersect_segment_ending_on_the_circle_whichever_side_rounding_puts_it
         assert_eq!(unit.intersect_segment(foot, top, 1e-7).len(), hits);
         assert_eq!(unit.intersect_segment(top, foot, 1e-7).len(), hits);
     }
+    // A short one that stays 1.03e-7 away, and one so shallow that it meets
+    // the plane 8e-6 past an end 8.9e-8 from the circle (reviews of #2927).
+    let at = |z: f64, out: f64| Point3::new(1.0 + out, 0.0, z);
+    let far = Point3::new(1.0 + 4e-8, 100.0, 1.0);
+    for (start, end, hits) in [
+        (at(5e-8, 9e-8), at(1.6e-7, 9e-8), 0),
+        (at(8e-8, 4e-8), far, 1),
+    ] {
+        assert_eq!(unit.intersect_segment(start, end, 1e-7).len(), hits);
+        assert_eq!(unit.intersect_segment(end, start, 1e-7).len(), hits);
+    }
     // One that ends clear of the plane does not reach the circle.
     for lift in [2e-7, 1e-3] {
         let foot = Point3::new(0.0, 6.0, lift);

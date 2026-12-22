@@ -81,24 +81,20 @@ pub(super) fn parallel_section(
     }])
 }
 
-/// How deep a plane through the apex may cut into the cone's far rim, as a
-/// fraction of the rim's radius, and still count as touching the cone along
-/// one ruling: the band `plane_cylinder_parallel_lines` reads a tangent plane
-/// of a cylinder by. Never deeper than the linear tolerance, whatever the
-/// size of the cone.
-const TANGENT_BAND: f64 = 1e-9;
-
 /// The section of a cone by a plane through its apex: the two rulings the
 /// plane holds, from the apex out to `v_max`. Empty where the plane meets the
-/// cone at the apex alone or touches it along one ruling, neither of which
-/// splits a face.
+/// cone at the apex alone or touches it along one ruling, to the rounding of
+/// its numbers, neither of which splits a face.
 ///
 /// `None` where the plane misses the apex by more than `tol`, as the apex
 /// vertex is not on the plane for the earlier phases either; where it passes
 /// nearer, but what it really cuts strays from this reading by more than
 /// `tol` (8e-8 off the apex of a cone 5e-5 high and 6 in radius, it cuts a
-/// circle of radius 1e-2); and for a face whose generator interval `band`
-/// reaches below the apex, which the ruling splitter leaves alone.
+/// circle of radius 1e-2); where it cuts into the cone's far rim by more than
+/// rounding but less than `tol` and a billionth of the rim's radius, where the
+/// rulings it holds are far apart by then (1e-9 into a rim of 6 they end 2e-4
+/// apart); and for a face whose generator interval `band` reaches below the
+/// apex, which the ruling splitter leaves alone.
 ///
 /// A generator `g(u) = a sin α + cos α (x cos u + y sin u)` lies in the plane
 /// where `n · g(u) = 0`, that is `|p| cos(u − φ) = −(n · a) tan α` with `p`
@@ -141,12 +137,13 @@ pub(super) fn section_through_apex(
     // The plane passes `ratio` of the rim's radius from the axis there, give
     // or take its own offset, and as much nearer the apex.
     let rim = v_max * c;
-    let touch = TANGENT_BAND.min(tol / rim) * rim;
     let dip = rim * (1.0 - ratio.abs());
-    if dip.max(0.0) + offset.abs() / across <= touch || (dip < 0.0 && reach <= tol) {
+    let size = (apex - Point3::new(0.0, 0.0, 0.0)).length() + v_max;
+    let touches = dip.max(0.0) + offset.abs() / across <= 16.0 * f64::EPSILON * size;
+    if touches || (dip < 0.0 && reach <= tol) {
         return Some(Vec::new());
     }
-    if dip <= touch || 2.0 * reach > tol {
+    if dip <= tol.min(1e-9 * rim) || 2.0 * reach > tol {
         return None;
     }
     let e1 = radial * (1.0 / across);
@@ -370,34 +367,35 @@ mod tests {
         let tangent = ConicalSurface::new(origin, up, 1.0)
             .unwrap()
             .normal(0.0, 1.0);
-        for d in [1e-8, -1e-8, 9e-8] {
+        // Even 1e-9 into it, the section ends 1.2e-4 either side of the ruling.
+        for d in [1e-12, -1e-12, 1e-9, -1e-9, 1e-8, -1e-8, 9e-8] {
             assert_eq!(read(1.0, tangent, d), None, "{d:e} off a tangent plane");
         }
-        for d in [0.0, 1e-9, -1e-9] {
-            assert_eq!(read(1.0, tangent, d), Some(0));
-        }
+        assert_eq!(read(1.0, tangent, 0.0), Some(0));
     }
 
-    /// A plane that dips into a cone's rim by more than the linear tolerance
-    /// is no tangent one, however large the cone.
+    /// A plane that dips into a cone's rim by more than rounding is no tangent
+    /// one, and by more than the linear tolerance it cuts two rulings, however
+    /// large the cone.
     #[test]
-    fn a_large_cone_is_touched_only_within_the_tolerance() {
+    fn a_plane_that_cuts_the_rim_is_not_read_as_tangent() {
         let origin = Point3::new(0.0, 0.0, 0.0);
         let cone = ConicalSurface::new(origin, Vec3::new(0.0, 0.0, 1.0), 1.0).unwrap();
         for (radius, depth, rulings) in [
-            (1e4, 5e-7, 2),
-            (1e4, 5e-8, 0),
-            (1e6, 5e-7, 2),
-            (1.0, 5e-9, 2),
-            (1.0, 5e-10, 0),
+            (1e4, 5e-7, Some(2)),
+            (1e4, 5e-8, None),
+            (1e6, 5e-7, Some(2)),
+            (1.0, 5e-9, Some(2)),
+            (1.0, 5e-10, None),
+            (1.0, 0.0, Some(0)),
         ] {
             // The plane passes `radius − depth` from the axis at the rim.
             let height = radius * 1.0_f64.tan();
             let normal = Vec3::new(height, 0.0, -(radius - depth));
             let slant = radius / 1.0_f64.cos();
-            let found =
-                section_through_apex(&cone, normal, 0.0, Some((0.0, slant)), slant, 1e-7).unwrap();
-            assert_eq!(found.len(), rulings, "{depth} into a rim of {radius}");
+            let found = section_through_apex(&cone, normal, 0.0, Some((0.0, slant)), slant, 1e-7)
+                .map(|found| found.len());
+            assert_eq!(found, rulings, "{depth} into a rim of {radius}");
         }
     }
 

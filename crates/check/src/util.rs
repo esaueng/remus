@@ -1237,11 +1237,20 @@ pub fn cone_sector_walk(
             at_apex(oriented.oriented_end(edge))?,
         );
         if ends == (true, true) {
-            let EdgeCurve::NurbsCurve(curve) = edge.curve() else {
-                return Ok(None);
+            // A seam cut close to the apex starts with a line that is all
+            // there.
+            let stays = match edge.curve() {
+                EdgeCurve::Line => true,
+                EdgeCurve::NurbsCurve(curve) => {
+                    let mut poles = curve.control_points().iter();
+                    poles.all(|&pole| (pole - apex).length() <= near)
+                }
+                EdgeCurve::Circle(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_) => false,
             };
-            let mut poles = curve.control_points().iter();
-            if poles.any(|&pole| (pole - apex).length() > near) {
+            if !stays {
                 return Ok(None);
             }
             continue;

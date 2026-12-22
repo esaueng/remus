@@ -377,37 +377,29 @@ impl Circle3D {
                     push_if_unique(p);
                 }
             }
-        } else if h0 * h1 <= 0.0 || h0.abs() < tol || h1.abs() < tol {
-            // Segment crosses the circle's plane, or has an end within `tol`
-            // of it, on either side: an end on the plane lies to one side of
-            // it by rounding alone. Solve
-            // for the unique s where signed-distance = 0:
+        } else {
+            // Where the segment crosses the circle's plane: the unique s with
+            // signed distance 0,
             //   h0 + s*(h1 - h0) = 0  →  s = h0 / (h0 - h1)
             let denom = h0 - h1;
-            if denom.abs() < tol {
-                return out;
+            if h0 * h1 <= 0.0 && denom.abs() >= tol {
+                let p = seg_start + d * (h0 / denom);
+                if on_plane(p) {
+                    push_if_unique(p);
+                    return out;
+                }
             }
-            let s = h0 / denom;
-            let s_slack = tol / seg_len_sq.sqrt();
-            if s < -s_slack || s > 1.0 + s_slack {
-                return out;
-            }
-            let s = s.clamp(0.0, 1.0);
-            let p = Point3::new(
-                seg_start.x() + s * d.x(),
-                seg_start.y() + s * d.y(),
-                seg_start.z() + s * d.z(),
-            );
-            // Such an end may be off the circle both along the plane and
-            // square to it, by nearly `tol` each.
-            let v = p - self.center;
-            let height = v.dot(self.normal);
-            let across = (v - self.normal * height).length() - self.radius;
-            if on_plane(p) && (h0 * h1 <= tol * tol || height.hypot(across) < tol) {
-                push_if_unique(p);
+            // An end on the circle lies to one side of its plane by rounding
+            // alone, and may be off it both along the plane and square to it.
+            for end in [seg_start, seg_end] {
+                let v = end - self.center;
+                let height = v.dot(self.normal);
+                let across = (v - self.normal * height).length() - self.radius;
+                if height.hypot(across) < tol {
+                    push_if_unique(end);
+                }
             }
         }
-        // else: segment is on one side of the plane → no crossings.
 
         out
     }
