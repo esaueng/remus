@@ -22,6 +22,24 @@ use crate::measure::test_support::assert_volume_near;
 
 use super::*;
 
+#[test]
+fn a_disc_and_a_cylinder_on_its_one_rim_do_not_enclose_material() {
+    let mut topo = Topology::new();
+    let post = crate::primitives::make_cylinder(&mut topo, 3.0, 8.0).unwrap();
+    let faces = remus_topology::explorer::solid_faces(&topo, post).unwrap();
+    let surface = topo.face(faces[0]).unwrap().surface().clone();
+    assert!(matches!(surface, FaceSurface::Cylinder(_)));
+    let cap = faces[1];
+    let rim = topo.face(cap).unwrap().outer_wire();
+    let wall = topo.add_face(Face::new_reversed(rim, vec![], surface));
+    for pair in [[cap, wall], [wall, cap]] {
+        let shell = topo.add_shell(remus_topology::shell::Shell::new(pair.to_vec()).unwrap());
+        let flat = topo.add_solid(remus_topology::solid::Solid::new(shell, vec![]));
+        assert!(validate_boolean_result(&topo, flat).is_err());
+    }
+    validate_boolean_result(&topo, post).unwrap();
+}
+
 mod chart_certificate_gate {
     use super::*;
 
