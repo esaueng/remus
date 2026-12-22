@@ -89,6 +89,9 @@ thread_local! {
 
 /// A right circular cylinder recognized as a tool.
 struct ToolCylinder {
+    /// Source faces for a shortened copy, in axial order for the caps.
+    caps: [FaceId; 2],
+    wall_id: FaceId,
     surface: CylindricalSurface,
     origin: Point3,
     axis: Vec3,
@@ -238,7 +241,7 @@ fn recognize_tool(
         }
         match face.surface() {
             FaceSurface::Cylinder(cylinder) if wall.is_none() => {
-                wall = Some((cylinder.clone(), face.outer_wire()));
+                wall = Some((cylinder.clone(), face.outer_wire(), face_id));
             }
             FaceSurface::Plane { normal, d } => caps.push((face_id, *normal, *d)),
             FaceSurface::Cylinder(_)
@@ -248,7 +251,7 @@ fn recognize_tool(
             | FaceSurface::Torus(_) => return Ok(None),
         }
     }
-    let (Some((surface, wall_wire)), [cap_a, cap_b]) = (wall, caps.as_slice()) else {
+    let (Some((surface, wall_wire, wall_id)), [cap_a, cap_b]) = (wall, caps.as_slice()) else {
         return Ok(None);
     };
     // The wall's seam is its one straight edge.
@@ -288,8 +291,11 @@ fn recognize_tool(
     if !greater(reference.length(), 0.5 * radius) {
         return Ok(None);
     }
-    let rims = natural_rims(topo, wall_wire, [placed[0].0, placed[1].0])?;
+    let caps = [placed[0].0, placed[1].0];
+    let rims = natural_rims(topo, wall_wire, caps)?;
     Ok(Some(ToolCylinder {
+        caps,
+        wall_id,
         wall: FaceSurface::Cylinder(surface.clone()),
         surface,
         origin,
@@ -810,10 +816,10 @@ fn winding_number(polygon: &[(f64, f64)]) -> i32 {
     winding
 }
 
-/// The rim the cut leaves on a pierced face: a full circle about the axis
-/// point whose normal is the face's outward normal, starting at a new
-/// vertex on the tool's seam. New edges carry the operation tolerance, as
-/// the GFA's section edges do.
+/// A full circle at station `s` starting on the tool's seam. Orient it
+/// along the pierced face's outward normal for a hole, or along the axis
+/// for the rim of a shortened cylinder. New edges carry the operation
+/// tolerance, as the GFA's section edges do.
 ///
 /// The start is found as the GFA's seam anchoring finds it — the wall
 /// surface evaluated at the seam vertex's `u` and the section's `v` — and
@@ -823,15 +829,16 @@ fn winding_number(polygon: &[(f64, f64)]) -> i32 {
 /// coordinates.
 fn section_rim(
     tool: &ToolCylinder,
-    face: &PiercedFace,
+    s: f64,
+    normal: Vec3,
     vertex: usize,
     tol: Tolerance,
 ) -> Result<((Point3, f64), SpliceEdge), crate::OperationsError> {
-    let center = tool.origin + tool.axis * face.s;
+    let center = tool.origin + tool.axis * s;
     let refused = || crate::OperationsError::InvalidInput {
         reason: "local cut: section rim cannot be anchored on the tool seam".into(),
     };
-    let reference = Circle3D::new_with_ref(center, face.normal, tool.radius, tool.reference)
+    let reference = Circle3D::new_with_ref(center, normal, tool.radius, tool.reference)
         .map_err(crate::OperationsError::Math)?;
     let (seam_u, _) = tool
         .wall
@@ -844,11 +851,11 @@ fn section_rim(
     let anchor = tool.wall.evaluate(seam_u, section_v).ok_or_else(refused)?;
     let radial = anchor - center;
     if !((radial.length() - tool.radius).abs() <= tol.linear
-        && radial.dot(face.normal).abs() <= tol.linear)
+        && radial.dot(normal).abs() <= tol.linear)
     {
         return Err(refused());
     }
-    let circle = Circle3D::new_with_ref(center, face.normal, tool.radius, radial)
+    let circle = Circle3D::new_with_ref(center, normal, tool.radius, radial)
         .map_err(crate::OperationsError::Math)?;
     Ok((
         (anchor, tol.linear),
@@ -976,7 +983,7 @@ fn through_hole_splice(
         let rim = splice.edges.len();
         for face in [lower, upper] {
             let index = splice.edges.len();
-            let (point, edge) = section_rim(tool, face, splice.vertices.len(), tol)?;
+            let (point, edge) = section_rim(tool, face.s, face.normal, splice.vertices.len(), tol)?;
             splice.vertices.push(point);
             splice.edges.push(edge);
             splice.wires.push(hole(index));
@@ -1024,7 +1031,7 @@ fn blind_hole_splice(
     // Spliced entity indices: vertices 0 (entry) and 1 (floor); edges
     // 0 (entry rim), 1 (floor rim), 2 (seam); wires 0 (the hole), 1 (the
     // wall) and 2 (the floor); faces 0 (the wall) and 1 (the floor).
-    let (entry_vertex, entry_rim) = section_rim(tool, entry, 0, tol)?;
+    let (entry_vertex, entry_rim) = section_rim(tool, entry.s, entry.normal, 0, tol)?;
     let floor_vertex = topo.vertex(rim.vertex)?;
     let floor_vertex = (floor_vertex.point(), floor_vertex.tolerance());
     let floor_edge = topo.edge(rim.edge)?;

@@ -4,18 +4,25 @@
 //! enter it unless a boundary edge does: follow the ruling to its end.
 //! Once all projected edges miss the open disc, every transverse face
 //! covers either the whole disc or none of it. Its winding about the axis
-//! distinguishes the two. With just one such section, the face's outward
-//! normal determines the material on *both* sides, including when the
-//! section is an end cap. No inference from a shared arc alone is safe.
+//! distinguishes the two, alternating holes and islands at each depth.
+//! Outside the bounded stock at minus infinity, sweep the axis through
+//! these discs. Each entry and exit bounds an interval of common material.
+//! No inference from a shared arc alone is safe.
 
 use super::{
-    PlaneFrame, axial_plane_position, edge_clearance, encloses_origin, point_segment_distance,
+    PlaneFrame, ToolCylinder, axial_plane_position, edge_clearance, encloses_origin,
+    point_segment_distance, recognize_tool, section_rim,
 };
 use crate::boolean::{
     BooleanOp, qualified_convex_container, validate_boolean_result_with_tolerance,
-    xform_from_canonical_z,
+    validate_disjoint_lumps_result,
+};
+use crate::copy::{
+    ShellSlot, Splice, SpliceEdge, SpliceEdgeRef, SpliceFace, SpliceVertex, SpliceWire,
+    copy_solid_spliced,
 };
 use remus_algo::classifier::AnalyticClassifier;
+use remus_math::compact_sort::CompactSort;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -23,18 +30,16 @@ use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
 
-struct Post {
-    origin: Point3,
-    axis: Vec3,
-    radius: f64,
-    lo: f64,
-    hi: f64,
+#[derive(Default)]
+struct Intervals {
+    inside: Vec<(f64, f64)>,
+    outside: Vec<(f64, f64)>,
 }
 
 const ANGLE: f64 = 64.0 * f64::EPSILON;
 const ZERO: Point3 = Point3::new(0.0, 0.0, 0.0);
 
-impl Post {
+impl ToolCylinder {
     fn radial(&self, point: Point3) -> Vec3 {
         let offset = point - self.origin;
         offset - self.axis * offset.dot(self.axis)
@@ -76,8 +81,8 @@ impl Post {
         }
     }
 
-    /// Axial split and whether the lower interval is inside the stock.
-    fn section(&self, topo: &Topology, stock: SolidId, tol: Tolerance) -> Option<(f64, bool)> {
+    fn sections(&self, topo: &Topology, stock: SolidId, tol: Tolerance) -> Option<Intervals> {
+        let (lo, hi) = self.span;
         let solid = topo.solid(stock).ok()?;
         if !solid.inner_shells().is_empty() {
             return None;
@@ -100,11 +105,11 @@ impl Post {
         // Keep the effect of frame roundoff over the entire geometry
         // well below the modelling tolerance, including remote placements.
         let limit = tol.linear / (16.0 * ANGLE);
-        if (self.origin - ZERO).length() + self.lo.abs().max(self.hi.abs()) + self.radius > limit {
+        if (self.origin - ZERO).length() + lo.abs().max(hi.abs()) + self.radius > limit {
             return None;
         }
         remus_topology::validation::validate_shell_closed(shell, topo).ok()?;
-        let mut split = None;
+        let mut crossings = Vec::new();
         for &fid in shell.faces() {
             let face = topo.face(fid).ok()?;
             let plane = match *face.surface() {
@@ -121,10 +126,8 @@ impl Post {
                 | FaceSurface::Sphere(_)
                 | FaceSurface::Nurbs(_) => return None,
             };
-            let mut covered = true;
-            for (i, wid) in std::iter::once(face.outer_wire())
-                .chain(face.inner_wires().iter().copied())
-                .enumerate()
+            let mut covered = false;
+            for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
             {
                 let wire = topo.wire(wid).ok()?;
                 for oe in wire.edges() {
@@ -134,38 +137,146 @@ impl Post {
                     }
                 }
                 if let Some((s, normal)) = plane {
-                    let reference = if normal.x().abs() < 0.9 {
-                        Vec3::new(1., 0., 0.)
-                    } else {
-                        Vec3::new(0., 1., 0.)
-                    };
-                    let frame = PlaneFrame::new(normal, reference, self.origin + self.axis * s);
-                    covered &=
-                        encloses_origin(topo, wire, &frame, self.radius * 0.5).ok()?? == (i == 0);
+                    let frame =
+                        PlaneFrame::new(normal, self.reference, self.origin + self.axis * s);
+                    covered ^= encloses_origin(topo, wire, &frame, self.radius * 0.5).ok()??;
                 }
             }
             if let Some((s, normal)) = plane
                 && covered
-                && s >= self.lo - round
-                && s <= self.hi + round
             {
-                let lower_inside = (normal.dot(self.axis) > 0.) != face.is_reversed();
-                if split.replace((s, lower_inside)).is_some() {
-                    return None;
-                }
+                let exiting = (normal.dot(self.axis) > 0.) != face.is_reversed();
+                let at = if (s - lo).abs() <= round {
+                    lo
+                } else if (s - hi).abs() <= round {
+                    hi
+                } else {
+                    s.clamp(lo, hi)
+                };
+                crossings.push((s, at, exiting));
             }
         }
-        let (s, lower_inside) = split?;
-        let at = if (s - self.lo).abs() <= round {
-            self.lo
-        } else if (s - self.hi).abs() <= round {
-            self.hi
-        } else if (s - self.lo).min(self.hi - s) > tol.linear {
-            s
-        } else {
+
+        // Order by the plane positions before clipping, so even crossings
+        // outside the span must alternate, starting with an entry.
+        crossings.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+        if crossings
+            .windows(2)
+            .any(|pair| pair[1].0 - pair[0].0 <= tol.linear)
+        {
             return None;
-        };
-        Some((at, lower_inside))
+        }
+        let mut spans = Intervals::default();
+        let mut inside = false;
+        let mut start = lo;
+        for (_, at, exiting) in crossings {
+            if exiting != inside {
+                return None;
+            }
+            if at > start {
+                if at - start <= tol.linear {
+                    return None;
+                }
+                if inside {
+                    spans.inside.push((start, at));
+                } else {
+                    spans.outside.push((start, at));
+                }
+            }
+            inside = !inside;
+            start = at;
+        }
+        if inside {
+            return None;
+        }
+        if hi > start {
+            if hi - start <= tol.linear {
+                return None;
+            }
+            spans.outside.push((start, hi));
+        }
+        Some(spans)
+    }
+
+    /// Copy untouched caps with their own rim, trim, seam vertex and
+    /// tolerances. Only the shortened wall and cut caps need new uses.
+    fn slice(
+        &self,
+        topo: &mut Topology,
+        post: SolidId,
+        (lo, hi): (f64, f64),
+        tol: Tolerance,
+    ) -> Result<SolidId, crate::OperationsError> {
+        let mut splice = Splice::default();
+        let mut ends = Vec::new();
+        for (i, (s, retained)) in [(lo, lo <= self.span.0), (hi, hi >= self.span.1)]
+            .into_iter()
+            .enumerate()
+        {
+            let cap = self.caps[i];
+            if retained {
+                // The primitive proof guarantees one closed circle per cap.
+                // Use its opposite sense on the wall, regardless of which
+                // rim the source wall loop starts at.
+                let rim = topo.wire(topo.face(cap)?.outer_wire())?.edges()[0];
+                splice.outer_shell.push(ShellSlot::Source(cap));
+                ends.push((
+                    SpliceVertex::Source(topo.edge(rim.edge())?.start()),
+                    (SpliceEdgeRef::Source(rim.edge()), !rim.is_forward()),
+                ));
+                continue;
+            }
+            let vertex = splice.vertices.len();
+            let (point, edge) = section_rim(self, s, self.axis, vertex, tol)?;
+            ends.push((
+                SpliceVertex::New(vertex),
+                (SpliceEdgeRef::New(splice.edges.len()), i == 0),
+            ));
+            splice.vertices.push(point);
+            let normal = if i == 0 { -self.axis } else { self.axis };
+            splice
+                .outer_shell
+                .push(ShellSlot::Spliced(splice.faces.len()));
+            splice.faces.push(SpliceFace {
+                outer: splice.wires.len(),
+                inner: vec![],
+                reversed: false,
+                surface: FaceSurface::Plane {
+                    normal,
+                    d: normal.dot(self.origin - ZERO + self.axis * s),
+                },
+            });
+            splice
+                .wires
+                .push(SpliceWire::of_new(&[(splice.edges.len(), i == 1)]));
+            splice.edges.push(edge);
+            splice.replaced.push(cap);
+        }
+        let seam = SpliceEdgeRef::New(splice.edges.len());
+        splice.edges.push(SpliceEdge {
+            start: ends[0].0,
+            end: ends[1].0,
+            curve: EdgeCurve::Line,
+            trim: None,
+            tolerance: Some(tol.linear),
+        });
+        splice.replaced.push(self.wall_id);
+        splice
+            .outer_shell
+            .insert(0, ShellSlot::Spliced(splice.faces.len()));
+        splice.faces.push(SpliceFace {
+            outer: splice.wires.len(),
+            inner: vec![],
+            surface: self.wall.clone(),
+            reversed: false,
+        });
+        splice.wires.push(SpliceWire {
+            edges: vec![ends[0].1, (seam, true), ends[1].1, (seam, false)],
+            closed: true,
+        });
+        let result = copy_solid_spliced(topo, post, &splice)?;
+        validate_boolean_result_with_tolerance(topo, result, tol)?;
+        Ok(result)
     }
 }
 
@@ -181,46 +292,30 @@ pub(in crate::boolean) fn try_section(
         [None, Some(c)] => (b, a, c),
         _ => return Ok(None),
     };
-    let AnalyticClassifier::Cylinder {
-        origin,
-        axis,
-        radius,
-        z_min,
-        z_max,
-    } = *c
-    else {
+    if !matches!(c, AnalyticClassifier::Cylinder { .. }) {
+        return Ok(None);
+    }
+    let Some(tool) = recognize_tool(topo, post, tol)? else {
         return Ok(None);
     };
-    let p = Post {
-        origin,
-        axis,
-        radius,
-        lo: z_min,
-        hi: z_max,
-    };
-    let Some((s, lower_inside)) = p.section(topo, stock, tol) else {
+    let Some(spans) = tool.sections(topo, stock, tol) else {
         return Ok(None);
     };
     if !qualified_convex_container(topo, post, c) {
         return Ok(None);
     }
-    let (inside, outside) = if lower_inside {
-        ((z_min, s), (s, z_max))
-    } else {
-        ((s, z_max), (z_min, s))
-    };
-    let (lo, hi) = match op {
-        BooleanOp::Intersect => inside,
-        BooleanOp::Cut if a == post => outside,
-        BooleanOp::Cut if inside.1 <= inside.0 => {
+    let keep = match op {
+        BooleanOp::Intersect => spans.inside,
+        BooleanOp::Cut if a == post => spans.outside,
+        BooleanOp::Cut if spans.inside.is_empty() => {
             return Ok(Some(crate::copy::copy_solid(topo, stock)?));
         }
-        BooleanOp::Fuse if outside.1 <= outside.0 => {
+        BooleanOp::Fuse if spans.outside.is_empty() => {
             return Ok(Some(crate::copy::copy_solid(topo, stock)?));
         }
         BooleanOp::Fuse | BooleanOp::Cut => return Ok(None),
     };
-    if hi <= lo {
+    if keep.is_empty() {
         // Match the containment path: an empty Cut reports EmptyResult,
         // an empty Intersect returns the explicit empty solid.
         if op == BooleanOp::Cut {
@@ -230,18 +325,21 @@ pub(in crate::boolean) fn try_section(
         }
         return Ok(Some(topo.add_empty_solid()));
     }
-    if lo <= z_min && hi >= z_max {
+    if matches!(keep.as_slice(), [(lo, hi)] if *lo <= tool.span.0 && *hi >= tool.span.1) {
         return Ok(Some(crate::copy::copy_solid(topo, post)?));
     }
-    if (hi - lo).min(radius) <= tol.linear.max(Tolerance::new().linear) {
+    let minimum = tol.linear.max(Tolerance::new().linear);
+    if tool.radius <= minimum || keep.iter().any(|(lo, hi)| hi - lo <= minimum) {
         return Ok(None);
     }
-    let result = crate::primitives::make_cylinder(topo, radius, hi - lo)?;
-    crate::transform::transform_solid(
-        topo,
-        result,
-        &xform_from_canonical_z(origin + axis * lo, axis),
-    )?;
-    validate_boolean_result_with_tolerance(topo, result, tol)?;
+    let mut pieces = Vec::new();
+    for span in keep {
+        pieces.push(tool.slice(topo, post, span, tol)?);
+    }
+    if let [piece] = pieces.as_slice() {
+        return Ok(Some(*piece));
+    }
+    let result = crate::compound_ops::merge_disjoint_solids(topo, &pieces)?;
+    validate_disjoint_lumps_result(topo, result, tol)?;
     Ok(Some(result))
 }
