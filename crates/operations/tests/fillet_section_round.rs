@@ -1,0 +1,1261 @@
+//! Rounds whose section never changes, where the ball leaves a face it
+//! started on: along straight edges of prisms and round whole circles of
+//! turned parts (conformance families `onto-an-earlier-round`,
+//! `rides-a-rim-along-its-edge`, `round-swallowing-a-tiny-face`,
+//! `every-edge-of-a-curved-solid`, `turned-rim-on-a-sphere-spheroid-or-torus`
+//! and `analytic-pairs-off-axis`).
+//!
+//! Every part is an outline of lines and arcs, extruded or turned, and every
+//! result is another such outline worked out by hand below. The oracle knows
+//! nothing of how the round is built: the volume is the outline's by Green's
+//! theorem (Pappus for a turned one), and material is probed against the
+//! outline by winding.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
+
+use std::collections::BTreeMap;
+use std::f64::consts::{PI, TAU};
+
+use remus_math::compact_sort::CompactSort;
+use remus_math::curves::Circle3D;
+use remus_math::mat::Mat4;
+use remus_math::vec::{Point3, Vec3};
+use remus_operations::blend_ops::fillet_cascade;
+use remus_operations::boolean::{BooleanOp, boolean};
+use remus_operations::classify::{PointClassification, classify_points};
+use remus_operations::distance::point_to_edge;
+use remus_operations::extrude::extrude;
+use remus_operations::measure::mass_properties;
+use remus_operations::primitives::{make_box, make_cylinder};
+use remus_operations::revolve::revolve;
+use remus_operations::tessellate::tessellate_solid;
+use remus_operations::transform::{rotation_degrees, transform_solid};
+use remus_operations::validate::validate_solid;
+use remus_topology::Topology;
+use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
+use remus_topology::explorer::{face_wires, solid_edges, solid_faces};
+use remus_topology::face::{Face, FaceSurface};
+use remus_topology::solid::SolidId;
+use remus_topology::topology::live_state;
+use remus_topology::vertex::Vertex;
+use remus_topology::wire::{OrientedEdge, Wire, WireId};
+
+type P = (f64, f64);
+
+#[derive(Clone, Copy, Debug)]
+enum Seg {
+    Line(P, P),
+    Arc {
+        c: P,
+        r: f64,
+        start: f64,
+        sweep: f64,
+    },
+}
+
+fn on(c: P, r: f64, t: f64) -> P {
+    (r.mul_add(t.cos(), c.0), r.mul_add(t.sin(), c.1))
+}
+
+fn angle(c: P, p: P) -> f64 {
+    (p.1 - c.1).atan2(p.0 - c.0)
+}
+
+impl Seg {
+    fn at(&self, f: f64) -> P {
+        match *self {
+            Self::Line(a, b) => (f.mul_add(b.0 - a.0, a.0), f.mul_add(b.1 - a.1, a.1)),
+            Self::Arc { c, r, start, sweep } => on(c, r, f.mul_add(sweep, start)),
+        }
+    }
+
+    fn scaled(&self, s: f64) -> Self {
+        let by = |p: P| (p.0 * s, p.1 * s);
+        match *self {
+            Self::Line(a, b) => Self::Line(by(a), by(b)),
+            Self::Arc { c, r, start, sweep } => Self::Arc {
+                c: by(c),
+                r: r * s,
+                start,
+                sweep,
+            },
+        }
+    }
+
+    /// `∫ (x dy − y dx) / 2`.
+    fn area(&self) -> f64 {
+        match *self {
+            Self::Line(a, b) => 0.5 * a.0.mul_add(b.1, -(b.0 * a.1)),
+            Self::Arc { c, r, start, sweep } => {
+                let end = start + sweep;
+                0.5 * (r * r).mul_add(
+                    sweep,
+                    r * c
+                        .0
+                        .mul_add(end.sin() - start.sin(), -(c.1 * (end.cos() - start.cos()))),
+                )
+            }
+        }
+    }
+
+    /// `π ∫ x² dy`, the volume turned about the `y` axis.
+    fn turned(&self) -> f64 {
+        match *self {
+            Self::Line(a, b) => PI * (b.1 - a.1) * (a.0 * a.0 + a.0 * b.0 + b.0 * b.0) / 3.0,
+            Self::Arc { c, r, start, sweep } => {
+                // (c + r cos t)² r cos t, term by term.
+                let f = |t: f64| {
+                    let (s, k) = t.sin_cos();
+                    let one = c.0 * c.0 * s;
+                    let two = c.0 * r * (t + s * k);
+                    let three = r * r * (s - s * s * s / 3.0);
+                    r * (one + two + three)
+                };
+                PI * (f(start + sweep) - f(start))
+            }
+        }
+    }
+}
+
+/// The arc about `c` from `a` to `b`, the short way.
+fn arc(c: P, a: P, b: P) -> Seg {
+    let start = angle(c, a);
+    let turn = (angle(c, b) - start + PI).rem_euclid(TAU) - PI;
+    Seg::Arc {
+        c,
+        r: (a.0 - c.0).hypot(a.1 - c.1),
+        start,
+        sweep: turn,
+    }
+}
+
+fn line(a: P, b: P) -> Seg {
+    Seg::Line(a, b)
+}
+
+/// The outline through `corners`, straight between them.
+fn polygon(corners: &[P]) -> Vec<Seg> {
+    (0..corners.len())
+        .map(|i| line(corners[i], corners[(i + 1) % corners.len()]))
+        .collect()
+}
+
+/// The point `r` from `c` toward `to`.
+fn toward(c: P, r: f64, to: P) -> P {
+    on(c, r, angle(c, to))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    /// The outline in `z = 0`, `HEIGHT` high.
+    Prism,
+    /// The outline in the half plane `x ≥ 0`, turned about the `y` axis (the
+    /// part's `z`).
+    Turned,
+}
+
+const HEIGHT: f64 = 3.0;
+
+struct Case {
+    name: &'static str,
+    kind: Kind,
+    /// Counter-clockwise; further loops are holes, clockwise.
+    before: Vec<Vec<Seg>>,
+    picks: Vec<P>,
+    radius: f64,
+    after: Vec<Vec<Seg>>,
+}
+
+impl Case {
+    fn volume(&self, loops: &[Vec<Seg>], scale: f64) -> f64 {
+        let sum: f64 = loops
+            .iter()
+            .flatten()
+            .map(|seg| match self.kind {
+                Kind::Prism => seg.area() * HEIGHT,
+                Kind::Turned => seg.turned(),
+            })
+            .sum();
+        sum * scale.powi(3)
+    }
+}
+
+fn wire(topo: &mut Topology, segs: &[Seg], kind: Kind) -> WireId {
+    let place = |p: P| match kind {
+        Kind::Prism => Point3::new(p.0, p.1, 0.0),
+        Kind::Turned => Point3::new(p.0, 0.0, p.1),
+    };
+    let vertices: Vec<_> = segs
+        .iter()
+        .map(|seg| topo.add_vertex(Vertex::new(place(seg.at(0.0)), 1e-7)))
+        .collect();
+    let normal = match kind {
+        Kind::Prism => Vec3::new(0.0, 0.0, 1.0),
+        Kind::Turned => Vec3::new(0.0, -1.0, 0.0),
+    };
+    let uses = segs
+        .iter()
+        .enumerate()
+        .map(|(i, seg)| {
+            let (a, b) = (vertices[i], vertices[(i + 1) % segs.len()]);
+            let edge = match *seg {
+                Seg::Line(..) => Edge::new(a, b, EdgeCurve::Line),
+                Seg::Arc { c, r, start, sweep } => {
+                    let from = place(on(c, r, start)) - place(c);
+                    let turn = if sweep > 0.0 { normal } else { -normal };
+                    let circle = Circle3D::new_with_ref(place(c), turn, r, from).unwrap();
+                    let mut edge = Edge::new(a, b, EdgeCurve::Circle(circle));
+                    edge.set_trim(Some((0.0, sweep.abs())));
+                    edge
+                }
+            };
+            OrientedEdge::new(topo.add_edge(edge), true)
+        })
+        .collect();
+    topo.add_wire(Wire::new(uses, true).unwrap())
+}
+
+fn built(topo: &mut Topology, loops: &[Vec<Seg>], kind: Kind, scale: f64) -> SolidId {
+    let mut wires: Vec<WireId> = loops
+        .iter()
+        .map(|segs| {
+            let segs: Vec<Seg> = segs.iter().map(|seg| seg.scaled(scale)).collect();
+            wire(topo, &segs, kind)
+        })
+        .collect();
+    let outer = wires.remove(0);
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    match kind {
+        Kind::Prism => {
+            let plane = FaceSurface::Plane { normal: up, d: 0.0 };
+            let face = topo.add_face(Face::new(outer, wires, plane));
+            extrude(topo, face, up, HEIGHT * scale).unwrap()
+        }
+        Kind::Turned => {
+            let normal = Vec3::new(0.0, -1.0, 0.0);
+            let plane = FaceSurface::Plane { normal, d: 0.0 };
+            let face = topo.add_face(Face::new(outer, wires, plane));
+            revolve(topo, face, Point3::new(0.0, 0.0, 0.0), up, TAU).unwrap()
+        }
+    }
+}
+
+/// `p` of the outline as a point of the part: part of the way up a prism, or
+/// `turn` round a turned part.
+fn lifted(kind: Kind, p: P, scale: f64, up: f64, turn: f64) -> Point3 {
+    match kind {
+        Kind::Prism => Point3::new(p.0 * scale, p.1 * scale, up * HEIGHT * scale),
+        Kind::Turned => Point3::new(
+            p.0 * scale * turn.cos(),
+            p.0 * scale * turn.sin(),
+            p.1 * scale,
+        ),
+    }
+}
+
+fn edge_at(topo: &Topology, solid: SolidId, p: Point3) -> EdgeId {
+    let mut best = (f64::INFINITY, None);
+    for edge in solid_edges(topo, solid).unwrap() {
+        let distance = point_to_edge(topo, p, edge).unwrap().distance;
+        if distance < best.0 {
+            best = (distance, Some(edge));
+        }
+    }
+    best.1.unwrap()
+}
+
+/// Whether the outline winds round `p`, and how far `p` is from it.
+fn winds(loops: &[Vec<Seg>], p: P) -> (bool, f64) {
+    let (mut turned, mut near) = (0.0, f64::INFINITY);
+    for seg in loops.iter().flatten() {
+        let steps = 400_u32;
+        let mut last = seg.at(0.0);
+        for i in 1..=steps {
+            let next = seg.at(f64::from(i) / f64::from(steps));
+            let (a, b) = ((last.0 - p.0, last.1 - p.1), (next.0 - p.0, next.1 - p.1));
+            turned += (a.0 * b.1 - a.1 * b.0).atan2(a.0 * b.0 + a.1 * b.1);
+            near = near.min(b.0.hypot(b.1));
+            last = next;
+        }
+    }
+    (turned > PI, near)
+}
+
+fn fitted(topo: &Topology, solid: SolidId) -> bool {
+    let faces = solid_faces(topo, solid).unwrap();
+    let edges = solid_edges(topo, solid).unwrap();
+    faces
+        .iter()
+        .any(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Nurbs(_)))
+        || edges
+            .iter()
+            .any(|&edge| matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::NurbsCurve(_)))
+}
+
+/// Valid, on analytic carriers, with a closed and consistently wound mesh.
+fn assert_sound(topo: &Topology, solid: SolidId, label: &str, scale: f64) {
+    let report = validate_solid(topo, solid).unwrap();
+    assert!(report.is_valid(), "{label}: {:?}", report.issues);
+    let options = remus_check::validate::ValidateOptions::default();
+    let report = remus_check::validate::validate_solid(topo, solid, &options).unwrap();
+    assert!(report.is_valid(), "{label}: {:?}", report.issues);
+    assert!(!fitted(topo, solid), "{label}: fitted geometry");
+    let mesh = tessellate_solid(topo, solid, 0.01 * scale).unwrap();
+    let mut uses: BTreeMap<(u32, u32), (u32, i32)> = BTreeMap::new();
+    for triangle in mesh.indices.chunks(3) {
+        for i in 0..3 {
+            let (a, b) = (triangle[i], triangle[(i + 1) % 3]);
+            let entry = uses.entry((a.min(b), a.max(b))).or_default();
+            entry.0 += 1;
+            entry.1 += if a < b { 1 } else { -1 };
+        }
+    }
+    let open = uses.values().filter(|&&use_| use_ != (2, 0)).count();
+    assert_eq!(open, 0, "{label}: mesh edges not shared once each way");
+}
+
+/// How a part is moved, and what its rounding there leaves of a volume,
+/// relative to the size of the part.
+fn placements(scale: f64) -> Vec<(&'static str, Mat4, f64)> {
+    let turn =
+        rotation_degrees(Vec3::new(1.0, 2.0, 3.0), 37.0, Point3::new(0.0, 0.0, 0.0)).unwrap();
+    let out = |far: f64| Mat4::translation(far, -0.7 * far, 0.4 * far) * turn;
+    let mut all = vec![
+        ("as drawn", Mat4::identity(), 1e-9),
+        ("turned", turn, 1e-9),
+        ("mirrored", turn * Mat4::scale(-1.0, 1.0, 1.0), 1e-9),
+        ("turned and moved", out(100.0 * scale), 1e-9),
+    ];
+    if scale >= 1.0 {
+        all.push(("turned, 1e4 out", out(1e4), 1e-8));
+        all.push(("turned, 1e6 out", out(1e6), 1e-6));
+    }
+    all
+}
+
+fn check(case: &Case) {
+    let removed = case.volume(&case.before, 1.0) - case.volume(&case.after, 1.0);
+    assert!(removed.abs() > 1e-6, "{}: nothing to round", case.name);
+    for scale in [1e-2, 1.0, 1e2] {
+        for (place, matrix, loose) in placements(scale) {
+            let label = format!("{} at {scale}, {place}", case.name);
+            let mut topo = Topology::new();
+            let base = built(&mut topo, &case.before, case.kind, scale);
+            transform_solid(&mut topo, base, &matrix).unwrap();
+            let mut picks: Vec<EdgeId> = case
+                .picks
+                .iter()
+                .map(|&p| {
+                    let p = lifted(case.kind, p, scale, 0.37, 1.1);
+                    edge_at(&topo, base, matrix.mul_point(p))
+                })
+                .collect();
+            // The order the edges are named in decides nothing.
+            if scale > 1.0 {
+                picks.reverse();
+            }
+            let result = fillet_cascade(&mut topo, base, &picks, case.radius * scale)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            if case.name == "cusp" && place != "as drawn" && fitted(&topo, result.solid) {
+                // The walker rounds a cusp itself on some placements.
+                continue;
+            }
+            assert_sound(&topo, result.solid, &label, scale);
+            // The input keeps its volume, and its record accounts for every
+            // face either side.
+            let whole = case.volume(&case.before, scale);
+            let size = scale.powi(3) * 1e3;
+            let before = mass_properties(&topo, base).unwrap().mass;
+            assert!((before - whole).abs() <= loose * size, "{label}: {before}");
+            let origins = result.face_origins.expect("a face record");
+            let mut from: Vec<_> = origins.survived.iter().map(|&(a, _)| a).collect();
+            from.extend(&origins.deleted);
+            from.compact_sort_unstable();
+            let mut faces = solid_faces(&topo, base).unwrap();
+            faces.compact_sort_unstable();
+            assert_eq!(from, faces, "{label}: input faces");
+            let mut to: Vec<_> = origins.survived.iter().map(|&(_, b)| b).collect();
+            to.extend(origins.created.iter().map(|&(face, _)| face));
+            to.compact_sort_unstable();
+            let mut faces = solid_faces(&topo, result.solid).unwrap();
+            faces.compact_sort_unstable();
+            assert_eq!(to, faces, "{label}: result faces");
+
+            let expected = case.volume(&case.after, scale);
+            let volume = mass_properties(&topo, result.solid).unwrap().mass;
+            assert!(
+                (volume - expected).abs() <= loose * size,
+                "{label}: volume {volume} against {expected}"
+            );
+            // Material on a grid over the outline, clear of its boundary.
+            let mut points = Vec::new();
+            let mut inside = Vec::new();
+            let (low, high) = case.before.iter().flatten().map(|seg| seg.at(0.0)).fold(
+                ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN)),
+                |(low, high), p| {
+                    (
+                        (low.0.min(p.0), low.1.min(p.1)),
+                        (high.0.max(p.0), high.1.max(p.1)),
+                    )
+                },
+            );
+            let steps = 23_u32;
+            for i in 0..steps {
+                for j in 0..steps {
+                    let at = |low: f64, high: f64, i: u32| {
+                        let f = (f64::from(i) + 0.413) / f64::from(steps);
+                        (high - low + 0.4).mul_add(f, low - 0.2)
+                    };
+                    let p = (at(low.0, high.0, i), at(low.1, high.1, j));
+                    if case.kind == Kind::Turned && p.0 < 0.05 {
+                        continue;
+                    }
+                    let (held, near) = winds(&case.after, p);
+                    if near < 0.02 {
+                        continue;
+                    }
+                    let turn = f64::from(i * steps + j) * 0.7;
+                    let p = lifted(case.kind, p, scale, 0.61, turn);
+                    points.push(matrix.mul_point(p));
+                    inside.push(held);
+                }
+            }
+            let read = classify_points(&topo, result.solid, &points, 1e-3 * scale, 1e-9).unwrap();
+            for ((read, held), p) in read.iter().zip(inside).zip(points) {
+                let want = if held {
+                    PointClassification::Inside
+                } else {
+                    PointClassification::Outside
+                };
+                assert_eq!(*read, want, "{label}: {p:?}");
+            }
+        }
+    }
+}
+
+/// An L-shaped outline: a floor `t` high out to `w`, a wall back at `arm`.
+const STEP: [P; 6] = [
+    (0.0, 0.0),
+    (8.0, 0.0),
+    (8.0, 5.0),
+    (5.0, 5.0),
+    (5.0, 9.0),
+    (0.0, 9.0),
+];
+
+/// The step's foot rounded at `ri` first, then its nose at `ro`, whose
+/// contact on the tread runs onto the foot round and rolls onto it.
+#[test]
+fn a_convex_round_rolls_onto_the_concave_one_before_it() {
+    let (ri, ro) = (2.4, 1.0);
+    let foot = (5.0 + ri, 5.0 + ri);
+    let mut before = polygon(&STEP);
+    before[2] = line((8.0, 5.0), (foot.0, 5.0));
+    before[3] = arc(foot, (foot.0, 5.0), (5.0, foot.1));
+    before.insert(4, line((5.0, foot.1), (5.0, 9.0)));
+    let x = 8.0 - ro;
+    let y = foot.1 - ((ri + ro).powi(2) - (x - foot.0).powi(2)).sqrt();
+    let meet = toward(foot, ri, (x, y));
+    let after = vec![
+        line((0.0, 0.0), (8.0, 0.0)),
+        line((8.0, 0.0), (8.0, y)),
+        arc((x, y), (8.0, y), meet),
+        arc(foot, meet, (5.0, foot.1)),
+        line((5.0, foot.1), (5.0, 9.0)),
+        line((5.0, 9.0), (0.0, 9.0)),
+        line((0.0, 9.0), (0.0, 0.0)),
+    ];
+    for kind in [Kind::Prism, Kind::Turned] {
+        check(&Case {
+            name: "nose onto foot round",
+            kind,
+            before: vec![before.clone()],
+            picks: vec![(8.0, 5.0)],
+            radius: ro,
+            after: vec![after.clone()],
+        });
+    }
+}
+
+/// The other order: the nose first, then the foot, which rolls out onto it.
+/// `ri = 2` only just reaches the nose round, and the two meet end to end.
+#[test]
+fn a_concave_round_rolls_onto_the_convex_one_before_it() {
+    let ro = 1.0;
+    let nose = (8.0 - ro, 5.0 - ro);
+    let mut before = polygon(&STEP);
+    before[1] = line((8.0, 0.0), (8.0, nose.1));
+    before[2] = arc(nose, (8.0, nose.1), (nose.0, 5.0));
+    before.insert(3, line((nose.0, 5.0), (5.0, 5.0)));
+    for ri in [2.0, 2.5] {
+        let x = 5.0 + ri;
+        let y = nose.1 + ((ri + ro).powi(2) - (x - nose.0).powi(2)).sqrt();
+        let meet = toward(nose, ro, (x, y));
+        let after = vec![
+            line((0.0, 0.0), (8.0, 0.0)),
+            line((8.0, 0.0), (8.0, nose.1)),
+            arc(nose, (8.0, nose.1), meet),
+            arc((x, y), meet, (5.0, y)),
+            line((5.0, y), (5.0, 9.0)),
+            line((5.0, 9.0), (0.0, 9.0)),
+            line((0.0, 9.0), (0.0, 0.0)),
+        ];
+        for kind in [Kind::Prism, Kind::Turned] {
+            check(&Case {
+                name: "foot onto nose round",
+                kind,
+                before: vec![before.clone()],
+                picks: vec![(5.0, 5.0)],
+                radius: ri,
+                after: vec![after.clone()],
+            });
+        }
+    }
+}
+
+/// Where circles `r` about `a` and `s` about `b` cross, on the right of the
+/// way from `a` to `b`.
+fn crossing(a: P, r: f64, b: P, s: f64) -> P {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let d = dx.hypot(dy);
+    let along = (d * d + r * r - s * s) / (2.0 * d);
+    let off = (r * r - along * along).sqrt();
+    let (ux, uy) = (dx / d, dy / d);
+    (a.0 + along * ux + off * uy, a.1 + along * uy - off * ux)
+}
+
+/// Both corners of a short side, one after the other: the second keeps its
+/// radius as if the side ran on, and is trimmed against the first along a
+/// crease. The same outline as a prism and as a pocket in a block.
+#[test]
+fn a_second_convex_round_is_trimmed_against_the_first() {
+    let (len, r1, r2) = (2.0, 1.4, 1.0);
+    let first = (r1, r1);
+    let before = vec![
+        line((r1, 0.0), (len, 0.0)),
+        line((len, 0.0), (len, 7.0)),
+        line((len, 7.0), (0.0, 7.0)),
+        line((0.0, 7.0), (0.0, r1)),
+        arc(first, (0.0, r1), (r1, 0.0)),
+    ];
+    let second = (len - r2, r2);
+    let crease = crossing(second, r2, first, r1);
+    // The crossing below both centres: on the round's own part of each.
+    assert!(crease.1 < 0.1 && crease.0 > second.0, "{crease:?}");
+    let after = vec![
+        arc(second, crease, (len, r2)),
+        line((len, r2), (len, 7.0)),
+        line((len, 7.0), (0.0, 7.0)),
+        line((0.0, 7.0), (0.0, r1)),
+        arc(first, (0.0, r1), crease),
+    ];
+    check(&Case {
+        name: "short side",
+        kind: Kind::Prism,
+        before: vec![before.clone()],
+        picks: vec![(len, 0.0)],
+        radius: r2,
+        after: vec![after.clone()],
+    });
+    let reversed = |segs: &[Seg]| -> Vec<Seg> {
+        segs.iter()
+            .rev()
+            .map(|seg| match *seg {
+                Seg::Line(a, b) => Seg::Line(b, a),
+                Seg::Arc { c, r, start, sweep } => Seg::Arc {
+                    c,
+                    r,
+                    start: start + sweep,
+                    sweep: -sweep,
+                },
+            })
+            .collect()
+    };
+    let block = polygon(&[(-3.0, -3.0), (5.0, -3.0), (5.0, 10.0), (-3.0, 10.0)]);
+    check(&Case {
+        name: "short side of a pocket",
+        kind: Kind::Prism,
+        before: vec![block.clone(), reversed(&before)],
+        picks: vec![(len, 0.0)],
+        radius: r2,
+        after: vec![block, reversed(&after)],
+    });
+}
+
+/// A corner cut by a narrow face, both of the face's edges named: one round
+/// bridges it, the same as the sharp corner's. A hair of a face; and one wide
+/// enough for either contact but not for both.
+#[test]
+fn a_round_swallows_a_face_too_narrow_for_it() {
+    for (cut, radius) in [(0.01, 0.6), (1.0, 2.0)] {
+        let before = polygon(&[
+            (9.0, 0.0),
+            (9.0, 6.0),
+            (cut, 6.0),
+            (0.0, 6.0 - cut),
+            (0.0, 0.0),
+        ]);
+        let centre = (radius, 6.0 - radius);
+        let after = vec![
+            line((9.0, 0.0), (9.0, 6.0)),
+            line((9.0, 6.0), (radius, 6.0)),
+            arc(centre, (radius, 6.0), (0.0, 6.0 - radius)),
+            line((0.0, 6.0 - radius), (0.0, 0.0)),
+            line((0.0, 0.0), (9.0, 0.0)),
+        ];
+        check(&Case {
+            name: "swallowed face",
+            kind: Kind::Prism,
+            before: vec![before],
+            picks: vec![(cut, 6.0), (0.0, 6.0 - cut)],
+            radius,
+            after: vec![after],
+        });
+    }
+}
+
+/// A foot round on a ledge narrower than its radius: the ball stands on the
+/// ledge's rim. A millionth of the radius under it, the ledge is still a
+/// ledge.
+#[test]
+fn a_foot_round_rides_the_rim_of_a_narrow_ledge() {
+    let radius = 2.0;
+    let near = [1e-9, 1e-7, 1e-6].map(|hair| radius * (1.0 - hair));
+    for ledge in [0.9, 1.4, near[0], near[1], near[2]] {
+        let (disc, boss) = (9.0, 9.0 - ledge);
+        let before = polygon(&[
+            (0.0, 0.0),
+            (disc, 0.0),
+            (disc, 4.0),
+            (boss, 4.0),
+            (boss, 10.0),
+            (0.0, 10.0),
+        ]);
+        let centre = (
+            boss + radius,
+            4.0 + (radius * radius - (radius - ledge).powi(2)).sqrt(),
+        );
+        let after = vec![
+            line((0.0, 0.0), (disc, 0.0)),
+            line((disc, 0.0), (disc, 4.0)),
+            arc(centre, (disc, 4.0), (boss, centre.1)),
+            line((boss, centre.1), (boss, 10.0)),
+            line((boss, 10.0), (0.0, 10.0)),
+            line((0.0, 10.0), (0.0, 0.0)),
+        ];
+        for kind in [Kind::Prism, Kind::Turned] {
+            check(&Case {
+                name: "ridden rim",
+                kind,
+                before: vec![before.clone()],
+                picks: vec![(boss, 4.0)],
+                radius,
+                after: vec![after.clone()],
+            });
+        }
+    }
+}
+
+/// The same with the ball inside: the top of a step lower than the radius,
+/// where the ball rides the step's concave foot.
+#[test]
+fn a_top_round_rides_the_foot_of_a_low_step() {
+    let radius = 2.0;
+    for step in [0.8, 1.5] {
+        let (out, boss, top) = (11.0, 8.0, 6.0 + step);
+        let before = polygon(&[
+            (0.0, 0.0),
+            (out, 0.0),
+            (out, 6.0),
+            (boss, 6.0),
+            (boss, top),
+            (0.0, top),
+        ]);
+        let centre = (
+            boss - (radius * radius - (radius - step).powi(2)).sqrt(),
+            top - radius,
+        );
+        let after = vec![
+            line((0.0, 0.0), (out, 0.0)),
+            line((out, 0.0), (out, 6.0)),
+            line((out, 6.0), (boss, 6.0)),
+            arc(centre, (boss, 6.0), (centre.0, top)),
+            line((centre.0, top), (0.0, top)),
+            line((0.0, top), (0.0, 0.0)),
+        ];
+        for kind in [Kind::Prism, Kind::Turned] {
+            check(&Case {
+                name: "ridden foot",
+                kind,
+                before: vec![before.clone()],
+                picks: vec![(boss, top)],
+                radius,
+                after: vec![after.clone()],
+            });
+        }
+    }
+}
+
+/// Both tips of a lens between two arcs, in one call.
+#[test]
+fn both_tips_of_a_lens_round_between_its_arcs() {
+    let (r, off, radius): (f64, f64, f64) = (5.0, 3.0, 0.5);
+    let tip = 4.0;
+    let (left, right) = ((-off, 0.0), (off, 0.0));
+    // The arc about `left` bounds the lens on its right.
+    let before = vec![
+        arc(left, (0.0, -tip), (0.0, tip)),
+        arc(right, (0.0, tip), (0.0, -tip)),
+    ];
+    let y = ((r - radius).powi(2) - off * off).sqrt();
+    let touch = |centre: P, y: f64| toward(centre, r, (0.0, y));
+    let after = vec![
+        arc(left, touch(left, -y), touch(left, y)),
+        arc((0.0, y), touch(left, y), touch(right, y)),
+        arc(right, touch(right, y), touch(right, -y)),
+        arc((0.0, -y), touch(right, -y), touch(left, -y)),
+    ];
+    check(&Case {
+        name: "lens tips",
+        kind: Kind::Prism,
+        before: vec![before],
+        picks: vec![(0.0, tip), (0.0, -tip)],
+        radius,
+        after: vec![after],
+    });
+}
+
+/// Two spheres meeting round a circle, and a plane meeting a torus: turned
+/// rims whose rounds are exact tori.
+#[test]
+fn turned_rims_between_spheres_and_on_a_torus_round_to_a_torus() {
+    let (r, off, radius): (f64, f64, f64) = (5.0, 3.0, 0.5);
+    let (low, high) = ((0.0, -off), (0.0, off));
+    let rim = (4.0, 0.0);
+    let before = vec![
+        arc(high, (0.0, off - r), rim),
+        arc(low, rim, (0.0, r - off)),
+        line((0.0, r - off), (0.0, off - r)),
+    ];
+    let centre = (((r - radius).powi(2) - off * off).sqrt(), 0.0);
+    let after = vec![
+        arc(high, (0.0, off - r), toward(high, r, centre)),
+        arc(centre, toward(high, r, centre), toward(low, r, centre)),
+        arc(low, toward(low, r, centre), (0.0, r - off)),
+        line((0.0, r - off), (0.0, off - r)),
+    ];
+    check(&Case {
+        name: "sphere on sphere",
+        kind: Kind::Turned,
+        before: vec![before],
+        picks: vec![rim],
+        radius,
+        after: vec![after],
+    });
+
+    let tube = (8.0, 0.0);
+    let before = vec![
+        line(tube, (10.0, 0.0)),
+        arc(tube, (10.0, 0.0), (8.0, 2.0)),
+        line((8.0, 2.0), tube),
+    ];
+    let centre = (
+        8.0 + ((2.0 - radius).powi(2) - radius * radius).sqrt(),
+        radius,
+    );
+    let after = vec![
+        line(tube, (centre.0, 0.0)),
+        arc(centre, (centre.0, 0.0), toward(tube, 2.0, centre)),
+        arc(tube, toward(tube, 2.0, centre), (8.0, 2.0)),
+        line((8.0, 2.0), tube),
+    ];
+    check(&Case {
+        name: "plane on torus",
+        kind: Kind::Turned,
+        before: vec![before],
+        picks: vec![(10.0, 0.0)],
+        radius,
+        after: vec![after],
+    });
+}
+
+/// A knife edge of no angle at all: a plane and a cylinder tangent to it
+/// along the edge, the material between them.
+#[test]
+fn a_cusp_between_a_plane_and_a_tangent_cylinder_rounds() {
+    let (r, radius) = (4.0, 0.25);
+    let hollow = (0.0, r);
+    let before = vec![
+        line((0.0, 0.0), (6.0, 0.0)),
+        line((6.0, 0.0), (6.0, r)),
+        line((6.0, r), (r, r)),
+        arc(hollow, (r, r), (0.0, 0.0)),
+    ];
+    // (r + ρ)² − (r − ρ)² = 4 r ρ.
+    let centre = ((4.0 * r * radius).sqrt(), radius);
+    let after = vec![
+        line((centre.0, 0.0), (6.0, 0.0)),
+        line((6.0, 0.0), (6.0, r)),
+        line((6.0, r), (r, r)),
+        arc(hollow, (r, r), toward(hollow, r, centre)),
+        arc(centre, toward(hollow, r, centre), (centre.0, 0.0)),
+    ];
+    check(&Case {
+        name: "cusp",
+        kind: Kind::Prism,
+        before: vec![before],
+        picks: vec![(0.0, 0.0)],
+        radius,
+        after: vec![after],
+    });
+}
+
+/// A name, the outline, the edges picked and the radius.
+type Refused = (&'static str, Kind, Vec<Vec<Seg>>, Vec<P>, f64);
+
+/// Fillets no ball fits, or whose reach something else of the body stands
+/// in, refuse with the body as it was.
+#[test]
+fn a_round_that_does_not_fit_refuses_and_changes_nothing() {
+    let hole = |c: P, r: f64| -> Vec<Seg> {
+        // Clockwise, in two halves.
+        vec![
+            Seg::Arc {
+                c,
+                r,
+                start: 0.0,
+                sweep: -PI,
+            },
+            Seg::Arc {
+                c,
+                r,
+                start: PI,
+                sweep: -PI,
+            },
+        ]
+    };
+    let short = {
+        // The short side of `a_second_convex_round_is_trimmed…`, wide enough
+        // for a hole in what the round would take.
+        let first = (14.0, 14.0);
+        vec![
+            line((14.0, 0.0), (20.0, 0.0)),
+            line((20.0, 0.0), (20.0, 70.0)),
+            line((20.0, 70.0), (0.0, 70.0)),
+            line((0.0, 70.0), (0.0, 14.0)),
+            arc(first, (0.0, 14.0), (14.0, 0.0)),
+        ]
+    };
+    let narrow = polygon(&[(0.0, 0.0), (9.0, 0.0), (9.0, 1.0), (0.0, 1.0)]);
+    let cases: Vec<Refused> = vec![
+        (
+            "wider than the face beside it",
+            Kind::Prism,
+            vec![narrow.clone()],
+            vec![(9.0, 1.0)],
+            1.2,
+        ),
+        (
+            "a hair wider than the face beside it",
+            Kind::Prism,
+            vec![narrow.clone()],
+            vec![(9.0, 1.0)],
+            1.0 + 1e-6,
+        ),
+        (
+            "both edges of a face between parallel ones",
+            Kind::Prism,
+            vec![narrow],
+            vec![(9.0, 0.0), (9.0, 1.0)],
+            0.6,
+        ),
+        (
+            "both edges of a face its neighbours open away from",
+            Kind::Prism,
+            vec![polygon(&[(0.0, 0.0), (9.0, -1.0), (9.0, 2.0), (0.0, 1.0)])],
+            vec![(9.0, -1.0), (9.0, 2.0)],
+            1.9,
+        ),
+        (
+            "a hole in what a trimmed round takes",
+            Kind::Prism,
+            vec![short.clone(), hole((19.0, 1.0), 0.4)],
+            vec![(20.0, 0.0)],
+            10.0,
+        ),
+        (
+            "a hole across what a trimmed round leaves",
+            Kind::Prism,
+            vec![short, hole((16.5, 2.5), 0.8)],
+            vec![(20.0, 0.0)],
+            10.0,
+        ),
+        (
+            // The ledge ends at a convex rim, which a ball inside cannot ride.
+            "a turned rim wider than its flange",
+            Kind::Turned,
+            vec![polygon(&[
+                (0.0, 0.0),
+                (9.0, 0.0),
+                (9.0, 1.0),
+                (4.0, 1.0),
+                (4.0, 6.0),
+                (0.0, 6.0),
+            ])],
+            vec![(9.0, 1.0)],
+            1.3,
+        ),
+        (
+            // The ball would stand on the rim over a wall lower than it.
+            "a foot round over a rim, higher than its wall",
+            Kind::Turned,
+            vec![polygon(&[
+                (0.0, 0.0),
+                (9.0, 0.0),
+                (9.0, 4.0),
+                (7.5, 4.0),
+                (7.5, 5.0),
+                (0.0, 5.0),
+            ])],
+            vec![(7.5, 4.0)],
+            2.0,
+        ),
+    ];
+    for (name, kind, loops, picks, radius) in cases {
+        for scale in [1e-2, 1.0, 1e2] {
+            // A hair of a hundredth of the size is within the tolerance.
+            if name.starts_with("a hair") && scale < 1.0 {
+                continue;
+            }
+            for (place, matrix, _) in placements(scale) {
+                let label = format!("{name} at {scale}, {place}");
+                let mut topo = Topology::new();
+                let base = built(&mut topo, &loops, kind, scale);
+                transform_solid(&mut topo, base, &matrix).unwrap();
+                let edges: Vec<EdgeId> = picks
+                    .iter()
+                    .map(|&p| {
+                        let p = lifted(kind, p, scale, 0.37, 1.1);
+                        edge_at(&topo, base, matrix.mul_point(p))
+                    })
+                    .collect();
+                let before = live_state(&topo);
+                let result = fillet_cascade(&mut topo, base, &edges, radius * scale);
+                assert!(result.is_err(), "{label}: built");
+                assert_eq!(live_state(&topo), before, "{label}: changed");
+            }
+        }
+    }
+}
+
+/// The step's nose rounded onto its foot round, on faces cut in two along
+/// the way: the ball rolls over a seam between coplanar faces.
+#[test]
+fn a_round_rolls_over_a_face_split_in_two() {
+    let (ri, ro, cut): (f64, f64, f64) = (2.4, 1.0, 7.6);
+    let foot = (5.0 + ri, 5.0 + ri);
+    let split = |after: bool| {
+        let x = 8.0 - ro;
+        let y = foot.1 - ((ri + ro).powi(2) - (x - foot.0).powi(2)).sqrt();
+        let meet = toward(foot, ri, (x, y));
+        let mut outline = vec![line((0.0, 0.0), (8.0, 0.0))];
+        if after {
+            outline.push(line((8.0, 0.0), (8.0, y)));
+            outline.push(arc((x, y), (8.0, y), meet));
+            outline.push(arc(foot, meet, (5.0, foot.1)));
+        } else {
+            outline.push(line((8.0, 0.0), (8.0, 5.0)));
+            outline.push(line((8.0, 5.0), (cut, 5.0)));
+            outline.push(line((cut, 5.0), (foot.0, 5.0)));
+            outline.push(arc(foot, (foot.0, 5.0), (5.0, foot.1)));
+        }
+        outline.push(line((5.0, foot.1), (5.0, 9.0)));
+        outline.push(line((5.0, 9.0), (0.0, 9.0)));
+        outline.push(line((0.0, 9.0), (0.0, 0.0)));
+        outline
+    };
+    for kind in [Kind::Prism, Kind::Turned] {
+        check(&Case {
+            name: "split tread",
+            kind,
+            before: vec![split(false)],
+            picks: vec![(8.0, 5.0)],
+            radius: ro,
+            after: vec![split(true)],
+        });
+    }
+}
+
+/// A ledge of 0.9 under a wall: a foot round of 2 rides the ledge's rim.
+fn ledge() -> (Vec<Seg>, P, f64) {
+    let outline = polygon(&[
+        (0.0, 0.0),
+        (9.0, 0.0),
+        (9.0, 4.0),
+        (8.1, 4.0),
+        (8.1, 10.0),
+        (0.0, 10.0),
+    ]);
+    let (r, w): (f64, f64) = (2.0, 0.9);
+    let h = (r * r - (r - w) * (r - w)).sqrt();
+    // What the round fills, from the ledge's foot: the ball's centre stands
+    // `r` out from the wall and `h` over the ledge.
+    let filled = arc((r, h), (w, 0.0), (0.0, h)).area()
+        + line((0.0, h), (0.0, 0.0)).area()
+        + line((0.0, 0.0), (w, 0.0)).area();
+    (outline, (8.1, 4.0), filled)
+}
+
+/// Stated tolerances, however loose, are not geometry: the round is the same.
+/// A body with a cavity keeps it; one whose cavity stands in what the round
+/// takes refuses.
+#[test]
+fn loose_tolerances_and_cavities_change_no_round() {
+    let (outline, pick, filled) = ledge();
+    for tolerance in [0.0, 1e-9, 1e-4] {
+        let mut topo = Topology::new();
+        let base = built(&mut topo, std::slice::from_ref(&outline), Kind::Prism, 1.0);
+        for edge in solid_edges(&topo, base).unwrap() {
+            let ends = topo.edge(edge).unwrap();
+            let ends = [ends.start(), ends.end()];
+            topo.edge_mut(edge)
+                .unwrap()
+                .set_tolerance(Some(tolerance))
+                .unwrap();
+            for vertex in ends {
+                topo.vertex_mut(vertex)
+                    .unwrap()
+                    .set_tolerance(tolerance)
+                    .unwrap();
+            }
+        }
+        let edge = edge_at(&topo, base, lifted(Kind::Prism, pick, 1.0, 0.4, 0.0));
+        let result = fillet_cascade(&mut topo, base, &[edge, edge], 2.0).unwrap();
+        let label = format!("tolerance {tolerance:e}");
+        assert_sound(&topo, result.solid, &label, 1.0);
+        let grown = mass_properties(&topo, result.solid).unwrap().mass
+            - mass_properties(&topo, base).unwrap().mass;
+        assert!(
+            (grown - filled * HEIGHT).abs() < 1e-9,
+            "{label}: {grown} {filled}"
+        );
+    }
+
+    // A low step, whose top round of 2 rides its foot, with a cavity either
+    // deep inside or in the corner the round takes.
+    let step = polygon(&[
+        (0.0, 0.0),
+        (11.0, 0.0),
+        (11.0, 6.0),
+        (8.0, 6.0),
+        (8.0, 7.2),
+        (0.0, 7.2),
+    ]);
+    for (corner, fits) in [((3.0, 3.0), true), ((7.6, 6.8), false)] {
+        let mut topo = Topology::new();
+        let base = built(&mut topo, std::slice::from_ref(&step), Kind::Prism, 1.0);
+        let tool = make_box(&mut topo, 0.2, 0.2, 0.2).unwrap();
+        let to = Mat4::translation(corner.0, corner.1, 1.0);
+        transform_solid(&mut topo, tool, &to).unwrap();
+        let hollow = boolean(&mut topo, BooleanOp::Cut, base, tool).unwrap();
+        assert_eq!(topo.solid(hollow).unwrap().inner_shells().len(), 1);
+        let edge = edge_at(&topo, hollow, Point3::new(8.0, 7.2, 1.3));
+        let before = live_state(&topo);
+        let result = fillet_cascade(&mut topo, hollow, &[edge], 2.0);
+        if fits {
+            let result = result.unwrap();
+            assert_sound(&topo, result.solid, "hollow", 1.0);
+            assert_eq!(topo.solid(result.solid).unwrap().inner_shells().len(), 1);
+            let cavity = Point3::new(corner.0 + 0.1, corner.1 + 0.1, 1.1);
+            let read = classify_points(&topo, result.solid, &[cavity], 1e-3, 1e-9).unwrap();
+            assert_eq!(read[0], PointClassification::Outside);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(live_state(&topo), before);
+        }
+    }
+}
+
+/// Seams of a disc and the boss on it at other angles: the round is right or
+/// refused, never wrong.
+#[test]
+fn a_boss_with_its_seam_elsewhere_rounds_right_or_refuses() {
+    let (outline, pick, _) = ledge();
+    for degrees in [0.0, 1e-7, 30.0, 180.0] {
+        let mut topo = Topology::new();
+        let disc = make_cylinder(&mut topo, 9.0, 4.0).unwrap();
+        let boss = make_cylinder(&mut topo, 8.1, 6.0).unwrap();
+        let to = Mat4::translation(0.0, 0.0, 4.0) * Mat4::rotation_z(f64::to_radians(degrees));
+        transform_solid(&mut topo, boss, &to).unwrap();
+        let part = boolean(&mut topo, BooleanOp::Fuse, disc, boss).unwrap();
+        let whole = mass_properties(&topo, part).unwrap().mass;
+        let expected: f64 = outline.iter().map(Seg::turned).sum();
+        assert!((whole - expected).abs() < 1e-8);
+        let edge = edge_at(&topo, part, lifted(Kind::Turned, pick, 1.0, 0.0, 1.1));
+        let kept = live_state(&topo);
+        if let Ok(result) = fillet_cascade(&mut topo, part, &[edge], 2.0) {
+            assert_sound(&topo, result.solid, "seam", 1.0);
+            let centre = (10.1, 4.0 + (4.0f64 - 1.1 * 1.1).sqrt());
+            let after = [
+                line((0.0, 0.0), (9.0, 0.0)),
+                line((9.0, 0.0), (9.0, 4.0)),
+                arc(centre, (9.0, 4.0), (8.1, centre.1)),
+                line((8.1, centre.1), (8.1, 10.0)),
+                line((8.1, 10.0), (0.0, 10.0)),
+            ];
+            let expected: f64 = after.iter().map(Seg::turned).sum();
+            let volume = mass_properties(&topo, result.solid).unwrap().mass;
+            assert!(
+                (volume - expected).abs() < 1e-6,
+                "{degrees}: {volume} {expected}"
+            );
+        } else {
+            assert!(degrees != 0.0, "seams in line");
+            assert_eq!(live_state(&topo), kept, "{degrees}");
+        }
+    }
+}
+
+/// A wall whose seam is stored in two pieces: the round shortens the piece
+/// it ends on, and refuses one it would take whole.
+#[test]
+fn a_seam_in_two_pieces_is_shortened_only_within_its_first() {
+    let (outline, pick, _) = ledge();
+    for (level, fits) in [(7.0, true), (4.5, false)] {
+        let mut topo = Topology::new();
+        let base = built(&mut topo, std::slice::from_ref(&outline), Kind::Turned, 1.0);
+        let wall = solid_faces(&topo, base)
+            .unwrap()
+            .into_iter()
+            .find(|&face| match topo.face(face).unwrap().surface() {
+                FaceSurface::Cylinder(cylinder) => cylinder.radius() < 8.5,
+                _ => false,
+            })
+            .unwrap();
+        let wire = topo.face(wall).unwrap().outer_wire();
+        let uses = topo.wire(wire).unwrap().edges().to_vec();
+        let seam = uses
+            .iter()
+            .map(OrientedEdge::edge)
+            .find(|&edge| !topo.edge(edge).unwrap().is_closed())
+            .unwrap();
+        let ends = topo.edge(seam).unwrap();
+        let (start, end) = (ends.start(), ends.end());
+        let at = topo.vertex(start).unwrap().point();
+        let middle = Point3::new(at.x(), at.y(), level);
+        let middle = topo.add_vertex(Vertex::new(middle, 1e-7));
+        let first = topo.add_edge(Edge::new(start, middle, EdgeCurve::Line));
+        let second = topo.add_edge(Edge::new(middle, end, EdgeCurve::Line));
+        let mut split = Vec::new();
+        for use_ in uses {
+            if use_.edge() != seam {
+                split.push(use_);
+            } else if use_.is_forward() {
+                split.push(OrientedEdge::new(first, true));
+                split.push(OrientedEdge::new(second, true));
+            } else {
+                split.push(OrientedEdge::new(second, false));
+                split.push(OrientedEdge::new(first, false));
+            }
+        }
+        topo.replace_boundary_wire(wire, Wire::new(split, true).unwrap())
+            .unwrap();
+        assert_sound(&topo, base, "split seam", 1.0);
+        let edge = edge_at(&topo, base, lifted(Kind::Turned, pick, 1.0, 0.0, 1.1));
+        let before = live_state(&topo);
+        let result = fillet_cascade(&mut topo, base, &[edge], 2.0);
+        assert_eq!(result.is_ok(), fits, "{level}");
+        if let Ok(result) = result {
+            assert_sound(&topo, result.solid, "split seam", 1.0);
+        } else {
+            assert_eq!(live_state(&topo), before);
+        }
+    }
+}
+
+/// Where a coordinate's own rounding nears the tolerance the round is still
+/// right, or refused with the body as it was.
+#[test]
+fn a_round_far_from_the_origin_is_right_or_refused() {
+    let (outline, pick, filled) = ledge();
+    for far in [1e5, 1e7, 2e7, 1e8, 1e9] {
+        let mut topo = Topology::new();
+        let base = built(&mut topo, std::slice::from_ref(&outline), Kind::Prism, 1.0);
+        let turn =
+            rotation_degrees(Vec3::new(1.0, 2.0, 3.0), 37.0, Point3::new(0.0, 0.0, 0.0)).unwrap();
+        let matrix = Mat4::translation(far, -far, 0.5 * far) * turn;
+        transform_solid(&mut topo, base, &matrix).unwrap();
+        let at = matrix.mul_point(lifted(Kind::Prism, pick, 1.0, 0.4, 0.0));
+        let edge = edge_at(&topo, base, at);
+        let before = live_state(&topo);
+        let Ok(result) = fillet_cascade(&mut topo, base, &[edge], 2.0) else {
+            assert!(far > 1e6, "{far:e}: refused");
+            assert_eq!(live_state(&topo), before, "{far:e}");
+            continue;
+        };
+        assert_sound(&topo, result.solid, &format!("{far:e} out"), 1.0);
+        let grown = mass_properties(&topo, result.solid).unwrap().mass
+            - mass_properties(&topo, base).unwrap().mass;
+        // Each face stands off by a few roundings of its coordinates.
+        let loose = 1e3 * far * f64::EPSILON;
+        assert!((grown - filled * HEIGHT).abs() < loose, "{far:e}: {grown}");
+    }
+}
+
+/// Store every circular edge of `solid` the other way round: its ends
+/// exchanged, its trim descending, and each use turned over.
+fn turn_arcs_over(topo: &mut Topology, solid: SolidId) {
+    let mut turned = BTreeMap::new();
+    for id in solid_edges(topo, solid).unwrap() {
+        let edge = topo.edge(id).unwrap().clone();
+        if matches!(edge.curve(), EdgeCurve::Circle(_)) {
+            let (t0, t1) = edge.strict_domain().unwrap();
+            let mut over = Edge::new(edge.end(), edge.start(), edge.curve().clone());
+            over.set_trim(Some((t1, t0)));
+            turned.insert(id.index(), topo.add_edge(over));
+        }
+    }
+    for face in solid_faces(topo, solid).unwrap() {
+        for wire in face_wires(topo, face).unwrap() {
+            let uses = topo.wire(wire).unwrap().edges().to_vec();
+            let uses = uses
+                .into_iter()
+                .map(|use_| match turned.get(&use_.edge().index()) {
+                    Some(&over) => OrientedEdge::new(over, !use_.is_forward()),
+                    None => use_,
+                })
+                .collect();
+            topo.replace_boundary_wire(wire, Wire::new(uses, true).unwrap())
+                .unwrap();
+        }
+    }
+}
+
+/// Which way round an edge is stored decides nothing.
+#[test]
+fn arcs_stored_the_other_way_round_change_no_round() {
+    let (riding, pick, _) = ledge();
+    let (ri, ro) = (2.4, 1.0);
+    let foot = (5.0 + ri, 5.0 + ri);
+    let mut rolling = polygon(&STEP);
+    rolling[2] = line((8.0, 5.0), (foot.0, 5.0));
+    rolling[3] = arc(foot, (foot.0, 5.0), (5.0, foot.1));
+    rolling.insert(4, line((5.0, foot.1), (5.0, 9.0)));
+    for (outline, pick, radius) in [(riding, pick, 2.0), (rolling, (8.0, 5.0), ro)] {
+        for kind in [Kind::Prism, Kind::Turned] {
+            let volumes = [false, true].map(|over| {
+                let mut topo = Topology::new();
+                let base = built(&mut topo, std::slice::from_ref(&outline), kind, 1.0);
+                if over {
+                    turn_arcs_over(&mut topo, base);
+                    assert_sound(&topo, base, "turned over", 1.0);
+                }
+                let edge = edge_at(&topo, base, lifted(kind, pick, 1.0, 0.4, 1.1));
+                let result = fillet_cascade(&mut topo, base, &[edge], radius)
+                    .unwrap_or_else(|e| panic!("{kind:?} {over}: {e}"));
+                assert_sound(&topo, result.solid, "arcs over", 1.0);
+                mass_properties(&topo, result.solid).unwrap().mass
+            });
+            assert!((volumes[0] - volumes[1]).abs() < 1e-8, "{volumes:?}");
+        }
+    }
+}

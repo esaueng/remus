@@ -2655,9 +2655,40 @@ pub fn fillet_cascade(
                 // cavity-free analytic family is attempted only after their final
                 // refusal, outside the outer-shell proxy used by cavity carrying.
                 crate::fillet::arc_torus::inner_tangent_tab_fillet(topo, solid, edges, radius)
+                    .or_else(|_| section_round_attempt(topo, solid, edges, radius))
                     .or(Err(refusal))
             })
         })
+    })
+}
+
+/// The section round ([`crate::fillet::section_round`]) under the guards
+/// every engine's result passes.
+fn section_round_attempt(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<BlendResult, OperationsError> {
+    // A cancelled or spent run gets no further attempt.
+    remus_blend::governor::checkpoint()?;
+    let edges = dedup_seed_edges(edges);
+    transactional(topo, |topo| {
+        let result = crate::fillet::section_round::section_round(topo, solid, &edges, radius)
+            .ok_or_else(|| OperationsError::Unsupported {
+                operation: "fillet",
+                reason: "no constant section holds the round".into(),
+            })?;
+        reject_open_shell(topo, result.solid)?;
+        validate_complete_blend(
+            topo,
+            "fillet",
+            solid,
+            &result,
+            &edges,
+            BlendSize::Fillet { radius },
+        )?;
+        Ok(result)
     })
 }
 
