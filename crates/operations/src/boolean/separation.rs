@@ -7,12 +7,21 @@ mod cap;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use cap::{oblique_upper, upper as cap_upper};
 #[cfg(not(target_arch = "wasm32"))]
+mod contact;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use contact::{fills_a_gap, inside_convex_tool};
+#[cfg(not(target_arch = "wasm32"))]
 mod facets;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod junction;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use junction::corners_stay_within;
 #[cfg(not(target_arch = "wasm32"))]
 mod material;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use material::{
-    inside_within_rounding, interiors_disjoint, interiors_meet_within_rounding,
+    cone_face_reaches_apex, inside_within_rounding, interiors_disjoint,
+    interiors_meet_within_rounding,
 };
 
 use remus_math::compact_sort::CompactSort;
@@ -36,11 +45,11 @@ fn above(value: f64, bound: f64) -> bool {
 /// (kept in `[0.5, 2]`), so its error is at most about `12 ε (E_A + E_B)`;
 /// the torus, ball and carrier distances below round fewer times on values
 /// within their own extents. `32 ε` leaves a margin of more than two.
-const ROUNDING: f64 = 32.0 * f64::EPSILON;
+pub(super) const ROUNDING: f64 = 32.0 * f64::EPSILON;
 
 /// Length of the part of `v` square to the (near-)unit vector `k`, read
 /// through the cross product so a point near the axis keeps its accuracy.
-fn across(v: Vec3, k: Vec3) -> f64 {
+pub(super) fn across(v: Vec3, k: Vec3) -> f64 {
     let k_len = k.length();
     if k_len > 0.0 {
         v.cross(k).length() / k_len
@@ -59,7 +68,7 @@ fn widen(bound: &mut f64, value: f64) -> Option<()> {
     Some(())
 }
 
-fn magnitude(p: Point3) -> f64 {
+pub(super) fn magnitude(p: Point3) -> f64 {
     p.x().abs() + p.y().abs() + p.z().abs()
 }
 
@@ -86,9 +95,9 @@ fn carrier_scale(surface: &FaceSurface) -> Option<f64> {
 // (ra + rb + rc) / |a . (b x c)|, since each cofactor has norm at
 // most one. Two planes similarly bound the distance to their line.
 // Charge the worst pair and triple. Unresolved rank skips the shortcut.
-type PlaneUse = (remus_topology::vertex::VertexId, Vec3, f64);
+pub(super) type PlaneUse = (remus_topology::vertex::VertexId, Vec3, f64);
 
-fn plane_junctions(uses: &mut [PlaneUse], bound: &mut f64) -> Option<()> {
+pub(super) fn plane_junctions(uses: &mut [PlaneUse], bound: &mut f64) -> Option<()> {
     uses.compact_sort_by(|a, b| a.0.cmp(&b.0));
     let same = |a: Vec3, b: Vec3| a == b || a == -b;
     for group in uses.chunk_by(|a, b| a.0 == b.0) {
@@ -132,6 +141,17 @@ fn plane_offset(n: Vec3, d: f64, p: Point3) -> Option<f64> {
     if !(0.5..=2.).contains(&length) {
         return None;
     }
+    let (residual, terms) = plane_residual(n, d, p);
+    let distance = residual.abs() / length;
+    // Six low parts, four local additions per coordinate at most. Include
+    // normal length, division and the final rounding of the bound.
+    let error = 64. * f64::EPSILON * f64::EPSILON * terms / length;
+    let bound = distance * (1. + ROUNDING) + error + f64::MIN_POSITIVE;
+    bound.is_finite().then_some(bound)
+}
+
+/// `n.p - d` with its terms' low parts, and the sum of the terms' sizes.
+fn plane_residual(n: Vec3, d: f64, p: Point3) -> (f64, f64) {
     let mut sum = -d;
     let mut correction = 0.;
     let mut terms = d.abs();
@@ -144,19 +164,14 @@ fn plane_offset(n: Vec3, d: f64, p: Point3) -> Option<f64> {
         correction += low + remus_math::fma::fma(a, b, -product);
         sum = next;
     }
-    let distance = (sum + correction).abs() / length;
-    // Six low parts, four local additions per coordinate at most. Include
-    // normal length, division and the final rounding of the bound.
-    let error = 64. * f64::EPSILON * f64::EPSILON * terms / length;
-    let bound = distance * (1. + ROUNDING) + error + f64::MIN_POSITIVE;
-    bound.is_finite().then_some(bound)
+    (sum + correction, terms)
 }
 
 /// How far the face's stored boundary lies from its carrier, as an upper
 /// bound for its vertices and circular rims, and on a plane for entire
 /// ellipses and spline control hulls too. Sphere and torus faces are bounded
 /// by their whole carriers, so their boundary is not read.
-fn face_deviation(
+pub(super) fn face_deviation(
     topo: &Topology,
     face: remus_topology::face::FaceId,
     surface: &FaceSurface,
@@ -165,6 +180,34 @@ fn face_deviation(
     if matches!(surface, FaceSurface::Sphere(_) | FaceSurface::Torus(_)) {
         return Some(0.0);
     }
+    let edges = remus_topology::explorer::face_edges(topo, face).ok()?;
+    edges_deviation(topo, &edges, surface, uses)
+}
+
+/// How far a straight edge between two points of a wall about an axis may
+/// sink into it: nothing along a ruling. Seen along the axis from the
+/// farther end the edge reaches at least as far out as its chord does.
+fn sagitta(o: Point3, k: Vec3, [p, q]: [Point3; 2]) -> Option<f64> {
+    let k = k.normalize().ok()?;
+    let out = |p: Point3| k.cross((p - o).cross(k));
+    let (a, b) = (out(p), out(q));
+    let (near, far) = (a.length().min(b.length()), a.length().max(b.length()));
+    let turned = a
+        .normalize()
+        .and_then(|a| Ok((a - b.normalize()?).length_squared()))
+        .unwrap_or(f64::INFINITY);
+    let sunk = (2.0 * near).min(0.25 * far * turned);
+    sunk.is_finite().then_some(sunk)
+}
+
+/// [`face_deviation`] of some of a face's edges, on a plane, cylinder or
+/// cone.
+pub(super) fn edges_deviation(
+    topo: &Topology,
+    edges: &[remus_topology::edge::EdgeId],
+    surface: &FaceSurface,
+    uses: &mut Vec<PlaneUse>,
+) -> Option<f64> {
     let scale = carrier_scale(surface)?;
     // A plane's unit normal and offset, for its signed distances.
     let plane = match surface {
@@ -181,8 +224,17 @@ fn face_deviation(
         | FaceSurface::Torus(_)
         | FaceSurface::Nurbs(_) => None,
     };
+    // The axis a cylinder or cone wall runs about.
+    let about = match surface {
+        FaceSurface::Cylinder(c) => Some((c.origin(), c.axis())),
+        FaceSurface::Cone(c) => Some((c.apex(), c.axis())),
+        FaceSurface::Plane { .. }
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => None,
+    };
     let mut deviation = 0.0_f64;
-    for eid in remus_topology::explorer::face_edges(topo, face).ok()? {
+    for &eid in edges {
         let edge = topo.edge(eid).ok()?;
         for vid in [edge.start(), edge.end()] {
             let vertex = topo.vertex(vid).ok()?;
@@ -204,6 +256,19 @@ fn face_deviation(
                 // Vertices alone cannot bound a curved rim's departure
                 // from its wall between anchors.
                 return None;
+            }
+            if let (EdgeCurve::Line, Some((o, k))) = (edge.curve(), about) {
+                let ends = [
+                    topo.vertex(edge.start()).ok()?.point(),
+                    topo.vertex(edge.end()).ok()?.point(),
+                ];
+                let off = distance_to_carrier(surface, ends[0])?
+                    .max(distance_to_carrier(surface, ends[1])?);
+                let size = magnitude(ends[0]).max(magnitude(ends[1]));
+                widen(
+                    &mut deviation,
+                    sagitta(o, k, ends)? + off + ROUNDING * (size + scale),
+                )?;
             }
             if let EdgeCurve::Circle(c) = edge.curve() {
                 // A seam vertex can agree exactly even if the opposite
@@ -340,7 +405,7 @@ pub(super) fn planar_upper(
 }
 
 /// A lower bound of the distance from `s` to a face's carrier surface.
-fn distance_to_carrier(surface: &FaceSurface, s: Point3) -> Option<f64> {
+pub(super) fn distance_to_carrier(surface: &FaceSurface, s: Point3) -> Option<f64> {
     let origin = Point3::new(0.0, 0.0, 0.0);
     let distance = match surface {
         FaceSurface::Plane { normal, d } => {
