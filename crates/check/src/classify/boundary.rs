@@ -924,6 +924,7 @@ pub struct FaceCache {
     complete_nurbs_cap: OnceLock<bool>,
     uv_trim: OnceLock<NurbsUvTrim>,
     analytic_uv_trim: OnceLock<AnalyticUvTrim>,
+    torus_discs: OnceLock<Option<Box<torus_discs::Trim>>>,
     cylinder_cap_band: OnceLock<Option<cylinder_cap_band::CylinderCapBand>>,
     spherical_trim: OnceLock<Option<GreatCircleTrim>>,
     /// The exact trim of a planar face with a curved edge.
@@ -1321,6 +1322,13 @@ where
         return Ok(0);
     }
 
+    if let Some(t) = torus
+        && t.major_radius() > t.minor_radius()
+        && let Some(count) = torus_discs::count(topo, face_id, t, cache, hits)?
+    {
+        return Ok(count);
+    }
+
     let owned_trim;
     let trim_data = if let Some(cached) = trim {
         cached
@@ -1613,9 +1621,11 @@ fn count_sphere_cap_crossings_with_trim(
     Ok(Some(crossings))
 }
 
+mod bezier_trim;
 mod cylinder_cap_band;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod ray_distances;
+mod torus_discs;
 pub(super) use cylinder_cap_band::{EllipticTrim, elliptic_trim_modes};
 /// Outward arithmetic for the qualified great-circle trim predicate.
 /// Unknown/overflowed arithmetic never decides a containment sign.
@@ -3525,11 +3535,13 @@ fn count_quadric_crossings(
 /// Test whether a point on a face's support surface lies within its trims.
 ///
 /// The caller must first project onto the support surface. Uses the same
-/// sampled UV boundaries and spherical cap tests as ray classification.
+/// trim tests as ray classification, including spline winding on ring
+/// torus discs, sampled UV boundaries and spherical cap tests.
 ///
 /// # Errors
 ///
-/// Returns an error if a boundary entity or curve domain is invalid.
+/// Returns an error if a boundary entity or curve domain is invalid, or
+/// the containment test abstains.
 pub fn surface_point_in_face(
     topo: &Topology,
     face_id: FaceId,
@@ -3665,6 +3677,8 @@ mod nurbs_bump_ray_tests;
 
 #[cfg(test)]
 mod torus_contact_tests;
+#[cfg(test)]
+mod torus_disc_tests;
 
 #[cfg(test)]
 mod sphere_review_tests;

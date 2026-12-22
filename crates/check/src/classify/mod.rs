@@ -101,6 +101,7 @@ pub fn classify_point(
 /// vote loop treats this one qualified error as an abstention and tries
 /// another ray.
 pub(crate) const NURBS_RAY_GRAZE: &str = "NURBS ray contact has unresolved crossing parity";
+const TORUS_TRIM_GRAZE: &str = "torus spline trim has unresolved crossing parity";
 pub(crate) const ELLIPTIC_CAP_RAY_GRAZE: &str = "elliptic cap trim has unresolved crossing parity";
 
 fn is_nurbs_ray_graze(error: &CheckError) -> bool {
@@ -109,7 +110,7 @@ fn is_nurbs_ray_graze(error: &CheckError) -> bool {
 
 fn is_unresolved_ray(error: &CheckError) -> bool {
     is_nurbs_ray_graze(error)
-        || matches!(error, CheckError::ClassificationFailed(message) if message == ELLIPTIC_CAP_RAY_GRAZE)
+        || matches!(error, CheckError::ClassificationFailed(message) if message == ELLIPTIC_CAP_RAY_GRAZE || message == TORUS_TRIM_GRAZE)
 }
 
 /// Source of boundary and crossing answers for the shared vote loop.
