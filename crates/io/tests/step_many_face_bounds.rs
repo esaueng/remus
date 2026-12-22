@@ -1030,6 +1030,20 @@ fn notched(count: u32, y: f64, scale: f64) -> Vec<Loop> {
     loops
 }
 
+/// The same sheet turned a quarter on a cylinder of radius 50, its notch
+/// coming in from one side: the hole crosses it along a ruling, which is
+/// read by its two ends, where a level arc is read at many points.
+fn notched_across_rulings(count: u32, y: f64) -> Vec<Loop> {
+    let mut loops = notched(count, y, 1.0);
+    for points in &mut loops {
+        for point in points.iter_mut() {
+            *point = [0.02 * point[1], point[0]];
+        }
+        points.reverse();
+    }
+    loops
+}
+
 /// A hole whose corners all lie inside a concave outline, while one side
 /// spans the notch between them, is not inside it.
 #[test]
@@ -1043,11 +1057,13 @@ fn a_hole_that_spans_a_notch_of_a_large_face_is_refused() {
                 "{y}, {tagged:?}: {reason}"
             );
         }
-        let reason = refusal(&cylinder_sheet(&notched(127, y, 0.02), None));
-        assert!(
-            reason.contains("one enclosing outer boundary"),
-            "{y}, cylinder: {reason}"
-        );
+        for loops in [notched(127, y, 0.02), notched_across_rulings(127, y)] {
+            let reason = refusal(&cylinder_sheet(&loops, None));
+            assert!(
+                reason.contains("one enclosing outer boundary"),
+                "{y}, cylinder: {reason}"
+            );
+        }
     }
     // Below the notch, 1e-3 from it, and touching it, it is a hole.
     let expected = 100.0 * 100.0 - 20.0 * 50.0 - 60.0 * 10.0 - 127.0;
@@ -1060,10 +1076,12 @@ fn a_hole_that_spans_a_notch_of_a_large_face_is_refused() {
             assert_area(&topo, face, expected, &label);
 
             // One radian of arc is 50 long.
-            let (topo, face) = only_face(&cylinder_sheet(&notched(127, y, 0.02), tagged));
-            assert_eq!(outer_edges(&topo, face).len(), 8, "{label}");
-            assert_eq!(topo.face(face).unwrap().inner_wires().len(), 128);
-            assert_area(&topo, face, expected, &label);
+            for loops in [notched(127, y, 0.02), notched_across_rulings(127, y)] {
+                let (topo, face) = only_face(&cylinder_sheet(&loops, tagged));
+                assert_eq!(outer_edges(&topo, face).len(), 8, "{label}");
+                assert_eq!(topo.face(face).unwrap().inner_wires().len(), 128);
+                assert_area(&topo, face, expected, &label);
+            }
         }
     }
 }
