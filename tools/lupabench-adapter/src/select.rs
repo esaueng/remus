@@ -34,7 +34,7 @@ use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::explorer::{solid_edges, solid_faces};
-use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::VertexId;
 
@@ -64,8 +64,8 @@ const SAME_SURFACE: Tolerance = Tolerance {
 /// less than [`TIE`]. Far beyond, a flat wall and a slightly bent one can
 /// have the same coordinates.
 const REACH: f64 = 1e6;
-/// Steps along each edge of a face when asking whether it lies on another
-/// face's surface.
+/// Steps along each edge of a face when asking how far it strays from
+/// another face's surface.
 const BOUNDARY_SAMPLES: u32 = 8;
 /// Chords per spline edge for its length and centre (then twice as many, to
 /// extrapolate from).
@@ -314,9 +314,11 @@ fn off(surface: &FaceSurface, p: Point3) -> f64 {
         .map_or(f64::INFINITY, |on| (on - p).length())
 }
 
-/// Whether the whole boundary of `face` lies on `surface`.
-fn lies_on(topo: &Topology, face: FaceId, surface: &FaceSurface) -> Result<bool, Refusal> {
+/// How far the boundary of `face` strays from `surface`, looked at in
+/// [`BOUNDARY_SAMPLES`] steps along each edge.
+fn strays(topo: &Topology, face: FaceId, surface: &FaceSurface) -> Result<f64, Refusal> {
     let face = topo.face(face).map_err(refuse)?;
+    let mut farthest = 0.0_f64;
     for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         for used in topo.wire(wire).map_err(refuse)?.edges() {
             let edge = topo.edge(used.edge()).map_err(refuse)?;
@@ -325,13 +327,12 @@ fn lies_on(topo: &Topology, face: FaceId, surface: &FaceSurface) -> Result<bool,
             let (t0, t1) = edge.domain_with_endpoints(p0, p1);
             for i in 0..=BOUNDARY_SAMPLES {
                 let t = (t1 - t0).mul_add(f64::from(i) / f64::from(BOUNDARY_SAMPLES), t0);
-                if off(surface, edge.curve().evaluate_with_endpoints(t, p0, p1)) > TIE {
-                    return Ok(false);
-                }
+                let p = edge.curve().evaluate_with_endpoints(t, p0, p1);
+                farthest = farthest.max(off(surface, p));
             }
         }
     }
-    Ok(true)
+    Ok(farthest)
 }
 
 /// Whether two surfaces are both cylinders or cones, turned about one axis.
@@ -347,40 +348,104 @@ fn coaxial(a: &FaceSurface, b: &FaceSurface) -> bool {
     d.dot(e).abs() > 1.0 - SAME_SURFACE.angular && (q - p).cross(d).length() < SAME_SURFACE.linear
 }
 
-/// Whether two faces that share the point `p` lie on one surface, facing the
-/// same way.
-///
-/// That is whether the surface of one of them holds the boundary of the other
-/// to [`TIE`]. Their directions at `p` would not tell, since two walls that
-/// bend by less than can be measured there still part further along. The
-/// surface of either will do, because that of a very short piece says little
-/// about a long one.
-///
-/// Two planes that differ, or two cylinders or cones about one axis, meet in
-/// no more than a line or a circle, so one that holds the boundary of a face
-/// holds the face. Any other two surfaces must be equal to begin with.
-fn one_surface(topo: &Topology, a: FaceId, b: FaceId, p: Point3) -> Result<bool, Refusal> {
-    if angle(outward(topo, a, p)?, outward(topo, b, p)?) > SMOOTH_ANGLE {
-        return Ok(false);
+/// A face and the surface it lies on, when that is one of the simple ones.
+struct Lying {
+    face: FaceId,
+    carrier: Option<FaceSurface>,
+}
+
+impl Lying {
+    fn read(topo: &Topology, face: FaceId) -> Result<Self, Refusal> {
+        let carrier = carrier(topo.face(face).map_err(refuse)?.surface());
+        Ok(Self { face, carrier })
     }
-    let (sa, sb) = (
-        topo.face(a).map_err(refuse)?.surface(),
-        topo.face(b).map_err(refuse)?.surface(),
-    );
-    if let (FaceSurface::Nurbs(sa), FaceSurface::Nurbs(sb)) = (sa, sb)
-        && sa == sb
-    {
-        return Ok(true);
+
+    /// How far `other` strays from the surface of this face. Infinite when
+    /// the boundary of `other` does not settle that.
+    ///
+    /// Two planes that differ, or two cylinders or cones about one axis, meet
+    /// in no more than a line or a circle, so one that holds the boundary of
+    /// a face holds the face. Any other two surfaces must be equal to begin
+    /// with.
+    fn gap(&self, topo: &Topology, other: &Self) -> Result<f64, Refusal> {
+        let surface = |face: FaceId| topo.face(face).map(Face::surface).map_err(refuse);
+        if let (FaceSurface::Nurbs(a), FaceSurface::Nurbs(b)) =
+            (surface(self.face)?, surface(other.face)?)
+            && a == b
+        {
+            return Ok(0.0);
+        }
+        let (Some(a), Some(b)) = (&self.carrier, &other.carrier) else {
+            return Ok(f64::INFINITY);
+        };
+        let planes = matches!(
+            (a, b),
+            (FaceSurface::Plane { .. }, FaceSurface::Plane { .. })
+        );
+        if planes || coaxial(a, b) || surfaces_equivalent(a, b, &SAME_SURFACE) {
+            strays(topo, other.face, a)
+        } else {
+            Ok(f64::INFINITY)
+        }
     }
-    let (Some(sa), Some(sb)) = (carrier(sa), carrier(sb)) else {
-        return Ok(false);
-    };
-    let planes = matches!(
-        (&sa, &sb),
-        (FaceSurface::Plane { .. }, FaceSurface::Plane { .. })
-    );
-    let alike = planes || coaxial(&sa, &sb) || surfaces_equivalent(&sa, &sb, &SAME_SURFACE);
-    Ok(alike && (lies_on(topo, a, &sb)? || lies_on(topo, b, &sa)?))
+}
+
+/// The faces that count as one, given the pairs that go on from each other
+/// across an edge.
+///
+/// Faces are one when the surface of one of them holds them all to [`TIE`].
+/// Their directions at the edge would not tell, since two walls that bend by
+/// less than can be measured there still part further along. The surface of
+/// any of them will do, because that of a very short piece says little about
+/// a long one. But it must be one for all: a short piece can lie on each of
+/// two walls that are not on each other. It goes to the one it is nearer to.
+fn one_surface(
+    topo: &Topology,
+    faces: &[FaceId],
+    pairs: &BTreeSet<(usize, usize)>,
+) -> Result<Sets, Refusal> {
+    let lying = faces
+        .iter()
+        .map(|&face| Lying::read(topo, face))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut near = Vec::new();
+    for &(a, b) in pairs {
+        let gap = lying[a]
+            .gap(topo, &lying[b])?
+            .min(lying[b].gap(topo, &lying[a])?);
+        if gap <= TIE {
+            near.push((gap, a, b));
+        }
+    }
+    near.sort_by(|x, y| x.0.total_cmp(&y.0));
+
+    let mut sets = Sets::new(faces.len());
+    let mut members: Vec<Vec<usize>> = (0..faces.len()).map(|face| vec![face]).collect();
+    for (_, a, b) in near {
+        let (a, b) = (sets.root(a), sets.root(b));
+        if a == b {
+            continue;
+        }
+        let both = [&members[a][..], &members[b][..]].concat();
+        let mut held = false;
+        for &one in &both {
+            held = true;
+            for &other in &both {
+                if other != one && lying[one].gap(topo, &lying[other])? > TIE {
+                    held = false;
+                    break;
+                }
+            }
+            if held {
+                break;
+            }
+        }
+        if held {
+            sets.join(a, b);
+            members[sets.root(a)] = both;
+        }
+    }
+    Ok(sets)
 }
 
 /// One sharp edge: the pieces the kernel keeps it in.
@@ -417,7 +482,7 @@ impl Body {
 
         // Faces on one surface are one face.
         let mut pieces = Vec::new();
-        let mut same_surface = Sets::new(faces.len());
+        let mut going_on = BTreeSet::new();
         for id in solid_edges(topo, solid).map_err(refuse)? {
             let piece = Piece::read(topo, id)?;
             // A pole or apex kept as an edge has no length and no middle.
@@ -427,13 +492,17 @@ impl Body {
             let beside: Vec<usize> = around.get(&id).into_iter().flatten().copied().collect();
             for (i, &a) in beside.iter().enumerate() {
                 for &b in &beside[i + 1..] {
-                    if one_surface(topo, faces[a], faces[b], piece.at(topo, 0.5)?)? {
-                        same_surface.join(a, b);
+                    let p = piece.at(topo, 0.5)?;
+                    if angle(outward(topo, faces[a], p)?, outward(topo, faces[b], p)?)
+                        <= SMOOTH_ANGLE
+                    {
+                        going_on.insert((a, b));
                     }
                 }
             }
             pieces.push(piece);
         }
+        let mut same_surface = one_surface(topo, &faces, &going_on)?;
         let mut numbers = BTreeMap::new();
         let mut groups: Vec<Vec<FaceId>> = Vec::new();
         let mut group_of = Vec::with_capacity(faces.len());
@@ -777,6 +846,7 @@ pub fn select(
     if selectors.is_empty() {
         return Err(refuse("no edges are selected"));
     }
+    // The box as it is reported, the reach of the body to within rounding.
     let reach = solid_box(topo, solid).map_err(refuse)?;
     if reach.min.iter().chain(&reach.max).any(|c| c.abs() > REACH) {
         return Err(refuse(format!(

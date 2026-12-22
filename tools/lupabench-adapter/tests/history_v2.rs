@@ -463,6 +463,44 @@ fn split_wall(at: f64, end: f64) -> Value {
 
 const SQUARE: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
+#[test]
+fn a_short_piece_does_not_make_one_of_two_walls() {
+    // Two walls that bend at (101, 100), 5e-5 off each other at the ends. A
+    // point 1 before the bend cuts a piece off the first that is within 5e-7
+    // of the second too. It belongs to the first, and the bend stays. The
+    // same with the point past the bend, on the second.
+    let through = |x: f64, y: f64| json!({"type": "through", "point": [x, y, 10]});
+    let rise = 0.000_049_5 / 99.0;
+    let named = |wall: &[[f64; 2]], point: &Value| {
+        let mut outline = vec![[0.0, 0.0], [200.0, 0.0], [200.0, 100.000_049_5]];
+        outline.extend(wall);
+        outline.push([0.0, 100.0]);
+        named(
+            &json!([extrude(&polygon(&outline), "new", 0.0, 10.0)]),
+            point,
+        )
+    };
+    let bend = [101.0, 100.0];
+    let past = [102.0, 100.0 + rise];
+    for wall in [&[bend][..], &[bend, [100.0, 100.0]], &[past, bend]] {
+        let Err(Refusal::Refused { stage, reason }) = named(wall, &through(101.0, 100.0)) else {
+            panic!("two walls were read as one with {wall:?}")
+        };
+        assert_eq!(stage, "select");
+        assert!(reason.contains("ambiguous"), "{wall:?}: {reason}");
+    }
+    // The point itself is in the middle of one edge, and what is named there
+    // carries on past the bend, which is nearly smooth.
+    for (wall, point) in [
+        ([bend, [100.0, 100.0]], through(100.0, 100.0)),
+        ([past, bend], through(102.0, 100.0 + rise)),
+    ] {
+        let (edges, length) = named(&wall, &point).unwrap();
+        assert_eq!(edges.len(), 3);
+        assert!((length - 200.0).abs() < 1e-9, "{length}");
+    }
+}
+
 /// The axes turned by 0.2 about `x` and then by 0.7 about `z`.
 fn leaning() -> [[f64; 3]; 3] {
     let ((sb, cb), (sa, ca)) = (0.2_f64.sin_cos(), 0.7_f64.sin_cos());
