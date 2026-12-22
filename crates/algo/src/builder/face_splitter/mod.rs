@@ -6215,6 +6215,25 @@ pub fn split_face_2d(
         log::debug!("split_face_2d: face {face_id:?} rescue admitted but not certified");
         crate::gfa::note_uncertified_rescue();
     }
+    // A plane can lose a spline even when other sections made a split.
+    // Assembly can then discard an open fragment and close back onto the
+    // plane. A tangent can also look like a missed section, so wait for
+    // evidence from assembly before reporting an incomplete partition.
+    if left_out
+        && matches!(surface, FaceSurface::Plane { .. })
+        && matches!(rescued, chart_arrangement::ChartSplit::Unsupported)
+    {
+        // Only mixed partitions need a second pass over the sub-face edges.
+        let splines = sections
+            .iter()
+            .filter(|s| matches!(s.curve_3d, EdgeCurve::NurbsCurve(_)));
+        let count = splines.clone().count();
+        if count > 0 && (count == sections.len() || sections_left_out(splines, &parts, tol.linear))
+        {
+            log::debug!("split_face_2d: plane {face_id:?} partition leaves out a spline section");
+            crate::gfa::note_omitted_plane_spline();
+        }
+    }
     // A cylinder lateral no chart admits keeps the established result. The
     // checks above are estimates, and a section left out is often a sliver
     // welded away by design (`regress_parallel_cylinder_thin_lens.rs`). But

@@ -3,9 +3,10 @@
 
 use remus_check::properties::loop_nesting::{InnerLoopNesting, inner_loop_nesting};
 use remus_math::compact_sort::CompactSort;
+use remus_math::det_hash::DetHashMap;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::edge::EdgeCurve;
+use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
@@ -754,11 +755,11 @@ pub fn qualified_face_integral_volume(
     // so every order (and the refinement pass) shares one reading of it.
     #[cfg(target_arch = "wasm32")]
     {
-        read_face_integral_volume(topo, solid)
+        read_face_integral_volume(topo, solid, None)
     }
     #[cfg(not(target_arch = "wasm32"))]
     remus_check::properties::face_integrator::with_fitted_edge_readings(|| {
-        read_face_integral_volume(topo, solid)
+        read_face_integral_volume(topo, solid, None)
     })
 }
 
@@ -829,19 +830,153 @@ fn single_rim_volume_floor(topo: &Topology, solid: SolidId, faces: &[FaceId]) ->
     (floor.is_finite() && floor > 0.0).then_some(floor)
 }
 
+/// A closed cubic section shared by a plane and a ring torus. This only
+/// selects a candidate. The torus must supply a converged fitted-boundary
+/// reading in the shell check, including the flux and span disagreement.
+fn planar_torus_oval(topo: &Topology, faces: &[FaceId]) -> Option<(FaceId, f64)> {
+    let mut tori = faces.iter().filter_map(|&fid| {
+        let face = topo.face(fid).ok()?;
+        let FaceSurface::Torus(t) = face.surface() else {
+            return None;
+        };
+        Some((fid, face, t))
+    });
+    let (fid, face, t) = tori.next()?;
+    if tori.next().is_some() || t.major_radius() <= t.minor_radius() {
+        return None;
+    }
+    let rim = match face.inner_wires() {
+        [] => face.outer_wire(),
+        [hole] => *hole,
+        _ => return None,
+    };
+    let [oe] = topo.wire(rim).ok()?.edges() else {
+        return None;
+    };
+    let edge = topo.edge(oe.edge()).ok()?;
+    let EdgeCurve::NurbsCurve(c) = edge.curve() else {
+        return None;
+    };
+    if !edge.is_closed() || c.degree() != 3 || !(4..=4096).contains(&c.control_points().len()) {
+        return None;
+    }
+    for &other in faces {
+        let plane = topo.face(other).ok()?;
+        let FaceSurface::Plane { normal, d } = plane.surface() else {
+            continue;
+        };
+        for wid in std::iter::once(plane.outer_wire()).chain(plane.inner_wires().iter().copied()) {
+            let [other_use] = topo.wire(wid).ok()?.edges() else {
+                continue;
+            };
+            if other_use.edge() != oe.edge() {
+                continue;
+            }
+            let tol = normal.length() * (t.minor_radius() * 1e-8).min(1e-7);
+            if c.control_points()
+                .iter()
+                .all(|p| (normal.dot(*p - Point3::new(0., 0., 0.)) - *d).abs() <= tol)
+            {
+                return Some((fid, 2. * (t.major_radius() + t.minor_radius())));
+            }
+        }
+    }
+    None
+}
+
+/// How the edges of a solid's shells pair up.
+#[derive(PartialEq, Eq)]
+enum ShellBoundary {
+    /// Every edge is used exactly twice.
+    Closed,
+    /// Not closed edge by edge, but no gap was found either. Edges used
+    /// once may run along each other, as in a body that was never sewn or
+    /// has an edge split on one of its faces only.
+    Unsewn,
+    /// Some edge is used once and no other such edge runs along it.
+    Open,
+}
+
+/// The shell check on face integrals only asks that the area vectors sum
+/// to zero. Loose faces can satisfy that, so read the edge uses as well.
+fn shell_boundary(
+    topo: &Topology,
+    solid: SolidId,
+) -> Result<ShellBoundary, crate::OperationsError> {
+    let data = topo.solid(solid)?;
+    let mut boundary = ShellBoundary::Closed;
+    for shell in std::iter::once(data.outer_shell()).chain(data.inner_shells().iter().copied()) {
+        let shell = topo.shell(shell)?;
+        if remus_topology::validation::validate_shell_closed(shell, topo).is_ok() {
+            continue;
+        }
+        boundary = ShellBoundary::Unsewn;
+        let mut uses: DetHashMap<EdgeId, usize> = DetHashMap::default();
+        for &face in shell.faces() {
+            let face = topo.face(face)?;
+            for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+            {
+                for oe in topo.wire(wire)?.edges() {
+                    *uses.entry(oe.edge()).or_default() += 1;
+                }
+            }
+        }
+        let mut free = Vec::new();
+        for (id, _) in uses.into_iter().filter(|&(_, n)| n == 1) {
+            let edge = topo.edge(id)?;
+            let (a, b) = (topo.vertex(edge.start())?, topo.vertex(edge.end())?);
+            let tol = a.tolerance().max(b.tolerance());
+            let tol = edge.tolerance().map_or(tol, |stated| tol.max(stated));
+            let mid = edge.strict_domain().ok().map(|(t0, t1)| {
+                let t = f64::midpoint(t0, t1);
+                edge.curve()
+                    .evaluate_with_endpoints(t, a.point(), b.point())
+            });
+            free.push((id, mid, tol));
+        }
+        // Each edge is compared with every other one. A body with more
+        // loose edges than this was never sewn.
+        if free.len() > 256 {
+            continue;
+        }
+        let alone = |&(id, mid, tol): &(EdgeId, Option<Point3>, f64)| {
+            mid.is_some_and(|mid| {
+                free.iter().all(|&(other, _, reach)| {
+                    other == id
+                        || crate::distance::point_to_edge(topo, mid, other)
+                            .is_ok_and(|near| near.distance > tol + reach)
+                })
+            })
+        };
+        if free.iter().any(alone) {
+            return Ok(ShellBoundary::Open);
+        }
+    }
+    Ok(boundary)
+}
+
 fn read_face_integral_volume(
     topo: &Topology,
     solid: SolidId,
+    oval: Option<(FaceId, f64)>,
 ) -> Result<Option<f64>, crate::OperationsError> {
     let faces = remus_topology::explorer::solid_faces(topo, solid)?;
     for &fid in &faces {
+        if oval.is_some_and(|(id, _)| id == fid) {
+            continue;
+        }
         if let Some(class) = gauss_unqualified_face(topo, fid)? {
             vol_trace(|| format!("face integrals declined: face {} is a {class}", fid.index()));
             return Ok(None);
         }
     }
-    let Some(floor) =
-        negligible_volume(topo, solid).or_else(|| single_rim_volume_floor(topo, solid, &faces))
+    let Some(floor) = negligible_volume(topo, solid)
+        .or_else(|| single_rim_volume_floor(topo, solid, &faces))
+        // A disk closed by a plane can have just one vertex at its seam.
+        .or_else(|| {
+            oval.filter(|_| faces.len() == 2)
+                .map(|(_, diameter)| 1e-9 * diameter.powi(3))
+        })
     else {
         return Ok(None);
     };
@@ -864,7 +999,7 @@ fn read_face_integral_volume(
         // whichever shell comes first.
         let mut refused = None;
         for &shell in &shells {
-            match qualified_shell_reading(topo, shell, order, refine)? {
+            match qualified_shell_reading(topo, shell, order, refine, oval.map(|(id, _)| id))? {
                 ShellReading::Read(signed, shell_disagreement) => {
                     total += signed;
                     disagreement += shell_disagreement;
@@ -918,7 +1053,7 @@ fn qualified_shell_volume(
     order: usize,
     refine: bool,
 ) -> Result<Option<(f64, f64)>, crate::OperationsError> {
-    match qualified_shell_reading(topo, shell, order, refine)? {
+    match qualified_shell_reading(topo, shell, order, refine, None)? {
         ShellReading::Read(volume, disagreement) => Ok(Some((volume, disagreement))),
         ShellReading::Declined => Ok(None),
         ShellReading::Refused(error) => Err(error.into()),
@@ -981,6 +1116,7 @@ fn qualified_shell_reading(
     shell: remus_topology::shell::ShellId,
     order: usize,
     refine: bool,
+    oval: Option<FaceId>,
 ) -> Result<ShellReading, crate::OperationsError> {
     let faces = topo.shell(shell)?.faces().to_vec();
     let Some(reference) = shell_reference(topo, &faces)? else {
@@ -1021,6 +1157,9 @@ fn qualified_shell_reading(
             });
             return Ok(ShellReading::Declined);
         };
+        if oval == Some(fid) && term.fitted_boundary.is_none() {
+            return Ok(ShellReading::Declined);
+        }
         if let Some(fitted_reading) = term.fitted_boundary {
             area += term.area;
             vector_area += n;
@@ -1280,7 +1419,7 @@ fn ruled_band_rim_gap(
 /// of the edge's tolerance (its vertices' when it has none) and `floor` of the
 /// surface. A sampled check, at the integrator's own boundary density at most:
 /// an excursion between samples is one the integral does not read either.
-fn boundary_lies_on_faces(
+pub fn boundary_lies_on_faces(
     topo: &Topology,
     faces: &[FaceId],
     floor: f64,
@@ -1944,6 +2083,7 @@ fn analytic_faces_solid_volume(
     }
 
     let mut has_bored_quadric = false;
+    let mut qualify_shells = false;
     // A sphere cap closed by planes: every face is a plane or an unholed
     // sphere face whose one rim lies on a single latitude (a box top cutting
     // the sphere off). Its tessellated volume chords the cap low — about 6e-5
@@ -2016,8 +2156,17 @@ fn analytic_faces_solid_volume(
                 // its own rims even when the outer one tilts. The legacy
                 // latitude-floor case can also use the face integrator.
                 // Other collars still need the shared whole-solid mesh.
-                if !sphere_band_supported(topo, fid, s)? {
-                    return Ok(None);
+                if !sphere_outer_wire_constant_v(topo, fid, s)? {
+                    if !remus_check::properties::face_integrator::is_circular_sphere_band(
+                        topo, fid,
+                    )? {
+                        return Ok(None);
+                    }
+                    // A collar bounded by a pair of arcs previously went
+                    // through the closed-mesh gate. Its new integral proves
+                    // the patch, not closure elsewhere on this body. Keep
+                    // the one-circle fast path for ordinary tilted bands.
+                    qualify_shells |= topo.wire(face.outer_wire())?.edges().len() > 1;
                 }
                 has_bored_quadric = true;
             }
@@ -2050,6 +2199,23 @@ fn analytic_faces_solid_volume(
         return Ok(None);
     }
 
+    if qualify_shells {
+        // Falling through to an unchecked sum or an open mesh here would
+        // accept the same unqualified boundary by another route. Two missing
+        // faces can have opposite vector areas, so closure of the sum does
+        // not show that the boundary itself is closed.
+        let paired = shell_edges_are_paired(topo, solid)?;
+        return paired
+            .then(|| qualified_face_integral_volume(topo, solid))
+            .transpose()?
+            .flatten()
+            .map(Some)
+            .ok_or_else(|| crate::OperationsError::Unsupported {
+                operation: "solid_volume",
+                reason: "the spherical collar is measurable but its solid failed boundary or integral checks".into(),
+            });
+    }
+
     let options = remus_check::properties::PropertiesOptions::default();
     // B58 contract: every boundary integral is taken about the body's own
     // integration reference, never the world origin. The bored-quadric path
@@ -2068,6 +2234,32 @@ fn analytic_faces_solid_volume(
         total += properties.volume;
     }
     Ok(Some(total.abs()))
+}
+
+/// Whether each shell of `solid` runs along every edge as often one way as
+/// the other, counting a reversed face's uses the other way round. A free
+/// edge or an inconsistently wound neighbour leaves a use unmatched. Sheets
+/// touching along an edge use it in matched pairs.
+fn shell_edges_are_paired(topo: &Topology, solid: SolidId) -> Result<bool, crate::OperationsError> {
+    let data = topo.solid(solid)?;
+    for shell in std::iter::once(data.outer_shell()).chain(data.inner_shells().iter().copied()) {
+        let mut balance = std::collections::BTreeMap::new();
+        for &fid in topo.shell(shell)?.faces() {
+            let face = topo.face(fid)?;
+            for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+            {
+                for oe in topo.wire(wid)?.edges() {
+                    let forward = oe.is_forward() != face.is_reversed();
+                    *balance.entry(oe.edge().index()).or_insert(0_i64) +=
+                        if forward { 1 } else { -1 };
+                }
+            }
+        }
+        if balance.values().any(|&uses| uses != 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Exact volume of a fully-analytic SURFACE-OF-REVOLUTION solid (cone / cylinder
@@ -3294,7 +3486,8 @@ pub fn solid_is_inverted(topo: &Topology, solid: SolidId) -> Result<bool, crate:
 /// [`crate::OperationsError::Unsupported`] when a body that must be measured
 /// on its closed mesh tessellates open, carries a face the exact Gauss
 /// integrator does not measure either, and has no closed mesh at the clamp to
-/// fall back on (see above).
+/// fall back on (see above). A ring torus face cut along one oval is also
+/// refused when its shell has an open boundary.
 ///
 /// Returns [`crate::OperationsError::Check`] with the integrator's
 /// `IntegrationFailed` when a body sent to its face integrals has a NURBS
@@ -3377,25 +3570,40 @@ fn solid_volume_uncached(
     // A triangular Bézier face can occupy a full parameter rectangle:
     // the fourth side collapses to its tip. Prefer the qualified
     // integrals for these turns before the mesh chords their meridians.
-    let has_turn = remus_topology::explorer::solid_faces(topo, solid)?
-        .into_iter()
-        .any(|id| {
-            let Ok(face) = topo.face(id) else {
-                return false;
-            };
-            let FaceSurface::Nurbs(s) = face.surface() else {
-                return false;
-            };
-            let net = s.control_points();
-            s.degree_u() == 2
-                && s.degree_v() == 2
-                && net.len() == 3
-                && net[0].len() == 3
-                && net.iter().all(|row| row[2] == net[0][2])
-                && topo
-                    .wire(face.outer_wire())
-                    .is_ok_and(|w| w.edges().len() == 3)
-        });
+    let faces = remus_topology::explorer::solid_faces(topo, solid)?;
+    if let Some(oval) = planar_torus_oval(topo, &faces) {
+        match shell_boundary(topo, solid)? {
+            ShellBoundary::Closed => {
+                if let Ok(Some(volume)) = read_face_integral_volume(topo, solid, Some(oval)) {
+                    return Ok(volume);
+                }
+            }
+            ShellBoundary::Unsewn => {}
+            ShellBoundary::Open => {
+                return Err(crate::OperationsError::Unsupported {
+                    operation: "solid_volume",
+                    reason: "a shell has an open boundary, so the body has no volume".into(),
+                });
+            }
+        }
+    }
+    let has_turn = faces.into_iter().any(|id| {
+        let Ok(face) = topo.face(id) else {
+            return false;
+        };
+        let FaceSurface::Nurbs(s) = face.surface() else {
+            return false;
+        };
+        let net = s.control_points();
+        s.degree_u() == 2
+            && s.degree_v() == 2
+            && net.len() == 3
+            && net[0].len() == 3
+            && net.iter().all(|row| row[2] == net[0][2])
+            && topo
+                .wire(face.outer_wire())
+                .is_ok_and(|w| w.edges().len() == 3)
+    });
     // A collapsed side alone does not identify a fillet. An imported
     // triangle can share a body with a face over the quadrature work
     // cap. This optional probe must leave the usual dispatch (including

@@ -490,12 +490,13 @@ impl<'a> PreparedSolid<'a> {
                     owned_trim = super::boundary::FaceTrimData::build(self.topo, prepared.fid)?;
                     &owned_trim
                 };
-                if super::face_trim_contains(
+                if super::on_face_trim(
                     self.topo,
                     prepared.fid,
                     trim,
                     Some(&prepared.cache),
                     point,
+                    tolerance,
                 )? {
                     return Ok(true);
                 }
@@ -550,12 +551,13 @@ impl<'a> PreparedSolid<'a> {
                     owned_trim = super::boundary::FaceTrimData::build(self.topo, prepared.fid)?;
                     &owned_trim
                 };
-                if super::face_trim_contains(
+                if super::on_face_trim(
                     self.topo,
                     prepared.fid,
                     trim,
                     Some(&prepared.cache),
                     point,
+                    tolerance,
                 )? {
                     return Ok(true);
                 }

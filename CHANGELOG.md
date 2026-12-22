@@ -8,6 +8,19 @@ repository. The
 
 ## Unreleased
 
+* **Spherical pockets.** A tilted cut can leave a complete circular hole
+  inside a spherical face bounded by two arcs. Area, volume and mass
+  properties now include the inner rim when its entire cap is strictly
+  inside both sides. A narrow opening could previously disappear from
+  the numerical integration, or the volume query could refuse the solid.
+  Before accepting that new volume, the kernel also checks that every
+  edge of each shell is matched, and checks the shell's boundary and
+  integral. A failed check leaves the volume unsupported.
+  When a cut meets three sides at a corner, the kernel measures the
+  spherical triangle directly. If a sphere seam divides it, the same
+  rule handles a four-arc patch after checking the opposite sides
+  stay apart.
+
 * **Behavior change for boundary normals (`solid_boundary_normals`,
   `nearest_boundary_curvatures`).** A point within the linear tolerance
   (1e-7) of a sharp edge, or within the edge's tolerance where that is
@@ -45,6 +58,26 @@ repository. The
   `details.hint`. [Using Remus from an AI agent](docs/ai-agents.md) lists
   the operations and rules to give a model.
 
+* **Boolean results on smooth lofts and split planes.** A box cutting a
+  circular loft could leave a straight chord across its side. A cut could
+  also split the box face and silently leave the whole box intact. The
+  exact path now checks trims on periodic spline walls and looks for
+  retained tool material when a cut adds faces that appear to reuse the
+  blank's surfaces. The check follows the size of the overlap, even
+  for a small tool on a large blank. It checks separate tool components
+  against the whole result, so a remote bore cannot hide a missed cut.
+  A ring tool is checked along its whole tube. The cut refuses a result
+  whose own faces pass through the tube with material beside them, even
+  when other arcs of the ring were removed or other features disappear.
+  Shallow cuts
+  also check the part of the tube just inside a stock plane, even if
+  some faces from the ring survive. An approximate
+  ring cut must also pass solid validation after the final winding
+  correction. Sampling can miss defects between probes. The operation refuses
+  an exact result when a plane loses a spline section and assembly
+  discards an open shell fragment. The selected fallback policy still
+  applies.
+
 * **Box and sphere cuts (#2305).** When a sphere cuts through the sides
   of a box just below its top, the exact cut now keeps the four small
   corner pieces as separate solids alongside the lower piece. Earlier
@@ -56,6 +89,41 @@ repository. The
   after a boss resize updates the trims of stretched lines on stationary
   faces, including when the move reaches a rounded cap. Both edits could
   previously fail validation during history replay.
+
+* Native intersections now recognize an empty result when a planar solid
+  supports a complete pointed cone along a generator. A rotated pair could
+  previously fail shell assembly. The check uses the apex, the entire base
+  disk and all vertices of the planar solid, subject to the existing
+  rounding limits. Region and history calls report `EmptyResult` for this
+  contact without recording an operation. Several faces can be parallel
+  to generators of the same cone. The check continues past faces that
+  do not support it. When a whole generator could lie within the contact
+  margin of a world-aligned box face, the box test alone now requires
+  a strict gap. Another coordinate plane can independently establish
+  support at the rim or apex. Comparing the rim with the plane accounts
+  for rounding when storing the centre along the plane normal. A composed
+  placement can also round the apex and face to adjacent coordinates.
+  The check requires the disk to confirm that reading. An intentional
+  one-step offset that produces the same stored geometry also reads as
+  contact. At a corner on the supporting plane, errors within that plane
+  do not count as motion along its normal. A sideways translation can
+  no longer hide a locally resolved penetration in that band after an
+  empty face selection. A triangulated planar side can also establish
+  contact when its triangles are exactly coplanar and all independent
+  corner intersections are bounded. A closed polygonal shell with a
+  level cap at each vertex can establish support even with sloping
+  side facets or a step away from the contact. A shallow ridge or
+  step that prevents convex classification no longer restores the box
+  contact margin. A slightly tilted step can also establish support
+  when its complete boundary clears the cone within local rounding
+  and the general carrier check agrees. At a level face, an inward
+  offset within the existing arithmetic allowance (eight times machine
+  epsilon times the slant length at the tip) can read as contact.
+  If the centre has coarser spacing than the plane and the disk
+  falls below an already lowered apex,
+  nominal contact can still be refused.
+  The exact engine may still refuse to build a thin wedge or to certify
+  contact when placement prevents the cone from being classified.
 
 * **Exact sweeps (#2033).** `volume()` now reads a disc or tube swept
   round a whole circle, and a hollow section swept round an arc, at its

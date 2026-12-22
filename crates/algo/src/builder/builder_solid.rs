@@ -4628,6 +4628,7 @@ fn assemble_regions(
                 faces.len()
             )));
         } else {
+            crate::gfa::note_discarded_fragment();
             log::debug!(
                 "BuilderSolid: dropping open {}-face growth sliver",
                 faces.len()
@@ -4668,6 +4669,7 @@ fn assemble_regions(
                     hole.len()
                 )));
             }
+            crate::gfa::note_discarded_fragment();
             log::debug!(
                 "BuilderSolid: dropping open {}-face hole-shell fragment",
                 hole.len()

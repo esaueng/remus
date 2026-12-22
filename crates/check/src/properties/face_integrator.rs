@@ -84,6 +84,7 @@ mod sphere_iso_trim;
 mod sphere_latitude;
 mod torus_band_rims;
 mod torus_folded_band;
+mod torus_green;
 
 pub use fan_bound::PlanarFanBound;
 use loop_index::{IntervalIndex, winding_number_over};
@@ -135,7 +136,7 @@ struct IntegrationRule<'a> {
     cone_apex: Option<Point3>,
     /// Where a fixed-rule path that collects the vector area records the
     /// certificate of a reading it took on a fitted boundary
-    /// (`cylinder_green`, `cone_green`), or on a planar face's chord polygon.
+    /// (`cylinder_green`, `cone_green`, `torus_green`), or on a planar face's chord polygon.
     boundary: Option<&'a Cell<Option<ReadingCertificate>>>,
 }
 
@@ -143,7 +144,7 @@ struct IntegrationRule<'a> {
 /// with, where the order comparison cannot.
 #[derive(Debug, Clone, Copy)]
 enum ReadingCertificate {
-    /// A cylinder or cone face read on its fitted boundary.
+    /// A cylinder, cone or torus face read on its fitted boundary.
     Fitted(FittedBoundaryReading),
     /// A planar face read by its chord polygon: how far that reading may be
     /// from the face's (see `fan_bound`).
@@ -204,8 +205,8 @@ impl<'a> IntegrationRule<'a> {
     }
 }
 
-/// What certifies a cylinder or cone face's reading on its own fitted
-/// (NURBS) boundary (`cylinder_green`, `cone_green`).
+/// What certifies a cylinder, cone or torus face's reading on its own fitted
+/// (NURBS) boundary (`cylinder_green`, `cone_green`, `torus_green`).
 ///
 /// It is for a caller that qualifies the reading it is handed, such as the
 /// shell-closure and convergence certificates of `solid_volume`.
@@ -893,6 +894,9 @@ pub fn integrate_face_area(
 /// `cone_green`) where a sampled or flux-collecting reading chords the trim.
 /// Unreadable wires and edges answer `false`; the integrator reports them.
 pub(crate) fn has_fitted_curved_trim(face: &Face, topo: &Topology) -> bool {
+    if matches!(face.surface(), FaceSurface::Torus(_)) {
+        return torus_green::has_oval_trim(topo, face);
+    }
     if !matches!(
         face.surface(),
         FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
@@ -1116,18 +1120,22 @@ fn cone_boundary_or_sampled<const AREA_ONLY: bool>(
 ) -> Result<FaceContribution, CheckError> {
     if rule.requested_refinement().is_none()
         && let Some(reading) = cone_green::integrate::<AREA_ONLY>(topo, face, cone, &rule, sign)?
+        && reads_sampled_region(&reading.contribution, &sampled)
     {
-        let exact = reading.contribution;
-        let scale = sampled.area.max(f64::MIN_POSITIVE);
-        let agrees = (exact.area - sampled.area).abs() <= 1e-3 * scale
-            && (exact.volume - sampled.volume).abs()
-                <= 1e-3 * sampled.volume.abs().max(scale * scale.sqrt());
-        if agrees {
-            rule.record_boundary_reading(reading.flux, reading.fitted);
-            return Ok(exact);
-        }
+        rule.record_boundary_reading(reading.flux, reading.fitted);
+        return Ok(reading.contribution);
     }
     Ok(sampled)
+}
+
+/// Whether a boundary integral measures the region the trim reader sampled:
+/// a disagreement past the sampling error keeps the established region.
+/// Both readings are about one reference.
+fn reads_sampled_region(exact: &FaceContribution, sampled: &FaceContribution) -> bool {
+    let scale = sampled.area.max(f64::MIN_POSITIVE);
+    (exact.area - sampled.area).abs() <= 1e-3 * scale
+        && (exact.volume - sampled.volume).abs()
+            <= 1e-3 * sampled.volume.abs().max(scale * scale.sqrt())
 }
 
 /// A sector's two rulings arrive at the same apex at distinct longitudes.
@@ -1160,8 +1168,8 @@ fn is_cone_sector(topo: &Topology, face: &Face, apex: Point3) -> Result<bool, Ch
     Ok(rulings == 2)
 }
 
-/// Whether the spherical face consists of two nested native circular sections
-/// that the face integrator measures in the cuts' own frames.
+/// Whether the face integrator measures a spherical band between native
+/// circles or between a two-arc boundary and a strictly interior circle.
 ///
 /// # Errors
 ///
@@ -1172,7 +1180,10 @@ pub fn is_circular_sphere_band(topo: &Topology, face_id: FaceId) -> Result<bool,
     let FaceSurface::Sphere(sphere) = face.surface() else {
         return Ok(false);
     };
-    Ok(sphere_circular_band::Band::read(topo, face, sphere)?.is_some())
+    Ok(
+        sphere_circular_band::Band::read(topo, face, sphere)?.is_some()
+            || sphere_circular_band::has_holed_lens(topo, face, sphere),
+    )
 }
 
 // Share the face and trim setup between area and moment requests. Only
@@ -1187,6 +1198,8 @@ fn integrate_face_impl(
 ) -> Result<FaceContribution, CheckError> {
     let face = topo.face(face_id)?;
     let mut partition_samples = None;
+    let mut cylinder_guard = false;
+    let mut project_sections = false;
     if !matches!(face.surface(), FaceSurface::Plane { .. }) {
         // Extent and UV bounds sample curves before trim construction.
         if let Err(error) = check_trim_point_budget(topo, face) {
@@ -1211,8 +1224,8 @@ fn integrate_face_impl(
                 }
                 partition_samples = sphere_latitude::partition_samples(topo, face, sphere)?;
                 // The equator coalescer leaves tilted small circles split.
-                // Their boundary integral needs at most two circular runs,
-                // with no sample grid, irrespective of the partition count.
+                // Integrate the outer arcs and any qualified inner circle
+                // directly, regardless of the number of edge partitions.
                 if partition_samples.is_none()
                     && let Some(exact) = sphere_circular_band::circular_patch(
                         topo,
@@ -1247,7 +1260,20 @@ fn integrate_face_impl(
                     )
                 );
             }
-            if partition_samples.is_none() {
+            // A cylinder section can arrive in many short elliptic arcs.
+            // Budget those by half-turns for the independent UV guard only:
+            // every conic step is at most TAU / TRIM_SAMPLES for a section
+            // of at most one turn. The returned Green integral still reads
+            // every edge over its own domain at the original orders.
+            // Explicit refinement must still integrate the requested domain.
+            if let FaceSurface::Cylinder(cylinder) = face.surface()
+                && rule.requested_refinement().is_none()
+                && is_trim_budget_error(&error)
+            {
+                trim_point_budget(topo, face, true)?;
+                project_sections = cylinder_green::check_sections(topo, face, cylinder)?;
+                cylinder_guard = true;
+            } else if partition_samples.is_none() {
                 return Err(error);
             }
         }
@@ -1282,16 +1308,46 @@ fn integrate_face_impl(
                 (0.0, std::f64::consts::TAU),
                 face_boundary_v_extent(topo, face_id, s)?,
             );
-            let ((u_range, v_range), outline) =
-                face_uv_bounds(topo, face_id, &|p| s.project_point(p), true, false, full)?;
-            let uv = build_face_uv(
+            let project = |p| s.project_point(p);
+            let (outer, holes) = if cylinder_guard {
+                let polygon = |wire| crate::util::cylinder_guard_polygon(topo, wire, TRIM_SAMPLES);
+                let outer = polygon(face.outer_wire())?;
+                let holes = face
+                    .inner_wires()
+                    .iter()
+                    .copied()
+                    .map(polygon)
+                    .collect::<Result<Vec<_>, _>>()?;
+                (Some(outer), Some(holes))
+            } else {
+                (None, None)
+            };
+            let ((u_range, v_range), outline) = face_uv_bounds_with_outline(
                 topo,
                 face_id,
-                |p| s.project_point(p),
+                &project,
+                true,
+                false,
+                full,
+                outer
+                    .as_ref()
+                    .map(|(pts, corners)| (pts.as_slice(), corners.as_slice())),
+                None,
+            )?;
+            let (uv, _) = build_face_uv_with_holes(
+                topo,
+                face_id,
+                &project,
                 outline,
                 true,
                 false,
-                true,
+                if cylinder_guard {
+                    WrappingHoles::GuardedBands
+                } else {
+                    WrappingHoles::Bands
+                },
+                holes.as_deref(),
+                None,
             )?;
             // Fixed cylinder rows can share their normal and any proven
             // constant density. Each quadrature weight still contributes in
@@ -1357,7 +1413,14 @@ fn integrate_face_impl(
                 && let Some(reading) = by_area_mode!(
                     area_only,
                     AREA_ONLY,
-                    cylinder_green::integrate::<AREA_ONLY>(topo, face, s, &rule, sign)
+                    if project_sections {
+                        // The exact-trim cache has no projection mode.
+                        cylinder_green::integrate_boundary(
+                            topo, face, s, &rule, sign, AREA_ONLY, true,
+                        )
+                    } else {
+                        cylinder_green::integrate::<AREA_ONLY>(topo, face, s, &rule, sign)
+                    }
                 )?
             {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1432,9 +1495,14 @@ fn integrate_face_impl(
                     return Ok(exact);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                if !guard_only {
+                if !guard_only && !cylinder_guard {
                     return Ok(sampled);
                 }
+            }
+            // No fallback to the guard grid. Keep the original refusal on
+            // disagreement or when any boundary certificate is unavailable.
+            if cylinder_guard {
+                return Err(trim_budget_error());
             }
             #[cfg(not(target_arch = "wasm32"))]
             let sampled = sample(rule.moments)?;
@@ -1736,6 +1804,33 @@ fn integrate_face_impl(
             if let Some(band) = integrate_torus_tube_band(area_only, topo, face_id, s, rule, sign)?
             {
                 return Ok(band);
+            }
+            // Check the disk selected by the ordinary trim reader. Its
+            // default grid suffices as a region check when the boundary
+            // integral agrees. Otherwise keep the original fine-grid path.
+            // Compare about the torus's centre: a far reference multiplies
+            // the grid's vector-area error into its volume.
+            if !area_only
+                && rule.requested_refinement().is_none()
+                && torus_green::has_oval_trim(topo, face)
+                && let Some(torus_green::TorusReading { reading, central }) =
+                    torus_green::integrate(topo, face, s, rule, sign)?
+                && let Ok(sampled) = integrate_torus_trim(
+                    false,
+                    topo,
+                    face_id,
+                    s,
+                    IntegrationRule {
+                        reference: s.center(),
+                        ..rule
+                    },
+                    sign,
+                    None,
+                )
+                && reads_sampled_region(&central, &sampled)
+            {
+                rule.record_boundary_reading(reading.flux, reading.fitted);
+                return Ok(reading.contribution);
             }
             // The finest level of trim samples the point budget allows, down
             // to the default reading (see [`torus_trim_samples`]).
@@ -2610,12 +2705,22 @@ fn is_trim_budget_error(error: &CheckError) -> bool {
 
 /// Return the remaining allowance after charging the default outlines.
 fn check_trim_point_budget(topo: &Topology, face: &Face) -> Result<usize, CheckError> {
+    trim_point_budget(topo, face, false)
+}
+
+fn trim_point_budget(
+    topo: &Topology,
+    face: &Face,
+    cylinder_guard: bool,
+) -> Result<usize, CheckError> {
     let mut trim_points = 0_usize;
     for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         let wire = topo.wire(wire_id)?;
         for oriented_edge in wire.edges() {
             let edge = topo.edge(oriented_edge.edge())?;
-            let samples = if matches!(edge.curve(), EdgeCurve::Line) {
+            let samples = if cylinder_guard {
+                crate::util::cylinder_guard_samples(edge, TRIM_SAMPLES)
+            } else if matches!(edge.curve(), EdgeCurve::Line) {
                 1
             } else {
                 TRIM_SAMPLES
@@ -4410,6 +4515,7 @@ where
 
 enum WrappingHoles {
     Bands,
+    GuardedBands,
     Polar,
     Ignore,
 }
@@ -4476,6 +4582,8 @@ fn build_face_uv_with_holes(
     let mut pockets = Vec::new();
     let mut bands = Vec::new();
     let mut hole_vs = Vec::new();
+    let mut band_windings = Vec::new();
+    let mut pocket_wires = Vec::new();
     let mut align_polar_pockets = false;
     let flat_outer = if matches!(wrapping_holes, WrappingHoles::Polar) {
         let winding = boundary.u_winding();
@@ -4506,7 +4614,12 @@ fn build_face_uv_with_holes(
         let winding = if u_periodic { loop_.u_winding() } else { 0.0 };
         if winding.abs() >= std::f64::consts::TAU - WRAP_EPS {
             match wrapping_holes {
-                WrappingHoles::Bands => bands.push(loop_.oriented_along_u()),
+                WrappingHoles::Bands | WrappingHoles::GuardedBands => {
+                    if matches!(wrapping_holes, WrappingHoles::GuardedBands) {
+                        band_windings.push((wire, winding));
+                    }
+                    bands.push(loop_.oriented_along_u());
+                }
                 WrappingHoles::Polar => {
                     let (lo, hi) = loop_.v_extent();
                     // Preserve the latitude rectangle when both boundaries
@@ -4529,7 +4642,16 @@ fn build_face_uv_with_holes(
                 WrappingHoles::Ignore => {}
             }
         } else if loop_.area() > DEGENERATE_UV_AREA {
+            if matches!(wrapping_holes, WrappingHoles::GuardedBands) {
+                pocket_wires.push(wire);
+            }
             pockets.push(loop_);
+        } else if matches!(wrapping_holes, WrappingHoles::GuardedBands)
+            && !cylinder_green::retraced_ruling(topo, face, wire)?
+        {
+            return Err(CheckError::IntegrationFailed(
+                "cannot qualify collapsed cylinder pocket".into(),
+            ));
         }
     }
     // A face is its outer wire minus its holes; keeping the face's own wires
@@ -4550,6 +4672,12 @@ fn build_face_uv_with_holes(
         hole_vs,
         seamless_outer,
     };
+    if matches!(wrapping_holes, WrappingHoles::GuardedBands)
+        && !cylinder_green::valid_pockets(topo, face, &uv, &band_windings, &pocket_wires)
+    {
+        // No qualified replacement for the original grid.
+        return Err(trim_budget_error());
+    }
     smooth_trim::mark_turns(&mut uv);
     Ok((uv, align_polar_pockets))
 }
@@ -5062,27 +5190,29 @@ fn face_uv_bounds_with_outline(
         const { assert!(crate::util::CYLINDER_LOOP_LIMIT <= MAX_TRIM_POINTS) }
         // A torus face's loops take the samples its integration level gives
         // them (see [`torus_trim_samples`]), which already fit the budget.
-        let mut closed_samples = match loops {
-            Some(loops) => trim_loop_samples(Some(loops), face.outer_wire()),
-            None => {
-                crate::util::cylinder_loop_samples(topo, face, face.outer_wire(), TRIM_SAMPLES)?
+        // A prepared outline has already been charged to its face.
+        let (points, junctions) = if let Some((points, junctions)) = prepared_outline {
+            (points.to_vec(), junctions.to_vec())
+        } else {
+            let mut closed_samples = match loops {
+                Some(loops) => trim_loop_samples(Some(loops), face.outer_wire()),
+                None => {
+                    crate::util::cylinder_loop_samples(topo, face, face.outer_wire(), TRIM_SAMPLES)?
+                }
+            };
+            if closed_samples > TRIM_SAMPLES
+                && !face.inner_wires().is_empty()
+                && closed_samples - TRIM_SAMPLES > check_trim_point_budget(topo, face)?
+            {
+                closed_samples = TRIM_SAMPLES;
             }
-        };
-        if closed_samples > TRIM_SAMPLES
-            && !face.inner_wires().is_empty()
-            && closed_samples - TRIM_SAMPLES > check_trim_point_budget(topo, face)?
-        {
-            closed_samples = TRIM_SAMPLES;
-        }
-        let (points, junctions) = match prepared_outline {
-            Some((points, junctions)) => (points.to_vec(), junctions.to_vec()),
-            None => crate::util::wire_polygon_curve_sampled_with_junctions(
+            crate::util::wire_polygon_curve_sampled_with_junctions(
                 topo,
                 face.outer_wire(),
                 closed_samples,
                 TRIM_SAMPLES,
                 &[],
-            )?,
+            )?
         };
         let projected: Vec<(f64, f64)> = points.into_iter().map(project).collect();
         (

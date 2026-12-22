@@ -411,7 +411,7 @@ impl Arc {
     }
 }
 
-/// Read at most two contiguous circle runs. Check the actual evaluation
+/// Read at most four contiguous circle runs. Check the actual evaluation
 /// axes, the entire carrier and both ends of each directed native domain in
 /// sphere-local coordinates. A vertex tolerance alone cannot certify a join.
 fn arcs(
@@ -481,13 +481,14 @@ fn arcs(
         if let Some(last) = runs.last_mut().filter(|r| r.same_circle(&arc)) {
             last.sweep += arc.sweep;
         } else {
-            if runs.len() == 3 {
+            if runs.len() == 5 {
                 return None;
             }
             runs.push(arc);
         }
     }
-    if runs.len() == 3 && runs[0].same_circle(&runs[2]) {
+    // The wire's first vertex can be in the middle of any arc.
+    if runs.len() >= 3 && runs[0].same_circle(runs.last()?) {
         let last = runs.pop()?;
         runs[0].start = last.start;
         runs[0].sweep += last.sweep;
@@ -501,19 +502,88 @@ fn arcs(
     Some(runs)
 }
 
-/// A complete circle, two transverse circular arcs enclosing a disk, or
-/// two disjoint nested rings. Gauss–Bonnet gives the area of the disk as
+/// A three- or four-sided patch cut out by supporting caps. Check the
+/// complete boundary, including the part of an arc between its vertices.
+/// Two circles have at most two intersections. A left turn at the
+/// shared vertex sends both arcs into each other's cap. If the two far
+/// endpoints are strictly inside, neither arc can leave and enter again.
+/// Opposite sides have no shared vertex, so also check the sole possible
+/// interior minimum of each arc's height in the other cap.
+fn corner_area(sides: &[Arc], roundoff: f64) -> Option<f64> {
+    let margin = 64.0 * roundoff;
+    let mut area = TAU;
+    for (i, a) in sides.iter().enumerate() {
+        let b = &sides[(i + 1) % sides.len()];
+        let p = b.point(0.0);
+        let u = a.axis.cross(p);
+        let v = b.axis.cross(p);
+        let sin = u.cross(v).dot(p);
+        if !(a.sweep < TAU && sin > margin.max(1e-6 * a.radial * b.radial)) {
+            return None;
+        }
+        for j in 2..sides.len() {
+            let cap = &sides[(i + j) % sides.len()];
+            if cap.axis.dot(p) <= cap.height + margin {
+                return None;
+            }
+        }
+        if sides.len() == 4 {
+            let opposite = &sides[(i + 2) % 4];
+            let x = opposite.axis.dot(a.start);
+            let y = opposite.axis.dot(a.axis.cross(a.start));
+            let at = (-y).atan2(-x).rem_euclid(TAU);
+            let minimum = a.height * a.axis.dot(opposite.axis) - a.radial * x.hypot(y);
+            if at <= a.sweep && minimum <= opposite.height + margin {
+                return None;
+            }
+        }
+        area -= sin.atan2(u.dot(v)) + a.height * a.sweep;
+    }
+    Some(area)
+}
+
+/// The hole is the cap on the right of its oriented circle. To keep
+/// its whole disk strictly inside each supporting cap, exclude the
+/// antipode of that support axis first. The minimum height then occurs
+/// on the rim, at the projection opposite the support axis.
+fn interior_cap(a: &Arc, b: &Arc, rim: &Arc, roundoff: f64) -> Option<f64> {
+    if !rim.full() || rim.height >= 0.0 {
+        return None;
+    }
+    let margin = 64.0 * roundoff;
+    for side in [a, b] {
+        let alignment = -side.axis.dot(rim.axis);
+        let separation = side.axis.cross(rim.axis).length();
+        let minimum = -rim.height * alignment - rim.radial * separation;
+        if alignment <= rim.height + margin || minimum <= side.height + margin {
+            return None;
+        }
+    }
+    Some(TAU * rim.radial.powi(2) / (1.0 - rim.height))
+}
+
+/// Use the same domain and cancellation checks for the solid volume
+/// dispatch as for integration. Other collars keep the closed-mesh gate.
+pub(super) fn has_holed_lens(topo: &Topology, face: &Face, sphere: &SphericalSurface) -> bool {
+    face.inner_wires().len() == 1
+        && topo
+            .wire(face.outer_wire())
+            .is_ok_and(|wire| wire.edges().len() >= 2)
+        && circular_domain(topo, face, sphere).is_some_and(|(arcs, _)| arcs.len() == 3)
+}
+
+/// A complete circle, two transverse circular arcs enclosing a disk
+/// (possibly with a circular hole), a corner with three or four arcs,
+/// or two nested rings.
+/// Gauss–Bonnet gives the area of the disk as
 /// 2π less the exterior turns and the integrated geodesic curvature
 /// (height times sweep on each oriented circle). A band has Euler
 /// characteristic zero. No longitude chart or pole choice is involved.
-pub(super) fn circular_patch(
+fn circular_domain(
     topo: &Topology,
     face: &Face,
     sphere: &SphericalSurface,
-    rule: IntegrationRule<'_>,
-    sign: f64,
-    area_only: bool,
-) -> Option<FaceContribution> {
+) -> Option<(Vec<Arc>, f64)> {
     let radius = sphere.radius();
     let placement = sphere.center().0.iter().fold(radius, |m, x| m.max(x.abs()));
     let roundoff = (32.0 * f64::EPSILON * placement / radius).min(1e-10);
@@ -535,7 +605,8 @@ pub(super) fn circular_patch(
                 .or_else(|| cap_difference(b, a, roundoff))?
                 .0
         }
-        ([a, b], []) => {
+        ([_, _, _] | [_, _, _, _], []) => corner_area(&boundary, roundoff)?,
+        ([a, b], holes) if holes.len() <= 1 => {
             // Two distinct transverse intersections and less than one turn
             // per arc imply a simple loop. Exclude nearly tangent corners.
             if a.sweep >= TAU || b.sweep >= TAU || (a.point(0.0) - b.point(0.0)).length() < 1e-6 {
@@ -555,7 +626,21 @@ pub(super) fn circular_patch(
             if ab * ba <= 0.0 {
                 return None;
             }
-            TAU - ab - ba - a.height * a.sweep - b.height * b.sweep
+            let disk = TAU - ab - ba - a.height * a.sweep - b.height * b.sweep;
+            if let [hole] = holes {
+                // Two left turns select the intersection of the left
+                // caps. Right turns would include the opposite crescent.
+                if ab <= 0.0 {
+                    return None;
+                }
+                let mut inner = arcs(topo, *hole, sphere, roundoff)?;
+                let [rim] = inner.as_slice() else { return None };
+                let removed = interior_cap(a, b, rim, roundoff)?;
+                boundary.append(&mut inner);
+                disk - removed
+            } else {
+                disk
+            }
         }
         ([outer], [hole]) if outer.full() => {
             let mut inner = arcs(topo, *hole, sphere, roundoff)?;
@@ -583,15 +668,33 @@ pub(super) fn circular_patch(
     // orders below h², or defer to the existing local integration frame.
     // Use the same screen for the complementary patch and area queries.
     let mut margin = (1e5 * roundoff).max(1e-6);
-    if let [a, b] = boundary.as_slice()
-        && face.inner_wires().is_empty()
+    if let [a, b, ..] = boundary.as_slice()
         && !a.full()
     {
-        margin = margin.max(TAU * (1e3 * roundoff / a.radial.min(b.radial)).sqrt());
+        let mut radial = a.radial.min(b.radial);
+        if face.inner_wires().is_empty() {
+            for side in &boundary[2..] {
+                radial = radial.min(side.radial);
+            }
+        }
+        margin = margin.max(TAU * (1e3 * roundoff / radial).sqrt());
     }
     if !(margin..2.0 * TAU - margin).contains(&area) {
         return None;
     }
+    Some((boundary, area))
+}
+
+pub(super) fn circular_patch(
+    topo: &Topology,
+    face: &Face,
+    sphere: &SphericalSurface,
+    rule: IntegrationRule<'_>,
+    sign: f64,
+    area_only: bool,
+) -> Option<FaceContribution> {
+    let (boundary, area) = circular_domain(topo, face, sphere)?;
+    let radius = sphere.radius();
     let mut acc = Accumulator {
         area: area * radius * radius,
         ..Accumulator::default()

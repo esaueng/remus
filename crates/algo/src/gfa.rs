@@ -284,6 +284,9 @@ const MAX_SCOPE_CROSSINGS: usize = 1024;
 #[derive(Debug, Default)]
 struct ScopeState {
     counts: ScopeCounts,
+    // Pending only until assembly of this face partition. A missed spline
+    // may be tangent, so it does not by itself count as a lost region.
+    plane_spline_omitted: bool,
     crossings: Vec<CrossingProbes>,
     /// A certified crossing left no points here: it yielded none, or the
     /// scope was full.
@@ -444,7 +447,8 @@ impl SectionDropScope {
 
     /// Failed partitions no certified re-partition admits since this scope
     /// opened: cylinder laterals whose split discarded an incomplete wire
-    /// loop, and bicubic faces missing a spline section. The
+    /// loop, bicubic faces missing a spline section, and planes missing a
+    /// spline section when assembly discarded an open shell fragment. The
     /// established result was kept with a region of the face missing from
     /// it. Assembly can still close such a shell by dropping the open
     /// fragment the lost region leaves, and return a valid solid with
@@ -554,6 +558,39 @@ pub(crate) fn note_uncertified_rescue() {
 /// [`SectionDropScope::unrescued_partitions`]).
 pub(crate) fn note_unrescued_partition() {
     note(|c| c.unrescued_partitions = c.unrescued_partitions.saturating_add(1));
+}
+
+/// A partition belongs to a single build. Only the innermost operation
+/// pairs its split and assembly observations, even during a compound fold.
+pub(crate) fn begin_partition() {
+    SECTION_DROP_SCOPES.with(|scopes| {
+        if let Some(scope) = scopes.borrow_mut().last_mut() {
+            scope.plane_spline_omitted = false;
+        }
+    });
+}
+
+pub(crate) fn note_omitted_plane_spline() {
+    SECTION_DROP_SCOPES.with(|scopes| {
+        if let Some(scope) = scopes.borrow_mut().last_mut() {
+            scope.plane_spline_omitted = true;
+        }
+    });
+}
+
+/// A small open shell may be a harmless duplicate. With a lost spline
+/// section it could be the only trace of the region on the other side.
+/// Report the failed partition once to every caller of this operation.
+pub(crate) fn note_discarded_fragment() {
+    let omitted = SECTION_DROP_SCOPES.with(|scopes| {
+        scopes
+            .borrow_mut()
+            .last_mut()
+            .is_some_and(|s| std::mem::take(&mut s.plane_spline_omitted))
+    });
+    if omitted {
+        note_unrescued_partition();
+    }
 }
 
 /// Count one thin cap-lens circle dropped without a [`ThinCapLensKeep`]
@@ -2780,6 +2817,34 @@ mod nary_oracle_tests;
 #[cfg(test)]
 mod drop_scope_tests {
     use super::*;
+
+    #[test]
+    fn a_lost_plane_spline_and_discarded_fragment_must_share_a_partition() {
+        let outer = SectionDropScope::enter();
+        note_omitted_plane_spline();
+        {
+            let inner = SectionDropScope::enter();
+            note_discarded_fragment();
+            assert_eq!(inner.unrescued_partitions(), 0);
+            note_omitted_plane_spline();
+            begin_partition();
+            note_discarded_fragment();
+            assert_eq!(inner.unrescued_partitions(), 0);
+            note_omitted_plane_spline();
+            note_discarded_fragment();
+            note_discarded_fragment();
+            assert_eq!(inner.unrescued_partitions(), 1);
+        }
+        assert_eq!(outer.unrescued_partitions(), 1);
+        note_discarded_fragment();
+        assert_eq!(outer.unrescued_partitions(), 2);
+        {
+            let _inner = SectionDropScope::enter();
+            note_omitted_plane_spline();
+        }
+        note_discarded_fragment();
+        assert_eq!(outer.unrescued_partitions(), 2);
+    }
 
     #[test]
     fn chart_diagnostics_count_in_every_open_scope_separately_from_drops() {
