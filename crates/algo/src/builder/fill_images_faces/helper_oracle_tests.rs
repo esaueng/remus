@@ -1487,6 +1487,51 @@ fn a_straight_section_between_a_rim_and_its_polygon_is_in_the_cap() {
     }
 }
 
+/// A section whose window holds a crossing the search left out is not taken
+/// for one that ends at the rim (review of #2924): three quarters of a
+/// radius-1e6 disc and its chord, crossed 2e-10 of a turn past the arc's
+/// start, by a line carried 22 units past the rim. It is clipped to the rim
+/// or left out, and the same line further round is clipped at both ends.
+#[test]
+fn a_window_that_runs_past_an_unseen_rim_crossing_is_not_kept() {
+    use std::f64::consts::FRAC_PI_2;
+    let radius = 1e6_f64;
+    let tol = 1e-7;
+    let circle = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Z, radius).unwrap();
+    let at = |t: f64| circle.evaluate(t);
+    let mut topo = Topology::new();
+    let domain = (0.0, 3.0 * FRAC_PI_2);
+    let ends = [domain.0, domain.1].map(|t| topo.add_vertex(Vertex::new(at(t), tol)));
+    let mut arc = Edge::with_tolerance(
+        ends[0],
+        ends[1],
+        EdgeCurve::Circle(circle.clone()),
+        Some(tol),
+    );
+    arc.set_trim(Some(domain));
+    let edges = [arc, Edge::new(ends[1], ends[0], EdgeCurve::Line)]
+        .map(|edge| OrientedEdge::new(topo.add_edge(edge), true));
+    let wire = topo.add_wire(Wire::new(edges.to_vec(), true).unwrap());
+    let face = topo.add_face(Face::new(wire, vec![], z_plane(0.0)));
+    for (t0, t1) in [
+        (2e-10, 0.020_000_000_2),
+        (1e-9, 0.02),
+        (0.1, 0.12),
+        (3.0 * FRAC_PI_2 - 0.02, 3.0 * FRAC_PI_2 - 2e-10),
+    ] {
+        let (first, last) = (at(t0), at(t1));
+        let past = (last - first) * 0.1;
+        let windows = clip_line_to_face_extent(&topo, face, first - past, last + past, tol, false);
+        assert!(windows.is_some() || t0 < 0.1 || t0 > 1.0, "{t0:e}: lost");
+        for (start, end) in windows.into_iter().flatten() {
+            for p in [start, end] {
+                let out = (p - Point3::new(0.0, 0.0, 0.0)).length() - radius;
+                assert!(out < 1e-6, "{t0:e} to {t1:e}: {out:e} past the rim");
+            }
+        }
+    }
+}
+
 /// A point between a chord of a wire's polygon and its arc is read on the
 /// arc: inside a convex outline (a D of a semicircle and its diameter,
 /// traversed either way), and inside a round hole, where the polygon alone
