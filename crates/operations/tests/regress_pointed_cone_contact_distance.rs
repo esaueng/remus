@@ -746,3 +746,52 @@ fn a_short_gap_to_a_displaced_rim() {
         }
     }
 }
+
+// The sheared box supports u along its entire high edge parallel to by.
+// The closest point of the lower rim is gap beyond p along u. Tilting
+// the cone away from the parallel ruling puts the apex strictly beyond
+// that plane, so the supporting pair realizes the prescribed gap.
+#[test]
+fn a_cone_rim_next_to_an_almost_parallel_box_edge() {
+    let shift = Point3::new(300., -200., 100.);
+    let bx = v([1., 0., 0.]);
+    let (sn, cs) = 0.07307_f64.sin_cos();
+    let by = v([sn, cs, 0.]);
+    let bz = v([-0.01043, -0.25408, 0.96713]);
+    let block = Body {
+        frame: Frame {
+            origin: shift,
+            x: bx,
+            y: by,
+            z: bz,
+        },
+        shape: Shape::Box([9.457, 1.59, 2.18369]),
+    };
+    let p = shift + bx * 9.457 + by * 1.17247 + bz * 2.18369;
+    let (a, b) = (0.61102_f64 + 1e-6).sin_cos();
+    let u = v([cs * a, -sn * a, b]);
+    let (radius, height) = (2.5774_f64, 49.7237);
+    let gap = 1.11885e-6;
+    let q = p + u * gap;
+    let (s, c) = (5.84e-9 - radius.atan2(height)).sin_cos();
+    let z = -by * c + u * s;
+    let x = -by * s - u * c;
+    let cone = Body {
+        frame: Frame {
+            origin: q - x * radius,
+            x,
+            y: z.cross(x),
+            z,
+        },
+        shape: Shape::Cone(radius, 0., height),
+    };
+    let mut topo = Topology::new();
+    let (sa, sb) = (block.build(&mut topo), cone.build(&mut topo));
+    for (first, second, pa, pb) in [(sa, sb, p, q), (sb, sa, q, p)] {
+        let hit = material_distance(&topo, first, second).unwrap();
+        assert!((hit.distance - gap).abs() < 1e-12);
+        assert!(((hit.point_b - hit.point_a).length() - hit.distance).abs() < 1e-12);
+        assert!((hit.point_a - pa).length() < 1e-10);
+        assert!((hit.point_b - pb).length() < 1e-10);
+    }
+}

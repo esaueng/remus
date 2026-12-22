@@ -730,5 +730,29 @@ fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
             }
         }
     }
+    // When a ruling nearly follows an edge, rounding the distance
+    // gradient can move its zero well past the rim. Seed at the edge's
+    // crossing of each cap plane instead, then project the resulting
+    // frustum point back onto the edge. These are only witnesses. The
+    // support bound and both membership tests must still agree.
+    for &(start, end) in &poly.edges {
+        let span = end - start;
+        for centre in wall.centres {
+            let t = (centre - start).dot(wall.axis) / span.dot(wall.axis);
+            if !(0.0..=1.0).contains(&t) {
+                continue;
+            }
+            let q = other.nearest(start + span * t);
+            let u = (q - start).dot(span) / span.length_squared();
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let p = start + span * u;
+            let (x, y) = if swap { (q, p) } else { (p, q) };
+            if let Some(hit) = bounded_gap(x, y, lower) {
+                return Some(hit);
+            }
+        }
+    }
     None
 }
