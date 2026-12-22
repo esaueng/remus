@@ -17,9 +17,13 @@ use remus_operations::primitives::{make_box, make_torus};
 use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
+use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::explorer::solid_faces;
-use remus_topology::face::FaceSurface;
-use remus_topology::solid::SolidId;
+use remus_topology::face::{Face, FaceSurface};
+use remus_topology::shell::Shell;
+use remus_topology::solid::{Solid, SolidId};
+use remus_topology::vertex::Vertex;
+use remus_topology::wire::{OrientedEdge, Wire};
 use std::f64::consts::PI;
 
 const BIG: f64 = 3.;
@@ -231,4 +235,42 @@ fn torus_cut_area_does_not_depend_on_the_reference() {
     }
     let area = integrate_face_area(&topo, face, options.gauss_order).unwrap();
     assert!((area - skin).abs() < 1e-10 * skin, "{area} vs {skin}");
+}
+
+/// The small cap, wound inside out, and two loose squares facing opposite
+/// ways 8 apart. The area vectors sum to zero, and the squares are sized so
+/// the signed volumes cancel too. The shell is open and has no volume.
+#[test]
+fn an_open_shell_whose_area_vectors_cancel_has_no_volume() {
+    let side = 2.425_777_954_012_198;
+    let mut topo = Topology::new();
+    let cut = small_cap(&mut topo);
+    let mut faces = solid_faces(&topo, cut).unwrap();
+    for &id in &faces {
+        let face = topo.face_mut(id).unwrap();
+        face.set_reversed(!face.is_reversed());
+    }
+    for (z, up) in [(8., false), (16., true)] {
+        let mut corners = [[0., 0.], [side, 0.], [side, side], [0., side]];
+        if !up {
+            corners.reverse();
+        }
+        let ids = corners.map(|[x, y]| topo.add_vertex(Vertex::new(Point3::new(x, y, z), 1e-7)));
+        let edges = (0..4)
+            .map(|k| Edge::new(ids[k], ids[(k + 1) % 4], EdgeCurve::Line))
+            .map(|edge| OrientedEdge::new(topo.add_edge(edge), true))
+            .collect();
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        let n = if up { 1. } else { -1. };
+        let plane = FaceSurface::Plane {
+            normal: Vec3::new(0., 0., n),
+            d: n * z,
+        };
+        faces.push(topo.add_face(Face::new(wire, vec![], plane)));
+    }
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    let open = topo.add_solid(Solid::new(shell, vec![]));
+    assert!(!validate_solid(&topo, open).unwrap().is_valid());
+    let volume = solid_volume(&topo, open, 0.05);
+    assert!(volume.is_err(), "{volume:?}");
 }
