@@ -10,9 +10,8 @@
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use remus_math::nurbs::curve::NurbsCurve;
-use remus_math::nurbs::decompose::curve_to_bezier_segments;
-use remus_math::nurbs::knot_ops::{curve_knot_insert, curve_split};
 use remus_math::nurbs::surface::NurbsSurface;
+use remus_math::quadrature::gauss_legendre_points;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -26,6 +25,9 @@ use crate::OperationsError;
 
 /// Halvings after which a meridian not proven clear of the axis is refused.
 const CLEARANCE_DEPTH: u32 = 24;
+
+/// How often an arc is halved to integrate the area it sweeps.
+const AREA_DEPTH: u32 = 12;
 
 /// Middle weight, the cosine of half its angle, past which an arc is too
 /// shallow for its poles to give its circle's plane and centre back.
@@ -158,11 +160,9 @@ fn forms(curve: &EdgeCurve, (a, b): (f64, f64), least: u32) -> Result<Vec<Form>,
             }
         }
         EdgeCurve::NurbsCurve(curve) => {
-            let mut smooth = smooth_pieces(&trimmed(curve, a.min(b), a.max(b))?)?;
+            let mut smooth = smooth_pieces(curve, a.min(b), a.max(b))?;
             if smooth.len() == 1 && least > 1 {
-                let (low, high) = smooth[0].domain();
-                let (first, second) = curve_split(&smooth[0], f64::midpoint(low, high))?;
-                smooth = vec![first, second];
+                smooth = halves(&smooth[0])?.to_vec();
             }
             if a > b {
                 smooth.reverse();
@@ -209,98 +209,239 @@ fn quarters(a: f64, b: f64, least: u32) -> Vec<(f64, f64)> {
     (0..count).map(|i| (at(i), at(i + 1))).collect()
 }
 
-/// The part of `curve` over `[a, b]` as a clamped curve of its own.
-fn trimmed(curve: &NurbsCurve, a: f64, b: f64) -> Result<NurbsCurve, OperationsError> {
-    curve.validate()?;
-    let mut part = clamped(curve)?;
-    let (low, high) = part.domain();
-    // A trim this near an end of the domain is that end.
-    let near = 1e-14 * (high - low).max(low.abs()).max(high.abs());
-    if a > low + near {
-        part = curve_split(&part, a)?.1;
-    }
-    if b < high - near {
-        part = curve_split(&part, b)?.0;
-    }
-    Ok(part)
-}
-
-/// `curve` over its own domain with both end knots repeated: the end knots
-/// inserted until the curve runs through a pole there, which moves no point
-/// of it, and the poles and knots outside the domain dropped.
+/// The part of `curve` over `[a, b]`, clamped at both ends, over `[0, 1]`.
+///
+/// Each end is inserted as a knot until the curve runs through a pole there,
+/// which moves no point of it. Knots are compared exactly and an end is
+/// inserted where it lies, however near a knot or an end of the domain, as
+/// the size of a parameter says nothing about the length of curve it spans.
+/// Every blend is of two neighbouring poles, weighed between nought and one.
 #[allow(clippy::float_cmp)] // knots of one vector, compared as stored
-fn clamped(curve: &NurbsCurve) -> Result<NurbsCurve, OperationsError> {
+fn part(curve: &NurbsCurve, a: f64, b: f64) -> Result<NurbsCurve, OperationsError> {
     let p = curve.degree();
-    let (a, b) = curve.domain();
-    let ends = |knots: &[f64]| {
-        knots[..=p].iter().all(|&k| k == a) && knots[knots.len() - p - 1..].iter().all(|&k| k == b)
-    };
-    if ends(curve.knots()) {
-        return Ok(curve.clone());
+    let all = curve.knots();
+    let count = curve.control_points().len();
+    let (low, high) = curve.domain();
+    if !(low <= a && a < b && b <= high) {
+        return Err(refusal("a spline meridian trimmed outside its own domain"));
     }
-    let full = curve_knot_insert(&curve_knot_insert(curve, a, p)?, b, p)?;
-    let knots = full.knots();
-    let unclamped = || refusal("an unclamped spline meridian whose ends are not resolved");
-    let first = knots.iter().rposition(|&k| k == a).ok_or_else(unclamped)?;
-    let last = knots.iter().position(|&k| k == b).ok_or_else(unclamped)?;
-    let count = |at: f64| knots.iter().filter(|&&k| k == at).count();
-    if first < p || last <= first || count(a) < p || count(b) < p {
-        return Err(unclamped());
+    // The spans `[a, b]` runs through, and the poles and knots they read.
+    let first = (p..count).rev().find(|&k| all[k] <= a).unwrap_or(p);
+    let last = (first..count)
+        .find(|&k| all[k + 1] >= b)
+        .unwrap_or(count - 1);
+    let mut knots = all[first - p..=last + p + 1].to_vec();
+    let range = first - p..=last;
+    let mut poles: Vec<(Point3, f64)> = curve.control_points()[range.clone()]
+        .iter()
+        .copied()
+        .zip(curve.weights()[range].iter().copied())
+        .collect();
+    // Weights near the ends of the range of numbers blend like any others.
+    let heaviest = poles.iter().fold(0.0_f64, |m, pole| m.max(pole.1));
+    if !(1e-150..=1e150).contains(&heaviest) {
+        for pole in &mut poles {
+            pole.1 /= heaviest;
+        }
     }
-    let mut kept = vec![a; p + 1];
-    kept.extend_from_slice(&knots[first + 1..last]);
-    kept.resize(kept.len() + p + 1, b);
-    Ok(NurbsCurve::new(
-        p,
-        kept,
-        full.control_points()[first - p..last].to_vec(),
-        full.weights()[first - p..last].to_vec(),
-    )?)
+    for at in [a, b] {
+        while knots.iter().filter(|&&k| k == at).count() < p {
+            insert(&mut knots, &mut poles, p, at)?;
+        }
+    }
+    let unresolved = || refusal("a spline meridian whose ends are not resolved");
+    let from = knots.iter().rposition(|&k| k == a).ok_or_else(unresolved)?;
+    let to = knots.iter().position(|&k| k == b).ok_or_else(unresolved)?;
+    if from < p || to <= from {
+        return Err(unresolved());
+    }
+    let mut kept = vec![0.0; p + 1];
+    kept.extend(knots[from + 1..to].iter().map(|k| (k - a) / (b - a)));
+    // Knots that run together over `[0, 1]` would leave another curve.
+    let stay = knots[from..to]
+        .windows(2)
+        .zip(kept[p..].windows(2))
+        .all(|(was, is)| (was[0] < was[1]) == (is[0] < is[1]) && is[1] < 1.0);
+    if !stay {
+        return Err(refusal("a spline meridian whose knots are not resolved"));
+    }
+    kept.resize(kept.len() + p + 1, 1.0);
+    let (points, weights) = poles[from - p..to].iter().copied().unzip();
+    Ok(NurbsCurve::new(p, kept, points, weights)?)
 }
 
-/// `curve` cut where a knot is repeated until the curve may turn a corner
-/// there, so that each piece is smooth and sweeps a smooth patch. A piece no
-/// longer than the tolerance is left out: the next one starts at its end.
+/// Inserts the knot `u` once.
 #[allow(clippy::float_cmp)] // knots of one vector, compared as stored
-fn smooth_pieces(curve: &NurbsCurve) -> Result<Vec<NurbsCurve>, OperationsError> {
+fn insert(
+    knots: &mut Vec<f64>,
+    poles: &mut Vec<(Point3, f64)>,
+    p: usize,
+    u: f64,
+) -> Result<(), OperationsError> {
+    let unresolved = || refusal("a spline meridian whose ends are not resolved");
+    let after = knots.partition_point(|&k| k <= u);
+    let before = knots.partition_point(|&k| k < u);
+    if after <= p || before == 0 || before > poles.len() || after > poles.len() + p {
+        return Err(unresolved());
+    }
+    let mut blended = Vec::with_capacity(p);
+    for i in after - p..before {
+        let share = (u - knots[i]) / (knots[i + p] - knots[i]);
+        let ((q0, w0), (q1, w1)) = (poles[i - 1], poles[i]);
+        let weight = (1.0 - share).mul_add(w0, share * w1);
+        if !weight.is_finite() || weight <= 0.0 {
+            return Err(unresolved());
+        }
+        let toward = share * w1 / weight;
+        let at = if toward <= 0.5 {
+            q0 + (q1 - q0) * toward
+        } else {
+            q1 + (q0 - q1) * ((1.0 - share) * w0 / weight)
+        };
+        blended.push((at, weight));
+    }
+    poles.splice(after - p..before - 1, blended);
+    knots.insert(after, u);
+    Ok(())
+}
+
+/// A curve over `[0, 1]` cut at its middle.
+fn halves(curve: &NurbsCurve) -> Result<[NurbsCurve; 2], OperationsError> {
+    Ok([part(curve, 0.0, 0.5)?, part(curve, 0.5, 1.0)?])
+}
+
+/// The rational Bézier pieces of `curve`, in order.
+fn beziers(curve: &NurbsCurve) -> Result<Vec<NurbsCurve>, OperationsError> {
+    let (low, high) = curve.domain();
+    let mut breaks = vec![low];
+    breaks.extend(curve.knots().iter().filter(|&&k| low < k && k < high));
+    breaks.push(high);
+    breaks.dedup();
+    breaks.windows(2).map(|w| part(curve, w[0], w[1])).collect()
+}
+
+/// `curve` over `[a, b]`, cut where it may turn a corner, so that each piece
+/// is smooth and sweeps a smooth patch: at a knot repeated as often as the
+/// degree, and either side of a span no longer than the tolerance, as two
+/// knots a rounding apart turn a corner too. It is also cut either side of a
+/// span that takes next to none of the parameter, for its piece to have a
+/// whole range of its own. A piece is left out while it and
+/// those left out before it are no longer than the tolerance together: the
+/// next one starts at its end.
+fn smooth_pieces(curve: &NurbsCurve, a: f64, b: f64) -> Result<Vec<NurbsCurve>, OperationsError> {
+    curve.validate()?;
     let lin = Tolerance::new().linear;
     let p = curve.degree();
-    let inner = &curve.knots()[p + 1..curve.knots().len() - p - 1];
-    let mut rest = curve.clone();
-    let mut pieces = Vec::new();
-    for run in inner.chunk_by(|a, b| a == b) {
-        if run.len() > p {
-            return Err(refusal("a spline meridian that comes apart at a knot"));
-        }
-        if run.len() == p {
-            let (piece, after) = curve_split(&rest, run[0])?;
-            pieces.push(piece);
-            rest = after;
-        }
-    }
-    pieces.push(rest);
     let length = |c: &NurbsCurve| -> f64 {
         let points = c.control_points();
         points.windows(2).map(|w| (w[1] - w[0]).length()).sum()
     };
-    let longest = pieces.iter().map(length).fold(0.0, f64::max);
-    if longest > lin {
-        pieces.retain(|c| length(c) > lin);
+    let inside: Vec<f64> = curve
+        .knots()
+        .iter()
+        .copied()
+        .filter(|&k| a < k && k < b)
+        .collect();
+    // Each knot, and whether the curve is cut there.
+    let mut breaks = vec![(a, true)];
+    #[allow(clippy::float_cmp)] // knots of one vector, compared as stored
+    for run in inside.chunk_by(|a, b| a == b) {
+        if run.len() > p {
+            return Err(refusal("a spline meridian that comes apart at a knot"));
+        }
+        breaks.push((run[0], run.len() == p));
     }
-    if pieces.len() > 1 {
-        // A short piece of a long domain would keep a sliver of it.
-        for piece in &mut pieces {
-            let (low, high) = piece.domain();
-            let knots = piece.knots().iter().map(|k| (k - low) / (high - low));
-            *piece = NurbsCurve::new(
-                p,
-                knots.collect(),
-                piece.control_points().to_vec(),
-                piece.weights().to_vec(),
-            )?;
+    breaks.push((b, true));
+    let least = (b - a) * 2_f64.powi(-20);
+    for i in 1..breaks.len() {
+        let (from, to) = (breaks[i - 1].0, breaks[i].0);
+        if to - from < least || length(&part(curve, from, to)?) <= lin {
+            breaks[i - 1].1 = true;
+            breaks[i].1 = true;
         }
     }
+    let cuts: Vec<f64> = breaks.iter().filter(|b| b.1).map(|b| b.0).collect();
+    let mut pieces = Vec::with_capacity(cuts.len());
+    let mut left_out = 0.0;
+    for cut in cuts.windows(2) {
+        let piece = part(curve, cut[0], cut[1])?;
+        left_out += length(&piece);
+        if left_out > lin {
+            pieces.push(piece);
+            left_out = 0.0;
+        }
+    }
+    if pieces.is_empty() {
+        pieces.push(part(curve, a, b)?);
+    }
     Ok(pieces)
+}
+
+/// The vector area of a loop of edges as they run, half the sum of `(p − o) ×
+/// dp` round it, and a bound on its error: exact for lines, and integrated
+/// along the curves themselves for the rest. The side a profile's material is
+/// on is read from it, as the polygon of a curved loop's corners, or of any
+/// few points along it, can run the other way.
+pub(super) fn vector_area(
+    topo: &Topology,
+    uses: &[OrientedEdge],
+) -> Result<(Vec3, f64), OperationsError> {
+    let mut area = Vec3::new(0.0, 0.0, 0.0);
+    let (mut error, mut reach) = (0.0, 0.0_f64);
+    let Some(first) = uses.first() else {
+        return Ok((area, error));
+    };
+    let about = topo.vertex(topo.edge(first.edge())?.start())?.point();
+    for use_ in uses {
+        let edge = topo.edge(use_.edge())?;
+        let start = topo.vertex(edge.start())?.point();
+        let end = topo.vertex(edge.end())?.point();
+        let mut along = Vec3::new(0.0, 0.0, 0.0);
+        reach = reach.max((start - about).length());
+        if matches!(edge.curve(), EdgeCurve::Line) {
+            along = (start - about).cross(end - about) * 0.5;
+        } else {
+            let range = crate::authoritative_edge_domain(edge, "revolve meridian")?;
+            for (_, _, form) in forms(edge.curve(), range, 1)? {
+                let mut open: Vec<_> = beziers(&form)?.into_iter().map(|c| (c, 0)).collect();
+                while let Some((piece, depth)) = open.pop() {
+                    for p in piece.control_points() {
+                        reach = reach.max((*p - about).length());
+                    }
+                    let two = halves(&piece)?;
+                    let whole = swept_area(&piece, about);
+                    let split = swept_area(&two[0], about) + swept_area(&two[1], about);
+                    let off = (whole - split).length();
+                    if off <= 1e-13 * reach * reach || depth == AREA_DEPTH {
+                        along = along + split;
+                        error += off;
+                    } else {
+                        open.extend(two.map(|half| (half, depth + 1)));
+                    }
+                }
+            }
+        }
+        area = if use_.is_forward() {
+            area + along
+        } else {
+            area - along
+        };
+    }
+    // The coordinates round by where the loop lies, the products by its size.
+    let placed = (about - Point3::new(0.0, 0.0, 0.0)).length() + reach;
+    let rounding = (1e-14 * reach).mul_add(reach, 8.0 * f64::EPSILON * placed * reach);
+    Ok((area, error + rounding))
+}
+
+/// Half the integral of `(p − about) × dp` along a Bézier piece over `[0, 1]`.
+fn swept_area(piece: &NurbsCurve, about: Point3) -> Vec3 {
+    gauss_legendre_points(8)
+        .iter()
+        .fold(Vec3::new(0.0, 0.0, 0.0), |sum, point| {
+            let t = 0.5_f64.mul_add(point.x, 0.5);
+            let step = piece.derivatives(t, 1)[1];
+            sum + (piece.evaluate(t) - about).cross(step) * (0.25 * point.w)
+        })
 }
 
 /// Which side of the line its points turn square to the plane at, seen along
@@ -323,11 +464,10 @@ pub(super) fn side(
     axis: Vec3,
 ) -> Result<bool, OperationsError> {
     let lin = Tolerance::new().linear;
+    let square = || refusal("the profile's plane is square to the axis");
     let across = normal.cross(axis);
-    if across.length() < 1e-9 {
-        return Err(refusal("the profile's plane is square to the axis"));
-    }
-    let across = across.normalize()?;
+    let sine = across.length();
+    let across = across.normalize().map_err(|_| square())?;
     let mut ends = Vec::new();
     let mut curves = Vec::new();
     for &wire in wires {
@@ -340,7 +480,7 @@ pub(super) fn side(
                 for (_, _, form) in forms(edge.curve(), range, 1)? {
                     let (low, high) = form.domain();
                     ends.push(form.evaluate(f64::midpoint(low, high)));
-                    curves.extend(curve_to_bezier_segments(&form)?);
+                    curves.extend(beziers(&form)?);
                 }
             }
         }
@@ -350,7 +490,20 @@ pub(super) fn side(
         .iter()
         .map(past)
         .fold(0.0, |far: f64, d| if d.abs() > far.abs() { d } else { far });
-    let on_side = |p: &Point3| past(p) * farthest.signum() > -lin;
+    // A plane square to the axis sweeps itself: how far the profile rises
+    // along the axis tells, not the angle.
+    let rises = ends.iter().map(|&p| (p - ends[0]).dot(axis));
+    let (least, most) = rises.fold((0.0_f64, 0.0_f64), |(a, b), z| (a.min(z), b.max(z)));
+    if most - least <= lin {
+        return Err(square());
+    }
+    // Near square the line is only as sure as the normal's rounding leaves it.
+    let reach = ends
+        .iter()
+        .map(|&p| (p - origin).length())
+        .fold(0.0, f64::max);
+    let unsure = 4.0 * f64::EPSILON * reach * (1.0 / sine - 1.0).max(0.0);
+    let on_side = |p: &Point3| past(p) * farthest.signum() > unsure - lin;
     let both = || refusal("a profile not proven on one side of the axis sweeps through itself");
     if !ends.iter().all(on_side) {
         return Err(both());
@@ -365,9 +518,7 @@ pub(super) fn side(
         if depth == CLEARANCE_DEPTH || !ends_on {
             return Err(both());
         }
-        let (a, b) = piece.domain();
-        let (first, second) = curve_split(&piece, f64::midpoint(a, b))?;
-        open.extend([(first, depth + 1), (second, depth + 1)]);
+        open.extend(halves(&piece)?.map(|half| (half, depth + 1)));
     }
     Ok(farthest > 0.0)
 }
@@ -390,7 +541,7 @@ fn clear_of_axis(
     let Ok(side) = radial(curve.evaluate(f64::midpoint(low, high))).normalize() else {
         return Ok(false);
     };
-    let segments = curve_to_bezier_segments(curve)?;
+    let segments = beziers(curve)?;
     let last = segments.len();
     let mut open: Vec<(NurbsCurve, (bool, bool), u32)> = segments
         .into_iter()
@@ -410,8 +561,7 @@ fn clear_of_axis(
         if depth == CLEARANCE_DEPTH || !clear(0) || !clear(n - 1) {
             return Ok(false);
         }
-        let (a, b) = piece.domain();
-        let (first, second) = curve_split(&piece, f64::midpoint(a, b))?;
+        let [first, second] = halves(&piece)?;
         open.push((first, (poles.0, false), depth + 1));
         open.push((second, (false, poles.1), depth + 1));
     }

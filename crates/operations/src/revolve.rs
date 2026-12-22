@@ -1588,14 +1588,13 @@ fn analytic_plan_in_frame(
     if pts2.iter().any(|&(x, _)| x < -lin) {
         return Ok(None);
     }
-    let mut area2 = 0.0_f64;
-    let mut scale = 0.0_f64;
-    for i in 0..pts2.len() {
-        let (x0, y0) = pts2[i];
-        let (x1, y1) = pts2[(i + 1) % pts2.len()];
-        area2 += x0.mul_add(y1, -(x1 * y0));
-        scale = scale.max(x0.abs()).max(y0.abs());
-    }
+    let scale = pts2
+        .iter()
+        .fold(0.0_f64, |scale, (x, y)| scale.max(x.abs()).max(y.abs()));
+    let area2 = 2.0
+        * meridian::vector_area(topo, &oriented)?
+            .0
+            .dot(e_r.cross(axis));
     if area2.abs() <= scale * scale * DEGENERATE_PROFILE_AREA_REL_TOL {
         return Ok(None); // degenerate (zero-area) profile — defer
     }
@@ -2463,9 +2462,15 @@ fn profile_winding_samples(
 }
 
 /// Traversal winding in the (radial, axial) chart about `axis`, or `None`
-/// for a degenerate polygon. Use the farthest-off-axis sample for the radial
-/// basis, matching [`try_analytic_full_revolution`].
-fn profile_chart_is_ccw(pts: &[Point3], axis_origin: Point3, axis: Vec3) -> Option<bool> {
+/// for a degenerate loop, from its vector `area` ([`meridian::vector_area`]).
+/// Use the farthest-off-axis sample for the radial basis, matching
+/// [`try_analytic_full_revolution`].
+fn profile_chart_is_ccw(
+    pts: &[Point3],
+    area: Vec3,
+    axis_origin: Point3,
+    axis: Vec3,
+) -> Option<bool> {
     let mut e_r: Option<Vec3> = None;
     let mut best_r = 0.0_f64;
     for &p in pts {
@@ -2479,25 +2484,14 @@ fn profile_chart_is_ccw(pts: &[Point3], axis_origin: Point3, axis: Vec3) -> Opti
     }
     let e_r = e_r?; // None when the whole profile is on the axis.
 
-    // Translate after selecting the radial basis so a small loop, or an
-    // origin far along the axis, cannot set the area threshold by its
-    // placement.
+    // Measured from a point of the loop, so a small one, or an origin far
+    // along the axis, cannot set the area threshold by its placement.
     let chart_origin = *pts.first()?;
-    let chart: Vec<(f64, f64)> = pts
-        .iter()
-        .map(|p| {
-            let v = *p - chart_origin;
-            (v.dot(e_r), v.dot(axis))
-        })
-        .collect();
-    let mut area2 = 0.0_f64;
-    let mut scale = 0.0_f64;
-    for i in 0..chart.len() {
-        let (x0, y0) = chart[i];
-        let (x1, y1) = chart[(i + 1) % chart.len()];
-        area2 += x0.mul_add(y1, -(x1 * y0));
-        scale = scale.max(x0.abs()).max(y0.abs());
-    }
+    let scale = pts.iter().fold(0.0_f64, |scale, p| {
+        let v = *p - chart_origin;
+        scale.max(v.dot(e_r).abs()).max(v.dot(axis).abs())
+    });
+    let area2 = 2.0 * area.dot(e_r.cross(axis));
     if area2.abs() <= scale * scale * 1e-9 {
         return None;
     }
@@ -2532,7 +2526,7 @@ fn profile_chart_is_ccw(pts: &[Point3], axis_origin: Point3, axis: Vec3) -> Opti
 /// reaching outside its outline, is invalid input. A planar profile not
 /// proven on one side of the axis (of the line nearest the axis, where its
 /// plane does not hold it) would sweep through itself and is refused, as is
-/// one whose plane is square to the axis.
+/// one that rises along the axis by no more than the linear tolerance.
 pub fn revolve(
     topo: &mut Topology,
     face: FaceId,
@@ -2959,22 +2953,22 @@ fn revolve_impl(
             });
         }
     }
-    let winding_points = if has_curve { &samples } else { &wire_positions };
+    let (area, area_error) = meridian::vector_area(topo, topo.wire(input_wire_id)?.edges())?;
     let input_normal = {
         if let Some(normal) = stored_plane_normal {
             // Planar profile: keep the stored normal, corrected to CCW.
-            if crate::winding::is_cw_winding(winding_points, &normal) {
-                -normal
-            } else {
-                normal
+            let ccw = area.dot(normal);
+            if has_curve && ccw.abs() <= area_error {
+                return Err(meridian::refusal(
+                    "a curved profile whose winding is unresolved",
+                ));
             }
+            if ccw < 0.0 { -normal } else { normal }
         } else if is_full {
             // A full revolution has no caps, so the profile normal is unused;
             // accept any boundary (including a single closed edge). Derive a
             // best-effort normal, falling back to the axis when degenerate.
-            crate::winding::newell_normal(if has_patch { &samples } else { &wire_positions })
-                .normalize()
-                .unwrap_or(axis)
+            area.normalize().unwrap_or(axis)
         } else {
             // A partial revolution closes its ends with cap faces. A planar
             // boundary gets exact Plane caps; a non-planar polygonal (all
@@ -2988,7 +2982,7 @@ fn revolve_impl(
                         .into(),
                 });
             }
-            crate::winding::newell_normal(&wire_positions).normalize()?
+            area.normalize()?
         }
     };
 
@@ -3088,7 +3082,7 @@ fn revolve_impl(
     let flip_traversal = if planar {
         !meridian::side(topo, &wire_ids, input_normal, axis_origin, axis)?
     } else {
-        profile_chart_is_ccw(&samples, axis_origin, axis).unwrap_or(false)
+        profile_chart_is_ccw(&samples, area, axis_origin, axis).unwrap_or(false)
     };
     let input_normal = if flip_traversal {
         -input_normal
@@ -3118,19 +3112,24 @@ fn revolve_impl(
         // A hole must run opposite the normalized outer loop, regardless of
         // its supplied winding. Its wall then uses the same traversal rule.
         let flip_traversal = if has_curve && wire_id != input_wire_id {
-            let points = profile_winding_samples(topo, &original_oriented)?;
+            let (area, area_error) = meridian::vector_area(topo, &original_oriented)?;
             if is_full && !planar {
+                let points = profile_winding_samples(topo, &original_oriented)?;
                 // The outer loop was normalized to clockwise in the radial
                 // chart. A full turn has no cap normal, and a complete circle
                 // on a spline plane may have only one stored vertex.
-                !profile_chart_is_ccw(&points, axis_origin, axis).ok_or_else(|| {
+                !profile_chart_is_ccw(&points, area, axis_origin, axis).ok_or_else(|| {
                     crate::OperationsError::Unsupported {
                         operation: "revolve",
                         reason: "unresolved meridian hole winding".into(),
                     }
                 })?
             } else {
-                !crate::winding::is_cw_winding(&points, &input_normal)
+                let ccw = area.dot(input_normal);
+                if ccw.abs() <= area_error {
+                    return Err(meridian::refusal("a hole whose winding is unresolved"));
+                }
+                ccw > 0.0
             }
         } else {
             flip_traversal
