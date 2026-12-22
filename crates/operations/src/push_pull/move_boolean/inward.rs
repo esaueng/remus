@@ -417,8 +417,11 @@ impl Steps {
             near: DECIDE_BANDS * SURFACE_REL.mul_add(part, SURFACE_ABS),
             exact: Tolerance::new().linear + rounding_at(slab.origin, part),
         };
+        // Past the linear tolerance a level is another plane, wherever the
+        // part stands: one that only rounding carries past it asks for a
+        // step the result may lack, and the move refuses.
         for (face, level) in steps.beside(topo, solid, slab)? {
-            if !faces.contains(&face) && level.abs() > steps.exact {
+            if !faces.contains(&face) && level.abs() > Tolerance::new().linear {
                 steps.levels.push(level);
             }
         }
