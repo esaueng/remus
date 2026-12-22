@@ -14,6 +14,8 @@ pub use reader::assembly::{
     StepAssemblyReadResult, read_step_assembly, read_step_assembly_with_limits,
 };
 #[cfg(not(target_arch = "wasm32"))]
+pub use reader::facets::{StepFacetOrigin, StepSourceFacets, read_step_source_facets};
+#[cfg(not(target_arch = "wasm32"))]
 pub use reader::sew::sew_step;
 pub use reader::structure::{
     StepPresentationSummary, StepProductNode, StepStructureReadResult, read_step_structure,
