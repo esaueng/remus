@@ -174,6 +174,13 @@ const SMALL_PART: f64 = 1e-3;
 /// beside itself that a point of one stretch lies on the other to tolerance.
 const LEAST_ADVANCE: f64 = 0.1;
 
+/// The most places a curve may step back at under a wall, the most points of a
+/// boundary tried on either side of the patch, and the most points of the
+/// curve looked at to pick them: the exact reading walks the curve each time.
+const MOST_STEPS_BACK: usize = 16;
+const MOST_TRIED: usize = 32;
+const MOST_LOOKED_AT: usize = 1 << 21;
+
 /// How far the boundary `wires` reach along `direction` from `origin`, or
 /// `None` where an edge does not state the stretch it runs along.
 fn boundary_reach(
@@ -214,20 +221,19 @@ fn boundary_reach(
 /// the curve crosses no plane more often than its control points do, so no
 /// line along the sweep meets it twice: no length of sweep covers a point
 /// twice, and each point has one foot on the curve. A curve that steps back
-/// by less than the rounding may come back over a point, higher up by all it
-/// climbs meanwhile ([`OneWay::used`]).
+/// by less than the rounding may come back over the points that step passes,
+/// higher up by all it climbs meanwhile ([`OneWay::used`]).
 struct OneWay {
     /// The direction it advances along.
     across: Vec3,
     /// Read along that.
     advance: Rise,
-    /// Read along the direction the stretch is read along.
+    /// The direction the stretch is read along, and the curve read along it.
+    along: Vec3,
     climb: Rise,
-    /// Whether a step goes back, by less than the rounding.
-    steps_back: bool,
-    /// How far across a coordinate may be off by rounding, and a point of the
-    /// boundary from its foot.
-    rounding: f64,
+    /// How far across the steps lie that go back, the rounding included.
+    back: Vec<Range>,
+    /// How far across a point of the boundary may be off its foot.
     margin: f64,
 }
 
@@ -291,51 +297,113 @@ impl OneWay {
                 && steps[first..last].iter().map(|step| step.2).sum::<f64>() <= least
                 && span.is_none_or(|(low, high)| (high - low) * offset.length() > least)
         });
+        let mut back: Vec<Range> = Vec::new();
+        for (step, ends) in steps.iter().zip(advance.poles.windows(2)) {
+            let (from, to) = (ends[0].0, ends[1].0);
+            if step.0 * cos + step.1 * sin >= 0.0 && to >= from {
+                continue;
+            }
+            let (low, high) = (from.min(to) - rounding, from.max(to) + rounding);
+            match back.last_mut() {
+                Some(last) if low <= last.1 => *last = (last.0.min(low), last.1.max(high)),
+                _ => back.push((low, high)),
+            }
+        }
         // Where the curve runs aslant of `across`, a boundary point the
         // tolerance off it reads as one further on.
         (!runs_along).then(|| Self {
             across,
             advance,
+            along: direction,
             climb,
-            steps_back: steps.iter().any(|&(dx, dy, _)| dx * cos + dy * sin < 0.0),
-            rounding,
+            back,
             margin: least.mul_add(half.sin(), rounding),
         })
     }
 
     /// How low and how high the curve gets over the part of it a boundary uses
-    /// that reaches `across`, and under each of a set of points on that
-    /// boundary: those known, and those its straight edges have over points
-    /// spread along each span of the curve, which may dip between their ends.
-    /// `None` where a curve that steps back climbs so steeply under one of
-    /// them that it may pass there twice, at heights apart.
+    /// that reaches `across`, and under each of the points of that boundary
+    /// that stand out the most from the patch. `None` where the curve steps
+    /// back under the boundary while it climbs so steeply that it may pass
+    /// there twice, at heights apart.
     fn used(&self, across: &Reach, boundary: &Reach) -> Option<(Range, Vec<(Vec3, Range)>)> {
-        let mut points = boundary.points.clone();
-        let spread = self.spread();
-        for &(start, end) in &boundary.lines {
-            let (from, to) = (start.dot(self.across), end.dot(self.across));
-            let parts = spread.iter().map(|at| (at - from) / (to - from));
-            let inside = parts.filter(|part| *part > 0.0 && *part < 1.0);
-            points.extend(inside.map(|part| start + (end - start) * part));
-        }
         let least = boundary.length() * SMALL_PART;
-        let feet = points.into_iter().map(|arm| {
-            let at = arm.dot(self.across);
-            let under = self.over(at, at, self.margin)?;
-            let mut foot = under;
-            if self.steps_back && foot.1 - foot.0 > least {
-                foot = self.over(at, at, self.rounding)?;
+        let (first, last) = (across.low - self.margin, across.high + self.margin);
+        let back = self.back.iter().filter(|b| b.1 >= first && b.0 <= last);
+        for (count, &(low, high)) in back.enumerate() {
+            let (low, high) = self.over(low, high, 0.0)?;
+            if count == MOST_STEPS_BACK || high - low > least {
+                return None;
             }
-            (!self.steps_back || foot.1 - foot.0 <= least).then_some((arm, under))
+        }
+        let feet = self.standing_out(boundary).into_iter().map(|arm| {
+            let at = arm.dot(self.across);
+            Some((arm, self.over(at, at, self.margin)?))
         });
         let feet = feet.collect::<Option<_>>()?;
         Some((self.over(across.low, across.high, self.margin)?, feet))
     }
 
-    /// How far across points spread along each span of the curve lie.
-    fn spread(&self) -> Vec<f64> {
+    /// The points of a boundary that lie the lowest and the highest over the
+    /// curve, by a reading that only ranks them: of those known, and of those
+    /// its straight edges have over points spread along each span of the
+    /// curve, which may dip between their ends.
+    fn standing_out(&self, boundary: &Reach) -> Vec<Vec3> {
+        let spread = self.spread();
+        let height = |at: f64| {
+            let next = spread.partition_point(|point| point.0 < at);
+            let next = next.clamp(1, spread.len() - 1);
+            let ((from, low), (to, high)) = (spread[next - 1], spread[next]);
+            let part = if from < to {
+                (at - from) / (to - from)
+            } else {
+                0.0
+            };
+            (high - low).mul_add(part.clamp(0.0, 1.0), low)
+        };
+        let known = boundary.points.iter();
+        let mut points: Vec<_> = known
+            .map(|&arm| (arm.dot(self.along) - height(arm.dot(self.across)), arm))
+            .collect();
+        let mut left = MOST_LOOKED_AT;
+        for &(start, end) in &boundary.lines {
+            let (from, to) = (start.dot(self.across), end.dot(self.across));
+            let (low, high) = (start.dot(self.along), end.dot(self.along));
+            let first = spread.partition_point(|point| point.0 <= from.min(to));
+            let last = spread.partition_point(|point| point.0 < from.max(to));
+            let over = spread
+                .get(first..last)
+                .unwrap_or_default()
+                .iter()
+                .take(left);
+            left -= over.len();
+            let gaps = over.map(|&(at, height)| {
+                let part = (at - from) / (to - from);
+                ((high - low).mul_add(part, low) - height, part)
+            });
+            let ends = gaps.fold(None, |ends: Option<[(f64, f64); 2]>, gap| {
+                let [low, high] = ends.unwrap_or([gap; 2]);
+                Some([
+                    if gap.0 < low.0 { gap } else { low },
+                    if gap.0 > high.0 { gap } else { high },
+                ])
+            });
+            let ends = ends.into_iter().flatten();
+            points.extend(ends.map(|(gap, part)| (gap, start + (end - start) * part)));
+        }
+        if points.len() > 2 * MOST_TRIED {
+            points.sort_by(|a, b| a.0.total_cmp(&b.0));
+            points.drain(MOST_TRIED..points.len() - MOST_TRIED);
+        }
+        points.into_iter().map(|point| point.1).collect()
+    }
+
+    /// Points spread along each span of the curve, and its end: how far across
+    /// and how high they lie.
+    fn spread(&self) -> Vec<(f64, f64)> {
         let Rise { degree, knots, .. } = &self.advance;
-        let spans = knots[*degree..=self.advance.poles.len()].windows(2);
+        let last = self.advance.poles.len();
+        let spans = knots[*degree..=last].windows(2);
         let spans: Vec<_> = spans.filter(|span| span[0] < span[1]).collect();
         // A curve of many spans has little room to dip inside one.
         let each = (256 / spans.len()).clamp(2, 16);
@@ -345,9 +413,8 @@ impl OneWay {
                 (1.0 - part).mul_add(span[0], part * span[1])
             })
         });
-        params
-            .map(|u| self.advance.triangle(u).1[*degree].0)
-            .collect()
+        let at = |u: f64| [&self.advance, &self.climb].map(|rise| rise.triangle(u).1[*degree].0);
+        params.chain([knots[last]]).map(|u| at(u).into()).collect()
     }
 
     /// How low and how high the curve gets from `margin` before it passes
@@ -1062,6 +1129,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A curve of 16 384 spans dips 0.1 mm below its wall. Every span is looked
+    /// at once, and the exact reading, which walks the curve, is taken at a
+    /// few points only.
+    #[test]
+    fn a_curve_of_many_spans_is_read_at_a_few_points() {
+        let count = 1 << 14;
+        let poles: Vec<_> = (0..=count)
+            .map(|i| f64::from(i) / f64::from(count))
+            .map(|at| Point3::new(4.0 * at, 0.0, -0.1 * (at * std::f64::consts::PI).sin()))
+            .collect();
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let patch = rebuilt(&poles, up, [0.0, 5.0]).unwrap();
+        let (low, high) = patch.domain_v();
+        assert!(
+            low.abs() < 1e-6 && (high - 5.1).abs() < 1e-6,
+            "{low} {high}"
+        );
+
+        let mut topo = Topology::new();
+        let corners =
+            [[0.0, 0.0], [4.0, 0.0], [4.0, 5.0], [0.0, 5.0]].map(|[x, z]| Point3::new(x, 0.0, z));
+        let wire = make_polygon_wire(&mut topo, &corners, 1e-7).unwrap();
+        let boundary = boundary_reach(&topo, [wire].into_iter(), corners[0], up).unwrap();
+        let curve = OneWay::new(&patch, up, up, 1e-12).unwrap();
+        let tried = curve.standing_out(&boundary.unwrap());
+        assert!(tried.len() <= 2 * MOST_TRIED, "{} points", tried.len());
     }
 
     /// Weights count by their ratios, however small they are. Too far apart
