@@ -817,3 +817,139 @@ fn fragmented_wall_flux_tracks_tilt_placement_and_face_sense() {
         }
     }
 }
+
+/// One full section of height h - a cos(u - phi), optionally split in two.
+fn section_wire(
+    topo: &mut Topology,
+    s: &CylindricalSurface,
+    (h, a): (f64, f64),
+    phi: f64,
+    split: bool,
+    forward: bool,
+) -> remus_topology::wire::WireId {
+    let x = s.normal(phi, 0.);
+    let z = s.axis();
+    let center = s.origin() + z * h;
+    let curve = if a == 0. {
+        EdgeCurve::Circle(Circle3D::new_with_ref(center, z, R, x).unwrap())
+    } else {
+        let major = x * R - z * a;
+        EdgeCurve::Ellipse(
+            remus_math::curves::Ellipse3D::new_with_ref(
+                center,
+                x * (a / R) + z,
+                major.length(),
+                R,
+                major,
+            )
+            .unwrap(),
+        )
+    };
+    let seam = 0.01;
+    let mut vertex =
+        |u: f64| topo.add_vertex(Vertex::new(s.evaluate(u + phi, h - a * u.cos()), TOL));
+    let start = vertex(seam);
+    let mid = split.then(|| vertex(seam + TAU / 2.));
+    let arc = |topo: &mut Topology, from, to, lo, hi| {
+        let mut e = Edge::new(from, to, curve.clone());
+        e.set_trim(Some((lo, hi)));
+        OrientedEdge::new(topo.add_edge(e), forward)
+    };
+    let mut edges = if let Some(mid) = mid {
+        vec![
+            arc(topo, start, mid, seam, seam + TAU / 2.),
+            arc(topo, mid, start, seam + TAU / 2., seam + TAU),
+        ]
+    } else {
+        vec![arc(topo, start, start, seam, seam + TAU)]
+    };
+    if !forward {
+        edges.reverse();
+        // The parameter wrap can also be inside the wire.
+        edges.rotate_left(1);
+    }
+    topo.add_wire(Wire::new(edges, true).unwrap())
+}
+
+#[test]
+fn fragmented_sections_keep_their_order_after_rotation_and_splitting() {
+    let tilted =
+        CylindricalSurface::new(Point3::new(1., 2., 3.), Vec3::new(1., 2., 3.), R).unwrap();
+    let moved =
+        CylindricalSurface::new(Point3::new(3.3, -7.1, 12.7), cylinder().axis(), R).unwrap();
+    for (s, phi, bottom, top, split, lift, n, phase) in [
+        (cylinder(), 0.7, 0., 1., false, 0., 16, 0_f64),
+        (cylinder(), 3.2, 0., 1., true, 0., 16, 0_f64),
+        (moved, 0., 0., 0.8, true, 0., 16, 0_f64),
+        (tilted.clone(), 0.7, 0., 4., true, 0., 3, 0_f64),
+        (tilted.clone(), 0.7, 0., 4., true, 0., 16, 0_f64),
+        (tilted.clone(), 0., 0., 4., false, -1e-4, 16, 0_f64),
+        (tilted, 0., 0., 4., true, 1e-9, 16, 0_f64),
+        (cylinder(), 0., 0., 4., true, -1e-4, 16, 0_f64),
+        (cylinder(), 0., 1., 4., false, 0., 16, 0_f64),
+        (cylinder(), 0., 1., 4., false, -1e-4, 16, 0_f64),
+        (cylinder(), 0., 1., 4., true, -1e-6, 16, 0.7),
+        (cylinder(), 0., 1., 4., true, 1e-6, 16, 0.7),
+    ] {
+        // The difference of the two cosine terms has amplitude
+        // |top - bottom exp(i phase)|, even at different seam angles.
+        let amplitude = (top - bottom * phase.cos()).hypot(bottom * phase.sin());
+        let height = bottom + amplitude + lift;
+        let mut t = Topology::new();
+        let outer = section_wire(&mut t, &s, (bottom, bottom), phi + phase, split, true);
+        let mut holes = vec![section_wire(&mut t, &s, (height, top), phi, split, false)];
+        let step = top / f64::from(n);
+        for i in 0..n {
+            let v = 2.1 * bottom + (f64::from(i) + 0.1) * step;
+            holes.push(uv_rect_wire(
+                &mut t,
+                &s,
+                (phi + 2.6, phi + 3.6),
+                (v, v + step * 0.5),
+                false,
+            ));
+        }
+        let f = t.add_face(Face::new(outer, holes, FaceSurface::Cylinder(s.clone())));
+        let result = integrate_face(&t, f, 8);
+        let area = integrate_face_area(&t, f, 8);
+        if lift < 0. {
+            assert!(result.is_err() && area.is_err());
+            continue;
+        }
+        let expected = R * (TAU * (height - bottom) - top * 0.5);
+        // The first cosine moment of the whole band is -pi times
+        // the amplitude difference. Each pocket spans one radian.
+        let flux = (s.normal(phi + phase, 0.) * bottom - s.normal(phi, 0.) * top) * (TAU * 0.5)
+            - s.normal(phi + 3.1, 0.) * (top * 0.5_f64.sin());
+        let origin = s.origin() - Point3::new(0., 0., 0.);
+        let c = result.unwrap();
+        assert_close(c.area, expected, expected, "section area");
+        assert_close(area.unwrap(), expected, expected, "area only");
+        assert_close(
+            c.volume,
+            R * (expected + origin.dot(flux)) / 3.,
+            expected,
+            "section volume",
+        );
+    }
+}
+
+#[test]
+fn split_ruling_on_a_tilted_wall_cancels() {
+    let s = CylindricalSurface::new(Point3::new(0., 0., 0.), Vec3::new(1., 2., 3.), R).unwrap();
+    let mut t = Topology::new();
+    let f = perforated_wall(&mut t, &s, 16);
+    let mut holes = t.face(f).unwrap().inner_wires().to_vec();
+    let outer = section_wire(&mut t, &s, (0., 0.), 0., false, true);
+    holes.push(section_wire(&mut t, &s, (10., 0.), 0., false, false));
+    let [a, m, b] = [0., 4., 10.].map(|v| t.add_vertex(Vertex::new(s.evaluate(0.3, v), TOL)));
+    let p = t.add_edge(Edge::new(a, m, EdgeCurve::Line));
+    let q = t.add_edge(Edge::new(m, b, EdgeCurve::Line));
+    let uses = [(p, true), (q, true), (q, false), (p, false)].map(|(e, f)| OrientedEdge::new(e, f));
+    holes.push(t.add_wire(Wire::new(uses.to_vec(), true).unwrap()));
+    let wall = t.add_face(Face::new(outer, holes, FaceSurface::Cylinder(s)));
+    let c = integrate_face(&t, wall, 8).unwrap();
+    let area = R * (TAU * 10. - 4.);
+    assert_close(c.area, area, area, "tilted seam area");
+    assert_close(c.volume, R * area / 3., area, "tilted seam volume");
+}

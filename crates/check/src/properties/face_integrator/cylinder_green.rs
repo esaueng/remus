@@ -232,6 +232,17 @@ pub(super) fn pieces(lo: f64, hi: f64, count: usize) -> impl Iterator<Item = (f6
     (0..count).map(move |k| (step.mul_add(k as f64, lo), step.mul_add((k + 1) as f64, lo)))
 }
 
+fn placement_rounding(cylinder: &CylindricalSurface) -> impl Fn(Point3) -> f64 + '_ {
+    // Surface evaluation adds two radial components and the axial
+    // step to the origin. Allow four epsilons at that construction
+    // scale per stored position (three additions and the products).
+    // Coordinate roundoff never increases the edge tolerance itself.
+    let origin_scale = (cylinder.origin() - Point3::new(0., 0., 0.)).length();
+    move |p: Point3| {
+        4. * f64::EPSILON * (origin_scale + (p - cylinder.origin()).length() + cylinder.radius())
+    }
+}
+
 /// Qualify the angular grid used only when the ordinary trim exceeds its
 /// budget. A conic section projects normally to a circle about the axis,
 /// so its parameter advances the cylinder angle one for one, either way.
@@ -248,13 +259,7 @@ pub(super) fn check_sections(
     let radial = |d: Vec3| d - axis * d.dot(axis);
     let r = cylinder.radius();
     let tol = remus_math::tolerance::Tolerance::new();
-    // Surface evaluation adds two radial components and the axial
-    // step to the origin. Allow four epsilons at that construction
-    // scale per stored position (three additions and the products).
-    // Coordinate roundoff never increases the edge tolerance itself.
-    let origin_scale = (cylinder.origin() - Point3::new(0., 0., 0.)).length();
-    let rounding =
-        |p: Point3| 4. * f64::EPSILON * (origin_scale + (p - cylinder.origin()).length() + r);
+    let rounding = placement_rounding(cylinder);
     for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         for oriented in topo.wire(wire)?.edges() {
             let edge = topo.edge(oriented.edge())?;
@@ -330,7 +335,15 @@ pub(super) fn check_sections(
 /// turnaround (which need not be the wire's start). One half must be a
 /// connected, straight, monotone chain of qualified rulings. The other
 /// half must retrace those very edges, so every boundary term cancels.
-pub(super) fn retraced_ruling(topo: &Topology, wire: WireId) -> Result<bool, CheckError> {
+pub(super) fn retraced_ruling(
+    topo: &Topology,
+    face: &Face,
+    wire: WireId,
+) -> Result<bool, CheckError> {
+    let remus_topology::face::FaceSurface::Cylinder(s) = face.surface() else {
+        return Ok(false);
+    };
+
     let uses = topo.wire(wire)?.edges();
     let n = uses.len();
     if !n.is_multiple_of(2) {
@@ -344,6 +357,7 @@ pub(super) fn retraced_ruling(topo: &Topology, wire: WireId) -> Result<bool, Che
     let mut vertex = first.oriented_start(edge);
     let origin = topo.vertex(vertex)?.point();
     let next = topo.vertex(first.oriented_end(edge))?.point();
+    let rounding = placement_rounding(s);
     for i in 0..n / 2 {
         let out = uses[(turn + i) % n];
         let back = uses[(turn + n - 1 - i) % n];
@@ -358,27 +372,182 @@ pub(super) fn retraced_ruling(topo: &Topology, wire: WireId) -> Result<bool, Che
         let start = topo.vertex(vertex)?.point();
         vertex = out.oriented_end(edge);
         let end = topo.vertex(vertex)?.point();
-        if i > 0 {
+        if n > 2 {
             if (end - start).dot(next - origin) <= 0. {
                 return Ok(false);
             }
-            for (j, k) in [(0, 1), (0, 2), (1, 2)] {
-                let project = |p: Point3| Point2::new(p.0[j], p.0[k]);
-                if remus_math::predicates::orient2d(project(origin), project(next), project(end))
-                    != 0.
-                {
-                    return Ok(false);
-                }
+            // The matching uses cancel by identity. To recognize a
+            // single ruling, allow only the position roundoff already
+            // charged by check_sections, measured from the first vertex
+            // so the allowance cannot accumulate over the chain.
+            let span = end - origin;
+            let drift = (span - s.axis() * span.dot(s.axis())).length();
+            if drift > rounding(origin) + rounding(end) {
+                return Ok(false);
             }
         }
     }
     Ok(true)
 }
 
-/// Two full sections can bound a band even at an isolated tangency.
-/// Test their complete axial ranges: the guard chords alone can also
-/// miss two crossings close to the extremum. Return None for other
-/// pairs, which still have to pass the disjoint polygon test.
+/// A full section can arrive as several adjacent arcs on the same conic.
+/// Keep the entire frame: accepting a match of the endpoints alone could
+/// silently substitute a different section for one of the arcs.
+#[derive(PartialEq)]
+struct Section {
+    center: Point3,
+    normal: Vec3,
+    x: Vec3,
+    y: Vec3,
+    major: f64,
+    minor: f64,
+}
+
+impl Section {
+    fn ellipse(e: &remus_math::curves::Ellipse3D) -> Self {
+        Self {
+            center: e.center(),
+            normal: e.normal(),
+            x: e.u_axis(),
+            y: e.v_axis(),
+            major: e.semi_major(),
+            minor: e.semi_minor(),
+        }
+    }
+
+    fn full(topo: &Topology, wire: WireId) -> Option<Self> {
+        let mut carrier = None;
+        let edges = topo.wire(wire).ok()?.edges();
+        let last = edges.last()?;
+        let end = topo.edge(last.edge()).ok()?;
+        let (a, b) = end.strict_domain().ok()?;
+        let increasing = last.is_forward() == (a < b);
+        let mut previous = last.oriented_end(end);
+        let mut parameter = if last.is_forward() { b } else { a };
+        let mut wrapped = false;
+        for oriented in edges {
+            let edge = topo.edge(oriented.edge()).ok()?;
+            let section = match edge.curve() {
+                EdgeCurve::Circle(c) => Self {
+                    center: c.center(),
+                    normal: c.normal(),
+                    x: c.u_axis(),
+                    y: c.v_axis(),
+                    major: c.radius(),
+                    minor: c.radius(),
+                },
+                EdgeCurve::Ellipse(e) => Self::ellipse(e),
+                EdgeCurve::Line
+                | EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_) => return None,
+            };
+            let (a, b) = edge.strict_domain().ok()?;
+            let (a, b) = if oriented.is_forward() {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            if previous != oriented.oriented_start(edge)
+                || increasing != (a < b)
+                || carrier.as_ref().is_some_and(|c| c != &section)
+            {
+                return None;
+            }
+            // One jump by a full period, at any junction in the cycle.
+            // Check the stored sum as well as the difference, since the
+            // latter can lose a bit when the seam is away from zero.
+            if (parameter - a).abs() > 0. {
+                let (lo, hi) = if increasing {
+                    (a, parameter)
+                } else {
+                    (parameter, a)
+                };
+                let turn = std::f64::consts::TAU;
+                if wrapped
+                    || ((hi - lo).to_bits() != turn.to_bits()
+                        && (lo + turn).to_bits() != hi.to_bits())
+                {
+                    return None;
+                }
+                wrapped = true;
+            }
+            previous = oriented.oriented_end(edge);
+            parameter = b;
+            carrier = Some(section);
+        }
+        carrier.filter(|_| wrapped)
+    }
+
+    /// With radial unit vector d at angle u, the axial coordinate is
+    /// center height + g.d. Compare both rims in this same frame, even
+    /// when their seams, senses and major directions differ.
+    fn harmonic(&self, s: &CylindricalSurface) -> (Vec3, f64) {
+        let z = s.axis();
+        let radial = |v: Vec3| v - z * v.dot(z);
+        let u = self.x * self.major;
+        let v = self.y * self.minor;
+        let x = radial(u);
+        let sign = z.cross(x).dot(v).signum();
+        let y = z.cross(x) * sign;
+        let r = s.radius();
+        let g = (x * u.dot(z) + y * v.dot(z)) * x.length().recip();
+        // As in check_sections, replace the projected basis by a circle.
+        // For a radius-r vector q and perturbation e, normalizing q+e
+        // moves its direction by at most 2 |e| / r (triangle inequality).
+        // Account for rounding the center difference, radial projections,
+        // dots, cross and normalization at the input, not residual, scale.
+        let d = self.center - s.origin();
+        let rounding = 32. * f64::EPSILON * (d.length() + self.major + r);
+        let drift = radial(d).length() + (x.length() - r).abs() + (radial(v) - y).length();
+        (g, rounding + 2. * (drift + rounding) * g.length() / r)
+    }
+
+    /// Try to recover an exact construction of v = h (1 - cos(u - phi)).
+    /// A fit within an error band would also accept a shallow crossing.
+    /// Require every stored component, including the translated center
+    /// and both radii, to be reproduced by the same construction.
+    fn tangent_height(&self, s: &CylindricalSurface, radial: Vec3) -> Option<f64> {
+        let z = s.axis();
+        let r = s.radius();
+        if self.major.to_bits() == self.minor.to_bits() {
+            return (self.center == s.origin()
+                && self.major.to_bits() == r.to_bits()
+                && self.normal == z.normalize().ok()?)
+            .then_some(0.);
+        }
+        // The axial component of the major direction and the displacement
+        // of the center estimate the same height. Either can lose bits.
+        nearby(-self.x.dot(z) * self.major)
+            .chain(nearby((self.center - s.origin()).dot(z)))
+            .find(|&h| {
+                if s.origin() + z * h != self.center {
+                    return false;
+                }
+                let major = radial * r - z * h;
+                remus_math::curves::Ellipse3D::new_with_ref(
+                    self.center,
+                    z + radial * (h / r),
+                    major.length(),
+                    r,
+                    major,
+                )
+                .is_ok_and(|e| Self::ellipse(&e) == *self)
+            })
+    }
+}
+
+/// Bounded inverse search around a rounded projection. This only selects
+/// candidates for exact reconstruction. Missing the input means refusal.
+fn nearby(value: f64) -> impl Iterator<Item = f64> {
+    let (mut lo, mut hi) = (value, value);
+    std::iter::once(value).chain((0..8).flat_map(move |_| {
+        lo = lo.next_down();
+        hi = hi.next_up();
+        [lo, hi]
+    }))
+}
+
 fn section_order(
     topo: &Topology,
     face: &Face,
@@ -389,81 +558,90 @@ fn section_order(
     let remus_topology::face::FaceSurface::Cylinder(s) = face.surface() else {
         return None;
     };
-    let single = |wire| {
-        let [oriented] = topo.wire(wire).ok()?.edges() else {
-            return None;
-        };
-        let edge = topo.edge(oriented.edge()).ok()?;
-        edge.is_closed().then_some(edge)
+    let outer = Section::full(topo, face.outer_wire())?;
+    let inner = Section::full(topo, inner)?;
+    let (low, high) = if outer_turn > 0. {
+        (outer, inner)
+    } else {
+        (inner, outer)
     };
-    let edges = [single(face.outer_wire())?, single(inner)?];
-    let (c, e, turn) = match edges[0].curve() {
-        EdgeCurve::Circle(c) => {
-            let EdgeCurve::Ellipse(e) = edges[1].curve() else {
-                return None;
-            };
-            (c, e, outer_turn)
-        }
-        EdgeCurve::Ellipse(e) => {
-            let EdgeCurve::Circle(c) = edges[1].curve() else {
-                return None;
-            };
-            (c, e, inner_turn)
-        }
-        EdgeCurve::Line
-        | EdgeCurve::NurbsCurve(_)
-        | EdgeCurve::Parabola(_)
-        | EdgeCurve::Hyperbola(_) => return None,
-    };
-    let axis = s.axis();
-    let direction = turn.signum();
-    let gap = (e.center() - c.center()).dot(axis) * direction;
-    let height = (e.u_axis().dot(axis) * e.semi_major()).abs();
-    let side = (e.v_axis().dot(axis) * e.semi_minor()).abs();
-    // In a coordinate direction with a transverse minor axis, monotonic
-    // multiplication in Ellipse3D::evaluate bounds every axial excursion
-    // by the value at |cos(t)| = 1. Compare the center separation before
-    // adding the excursion to a possibly distant center. No contact band.
-    if let Some(k) = axis
-        .0
-        .iter()
-        .position(|x| x.abs().to_bits() == 1_f64.to_bits())
-        && axis.0.iter().filter(|&&x| x != 0.).count() == 1
-        && c.u_axis().dot(axis) == 0.
-        && c.v_axis().dot(axis) == 0.
-        && e.v_axis().dot(axis) == 0.
-        && height > 0.
+    if outer_turn * inner_turn >= 0. {
+        return Some(false);
+    }
+    if low.major.to_bits() == low.minor.to_bits() && high.major.to_bits() == high.minor.to_bits() {
+        return None;
+    }
+    let (a, err_a) = low.harmonic(s);
+    let (b, err_b) = high.harmonic(s);
+    let gap = (high.center - low.center).dot(s.axis());
+    let amplitude = (b - a).length();
+    let margin = err_a + err_b;
+    if gap > amplitude + margin {
+        // Preserve the ordinary disjointness and orientation checks.
+        return None;
+    }
+    if !gap.is_finite()
+        || !margin.is_finite()
+        || !amplitude.is_finite()
+        || gap < amplitude - margin
+        || gap <= 0.
     {
-        if gap.to_bits() != height.to_bits() {
-            return (gap < height).then_some(false);
-        }
-        let a = e.center().0[k] * axis.0[k] * direction;
-        let b = c.center().0[k] * axis.0[k] * direction;
-        // FastTwoSum residual of a - b when its rounded value equals
-        // the excursion. A negative residual means a genuine crossing.
-        let tail = if a.abs() >= b.abs() {
-            (a - gap) - b
-        } else {
-            a - (gap + b)
-        };
-        let full = edges.iter().all(|edge| {
-            edge.strict_domain()
-                .is_ok_and(|(a, b)| (b - a).abs().to_bits() == std::f64::consts::TAU.to_bits())
-        });
-        return Some(full && outer_turn * inner_turn < 0. && tail >= 0.);
+        return Some(false);
     }
-    // A tilted frame can leave axial components in the transverse
-    // directions. Refuse unresolved close approaches to a level circle.
-    // Include both axial excursions and roundoff in the differences,
-    // three-component dots, norms and final comparison.
-    if c.normal() == axis || c.normal() == -axis {
-        let tilt = c.u_axis().dot(axis).hypot(c.v_axis().dot(axis)) * c.radius();
-        let scale = (e.center() - c.center()).length() + s.radius() + e.semi_major();
-        if gap <= height.hypot(side) + tilt + 16. * f64::EPSILON * scale {
-            return Some(false);
+
+    // A gap within roundoff is not evidence of contact. Look for an
+    // exact construction with a common extremum, so the difference
+    // is (h2-h1)(1-cos(u-phi)), nonnegative for every angle.
+    let ellipse = if high.major > high.minor { &high } else { &low };
+    // Near the axis, projecting the major direction can lose phase.
+    // The transverse minor direction gives a second estimate. Try
+    // both signed and wrapped angles before declining reconstruction.
+    let (x, y) = (s.x_axis(), s.y_axis());
+    let phases = [
+        ellipse.x.dot(y).atan2(ellipse.x.dot(x)),
+        (-ellipse.y.dot(x)).atan2(ellipse.y.dot(y)),
+    ];
+    let angles = phases
+        .into_iter()
+        .flat_map(|p| nearby(p).chain(nearby(p - std::f64::consts::TAU.copysign(p))));
+    for radial in std::iter::once(x).chain(angles.map(|p| s.normal(p, 0.))) {
+        if let Some(l) = low.tangent_height(s, radial)
+            && let Some(h) = high.tangent_height(s, radial)
+            && l < h
+        {
+            return Some(true);
         }
     }
-    None
+
+    // Resolve a level rim against a coordinate-aligned excursion directly
+    // when the center difference clears the extremum. At equality check
+    // the subtraction residual before accepting the rounded product.
+    let z = s.axis();
+    if let Some(k) =
+        z.0.iter()
+            .position(|x| x.abs().to_bits() == 1_f64.to_bits())
+        && z.0.iter().filter(|&&x| x != 0.).count() == 1
+        && low.y.dot(z) == 0.
+        && high.y.dot(z) == 0.
+        && (low.x.dot(z) == 0. || high.x.dot(z) == 0.)
+    {
+        let height = (low.x.dot(z) * low.major).abs() + (high.x.dot(z) * high.major).abs();
+        if gap > height {
+            return None;
+        }
+        if gap.to_bits() == height.to_bits() {
+            let a = high.center.0[k] * z.0[k];
+            let b = low.center.0[k] * z.0[k];
+            let tail = if a.abs() >= b.abs() {
+                (a - gap) - b
+            } else {
+                a - (gap + b)
+            };
+            return Some(tail >= 0.);
+        }
+    }
+
+    Some(false)
 }
 
 /// The whole-face area check cannot distinguish a tiny extra subtraction.

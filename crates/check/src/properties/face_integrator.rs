@@ -4392,7 +4392,7 @@ fn build_face_uv_with_holes(
         } else if loop_.area() > DEGENERATE_UV_AREA {
             pockets.push(loop_);
         } else if matches!(wrapping_holes, WrappingHoles::GuardedBands)
-            && !cylinder_green::retraced_ruling(topo, wire)?
+            && !cylinder_green::retraced_ruling(topo, face, wire)?
         {
             return Err(CheckError::IntegrationFailed(
                 "cannot qualify collapsed cylinder pocket".into(),
