@@ -537,6 +537,72 @@ fn meets_axis_on_one_side(
     Ok(meets)
 }
 
+/// The point of the axis everything about it is read from: `origin` itself
+/// near the profile, and otherwise a point beside the profile, as a remote
+/// one sets the rounding of every distance from the axis and the threshold of
+/// the profile's area.
+///
+/// The centre of a profile arc on the axis is such a point: exactly on it, or
+/// of a sphere's meridian certified against `origin` as given, whose rounding
+/// that certificate allows for ([`sphere_meridian_reading`]). Any other is
+/// `origin` stepped along the given direction, rounded once in each
+/// coordinate; a sphere's meridian unresolved against `origin` and not
+/// certified there keeps `origin`, and so its refusal.
+fn axis_origin_at_profile(
+    topo: &Topology,
+    face: FaceId,
+    origin: Point3,
+    direction: Vec3,
+) -> Result<Point3, crate::OperationsError> {
+    let axis = direction.normalize()?;
+    let data = topo.face(face)?;
+    let mut points = Vec::new();
+    let mut arcs = Vec::new();
+    for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
+        for oe in topo.wire(wire)?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            points.push(topo.vertex(edge.start())?.point());
+            if let EdgeCurve::Circle(circle) = edge.curve() {
+                points.push(circle.center());
+                arcs.push((edge, circle));
+            }
+        }
+    }
+    let Some(&at) = points.first() else {
+        return Ok(origin);
+    };
+    let run = (at - origin).dot(direction) / direction.length_squared();
+    let stepped = Point3::new(
+        direction.x().mul_add(run, origin.x()),
+        direction.y().mul_add(run, origin.y()),
+        direction.z().mul_add(run, origin.z()),
+    );
+    let reach = points
+        .iter()
+        .map(|&p| (p - stepped).length())
+        .fold(0.0, f64::max);
+    if (stepped - origin).length() <= 16.0 * reach {
+        return Ok(origin);
+    }
+    let mut center = None;
+    for (edge, circle) in arcs {
+        let c = circle.center();
+        let reading = |at| sphere_meridian_reading(edge, circle, at, axis, direction);
+        let given = reading(origin);
+        if given == Some(CapReading::Unresolved) && reading(stepped) != Some(CapReading::Certified)
+        {
+            return Ok(origin);
+        }
+        if center.is_none()
+            && (given == Some(CapReading::Certified)
+                || remus_math::analytic_intersection::certified_on_axis(c, origin, direction))
+        {
+            center = Some(c);
+        }
+    }
+    Ok(center.unwrap_or(stepped))
+}
+
 /// The refusal to sweep a spherical meridian's chord.
 fn sphere_meridian_refusal() -> crate::OperationsError {
     crate::OperationsError::Unsupported {
@@ -1266,6 +1332,7 @@ pub fn supports_analytic_full_revolution(
     if Tolerance::new().approx_eq(axis_direction.length_squared(), 0.) {
         return Ok(false);
     }
+    let axis_origin = axis_origin_at_profile(topo, face, axis_origin, axis_direction)?;
     Ok(
         analytic_full_revolution_plan(topo, face, axis_origin, axis, axis_direction, true)?
             .is_some()
@@ -2398,12 +2465,7 @@ fn profile_winding_samples(
 /// Traversal winding in the (radial, axial) chart about `axis`, or `None`
 /// for a degenerate polygon. Use the farthest-off-axis sample for the radial
 /// basis, matching [`try_analytic_full_revolution`].
-fn profile_chart_is_ccw(
-    pts: &[Point3],
-    axis_origin: Point3,
-    axis: Vec3,
-    local_chart: bool,
-) -> Option<bool> {
+fn profile_chart_is_ccw(pts: &[Point3], axis_origin: Point3, axis: Vec3) -> Option<bool> {
     let mut e_r: Option<Vec3> = None;
     let mut best_r = 0.0_f64;
     for &p in pts {
@@ -2417,14 +2479,10 @@ fn profile_chart_is_ccw(
     }
     let e_r = e_r?; // None when the whole profile is on the axis.
 
-    // For a holed full turn each loop needs a resolved winding. Translate
-    // after selecting the radial basis so a small loop, or an origin far
-    // along the axis, cannot set the area threshold by its placement.
-    let chart_origin = if local_chart {
-        *pts.first()?
-    } else {
-        axis_origin
-    };
+    // Translate after selecting the radial basis so a small loop, or an
+    // origin far along the axis, cannot set the area threshold by its
+    // placement.
+    let chart_origin = *pts.first()?;
     let chart: Vec<(f64, f64)> = pts
         .iter()
         .map(|p| {
@@ -2471,7 +2529,10 @@ fn profile_chart_is_ccw(
 /// turn of a spline meridian closed by a chord is refused if the kernel
 /// cannot preserve the meridian. A planar profile whose line and arc
 /// boundaries are proven to cross or retrace each other, or with a hole
-/// reaching outside its outline, is invalid input.
+/// reaching outside its outline, is invalid input. A planar profile not
+/// proven on one side of the axis (of the line nearest the axis, where its
+/// plane does not hold it) would sweep through itself and is refused, as is
+/// one whose plane is square to the axis.
 pub fn revolve(
     topo: &mut Topology,
     face: FaceId,
@@ -2751,27 +2812,26 @@ fn revolve_impl(
     let input_wire_id = face_data.outer_wire();
     let inner_wire_ids: Vec<remus_topology::wire::WireId> = face_data.inner_wires().to_vec();
 
+    let mut profile_edges = Vec::new();
+    for wire_id in std::iter::once(input_wire_id).chain(inner_wire_ids.iter().copied()) {
+        profile_edges.extend(topo.wire(wire_id)?.edges().iter().map(OrientedEdge::edge));
+    }
+    for &edge in &profile_edges {
+        crate::normalize_legacy_edge_domain(topo, edge, "revolve raw profile edge")?;
+    }
+    let axis_origin = axis_origin_at_profile(topo, face, axis_origin, axis_direction)?;
+
     // A curved edge on any loop needs its rotated copies on every ring of
     // the sweep, including the shared end-cap boundary: the meridians of a
     // torus or a sphere, or the edges of its own exact patches. Never sweep
     // the chord between its ends.
     let mut has_curve = false;
     let mut has_patch = false;
-    for wire_id in std::iter::once(input_wire_id).chain(inner_wire_ids.iter().copied()) {
-        let edge_ids: Vec<_> = topo
-            .wire(wire_id)?
-            .edges()
-            .iter()
-            .map(OrientedEdge::edge)
-            .collect();
-        for edge_id in edge_ids {
-            crate::normalize_legacy_edge_domain(topo, edge_id, "revolve raw profile edge")?;
-            let edge = topo.edge(edge_id)?;
-            if !matches!(edge.curve(), EdgeCurve::Line) {
-                has_curve = true;
-                has_patch |=
-                    torus_meridian(edge, true, axis_origin, axis, axis_direction).is_none();
-            }
+    for edge_id in profile_edges {
+        let edge = topo.edge(edge_id)?;
+        if !matches!(edge.curve(), EdgeCurve::Line) {
+            has_curve = true;
+            has_patch |= torus_meridian(edge, true, axis_origin, axis, axis_direction).is_none();
         }
     }
     refuse_crossing_profile(topo, face, tol.linear)?;
@@ -2912,7 +2972,7 @@ fn revolve_impl(
             // A full revolution has no caps, so the profile normal is unused;
             // accept any boundary (including a single closed edge). Derive a
             // best-effort normal, falling back to the axis when degenerate.
-            crate::winding::newell_normal(&wire_positions)
+            crate::winding::newell_normal(if has_patch { &samples } else { &wire_positions })
                 .normalize()
                 .unwrap_or(axis)
         } else {
@@ -2988,16 +3048,48 @@ fn revolve_impl(
         }
     }
 
+    let wire_ids: Vec<_> = std::iter::once(input_wire_id)
+        .chain(inner_wire_ids.iter().copied())
+        .collect();
+    let planar = if stored_plane_normal.is_some() {
+        true
+    } else if has_patch {
+        // Only a plane profile is known not to sweep through itself: hold
+        // this boundary to its own plane, and to not crossing itself there.
+        validate_cap_wires_planar(
+            topo,
+            wire_ids.iter().copied(),
+            samples[0],
+            input_normal,
+            tol.linear,
+        )
+        .map_err(|_| meridian::refusal("a curved profile boundary that lies in no plane"))?;
+        crate::extrude::nesting::check_profile_boundaries(
+            topo,
+            face,
+            input_normal,
+            tol.linear,
+            "revolve profile",
+        )?;
+        true
+    } else {
+        false
+    };
+
     // The sweep runs in +θ = axis × e_r, so a profile whose traversal is CCW in
     // the (radial, axial) chart faces AGAINST it and revolves into an inward
     // solid — consistently wound, but with every normal inverted, which every
     // downstream orientation test then rejects (the shell classifies as a hole).
     // `try_analytic_full_revolution` derives each face's material-outward side
     // from this same shoelace sign; the segmented path builds faces straight
-    // from traversal order, so normalize the traversal itself instead. A
-    // degenerate chart leaves the traversal alone.
-    let flip_traversal =
-        profile_chart_is_ccw(&samples, axis_origin, axis, is_full && has_curve).unwrap_or(false);
+    // from traversal order, so normalize the traversal itself instead. A plane
+    // profile moves along its CCW normal or against it as a whole; the chart
+    // answers for any other, and a degenerate one leaves the traversal alone.
+    let flip_traversal = if planar {
+        !meridian::side(topo, &wire_ids, input_normal, axis_origin, axis)?
+    } else {
+        profile_chart_is_ccw(&samples, axis_origin, axis).unwrap_or(false)
+    };
     let input_normal = if flip_traversal {
         -input_normal
     } else {
@@ -3027,11 +3119,11 @@ fn revolve_impl(
         // its supplied winding. Its wall then uses the same traversal rule.
         let flip_traversal = if has_curve && wire_id != input_wire_id {
             let points = profile_winding_samples(topo, &original_oriented)?;
-            if is_full {
+            if is_full && !planar {
                 // The outer loop was normalized to clockwise in the radial
                 // chart. A full turn has no cap normal, and a complete circle
                 // on a spline plane may have only one stored vertex.
-                !profile_chart_is_ccw(&points, axis_origin, axis, true).ok_or_else(|| {
+                !profile_chart_is_ccw(&points, axis_origin, axis).ok_or_else(|| {
                     crate::OperationsError::Unsupported {
                         operation: "revolve",
                         reason: "unresolved meridian hole winding".into(),
