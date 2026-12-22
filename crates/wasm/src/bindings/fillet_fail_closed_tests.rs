@@ -574,21 +574,12 @@ fn batch_fillet_v2_support_cliff_names_the_cause() {
     );
 }
 
-/// A refused mixed selection stays a whole-selection refusal on the batch
-/// path, preserving the engine's primary cause rather than returning a subset
-/// or labelling untested edges as unblendable.
-///
-/// The fixture is the OpenZCAD plate case: one straight top-perimeter edge
-/// plus a circular bore rim. At r4 every engine refuses the pair. The batch
-/// error must retain the primary trimming failure, without claiming either
-/// subset was tested. A subsequent r2 perimeter fillet proves the unchanged
-/// input remains usable.
-#[test]
-fn batch_fillet_mixed_selection_is_refused_as_a_whole() {
-    let mut k = RemusKernel::new();
-    // Plate with a through bore: straight perimeter edges + the bore rim.
+/// The OpenZCAD plate case: an 80 x 60 x 6 plate with a through bore of radius
+/// 2.25 at `(40, y)`. Returns the plate, one straight top-perimeter edge and
+/// one circular bore rim.
+fn bored_plate(k: &mut RemusKernel, y: f64) -> (u32, u32, u32) {
     let out = run(
-        &mut k,
+        k,
         &[
             op(
                 "makeBox",
@@ -600,7 +591,7 @@ fn batch_fillet_mixed_selection_is_refused_as_a_whole() {
             ),
             op(
                 "transform",
-                serde_json::json!({"solid": 1, "matrix": [1.0,0.0,0.0,40.0, 0.0,1.0,0.0,30.0, 0.0,0.0,1.0,-4.0, 0.0,0.0,0.0,1.0]}),
+                serde_json::json!({"solid": 1, "matrix": [1.0,0.0,0.0,40.0, 0.0,1.0,0.0,y, 0.0,0.0,1.0,-4.0, 0.0,0.0,0.0,1.0]}),
             ),
             op("cut", serde_json::json!({"solidA": 0, "solidB": 1})),
         ],
@@ -608,7 +599,7 @@ fn batch_fillet_mixed_selection_is_refused_as_a_whole() {
     let plate = u32::try_from(out[3]["ok"].as_u64().unwrap()).unwrap();
 
     // One straight z=6 top-perimeter edge plus one bore rim circle.
-    let edges = edge_handles(&mut k, plate);
+    let edges = edge_handles(k, plate);
     let mut perimeter = None;
     let mut rim = None;
     for &handle in &edges {
@@ -629,10 +620,55 @@ fn batch_fillet_mixed_selection_is_refused_as_a_whole() {
     }
     let perimeter = perimeter.expect("plate must have a straight top-perimeter edge");
     let rim = rim.expect("plate must have a circular bore rim");
+    (plate, perimeter, rim)
+}
 
-    // r=4: at r=2 the per-feature path rounds both features legitimately
-    // (that is the covered case); at r=4 the rim blends are beyond the bore's
-    // clearance and every engine refuses the pair.
+/// The bore's radius does not bound its rim's fillet (#2918): with the bore in
+/// the middle of the plate both features round at r4 and up to the plate's
+/// thickness, by exactly the closed-form volumes.
+#[test]
+fn batch_fillet_mixed_selection_rounds_past_the_bore_radius() {
+    use std::f64::consts::PI;
+    for r in [2.0, 4.0, 5.9] {
+        let mut k = RemusKernel::new();
+        let (plate, perimeter, rim) = bored_plate(&mut k, 30.0);
+        let before = volume(&mut k, plate);
+        let out = run(
+            &mut k,
+            &[op(
+                "fillet",
+                serde_json::json!({"solid": plate, "radius": r, "edges": [perimeter, rim]}),
+            )],
+        );
+        let rounded = u32::try_from(out[0]["ok"].as_u64().expect("both features fit")).unwrap();
+        let removed = before - volume(&mut k, rounded);
+        // The corner square less its quarter disc, run along the edge and
+        // round the bore's axis (Pappus).
+        let area = r * r * (1.0 - PI / 4.0);
+        let moment = r * r * r / 2.0 - PI * r * r / 4.0 * (r - 4.0 * r / (3.0 * PI));
+        let want = 80.0 * area + 2.0 * PI * (2.25 * area + moment);
+        assert!(
+            (removed - want).abs() < 1e-6 * before,
+            "r{r}: removed {removed}, not {want}"
+        );
+    }
+}
+
+/// A refused mixed selection stays a whole-selection refusal on the batch
+/// path, preserving the engine's primary cause rather than returning a subset
+/// or labelling untested edges as unblendable.
+///
+/// The bore stands 5 from the plate's far edge, so an r4 fillet of its rim,
+/// which reaches 6.25 from its axis, runs off the plate, while the near
+/// perimeter edge would round on its own. The batch error must retain the
+/// cliff the engine met, without claiming either subset was tested. A
+/// subsequent r4 perimeter fillet proves that the unchanged input remains
+/// usable and that a subset could have been returned.
+#[test]
+fn batch_fillet_mixed_selection_is_refused_as_a_whole() {
+    let mut k = RemusKernel::new();
+    let (plate, perimeter, rim) = bored_plate(&mut k, 55.0);
+
     let before = volume(&mut k, plate);
     let before_bytes = k.serialize_solids(&[plate]).unwrap();
     let structured = run_v2(
@@ -644,14 +680,14 @@ fn batch_fillet_mixed_selection_is_refused_as_a_whole() {
     );
     let error = &structured[0]["error"];
     assert_eq!(
-        error["details"]["kernelCode"], "trimming-failure",
+        error["details"]["kernelCode"], "cliff-encountered",
         "the whole-selection refusal must preserve the engine's cause: {error}"
     );
     assert!(
         error["message"]
             .as_str()
             .unwrap()
-            .contains("trimming failure"),
+            .contains("requested radius 4"),
         "the message must retain the actual cause: {error}"
     );
     assert!(
@@ -671,13 +707,13 @@ fn batch_fillet_mixed_selection_is_refused_as_a_whole() {
         "the refused mixed fillet must leave the plate exactly as it was: {before} -> {after_vol}"
     );
 
-    // The refused request leaves the original body usable for a subsequent
-    // smaller perimeter fillet.
+    // The refused request leaves the original body usable for the perimeter
+    // fillet alone.
     let solo = run(
         &mut k,
         &[op(
             "fillet",
-            serde_json::json!({"solid": plate, "radius": 2.0, "edges": [perimeter]}),
+            serde_json::json!({"solid": plate, "radius": 4.0, "edges": [perimeter]}),
         )],
     );
     let solo_handle = u32::try_from(

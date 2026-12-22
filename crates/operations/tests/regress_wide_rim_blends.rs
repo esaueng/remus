@@ -10,7 +10,14 @@
 //! seat, a pocket's floor, a milled step, a post cut to length) set its wall
 //! contact off on the empty side of the plate. The band hung there attached
 //! to a wall running through thin air, and the result still passed
-//! validation, so sizes are checked here against closed forms.
+//! validation, so sizes are checked here against closed forms. So did the
+//! chamfer of a rim that ends at the plate's edge (a round notch), whose cone
+//! was not flagged as facing into the hole.
+//!
+//! Past the cylinder's radius a band also reaches whatever else lies near the
+//! rim. One that ran through a pocket under the plate, a shelf over the foot
+//! or the band of the next rim still closed and passed validation; it is
+//! refused, or built by the cutter with the right volume.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -18,6 +25,7 @@ use std::collections::HashMap;
 use std::f64::consts::PI;
 
 use remus_blend::BlendError;
+use remus_math::compact_sort::CompactSort;
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::OperationsError;
@@ -514,6 +522,328 @@ fn inward_contacts_keep_the_cylinder_radius_as_their_limit() {
                 "{what}: chamfer"
             );
             assert_eq!(state, counts(&topo), "{what}");
+        }
+    }
+}
+
+/// Every radius 2 rim at `z = 0`, in arena order.
+fn rims(topo: &Topology, solid: SolidId) -> Vec<EdgeId> {
+    let mut rims: Vec<EdgeId> = solid_edges(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&edge| {
+            matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Circle(c)
+                if (c.radius() - 2.0).abs() < 1e-9 && c.center().z().abs() < 1e-9)
+        })
+        .collect();
+    rims.compact_sort_unstable();
+    rims
+}
+
+/// `solid` moved by `(x, y, 0)`.
+fn shifted(topo: &mut Topology, solid: SolidId, x: f64, y: f64) -> SolidId {
+    transform_solid(topo, solid, &Mat4::translation(x, y, 0.0)).unwrap();
+    solid
+}
+
+/// The blend is refused and leaves the arena as it was.
+fn assert_refused(
+    topo: &mut Topology,
+    what: &str,
+    blend: impl FnOnce(&mut Topology) -> Result<remus_blend::BlendResult, OperationsError>,
+) {
+    let state = counts(topo);
+    let outcome = blend(topo);
+    assert!(outcome.is_err(), "{what}: refusal expected");
+    assert_eq!(state, counts(topo), "{what}");
+}
+
+/// The hole with a pocket milled in from the side, `depths` below the plate
+/// and as far as `x0`.
+fn hole_over_a_pocket(topo: &mut Topology, x0: f64, depths: [f64; 2]) -> (SolidId, SolidId) {
+    let plate = hole(topo);
+    let mill = block(topo, [x0, -2.0, -depths[1]], [11.0, 2.0, -depths[0]]);
+    (cut(topo, plate, mill), mill)
+}
+
+/// The first review case of #2925: the plate's own loops and the wall leave
+/// room for the band, but a pocket under the plate lies in its way.
+#[test]
+fn a_band_that_runs_through_a_pocket_is_not_built() {
+    // From the band's corner a ball of 3 is 0.764 deep at x = 3, one of 1.9
+    // is 0.613 deep at x = 2.5, and a chamfer of 3 is 2 deep at x = 3.
+    for (x0, depths, radius) in [(3.0, [0.5, 1.5], 3.0), (2.5, [0.2, 0.8], 1.9)] {
+        let mut topo = Topology::new();
+        let (solid, _) = hole_over_a_pocket(&mut topo, x0, depths);
+        let rim = rims(&topo, solid);
+        assert_refused(&mut topo, &format!("fillet {radius}"), |topo| {
+            fillet_v2(topo, solid, &rim, radius)
+        });
+        assert_refused(&mut topo, "chamfer 3", |topo| {
+            chamfer_v2(topo, solid, &rim, 3.0, 3.0)
+        });
+    }
+
+    // Below the radius the cutter builds the chamfer: the same body as the
+    // chamfered hole with the pocket milled afterwards.
+    for (x0, depths, d) in [(3.0, [0.5, 1.5], 1.9), (2.5, [0.2, 0.8], 1.5)] {
+        let mut topo = Topology::new();
+        let (solid, _) = hole_over_a_pocket(&mut topo, x0, depths);
+        let rim = rims(&topo, solid);
+        let built = chamfer_v2(&mut topo, solid, &rim, d, d).unwrap().solid;
+        let built = volume_of(&topo, built);
+
+        let plate = hole(&mut topo);
+        let rim = rims(&topo, plate);
+        let bevelled = chamfer_v2(&mut topo, plate, &rim, d, d).unwrap().solid;
+        let mill = block(&mut topo, [x0, -2.0, -depths[1]], [11.0, 2.0, -depths[0]]);
+        let milled = cut(&mut topo, bevelled, mill);
+        let want = volume_of(&topo, milled);
+        assert!(
+            (built - want).abs() < 1e-3,
+            "chamfer {d} over the pocket from {x0}: {built}, not {want}"
+        );
+    }
+}
+
+/// A shelf over a post's foot stands in a fillet's way as a pocket does.
+#[test]
+fn a_foot_fillet_does_not_run_through_a_shelf() {
+    // At x = 3 the fillet of 3 is 0.764 high.
+    for (bottom, clear) in [(0.5, false), (0.77, true)] {
+        let mut topo = Topology::new();
+        let foot = boss(&mut topo);
+        let bracket = block(&mut topo, [8.0, -2.0, -1.0], [10.0, 2.0, 2.0]);
+        let solid = boolean(&mut topo, BooleanOp::Fuse, foot, bracket).unwrap();
+        let shelf = block(&mut topo, [3.0, -2.0, bottom], [10.0, 2.0, 1.5]);
+        let solid = boolean(&mut topo, BooleanOp::Fuse, solid, shelf).unwrap();
+        let rim = rims(&topo, solid);
+        if clear {
+            let before = volume_of(&topo, solid);
+            let result = fillet_v2(&mut topo, solid, &rim, 3.0).unwrap();
+            let want = FEET[0].fillet_change(3.0);
+            assert_built(&topo, before, result.solid, want, "under the shelf");
+        } else {
+            assert_refused(&mut topo, "through the shelf", |topo| {
+                fillet_v2(topo, solid, &rim, 3.0)
+            });
+        }
+    }
+}
+
+/// A curved wall can bulge into the band with every one of its edges far
+/// away. A hole drilled across under the mouth stops the band when it reaches
+/// it and not before.
+#[test]
+fn a_cross_drilled_hole_stops_a_band_only_where_it_reaches_it() {
+    let drilled_across = |topo: &mut Topology, radius: f64, x: f64, z: f64| {
+        let plate = hole(topo);
+        let drill = make_cylinder(topo, radius, 30.0).unwrap();
+        let lie = rotation_degrees(Vec3::new(1.0, 0.0, 0.0), 90.0, Point3::new(0.0, 0.0, 0.0));
+        let place = Mat4::translation(x, 15.0, z) * lie.unwrap();
+        transform_solid(topo, drill, &place).unwrap();
+        cut(topo, plate, drill)
+    };
+    let mouth = &MOUTHS[0];
+    // Its axis passes 3 / sqrt(2) = 2.121 from the chamfer's generator.
+    for (radius, clear) in [(1.0, true), (2.1, true), (2.13, false), (2.7, false)] {
+        let mut topo = Topology::new();
+        let solid = drilled_across(&mut topo, radius, 5.0, -3.0);
+        let rim = rims(&topo, solid);
+        let what = format!("chamfer 3 over a cross hole of {radius}");
+        if clear {
+            let before = volume_of(&topo, solid);
+            let result = chamfer_v2(&mut topo, solid, &rim, 3.0, 3.0)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let want = mouth.chamfer_change(3.0, 3.0);
+            assert_built(&topo, before, result.solid, want, &what);
+        } else {
+            assert_refused(&mut topo, &what, |topo| {
+                chamfer_v2(topo, solid, &rim, 3.0, 3.0)
+            });
+        }
+    }
+    // And 1 / sqrt(2) from the centre of the ball: 2.293 lies inside it.
+    for (radius, clear) in [(2.2, true), (2.3, false)] {
+        let mut topo = Topology::new();
+        let solid = drilled_across(&mut topo, radius, 4.5, -2.5);
+        let rim = rims(&topo, solid);
+        let what = format!("fillet 3 over a cross hole of {radius}");
+        if clear {
+            let before = volume_of(&topo, solid);
+            let result =
+                fillet_v2(&mut topo, solid, &rim, 3.0).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let want = mouth.fillet_change(3.0);
+            assert_built(&topo, before, result.solid, want, &what);
+        } else {
+            assert_refused(&mut topo, &what, |topo| fillet_v2(topo, solid, &rim, 3.0));
+        }
+    }
+}
+
+/// The second review case of #2925: each of two bands clears the other's rim,
+/// but not the other's band. The later one is measured against the plate as
+/// the earlier one left it, whichever comes first.
+#[test]
+fn neighbouring_bands_are_measured_against_each_other() {
+    let pair = |topo: &mut Topology, gap: f64, posts: bool| {
+        let depth = if posts { -3.0 } else { -9.0 };
+        let mut solid = block(topo, [-15.0, -12.0, depth], [15.0, 12.0, 0.0]);
+        for x in [-gap / 2.0, gap / 2.0] {
+            let (rod, op) = if posts {
+                (rod(topo, 2.0, 0.0, 9.0), BooleanOp::Fuse)
+            } else {
+                (rod(topo, 2.0, -10.0, 1.0), BooleanOp::Cut)
+            };
+            let rod = shifted(topo, rod, x, 0.0);
+            solid = boolean(topo, op, solid, rod).unwrap();
+        }
+        solid
+    };
+    // Two contacts of radius 5 meet at 10 apart, two of 3.4 at 6.8.
+    for (gap, size, clear) in [
+        (10.001, 3.0, true),
+        (9.999, 3.0, false),
+        (6.801, 1.4, true),
+        (6.799, 1.4, false),
+    ] {
+        for posts in [false, true] {
+            let part = if posts { &FEET[0] } else { &MOUTHS[0] };
+            for backwards in [false, true] {
+                let mut topo = Topology::new();
+                let solid = pair(&mut topo, gap, posts);
+                let mut both = rims(&topo, solid);
+                assert_eq!(both.len(), 2);
+                if backwards {
+                    both.reverse();
+                }
+                let before = volume_of(&topo, solid);
+                let what = format!("{} {gap} apart, {size}", part.name);
+                if clear {
+                    let mut filleted = topo.clone();
+                    let result = fillet_v2(&mut filleted, solid, &both, size)
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let want = 2.0 * part.fillet_change(size);
+                    assert_built(&filleted, before, result.solid, want, &what);
+                } else {
+                    assert_refused(&mut topo, &what, |topo| fillet_v2(topo, solid, &both, size));
+                }
+                if posts {
+                    continue;
+                }
+                let want = 2.0 * part.chamfer_change(size, size);
+                if clear {
+                    let result = chamfer_v2(&mut topo, solid, &both, size, size)
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert_built(&topo, before, result.solid, want, &what);
+                } else if size > 2.0 {
+                    assert_refused(&mut topo, &what, |topo| {
+                        chamfer_v2(topo, solid, &both, size, size)
+                    });
+                } else {
+                    // The cutter merges the two bands, which share next to
+                    // nothing at this gap.
+                    let result = chamfer_v2(&mut topo, solid, &both, size, size)
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let change = volume_of(&topo, result.solid) - before;
+                    assert!(
+                        (change - want).abs() < 1e-3,
+                        "{what}: changed by {change}, not {want}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A round notch in the plate's edge: its rim is half a turn that ends on the
+/// plate's side, and its chamfer half the ring of a whole hole's. The larger
+/// the plate, the more a band facing the wrong way could be out by before the
+/// volume check noticed.
+#[test]
+fn a_round_notch_is_chamfered_into_the_plate() {
+    let mouth = &MOUTHS[0];
+    let turned = rotation_degrees(Vec3::new(0.3, -0.7, 0.5), 37.0, Point3::new(0.0, 0.0, 0.0));
+    let turned = turned.unwrap();
+    for (half, bored_first) in [(10.0, true), (15.0, true), (30.0, true), (15.0, false)] {
+        for (d1, d2) in [(0.5, 0.5), (1.5, 1.5), (3.0, 3.0), (1.5, 2.5)] {
+            for frame in [Mat4::identity(), turned] {
+                let mut topo = Topology::new();
+                let plate = block(&mut topo, [-half, -half, -9.0], [half, half, 0.0]);
+                let drill = rod(&mut topo, 2.0, -10.0, 1.0);
+                let saw = block(
+                    &mut topo,
+                    [0.0, -half - 1.0, -10.0],
+                    [half + 1.0, half + 1.0, 1.0],
+                );
+                let tools = if bored_first {
+                    [drill, saw]
+                } else {
+                    [saw, drill]
+                };
+                let solid = tools
+                    .into_iter()
+                    .fold(plate, |body, tool| cut(&mut topo, body, tool));
+                let arcs = rims(&topo, solid);
+                transform_solid(&mut topo, solid, &frame).unwrap();
+                let before = volume_of(&topo, solid);
+
+                let adjacency = topo.build_adjacency(solid).unwrap();
+                let first = adjacency.faces_for_edge(arcs[0])[0];
+                let plate_first = matches!(
+                    topo.face(first).unwrap().surface(),
+                    FaceSurface::Plane { .. }
+                );
+                let (on_plate, on_wall) = if plate_first { (d1, d2) } else { (d2, d1) };
+                let want = mouth.chamfer_change(on_plate, on_wall) / 2.0;
+                let what =
+                    format!("notch in {half}, bored first {bored_first}, chamfer {d1} x {d2}");
+                let result = chamfer_v2(&mut topo, solid, &arcs, d1, d2)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_built(&topo, before, result.solid, want, &what);
+            }
+        }
+    }
+}
+
+/// A notch's band clears what lies near it as a whole rim's does.
+#[test]
+fn a_notch_chamfer_does_not_run_through_a_pocket() {
+    let notch = |topo: &mut Topology| {
+        let plate = block(topo, [-15.0, -12.0, -9.0], [15.0, 12.0, 0.0]);
+        let drill = rod(topo, 2.0, -10.0, 1.0);
+        let plate = cut(topo, plate, drill);
+        let saw = block(topo, [0.0, -13.0, -10.0], [16.0, 13.0, 1.0]);
+        cut(topo, plate, saw)
+    };
+    let pocket = |topo: &mut Topology, body: SolidId| {
+        let mill = block(topo, [-16.0, -2.0, -0.8], [-2.5, 2.0, -0.2]);
+        cut(topo, body, mill)
+    };
+    for d in [0.5, 1.5, 3.0] {
+        let mut topo = Topology::new();
+        let plain = notch(&mut topo);
+        let rim = rims(&topo, plain);
+        let bevelled = chamfer_v2(&mut topo, plain, &rim, d, d).unwrap().solid;
+        let milled = pocket(&mut topo, bevelled);
+        let want = volume_of(&topo, milled);
+
+        let milled_first = notch(&mut topo);
+        let milled_first = pocket(&mut topo, milled_first);
+        let rim = rims(&topo, milled_first);
+        let state = counts(&topo);
+        match chamfer_v2(&mut topo, milled_first, &rim, d, d) {
+            Ok(built) => {
+                let built = volume_of(&topo, built.solid);
+                assert!(
+                    (built - want).abs() < 1e-3,
+                    "chamfer {d}: {built}, not {want}"
+                );
+            }
+            Err(error) => {
+                assert!(d > 2.0, "chamfer {d}: {error}");
+                assert_eq!(state, counts(&topo), "chamfer {d}");
+            }
         }
     }
 }
