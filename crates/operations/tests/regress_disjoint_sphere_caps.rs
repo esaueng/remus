@@ -1907,3 +1907,226 @@ fn point_contact_obeys_policy_and_a_shift_can_close_the_gap() {
         }
     }
 }
+
+/// A and B meet in a narrow lens. Adding a remote third component C
+/// must not turn an unresolved cut into just C, even with valid topology.
+#[test]
+fn a_remote_cap_does_not_hide_a_crossing() {
+    use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+    use remus_operations::boolean::{boolean_regions, boolean_with_entity_evolution};
+    let alpha = 0.660_823_563_942_16_f64;
+    let beta = 0.580_377_897_600_720_8;
+    let frame = Mat4::rotation_z(1.755_432_148_715_243_1)
+        * Mat4::rotation_y(0.575_743_814_981_671_4)
+        * Mat4::rotation_z(0.864_641_690_055_880_9);
+    let base = Mat4::rotation_z(4.723_910_589_635_841_5)
+        * Mat4::rotation_y(2.874_661_659_670_828)
+        * Mat4::rotation_z(2.895_222_291_629_803);
+    for gap in [-1e-8, -1e-6, 1e-4] {
+        let mut topo = Topology::new();
+        let mut make = |m: Mat4, angle: f64| {
+            let ball = make_sphere(&mut topo, 1., 8).unwrap();
+            transform_solid(&mut topo, ball, &frame).unwrap();
+            let block = make_box(&mut topo, 4., 4., 4.).unwrap();
+            transform_solid(
+                &mut topo,
+                block,
+                &(m * Mat4::translation(-2., -2., angle.cos())),
+            )
+            .unwrap();
+            boolean(&mut topo, BooleanOp::Intersect, ball, block).unwrap()
+        };
+        let mb = base * Mat4::rotation_y(alpha + beta + gap);
+        let mc = base * Mat4::rotation_y(-(alpha + 0.3 + 0.4));
+        let a = make(base, alpha);
+        let b = make(mb, beta);
+        let c = make(mc, 0.3);
+        let ac = boolean(&mut topo, BooleanOp::Fuse, a, c).unwrap();
+        let origin = Point3::new(0., 0., 0.);
+        let probes = [base, mb, mc].map(|m| origin + direction(m) * 0.98);
+        let va = cap_volume(1., alpha) + cap_volume(1., 0.3);
+        let vb = cap_volume(1., beta);
+        // The disconnected component need not itself be a cap.
+        let block = make_box(&mut topo, 1., 1., 1.).unwrap();
+        transform_solid(&mut topo, block, &Mat4::translation(4., 4., 4.)).unwrap();
+        let mixed = boolean(&mut topo, BooleanOp::Fuse, a, block).unwrap();
+        let cut = boolean(&mut topo, BooleanOp::Cut, mixed, b);
+        if gap < 0. {
+            assert!(matches!(
+                cut,
+                Err(OperationsError::ExactOnlyUnattainable { .. })
+            ));
+        } else {
+            let cut = cut.unwrap();
+            let mass = mass_properties(&topo, cut).unwrap().mass;
+            assert!((mass - 1. - cap_volume(1., alpha)).abs() < 1e-9);
+            assert!(
+                remus_operations::validate::validate_solid(&topo, cut)
+                    .unwrap()
+                    .is_valid()
+            );
+        }
+        for (p, q, weight, mask) in [
+            (ac, b, va, [true, false, true]),
+            (b, ac, vb, [false, true, false]),
+        ] {
+            for (op, volume, inside) in [
+                (BooleanOp::Cut, weight, mask),
+                (BooleanOp::Fuse, va + vb, [true; 3]),
+            ] {
+                let result = boolean(&mut topo, op, p, q);
+                if gap < 0. {
+                    assert!(
+                        matches!(result, Err(OperationsError::ExactOnlyUnattainable { .. })),
+                        "{gap} {op:?}: {result:?}"
+                    );
+                    assert!(boolean_with_entity_evolution(&mut topo, op, p, q).is_err());
+                    assert!(boolean_regions(&mut topo, op, p, q).is_err());
+                    continue;
+                }
+                let result = result.unwrap();
+                assert!(
+                    remus_operations::validate::validate_solid(&topo, result)
+                        .unwrap()
+                        .is_valid()
+                );
+                assert!((mass_properties(&topo, result).unwrap().mass - volume).abs() < 1e-9);
+                for (pt, yes) in probes.into_iter().zip(inside) {
+                    let want = if yes {
+                        PointClassification::Inside
+                    } else {
+                        PointClassification::Outside
+                    };
+                    assert_eq!(
+                        classify_point(&topo, result, pt, &ClassifyOptions::default()).unwrap(),
+                        want
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The same-domain builder can match the complete facing wires within
+/// the caller's linear tolerance. It must retain their actual history.
+#[test]
+fn facing_discs_reassemble_only_within_wire_tolerance() {
+    use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+    use remus_operations::boolean::boolean_with_entity_evolution;
+    for gap in [0., 1e-14, 1e-8, 9e-8] {
+        let mut topo = Topology::new();
+        let mut make = |m: Mat4, h: f64| {
+            let s = make_sphere(&mut topo, 1., 16).unwrap();
+            let block = make_box(&mut topo, 4., 4., 4.).unwrap();
+            transform_solid(&mut topo, block, &(m * Mat4::translation(-2., -2., h))).unwrap();
+            boolean(&mut topo, BooleanOp::Intersect, s, block).unwrap()
+        };
+        let a = make(Mat4::identity(), 0.3 + gap);
+        let b = make(Mat4::rotation_x(PI), -0.3);
+        for (p, q) in [(a, b), (b, a)] {
+            let out = boolean(&mut topo, BooleanOp::Fuse, p, q).unwrap();
+            assert!(
+                remus_operations::validate::validate_solid(&topo, out)
+                    .unwrap()
+                    .is_valid()
+            );
+            assert!((mass_properties(&topo, out).unwrap().mass - 4. * PI / 3.).abs() < 1e-7);
+            assert!(
+                solid_faces(&topo, out)
+                    .unwrap()
+                    .iter()
+                    .all(|&id| matches!(topo.face(id).unwrap().surface(), FaceSurface::Sphere(_)))
+            );
+            // The interface must be a shared circular wire on the ball,
+            // within tolerance of both original rims, in either order.
+            let mut turn = 0.;
+            for edge in remus_topology::explorer::solid_edges(&topo, out).unwrap() {
+                let e = topo.edge(edge).unwrap();
+                let EdgeCurve::Circle(c) = e.curve() else {
+                    panic!("noncircular sphere edge");
+                };
+                if c.center().z().abs() < 1e-10 {
+                    continue;
+                } // primitive equator
+                for height in [0.3, 0.3 + gap] {
+                    let original = Point3::new(0., 0., height);
+                    let dr = c.radius() - (1. - height * height).sqrt();
+                    assert!((c.center() - original).length().hypot(dr) < 1e-7);
+                }
+                let (start, end) = e.strict_domain().unwrap();
+                turn += (end - start).abs();
+            }
+            assert!((turn - TAU).abs() < 1e-10);
+            for z in [-0.5, 0.6] {
+                assert_eq!(
+                    classify_point(
+                        &topo,
+                        out,
+                        Point3::new(0., 0., z),
+                        &ClassifyOptions::default()
+                    )
+                    .unwrap(),
+                    PointClassification::Inside
+                );
+            }
+            let (s, history) =
+                boolean_with_entity_evolution(&mut topo, BooleanOp::Fuse, p, q).unwrap();
+            assert!(
+                remus_operations::validate::validate_solid(&topo, s)
+                    .unwrap()
+                    .is_valid()
+            );
+            let edges = remus_topology::explorer::solid_edges(&topo, s).unwrap();
+            assert_eq!(history.edges.len(), edges.len());
+            for input in [p, q] {
+                let source = solid_faces(&topo, input).unwrap();
+                assert!(
+                    history
+                        .faces
+                        .iter()
+                        .any(|(_, origin)| source.iter().any(|id| Some(id.index()) == *origin))
+                );
+            }
+        }
+    }
+}
+
+/// The wires are outside the caller's tight tolerance. Even though the
+/// default would admit them to same-domain matching, the slit must remain.
+#[test]
+fn a_resolved_slit_is_not_an_interface() {
+    use remus_math::context::{FallbackPolicy, OperationContext};
+    use remus_math::tolerance::Tolerance;
+    use remus_operations::boolean::boolean_with_context;
+    let mut topo = Topology::new();
+    let at = placements()[0].1;
+    let a = dome(&mut topo, at, (0., 0.), (0.3_f64 + 1e-8).acos(), 0.);
+    let b = dome(&mut topo, at, (PI, 0.), (-0.3_f64).acos(), 0.);
+    let context = OperationContext::new()
+        .with_tolerance(Tolerance::tight())
+        .with_fallback(FallbackPolicy::ExactOnly);
+    assert_eq!(
+        remus_algo::cap_relation(&topo, a, b, context.tolerance),
+        Some(remus_algo::CapRelation::Separate)
+    );
+    match boolean_with_context(&mut topo, BooleanOp::Fuse, a, b, &context) {
+        Ok(out) => {
+            let planes = solid_faces(&topo, out.solid)
+                .unwrap()
+                .into_iter()
+                .filter_map(|id| {
+                    let face = topo.face(id).unwrap();
+                    if let FaceSurface::Plane { normal, d } = face.surface() {
+                        Some(d / normal.z())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(planes.len(), 2);
+            assert!(((planes[0] - planes[1]).abs() - 1e-8).abs() < 1e-12);
+        }
+        Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
+        Err(e) => panic!("{e:?}"),
+    }
+}

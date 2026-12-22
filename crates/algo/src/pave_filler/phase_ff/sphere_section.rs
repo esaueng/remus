@@ -72,8 +72,8 @@ pub(super) fn oblique(
 }
 
 /// A ball scooped out of planar stock can open through one wall. Its
-/// two reversed patches each have the shared equator and part of the
-/// opening as their outer wire. A second circle wholly behind that wall
+/// two reversed patches share an equator. The opening splits the
+/// equator or lies entirely in one patch. A second circle wholly behind that wall
 /// and clear of the equator belongs to only one of them. Keep the
 /// ordinary splitter in charge of parallel bands and crossing sections.
 pub(super) fn opened_cavity(
@@ -91,7 +91,7 @@ pub(super) fn opened_cavity(
         match face.surface() {
             FaceSurface::Sphere(s)
                 if face.is_reversed()
-                    && face.inner_wires().is_empty()
+                    && face.inner_wires().len() <= 1
                     && s.center() == sphere.center()
                     && s.radius().to_bits() == sphere.radius().to_bits() =>
             {
@@ -127,6 +127,47 @@ pub(super) fn opened_cavity(
     let [first, second] = patches.as_slice() else {
         return None;
     };
+    // If the opening misses the seam it is one complete inner
+    // circle. Both outer wires must still trace the same equator.
+    if !first.inner_wires().is_empty() || !second.inner_wires().is_empty() {
+        let (hole, other) = if first.inner_wires().is_empty() {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let [wire] = hole.inner_wires() else {
+            return None;
+        };
+        let [oe] = topo.wire(*wire).ok()?.edges() else {
+            return None;
+        };
+        let edge = topo.edge(oe.edge()).ok()?;
+        let EdgeCurve::Circle(c) = edge.curve() else {
+            return None;
+        };
+        let (a, b) = edge.strict_domain().ok()?;
+        let outer = topo.wire(hole.outer_wire()).ok()?.edges();
+        let peer = topo.wire(other.outer_wire()).ok()?.edges();
+        let n = sphere.z_axis();
+        let sine = n.cross(section.normal()).length();
+        return (other.inner_wires().is_empty()
+            && ((a - b).abs() - TAU).abs() * c.radius() <= tol.linear
+            && (c.center() - sphere.center() + inward * height).length() <= tol.linear
+            && c.normal().cross(inward).length() <= tol.angular
+            && (c.radius().hypot(height) - sphere.radius()).abs() <= tol.linear
+            && sine > tol.angular
+            && (section.center() - sphere.center()).dot(n).abs()
+                > section.radius() * sine + tol.linear
+            && remus_topology::sphere_trim::circular_sphere_equator_partition(
+                topo, sphere, outer, tol.linear,
+            )
+            && outer.len() == peer.len()
+            && outer.iter().all(|e| {
+                peer.iter()
+                    .any(|p| p.edge() == e.edge() && p.is_forward() != e.is_forward())
+            }))
+        .then_some(());
+    }
     let mut seam = None;
     let mut turn = 0.;
     for face in [first, second] {

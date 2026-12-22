@@ -4,6 +4,7 @@
 //! keeping the whole blank, or selecting a disc from only one of the two
 //! operands, then passes closure but loses the cut.
 
+use remus_math::aabb::Aabb3;
 use remus_math::compact_sort::CompactSort;
 use remus_math::curves::Circle3D;
 use remus_math::det_hash::DetHashSet;
@@ -22,6 +23,7 @@ struct Cap<'a> {
     rim: &'a Circle3D,
     axis: Vec3,
     plane_offset: f64,
+    plane: &'a FaceSurface,
     sphere: &'a SphericalSurface,
 }
 
@@ -84,6 +86,7 @@ fn cap_faces<'a>(topo: &'a Topology, faces: &[FaceId], tol: Tolerance) -> Option
         rim,
         axis,
         plane_offset,
+        plane: face.surface(),
         sphere,
     })
 }
@@ -201,23 +204,99 @@ pub fn cap_relation(
     b: SolidId,
     tol: Tolerance,
 ) -> Option<CapRelation> {
-    let left = components(topo, a, tol)?;
-    let right = components(topo, b, tol)?;
-    if let ([a], [b]) = (left.as_slice(), right.as_slice()) {
+    let left = parts(topo, a, tol)?;
+    let right = parts(topo, b, tol)?;
+    component_relation(&left, &right, tol)
+}
+
+struct Parts<'a> {
+    caps: Vec<Cap<'a>>,
+    others: Vec<Option<Aabb3>>,
+}
+
+// A remote component must neither suppress a crossing nor license a
+// copy of overlapping operands. A planar polyhedron with straight edges
+// lies inside the bounds of its vertices. Curved extras remain unknown.
+fn polyhedron_bounds(topo: &Topology, component: &[FaceId]) -> Option<Aabb3> {
+    let mut points = Vec::new();
+    for &id in component {
+        let face = topo.face(id).ok()?;
+        if !matches!(face.surface(), FaceSurface::Plane { .. }) {
+            return None;
+        }
+        for oe in topo.wire(face.outer_wire()).ok()?.edges() {
+            let edge = topo.edge(oe.edge()).ok()?;
+            if !matches!(edge.curve(), EdgeCurve::Line) {
+                return None;
+            }
+            points.push(topo.vertex(edge.start()).ok()?.point());
+            points.push(topo.vertex(edge.end()).ok()?.point());
+        }
+    }
+    Aabb3::try_from_points(points)
+}
+
+fn component_relation(left: &Parts<'_>, right: &Parts<'_>, tol: Tolerance) -> Option<CapRelation> {
+    let mixed = !left.others.is_empty() || !right.others.is_empty();
+    let (a_caps, b_caps) = (&left.caps, &right.caps);
+    if !mixed && let ([a], [b]) = (a_caps.as_slice(), b_caps.as_slice()) {
         return relation(a, b, tol);
     }
-    // The single-solid API also packs a union of separate caps into
-    // one shell. A foreign rim must miss every connected component.
-    left.iter()
-        .all(|a| {
-            right
-                .iter()
-                .all(|b| relation(a, b, tol) == Some(CapRelation::Separate))
-        })
-        .then_some(CapRelation::Separate)
+    // No representative component suffices. Even after finding a pair
+    // needing ordinary selection, check the rest for unresolved lenses.
+    let mut contact = false;
+    let mut ordinary = false;
+    for a in a_caps {
+        for b in b_caps {
+            match relation(a, b, tol) {
+                Some(CapRelation::UnresolvedContact) => {
+                    return Some(CapRelation::UnresolvedContact);
+                }
+                Some(CapRelation::ExternalContact) => contact = true,
+                Some(CapRelation::Separate) => {}
+                // A crossing needs a chord AND the correct surviving
+                // pieces. The single-pair chord check cannot certify the
+                // partition of a union of caps.
+                None if same_ball(a.sphere, b.sphere, tol)
+                    && (!coincident(a.sphere, b.sphere, tol) || rim_chord(a, b, tol).is_some()) =>
+                {
+                    return Some(CapRelation::UnresolvedContact);
+                }
+                Some(CapRelation::AInsideB | CapRelation::BInsideA) | None => ordinary = true,
+            }
+        }
+    }
+    if mixed && !ordinary {
+        for (x, y) in [(left, right), (right, left)] {
+            for bounds in &x.others {
+                let Some(bb) = bounds else {
+                    return Some(CapRelation::UnresolvedContact);
+                };
+                if y.caps.iter().any(|cap| {
+                    bb.distance_squared_to_point(cap.sphere.center())
+                        <= (cap.sphere.radius() + tol.linear).powi(2)
+                }) || y.others.iter().any(|other| {
+                    other.is_none_or(|other| bb.expanded(tol.linear).intersects(other))
+                }) {
+                    return Some(CapRelation::UnresolvedContact);
+                }
+            }
+        }
+    }
+    match (contact, ordinary) {
+        (true, true) => Some(CapRelation::UnresolvedContact),
+        (true, false) => Some(CapRelation::ExternalContact),
+        (false, true) => None,
+        (false, false) => Some(CapRelation::Separate),
+    }
 }
 
 fn components(topo: &Topology, id: SolidId, tol: Tolerance) -> Option<Vec<Cap<'_>>> {
+    let parts = parts(topo, id, tol)?;
+    parts.others.is_empty().then_some(parts.caps)
+}
+
+fn parts(topo: &Topology, id: SolidId, tol: Tolerance) -> Option<Parts<'_>> {
     let solid = topo.solid(id).ok()?;
     let faces = topo.shell(solid.outer_shell()).ok()?.faces();
     if !solid.inner_shells().is_empty() {
@@ -232,7 +311,7 @@ fn components(topo: &Topology, id: SolidId, tol: Tolerance) -> Option<Vec<Cap<'_
             FaceSurface::Cylinder(_)
             | FaceSurface::Cone(_)
             | FaceSurface::Torus(_)
-            | FaceSurface::Nurbs(_) => return None,
+            | FaceSurface::Nurbs(_) => {}
         }
     }
     if !has_sphere || !has_plane {
@@ -244,6 +323,7 @@ fn components(topo: &Topology, id: SolidId, tol: Tolerance) -> Option<Vec<Cap<'_
     }
     let mut seen = DetHashSet::default();
     let mut caps = Vec::new();
+    let mut others = Vec::new();
     for &seed in faces {
         if !seen.insert(seed) {
             continue;
@@ -258,9 +338,13 @@ fn components(topo: &Topology, id: SolidId, tol: Tolerance) -> Option<Vec<Cap<'_
             }
             i += 1;
         }
-        caps.push(cap_faces(topo, &component, tol)?);
+        if let Some(cap) = cap_faces(topo, &component, tol) {
+            caps.push(cap);
+        } else {
+            others.push(polyhedron_bounds(topo, &component));
+        }
     }
-    Some(caps)
+    (!caps.is_empty()).then_some(Parts { caps, others })
 }
 
 /// A rigid placement can round the centre differently in the two
@@ -312,6 +396,28 @@ fn strict_gap(a: &Cap<'_>, b: &Cap<'_>) -> bool {
     })
 }
 
+// Admit a candidate interface to the ordinary same-domain builder. It
+// must still resolve the wires and construct the shared edges. Parallel
+// planes alone say nothing about the two circular trims. Bound the full
+// rim displacement by its axial and radial changes, lateral translation
+// and the rotation needed to align the two circle planes.
+fn facing_discs(a: &Cap<'_>, b: &Cap<'_>, tol: Tolerance) -> bool {
+    if !coincident(a.sphere, b.sphere, tol)
+        || (a.axis + b.axis).length() > tol.angular
+        || super::same_domain::surfaces_same_domain(a.plane, b.plane, tol).is_none()
+    {
+        return false;
+    }
+    let delta = a.rim.center() - b.rim.center();
+    let n = a.rim.normal();
+    let tilt = n.cross(b.rim.normal()).length();
+    let radial = (a.rim.radius() - b.rim.radius()).abs();
+    delta.dot(n).hypot(radial)
+        + delta.cross(n).length()
+        + 2.0 * tilt * a.rim.radius().max(b.rim.radius())
+        < tol.linear
+}
+
 fn relation(a: &Cap<'_>, b: &Cap<'_>, tol: Tolerance) -> Option<CapRelation> {
     if !same_ball(a.sphere, b.sphere, tol) {
         return None;
@@ -331,7 +437,7 @@ fn relation(a: &Cap<'_>, b: &Cap<'_>, tol: Tolerance) -> Option<CapRelation> {
     if gap >= -margin {
         // Complementary caps share an entire disc and must be assembled
         // along it. They do not have an isolated point of contact.
-        if sine <= tol.angular && a.axis.dot(b.axis) < 0.0 && gap.abs() <= round {
+        if facing_discs(a, b, tol) {
             return None;
         }
         if gap.abs() <= round
@@ -457,10 +563,51 @@ pub(super) fn verify_external(
     tol: Tolerance,
 ) -> Result<(), AlgoError> {
     use crate::bop::BooleanOp;
-    let (Some(left), Some(right)) = (cap(topo, a, tol), cap(topo, b, tol)) else {
+    let (Some(left), Some(right)) = (parts(topo, a, tol), parts(topo, b, tol)) else {
         return Ok(());
     };
-    match relation(&left, &right, tol) {
+    let pair = component_relation(&left, &right, tol);
+    if !left.others.is_empty() || !right.others.is_empty() {
+        // This path constructs provenance and cannot use the operations
+        // layer's whole-operand copy. A cap count cannot certify extras.
+        if pair.is_some() {
+            return Err(AlgoError::FaceSplitFailed(
+                "unverified mixed cap assembly".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let (left, right) = (left.caps, right.caps);
+    let facing = matches!((left.as_slice(), right.as_slice()),
+        ([a], [b]) if facing_discs(a, b, tol));
+    if op == BooleanOp::Fuse && facing {
+        // Neither interface disc may survive. Keep the actual assembled
+        // sphere patches, with the builder's edge and face provenance.
+        if let [solid] = solids {
+            let faces = remus_topology::explorer::solid_faces(topo, *solid)?;
+            let on_ball = |&id| {
+                topo.face(id).is_ok_and(|face| {
+                    !face.is_reversed()
+                        && matches!(face.surface(), FaceSurface::Sphere(s)
+                        if same_ball(s, left[0].sphere, tol))
+                })
+            };
+            if !faces.is_empty()
+                && faces.iter().all(on_ball)
+                && AdjacencyIndex::build_from_faces(topo, &faces)?.is_manifold()
+                && super::builder_solid::shell_orientation_is_consistent(topo, &faces)
+            {
+                return Ok(());
+            }
+        }
+        return Err(AlgoError::FaceSplitFailed(
+            "incomplete complementary cap union".into(),
+        ));
+    }
+    match pair {
+        // Shared-disc contact has no regularized intersection. A cut
+        // must retain the complete blank, just as for a point contact.
+        None if facing => {}
         Some(CapRelation::UnresolvedContact) => {
             return Err(AlgoError::FaceSplitFailed(
                 "unresolved spherical cap contact".into(),
@@ -474,8 +621,11 @@ pub(super) fn verify_external(
         Some(CapRelation::Separate | CapRelation::ExternalContact) => {}
         _ => return Ok(()),
     }
-    let mut need_left = op != BooleanOp::Intersect;
-    let mut need_right = op == BooleanOp::Fuse;
+    let mut expected = match op {
+        BooleanOp::Intersect => Vec::new(),
+        BooleanOp::Cut => left,
+        BooleanOp::Fuse => left.into_iter().chain(right).collect(),
+    };
     for &solid in solids {
         if topo.is_empty_solid(solid) {
             continue;
@@ -484,10 +634,8 @@ pub(super) fn verify_external(
             AlgoError::FaceSplitFailed("spherical cap assembly lost its closed components".into())
         })?;
         for piece in pieces {
-            if need_left && same_cap(&piece, &left, tol) {
-                need_left = false;
-            } else if need_right && same_cap(&piece, &right, tol) {
-                need_right = false;
+            if let Some(i) = expected.iter().position(|cap| same_cap(&piece, cap, tol)) {
+                expected.swap_remove(i);
             } else {
                 return Err(AlgoError::FaceSplitFailed(
                     "unexpected spherical cap component".into(),
@@ -495,7 +643,7 @@ pub(super) fn verify_external(
             }
         }
     }
-    if need_left || need_right {
+    if !expected.is_empty() {
         return Err(AlgoError::FaceSplitFailed(
             "missing spherical cap component".into(),
         ));
@@ -565,6 +713,10 @@ pub fn chord(topo: &Topology, a: SolidId, b: SolidId, tol: Tolerance) -> Option<
     if !coincident(a.sphere, b.sphere, tol) {
         return None;
     }
+    rim_chord(&a, &b, tol)
+}
+
+fn rim_chord(a: &Cap<'_>, b: &Cap<'_>, tol: Tolerance) -> Option<Chord> {
     // Test the rims in the ball's own coordinates. Subtracting the two
     // rounded world centres can turn a far, thin lens into a contact. Away
     // from the equator the radius gives a well-conditioned signed height.

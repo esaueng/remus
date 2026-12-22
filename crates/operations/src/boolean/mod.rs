@@ -390,6 +390,7 @@ pub(crate) fn require_exact_boolean_result(
     drops: &remus_algo::gfa::SectionDropScope,
 ) -> Result<(), crate::OperationsError> {
     require_chart_certificates(drops)?;
+    check_cavity_section(topo, result, &[a, b])?;
     // The history routes assemble rather than copy the caps. Two
     // complete discs alone do not certify the joined shell's validity.
     if op == BooleanOp::Fuse
@@ -1166,6 +1167,46 @@ impl WindingUses {
     }
 }
 
+/// Edge incidence alone misses a section wound the wrong way on a
+/// reversed sphere, or assigned to both patches. Check the final shell
+/// after the planar holes have their final sense, including history and
+/// region results. Ordinary ball/box primitives have no reversed sphere.
+fn check_cavity_section(
+    topo: &Topology,
+    solid: SolidId,
+    operands: &[SolidId],
+) -> Result<(), crate::OperationsError> {
+    let [a, b] = operands else {
+        return Ok(());
+    };
+    let profile = |id| {
+        let solid = topo.solid(id).ok()?;
+        let mut cavity = false;
+        for &fid in topo.shell(solid.outer_shell()).ok()?.faces() {
+            let f = topo.face(fid).ok()?;
+            match f.surface() {
+                FaceSurface::Plane { .. } => {}
+                FaceSurface::Sphere(_) if f.is_reversed() => cavity = true,
+                FaceSurface::Sphere(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Cylinder(_)
+                | FaceSurface::Torus(_)
+                | FaceSurface::Nurbs(_) => return None,
+            }
+        }
+        Some(cavity)
+    };
+    if !topo.is_empty_solid(solid)
+        && let Some(left) = profile(*a)
+        && let Some(right) = profile(*b)
+        && left != right
+        && !crate::validate::validate_solid(topo, solid)?.is_valid()
+    {
+        return Err(exact_only_refusal("invalid spherical cavity section"));
+    }
+    Ok(())
+}
+
 /// Rewind plane-face hole wires that the shell itself shows are the wrong
 /// way round.
 ///
@@ -1203,6 +1244,7 @@ fn normalize_hole_windings(
         return Ok(());
     }
     let mut protected = remus_math::det_hash::DetLookupHashSet::default();
+    let mut has_cavity = false;
     // An operand the operation consumed has no wires left to protect.
     for &operand in operands {
         let Ok(operand_faces) = remus_topology::explorer::solid_faces(topo, operand) else {
@@ -1210,6 +1252,7 @@ fn normalize_hole_windings(
         };
         for fid in operand_faces {
             let Ok(face) = topo.face(fid) else { continue };
+            has_cavity |= face.is_reversed() && matches!(face.surface(), FaceSurface::Sphere(_));
             protected.insert(face.outer_wire());
             protected.extend(face.inner_wires().iter().copied());
         }
@@ -1275,6 +1318,9 @@ fn normalize_hole_windings(
     for wid in flips {
         rewind_wire(topo, wid)?;
     }
+    if has_cavity {
+        check_cavity_section(topo, solid, operands)?;
+    }
     Ok(())
 }
 
@@ -1293,6 +1339,30 @@ fn rewind_wire(
     let replacement = remus_topology::wire::Wire::new(edges, wire.is_closed())?;
     topo.replace_boundary_wire(wid, replacement)?;
     Ok(())
+}
+
+fn opposing_cap_planes(
+    topo: &Topology,
+    a: SolidId,
+    b: SolidId,
+    tol: remus_math::tolerance::Tolerance,
+) -> bool {
+    let disc = |s| {
+        let mut plane = None;
+        for id in remus_topology::explorer::solid_faces(topo, s).ok()? {
+            let face = topo.face(id).ok()?;
+            if let FaceSurface::Plane { normal, d } = face.surface() {
+                if plane.is_some() {
+                    return None;
+                }
+                let offset = if face.is_reversed() { -*d } else { *d };
+                plane = Some((face.effective_plane_normal()?, offset / normal.length()));
+            }
+        }
+        plane
+    };
+    matches!((disc(a), disc(b)), (Some((n, h)), Some((m, k)))
+        if (n + m).length() <= tol.angular && (h + k).abs() < tol.linear)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1324,7 +1394,21 @@ fn boolean_with_context_impl(
     // discloses the fallback, so none of the routes before it may run.
     let unreached_apex = holds_unreached_cone_apex(topo, a) || holds_unreached_cone_apex(topo, b);
 
+    // Two opposite disc planes can be a same-domain interface even
+    // when the stored half-spaces prove there is no common interior.
+    // Only fusion needs the shared wire. Let the builder resolve it and
+    // check the complete sphere, preserving the actual face history.
     let cap_pair = remus_algo::cap_relation(topo, a, b, tol);
+    if op == BooleanOp::Fuse
+        && cap_pair == Some(CapRelation::Separate)
+        && opposing_cap_planes(topo, a, b, tol)
+    {
+        let result = finish_boolean(topo, op, [a, b], context, opts, used_fallback, None)?;
+        if !*used_fallback && !crate::validate::validate_solid(topo, result)?.is_valid() {
+            return Err(exact_only_refusal("invalid complementary cap union"));
+        }
+        return Ok(result);
+    }
     if cap_pair == Some(CapRelation::UnresolvedContact) {
         return Err(exact_only_refusal(
             "cannot distinguish cap contact from a thin lens",

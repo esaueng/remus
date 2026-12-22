@@ -105,3 +105,104 @@ fn the_oblique_section_belongs_to_one_cavity_patch() {
         }
     }
 }
+
+/// One wall opening is wholly on a single hemisphere. The new section
+/// lies on the opposite one. Neither circle may be repeated as a hole.
+#[test]
+fn turned_cavity_with_an_opening_clear_of_the_equator() {
+    let frame = Mat4::rotation_x(-1.892_732_866_348_732_6)
+        * Mat4::rotation_z(2.596_686_611_866_652_5)
+        * Mat4::rotation_y(-0.293_232_066_140_176_5);
+    cavity_section(
+        1.165_392_266_110_188_3,
+        frame,
+        1.517_969_109_741_545_5,
+        2.382_512_661_202_075_5,
+        1.123_941_978_201_775_7,
+        8,
+    );
+}
+
+/// An extra copy of this circle on the opposite hemisphere used to
+/// pass validation. Check the actual two uses as well as the material.
+#[test]
+fn a_validated_cavity_must_not_repeat_the_circle_across_the_equator() {
+    let frame = Mat4::rotation_x(-1.803_634_462_250_453_2)
+        * Mat4::rotation_z(4.697_568_181_427_521)
+        * Mat4::rotation_y(0.119_378_007_743_139_95);
+    cavity_section(
+        0.744_833_050_766_070_9,
+        frame,
+        1.305_212_977_163_712,
+        3.832_424_947_073_274_5,
+        1.463_049_919_155_338_3,
+        8,
+    );
+}
+
+/// The sign of a sampled longitude integral changes as the circle
+/// passes the pole. The orientation of the stored circle must not.
+#[test]
+fn cavity_hole_near_the_pole() {
+    let h = 1.8624_f64;
+    for delta in [-0.003, 0., 0.003, 0.03] {
+        cavity_section(
+            0.8719,
+            Mat4::identity(),
+            (h / 2.).acos() + delta,
+            2.0467,
+            h,
+            32,
+        );
+    }
+}
+
+fn cavity_section(y: f64, frame: Mat4, theta: f64, phi: f64, h: f64, segments: usize) {
+    let mut topo = Topology::new();
+    let stock = make_box(&mut topo, 20., 20., 20.).unwrap();
+    let ball = make_sphere(&mut topo, 2., segments).unwrap();
+    let translation = Mat4::translation(10., y, 10.);
+    transform_solid(&mut topo, ball, &(translation * frame)).unwrap();
+    let blank = boolean(&mut topo, BooleanOp::Cut, stock, ball).unwrap();
+    assert!(validate_solid(&topo, blank).unwrap().is_valid());
+    let tool = make_box(&mut topo, 80., 80., 80.).unwrap();
+    let rot = Mat4::rotation_z(phi) * Mat4::rotation_x(theta);
+    transform_solid(
+        &mut topo,
+        tool,
+        &(translation * rot * Mat4::translation(-40., -40., h)),
+    )
+    .unwrap();
+    let centre = Point3::new(10., y, 10.);
+    let n = rot.mul_point(Point3::new(0., 0., 1.)) - Point3::new(0., 0., 0.);
+    let radius = (4. - h * h).sqrt();
+    for (op, a, b) in [
+        (BooleanOp::Fuse, blank, tool),
+        (BooleanOp::Fuse, tool, blank),
+        (BooleanOp::Cut, blank, tool),
+        (BooleanOp::Intersect, blank, tool),
+        (BooleanOp::Intersect, tool, blank),
+    ] {
+        let out = boolean(&mut topo, op, a, b).unwrap();
+        let report = validate_solid(&topo, out).unwrap();
+        assert!(report.is_valid(), "{theta} {op:?} {:?}", report.issues);
+        assert_section(&topo, out, centre + n * h, radius);
+        for d in [0., h.midpoint(2.), 2.2] {
+            let point = centre + n * d;
+            let stock_contains = d > 2.;
+            let tool_contains = d > h;
+            let inside = match op {
+                BooleanOp::Fuse => stock_contains || tool_contains,
+                BooleanOp::Cut => stock_contains && !tool_contains,
+                BooleanOp::Intersect => stock_contains && tool_contains,
+            };
+            let expected = if inside {
+                PointClassification::Inside
+            } else {
+                PointClassification::Outside
+            };
+            let actual = classify_point(&topo, out, point, &ClassifyOptions::default()).unwrap();
+            assert_eq!(actual, expected, "{theta} {op:?} {point:?}");
+        }
+    }
+}
